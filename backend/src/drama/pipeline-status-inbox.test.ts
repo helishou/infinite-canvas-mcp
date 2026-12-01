@@ -1,0 +1,120 @@
+/**
+ * 调度可观测性补齐测试（不触发真实生成）：
+ * - status().inbox 聚合失败作业 / 待审阅集 / 暂停原因（对齐影策 DramaInboxItem）；
+ * - waitReason 覆盖账号空位 / 作品空位 / 参考图生成中 / 本集未放行生图 / 排队兜底；
+ * - acceptingWork=false 排空时不派发新作业，但 status().draining 为真。
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { DRAMA_PIPELINE_DDL } from "../database-schema.js";
+import { DramaPipeline } from "./pipeline.js";
+import { PipelineStore } from "./pipeline-store.js";
+
+type TestFn = (name: string, fn: () => void | Promise<void>) => void;
+let test: TestFn;
+if ((process.env as Record<string, string | undefined>).VITEST) {
+    // @ts-ignore vitest 由 npx 临时提供，项目自身不需要该依赖
+    test = (await import("vitest")).test as unknown as TestFn;
+} else {
+    test = (await import("node:test")).default as unknown as TestFn;
+}
+
+const DRAMA = "drama-status-inbox";
+
+function fixture() {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-status-inbox-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const seed = new DatabaseSync(file);
+    seed.exec(DRAMA_PIPELINE_DDL);
+    seed.close();
+    const store = new PipelineStore(file);
+    const raw = new DatabaseSync(file);
+    raw.exec("PRAGMA busy_timeout = 5000;");
+    const pipeline = new DramaPipeline({
+        store, token: "test-token", baseUrl: "http://127.0.0.1:9",
+        resolveTextModel: () => "test-text-model",
+    });
+    return {
+        pipeline, store, raw,
+        close: () => { pipeline.stop(); raw.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); },
+    };
+}
+
+const statusOf = (p: DramaPipeline): Record<string, any> => p.status(DRAMA) as Record<string, any>;
+
+test("status().inbox：失败作业、待审阅集、暂停原因各一条，不与 jobs/waitingSummary 重复", () => {
+    const f = fixture();
+    try {
+        f.store.upsert({ dramaId: DRAMA, status: "running", reviewMode: "every", mediaMode: "auto" });
+        f.store.enqueue({ id: "j-fail", dramaId: DRAMA, episodeId: "ep1", kind: "video", stage: "video", dedupeKey: "k-fail", payload: { episodeNumber: 1 } });
+        f.store.enqueue({ id: "j-review", dramaId: DRAMA, episodeId: "ep2", kind: "video", stage: "video", dedupeKey: "k-review", payload: { episodeNumber: 2 } });
+        f.raw.prepare("UPDATE drama_pipeline_jobs SET status='failed', error='模型调用失败' WHERE id='j-fail'").run();
+
+        const inbox = statusOf(f.pipeline).inbox as Array<Record<string, any>>;
+        assert.ok(Array.isArray(inbox));
+        const failed = inbox.find(item => item.severity === "error");
+        assert.ok(failed, "失败作业应进入 inbox");
+        assert.equal(failed.kind, "episode_error", "video 失败按影策分类为 episode_error");
+        assert.equal(Number((statusOf(f.pipeline) as Record<string, any>).inboxFailureCount), 1);
+        assert.equal(failed.detail, "模型调用失败");
+        assert.equal(failed.episodeId, "ep1");
+        const review = inbox.find(item => item.kind === "review");
+        assert.ok(review, "every 模式下未 approve 的 queued video 应进入 inbox");
+        assert.equal(review.title, "第 2 集待审阅");
+        assert.equal(inbox.filter(item => item.kind === "review").length, 1, "同一集只出一条");
+
+        f.store.upsert({ dramaId: DRAMA, status: "paused", reviewMode: "every", mediaMode: "auto", pauseReason: "已达到预算上限" });
+        const paused = (statusOf(f.pipeline).inbox as Array<Record<string, any>>).find(item => item.kind === "paused");
+        assert.ok(paused, "暂停原因应进入 inbox");
+        assert.equal(paused.detail, "已达到预算上限");
+    } finally { f.close(); }
+});
+
+test("waitReason：账号/作品空位、参考图生成中、未放行生图、排队兜底", () => {
+    const f = fixture();
+    try {
+        f.store.upsert({ dramaId: DRAMA, status: "running", reviewMode: "auto", mediaMode: "manual" });
+        // video 的上游 prompts 必须先成功，否则先显示「等待上游」，挡住后续原因。
+        f.store.enqueue({ id: "p1", dramaId: DRAMA, episodeId: "ep1", kind: "prompts", stage: "prompts", dedupeKey: "kp", payload: { episodeNumber: 1 } });
+        f.store.succeed("p1", {});
+        f.store.enqueue({ id: "j1", dramaId: DRAMA, episodeId: "ep1", kind: "video", stage: "video", dedupeKey: "k1", payload: { episodeNumber: 1 } });
+        const wait = (): string | null => (statusOf(f.pipeline).jobs as Array<Record<string, any>>).find(j => j.id === "j1")!.waitReason;
+
+        (f.pipeline as any).active = 99;
+        assert.match(wait() || "", /等待账号空位/);
+        (f.pipeline as any).active = 0;
+
+        (f.pipeline as any).poolRunning.video = 4;
+        assert.match(wait() || "", /等待作品空位：段视频同时生成 4 个已满/);
+        (f.pipeline as any).poolRunning.video = 0;
+
+        f.store.enqueue({ id: "img1", dramaId: DRAMA, episodeId: "ep1", kind: "cast_image", stage: "cast_image", dedupeKey: "ki", label: "主角参考图" });
+        assert.match(wait() || "", /等待参考图生成：主角参考图/);
+        f.store.cancelById("img1");
+
+        assert.equal(wait(), "本集尚未放行生图");
+        f.store.addApproval(DRAMA, "release", "ep1");
+        assert.equal(wait(), "排队中，等待调度提交");
+    } finally { f.close(); }
+});
+
+test("acceptingWork=false 排空：不派发新作业，status().draining 为真", async () => {
+    const f = fixture();
+    try {
+        f.store.upsert({ dramaId: DRAMA, status: "running", reviewMode: "auto", mediaMode: "auto" });
+        f.store.enqueue({ id: "j1", dramaId: DRAMA, episodeId: "ep1", kind: "script", stage: "script", dedupeKey: "k1" });
+        await f.pipeline.updateOptions(DRAMA, { acceptingWork: false });
+        assert.equal(statusOf(f.pipeline).draining, true);
+        const row = f.store.get(DRAMA)!;
+        (f.pipeline as any).dispatch(row);
+        assert.equal(f.store.job("j1")?.status, "queued", "排空中不应领取新作业");
+
+        await f.pipeline.updateOptions(DRAMA, { acceptingWork: true });
+        assert.equal(statusOf(f.pipeline).draining, false);
+        // 只检查闸门已放行，不真正派发——避免测试关闭 DB 后异步生成继续跑。
+        assert.equal((f.pipeline as any).jobAllowed(row, f.store.job("j1"), new Set(), new Set()), true);
+    } finally { f.close(); }
+});

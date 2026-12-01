@@ -1,0 +1,204 @@
+/* 影策 ChapterPickerModal：左侧勾选目录 + 右侧原文预览 + 底部动作栏。
+   字号/间距对齐影策 drama.css 的 --fs-tiny 11px / --fs-label 11px / --fs-section 16px。 */
+.studio-chapter-picker-modal .ant-modal-content {
+    padding: 0;
+    overflow: hidden;
+}
+.studio-chapter-picker-modal .ant-modal-body {
+    padding: 0;
+}
+
+.scp {
+    display: flex;
+    flex-direction: column;
+    height: min(780px, calc(100vh - 64px));
+    min-height: 0;
+    background: var(--card);
+}
+.scp-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    padding: 14px 16px 12px 20px;
+    border-bottom: 1px solid var(--border);
+}
+.scp-head strong {
+    display: block;
+    font-size: 16px;
+    font-weight: 600;
+}
+.scp-head span {
+    display: block;
+    margin-top: 2px;
+    color: var(--muted-foreground);
+    font-size: 11px;
+}
+.scp-close {
+    display: inline-flex;
+    flex: none;
+    align-items: center;
+    justify-content: center;
+    width: 28px;
+    height: 28px;
+    border-radius: 6px;
+    color: var(--muted-foreground);
+    transition: background-color 150ms;
+}
+.scp-close:hover { background: var(--muted); }
+
+.scp-body {
+    display: grid;
+    flex: 1;
+    grid-template-columns: 360px minmax(0, 1fr);
+    min-height: 0;
+}
+.scp-side {
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+    border-right: 1px solid var(--border);
+    background: color-mix(in oklab, var(--muted) 30%, transparent);
+}
+.scp-pick {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-height: 0;
+}
+.scp-pick-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 11px;
+    color: var(--muted-foreground);
+}
+.scp-pick-bar b {
+    color: var(--foreground);
+    font-variant-numeric: tabular-nums;
+}
+.scp-quick {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+.scp-quick .ant-input-number { width: 64px; }
+.scp-actions {
+    display: inline-flex;
+    margin-left: auto;
+}
+.scp-list {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 6px;
+}
+.scp-pick-row {
+    position: absolute;
+    top: 0;
+    left: 0;
+    display: grid;
+    grid-template-columns: 22px minmax(0, 1fr);
+    align-items: center;
+    width: 100%;
+    padding-left: 6px;
+}
+.scp-row {
+    display: grid;
+    grid-template-columns: 36px minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    height: 34px;
+    padding: 0 8px;
+    border-radius: 8px;
+    font-size: 11px;
+    color: color-mix(in oklab, var(--foreground) 78%, transparent);
+}
+.scp-row:hover { background: var(--muted); }
+.scp-row[aria-current="true"] {
+    background: var(--background);
+    color: var(--foreground);
+    box-shadow: 0 1px 2px rgb(0 0 0 / 0.06);
+}
+.scp-pick-row:not(.is-picked) .scp-row { color: var(--muted-foreground); }
+.scp-num,
+.scp-count {
+    color: var(--muted-foreground);
+    font-variant-numeric: tabular-nums;
+    font-size: 11px;
+}
+.scp-row.is-warn .scp-count { color: #f59e0b; }
+
+.scp-editor {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    min-width: 0;
+    min-height: 0;
+    padding: 16px;
+}
+.scp-notice {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 8px;
+    border: 1px solid color-mix(in oklab, #f59e0b 34%, transparent);
+    background: color-mix(in oklab, #f59e0b 9%, transparent);
+    font-size: 11px;
+}
+.scp-preview {
+    flex: 1;
+    min-height: 0;
+    overflow-y: auto;
+    padding: 4px 4px 0;
+}
+.scp-preview h3 {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin: 0 0 10px;
+    font-size: 16px;
+    font-weight: 600;
+}
+.scp-preview h3 small {
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--muted-foreground);
+}
+.scp-preview p {
+    margin: 0;
+    white-space: pre-wrap;
+    font-size: 11px;
+    line-height: 1.8;
+    color: color-mix(in oklab, var(--foreground) 82%, transparent);
+}
+
+.scp-foot {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+}
+.scp-size {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    color: var(--muted-foreground);
+}
+.scp-size .ant-input-number { width: 64px; }
+.scp-total {
+    color: var(--muted-foreground);
+    font-size: 11px;
+    font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 900px) {
+    .scp-body { grid-template-columns: 280px minmax(0, 1fr); }
+}

@@ -1,0 +1,55 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { mergeAutoReferenceBindings, referenceBindingsChanged } from "./auto-reference-bindings.js";
+
+const binding = (id: string, storageKey: string, extra: Record<string, unknown> = {}) =>
+    ({ id, assetId: id, label: id, role: "character_identity", enabled: true, mediaType: "image", usage: "reference", storageKey, ...extra });
+
+test("画布已有绑定原样保留，派生只补缺并追加到末尾", () => {
+    const existing = [binding("A", "image:a1"), binding("B", "image:b1")];
+    const merged = mergeAutoReferenceBindings(existing, [binding("C", "image:c1"), binding("A", "image:new")]);
+    assert.deepEqual(merged.map(item => item.assetId), ["A", "B", "C"], "顺序不变、只追加缺失资产");
+    assert.equal(merged[0].storageKey, "image:a1", "已有资产不被派生值覆盖");
+    assert.deepEqual(merged.map(item => item.order), [0, 1, 2]);
+});
+
+test("同一资产画布媒体为空时用派生值回填，不覆盖已有非空值", () => {
+    const existing = [binding("A", ""), binding("B", "image:b1")];
+    const merged = mergeAutoReferenceBindings(existing, [binding("A", "image:a-real"), binding("B", "image:b-new")]);
+    assert.equal(merged[0].storageKey, "image:a-real", "空媒体被回填");
+    assert.equal(merged[1].storageKey, "image:b1", "非空媒体保持画布值");
+});
+
+test("派生为空时原样保留画布绑定（老剧目手绑段不被清空）", () => {
+    const existing = [binding("manual", "image:manual")];
+    const merged = mergeAutoReferenceBindings(existing, []);
+    assert.deepEqual(merged.map(item => item.storageKey), ["image:manual"]);
+});
+
+test("用户手动关闭的参考图保持关闭，不被自动补绑重新启用", () => {
+    const existing = [binding("A", "image:a1", { enabled: false })];
+    const merged = mergeAutoReferenceBindings(existing, [binding("A", "image:a1"), binding("B", "image:b1")]);
+    assert.equal(merged[0].enabled, false, "关闭状态属于用户选择，自动补绑不得改写");
+    assert.equal(merged.length, 2);
+});
+
+test("历史派生 id（资产本体 + 后缀哈希）与资产计划 id 认成同一行并归一", () => {
+    const existing = [{ id: "b1", assetId: "asset-character-526xuk-7f3a9b", label: "<Picture 2>", role: "character_identity", enabled: true, storageKey: "image:same" }];
+    const merged = mergeAutoReferenceBindings(existing, [binding("asset-character-526xuk", "image:same")]);
+    assert.equal(merged.length, 1, "同一张图不得追加幽灵绑定");
+    assert.equal(merged[0].assetId, "asset-character-526xuk", "行内资产键归一到资产计划 id");
+});
+
+test("storageKey 相同但 id 完全不同的两张绑定也只保留一行", () => {
+    const existing = [{ id: "old", assetId: "asset-scene-legacy", role: "scene", enabled: true, storageKey: "image:room" }];
+    const merged = mergeAutoReferenceBindings(existing, [binding("asset-scene-1w0ilak", "image:room")]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].assetId, "asset-scene-1w0ilak");
+});
+
+test("referenceBindingsChanged 只在资产集合或媒体真值变化时为真", () => {
+    const before = [binding("A", "image:a1"), binding("B", "image:b1")];
+    assert.equal(referenceBindingsChanged(before, mergeAutoReferenceBindings(before, [binding("A", "image:a1"), binding("B", "image:b1")])), false, "无变化不写画布");
+    assert.equal(referenceBindingsChanged(before, mergeAutoReferenceBindings(before, [binding("C", "image:c1")])), true, "补入新资产才算变化");
+    assert.equal(referenceBindingsChanged(before, mergeAutoReferenceBindings(before, [binding("A", "image:a2")])), false, "已有资产换图不由本次合并改写");
+});

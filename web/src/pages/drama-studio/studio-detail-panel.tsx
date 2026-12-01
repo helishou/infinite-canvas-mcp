@@ -3202,18 +3202,20 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
                         <span className="text-muted-foreground/40">·</span>
                         <span className="font-semibold text-foreground">{formatSec(totalSec)}</span> 时长
                     </div>
-                    {/* 进度条对齐影策 .drama-board-meter：文案 → 条 → 数字，轨道 foreground/16，
-                        提示词填充为强调色（影策 --workspace-accent 70% ≈ 本主题 foreground/70），视频填充为成功绿。 */}
+                    {/* 进度条对齐影策 .drama-board-meter：文案 → 条 → 数字，轨道 foreground 16%，
+                        提示词填充为强调色（影策 --workspace-accent 70% ≈ 本主题 foreground 70%），视频填充为成功绿。
+                        颜色走内联 color-mix 而不是 bg-foreground/16 这类工具类：改工具类时若 CSS 层没随 HMR 重建，
+                        条会退化成背景色、看起来像没渲染；内联值跟着组件代码走，不受工具类生成影响。 */}
                     <div className="flex items-center gap-2 text-[11px] text-muted-foreground" aria-label={`提示词 ${promptReady}/${segments.length}`}>
                         <span className="shrink-0">提示词</span>
-                        <span className="h-1 w-[72px] shrink-0 overflow-hidden rounded-full bg-foreground/16">
-                            <span className="block h-full rounded-full bg-foreground/70 transition-[width] duration-[250ms] ease-out" style={{ width: `${segments.length ? (promptReady / segments.length) * 100 : 0}%` }} />
+                        <span className="h-1 w-[72px] shrink-0 overflow-hidden rounded-full" style={{ backgroundColor: "color-mix(in oklab, var(--foreground) 16%, transparent)" }}>
+                            <span className="block h-full rounded-full transition-[width] duration-[250ms] ease-out" style={{ width: `${segments.length ? (promptReady / segments.length) * 100 : 0}%`, backgroundColor: "color-mix(in oklab, var(--foreground) 70%, transparent)" }} />
                         </span>
                         <span className="font-semibold text-foreground tabular-nums">{promptReady}/{segments.length}</span>
                     </div>
                     <div className="flex items-center gap-2 text-[11px] text-muted-foreground" aria-label={`视频 ${videoReady}/${segments.length}`}>
                         <span className="shrink-0">视频</span>
-                        <span className="h-1 w-[72px] shrink-0 overflow-hidden rounded-full bg-foreground/16">
+                        <span className="h-1 w-[72px] shrink-0 overflow-hidden rounded-full" style={{ backgroundColor: "color-mix(in oklab, var(--foreground) 16%, transparent)" }}>
                             <span className="block h-full rounded-full bg-emerald-500 transition-[width] duration-[250ms] ease-out" style={{ width: `${segments.length ? (videoReady / segments.length) * 100 : 0}%` }} />
                         </span>
                         <span className="font-semibold text-foreground tabular-nums">{videoReady}/{segments.length}</span>

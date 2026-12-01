@@ -1,0 +1,514 @@
+import { sameRef } from "./h3-compatibility";
+import { H3_RUNTIME_REF_LIMITS } from "./h3-refs";
+import { characterGroupBindings, resolveCharacterGroupBindings, syncH3CharacterGroupSource } from "../../../../../canvas-agent/src/canvas/reference-contract";
+import { applyReferenceOrder, orderReferencesForSubmission } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
+/** Bound Clips always use the authored ordinal. Missing mappings must not become node indices. */
+export function h3ClipNumber(ctx, segment, index) {
+    const targetId = String(segment?.productionClipProjection?.targetId || "");
+    return targetId ? ctx.production?.clipNumbers?.[targetId] ?? "?" : index + 1;
+}
+export function h3OutputName(node, clipNumber, version) {
+    const source = String(node.id || "").trim().slice(-6);
+    return `H3 Clip ${clipNumber}${source ? ` · ${source}` : ""}${version ? ` · v${version}` : ""}`;
+}
+function sameReferenceEntry(left, right) {
+    if (left.bindingId && right.bindingId)
+        return left.bindingId === right.bindingId;
+    return sameRef(left, right);
+}
+/** Recalculate a stored H3 ordinal label after reference bindings move within a Clip. */
+export function displayReferenceName(ref, ordinal, fallback) {
+    const name = String(ref.name || "").trim();
+    const kind = ref.type === "image" ? "Picture" : ref.type === "video" ? "Video" : "Audio";
+    return /^<(?:Picture|Video|Audio)\s+\d+>$/u.test(name) ? "<" + kind + " " + ordinal + ">" : name || fallback;
+}
+function storedRefsForSegment(segment) {
+    // A production projection is authoritative even when it intentionally has
+    // no references. Falling through to legacy refs/refItems here can resurrect
+    // stale per-Clip images and exceed H3's reference limit in the UI.
+    if (segment.productionClipProjection || segment.referenceBindings?.length) {
+        const bindings = Array.isArray(segment.referenceBindings) ? segment.referenceBindings : [];
+        return bindings.filter((binding) => (binding.url || binding.storageKey)).map((binding) => ({
+            url: binding.url || "", type: inferH3ReferenceMediaType(binding), name: binding.label,
+            storageKey: binding.storageKey, mimeType: binding.mimeType, nodeId: binding.sourceNodeId, role: binding.role,
+            subjectId: binding.subjectId, storyboardSubjectIds: binding.storyboardSubjectIds, bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, picturePurpose: binding.picturePurpose, description: binding.description, enabled: binding.enabled, usage: binding.usage, retentionLevel: binding.retentionLevel,
+            groupId: binding.groupId, outfitId: binding.outfitId,
+        }));
+    }
+    const buckets = segment.refs;
+    const bucketItems = [...(buckets?.image || []), ...(buckets?.video || []), ...(buckets?.audio || [])];
+    // Older MCP-written nodes may keep the canonical refs in buckets while
+    // persisting an empty refItems array. Treat that empty array as absent;
+    // once refItems contains entries it is the canonical ordered list.
+    const items = segment.refItems?.length ? segment.refItems : bucketItems;
+    const refs = items.filter((item) => item?.url || item?.storageKey).map((item) => ({ ...item, type: inferH3ReferenceMediaType(item) }));
+    return refs.filter((item, index, all) => all.findIndex((other) => sameReferenceEntry(other, item)) === index);
+}
+export function refsForSegment(segment) {
+    const stored = storedRefsForSegment(segment).map(ensureReferenceIdentity);
+    const derived = Object.values(segment.h3CharacterGroups || {}).flatMap(refsFromCharacterGroup).map((ref) => {
+        const snapshot = stored.find((old) => old.groupId === ref.groupId && old.type === ref.type && old.outfitId === ref.outfitId);
+        // Historical slot IDs/Clip metadata remain compatible; current group owns media and enabled state.
+        return snapshot ? { ...snapshot, ...ref, bindingId: snapshot.bindingId || ref.bindingId, assetId: sameRef(snapshot, ref) ? snapshot.assetId || ref.assetId : ref.assetId,
+            tags: snapshot.tags || ref.tags, retentionLevel: snapshot.retentionLevel } : ref;
+    });
+    const ordered = resolveCharacterGroupBindings(stored.map(refToBinding), { ...segment });
+    const refs = ordered.filter((binding) => binding.enabled).flatMap((binding) => {
+        const ref = binding.groupId
+            ? derived.find((item) => item.groupId === binding.groupId && item.outfitId === binding.outfitId && item.type === binding.mediaType)
+            : stored.find((item) => item.bindingId === binding.id);
+        return ref ? [ref] : [];
+    });
+    const unique = refs.filter((ref, index) => refs.findIndex((other) => sameReferenceEntry(other, ref)) === index);
+    return applyReferenceOrder(unique, segment.referenceOrder, (ref) => ref.bindingId);
+}
+/** Prompt Picture ordinals follow the same storyboard-first order used by H3 submission. */
+export function refsForSubmission(segment) {
+    const ordered = orderReferencesForSubmission(refsForSegment(segment), (segment.storyboardShots || []).map((shot) => String(shot.referenceBindingId || "")).filter(Boolean), (ref) => ref.bindingId, (ref) => ref.enabled !== false && ref.type === "image" && inferReferenceRole(ref) === "storyboard", (ref) => ref.enabled !== false && ref.type === "image" && inferReferenceRole(ref) !== "storyboard" && Boolean(ref.subjectId || ref.groupId), segment.referenceOrder);
+    return ordered;
+}
+export function segmentRefsPatch(refs, previous) {
+    const normalized = refs.filter((ref) => !ref.groupId).map((ref, index) => ensureReferenceIdentity(ref, index));
+    return {
+        referenceBindings: [
+            ...normalized.map(refToBinding),
+            ...storedRefsForSegment(previous || { id: "" }).filter((ref) => !ref.groupId && ref.enabled === false
+                && !normalized.some((other) => other.bindingId ? other.bindingId === ref.bindingId : sameRef(other, ref)))
+                .map((ref, index) => previous?.referenceBindings?.find((binding) => binding.id === ref.bindingId)
+                || refToBinding(ensureReferenceIdentity(ref, normalized.length + index))),
+        ],
+        refItems: undefined,
+        refs: undefined,
+    };
+}
+export function inferReferenceRole(ref) {
+    if (ref.role)
+        return ref.role;
+    const text = `${ref.name || ""} ${ref.type || ""}`.toLowerCase();
+    if (/色卡|调色|palette|color card/.test(text))
+        return "palette";
+    if (/站位|轴线|blocking|position/.test(text))
+        return "blocking";
+    if (/四视图|三视图|turnaround|character sheet/.test(text))
+        return "character_turnaround";
+    if (/人物|角色|定妆|形象|identity|portrait/.test(text))
+        return "character_identity";
+    if (/分镜|关键帧|storyboard|shot|frame/.test(text))
+        return "storyboard";
+    if (/场景|环境|scene|room/.test(text))
+        return "scene";
+    if (/动作|运动|motion/.test(text))
+        return "motion_reference";
+    if (/声线|配音|voice/.test(text))
+        return "character_voice";
+    if (/音频|音乐|audio|music|sound/.test(text))
+        return "audio_reference";
+    if (/风格|style|look/.test(text))
+        return "style";
+    if (/道具|prop|ticket|phone/.test(text))
+        return "prop";
+    return "other";
+}
+function refToBinding(ref) {
+    return { id: ref.bindingId, assetId: ref.assetId, label: ref.name, role: inferReferenceRole(ref), tags: ref.tags || [], picturePurpose: ref.picturePurpose, description: ref.description, enabled: ref.enabled !== false, usage: ref.usage || "reference", retentionLevel: ref.retentionLevel, subjectId: ref.subjectId, storyboardSubjectIds: ref.storyboardSubjectIds, mediaType: ref.type, url: ref.url, storageKey: ref.storageKey, mimeType: ref.mimeType, sourceNodeId: ref.nodeId, groupId: ref.groupId, outfitId: ref.outfitId };
+}
+function ensureReferenceIdentity(ref, index) {
+    const identity = inferReferenceRole(ref) === "scene" && ref.nodeId ? `scene:${ref.nodeId}` : ref.storageKey || ref.url || ref.nodeId || `${ref.name}-${index}`;
+    return { ...ref, bindingId: ref.bindingId || stableId("binding", `${identity}:${index}`), assetId: ref.assetId || stableId("asset", identity), role: inferReferenceRole(ref), tags: ref.tags || [], enabled: ref.enabled !== false, usage: ref.usage || "reference" };
+}
+function stableId(prefix, value) {
+    let hash = 2166136261;
+    for (const char of value)
+        hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
+    return `${prefix}-${(hash >>> 0).toString(36)}`;
+}
+export function inferH3ReferenceMediaType(value) {
+    const storageType = /^(image|video|audio):/i.exec(String(value.storageKey || ""))?.[1]?.toLowerCase();
+    if (storageType === "video" || storageType === "audio" || storageType === "image")
+        return storageType;
+    return inferRefType([value.mediaType, value.type, value.kind, value.mimeType, value.url, value.name, value.label].filter(Boolean).join(" "));
+}
+function inferRefType(value) {
+    return /video|\.(mp4|webm|mov)(?:$|\?)/i.test(value) ? "video" : /audio|\.(mp3|wav|m4a|flac)(?:$|\?)/i.test(value) ? "audio" : "image";
+}
+export function withSegmentRefs(segment, refs) {
+    const next = { ...segment, ...segmentRefsPatch(refs, segment) };
+    return reconcileStoryboardTrack(segment, next);
+}
+function storyboardRefs(refs) {
+    return refs.filter((ref) => ref.type === "image" && inferReferenceRole(ref) === "storyboard");
+}
+function reconcileStoryboardTrack(previous, next) {
+    const oldRefs = refsForSegment(previous).map((ref, index) => ensureReferenceIdentity(ref, index));
+    const nextRefs = refsForSegment(next);
+    const oldBoards = storyboardRefs(oldRefs);
+    const boards = storyboardRefs(nextRefs);
+    if (!boards.length)
+        return { ...next, storyboardModeEnabled: oldBoards.length ? undefined : next.storyboardModeEnabled ?? previous.storyboardModeEnabled, storyboardDurations: {} };
+    const durations = { ...(next.storyboardDurations || previous.storyboardDurations || {}) };
+    const oldIds = new Set(oldBoards.map((ref) => ref.bindingId).filter((id) => Boolean(id)));
+    const nextIds = new Set(boards.map((ref) => ref.bindingId).filter((id) => Boolean(id)));
+    const validDuration = (id) => id && Number.isFinite(Number(durations[id])) && Number(durations[id]) > 0 ? Number(durations[id]) : 0;
+    // 旧数据没有时间分配时，先依照引用顺序平均初始化。
+    if (!oldBoards.length && !Object.keys(durations).length) {
+        const share = Math.max(0.5, Number(previous.duration || next.duration || 1)) / boards.length;
+        for (const ref of boards)
+            if (ref.bindingId)
+                durations[ref.bindingId] = share;
+    }
+    else {
+        // 被移除或改成普通引用的分镜时长并入相邻分镜；末张并入上一张。
+        for (const [index, ref] of oldBoards.entries()) {
+            const id = ref.bindingId;
+            if (!id || nextIds.has(id))
+                continue;
+            const remaining = oldBoards.slice(index + 1).find((item) => item.bindingId && nextIds.has(item.bindingId))
+                || oldBoards.slice(0, index).reverse().find((item) => item.bindingId && nextIds.has(item.bindingId));
+            const recipient = remaining?.bindingId;
+            if (recipient)
+                durations[recipient] = validDuration(recipient) + validDuration(id);
+            delete durations[id];
+        }
+        // 通过角色编辑/普通 refs 添加的新分镜沿用新增入口语义，与相邻分镜平分时长。
+        for (const [index, ref] of boards.entries()) {
+            const id = ref.bindingId;
+            if (!id || oldIds.has(id) || validDuration(id))
+                continue;
+            const donor = boards.slice(0, index).reverse().find((item) => item.bindingId && validDuration(item.bindingId))
+                || boards.slice(index + 1).find((item) => item.bindingId && validDuration(item.bindingId));
+            const donorId = donor?.bindingId;
+            if (donorId) {
+                const half = validDuration(donorId) / 2;
+                durations[donorId] = half;
+                durations[id] = half;
+            }
+        }
+        // 部分旧数据缺少绑定 ID 时，均分缺失项后再整体按比例归一。
+        const missing = boards.filter((ref) => ref.bindingId && !validDuration(ref.bindingId));
+        if (missing.length) {
+            const assigned = boards.reduce((sum, ref) => sum + validDuration(ref.bindingId), 0);
+            const remaining = Math.max(0, Number(previous.duration || next.duration || 1) - assigned);
+            for (const ref of missing)
+                if (ref.bindingId)
+                    durations[ref.bindingId] = remaining > 0 ? remaining / missing.length : 1;
+        }
+    }
+    const normalized = Object.fromEntries(boards.flatMap((ref) => ref.bindingId ? [[ref.bindingId, validDuration(ref.bindingId) || 1]] : []));
+    const sum = Object.values(normalized).reduce((value, duration) => value + duration, 0);
+    const targetDuration = Math.max(0.5, Number(next.duration || previous.duration || 1));
+    // IEEE-754 rounding can leave a tiny sum error after normalization. Treat
+    // sub-microsecond drift as equal so the metadata-normalizing effect settles.
+    const ratio = sum > 0 && Math.abs(sum - targetDuration) > 1e-6 ? targetDuration / sum : 1;
+    for (const id of Object.keys(normalized))
+        normalized[id] *= ratio;
+    return {
+        ...next,
+        storyboardModeEnabled: next.storyboardModeEnabled ?? previous.storyboardModeEnabled ?? true,
+        storyboardDurations: normalized,
+    };
+}
+// ---- 角色组：拖入角色资产/角色节点时建组，ref 槽里 image/audio ref 都标 groupId ----
+/**
+ * 用候选素材替换某个引用（画布替换 / 拖入替换）。
+ * 沿用被替换引用的 bindingId：引用槽身份不变，分镜轨卡片、时长分配和提示词里的
+ * <Picture N> 都留在原位，只换素材本身；候选多于 1 张时其余顺序插在原槽之后。
+ * 无可用候选（例如选了已经在本 Clip 里的素材）返回原 segment，由调用方提示。
+ */
+export function replaceSegmentReference(segment, reference, candidates) {
+    const current = refsForSegment(segment);
+    const oldIndex = current.findIndex((ref) => reference.bindingId ? ref.bindingId === reference.bindingId : sameRef(ref, reference));
+    if (oldIndex < 0)
+        return segment;
+    const old = current[oldIndex];
+    const base = old.groupId
+        ? applyCharacterGroupEdits(segment, old.groupId, reference.type === "audio" ? { voiceEnabled: false } : { outfitEnabledById: old.outfitId ? { [old.outfitId]: false } : undefined })
+        : segment;
+    const baseRefs = refsForSegment(base).filter((ref) => !(old.bindingId ? ref.bindingId === old.bindingId : sameRef(ref, old)));
+    const replacements = candidates
+        .filter((candidate) => !baseRefs.some((ref) => sameRef(ref, candidate)))
+        .map((candidate, index) => ({
+        ...candidate,
+        ...(index === 0 && old.bindingId ? { bindingId: old.bindingId } : {}),
+        role: old.role || candidate.role,
+        usage: old.usage || candidate.usage,
+        retentionLevel: old.retentionLevel,
+        storyboardSubjectIds: old.storyboardSubjectIds || candidate.storyboardSubjectIds,
+        enabled: true,
+    }))
+        .filter((ref, index, all) => all.findIndex((other) => sameRef(other, ref)) === index);
+    if (!replacements.length)
+        return segment;
+    const at = Math.min(oldIndex, baseRefs.length);
+    return withSegmentRefs(base, [...baseRefs.slice(0, at), ...replacements, ...baseRefs.slice(at)]);
+}
+function genGroupId() {
+    return `cg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+function genOutfitId() {
+    return `of-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+}
+export function findCharacterGroup(segment, groupId) {
+    return segment.h3CharacterGroups?.[groupId];
+}
+/** 按 characterAssetId 或 characterNodeId 找已有同源角色组；用于重复拖入时复用选择。 */
+export function findCharacterGroupBySource(segment, source) {
+    const groups = segment.h3CharacterGroups;
+    if (!groups)
+        return undefined;
+    return Object.values(groups).find((group) => ((source.characterAssetId && group.characterAssetId === source.characterAssetId)
+        || (source.characterNodeId && group.characterNodeId === source.characterNodeId)));
+}
+function characterGroupCapacity(segment, groupId) {
+    const rawMode = String(segment.taskMode || segment.mode || "ref2va");
+    const mode = rawMode === "t2v" || rawMode === "i2v" || rawMode === "fl2v" ? rawMode : "ref2va";
+    // 图片上限取 H3 真实运行上限（9/3/3，与共享提交契约和 h3-runner 的硬闸门同口径）。
+    // 画布槽位可以随便拖，但超出 9 张会在预检/执行期被拒；角色 outfit 必须按剩余容量裁剪，不能给"不限"的假承诺。
+    const imageLimit = mode === "t2v" ? 0 : mode === "i2v" ? 1 : mode === "fl2v" ? 2 : H3_RUNTIME_REF_LIMITS.image;
+    const audioLimit = mode === "ref2va" ? H3_RUNTIME_REF_LIMITS.audio : 0;
+    // 把"其他角色组"也算上：用 h3CharacterGroups 直接汇总每个组的 enabled outfit / audio，避免
+    // segment.refItems 在用户清空 / 替换时不一致而把当前 group 误判为超限。
+    const groups = segment.h3CharacterGroups || {};
+    let otherImages = 0;
+    let otherAudios = 0;
+    for (const [id, grp] of Object.entries(groups)) {
+        if (groupId && id === groupId)
+            continue;
+        otherImages += normalizeCharacterGroup(grp).outfitEnabled
+            ? grp.outfits.filter((outfit) => outfit.enabled).length
+            : 0;
+        if (grp.voiceEnabled)
+            otherAudios += 1;
+    }
+    // 当前 group 之外的 standalone ref（用户手动拖入的非角色 ref）也参与计数
+    const standaloneRefs = refsForSegment(segment).filter((ref) => !ref.groupId);
+    otherImages += standaloneRefs.filter((ref) => ref.type === "image").length;
+    otherAudios += standaloneRefs.filter((ref) => ref.type === "audio").length;
+    return {
+        images: Math.max(0, imageLimit - otherImages),
+        voice: otherAudios < audioLimit,
+    };
+}
+function normalizeCharacterGroup(group) {
+    return { ...group, outfitEnabled: group.outfitEnabled ?? group.outfits.some((outfit) => outfit.enabled) };
+}
+function fitCharacterGroupToCapacity(segment, group) {
+    const normalized = normalizeCharacterGroup(group);
+    const capacity = characterGroupCapacity(segment, normalized.id);
+    let imagesLeft = capacity.images;
+    return {
+        ...normalized,
+        outfitEnabled: normalized.outfitEnabled && normalized.outfits.length > 0 && capacity.images > 0,
+        outfits: normalized.outfits.map((outfit) => {
+            if (!normalized.outfitEnabled || !outfit.enabled)
+                return outfit;
+            if (imagesLeft <= 0)
+                return { ...outfit, enabled: false };
+            imagesLeft -= 1;
+            return outfit;
+        }),
+        voiceEnabled: Boolean(normalized.voice) && normalized.voiceEnabled && capacity.voice,
+    };
+}
+/** 从一个角色组派生当前应在 ref 槽里的 refs：每张 enabled outfit 拆为 image ref，voiceEnabled 时 voice 拆为 audio ref。 */
+export function refsFromCharacterGroup(group) {
+    const normalized = normalizeCharacterGroup(group);
+    const bindings = characterGroupBindings({ ...normalized,
+        outfits: normalized.outfitEnabled ? normalized.outfits.map((outfit) => ({ ...outfit, role: outfit.role || "character_turnaround" })) : [],
+    });
+    return bindings.map((binding) => ({
+        url: binding.url || "", type: binding.mediaType || "image", name: binding.label,
+        storageKey: binding.storageKey, mimeType: binding.mimeType, nodeId: binding.sourceNodeId,
+        role: binding.role, picturePurpose: binding.picturePurpose, subjectId: binding.subjectId, groupId: binding.groupId, outfitId: binding.outfitId,
+        bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, enabled: binding.enabled, usage: binding.usage,
+    }));
+}
+export function setSegmentCharacterGroups(segment, groups) {
+    return reconcileStoryboardTrack(segment, { ...segment, h3CharacterGroups: groups });
+}
+function outfitKey(outfit) {
+    return outfit.storageKey || outfit.url;
+}
+function mergeOutfitCatalog(existing, incoming, selectedOutfitKeys) {
+    const incomingByKey = new Map(incoming.map((item) => [outfitKey(item), item]));
+    const existingByKey = new Map(existing.map((item) => [outfitKey(item), item]));
+    const orderedKeys = [
+        ...incoming.map(outfitKey),
+        ...existing.map(outfitKey).filter((key) => !incomingByKey.has(key)),
+    ];
+    return orderedKeys.map((key) => {
+        const item = incomingByKey.get(key);
+        const previous = existingByKey.get(key);
+        if (!item && previous)
+            return previous;
+        if (!item)
+            throw new Error(`角色服装目录项不存在:${key}`);
+        const selected = selectedOutfitKeys ? selectedOutfitKeys.includes(key) : undefined;
+        return {
+            id: previous?.id || genOutfitId(),
+            url: item.url,
+            name: item.name,
+            storageKey: item.storageKey,
+            mimeType: item.mimeType,
+            role: item.role || previous?.role || "character_turnaround",
+            enabled: selected ?? previous?.enabled ?? true,
+        };
+    });
+}
+/** 登记一个角色组：outfits 是完整源目录，selectedOutfitKeys 只修改当前 Clip 的启用状态。
+ * 新建（无 existing）且未传 selectedOutfitKeys 时，如果带 characterPrimaryIndex，则按主图作为唯一启用服装；
+ * 否则保持原行为：所有 outfit 都 enabled（存量选过的都传 selectedOutfitKeys）。 */
+export function upsertCharacterGroup(segment, input) {
+    if (!input.characterNodeId)
+        throw new Error("角色组必须绑定已有 characterNodeId");
+    if (!input.outfits.length && !input.voice)
+        throw new Error(`角色 ${input.characterName || input.characterNodeId} 缺少服装目录和声线`);
+    const existing = findCharacterGroupBySource(segment, input);
+    const groups = { ...(segment.h3CharacterGroups || {}) };
+    // 新建路径：未传 selectedOutfitKeys 时按主图默认只勾一套服装（characterPrimaryIndex）。
+    const isCreating = !existing;
+    const selectionExplicit = Array.isArray(input.selectedOutfitKeys);
+    let nextSelectedOutfitKeys = input.selectedOutfitKeys;
+    if (isCreating && !selectionExplicit && Number.isFinite(input.characterPrimaryIndex)) {
+        const idx = Math.min(Math.max(Math.floor(input.characterPrimaryIndex), 0), Math.max(input.outfits.length - 1, 0));
+        const primaryOutfit = input.outfits[idx];
+        if (primaryOutfit) {
+            const key = outfitKey(primaryOutfit);
+            if (key)
+                nextSelectedOutfitKeys = [key];
+        }
+    }
+    if (existing) {
+        // 同源角色默认合并目录：即使调用方只带当前选择，也不能删除历史目录项。
+        const nextOutfits = mergeOutfitCatalog(existing.outfits, input.outfits, input.selectedOutfitKeys);
+        const nextVoice = input.voice || existing.voice;
+        const nextGroup = fitCharacterGroupToCapacity(segment, {
+            ...existing,
+            characterName: input.characterName || existing.characterName,
+            characterAssetId: input.characterAssetId || existing.characterAssetId,
+            characterNodeId: input.characterNodeId,
+            subjectId: input.subjectId || existing.subjectId || input.characterNodeId,
+            voice: nextVoice,
+            outfits: nextOutfits,
+            outfitEnabled: nextOutfits.length > 0 && (existing.outfitEnabled ?? nextOutfits.some((outfit) => outfit.enabled)),
+            voiceEnabled: nextVoice ? (existing.voice ? existing.voiceEnabled : (input.defaultVoiceEnabled ?? true)) : false,
+        });
+        groups[existing.id] = nextGroup;
+        return setSegmentCharacterGroups(segment, groups);
+    }
+    const id = genGroupId();
+    const nextGroup = fitCharacterGroupToCapacity(segment, {
+        id,
+        characterName: input.characterName,
+        characterAssetId: input.characterAssetId,
+        characterNodeId: input.characterNodeId,
+        subjectId: input.subjectId || input.characterNodeId,
+        voice: input.voice,
+        outfits: mergeOutfitCatalog([], input.outfits, nextSelectedOutfitKeys),
+        outfitEnabled: input.outfits.length > 0 && (nextSelectedOutfitKeys
+            ? nextSelectedOutfitKeys.some((key) => input.outfits.some((outfit) => outfitKey(outfit) === key))
+            : Number.isFinite(input.characterPrimaryIndex)
+                ? input.outfits.some((_, index) => index === Math.floor(input.characterPrimaryIndex))
+                : true),
+        voiceEnabled: input.voice ? (input.defaultVoiceEnabled ?? true) : false,
+    });
+    groups[id] = nextGroup;
+    return setSegmentCharacterGroups(segment, groups);
+}
+/** 用源角色节点的完整目录刷新已绑定角色组，保留仍存在服装的选择状态和稳定 ID。 */
+export function syncCharacterGroupFromSource(segment, groupId, source) {
+    const existing = segment.h3CharacterGroups?.[groupId];
+    if (!existing || existing.characterNodeId !== source.characterNodeId)
+        return segment;
+    const nextGroup = syncH3CharacterGroupSource(existing, source);
+    if (!nextGroup)
+        return removeCharacterGroup(segment, groupId);
+    if (nextGroup === existing)
+        return segment;
+    return setSegmentCharacterGroups(segment, { ...(segment.h3CharacterGroups || {}), [groupId]: nextGroup });
+}
+/** 原图片就地转为角色后，把同源图片引用接入角色组，保留 Clip 的绑定与顺序。 */
+export function promoteCharacterSourceReferences(segment, source) {
+    if (!source.characterNodeId)
+        return segment;
+    const refs = refsForSegment(segment);
+    const matches = refs.flatMap((ref, index) => {
+        if (ref.groupId || ref.nodeId !== source.characterNodeId || ref.type !== "image")
+            return [];
+        // 已明确指定的分镜、场景等职责仍属于当前 Clip，不能因源节点类型变化而覆盖。
+        if (!["other", "character_identity", "character_turnaround"].includes(inferReferenceRole(ref)))
+            return [];
+        const outfitIndex = source.outfits.findIndex((outfit) => sameRef(ref, { ...outfit, type: "image", name: outfit.name }));
+        return outfitIndex < 0 ? [] : [{ ref, index, outfitIndex }];
+    });
+    if (!matches.length)
+        return segment;
+    const existing = findCharacterGroupBySource(segment, source);
+    const groupId = existing?.id || genGroupId();
+    const outfits = source.outfits.map((outfit, index) => {
+        const previous = existing?.outfits.find((item) => outfitKey(item) === outfitKey(outfit));
+        return { ...outfit, id: previous?.id || genOutfitId(), enabled: previous?.enabled || matches.some((match) => match.outfitIndex === index) };
+    });
+    const group = {
+        ...existing, id: groupId, characterName: source.characterName,
+        characterNodeId: source.characterNodeId, characterAssetId: source.characterAssetId,
+        subjectId: existing?.subjectId || source.characterNodeId, outfits, outfitEnabled: true,
+        voice: source.voice, voiceEnabled: existing?.voiceEnabled ?? false,
+    };
+    const nextRefs = refs.map((ref, index) => {
+        const match = matches.find((item) => item.index === index);
+        if (!match)
+            return ref;
+        const outfit = outfits[match.outfitIndex];
+        return { ...ref, name: `${source.characterName} · ${outfit.name}`, groupId, outfitId: outfit.id,
+            subjectId: group.subjectId, role: inferReferenceRole(ref) === "other" ? outfit.role || "character_turnaround" : ref.role };
+    });
+    const next = withSegmentRefs({ ...segment, h3CharacterGroups: { ...segment.h3CharacterGroups, [groupId]: group } }, nextRefs);
+    // refsForSegment 是启用引用的视图；转换不能丢掉用户保留但禁用的绑定。
+    if (segment.referenceBindings?.length) {
+        const updated = new Map(nextRefs.map((ref, index) => [ref.bindingId, refToBinding(ensureReferenceIdentity(ref, index))]));
+        next.referenceBindings = segment.referenceBindings.map((binding) => updated.get(binding.id) || binding);
+    }
+    return next;
+}
+export function removeCharacterGroup(segment, groupId) {
+    const groups = { ...(segment.h3CharacterGroups || {}) };
+    if (!groups[groupId])
+        return segment;
+    delete groups[groupId];
+    return setSegmentCharacterGroups(segment, groups);
+}
+/** 在 modal 里编辑后整体写回：outfit.enabled 与 voiceEnabled 变更。 */
+export function applyCharacterGroupEdits(segment, groupId, patch) {
+    const group = segment.h3CharacterGroups?.[groupId];
+    if (!group)
+        return segment;
+    const outfitEnabled = patch.outfitEnabled ?? (patch.outfitEnabledById
+        ? group.outfits.some((outfit) => patch.outfitEnabledById?.[outfit.id] ?? outfit.enabled)
+        : group.outfitEnabled);
+    const nextGroup = fitCharacterGroupToCapacity(segment, {
+        ...group,
+        outfits: patch.outfitEnabledById ? group.outfits.map((outfit) => ({
+            ...outfit,
+            enabled: patch.outfitEnabledById?.[outfit.id] ?? outfit.enabled,
+        })) : group.outfits,
+        outfitEnabled: group.outfits.length > 0 && outfitEnabled,
+        voiceEnabled: patch.voiceEnabled ?? group.voiceEnabled,
+    });
+    // Disabled groups retain their catalog so both switches can be re-enabled.
+    return setSegmentCharacterGroups(segment, { ...(segment.h3CharacterGroups || {}), [groupId]: nextGroup });
+}
+/** 通过 ref 在 ref 槽里的 groupId/outfitId 找到所属角色组。 */
+export function findGroupForRef(segment, ref) {
+    if (!ref.groupId)
+        return undefined;
+    return segment.h3CharacterGroups?.[ref.groupId];
+}
+export function resultUrl(value) {
+    if (typeof value === "string")
+        return value;
+    if (!value || typeof value !== "object")
+        return "";
+    const item = value;
+    return String(item.url || item.video_url || item.content || item.localUrl || "");
+}
+//# sourceMappingURL=h3-data.js.map

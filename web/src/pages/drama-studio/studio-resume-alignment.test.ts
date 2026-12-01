@@ -1,0 +1,82 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+
+/** 静态回归：暂停/恢复按影策「要产出自动恢复、只编辑不恢复」对齐。 */
+test("产出类入口统一先恢复，暂停真值取自后端，横幅写明边界", () => {
+    const file = fileURLToPath(new URL("./index.tsx", import.meta.url));
+    const source = readFileSync(file, "utf8");
+
+    // 单一真值：3s 轮询用后端 pause 校正 UI，不再只同步一次。
+    assert.match(source, /if \(pause && pause\.paused !== undefined\) setPaused\(Boolean\(pause\.paused\)\)/);
+    assert.doesNotMatch(source, /pauseSyncedRef/);
+
+    // 产出类动作（重新改编、全部放行、媒体放行、审批、重试）都先走 resumeIfPaused。
+    for (const [name, re] of [
+        ["rescript", /await resumeIfPaused\(\);[\s\S]{0,120}rewriteDramaEpisodeScript/],
+        ["release all", /await resumeIfPaused\(\);[\s\S]{0,120}startDramaPipeline/],
+        ["release media", /await resumeIfPaused\(\);[\s\S]{0,120}releaseDramaPipelineMedia/],
+        ["approve", /await resumeIfPaused\(\);[\s\S]{0,120}approveEpisodeVideo/],
+        ["retry all", /await resumeIfPaused\(\);[\s\S]{0,200}retryFailedDramaPipeline/],
+    ] as const) assert.match(source, re, `缺少自动恢复调用：${name}`);
+
+    // 这些按钮不再因暂停而禁用（影策允许点后立即恢复）。
+    assert.doesNotMatch(source, /disabled=\{paused \|\| bannerBusy/);
+    assert.doesNotMatch(source, /disabled=\{paused\}\n/);
+
+    // 恢复失败、内容编辑不自动继续的边界写进横幅。
+    assert.match(source, /模型或预算不可用时会提示并保持暂停；只改内容不会自动继续/);
+});
+
+test("严格对齐：三态文案、剩余产出入口、后端 requestDramaWork 与待处理暂停分组", () => {
+    const index = readFileSync(fileURLToPath(new URL("./index.tsx", import.meta.url)), "utf8");
+    const cast = readFileSync(fileURLToPath(new URL("./studio-cast-panel.tsx", import.meta.url)), "utf8");
+    const inbox = readFileSync(fileURLToPath(new URL("./studio-inbox-tab.tsx", import.meta.url)), "utf8");
+    const pipeline = readFileSync(fileURLToPath(new URL("../../../../backend/src/drama/pipeline.ts", import.meta.url)), "utf8");
+
+    // 影策四态显式投影：draft=开始制作 / paused=继续制作 / running=暂停，不再凭内容派生。
+    assert.match(index, /pipelineState === "draft" \|\| pipelineState === "completed" \? "开始制作" : paused \? "继续制作" : "暂停"/);
+    assert.ok(index.includes("pipeline?.pipelineState ??"), "三态文案取后端显式投影");
+    assert.match(pipeline, /还没有开始制作，请先点「开始制作」/);
+    assert.doesNotMatch(index, /disabled: pipelineBusy \|\| paused/);
+
+    // 剩余产出类入口也要先恢复：待处理页媒体放行、合成成品、重做参考图。
+    for (const [name, re] of [
+        ["inbox release media", /放行本剧媒体[\s\S]{0,600}await resumeIfPaused\(\);[\s\S]{0,200}releaseDramaPipelineMedia/],
+        ["compose final", /render 是产出阶段[\s\S]{0,200}await resumeIfPaused\(\)/],
+        ["regenerate references", /重做参考图是产出类动作[\s\S]{0,200}if \(onAutoResume\) await onAutoResume\(\)/],
+    ] as const) assert.match(index + cast, re, `缺少自动恢复调用：${name}`);
+
+    // 后端 requestDramaWork 等价物覆盖四类公共方法（Agent/MCP 透传也获得恢复语义）。
+    for (const [name, re] of [
+        ["approve", /审批放行[\s\S]{0,400}this\.requestDramaWork\(dramaId\)/],
+        ["release", /媒体放行 target=\$\{target\}[\s\S]{0,200}this\.requestDramaWork\(dramaId\)/],
+        ["retry all", /失败作业分级重试[\s\S]{0,200}this\.requestDramaWork\(dramaId\)/],
+        ["retry job", /人工重试[\s\S]{0,300}this\.requestDramaWork\(dramaId\)/],
+        ["rewrite prompts", /RequestDramaSegmentPrompts[\s\S]{0,300}this\.requestDramaWork\(dramaId\)/],
+    ] as const) assert.match(pipeline, re, `后端缺少恢复调用：${name}`);
+
+    // 影策待处理页 paused 分组 → 去设置，不是继续制作。
+    assert.match(inbox, /key: "paused"/);
+    assert.match(inbox, /制作已暂停/);
+});
+
+test("严格对齐补充：四态投影、reopenDrama、参考图重生的后端恢复", () => {
+    const index = readFileSync(fileURLToPath(new URL("./index.tsx", import.meta.url)), "utf8");
+    const pipeline = readFileSync(fileURLToPath(new URL("../../../../backend/src/drama/pipeline.ts", import.meta.url)), "utf8");
+    const regen = readFileSync(fileURLToPath(new URL("../../../../backend/src/server/drama-asset-regenerate-routes.ts", import.meta.url)), "utf8");
+    const entry = readFileSync(fileURLToPath(new URL("../../../../backend/src/index.ts", import.meta.url)), "utf8");
+
+    // 后端显式四态：无记录时 status() 投影 draft，前端按 pipelineState 分三态。
+    assert.match(pipeline, /pipelineState: pipeline\?\.status \?\? "draft"/);
+    assert.match(index, /pipeline\?\.pipelineState \?\?/);
+
+    // 影策 reopenDrama：只有 completed 交回调度，paused 保持暂停。
+    assert.match(pipeline, /reopenDramaWork\(dramaId: string\): void \{[\s\S]{0,200}status === "completed"[\s\S]{0,100}resume\(dramaId\)/);
+
+    // 重做参考图的后端路由也注入 requestWork，MCP/直调不受前端是否调用影响。
+    assert.match(regen, /requestWork\?\.\(input\.dramaId\)/);
+    assert.match(regen, /if \(work\.length\) deps\.requestWork\?\.\(dramaId\)/);
+    assert.match(entry, /canvasGeneration, undefined,\s*\(dramaId: string\) => dramaPipeline\.requestDramaWork\(dramaId\)/);
+});

@@ -1,0 +1,120 @@
+/** 剧目级 bible/plan 作业：0 集也能开跑；bible→plan→逐集 script 严格保序；剧目级作业不产生「第?集」汇总。 */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { DRAMA_PIPELINE_DDL } from "../database-schema.js";
+import { DramaPipeline } from "./pipeline.js";
+import { PipelineStore } from "./pipeline-store.js";
+
+type TestFn = (name: string, fn: () => void | Promise<void>) => void;
+let test: TestFn;
+if ((process.env as Record<string, string | undefined>).VITEST) {
+    // @ts-ignore vitest 由 npx 临时提供，项目自身不需要该依赖
+    test = (await import("vitest")).test as unknown as TestFn;
+} else {
+    test = (await import("node:test")).default as unknown as TestFn;
+}
+
+function fixture(episodes: Array<Record<string, unknown>>) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-bible-plan-"));
+    const file = path.join(dir, "runtime.sqlite");
+    const seed = new DatabaseSync(file);
+    seed.exec(DRAMA_PIPELINE_DDL);
+    seed.close();
+    const store = new PipelineStore(file);
+    const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9" });
+    store.upsert({ dramaId: "d1", status: "running", reviewMode: "auto", mediaMode: "auto" });
+    const calls: string[] = [];
+    const bodies: Array<Record<string, unknown>> = [];
+    (pipeline as any).request = async (method: string, url: string, body?: Record<string, unknown>) => {
+        calls.push(`${method} ${url}`);
+        if (body) bodies.push(body);
+        if (url === "/drama/projects/d1/episodes") return { ok: true, episodes };
+        if (url === "/drama/d1/planning") return { ok: true, updatedAt: "2026-01-01", planning: { outlineDetail: {} } };
+        if (url.endsWith("/outline-proposal")) return { ok: true, text: String((body as any)?.step || "") + " 内容" };
+        if (url === "/drama/d1/planning/episode-grouping-auto") return { ok: true, episodes: [], planDone: true };
+        if (url === "/drama/episodes/ep1") return { ok: true, episode: { id: "ep1", number: 1 } };
+        return { ok: true };
+    };
+    return { dir, store, pipeline, calls, bodies, close: () => { pipeline.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
+}
+
+test("cast_extract：只补后出现且无外貌的设定，已有角色不覆盖", async () => {
+    const f = fixture([{ id: "ep1", episodeNumber: 1 }]);
+    try {
+        (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, unknown>) => {
+            if (url === "/drama/episodes/ep1") return { ok: true, episode: { id: "ep1", title: "第1集", synopsis: "场1｜内景·山洞｜夜｜新客｜来人" } };
+            if (url === "/drama/episodes/ep1/production") return { ok: true, production: { revision: 3, draft: { director: { source: {
+                asset_plan: [{ id: "asset-character-known", asset_name: "旧客", description: "已有外貌" }],
+                character_registry: [{ id: "c1", name: "旧客" }],
+                shots: [{ speaker: "旧客", scene: "山洞" }, { speaker: "新客", scene: "山洞" }],
+            } } } } };
+            if (url === "/drama/episodes/ep1/production/ops") {
+                f.bodies.push(body || {});
+                return { ok: true, production: { revision: 4 } };
+            }
+            return { ok: true };
+        };
+        (f.pipeline as any).generateText = async () => JSON.stringify({
+            characters: [{ name: "旧客", appearance: "不该覆盖的假外貌" }, { name: "新客", appearance: "青年侠客，青衣佩剑" }],
+            props: [], scenes: [{ name: "山洞", appearance: "幽深石洞，火把照明" }],
+        });
+        const count = await (f.pipeline as any).extractLateAssets("ep1", "d1");
+        assert.ok(count >= 1, "至少补一项新设定");
+        const ops = f.bodies.flatMap(body => (Array.isArray(body.ops) ? body.ops : [])) as Array<Record<string, any>>;
+        assert.ok(!ops.some(op => String(op.assetPlan?.asset_name || "") === "旧客"), "已有角色不得被覆盖");
+        assert.ok(ops.some(op => String(op.assetPlan?.asset_name || "") === "新客"), "新角色应建档");
+    } finally { f.close(); }
+});
+
+test("0 集时只入队 bible；bible→plan→逐集 script 严格保序", async () => {
+    const f = fixture([]);
+    try {
+        await (f.pipeline as any).plan("d1");
+        assert.deepEqual(f.store.listJobs("d1").map(j => j.stage), ["bible"], "空剧目先跑 bible，不空转");
+
+        f.store.succeed(f.store.listJobs("d1")[0].id, {});
+        await (f.pipeline as any).plan("d1");
+        assert.ok(f.store.listJobs("d1").some(j => j.stage === "plan"), "bible 成功后入队 plan");
+        assert.ok(!f.store.listJobs("d1").some(j => j.stage === "script"), "plan 未成功前不排逐集作业");
+
+        f.store.succeed(f.store.listJobs("d1").find(j => j.stage === "plan")!.id, {});
+        // 同一 store 上把 episodes 换成有一条集，验证逐集分支只在 plan 成功后放行。
+        (f.pipeline as any).request = async (method: string, url: string) => {
+            if (url === "/drama/projects/d1/episodes") return { ok: true, episodes: [{ id: "ep1", episodeNumber: 1 }] };
+            return { ok: true };
+        };
+        await (f.pipeline as any).plan("d1");
+        assert.ok(f.store.listJobs("d1").some(j => j.stage === "script" && j.episode_id === "ep1"), "plan 成功后才排逐集 script");
+    } finally { f.close(); }
+});
+
+test("bible/plan 通过 HTTP 真路由生成；剧目级作业不产生「第?集」等待汇总", async () => {
+    const f = fixture([]);
+    try {
+        await (f.pipeline as any).plan("d1");
+        const bible = f.store.listJobs("d1").find(j => j.stage === "bible")!;
+        const bibleResult = await (f.pipeline as any).execute(bible);
+        assert.ok(f.calls.some(c => c.includes("/planning/outline-proposal")), "bible 真调 outline-proposal");
+        assert.ok(f.calls.some(c => c.startsWith("PATCH /drama/d1/planning")), "bible 真回写 planning");
+        const patch = f.bodies.find(body => body.bible !== undefined);
+        assert.ok(patch, "PATCH 必须带 bible 专用结构化字段");
+        const bibleFields = patch!.bible as Record<string, unknown>;
+        assert.ok(typeof bibleFields.baseHash === "string" && bibleFields.baseHash.length > 0, "bible 带 baseHash 防覆盖用户已改策划");
+        assert.equal(String(bibleFields.ending || ""), "ending 内容");
+        assert.ok(Array.isArray(bibleFields.characters));
+        assert.ok(Array.isArray((bibleResult as any).steps));
+
+        f.store.succeed(bible.id, {});
+        await (f.pipeline as any).plan("d1");
+        const plan = f.store.listJobs("d1").find(j => j.stage === "plan")!;
+        const planResult = await (f.pipeline as any).execute(plan);
+        assert.ok(f.calls.some(c => c.includes("/planning/episode-grouping-auto")), "plan 真调 episode-grouping-auto");
+        assert.equal((planResult as any).planDone, true);
+
+        const status = f.pipeline.status("d1") as Record<string, any>;
+        assert.ok(!(status.waitingSummary as Array<Record<string, unknown>>).some(row => String(row.label).includes("第?集")));
+    } finally { f.close(); }
+});
