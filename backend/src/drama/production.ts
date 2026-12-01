@@ -2,7 +2,7 @@
 import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubjectEntityNodeOperations } from "./entity-nodes.js";
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
 import { captureCanvasInputs, effectiveTargetInput, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
-import { replaceDirectorSceneStoryboard } from "./scene-storyboard.js";
+import { rebuildDirectorSceneStoryboard, replaceDirectorSceneStoryboard } from "./scene-storyboard.js";
 import { editDirectorShot } from "./shot-edit.js";
 import { createManualDirectorAsset, deleteDirectorAsset } from "./director-asset-delete.js";
 import { sourceOf } from "../canvas/drama-asset-library.js";
@@ -63,7 +63,7 @@ import { schemaDiagnostics, ProductionValidationError, applyDirectorSourcePatch,
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
 
 import { directorHash, projectDirector, validateDirectorMedia, directorMediaReadContext, assertDirectorEngine, withoutDirectorProjection, publicProductionRecord } from "./director.js";
-import { captureCanvasClipVideos, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
+import { captureCanvasClipVideos, captureCanvasPromptReady, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
 import { DATA_DIR } from "../config.js";
 import { resolveCanvasCharacterImageReferences, resolveCanvasImageReferenceNode } from "../canvas/image-references.js";
 import type { BackendDatabase } from "../db.js";
@@ -78,8 +78,12 @@ import { translateH3PromptBatch } from "../canvas/translation.js";
 import { compileProductionLayout, existingProductionSceneH3NodeId, productionAssetPosition, productionSceneIdsForShots } from "./production-layout.js";
 import { productionLayoutStableId, productionNodePosition } from "./production-layout-geometry.js";
 import { sharedSubjectPictureBinding } from "./shared-subject-picture.js";
+import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
+import { mergeAutoReferenceBindings, referenceBindingsChanged } from "./auto-reference-bindings.js";
+import { diffSharedAssetMetadata, sharedNodeMetadataPatch } from "./shared-asset-metadata.js";
 import { compiledImageInput, assertImageReferenceCoverage, imageInputOperations, verifyImageInput } from "./image-inputs.js";
 import { buildPublishedProductionClip, claimableProductionClipNodes, clipInputHash, clipInputOperations, formalStoryboardTrack, productionClipProjection, type ReferenceSync } from "./clip-inputs.js";
+import { structureEditTargetIds } from "./production-structure-targets.js";
 import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { mediaReadable, planJianyingDraftPreview, JIANYING_ARCHIVE_MAX_BYTES, type JianyingPreflightSegmentInput, type DramaJianyingDraftPreview } from "./jianying-preflight.js";
 import { JianyingRevisionConflictError, JianyingExportBlockedError, makeJianyingExportPlan, type JianyingExportPlan, type SubtitleCalibration } from "./jianying-export.js";
@@ -502,7 +506,7 @@ export class EpisodeProductionService {
         return this.db.db.prepare(rewritten);
     }
 
-    episodeInfo(episodeId: string): { id: string; canvasId?: string | null; fullPlot?: string | null } { const linked = this.linked(episodeId); return linked ? linked.service.episodeInfo(linked.id) : this.episode(episodeId); }
+    episodeInfo(episodeId: string): { id: string; canvasId?: string | null; fullPlot?: string | null; dramaId?: string | null } { const linked = this.linked(episodeId); return linked ? linked.service.episodeInfo(linked.id) : this.episode(episodeId); }
     ownerIdentity(id: string): { kind: "episode" | "canvas"; id: string } {
         const linked = this.linked(id);
         if (linked) return linked.service.ownerIdentity(linked.id);
@@ -3058,6 +3062,165 @@ export class EpisodeProductionService {
         });
     }
 
+    /**
+     * 资产库 → 共享画布：把制作稿里的资产名称/描述/造型提示词推到共享节点。
+     * 图片媒体已由 adopt/propagate 负责；文本字段以前只写制作稿，导致共享节点与资产库长期漂移。
+     */
+    pushSharedAssetMetadata(id: string) {
+        const current = this.get(id), director = current.draft.director;
+        const canvasId = this.episodeInfo(id).canvasId;
+        if (!director || !canvasId) return { pushed: 0 };
+        const plans = clipRows(director.source?.asset_plan).filter(plan => plan.sharedSource);
+        const byProject = new Map<string, Array<{ nodeId: string; patch: Record<string, any> }>>();
+        for (const plan of plans) {
+            const sharedProjectId = String(plan.sharedSource.sourceProjectId || ""), nodeId = String(plan.sharedSource.sourceNodeId || "");
+            const project = this.db.getCanvasProject(sharedProjectId);
+            const node = (project?.nodes as Array<Record<string, any>> || []).find(item => String(item.id) === nodeId);
+            if (!node) continue;
+            const diff = diffSharedAssetMetadata(plan as Record<string, any>, node);
+            const patch = sharedNodeMetadataPatch(diff);
+            if (!patch) continue;
+            const list = byProject.get(sharedProjectId) || [];
+            list.push({ nodeId, patch });
+            byProject.set(sharedProjectId, list);
+        }
+        let pushed = 0;
+        for (const [projectId, entries] of byProject) {
+            const project = this.db.getCanvasProject(projectId);
+            if (!project) continue;
+            this.db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), entries.map(entry => {
+                const node = (project.nodes as Array<Record<string, any>>).find(item => String(item.id) === entry.nodeId);
+                return { type: "update_node", id: entry.nodeId,
+                    ...(entry.patch.title !== undefined ? { title: entry.patch.title } : {}),
+                    metadata: { ...(node?.metadata || {}), ...entry.patch.metadata } };
+            }) as any, { operationId: `shared-asset-metadata:${id}:${crypto.randomUUID()}`, runtimeWrite: true,
+                source: { kind: "system", clientId: "production:shared-metadata", label: "同步资产库名称/描述到共享画布" } });
+            pushed += entries.length;
+        }
+        return { pushed };
+    }
+
+    /**
+     * 画布权威：把源稿已具备、画布尚未绑定的参考图自动补到 Clip 上。
+     * 只追加缺失项、回填空的媒体快照，不覆盖也不重排用户已选的绑定；
+     * 这样「新加/换资产自动进片」不需要用户手动在画布上绑，也不再把画布当投影的靶子。
+     */
+    autoBindClipReferences(id: string, targets: string[] = []) {
+        const current = this.get(id), director = current.draft.director;
+        const canvasId = this.episodeInfo(id).canvasId;
+        const project = canvasId && this.db.getCanvasProject(canvasId);
+        if (!director || !project) return { updated: 0 };
+        const source = director.source as Record<string, any>;
+        const shots = Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [];
+        const wanted = new Set(targets.map(target => String(target).replace(/^segment:/, "")));
+        const ops: CanvasOperation[] = [];
+        for (const group of current.draft.clipGroups) {
+            if (wanted.size && !wanted.has(group.id)) continue;
+            const node = (project.nodes as any[]).find(item => item.id === group.nodeId);
+            const segment = group.segmentId && node?.metadata?.segments?.find((clip: any) => clip.id === group.segmentId);
+            if (!segment) continue;
+            const derived = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds || [], shots);
+            const merged = mergeAutoReferenceBindings(segment.referenceBindings, derived.bindings);
+            if (!referenceBindingsChanged(segment.referenceBindings, merged)) continue;
+            ops.push({
+                type: "update_h3_segment", nodeId: group.nodeId, segmentId: group.segmentId,
+                patch: { referenceBindings: merged, referenceOrder: merged.map(binding => String(binding.id || "")).filter(Boolean) },
+            } as CanvasOperation);
+        }
+        if (!ops.length) return { updated: 0 };
+        this.db.applyCanvasProjectOperations(canvasId!, undefined, ops, {
+            operationId: `auto-bind:${id}:${crypto.randomUUID()}`, runtimeWrite: true,
+            source: { kind: "system", clientId: "production:auto-bind", label: "自动补绑参考图" },
+        });
+        return { updated: ops.length };
+    }
+
+    /**
+     * 制作台侧检验（替代 draft→canvas 的绑定同步）：
+     * 只读比对「源稿应绑的资产」与「画布 Clip 实际绑定」，把差异报给制作台，绝不改画布。
+     */
+    referenceAudit(id: string, targets: string[] = []) {
+        const current = this.get(id), director = current.draft.director;
+        const canvasId = this.episodeInfo(id).canvasId;
+        const project = canvasId && this.db.getCanvasProject(canvasId);
+        if (!director || !project) return { ok: false, code: "NO_PRODUCTION_OR_CANVAS", clips: 0, issues: [] as Array<Record<string, string>> };
+        const source = director.source as Record<string, any>;
+        const shots = Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [];
+        const wanted = new Set(targets.map(target => String(target).replace(/^segment:/, "")));
+        const issues: Array<Record<string, string>> = [];
+        let clips = 0;
+        for (const group of current.draft.clipGroups) {
+            if (wanted.size && !wanted.has(group.id)) continue;
+            const node = (project.nodes as any[]).find(item => item.id === group.nodeId);
+            const segment = group.segmentId && node?.metadata?.segments?.find((clip: any) => clip.id === group.segmentId);
+            if (!segment) { issues.push({ clipId: group.id, code: "CLIP_NOT_ON_CANVAS", message: "制作稿有该段，画布上没有对应 Clip（结构未投影）" }); continue; }
+            clips++;
+            const derived = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds || [], shots);
+            const expected = new Map(derived.bindings.map(binding => [String(binding.assetId || binding.id || ""), binding]));
+            const actual = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings as Array<Record<string, any>> : [])
+                .filter(binding => binding?.enabled !== false);
+            const actualByAsset = new Map(actual.map(binding => [String(binding.assetId || binding.id || ""), binding]));
+            // 角色组（多造型）绑定是正式字段 h3CharacterGroups 的派生视图：合成 assetId 不在源资产计划里，
+            // 但它合法地按镜头选了同一角色的另一套造型。按 subjectId/角色节点关联，并校验 storageKey
+            // 属于该角色节点 characterImages 目录，避免把合法造型误报为缺绑/未知资产。
+            const characterLooks = new Map<string, Set<string>>();
+            for (const node of (project.nodes as Array<Record<string, any>>)) {
+                if (String(node.type || "") !== "character") continue;
+                const meta = record(node.metadata);
+                const keys = (Array.isArray(meta.characterImages) ? meta.characterImages : [])
+                    .map((img: any) => String(record(img).storageKey || record(img).url || "")).filter(Boolean);
+                const top = String(meta.storageKey || "");
+                if (top) keys.push(top);
+                if (keys.length) characterLooks.set(String(node.id || ""), new Set(keys));
+            }
+            const groupBindings = actual.filter(binding => String(binding.groupId || "").trim());
+            const matchedExpected = new Set<string>();
+            // 找到源派生主图所属的角色节点：一个 character 节点的造型目录含该 storageKey 即归属该角色。
+            const nodeOwningKey = (key: string) => {
+                if (!key) return "";
+                for (const [nodeId, keys] of characterLooks) if (keys.has(key)) return nodeId;
+                return "";
+            };
+            for (const [assetId, binding] of expected) {
+                // 资产键在不同链路可能带实体后缀（asset-x vs asset-x-<hash>），媒体真值（storageKey）一致即视为已绑定。
+                let current = actualByAsset.get(assetId)
+                    || actual.find(item => binding.storageKey && String(item.storageKey || "") === String(binding.storageKey));
+                // 造型绑定：源派生主图与造型图属于同一角色节点、且造型图在该节点造型目录内，视为该角色的合法造型覆盖。
+                if (!current) {
+                    const ownerNode = nodeOwningKey(String(binding.storageKey || ""));
+                    const look = ownerNode && groupBindings.find(item => String(item.sourceNodeId || "") === ownerNode
+                        && characterLooks.get(ownerNode)?.has(String(item.storageKey || "")));
+                    if (look) { current = look; matchedExpected.add(assetId); }
+                }
+                if (!current) { issues.push({ clipId: group.id, assetId, code: "MISSING_BINDING", message: `画布未绑定 ${binding.label || assetId}（源稿已有可用参考图）` }); continue; }
+                const want = String(binding.storageKey || ""), have = String(current.storageKey || "");
+                if (!have) issues.push({ clipId: group.id, assetId, code: "EMPTY_MEDIA", message: `${binding.label || assetId} 绑定了但还没有可用媒体` });
+                else if (want && have !== want && !matchedExpected.has(assetId)) issues.push({ clipId: group.id, assetId, code: "STALE_MEDIA", message: `${binding.label || assetId} 画布绑的是旧图（画布 ${have.slice(0, 18)}…，源稿 ${want.slice(0, 18)}…）` });
+            }
+            for (const [assetId, binding] of actualByAsset) if (!expected.has(assetId)
+                && !matchedExpected.has(assetId)
+                && !String(binding.groupId || "").trim()
+                && ![...expected.values()].some(item => item.storageKey && String(item.storageKey) === String(binding.storageKey || ""))) {
+                issues.push({ clipId: group.id, assetId, code: "UNKNOWN_ASSET", message: `画布绑定了源稿资产计划之外的 ${binding.label || assetId}（手动参考，按画布执行）` });
+            }
+            const promptPictures = (String(segment.prompt || "").match(/<\s*Picture\s*\d+\s*>/gi) || []).length;
+            if (actual.length && !promptPictures) issues.push({ clipId: group.id, code: "PROMPT_MISSING_PICTURE", message: `段内有 ${actual.length} 张参考图，但提示词没有 <Picture N> 引用` });
+        }
+        const blocking = issues.filter(issue => ["CLIP_NOT_ON_CANVAS", "MISSING_BINDING", "EMPTY_MEDIA", "STALE_MEDIA"].includes(issue.code));
+        // 资产库 ↔ 共享画布：名称/描述/造型提示词漂移与共享节点缺失都必须在制作台可见，
+        // 否则「库里改了名、画布没变」或「画布节点被删、库里还挂着」只能靠用户自己发现。
+        for (const plan of clipRows(director.source?.asset_plan).filter(item => item.sharedSource)) {
+            const sharedProjectId = String(plan.sharedSource.sourceProjectId || ""), nodeId = String(plan.sharedSource.sourceNodeId || "");
+            const sharedProject = this.db.getCanvasProject(sharedProjectId);
+            const node = (sharedProject?.nodes as Array<Record<string, any>> || []).find(item => String(item.id) === nodeId);
+            if (!node) { issues.push({ clipId: "", assetId: String(plan.id || plan.asset_id || ""), code: "SHARED_NODE_MISSING", message: `资产 ${plan.asset_name || plan.id} 的共享节点已不存在（${nodeId}）` }); continue; }
+            const diff = diffSharedAssetMetadata(plan as Record<string, any>, node);
+            const drift = [...Object.keys(diff.push), ...Object.keys(diff.pull)];
+            if (drift.length) issues.push({ clipId: "", assetId: String(plan.id || plan.asset_id || ""), code: "SHARED_METADATA_DRIFT", message: `资产 ${plan.asset_name || plan.id} 的 ${drift.join("/")} 在资产库与共享画布不一致${diff.conflict ? "（双方都改过，需人工确认）" : ""}` });
+        }
+        return { ok: blocking.length === 0, clips, issues };
+    }
+
     canvasExecution(id: string, targets: string[], expectedCanvasRevision?: number): CanvasExecutionSnapshot {
         return this.readCanvasExecution(id, targets, this.get(id), expectedCanvasRevision);
     }
@@ -3087,6 +3250,9 @@ export class EpisodeProductionService {
         // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。
         const director = current.draft.director;
         if (!director) throw new Error("生产对象缺少导演登记信息");
+        // 生成前先把源稿已具备、画布尚未绑定的参考图补到 Clip 上（画布权威 + 自动补缺）。
+        try { this.autoBindClipReferences(id, input.targets); } catch { /* 补绑失败不阻断生成，制作台侧检验会暴露差异 */ }
+        try { this.pushSharedAssetMetadata(id); } catch { /* 共享节点不可写时保留制作稿，审计会报漂移 */ }
         const executionSnapshot = this.canvasExecution(id, input.targets, input.expectedCanvasRevision);
         const draftReadiness = this.formalWorkflowReadiness(id, "draft");
         const readinessById = new Map(draftReadiness.targets.map(target => [target.id, target]));
@@ -3527,6 +3693,8 @@ export class EpisodeProductionService {
 
     /** 当前画布逐clip成片真值（实时读段 resultStorageKey），供与某版本记录做诚实对比。 */
     currentClipVideos(episodeId: string) { return captureCanvasClipVideos(this.db, episodeId); }
+    /** 已写好提示词的段数（画布 Clip 真值），供列表「提示词 N/M」分子使用。 */
+    canvasPromptReady(episodeId: string) { return captureCanvasPromptReady(this.db, episodeId); }
 
     /** 指定版本已记录的逐clip成片真值；旧版本无记录返回空数组。 */
     clipVideosAtVersion(episodeId: string, version: number) { return readClipVideoVersions(this.db, episodeId, [version]).get(version) ?? []; }
@@ -3910,7 +4078,10 @@ export class EpisodeProductionService {
         // 归档状态是记录级开关：必须单独提交，不能与其他编辑或采纳混批，也不触发重编译或画布重投影。
         const archiveOp = input.ops.length === 1 && input.ops[0].type === "set_archived" ? input.ops[0] : undefined;
         if (input.ops.some(operation => operation.type === "set_archived") && (!archiveOp || input.adoptions)) throw new Error("归档状态必须单独提交，不能与其他制作编辑或采纳混批");
-        const forceBoundaryTargets = new Set(input.ops.filter((operation): operation is Extract<ProductionOperation, { type: "set_director_boundary" }> => operation.type === "set_director_boundary").map(operation => operation.boundary.from));
+        const forceBoundaryTargets = new Set<string>([
+            ...new Set(input.ops.filter((operation): operation is Extract<ProductionOperation, { type: "set_director_boundary" }> => operation.type === "set_director_boundary").map(operation => operation.boundary.from)),
+            ...structureEditTargetIds(input.ops),
+        ]);
         const measure = <T>(name: string, action: () => T): T => {
             const startedAt = performance.now();
             try { return action(); }
@@ -4929,6 +5100,33 @@ export class EpisodeProductionService {
                     expectedFields: { resultStorageKey: clip.resultStorageKey, status: clip.status }, patch: { inputOutdated: staleInput } }]
                 : [{ type: "restore_h3_output", nodeId: op.nodeId, segmentId: group.segmentId, generationLogId: log.id, storageKey: op.storageKey, settings }];
             Object.assign(group, { selectedResult, inputOutdated: staleInput });
+            // 级联标脏（影策 drama_canvas.go Cascade 语义）：切回更早/不同的成片时，
+            // 依赖本段尾帧的下一段必须重跑（只靠 tail-frame-worker 的 sourceStorageKey CAS 会让旧锚点失效，
+            // 但下一段自身不会被标过期），且整集成片显式过期——不依赖 generatedAt 与 final.at 的时间先后，
+            // 否则切回更早的 take 时 isFinalStale() 因时间比较判不出过期。
+            const needsCascade = staleInput || !alreadyActive;
+            if (needsCascade) {
+                const outgoing = (director.boundaries || []).filter((boundary: Record<string, unknown>) =>
+                    String(boundary.from) === op.targetId && (
+                        boundary.tailFrame === true || boundary.motionContext === true || boundary.videoContinuation === true));
+                const nextIds = new Set(outgoing.map((boundary: Record<string, unknown>) => String(boundary.to)));
+                for (const next of draft.clipGroups) {
+                    if (!nextIds.has(String(next.id))) continue;
+                    next.inputOutdated = true;
+                    // 同步把画布上该段的提示词/绑定标成过期（运行时投影，不写源稿）。
+                    if (canvasCommits && next.nodeId && next.segmentId) {
+                        canvasCommits.push({
+                            type: "update_h3_segment", nodeId: next.nodeId, segmentId: next.segmentId,
+                            patch: { inputOutdated: true },
+                        } as never);
+                    }
+                }
+                const draftDirector = draft.director as Record<string, any> | undefined;
+                const final = draftDirector?.workflow?.finalResource as Record<string, unknown> | undefined;
+                if (final?.storageKey) draftDirector!.workflow.finalResource = { ...final, stale: true };
+                // 成片真列由草稿投影统一写回（final-composer 按 inputOutdated 派生过期），
+                // 不在这里直写 DB——edit 可能整体回滚，直接写会留下假 stale。
+            }
         } else {
             if (binding.target_id !== op.targetId || !String(media.mimeType).startsWith("image/")) throw new Error("历史图片不属于这个正式资产或关键帧");
             const assetId = op.targetKind === "keyframe" ? director.shotInputs[op.targetId]?.keyframeAssetId : op.targetId;
@@ -5459,6 +5657,10 @@ export class EpisodeProductionService {
         }
         if (op.type === "delete_director_asset") {
             if (!draft.director) throw new Error("DIRECTOR_NOT_INITIALIZED: 没有正式制作稿");
+            // 共享资产的本体在共享画布上，不属于单集：删除必须走「解除本集登记」，
+            // 否则制作稿删了、共享节点还在，其他集继续引用同一节点 → 资产库与画布分叉。
+            const sharedPlan = clipRows(draft.director.source?.asset_plan).find(item => String(item.id || item.asset_id || "") === op.id);
+            if (sharedPlan?.sharedSource) throw new Error("SHARED_ASSET_USE_REMOVE_OP: 共享资产请用 remove_shared_director_asset 解除本集登记；共享画布节点与资产记录保留");
             deleteDirectorAsset(draft.director, op.id);
             projectDirector(draft);
             return;
@@ -5824,6 +6026,12 @@ export class EpisodeProductionService {
         if (op.type === "replace_director_scene_storyboard") {
             if (!draft.director) throw new Error("缺少 Acheng 制作稿");
             replaceDirectorSceneStoryboard(draft.director, op);
+            projectDirector(draft);
+            return;
+        }
+        if (op.type === "rebuild_director_scene_storyboard") {
+            if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+            rebuildDirectorSceneStoryboard(draft.director, op);
             projectDirector(draft);
             return;
         }
@@ -6234,6 +6442,27 @@ export class EpisodeProductionService {
             director.artifacts = director.artifacts.map(artifact => ({ ...artifact, status: "stale" as const }));
             if (director.workflow.currentWork) director.workflow.currentWork = { ...director.workflow.currentWork, sourceHash: director.sourceHash };
             projectDirector(draft);
+            return;
+        }
+        if (op.type === "set_director_clip_prompt") {
+            // 显式授权的"人工 Ref2VA 稿回写"：把外部写好的正式提示词写入 Clip。
+            // 身份与归属先校验；保留 projection.fieldHashes 不动，使后续编译的三方合并
+            // （mergeDirectorInput / hasManualProjectionEdits）识别为人工改动并保留该 prompt。
+            const canvasId = this.episodeInfo(episodeId).canvasId, project = canvasId && this.db.getCanvasProject(canvasId);
+            // canvasRevision 可选：省略时跳过乐观锁（confirmed 显式覆盖 + prompt 全文自带 + 重复写幂等），
+            // 让一次 production_edit 可连续写多段而不被逐段推进的画布版本打断。
+            if (!project || (op.canvasRevision !== undefined && Number(project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
+            const canvasRevision = Number(project.revision);
+            const node = (project.nodes as any[]).find(node => node.id === op.nodeId);
+            const segment = node?.metadata?.segments?.find((row: any) => row.id === op.segmentId);
+            if (!segment) throw new Error("目标 H3 Clip 不存在");
+            const projection = segment.productionClipProjection;
+            if (!projection?.targetId || !draft.clipGroups.some(group => group.id === projection.targetId && group.nodeId === op.nodeId && group.segmentId === op.segmentId)) {
+                throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
+            }
+            if (typeof op.prompt !== "string" || !op.prompt.trim()) throw new Error("prompt 必须为非空字符串");
+            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId: op.nodeId, segmentId: op.segmentId, patch: { prompt: op.prompt } }];
+            if (canvasCommits) this.db.applyCanvasProjectOperations(project.id, canvasRevision, operations, { runtimeWrite: true, withinTransaction: true, deferredCommits: canvasCommits, source: { kind: "system", clientId: "production:set-clip-prompt", label: "写入人工 Ref2VA 提示词" } });
             return;
         }
         if (op.type === "adopt_director_fields") {

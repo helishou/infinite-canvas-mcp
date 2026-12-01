@@ -75,9 +75,10 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         ? input.sceneRefs.map(item => `- scene_id: "${item.id}"（场景名：${item.name}）`).join("\n")
         : environments;
     const systemLines = [
+        "你可以调用工具。写镜头正文前，先调用 skill_view(name=\"mr-li-shot-craft\") 读取镜头规则（站位、文戏/动作戏镜头语法、过肩句式、一镜一事等），按其中的规则写镜头；需要具体技法（摄影机运动、景别、轴线、运镜动作）时，再用 skill_view(name=\"mr-li-shot-craft\", file_path=\"references/cinematic-technique.json\") 按语义检索相关技法卡，只取所需条目化进镜头，不整文件引用。读完技能后再输出下面的 JSON。",
         "你是短剧分镜编剧。把给定章节改写成可拍摄的分镜草案，只输出一个 JSON 对象，不要解释、不要 Markdown 围栏。",
         "JSON 结构：",
-        '{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{"title":"镜头小标题","visual":"画面描述","action":"画面里发生的具体动作","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅画面","videoPrompt":"本镜镜内动作与运镜的时序","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}',
+        '{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{"title":"镜头小标题","action":"这一镜看得见的画面与人物动作因果链","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅静止构图","videoPrompt":"本镜按时间顺序的动作与运镜（0-2 秒……，2-5 秒……）","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}',
         "硬性要求：",
         `1. 每个 beat 的 seconds 是时长提示（2–${maxShotSeconds} 秒，整数或 .5）：普通叙事 3–4 秒，动作/冲突 2–3 秒，情绪与关键场面最多 ${maxShotSeconds} 秒。单镜不要超过 ${maxShotSeconds} 秒：多个镜头合起来才构成一个剧情段，镜头过长会让整段只剩一个镜头。按剧情需要分配，不要所有镜头都用同一个秒数。`,
         "3b. 单镜台词超过约 16 字时，必须拆成两个或更多连续 beat，每个 beat 只带其中一段逐字台词并给出 speaker，各自配独立的画面与景别；不要把一个长句塞进一个 beat 并把 seconds 拉到 6 秒以上。",
@@ -88,9 +89,16 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         "5. 不要新增原文没有的人物关系；不要写音乐、字幕、转场特效。",
         "6. 每个 beat 的 character_ids / prop_ids / scene_id 用于自动绑定参考图：id 只能从下方对应清单里逐字复制，不得新编、不得改写、不得用名称代替 id；清单里没有就 character_ids/prop_ids 给空数组、scene_id 给空串；同一镜内按出场顺序去重，同一个 id 只写一次。",
         // 下面三条是分镜可拍性的硬要求：缺了它们，镜头只会剩一句结果陈述。
-        "7. visual 写「这一镜看得见什么」，不是剧情概括。要能直接指导拍摄：谁站在哪、朝哪个方向、正在做什么动作、脸上是什么表情、画面前景中景背景各有什么。至少 60 字。禁止写「神情坚定」「气氛紧张」这类不可拍的判断，改写能看见的具体表现（手指收紧、喉结动了一下、视线避开）。",
-        "8. imagePrompt 与 videoPrompt 必须分开写，不能复制 visual。imagePrompt 是本镜第一帧的静止构图（人物站位与朝向、动作起始姿态、表情、构图、光线方向、环境陈设），40 字以上；videoPrompt 是本镜时长内按时间顺序发生的动作与镜头运动，写清起止（如「0-2 秒……，2-5 秒……」），40 字以上。",
+        // 影策靠结构分层防重复：action 只写本镜动作，环境/构图只在 imagePrompt 写且每场首次写一次。
+        "7. 不要写 visual（画面描述）字段——影策分镜没有这一栏。画面/构图写在 imagePrompt，动作写在 action，两者分工不重复。禁止把「夜色笼罩…两侧黑林…湿滑石阶」这类整段环境在每镜重复写一遍：场景环境只在该场景首次出现的镜头 imagePrompt 写完整，同一场景后续镜头只写本镜新增/变化的部分；人物外貌/服装用角色名与参考图锚定，不要每镜复述。禁止写「神情坚定」「气氛紧张」这类不可拍的判断，改成可见表现（手指收紧、喉结动了一下、视线避开）。",
+        // 影策 DramaShot 有 imagePrompt（起幅构图）与 videoPrompt（镜内时序）两栏，分工明确、不重复 action。
+        "8. imagePrompt 写本镜第一帧的静止构图（人物站位与朝向、动作起始姿态、表情、构图、光线方向、环境陈设），40 字以上；同一场景后续镜头只写相对首镜的变化即可，不足 40 字也允许，不要为凑字数复述环境。videoPrompt 写本镜时长内按时间顺序发生的动作与运镜（如「0-2 秒……，2-5 秒……」），40 字以上。两者都不复制 action：action 是动作因果链，imagePrompt 是静帧构图，videoPrompt 是带时间码的时序。",
         "9. shotSize 必须按叙事需要明确给出特写/近景/中景/全景/远景之一，不得整集都用一个。交代空间用全景/远景，对话与情绪用近景/特写，动作交代用中景。sourceQuote 填本镜对应的原文一小句（逐字摘录，没有原文依据就留空）。",
+        // 影策动作规范：action 与静态构图(visual/imagePrompt)分开写，写可见的身体动作因果链。
+        // 之前 schema 有 action 字段但规则里没要求，模型普遍留空，导致段提示词只剩构图没有动作。
+        "10. action 每镜必填，只写「本镜人物具体做的可见动作因果链」（预备→发力/接触→收势：如『崇良攥紧榜文、抬臂揭下、转身扛鞭迈步』），文戏写眼神/呼吸/肩颈/手部的细微动作，武戏写力量来源→轨迹→接触→受力→收势。**action 严禁写场景环境、构图、景别、光线、外貌**（那是 imagePrompt 的事），也不得以同一句环境开头（如每镜都写「夜色笼罩…两侧黑林…」）。禁止写『下定决心』『心中一凛』这类不可拍的心理判断，改成可见的肢体表现。",
+        // 影策剧本页按「连续同名场次」分组（script-view.tsx groupScenes）；整章塞成一个场次就会只显示「场 1」。
+        "11. scenes 必须真分场：按原文的地点/空间切换拆成多个 scenes 条目，每个条目写 sceneName（2–10 字地名/空间名，如『北县街市』『七绝山道』，不带『场 1』这类编号）；同一场次内连续推进的镜头放在同一条目的 beats 里，换地点/空间才另起一条目。一集至少拆出两个以上场次，严禁整章只给一个场次。",
     ];
     if (Number.isFinite(input.episodeSeconds) && (input.episodeSeconds ?? 0) > 0) {
         const targetSeconds = Number(input.episodeSeconds);
@@ -170,6 +178,13 @@ function asText(value: unknown) {
     return typeof value === "string" ? value.trim() : "";
 }
 
+/** 场景名 → 稳定环境 ID：同一场次名在任何一次拆镜都得到同一 ID，便于重复写回保持幂等。 */
+function sceneKeyOf(name: string) {
+    let hash = 5381;
+    for (const char of name) hash = ((hash << 5) + hash + char.codePointAt(0)!) >>> 0;
+    return hash.toString(36).padStart(7, "0").slice(0, 10);
+}
+
 export type ChapterDemandParseOptions = {
     environments?: ChapterDemandEnvironment[];
     /** 合法角色 ID 全集（character_registry.id）；给定时 beat.character_ids 仅保留命中项。 */
@@ -178,17 +193,39 @@ export type ChapterDemandParseOptions = {
     allowedPropIds?: Set<string>;
     /** 合法场景 ID 全集（environmentId）；给定时 beat.scene_id 非法则清空。 */
     allowedSceneIds?: Set<string>;
+    /** ID→显示名清单：模型回显示名时解析成白名单内 ID，见 filterRefIds。 */
+    characterRefs?: ChapterDemandRef[];
+    propRefs?: ChapterDemandRef[];
+    sceneRefs?: ChapterDemandRef[];
 };
+
+/** 单个值按显示名解析成白名单 ID；已是合法 ID 则原样返回，名字对不上返回空。 */
+function byNameResolve(value: string, refs?: ChapterDemandRef[], allowed?: Set<string>): string {
+    if (!value) return "";
+    if (!allowed || allowed.has(value)) return value;
+    for (const ref of refs || []) {
+        if (asText(ref.name) === value && asText(ref.id) && (!allowed || allowed.has(asText(ref.id)))) return asText(ref.id);
+    }
+    return "";
+}
 
 /**
  * 白名单过滤 + 保序去重：非法 id 丢弃，合法项按模型给出的顺序保留，重复项只留第一次。
  * allowed 未给定时不过滤（向后兼容老调用方）。
  */
-function filterRefIds(value: unknown, allowed?: Set<string>): string[] {
+function filterRefIds(value: unknown, allowed?: Set<string>, refs?: ChapterDemandRef[]): string[] {
     const out: string[] = [];
     const seen = new Set<string>();
+    // 模型常回「显示名」而非逐字 ID；旧的纯白名单过滤会把名字全丢掉 → shot.characters 恒空 →
+    // 段参考图派生拿不到角色/道具。这里在白名单内做 name→id 解析，仍绝不收编造项。
+    const byName = new Map<string, string>();
+    for (const ref of refs || []) {
+        const name = asText(ref.name), id = asText(ref.id);
+        if (name && id && (!allowed || allowed.has(id)) && !byName.has(name)) byName.set(name, id);
+    }
     for (const raw of Array.isArray(value) ? value : []) {
-        const id = asText(raw);
+        const given = asText(raw);
+        const id = (allowed && given && !allowed.has(given)) ? (byName.get(given) || "") : given;
         if (!id || seen.has(id) || (allowed && !allowed.has(id))) continue;
         seen.add(id);
         out.push(id);
@@ -214,7 +251,15 @@ export function parseChapterDemand(text: string, options: ChapterDemandParseOpti
         let environmentId = asText(scene.environmentId);
         // 容错：模型可能把清单整行 "ID｜场景名" 照抄到 environmentId；取「｜」前的 ID 段。
         if (environmentId.includes("｜") && !allowed.has(environmentId)) environmentId = environmentId.split("｜")[0].trim();
-        if (allowed.size && !allowed.has(environmentId)) throw new Error(`CHAPTER_DEMAND_ENVIRONMENT: 第 ${index + 1} 个场次的 environmentId 不在已登记清单内：${environmentId || "(空)"}`);
+        // 场次环境不是白名单死锁：已登记清单只保证「名字→ID」可对齐参考图，不是「只能拍这几个空间」。
+        // 旧逻辑要求 environmentId 必须命中清单，而清单常常只有一条章节占位环境，
+        // 结果模型只能写出一个场次，制作台剧本页永远显示「场 1」。这里改为：
+        // 命中清单就用清单 ID；给了新名字就给一个由场景名派生的稳定环境 ID，让分场真正落库。
+        if (!environmentId || (allowed.size && !allowed.has(environmentId))) {
+            const sceneName = asText(scene.sceneName) || "";
+            if (!sceneName) throw new Error(`CHAPTER_DEMAND_ENVIRONMENT: 第 ${index + 1} 个场次既没有已登记环境 ID 也没有 sceneName`);
+            environmentId = environmentId && !allowed.size ? environmentId : `env-${sceneKeyOf(sceneName)}`;
+        }
         const beats = (Array.isArray(scene.beats) ? scene.beats : []).map((beat, beatIndex) => {
             const row = beat && typeof beat === "object" ? beat as Record<string, unknown> : {};
             const seconds = Number(row.seconds);
@@ -228,9 +273,9 @@ export function parseChapterDemand(text: string, options: ChapterDemandParseOpti
                 seconds: Number.isFinite(seconds) && seconds > 0 ? seconds : 2,
                 dialogue: asText(row.dialogue) || undefined,
                 speaker: asText(row.speaker) || undefined,
-                characterIds: filterRefIds(row.character_ids, options.allowedCharacterIds),
-                propIds: filterRefIds(row.prop_ids, options.allowedPropIds),
-                sceneId,
+                characterIds: filterRefIds(row.character_ids, options.allowedCharacterIds, options.characterRefs),
+                propIds: filterRefIds(row.prop_ids, options.allowedPropIds, options.propRefs),
+                sceneId: sceneId || byNameResolve(rawSceneId || asText(row.scene_id), options.sceneRefs, options.allowedSceneIds),
                 // 分镜可拍性字段：模型给了就透传，缺了由 chapter-storyboard 按旧逻辑兜底。
                 shotSize: asText(row.shotSize) || undefined,
                 action: asText(row.action) || undefined,
@@ -238,7 +283,9 @@ export function parseChapterDemand(text: string, options: ChapterDemandParseOpti
                 videoPrompt: asText(row.videoPrompt) || undefined,
                 sourceQuote: asText(row.sourceQuote) || undefined,
             } satisfies ChapterBeat;
-        }).filter(beat => beat.visual);
+        // 影策的分镜没有「画面描述」这一栏：画面内容写在 action。visual 仍可接受（存量/其它模型），
+        // 但只有 action 的 beat 不能因此被丢掉（旧逻辑 filter(beat.visual) 会把它们全删掉）。
+        }).filter(beat => beat.visual || beat.action);
         if (!beats.length) throw new Error(`CHAPTER_DEMAND_BEATS: 第 ${index + 1} 个场次没有画面描述`);
         return {
             sceneKey: asText(scene.sceneKey) || `scene-${index + 1}`,

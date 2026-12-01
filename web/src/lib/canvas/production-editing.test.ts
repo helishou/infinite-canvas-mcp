@@ -203,12 +203,12 @@ test("H3 storyboard reordering, timing, new slots, and adopted images compile in
             referenceBindings: [{ id: "frame-binding", mediaType: "image", role: "storyboard", storageKey: "frame.png", sourceNodeId: "FRAME_NODE" }],
         },
     });
-    assert.equal(operation.type, "replace_director_clip_storyboard");
-    if (operation.type !== "replace_director_clip_storyboard") return;
+    if (operation.type !== "replace_director_clip_storyboard") throw new Error("wrong operation");
+    assert.ok(operation.segment, "segment 真值必须存在");
     assert.deepEqual(operation.segment.shot_ids, ["s2", "s3"]);
     assert.deepEqual(operation.shots.map(shot => [shot.id, shot.start_frame, shot.end_frame, shot.story_order]), [["s2", 0, 12, 0], ["s3", 12, 24, 1]]);
-    assert.equal((operation.shotInputs.s2 as any).keyframeAssetId, "FRAME");
-    assert.deepEqual(operation.shotInputs.s3, { keyframePolicy: "none", assetIds: [] });
+    assert.equal((operation.shotInputs?.s2 as any)?.keyframeAssetId, "FRAME");
+    assert.deepEqual(operation.shotInputs?.s3, { keyframePolicy: "none", assetIds: [] });
 });
 
 test("H3 storyboard writeback preserves Prompt v2 duration_frames without inventing legacy frame windows", () => {
@@ -220,7 +220,8 @@ test("H3 storyboard writeback preserves Prompt v2 duration_frames without invent
     });
     if (operation.type !== "replace_director_clip_storyboard") throw new Error("wrong operation");
     assert.deepEqual(operation.shots.map(shot => [shot.id, shot.duration_frames, shot.story_order, shot.start_frame, shot.end_frame]), [["v2b", 12, 0, undefined, undefined], ["v2c", 36, 1, undefined, undefined]]);
-    assert.deepEqual(operation.segment.shot_ids, ["v2b", "v2c"]);
+    assert.ok(operation.segment, "segment 真值必须存在");
+    assert.deepEqual(operation.segment!.shot_ids, ["v2b", "v2c"]);
 });
 
 test("H3 storyboard writeback rescales Subject appearance ranges when a rebuilt Shot changes duration", () => {
@@ -282,8 +283,8 @@ test("a production Clip keeps its final Shot and accepts any image bound to its 
     } });
     assert.equal(operation.type, "replace_director_clip_storyboard");
     if (operation.type !== "replace_director_clip_storyboard") return;
-    assert.equal((operation.shotInputs.s1 as any)?.keyframePolicy, "reuse");
-    assert.equal((operation.shotInputs.s1 as any)?.keyframeAssetId, "storyboard:unadopted");
+    assert.equal((operation.shotInputs?.s1 as any)?.keyframePolicy, "reuse");
+    assert.equal((operation.shotInputs?.s1 as any)?.keyframeAssetId, "storyboard:unadopted");
     assert.deepEqual(operation.keyframeBindings, [{ shotId: "s1", assetId: "storyboard:unadopted", bindingId: "unadopted", nodeId: "IMAGE_NODE", containerNodeId: "H3", storageKey: "image:unknown" }]);
 });
 

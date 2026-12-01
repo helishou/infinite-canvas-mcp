@@ -70,7 +70,7 @@ test('not-ready notifications preserve the original readiness deadline', async t
     await once(proxy.server, 'listening');
     t.after(() => proxy.close());
     const received = once(proxy.server, 'request');
-    const pending = fetch(`http://127.0.0.1:${proxy.server.address().port}/health`);
+    const pending = fetch(`http://127.0.0.1:${proxy.server.address().port}/canvas/projects`);
     await received;
     proxy.setBackendReady(false);
     const response = await pending;
@@ -78,6 +78,19 @@ test('not-ready notifications preserve the original readiness deadline', async t
     const data = await response.json();
     assert.equal(data.code, 'BACKEND_RELOADING');
     assert.match(data.error, /30ms/);
+});
+
+test('answers health probes immediately with BACKEND_RELOADING instead of holding them', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 1, readyWaitMs: 3000 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    const started = Date.now();
+    const response = await fetch(`http://127.0.0.1:${proxy.server.address().port}/health`);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('retry-after'), '1');
+    const data = await response.json();
+    assert.equal(data.code, 'BACKEND_RELOADING');
+    assert.ok(Date.now() - started < 1000, '探活不能等 readiness 超时');
 });
 
 test('waits for a competing watcher to release the public port before binding', async t => {

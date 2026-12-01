@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { classifyFailureKind, deriveInboxFailureItems, type InboxActiveRefMap, type InboxEpisode, type InboxLog } from "./studio-inbox-failures";
+import { classifyFailureKind, deriveInboxFailureItems, deriveInboxSegmentFailureItems, groupInboxFailures, reasonClassOf, type InboxActiveRefMap, type InboxEpisode, type InboxLog, type StudioInboxItem } from "./studio-inbox-failures";
 
 const episode = (over: Partial<InboxEpisode> = {}): InboxEpisode => ({
     id: "ep1", no: 1, title: "第一集", canvasId: "canvas1", error: null,
@@ -22,6 +22,60 @@ test("classifyFailureKind：真实 platform + segment_id 区分参考图/段视�
     assert.equal(classifyFailureKind(log({ platform: "canvas-image", segmentId: "" })), "cast_failed");
     assert.equal(classifyFailureKind(log({ platform: "canvas-text", segmentId: "seg" })), "episode_error");
     assert.equal(classifyFailureKind(log({ platform: "workflow" })), "episode_error");
+});
+
+const failureItem = (over: Partial<StudioInboxItem>): StudioInboxItem => ({
+    id: "f", kind: "job_failed", severity: "error", title: "剧目 · 改编拆镜失败",
+    detail: "HTTP 404 GET /ep: 分集不存在", ...over,
+});
+
+test("groupInboxFailures：同一根因（分集不存在）折叠，不同根因逐条拆卡，不 join 成一大段", () => {
+    const items = [
+        failureItem({ id: "a", detail: "HTTP 404 GET /episode-aaaa1111: 分集不存在" }),
+        failureItem({ id: "b", detail: "HTTP 404 GET /episode-bbbb2222: 分集不存在" }),
+        failureItem({ id: "c", detail: "HTTP 400 POST /sync-clips: 制作稿未绑定画布" }),
+        failureItem({ id: "d", kind: "cast_failed", detail: "GPT Image 请求失败" }),
+    ];
+    const groups = groupInboxFailures(items);
+    assert.equal(groups.length, 3, "两条分集不存在同因折叠为一张，其余各一张");
+    assert.equal(groups[0].items.length, 2);
+    assert.match(groups[0].title, /2 个已删除分集/);
+    assert.deepEqual(groups[0].items.map((i) => i.id), ["a", "b"], "逐项 chip 仍可分别定位");
+    assert.notEqual(reasonClassOf(items[0].detail), items[0].detail, "分组键已剥掉易变 ID");
+    assert.ok(groups.every((g) => !g.reason!.includes("；")), "卡片原因不能是拼接串");
+});
+
+test("尾帧链断裂与 ComfyUI 故障归一：整组用统一可读原因，不再拿某个 clip id 当整组原因", () => {
+    const chain = [
+        failureItem({ id: "a", kind: "segment_failed", detail: "Clip clip-aaa 的上一段尚未成功收片，无法截取最新尾帧" }),
+        failureItem({ id: "b", kind: "segment_failed", detail: "ComfyUI WebSocket 连接出错", episodeId: "ep1" }),
+        failureItem({ id: "c", kind: "segment_failed", detail: "查询 ComfyUI 任务状态失败：http://127.0.0.1:8188/history/x（TypeError: fetch failed）" }),
+    ];
+    assert.equal(reasonClassOf(chain[0].detail), "TAIL_CHAIN_BROKEN");
+    assert.equal(reasonClassOf(chain[1].detail), "COMFYUI_UNAVAILABLE");
+    assert.equal(reasonClassOf(chain[2].detail), "COMFYUI_UNAVAILABLE");
+    const groups = groupInboxFailures(chain);
+    assert.equal(groups.length, 2, "两条 ComfyUI 故障折叠，尾帧链单独一类");
+    const comfy = groups.find((g) => g.key.includes("COMFYUI_UNAVAILABLE"))!;
+    assert.equal(comfy.items.length, 2);
+    assert.match(comfy.reason!, /ComfyUI/);
+    assert.ok(!comfy.reason!.includes("clip-"), "组原因不带某个具体段 id，避免和 chips 张冠李戴");
+    const tail = groups.find((g) => g.key.includes("TAIL_CHAIN_BROKEN"))!;
+    assert.match(tail.reason!, /尾帧链/);
+});
+
+test("groupInboxFailures：同因折叠、job_failed 归 episode_error、类别排序对齐影策", () => {
+    const groups = groupInboxFailures([
+        failureItem({ id: "a", detail: "same" }),
+        failureItem({ id: "b", detail: "same", kind: "episode_error" }),
+        failureItem({ id: "c", detail: "other", kind: "segment_failed", episodeId: "ep", segmentId: "s1" }),
+    ]);
+    assert.equal(groups.length, 2);
+    assert.equal(groups[0].kind, "episode_error");
+    assert.equal(groups[0].items.length, 2);
+    assert.match(groups[0].title, /2 项改编拆镜失败/);
+    assert.equal(groups[1].kind, "segment_failed");
+    assert.equal(groups[1].segmentId, "s1");
 });
 
 test("deriveInboxFailureItems：同集参考图失败 + 段视频失败拆成两类，带真实定位字段", () => {
@@ -128,4 +182,19 @@ test("某集无 production 数据（Map 无该 key）时不过滤，避免误杀
     const active: InboxActiveRefMap = new Map([["ep2", { nodes: new Set(), segments: new Set() }]]);
     const items = deriveInboxFailureItems([episode()], logs, active);
     assert.equal(items.filter((i) => i.kind === "cast_failed").length, 1, "ep1 不在 Map 中，不过滤");
+});
+
+test("段视频失败态无需 generation_logs 也进待处理，且不带原因不编造", () => {
+    const states = new Map([
+        ["ep1", [
+            { segmentId: "clip-11", status: "failed", error: "所选视频模型的工作流没有映射全部图片参考（收到 4 个，映射 2 个）" },
+            { segmentId: "clip-12", status: "error", error: "H3 返回 429" },
+            { segmentId: "clip-13", status: "failed", error: "" },
+            { segmentId: "clip-14", status: "running", error: "旧失败残留" },
+        ]],
+    ]);
+    const items = deriveInboxSegmentFailureItems([episode()], states);
+    assert.deepEqual(items.map((item) => item.segmentId), ["clip-11", "clip-12"]);
+    assert.equal(items[0].kind, "segment_failed");
+    assert.match(items[0].detail, /映射全部图片参考/);
 });

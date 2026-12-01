@@ -43,7 +43,7 @@ export const directorPatchFields = {
     environment: ["name", "description", "prompt_description"],
     character: ["name", "appearance", "description", "prompt_description", "identity", "voice_description", "voice"],
     asset_card: ["prompt", "seven_steps", "references", "reference_policy", "target_skill", "source_repository", "recipe", "mode", "transaction", "character_name", "state_label", "view_layout", "generation_status", "actual_settings", "output_file", "heavy_scene", "structure_lock", "style_anchor_purpose"],
-    asset: ["asset_name", "name", "title", "kind", "description", "prompt", "depends_on", "role", "version", "reference_role", "canvas_scope", "status"],
+    asset: ["asset_name", "name", "title", "kind", "description", "prompt", "depends_on", "role", "version", "reference_role", "canvas_scope", "status", "sharedSource"],
     // action / imagePrompt / transition 是 ShotEditor 的镜头标注字段：由 patch_director_source(op entity=shot)
     // 写进 director.source.shots[]，参与 sourceHash 与投影，但不进入出片提示词编译（编译器只读 visual/camera 结构轨）。
     // transition 的首镜 disabled 是前端 UI 约束，后端只存字段、不做取值校验。
@@ -763,6 +763,24 @@ export type DramaOutlineDetail = z.infer<typeof dramaOutlineDetailSchema>;
 const defaultDramaOutlineDetail: DramaOutlineDetail = { worldContext: "", threeActs: [], ending: "", characters: [] };
 
 /**
+ * 作品圣经（影策 DramaProduction.BibleJSON 的本地等价）：全自动 bible 作业的独立结构化真值。
+ * baseHash 记录生成时 topic/outlineDetail 的指纹，重跑时用户已改字段不再回灌覆盖。
+ */
+export const dramaBibleSchema = z.object({
+    logline: z.string().default(""),
+    tone: z.string().default(""),
+    visualRules: z.string().default(""),
+    characters: z.array(z.string()).default([]),
+    worldContext: z.string().default(""),
+    threeActs: z.array(z.string()).default([]),
+    ending: z.string().default(""),
+    baseHash: z.string().default(""),
+    generatedAt: z.string().default(""),
+}).strict();
+export type DramaBible = z.infer<typeof dramaBibleSchema>;
+const defaultDramaBible: DramaBible = dramaBibleSchema.parse({});
+
+/**
  * 原文分集口径：原文只有一份（`sourceScript`），这里只记用户的取舍，
  * 让「新建时看到几集」与「实际建了几集」「之后在小说改编里补哪几章」用同一份规则。
  */
@@ -811,6 +829,8 @@ export const dramaProductionPlanSchema = z.object({
     mediaProductionMode: z.enum(["prompt_only", "per_item", "automatic"]).default("per_item"),
     topic: dramaTopicSchema.default(defaultDramaTopic),
     outlineDetail: dramaOutlineDetailSchema.default(defaultDramaOutlineDetail),
+    /** 作品圣经：全自动 bible 作业的结构化真值（与 outlineDetail 的回灌分开保存）。 */
+    bible: dramaBibleSchema.default(defaultDramaBible),
     /** 大纲生成用的文本模型；空表示用设置里的默认文本模型。 */
     outlineModel: z.string().default(""),
 
@@ -854,6 +874,8 @@ export const episodeProductionHistoryDataSchema = episodeProductionDataSchema.ex
 export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
+    z.object({ type: z.literal("rebuild_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
+    z.object({ type: z.literal("set_director_clip_prompt"), nodeId: id, segmentId: id, canvasRevision: z.number().int().nonnegative().optional(), prompt: z.string().min(1), confirmed: z.literal(true) }).strict(),
     z.object({ type: z.literal("archive_director_scene"), sceneId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
     z.object({ type: z.literal("restore_director_scene"), archiveId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("delete_director_clip"), segmentId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),

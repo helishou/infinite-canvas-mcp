@@ -16,6 +16,7 @@ import { ensureProductionCanvas, productionCanvasContext } from "./drama/product
 import { sharedAssetVersionsForAsset } from "./drama/shared-assets.js";
 import { episodeCanvasRead } from "./drama/episode-read.js";
 import { withDerivedStoryboardTracks } from "./drama/storyboard-track.js";
+import { publicRecoverySummary } from "./drama/media-recovery.js";
 
 import {
   type ResolvedConfig,
@@ -74,6 +75,7 @@ import { CHARACTER_VOICE_COMPRESSION_THRESHOLD_BYTES, prepareCharacterVoiceUploa
 import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import { CANVAS_TRANSLATION_TARGETS, translateCanvasText, translateH3PromptBatch, type CanvasTranslationTarget } from "./canvas/translation.js";
 import { safeOperationPath, watchHttpOperation } from "./engine-contract/slow-operation.js";
+import { recentSlowOperations, withSlowDiagnostics } from "./engine-contract/slow-operation-diagnostics.js";
 import { registerVideoShotDetectionRoute } from "./server/video-shot-detection.js";
 import { registerCameraLibraryRoutes } from "./server/camera-library.js";
 import { registerAchengSkillsRoutes } from "./server/acheng-skills-routes.js";
@@ -261,7 +263,7 @@ export function startServer(
   // 否则一条挂着的长连接会长期占满统计，把真实慢请求挤出去。
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method === "OPTIONS") return next();
-    const watch = watchHttpOperation(logger, `${req.method} ${safeOperationPath(req.path)}`, {}, () => String(res.getHeader("content-type") ?? ""));
+    const watch = watchHttpOperation(withSlowDiagnostics(logger), `${req.method} ${safeOperationPath(req.path)}`, {}, () => String(res.getHeader("content-type") ?? ""));
     const originalWriteHead = res.writeHead;
     res.writeHead = function writeHead(this: Response, ...args: unknown[]) {
       const result = (originalWriteHead as (...rest: unknown[]) => Response).apply(this, args);
@@ -558,6 +560,7 @@ export function startServer(
     const extra: Record<string, unknown> = {
       sqlite: true,
       node: process.version,
+      slowOperations: recentSlowOperations(),
     };
     if (deps.comfy) extra.comfyui = await deps.comfy.status();
     res.json({ ok: true, ...extra });
@@ -1255,9 +1258,9 @@ export function startServer(
           error: `分集编号已存在: ${dramaId}/${episodeNumber}`,
         });
     try {
-      // PlanDone 后不允许手工加集（影策 PlanDone 锁）；新增集号在此被拒，
-      // 既有集的编辑仍走原流程。抛错由下方 catch 统一返回 409。
-      db.assertDramaEpisodeCreationAllowed(dramaId, episodeNumber);
+      // 手工加集不受分集规划门禁：制作台顶部「+ 添加第 N 集」随时可加（影策
+      // episode-rail.tsx:123-124），只有底部整行入口在 planning 时禁用。
+      // 规划中的章节由 commitGrouping 的游标 CAS 保护，重复集号仍由上面的校验拦住。
       // 批量建集（原剧本页逐集调本路由）会绕过 commitGrouping，导致 source_chapters
       // 从未同步；后续 script 阶段拿不到章节原文。建集时若章节为空，先按真值同步一次。
       if (!db.listSourceChapters(dramaId).length) {
@@ -1424,6 +1427,22 @@ export function startServer(
           ok: false,
           error: error instanceof Error ? error.message : String(error),
         });
+    }
+  });
+  // 成片真列写入：与制作稿 director.workflow.finalResource 双写（pipeline render / stale / 字幕）。
+  app.post("/drama/episodes/:episodeId/final-resource", (req, res) => {
+    const body = req.body as { storageKey?: unknown; stale?: unknown; subtitleSrt?: unknown };
+    const patch: { storageKey?: string; stale?: boolean; subtitleSrt?: string } = {};
+    if (body.storageKey !== undefined) patch.storageKey = String(body.storageKey);
+    if (body.stale !== undefined) patch.stale = Boolean(body.stale);
+    if (body.subtitleSrt !== undefined) patch.subtitleSrt = String(body.subtitleSrt);
+    if (!db.getDramaEpisode(req.params.episodeId))
+      return void res.status(404).json({ ok: false, error: "分集不存在" });
+    try {
+      db.setEpisodeFinalResource(req.params.episodeId, patch);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   });
   app.delete("/drama/episodes/:episodeId", (req, res) => {
@@ -2039,6 +2058,23 @@ export function startServer(
     res.json({ ok: true });
   });
 
+  /**
+   * 批量只返回提示词缓存的元字段（不含 items）。调度器只需这些字段判断哪些源到期，
+   * 避免为每个源各发一次 GET /prompts/cache 把整份提示词正文拉回来（实测一次 9 条 ~1.2MB，全部超过 1s）。
+   */
+  app.get("/prompts/cache/summary", (req, res) => {
+    const ids = String(req.query.sourceIds || "").split(",").map((id) => id.trim()).filter(Boolean).slice(0, 100);
+    const entries: Record<string, Record<string, unknown>> = {};
+    for (const id of ids) {
+      const cache = db.getSetting(`prompt.cache.${id}`);
+      if (!cache || typeof cache !== "object" || Array.isArray(cache)) continue;
+      const { items, ...meta } = cache as Record<string, unknown>;
+      void items;
+      entries[id] = meta;
+    }
+    res.json({ ok: true, entries });
+  });
+
   app.get("/prompts/cache", (req, res) => {
     const sourceId = String(req.query.sourceId || "").trim();
     if (!sourceId)
@@ -2255,9 +2291,14 @@ export function startServer(
     const task = stores.tasks.get(req.params.id);
     if (!task)
       return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+    // 影策媒体恢复检查点 json:"-"：对外只透 canRecoverMedia 摘要，不暴露私有 params.mediaRecovery。
+    const recovery = publicRecoverySummary(task.params, task.status);
+    const publicTask = recovery
+      ? { ...task, params: { ...task.params, mediaRecovery: undefined }, canRecoverMedia: recovery.canRecoverMedia, recoveryStage: recovery.stage }
+      : task;
     res.json({
       ok: true,
-      task,
+      task: publicTask,
       // 生成态预览帧现取自执行引擎（engine_submitted → /api/tasks/:id），只随任务详情下发。
       preview: await resolveTaskLivePreview(stores, req.params.id),
       events: stores.tasks.events(req.params.id, Number(req.query.after || 0)),

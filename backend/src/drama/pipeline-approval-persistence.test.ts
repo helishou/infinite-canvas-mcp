@@ -133,13 +133,40 @@ test("持久化 reviewApproval 已批准的集在对账后自动放行；重启�
         try {
             assert.deepEqual(p2.status("d1").approvals, [approvedEp]);
             await (p2 as any).reconcileReviewApprovals("d1");
-            // 已放行的集不再重复拉制作稿；未批准的集仍会被检查（不能误放行）
-            assert.equal(approvedCalls, 1);
+            // 双向对账：已放行的集也会复查制作稿（才能在直接改稿撤销时回退），仍不能误放行未批准的集
+            assert.equal(approvedCalls, 2);
             assert.equal(pendingCalls, 2);
             assert.deepEqual(p2.status("d1").approvals, [approvedEp]);
         } finally { p2.stop(); store2.close(); }
     } finally {
         await new Promise<void>(resolve => server.close(() => resolve()));
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("撤销审批同时清掉样片全局哨兵，重启后不再放行其余集", () => {
+    const { dir, file } = fixture();
+    try {
+        const store = new PipelineStore(file);
+        const p = new DramaPipeline({ store, token: "t" });
+        try {
+            // 让 ep1 被识别为样片（真值取 job payload 的 episodeNumber）
+            store.enqueue({ id: "j1", dramaId: "d1", episodeId: "ep1", kind: "video", stage: "video",
+                dedupeKey: "j1", payload: { episodeNumber: 1 } });
+            // 样片确认前置：render 作业必须已成功（成片已合成写回）
+            store.enqueue({ id: "jr", dramaId: "d1", episodeId: "ep1", kind: "render", stage: "render",
+                dedupeKey: "jr", payload: { episodeNumber: 1 } });
+            store.succeed("jr", {});
+            p.approve("d1", "ep1");
+            assert.deepEqual(p.status("d1").approvals, ["ep1", "sample"]);
+
+            p.revokeApproval("d1", "ep1");
+            assert.deepEqual(p.status("d1").approvals, []);
+            assert.deepEqual(store.approvalTargets("d1", "approve"), []);
+            // 其余集重新被 sample 闸门拦住
+            assert.equal(needsReview("sample", 2, new Set(store.approvalTargets("d1", "approve")), "ep2", false, false), true);
+        } finally { p.stop(); store.close(); }
+    } finally {
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });

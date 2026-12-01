@@ -153,6 +153,33 @@ test("status 投影：durationMs 用固定 created_at/started_at/finished_at 计
     } finally { f.close(); }
 });
 
+test("失败重试与重新认领：清掉上一轮遗留的 finished_at，在跑作业不再显示早于开始的结束时间", () => {
+    const f = fixture();
+    try {
+        f.store.enqueue({ id: "retried", dramaId: DRAMA, episodeId: "ep-ts", kind: "video", stage: "video", priority: 3, dedupeKey: `${DRAMA}:ep-ts:retried` });
+        const first = f.store.claimById("retried");
+        assert.ok(first, "初次认领应成功");
+        f.store.fail("retried", "第一次失败");
+        const failed = f.pipeline.status(DRAMA) as Record<string, any>;
+        assert.equal(typeof jobOf(failed, "retried").finishedAt, "string");
+
+        // 自动重试：requeue 清掉上一轮时间，避免详情里「结束早于开始」。
+        f.store.requeue("retried");
+        const queuedRow = f.store.job("retried")!;
+        assert.equal(queuedRow.finished_at, null);
+        assert.equal(queuedRow.started_at, null);
+
+        const second = f.store.claimById("retried");
+        assert.ok(second, "重试认领应成功");
+        const runningRow = f.store.job("retried")!;
+        assert.equal(runningRow.finished_at, null, "新一轮在跑时不能保留旧 finished_at");
+        const status = f.pipeline.status(DRAMA) as Record<string, any>;
+        const running = jobOf(status, "retried");
+        assert.equal(running.finishedAt, null);
+        assert.equal(running.durationMs, null);
+    } finally { f.close(); }
+});
+
 test("status：被前置阶段挡住的排队作业给出等待原因，不显示成可执行的排队中", () => {
     const f = fixture();
     try {

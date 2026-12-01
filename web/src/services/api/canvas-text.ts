@@ -2,7 +2,7 @@ import localforage from "localforage";
 import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 import { BackendApiError, getBackendUrl, getCanvasCollaborationClient, getCanvasDraftSessionId, request } from "@/services/backend-api";
-import { canvasTextKey, CollaborativeTextSession, type CanvasTextTarget, type TextDraft } from "@/lib/canvas/collaborative-text-session";
+import { canvasTextKey, CollaborativeTextSession, textReceiptsForTarget, type CanvasTextTarget, type TextDraft } from "@/lib/canvas/collaborative-text-session";
 import { canvasDraftPersistence } from "@/lib/canvas/canvas-draft-persistence";
 import { CanvasTextTargetUnavailableError, evictDeletedCanvasTextSessions, flushCurrentCanvasTextSessions, hasCurrentCanvasTextTarget, type CanvasTextProjectSnapshot } from "./canvas-text-lifecycle";
 
@@ -71,8 +71,17 @@ export function getCanvasTextSession(projectId: string, target: CanvasTextTarget
             assertTarget();
             const record = records.get(draft.operationId);
             if (!record) throw new Error("协作文本草稿不存在");
-            const response = await request<{ revision: number; project: Record<string, unknown> }>("POST", `${path}/ops`, { operationId: draft.operationId, source: record.source, operations: [{ type: "text_update", target, documentId: draft.documentId, update: draft.update }] });
-            session.receive(await readState());
+            const response = await request<{ revision: number; operations: Array<Record<string, any>>; project: Record<string, unknown> }>("POST", `${path}/ops`, { operationId: draft.operationId, source: record.source, operations: [{ type: "text_update", target, documentId: draft.documentId, update: draft.update }] });
+            // Backend 已在本事务回执里给出权威 Yjs 增量（db.applyCanvasTextOperation 的 textUpdate）。
+            // 直接应用它，不再逐字回读整份文本状态：readState 会触发 prepareDocument→整图同步，
+            // 把文本 outbox 与画布 outbox 串成一条串行链，连续输入时表现为画布卡住。
+            const matching = textReceiptsForTarget(response.operations, target);
+            if (matching.length) {
+                for (const update of matching) session.receive(update);
+            } else {
+                // 旧后端不带增量回执时才回读；正常路径不会再为每次击键触发整图同步。
+                session.receive(await readState());
+            }
             commitListeners.forEach((listener) => listener({ type: "canvas.updated", entityId: projectId, revision: response.revision, payload: response.project }));
         },
         isPermanentError: (error) => error instanceof CanvasTextTargetUnavailableError || error instanceof BackendApiError && [400, 401, 403, 404, 409].includes(error.status),

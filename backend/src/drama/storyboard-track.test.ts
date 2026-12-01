@@ -96,3 +96,36 @@ test("a draft row without clipGroups still derives from the Segment's own shot m
     assert.equal(derivedStoryboardTracks(data, [{ id: "manual", storyboardShots: [] }] as any)["manual"], undefined);
 });
 
+// 方案3：段自身 duration 是唯一权威，storyboard track 不得覆盖。
+// 覆盖会让出片冻结快照读回旧 sourceShotId 派生的时长（合并后缺段）。
+test("compiled Clip keeps its own duration; storyboard track must not overwrite it", () => {
+    const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:new", nodeId: "N" } });
+    const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] }, {})!;
+    const segment = { id: "clip-1", productionClipProjection: { targetId: "CLIP" },
+        duration: 11, storyboardModeEnabled: true, storyboardShots: [], referenceBindings: [] };
+    const project = { nodes: [{ id: "H3", metadata: { segments: [segment] } }] };
+    applyStoryboardTracks(project as any, { "clip-1": track });
+    // track.duration = (48+24)/24 = 3；段自身 11 必须保留。
+    assert.equal(segment.duration, 11, "编译段时长应保留段自身投影值，不被 storyboard track 覆盖");
+    assert.equal(segment.storyboardShots.length, 2, "分镜格图片仍要同步");
+});
+
+test("legacy canvas segment (no productionClipProjection) also keeps its own duration", () => {
+    const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:new", nodeId: "N" } });
+    const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] }, {})!;
+    // 老画布：没有 productionClipProjection，靠 sourceShotId 以外的自身字段同步。
+    const segment = { id: "legacy-1", duration: 7.5, storyboardModeEnabled: true, storyboardShots: [], referenceBindings: [] };
+    const project = { nodes: [{ id: "H3", metadata: { segments: [segment] } }] };
+    applyStoryboardTracks(project as any, { "legacy-1": track });
+    assert.equal(segment.duration, 7.5, "老画布段自身时长同样应保留");
+});
+
+test("segment with missing duration falls back to track duration", () => {
+    const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:new", nodeId: "N" } });
+    const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] }, {})!;
+    const segment = { id: "clip-1", duration: 0, storyboardShots: [], referenceBindings: [] } as any;
+    const project = { nodes: [{ id: "H3", metadata: { segments: [segment] } }] };
+    applyStoryboardTracks(project as any, { "clip-1": track });
+    assert.equal(segment.duration, 3, "段自身无有效时长时用 track 兜底");
+});
+

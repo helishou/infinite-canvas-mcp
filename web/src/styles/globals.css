@@ -1283,3 +1283,14 @@ body { font-family: var(--font-sans); }
     .ch-example:hover,
     .ch-recent-tile:hover { transform: none; }
 }
+
+/* Tailwind v4 的字号工具类生成在 @layer utilities 内，而未分层的 antd reset
+   `input,button,select,textarea{font-size:inherit}` 优先于任何分层规则，
+   于是制作台按钮/输入框上的 text-xs / text-[11px] 全部失效，字号一律 inherit
+   （默认 14/16px），比影策大一圈。按工具类语义在制作台范围内恢复字号，
+   不改其它页面，也不动组件库的 reset。 */
+[data-drama-studio="shell"] :is(button, input, textarea, select).text-\[10px\] { font-size: 10px; }
+[data-drama-studio="shell"] :is(button, input, textarea, select).text-\[11px\] { font-size: 11px; }
+[data-drama-studio="shell"] :is(button, input, textarea, select).text-\[12px\] { font-size: 12px; }
+[data-drama-studio="shell"] :is(button, input, textarea, select).text-xs { font-size: 12px; }
+[data-drama-studio="shell"] :is(button, input, textarea, select).text-sm { font-size: 14px; }

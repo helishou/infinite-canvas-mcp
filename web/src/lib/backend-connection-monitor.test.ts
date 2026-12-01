@@ -47,3 +47,13 @@ test("an unhealthy health probe falls back to a full connection check", async ()
     assert.equal(result, "full");
     assert.deepEqual(deps.calls, { health: 1, full: 1 });
 });
+
+test("a dev-reload probe is transient and never triggers a disconnect", async () => {
+    const calls = { health: 0, full: 0 };
+    const result = await runBackendConnectionMonitorCycle({ connected: true, checking: false }, false, {
+        healthCheck: async () => { calls.health++; return { ok: false, reloading: true }; },
+        fullCheck: async () => { calls.full++; },
+    });
+    assert.equal(result, "reloading");
+    assert.deepEqual(calls, { health: 1, full: 0 });
+});

@@ -73,6 +73,9 @@ test("production and canvas selectors share targets while preserving the switche
     assert.match(canvasHost, /switchProductionCanvas: \(target: ProductionCanvasTarget\) => void/);
     const overlay = readFileSync(new URL("./workbench-canvas.tsx", import.meta.url), "utf8");
     assert.match(overlay, /visible: destination\.keepCanvasOpen/);
+    // 分集切换必须就地更新画布目标；drama-studio 的 storageKey 固定，不能只在键恰好匹配时才 setTarget。
+    assert.doesNotMatch(overlay, /if \(storageKey === nextStorageKey\)/);
+    assert.match(overlay, /setTarget\(\{ projectId: destination\.projectId \}\);[\s\S]{0,120}setRequestId/);
 });
 
 test("object breadcrumb uses current production source names and retains IDs only when no name is known", () => {

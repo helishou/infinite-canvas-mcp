@@ -13,6 +13,7 @@
  * 不写任何 DB / HTTP，只做数据派生，便于单测锁定顺序、去重与 id 稳定性。
  */
 import { REFERENCE_ROLES, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
+import { buildReferenceIndex, type ReferenceIndex } from "./hermes-reference-map.js";
 
 type Rec = Record<string, any>;
 type Role = (typeof REFERENCE_ROLES)[number];
@@ -106,7 +107,14 @@ function buildEntityAssetMap(source: Rec) {
         if (!id) return undefined;
         const direct = byEntity.get(id);
         if (direct) return direct;
-        const reg = allRegistry.find((item) => textOf(item.id) === id);
+        // 同一场次多次出现会写成 `entity-scene-x#6`（出现序号后缀），资产登记仍是基础 id；
+        // 影策把同一 cast 的多次出现视为同一场景资产，这里剥掉 #N 后缀再解析一次。
+        const canonical = id.replace(/#\d+$/, "");
+        if (canonical !== id) {
+            const base = byEntity.get(canonical);
+            if (base) return base;
+        }
+        const reg = allRegistry.find((item) => textOf(item.id) === id || textOf(item.id) === canonical);
         if (reg) {
             const named = byName.get(textOf(reg.name));
             if (named) return named;
@@ -117,9 +125,16 @@ function buildEntityAssetMap(source: Rec) {
     return { resolve, byAssetId };
 }
 
-/** 直接 asset id → 描述；不在 asset_plan 的道具用 asset id 当名字、prop 当 kind。 */
-function propDesc(assetId: string, byAssetId: Map<string, AssetDesc>): AssetDesc {
-    return byAssetId.get(assetId) || { assetId, name: assetId, kind: "prop" };
+/** 直接 asset id → 描述；不在 asset_plan 的道具用 asset id 当名字、prop 当 kind。
+ * 镜头里常出现「资产本体 id + 后缀哈希」的派生 id（重拆/跨集登记留下的），
+ * 直接当新资产会在画布上生成一张没有媒体的幽灵绑定，还会让审计对同一张图同时报缺失与多余。
+ * 这里按「唯一前缀命中」归一到资产计划 id；命中不了就返回 undefined，宁可不绑也不造假资产。 */
+function propDesc(assetId: string, byAssetId: Map<string, AssetDesc>): AssetDesc | undefined {
+    const direct = byAssetId.get(assetId);
+    if (direct) return direct;
+    const prefixed = [...byAssetId.keys()].filter(id => assetId.startsWith(`${id}-`));
+    if (prefixed.length === 1) return byAssetId.get(prefixed[0]);
+    return undefined;
 }
 
 /**
@@ -133,6 +148,8 @@ export function deriveSegmentReferenceBindings(
     shotIds: string[],
     shots: Rec[],
     storageOverride?: Map<string, string>,
+    /** 读时占位：图未归档也保留条目（storageKey 为空），供段卡显示「参考图N + 未附图原因」。 */
+    includeMissing = false,
 ): DerivedSegmentReferenceBindings {
     const { resolve, byAssetId } = buildEntityAssetMap(source);
     const assets = recordOf(director?.assets);
@@ -145,6 +162,41 @@ export function deriveSegmentReferenceBindings(
     };
     const shotInputs = recordOf(director?.shotInputs);
     const shotById = new Map(rows(shots).map((shot) => [textOf(shot.id), shot]));
+    // 兜底索引：分镜写回早于资产登记时，Hermes 名字映射不到 ID 被静默丢弃，只在 shot 留下
+    // hermesCharacterNames/hermesPropNames/hermesSceneName。此刻 asset_plan 已齐全，按名字即时解析，
+    // 让段绑定不再依赖分镜写回那一刻的资产就绪状态（治本，不只是给某集补数据）。
+    const refIndex: ReferenceIndex = buildReferenceIndex(source);
+    const fallbackNames = (value: unknown): string[] => Array.isArray(value) ? value.map((v) => textOf(v)).filter(Boolean) : [];
+    const fallbackIds = (value: unknown, index: Map<string, string>): string[] => {
+        const known = new Set(index.values());
+        const out: string[] = [];
+        for (const name of fallbackNames(value)) {
+            const id = index.get(name) || (known.has(name) ? name : "");
+            if (id && !out.includes(id)) out.push(id);
+        }
+        return out;
+    };
+    /**
+     * 根治兜底：Hermes 拆镜常不写 character_ids/scene_id 结构化字段（实测整章 48/48 镜
+     * characters 为空、scene_id 是章节标题占位），只把角色/场景名字写进 visual/dialogue。
+     * 单靠 hermesCharacterNames 字段兜底永远命中不到。这里按已登记资产名/别名在镜头文本里
+     * 做最长匹配解析，历史稿与新稿都不依赖上游把 ID 写对；名字不在白名单绝不猜。
+     */
+    const byText = (shot: Rec, index: Map<string, string>): string[] => {
+        const text = [shot.visual, shot.title, shot.action, shot.imagePrompt,
+            ...(Array.isArray(shot.dialogues) ? shot.dialogues.map((d: Rec) => [d.text, d.speaker].filter(Boolean).join(" ")) : []),
+        ].filter(Boolean).join(" ");
+        if (!text) return [];
+        const out: string[] = [];
+        // 长名优先，避免「女子」先命中把「红衣女子」吞掉。
+        for (const name of [...index.keys()].sort((a, b) => b.length - a.length)) {
+            if (name.length >= 2 && text.includes(name)) {
+                const id = index.get(name);
+                if (id && !out.includes(id)) out.push(id);
+            }
+        }
+        return out;
+    };
     const warnings: string[] = [];
 
     // 先按镜头收集三类 asset id，再按类别全局去重 → [sceneA, sceneB, char1, char2, prop]。
@@ -156,19 +208,39 @@ export function deriveSegmentReferenceBindings(
 
         // 具体场景优先取 beat 级 sceneAssetId（由 shotInputs 透传）；场次级 scene_id 只能是章节占位时用它纠正。
         const sceneInputId = textOf(recordOf(shotInputs[rawShotId]).sceneAssetId);
-        const scene = resolve(sceneInputId || textOf(shot.scene_id || shot.sceneId));
+        const sceneIdText = sceneInputId || textOf(shot.scene_id || shot.sceneId);
+        const scene = resolve(sceneIdText)
+            // 名字留痕兜底：ID 缺失时按 Hermes 原始场景名解析（资产晚登记场景）。
+            || resolve(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
+            // 章节标题占位（白名单外）时按镜头文本里的场景资产名解析。
+            || resolve(byText(shot, refIndex.scenes)[0] || "");
         if (scene) byCategory.scene.push(scene);
 
-        for (const value of (Array.isArray(shot.characters) ? shot.characters : [])) {
-            const entityId = textOf(value?.id || value?.character_id || value);
+        const structuredCharacters = Array.isArray(shot.characters) && shot.characters.length
+            ? shot.characters.map((value: unknown) => textOf((value as Rec)?.id || (value as Rec)?.character_id || value))
+            : [];
+        const characterIds = structuredCharacters.length
+            ? structuredCharacters
+            : (fallbackIds(shot.hermesCharacterNames, refIndex.characters).length
+                ? fallbackIds(shot.hermesCharacterNames, refIndex.characters)
+                : byText(shot, refIndex.characters));
+        for (const entityId of characterIds) {
             const character = resolve(entityId);
             if (character) byCategory.character.push(character);
         }
 
         const input = recordOf(shotInputs[rawShotId]);
-        for (const value of (Array.isArray(input.assetIds) ? input.assetIds : [])) {
-            const assetId = textOf(value);
-            if (assetId) byCategory.prop.push(propDesc(assetId, byAssetId));
+        const structuredProps = Array.isArray(input.assetIds) && input.assetIds.length
+            ? input.assetIds.map((value: unknown) => textOf(value)) : [];
+        const propAssetIds = structuredProps.length
+            ? structuredProps
+            : (fallbackIds(shot.hermesPropNames, refIndex.props).length
+                ? fallbackIds(shot.hermesPropNames, refIndex.props)
+                : byText(shot, refIndex.props));
+        for (const assetId of propAssetIds) {
+            if (!assetId) continue;
+            const desc = propDesc(assetId, byAssetId);
+            if (desc) byCategory.prop.push(desc);
         }
         grouped.push({ shotId: rawShotId, byCategory });
     }
@@ -199,20 +271,29 @@ export function deriveSegmentReferenceBindings(
     const seen = new Set<string>();
     const seenStorage = new Set<string>();
     const descriptor = new Map<string, AssetDesc>();
+    // 归档前把「资产本体 id + 后缀哈希」的历史派生 id 归一到资产计划 id：
+    // 画布绑定只认资产计划的稳定身份，否则补绑会不断追加幽灵行、审计同时报缺失与多余。
+    const canonicalAssetId = (assetId: string): string => {
+        if (byAssetId.has(assetId)) return assetId;
+        const prefixed = [...byAssetId.keys()].filter(id => assetId.startsWith(`${id}-`));
+        return prefixed.length === 1 && prefixed[0].length < assetId.length ? prefixed[0] : assetId;
+    };
     for (const category of CATEGORY_ORDER) {
         for (const group of grouped) {
             for (const desc of group.byCategory[category]) {
-                if (!desc.assetId || seen.has(desc.assetId)) continue;
+                const assetId = canonicalAssetId(desc.assetId);
+                if (!assetId || seen.has(assetId)) continue;
+                const normalized = assetId === desc.assetId ? desc : { ...desc, assetId };
                 // 同一张归档图可能被两个不同 asset 引用（典型：场景图保底补的 asset-plan 项 +
                 // 投影阶段的真实场景资产，指向同一 storageKey）。按 storageKey 再去重一次，
                 // 否则 H3 会收到两个编号都指向同一张图（实网 ep1 段1 的 <图1><图1>）。
                 // 先用有 storageKey 的做键；没有 storageKey 的稍后由 withMedia 阶段剔除。
-                const storageKey = keyOf(desc.assetId);
+                const storageKey = keyOf(assetId);
                 if (storageKey && seenStorage.has(storageKey)) continue;
-                seen.add(desc.assetId);
+                seen.add(assetId);
                 if (storageKey) seenStorage.add(storageKey);
-                ordered.push(desc);
-                descriptor.set(desc.assetId, desc);
+                ordered.push(normalized);
+                descriptor.set(assetId, normalized);
             }
         }
     }
@@ -227,7 +308,8 @@ export function deriveSegmentReferenceBindings(
         return true;
     });
 
-    let kept = withMedia;
+    // includeMissing 只用于读时占位（段卡 chip + 未附图原因），不用于提交：提交仍只带 withMedia。
+    let kept = includeMissing ? ordered : withMedia;
     if (kept.length > MAX_H3_REFERENCE_IMAGES) {
         warnings.push(`段 ${segmentId} 派生参考图 ${kept.length} 张，超过 H3 上限 ${MAX_H3_REFERENCE_IMAGES} 张，已截断`);
         kept = kept.slice(0, MAX_H3_REFERENCE_IMAGES);

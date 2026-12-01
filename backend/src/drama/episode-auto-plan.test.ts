@@ -63,7 +63,7 @@ function proposer(failOnCall = 0) {
     return { propose, get calls() { return calls; } };
 }
 
-test("plan_done 后允许手工追加新集，规划未完成时被拒（409），重复编号与无 planning 记录保持原行为", async (t) => {
+test("手工加集不受分集规划门禁：planDone 前后都可追加新集，重复编号与无 planning 记录保持原行为", async (t) => {
     const { db, directory, plan } = fixture();
     const config = { url: "http://127.0.0.1", token: "test", port: 0, origins: [] as string[] };
     const { app } = startServer(db, config);
@@ -87,7 +87,8 @@ test("plan_done 后允许手工追加新集，规划未完成时被拒（409）�
     assert.equal(appended.status, 201, JSON.stringify(appended.data));
     assert.ok(db.getDramaEpisodeByNumber("drama", 15));
 
-    // 规划未完成（plan_done=false）时新增集号 → 409。
+    // 规划未完成（plan_done=false）也能手工加集：制作台顶部「+ 添加第 N 集」随时可加
+    // （影策 episode-rail.tsx:123-124），后端不再用 PlanDone 门禁拒绝新增集号。
     db.upsertCanvasFolder({ id: "planning", name: "规划中", isDrama: true, createdAt: "2026-01-01", updatedAt: "2026-01-01", productionPlan: plan });
     const chapters = db.syncSourceChapters("planning", plan.sourceScript, { excluded: [], maxChars: 3000 }).chapters;
     const byIndex = new Map(chapters.map((c) => [c.chapterIndex, c]));
@@ -97,16 +98,14 @@ test("plan_done 后允许手工追加新集，规划未完成时被拒（409）�
         groups: [{ episodeNumber: 1, title: "第 1 集", synopsis: "章 1", hook: "", cliffhanger: "", chapterIds: [byIndex.get(1)!.id], chapterIndices: [1] }],
     });
     assert.equal(db.getEpisodePlanningState("planning")?.planDone, false);
-    const rejected = await postEpisode("planning", 2);
-    assert.equal(rejected.status, 409, JSON.stringify(rejected.data));
-    assert.match(String(rejected.data.error), /规划尚未完成|plan_done|分集规划/);
-    assert.equal(db.getDramaEpisodeByNumber("planning", 2), null);
+    const manual = await postEpisode("planning", 2);
+    assert.equal(manual.status, 201, JSON.stringify(manual.data));
+    assert.equal(db.getDramaEpisodeByNumber("planning", 2)?.title, "手工集");
 
-    // 门禁只拦「新增集号」：既有集号走原来的重复编号校验，不改变既有行为。
+    // 重复集号仍走原来的校验，不改变既有行为。
     const duplicate = await postEpisode("drama", 1, "改过的标题");
     assert.equal(duplicate.status, 409);
     assert.match(String(duplicate.data.error), /分集编号已存在/);
-    assert.doesNotThrow(() => db.assertDramaEpisodeCreationAllowed("drama", 1));
 
     // 没有 planning 记录的剧目保持原行为：新剧目首集照常建。
     db.upsertCanvasFolder({ id: "fresh", name: "新剧", isDrama: true, createdAt: "2026-01-01", updatedAt: "2026-01-01", productionPlan: plan });

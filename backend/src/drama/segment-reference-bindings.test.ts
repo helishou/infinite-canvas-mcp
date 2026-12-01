@@ -51,6 +51,24 @@ function fixture() {
     return { source, director };
 }
 
+test("同场次第 N 次出现的 scene_id（ENV_A#6）仍解析到基础场景资产", () => {
+    const { source, director } = fixture();
+    const shots = [{ id: "shot-6", scene_id: "ENV_A#6", characters: ["CHAR_1"] }];
+    const derived = deriveSegmentReferenceBindings(source, director, "seg-6", ["shot-6"], shots as any);
+    assert.deepEqual(derived.bindings.map((b) => b.assetId), [SCENE_A, CHAR_1], "#6 后缀剥掉后仍拿到场景图与角色图");
+});
+
+test("includeMissing=true 保留未归档资产的占位绑定（读时 chip），提交默认仍跳过", () => {
+    const { source, director } = fixture();
+    const noMedia = { ...director, assets: {} };
+    const submit = deriveSegmentReferenceBindings(source, noMedia, "seg-1", ["shot-1", "shot-2"], source.shots as any);
+    assert.deepEqual(submit.bindings, [], "提交路径不绑未归档图");
+    const view = deriveSegmentReferenceBindings(source, noMedia, "seg-1", ["shot-1", "shot-2"], source.shots as any, undefined, true);
+    assert.deepEqual(view.bindings.map((b) => b.assetId), [SCENE_A, SCENE_B, CHAR_1, CHAR_2, PROP]);
+    assert.deepEqual(view.bindings.map((b) => b.label), ["<Picture 1>", "<Picture 2>", "<Picture 3>", "<Picture 4>", "<Picture 5>"]);
+    assert.ok(view.bindings.every((b) => !b.storageKey), "占位条目没有 storageKey，不伪造 URL");
+});
+
 test("按 [场景,角色,道具] 顺序派生：sceneA,sceneB,char1,char2,prop，label/order 编号连续", () => {
     const { source, director } = fixture();
     const derived = deriveSegmentReferenceBindings(source, director, "seg-1", ["shot-1", "shot-2"], source.shots as any);
@@ -162,4 +180,20 @@ test("storageOverride：绑定取共享画布节点真图，不读分集缓存�
     const charBinding = derived.bindings.find((b) => b.assetId === CHAR_2);
     assert.ok(charBinding, "蟒妻绑定应存在");
     assert.equal(charBinding!.storageKey, "image:char2-shared", "绑定必须取共享节点真图而非缓存旧图");
+});
+
+test("治本：分镜写回早于资产登记时 shot 只留名字，资产齐全后按名字兜底派生绑定", () => {
+    const { source, director } = fixture();
+    // 模拟 Hermes 写回时 asset_plan 未就绪：shot 没有任何 ID 引用，scene_id 还是章节占位，
+    // 只有 Hermes 原始名字留痕。资产此刻已齐全，派生应能从名字补回场景/角色/道具。
+    const shots = [
+        {
+            id: "shot-1", scene_id: "第一章 占位",
+            hermesSceneName: "雪夜街道", hermesCharacterNames: ["崇良"], hermesPropNames: ["油纸伞"],
+        },
+        { id: "shot-2", scene_id: "第一章 占位", hermesSceneName: "山神庙", hermesCharacterNames: ["蟒妻"] },
+    ];
+    const derived = deriveSegmentReferenceBindings(source, director, "seg-late", ["shot-1", "shot-2"], shots as any);
+    assert.deepEqual(derived.bindings.map((b) => b.assetId), [SCENE_A, SCENE_B, CHAR_1, CHAR_2, PROP]);
+    assert.equal(derived.bindings.length, 5, "名字留痕应兜底派出全部五张参考图，而非空绑定");
 });

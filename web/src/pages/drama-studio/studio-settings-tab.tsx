@@ -12,10 +12,9 @@ import {
     useConfigStore,
     type ReasoningEffort,
 } from "@/stores/use-config-store";
-import { useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
-import { applyDramaEpisodeGrouping, autoPlanDramaEpisodeGrouping, fetchBackendCanvasFolders, fetchBackendAssets, patchDramaPlanningMode, patchDramaTopicArtStyle, previewDramaEpisodeGrouping, fetchBackendDramaEpisodes, fetchEpisodeProduction, editEpisodeProduction, regenerateDramaAssetReference, type DramaEpisodeGroupingPreview } from "@/services/backend-api";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
+import { applyDramaEpisodeGrouping, autoPlanDramaEpisodeGrouping, fetchBackendAssets, patchDramaPlanningMode, previewDramaEpisodeGrouping, fetchBackendDramaEpisodes, fetchEpisodeProduction, editEpisodeProduction, regenerateDramaAssetReference, type DramaEpisodeGroupingPreview } from "@/services/backend-api";
 import { fetchSkillDetail } from "@/services/api/skill-market";
-import { DRAMA_STYLE_FORMS, DRAMA_STYLE_THEMES, composeDramaStyleId, findComposedDramaStyle, findComposedDramaStyleByPrompt, type DramaStyleFormId, type DramaStyleThemeId } from "@/lib/drama/style-composition";
 import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
 import { TOPIC_OPTIONS } from "@basketikun/canvas-agent/drama/topic-options";
 import { ASSET_KIND_SKILL, ASSET_PROMPT_FALLBACK_TEMPLATE, ASSET_PROMPT_VARIABLES, ASSET_SCHEMES, defaultAssetPromptTemplate, defaultSchemeFor, renderAssetPromptWithTemplate, schemeAppliesTo, type AssetSchemeId, type AssetSpecKind } from "@basketikun/canvas-agent/drama/asset-spec";
@@ -125,9 +124,10 @@ const REVIEW_POLICY_MODE_LABELS: Record<string, string> = {
 };
 const REVIEW_POINT_LABELS: Record<string, string> = { none: "不审阅", automatic: "自动", manual: "人工" };
 
-function Section({ icon, title, desc, aside, children, marker }: { icon: React.ReactNode; title: string; desc?: string; aside?: string; children: React.ReactNode; marker?: string }) {
+function Section({ icon, title, desc, shortDesc, aside, children, marker }: { icon: React.ReactNode; title: string; desc?: string; shortDesc?: string; aside?: React.ReactNode; children: React.ReactNode; marker?: string }) {
+    // 影策设置卡：12px 圆角、标题与一行灰字说明、卡片间距 12；长说明只做 title 悬浮，正文保持简洁。
     return (
-        <section className="rounded-[8px] border border-foreground/10 bg-card px-4 pt-3 pb-4" data-studio-settings-section={marker}>
+        <section className="rounded-[12px] border border-foreground/10 bg-card px-4 py-3" data-studio-settings-section={marker}>
             <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
                 <h3 className="flex shrink-0 items-center gap-2 text-[11px] font-semibold" style={{ fontWeight: 600 }}>
                     <span className="flex shrink-0 items-center text-foreground">{icon}</span>
@@ -135,7 +135,7 @@ function Section({ icon, title, desc, aside, children, marker }: { icon: React.R
                 </h3>
                 {aside ? <span className="text-[11px] leading-relaxed text-foreground/40" data-studio-section-aside>{aside}</span> : null}
             </div>
-            {desc ? <p className="mb-2 text-[11px] leading-relaxed text-foreground/40">{desc}</p> : null}
+            {desc ? <p className="mb-2 text-[11px] leading-relaxed text-foreground/40" title={desc}>{shortDesc || desc}</p> : null}
             <div className="space-y-2">{children}</div>
         </section>
     );
@@ -562,6 +562,8 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     // 真出图 → bind-image 写回 → 标脏引用段；资产 ID 由用户从资产库设定详情复制。
     const [regenAssetId, setRegenAssetId] = useState("");
     const [regenBusy, setRegenBusy] = useState(false);
+    // 影策设置页没有「重做参考图」整块；本地保持能力但默认收起，避免主设置流被高级操作挤臃肿。
+    const [redoOpen, setRedoOpen] = useState(false);
     const [regenResult, setRegenResult] = useState("");
     const [regenError, setRegenError] = useState("");
     const runOneClickRegen = async () => {
@@ -588,59 +590,6 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
             setRegenBusy(false);
         }
     };
-
-    // ===== 视觉风格两轴（表现形式 × 题材）=====
-    // 真值仍是单轴 topic.artStyle；两轴组合派生 prompt 后复用剧目规划 PATCH 写回同一字段。
-    const [artStyleDraft, setArtStyleDraft] = useState(artStyle);
-    const [styleForm, setStyleForm] = useState<DramaStyleFormId | "">("");
-    const [styleTheme, setStyleTheme] = useState<DramaStyleThemeId | "">("");
-    const [styleSaving, setStyleSaving] = useState(false);
-    const [styleError, setStyleError] = useState("");
-    // 后端真值变化（切剧目 / 别处保存 / 下方刷新 folder）时回填两轴选中态；自由输入串回填为「未选择」。
-    useEffect(() => {
-        setArtStyleDraft(artStyle);
-        const composed = findComposedDramaStyleByPrompt(artStyle);
-        setStyleForm(composed?.composition.formId ?? "");
-        setStyleTheme(composed?.composition.themeId ?? "");
-    }, [dramaId, artStyle]);
-
-    /** 写回画风并即时刷新 folder 真值（出图注入 / 资产页 / 作品只读行都读 productionPlan.topic.artStyle）。 */
-    const persistArtStyle = async (value: string, form: DramaStyleFormId | "", theme: DramaStyleThemeId | "") => {
-        if (!dramaId) return;
-        setStyleSaving(true);
-        setStyleError("");
-        setArtStyleDraft(value);
-        setStyleForm(form);
-        setStyleTheme(theme);
-        try {
-            await patchDramaTopicArtStyle(dramaId, value);
-            try {
-                const fresh = await fetchBackendCanvasFolders();
-                const nextFolders = fresh.folders as CanvasFolder[] | undefined;
-                if (nextFolders) useCanvasStore.getState().replaceFolders(nextFolders);
-            } catch { /* 刷新失败不阻断保存结果，下次进入页面读真值 */ }
-        } catch (error) {
-            setStyleError(`画风保存失败：${error instanceof Error ? error.message : String(error)}`);
-        } finally {
-            setStyleSaving(false);
-        }
-    };
-    const chooseStyleAxes = (form: DramaStyleFormId | "", theme: DramaStyleThemeId | "") => {
-        setStyleForm(form);
-        setStyleTheme(theme);
-        if (form && theme) {
-            const style = findComposedDramaStyle(composeDramaStyleId(form, theme));
-            if (style) void persistArtStyle(style.prompt, form, theme);
-        }
-    };
-    const commitFreeArtStyle = () => {
-        const value = artStyleDraft.trim();
-        if (value === artStyle) return;
-        const composed = findComposedDramaStyleByPrompt(value);
-        void persistArtStyle(value, composed?.composition.formId ?? "", composed?.composition.themeId ?? "");
-    };
-    const chosenFormName = DRAMA_STYLE_FORMS.find((f) => f.id === styleForm)?.name || "";
-    const chosenThemeName = DRAMA_STYLE_THEMES.find((t) => t.id === styleTheme)?.name || "";
 
     // 模型声明的默认档位仅作提示（只读真值）；实际可选档位走 pipelineOpts 真实下发链路。
     const modelDeclaredResolution = useMemo(() => {
@@ -874,8 +823,8 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             </p>
                                         ) : (
                                             <div className="mt-2 space-y-2">
-                                                <p className="text-[10px] leading-relaxed text-muted-foreground">
-                                                    文本模型按剧情把候选章拆/并成集：每集给出标题、章序号、梗概、钩子与卡点。点「自动规划全部分集」由服务端按游标分批规划连跑（每批 ≤12 章 / 30000 字）直到完成；也可逐批「预览」后确认建集。中断后再次触发会从当前游标续跑，全部章节完成后整份分集锁写。模型不可用时会直接报错，不会编造分组。
+                                                <p className="text-[10px] leading-relaxed text-muted-foreground" title="分批规划：可先预览再确认建集；中断后再触发会从当前游标续跑。">
+                                                    模型按剧情把候选章拆/并成集，可预览后确认建集。
                                                 </p>
                                                 <button type="button" onClick={() => void runGroupingPreview()}
                                                     disabled={!dramaId || groupingBusy || planLocked || !studioInfo?.chapterCount}
@@ -952,11 +901,13 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             </select>
                                         </Field>
                                         <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-episode-hint>
-                                            约 {Math.round((settings.episodeSeconds / 60) * 10) / 10} 分钟 · 可输入 {formatEpisodeSeconds(MIN_EPISODE_SECONDS)}–{formatEpisodeSeconds(MAX_EPISODE_SECONDS)}，如“90 / 5分钟 / 2:30”
+                                            约 {Math.round((settings.episodeSeconds / 60) * 10) / 10} 分钟 · 也可直接输入
+                                        </p>
+                                        <p className="sr-only">可输入 {formatEpisodeSeconds(MIN_EPISODE_SECONDS)}–{formatEpisodeSeconds(MAX_EPISODE_SECONDS)}，如“90 / 5分钟 / 2:30”
                                         </p>
                                         {episodeSecondsError ? <p className="pl-[120px] text-[11px] text-destructive" role="alert" data-studio-episode-seconds-error>{episodeSecondsError}</p> : null}
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="episode-seconds">
-                                            软约束，影响拆镜提示词：写入 storyboardRules.episodeSeconds 作为拆镜/提示词的时长目标，不强制成片剪辑时长。
+                                        <p className="pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="episode-seconds" title="软约束：只写进拆镜/提示词的时长目标，不改成片剪辑时长。">
+                                            软约束：只影响拆镜时长目标，不强制成片剪辑。
                                         </p>
                                         <Field label="剧情段">
                                             <ChoiceButtons marker="segment-mode" value={settings.segmentMode}
@@ -1067,8 +1018,8 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                     </div>
                                                     <span className="w-16 shrink-0 text-right text-[11px] font-semibold tabular-nums text-foreground">{settings.transitionMs} 毫秒</span>
                                                 </Field>
-                                                <p className="pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="transition-ms">
-                                                    软约束，影响拆镜提示词：写入 storyboardRules.transitionMs 作为转场描述要求，不改变成片的实际剪辑时长。
+                                                <p className="pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="transition-ms" title="软约束：只写进拆镜的转场描述要求，不改实际剪辑时长。">
+                                                    软约束：只影响拆镜转场描述，不改变成片剪辑。
                                                 </p>
                                             </>
                                         ) : null}
@@ -1086,7 +1037,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         ) : null}
                                     </Section>
 
-                    <Section marker="text-steps" icon={<Wand2 className="size-4" />} title="文字步骤" desc="每步可选文本模型 + 思考等级 + 技能。文字模型优先列出本地 Hermes 引擎，其余模型保留作回退。技能留空则默认用 Acheng 导演对应模块（分集规划→story、资产提取→assets、分镜拆分→shots、视频提示词→model，后两步叠加 continuity 连续性约束）；选中技能后其方法要点会注入改编请求。">
+                    <Section marker="text-steps" icon={<Wand2 className="size-4" />} title="文字步骤" shortDesc="每步可单独设置思考意图、文本模型和写作技能；对之后执行的步骤生效。" desc="每步可选文本模型 + 思考等级 + 技能。文字模型优先列出本地 Hermes 引擎，其余模型保留作回退。技能留空则默认用 Acheng 导演对应模块（分集规划→story、资产提取→assets、分镜拆分→shots、视频提示词→model，后两步叠加 continuity 连续性约束）；选中技能后其方法要点会注入改编请求。">
                                         {([
                                             { key: "plan", label: "分集规划", hint: "小说自动分集时把章节组织为连续剧集", modelKey: "planModel" as const, thinkKey: "plan" as const, skillKey: "plan" as const },
                                             { key: "extract", label: "资产提取", hint: "从原文提取角色、道具、场景与全剧画面规则", modelKey: "assetExtractModel" as const, thinkKey: "extract" as const, skillKey: "extract" as const },
@@ -1119,7 +1070,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         ))}
                                     </Section>
 
-                    <Section marker="reference" icon={<Sparkles className="size-4" />} title="参考图" desc="角色、道具、场景可分别选图片模型；分辨率档位按 1:1 换算成像素（1k=1024² / 2k=2048² / 4k=2880²），流水线生成参考图时真实下发。设定详情仍可上传或绑定素材库图片。">
+                    <Section marker="reference" icon={<Sparkles className="size-4" />} title="参考图" shortDesc="角色、道具、场景可分别选图片模型与分辨率，修改只影响之后生成的参考图。" desc="角色、道具、场景可分别选图片模型；分辨率档位按 1:1 换算成像素（1k=1024² / 2k=2048² / 4k=2880²），流水线生成参考图时真实下发。设定详情仍可上传或绑定素材库图片。">
                                         <Field label="角色" hint="画幅按参考图方案"><ModelSelect capability="image" config={config} value={settings.characterImageModel} onChange={(v) => patch("characterImageModel", v)} /></Field>
                                         <Field label="道具" hint="16:9 单件展示"><ModelSelect capability="image" config={config} value={settings.propImageModel} onChange={(v) => patch("propImageModel", v)} /></Field>
                                         <Field label="场景" hint="16:9 空间全景"><ModelSelect capability="image" config={config} value={settings.sceneImageModel} onChange={(v) => patch("sceneImageModel", v)} /></Field>
@@ -1171,7 +1122,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 className="h-7 rounded-md border border-primary/40 bg-primary/10 px-2.5 text-[11px] text-primary transition hover:bg-primary/20 disabled:opacity-50">
                                                 {layoutApplying ? "写入中…" : "应用到本剧全部设定"}
                                             </button>
-                                            <span className="text-[10px] text-muted-foreground">真写回：选中写入本剧设置随「保存设置」落盘；应用后按资产类型写进每集资产卡 view_layout，与「项目资产 → 参考图方案」同一字段，可单条覆盖。</span>
+                                            <span className="text-[10px] text-muted-foreground" title="随「保存设置」落盘；应用后按资产类型写进每集资产卡，可单条覆盖。">保存后随设置落盘，可单条覆盖。</span>
                                         </div>
                                         {layoutNote ? <p className="text-[10px] text-emerald-600" data-studio-reference-layout-note>{layoutNote}</p> : null}
                                         <div className="rounded-md border border-border bg-background/40 p-2.5" data-studio-ref-preview>
@@ -1264,7 +1215,10 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
 
                                     </Section>
 
-                    <Section marker="redo-guide" icon={<ImageIcon className="size-4" />} title="重做参考图" desc="一键按资产卡设定 + 当前方案真出图并写回；不想覆盖旧图时，仍可用下方按钮到资产库手动重做。">
+                    <Section marker="redo-guide" icon={<ImageIcon className="size-4" />} title="重做参考图" shortDesc="高级：按当前方案重做参考图或跳转到资产库手动重做。"
+                        desc="一键按资产卡设定 + 当前方案真出图并写回；不想覆盖旧图时，仍可用下方按钮到资产库手动重做。"
+                        aside={<button type="button" onClick={() => setRedoOpen((v) => !v)} className="text-[11px] text-muted-foreground hover:text-foreground" data-studio-redo-toggle>{redoOpen ? "收起" : "展开"}</button>}>
+                     {redoOpen ? (<>
                                         <div className="rounded-md border border-border bg-background/40 p-2.5" data-studio-regen-one-click>
                                             <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">一键按当前方案重做（真出图 · 真写回）</div>
                                             <div className="flex flex-wrap items-center gap-2">
@@ -1296,9 +1250,10 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             ))}
                                         </div>
                                         <p className="mt-1.5 text-[10px] text-muted-foreground">手动路径只做定位跳转；真正的重做与采用在画布完成，旧版本保留在设定详情的版本记录中。</p>
+                     </>) : null}
                                     </Section>
 
-                    <Section icon={<FilmIcon />} title="视频" desc="剧情段视频模型（段级 selectedVideoModel）与剧目级分辨率。档位按短边像素，与画幅联动，启动视频段时真实写进每段 H3 出片参数（aspectRatio + megapixels）；「模型默认」不覆盖，由所选模型自定。">
+                    <Section icon={<FilmIcon />} title="视频" shortDesc="每段一个带对白与音效的视频，可按段换模型与分辨率。" desc="剧情段视频模型（段级 selectedVideoModel）与剧目级分辨率。档位按短边像素，与画幅联动，启动视频段时真实写进每段 H3 出片参数（aspectRatio + megapixels）；「模型默认」不覆盖，由所选模型自定。">
                                         <Field label="剧情段视频" hint="每段一个带对白与音效的视频">
                                             <ModelSelect capability="video" config={config} value={settings.videoModel} onChange={(v) => patch("videoModel", v)} />
                                         </Field>
@@ -1395,50 +1350,6 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                     </Section>
 
 
-                    <Section marker="visual-style" icon={<Sparkles className="size-4" />} title="视觉风格（表现形式 × 题材）" desc="照搬影策风格库：4 种表现形式 × 13 种题材派生统一画风。选满两轴即生成画风 prompt 并写回剧目 topic.artStyle（后端统一画风后缀会注入所有出图提示词）；也可在下方自由填写字符串，两种方式共用同一字段。">
-                                        <div className="grid gap-3 sm:grid-cols-2">
-                                            <Field label="表现形式">
-                                                <select value={styleForm} disabled={!dramaId || styleSaving}
-                                                    onChange={(e) => chooseStyleAxes(e.target.value as DramaStyleFormId | "", styleTheme)}
-                                                    aria-label="表现形式" data-studio-style-form
-                                                    className="h-[34px] min-w-0 flex-1 rounded-[12px] border border-foreground/10 bg-card px-3 text-[13px] text-foreground outline-none focus:border-primary disabled:opacity-50">
-                                                    <option value="">未选择（自由画风）</option>
-                                                    {DRAMA_STYLE_FORMS.map((form) => <option key={form.id} value={form.id}>{form.name}</option>)}
-                                                </select>
-                                            </Field>
-                                            <Field label="题材">
-                                                <select value={styleTheme} disabled={!dramaId || styleSaving}
-                                                    onChange={(e) => chooseStyleAxes(styleForm, e.target.value as DramaStyleThemeId | "")}
-                                                    aria-label="题材" data-studio-style-theme
-                                                    className="h-[34px] min-w-0 flex-1 rounded-[12px] border border-foreground/10 bg-card px-3 text-[13px] text-foreground outline-none focus:border-primary disabled:opacity-50">
-                                                    <option value="">未选择（自由画风）</option>
-                                                    {DRAMA_STYLE_THEMES.map((theme) => <option key={theme.id} value={theme.id}>{theme.name}</option>)}
-                                                </select>
-                                            </Field>
-                                        </div>
-                                        <p className={`text-[11px] ${styleForm && styleTheme ? "text-emerald-600" : "text-muted-foreground"}`} data-studio-style-composition>
-                                            {styleForm && styleTheme
-                                                ? `当前组合：${chosenFormName} · ${chosenThemeName} · 已生成画风 prompt 写回 topic.artStyle`
-                                                : "选满两轴后自动生成画风 prompt；留空表示沿用下方自由输入的画风字符串。"}
-                                        </p>
-                                        <div className="flex items-start gap-2">
-                                            <span className="w-28 shrink-0 pt-1.5 text-xs text-muted-foreground">画风字符串</span>
-                                            <textarea value={artStyleDraft} disabled={!dramaId || styleSaving}
-                                                onChange={(e) => setArtStyleDraft(e.target.value)}
-                                                onBlur={commitFreeArtStyle}
-                                                onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); commitFreeArtStyle(); } }}
-                                                rows={3}
-                                                placeholder="可自由填写画风；两轴选择会自动生成并覆盖此处"
-                                                aria-label="画风字符串" data-studio-art-style
-                                                className="min-w-0 flex-1 rounded-[12px] border border-foreground/10 bg-card px-3 py-2 text-[13px] leading-relaxed text-foreground outline-none focus:border-primary disabled:opacity-50" />
-                                            <button type="button" onClick={commitFreeArtStyle} disabled={!dramaId || styleSaving}
-                                                className="h-8 shrink-0 rounded-md border border-border px-3 text-xs text-foreground transition hover:bg-muted disabled:opacity-50">
-                                                {styleSaving ? "保存中…" : "保存画风"}
-                                            </button>
-                                        </div>
-                                        {styleError ? <p className="text-xs text-destructive" role="alert" data-studio-style-error>{styleError}</p> : null}
-                                    </Section>
-
                     <Section icon={<Sparkles className="size-4" />} title="钩子与悬念" desc="影策每集的 hook（开篇钩子）与 cliffhanger（结尾悬念）结构化字段。保存后「重新改编本集」会作为创作方向注入改编指令，真实影响剧本。">
                                         <Field label="开篇钩子"><input value={settings.hook} onChange={(e) => patch("hook", e.target.value)} placeholder="前3秒如何抓住观众"
                                             className="h-[34px] min-w-0 flex-1 rounded-[12px] border border-foreground/10 bg-card px-3 text-[13px] outline-none focus:border-primary" /></Field>
@@ -1447,7 +1358,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                     </Section>
 
                     <Section marker="voice-library" icon={<Music2 className="size-4" />} title="音色库" desc="影策 voice-profiles：登记音色档案与声音样本 storageKey。这里登记后，在「项目资产 → 角色 → 声音样本」的下拉里即可选中该档案；选中立即真写进对应角色的 character.voice（含 storageKey），随角色开口段发送，不是只存本地的下拉装饰。">
-                                        <p className="text-[10px] leading-relaxed text-muted-foreground">样本 storageKey 需是素材库里真实存在的音频；「音色描述」会作为该角色声线写回 voice_description。未填样本 storageKey 的档案不会进入绑定下拉。</p>
+                                        <p className="text-[10px] leading-relaxed text-muted-foreground">样本需是素材库中真实存在的音频；音色描述会写回该角色的 voice_description。</p>
                                         <div className="space-y-2">
                                             {settings.voiceProfiles.map((vp, index) => (
                                                 <div key={vp.id} className="flex items-center gap-2 rounded-md border border-border bg-background/40 p-2">
@@ -1539,8 +1450,9 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                     <Section icon={<Play className="size-4" />} title="生成节奏" desc="影策 mediaMode：手动先出剧本与提示词、确认后再生成视频；自动一路跑到成片。保存后启动流水线真实生效（manual 模式下素材就绪后需在「待处理」页放行媒体）。">
                                         <div className="grid grid-cols-2 gap-2">
                                             {([
-                                                { value: "manual", title: "手动生成", detail: "先出剧本与提示词，确认后再生成参考图与视频" },
-                                                { value: "auto", title: "全自动出片", detail: "剧本写好后直接生成参考图和带原声的段视频" },
+                                                // 影策 drama-shared.tsx:37-40 MEDIA_MODE_LABEL 原文
+                                                { value: "manual", title: "先出剧本与提示词，手动生成", detail: "只跑文本：作品圣经、分集、剧本、分镜、设定与各段视频提示词。确认后再逐集或全部生成参考图与视频" },
+                                                { value: "auto", title: "全自动出片", detail: "剧本写好后直接生成参考图和带原声的段视频，一路跑到成片" },
                                             ] as const).map((opt) => (
                                                 <label key={opt.value} className={cn("flex cursor-pointer items-start gap-2 rounded-md border p-2 text-xs transition", settings.mediaMode === opt.value ? "border-primary bg-primary/5" : "border-border hover:bg-muted/40")}>
                                                     <input type="radio" name="studio-media-mode" className="mt-0.5 size-3.5" checked={settings.mediaMode === opt.value} onChange={() => patch("mediaMode", opt.value)} />
@@ -1597,6 +1509,15 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 onChange={(e) => patch("budgetMicrocredits", Math.max(0, Number(e.target.value) || 0))}
                                                 className="flex-1" data-studio-budget-input />
                                             <span className="text-[10px] text-muted-foreground">0=不限</span>
+                                        </Field>
+                                    </Section>
+
+                    <Section icon={<Gauge className="size-4" />} title="在制集并行窗口" aside="0 表示用默认 12" desc="影策 dramaEpisodeWindow：同时最多 N 集处在脚本/提示词/视频阶段；已在制的集可继续推进，不占新集名额。调小可减少同时铺开的集数。">
+                                        <Field label="同时制作集数">
+                                            <input type="number" min={0} step={1} value={settings.episodeWindow}
+                                                onChange={(e) => patch("episodeWindow", Math.max(0, Math.floor(Number(e.target.value) || 0)))}
+                                                className="flex-1" data-studio-episode-window-input />
+                                            <span className="text-[10px] text-muted-foreground">0=默认12</span>
                                         </Field>
                                     </Section>
                 </aside>

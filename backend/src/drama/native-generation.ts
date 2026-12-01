@@ -1,6 +1,5 @@
 import { captureCanvasInputs, effectiveTargetInput, inputHash } from "./canvas-inputs.js";
-import fs from 'node:fs';
-import crypto from 'node:crypto';
+import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
 import { buildPublishedProductionClip, clipInputHash, CLIP_PROJECTION_FIELDS } from "./clip-inputs.js";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
 import type { BackendDatabase } from "../db.js";
@@ -106,9 +105,9 @@ export class NativeProductionGeneration {
             const controlHash = inputHash(effectiveTargetInput(project, command.nodeId!, undefined, defaults));
             const frozen = structuredClone(command);
             for (const reference of frozen.references || []) if (reference.storageKey) {
-                const file = this.stores.media.meta(String(reference.storageKey));
-                if (!file) throw new Error("蒙版参考文件不存在");
-                reference.sha256 = crypto.createHash('sha256').update(fs.readFileSync(file.filePath)).digest('hex');
+                const sha256 = archivedMediaDigest(this.stores.media.meta(String(reference.storageKey)));
+                if (!sha256) throw new Error("蒙版参考文件不存在");
+                reference.sha256 = sha256;
             }
             const context: NativeProductionTarget = { owner, inputBasis: "canvas", version: current.publishedVersion, sourceHash: data.director.sourceHash, projectId: project.id, nodeId: command.nodeId!, kind,
                 targetId: ids[0].slice(ids[0].indexOf(":") + 1), targets: [{ targetId: ids[0].slice(ids[0].indexOf(":") + 1), inputHash: inputHash(frozen), controlHash }] };

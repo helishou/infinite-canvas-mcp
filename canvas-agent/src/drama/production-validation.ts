@@ -358,6 +358,12 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
             }
             if (entity === "segment" && Object.hasOwn(patch, "styleTemplateId") && patch.styleTemplateId !== null && !(isH3StyleTemplateId(patch.styleTemplateId) || typeof patch.styleTemplateId === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(patch.styleTemplateId))) throw new Error("无效 H3 风格模板 ID");
             if (entity === "asset" && patch.canvas_scope !== undefined && !["shared", "episode"].includes(String(patch.canvas_scope))) throw new Error("资产画布归属只能是 shared 或 episode");
+            if (entity === "asset" && patch.sharedSource !== undefined) {
+                const shared = record(patch.sharedSource);
+                for (const field of ["dramaId", "assetId", "sourceProjectId", "sourceNodeId"]) {
+                    if (!String(shared[field] || "").trim()) throw new Error(`共享来源缺少 ${field}`);
+                }
+            }
             if (entity === "asset" && patch.canvas_scope === "episode" && resolvedTarget.sharedSource) throw new Error("剧目共享源节点必须保留 shared 归属；需要本集专用版本时请新建分集资产");
             if (entity === "asset" && patch.status !== undefined && !["planned", "approved"].includes(String(patch.status))) throw new Error("资产计划状态只能是 planned 或 approved");
             if (entity === "asset" && patch.status !== undefined && id && Object.hasOwn(director.source, "style_lock")) {

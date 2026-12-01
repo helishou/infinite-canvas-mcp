@@ -1,7 +1,7 @@
 import type { Router } from "express";
 import { z } from "zod";
-import { randomUUID } from "node:crypto";
-import { dramaOutlineDetailSchema, dramaProductionPlanSchema, dramaTopicSchema, episodeHasScript, modelEpisodeGroupSchema, type ModelEpisodeGroup } from "@basketikun/canvas-agent/drama/production-contract";
+import { createHash, randomUUID } from "node:crypto";
+import { dramaBibleSchema, dramaOutlineDetailSchema, dramaProductionPlanSchema, dramaTopicSchema, episodeHasScript, modelEpisodeGroupSchema, type ModelEpisodeGroup } from "@basketikun/canvas-agent/drama/production-contract";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { dramaNextAction, dramaStageStates, renderDramaStageContext, type DramaStageEpisode } from "@basketikun/canvas-agent/drama/stage-contract";
 import { freshestStageActivity } from "../drama/stage-activity.js";
@@ -423,6 +423,8 @@ export function registerDramaEpisodeGroupingRoutes(router: Router, db: BackendDa
 }
 
 export const scriptBodySchema = z.object({
+    // 自调用重试时沿同一个 ID 取回原分场结果，绝不重复跑 LLM。
+    operationId: z.string().trim().min(1).optional(),
     model: z.string().trim().max(200).optional(),
     instruction: z.string().trim().max(2000).optional(),
     // 影策制作设置：钩子/悬念作为用户倾向引导分场生成，思考等级透传文本模型。
@@ -441,6 +443,18 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
         if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map((issue) => `${issue.path.join(".") || "request"}: ${issue.message}`).join("; ") });
         const episode = db.getDramaEpisode(String(req.params.episodeId));
         if (!episode) return void res.status(404).json({ ok: false, error: "分集不存在" });
+        // 幂等回执：写请求送达但连接中断时，调用方沿同一 operationId 取回原结果，不重复跑 LLM。
+        const operationId = parsed.data.operationId;
+        const receiptScope = "script-proposal";
+        const requestHash = createHash("sha256").update(JSON.stringify([episode.id, { ...parsed.data, operationId: undefined }])).digest("hex");
+        if (operationId) {
+            const existingHash = db.getOperationReceiptHash(operationId, receiptScope);
+            if (existingHash !== null && existingHash !== requestHash) {
+                return void res.status(409).json({ ok: false, error: "SCRIPT_PROPOSAL_ID_REUSED: 同一 operationId 不能复用不同的改编请求" });
+            }
+            const prior = db.getOperationReceipt(operationId, receiptScope, requestHash);
+            if (prior) return void res.json({ ok: true, episodeId: episode.id, ...prior, replayed: true });
+        }
         const folder = db.listCanvasFolders(episode.dramaId)[0];
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
         const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
@@ -450,10 +464,10 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
         const previousTail = previous ? String(previous.fullPlot).trim().split(String.fromCharCode(10)).filter(Boolean).slice(-1)[0] : "";
         // 改编真值只取本集覆盖章节的正文（影策 loadChapters(e.ChapterIDsJSON)），
         // 不回退整份 sourceScript：那会让每集拿到同一份全书，改编出跨集重复的剧情与镜头。
-        // 无章映射时留空，由分场脚本按本集梗概推进，不复制其它集的内容。
+        // 手工加集未绑定章节时用本集导入的原文合成一章；既无绑定也无原文才留空，不复制其它集的内容。
         let episodeSource = "";
         try {
-            const chapterTexts = db.listEpisodeChapters(episode.id)
+            const chapterTexts = db.listEpisodeSourceChapters(episode.id)
                 .map((chapter) => String(chapter?.body || "").trim())
                 .filter(Boolean);
             if (chapterTexts.length) episodeSource = chapterTexts.join("\n\n");
@@ -496,6 +510,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                     console.warn(`[script-proposal] 写入 hook/cliffhanger 失败（episode=${episode.id}）：`, beatsError instanceof Error ? beatsError.message : beatsError);
                 }
             }
+            if (operationId) db.putOperationReceipt(operationId, receiptScope, requestHash, result as Record<string, unknown>);
             res.json({ ok: true, episodeId: episode.id, ...result });
         } catch (error) {
             console.error(`[script-proposal] 生成失败 episode=${episode.id} detail=`, error instanceof Error ? error.stack || error.message : error);
@@ -510,6 +525,7 @@ const planningPatchSchema = z.object({
     outline: z.string().max(400000).optional(),
     topic: dramaTopicSchema.partial().optional(),
     outlineDetail: dramaOutlineDetailSchema.partial().optional(),
+    bible: dramaBibleSchema.partial().optional(),
     outlineModel: z.string().trim().max(200).optional(),
     episodeMode: z.enum(["auto", "chapter"]).optional(),
     modelEpisodeGroups: z.array(modelEpisodeGroupSchema).optional(),

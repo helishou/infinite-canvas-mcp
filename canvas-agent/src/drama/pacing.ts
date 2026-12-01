@@ -601,11 +601,10 @@ export function SegmentShotsForVideo(scenes: string[], durations: number[], limi
                 run.End - run.Start < MinSegmentShots ||
                 prev.End - prev.Start < MinSegmentShots ||
                 span(run.Start, run.End) < limits.MinMs;
-            // 本地调整（偏离影策原版）：合并短段时使用编译器硬限 15s，而非规划上限 limits.MaxMs。
-            // 规划上限 10s 会把「7s 段 + 4s 单镜」这类组合挡在合并门外，合并后 11s 仍远低于硬限。
-            // 切段断开仍用 limits.MaxMs，这里只放宽合并判断；rebalance 仍按 limits.MaxMs 约束。
+            // 对齐影策 timing.go:171：合并短段同样受 limits.MaxMs 约束（不再放宽到编译器硬限）。
+            // 规划上限现在用模型真实档位（15s），合并后自然不超编译器 4–15s 硬限。
             const fits =
-                (limits.MaxMs <= 0 || span(prev.Start, run.End) <= Math.max(limits.MaxMs, MaxClipMs)) &&
+                (limits.MaxMs <= 0 || span(prev.Start, run.End) <= limits.MaxMs) &&
                 run.End - prev.Start <= MaxSegmentShots;
             if (short && fits) {
                 merged[last].End = run.End;

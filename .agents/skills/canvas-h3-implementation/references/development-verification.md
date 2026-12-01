@@ -28,6 +28,7 @@ H3 版本来源与 SDK 构建规则见[插件约定](../../../../plugins/canvas/
 - 核对端点、完整命令行、PID、创建时间及相关日志；LISTENING、lock 文件或同名进程不能单独证明正确版本。
 - 已授权的存储维护窗口可由现有 `backend.lock` 登记实际维护进程；持有者仍存活且命令行确属该数据目录的维护写入时，不因它不是 Backend 进程就删锁或自动拉起服务。维护结束后释放自己的登记并恢复原启动入口，不能按经过多久推断维护失效。
 - `dev:local` 会清理旧服务，不作探活；不启动第二套服务或按进程名/端口批量停止。
+- `scripts/dev-engine.mjs` 监听 `comfyui2api/src` 与 `comfyui2api/web/src`：源码变化后等引擎任务表空闲再重建 dist 并重启子进程（debounce 500ms、空闲重试 2s，`--no-watch` / `COMFYUI2API_NO_WATCH` 关闭）。工作流图 JSON 即时生效，字段配置仍须走 `PUT /api/workflows/{name}/config`；改脚本自身需重启 dev 栈。
 - 已授权重载只操作未加载变更的相关服务；已有 watch 更新不要再重启。Vite 与 ComfyUI 不因 Backend 变更一起重启。
 - 默认 MCP 使用常驻 Backend `/mcp`。Backend 重载使内存 session 失效，客户端重新初始化；先分清实际聊天客户端与 gateway。
 - 旧 schema、旧 bundle、旧进程和业务异常是四类问题，分别取证。修改文件 mtime 强制重载也属于服务动作，不能作为绕过授权的技巧。

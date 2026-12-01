@@ -14,6 +14,7 @@ import {
 } from "@/services/backend-api";
 import { cn } from "@/lib/utils";
 import type { StudioEpisode } from "./use-studio-data";
+import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioCastPanel, type AssetProduction, type CastSource, type CastKind, type AssetsFocus } from "./studio-cast-panel";
 import {
     buildAuditUsage, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_ISSUE_LABEL,
@@ -231,6 +232,10 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
             // 角色 → 环境 → 道具 → 素材：排序 filter 产生的新数组，不改派生层数据。
             .sort((a, b) => AUDIT_KINDS.indexOf(a.kind) - AUDIT_KINDS.indexOf(b.kind)),
     })).filter((seg) => seg.visibleAssets.length > 0 || (!seg.assets.length && kindFilter === "all" && !onlyPending && !q)) : [];
+    const visibleUnassigned = (usage?.unassignedAssets || []).filter((a) =>
+        (kindFilter === "all" || a.kind === kindFilter) &&
+        (!q || a.name.toLowerCase().includes(q) || a.assetId.toLowerCase().includes(q)) &&
+        (!onlyPending || Boolean(a.issue)));
     const resetFilters = () => { setQuery(""); setKindFilter("all"); setOnlyPending(false); };
     const selected = episodes.find((ep) => ep.id === auditEp);
 
@@ -363,6 +368,21 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                             </section>
                         ))}
 
+                        {visibleUnassigned.length ? (
+                            <section data-audit-unassigned-assets className="flex flex-col gap-4">
+                                <header className="flex flex-wrap items-center gap-3">
+                                    <MapPin className="size-4 shrink-0 text-muted-foreground" />
+                                    <div className="min-w-0 flex-1">
+                                        <h3 className="text-sm leading-tight text-foreground"><span className="font-semibold">{visibleUnassigned.length} 项资产未分配到镜头</span></h3>
+                                        <span className="block text-[11px] leading-relaxed text-muted-foreground">已建档并登记在本集资产计划中，但当前镜头还没有引用它们；状态按参考图真值显示。</span>
+                                    </div>
+                                </header>
+                                <div data-audit-assets className="grid grid-cols-[repeat(auto-fill,minmax(min(156px,100%),1fr))] gap-3">
+                                    {visibleUnassigned.map((a) => <AuditAssetRowView key={`unassigned:${a.assetId}`} asset={a} onOpenCast={onOpenCast} onPreview={setPreview} />)}
+                                </div>
+                            </section>
+                        ) : null}
+
                         {usage.unassignedShots.length ? (
                             <section data-audit-unassigned className="flex flex-col gap-4">
                                 <header className="flex flex-wrap items-center gap-3">
@@ -376,13 +396,13 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                             </section>
                         ) : null}
 
-                        {!shown.length && !usage.unassignedShots.length ? (
+                        {!shown.length && !visibleUnassigned.length && !usage.unassignedShots.length ? (
                             usage.segments.length ? (
                                 <AuditStateView
                                     icon={Search}
                                     title={q ? `没有找到与“${query.trim()}”匹配的资产` : "没有符合筛选的资产"}
-                                    description="试试更换关键词，或清除当前筛选条件后重新查看。"
-                                    action={stateAction(q ? `清除筛选（${query.trim()}）` : "清除筛选", resetFilters)}
+                                    description="换一个关键词，或清除筛选后查看全部。"
+                                    action={stateAction("清除筛选", resetFilters)}
                                 />
                             ) : (
                                 <AuditStateView icon={ClipboardList} title="本集还没有分镜资产配置" description="剧本与分镜生成后，这里会显示每一段的角色、环境、道具和参考素材。" />
@@ -532,15 +552,17 @@ function AssetVersionCompare({ versions, loading = false, onAdopted }: { version
     );
 }
 
-export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episodes, loading, onOpenCanvas, onOpenSharedCanvas, onChanged, productionOf, onExtractAssets, initialSub, initialKind, voiceProfiles, onOpenSegment, onOpenCast, focusAsset }: {
+export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episodes, loading, onOpenCanvas, onOpenSharedCanvas, onChanged, productionOf, onExtractAssets, initialSub, initialKind, voiceProfiles, onOpenSegment, onOpenCast, focusAsset, onAutoResume }: {
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
     artStyle: string;
     episodes: StudioEpisode[];
     loading: boolean;
-    onOpenCanvas: () => void;
+    onOpenCanvas: (target?: StudioCanvasTarget) => void;
     /** 共享条目换参考图：打开共享资产画布（canvasHost.openCanvas({projectId: sharedAssetCanvasId})）。 */
     onOpenSharedCanvas?: () => void;
+    /** 影策 requestDramaWork：重做参考图是产出类动作，暂停时先恢复流水线。 */
+    onAutoResume?: () => Promise<void>;
     onChanged: () => void;
     /** 制作设置音色库，透传给角色声音选择（真实绑定 character.voice）。 */
     voiceProfiles?: Array<{ id: string; name: string; description: string; sampleRef: string }>;
@@ -804,20 +826,23 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
         finally { setExtracting(false); }
     };
 
-    const tabs: Array<{ key: SubView; label: string; icon: React.ReactNode }> = [
-        { key: "library", label: "资产库", icon: <Package className="size-3.5" /> },
-        { key: "audit", label: "按集核查", icon: <ClipboardList className="size-3.5" /> },
-        { key: "versions", label: "版本记录与对比", icon: <History className="size-3.5" /> },
+    // 影策实测：子 tab 纯文字、28px 高、8px 圆角、13px/500、12px 左右内边距、8px 间距。
+    const tabs: Array<{ key: SubView; label: string }> = [
+        { key: "library", label: "资产库" },
+        { key: "audit", label: "按集核查" },
+        { key: "versions", label: "版本记录与对比" },
     ];
 
     return (
         <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center gap-2 border-b border-border px-6 py-2.5">
+            <div className="flex items-center gap-2 border-b border-border px-5 py-3.5">
                 {tabs.map((tab) => (
                     <button key={tab.key} type="button" onClick={() => setSub(tab.key)}
-                        className={cn("flex h-8 items-center gap-1.5 rounded-md px-3 text-xs transition",
-                            sub === tab.key ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-muted/60")}>
-                        {tab.icon}{tab.label}
+                        className={cn("flex h-7 items-center gap-2 rounded-lg px-3 text-[13px] font-medium leading-5 transition",
+                            sub === tab.key ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-muted/60")}
+                        // 影策子 tab 实测 13px/21px、8px 圆角；全局 button 重置会压掉工具类，这里内联固定。
+                        style={{ fontSize: 13, lineHeight: "21px", borderRadius: 8 }}>
+                        {tab.label}
                     </button>
                 ))}
                 {onExtractAssets ? (
@@ -845,12 +870,12 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                 {/* 影策同名入口「在画布中精修」是 34px 高、8px 圆角、0 12px 内距、13px 字的按钮；本行原来是无内距的
                     纯文本链接（101×22，看着点不到），这里只对齐高度/内距/圆角/字号，保留本页 muted 文字色与 hover 底色。
                     字号走 inline：未分层的 button 前置重置（shadcn preflight）压过 Tailwind 的 text-[13px]。 */}
-                <button type="button" onClick={onOpenCanvas} data-studio-open-canvas style={{ fontSize: 13 }}
+                <button type="button" onClick={() => onOpenCanvas(sharedAssetCanvasId ? { projectId: sharedAssetCanvasId } : undefined)} data-studio-open-canvas style={{ fontSize: 13 }}
                     className={cn("flex h-[34px] shrink-0 cursor-pointer items-center rounded-[8px] px-3 font-medium text-muted-foreground transition hover:bg-muted/60 hover:text-foreground", onExtractAssets ? "" : "ml-auto")}>在画布中精修 →</button>
             </div>
 
             {sub === "library" ? (
-                <StudioCastPanel dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={castSources} artStyle={artStyle} loading={loading} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onChanged={onChanged} voiceProfiles={voiceProfiles} initialKind={initialKind} focusAsset={focusAsset} />
+                <StudioCastPanel dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={castSources} artStyle={artStyle} loading={loading} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} initialKind={initialKind} focusAsset={focusAsset} />
             ) : sub === "audit" ? (
                 <EpisodeAuditView
                     episodes={episodes}

@@ -78,3 +78,20 @@ test("启动恢复：真正在跑的子任务（running）不得被误收敛", a
     await (f.runner() as any).reconcileOrphanedRunning(f.stores.tasks.get(parent.id));
     assert.equal(f.stores.tasks.get(parent.id)!.status, "running", "活跃子任务不能被收敛");
 });
+
+test("运行期巡检：子任务在启动收敛之后才超时失败，父任务仍被收敛", async (t) => {
+    const f = fixture(t);
+    const { parent } = seedOrphan(f.stores, "running", "");
+    // 启动时子任务还 running → 收敛跳过；随后 waitVideo 超时，子任务转 failed。
+    const runner = f.runner() as any;
+    runner.reconcileOrphanedRunning(f.stores.tasks.get(parent.id));
+    assert.equal(f.stores.tasks.get(parent.id)!.status, "running", "子任务仍在跑时不收敛");
+    f.stores.tasks.update("orphan-child", { status: "failed", error: "等待视频任务超时" });
+
+    const stop = runner.startOrphanSweep(20);
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    stop();
+    assert.equal(f.stores.tasks.get(parent.id)!.status, "failed", "运行期巡检收敛僵尸父任务");
+    const seg = (f.stores.projects.get("p")!.nodes[0] as any).metadata.segments[0];
+    assert.notEqual(seg.status, "loading", "段不再永久卡生成中");
+});

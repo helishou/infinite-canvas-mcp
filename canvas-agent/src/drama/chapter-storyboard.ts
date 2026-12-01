@@ -276,6 +276,111 @@ export function buildShotCamera(input: { camera?: string; visual?: string; frami
 }
 
 /**
+ * 场景级写镜预演：复用 planChapterStoryboard 与 toSceneStoryboardOps，
+ * 返回可直接提交的 ops 与供人核对的 preview；纯函数，不写库、不分配 ID 以外的东西。
+ * MCP 的 production_write_storyboard 与制作台改编共用这一条路径，避免两套装箱/诊断逻辑漂移。
+ */
+export function planStoryboardWriteOps(input: {
+    chapterId: string;
+    scene: Parameters<typeof planSceneSegments>[1];
+    fps?: number;
+    timelineId?: string;
+    clipSeconds?: number;
+    pacing?: ChapterStoryboardInput["pacing"];
+    dialogueMode?: ChapterStoryboardInput["dialogueMode"];
+    executionMode?: ChapterStoryboardInput["executionMode"];
+    /** 剧本场次稳定 ID；省略时按 environmentId 兜底，与 toSceneStoryboardOps 的既有行为一致。 */
+    sceneId?: string;
+    /**
+     * 该场次原有的 Clip ID 序列。已有场次必须保留原 Clip ID 集合
+     * （后端 SCENE_STORYBOARD_SEGMENTS），分段数不一致时直接报可读错误，不交给后端拒绝。
+     */
+    clipIds?: string[];
+    /** replace=只能换镜（保留原 Clip 集合）；rebuild=整场重建，可改分段数。 */
+    opType?: "replace_director_scene_storyboard" | "rebuild_director_scene_storyboard";
+    /** 没有现成 Clip ID 时的目标段数；与 clipIds 二选一，优先 clipIds.length。 */
+    clipCount?: number;
+}) {
+    const plan = planChapterStoryboard({
+        chapterId: input.chapterId,
+        scenes: [input.scene],
+        fps: input.fps,
+        timelineId: input.timelineId,
+        clipSeconds: input.clipSeconds ?? DEFAULT_CLIP_SECONDS,
+        pacing: input.pacing,
+        dialogueMode: input.dialogueMode,
+        executionMode: input.executionMode,
+    });
+    const environmentId = String(input.scene.environmentId || "").trim();
+    // 分段对齐：pacing 会把 5s hint 拉长到 7s 左右，贪心装箱就会切出比目标更多的段。
+    // 有目标段数时先按「每段均分镜数」收窄单镜时长，再重新装箱，让段数正好等于目标。
+    const target = input.clipIds?.length ?? input.clipCount;
+    if (target && plan.shots.length >= target) {
+        const fps = Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS));
+        const maxFrames = Math.round((input.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps);
+        const per = Math.ceil(plan.shots.length / target);
+        const each = Math.floor(maxFrames / per);
+        if (each >= Math.round(0.5 * fps)) {
+            let changed = false;
+            for (const shot of plan.shots) {
+                if (shot.duration_frames > each) {
+                    shot.duration_frames = each;
+                    shot.duration_seconds = Number((each / fps).toFixed(3));
+                    changed = true;
+                }
+            }
+            if (changed) {
+                // 按目标段数等分镜数（前 remainder 段各多一镜），比贪心更不容易多切一段。
+                const base = Math.floor(plan.shots.length / target);
+                const remainder = plan.shots.length % target;
+                const groups: PlannedShot[][] = [];
+                let cursor = 0;
+                for (let index = 0; index < target; index += 1) {
+                    const size = base + (index < remainder ? 1 : 0);
+                    groups.push(plan.shots.slice(cursor, cursor + size));
+                    cursor += size;
+                }
+                if (groups.every(group => group.length > 0)) {
+                    const mode = plan.segments[0]?.mode ?? "Ref2VA";
+                    plan.segments = groups.map((group, index) => ({
+                        id: plan.segments[index]?.id ?? stableId("clip", input.chapterId, environmentId, group.map(shot => shot.id).join(",")),
+                        shot_ids: group.map(shot => shot.id),
+                        mode,
+                    }));
+                    plan.diagnostics.push(`已按 ${target} 段目标把单镜时长收窄到 ${(each / fps).toFixed(1)}s 并等分装箱`);
+                }
+            }
+        }
+    }
+    const planned = toSceneStoryboardOps(plan, new Map([[environmentId, input.sceneId || environmentId]]));
+    const ops = input.opType === "rebuild_director_scene_storyboard"
+        ? planned.map(op => ({ ...op, type: "rebuild_director_scene_storyboard" as const }))
+        : planned;
+    // 已有场次的分段集合必须沿用原 Clip ID；数量不一致时前端化报错，别让后端 400 把原因藏起来。
+    if (input.clipIds?.length) {
+        const segments = ops[0]?.segments ?? [];
+        if (segments.length !== input.clipIds.length) {
+            throw new Error(
+                `STORYBOARD_WRITE_CLIP_IDS_MISMATCH: 现有场次 ${input.clipIds.length} 个 Clip，本次分段 ${segments.length} 个；调整 clipSeconds 让分段数与现有 Clip 集合一致，或先整条删除该场 Clip 再写`,
+            );
+        }
+        segments.forEach((segment, index) => { segment.id = input.clipIds![index]; });
+    }
+    const totalSeconds = Number((plan.shots.reduce((sum, shot) => sum + shot.duration_frames, 0) / Math.max(1, Math.floor(input.fps ?? DEFAULT_FPS))).toFixed(3));
+    return {
+        ops,
+        preview: {
+            shots: plan.shots.length,
+            segments: plan.segments.length,
+            totalSeconds,
+            framings: plan.shots.map(shot => shot.camera?.framing),
+            durations: plan.shots.map(shot => shot.duration_seconds),
+        },
+        diagnostics: plan.diagnostics,
+    };
+}
+
+/**
  * 把章节草案排成可直接提交的 Shot / Clip 计划。
  * 结构性错误（没有场次、场次没有镜头、环境 ID 为空）抛 `CODE: message`，与制作台的报错风格一致。
  */
@@ -284,8 +389,9 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
     const clipFrames = Math.max(1, Math.round(Math.max(0.5, input.clipSeconds ?? DEFAULT_CLIP_SECONDS) * fps));
     const minFrames = Math.max(1, Math.round(Math.max(0.1, input.minShotSeconds ?? DEFAULT_MIN_SHOT_SECONDS) * fps));
     const timelineId = (input.timelineId || "main").trim() || "main";
-    // 编译器只认 T2VA/I2VA/FL2VA/L2VA/Ref2VA；无参考图的分镜走 T2VA。
-    const mode: SegmentExecutionMode = input.executionMode || "T2VA";
+    // 编译器只认 T2VA/I2VA/FL2VA/L2VA/Ref2VA；新版工作台段默认走 Ref2VA
+    // （带角色/场景/道具参考，避免无脑 T2VA 让参考图永远不进片）。显式传入时仍可覆盖。
+    const mode: SegmentExecutionMode = input.executionMode || "Ref2VA";
     const resolvedPacing = input.pacing || PacingRelaxed;
     const resolvedDialogueMode = input.dialogueMode || DialogueStandard;
     // 影策自定义对白：custom 档用四参数构造规则（经 Normalized 夹紧/补齐），其余档沿用预设。
@@ -306,7 +412,8 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
     for (const scene of scenes) {
         const environmentId = String(scene.environmentId || "").trim();
         if (!environmentId) throw new Error(`CHAPTER_STORYBOARD_ENVIRONMENT: 场次 ${scene.sceneKey || "(未命名)"} 缺少 environmentId`);
-        const beats = scene.beats.filter(beat => beat && String(beat.visual || "").trim());
+        // 影策分镜没有「画面描述」字段：画面正文写在 action；visual 兼容存量数据，两者有一即可。
+        const beats = scene.beats.filter(beat => beat && String(beat.visual || beat.action || "").trim());
         if (!beats.length) throw new Error(`CHAPTER_STORYBOARD_BEATS: 场次 ${scene.sceneKey || environmentId} 没有可用镜头`);
         // 场景切换断开用得到：优先场景名，其次场次键 / 环境 ID。
         const sceneLabel = String(scene.sceneName || scene.sceneKey || environmentId).trim() || environmentId;
@@ -347,20 +454,24 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
             }
             if (!Number.isFinite(hint) || hint <= 0) diagnostics.push(`镜头「${beat.title}」缺少有效时长，按节奏档位默认处理`);
             if (durationFrames > clipFrames) diagnostics.push(`镜头「${beat.title}」${durationFrames} 帧超过单段 ${clipFrames} 帧，将独占一段`);
+            // 影策分镜没有「画面描述」字段：画面正文就是 action。visual 只做存量兼容——
+            // 模型没给就不再编造，落空的 shot.visual 由下游（提示词/编译）回落到 action。
+            const visualText = String(beat.visual || "").trim();
+            const actionText = String(beat.action || "").trim();
             const shot: PlannedShot = {
-                id: stableId("shot", input.chapterId, scene.sceneKey || environmentId, beatIndex, beat.title, beat.visual),
+                id: stableId("shot", input.chapterId, scene.sceneKey || environmentId, beatIndex, beat.title, visualText || actionText),
                 scene_id: environmentId,
                 sceneEnvironmentId: String(beat.sceneId || "").trim() || undefined,
                 timeline_id: timelineId,
                 story_order: order + beatIndex,
                 title: beat.title || `镜头 ${beatIndex + 1}`,
-                visual: beat.visual.trim(),
+                visual: visualText,
                 camera: buildShotCamera({
                     camera: beat.camera,
-                    visual: beat.visual,
+                    visual: visualText || actionText,
                     shotSize: beat.shotSize,
                     // 创作依据优先用动作/原文（真实信息），没有才退回画面描述首句。
-                    rationale: String(beat.action || "").trim() || String(beat.sourceQuote || "").trim(),
+                    rationale: actionText || String(beat.sourceQuote || "").trim(),
                 }),
                 duration_frames: durationFrames,
                 duration_seconds: Number((durationFrames / fps).toFixed(3)),
@@ -378,9 +489,10 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
             else if (text && !speaker) diagnostics.push(`镜头「${beat.title}」有台词但没说话人，未写入对白`);
             // 分镜可拍性诊断：字段缺失不阻断（老数据仍能编译），但必须在 diagnostics 里看得见，
             // 否则又会回到「面板齐全、实际没内容」的假象。
-            const visualRun = Array.from(String(beat.visual || "")).length;
-            if (visualRun < 40) diagnostics.push(`镜头「${beat.title}」画面描述只有 ${visualRun} 字，写不出可拍的站位/动作/表情，建议补足 60 字以上`);
-            if (!String(beat.imagePrompt || "").trim()) diagnostics.push(`镜头「${beat.title}」缺少起幅画面（imagePrompt），首帧构图只能由 visual 猜测`);
+            const visualRun = Array.from(visualText || actionText).length;
+            if (visualRun < 40) diagnostics.push(`镜头「${beat.title}」画面/动作只有 ${visualRun} 字，写不出可拍的站位/动作/表情，建议补足 60 字以上`);
+            if (!String(beat.imagePrompt || "").trim()) diagnostics.push(`镜头「${beat.title}」缺少起幅画面（imagePrompt），首帧构图只能由动作猜测`);
+            // 影策 DramaShot 两栏分工：imagePrompt=起幅构图、videoPrompt=带时间码的镜内时序，都要求写。
             if (!String(beat.videoPrompt || "").trim()) diagnostics.push(`镜头「${beat.title}」缺少镜内运动描述（videoPrompt），模型只能自行安排动作时序`);
             if (!String(beat.shotSize || "").trim()) diagnostics.push(`镜头「${beat.title}」未给景别（shotSize），按文字推断，容易出现整集景别单调`);
             sceneShots.push(shot);
@@ -505,10 +617,10 @@ function planYingceSegments(
     fps: number,
     diagnostics: string[],
 ): PlannedSegment[] {
-    // 规划上限收到 10 秒：编译器硬限是 15 秒，但 auto/range 的合并逻辑（MinSegmentShots=3、
-    // 尾段 rebalance）会把段撑到上限之外。实测用 15 会偶发 17 秒段被编译拒，10 秒则三集
-    // 都能做到零单镜段、零超长段。这里只是规划值，不改动编译器的 4–15 秒硬约束。
-    const model: DurationOptions = { Values: [], Min: 4, Max: 10, Step: 1 };
+    // 对齐影策 SegmentLimits：用视频模型的真实单次时长档位（编译器硬限 4–15s，取 15）。
+    // 影策 SegmentShotsForVideo 的断开/合并/rebalance 都受 limits.MaxMs 约束，保证段不超上限，
+    // 因此不需要人为压低规划上限；之前压到 10s 会让段切得比影策更碎。
+    const model: DurationOptions = { Values: [], Min: 4, Max: 15, Step: 1 };
     const positive = (value: number | undefined, fallback: number) =>
         Number.isFinite(value) && (value ?? 0) > 0 ? Number(value) : fallback;
     const fixedSeconds = positive(input.segmentSeconds, positive(input.clipSeconds, DEFAULT_CLIP_SECONDS));
@@ -604,7 +716,23 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
             })),
             segments: plan.segments
                 .filter(segment => segment.shot_ids.some(id => shotIds.has(id)))
-                .map(segment => ({ id: segment.id, shot_ids: segment.shot_ids, mode: segment.mode })),
+                .map(segment => {
+                    // 段时长 = 段内镜头帧数之和 ÷ fps（秒）。h3-run 用 segment.duration 决定生成秒数；
+                    // 缺这个字段会落到兜底 5 秒，导致所有段一律 5 秒。
+                    // fps 不在 plan 字段里，用 totalFrames/totalSeconds 反推（两者都在 plan 上），取不到按 24 兜底。
+                    const inferredFps = Number(plan.totalSeconds) > 0
+                        ? Number(plan.totalFrames) / Number(plan.totalSeconds) : 24;
+                    const fps = Number.isFinite(inferredFps) && inferredFps > 0 ? inferredFps : 24;
+                    const frames = plan.shots
+                        .filter(shot => segment.shot_ids.includes(shot.id))
+                        .reduce((sum, shot) => sum + Number(shot.duration_frames || 0), 0);
+                    return {
+                        id: segment.id,
+                        shot_ids: segment.shot_ids,
+                        mode: segment.mode,
+                        ...(frames > 0 ? { duration: Number((frames / fps).toFixed(3)) } : {}),
+                    };
+                }),
             // 后端要求 shotInputs 精确覆盖本场每个镜头（键集合 === 镜头 ID 集合），空对象会被拒。
             // assetIds 只放在 shotInputs（合法位置），绝不塞进 shot；无道具留空数组。
             shotInputs: Object.fromEntries(shots.map(shot => [shot.id, {

@@ -31,6 +31,7 @@ import {
     fetchProductionReadiness,
     prepareProductionTargets,
     publishEpisodeProduction,
+    request,
     startCanvasGeneration,
     syncEpisodeProductionClips,
     updateBackendDramaEpisode,
@@ -144,10 +145,30 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
         setStatus(`${t("drama.adapt.storyboard.generating")} · ${modelLabel}`);
         try {
             const prompt = buildChapterDemandPrompt({ chapterTitle: episode.title, chapterBody: body, environments: envOptions });
+            // 注入本项目 Acheng Director 的分镜方法文件：面板链路此前只靠硬编码规则。
+            // 不读空壳入口 SKILL.md（只有路由和回包协议），改读含具体方法的 references 文件。
+            // 读不到技能不阻断生成，只去掉方法约束（保留原有兜底行为）。
+            let skillBlock = "";
+            try {
+                const methodFiles = [
+                    "121-user-shot-preferences.md",
+                    "20-storyboard-compiler.md",
+                    "22-movie-storyboard-shot-cutting.md",
+                ];
+                const parts: string[] = [];
+                for (const file of methodFiles) {
+                    const res = await request<{ ok: boolean; content?: string }>("GET", "/api/acheng-skills/file?path=" + encodeURIComponent(`.agents/skills/acheng-director/references/${file}`));
+                    const content = String(res?.content || "").trim();
+                    if (res?.ok && content) parts.push(`<skill name="acheng-director/${file}">\n${content}\n</skill>`);
+                }
+                if (parts.length) {
+                    skillBlock = `\n\n【本轮基于 Acheng Director 分镜方法（多切镜偏好、分镜编译、剪辑法），按其镜头设计、机位、跨镜动作桥接与连续性拆解；技能讲的是方法，最终输出结构一律以本提示词给定的 JSON schema 为准，不要改用技能里的 shots / segments 字段名】\n${parts.join("\n\n")}`;
+                }
+            } catch { /* 技能不可读时按原规则生成，不阻断 */ }
             const started = await startCanvasGeneration({
                 mode: "text",
                 model,
-                prompt: [prompt.system, "", prompt.user].join("\n"),
+                prompt: [prompt.system, skillBlock, prompt.user].filter(Boolean).join("\n"),
                 count: 1,
             });
             const task = await waitTask(started.taskId, value => setStatus(`${t("drama.adapt.storyboard.generating")} · ${value}`));

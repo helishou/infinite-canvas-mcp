@@ -23,6 +23,8 @@ export type CanvasCommandContext = {
 export type CanvasCommit = {
     deletedAssetIds?: string[];
     productionUpdates?: Array<{ entityId: string; revision: number; reason?: "shared_asset_sync" }>;
+    /** 主画布写已提交，但 COMMIT 后的共享派生同步失败：接口必须显式暴露，不能吞掉。 */
+    derivedSyncError?: string;
     projectId: string;
     operationId: string;
     baseRevision: number;

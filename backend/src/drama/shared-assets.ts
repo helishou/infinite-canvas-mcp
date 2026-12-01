@@ -201,7 +201,12 @@ export function validateSharedAssetSourceIdentity(db: BackendDatabase, projectId
     }
     const sourceNode = (db.getCanvasProject(source.sourceProjectId)?.nodes as Record<string, any>[] || []).find(item => item.id === source.sourceNodeId);
     if (!sourceNode) throw new Error(`共享素材「${name}」的当前共享来源节点不存在`);
-    if (!["character", "scene", "prop"].includes(String(sourceNode.type || ""))) throw new Error(`共享素材「${name}」当前来源节点类型不支持`);
+    const type = String(sourceNode.type || ""), md = (sourceNode.metadata || {}) as Record<string, unknown>;
+    // 共享画布上部分角色图是「生成配置」节点（type=config），但 productionAssetId + 归档 storageKey
+    // 就是该资产的真实共享来源；只认 character/scene/prop 会让这些资产在重拆镜写稿时被整批拒绝。
+    const configSource = type === "config" && String(md.productionAssetId || "") === String(source.assetId || "")
+        && String(md.storageKey || "").startsWith("image:");
+    if (!["character", "scene", "prop"].includes(type) && !configSource) throw new Error(`共享素材「${name}」当前来源节点类型不支持`);
     return sourceNode;
 }
 

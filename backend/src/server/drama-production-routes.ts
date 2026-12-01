@@ -13,6 +13,8 @@ import { ProductionValidationError } from "@basketikun/canvas-agent/drama/produc
 import { productionCompileSchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionReadSchema, projectProductionRead, projectProductionVersion, validateProductionSourceFields } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { withSegmentState, type SegmentStateRuntime } from "../drama/segment-state.js";
+import { deriveSegmentReferenceBindings } from "../drama/segment-reference-bindings.js";
+import { entityStorageMap } from "../drama/reference-storage.js";
 import { storedJsonText } from "../json-storage.js";
 import { findReprocessableVideo, VideoReprocessFailure, type VideoReprocessDeps } from "../drama/video-reprocess.js";
 import { ProductionCompilationService } from "../drama/compilation.js";
@@ -27,6 +29,20 @@ import { createLogger } from "../logger.js";
 
 const sceneCoordinators = new Map<string, SceneWorkCoordinator>();
 const logger = createLogger("drama-production-routes");
+
+/**
+ * 生成回执（clipRefreshes）是否随本次制作读取返回。
+ *
+ * 该字段实测 91,832 字符（整包 ~100 KB），且只描述「哪些 Clip 的编译刷新还没结束」——与读摘要、
+ * 读某一段源稿、读某个产物都无关。因此：
+ * - 网页工作台走 `view=full`（调用不带 view，路由缺省 full），默认返回，行为不变；
+ * - 摘要与定向读（summary / source / artifact / workbench / numbering）默认不返回；
+ * - 显式 includeRefreshes 始终优先：只有 "false" 表示关闭，其余值沿用旧语义视为开启。
+ */
+export function includeClipRefreshesByDefault(view: unknown, requested: unknown): boolean {
+    if (requested !== undefined && requested !== null) return String(requested) !== "false";
+    return String(view ?? "full") === "full";
+}
 
 function batchReceipt(batch: ReturnType<EpisodeProductionService["getBatch"]>) {
     if (!batch?.executionSnapshot) return batch;
@@ -131,6 +147,19 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             const clipStates: Record<string, ClipStateTruth> = {};
             // 下游 segment-state 同时读 bindingsBySegment（references 真值源）；与 clipStates.referenceBindings 同源同值。
             const bindingsBySegment: Record<string, BindingTruth[]> = {};
+            // 共享画布 canonical 图优先于画布段里可能过期的 storageKey；提交路径同样以它为真值。
+            const storageOverride = new Map<string, string>();
+            try {
+                const draft = (service.get(episodeId).draft?.director || {}) as Record<string, any>;
+                const nodes = [...(Array.isArray(project.nodes) ? project.nodes : [])] as Array<Record<string, any>>;
+                const dramaId = String(service.episodeInfo(episodeId)?.dramaId || "");
+                const sharedCanvasId = backend.listCanvasFolders().find(folder => folder.id === dramaId)?.sharedAssetCanvasId;
+                if (sharedCanvasId && sharedCanvasId !== canvasId) {
+                    const sharedNodes = backend.getCanvasProject(sharedCanvasId)?.nodes;
+                    if (Array.isArray(sharedNodes)) nodes.push(...sharedNodes as Array<Record<string, any>>);
+                }
+                for (const [assetId, key] of entityStorageMap(nodes, draft.source || {})) storageOverride.set(assetId, key);
+            } catch { /* 共享节点读不到时沿用画布段绑定，不阻断其它真值 */ }
             // segment_id（Clip id）与 targetId 都可能出现在 tasks/generation_logs 上，两者都登记。
             const clipKeys = new Map<string, string>();
             for (const segment of segments) {
@@ -142,7 +171,13 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 const bindings = collectBindings(segment);
                 const state = collectClipState(segment, bindings);
                 if (Object.keys(state).length) clipStates[targetId] = state;
-                if (bindings) bindingsBySegment[targetId] = bindings;
+                if (bindings) {
+                    const overridden = bindings.map((binding) => {
+                        const key = storageOverride.get(String(binding.assetId || ""));
+                        return key ? { ...binding, storageKey: key } : binding;
+                    });
+                    bindingsBySegment[targetId] = overridden;
+                }
                 if (clipId) clipKeys.set(clipId, targetId);
                 clipKeys.set(targetId, targetId);
             }
@@ -173,6 +208,33 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             } catch {
                 // waitReason 只是诊断信息：读不到（旧库无列/损坏 BLOB）不影响其它真值。
             }
+            // 读时占位：拆镜刚完成、画布段还没有 referenceBindings 时，从制作稿的结构化镜头引用
+            // 派生「参考图N」条目（含未归档图的灰态），让段卡一拆完就挂图，与影策 request.references 同语义。
+            // storageOverride 取画布实体节点的真图，director.assets 缓存被 compile/apply 清空也不影响。
+            try {
+                const draft = (service.get(episodeId).draft?.director || {}) as Record<string, any>;
+                const source = (draft.source || {}) as Record<string, any>;
+                const director = draft;
+                // storageOverride 已在循环前按共享+分集节点算好，这里只用它派生无绑定段的占位。
+                const segRows = Array.isArray(source.segments) ? source.segments as Array<Record<string, any>> : [];
+                const shotRows = Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [];
+                for (const seg of segRows) {
+                    // 源段 id 就是画布 H3 段 productionClipProjection.targetId 的指向；源段自身没有 projection 字段。
+                    const targetId = String(seg?.id || "");
+                    if (!targetId || (bindingsBySegment[targetId] || []).length) continue;
+                    const shotIds = (Array.isArray(seg?.shot_ids) ? seg.shot_ids : []).map(String);
+                    const derived = deriveSegmentReferenceBindings(source, director, String(seg.id || targetId), shotIds, shotRows, storageOverride, true);
+                    const bindings = derived.bindings.map((binding: Record<string, any>) => ({
+                        storageKey: String(binding.storageKey || "") || undefined,
+                        label: String(binding.label || ""),
+                        ordinal: typeof binding.order === "number" ? binding.order + 1 : undefined,
+                        assetId: String(binding.assetId || "") || undefined,
+                    }));
+                    if (bindings.length) bindingsBySegment[targetId] = bindings;
+                }
+            } catch {
+                // 读时占位失败不影响其它段真值（旧库缺字段时保持无 chip）。
+            }
             if (Object.keys(clipStates).length) (runtime as any).clipStates = clipStates;
             if (Object.keys(bindingsBySegment).length) (runtime as any).bindingsBySegment = bindingsBySegment;
 
@@ -202,7 +264,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
     }
 }
 
-export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base = "/drama/episodes/:episodeId/production", events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">) {
+export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base = "/drama/episodes/:episodeId/production", events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">, reopenWork?: (episodeId: string) => void) {
     const compilations = new ProductionCompilationService(service, service.compilationRoot());
     compilations.recover(base);
     const refreshes = new ClipRefreshCoordinator(service, compilations, base);
@@ -415,6 +477,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                     aliases: z.array(z.string()).optional(),
                     storageKeys: z.array(z.string()),
                 })).min(1),
+                // 影策 matchByName / replaceExisting：严格保护的同名合并（同名不唯一/已关联来源拒绝）。
+                matchByName: z.boolean().optional(),
+                replaceExisting: z.boolean().optional(),
             }).parse(req.body);
             res.json(importWorkAssets(service.storageDatabase(), req.params.dramaId, input));
         } catch (error) { handle(res, error); }
@@ -431,8 +496,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const query = productionReadSchema.parse({ ...req.query, view: req.query.view || "full", targetIds: typeof req.query.targetIds === "string" ? req.query.targetIds.split(",") : req.query.targetIds,
                 sourceSections: typeof req.query.sourceSections === "string" && req.query.sourceSections ? req.query.sourceSections.split(",") : req.query.sourceSections });
             validateProductionSourceFields(query);
-            if (query.clipNumber !== undefined || query.shotNumber !== undefined || query.shotInClip !== undefined) {
-                if (query.targetIds?.length) throw new Error("TARGET_SELECTOR_CONFLICT: 稳定 ID 与展示编号只能选一种定位方式");
+            if (query.targetName !== undefined || query.clipNumber !== undefined || query.shotNumber !== undefined || query.shotInClip !== undefined) {
+                if (query.targetIds?.length) throw new Error("TARGET_SELECTOR_CONFLICT: 稳定 ID、名称与展示编号只能选一种定位方式");
+                if (query.targetName !== undefined && !["subject_workbench", "shot_workbench", "clip_workbench"].includes(query.view)) throw new Error("TARGET_NAME_VIEW: 名称定位仅用于 subject/shot/clip_workbench");
                 const current = service.getForRead(req.params.episodeId);
                 query.targetIds = [resolveProductionTarget(current[query.snapshot]?.director?.source || {}, query.view, query)];
             }
@@ -458,8 +524,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const selected = projectProductionRead(query.view === "full" ? production : { ...production, ...owner }, query,
                 value => crypto.createHash("sha256").update(value).digest("hex"), undefined, staleReason);
             if (!query.fields) {
-                const activeClipRefreshes = service.clipRefreshStore(req.params.episodeId).currentBySegment()
-                    .filter(job => job.status !== "succeeded").map(clipRefreshReceipt);
+                // 生成回执列表单条可达数百字节、整包实测可到 ~90 KB，且与「读某一段源稿/某个产物」无关。
+                const includeRefreshes = includeClipRefreshesByDefault(query.view, (req.query as any).includeRefreshes);
+                const activeClipRefreshes = includeRefreshes ? service.clipRefreshStore(req.params.episodeId).currentBySegment()
+                    .filter(job => job.status !== "succeeded").map(clipRefreshReceipt) : [];
                 if (activeClipRefreshes.length && selected && typeof selected === "object") (selected as any).clipRefreshes = activeClipRefreshes;
                 if (!(selected as any).unchanged && query.targetIds?.length && !query.sourceSections?.length && !["summary", "clip_workbench", "shot_workbench", "subject_workbench"].includes(query.view) && !query.chunkBytes) { (selected as any).targetStatus = service.targetOccupancy(req.params.episodeId, query.targetIds); (selected as any).canvasInputs = service.canvasEditorialState(req.params.episodeId, query.targetIds); }
             }
@@ -470,6 +538,28 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     // 真预检：对齐影策 POST /dramas/:id/episodes/:episodeId/jianying-draft/preview。
     // 只读制作稿 + 画布 Clip + media_files + 首字节；不生成 ZIP、不写用户本机路径。
+    // 资产库 → 共享画布：把制作稿的资产名称/描述/造型提示词推到共享节点（图片媒体由 adopt 负责）。
+    router.post<Record<string, string>>(`${base}/shared-asset-metadata/sync`, (req, res) => {
+        try { res.json({ ok: true, result: service.pushSharedAssetMetadata(req.params.episodeId) }); }
+        catch (error) { handle(res, error); }
+    });
+    // 自动补绑（只补缺）：把源稿已有、画布尚未绑定的参考图写到 Clip 上，不覆盖用户已选。
+    router.post<Record<string, string>>(`${base}/auto-bind-references`, (req, res) => {
+        try {
+            const input = z.object({ targetIds: z.array(z.string().max(200)).optional() }).parse(req.body ?? {});
+            res.json({ ok: true, result: service.autoBindClipReferences(req.params.episodeId, input.targetIds || []) });
+        } catch (error) { handle(res, error); }
+    });
+    // 制作台侧检验（只读）：替代 draft→canvas 的参考绑定同步，只报差异不改画布。
+    router.get<Record<string, string>>(`${base}/reference-audit`, (req, res) => {
+        try {
+            const query = z.object({
+                targetIds: z.preprocess(value => typeof value === "string" ? value.split(",").filter(Boolean) : value,
+                    z.array(z.string().max(200)).optional()),
+            }).parse(req.query ?? {});
+            res.json({ ok: true, audit: service.referenceAudit(req.params.episodeId, query.targetIds || []) });
+        } catch (error) { handle(res, error); }
+    });
     router.post<Record<string, string>>(`${base}/jianying/preflight`, (req, res) => {
         try {
             const input = z.object({ draftRoot: z.string().max(4096).optional(), captions: z.boolean().optional() })
@@ -591,7 +681,8 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     // 逐clip成片真值链：当前画布实时段结果（可与版本记录做诚实对比）；版本记录来自 clip_video_versions。
     router.get<Record<string, string>>(`${base}/clip-videos/current`, (req, res) => {
-        try { res.json({ ok: true, clipVideos: service.currentClipVideos(req.params.episodeId) }); } catch (error) { handle(res, error); }
+        try { res.json({ ok: true, clipVideos: service.currentClipVideos(req.params.episodeId), promptReady: service.canvasPromptReady(req.params.episodeId) }); }
+        catch (error) { handle(res, error); }
     });
     router.get<Record<string, string>>(`${base}/clip-videos/:version`, (req, res) => {
         try { res.json({ ok: true, clipVideos: service.clipVideosAtVersion(req.params.episodeId, Number(req.params.version)) }); } catch (error) { handle(res, error); }
@@ -626,6 +717,8 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         try {
             const serviceStartedAt = performance.now();
             let production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
+            // 影策 reopenDrama：制作稿编辑把 completed 的制作交回调度；paused 保持暂停。
+            reopenWork?.(req.params.episodeId);
             // A Clip repartition changes the formal canvas layout as well as the
             // source. Materialize the affected Segment nodes before returning so a
             // newly added Segment never remains without its H3 Clip node.
@@ -712,7 +805,8 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             if (!runner) throw new Error("Clip 同步执行器不可用");
             const version = service.get(req.params.episodeId).publishedVersion;
             const allowBlocked = Boolean((req.body as Record<string, unknown> | undefined)?.allowBlocked);
-            const production = await runner.syncClips(req.params.episodeId, version, undefined, undefined, allowBlocked);
+            const allowEmptySegment = Boolean((req.body as Record<string, unknown> | undefined)?.allowEmptySegment);
+            const production = await runner.syncClips(req.params.episodeId, version, undefined, undefined, allowBlocked, allowEmptySegment);
             res.json({ ok: true, production });
         } catch (error) { handle(res, error); }
     });

@@ -6,7 +6,7 @@
 
 用户要求沿用默认参数时，H3 Clip 采用 h3ParameterPolicy=defaults，仅按制作稿指定画幅、时长、模式和连续性边界；模型、VAE、LoRA、采样、分辨率与放大消费 Backend 保存默认值。用户明确调整生成参数时采用 overrides。新节点须加载保存默认值；同步正文和参考不覆盖已有用户配置。每次新运行冻结默认快照，途中修改默认值不改变原批次。
 
-用户确认的视觉风格保存到正式 `segments[].styleTemplateId`，使用登记模板 ID 或 null；不要把模板正文搬进源稿。画布与正式稿冲突时，读取精确 nodeId/segmentId、风格和 canvas revision，经 `adopt_director_clip_style` 明确采用用户修改，再按目标 scope 编译、检查 referenceSync 并预览发布；不能自动覆盖其他人工编辑。编辑、准备和发布工具读取短回执；源对象用 sourceSection/targetIds，连续性条目用 `ledger.facts/events/requirements/coverage` 定向读取，不搬运整稿来修改单条。
+用户确认的视觉风格保存到正式 `segments[].styleTemplateId`，使用登记模板 ID 或 null；不要把模板正文搬进源稿。画布与正式稿冲突时，读取精确 nodeId/segmentId、风格和 canvas revision，经 `adopt_director_clip_style` 明确采用用户修改，并在同批 ops 登记受影响目标刷新，由 Backend 按目标 scope 编译、应用并检查 referenceSync；只有结构性调整或明确独立编译才手工 compile 并预览发布；不能自动覆盖其他人工编辑。编辑、准备和发布工具读取短回执；源对象用 sourceSection/targetIds，连续性条目用 `ledger.facts/events/requirements/coverage` 定向读取，不搬运整稿来修改单条。
 
 通过 h3_preview_run 或 canvas_validate_generation 核对生效值、来源、预计一采/二采尺寸、正式画幅和参考映射。使用与提交一致的范围与参数，提交携带 expectedPlanHash 和稳定 idempotencyKey；过期预检回读后重新准备，未知提交结果先恢复原幂等键。不擅自换模型、关闭 LoRA/放大、降规格或关闭确认开关来通过检查。
 

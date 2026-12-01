@@ -51,12 +51,42 @@ const rows = (value: unknown): Row[] => Array.isArray(value)
  * 幂等写回：相同 storageKey 重复调用只会更新同一个 selectedResult，不会堆图片。
  * 画布 update_node 用固定 operationId（含 storageKey），后端 receipt 天然去重。
  */
+/** 读取该集该资产卡的共享来源（只认 asset_plan/asset_cards 上的 sharedSource）。 */
+export function sharedSourceOfAsset(db: BackendDatabase, episodeId: string, assetId: string): { sourceProjectId: string; sourceNodeId: string } | null {
+    const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json?: unknown } | undefined;
+    if (!row) return null;
+    let draft: Row;
+    try { draft = decodeStoredJson<Row>(row.draft_json); } catch { return null; }
+    const source = draft?.director?.source as Row | undefined;
+    const rows = [...(Array.isArray(source?.asset_plan) ? source!.asset_plan as Row[] : []),
+        ...(Array.isArray(source?.asset_cards) ? source!.asset_cards as Row[] : [])];
+    const shared = rows
+        .filter(item => String(item.id || item.asset_id || "") === assetId)
+        .map(item => item.sharedSource)
+        .find(value => value && typeof value === "object") as Row | undefined;
+    const sourceProjectId = text(shared?.sourceProjectId), sourceNodeId = text(shared?.sourceNodeId);
+    return sourceProjectId && sourceNodeId ? { sourceProjectId, sourceNodeId } : null;
+}
+
 export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAssetImageInput): PipelineAssetImageResult {
     const episodeId = text(input.episodeId);
     const assetId = text(input.assetId);
     const nodeId = text(input.nodeId);
     const storageKey = text(input.storageKey);
     if (!episodeId || !assetId || !nodeId || !storageKey) throw new Error("PIPELINE_ASSET_IMAGE_INVALID: episodeId/assetId/nodeId/storageKey 必填");
+
+    // 已接共享来源的资产：图片权威在共享画布 canonical 节点，这里改成 adopt，
+    // 由派生同步回写各集 director.assets 与 H3 段；直接写分集引用节点会造出第二份真值。
+    const sharedSource = sharedSourceOfAsset(db, episodeId, assetId);
+    if (sharedSource) {
+        const adopted = adoptSharedAssetImage(db, {
+            projectId: sharedSource.sourceProjectId, nodeId: sharedSource.sourceNodeId,
+            storageKey, assetId, taskId: input.taskId, imageId: input.imageId,
+        });
+        const row = db.db.prepare("SELECT revision FROM episode_productions WHERE episode_id=?").get(episodeId) as { revision?: number } | undefined;
+        return { ok: true, episodeId, assetId, nodeId: sharedSource.sourceNodeId, storageKey, sha256: adopted.sha256,
+            revision: Number(row?.revision || 0), canvasRevision: adopted.canvasRevision };
+    }
 
     // 1) 核验真实媒体并算摘要（绝不写假 storageKey）。
     const media = db.getMediaFile(storageKey);
@@ -168,6 +198,8 @@ export type SharedAssetImageResult = {
     sha256: string;
     kind: string;
     canvasRevision: number;
+    /** 真正被同步到的消费分集制作稿（可为空：没有消费者或同步失败已抛错）。 */
+    productionUpdates?: Array<{ entityId: string; revision: number; reason?: "shared_asset_sync" }>;
 };
 
 /**
@@ -236,7 +268,29 @@ export function adoptSharedAssetImage(db: BackendDatabase, input: SharedAssetIma
         runtimeWrite: true,
         source: { kind: "system", clientId: "pipeline:shared-asset-adopt", label: "采用共享资产参考图并锁定" },
     });
-    return { ok: true, projectId, nodeId, storageKey, sha256, kind, canvasRevision: Number(applied.revision || 0) };
+    // 主画布写成功不代表消费分集已同步：COMMIT 后派生失败必须显性化，
+    // 让调用方重试同一 operationId（幂等）而不是误报"已传播到所有分集"。
+    if (applied.derivedSyncError) throw new Error(`SHARED_ASSET_PROPAGATION_FAILED: 共享源图已写入，但传播到消费分集失败（${applied.derivedSyncError}）；请重试采用`);
+    // 影策版本记录：采用/生成一张共享源图就留痕。asset_id 必须是资产库真身份（metadata.sharedAssetSource），
+    // 不是制作稿里的 productionAssetId，否则版本面板永远查不到。
+    try {
+        const dramaId = db.getDramaIdByCanvasId(projectId);
+        if (dramaId) {
+            const library = db.listSharedAssetRecordsForProject(projectId).find(item =>
+                String(((item.metadata as Record<string, any> | undefined)?.sharedAssetSource as Record<string, any> | undefined)?.sourceNodeId || "") === nodeId);
+            const libraryAssetId = library?.id || `shared-${crypto.createHash("sha256").update(`${dramaId}\0${nodeId}`).digest("hex").slice(0, 24)}`;
+            const versionId = `version-${crypto.createHash("sha256").update(`${projectId}\0${nodeId}\0${storageKey}\0${sha256}`).digest("hex").slice(0, 24)}`;
+            const snapshot = { title: String(node.title || input.assetId || nodeId), type: kind, width, height, bytes, mimeType,
+                metadata: { ...image, ...(kind === "character" ? { characterName: String(node.title || "") } : {}) } };
+            db.db.prepare(`INSERT OR IGNORE INTO drama_asset_versions
+                (id, drama_id, asset_id, source_project_id, source_node_id, source_version, storage_key, sha256, snapshot_json, evidence, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+                .run(versionId, dramaId, libraryAssetId, projectId, nodeId, 1, storageKey, sha256, JSON.stringify(snapshot), "", new Date().toISOString());
+        }
+    } catch {
+        // 版本记录是追溯信息，写失败不改变采用结果。
+    }
+    return { ok: true, projectId, nodeId, storageKey, sha256, kind, canvasRevision: Number(applied.revision || 0), productionUpdates: applied.productionUpdates || [] };
 }
 
 /** 从画布节点列表里为资产定位生产实体节点（production-entity-*）。 */

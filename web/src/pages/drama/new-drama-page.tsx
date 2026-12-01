@@ -57,6 +57,7 @@ import { SkillPickerField } from "@/pages/drama-studio/studio-skill-picker";
 import { createDramaProject, type DramaCreationSession } from "./create-drama-project";
 import { clearNewDramaDraft, readNewDramaDraft, newDramaDraftHasContent, writeNewDramaDraft, type NewDramaStyleMode } from "./new-drama-draft";
 import { TOPIC_DEFAULTS, TOPIC_OPTIONS, toggleThemes, toggleValue } from "./planning-topic-logic";
+import { DRAMA_STYLE_FORMS, DRAMA_STYLE_THEMES, composeDramaStyleId, findComposedDramaStyle, findComposedDramaStyleByPrompt, type DramaStyleFormId, type DramaStyleThemeId } from "@/lib/drama/style-composition";
 import type { DirectorReviewPolicy } from "@basketikun/canvas-agent/drama/production-contract";
 
 /**
@@ -72,6 +73,8 @@ import type { DirectorReviewPolicy } from "@basketikun/canvas-agent/drama/produc
  *   技能选择器就是设置页的 SkillPickerField；创建成功后写进该剧目设置，设置页读到的是同一份。
  *   影策的「分集规划」是只读行（跟默认模型 + 内置分集规则），这里同样只给思考等级；
  *   另有「大纲与剧本」行用 plan.outlineModel（大纲/剧本生成的模型，本地契约只有模型字段）。
+ * - 视觉风格：影策在新建页用风格库定稿，本地对应 lib/drama/style-composition 的 4 表现形式 ×
+ *   13 题材；两轴必选，组合 prompt 写进 topic.artStyle，后端注入所有出图提示词。
  * - 参考图：画风锚点（styleMode）→ 建画风母图节点；按资产类型的图片模型用 plan.imageModelsByKind
  *   （契约 5 类：character/scene/prop/keyframe/style，后端 productionImageModel 按类型取）；
  *   分辨率 1k/2k/4k、参考图方案、每段最多参考图来自设置页同一份设置。
@@ -120,6 +123,12 @@ const REVIEW_POLICY_MODES: Array<{ value: DirectorReviewPolicy["mode"]; titleKey
 ];
 const IMAGE_MODEL_KINDS = ["character", "scene", "prop", "keyframe", "style"] as const;
 
+/** 草稿里的画风字符串回填两轴选中态；自由输入的字符串不对应任何组合，回退为未选择。 */
+function styleAxesFromArtStyle(value: string): { form: DramaStyleFormId | ""; theme: DramaStyleThemeId | "" } {
+    const composed = findComposedDramaStyleByPrompt(value.trim());
+    return { form: composed?.composition.formId ?? "", theme: composed?.composition.themeId ?? "" };
+}
+
 /** 文字步骤行：与制作台「制作设置 · 文字步骤」一一对应（模型 + 思考等级 + 技能各一份真值）。 */
 const TEXT_STEPS: Array<{ key: Exclude<TextStepKey, "outline">; labelKey: string; hintKey: string }> = [
     { key: "plan", labelKey: "newDrama.page.textStep.plan", hintKey: "newDrama.page.textStepHint.plan" },
@@ -162,6 +171,9 @@ export default function NewDramaPage() {
     const [styleMode, setStyleMode] = useState<NewDramaStyleMode>("none");
     const [styleImageFile, setStyleImageFile] = useState<File>();
     const [stylePrompt, setStylePrompt] = useState("");
+    // 视觉风格两轴：新建时必填，组合 prompt 写进 plan.topic.artStyle（后端注入所有出图提示词）。
+    const [styleForm, setStyleForm] = useState<DramaStyleFormId | "">("");
+    const [styleTheme, setStyleTheme] = useState<DramaStyleThemeId | "">("");
     const [autoEpisodes, setAutoEpisodes] = useState(true);
     const [handoff, setHandoff] = useState(true);
     const [sourceFormat, setSourceFormat] = useState<SourceFormat>("novel");
@@ -183,6 +195,8 @@ export default function NewDramaPage() {
         setStyleMode("none");
         setStyleImageFile(undefined);
         setStylePrompt("");
+        setStyleForm("");
+        setStyleTheme("");
         setAutoEpisodes(true);
         setHandoff(true);
         setShowHero(true);
@@ -205,6 +219,9 @@ export default function NewDramaPage() {
                 setEpisodeSecondsDraft(String(resolveStudioSettings(restored.studio).episodeSeconds));
                 setStyleMode(restored.styleMode);
                 setStylePrompt(restored.stylePrompt);
+                const axes = styleAxesFromArtStyle(restored.plan.topic?.artStyle || "");
+                setStyleForm(axes.form);
+                setStyleTheme(axes.theme);
                 setAutoEpisodes(restored.autoEpisodes);
                 setHandoff(restored.handoff);
                 setShowHero(!String(restored.plan.sourceScript || "").trim());
@@ -287,6 +304,13 @@ export default function NewDramaPage() {
             const topic = current.topic;
             return { ...current, topic: { ...topic, ...(typeof patch === "function" ? patch(topic) : patch) } };
         });
+    /** 换任一轴都重新组合：只有两轴都选才写入 prompt，缺轴时清空，避免留下过期的画风。 */
+    const chooseStyleAxes = (form: DramaStyleFormId | "", theme: DramaStyleThemeId | "") => {
+        setStyleForm(form);
+        setStyleTheme(theme);
+        const composed = form && theme ? findComposedDramaStyle(composeDramaStyleId(form, theme)) : undefined;
+        setTopic({ artStyle: composed?.prompt || "" });
+    };
     const patchSplit = (patch: Partial<{ excluded: number[]; perEpisode: number; maxChars: number }>) =>
         patchPlan((current) => ({ ...current, sourceSplit: { ...(current.sourceSplit ?? { excluded: [], perEpisode: 1, maxChars: 0 }), ...patch } }));
     const setChapterSelected = (index: number, selected: boolean) => {
@@ -338,16 +362,22 @@ export default function NewDramaPage() {
     };
 
     const styleReady = styleMode === "none" || (styleMode === "upload" ? Boolean(styleImageFile) : Boolean(stylePrompt.trim()));
-    const canCreate = Boolean(name.trim() && selectedCount && styleReady && !blockedGroup) && !creating;
+    // 视觉风格与影策一致在建剧时定稿：表现形式 × 题材两轴缺一不可，组合 prompt 已写进 topic.artStyle。
+    const visualStyleReady = Boolean(styleForm && styleTheme && plan.topic.artStyle.trim());
+    const chosenFormName = DRAMA_STYLE_FORMS.find((form) => form.id === styleForm)?.name || "";
+    const chosenThemeName = DRAMA_STYLE_THEMES.find((theme) => theme.id === styleTheme)?.name || "";
+    const canCreate = Boolean(name.trim() && visualStyleReady && selectedCount && styleReady && !blockedGroup) && !creating;
     const blockedHint = !name.trim()
         ? t("newDrama.page.blockedName")
-        : !styleReady
-            ? t("newDrama.page.blockedStyle")
-            : !selectedCount
-                ? t("newDrama.page.blockedEmpty")
-                : blockedGroup
-                    ? t("newDrama.split.oversize", { label: blockedGroup.label, chars: blockedGroup.chars, limit: EPISODE_SOURCE_CHARS })
-                    : "";
+        : !visualStyleReady
+            ? t("newDrama.page.blockedVisualStyle")
+            : !styleReady
+                ? t("newDrama.page.blockedStyle")
+                : !selectedCount
+                    ? t("newDrama.page.blockedEmpty")
+                    : blockedGroup
+                        ? t("newDrama.split.oversize", { label: blockedGroup.label, chars: blockedGroup.chars, limit: EPISODE_SOURCE_CHARS })
+                        : "";
 
     const saveDraft = async () => {
         await writeNewDramaDraft({ name, plan, studio, styleMode, stylePrompt, autoEpisodes, handoff, step });
@@ -702,6 +732,36 @@ export default function NewDramaPage() {
                                     />
                                 </span>
                             </FieldRow>
+                        </Section>
+
+                        <Section id="visual-style" title={t("newDrama.page.visualStyle")} aside={t("newDrama.page.visualStyleHint")}>
+                            <div className="grid gap-2.5 rounded-[8px] border border-border bg-card px-3 py-2.5" data-new-drama-visual-style>
+                                <div className="grid gap-2 sm:grid-cols-2">
+                                    <label className="grid gap-1">
+                                        <FieldLabel label={t("newDrama.page.visualStyleForm")} />
+                                        <select aria-label={t("newDrama.page.visualStyleForm")} data-visual-style-form
+                                            value={styleForm} onChange={(event) => chooseStyleAxes(event.target.value as DramaStyleFormId | "", styleTheme)}
+                                            className="h-[34px] w-full min-w-0 rounded-[12px] border border-border bg-card px-3 text-[11px] text-foreground outline-none focus:border-primary">
+                                            <option value="">{t("newDrama.page.visualStyleFormPlaceholder")}</option>
+                                            {DRAMA_STYLE_FORMS.map((form) => <option key={form.id} value={form.id}>{form.name}</option>)}
+                                        </select>
+                                    </label>
+                                    <label className="grid gap-1">
+                                        <FieldLabel label={t("newDrama.page.visualStyleTheme")} />
+                                        <select aria-label={t("newDrama.page.visualStyleTheme")} data-visual-style-theme
+                                            value={styleTheme} onChange={(event) => chooseStyleAxes(styleForm, event.target.value as DramaStyleThemeId | "")}
+                                            className="h-[34px] w-full min-w-0 rounded-[12px] border border-border bg-card px-3 text-[11px] text-foreground outline-none focus:border-primary">
+                                            <option value="">{t("newDrama.page.visualStyleThemePlaceholder")}</option>
+                                            {DRAMA_STYLE_THEMES.map((theme) => <option key={theme.id} value={theme.id}>{theme.name}</option>)}
+                                        </select>
+                                    </label>
+                                </div>
+                                <p className={cn("text-[10px] leading-relaxed", visualStyleReady ? "text-emerald-600" : "text-amber-600")} data-new-drama-visual-style-status>
+                                    {visualStyleReady
+                                        ? `${chosenFormName} · ${chosenThemeName} · ${t("newDrama.page.visualStyleApplied")}`
+                                        : t("newDrama.page.visualStyleRequired")}
+                                </p>
+                            </div>
                         </Section>
 
                         <Section id="reference" title={t("newDrama.page.reference")} aside={t("newDrama.page.referenceHint")}>
@@ -1095,8 +1155,6 @@ export default function NewDramaPage() {
                                 <ChipPicker label={t("topic.ending")} options={TOPIC_OPTIONS.ending} active={plan.topic.ending ? [plan.topic.ending] : []} customPlaceholder={t("newDrama.addCustomEnding")} onPick={(ending) => setTopic({ ending })} />
                                 <ChipPicker label={t("topic.language")} options={TOPIC_OPTIONS.language} active={plan.topic.language ? [plan.topic.language] : []} customPlaceholder={t("newDrama.addCustomLang")} onPick={(language) => setTopic({ language })} />
                             </div>
-                            <ChipPicker label={t("topic.artStyle")} hint={t("topic.artStyleHint")} options={TOPIC_OPTIONS.artStyle} active={plan.topic.artStyle ? [plan.topic.artStyle] : []} customPlaceholder={t("newDrama.addCustomStyle")} onPick={(artStyle) => setTopic({ artStyle })} />
-
                             <FieldLabel label={t("topic.episodes")} hint={t("newDrama.episodesHint")} />
                             <div className="flex flex-wrap items-center gap-2">
                                 {TOPIC_OPTIONS.episodePresets.map((count) => (

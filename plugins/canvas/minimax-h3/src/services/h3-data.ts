@@ -1,6 +1,7 @@
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import type { H3CharacterGroup, H3CharacterGroupEditPatch, H3CharacterOutfit, H3CharacterVoice, H3Ref, H3ReferenceBinding, H3ReferenceRole, H3Segment } from "../types";
 import { sameRef } from "./h3-compatibility";
+import { H3_RUNTIME_REF_LIMITS } from "./h3-refs";
 import { characterGroupBindings, resolveCharacterGroupBindings, syncH3CharacterGroupSource } from "../../../../../canvas-agent/src/canvas/reference-contract";
 import { applyReferenceOrder, orderReferencesForSubmission } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
 
@@ -270,10 +271,10 @@ export function findCharacterGroupBySource(segment: H3Segment, source: { charact
 function characterGroupCapacity(segment: H3Segment, groupId?: string) {
     const rawMode = String(segment.taskMode || segment.mode || "ref2va");
     const mode = rawMode === "t2v" || rawMode === "i2v" || rawMode === "fl2v" ? rawMode : "ref2va";
-    // ref2va 的参考图槽位不限数量（与画布 ref 槽位一致）：角色 outfit 不再按 9 张裁剪；
-    // i2v / fl2v 的图片是固定语义（首帧 / 首尾帧）才需要限制。
-    const imageLimit = mode === "t2v" ? 0 : mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Number.POSITIVE_INFINITY;
-    const audioLimit = mode === "ref2va" ? 3 : 0;
+    // 图片上限取 H3 真实运行上限（9/3/3，与共享提交契约和 h3-runner 的硬闸门同口径）。
+    // 画布槽位可以随便拖，但超出 9 张会在预检/执行期被拒；角色 outfit 必须按剩余容量裁剪，不能给"不限"的假承诺。
+    const imageLimit = mode === "t2v" ? 0 : mode === "i2v" ? 1 : mode === "fl2v" ? 2 : H3_RUNTIME_REF_LIMITS.image;
+    const audioLimit = mode === "ref2va" ? H3_RUNTIME_REF_LIMITS.audio : 0;
     // 把"其他角色组"也算上：用 h3CharacterGroups 直接汇总每个组的 enabled outfit / audio，避免
     // segment.refItems 在用户清空 / 替换时不一致而把当前 group 误判为超限。
     const groups = segment.h3CharacterGroups || {};

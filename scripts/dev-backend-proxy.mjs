@@ -61,6 +61,14 @@ export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAU
             return res.end();
         }
         if (backendReady) return dispatch();
+        // 探活必须立即得到「重载中」而不是被挂 10 秒后超时：否则前端只能把
+        // 2s 超时的 /health 当成真掉线，进入指数退避，恢复后仍要几十秒才重连。
+        // 业务请求仍按原逻辑挂起等待，避免正常编辑/生成因瞬时重载失败。
+        const probePath = new URL(req.url || '/', 'http://local').pathname;
+        if (req.method === 'GET' && (probePath === '/health' || probePath === '/config')) {
+            sendError(req, res, 503, 'BACKEND_RELOADING', 'Backend 正在开发重载，探活请稍后重试。');
+            return;
+        }
         waiting.add(dispatch);
         heldRequests++;
         timer = setTimeout(() => {

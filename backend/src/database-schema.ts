@@ -168,6 +168,7 @@ CREATE TABLE "drama_episodes" (
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL, full_plot TEXT NOT NULL DEFAULT '',
                 source_format TEXT NOT NULL DEFAULT '', source_text TEXT NOT NULL DEFAULT '',
+                final_resource TEXT NOT NULL DEFAULT '', final_stale INTEGER NOT NULL DEFAULT 0, subtitle_srt TEXT NOT NULL DEFAULT '',
                 UNIQUE(drama_id, episode_number),
                 UNIQUE(canvas_id)
             );
@@ -753,6 +754,17 @@ CREATE TABLE IF NOT EXISTS drama_episode_planning_state (
 );
 `;
 
+/** 写请求幂等回执：同 operationId + 同 scope + 同请求哈希直接返回原结果，断连不重放生成。 */
+export const DRAMA_OPERATION_RECEIPTS_DDL = String.raw`
+CREATE TABLE IF NOT EXISTS drama_operation_receipts (
+    operation_id TEXT PRIMARY KEY,
+    scope TEXT NOT NULL,
+    request_hash TEXT NOT NULL,
+    receipt_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+`;
+
 export const DRAMA_PIPELINE_DDL = String.raw`
 CREATE TABLE IF NOT EXISTS drama_pipeline_jobs (
     id TEXT PRIMARY KEY,
@@ -784,6 +796,10 @@ CREATE TABLE IF NOT EXISTS drama_pipelines (
     media_mode TEXT NOT NULL DEFAULT 'auto',
     pause_reason TEXT,
     last_tick_at TEXT,
+    -- 行级租约（对齐影策 coordinator.Acquire(drama:<id>, ttl)）：进程崩溃后 lease_until 自然过期，下一实例可接管。
+    lease_owner TEXT,
+    lease_token TEXT,
+    lease_until TEXT,
     revision INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -829,9 +845,43 @@ CREATE TABLE IF NOT EXISTS clip_video_versions (
     source TEXT,
     generation_log_id TEXT,
     status TEXT,
+    -- take 版本语义（影策 DramaTake）：kind=video/final/cast；adopted 标记当前采用；source_task_id 幂等去重。
+    kind TEXT NOT NULL DEFAULT 'video',
+    adopted INTEGER NOT NULL DEFAULT 0,
+    sha256 TEXT NOT NULL DEFAULT '',
+    source_task_id TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (episode_id, version, clip_id)
 );
 CREATE INDEX IF NOT EXISTS idx_clip_video_versions_episode_clip ON clip_video_versions(episode_id, clip_id, version);
+`;
+
+/**
+ * 尾帧抽取后台 worker 队列表（影策 drama_tail_worker.go 的本地等价）。
+ * 用独立 DDL 补建、不进 CURRENT_DATABASE_SCHEMA、不升 schema version（见本文件顶部注释先例）。
+ * resource_key = 上一段成片 storageKey，按资源去重（不用 sourceSegmentId：画布段 id 与制作 target id 是两个空间）。
+ * 行级租约按 token CAS，进程崩溃后 lease_until 过期可重新领取；失败暂存 next_at 供下轮取回。
+ */
+export const H3_TAIL_FRAME_DDL = String.raw`
+CREATE TABLE IF NOT EXISTS h3_tail_frame_jobs (
+    resource_key TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    node_id TEXT NOT NULL,
+    segment_id TEXT NOT NULL,
+    generation_log_id TEXT NOT NULL DEFAULT '',
+    source_storage_key TEXT NOT NULL,
+    tail_storage_key TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_at TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    last_error TEXT,
+    lease_owner TEXT,
+    lease_token TEXT,
+    lease_until TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_h3_tail_frame_claim ON h3_tail_frame_jobs(status, next_at, lease_until);
 `;

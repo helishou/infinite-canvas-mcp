@@ -1,5 +1,5 @@
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta } from "./stores/canvas-project-storage.js";
-import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL } from "./database-schema.js";
+import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
@@ -10,7 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { mcpEfficiencyReport } from "./mcp-efficiency-report.js";
-import { decodeStoredJson, encodeStoredJson, storedJsonText, type StoredJson } from "./json-storage.js";
+import { decodeStoredJson, encodeStoredJson, encodeStoredJsonText, storedJsonText, type StoredJson } from "./json-storage.js";
 import { analyzeNovelChapters } from "@basketikun/canvas-agent/drama/novel-chapters";
 import { productionImageModel, dramaProductionPlanSchema, type DramaProductionPlan } from "@basketikun/canvas-agent/drama/production-contract";
 
@@ -22,7 +22,7 @@ import { syncH3ModeEdits } from "./drama/h3-mode-sync.js";
 import { syncH3SegmentStructureEdits } from "./drama/canvas-production-sync.js";
 import { syncImageReferenceEdits } from "./drama/image-inputs.js";
 import { productionLayoutPlanSchema, type ProductionLayoutPlan, type ProductionLayoutReceipt } from "@basketikun/canvas-agent/drama/production-contract";
-import { completedImageSlots, dropImageSlots, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
+import { completedImageSlots, dropImageSlots, entityNodeImageUpdates, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
 import { applyCanvasProjectOperations, canonicalizeH3References, isH3CanvasNode, registerH3ReferenceAssets, type CanvasOperation, type CanvasOperationResult } from "./canvas/project-ops.js";
 import { prepareClientCanvasOperation, stripCanvasLocalViewState } from "./canvas/operation-authority.js";
 import { collaborationError, commandFingerprint, type CanvasCommandContext, type CanvasCommit } from "./canvas/collaboration.js";
@@ -101,6 +101,10 @@ export type DramaEpisode = {
     /** 建集时导入的原文真值；与 fullPlot（生成/编辑后的剧情正文）分开存。 */
     sourceText: string;
     canvasId: string | null;
+    /** 成片真列：列空时读取端回退制作稿 draft_json 的 director.workflow.finalResource。 */
+    finalResource: string;
+    finalStale: boolean;
+    subtitleSrt: string;
     createdAt: string;
     updatedAt: string;
     /** 强一致分集：本集覆盖的稳定章节 ID（来自 source_chapters.id），按章序排列。 */
@@ -204,11 +208,72 @@ export class BackendDatabase {
         catch (error) { this.db.close(); throw error; }
         // 全自动流水线队列表 + 强一致分集表：独立 DDL 补建，不升 schema version（见 database-schema.ts 注释）。
         this.db.exec(DRAMA_PIPELINE_DDL);
+        this.db.exec(DRAMA_OPERATION_RECEIPTS_DDL);
         this.db.exec(DRAMA_EPISODE_PLANNING_DDL);
         this.db.exec(CLIP_VIDEO_VERSIONS_DDL);
+        this.db.exec(H3_TAIL_FRAME_DDL);
         this.ensureEpisodePlanningColumns();
         this.ensureSourceChapterColumns();
         this.ensureGenerationLogSourceColumn();
+        this.ensurePipelineLeaseColumns();
+        this.ensureEpisodeFinalColumns();
+        this.ensureClipVideoTakeColumns();
+    }
+
+    /** clip_video_versions 的 take 列补建（老库幂等 ALTER，不升 schema version）。 */
+    private ensureClipVideoTakeColumns() {
+        const exists = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='clip_video_versions'").get();
+        if (!exists) return;
+        const columns = this.db.prepare("PRAGMA table_info(clip_video_versions)").all() as Array<{ name: string }>;
+        for (const [name, ddl] of [
+            ["kind", "TEXT NOT NULL DEFAULT 'video'"],
+            ["adopted", "INTEGER NOT NULL DEFAULT 0"],
+            ["sha256", "TEXT NOT NULL DEFAULT ''"],
+            ["source_task_id", "TEXT NOT NULL DEFAULT ''"],
+        ] as Array<[string, string]>) {
+            if (!columns.some((column) => column.name === name)) {
+                this.db.exec(`ALTER TABLE clip_video_versions ADD COLUMN ${name} ${ddl}`);
+            }
+        }
+    }
+
+    /**
+     * 成片真列（影策 final_resource_id/final_stale/subtitle_srt）：带默认值的增量列，老库空列
+     * 读取端仍回退制作稿 draft.director.workflow.finalResource，不做全量迁移、不升 schema version。
+     */
+    private ensureEpisodeFinalColumns() {
+        const columns = this.db.prepare("PRAGMA table_info(drama_episodes)").all() as Array<{ name: string }>;
+        if (!columns.some((column) => column.name === "final_resource")) {
+            this.db.exec("ALTER TABLE drama_episodes ADD COLUMN final_resource TEXT NOT NULL DEFAULT ''");
+        }
+        if (!columns.some((column) => column.name === "final_stale")) {
+            this.db.exec("ALTER TABLE drama_episodes ADD COLUMN final_stale INTEGER NOT NULL DEFAULT 0");
+        }
+        if (!columns.some((column) => column.name === "subtitle_srt")) {
+            this.db.exec("ALTER TABLE drama_episodes ADD COLUMN subtitle_srt TEXT NOT NULL DEFAULT ''");
+        }
+    }
+
+    /** 成片真列写入（与制作稿 workflow.finalResource 双写；列为空时读侧回退 JSON）。 */
+    setEpisodeFinalResource(id: string, patch: { storageKey?: string; stale?: boolean; subtitleSrt?: string }): void {
+        const sets: string[] = [];
+        const values: Array<string | number | null> = [];
+        if (patch.storageKey !== undefined) { sets.push("final_resource=?"); values.push(String(patch.storageKey)); }
+        if (patch.stale !== undefined) { sets.push("final_stale=?"); values.push(patch.stale ? 1 : 0); }
+        if (patch.subtitleSrt !== undefined) { sets.push("subtitle_srt=?"); values.push(String(patch.subtitleSrt)); }
+        if (!sets.length) return;
+        sets.push("updated_at=?"); values.push(new Date().toISOString(), id);
+        this.db.prepare(`UPDATE drama_episodes SET ${sets.join(", ")} WHERE id=?`).run(...values);
+    }
+
+    /** 流水线行级租约补列（老库重开不丢队列）：幂等 ALTER，不升 schema version。 */
+    private ensurePipelineLeaseColumns() {
+        const columns = this.db.prepare("PRAGMA table_info(drama_pipelines)").all() as Array<{ name: string }>;
+        for (const name of ["lease_owner", "lease_token", "lease_until"]) {
+            if (!columns.some((column) => column.name === name)) {
+                this.db.exec(`ALTER TABLE drama_pipelines ADD COLUMN ${name} TEXT`);
+            }
+        }
     }
 
     /** generation_logs 来源列补列（老库重开不丢历史日志）：幂等 ALTER，不升 schema version。 */
@@ -838,6 +903,7 @@ export class BackendDatabase {
         const fingerprint = commandFingerprint({ id, expectedRevision, baseRevision: context?.baseRevision, operations: inputOperations });
         const operations = structuredClone(inputOperations);
         let commit: CanvasCommit;
+        let derivedSyncError: string | undefined;
         const dependentCommits: CanvasCommit[] = [];
         this.db.exec(beginSql);
         try {
@@ -1140,8 +1206,11 @@ export class BackendDatabase {
                 return operation;
             });
             // 批次历史先以明文落库（跳过 gzip，缩短写锁持有时长）；压缩在 COMMIT 后的派生事务里做。
+            // 序列化一次后复用：大批量操作时省去第二次全量 JSON.stringify（同步 CPU）。
+            const operationsJson = JSON.stringify(storedOperations);
+            const resultsJson = JSON.stringify(operationResults);
             this.db.prepare("INSERT INTO canvas_operation_batches (operation_id, project_id, base_revision, revision, source_json, operations_json, results_json, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
-                .run(operationId, id, currentRevision, revision, JSON.stringify(source), JSON.stringify(storedOperations), JSON.stringify(operationResults), String(project.updatedAt));
+                .run(operationId, id, currentRevision, revision, JSON.stringify(source), operationsJson, resultsJson, String(project.updatedAt));
             this.db.prepare("INSERT INTO canvas_command_receipts (operation_id, project_id, request_hash, committed_revision) VALUES (?, ?, ?, ?)").run(operationId, id, fingerprint, revision);
             if (context?.mcpCommand) {
                 const requestHash = commandFingerprint({ tool: context.mcpCommand.tool, targetId: context.mcpCommand.targetId, request: context.mcpCommand.request });
@@ -1156,8 +1225,8 @@ export class BackendDatabase {
             // JSON 压缩也在写锁外完成（decodeStoredJson 兼容明文、gzip 与 Brotli）。
             if (!context?.withinTransaction) {
                 try {
-                    const encodedOperations = encodeStoredJson(storedOperations);
-                    const encodedResults = encodeStoredJson(operationResults);
+                    const encodedOperations = encodeStoredJsonText(operationsJson);
+                    const encodedResults = encodeStoredJsonText(resultsJson);
                     this.db.exec("BEGIN IMMEDIATE");
                     syncSharedCanvasAssetRecords(this, id, project as CanvasProject);
                     productionUpdates.push(...propagateAssetChanges(this, id, assetBefore, project, dependentCommits, context?.originatingProjectId));
@@ -1166,17 +1235,20 @@ export class BackendDatabase {
                     this.db.exec("COMMIT");
                 } catch (error) {
                     if (this.db.isTransaction) this.db.exec("ROLLBACK");
+                    derivedSyncError = error instanceof Error ? error.message : String(error);
                     console.error("画布主写已提交，但派生同步/历史压缩失败", error);
                 }
             }
-            commit = { projectId: id, operationId, baseRevision: currentRevision, revision, operations: committedOperations, operationResults, source, updatedAt: String(project.updatedAt), ...(productionUpdates.length ? { productionUpdates } : {}), deletedAssetIds: sourceAssetsBefore.filter(asset => !this.getAssetRecord(asset.id)).map(asset => asset.id) };
+            commit = { projectId: id, operationId, baseRevision: currentRevision, revision, operations: committedOperations, operationResults, source, updatedAt: String(project.updatedAt), ...(productionUpdates.length ? { productionUpdates } : {}), ...(derivedSyncError ? { derivedSyncError } : {}), deletedAssetIds: sourceAssetsBefore.filter(asset => !this.getAssetRecord(asset.id)).map(asset => asset.id) };
         } catch (error) {
             this.db.exec(rollbackSql);
             throw error;
         }
         // 已提交的数据不能因为通知失败而被报告成事务失败，更不能尝试 ROLLBACK。
         if (context?.withinTransaction) context.deferredCommits?.push(commit, ...dependentCommits); else { this.notifyCanvasCommit(commit); for (const dependent of dependentCommits) this.notifyCanvasCommit(dependent); }
-        return { project: this.getCanvasProject(id)!, revision: commit.revision, operationId, operationResults: commit.operationResults, operations: commit.operations, duplicated: false };
+        return { project: this.getCanvasProject(id)!, revision: commit.revision, operationId, operationResults: commit.operationResults, operations: commit.operations, duplicated: false,
+            ...(commit.productionUpdates?.length ? { productionUpdates: commit.productionUpdates } : {}),
+            ...(commit.derivedSyncError ? { derivedSyncError: commit.derivedSyncError } : {}) };
     }
 
     notifyCanvasCommit(commit: CanvasCommit) {
@@ -1290,7 +1362,31 @@ export class BackendDatabase {
             if (/CAS 失败|expectedRevision|revision/i.test(message)) return null;
             throw error;
         }
+        // 尾帧抽取入队（影策 drama_tail_worker.go）：源段开了 tailFrameContinuation 且这次真写了成片时，
+        // 按成片 storageKey 幂等入队；不在这里 spawn ffmpeg（回写热路径），worker 异步抽取并写锚点。
+        if (output && !inputOutdated && segmentPatch.resultStorageKey && segments[index]?.tailFrameContinuation === true) {
+            this.enqueueTailFrame({
+                resourceKey: String(segmentPatch.resultStorageKey), projectId: binding.projectId,
+                nodeId: binding.nodeId, segmentId: binding.segmentId,
+                generationLogId: binding.generationLogId ? String(binding.generationLogId) : "",
+            });
+        }
         return { project: this.getCanvasProject(binding.projectId)!, log, operations };
+    }
+
+    /** 尾帧抽取幂等入队（同一成片 storageKey 只抽一次；失败/死信超上限时跳过入队，不阻断主链）。 */
+    enqueueTailFrame(input: { resourceKey: string; projectId: string; nodeId: string; segmentId: string; generationLogId?: string }): boolean {
+        if (!input.resourceKey) return false;
+        const limit = 256; // 影策失败缓存上限
+        const pending = Number((this.db.prepare(
+            "SELECT COUNT(*) AS n FROM h3_tail_frame_jobs WHERE status IN ('failed','dead')"
+        ).get() as { n?: number } | undefined)?.n || 0);
+        if (pending >= limit) return false;
+        const now = new Date().toISOString();
+        return this.db.prepare(`INSERT OR IGNORE INTO h3_tail_frame_jobs
+            (resource_key, project_id, node_id, segment_id, generation_log_id, source_storage_key, status, attempts, next_at, started_at, created_at, updated_at)
+            VALUES (?,?,?,?,?,?,'queued',0,?,?,?,?)`)
+            .run(input.resourceKey, input.projectId, input.nodeId, input.segmentId, input.generationLogId || "", input.resourceKey, now, now, now, now).changes === 1;
     }
 
     writeBackCanvasImageTask(
@@ -1345,7 +1441,9 @@ export class BackendDatabase {
                     status: "success", runProgress: 1, generationTaskId: task.id, inputOutdated: false, generatedImageHistory: [...(Array.isArray(sourceMetadata.generatedImageHistory) ? sourceMetadata.generatedImageHistory : []), ...media.map(output => ({ ...output, taskId: task.id, inputHash: frozenHash }))],
                 };
                 const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata,
-                    metadataDelete: ["runtimeTaskId", "errorDetails"] }, ...linkedCharacterImageUpdates(project, input.nodeId, media)];
+                    metadataDelete: ["runtimeTaskId", "errorDetails"] },
+                    ...entityNodeImageUpdates(project, input.nodeId, media),
+                    ...linkedCharacterImageUpdates(project, input.nodeId, media)];
                 const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
                     { runtimeWrite: true, operationId: `image-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "图片生成任务" } });
                 return { project: result.project, operations: result.operations };
@@ -1695,6 +1793,31 @@ export class BackendDatabase {
     }
 
     /**
+     * 集级原文章节（影策 loadChapters(e.ChapterIDsJSON) 的唯一口径）：优先用绑定章节；
+     * 手工加集导入的原文没有走分集规划、未绑定章节时，用本集 sourceText 合成同样的一章。
+     * 原文对照、按章编辑、script-proposal 与 pipeline 都走这里，避免各入口回退到不同原文。
+     */
+    listEpisodeSourceChapters(episodeId: string): SourceChapter[] {
+        const bound = this.listEpisodeChapters(episodeId);
+        if (bound.length) return bound;
+        const episode = this.getDramaEpisode(episodeId);
+        const body = String(episode?.sourceText || "");
+        if (!episode || !body.trim()) return [];
+        return [{
+            id: `episode-source:${episode.id}`,
+            dramaId: episode.dramaId,
+            chapterIndex: episode.episodeNumber,
+            title: `第 ${episode.episodeNumber} 集原文`,
+            body,
+            bodyHash: crypto.createHash("sha256").update(body).digest("hex"),
+            chars: body.length,
+            sourceFormat: SOURCE_CHAPTER_FORMATS.has(String(episode.sourceFormat || "")) ? String(episode.sourceFormat) : "novel",
+            revision: 0,
+            updatedAt: episode.updatedAt,
+        }];
+    }
+
+    /**
      * 单章原文写入（影策 UpdateDramaChapter 同款语义）：只改正文/标题/素材类型，
      * 不改章节数、稳定 ID 与分集结果；plan_done 后依然允许改，改完由前端提示「重新改编」。
      * 写 source_chapters.body 并重算 body_hash/chars；revision/updatedAt 乐观锁 + 同值幂等重放。
@@ -1855,22 +1978,6 @@ export class BackendDatabase {
     // upsertDramaEpisode 接受传入的 episode 对象，若 id 未填则随机生成；
     // 同 (drama_id, episode_number) 已存在时按 id 替换（保留原 id）。
 
-    /**
-     * 手工加集口（POST /drama/projects/:dramaId/episodes）的 PlanDone 门禁：
-     * 对齐影策 —— 规划未完成（planDone=false）时不能手工加集，完成后才允许
-     * 「逐集追加新的一集」（影策 repository_drama.go:140 `if !PlanDone return ErrDramaPlanPending`，
-     * detail.tsx:821 blockedReason=planDone?undefined:...；drama_actions.go:51 注释
-     * 「已完成分集…之后可在制作台逐集追加新的一集」）。
-     * 只拦「新增集号」，既有集编辑（改标题/梗概/绑画布等）不受影响。
-     * 无 planning 记录的新剧目（如首集）放行，保持原行为。
-     */
-    assertDramaEpisodeCreationAllowed(dramaId: string, episodeNumber: number): void {
-        const state = this.getEpisodePlanningState(dramaId);
-        if (state && !state.planDone && !this.getDramaEpisodeByNumber(dramaId, episodeNumber)) {
-            throw new Error("分集规划尚未完成，完成后才能手工追加新的一集");
-        }
-    }
-
     upsertDramaEpisode(input: { id?: string; dramaId: string; episodeNumber: number; title: string; synopsis: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; canvasId?: string | null }): DramaEpisode {
         const now = new Date().toISOString();
         const id = input.id || `episode-${input.dramaId}-${input.episodeNumber}-${Math.random().toString(36).slice(2, 8)}`;
@@ -2017,11 +2124,90 @@ export class BackendDatabase {
         };
     }
 
+    /**
+     * 删除分集（影策 drama_editing.go:83-164 的本地等价，收窄到数据安全部分）：
+     * ① 同事务取消在途作业；② 集号连续前移；③ 若该集独占的章节仍被规划游标计为已覆盖，
+     * 把 plan_cursor 回退到其中最小章序号、清 plan_done，让「按原文批量建集」可重新规划这些章节。
+     * 注意：改集号是有用户可见后果的操作，确认文案由调用方（server.ts）按 dramaEpisodeDeleteGuard 负责。
+     */
     deleteDramaEpisode(id: string): number {
-        return Number(this.db.prepare("DELETE FROM drama_episodes WHERE id = ?").run(id).changes);
+        const owned = !this.db.isTransaction;
+        if (owned) this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const target = this.db.prepare("SELECT drama_id, episode_number, chapter_ids_json FROM drama_episodes WHERE id=?")
+                .get(id) as { drama_id: string; episode_number: number; chapter_ids_json?: string } | undefined;
+            if (!target) {
+                if (owned) this.db.exec("COMMIT");
+                return 0;
+            }
+            const dramaId = String(target.drama_id);
+            const number = Number(target.episode_number);
+            const chapterIds: string[] = (() => {
+                try {
+                    const parsed = JSON.parse(String(target.chapter_ids_json || "[]"));
+                    return Array.isArray(parsed) ? parsed.map(String) : [];
+                } catch { return []; }
+            })();
+            // 删除前先算出「独占章节」：这些章只在本集出现，删除后应退回规划池。
+            const otherCovered = new Set<string>();
+            for (const row of this.db.prepare("SELECT chapter_ids_json FROM drama_episodes WHERE drama_id=? AND id<>?").all(dramaId, id) as Array<{ chapter_ids_json?: string }>) {
+                try {
+                    const parsed = JSON.parse(String(row.chapter_ids_json || "[]"));
+                    if (Array.isArray(parsed)) for (const value of parsed) otherCovered.add(String(value));
+                } catch { /* 坏 JSON 当空，不让删除卡死 */ }
+            }
+            const exclusive = chapterIds.filter(chapterId => !otherCovered.has(chapterId));
+
+            const deleted = Number(this.db.prepare("DELETE FROM drama_episodes WHERE id = ?").run(id).changes);
+            if (deleted) {
+                const now = new Date().toISOString();
+                // 在途作业立刻终结（failed 行保留历史语义，活动视图按 episode_id 过滤）。
+                this.db.prepare("UPDATE drama_pipeline_jobs SET status='canceled', error='EPISODE_DELETED', task_id=NULL, finished_at=?, updated_at=? WHERE episode_id=? AND status IN ('queued','running')")
+                    .run(now, now, id);
+                // 集号连续前移。两段更新避开 UNIQUE(drama_id, episode_number) 的瞬时冲突：
+                // 先把后续集号取负，再统一 -n-1 落回 n-1。
+                this.db.prepare("UPDATE drama_episodes SET episode_number=-episode_number, updated_at=? WHERE drama_id=? AND episode_number>?")
+                    .run(now, dramaId, number);
+                this.db.prepare("UPDATE drama_episodes SET episode_number=-episode_number-1, updated_at=? WHERE drama_id=? AND episode_number<0")
+                    .run(now, dramaId);
+                // 独占章节退回：plan_cursor 回退到最小章序号、plan_done 复位，允许下轮重新规划。
+                if (exclusive.length) {
+                    const state = this.getEpisodePlanningState(dramaId);
+                    if (state) {
+                        const chapters = this.listSourceChapters(dramaId);
+                        const indices = chapters.filter(chapter => exclusive.includes(chapter.id)).map(chapter => chapter.chapterIndex);
+                        const rewindTo = indices.length ? Math.min(...indices) : state.planCursor;
+                        if (rewindTo > 0 && rewindTo < state.planCursor) {
+                            this.db.prepare("UPDATE drama_episode_planning_state SET plan_cursor=?, plan_done=0, updated_at=? WHERE drama_id=?")
+                                .run(rewindTo, now, dramaId);
+                        }
+                    }
+                }
+            }
+            if (owned) this.db.exec("COMMIT");
+            return deleted;
+        } catch (error) {
+            if (owned && this.db.isTransaction) this.db.exec("ROLLBACK");
+            throw error;
+        }
+    }
+
+    /** 成片真列为空的老数据回退到制作稿 JSON（不迁移、不写回，避免双真值）。 */
+    private finalFromProduction(episodeId: string): { resource: string; stale: boolean; srt: string } {
+        try {
+            const production = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json?: string } | undefined;
+            const doc = JSON.parse(String(production?.draft_json || "{}")) as { director?: { workflow?: { finalResource?: Record<string, unknown> } } };
+            const final = doc?.director?.workflow?.finalResource || {};
+            return {
+                resource: String(final.storageKey || final.key || ""),
+                stale: final.stale === true,
+                srt: String(final.subtitleSrt || ""),
+            };
+        } catch { return { resource: "", stale: false, srt: "" }; }
     }
 
     private mapDramaEpisodeRow(row: Record<string, unknown>): DramaEpisode {
+        const legacyFinal = this.finalFromProduction(String(row.id));
         let chapterIds: string[] = [];
         try {
             const parsed = JSON.parse(String(row.chapter_ids_json || "[]"));
@@ -2037,6 +2223,9 @@ export class BackendDatabase {
             sourceFormat: String(row.source_format || ""),
             sourceText: String(row.source_text || ""),
             canvasId: row.canvas_id ? String(row.canvas_id) : null,
+            finalResource: String(row.final_resource || "") || legacyFinal.resource,
+            finalStale: Number(row.final_stale || 0) === 1 || legacyFinal.stale,
+            subtitleSrt: String(row.subtitle_srt || "") || legacyFinal.srt,
             createdAt: String(row.created_at),
             updatedAt: String(row.updated_at),
             chapterIds,
@@ -2087,6 +2276,23 @@ export class BackendDatabase {
                 if (belongsToOtherDrama) throw new Error(`画布属于其他剧目，不能随当前剧目删除: ${canvasId}`);
             }
             const uniqueCanvasIds = [...new Set([...this.listDramaCanvasIds(id), ...requestedCanvasIds])];
+            // 这些历史表的 project_id/drama_id 没有外键，删画布不会级联；必须先取集 ID 再统一清掉，
+            // 否则剧目删了但生成日志/任务/原文/观测记录还在，目录和队列里能看到孤儿记录。
+            const episodeIds = (this.db.prepare("SELECT id FROM drama_episodes WHERE drama_id=?").all(id) as Array<{ id: string }>)
+                .map((row) => String(row.id));
+            if (uniqueCanvasIds.length) {
+                const marks = uniqueCanvasIds.map(() => "?").join(",");
+                this.db.prepare(`DELETE FROM generation_logs WHERE project_id IN (${marks})`).run(...uniqueCanvasIds);
+                // tasks 上的 production_task_bindings 有 ON DELETE CASCADE，随任务一起清。
+                this.db.prepare(`DELETE FROM tasks WHERE project_id IN (${marks})`).run(...uniqueCanvasIds);
+                this.db.prepare(`DELETE FROM mcp_observability_events WHERE project_id IN (${marks})`).run(...uniqueCanvasIds);
+                this.db.prepare(`DELETE FROM production_clip_source_dependencies WHERE source_project_id IN (${marks})`).run(...uniqueCanvasIds);
+            }
+            this.db.prepare("DELETE FROM source_chapters WHERE drama_id=?").run(id);
+            if (episodeIds.length) {
+                const marks = episodeIds.map(() => "?").join(",");
+                this.db.prepare(`DELETE FROM drama_asset_adoptions_legacy_archive WHERE episode_id IN (${marks})`).run(...episodeIds);
+            }
             const deleted = Number(this.db.prepare("DELETE FROM canvas_folders WHERE id = ?").run(id).changes);
             const deleteCanvas = this.db.prepare("DELETE FROM canvas_projects WHERE id=?");
             for (const canvasId of uniqueCanvasIds) deleteCanvas.run(canvasId);
@@ -3390,6 +3596,29 @@ export class BackendDatabase {
             id: Number(row.id), taskId: String(row.task_id), type: String(row.type),
             payload: parseJsonObject(row.payload_json), createdAt: String(row.created_at),
         }));
+    }
+
+    // ── 写请求幂等回执 ────────────────────────────────────────────────────
+
+    getOperationReceipt(operationId: string, scope: string, requestHash: string): Record<string, unknown> | null {
+        const row = this.db.prepare("SELECT request_hash, receipt_json FROM drama_operation_receipts WHERE operation_id = ? AND scope = ?")
+            .get(operationId, scope) as { request_hash?: string; receipt_json?: string } | undefined;
+        if (!row) return null;
+        if (String(row.request_hash || "") !== requestHash) return null;
+        try { return JSON.parse(String(row.receipt_json || "null")) as Record<string, unknown>; } catch { return null; }
+    }
+
+    getOperationReceiptHash(operationId: string, scope: string): string | null {
+        const row = this.db.prepare("SELECT request_hash FROM drama_operation_receipts WHERE operation_id = ? AND scope = ?")
+            .get(operationId, scope) as { request_hash?: string } | undefined;
+        return row ? String(row.request_hash || "") : null;
+    }
+
+    putOperationReceipt(operationId: string, scope: string, requestHash: string, receipt: Record<string, unknown>): void {
+        this.db.prepare(
+            "INSERT INTO drama_operation_receipts (operation_id, scope, request_hash, receipt_json, created_at) VALUES (?, ?, ?, ?, ?) " +
+            "ON CONFLICT(operation_id) DO UPDATE SET request_hash = excluded.request_hash, receipt_json = excluded.receipt_json"
+        ).run(operationId, scope, requestHash, JSON.stringify(receipt), new Date().toISOString());
     }
 
     // ── runtime_settings ──────────────────────────────────────────────────

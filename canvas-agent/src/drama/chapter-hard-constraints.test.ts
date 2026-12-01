@@ -57,7 +57,7 @@ test("fixed 模式：SegmentShotsForVideo 按模型上限收紧后真实切段�
     // 连续覆盖、无遗漏、无重叠。
     assert.deepEqual(segmentRanges(plan).flat(), Array.from({ length: 12 }, (_, i) => i));
     for (const segment of plan.segments) {
-        assert.equal(segment.mode, "T2VA");
+        assert.equal(segment.mode, "Ref2VA");
         const frames = segment.shot_ids.reduce((sum, id) => sum + plan.shots.find(shot => shot.id === id)!.duration_frames, 0);
         assert.ok(frames >= 4 * 24 && frames <= 15 * 24, `段落 ${frames} 帧越界`);
     }

@@ -1,4 +1,6 @@
 import { mergeDirectorInput } from "./input-merge.js";
+import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
+import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
 import { hasExecutableH3Prompt, inputHash } from "./canvas-inputs.js";
 import { outgoingDirectorBoundary } from "@basketikun/canvas-agent/drama/production-validation";
 import { isH3StyleTemplateId } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
@@ -160,6 +162,38 @@ function comparableProjectionField(field: string, value: unknown) {
     return field === "referenceBindings" ? normalizeProjectedReferenceRoles(value)
         : field === "h3CharacterGroups" ? normalizeProjectedCharacterGroups(value) : value;
 }
+/**
+ * 重拆镜后 syncClips 只 update/add 当前 Clip，旧投影段会留在画布 H3 节点成为孤儿。
+ * 找出应从画布删掉的孤儿段 id：编译器投影段（有 targetId）、targetId 不在当前
+ * 活跃时间线、无在跑任务；手动改过且未被当前 production 取代的段保留。
+ * 只做判定，不发 op——调用方据此发 delete_h3_segment。
+ */
+export function orphanClipSegmentIds(
+    segments: Array<Record<string, any>>,
+    activeTargetIds: ReadonlySet<string>,
+    currentShotIds: ReadonlySet<string> = new Set(),
+): string[] {
+    const orphans: string[] = [];
+    for (const segment of segments) {
+        const projection = object(segment.productionClipProjection);
+        const targetId = String(projection.targetId || "");
+        if (!targetId || activeTargetIds.has(targetId)) continue;
+        const sourceShotIds = String(segment.sourceShotId || object(projection.nextValues).sourceShotId || "")
+            .split("~").map(s => s.trim()).filter(Boolean);
+        const supersededByCurrentProduction = sourceShotIds.some(shotId => currentShotIds.has(shotId));
+        // 投影段的来源镜头已全部不在当前分镜里 = 整段被重拆取代，属孤儿。
+        // 即便 prompts 阶段重写过 prompt/bindings 让 fieldHashes 失配（机器改动，非用户手改），
+        // 也不能因此把它当「手动段」保护——否则重拆旧段永久存活并被 concat 进成片。
+        // 只有「仍是当前镜头」或「根本没有投影的纯手动 H3 段」才受手动编辑保护。
+        const storyboardGone = sourceShotIds.length > 0 && currentShotIds.size > 0 && !supersededByCurrentProduction;
+        if (hasManualProjectionEdits(segment) && !supersededByCurrentProduction && !storyboardGone) continue;
+        if (hasActiveH3SegmentTask(segment)) continue;
+        const id = String(segment.id || "");
+        if (id) orphans.push(id);
+    }
+    return orphans;
+}
+
 function hasManualProjectionEdits(segment: Record<string, any>) {
     const projection = object(segment.productionClipProjection), nextValues = object(projection.nextValues);
     if (Object.keys(nextValues).length) return CLIP_PROJECTION_FIELDS.some(field => {
@@ -380,6 +414,26 @@ function dedupeReferenceBindings<T>(bindings: T[]): T[] {
         if (seen.has(key)) continue;
         seen.add(key);
         unique.push(value);
+    }
+    return unique;
+}
+
+/**
+ * 继承兄弟段的场景图时按**媒体身份**去重，而不是按 binding id。
+ * 同一个场景资产在每段编译后都有自己的 binding id，只用 id 去重会把同一张图重复继承几十次，
+ * 既占满 H3 的 9 张图片上限，也让段卡出现一串重复的「图 N」。
+ */
+function dedupeInheritedSceneBindings(bindings: Array<Record<string, any>>): Array<Record<string, any>> {
+    const seenMedia = new Set<string>();
+    const seenIds = new Set<string>();
+    const unique: Array<Record<string, any>> = [];
+    for (const binding of bindings) {
+        const id = String(binding.id || binding.bindingId || "");
+        const media = String(binding.storageKey || binding.url || binding.assetId || binding.nodeId || id);
+        if (!media || seenMedia.has(media) || (id && seenIds.has(id))) continue;
+        if (id) seenIds.add(id);
+        seenMedia.add(media);
+        unique.push({ ...binding, order: unique.length });
     }
     return unique;
 }
@@ -745,7 +799,8 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
                 mediaType: "image", storageKey: String(anchor.storageKey), order: segment.referenceBindings.length, sourceSegmentId: incomingBoundary.from };
             segment.referenceBindings = [...segment.referenceBindings, anchorBinding];
             segment.referenceOrder = [...segment.referenceOrder, anchorBinding.id];
-            segment.tailFrameAnchor = { storageKey: String(anchor.storageKey), sourceSegmentId: incomingBoundary.from };
+            segment.tailFrameAnchor = { storageKey: String(anchor.storageKey), sourceSegmentId: incomingBoundary.from,
+                ...(anchor.sourceStorageKey ? { sourceStorageKey: String(anchor.sourceStorageKey) } : {}) };
         }
     }
     applySegmentReferenceOverrides(segment, d.source.segments, group.id);
@@ -872,10 +927,28 @@ export function formalStoryboardTrack(data: EpisodeProductionData, group: Episod
     };
 }
 
-export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = []) {
+export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [], allowEmpty = false) {
     const result: ReferenceSync = { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] };
     try {
-        let segment = buildProductionClip(project, data, group, segmentId, undefined, h3Defaults, maxAudiosResolver, episodeChapters, object(existing).voiceOverrides);
+        // 新版制作台不走编译：段提示词/参考图由 prompts 阶段写回 source.segments。
+        // 优先从源稿直投，避免用「编译产物缺失」异常当控制流（每次 sync 都白抛一次，
+        // 还会掩盖真正的投影错误）。只有源稿尚无可投数据（如未改编的分集）才回退旧编译路径，
+        // 兼容历史制作稿。allowEmpty 由 script 阶段的 syncCanvasDirect 开启：重拆镜后段只有
+        // 结构、prompt 待 prompts 阶段填，此时允许投影空段，prompts 才有 segmentId 可写回。
+        const direct = sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty);
+        if (direct) {
+            result.status = "ready";
+            result.referenceCount = (direct.referenceBindings || []).length;
+            result.inputHash = String(object(direct.productionClipProjection).inputHash || "");
+            return { segment: direct, result };
+        }
+        let segment: Record<string, any>;
+        try {
+            segment = buildProductionClip(project, data, group, segmentId, undefined, h3Defaults, maxAudiosResolver, episodeChapters, object(existing).voiceOverrides);
+        } catch (compileError) {
+            // 源稿和编译产物都拿不到可投数据：保持 blocked，不动画布现状。
+            throw compileError;
+        }
         if (Array.isArray(segment.referenceBindings)) {
             // 去重必须发生在合并/对齐之前：后面的 prompt 图片编号对齐、referenceCount
             // 都按这个数组的槽位计算，重复行会让编号整体错开一位。
@@ -1139,14 +1212,17 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
     // every workflow to re-bind the Clip by hand. Only formal-source derived
     // mode overrides the sibling-inherited mode; role/usage-based scene and
     // environment bindings are shared, shot-specific storyboard bindings are not.
+    // T2V 不提交任何参考素材（reference-contract.validateLimits），所以纯文生视频段不继承场景图：
+    // 否则旧 ref2va 分镜的几十张场景图会留在待编译段上，既被 T2V 忽略又触发 9 张图片上限。
     const siblings = (Array.isArray((node?.metadata as Record<string, any> | undefined)?.segments)
         ? (node?.metadata as Record<string, any>).segments : []).map((item: Record<string, any>) => object(item)).filter((item: Record<string, any>) => item.id !== segmentId);
     const inheritedMode = siblings.map((item: Record<string, any>) => String(item.taskMode ?? item.mode ?? "")).find((mode: string) => ["t2v", "i2v", "fl2v", "l2v", "ref2va"].includes(mode)) || "";
     const taskMode = ({ T2VA: "t2v", I2VA: "i2v", FL2VA: "fl2v", L2VA: "l2v", Ref2VA: "ref2va" } as Record<string, string>)[String(sourceSegment.mode)]
         || (inheritedMode || "ref2va");
-    const inheritedBindings = dedupeReferenceBindings(siblings.flatMap((item: Record<string, any>) => (Array.isArray(item.referenceBindings) ? (item.referenceBindings as Array<Record<string, any>>).map(object) : []))
+    const sceneBindings = siblings.flatMap((item: Record<string, any>) => (Array.isArray(item.referenceBindings) ? (item.referenceBindings as Array<Record<string, any>>).map(object) : []))
         .filter((binding: Record<string, any>) => binding.role === "scene" || (Array.isArray(binding.picturePurpose) ? binding.picturePurpose : [binding.usage]).map(String).includes("scene") || String(binding.usage || "") === "scene")
-        .filter((binding: Record<string, any>) => binding.id && binding.storageKey));
+        .filter((binding: Record<string, any>) => binding.id && binding.storageKey);
+    const inheritedBindings = taskMode === "t2v" ? [] : dedupeInheritedSceneBindings(sceneBindings);
     const inheritedGroups = siblings.map((item: Record<string, any>) => object(item.h3CharacterGroups)).find((groups: Record<string, any>) => Object.keys(groups).length) || {};
     const scopedInheritedGroups = Object.fromEntries(Object.entries(inheritedGroups).flatMap(([id, value]) => {
         const subjectId = formalSubjectIdForCharacterGroup(value, subjectsById, subjectIdsBySourceNode);
@@ -1182,6 +1258,102 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
         modelName: object(node?.metadata).modelName || defaults.modelName || BASE_H3_NODE_METADATA.modelName,
     };
     segment.productionClipProjection = { targetId: group.id, sourceHash: director.sourceHash,
+        fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
+    segment.productionClipProjection.inputHash = clipInputHash(segment);
+    return segment;
+}
+
+/**
+ * 编译砍掉后的源稿直投：没有 H3 编译回执时，从 source.segments 把 prompt/referenceBindings
+ * 连同 boundary 的尾帧开关投到画布段，让制作台 h3-run 能拿到参考图/提示词/尾帧。
+ * 源稿段没有任何可执行数据（prompt 与绑定都空，典型如尚未改编的 ep3）时返回 undefined，
+ * 调用方据此保持 blocked，画布段现状不被空壳覆盖——保护未经授权改动的剧集/集。
+ */
+export function sourceDirectSegment(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing: Record<string, any> | undefined, h3Defaults: Record<string, unknown> | undefined, allowEmpty = false): Record<string, any> | undefined {
+    const director = data.director;
+    if (!director) return undefined;
+    const source = object(director.source);
+    const srcSegment = (Array.isArray(source.segments) ? source.segments as Array<Record<string, any>> : [])
+        .map(object).find(item => String(item.id || "") === String(group.id));
+    if (!srcSegment) return undefined;
+    // 提示词唯一权威在画布段 metadata.segments[].prompt：runPrompts 写它，h3-runner 读它。
+    // 源稿 segment 按契约不存 prompt（production-contract 禁止该字段，由 Shots 派生），
+    // 所以这里不再从 srcSegment.prompt 读——那只会读到空值或历史残留，并在投影时覆盖画布段的正确结果。
+    // 投影只从源稿取结构（镜头、时长、模式、尾帧边界），prompt 沿用画布段现有值。
+    const prompt = String(object(existing).prompt || "").trim();
+    const sourceBindings = (Array.isArray(srcSegment.referenceBindings) ? srcSegment.referenceBindings : []).map(object)
+        .filter(binding => String(binding.storageKey || "").trim());
+    // prompts 阶段把按当前资产派生的绑定写进画布段并打标记；源稿段按契约不存 referenceBindings。
+    // 只有「标记过且未在重新分镜回退」的画布段才能在源段为空时保留绑定，避免 sync-clips 把已写回的图冲掉；
+    // 重拆后的新段没有标记，绝不会复活旧段绑定的旧图。
+    // 画布权威：画布已有绑定原样保留（含手选/手删/未附图占位），源稿派生只补缺，不覆盖不重排。
+    // 「新加/换资产自动进片」由 mergeAutoReferenceBindings 的追加与媒体快照回填承担，
+    // 不再需要 pipelineReferenceBindings 标记来猜这批绑定是谁写的。
+    const keptBindings = (Array.isArray(existing?.referenceBindings) ? existing.referenceBindings : []).map(object);
+    let bindings = mergeAutoReferenceBindings(keptBindings, sourceBindings);
+    // 重新分镜后新段既无画布绑定也无源稿绑定：此前投影成「零参考图」，段卡只能显示没有图，
+    // 要等逐段 LLM 提示词作业跑完才可能补上（实测 ep2/ep4 长时间 0 绑定）。
+    // 影策是提交时从镜头结构化引用现算参考图，本地等价做法就在这里按镜头现算一次，
+    // 让画布段一拆完就带真实 <Picture N>，后续提示词作业只做保留/增补。
+    // 只在「允许投影空段结构」的阶段（script 重拆镜后的 sync）现算：普通投影仍保守，
+    // 不改动其它调用方依赖的「源稿空 → blocked」保护。
+    if (!bindings.length && allowEmpty) {
+        const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : []);
+        bindings = derived.bindings.filter(binding => String(binding.storageKey || "").trim());
+    }
+    // 段还没有提示词时，镜头结构化引用才是权威：重拆镜后画布段可能残留「只有一张场景图」的半套绑定
+    // （实测 ep1 每段仅场景，派生本应是场景+角色+道具），此时以上面现算结果为准，
+    // 只把用户手动加进来、派生不出同类资产的条目按原顺序追加在后，既不丢手选也不留半套。
+    if (!String(object(existing).prompt || "").trim()) {
+        const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [])
+            .bindings.filter(binding => String(binding.storageKey || "").trim());
+        if (derived.length) {
+            const derivedAssetIds = new Set(derived.map(binding => String(binding.assetId || "")));
+            const extras = bindings.filter(binding => {
+                const assetId = String(binding.assetId || "");
+                return String(binding.storageKey || "").trim() && (!assetId || !derivedAssetIds.has(assetId));
+            });
+            bindings = [...derived, ...extras];
+        }
+    }
+    // 源稿既无可执行提示词也无可用参考图：默认不当作可投数据，保留画布现状（保护未改编集）。
+    // script 阶段重拆镜后段本就只有结构、prompt 留给 prompts 阶段填，此时 allowEmpty=true
+    // 允许投影空段结构，让 prompts 阶段有 segmentId 可写回。
+    if (!prompt && !bindings.length && !allowEmpty) return undefined;
+    const incoming = (Array.isArray(director.boundaries) ? director.boundaries : []).map(object)
+        .find(edge => String(edge.to || "") === String(group.id));
+    const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item: any) => String(item.id || "") === String(group.nodeId));
+    const taskMode = canonicalH3TaskMode(srcSegment.mode || object(existing).taskMode || object(existing).mode || "ref2va") || "ref2va";
+    const segment: Record<string, any> = {
+        id: segmentId, sourceShotId: group.shotIds.join("~"),
+        title: String(srcSegment.title || (Array.isArray(source.shots) ? source.shots : []).filter((shot: any) => group.shotIds.includes(String(shot.id))).map((shot: any) => String(shot.title || shot.id)).join(" / ")),
+        // 段时长权威是 shot.duration_frames ÷ fps（v2 段本身不带 duration 字段，
+        // 直接读 srcSegment.duration 恒为 0 → h3-run 兜底 5 秒）。这里按段内镜头帧数汇总。
+        duration: (() => {
+            const own = Number(srcSegment.duration);
+            if (Number.isFinite(own) && own > 0) return own;
+            const fpsNum = Number(source.fps_num || 24), fpsDen = Number(source.fps_den || 1);
+            const fps = fpsDen > 0 ? fpsNum / fpsDen : 24;
+            const frames = (Array.isArray(source.shots) ? source.shots : []).filter((shot: any) =>
+                group.shotIds.includes(String(shot.id)))
+                .reduce((sum: number, shot: any) => sum + Number(shot.duration_frames || 0), 0);
+            return Number.isFinite(fps) && fps > 0 && frames > 0 ? Number((frames / fps).toFixed(3)) : 0;
+        })(), taskMode, prompt,
+        referenceBindings: dedupeReferenceBindings(bindings),
+        referenceOrder: bindings.map(binding => String(binding.id || "")).filter(Boolean),
+        tailFrameContinuation: incoming?.tailFrame === true,
+        motionContextEnabled: incoming?.motionContext === true,
+        videoContinuation: incoming?.videoContinuation === true,
+        directorSourceHash: String(director.sourceHash || ""),
+        storyboardModeEnabled: true,
+        storyboardShots: Array.isArray(srcSegment.storyboardShots) ? srcSegment.storyboardShots : undefined,
+        aspectRatio: object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
+        modelName: object(node?.metadata).modelName || object(h3Defaults).modelName || BASE_H3_NODE_METADATA.modelName,
+    };
+    if (!segment.storyboardShots) delete segment.storyboardShots;
+    segment.productionClipProjection = { targetId: group.id, sourceHash: String(director.sourceHash || ""),
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
     segment.productionClipProjection.inputHash = clipInputHash(segment);
     return segment;

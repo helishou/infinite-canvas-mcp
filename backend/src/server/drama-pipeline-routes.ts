@@ -7,6 +7,7 @@ import { z } from "zod";
 import type { DramaPipeline } from "../drama/pipeline.js";
 import type { BackendDatabase } from "../db.js";
 import { adoptSharedAssetImage, bindPipelineAssetImage, restoreAssetsFromCanvas } from "../drama/pipeline-asset-image.js";
+import { adoptTake, listTakes, recordTake } from "../drama/clip-video-versions.js";
 
 /** 写作技能引用：name/title/path 对齐前端 SkillRef；content/instruction 允许前端预解析后直传。 */
 const pipelineTextSkillSchema = z.object({
@@ -19,6 +20,8 @@ const pipelineTextSkillSchema = z.object({
 
 /** 制作设置运行期选项契约（budgetMicrocredits 为影策同名预算上限，0/不设=不限）。 */
 export const pipelineOptionsSchema = z.object({
+    /** 排空开关：false=停止派发新作业，在途照常收敛（对齐影策 IsDraining）。 */
+    acceptingWork: z.boolean().optional(),
     storyboardModel: z.string().optional(),
     assetExtractModel: z.string().optional(),
     videoPromptModel: z.string().optional(),
@@ -104,6 +107,31 @@ const adoptSharedAssetImageSchema = z.object({
     imageId: z.string().optional(),
 }).strict();
 
+const takeInputSchema = z.object({
+    episodeId: z.string().min(1), ownerId: z.string().min(1),
+    kind: z.enum(["video", "final", "cast"]), storageKey: z.string().min(1),
+    taskId: z.string().optional(), sha256: z.string().optional(), title: z.string().optional(), segmentId: z.string().optional(),
+    durationMs: z.number().int().nonnegative().nullable().optional(),
+}).strict();
+const takeAdoptSchema = z.object({
+    episodeId: z.string().min(1), ownerId: z.string().min(1),
+    kind: z.enum(["video", "final", "cast"]), version: z.number().int().positive(),
+}).strict();
+
+/**
+ * 段级明细的摘要投影：段级明细实测可达 182 条 / 1.08 MB（占整个 /pipeline/status 响应的 94%），
+ * 是 MCP 单次返回超限的主因。网页工作台仍需逐段明细，因此由调用方按 segmentJobs 显式选择；
+ * 摘要只保留数量与状态分布，并给出下一步读取入口。
+ */
+export function summarizeSegmentJobs(segmentJobs: ReadonlyArray<Record<string, unknown>>) {
+    const byStatus: Record<string, number> = {};
+    for (const job of segmentJobs) {
+        const status = String(job.status || "").toLowerCase();
+        if (status) byStatus[status] = (byStatus[status] || 0) + 1;
+    }
+    return { total: segmentJobs.length, byStatus, nextRead: { tool: "canvas_next", note: "段级明细请按集读取；此摘要只给数量与状态分布" } };
+}
+
 export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipeline, db?: BackendDatabase) {
     // 一键全自动启动（幂等；影策 create(start:true) 的等价物）
     router.post("/drama/:dramaId/pipeline/start", async (req, res) => {
@@ -111,6 +139,17 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => i.message).join("; ") });
         try {
             const result = await pipeline.start(String(req.params.dramaId), parsed.data);
+            res.json({ ok: true, ...result });
+        } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+
+    // 制作设置页保存时热更新运行选项：视频模型同时写进各分集 Clip，
+    // 不必等到下一次「开始制作」才生效。
+    router.post("/drama/:dramaId/pipeline/options", async (req, res) => {
+        const parsed = pipelineOptionsSchema.safeParse(req.body?.options ?? req.body ?? {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => i.message).join("; ") });
+        try {
+            const result = await pipeline.updateOptions(String(req.params.dramaId), parsed.data);
             res.json({ ok: true, ...result });
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
@@ -126,16 +165,28 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
-    // 状态（前端轮询）
-    router.get("/drama/:dramaId/pipeline/status", (req, res) => {
-        try { res.json({ ok: true, ...pipeline.status(String(req.params.dramaId)) }); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
-    });
+    // 状态（前端轮询）。已删除分集的作业一律不回：重规划后它们只会在队列里堆出
+    // 「第 6/7/8 集 · 分集不存在」这种幽灵记录，用户看到的集数会比实际集数多。
+    // ?history=1 仅表示「保留现有分集的已完成历史」，不再表示「连已删分集的历史也保留」。
+    const pipelineStatus = async (req: { params: Record<string, string>; query: Record<string, unknown> }, res: { json: (v: unknown) => void; status: (n: number) => { json: (v: unknown) => void } }) => {
+        try {
+            const history = String(req.query.history || "") === "1";
+            const result = pipeline.status(String(req.params.dramaId), { excludeMissingEpisodes: true });
+            // 段级可视化：对齐影策每集每段的「提示词 / 视频」记录，只读派生、不进作业表。
+            // 段级明细实测可达 182 条 / 1.08 MB（占整个响应的 94%），是 MCP 单次返回超限的主因：
+            // 网页默认仍需明细，非网页读取可传 segmentJobs=0 换成同口径摘要，需要明细时再显式读取。
+            const segmentJobsDetail = String(req.query.segmentJobs ?? "1") !== "0";
+            const segmentQueue = await pipeline.segmentQueue(String(req.params.dramaId));
+            result.segmentJobs = segmentJobsDetail ? segmentQueue as never : undefined;
+            if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(segmentQueue as Array<Record<string, unknown>>) as never;
+            // 历史模式只回最近 120 条（listJobs 按加入时间升序），与影策 listDramaJobs(projectId, 120) 同量级。
+            if (history && Array.isArray(result.jobs)) result.jobs = result.jobs.slice(-120);
+            res.json({ ok: true, ...result });
+        } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    };
+    router.get("/drama/:dramaId/pipeline/status", pipelineStatus);
     // 状态别名：GET /drama/:id/pipeline 与 /pipeline/status 返回同一份数据（含 pause.reason / pause.lastResult）。
-    router.get("/drama/:dramaId/pipeline", (req, res) => {
-        try { res.json({ ok: true, ...pipeline.status(String(req.params.dramaId)) }); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
-    });
+    router.get("/drama/:dramaId/pipeline", pipelineStatus);
 
     // 强制重写段提示词：忽略画布已有的旧 prompt，逐段用真 LLM 重写并 update_h3_segment 写回。
     router.post("/drama/pipeline/prompts/rewrite", async (req, res) => {
@@ -157,11 +208,31 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
+    // 手动逐段生成（影策 segments/generate）：服务端统一校验审阅/模型/预算闸门后入队，前端不再直连画布绕过。
+    router.post("/drama/:dramaId/pipeline/segments/generate", async (req, res) => {
+        const parsed = z.object({
+            episodeId: z.string().min(1),
+            segmentIds: z.array(z.string().min(1)).min(1),
+        }).strict().safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 与 segmentIds 必填" });
+        try {
+            res.json({ ok: true, ...await pipeline.generateSegments(String(req.params.dramaId), parsed.data.episodeId, parsed.data.segmentIds) });
+        } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+
     // 闸门放行（影策 /episodes/:eid/approve）
     router.post("/drama/:dramaId/pipeline/approve", (req, res) => {
         const parsed = approveSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
         try { pipeline.approve(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
+        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+
+    // 撤销审批：制作稿 reviewApproval.approved=false / revokedAt 后，流水线闸门同步回退。
+    router.post("/drama/:dramaId/pipeline/revoke", (req, res) => {
+        const parsed = approveSchema.safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
+        try { pipeline.revokeApproval(String(req.params.dramaId), parsed.data.episodeId); res.json({ ok: true }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
@@ -183,6 +254,13 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         const parsed = manualRetrySchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
         try { res.json(pipeline.retryJobManually(String(req.params.dramaId), parsed.data.jobId)); }
+        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+    // 人工取消单条作业：只作用于该剧目这一条，不暂停整条流水线，也不触碰其它集。
+    router.post("/drama/:dramaId/pipeline/cancel-job", (req, res) => {
+        const parsed = manualRetrySchema.safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
+        try { res.json(pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
 
@@ -214,5 +292,33 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         if (!episodeId) return void res.status(400).json({ ok: false, error: "episodeId 必填" });
         try { res.json({ ok: true, episodeId, ...restoreAssetsFromCanvas(db, episodeId) }); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+
+    // take 版本库（影策 DramaTake）：记录 / 采用 / 列出；只接受真实 storageKey，taskId 去重。
+    router.post("/drama/pipeline/takes/record", (req, res) => {
+        if (!db) return void res.status(503).json({ ok: false, error: "take 版本库需要数据库访问，服务尚未就绪" });
+        const parsed = takeInputSchema.safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ") });
+        try { res.json({ ok: true, ...recordTake(db, parsed.data) }); }
+        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+    router.post("/drama/pipeline/takes/adopt", (req, res) => {
+        if (!db) return void res.status(503).json({ ok: false, error: "take 版本库需要数据库访问，服务尚未就绪" });
+        const parsed = takeAdoptSchema.safeParse(req.body || {});
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: parsed.error.issues.map(i => `${i.path.join(".")}: ${i.message}`).join("; ") });
+        try {
+            const ok = adoptTake(db, parsed.data.episodeId, parsed.data.ownerId, parsed.data.kind, parsed.data.version);
+            if (!ok) return void res.status(400).json({ ok: false, error: "版本不存在" });
+            res.json({ ok: true });
+        } catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+    });
+    router.get("/drama/pipeline/takes", (req, res) => {
+        if (!db) return void res.status(503).json({ ok: false, error: "take 版本库需要数据库访问，服务尚未就绪" });
+        const episodeId = String(req.query.episodeId || "").trim();
+        const ownerId = String(req.query.ownerId || "").trim();
+        const kind = String(req.query.kind || "video");
+        if (!episodeId || !ownerId) return void res.status(400).json({ ok: false, error: "episodeId/ownerId 必填" });
+        if (!["video", "final", "cast"].includes(kind)) return void res.status(400).json({ ok: false, error: "kind 无效" });
+        res.json({ ok: true, takes: listTakes(db, episodeId, ownerId, kind as "video" | "final" | "cast") });
     });
 }

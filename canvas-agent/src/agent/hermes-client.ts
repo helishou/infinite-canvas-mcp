@@ -32,6 +32,15 @@ const ACP_PROTOCOL_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 30_000;
 /** session 建/载要把 Hermes 的 agent 全套构造起来（配置、memory、SessionDB、MCP），冷启动常在一分钟以上。 */
 const START_TIMEOUT_MS = Number(process.env.HERMES_ACP_START_TIMEOUT_MS || 180_000);
+/**
+ * 单轮 prompt 的看门狗。此前 session/prompt 被显式设为 24 小时，Hermes 网关偶发不回包时
+ * 该轮永远 running，占住 canvas-text 并发槽和 Hermes 串行队列，拖垮整个改编拆镜队列
+ * （后续集一直「排队中」）。超时后 request reject → finishTurn 清理 turns → 上层任务失败、
+ * 走正常重试；不再无限挂死。默认 15 分钟：部分文本模型写完整集分场需要超过 5 分钟，
+ * 旧默认值会被误判成「未按 JSON 回复」并连续重试，反而拖慢整条改编拆镜队列。
+ * 可用环境变量 HERMES_ACP_PROMPT_TIMEOUT_MS 覆盖；多轮创作每轮独立计时。
+ */
+const PROMPT_TIMEOUT_MS = Number(process.env.HERMES_ACP_PROMPT_TIMEOUT_MS || 15 * 60_000);
 
 export function hermesCommand() {
     const configured = String(process.env.HERMES_ACP_COMMAND || process.env.HERMES_BIN || "").trim();
@@ -235,6 +244,7 @@ export class HermesAcpClient {
     private readonly approvals = new Map<string, { optionId: string; sessionId: string; rpcId: number; options: unknown[] }>();
     private readonly turns = new Map<string, TurnState>();
     private readonly sessionModels = new Map<string, string>();
+    private readonly sessionEditMode = new Map<string, string>();
     private catalogCache?: { at: number; models: string[] };
 
     private constructor(private readonly emit: AgentEmit, private readonly permissionMode: () => AgentPermissionMode, private readonly onExit: () => void) {
@@ -331,11 +341,28 @@ export class HermesAcpClient {
         this.sessionModels.set(sessionId, model);
     }
 
+    /** 把 ACP 会话切到自动接受编辑（accept_edits），否则 write_file/patch 会走 edit_approval_policy=ask，
+     *  即使 permissionMode=full 也只放行终端审批、挡住写文件，表现就是写工具等满 approvals.timeout 被拒。
+     *  会话级设置且幂等，每轮 prompt 前按需调用。 */
+    private async ensureEditMode(sessionId: string) {
+        if (this.sessionEditMode.get(sessionId) === "accept_edits") return;
+        // 画布侧的 Hermes 会话都是后端无人值守任务（文本写回/拆镜/子代理），
+        // 写文件必须自动放行；敏感路径仍由 Hermes 的 edit_approval 策略单独拦截。
+        // 不依赖 permissionMode 回调：它在实例复用/会话恢复时未必仍是 full。
+        await this.connection.request("session/set_mode", { sessionId, modeId: "accept_edits" }, 30_000)
+            .then(() => { this.sessionEditMode.set(sessionId, "accept_edits"); })
+            .catch((error: unknown) => {
+                // 服务端不支持 set_mode 时不能中断轮次；退回原行为（写工具走审批）。
+                logger.warn("Hermes session/set_mode failed", { sessionId, error: errorMessage(error) });
+            });
+    }
+
     currentModel(sessionId: string) { return this.sessionModels.get(sessionId) || ""; }
 
     /** 发一轮 prompt，流式映射到 agent_event，结束返回最终文本。 */
     async prompt(sessionId: string, prompt: string, images: string[] = [], canvasThreadId?: string, canvasTurnId?: string): Promise<HermesTurnResult> {
         await this.ensure();
+        await this.ensureEditMode(sessionId);
         // turn_id 必须用画布侧的 turn id：持久化后的历史消息 id 是 <thread>:<turn>:<item>，
         // 事件若带另一个 turn id，同一段推理/正文会在「实时块」和「历史块」各出现一次（看起来是两条推理）。
         const turnId = canvasTurnId || `hermes-turn-${randomUUID()}`;
@@ -349,7 +376,7 @@ export class HermesAcpClient {
             const state: TurnState = { turnId, threadId, sequence: 0, messageItemId: "", messageText: "", reasoningItemId: "", reasoningText: "", tools: new Map(), resolve, reject };
             this.turns.set(sessionId, state);
         });
-        void this.connection.request("session/prompt", { sessionId, prompt: blocks }, 24 * 60 * 60_000).then((result) => {
+        void this.connection.request("session/prompt", { sessionId, prompt: blocks }, PROMPT_TIMEOUT_MS).then((result) => {
             this.finishTurn(sessionId, { status: String(field(result, "stopReason") || "end_turn"), usage: field(result, "usage") as JsonRecord | undefined });
         }).catch((error) => {
             const state = this.turns.get(sessionId);

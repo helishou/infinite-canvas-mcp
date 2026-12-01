@@ -13,7 +13,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { BackendDatabase, type Asset } from "../db.js";
-import { adoptSharedAssetImage, findPipelineAssetEntityNode, generatedMediaStorageKey, syncGeneratedProductionAssetImage } from "./pipeline-asset-image.js";
+import { adoptSharedAssetImage, bindPipelineAssetImage, findPipelineAssetEntityNode, generatedMediaStorageKey, sharedSourceOfAsset, syncGeneratedProductionAssetImage } from "./pipeline-asset-image.js";
 import { ensureProductionCanvas } from "./production-canvas.js";
 
 test("generatedMediaStorageKey 取结果里第一张真实媒体，并兼容顶层 storageKey", () => {
@@ -123,6 +123,57 @@ test("adopt-shared-image 写 canonical 节点并同步消费分集 assets，重�
     }
 });
 
+test("adopt-shared-image 多消费分集同步同一张共享图，并在资产库版本表留真身份", () => {
+    const { db, shared, episodeId, newBytes } = adoptFixture();
+    try {
+        // 第二个消费分集：同一共享角色、writeThrough 引用，但分集内 asset id 不同。
+        const episode2 = "episode-2", canvas2 = "episode-canvas-2";
+        db.createCanvasProject({ id: canvas2, nodes: [], connections: [] });
+        db.upsertDramaEpisode({ id: episode2, dramaId: "drama", episodeNumber: 2, title: "第2集", synopsis: "", fullPlot: "",
+            canvasId: canvas2, createdAt: "now", updatedAt: "now" });
+        const sharedSource = { dramaId: "drama", assetId: "shared-asset", sourceProjectId: shared.project.id, sourceNodeId: "shared-character" };
+        db.applyCanvasProjectOperations(canvas2, undefined, [{ type: "add_node", id: "episode-ref-2", nodeType: "character", title: "共享角色",
+            position: { x: 10, y: 10 }, width: 240, height: 320,
+            metadata: { productionEntity: { ownerKind: "episode", ownerId: episode2, kind: "character", entityId: "C2" },
+                characterName: "共享角色", sharedAssetReference: { ...sharedSource, writeThrough: true } } }], { runtimeWrite: true });
+        const director2 = {
+            schemaVersion: 1, engine: "h3", sourceHash: "seed2", artifacts: [], modules: {}, boundaries: [], unresolved: [],
+            executionAuthorized: false, shotInputs: {}, workflow: {},
+            source: { version: 1, asset_plan: [{ id: "asset2", kind: "character", entity_id: "C2", version: "v1", status: "planned", sharedSource }],
+                character_registry: [{ id: "C2", name: "共享角色", appearance: "共享设定", description: "共享设定" }],
+                subject_registry: [{ id: "SUB2", entityRef: { ownerKind: "episode", ownerId: episode2, kind: "character", id: "C2" },
+                    pictureBindings: [{ id: "pb2", assetId: "asset2", sourceNode: { projectId: canvas2, nodeId: "episode-ref-2" },
+                        provides: ["identity"], defaultFor: ["identity"], selection: { mode: "node_selection" } }] }],
+                asset_cards: [], shots: [], segments: [], utterances: [] },
+            assets: { asset2: { storageKey: "image:old", status: "generated", version: "v1" } },
+        };
+        db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at) VALUES (?,?,?,NULL,0,?)")
+            .run(episode2, 1, JSON.stringify({ director: director2, keyframes: [], keyframeReviews: [], settings: {} }), "now");
+
+        const libraryIds = db.listSharedAssetRecordsForProject(shared.project.id)
+            .filter(r => String((r.metadata as any)?.sharedAssetSource?.sourceNodeId || "") === "shared-character")
+            .map(r => String(r.id));
+        assert.ok(libraryIds.length > 0, "fixture 应先有资产库共享记录");
+        const result = adoptSharedAssetImage(db, { projectId: shared.project.id, nodeId: "shared-character", storageKey: "image:new" });
+        assert.equal(result.ok, true);
+        for (const [episode, assetId] of [[episodeId, "asset"], [episode2, "asset2"]] as const) {
+            const draft = JSON.parse((db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episode) as any).draft_json);
+            assert.equal(draft.director.assets[assetId].storageKey, "image:new", `${episode} 跟随共享源图`);
+            assert.equal(draft.director.assets[assetId].sha256, result.sha256, `${episode} 跟随共享源摘要`);
+        }
+        const version = db.db.prepare("SELECT * FROM drama_asset_versions WHERE source_node_id=? AND storage_key=?")
+            .get("shared-character", "image:new") as any;
+        assert.ok(version, "资产库版本表应留下采用记录");
+        assert.ok(libraryIds.includes(String(version.asset_id)), "版本记录指向资产库真身份，不是分集内 asset id");
+        assert.equal(libraryIds.includes("asset"), false);
+        assert.equal(libraryIds.includes("asset2"), false);
+        assert.equal(String(version.sha256), crypto.createHash("sha256").update(newBytes).digest("hex"));
+        assert.equal(String(version.drama_id), "drama");
+    } finally {
+        db.close();
+    }
+});
+
 test("adopt-shared-image 拒绝非共享画布、缺失媒体与缺失节点", () => {
     const { db, shared } = adoptFixture();
     try {
@@ -190,6 +241,22 @@ test("共享画布生成结果走 canonical 节点采用并传播消费分集", 
         const draft = JSON.parse((db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as any).draft_json);
         assert.equal(draft.director.assets.asset.storageKey, "image:new");
         assert.equal(draft.director.assets.asset.status, "generated");
+    } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("已接共享来源的资产：bind-image 写共享 canonical 节点，不写分集引用节点", () => {
+    const { db, dir, shared, episodeId } = adoptFixture();
+    try {
+        assert.deepEqual(sharedSourceOfAsset(db, episodeId, "asset"),
+            { sourceProjectId: shared.project.id, sourceNodeId: "shared-character" });
+        const result = bindPipelineAssetImage(db, { episodeId, assetId: "asset", nodeId: "episode-ref", storageKey: "image:new" });
+        assert.equal(result.ok, true);
+        assert.equal(result.nodeId, "shared-character", "写回目标必须是共享 canonical 节点");
+        const canonical = (db.getCanvasProject(shared.project.id)!.nodes as any[]).find(n => n.id === "shared-character");
+        assert.equal(canonical.metadata.characterImages[canonical.metadata.characterPrimaryIndex].storageKey, "image:new");
+        // 分集引用节点不落本地副本（writeThrough 只做 live projection）。
+        const raw = JSON.parse((db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as any).draft_json);
+        assert.equal(raw.director.assets.asset.storageKey, "image:new");
     } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

@@ -1,6 +1,8 @@
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
 import { executeDirectorSubagentTool } from "@basketikun/canvas-agent/agent/delegation";
 import { productionToolNames, executeProductionTool } from "@basketikun/canvas-agent/drama/production-tools";
+import { studioToolNames, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
+import { deriveLegacyClipHistory } from "@basketikun/canvas-agent/drama/legacy-history";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
@@ -530,6 +532,7 @@ const BACKEND_CANVAS_TOOLS = [
 ] as ToolName[];
 const BACKEND_OWNED_TOOL_NAMES = new Set<string>([
   ...BACKEND_CANVAS_TOOLS,
+  ...studioToolNames,
   "assets_list",
   "assets_get",
   "assets_add",
@@ -2072,6 +2075,81 @@ function registerBackendCanvasTools(
       const input = toolInputSchemas[name].parse(repaired.input) as Record<string, any>;
       const blocked = await productionToolPreflight(backendApi, name, input);
       return textResult(blocked || await executeProductionTool(backendApi, name, input));
+    });
+  }
+  /** 改编前历史只读投影：画布 H3 段 + generation_logs，与制作台使用同一共享派生口径。 */
+  async function readLegacyHistory(input: Record<string, any>) {
+    const episodeId = String(input.episodeId);
+    const envelope = await backendApi.get(`/drama/episodes/${encodeURIComponent(episodeId)}`) as Record<string, any>;
+    const projectId = String(envelope?.episode?.canvasId || "");
+    const nodes = Array.isArray(envelope?.canvas?.nodes) ? envelope.canvas.nodes as Array<Record<string, any>> : [];
+    const h3Segments: Array<{ nodeId: string; segment: Record<string, unknown> }> = [];
+    for (const node of nodes) {
+      const type = String(node.type || "");
+      if (!type.includes("h3") || type.includes("image")) continue;
+      const segments = node.metadata?.segments;
+      if (Array.isArray(segments)) for (const segment of segments) h3Segments.push({ nodeId: String(node.id || ""), segment });
+    }
+    const currentIds = new Set<string>();
+    let binding: Record<string, unknown> = {};
+    let cursor: string | undefined;
+    do {
+      const query = new URLSearchParams({ view: "source", sourceSection: "segments", snapshot: "draft", pageSize: "50", fields: JSON.stringify({ id: true }) });
+      if (cursor) query.set("cursor", cursor);
+      const read = await backendApi.get(`/drama/episodes/${encodeURIComponent(episodeId)}/production?${query.toString()}`) as Record<string, any>;
+      if (!Object.keys(binding).length) binding = { revision: read.revision, sourceHash: read.sourceHash };
+      const source = read.source;
+      const items = Array.isArray(source?.items) ? source.items : Array.isArray(source) ? source : [];
+      for (const item of items) if (item?.id) currentIds.add(String(item.id));
+      cursor = typeof source?.nextCursor === "string" && source.nextCursor ? source.nextCursor : undefined;
+    } while (cursor);
+    const logs = projectId ? await backendApi.get(`/generation-logs?${new URLSearchParams({ projectId, limit: "500" })}`) as Record<string, any> : {};
+    const history = deriveLegacyClipHistory(h3Segments, currentIds, Array.isArray(logs?.logs) ? logs.logs : []);
+    return { history, binding: { ...binding, episodeId } };
+  }
+  // 工具表按名字容错取值：共享层的工具集合会随弃用名单收缩，这里不能把推导类型当作固定形状。
+  const descriptionOf = (name: string) => (toolDescriptions as Record<string, string | undefined>)[name];
+  const schemaOf = (name: string) => (toolInputSchemas as Record<string, { parse: (value: unknown) => unknown }>)[name];
+  /**
+   * MCP SDK 调用 handler 时会把 RequestHandlerExtra（signal / sessionId / _meta / authInfo…）一起带进来，
+   * 而共享层这些工具用 zod `.strict()` 校验业务入参——于是每条调用都会先被判成
+   * `INVALID_INPUT: Unrecognized key(s) in object: 'signal', 'sessionId', '_meta'…`。
+   * 这里在业务校验前剔除纯传输层字段；业务字段的严格校验保持不变（多余业务键仍会报错）。
+   */
+  /** MCP SDK 附加在入参对象上的传输层字段（RequestHandlerExtra 的键），不属于业务入参。 */
+  const MCP_TRANSPORT_ARG_KEYS = new Set([
+    "signal", "sessionId", "sendNotification", "sendRequest", "authInfo", "requestId", "requestInfo",
+    "taskId", "taskStore", "taskRequestedTtl", "closeSSEStream", "closeStandaloneSSEStream", "_meta",
+  ]);
+  const stripTransportArgs = (raw: unknown): Record<string, unknown> => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const source = raw as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    let stripped = false;
+    for (const [key, value] of Object.entries(source)) {
+      if (MCP_TRANSPORT_ARG_KEYS.has(key)) { stripped = true; continue; }
+      out[key] = value;
+    }
+    return stripped ? out : source;
+  };
+  for (const name of studioToolNames) {
+    server.registerTool(name, { description: descriptionOf(name), inputSchema: schemaOf(name) as any }, async (rawInput: Record<string, unknown>) => {
+      const raw = stripTransportArgs(rawInput);
+      let value: unknown;
+      if (name === "drama_get_legacy_clips") {
+        const input = schemaOf(name).parse(raw) as Record<string, any>;
+        const { history, binding } = await readLegacyHistory(input);
+        value = projectLegacyHistory(input, history, binding);
+      } else {
+        const request = studioToolRequest(name, raw);
+        const result = request.method === "GET" ? await backendApi.get(request.path) : await backendApi.post(request.path, request.body);
+        value = name === "drama_restyle_impact" ? projectStudioImpact(raw, result)
+          : name === "drama_pipeline_status" ? projectStudioStatus(raw, result)
+            : request.method === "GET" ? result
+              : studioWriteReceipt(name, raw, result);
+      }
+      enforceToolOutputLimit(name, value);
+      return textResult(value);
     });
   }
   server.registerTool(

@@ -16,7 +16,7 @@ import type { Stores } from "../stores/types.js";
 import { directorArtifact, validateDirectorMedia } from "./director.js";
 import { EpisodeProductionService, type ProductionRecord, type ProductionRun } from "./production.js";
 import { verifyImageInput } from "./image-inputs.js";
-import { productionClipProjection, clipInputHash, CLIP_PROJECTION_FIELDS, type ReferenceSync } from "./clip-inputs.js";
+import { productionClipProjection, clipInputHash, CLIP_PROJECTION_FIELDS, orphanClipSegmentIds, type ReferenceSync } from "./clip-inputs.js";
 import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { productionSceneIdsForShots, productionSceneLayout } from "./production-layout.js";
 import { entityNodeOperations, entitySubjectPictureBinding } from "./entity-nodes.js";
@@ -415,11 +415,11 @@ export class EpisodeProductionRunner {
         for (const run of this.service.pendingRuns()) void this.run(run.episodeId, run.version);
     }
 
-    async syncClips(episodeId: string, version: number, groupIds?: string[], runSettings?: Record<string, unknown>, allowBlocked = false): Promise<ProductionRecord & { syncReceipt: { updated: number; skipped: number; bound: number; reordered: number } }> {
+    async syncClips(episodeId: string, version: number, groupIds?: string[], runSettings?: Record<string, unknown>, allowBlocked = false, allowEmptySegment = false): Promise<ProductionRecord & { syncReceipt: { updated: number; skipped: number; bound: number; reordered: number } }> {
         let production = this.service.get(episodeId);
         if (production.publishedVersion !== version && runSettings?.parallelScenes && groupIds?.length) {
             this.service.validateExecution(episodeId, version, groupIds);
-            return this.syncClips(episodeId, production.publishedVersion, groupIds, runSettings, allowBlocked);
+            return this.syncClips(episodeId, production.publishedVersion, groupIds, runSettings, allowBlocked, allowEmptySegment);
         }
         if (production.publishedVersion !== version || !production.published?.shots.length) throw new Error("只能同步当前已发布镜头表");
         let published = production.published;
@@ -469,7 +469,6 @@ export class EpisodeProductionRunner {
             // [临时] 注释掉 H3 模型设置强制读取（死代码，模型以节点 metadata 为准）
             // const h3Models = object(settings.h3Models);
             // const h3Model = String(h3Models[group.id] || settings.h3Model || "");
-            const authored = directorArtifact(published, "h3", group.id);
             const d = published.director!;
             const planned = (d.source.segments as Array<Record<string, any>>).find(s => s.id === group.id)!;
             const sceneIds = productionSceneIdsForShots(productionSceneEntries(d.source), group.shotIds);
@@ -480,7 +479,7 @@ export class EpisodeProductionRunner {
             const nodeId = group.nodeId || layoutMember.nodeId;
             const scene = layoutUnit.sceneId ? productionSceneEntries(d.source).find(item => item.id === layoutUnit.sceneId) : undefined;
             const existingClip = (object(nodes.find(item => item.id === nodeId)?.metadata).segments as Record<string, any>[] || []).find(item => item.id === segmentId);
-            const projected = productionClipProjection(project, { ...published, settings: runSettings ? { ...published.settings, ...runSettings } : published.settings }, group, segmentId, existingClip, false, undefined, aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")));
+            const projected = productionClipProjection(project, { ...published, settings: runSettings ? { ...published.settings, ...runSettings } : published.settings }, group, segmentId, existingClip, false, undefined, aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")), undefined, allowEmptySegment);
             if (!projected.segment) throw new Error(projected.result.diagnostics.map(item => item.message).join("；"));
             const segment = projected.segment;
             const prompt = String(segment.prompt), bindings = segment.referenceBindings;
@@ -503,6 +502,51 @@ export class EpisodeProductionRunner {
             }
         }
         const synced = this.service.get(episodeId);
+        // 重拆镜后旧投影段会留在画布 H3 节点：syncClips 只 update/add 当前 Clip，
+        // 没有删除逻辑，旧段 targetId 不在当前 published 时间线里就成了孤儿，
+        // 体检会报「绑定参考图但提示词无 Picture 标签」并挡住生成。
+        // 这里按全量 published clipGroups 判定孤儿并删掉。
+        // 旧实现只清「本次涉及的节点」(touchedNodeIds=当前 clipGroups 的 nodeId)，但重拆镜后
+        // 当前段常落到新建的 H3 节点，旧段留在不再被任何当前段占用的旧节点上——这些节点
+        // 永不被 touch，孤儿段永久存活。实测第一集源稿 16 段、画布却积压 57 段，41 个旧段
+        // 带 success 视频被一起 concat 进成片，串进「日式室内大妈/鸟群」等完全无关的旧画面。
+        // 因此改为扫描本画布「所有含 segments 的 H3 节点」。单集画布只服务本集，不会误删其它集；
+        // orphanClipSegmentIds 仍跳过在跑任务与手动编辑段。
+        // v2 单源格式没有 published 版本：当前时间线在 draft.source.segments / shots。
+        // 两种来源都支持，取其一即可；否则这条清理对新格式完全不生效。
+        const draftSource = (synced.draft as unknown as { director?: { source?: Record<string, any> } } | undefined)?.director?.source;
+        // v2 单源格式下 published 版本存在但 clipGroups 为空，当前时间线只在 draft.source.segments。
+        // 优先用 draft source；只有 draft 无段时才退回 published.clipGroups（老格式）。
+        const draftSegs = ((draftSource?.segments || []) as Array<Record<string, unknown>>);
+        const activeSegments: Array<{ id: string }> = draftSegs.length
+            ? draftSegs.map(seg => ({ id: String(seg.id || "") }))
+            : (synced.published?.clipGroups || []).map(group => ({ id: String(group.id) }));
+        const draftShots = ((draftSource?.shots || []) as Array<Record<string, unknown>>);
+        const activeShots: string[] = draftShots.length
+            ? draftShots.map(shot => String(shot.id))
+            : (synced.published?.shots || []).map(shot => String(shot.id));
+        if (activeSegments.length && episode.canvasId) {
+            const activeTargets = new Set(activeSegments.map(s => s.id).filter(Boolean));
+            const currentShotIds = new Set(activeShots);
+            const project = this.stores.projects.get(episode.canvasId);
+            if (project) {
+                for (const node of nodesOf(project)) {
+                    const nodeId = String(node.id || "");
+                    if (!nodeId) continue;
+                    const segments = object(node.metadata).segments as Array<Record<string, unknown>> || [];
+                    if (!segments.length) continue;
+                    const orphans = orphanClipSegmentIds(segments, activeTargets, currentShotIds);
+                    if (!orphans.length) continue;
+                    const current = this.stores.projects.get(episode.canvasId!)!;
+                    const ops = orphans.map(segmentId => ({ type: "delete_h3_segment" as const, nodeId, segmentId }));
+                    this.stores.projects.applyOperations(episode.canvasId, Number(current.revision || 0), ops, {
+                        operationId: stableId("production-sync-orphans", episodeId, String(version), nodeId, orphans.join(",")),
+                        runtimeWrite: true, source: { clientId: "episode-production", kind: "system", label: "清理重拆残留 Clip" },
+                    });
+                    syncReceipt.updated += orphans.length;
+                }
+            }
+        }
         const orderedNodes = new Set<string>();
         let prior: { nodeId: string; segmentId: string } | undefined;
         for (const group of synced.published!.clipGroups) {
@@ -726,11 +770,9 @@ export class EpisodeProductionRunner {
             else await finish();
         }
         await this.finishIndependent(frameCompletions);
-        const latest = this.service.version(episodeId, version).snapshot;
-        if (!run.runId && snapshot.clipGroups.some(g => !snapshot.director!.artifacts.some(a => a.kind === "h3" && a.targetId === g.id && a.status === "ready"))) {
-            this.service.updateRun({ ...run, status: "awaiting_review", error: "等待 Acheng 完成当前素材版本的 H3 编译" });
-            return;
-        }
+        // 新版制作台不走编译：段提示词/参考图由 prompts 阶段写回 source.segments，
+        // 不要求每段有 ready 的 h3 编译产物。旧的「等待 Acheng 完成 H3 编译」门禁会让
+        // 无编译产物的 run 永久停在 awaiting_review，这里是编译时代残留，去掉直接继续同步。
         const submitted = run.submitted;
         const pendingClipIds = run.plan.clipGroupIds.filter(id => !submitted.some(item => item.kind === "h3" && item.id === id && item.status === "succeeded"));
         if (pendingClipIds.length) await this.syncClips(episodeId, version, pendingClipIds, runSettings);
@@ -753,7 +795,8 @@ export class EpisodeProductionRunner {
             const head = chain[0], tail = chain[chain.length - 1];
             if (!head.nodeId || !head.segmentId || chain.some(g => g.nodeId !== head.nodeId || !g.segmentId)) throw new Error("连续组必须绑定同一个 H3 节点");
             for (const group of chain) {
-                directorArtifact(current, "h3", group.id);
+                // 新版不走编译，旧这里用 directorArtifact(current,"h3",group.id) 做纯检查（返回值未用），
+                // 只会把无编译产物的段挡在出片门外；真正提示词/参考图由 source.segments 提供。
                 for (const shotId of group.shotIds) {
                     const shot = current.shots.find(s => s.id === shotId);
                     if (runSettings.storyboardImageMode !== "skip" && shot?.keyframePolicy !== "none" && !current.keyframes[shotId]?.storageKey) throw new Error(`镜头 ${shotId} 缺少可用关键帧参考`);

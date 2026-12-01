@@ -18,6 +18,12 @@ test("script-proposal 结构化接受 hook/cliffhanger/reasoningEffort（不再�
     }
 });
 
+test("script-proposal 接受 operationId 用于断连后取回原回执", () => {
+    const parsed = scriptBodySchema.safeParse({ operationId: "op-1", instruction: "保持古装写实" });
+    assert.equal(parsed.success, true, JSON.stringify(parsed.success ? {} : parsed.error.issues));
+    if (parsed.success) assert.equal(parsed.data.operationId, "op-1");
+});
+
 test("script-proposal 仍拒绝未知字段（strict 不被破坏）", () => {
     const parsed = scriptBodySchema.safeParse({ nonsense: 1 });
     assert.equal(parsed.success, false);

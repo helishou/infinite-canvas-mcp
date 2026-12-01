@@ -110,6 +110,23 @@ export function resolveOutlineModel(aiConfig: unknown, override?: string) {
     return String(override || config.textModel || config.model || "").trim();
 }
 
+/**
+ * 剧目文字步骤的模型：按步骤推进——步骤里显式选的模型优先；没选时导演引擎当前渠道模型
+ * （hermes/codex）作为默认，这样分镜/提示词这类导演步骤默认走 Hermes；最后才用全局 textModel。
+ */
+export function resolveDramaTextModel(aiConfig: unknown, frontendSettings: unknown, override?: string) {
+    const settings = frontendSettings && typeof frontendSettings === "object" && !Array.isArray(frontendSettings)
+        ? frontendSettings as Record<string, unknown> : {};
+    const engine = String(settings.agentEngine || "").trim();
+    const byEngine = settings.agentModelByEngine && typeof settings.agentModelByEngine === "object"
+        ? settings.agentModelByEngine as Record<string, unknown> : {};
+    const engineModel = engine === "hermes" || engine === "codex" ? String(byEngine[engine] || "").trim() : "";
+    return String(override || "").trim()
+        || engineModel
+        || String(settings.agentModel || "").trim()
+        || resolveOutlineModel(aiConfig);
+}
+
 export async function proposeDramaOutlineStep(
     stores: Pick<Stores, "settings">,
     input: { step: DramaOutlineStep; source: string; plan: Partial<DramaProductionPlan>; outline: string; name?: string; model?: string; instruction?: string; signal?: AbortSignal },

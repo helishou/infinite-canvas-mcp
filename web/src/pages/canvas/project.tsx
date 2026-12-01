@@ -327,6 +327,11 @@ function generationModeForLoopTarget(node: CanvasNodeData): CanvasNodeGeneration
     return getNodeDefinition(node.type)?.useBuiltinPanel?.mode || "image";
 }
 
+/** 角色/场景/道具是实体资产节点：生成结果回写自身权威图字段，而不是新建图片节点。 */
+function isEntityAssetNode(node: CanvasNodeData | undefined | null): boolean {
+    return Boolean(node && (node.type === CanvasNodeType.Character || node.type === CanvasNodeType.Scene || node.type === CanvasNodeType.Prop));
+}
+
 function isImageConversionSource(node: CanvasNodeData) {
     return node.type === CanvasNodeType.Image || (node.type === CanvasNodeType.Config && node.metadata?.smart === true && (node.metadata.generationMode || "image") === "image");
 }
@@ -3722,6 +3727,29 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         });
     }, []);
 
+    /** 角色节点：选定「生成替换目标」造型并持久化，同时同步主图便于核对。
+     *  生成完成后后端按 characterGenerationTargetIndex 把结果写回该造型槽（见 entityNodeImageUpdates）。 */
+    const setCharacterGenerationTarget = useCallback((nodeId: string, index: number) => {
+        setNodes((prev) => prev.map((node) => {
+            if (node.id !== nodeId || node.type !== CanvasNodeType.Character) return node;
+            const images = node.metadata?.characterImages || [];
+            if (!images.length) return node;
+            const nextIndex = Math.min(Math.max(Math.trunc(index), 0), images.length - 1);
+            const target = images[nextIndex];
+            return {
+                ...node,
+                metadata: {
+                    ...node.metadata,
+                    characterGenerationTargetIndex: nextIndex,
+                    characterPrimaryIndex: nextIndex,
+                    ...(target ? { content: target.url, storageKey: target.storageKey,
+                        naturalWidth: target.width, naturalHeight: target.height,
+                        bytes: target.bytes, mimeType: target.mimeType } : {}),
+                },
+            };
+        }));
+    }, []);
+
     const setBatchPrimary = useCallback((nodeId: string, itemId: string) => {
         setNodes((prev) =>
             prev.map((node) => {
@@ -6119,7 +6147,9 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                             count: loopContext || outputBinding ? 1 : count,
                             ...(outputBinding ? { loopOutput: outputBinding } : {}),
                             runTarget: configSource?.metadata?.imageRunTarget,
-                            params: comfyParams,
+                            // 角色/场景/道具是实体资产节点：生成结果直接回写本节点的权威图字段
+                            // （characterImages[选中造型] / sceneImage / propImage），不新建结果节点。
+                            params: isEntityAssetNode(sourceNode) ? { ...(comfyParams || {}), writeBackToTarget: true } : comfyParams,
                             ...(sourceNode?.type === CanvasNodeType.Config && sourceNode.metadata?.smart ? {
                                 historySnapshot: { prompt, size: generationConfig.size, background: generationConfig.background, maskEdit: configSource?.metadata?.maskEdit },
                             } : {}),
@@ -7435,6 +7465,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                                 onTitleChange={handleNodeTitleChange}
                                 onToggleBatch={toggleBatchExpanded}
                                 onSetBatchPrimary={setBatchPrimary}
+                                onSetCharacterGenerationTarget={setCharacterGenerationTarget}
                                 onDuplicateBatchImage={duplicateBatchImage}
                                 onDownloadBatchImage={downloadBatchImage}
                                 onRetryBatchImage={retryBatchImage}

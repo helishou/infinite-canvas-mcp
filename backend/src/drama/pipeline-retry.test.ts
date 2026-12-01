@@ -152,6 +152,24 @@ test("人工重试拒绝非失败作业与跨剧目作业", () => {
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
+test("人工取消单条作业：只终态化目标作业，同集其它作业不受影响", () => {
+    const { dir, file } = fixture();
+    try {
+        const store = new PipelineStore(file);
+        const p = new DramaPipeline({ store, token: "t" });
+        try {
+            store.upsert({ dramaId: "d1", status: "running", reviewMode: "auto", mediaMode: "auto" });
+            enqueue(store, "j_cancel", "script");
+            enqueue(store, "j_keep", "assets");
+            assert.equal(p.cancelJobManually("d1", "j_cancel").canceled, true);
+            assert.equal(store.job("j_cancel")?.status, "canceled");
+            assert.equal(store.job("j_keep")?.status, "queued");
+            assert.equal(p.retryFailed("d1").requeued, 0, "取消的作业不会被失败重试捞起");
+            assert.throws(() => p.cancelJobManually("other", "j_keep"), /不属于该剧本/);
+        } finally { p.stop(); store.close(); }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 test("failCircuit 熔断作业：attempt 顶到硬上限，retryFailed 不捞起", () => {
     const { dir, file } = fixture();
     try {

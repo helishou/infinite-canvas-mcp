@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as Y from "yjs";
-import { CollaborativeTextSession, decodeTextUpdate, encodeTextUpdate, type TextDraft } from "./collaborative-text-session";
+import { CollaborativeTextSession, decodeTextUpdate, encodeTextUpdate, textReceiptsForTarget, type CanvasTextTarget, type TextDraft } from "./collaborative-text-session";
 
 function fixture() {
     const server = new Y.Doc();
@@ -172,4 +172,32 @@ test("刷新后旧身份草稿留在磁盘，新身份文本可继续编辑", as
     await restored.flush();
     assert.equal(f.server.getText("text").toString(), "甲乙新编辑");
     assert.deepEqual([...f.disk.values()], [oldDraft]);
+});
+
+test("ops 回执只取本目标的文本增量，派生回执与其它目标不串台", () => {
+    const target: CanvasTextTarget = { nodeId: "n1", field: "prompt" };
+    const other: CanvasTextTarget = { nodeId: "n2", field: "prompt" };
+    const receipts = textReceiptsForTarget([
+        { type: "text_update", textUpdate: { target: other, documentId: "doc-2", update: "other" } },
+        { type: "text_update", textUpdate: { target, documentId: "doc-1", update: "ours" } },
+        { type: "update_node", textUpdates: [{ target, documentId: "doc-1", update: "derived" }, { target: other, documentId: "doc-2", update: "skip" }] },
+    ], target);
+    assert.deepEqual(receipts, [{ state: "ours", documentId: "doc-1" }, { state: "derived", documentId: "doc-1" }]);
+    assert.deepEqual(textReceiptsForTarget(undefined, target), []);
+    assert.deepEqual(textReceiptsForTarget([{ type: "text_update" }], target), []);
+});
+
+test("仅凭增量回执即可对齐本地文档，不必再回读整份文本状态", async () => {
+    const target: CanvasTextTarget = { nodeId: "n1", field: "prompt" };
+    const f = fixture();
+    const session = f.create();
+    await session.initialize();
+    const before = Y.encodeStateVector(f.server);
+    f.server.getText("text").insert(1, "好");
+    const receipt = textReceiptsForTarget([
+        { type: "text_update", textUpdate: { target, documentId: "doc-1", update: encodeTextUpdate(Y.encodeStateAsUpdate(f.server, before)) } },
+    ], target)[0];
+    assert.ok(receipt);
+    session.receive(receipt);
+    assert.equal(session.text.toString(), "甲好乙");
 });

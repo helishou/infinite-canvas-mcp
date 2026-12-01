@@ -142,12 +142,16 @@ export function applyStoryboardTracks(project: Record<string, any>, tracks: Reco
             const track = tracks[String(segment.id || "")];
             if (!track) continue;
             const sameSlots = JSON.stringify(segment.storyboardShots || []) === JSON.stringify(track.storyboardShots);
+            // 方案3：段自身 duration 是唯一权威，storyboard track 不得覆盖。
+            // 覆盖会让出片冻结快照读回旧 sourceShotId 派生的时长（合并后缺段）。
+            // 分镜格图片/绑定仍要同步，只有段时长缺失时才用 track 兜底（兼容无制作台的老画布）。
+            const hasOwnDuration = Number.isFinite(Number(segment.duration)) && Number(segment.duration) > 0;
             if (sameSlots && JSON.stringify(segment.referenceBindings || []) === JSON.stringify(track.referenceBindings)
-                && Number(segment.duration || 0) === track.duration && segment.storyboardModeEnabled === true) continue;
+                && segment.storyboardModeEnabled === true) continue;
             segment.storyboardModeEnabled = true;
             segment.storyboardShots = track.storyboardShots;
             segment.referenceBindings = track.referenceBindings;
-            segment.duration = track.duration;
+            if (!hasOwnDuration) segment.duration = track.duration;
             changed.push(String(segment.id || ""));
             nodeChanged = true;
         }

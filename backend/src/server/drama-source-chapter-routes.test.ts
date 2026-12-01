@@ -200,3 +200,36 @@ test("planDone 分支：章正文仍可改并提示重新改编；剧目级 sour
     assert.equal(locked.status, 409);
     assert.match(String(locked.data.error), /分集已完成|不能修改原剧本/);
 });
+
+test("手工加集的原文按影策集级章节视角读取/编辑：不串用别集章节，PATCH 写回 episode.sourceText", async (t) => {
+    const f = await httpFixture(t);
+    const ownText = "自砌本集原文：崇良在荒野挖出白骨，决意休妻。".repeat(8);
+    const manual = f.db.upsertDramaEpisode({ dramaId: "drama", episodeNumber: 4, title: "自砌", synopsis: "", sourceText: ownText, sourceFormat: "novel" });
+    assert.deepEqual(manual.chapterIds, []);
+
+    // 集级章节链只返回本集自己的原文，不返回别集绑定的 1-3 章。
+    const listed = await f.call("GET", `/drama/episodes/${manual.id}/chapters`);
+    assert.equal(listed.status, 200);
+    assert.equal(listed.data.chapters.length, 1);
+    assert.equal(listed.data.chapters[0].body, ownText);
+    assert.equal(listed.data.chapters[0].chapterIndex, 4);
+    assert.equal(listed.data.chapters[0].sourceFormat, "novel");
+
+    const chapterId = String(listed.data.chapters[0].id);
+    const single = await f.call("GET", `/drama/chapters/${encodeURIComponent(chapterId)}?dramaId=drama`);
+    assert.equal(single.status, 200);
+    assert.equal(single.data.chapter.body, ownText);
+
+    const edited = ownText + "补一句收尾。";
+    const patched = await f.call("PATCH", `/drama/chapters/${encodeURIComponent(chapterId)}`, { body: edited, expectedRevision: 0 });
+    assert.equal(patched.status, 200, JSON.stringify(patched.data));
+    assert.equal(patched.data.changed, true);
+    assert.equal(f.db.getDramaEpisode(manual.id)?.sourceText, edited);
+    assert.equal((await f.call("GET", `/drama/episodes/${manual.id}/chapters`)).data.chapters[0].body, edited);
+
+    // 冲突 revision 被拒，且别集章节与 chapterIds 不受影响。
+    const conflict = await f.call("PATCH", `/drama/chapters/${encodeURIComponent(chapterId)}`, { body: "另一版", expectedRevision: 3 });
+    assert.equal(conflict.status, 409);
+    assert.deepEqual(f.db.getDramaEpisode(f.applied.episodes[0]!.id)?.chapterIds, f.chapters.map((c) => c.id));
+    assert.equal(f.db.listDramaEpisodes("drama").length, 2);
+});

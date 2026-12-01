@@ -37,7 +37,8 @@ export async function exportAchengDeliveryBundle(options: ExportOptions) {
     if (!director) throw new Error("尚未建立 Acheng 正式制作稿");
     const artifacts = director.artifacts;
     const binaries = new Map<string, BinaryEntry>();
-    const generatedPrompts = await Promise.all(productionSegments({ draft: snapshot as EpisodeProduction["draft"], published: null }).flatMap(group => {
+    type GeneratedPrompt = { targetId: string; status: "recorded" | "missing" | "unavailable"; prompt?: string; logId?: string; startedAt?: string; outputStorageKey?: string };
+    const generatedPrompts: GeneratedPrompt[] = await Promise.all(productionSegments({ draft: snapshot as EpisodeProduction["draft"], published: null }).flatMap<GeneratedPrompt | Promise<GeneratedPrompt>>(group => {
         const locked = (Array.isArray(director.source?.segments) ? director.source.segments : []).map(record).find(segment => String(segment.id || "") === String(group.id));
         if (locked?.locked !== true) return [];
         const runtime = productionSegmentRuntimeMatches(options.canvasNodes, String(group.id), options.owner)[0]?.segment

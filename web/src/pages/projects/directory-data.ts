@@ -30,8 +30,10 @@ export function updateProjectDirectoryLocation(
     };
 }
 
-export function matchesProjectQuery(name: string, query: string) {
-    return name.toLocaleLowerCase().includes(query.trim().toLocaleLowerCase());
+/** 搜索只按真值字符串匹配：列表里混入旧缓存/缺 title 的项目也不能把整页渲染打挂。 */
+export function matchesProjectQuery(name: unknown, query: string) {
+    const title = String(name ?? "");
+    return title.toLocaleLowerCase().includes(String(query ?? "").trim().toLocaleLowerCase());
 }
 
 /** Production ownership comes from explicit episode/shared bindings, never legacy folder membership. */

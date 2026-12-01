@@ -72,11 +72,21 @@ export function isBackendAvailabilityError(error: unknown): error is BackendApiE
             || error.status === 503 && error.details.code === "BACKEND_RELOADING");
 }
 
+let backendAvailabilityErrorActive = false;
+
 function reportBackendAvailabilityError(error: BackendApiError) {
     if (typeof window === "undefined" || !isBackendAvailabilityError(error)) return;
+    backendAvailabilityErrorActive = true;
     window.dispatchEvent(new CustomEvent("backend-unavailable", {
         detail: { message: error.message, code: error.details.code || "", method: error.details.method || "", path: error.details.path || "" },
     }));
+}
+
+/** Any successful request proves the backend serves business calls again; let the banner clear itself. */
+function reportBackendRequestSuccess() {
+    if (!backendAvailabilityErrorActive) return;
+    backendAvailabilityErrorActive = false;
+    window.dispatchEvent(new Event("backend-request-ok"));
 }
 
 export async function request<T = unknown>(method: string, path: string, body?: unknown, options?: { signal?: AbortSignal }): Promise<T> {
@@ -118,13 +128,15 @@ export async function request<T = unknown>(method: string, path: string, body?: 
             throw apiError;
         }
         outcome = `http-${res.status}`;
+        reportBackendRequestSuccess();
         return data;
     } finally {
         finishSlowOperation(outcome);
     }
 }
 
-function sharedGet<T>(path: string): Promise<T> {
+/** 相同 GET 在飞行期间只发一次；设置/目录等首屏请求有多个调用点，必须共用通道。 */
+export function sharedGet<T>(path: string): Promise<T> {
     const key = `${getBackendUrl()}\u0000${getBackendTokenShared()}\u0000GET\u0000${path}`;
     return coalesceInFlightRequest(key, () => request<T>("GET", path));
 }
@@ -145,6 +157,9 @@ export type BackendRuntimeTask = {
     result?: { media?: BackendMediaResult[]; images?: BackendMediaResult[]; texts?: Array<{ index?: number; content: string }>; confirmation?: { revision: number; pending: Array<{ nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string; firstPassStorageKey?: string }> } } | null;
     outputs?: Array<Record<string, unknown>>;
     error?: string | null;
+    /** 影策媒体恢复：结果已落凭证、失败后可通过「重试保存」只重放回写（不重新生成/扣费）。 */
+    canRecoverMedia?: boolean;
+    recoveryStage?: string;
     createdAt?: string;
     updatedAt?: string;
 };
@@ -203,10 +218,10 @@ const HEALTH_TIMEOUT_MS = 2000;
 const CONFIG_TIMEOUT_MS = 2500;
 const BUSINESS_PROBE_TIMEOUT_MS = 2500;
 
-export async function backendHealth(): Promise<{ ok: boolean; protocolVersion?: number; node?: string; pid?: number }> {
+export async function backendHealth(): Promise<{ ok: boolean; reloading?: boolean; protocolVersion?: number; node?: string; pid?: number }> {
     try {
         const res = await fetch(`${getBackendUrl().replace(/\/$/, "")}/health`, { signal: AbortSignal.timeout(HEALTH_TIMEOUT_MS) });
-        if (!res.ok) return { ok: false };
+        if (!res.ok) return { ok: false, reloading: await isBackendReloading(res) };
         return await res.json();
     } catch {
         return { ok: false };
@@ -250,7 +265,7 @@ export async function discoverBackendToken(): Promise<BackendTokenResponse> {
 // ── Canvas projects ──────────────────────────────────────────────────────
 
 export function fetchBackendProjects(summary = false) {
-    return request<{ ok: boolean; projects?: Record<string, unknown>[] }>("GET", `/canvas/projects${summary ? "?summary=true" : ""}`);
+    return sharedGet<{ ok: boolean; projects?: Record<string, unknown>[] }>(`/canvas/projects${summary ? "?summary=true" : ""}`);
 }
 
 export function fetchBackendProject(id: string, summary = false) {
@@ -268,7 +283,7 @@ export function syncBackendCanvasCharacterAssets(id: string) {
 }
 
 export function fetchBackendCanvasFolders() {
-    return request<{ ok: boolean; folders?: Record<string, unknown>[] }>("GET", "/canvas/folders");
+    return sharedGet<{ ok: boolean; folders?: Record<string, unknown>[] }>("/canvas/folders");
 }
 
 export function upsertBackendCanvasFolder(folder: Record<string, unknown>) {
@@ -292,8 +307,8 @@ export type WorkAssetImport = {
     aliases?: string[];
     storageKeys: string[];
 };
-export function importWorkAssets(dramaId: string, payload: { sourceDramaId: string; assets: WorkAssetImport[] }) {
-    return request<{ ok: boolean; imported: number; skipped: number; nodes: Array<{ nodeId: string; kind: string; name: string }> }>(
+export function importWorkAssets(dramaId: string, payload: { sourceDramaId: string; assets: WorkAssetImport[]; matchByName?: boolean; replaceExisting?: boolean }) {
+    return request<{ ok: boolean; imported: number; replaced?: number; skipped: number | Array<{ item: string; reason: string }>; nodes: Array<{ nodeId: string; kind: string; name: string }> }>(
         "POST",
         `/drama/projects/${encodeURIComponent(dramaId)}/import-work-assets`,
         payload,
@@ -373,6 +388,37 @@ export function regenerateDramaAssetReference(dramaId: string, assetId: string, 
         affectedSegments?: number;
         error?: string;
     }>("POST", `/drama/${encodeURIComponent(dramaId)}/assets/${encodeURIComponent(assetId)}/regenerate-reference`, input);
+}
+
+/** 批量真出图：后端复用同一 regenerate service，逐资产隔离失败并返回真实 storageKey/taskId。 */
+export type RegenerateAllDramaAssetsInput = {
+    episodeId?: string;
+    assetIds?: string[];
+    force?: boolean;
+    restyleSegments?: boolean;
+    model?: string;
+    size?: string;
+    artStyle?: string;
+    maxConcurrency?: number;
+    /** 共享画布资产：用 canonical 画布/节点身份，生成在共享源节点并 adopt 回源。 */
+    sharedTargets?: Array<{ assetId: string; canvasId: string; nodeId: string; prompt?: string; kind?: "character" | "scene" | "prop" }>;
+};
+export type DramaAssetRegenerateBatchResult = {
+    ok: boolean;
+    total: number;
+    succeeded: number;
+    failed: number;
+    skipped: number;
+    results: Array<{
+        ok: boolean; assetId: string; scope?: "episode" | "shared"; episodeId?: string; canvasId?: string;
+        storageKey?: string; taskId?: string; nodeId?: string; affectedSegments?: number; error?: string;
+    }>;
+    error?: string;
+};
+
+export function regenerateAllDramaAssets(dramaId: string, input: RegenerateAllDramaAssetsInput = {}) {
+    return request<DramaAssetRegenerateBatchResult>(
+        "POST", `/drama/${encodeURIComponent(dramaId)}/assets/regenerate-reference-all`, input);
 }
 
 export function fetchBackendCanvasDrama(projectId: string) {
@@ -504,6 +550,21 @@ export type DramaSourceChapter = {
     updatedAt: string;
     body: string;
 };
+
+/**
+ * 剧目全部章节（含正文）：制作链路的唯一原文真值。批量建集从章节编组，
+ * 不再从 planning.sourceScript 重切——按章改过的正文才是改编/建集输入。
+ * 后端契约 GET /drama/:dramaId/planning/chapters 默认含 body。
+ */
+export function fetchDramaSourceChapters(dramaId: string) {
+    return sharedGet<{
+        ok: boolean;
+        dramaId: string;
+        planCursor?: number;
+        planDone?: boolean;
+        chapters: DramaSourceChapter[];
+    }>(`/drama/${encodeURIComponent(dramaId)}/planning/chapters`);
+}
 
 /** 本集覆盖的章节（含正文），供按章编辑替代改剧目全文。 */
 export function getEpisodeChapters(episodeId: string) {
@@ -681,6 +742,8 @@ export type ComparePromptChange = { id: string; fromHash: string; toHash: string
 /** 逐clip成片真值：storageKey/durationMs 都来自 clip_video_versions（画布段结果 + media_files）。 */
 export type ClipVideoTruth = {
     clipId: string; segmentId: string; title: string; storageKey: string; durationMs: number | null;
+    /** 前端统一派生按 targetId 对齐制作稿段；后端 clipId 即制作稿 segment id，在读取侧补齐。 */
+    targetId?: string;
     source: string | null; generationLogId: string | null; status: string | null;
 };
 export type ClipVideoChange = {
@@ -724,7 +787,7 @@ export function fetchVersionCompare(episodeId: string, v1: number, v2: number) {
 }
 /** 当前画布逐clip成片真值（实时段结果），可与版本记录做诚实对比。 */
 export function fetchClipVideosCurrent(episodeId: string) {
-    return request<{ ok: boolean; clipVideos: ClipVideoTruth[] }>("GET", `${productionPath(episodeId)}/clip-videos/current`);
+    return request<{ ok: boolean; clipVideos: ClipVideoTruth[]; promptReady?: number }>("GET", `${productionPath(episodeId)}/clip-videos/current`);
 }
 /** 指定版本已记录的逐clip成片真值；旧版本为空数组。 */
 export function fetchClipVideosAtVersion(episodeId: string, version: number) {
@@ -1061,6 +1124,11 @@ export function deleteBackendPluginStorage(pluginId: string, key: string) {
 
 export function fetchBackendPromptCache<T = unknown>(sourceId: string) {
     return request<{ ok: boolean; cache: T | null }>("GET", `/prompts/cache?sourceId=${encodeURIComponent(sourceId)}`);
+}
+
+/** 一次读取所有源的缓存元字段（不含提示词正文），供到期判定与状态条使用。 */
+export function fetchBackendPromptCacheSummary(sourceIds: string[]) {
+    return sharedGet<{ ok: boolean; entries: Record<string, Record<string, unknown>> }>(`/prompts/cache/summary?sourceIds=${encodeURIComponent(sourceIds.join(","))}`);
 }
 
 export function saveBackendPromptCache(sourceId: string, cache: unknown) {
@@ -1418,7 +1486,11 @@ export type DramaPipelineStatus = {
         drama_id: string; status: string; review_mode: string; media_mode: string;
         pause_reason: string | null; last_tick_at: string | null; revision: number;
     };
+    /** 影策四态显式投影：无流水线记录时为 draft（未开始）。 */
+    pipelineState?: "draft" | "running" | "paused" | "completed";
     jobs?: Array<Record<string, unknown>>;
+    /** 暂停真值：paused/reason 来自后端持久化状态，前端不需要强转读取。 */
+    pause?: { paused?: boolean; reason?: string | null; lastResult?: Record<string, unknown> | null } | null;
     byStage?: Record<string, number>;
     /** 闸门放行记录（backend 持久化表，重启后恢复）：已 approve 的 episodeId / 已 release 的 target。 */
     approvals?: string[];
@@ -1426,8 +1498,8 @@ export type DramaPipelineStatus = {
     /** 制作设置「样片模式」：第 1 集视频阶段也需人工 approve。 */
     sampleMode?: boolean;
     logs?: Array<Record<string, unknown>>;
-    /** 运行期预算真值（后端 status.budget）：本机生成不计费时 spent=0/limit=0 表示不限。 */
-    budget?: { limitMicrocredits: number; spentMicrocredits: number; exceeded: boolean };
+    /** 运行期预算真值（后端 status.budget）：本机生成不计费时 spent=0/limit=0 表示不限。heldMicrocredits=派发预留的冻结额。 */
+    budget?: { limitMicrocredits: number; spentMicrocredits: number; heldMicrocredits?: number; exceeded: boolean };
 };
 
 export type DramaPipelineStartOptions = {
@@ -1459,6 +1531,10 @@ export function startDramaPipeline(dramaId: string, opts?: { reviewMode?: string
         ...(opts?.options ? { options: opts.options } : {}),
     });
 }
+/** 制作设置保存后热更新剧目运行选项；视频模型会同步写进各分集 H3 Clip。 */
+export function updateDramaPipelineOptions(dramaId: string, options: Record<string, unknown>) {
+    return request<{ ok: boolean; appliedSegments?: number }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/options`, { options });
+}
 export function pauseDramaPipeline(dramaId: string) {
     return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/pause`, {});
 }
@@ -1468,8 +1544,17 @@ export function resumeDramaPipeline(dramaId: string) {
 export function fetchDramaPipelineStatus(dramaId: string) {
     return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline/status`);
 }
+/** 队列历史：含已删除集的完成/失败作业（默认 status 会过滤掉它们），最近 120 条。 */
+export function fetchDramaPipelineHistory(dramaId: string) {
+    return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline?history=1`);
+}
 export function approveDramaPipelineEpisode(dramaId: string, episodeId: string) {
     return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/approve`, { episodeId });
+}
+/** 手动逐段生成：服务端统一校验审阅/模型/预算闸门后入队，返回新建/复用的段数。 */
+export function generateDramaPipelineSegments(dramaId: string, episodeId: string, segmentIds: string[]) {
+    return request<{ ok: boolean; requested: number; created: number; reused: number }>(
+        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, segmentIds });
 }
 export function releaseDramaPipelineMedia(dramaId: string, target: "assets" | "episodes" | "all" = "all") {
     return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/release`, { target });

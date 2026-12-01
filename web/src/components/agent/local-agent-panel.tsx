@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { App, Button, Tooltip } from "antd";
 import dayjs from "dayjs";
-import { Bot, History, LocateFixed, MessageSquare, PlugZap, Plus, Sparkles, Terminal } from "lucide-react";
+import { Bot, History, LocateFixed, MessageSquare, PlugZap, Plus, Sparkles, Terminal, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import i18n from "@/i18n";
@@ -1266,14 +1266,15 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             return;
         }
         try {
-            const input: { ops?: CanvasAgentOp[]; path?: string; production?: { kind?: "canvas" | "episode" | "scene"; id?: string; workId?: string; runId?: string } } = payload.input || {};
+            const input: { ops?: CanvasAgentOp[]; path?: string; production?: { kind?: "canvas" | "episode" | "scene"; id?: string; workId?: string; runId?: string; view?: "director" | "studio" } } = payload.input || {};
             addEventLog(toolName(payload.name), payload, payload);
             let result: unknown;
             let appliedOps = input.ops || [];
             if (payload.name === "site_navigate") {
                 if (input.production) {
-                    const { kind, id, workId, runId } = input.production;
+                    const { kind, id, workId, runId, view } = input.production;
                     if (!kind || !id || !workId) throw new Error("制作导航需要真实对象 ID 和当前 workId");
+                    if (view === "studio" && kind !== "episode") throw new Error("剧目制作台只支持分集对象");
                     const owner = { kind, id } as const;
                     const productionOwner = productionTarget(owner);
                     const [{ readiness }, { production }] = await Promise.all([fetchProductionReadiness(productionOwner, { runId }), fetchEpisodeProduction(productionOwner)]);
@@ -1289,7 +1290,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     }
                     follow.setTarget({ ...owner, workId, runId: presentation.runId || runId, threadId: activeThreadId });
                     follow.setPresentation(presentation);
-                    const path = productionPresentationPath(presentation);
+                    const path = productionPresentationPath(presentation, undefined, { view });
                     if (path.startsWith("/director/")) markProductionEntry();
                     if (follow.guardReason) follow.setPendingPresentation(presentation);
                     else {
@@ -1921,8 +1922,10 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                 theme={theme}
                 leading={
                     <div className="flex min-w-0 items-center gap-2">
-                        {headerAction || <span className="grid size-8 place-items-center">
-                            <Bot className="size-4" />
+                        {headerAction || <span className="inline-flex items-center gap-1.5 pl-1">
+                            <Bot className="size-4 shrink-0" />
+                            <span className="size-1.5 shrink-0 rounded-full" style={{ background: connectionStatusColor }} aria-label={connectionStatus} />
+                            <span className="hidden text-xs font-medium @min-[520px]:inline" style={{ color: theme.node.text }}>{t("productionCanvas.director")}</span>
                         </span>}
                         <Tooltip title={t("agent.panel.connectionSettings", { status: connectionStatus })} placement="bottom">
                             <Button size="small" type="text" className="!h-8 !w-8 !min-w-8 !px-0" aria-label={t("agent.panel.connectionSettingsLabel", { status: connectionStatus })} icon={<PlugZap className="size-3.5" style={{ color: connectionStatusColor }} />} onClick={() => setAgentState({ activeTab: "setup" })} />
@@ -1943,6 +1946,9 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     <>
                         <Tooltip title={t("agent.history.newThread")} placement="bottom">
                             <Button size="small" type="text" className="!h-8 !w-8 !min-w-8 !px-0" aria-label={t("agent.history.newThread")} disabled={!connected || loadingThreads || sending || waiting || conversationBusy || Boolean(creativeLaunch)} icon={<Plus className="size-3.5" />} onClick={() => void startNewThread()} />
+                        </Tooltip>
+                        <Tooltip title={t("agent.panel.collapseLabel")} placement="bottom">
+                            <Button size="small" type="text" className="!h-8 !w-8 !min-w-8 !px-0" aria-label={t("agent.panel.collapseLabel")} icon={<X className="size-3.5" />} onClick={closePanel} />
                         </Tooltip>
                     </>
                 }

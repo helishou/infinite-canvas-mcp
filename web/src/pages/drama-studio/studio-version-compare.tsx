@@ -129,7 +129,7 @@ export function StudioVersionCompare({
 
     return (
         <Modal
-            title={<span className="flex items-center gap-2"><GitCompareArrows className="size-4" />版本记录与对比{episodeTitle ? ` · ${episodeTitle}` : ""}</span>}
+            title={<span className="flex items-center gap-2"><GitCompareArrows className="size-4" />制作稿快照对比{episodeTitle ? ` · ${episodeTitle}` : ""}</span>}
             open={open}
             onCancel={onClose}
             width={960}
@@ -341,7 +341,7 @@ function ClipVideoSection({ fromVersion, toVersion, fromList, toList, diff, curr
             </div>
             {fromList.length === 0 && toList.length === 0 ? (
                 <div data-testid="version-compare-clip-videos-empty" className="rounded border border-dashed border-border bg-muted/30 p-3 text-[11px] text-muted-foreground">
-                    这两个版本都没有逐clip成片记录（旧快照只记录整集成片地址）。发布新版本时会自动把当时画布各段成片按版本打包入库；在此之前不编造成片地址。
+                    两个版本都没有逐段成片记录（旧快照只存整集成片）。
                     {currentList.length > 0 ? ` 当前画布有 ${currentList.length} 段成片，可在制作台查看，或对比含成片记录的新版本。` : ""}
                 </div>
             ) : (

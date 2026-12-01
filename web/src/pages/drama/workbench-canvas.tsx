@@ -62,13 +62,13 @@ export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode;
         if (destination.episodeId) {
             const nextStorageKey = `episode:${destination.episodeId}`;
             try { sessionStorage.setItem(CANVAS_STATE_PREFIX + nextStorageKey, JSON.stringify({ target: { projectId: destination.projectId }, visible: destination.keepCanvasOpen, loadId: PAGE_LOAD_ID })); } catch { /* The route still switches if session storage is unavailable. */ }
-            if (storageKey === nextStorageKey) {
-                returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                setTarget({ projectId: destination.projectId });
-                setCanvasSearch(new URLSearchParams());
-                setVisible(destination.keepCanvasOpen);
-                setRequestId(value => value + 1);
-            }
+            // 画布必须就地跟着切换：drama-studio 的 storageKey 固定、路由参数变化不会重挂载本组件，
+            // 只写 episode: 会话并导航会让覆盖层继续显示旧集画布（顶部仍是旧集、节点也是旧集）。
+            returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            setTarget({ projectId: destination.projectId });
+            setCanvasSearch(new URLSearchParams());
+            setVisible(destination.keepCanvasOpen);
+            setRequestId(value => value + 1);
             const currentWorkspace = parentSearch.get("workspace");
             const workspace = currentWorkspace && currentWorkspace !== "series" ? currentWorkspace : undefined;
             navigate(dramaWorkbenchPath(destination.dramaId, destination.episodeId, workspace));

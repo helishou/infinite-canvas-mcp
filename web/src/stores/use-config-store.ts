@@ -924,6 +924,7 @@ export function modelImplementationSource(config: AiConfig, value: string): "run
 }
 
 export function modelOptionLabel(config: AiConfig, value: string) {
+    if (value === VIDEO_CONCAT_MODEL) return "视频拼接";
     const decoded = decodeChannelModel(value);
     if (!decoded) return value;
     const channel = config.channels.find((item) => item.id === decoded.channelId);

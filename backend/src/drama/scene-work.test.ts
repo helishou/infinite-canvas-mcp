@@ -94,6 +94,19 @@ test("shared asset source identity accepts a node owned by its shared-assets can
     assert.equal(node.id, "K1");
 });
 
+test("shared asset source identity accepts a config node carrying the asset id and archived image", t => {
+    const { db } = fixture(t), shared = ensureProductionCanvas(db, "shared-assets", "drama");
+    db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "add_node", id: "shared-image-asset-character-526xuk", nodeType: "config",
+        metadata: { productionAssetId: "asset-character-526xuk", storageKey: "image:shared-chongliang" } }], { runtimeWrite: true });
+    const node = validateSharedAssetSourceIdentity(db, shared.project.id, {
+        dramaId: "drama", assetId: "asset-character-526xuk", sourceProjectId: shared.project.id, sourceNodeId: "shared-image-asset-character-526xuk",
+    });
+    assert.equal(node.id, "shared-image-asset-character-526xuk");
+    assert.throws(() => validateSharedAssetSourceIdentity(db, shared.project.id, {
+        dramaId: "drama", assetId: "asset-character-other", sourceProjectId: shared.project.id, sourceNodeId: "shared-image-asset-character-526xuk",
+    }), /来源节点类型不支持/);
+});
+
 function sharedReviewFixture(t: test.TestContext, partial = false, verdict: "approved" | "needs_human" = "approved", readyK1 = true) {
     const base = fixture(t), { db, root } = base;
     const id = ensureProductionCanvas(db, "shared-assets", "drama").project.id;

@@ -94,7 +94,9 @@ export function resolveTextProvider(
     const baseUrl = String(channel.baseUrl || config.baseUrl || "").trim();
     const apiKey = String(channel.apiKey || config.apiKey || "").trim();
     if (!baseUrl) throw new Error(`文本模型「${model}」缺少 Base URL`);
-    if (!apiKey) throw new Error(`文本模型「${model}」缺少 API Key`);
+    // 本机引擎（comfyui2api 默认不设 COMFYUI2API_TOKEN）不需要密钥：回环地址允许空 key。
+    const loopback = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i.test(baseUrl);
+    if (!apiKey && !loopback) throw new Error(`文本模型「${model}」缺少 API Key`);
     const headers = headerRecord(channel.headers);
     return {
         id,
@@ -124,17 +126,17 @@ export class CanvasTextDispatcher {
      * Hermes 渠道（导演 agent 的运行时）由宿主注入：text-dispatcher 拿不到
      * HermesAgent（它在 index.ts 里创建得更晚），所以用 setter 而不是构造参数。
      */
-    private hermesRunner?: (request: { model: string; prompt: string; imageDataUrls: string[] }) => Promise<string>;
+    private hermesRunner?: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string }) => Promise<string>;
 
-    setHermesRunner(runner: (request: { model: string; prompt: string; imageDataUrls: string[] }) => Promise<string>) {
+    setHermesRunner(runner: (request: { model: string; prompt: string; imageDataUrls: string[]; signal?: AbortSignal; taskId?: string }) => Promise<string>) {
         this.hermesRunner = runner;
     }
 
     /** 导演 agent（Hermes）跑一次文本生成；图片参考暂不支持（Hermes structured 吃文件路径，与 dataUrl 通道不同）。 */
-    private async runHermes(provider: TextProvider, prompt: string, imageDataUrls: string[]) {
+    private async runHermes(provider: TextProvider, prompt: string, imageDataUrls: string[], signal?: AbortSignal, taskId?: string) {
         if (!this.hermesRunner) throw new Error("Hermes 运行时不可用：导演 agent 未连接（请确认设置里的导演渠道已启动）");
         if (imageDataUrls.length) throw new Error("Hermes 渠道的文本任务暂不支持图片参考，请改用 API 渠道或去掉参考图");
-        return await this.hermesRunner({ model: provider.model, prompt, imageDataUrls });
+        return await this.hermesRunner({ model: provider.model, prompt, imageDataUrls, signal, taskId });
     }
 
     start(rawInput: CanvasTextGenerationInput) {
@@ -262,7 +264,7 @@ export class CanvasTextDispatcher {
         for (let index = 0; index < count; index++) {
             if (controller.signal.aborted) return;
             const content = provider.kind === "hermes"
-                ? (await this.runHermes(provider, input.prompt, imageDataUrls)).trim()
+                ? (await this.runHermes(provider, input.prompt, imageDataUrls, controller.signal, task.id)).trim()
                 : (await this.requestTextWithRetry(provider, input.prompt, imageDataUrls, controller.signal)).trim();
             if (controller.signal.aborted) return; // 提供方可能忽略 AbortSignal；迟到结果不能把 cancelled 改回 succeeded。
             if (!content) throw new Error("文本模型返回了空内容");
@@ -615,7 +617,12 @@ async function postJson(provider: TextProvider, path: string, body: Record<strin
     try {
         response = await fetch(apiUrl(provider.baseUrl, path), {
             method: "POST",
-            headers: { ...provider.headers, "Content-Type": "application/json", Authorization: `Bearer ${provider.apiKey}` },
+            headers: {
+                ...provider.headers,
+                "Content-Type": "application/json",
+                // 回环引擎允许不带密钥：空 key 时不发 Authorization，免得 "Bearer " 空值被当成错误凭证
+                ...(provider.apiKey ? { Authorization: `Bearer ${provider.apiKey}` } : {}),
+            },
             body: JSON.stringify(body),
             signal,
         });

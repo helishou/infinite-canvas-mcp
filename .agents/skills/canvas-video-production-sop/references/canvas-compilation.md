@@ -2,7 +2,7 @@
 
 触发：保存制作源稿、编译、发布或局部返修。先遵循[适配核心](acheng-canvas-adapter.md)。
 
-分集与独立画布统一调用 `production_get/production_edit/production_publish`，显式传 `kind:episode/canvas` 与 `id`。通过 `set_director_production` 提交完整导演稿：schemaVersion、engine、source、sourceHash、modules、artifacts、assets、shotInputs、boundaries、workflow、unresolved、executionAuthorized。
+分集与独立画布统一调用 `production_get/production_edit/production_publish`，显式传 `kind:episode/canvas` 与 `id`。正式写入用 `production_edit` 的结构化 `ops`，把修改和受影响目标的刷新登记放在同一事务；`set_director_production` 只用于首次整稿载入或用户明确要求整稿替换，且必须基于当前稿重建 source，不能当作普通返修入口。
 
 新合同单镜头字段返修默认用 `production_get_source({sourceSection:"shots", targetIds:[shotId]})` 定向读取；该读取还回传目标的 `targetStatus` 与 `canvasInputs`。不要为了修改单个 Shot 读取 `clip_workbench`：完整工作包可能同时包含当前 Prompt 与导演基线，造成大段重复上下文。只有本次确实依赖工作台独有信息时才读取对应 `shot_workbench` 或 `clip_workbench`。修改仍通过一次 `production_edit` 提交。Subject 索引和图片绑定用 `upsert_director_subject`，解除无引用主体登记用 `delete_director_subject`；原角色登记用 `patch_director_source` 的 `character`，场景用 `environment`，道具用 `asset`。镜头摄影、动作、时长与对象使用修改 Shot，分镜图绑定用 `set_director_shot_keyframes`；连续性用 `edit_director_continuity` 修改唯一台账条目，Clip 重组用 `repartition_director_clips`。Backend 默认登记新合同真实消费者的校验、编译和同步，不再由 Agent 重复手动编译、应用。沿写回执给出的原流程身份查询状态；阻塞只读定位字段，不换 ID 重跑。
 
@@ -30,7 +30,9 @@ source 原样保存 Acheng production 数据。sourceHash 是递归键排序、�
 
 ### 编译后由程序承接
 
-Agent 负责编译前的创作和结构化源稿。自动刷新已登记时消费其短回执，不再另发 `production_compile` 或重复应用。明确独立编译或旧兼容流程才调用 `production_compile`，使用稳定 `operationId` 和 `production_get_compilation` 恢复原状态。只有 `status:"succeeded"` 且回执含 `preparedId` 才应用；其中 `verdict:"passed_with_warnings"` 可含目标级局部阻塞，须同时看目标索引中的 ready/draft 状态，不能据此说整批全 ready。Backend 只有在本范围至少有一个 ready 产物时才把部分成功标为 `succeeded`；本范围没有 ready 目标时应为 `blocked`，不得给出可应用回执。部分成功时应用精确 `preparedId`，应用后从该次 apply 回执检查目标 `referenceSync`。`status:"blocked"` 先读取 `view:"diagnostics", offset:0, pageSize:1`，按需继续分页定位阻塞。`failed` 或 `interrupted` 不得应用；沿原 `operationId` 和回执 `nextAction`／首条诊断恢复，不换 ID 重跑。
+**新制作台默认路径**：局部返修在同一次 `production_edit` 中提交源字段修改与 `request_director_shot_refresh({shotIds})`（首选，Backend 在事务内解析当前 Clip 映射）或旧稿的 `request_director_clip_refresh({segmentId})`。Backend 只对输入真正变化的 Clip 跑校验、编译、应用和参考同步，编译成功应用后自动翻译并写回 H3。Agent 消费编辑短回执与该 Clip 的编译状态，不再另发 `production_compile`、不手工 apply、不重复翻译、不本地跑 `compile_h3.py`。只有结构性调整（拆镜、合镜、重分组、整场替换）、未投影到画布的 Clip，或未登记自动刷新的兼容稿，才走下面的显式编译路径。
+
+Agent 负责编译前的创作和结构化源稿。明确独立编译或旧兼容流程才调用 `production_compile`，使用稳定 `operationId` 和 `production_get_compilation` 恢复原状态。只有 `status:"succeeded"` 且回执含 `preparedId` 才应用；其中 `verdict:"passed_with_warnings"` 可含目标级局部阻塞，须同时看目标索引中的 ready/draft 状态，不能据此说整批全 ready。Backend 只有在本范围至少有一个 ready 产物时才把部分成功标为 `succeeded`；本范围没有 ready 目标时应为 `blocked`，不得给出可应用回执。部分成功时应用精确 `preparedId`，应用后从该次 apply 回执检查目标 `referenceSync`。`status:"blocked"` 先读取 `view:"diagnostics", offset:0, pageSize:1`，按需继续分页定位阻塞。`failed` 或 `interrupted` 不得应用；沿原 `operationId` 和回执 `nextAction`／首条诊断恢复，不换 ID 重跑。
 
 **回执 404 不等于编译失败**：`compile` 返回 `queued` 后，`production_get_compilation` 有一个瞬时不可查的窗口。此时用**同一** `operationId` + `expectedRevision` + `scope` 重发一次 POST，可幂等取回已完成回执（实测丢失过两次回执，重发后拿到 `succeeded`）。换新 operationId 会真的重跑编译，是这里最常见的浪费。
 
@@ -38,7 +40,7 @@ Agent 负责编译前的创作和结构化源稿。自动刷新已登记时消�
 
 **手动路径（`apply:false`）才需要记住两条**：拿到 `preparedId` 就立刻 apply，中间不要插别的读取——`apply` 只按 `preparedId` 定位、不校验 revision，本身不会失败，但铺开的等待窗口会让并发写入把 `expectedRevision` 挤掉，下一次 compile 就 409；`apply` 失败后不要对同一 `preparedId` 重试（失败不写缓存，重试必然再失败），按诊断修依赖后重新编译。
 
-编译器与 Backend 的校验回执是编译结果的技术依据。Agent 不独立审阅或创作性改写编译正文；本项目新增的唯一固定后处理是 LLM 批量翻译：正式编译已应用后，对当前范围内所有编译状态为 ready 的 Clip 调用 `production_translate_compiled_prompts`。Backend 使用已配置翻译模型，跳过 SHA-256 缓存命中的 Prompt，其余按顺序每批最多 3 条请求模型，再按 Clip ID 拆分结果并原子写回 H3 Clip。镜头描述和指令译成英文并轻度优化；对白、歌词和画面中可见文字保留原文，包括门牌、标识、字幕、道具文字和手机/电脑/系统界面，无论是否加引号。保留事实、动作、时间、镜头结构、引用标签及约束，不添加或删减内容。手工工作台对应“翻译已编译提示词（英文）”按钮；两种入口共用 Backend 的 SHA-256 译文缓存，相同源内容不会再请求 LLM。任一目标未 ready、编译基线失效、翻译返回缺项或提示词在翻译期间被并发修改时，整批不写入，也不生成该批 Clip。
+编译器与 Backend 的校验回执是编译结果的技术依据。Agent 不独立审阅或创作性改写编译正文；本项目新增的固定后处理是 LLM 批量翻译：新制作台在正式编译应用后自动对当前范围 ready 的 Clip 完成翻译并写回；只有独立编译／回执恢复路径且本次没有自动翻译时，才由 Agent 调用 `production_translate_compiled_prompts`，不要重复翻译。Backend 使用已配置翻译模型，跳过 SHA-256 缓存命中的 Prompt，其余按顺序每批最多 3 条请求模型，再按 Clip ID 拆分结果并原子写回 H3 Clip。镜头描述和指令译成英文并轻度优化；对白、歌词和画面中可见文字保留原文，包括门牌、标识、字幕、道具文字和手机/电脑/系统界面，无论是否加引号。保留事实、动作、时间、镜头结构、引用标签及约束，不添加或删减内容。手工工作台对应“翻译已编译提示词（英文）”按钮；两种入口共用 Backend 的 SHA-256 译文缓存，相同源内容不会再请求 LLM。任一目标未 ready、编译基线失效、翻译返回缺项或提示词在翻译期间被并发修改时，整批不写入，也不生成该批 Clip。
 
 翻译后的画布正文是编译产物的英文派生版本，导演源稿仍保持中文且不反向同步。翻译成功后该 Clip 不再匹配原编译正文哈希，因此不得再次翻译当前派生正文或把它说成新的编译产物。源字段后来变化时先重新编译，再翻译新的编译基线。需要其他创作调整时仍修改正式源稿并重新编译，不手工组装正式 Clip 正文、参考编号或引擎身份。用户明确编辑 Prompt 时保留人工稿，仅用 `reverse_sync_director_prompt` 对精确编译基线和 SourceMap 做确定性回写；有歧义保留草稿与诊断，不猜测创作修改。质量提示不要求先审核；媒体生成仍须有用户授权，真实审核证据只在用户主动启用审核时记录。
 
@@ -46,7 +48,7 @@ Agent 负责编译前的创作和结构化源稿。自动刷新已登记时消�
 
 ## 编译输入与产物
 
-编译输入是已保存的结构化制作源稿、Shot/Segment、资产资料和实际参考绑定。只有资产时运行 `compile_assets.py`；包含视频片段时运行 `compile_h3.py`。脚本按对应 Skill 规则产出独立、完整的图像或 H3 提示词文件、索引、逐目标诊断、参考映射和哈希回执；缺少依赖的目标保留为 draft，不伪造 ready。Backend 再核对当前制作 revision、媒体归属和执行条件。
+编译输入是已保存的结构化制作源稿、Shot/Segment、资产资料和实际参考绑定。新制作台由 Backend 在当前激活运行包内消费这些输入，不导出本地 `production.json` 再编译。只有明确要求离线独立提示词交付或模板验收时，才运行 `compile_assets.py`（仅资产）或 `compile_h3.py`（含视频片段）：脚本按对应 Skill 规则产出独立、完整的图像或 H3 提示词文件、索引、逐目标诊断、参考映射和哈希回执；缺少依赖的目标保留为 draft，不伪造 ready。Backend 核对当前制作 revision、媒体归属和执行条件。
 
 场景图只有在 Shot 的 `subject_usages` 明确声明对应 Scene Subject 与 `referencePurpose: ["environment"]` 时才参与该 Shot 所属 Clip；`state_context` 用途未显式给出 `pictureBindingIds` 时按该 Scene Subject 的 `environment` 默认绑定解析，需要无图时写 `pictureBindingMode: "explicit"` 和空数组。不能只按 `scene_id` 或场次包自动推断场景图。应用编译后逐段核对 H3 `referenceBindings` 的源节点、`storageKey`、用途与顺序，并检查 `referenceSync`；画布连线或提示词中的场景文字不证明图片已进入模型输入。输入更新只使旧媒体对应旧输入，不自动重生成。
 
@@ -62,7 +64,7 @@ Agent 负责编译前的创作和结构化源稿。自动刷新已登记时消�
 
 ## 批次复核与回执复用
 
-每场或本次选定范围定稿后，集中复核时长、逐字对白、镜头与表演、声音、参考职责及连续性。不在每项局部修改后重做整项目复核。H3 编译前必须在 Shots 画面/摄影、表演/动作和 Continuity 定稿后，执行[120 镜头画面、连续性与提示词可执行性复核](../../acheng-director/references/120-precompile-shot-visibility-audit.md)，再保存最终源稿并编译受影响目标。该检查逐 Shot 对照画框与动作必需可见证据，核对动作时长、摄影字段、音画及描述的一致性，并限制 `subject_usages[].continuityFactIds` 为本镜可见且相关的事实；画外事实仍保留在 ledger，不纳入该镜 Prompt。缺口回到对应字段 owner 修正，不用批量“不变”、扩大景别、拆镜或补造事件掩盖。编译器只是源字段的投影器：源内容含混时修源字段；源字段准确而产物映射错误时定位编译器，不能手改正式 Prompt。连续性检查仍覆盖相关 timeline 的 facts、initial、events、requirements、逐剧本块 coverage 和相邻 Segment 边界；时长与边界仍按适配核心和 Clip 参考执行。
+每场或本次选定范围定稿后，集中复核时长、逐字对白、镜头与表演、声音、参考职责及连续性。不在每项局部修改后重做整项目复核。H3 编译前必须在 Shots 画面/摄影、表演/动作和 Continuity 定稿后，执行[120 镜头画面、连续性与提示词可执行性复核](../../acheng-director/references/120-precompile-shot-visibility-audit.md)，再用一次 `production_edit` 保存最终源稿并在同批登记受影响目标刷新，编译由 Backend 承接；仅显式独立编译路径才手工调用 `production_compile`。该检查逐 Shot 对照画框与动作必需可见证据，核对动作时长、摄影字段、音画及描述的一致性，并限制 `subject_usages[].continuityFactIds` 为本镜可见且相关的事实；画外事实仍保留在 ledger，不纳入该镜 Prompt。缺口回到对应字段 owner 修正，不用批量“不变”、扩大景别、拆镜或补造事件掩盖。编译器只是源字段的投影器：源内容含混时修源字段；源字段准确而产物映射错误时定位编译器，不能手改正式 Prompt。连续性检查仍覆盖相关 timeline 的 facts、initial、events、requirements、逐剧本块 coverage 和相邻 Segment 边界；时长与边界仍按适配核心和 Clip 参考执行。
 
 | 变化 | 复核及编译范围 |
 |---|---|
@@ -76,7 +78,7 @@ Agent 负责编译前的创作和结构化源稿。自动刷新已登记时消�
 
 复用核对哈希关联，不要求不同对象的哈希数值相等：产物登记的 sourceHash 对应其有效源稿，Clip 正文哈希及有序参考映射对应有效产物，任务冻结输入对应本轮有效目标。同时核对回执适用范围、revision、编译版本和实际参考媒体版本。sourceHash 未变不是单独的复用依据；revision 改变也不由 Agent 自行判定全部失效或手工改回执，以 Backend 的目标有效性和诊断为准。历史产物保留原编译版本，新编译请求使用当前激活版本。
 
-未登记自动刷新的兼容流程沿“保存源稿 → 编译成功 → 应用编译包并检查 referenceSync → 预览发布影响 → 发布”推进，制作写入按 revision 顺序串行执行。消费正式短回执，不再额外逐 Clip 手工同步正文和参考；referenceSync 阻塞时按诊断修依赖。单目标应用后直接使用 apply 回执中的该目标 `referenceSync`，不要为确认这一个目标调用 `production_get_readiness`；readiness 会返回整份制作对象的所有目标，只有确实需要整体就绪视图时才读取。已有有效发布与同步结果直接复用。媒体提交另沿运行参考处理。
+仅未登记自动刷新的兼容稿或明确独立编译时，才沿“保存源稿 → 编译成功 → 应用编译包并检查 referenceSync → 预览发布影响 → 发布”推进，制作写入按 revision 顺序串行执行；新制作台返修不要回到这条手工链路。消费正式短回执，不再额外逐 Clip 手工同步正文和参考；referenceSync 阻塞时按诊断修依赖。单目标应用后直接使用 apply 回执中的该目标 `referenceSync`，不要为确认这一个目标调用 `production_get_readiness`；readiness 会返回整份制作对象的所有目标，只有确实需要整体就绪视图时才读取。已有有效发布与同步结果直接复用。媒体提交另沿运行参考处理。
 
 ## 预检与发布
 
@@ -84,4 +86,4 @@ Agent 负责编译前的创作和结构化源稿。自动刷新已登记时消�
 
 `production_compile` 和 `*_start_production_run` 在 HTTP MCP 与页面内 Agent 中自动执行同一预检。返回 `status: blocked` 表示条件检查完成、本次没有执行编译或提交媒体，不等于已经生成或得到 preparedId；按 `preflight.diagnostics` 一次补齐已识别缺项，再按 `nextActions` 回读精确对象、运行和任务。相同源稿/revision/运行状态没有变化时，不重复同一请求，不通过换 runId、幂等键或暂停绕过占用。`replayed: true` 的有效预检只允许恢复原幂等回执，不授权新生成。预检通过后正式提交仍重新检查 revision、幂等与媒体归属；网络、引擎故障或提交竞态仍作为真实失败处理，按返回的稳定代码和下一步恢复。
 
-局部返修先用 sourceSection/targetIds 读取目标与 targetStatus；占用时按原运行及 nextAction 处理。按“局部修改源稿 → 编译并检查回执 → 预览发布 → 授权生成”推进；运行恢复见[运行与恢复](canvas-production-runs.md)。
+局部返修先用 sourceSection/targetIds 读取目标与 targetStatus；占用时按原运行及 nextAction 处理。新制作台按“同批 `production_edit` 修改源字段并登记 `request_director_shot_refresh`/`request_director_clip_refresh` → Backend 自动编译、应用与翻译 → 消费短回执与该 Clip 状态 → 授权生成”推进；只有结构性调整或未登记自动刷新的兼容稿才显式 `production_compile`。运行恢复见[运行与恢复](canvas-production-runs.md)。

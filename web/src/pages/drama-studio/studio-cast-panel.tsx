@@ -1,17 +1,16 @@
 import { useMemo, useRef, useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
-import { App, Modal, Input, Checkbox, Switch } from "antd";
+import { App, Modal, Input, Checkbox, Switch, Select } from "antd";
 import {
     Users, Shirt, Package, MapPin, Sparkles, Plus, Lock, LockOpen, Image as ImageIcon,
-    Save, Trash2, Wand2, RefreshCw, Upload, Mic, Maximize2, Play, Volume2, History,
-    MicOff, AlertCircle, Pause, Link2,
+    Save, Wand2, RefreshCw, Upload, Mic, Maximize2, Play, Volume2, History,
+    MicOff, AlertCircle, Pause, Link2, RotateCcw,
 } from "lucide-react";
 
 import {
     editEpisodeProduction,
     applyBackendCanvasOperations,
     backendMediaUrl,
-    prepareProductionTargets,
     fetchEpisodeProduction,
     fetchBackendProject,
     fetchBackendProjects,
@@ -21,6 +20,8 @@ import {
     fetchDramaCastImpact,
     fetchDramaAssetVersions,
     restyleDramaCast,
+    regenerateAllDramaAssets,
+    regenerateDramaAssetReference,
     type ApprovedSharedAsset,
     request,
     BackendApiError,
@@ -31,13 +32,15 @@ import type { ProductionOperation } from "@basketikun/canvas-agent/drama/product
 import { createManualDirectorAsset } from "@/pages/drama/manual-director-assets";
 import { withArtStyle } from "@basketikun/canvas-agent/drama/art-style";
 import { ASSET_SCHEMES, defaultSchemeFor, schemeAppliesTo, type AssetSchemeId } from "@basketikun/canvas-agent/drama/asset-spec";
-import { normalizeAssetName } from "@basketikun/canvas-agent/drama/asset-extract";
+import { dedupeCastEntries, type CastEntry, type CastKind, type Entity, type GenStatus, type CastLookThumb } from "./studio-cast-dedupe";
+import { sharedCastNodeOperation, sharedAssetKeyForNode, sharedAssetStatus, nextSharedAssetStatus, sharedAssetLockedByNode } from "./studio-cast-save-target";
 import { artStyleOptions } from "@/pages/drama/planning-topic-logic";
 import { uploadMediaFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
 import { saveLibraryAsset, libraryErrorText, useAssetStore, type Asset, type AudioAsset, type CharacterImage, type SceneImage } from "@/stores/use-asset-store";
 import { StudioLooksPanel } from "./studio-looks-panel";
 import { cn } from "@/lib/utils";
+import type { StudioCanvasTarget } from "./studio-canvas-target";
 
 /** 一集制作稿的可编辑快照：source（真值）+ revision（乐观锁基线）+ 生成状态。 */
 export type AssetProduction = { source: Record<string, unknown> | null; revision: number; assets: Record<string, unknown>; assetCards: unknown[]; /** 段请求附图真值（director.artifacts 的 h3），按集核查用它判 issue。 */ artifacts?: Array<Record<string, unknown>> };
@@ -47,9 +50,8 @@ export type AssetsFocus = { assetId: string; name: string; kind: string };
 export type CastSource = { episodeNo: number; episodeId: string; revision: number; source: Record<string, unknown> | null; assets: Record<string, unknown>; assetCards: unknown[]; /** 该集画布 ID：制作稿 media.nodeId 据此定位实体节点，存入共享画布时作为 canvasSource。 */ canvasId?: string; /** 分集实体节点上真实归档的造型图 storageKey（按 assetId）：制作稿残留但节点没有的图不算分集造型，避免与造型页不同步。 */ entityImages?: Record<string, string[]> };
 
 type Row = Record<string, any>;
-export type CastKind = "角色" | "造型" | "道具" | "场景";
-type Entity = "character" | "environment" | "asset";
-type GenStatus = "ready" | "failed" | "busy" | "idle";
+export type { CastKind, Entity, GenStatus, CastLookThumb } from "./studio-cast-dedupe";
+type Entry = CastEntry;
 
 /**
  * 影策角色设定新增字段在本地的真实落点（不造假数据）：
@@ -153,14 +155,16 @@ const str = (v: unknown): string => (typeof v === "string" || typeof v === "numb
  * 角色 role 是模型给的原文（可能是「男主角」等变体），按关键词归一到 主角/反派/配角；
  * 道具/场景没有角色定位，显示「—」——绝不用外观描述或别名顶替副标题。
  */
-function roleLabelOf(kind: CastKind, role: string): string {
+function roleLabelOf(kind: CastKind, role: string, aliases: string[] = [], description = ""): string {
     if (kind !== "角色") return "—";
     const raw = role.trim();
-    if (!raw) return "—";
     if (/主角/.test(raw)) return "主角";
     if (/反派|反角/.test(raw)) return "反派";
     if (/配角/.test(raw)) return "配角";
-    return "—";
+    // 影策 panels.tsx:272-274 的回退链：role → aliases → description → 「—」。只取真值字段。
+    const alias = aliases.map((a) => a.trim()).find(Boolean);
+    if (alias) return alias;
+    return descriptionLineOf(description, "", "") || "—";
 }
 
 /**
@@ -196,7 +200,6 @@ function descriptionLineOf(description: string, appearance: string, name: string
  * 角色卡造型缩略图真值身份：lookId = 画布 characterImages[].id，storageKey = 该图媒体键。
  * 两者都来自画布角色节点（造型页同源），点缩略图时用它精确匹配造型，不靠 URL 猜。
  */
-type CastLookThumb = { lookId: string; storageKey: string; url: string; name: string };
 
 /** 角色卡造型横排真图：从 characterImages[]/images[] 带出 lookId + storageKey（本体由合并后第一张承担，渲染处丢弃）。 */
 function lookThumbsOf(images: unknown, toUrl: (storageKey: string) => string): CastLookThumb[] {
@@ -248,41 +251,16 @@ function asCardThumb(url: string, width = 320): string {
     return url.includes("/media/") && !url.includes("&w=") ? `${url}&w=${width}` : url;
 }
 
-type Entry = {
-    key: string;
-    id: string; name: string; kind: CastKind; role: string;
-    description: string; appearance: string; voice: string; coverUrl: string;
-    // 写回定位：真值来自哪一集制作稿 + 哪个 registry 实体
-    episodeId: string; revision: number; entity: Entity; entityId: string;
-    /** 资产卡 ID（AC-CHAR-xxx）；资产卡提示词按它写回，不是 entityId。 */
-    assetId: string;
-    locked: boolean;
-    genStatus: GenStatus; thumb: string;
-    prompt: string;
-    // 影策对齐字段（真实落点见文件头注释）
-    aliasNames: string[];
-    imageStyleId: string; imageStyleName: string; imageStylePrompt: string;
-    imagePrompt: string;
-    scheme: AssetSchemeId;
-    // 声音样本（真实：character.voice 记录）
-    voiceAssetId: string; voiceStorageKey: string; voiceUrl: string;
-    /** 资产作用域：shared=共享资产画布节点（跨集共用）；episode=某集制作稿里的资产。 */
-    scope: "shared" | "episode";
-    /** 共享画布节点的画布ID/节点ID/revision，仅供 shared 写回定位。 */
-    canvasId?: string; nodeId?: string; canvasRevision?: number;
-    /** 存入共享画布时使用的资产记录 ID：shared 取 canonical assetId，episode 取 asset_plan.id。 */
-    libraryAssetId: string;
-    /** 真实参考图 storageKey（共享节点 metadata 或制作稿 media.storageKey/output_file）。 */
-    referenceStorageKey: string;
-    /** 影策 definition.aliases 归一主名：同一人物的别名卡归到这一张卡。 */
-    canonicalName: string;
-    /** 造型归属：非空表示本条是某主角的造型形态，不单独列为角色卡（造型在「造型」tab 独立成卡）。 */
-    lookOf: string;
-    /** 角色卡造型缩略图横排：同一身份归并后去掉本体（第一张真图）的造型图；每条带 lookId/storageKey 真值身份。 */
-    lookThumbs: CastLookThumb[];
-    /** 资产卡 4 拼设定图：真实图片 URL（主图优先），0~4 张；不足 4 张渲染处补空占位。 */
-    images: string[];
-};
+/** 影策 panels.tsx:100-105 castImageFailed：图片解码失败时不再静默空白，给「图片加载失败」提示。 */
+function CastCoverImg({ url, alt, width = 320 }: { url: string; alt: string; width?: number }) {
+    const [failed, setFailed] = useState(false);
+    if (failed) return (
+        <span className="absolute inset-0 grid place-items-center gap-1 text-[11px] text-muted-foreground" role="status" data-studio-cast-image-failed>
+            <AlertCircle className="size-3.5" /> 图片加载失败
+        </span>
+    );
+    return <img src={asCardThumb(url, width)} alt={alt} className="size-full object-contain" loading="lazy" draggable={false} onError={() => setFailed(true)} />;
+}
 
 type CastDraft = {
     key: string; name: string; description: string; voice: string;
@@ -314,13 +292,13 @@ const draftOf = (e: Entry): CastDraft => ({
 
 /**
  * 影策「项目资产 / 资产库」——各集制作稿真值汇总 + 真实写回。
- * 保存/新增/删除/锁定走 backend 的 editEpisodeProduction（patch_director_source /
- * create_manual_director_asset / delete_director_asset），带 revision 乐观锁。
+ * 保存/新增/锁定走 backend 的 editEpisodeProduction（patch_director_source /
+ * create_manual_director_asset），带 revision 乐观锁；设定本体不删（与影策一致）。
  */
 /** 换音色录音上限（秒）：与影策一致，到点由真实计时器自动停止并走完成上传绑定。 */
 const VOICE_RECORD_LIMIT_SEC = 30;
 
-export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading, artStyle, onOpenCanvas, onOpenSharedCanvas, onChanged, voiceProfiles, initialKind, focusAsset }: {
+export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading, artStyle, onOpenCanvas, onOpenSharedCanvas, onAutoResume, onChanged, voiceProfiles, initialKind, focusAsset }: {
     /** 当前剧目 ID：saveLibraryAsset 写共享画布必须的 dramaId。 */
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
@@ -328,9 +306,11 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     /** 顶层资产列表是否仍在读取；父级有 loading 时请显式传入，避免 sources 初值 [] 被误判为「没有设定」。 */
     loading?: boolean;
     artStyle: string;
-    onOpenCanvas: () => void;
+    onOpenCanvas: (target?: StudioCanvasTarget) => void;
     /** 共享条目换参考图：打开共享资产画布（owner=canvas），不是当前集画布。 */
     onOpenSharedCanvas?: () => void;
+    /** 影策 requestDramaWork：重做参考图是产出类动作，暂停时先恢复流水线。 */
+    onAutoResume?: () => Promise<void>;
     onChanged: () => void;
     /** 制作设置「音色库」登记的音色档案（sampleRef=storageKey），可在角色声音选择里直接绑定。 */
     voiceProfiles?: Array<{ id: string; name: string; description: string; sampleRef: string }>;
@@ -361,13 +341,17 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const [filter, setFilter] = useState<"all" | "failed" | "busy" | "locked">("all");
     const [selectedKey, setSelectedKey] = useState<string | null>(null);
     // 角色卡造型缩略图 → 造型页定位：带真值 lookId/storageKey + 自增 seq（同一造型连点也要重新定位）。
-    const [focusLook, setFocusLook] = useState<{ castId: string; castName: string; lookId: string; storageKey: string; seq: number } | null>(null);
+    const [focusLook, setFocusLook] = useState<{ castId: string; castName: string; lookId: string; storageKey: string; lookName?: string; seq: number } | null>(null);
     const focusLookSeq = useRef(0);
+    /** 角色 tab 内点造型缩略图：右侧详情切到造型设定，左侧保持角色列表（对齐影策两维度解耦）。 */
+    const [castLookFocus, setCastLookFocus] = useState<{ castId: string; castName: string; lookId: string; storageKey: string; lookName?: string; seq: number } | null>(null);
+    const castLookFocusSeq = useRef(0);
     const [previewOpen, setPreviewOpen] = useState(false);
     const [draft, setDraft] = useState<CastDraft | null>(null);
     const [saving, setSaving] = useState(false);
     const [generating, setGenerating] = useState<string | null>(null);
-    const [batchPrep, setBatchPrep] = useState<{ done: number; total: number } | null>(null);
+    /** 批量真出图进行中，防止与单卡出图同时争用同一资产。 */
+    const [batchGenerating, setBatchGenerating] = useState(false);
     const [adding, setAdding] = useState(false);
     // 真新建提交 pending：与弹窗 open(adding) 分离，避免一打开 OK 就常驻 loading；
     // 也用它锁住 Esc/遮罩/X/取消，禁止提交中关闭（对齐影策 cast-create-dialog.tsx create.isPending）。
@@ -421,6 +405,13 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const [sharedNodesCanvasId, setSharedNodesCanvasId] = useState<string | null>(null);
     const sharedNodes = sharedNodesCanvasId === sharedAssetCanvasId ? rawSharedNodes : [];
     const [sharedCanvasRev, setSharedCanvasRev] = useState(0);
+    // 共享卡片的锁定标记真值：读共享制作稿 director.assets[*].status，按画布节点投影。
+    // 共享条目本身没有分集 locked 字段（历史实现恒 false），不投影就会出现「锁上了图标不变」。
+    const [sharedLockedState, setSharedLockedState] = useState<{ canvasId: string | null; byNode: Record<string, boolean> }>({ canvasId: null, byNode: {} });
+    const sharedLockedFor = (nodeId?: string): boolean => {
+        if (!nodeId || sharedLockedState.canvasId !== sharedAssetCanvasId) return false;
+        return Boolean(sharedLockedState.byNode[nodeId]);
+    };
     const [sharedLoading, setSharedLoading] = useState(false);
     const [sharedRefreshTick, setSharedRefreshTick] = useState(0);
     useEffect(() => {
@@ -428,8 +419,16 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         // 切画布立即清掉上一张画布的真值与 revision，避免写回落到旧画布。
         setRawSharedNodes([]);
         setSharedCanvasRev(0);
+        setSharedLockedState({ canvasId: null, byNode: {} });
         setSharedLoading(true);
         if (!sharedAssetCanvasId) { setSharedNodesCanvasId(null); setSharedLoading(false); return; }
+        void fetchEpisodeProduction({ projectId: sharedAssetCanvasId })
+            .then((r) => {
+                if (!alive) return;
+                const assets = (((r.production?.draft as Row | undefined)?.director as Row | undefined)?.assets) as Record<string, unknown> | undefined;
+                setSharedLockedState({ canvasId: sharedAssetCanvasId, byNode: sharedAssetLockedByNode(assets) });
+            })
+            .catch(() => { if (alive) setSharedLockedState({ canvasId: sharedAssetCanvasId, byNode: {} }); });
         void fetchBackendProject(sharedAssetCanvasId)
             .then((r) => {
                 if (!alive) return;
@@ -459,6 +458,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const [importWorkId, setImportWorkId] = useState("");
     const [importAssets, setImportAssets] = useState<ImportAsset[]>([]);
     const [importChecked, setImportChecked] = useState<string[]>([]);
+    // 影策 cast-project-import：按名匹配 / 替换同名参考图（严格保护：同名不唯一或已关联另一来源会拒绝）。
+    const [importMatchByName, setImportMatchByName] = useState(true);
+    const [importReplaceExisting, setImportReplaceExisting] = useState(false);
     const [importWorksLoading, setImportWorksLoading] = useState(false);
     const [importAssetsLoading, setImportAssetsLoading] = useState(false);
     const [importSubmitting, setImportSubmitting] = useState(false);
@@ -549,9 +551,12 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     ...(aliases?.length ? { aliases } : {}),
                     storageKeys,
                 })),
+                matchByName: importMatchByName,
+                replaceExisting: importReplaceExisting,
             });
             if (!result.ok) { setImportError("导入失败，请稍后重试"); return; }
-            message.success(`已导入 ${result.imported} 个素材${result.skipped ? `，跳过 ${result.skipped} 个` : ""}`);
+            const skippedCount = Array.isArray(result.skipped) ? result.skipped.length : Number(result.skipped || 0);
+            message.success(`已导入 ${result.imported} 个素材${skippedCount ? `，跳过 ${skippedCount} 个` : ""}`);
             setWorkImportOpen(false);
             setImportChecked([]);
             setSharedRefreshTick(tick => tick + 1);
@@ -606,7 +611,12 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             // entityId(CHAR-AC-xxx) → asset_plan.id(AC-CHAR-xxx) → director.assets 状态
             const planRows = rows(src.source.asset_plan);
             const assetIdFor = (entityId: string, fallback: string): string => {
-                const plan = planRows.find(p => str(p.entity_id) === entityId || str(p.id) === entityId || str(p.asset_id) === entityId);
+                // 场景登记可带出现序号后缀（entity-scene-x#2）；asset_plan.entity_id 是去后缀的实体 ID。
+                // 不剥离会让 assetId 退回实体 ID，后端 regenerate 只认 asset-* 资产卡 ID，导致「生成全部」total=0。
+                const base = entityId.replace(/#\d+$/, "");
+                const matchesEntity = (p: Row) =>
+                    [str(p.entity_id), str(p.id), str(p.asset_id)].some(v => v === entityId || v === base);
+                const plan = planRows.find(matchesEntity);
                 return plan ? str(plan.id || plan.asset_id) : fallback;
             };
             const gen = (assetId: string, name?: string, ownOnly?: boolean) => deriveGenStatus(assetId, src.assets, src.assetCards,
@@ -637,7 +647,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     kind: "角色", role: str(raw.role || raw.character_role),
                     description: str(raw.description), appearance: str(raw.appearance || ""),
                     voice: str(raw.voice_description || raw.voice), coverUrl: str(raw.coverUrl || raw.reference_image),
-                    ...loc, entity: "character", entityId: str(raw.id), assetId: aid, locked: isLocked(raw),
+                    ...loc, entity: "character", entityId: str(raw.id), entityRefId: str(raw.id), assetId: aid, locked: isLocked(raw),
                     genStatus: g.status, thumb: g.thumb, prompt: promptFor(aid),
                     aliasNames: readAliases(raw.identity, raw, (media as Row)?.aliases ?? (media as Row)?.data?.aliases),
                     imageStyleId: str(extra.imageStyleId), imageStyleName: str(extra.imageStyleName), imageStylePrompt: str(extra.imageStylePrompt),
@@ -655,12 +665,15 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 });
             }
             for (const raw of rows(src.source.scene_registry)) {
-                // 早期建档把「第N章 标题」场次标题误注册成 scene_registry 条目：无外观描述、name==id==章节标题。
+                // 早期建档把「第N章 标题」误注册成 scene_registry 条目：无外观描述、名称或 id 是章节标题。
                 // 它不是场景资产，不该出现在资产库、更不该被一键准备（会把内部 ID 写进画面指令）。
+                // 名称与 id 可能不同（如 id=第三章 雄黄与除妖、name=第三章 除妖），两者都要判，否则会留下
+                // 一张永远没有参考图的假场景卡，让「参考图还没有生成」横幅在资产已就绪时仍常驻。
                 const rawName = str(raw.name || raw.scene_name);
                 const rawId = str(raw.id);
                 const hasLook = Boolean(str(raw.description) || str(raw.prompt_description) || str(raw.appearance));
-                if (!hasLook && rawName === rawId && /^第[一二三四五六七八九十\d]+章[\s　]/.test(rawName)) continue;
+                const chapterTitle = /^第[一二三四五六七八九十百零\d]+章[\s　]/;
+                if (!hasLook && (chapterTitle.test(rawName) || chapterTitle.test(rawId))) continue;
                 const aid = assetIdFor(str(raw.id), str(raw.id));
                 const g = gen(aid, str(raw.name || raw.scene_name));
                 const media = (src.assets[aid] || {}) as Row;
@@ -731,6 +744,20 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 || md.assetId || md.sharedLibraryAssetId || md.productionEntity?.entityId;
             return canonicalAssetId(node.id, explicit);
         };
+        /** 共享条目的资产库真身份：后端以 assets.metadata.sharedAssetSource.assetId 为准（shared-<hash>
+         *  或节点 metadata.sharedLibraryAssetId），不是生产稿里的 productionAssetId。拿错 ID 会让
+         *  「存入资产库」新建脱离共享的重复记录，版本面板也查不到。 */
+        const libraryIdOfSharedNode = (n: SharedNode, md: Record<string, unknown>): string => {
+            const explicit = String(md.sharedLibraryAssetId || "").trim();
+            if (explicit) return explicit;
+            const hit = allAssets.find((asset) => {
+                const source = (asset as unknown as Record<string, any>).metadata?.sharedAssetSource as Record<string, unknown> | undefined;
+                return Boolean(source
+                    && String(source.sourceProjectId || "") === String(sharedAssetCanvasId || "")
+                    && String(source.sourceNodeId || "") === String(n.id));
+            });
+            return hit ? hit.id : "";
+        };
         for (const n of sharedNodes) {
             const md = n.metadata || {};
             const thumbOf = (sk: unknown) => sk ? backendMediaUrl(String(sk)) : "";
@@ -748,13 +775,14 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     appearance: String(md.characterDescription || ""), voice: String(md.characterVoiceDescription || ""),
                     coverUrl: thumbOf(cover?.storageKey),
                     episodeId: "", revision: 0, entity: "character", entityId: identity,
+                    entityRefId: String(md.productionEntity?.entityId || ""),
                     assetId: identity, locked: false,
                     genStatus: cover?.storageKey ? "ready" : "idle", thumb: thumbOf(cover?.storageKey), prompt: String(md.prompt || ""),
                     aliasNames: readAliases(undefined, undefined, md.characterAliases), imageStyleId: "", imageStyleName: "", imageStylePrompt: "", imagePrompt: String(md.prompt || ""),
                     scheme: defaultSchemeFor("character"),
                     voiceAssetId: String(md.characterVoiceAssetId || ""), voiceStorageKey: String(md.characterVoiceStorageKey || ""), voiceUrl: String(md.characterVoiceUrl || ""),
                     scope: "shared", canvasId: sharedAssetCanvasId || undefined, nodeId: n.id, canvasRevision: sharedCanvasRev,
-                    libraryAssetId: identity,
+                    libraryAssetId: libraryIdOfSharedNode(n, md),
                     referenceStorageKey: String(cover?.storageKey || md.storageKey || ""),
                     canonicalName: String(md.characterCanonicalName || ""),
                     lookOf: String(md.characterLookOf || ""),
@@ -772,7 +800,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     aliasNames: [], imageStyleId: "", imageStyleName: "", imageStylePrompt: "", imagePrompt: String(md.prompt || ""),
                     scheme: defaultSchemeFor("scene"), voiceAssetId: "", voiceStorageKey: "", voiceUrl: "",
                     scope: "shared", canvasId: sharedAssetCanvasId || undefined, nodeId: n.id, canvasRevision: sharedCanvasRev,
-                    libraryAssetId: identity,
+                    libraryAssetId: libraryIdOfSharedNode(n, md),
                     referenceStorageKey: String(md.sceneImage?.storageKey || md.storageKey || ""),
                     canonicalName: "", lookOf: "",
                     lookThumbs: [],
@@ -784,12 +812,12 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     key: `shared:prop:${n.id}`, id: identity, name: String(md.propName || md.itemName || n.title || n.id),
                     kind: "道具", role: "道具", description: String(md.propDescription || md.itemDescription || ""), appearance: "",
                     voice: "", coverUrl: thumbOf(md.propImage?.storageKey),
-                    episodeId: "", revision: 0, entity: "asset", entityId: identity, assetId: identity, locked: false,
+                    episodeId: "", revision: 0, entity: "asset", entityId: identity, assetId: identity, locked: sharedLockedFor(n.id),
                     genStatus: md.propImage?.storageKey ? "ready" : "idle", thumb: thumbOf(md.propImage?.storageKey), prompt: String(md.prompt || ""),
                     aliasNames: [], imageStyleId: "", imageStyleName: "", imageStylePrompt: "", imagePrompt: String(md.prompt || ""),
                     scheme: defaultSchemeFor("prop"), voiceAssetId: "", voiceStorageKey: "", voiceUrl: "",
                     scope: "shared", canvasId: sharedAssetCanvasId || undefined, nodeId: n.id, canvasRevision: sharedCanvasRev,
-                    libraryAssetId: identity,
+                    libraryAssetId: libraryIdOfSharedNode(n, md),
                     referenceStorageKey: String(md.propImage?.storageKey || md.storageKey || ""),
                     canonicalName: "", lookOf: "",
                     lookThumbs: [],
@@ -814,7 +842,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     scheme: kindCast === "角色" ? defaultSchemeFor("character") : kindCast === "场景" ? defaultSchemeFor("scene") : defaultSchemeFor("prop"),
                     voiceAssetId: "", voiceStorageKey: "", voiceUrl: "",
                     scope: "shared", canvasId: sharedAssetCanvasId || undefined, nodeId: n.id, canvasRevision: sharedCanvasRev,
-                    libraryAssetId: identity,
+                    libraryAssetId: libraryIdOfSharedNode(n, md),
                     referenceStorageKey: storageKey,
                     canonicalName: "", lookOf: "",
                     lookThumbs: [],
@@ -822,10 +850,10 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 });
             }
         }
-        // 影策「别名同一人 + 造型归主卡」归一（存量资产不改 storageKey、不删节点、不动成片绑定）：
-        // 1) shared 主卡写 characterCanonicalName + characterAliases；形态卡写 characterLookOf 或作为别名命中主卡；
-        // 2) 形态卡/别名重复卡不单列，全部造型图并入保留的主卡（shared 优先）。
-        // 共享资产优先：shared 排在前，归一时优先保留正式版本。
+        // 影策「别名同一人 + 造型归主卡」归一是可执行纯函数，测试见 studio-cast-dedupe.test.ts：
+        // 存量资产不改 storageKey、不删节点、不动成片绑定；只归并显示卡与造型图。
+        return dedupeCastEntries(out);
+        /*
         const ordered = [...out].sort((a, b) => (a.scope === "shared" ? 0 : 1) - (b.scope === "shared" ? 0 : 1));
         // 归一走影策同款 normalizeAssetName（小写、去「角色：」前缀、去空格与 ·•・._- 分隔），
         // 再剥括号形态后缀（「崇良（铁鞭武人）」→「崇良」）。禁止裸名精确匹配，避免形态卡误绑独立身份。
@@ -840,9 +868,11 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         const aliasKeyToCanonical = new Map<string, string>();
         const keyPriority = new Map<string, number>();
         const identityById = new Map<string, string>();
+        const sharedChars = ordered.filter(e => e.scope === "shared" && e.kind === "角色");
+        const sharedMainIdentities = new Set(sharedChars.filter(e => !e.lookOf).map(e => e.assetId || e.id));
         const registerIdentity = (identity: string, e: Entry, priority: number) => {
             if (!identity) return;
-            for (const id of [e.assetId, e.id]) if (id) identityById.set(id, identity);
+            for (const id of [e.assetId, e.id, e.entityRefId]) if (id) identityById.set(id, identity);
             for (const name of [e.name, e.canonicalName, ...e.aliasNames]) {
                 for (const key of identityKeysOf(name)) {
                     // 主卡（无 lookOf 的 shared）优先登记；形态卡不得抢占主卡别名。
@@ -853,13 +883,23 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 }
             }
         };
-        const lookupIdentity = (e: Entry): string | undefined => [e.name, e.canonicalName, ...e.aliasNames]
-            .flatMap(identityKeysOf)
-            .map(k => aliasKeyToCanonical.get(k))
-            .find(Boolean);
+        const lookupIdentity = (e: Entry): string | undefined => {
+            // 稳定实体 ID 优先：跨集改名（崇良-定妆 → 崇良）与别名漂移都不影响身份。
+            const ref = [e.entityRefId, e.assetId].map(k => k && identityById.get(k)).find(Boolean);
+            const byAlias = [e.name, e.canonicalName, ...e.aliasNames]
+                .flatMap(identityKeysOf)
+                .map(k => aliasKeyToCanonical.get(k))
+                .find(Boolean);
+            // 已经归到共享主卡的稳定 ID 是终态：不能再用旧别名把它拉回建集时的独立卡。
+            if (ref && sharedMainIdentities.has(ref)) return ref;
+            // 别名明确指向另一个共享主卡（素衣女子/红衣女子 → 蟒妻）时，以共享主卡为准：
+            // 分集自身的 assetId 可能因早期建档各自独立，不能压过权威别名关系。
+            if (byAlias && sharedMainIdentities.has(byAlias) && byAlias !== ref) return byAlias;
+            if (ref) return ref;
+            return byAlias;
+        };
         // 第一遍：登记共享节点身份键 [characterName, characterCanonicalName, ...characterAliases] → 主卡 productionAssetId。
         // 主卡先登记（priority=1），形态卡后登记（priority=0），保证别名始终指回主卡。
-        const sharedChars = ordered.filter(e => e.scope === "shared" && e.kind === "角色");
         for (const e of [...sharedChars.filter(e => !e.lookOf), ...sharedChars.filter(e => e.lookOf)]) {
             const mainIdentity = e.lookOf
                 ? (identityById.get(e.lookOf) || lookupIdentity({ ...e, name: e.lookOf, canonicalName: "", aliasNames: [] }))
@@ -881,6 +921,26 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 }
             }
             registerIdentity(e.assetId || e.id, e, 0);
+        }
+        // 第三遍：共享画布里早期单独建档的别名/形态节点（素衣女子、巨蟒）也要回到权威主卡。
+        // 它们自己也是 shared 主卡，第一遍按自身名字登记会互相抢 key；这里按「权威主卡别名」
+        // 覆盖：某共享条目的名字/别名命中另一个无 lookOf 的共享主卡且其别名表含该名字时归并。
+        for (const e of ordered) {
+            if (e.kind !== "角色" || e.scope !== "shared" || e.lookOf) continue;
+            const ownIdentity = e.assetId || e.id;
+            const canonicalByAlias = [e.name, e.canonicalName, ...e.aliasNames]
+                .flatMap(identityKeysOf)
+                .map(k => aliasKeyToCanonical.get(k))
+                // 别名指向的共享卡可能已被归并（素衣女子 → 蟒妻）：跟随到终态身份再比较。
+                .map(i => (i && identityById.get(i)) || i)
+                .find(i => i && sharedMainIdentities.has(i) && i !== ownIdentity);
+            if (!canonicalByAlias) continue;
+            const main = sharedChars.find(s => !s.lookOf && (s.assetId || s.id) === canonicalByAlias);
+            e.assetId = canonicalByAlias;
+            e.entityId = canonicalByAlias;
+            e.canonicalName = main?.name || e.canonicalName;
+            // 形态节点不单独列卡：作为主卡的造型并入（lookOf 指回主卡身份）。
+            e.lookOf = canonicalByAlias;
         }
         const identityKeyOf = (e: Entry): string => `role:${lookupIdentity(e) || e.assetId || e.id}`;
         // 目标 key：造型卡按 lookOf 指回主卡身份，其余按自身规范化身份。
@@ -927,11 +987,13 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             const key = targetKeyOf(e);
             const extraImages = imagesByKey.get(key);
             if (extraImages?.length) e.images = Array.from(new Set([...e.images, ...extraImages]));
-            // 角色卡横排 = 归并真图去掉本体（第一张）；没有造型数组为空，渲染处整行不渲染。
+            // 角色卡数据里只存「额外造型」（去掉本体第一张）；渲染处会把本体「基础造型」作为首枚补上，
+            // 与该数组分开处理（本体没有可信 lookId，不能被造型定位逻辑消费）。无额外造型则整行不渲染。
             e.lookThumbs = e.kind === "角色" ? (lookThumbsByKey.get(key) || []).slice(1) : [];
         }
         return result;
-    }, [sources, sharedNodes, sharedCanvasRev, sharedAssetCanvasId]);
+        */
+    }, [sources, sharedNodes, sharedCanvasRev, sharedAssetCanvasId, sharedLockedState]);
 
     // 按集核查「打开资产设定」：从该资产行的真值 ID/名称/分类定位资产库条目并选中。
     // 依赖 entries：制作稿异步就绪后仍能选中；找不到就不伪造选中项（落到原逻辑）。
@@ -971,8 +1033,13 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const failedCount = entries.filter(e => e.genStatus === "failed").length;
     const busyCount = entries.filter(e => e.genStatus === "busy").length;
     const lockedCount = entries.filter(e => e.locked).length;
-    /** 横幅标题只用真实状态：还有非 ready 的设定时才提示「还没有生成」。 */
-    const hasPendingRefs = entries.some(e => e.genStatus !== "ready");
+    /**
+     * 影策 panels.tsx:229 的显示条件是「有设定还没有形象图」，不是「当前 stage 恰好叫 assets」。
+     * 本地曾额外用 assetsStageActive 门控：一旦拆了镜/出了视频 stage 不再是 assets，
+     * 即使角色/道具/场景仍无参考图，横幅也消失，用户没有补图入口——这是真 bug。
+     * 现在只按真实缺图（idle）显示；busy 由遮罩表达，failed 由工具栏重试处理，不冒充「未生成」。
+     */
+    const hasPendingRefs = !sourcesPending && entries.some(e => e.genStatus === "idle");
     const current = visible.find(e => e.key === selectedKey) || visible[0] || null;
     const librarySavedKind = (e: Entry) => e.entity === "character" ? "character" : e.entity === "environment" ? "scene" : "prop";
     const isLibrarySaved = Boolean(current && (current.scope === "shared" || allAssets.some(a => a.id === current.libraryAssetId && a.kind === librarySavedKind(current))));
@@ -987,10 +1054,12 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
      * 匹配不到就只切角色、不猜一张卡冒充。
      */
     const openCastLook = (e: Entry, thumb: CastLookThumb) => {
-        focusLookSeq.current += 1;
-        setKind("造型");
-        setFocusLook({ castId: e.assetId || e.id, castName: e.name, lookId: thumb.lookId, storageKey: thumb.storageKey, seq: focusLookSeq.current });
+        // 影策实测：点造型缩略图会先选中它所属角色，再把右侧详情切到该造型的设定。
+        selectEntry(e);
+        castLookFocusSeq.current += 1;
+        setCastLookFocus({ castId: e.assetId || e.id, castName: e.name, lookId: thumb.lookId, storageKey: thumb.storageKey, lookName: thumb.name, seq: castLookFocusSeq.current });
     };
+    const clearCastLookFocus = () => setCastLookFocus(null);
     const shownDraft = draft && current && draft.key === current.key ? draft : (current ? draftOf(current) : null);
     /** 详情大图真值：设定自身参考图（造型在「造型」tab 独立成卡，不再叠加选中态）。 */
     const detailHeroImage = current?.thumb || current?.coverUrl || "";
@@ -1143,6 +1212,22 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         }
         setSaving(true);
         try {
+            // 共享资产卡片没有 episodeId，拼出 /drama/episodes//production/ops 会 404；
+            // 它的权威真值是共享画布节点本身，按节点写回再由 Backend 扩散到资产记录与分集引用。
+            const sharedSave = sharedCastNodeOperation({
+                scope: current.scope, canvasId: current.canvasId, nodeId: current.nodeId, entity: current.entity,
+                name: shownDraft.name.trim(), description: shownDraft.description,
+                aliasNames: shownDraft.aliasNames, imagePrompt: shownDraft.imagePrompt,
+            });
+            if (sharedSave) {
+                await applyBackendCanvasOperations(sharedSave.projectId, [sharedSave.operation], current.canvasRevision);
+                message.success(`已保存「${shownDraft.name.trim()}」到共享资产画布`);
+                setSharedRefreshTick(v => v + 1);
+                setDraft(null);
+                onChanged();
+                if (restyle) await doCastRestyle();
+                return;
+            }
             await editEpisodeProduction(current.episodeId as never, current.revision, ops);
             message.success(`已保存「${shownDraft.name.trim()}」到第 ${sources.find(s => s.episodeId === current.episodeId)?.episodeNo ?? "?"} 集制作稿`);
             setDraft(null);
@@ -1322,6 +1407,23 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         }
         setSaving(true);
         try {
+            // 共享道具卡同样没有 episodeId：owner 换成共享画布，锁定真值读共享制作稿里的 status，
+            // 否则既会 404，也会因为共享卡片本地 locked 恒为 false 而永远只会「锁定」、无法解锁。
+            if (current.scope === "shared" && current.canvasId) {
+                const sharedProd = await fetchEpisodeProduction({ projectId: current.canvasId });
+                const sharedAssets = ((sharedProd.production.draft as Row | undefined)?.director as Row | undefined)?.assets as Record<string, unknown> | undefined;
+                const key = sharedAssetKeyForNode(sharedAssets, current.nodeId) || current.assetId;
+                if (!key) throw new Error("该共享节点没有对应的制作资产记录，无法切换锁定状态");
+                const nextStatus = nextSharedAssetStatus(sharedAssetStatus(sharedAssets, key));
+                await editEpisodeProduction({ projectId: current.canvasId }, sharedProd.production.revision, [
+                    { type: "patch_director_source", entity: "asset", id: key, patch: { status: nextStatus } },
+                ]);
+                message.success(nextStatus === "approved" ? "已锁定形象（资产标记 approved）" : "已取消锁定");
+                setDraft(null);
+                setSharedRefreshTick(v => v + 1);
+                onChanged();
+                return;
+            }
             const ops: ProductionOperation[] = [{ type: "patch_director_source", entity: "asset", id: current.entityId, patch: { status: current.locked ? "planned" : "approved" } }];
             await editEpisodeProduction(current.episodeId as never, current.revision, ops);
             message.success(current.locked ? "已取消锁定" : "已锁定形象（资产标记 approved）");
@@ -1334,13 +1436,17 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         }
     };
 
-    /** 生成参考图（本地真实链路）：把画风写进资产卡 prompt → 为该实体准备画布生成节点 → 打开画布生成并采用。 */
+    /** 生成参考图（影策同口径）：写回资产卡 prompt → 真出图（后端 regenerate）→ 归档 bind → 标脏引用段。
+     *  旧实现只 prepareProductionTargets 准备节点、不提交生图，导致用户点了没图——这里改为真出图。 */
     const handleGenerate = async () => {
         if (!current) return;
+        if (!dramaId) return void message.warning("未定位到当前剧目，无法生成参考图");
         const basePrompt = shownDraft?.imagePrompt.trim() || current.prompt.trim() || promptFromAppearance(current);
         if (!basePrompt) return void message.warning("该设定还没有可用的提示词，请先保存外观描述");
         setGenerating(current.key);
         try {
+            // 影策 RegenerateDramaCast → requestDramaWork：重做参考图是产出类动作，暂停时先恢复。
+            if (onAutoResume) await onAutoResume();
             // 单独风格优先于全剧画风；都是本地纯字符串拼接（withArtStyle，不调模型）。
             const style = shownDraft?.hasOwnStyle && shownDraft.imageStylePrompt ? shownDraft.imageStylePrompt : artStyle;
             const finalPrompt = withArtStyle(basePrompt, style);
@@ -1355,98 +1461,89 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 if (resolved.assetCardId) await editEpisodeProduction({ projectId }, sharedProd.production.revision, [
                     { type: "patch_director_source", entity: "asset_card", id: resolved.assetCardId, patch: { prompt: finalPrompt } },
                 ]);
-                // 2) 回读 revision 后在共享画布准备该实体，避免连写撞乐观锁
-                const fresh = await fetchEpisodeProduction({ projectId });
-                await prepareProductionTargets({ projectId }, fresh.production.revision, [resolved.target], `studio-ref-${nanoid()}`);
-                message.success(`已在共享画布为「${current.name}」准备好生成节点，生成在后台进行：采用后共享资产版本与 writeThrough 引用自动跟随`);
+                // 2) 真出图：共享资产走 canonical 节点生成 + adopt 回源（批量端点同一条 service 链）
+                const result = await regenerateAllDramaAssets(dramaId, {
+                    sharedTargets: [{
+                        assetId: current.assetId, canvasId: projectId, nodeId: current.nodeId || "",
+                        prompt: finalPrompt,
+                        kind: current.entity === "environment" ? "scene" : current.entity === "asset" ? "prop" : "character",
+                    }],
+                    artStyle: style || undefined,
+                });
+                const hit = result.results?.find(r => r.assetId === current.assetId);
+                if (!result.ok || !hit?.ok || !hit.storageKey) throw new Error(hit?.error || result.error || "重做失败，未写回资产参考图");
+                setSharedRefreshTick((v) => v + 1); // 共享节点真图已变，立即重拉，卡片不显示旧图
+                message.success(`已为「${current.name}」生成参考图并写回共享资产，引用它的分集自动跟随`);
                 onChanged();
                 return;
             }
-            const entityKind = current.entity === "environment" ? "scene" : current.entity === "asset" ? "prop" : "character";
-            // 1) 把带画风的提示词写回资产卡（真实字段 asset_card.prompt），按 assetId 定位
+            // 1) 把带画风的提示词写回资产卡（真实字段 asset_card.prompt），按 assetId 定位。
+            // 不能顺手补 entity_id / asset_name：它们不在 asset_card patch 白名单（directorPatchFields:45），
+            // 后端会返回 400 unrecognized_key。实体身份由 asset_plan 提供，后端 regenerate 定位会合并
+            // asset_plan 与 asset_card，不需要也不允许在卡片上写这两个字段。
             const ops: ProductionOperation[] = [{ type: "patch_director_source", entity: "asset_card", id: current.assetId, patch: { prompt: finalPrompt } }];
             await editEpisodeProduction(current.episodeId as never, current.revision, ops);
-            // 2) 准备该实体的画布生成节点（重新读 revision，避免连写撞乐观锁）
-            const fresh = await fetchEpisodeProduction(current.episodeId as never);
-            await prepareProductionTargets(current.episodeId as never, fresh.production.revision, [`entity:${entityKind}:${current.entityId}`], `studio-ref-${nanoid()}`);
-            message.success(`已为「${current.name}」准备好参考图生成节点，生成在后台进行：采用后写回并锁定`);
+            // 2) 真出图：后端 regenerate service 会 startImage→等图→归档 bind-image→标脏引用段（影策 regenerate 同链路）
+            const result = await regenerateDramaAssetReference(dramaId, current.assetId, {
+                artStyle: style || undefined,
+                episodeId: current.episodeId || undefined,
+            });
+            if (!result.ok || !result.storageKey) throw new Error(result.error || "生成失败，未写回资产参考图");
+            message.success(`已为「${current.name}」生成参考图并写回（标脏 ${result.affectedSegments ?? 0} 个引用段）`);
             onChanged();
         } catch (error) {
-            message.error(`准备生成失败：${(error as Error).message}`);
+            message.error(`生成参考图失败：${(error as Error).message}`);
         } finally {
             setGenerating(null);
         }
     };
 
-    /** 一键准备全部参考图：对所有缺图资产写提示词 + 准备画布生成节点，进度同步在制作台横幅。 */
-    const handlePrepareAll = async () => {
-        const pending = entries.filter(e => e.genStatus !== "ready" && e.assetId && e.entityId);
-        if (!pending.length) return void message.info("所有设定都已有参考图");
-        await runPrepare(pending);
-    };
-
-    /** 真实写回 + 准备生成节点（一键准备全部参考图，绝不伪造批量接口）。 */
-    const runPrepare = async (pending: Entry[]) => {
-        setBatchPrep({ done: 0, total: pending.length });
-        let done = 0; let failed = 0;
-        const failedDetails: string[] = [];
-        let sharedPrepared = 0; let episodePrepared = 0;
+    /**
+     * 真正的「生成全部参考图」：调用后端批量端点，复用单资产真出图链（出图 → 归档 → bind-image → 标脏）。
+     * 不在这里伪造任何状态：只有后端返回真实 storageKey/taskId 才算成功，UI 刷新后由 deriveGenStatus 派生。
+     */
+    const handleGenerateAll = async (retry = false) => {
+        if (!dramaId) return void message.warning("未定位到当前剧目");
+        // 正常态生成「尚无图」的设定；重试态覆盖「失败」的设定（force 让后端重做而不跳过）。
+        const pending = entries.filter(e => e.assetId && (retry ? e.genStatus === "failed" : e.genStatus === "idle"));
+        if (!pending.length) return void message.info(retry ? "没有失败的设定需要重试" : "所有设定都已有参考图");
+        setBatchGenerating(true);
         try {
-            // 共享条目：同一共享画布只回读一次 revision，所有实体目标一次 prepare，互不撞乐观锁。
-            const sharedEntries = pending.filter(e => e.scope === "shared" && e.canvasId);
-            if (sharedEntries.length) {
-                const projectId = sharedEntries[0].canvasId!;
-                try {
-                    const sharedProd = await fetchEpisodeProduction({ projectId });
-                    const source = ((sharedProd.production.draft as Row | undefined)?.director as Row | undefined)?.source as Record<string, unknown> | null;
-                    const usable: Array<{ e: Entry; r: { target: string; assetCardId: string } }> = [];
-                    for (const e of sharedEntries) {
-                        const r = sharedEntityForNode(e.nodeId, source);
-                        if (r) usable.push({ e, r });
-                    }
-                    const promptOps: ProductionOperation[] = [];
-                    for (const { e, r } of usable) {
-                        if (!r.assetCardId) continue;
-                        const base = e.imagePrompt.trim() || e.prompt.trim() || promptFromAppearance(e);
-                        if (!base) continue;
-                        promptOps.push({ type: "patch_director_source", entity: "asset_card", id: r.assetCardId,
-                            patch: { prompt: e.imageStylePrompt ? withArtStyle(base, e.imageStylePrompt) : withArtStyle(base, artStyle) } });
-                    }
-                    if (promptOps.length) await editEpisodeProduction({ projectId }, sharedProd.production.revision, promptOps);
-                    const targets = [...new Set(usable.map(x => x.r.target))];
-                    if (targets.length) {
-                        const fresh = await fetchEpisodeProduction({ projectId });
-                        await prepareProductionTargets({ projectId }, fresh.production.revision, targets, `studio-ref-${nanoid()}`);
-                        sharedPrepared = usable.length;
-                    }
-                    for (const e of sharedEntries) if (!usable.some(u => u.e.key === e.key)) failedDetails.push(`${e.name}（共享节点无正式实体绑定）`);
-                    failed += sharedEntries.length - usable.length;
-                } catch (err) { failed += sharedEntries.length; failedDetails.push(`共享画布准备失败：${(err as Error).message}`); }
-                done += sharedEntries.length;
-                setBatchPrep({ done, total: pending.length });
-            }
-            // 分集条目：原逻辑逐集保持不变。
-            for (const e of pending) {
-                if (e.scope === "shared") continue;
-                try {
-                    const basePrompt = e.imagePrompt.trim() || e.prompt.trim() || promptFromAppearance(e);
-                    if (!basePrompt) { failed++; continue; }
-                    const style = e.imageStylePrompt ? withArtStyle(basePrompt, e.imageStylePrompt) : withArtStyle(basePrompt, artStyle);
-                    const entityKind = e.entity === "environment" ? "scene" : e.entity === "asset" ? "prop" : "character";
-                    let fresh = await fetchEpisodeProduction(e.episodeId as never);
-                    await editEpisodeProduction(e.episodeId as never, fresh.production.revision, [{ type: "patch_director_source", entity: "asset_card", id: e.assetId, patch: { prompt: style } }]);
-                    fresh = await fetchEpisodeProduction(e.episodeId as never);
-                    await prepareProductionTargets(e.episodeId as never, fresh.production.revision, [`entity:${entityKind}:${e.entityId}`], `studio-ref-${nanoid()}`);
-                    episodePrepared++;
-                } catch (err) { failed++; failedDetails.push(`${e.name}：${(err as Error).message}`); }
-                done++;
-                setBatchPrep({ done, total: pending.length });
-            }
+            // 影策 requestDramaWork：批量重做参考图同为产出类动作，暂停时先恢复。
+            if (onAutoResume) await onAutoResume();
+            // 共享资产在剧目共享资产画布的 canonical 节点生成（后端 adopt 回源并传播到分集），
+            // 分集专属资产仍走分集画布的 bind-image 链；两条真值不能混为一谈。
+            const sharedTargets = pending.filter(e => e.scope === "shared" && e.canvasId && e.nodeId).map(e => {
+                const base = e.imagePrompt.trim() || e.prompt.trim() || e.description.trim();
+                const style = e.imageStylePrompt.trim() || artStyle;
+                return {
+                    assetId: e.assetId, canvasId: e.canvasId!, nodeId: e.nodeId!,
+                    prompt: base ? withArtStyle(base, style) : undefined,
+                    kind: e.kind === "角色" ? "character" as const : e.kind === "场景" ? "scene" as const : "prop" as const,
+                };
+            });
+            const episodeAssetIds = [...new Set(pending.filter(e => e.scope !== "shared").map(e => e.assetId))];
+            if (!sharedTargets.length && !episodeAssetIds.length) return void message.info("没有可生成的设定");
+            const result = await regenerateAllDramaAssets(dramaId, {
+                assetIds: episodeAssetIds,
+                sharedTargets,
+                restyleSegments: true,
+                force: retry,
+                maxConcurrency: 2,
+            });
+            if (!result.ok) throw new Error(result.error || "批量生成失败");
             onChanged();
-            // 对齐影策：准备后不跳画布。节点已由 HTTP 备好，生成由后台 runner 完成；本页 onChanged 刷新即可见进度。
-            message.success(`已准备 ${done - failed}/${pending.length} 个参考图生成节点（共享画布 ${sharedPrepared}、分集画布 ${episodePrepared}），生成在后台进行${failed ? `，${failed} 个失败：${failedDetails.slice(0, 3).join("；")}` : ""}`);
+            const failedRows = result.results.filter(r => !r.ok);
+            if (result.results.some(r => r.ok && r.scope === "shared")) setSharedRefreshTick((v) => v + 1);
+            if (result.failed) {
+                message.warning(`已生成并写回 ${result.succeeded}/${result.total - result.skipped} 个；${result.failed} 个失败：${failedRows.slice(0, 3).map(r => `${r.assetId}：${r.error || "未知错误"}`).join("；")}`);
+            } else {
+                message.success(`已生成并写回 ${result.succeeded} 个参考图${result.skipped ? `，跳过 ${result.skipped} 个已有图` : ""}`);
+            }
+        } catch (error) {
+            message.error(`批量生成失败：${(error as Error).message}`);
         } finally {
-            setBatchPrep(null);
+            setBatchGenerating(false);
         }
     };
 
@@ -1469,6 +1566,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     storageKey,
                     imageId: `adopted:${nanoid()}`,
                 });
+                setSharedRefreshTick((v) => v + 1); // 采用共享源图后立即重拉 canonical 节点
                 message.success(`已采用「${label}」为共享资产「${current.name}」的参考图并锁定：引用它的活动分集剧情段视频按此图生成（已归档分集保持冻结）`);
             } else {
                 if (!current.episodeId || !current.assetId || !current.nodeId) throw new Error("分集设定缺少实体节点定位，请先在画布准备实体");
@@ -1690,32 +1788,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         message.success("提示词已按外貌与画风重新编排，保存后用于生成参考图");
     };
 
-    // 删除设定：delete_director_asset（真实 op，需 confirmed:true + 乐观锁 revision）。
-    // 只对分集制作稿实体可用：共享画布条目的 episodeId 为空，editEpisodeProduction 无法定位，
-    // 点下去只会报错——不造假按钮，共享条目引导到画布删除。
-    const handleDelete = () => {
-        if (!current || current.scope !== "episode" || !current.episodeId) {
-            message.info("共享资产画布的设定请在画布里删除；本入口只删除分集制作稿里的设定");
-            return;
-        }
-        Modal.confirm({
-            title: `删除设定「${current.name}」`,
-            content: "会从对应集制作稿移除该资产；引用它的镜头需要重新核对。",
-            okText: "删除", okButtonProps: { danger: true }, cancelText: "取消",
-            onOk: async () => {
-                try {
-                    const ops: ProductionOperation[] = [{ type: "delete_director_asset", id: current.entityId, confirmed: true }];
-                    await editEpisodeProduction(current.episodeId as never, current.revision, ops);
-                    message.success("已删除设定");
-                    setDraft(null); setSelectedKey(null);
-                    onChanged();
-                } catch (error) {
-                    message.error(`删除失败：${(error as Error).message}`);
-                    throw error;
-                }
-            },
-        });
-    };
+    // 对齐影策：本体设定不可删除（影策无 DELETE /dramas/:id/cast/:castId，也没有 deleteDramaCast API）。
+    // 可删的只有造型子行（造型页）和声音绑定（上方声音选择）；这里不再提供「删除设定」按钮，
+    // 避免把 registry 实体 ID / 资产定义 ID 混进删除 op，也不制造本地独有的破坏性入口。
 
     // 新增设定：createManualDirectorAsset helper → create_manual_director_asset op，写到当前选中的集
     const targetEpisode = sources.find(s => s.episodeId === (current?.episodeId || sources[0]?.episodeId)) || sources[0];
@@ -1770,6 +1845,27 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         }
     };
 
+    // 缺图横幅与 tab 解耦：影策 CastPanel 的 banner 在所有设定 tab 上方；本地曾只放在非造型分支里，
+    // 切到「造型」tab 时即使仍缺角色/道具参考图也看不到入口。这里统一在头栏下方渲染一次。
+    const pendingBanner = hasPendingRefs ? (
+        <div className="mx-5 mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[11px]" data-studio-cast-banner>
+            <Sparkles className="size-5 shrink-0 text-primary" />
+            <div className="min-w-0 flex-1 leading-relaxed">
+                <strong className="block font-semibold text-foreground">参考图还没有生成</strong>
+                <span className="text-muted-foreground">先核对角色、道具、场景与造型的名称和外观描述，满意后再生成参考图；也可以在右侧单独点「生成造型图」。出图后会真实写回并锁定，参考图会随剧情段视频请求一起发送，保持人物和道具一致。</span>
+            </div>
+            {batchGenerating ? (
+                <span className="shrink-0 font-medium text-primary" data-studio-batch-generate-progress>生成中…</span>
+            ) : (
+                <button type="button" disabled={Boolean(generating)} onClick={() => void handleGenerateAll()}
+                    className="flex h-8 shrink-0 items-center gap-1 rounded-md bg-primary px-3 text-[11px] font-medium text-background! transition hover:opacity-90 disabled:opacity-50"
+                    data-studio-batch-generate>
+                    <Sparkles className="size-3" /> 生成全部参考图
+                </button>
+            )}
+        </div>
+    ) : null;
+
     return (
         <div className="flex min-h-0 flex-1 flex-col" data-studio-cast>
             {/* 顶栏：分类 tab / 状态筛选 / 操作合成一条 flex-wrap 头栏（对齐影策 drama-view-head） */}
@@ -1781,7 +1877,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                             onClick={() => { setKind(key); setSelectedKey(null); setDraft(null); }}
                             className={cn("inline-flex h-[30px] items-center gap-2 rounded-md px-4 text-[11px] transition",
                                 kind === key ? "bg-card font-medium text-foreground shadow-xs" : "text-muted-foreground hover:bg-card/60 hover:text-foreground")}>
-                            {key} <span className="tabular-nums font-medium opacity-60">{key === "造型" ? lookCount : counts[key]}</span>
+                            {key} <span className="tabular-nums font-medium opacity-60"
+                                title={key === "造型" ? "角色本体之外的造型图数量，与造型页卡片数一致" : undefined}>{key === "造型" ? lookCount : counts[key]}</span>
                         </button>
                     ))}
                 </div>
@@ -1794,14 +1891,22 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                         { key: "locked", label: "已锁定", n: lockedCount },
                     ] as const).map(f => (
                         <button key={f.key} type="button" aria-pressed={filter === f.key} onClick={() => setFilter(f.key)}
+                            title={f.key === "all" ? "角色/道具/场景设定数；造型是角色子项，单独统计，不计入这里" : undefined}
                             className={cn("inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border px-2 text-[11px] transition",
                                 filter === f.key ? "border-border bg-card text-foreground" : "border-transparent text-muted-foreground hover:bg-muted/60")}>
                             {f.label}<b className={cn("ml-1 font-semibold tabular-nums", f.key === "failed" && f.n > 0 ? "text-destructive" : "text-muted-foreground/70")}>{f.n}</b>
                         </button>
                     ))}
                 </div>
-                {/* 影策 drama-cast-toolbar：两枚描边按钮（link / plus 图标），右对齐；真实动作分别是作品素材导入与新增设定 */}
+                {/* 影策 drama-cast-toolbar：失败单独重试（不混进「还没有生成」横幅），再加导入与新增 */}
                 <div className="ml-auto flex flex-wrap items-center gap-2" data-asset-toolbar>
+                    {failedCount ? (
+                        <button type="button" disabled={Boolean(generating) || batchGenerating} onClick={() => void handleGenerateAll(true)}
+                            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-[12px] font-medium text-destructive transition hover:bg-muted disabled:opacity-50"
+                            data-studio-cast-retry-failed>
+                            <RotateCcw className="size-3.5" /> 重试失败的 {failedCount} 个
+                        </button>
+                    ) : null}
                     <button type="button" aria-label="关联已有作品素材" onClick={openWorkImport}
                         className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-[12px] font-medium text-foreground transition hover:bg-muted"
                         data-asset-toolbar-import>
@@ -1814,6 +1919,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     </button>
                 </div>
             </div>
+            {/* 缺图横幅：与当前 tab 无关，缺参考图就给生成入口。 */}
+            {pendingBanner}
 
             {/* 造型 tab：剧目级造型真值在画布角色节点，读写走画布 update_node op。
                 始终挂载（非造型 tab 时 hidden）：onCountChange 的计数 effect 需要在 tab 未激活时也运行，
@@ -1837,32 +1944,15 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             ) : entries.length === 0 ? (
                 <div className="grid min-h-0 flex-1 place-content-center justify-items-center gap-2 px-4 py-16 text-center text-xs text-muted-foreground">
                     <Users className="size-7 opacity-50" />
-                    各集制作稿还没有登记角色/场景/道具。点「新增设定」创建，或在精修画布的设定资产里创建后汇总到这里。
+                    可新增角色、道具或场景，也可从已有作品关联素材。
                     <button type="button" onClick={() => setAdding(true)} className="mt-1 underline-offset-2 hover:underline">新增设定</button>
                 </div>
             ) : (
-                <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_320px] xl:grid-cols-[minmax(0,1fr)_380px]">
+                /* 影策 drama.css:1883-1915：>1024px 右栏 380px，窄屏回落 320px。 */
+                <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_320px] lg:grid-cols-[minmax(0,1fr)_380px]">
                     {/* 卡片网格 */}
                     <div className="min-h-0 overflow-y-auto px-5 pb-7 pt-4 thin-scrollbar">
-                        {/* 生成参考图横幅：strong 标题 + 说明 + 主按钮；只在真有未就绪设定时出现 */}
-                        {hasPendingRefs ? (
-                        <div className="mb-3 flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[11px]" data-studio-cast-banner>
-                            <Sparkles className="size-5 shrink-0 text-primary" />
-                            <div className="min-w-0 flex-1 leading-relaxed">
-                                <strong className="block font-semibold text-foreground">参考图还没有生成</strong>
-                                <span className="text-muted-foreground">先核对角色、道具、场景与造型的名称和外观描述，满意后再准备生成节点；参考图会随剧情段视频请求一起发送，保持人物和道具一致。</span>
-                            </div>
-                            {batchPrep ? (
-                                <span className="shrink-0 font-medium text-primary" data-studio-batch-prep-progress>准备中 {batchPrep.done}/{batchPrep.total}</span>
-                            ) : (
-                                <button type="button" disabled={Boolean(generating)} onClick={() => void handlePrepareAll()}
-                                    className="flex h-8 shrink-0 items-center gap-1 rounded-md bg-primary px-3 text-[11px] font-medium text-background! transition hover:opacity-90 disabled:opacity-50"
-                                    data-studio-batch-prep>
-                                    <Sparkles className="size-3" /> 一键准备全部参考图
-                                </button>
-                            )}
-                        </div>
-                        ) : null}
+                        {/* 参考图横幅统一在头栏下方渲染（含造型 tab），见 pendingBanner。 */}
                         {/* 影策 is-wide：按 220px 自适应列宽，卡片接近方形、主图 16:9 横幅；卡片间距按影策 12px */}
                         <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))" }}>
                             {sourcesPending ? (
@@ -1873,26 +1963,28 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                             ) : visible.length === 0 ? (
                                 <div className="col-span-full grid justify-items-center gap-2 py-16 text-center text-xs text-muted-foreground">
                                     <Users className="size-7 opacity-50" />
-                                    <span>当前筛选下没有设定</span>
+                                    <span>没有符合筛选的设定</span>
                                 </div>
                             ) : null}
                             {visible.map((e) => {
                                 // 影策卡片封面是后端烘焙的一张多格合成图：只展示真实主图，16:9 铺满（同高裁切、不留白）；
                                 // 0 张才用名字首字兜底。绝不复制同一张图凑格。
+                                // 影策卡片封面是单张主图铺满；它看起来像多格，是因为设定图本身就是三视图/四格资产板，
+                                // 不是前端把多张图拼起来。这里只取主图一张。
                                 const coverImages = e.images.slice(0, 1);
                                 const hasVoice = Boolean(e.voiceStorageKey || e.voiceUrl);
-                                const roleLabel = roleLabelOf(e.kind, e.role);
+                                const roleLabel = roleLabelOf(e.kind, e.role, e.aliasNames, e.description);
                                 // 影策实测：角色卡副标题=角色定位；道具/场景卡副标题=描述首行（剔除生图模板前缀，单行截断）。
                                 const cardSubtitle = e.kind === "角色" ? roleLabel : descriptionLineOf(e.description, e.appearance, e.name);
                                 const subtitleTitle = cardSubtitle !== "—" && e.kind !== "角色" ? (e.description || e.appearance || cardSubtitle) : (cardSubtitle === "—" ? undefined : cardSubtitle);
                                 return (
-                                <div key={e.key} className={cn("group relative overflow-hidden rounded-[8px] border text-left transition-colors duration-150",
+                                <div key={e.key} onClick={() => selectEntry(e)} className={cn("group relative cursor-pointer overflow-hidden rounded-[8px] border text-left transition-colors duration-150",
                                     current?.key === e.key ? "border-foreground/40 bg-accent/40 ring-[3px] ring-foreground/5" : "border-border bg-card/40 hover:border-foreground/30 hover:bg-muted/50")}>
-                                    <button type="button" onClick={() => selectEntry(e)} className="block w-full text-left">
+                                    <button type="button" onClick={(ev) => { ev.stopPropagation(); selectEntry(e); }} className="block w-full text-left">
                                         <div className="relative overflow-hidden text-muted-foreground" style={imgLoadingStyle}>
                                             <div className="relative isolate flex aspect-video w-full overflow-hidden bg-[#111114]" data-asset-cover data-asset-image-count={coverImages.length}>
                                                 {coverImages.length ? (
-                                                    <img src={asCardThumb(coverImages[0])} alt={`${e.name}设定图`} className="size-full object-cover" loading="lazy" draggable={false} />
+                                                    <CastCoverImg url={coverImages[0]} alt={`${e.name}设定图`} />
                                                 ) : (
                                                     <span className="absolute inset-0 grid place-items-center bg-[radial-gradient(circle_at_50%_40%,rgba(255,255,255,.1),transparent_62%)]">
                                                         <span className="grid size-14 place-items-center rounded-full border border-white/15 text-2xl font-normal text-white/75">{Array.from(e.name.trim())[0] || "角"}</span>
@@ -1904,7 +1996,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             {e.genStatus === "busy" ? (
                                                 <div className="absolute inset-0 grid animate-pulse place-items-center bg-muted/70" data-studio-cast-card-busy
                                                     style={{ backgroundImage: "linear-gradient(110deg, transparent 30%, color-mix(in oklab, var(--foreground) 8%, transparent) 50%, transparent 70%)", backgroundSize: "200% 100%" }}>
-                                                    <span className="text-[10px] font-medium text-muted-foreground">生成中…</span>
+                                                    {/* 影策 panels.tsx:247-259：已有主图时写「更新中…」，无主图只留占位不写字。 */}
+                                                {coverImages.length ? <span className="text-[10px] font-medium text-muted-foreground">更新中…</span> : null}
                                                 </div>
                                             ) : e.genStatus === "failed" ? (
                                                 <div className="absolute inset-0 grid place-items-center bg-background/75 p-2 text-center" data-studio-cast-card-failed>
@@ -1922,19 +2015,32 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             </div>
                                         </div>
                                     </button>
-                                    {/* 影策角色卡造型缩略图横排（在名称之下、音频之上）：本体之外的真实造型图；无造型整行不渲染，不占位造假。
-                                        影策缩略图是 button（点它切到该造型）；身份走真值 lookId/storageKey（角色节点 characterImages[]），
-                                        点中即切到「造型」tab 并把该造型设为当前（右栏表单/预览跟着换），不用 URL 猜卡。 */}
+                                    {/* 影策 panels.tsx:278-286 造型横排（在名称之下、音频之上）：首枚是本体「基础造型」，点它回角色表单；
+                                        其余为额外造型，身份走真值 lookId/storageKey（角色节点 characterImages[]），点它切到该造型的设定。
+                                        本地右栏是独立 StudioLooksPanel，已自带「返回角色」，所以本体枚只做返回动作，不进入造型定位。 */}
                                     {e.kind === "角色" && e.lookThumbs.length ? (
                                         <div className="flex items-center gap-1 overflow-x-auto px-2 pb-2 thin-scrollbar" role="group" aria-label={`${e.name}的造型`} data-studio-cast-look-switcher>
+                                            {/* 影策 drama.css:2044-2047：当前造型缩略图加选中描边 + aria-pressed。 */}
+                                            <button type="button" key={`${e.key}:look:base`}
+                                                title={`切回${e.name}的角色设定（基础造型）`} data-studio-cast-look-thumb data-look-base="true"
+                                                aria-label={`切回${e.name}的角色设定`}
+                                                aria-pressed={!castLookFocus || castLookFocus.castId !== (e.assetId || e.id)}
+                                                onClick={(ev) => { ev.stopPropagation(); selectEntry(e); clearCastLookFocus(); }}
+                                                className={cn("block h-10 w-12 shrink-0 overflow-hidden rounded-lg border bg-muted/50 transition-colors hover:border-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1", !castLookFocus || castLookFocus.castId !== (e.assetId || e.id) ? "border-foreground ring-1 ring-foreground/30" : "border-border")}
+                                                style={{ borderRadius: 8 }}>
+                                                {e.thumb ? <img src={asCardThumb(e.thumb, 160)} alt={`${e.name}基础造型`} className="size-full object-contain" loading="lazy" draggable={false} />
+                                                    : <Shirt className="m-auto size-4 opacity-40" />}
+                                            </button>
                                             {e.lookThumbs.map((thumb, i) => (
                                                 <button type="button" key={`${e.key}:look:${thumb.lookId || thumb.storageKey || thumb.url || i}`}
                                                     title={thumb.name ? `切到造型「${thumb.name}」` : `切到造型 ${i + 1}`} data-studio-cast-look-thumb
                                                     data-look-id={thumb.lookId || undefined} data-look-storage-key={thumb.storageKey || undefined}
                                                     aria-label={`切到${e.name}的造型${thumb.name ? `「${thumb.name}」` : ` ${i + 1}`}`}
-                                                    onClick={() => openCastLook(e, thumb)}
-                                                    className="block h-10 w-12 shrink-0 overflow-hidden rounded-lg border border-border bg-muted/50 transition-colors hover:border-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1">
-                                                    <img src={asCardThumb(thumb.url, 160)} alt={`${e.name}造型 ${i + 1}`} className="size-full object-cover" loading="lazy" draggable={false} />
+                                                    aria-pressed={Boolean(castLookFocus && castLookFocus.castId === (e.assetId || e.id) && castLookFocus.lookId === thumb.lookId)}
+                                                    onClick={(ev) => { ev.stopPropagation(); openCastLook(e, thumb); }}
+                                                    className={cn("block h-10 w-12 shrink-0 overflow-hidden rounded-lg border bg-muted/50 transition-colors hover:border-foreground/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-1", castLookFocus && castLookFocus.castId === (e.assetId || e.id) && castLookFocus.lookId === thumb.lookId ? "border-foreground ring-1 ring-foreground/30" : "border-border")}
+                                                    style={{ borderRadius: 8 }}>
+                                                    <img src={asCardThumb(thumb.url, 160)} alt={`${e.name}造型 ${i + 1}`} className="size-full object-contain" loading="lazy" draggable={false} />
                                                 </button>
                                             ))}
                                         </div>
@@ -1952,7 +2058,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                                         {voicePlaying ? <Pause className="size-3" /> : <Play className="size-3" />}
                                                     </button>
                                                     {/* 真实音频真值只有 URL，没有采样数据，不画假波形；只给可点击的试听入口与文字。 */}
-                                                    <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground" data-studio-cast-card-voice-preview-label>{voicePlaying ? "播放中…" : "试听声音样本"}</span>
+                                                    <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground" data-studio-cast-card-voice-preview-label>{voicePlaying ? "暂停试听" : "有音频 · 试听"}</span>
                                                 </div>
                                             ) : (
                                                 <button type="button" data-studio-cast-card-voice-none disabled
@@ -1971,12 +2077,23 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
 
                     {/* 右侧设定面板（受控可编辑） */}
                     <aside className="min-h-0 overflow-y-auto border-l border-border bg-card/30 p-4 thin-scrollbar" data-studio-cast-detail>
-                        {current && shownDraft ? (
+                        {castLookFocus ? (
+                            <StudioLooksPanel
+                                dramaId={dramaId}
+                                sharedAssetCanvasId={sharedAssetCanvasId}
+                                episodeIds={looksEpisodeIds}
+                                focusLook={castLookFocus}
+                                onlyDetail
+                                onClearFocus={clearCastLookFocus}
+                                onOpenCanvas={onOpenCanvas}
+                                artStyle={artStyle}
+                            />
+                        ) : current && shownDraft ? (
                             <>
                                 {/* 影策右栏顺序：顶部主图（放大查看），其下才是「角色设定 + 锁定形象」标题行 */}
                                 {detailHeroImage ? (
                                     <button type="button" onClick={() => setPreviewOpen(true)} className="group relative block aspect-video w-full overflow-hidden rounded-[12px] border border-border bg-background" style={imgLoadingStyle} data-studio-cast-preview-open aria-label="放大查看参考图">
-                                        <img src={detailHeroImage} alt={current.name} className="size-full object-contain" />
+                                        <CastCoverImg url={detailHeroImage} alt={current.name} width={1200} />
                                         {current.genStatus === "busy" || current.genStatus === "failed" ? (
                                             <span className="absolute inset-x-0 bottom-0 bg-background/85 px-2 py-1 text-center text-[10px] text-muted-foreground">
                                                 {current.genStatus === "failed" ? "参考图生成失败" : "参考图生成中…"}
@@ -2243,18 +2360,17 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void handleImageFile(f); }} />
                                     </div>
                                     <div className="grid grid-cols-2 gap-1.5">
-                                        <button type="button" onClick={() => void handleGenerate()} disabled={generating === current.key || saving || current.genStatus === "busy" || !shownDraft.name.trim() || !shownDraft.description.trim()}
+                                        <button type="button" onClick={() => void handleGenerate()} disabled={generating === current.key || batchGenerating || saving || current.genStatus === "busy" || !shownDraft.name.trim() || !shownDraft.description.trim()}
                                             title={!shownDraft.name.trim() || !shownDraft.description.trim() ? "请先填写名称与描述" : undefined}
                                             className="flex h-[34px] items-center justify-center gap-1 rounded-[8px] border border-transparent bg-foreground text-[13px] font-medium text-background transition hover:opacity-90 disabled:opacity-50">
-                                            <Wand2 className={cn("size-3", generating === current.key && "animate-spin")} /> {generating === current.key ? "提交中…" : current.genStatus === "ready" ? "重新生成" : "生成参考图"}
+                                            <Wand2 className={cn("size-3", generating === current.key && "animate-spin")} /> {generating === current.key ? "提交中…" : current.genStatus === "ready" ? (dirty ? "保存并重新生成" : "重新生成") : (dirty ? "保存并生成参考图" : "生成参考图")}
                                         </button>
-                                        <button type="button" onClick={onOpenCanvas} className="flex h-[34px] items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground hover:bg-muted"><ImageIcon className="size-3" /> 在画布中精修</button>
+                                        <button type="button" data-studio-cast-to-canvas onClick={() => {
+                                            const projectId = current.canvasId || (current.scope === "shared" ? sharedAssetCanvasId || "" : "");
+                                            onOpenCanvas(projectId ? { projectId, ...(current.nodeId ? { nodeId: current.nodeId } : {}) } : undefined);
+                                        }} className="flex h-[34px] items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground hover:bg-muted"><ImageIcon className="size-3" /> 在画布中精修</button>
                                     </div>
-                                    {current.scope === "episode" ? (
-                                        <button type="button" onClick={handleDelete} className="flex h-7 w-full items-center justify-center gap-1 rounded-[8px] text-[11px] text-rose-500 hover:bg-rose-500/10"><Trash2 className="size-3" /> 删除设定</button>
-                                    ) : (
-                                        <p className="text-[11px] leading-[1.6] text-foreground/40">共享资产的设定请在画布里删除（本入口只删除分集制作稿里的设定）</p>
-                                    )}
+                                    <p className="text-[11px] leading-[1.6] text-foreground/40">设定本体不可删除（与影策一致）；造型可在「造型」页删除，声音可在上方清除。共享资产请在共享画布中处理。</p>
                                     <p className="text-[11px] leading-[1.6] text-foreground/40">上传或从素材库采用的形象图会自动锁定，之后的剧情段视频按这张图生成，并要求外貌、发型与服装以它为准；流水线不会自动重生成覆盖。</p>
                                 </div>
                                 {/* 版本记录：影策右栏不显示该卡片；本地保留只读真值视图，收进右栏最底部折叠区（默认收起），不再挤占名称/外貌描述。
@@ -2320,24 +2436,30 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 okButtonProps={{ disabled: !importWorkId || importChecked.length === 0 || importSubmitting }}
                 cancelButtonProps={{ disabled: importSubmitting }} destroyOnClose width={720} data-studio-cast-work-import>
                 <div className="space-y-3 py-2" data-studio-cast-work-import-body>
+                    {/* 影策 cast-project-import.tsx:74 的说明句：讲清导入范围与「原作品不变」。 */}
+                    <p className="text-[11px] leading-relaxed text-muted-foreground">选择其他作品的角色、场景、道具；角色造型会一并带入。参考图直接复用，不重新生成。新作品可独立编辑，原作品保持不变。</p>
                     <div>
                         <span className="mb-1 block text-xs text-muted-foreground">来源作品</span>
                         {importWorksLoading ? (
                             <div className="flex items-center gap-2 py-2 text-[11px] text-muted-foreground"><RefreshCw className="size-3.5 animate-spin" /> 正在读取作品列表…</div>
                         ) : importWorks.length === 0 ? (
                             <p className="py-2 text-[11px] text-muted-foreground">没有其他可关联的作品（或这些作品尚未绑定共享资产画布）。</p>
-                        ) : (
-                            <div className="flex flex-wrap gap-1.5">
-                                {importWorks.map(w => (
-                                    <button key={w.dramaId} type="button" disabled={importSubmitting || importAssetsLoading}
-                                        onClick={() => { setImportAssetsLoading(true); setImportWorkId(w.dramaId); }}
-                                        className={cn("rounded-md border px-3 py-1 text-xs transition disabled:opacity-50",
-                                            importWorkId === w.dramaId ? "border-primary bg-primary/5 text-foreground" : "border-border text-muted-foreground hover:bg-muted")}>
-                                        {w.name || w.dramaId}
-                                    </button>
-                                ))}
-                            </div>
-                        )}
+                        )
+                            : (
+                                // 影策 cast-project-import.tsx:75-86：可输入作品名搜索的 Select；作品多了不再是一整屏按钮。
+                                <Select
+                                    aria-label="素材来源作品"
+                                    className="w-full"
+                                    placeholder="选择来源作品，可输入作品名搜索"
+                                    showSearch
+                                    optionFilterProp="label"
+                                    value={importWorkId || undefined}
+                                    disabled={importSubmitting || importAssetsLoading}
+                                    onChange={(value: string) => { setImportAssetsLoading(true); setImportWorkId(value); }}
+                                    options={importWorks.map(w => ({ value: w.dramaId, label: w.name || w.dramaId }))}
+                                    data-studio-cast-work-select
+                                />
+                            )}
                     </div>
                     <div>
                         <span className="mb-1 block text-xs text-muted-foreground">共享画布资产{importChecked.length ? ` · 已选 ${importChecked.length} 项` : ""}</span>
@@ -2364,20 +2486,31 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                             </div>
                         )}
                     </div>
+                    {/* 影策 cast-project-import.tsx:141-153：同名合并两个选项（严格保护见后端）。 */}
+                    <div className="space-y-1.5 border-t border-border pt-2">
+                        <Checkbox checked={importMatchByName} disabled={importSubmitting}
+                            onChange={(e) => { setImportMatchByName(e.target.checked); if (!e.target.checked) setImportReplaceExisting(false); }}>
+                            匹配本作品中同类型、同名称的设定，缺少的设定新增
+                        </Checkbox>
+                        <Checkbox checked={importReplaceExisting} disabled={!importMatchByName || importSubmitting}
+                            onChange={(e) => setImportReplaceExisting(e.target.checked)}>
+                            替换同名设定已有的参考图，旧图保留在版本记录中
+                        </Checkbox>
+                    </div>
                     {importError ? <p className="text-[11px] text-destructive" role="alert">{importError}</p> : null}
-                    <p className="text-[10px] leading-relaxed text-muted-foreground">仅导入所选作品的真实共享画布资产；同名资产按去重规则跳过，不会覆盖本项目已有设定。</p>
+                    <p className="text-[10px] leading-relaxed text-muted-foreground">同名目标不唯一或已关联其他来源时会拒绝合并；未启用替换时保留本季已有参考图。</p>
                 </div>
             </Modal>
             {/* 新增设定弹窗：提交中(addPending)锁住 Esc/遮罩/X/取消，confirmLoading 用真 pending 而非 open 状态 */}
-            <Modal open={adding} title={`新增${addDraft.kind}设定`}
+            <Modal open={adding} title="新增设定"
                 onCancel={() => { if (!addPending) setAdding(false); }} onOk={() => void handleAdd()}
-                okText="创建" cancelText="取消" confirmLoading={addPending}
+                okText="保存设定" cancelText="取消" confirmLoading={addPending}
                 maskClosable={!addPending} closable={!addPending} keyboard={!addPending}
                 okButtonProps={{ disabled: !addDraft.name.trim() || !addDraft.description.trim() }}
                 cancelButtonProps={{ disabled: addPending }} destroyOnClose>
                 <div className="space-y-3 py-2">
                     <div>
-                        <span className="mb-1 block text-xs text-muted-foreground">类型</span>
+                        <span className="mb-1 block text-xs text-muted-foreground">设定类型</span>
                         <div className="flex gap-2">
                             {(["角色", "场景", "道具"] as CastKind[]).map(k => (
                                 <button key={k} type="button" onClick={() => setAddDraft({ ...addDraft, kind: k })}
@@ -2393,7 +2526,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                         <label className="block"><span className="mb-1 block text-xs text-muted-foreground">声线（可选）</span>
                             <Input value={addDraft.voice} onChange={(e) => setAddDraft({ ...addDraft, voice: e.target.value })} placeholder="少年音，坚毅，语速偏快" /></label>
                     ) : null}
-                    <p className="text-[10px] leading-relaxed text-muted-foreground">新设定写入第 {targetEpisode?.episodeNo ?? "—"} 集制作稿的资产计划与注册表；造型依赖画布角色节点，本地请在画布里创建造型。</p>
+                    <p className="text-[10px] leading-relaxed text-muted-foreground">保存后可生成参考图；造型需在画布中创建。</p>
                 </div>
             </Modal>
             {/* 素材库选图：复用本地真实素材库资产（allowedKinds=image），选中即写 storageKey 并锁定 */}

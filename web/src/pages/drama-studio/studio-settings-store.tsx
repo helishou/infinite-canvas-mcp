@@ -89,6 +89,8 @@ export type StudioProductionSettings = {
     concurrency: number;
     // 预算上限（影策 budgetMicrocredits）：微积分；0/不设=不限。达标暂停流水线（budget_exceeded）。
     budgetMicrocredits: number;
+    // 影策在制集并行窗口：同时最多 N 集在制（>=1，0=后端默认 12）。
+    episodeWindow: number;
     // 镜头节奏（#33）
     pacing: "极快" | "快" | "标准" | "舒缓" | "慢";
     transitionMs: number;
@@ -157,6 +159,8 @@ export const DEFAULT_STUDIO_SETTINGS: StudioProductionSettings = {
     reviewMode: "auto",
     reviewPolicy: { ...DEFAULT_REVIEW_POLICY },
     budgetMicrocredits: 0,
+    /** 影策在制集并行窗口：同时最多 N 集在制（>=1，0=用后端默认 12）。 */
+    episodeWindow: 0,
     mediaMode: "auto",
     referenceLimit: 0,
     // 差异#6
@@ -288,6 +292,7 @@ export function resolveStudioSettings(partial: Partial<StudioProductionSettings>
         ...base,
         ...source,
         concurrency: resolveConcurrency(source.concurrency, base.concurrency),
+        episodeWindow: (() => { const n = Math.floor(Number(source.episodeWindow) || 0); return n >= 1 ? Math.min(n, 100) : 0; })(),
         // 老剧目 localStorage 没有 segmentMode 时按默认 auto；非法值收敛，不让坏值进 UI/下发。
         segmentMode: (["auto", "fixed", "range"] as const).includes(source.segmentMode as "auto") ? source.segmentMode as "auto" | "fixed" | "range" : base.segmentMode,
         // 影策 clamp（storyboard.ts:62-85）：剧情段 4–60 秒、单集 30–1200 秒、转场 150–1500 毫秒，越界值收敛后才进 UI/下发。

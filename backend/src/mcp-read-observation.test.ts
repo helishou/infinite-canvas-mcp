@@ -11,6 +11,10 @@ test("read fingerprints separate target, scope and pages without retaining priva
     assert.notEqual(a.requestFingerprint, b.requestFingerprint);
     assert.ok(!JSON.stringify(a).includes("private"));
     assert.notEqual(a.readScopeFingerprint, observeReadRequest("production_get_source", { ...input, targetIds: ["other-shot"] }).readScopeFingerprint);
+    const workbench = { kind: "episode", id: "e", view: "clip_workbench" };
+    assert.notEqual(observeReadRequest("production_get_workbench", workbench).readScopeFingerprint, observeReadRequest("production_get_workbench", { ...workbench, clipNumber: 2 }).readScopeFingerprint);
+    assert.notEqual(observeReadRequest("production_get_workbench", workbench).readScopeFingerprint, observeReadRequest("production_get_workbench", { ...workbench, targetName: "停雨威胁" }).readScopeFingerprint);
+    assert.notEqual(observeReadRequest("production_get_source", input).readScopeFingerprint, observeReadRequest("production_get_source", { ...input, sourceSections: ["shots", "segments"] }).readScopeFingerprint);
     assert.deepEqual(observeReadRequest("h3_get_clip", { segmentId: "s", include: ["result"] }), {});
     assert.deepEqual(observeReadRequest("h3_get_clip_runtime", { segmentId: "s" }), {});
     assert.deepEqual(observeReadRequest("production_get_source", { ...input, unknownArgument: "changed invalid value" }), {});

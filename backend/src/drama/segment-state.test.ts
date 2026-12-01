@@ -72,7 +72,7 @@ test("有 prompt 且 receipt.diagnostics.accepted → ready，reference 有 stor
     ] })] });
     const state = deriveSegmentState(segmentOf(d), d);
     assert.equal(state.promptStatus, "ready");
-    assert.deepEqual(state.references, [{ label: "<Picture 1>", sent: true }]);
+    assert.deepEqual(state.references, [{ label: "<Picture 1>", sent: true, storageKey: "image:abc" }]);
 });
 
 test("artifact.status=stale → stale（即便 sourceHash 相同）", () => {
@@ -274,13 +274,13 @@ test("references：画布 bindings 优先于 artifact.references，storageKey/�
     ];
     const state = deriveSegmentState(segment, d, undefined, undefined, { bindings });
     assert.deepEqual(state.references, [
-        { label: "<Picture 1>", sent: true },
+        { label: "<Picture 1>", sent: true, storageKey: "image:new1", ordinal: 1 },
         { label: "<Picture 2>", sent: false },
         { label: "<Picture 3>", sent: false, missingReason: "参考图已禁用" },
     ]);
     assert.equal(state.request?.referencesSent, 1);
     assert.equal(state.request?.referenceLimited, true, "有参考图未发出 → limited");
-    assert.deepEqual(deriveSegmentState(segment, d).references, [{ label: "OLD", sent: true }], "无 bindings 才回退 artifact.references");
+    assert.deepEqual(deriveSegmentState(segment, d).references, [{ label: "OLD", sent: true, storageKey: "image:old" }], "无 bindings 才回退 artifact.references");
     const empty = deriveSegmentState(segment, d, undefined, undefined, { bindings: [] });
     assert.deepEqual(empty.references, [], "空 bindings 是「本段无参考图」真值，不再回退旧 artifact");
     assert.equal(empty.request?.referencesSent, 0);
@@ -355,6 +355,19 @@ test("waitReason/upstreamStage：jobs/runs 的 waitReason 字段经 firstText �
     assert.equal(fromRun.upstreamStage, "video");
 });
 
+test("读时占位：无 storageKey 的绑定带 ordinal/assetId 与未生成原因，供段卡灰态 chip", () => {
+    const d = draft({ artifacts: [] });
+    const production = { episodeId: "episode-e1", revision: 1, draft: d, published: structuredClone(d) };
+    const runtime: SegmentStateRuntime = {
+        bindingsBySegment: { "E01-SEG01": [{ label: "<Picture 1>", ordinal: 1, assetId: "ASSET_SCENE" }] },
+    };
+    const state = segmentOf(withSegmentState(production, runtime, "episode-e1").draft).state;
+    assert.deepEqual(state.references, [{
+        label: "<Picture 1>", sent: false, ordinal: 1, assetId: "ASSET_SCENE", missingReason: "参考图未生成",
+    }]);
+    assert.equal(state.request?.referencesSent, 0);
+});
+
 test("deriveSegmentStates/withSegmentState：新真值按段下发，运行时按上一段 clip 派生首帧，且不 mutate 输入", () => {
     const d = draft({ artifacts: [artifact()] });
     const production = { episodeId: "episode-e1", revision: 7, draft: d, published: structuredClone(d) };
@@ -371,7 +384,7 @@ test("deriveSegmentStates/withSegmentState：新真值按段下发，运行时�
     const first = segmentOf(out.draft).state;
     assert.equal(first.videoStatus, "running");
     assert.equal(first.videoError, undefined);
-    assert.deepEqual(first.references, [{ label: "<Picture 1>", sent: true }]);
+    assert.deepEqual(first.references, [{ label: "<Picture 1>", sent: true, storageKey: "image:live", ordinal: 1 }]);
     assert.equal(first.request?.referencesSent, 1);
     assert.equal(segmentOf(out.published).state.videoStatus, "running", "published 快照同样下发");
     assert.deepEqual(production, before, "输入不得被 mutate");
@@ -411,7 +424,7 @@ test("route 形状：runtime.clipStates 自带 referenceBindings/segmentIndex/wa
         },
     };
     const state = deriveSegmentState(segmentOf(d), d, runtime, "episode-e1");
-    assert.deepEqual(state.references, [{ label: "<Picture 1>", sent: true }], "画布绑定是真值源，不再因 artifact.references 空而丢失");
+    assert.deepEqual(state.references, [{ label: "<Picture 1>", sent: true, storageKey: "image:live" }], "画布绑定是真值源，不再因 artifact.references 空而丢失");
     assert.equal(state.videoStatus, "ready");
     assert.equal(state.request?.operation, "reference_to_video");
     assert.equal(state.request?.referencesSent, 1);

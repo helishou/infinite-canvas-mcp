@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 
 const STATIC_READS = new Set(["canvas_get_state", "canvas_read_text", "production_get", "production_get_source", "production_get_workbench", "production_get_artifact", "production_get_artifact_index", "production_get_version", "production_get_version_source", "production_get_version_artifact", "production_get_version_artifact_index", "production_get_scene_production", "production_get_scene_version", "h3_get_node", "h3_get_clip", "h3_get_clip_prompt", "h3_get_clip_references", "h3_get_clip_runtime"]);
-const SCOPE_KEYS = ["kind", "id", "projectId", "nodeId", "nodeIds", "sceneId", "segmentId", "segmentIds", "targetId", "targetIds", "version", "snapshot", "sourceSection", "view", "fields", "include", "includeContext", "includeRuntime", "projection", "includeConnections", "pageSize", "nodeLimit", "chunkBytes"];
+const SCOPE_KEYS = ["kind", "id", "projectId", "nodeId", "nodeIds", "sceneId", "segmentId", "segmentIds", "targetId", "targetIds", "targetName", "clipNumber", "shotNumber", "shotInClip", "version", "snapshot", "sourceSection", "sourceSections", "view", "fields", "include", "includeContext", "includeRuntime", "projection", "includeConnections", "pageSize", "nodeLimit", "chunkBytes"];
 const PAGE_KEYS = ["cursor", "nodeOffset", "offset", "ifRevision"];
 /** 条件读取参数：只影响「要不要返回正文」，不属于内容范围，因此不进 scope 指纹。 */
 const CONDITION_KEYS = ["ifChanged"];

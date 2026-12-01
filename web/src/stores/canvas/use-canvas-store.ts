@@ -762,6 +762,18 @@ export const useCanvasStore = create<CanvasStore>()((set, get) => ({
     deleteDramaProject: async (id, options) => {
         const freeCanvasIds = get().projects.filter((project) => project.folderId === id).map((project) => project.id);
         await deleteBackendDramaProject(id, freeCanvasIds, options);
+        // 后端已删这些画布；本地缓存若不一起清，下次 hydrate 会把旧画布"复活"，
+        // 未确认命令还可能在同步时把已删画布重新提交回去。
+        for (const canvasId of freeCanvasIds) {
+            await pendingCommands.discard(canvasId).catch(() => undefined);
+            pendingCommandEvents.delete(canvasId);
+            projectLoads.delete(canvasId);
+            cachedProjects.delete(canvasId);
+            cachedBases.delete(canvasId);
+            syncBases.delete(canvasId);
+            knownProjectIds.delete(canvasId);
+            await projectCache.removeItem(cacheKey(canvasId)).catch(() => undefined);
+        }
         set((state) => ({
             folders: state.folders.filter((folder) => folder.id !== id),
             projects: state.projects.filter((project) => project.folderId !== id),
@@ -1469,6 +1481,8 @@ function normalizeProjectMediaUrls(project: CanvasProject): CanvasProject {
     };
     return {
         ...project,
+        // 后端/旧缓存里的项目可能没有 title；补成空串，避免列表搜索与展示直接崩溃。
+        title: typeof project.title === "string" ? project.title : "",
         viewport: normalizeViewportTransform(project.viewport),
         nodes: project.nodes.map((node) => ({ ...node, metadata: normalizeMetadata(node.metadata) })),
     };

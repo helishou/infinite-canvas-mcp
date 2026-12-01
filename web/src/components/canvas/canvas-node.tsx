@@ -96,6 +96,8 @@ export type CanvasNodeProps = {
     onTitleChange: (nodeId: string, title: string) => void;
     onToggleBatch?: (nodeId: string) => void;
     onSetBatchPrimary?: (nodeId: string, itemId: string) => void;
+    /** 角色节点：选中某个造型作为「生成替换目标」，选择持久化到 metadata.characterGenerationTargetIndex。 */
+    onSetCharacterGenerationTarget?: (nodeId: string, index: number) => void;
     onDuplicateBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onDownloadBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onRetryBatchImage?: (node: CanvasNodeData, imageId: string) => void;
@@ -634,6 +636,7 @@ type NodeContentRendererProps = {
     onRetry?: (node: CanvasNodeData) => void;
     onToggleBatch?: () => void;
     onSetBatchPrimary?: (itemId: string) => void;
+    onSetCharacterGenerationTarget?: (index: number) => void;
     onDuplicateBatchImage?: (imageId: string) => void;
     onDownloadBatchImage?: (imageId: string) => void;
     onRetryBatchImage?: (imageId: string) => void;
@@ -692,6 +695,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     onTitleChange,
     onToggleBatch,
     onSetBatchPrimary,
+    onSetCharacterGenerationTarget,
     onDuplicateBatchImage,
     onDownloadBatchImage,
     onRetryBatchImage,
@@ -963,6 +967,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             onRetry={onRetry}
             onToggleBatch={() => onToggleBatch?.(data.id)}
             onSetBatchPrimary={(itemId) => onSetBatchPrimary?.(data.id, itemId)}
+            onSetCharacterGenerationTarget={(index) => onSetCharacterGenerationTarget?.(data.id, index)}
             onDuplicateBatchImage={(imageId) => onDuplicateBatchImage?.(data, imageId)}
             onDownloadBatchImage={(imageId) => onDownloadBatchImage?.(data, imageId)}
             onRetryBatchImage={(imageId) => onRetryBatchImage?.(data, imageId)}
@@ -971,7 +976,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             groupChildCount={groupChildCount}
             compact={compact}
         />
-    ), [projectId, data, theme, scale, onEditCharacter, onEditScene, onEditProp, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
+    ), [projectId, data, theme, scale, onEditCharacter, onEditScene, onEditProp, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
 
     return (
         <div
@@ -1746,11 +1751,17 @@ function PropNodeContent({ node, theme, scale, onEditEntity }: NodeContentRender
 /** 角色节点：主图（大）+ 底部 outfit 缩略图条；多图时像多图片输出节点一样可横向展开，点缩略图或“设为主图”切换主图。
  *  角色封面始终由 metadata.characterPrimaryIndex 决定；引用它的生成节点选了哪张参考图，只在生成节点自己的参考卡上体现。 */
 function CharacterNodeContent(props: NodeContentRendererProps) {
-    const { node, theme, scale, batchExpanded, onToggleBatch, onSetBatchPrimary, onDeleteBatchImage, onViewBatchImage } = props;
+    const { node, theme, scale, batchExpanded, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onDeleteBatchImage, onViewBatchImage } = props;
     const { t } = useTranslation();
     const images = useMemo(() => node.metadata?.characterImages || [], [node.metadata?.characterImages]);
     const primaryIndex = Math.min(Math.max(node.metadata?.characterPrimaryIndex || 0, 0), Math.max(images.length - 1, 0));
     const primary = images[primaryIndex];
+    // 「生成替换目标」造型：在下方缩略条点选，持久化到 metadata.characterGenerationTargetIndex；
+    // 未选过时回退主图，避免旧数据出现「无目标」。
+    const generationTargetIndex = Math.min(
+        Math.max(Number(node.metadata?.characterGenerationTargetIndex ?? primaryIndex) || 0, 0),
+        Math.max(images.length - 1, 0),
+    );
     const voiceUrl = node.metadata?.characterVoiceUrl || "";
     const voiceName = node.metadata?.characterVoiceName || "";
     const voiceDescription = node.metadata?.characterVoiceDescription || "";
@@ -1880,17 +1891,22 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
                 <div className="flex shrink-0 items-center gap-1.5 border-t px-2 py-1.5" style={{ borderColor: theme.node.stroke, background: theme.node.fill }}>
                     {visibleThumbs.map((image, idx) => {
                         const url = previewUrlFor(image.storageKey) || thumbUrls[idx];
-                        const active = idx === primaryIndex;
+                        const isTarget = idx === generationTargetIndex;
+                        const isPrimary = idx === primaryIndex;
                         return (
                             <button
                                 key={idx}
                                 type="button"
-                                className="size-7 shrink-0 overflow-hidden rounded-md border p-0 transition hover:opacity-100"
-                                style={{ borderColor: active ? selectionStroke(theme) : theme.node.stroke, opacity: active ? 1 : 0.7 }}
-                                title={image.outfit || image.name}
+                                className="relative size-7 shrink-0 overflow-hidden rounded-md border p-0 transition hover:opacity-100"
+                                style={{ borderColor: isTarget ? selectionStroke(theme) : isPrimary ? theme.toolbar.activeText : theme.node.stroke, opacity: isTarget || isPrimary ? 1 : 0.7,
+                                    boxShadow: isTarget ? `0 0 0 2px ${selectionStroke(theme)}55` : undefined }}
+                                title={`${image.outfit || image.name || ""}${isTarget ? "（点生成按钮将替换这张）" : " · 点击设为生成替换目标"}`}
+                                aria-pressed={isTarget}
+                                data-character-generation-target={isTarget ? "true" : "false"}
                                 onClick={(event) => {
                                     event.stopPropagation();
-                                    onSetBatchPrimary?.(String(idx));
+                                    // 点缩略图 = 选定这次生成要替换的造型，并同步主图便于核对。
+                                    onSetCharacterGenerationTarget?.(idx);
                                 }}
                                 onMouseDown={(event) => event.stopPropagation()}
                                 onPointerDown={(event) => event.stopPropagation()}

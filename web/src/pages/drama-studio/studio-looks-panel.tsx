@@ -16,10 +16,14 @@ import {
     type BackendGenerationLog,
 } from "@/services/backend-api";
 import { uploadImage } from "@/services/image-storage";
+// 影策 cast-library-picker.tsx:89-118：素材库选图用同一套 AssetLibraryPicker；本地复用画布共享选择器。
+import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
+import { groupLookImagesByNode } from "./studio-look-writeback";
 import { useAssetStore, type ImageAsset } from "@/stores/use-asset-store";
 import { resolveModelForCapability, useConfigStore } from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
 import { cn } from "@/lib/utils";
+import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { withArtStyle } from "@basketikun/canvas-agent/drama/art-style";
 import { artStyleOptions } from "@/pages/drama/planning-topic-logic";
 
@@ -158,14 +162,17 @@ function LookThumbStates({ locked, busy, failed, error }: { locked?: boolean; bu
     );
 }
 
-export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, focusLook, onOpenCanvas, onCountChange, artStyle }: {
+export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, focusLook, onOpenCanvas, onCountChange, artStyle, onlyDetail, onClearFocus }: {
     /** 剧目 ID：单设定 restyle 影响集查询/提交必须带它，null 时只保留诚实提示。 */
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
     episodeIds?: string[];
     /** 角色卡造型缩略图点进来的定位目标：lookId/storageKey 是画布真值身份，seq 变化即重新定位。 */
-    focusLook?: { castId?: string; castName?: string; lookId?: string; storageKey?: string; seq: number } | null;
-    onOpenCanvas: () => void;
+    focusLook?: { castId?: string; castName?: string; lookId?: string; storageKey?: string; lookName?: string; seq: number } | null;
+    /** 嵌入角色详情用：只渲染造型设定表单，不渲染左侧造型列表（对齐影策点缩略图只切右栏）。 */
+    onlyDetail?: boolean;
+    onClearFocus?: () => void;
+    onOpenCanvas: (target?: StudioCanvasTarget) => void;
     /** 汇报剧目级额外妆造总数（每个角色本体之外），供分类 tab 显示真实计数。 */
     onCountChange?: (count: number) => void;
     /** 剧目规划 topic.artStyle 真值：只有确有值时卡片副标题才写「沿用作品风格」（对齐影策），无真值只写角色名。 */
@@ -221,9 +228,11 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
                 const md = (n.metadata || {}) as Record<string, unknown>;
                 const rawImages = (Array.isArray(md.characterImages) ? md.characterImages : []) as LookImage[];
                 const entity = (md.productionEntity || {}) as Record<string, unknown>;
+                // 造型真值允许「只有 url、storageKey 还没归档」的图：角色卡缩略图看得到，计数也不能吞掉。
+                // 只按 storageKey 过滤会让未归档/纯 URL 造型整条消失，「造型 N」角标偏少。
                 const images = rawImages
-                    .filter((im) => im && typeof im === "object" && typeof im.storageKey === "string")
-                    .map((im) => ({ ...im, _srcNodeId: String(n.id), _srcCanvasId: String(project?.id || ""), _srcRevision: Number(project?.revision || 0), _srcCastId: String(md.characterAssetId || entity.entityId || n.id) }));
+                    .filter((im) => im && typeof im === "object" && (String(im.storageKey || "").trim() || String(im.url || "").trim()))
+                    .map((im) => ({ ...im, storageKey: String(im.storageKey || ""), _srcNodeId: String(n.id), _srcCanvasId: String(project?.id || ""), _srcRevision: Number(project?.revision || 0), _srcCastId: String(md.characterAssetId || entity.entityId || n.id) }));
                 list.push({
                     castId: String(md.characterAssetId || entity.entityId || n.id),
                     castName: String(md.characterName || n.title || "未命名"),
@@ -316,8 +325,11 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
                     const mergedImages: LookImage[] = [];
                     const seenKey = new Set<string>();
                     for (const m of sorted) for (const im of m.images) {
-                        if (seenKey.has(im.storageKey)) continue;
-                        seenKey.add(im.storageKey);
+                        // 身份优先 storageKey，其次 url/id/outfit：空 key 不能让多套造型塌缩成一张。
+                        const identity = String(im.storageKey || "").trim() || String(im.url || "").trim()
+                            || String(im.id || "").trim() || String(im.outfit || im.name || "").trim();
+                        if (!identity || seenKey.has(identity)) continue;
+                        seenKey.add(identity);
                         mergedImages.push(im);
                     }
                     list.push({
@@ -482,22 +494,12 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
     const commit = async (ch: CharacterLook, images: LookImage[], primaryIndex: number, withRestyle: boolean, lookId?: string) => {
         setSaving(true);
         try {
-            // 按来源节点分组；新增/无来源的图写到主卡节点。
-            const byNode = new Map<string, { canvasId: string; revision: number; images: LookImage[] }>();
-            for (const im of images) {
-                const key = im._srcNodeId || ch.nodeId;
-                let bucket = byNode.get(key);
-                if (!bucket) {
-                    bucket = { canvasId: im._srcCanvasId || ch.canvasId, revision: im._srcRevision ?? ch.canvasRevision, images: [] };
-                    byNode.set(key, bucket);
-                }
-                bucket.images.push(im);
-            }
-            // 每个节点各自的 primaryIndex：主卡节点用传入值，形态节点归零（其本体图即第0张）。
-            for (const [nodeId, bucket] of byNode) {
-                const usePrimary = nodeId === ch.nodeId ? primaryIndex : 0;
+            // 按来源节点分组；被删光的来源节点也必须写回空数组（真实缺陷：否则刷新后造型复活）。
+            const buckets = groupLookImagesByNode(ch, images);
+            for (const bucket of buckets) {
+                const usePrimary = bucket.nodeId === ch.nodeId ? primaryIndex : 0;
                 await applyBackendCanvasOperations(bucket.canvasId, [
-                    { type: "update_node", id: nodeId, metadata: { characterImages: bucket.images.map(({ _srcNodeId, _srcCanvasId, _srcRevision, _srcCastId, ...rest }) => rest), characterPrimaryIndex: usePrimary } },
+                    { type: "update_node", id: bucket.nodeId, metadata: { characterImages: bucket.images.map(({ _srcNodeId, _srcCanvasId, _srcRevision, _srcCastId, ...rest }) => rest), characterPrimaryIndex: usePrimary } },
                 ], bucket.revision);
             }
             message.success("造型已保存到画布角色节点");
@@ -552,7 +554,10 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
             .map((ch) => ({
                 ch,
                 index: ch.images.findIndex((im) => (focusLook.lookId && String(im.id || "") === focusLook.lookId)
-                    || (focusLook.storageKey && String(im.storageKey || "") === focusLook.storageKey)),
+                    || (focusLook.storageKey && String(im.storageKey || "") === focusLook.storageKey)
+                    // 分集实体归档的 storageKey 可能与画布 characterImages 不同（writeThrough 残留），
+                    // 此时用造型名兜底定位；只在同角色卡内匹配，不跨角色冒充。
+                    || (focusLook.lookName && (String(im.outfit || "") === focusLook.lookName || String(im.name || "") === focusLook.lookName))),
             }))
             .find((item) => item.index >= 0);
         if (hit) { openLookCard(hit.ch, hit.index); return; }
@@ -627,10 +632,14 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
             },
         });
     };
-    const pickLibraryImage = (id: string) => {
-        const asset = imageAssets.find((a) => a.id === id);
-        if (!asset) return;
-        setForm((f) => ({ ...f, storageKey: asset.data.storageKey || "", url: asset.data.dataUrl || "" }));
+    /** 共享素材库选择器的回调：直接用其 storageKey/url，不重新上传、不造第二份真值。 */
+    const pickLibraryPayload = (payload: InsertAssetPayload) => {
+        if (payload.kind !== "image") return void message.warning("只能选图片作为造型形象图");
+        const storageKey = payload.storageKey || "";
+        const url = payload.dataUrl || "";
+        if (!storageKey && !url) return void message.warning("所选素材没有可用的图片");
+        setForm((f) => ({ ...f, storageKey, url }));
+        setLibraryOpen(false);
     };
     const uploadCustom = async (file: File) => {
         if (!file.type.startsWith("image/")) return void message.warning("请选择图片文件");
@@ -791,7 +800,167 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
     /** 当前造型的版本记录（真值：生成该形象图的 generation_logs，按时间倒序，首条为「当前」）。 */
     const activeLookVersions = activeLookStorageKey ? lookVersions[`log:${activeLookStorageKey}`] || [] : [];
     const onGenerateActiveLook = () => { if (selected && activeLookIndex !== null && activeLookImage) triggerGenerate(selected, activeLookIndex, activeLookImage); };
+    /** 精修入口定位到当前造型的来源角色节点（多节点聚合时按造型图上的来源身份，不落到别处）。 */
+    const onRefineInCanvas = () => {
+        if (!selected) return onOpenCanvas();
+        const projectId = activeLookImage?._srcCanvasId || selected.canvasId;
+        const nodeId = activeLookImage?._srcNodeId || selected.nodeId;
+        onOpenCanvas(projectId ? { projectId, ...(nodeId ? { nodeId } : {}) } : undefined);
+    };
     const onRemoveActiveLook = () => { if (selected && activeLookIndex !== null) removeLook(selected, activeLookIndex); };
+    /** 影策 LookForm：同一套表单在卡片内行内展开（编辑已有造型）或右栏显示（新增造型）。 */
+    const renderLookForm = () => (
+        <div className="space-y-2" data-studio-look-form>
+            <label className="block text-[11px] text-muted-foreground" htmlFor="studio-look-name">造型名称</label>
+            <input id="studio-look-name" aria-label="造型名称" value={form.name} maxLength={60} onChange={(e) => setForm({ ...form, name: e.target.value })}
+                placeholder="造型名，如 外门弟子、霸道总裁"
+                className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 text-[13px] outline-none" />
+            <label className="block text-[11px] text-muted-foreground" htmlFor="studio-look-appearance">外貌描述</label>
+            <textarea id="studio-look-appearance" aria-label="外貌描述" value={form.appearance} maxLength={1000} onChange={(e) => setForm({ ...form, appearance: e.target.value })} rows={3}
+                placeholder="这套造型的服装、发型与妆容；五官脸型沿用角色本体"
+                className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 text-[13px] leading-[21px] outline-none" />
+            {/* 影策 CastImageFields：单独风格开关 + 风格选择器 + 画风约束 */}
+            <div className="space-y-2 rounded-[12px] border border-border bg-background/50 p-3" data-studio-look-style>
+                <button type="button" onClick={() => setForm((f) => ({ ...f, hasOwnStyle: !f.hasOwnStyle }))} className="flex w-full items-center gap-2 text-left text-[11px]">
+                    <span className={cn("flex size-3.5 items-center justify-center rounded border", form.hasOwnStyle ? "border-primary bg-primary text-primary-foreground" : "border-border")}>
+                        {form.hasOwnStyle ? "✓" : ""}
+                    </span>
+                    为此造型单独设置风格
+                </button>
+                {form.hasOwnStyle ? (
+                    <>
+                        <select value={form.imageStyleName || artStyleOptions("")[0] || ""} aria-label="造型风格"
+                            onChange={(e) => {
+                                const name = e.target.value;
+                                setForm((f) => ({ ...f, imageStyleName: name, imageStyleId: styleSlug(name), imageStylePrompt: withArtStyle("", name) }));
+                            }}
+                            className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 text-[13px] outline-none" data-studio-look-style-select>
+                            {artStyleOptions(form.imageStyleName).map((s) => <option key={s} value={s}>{s}</option>)}
+                        </select>
+                        <textarea value={form.imageStylePrompt} aria-label="单独风格画风约束" rows={2}
+                            onChange={(e) => setForm((f) => ({ ...f, imageStylePrompt: e.target.value }))}
+                            placeholder="单独风格的画风约束语句（留空则沿用所选风格名）"
+                            className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 text-[13px] leading-[21px] outline-none" />
+                    </>
+                ) : (
+                    <span className="block text-[11px] text-foreground/40">沿用作品风格；穿越、幼年或不同世界的造型可在此单独选择。</span>
+                )}
+            </div>
+            {/* 影策 CastImageFields：参考图生成提示词 + 重新编排（本地纯字符串，不调模型） */}
+            <div className="space-y-1" data-studio-look-image-prompt>
+                <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">参考图生成提示词</span>
+                    <button type="button" onClick={rebuildPrompt} disabled={!form.appearance.trim()}
+                        className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-primary/10 disabled:opacity-40">
+                        <RefreshCw className="size-3" /> 重新编排提示词
+                    </button>
+                </div>
+                <textarea value={form.imagePrompt} aria-label="参考图生成提示词" rows={3}
+                    onChange={(e) => setForm((f) => ({ ...f, imagePrompt: e.target.value }))}
+                    placeholder="留空按外观、风格和参考图方案自动编排；也可填写自己的生图要求"
+                    className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 text-[13px] leading-[21px] outline-none" />
+                <small className="block text-[11px] text-muted-foreground">切换风格后可重新编排提示词。编排不调用模型；保存设定后，点击生成才开始生图。</small>
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11px]" data-studio-look-image-source>
+                <input ref={(el) => { customRef.current = el; }} type="file" accept="image/*" hidden data-studio-look-upload
+                    onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadCustom(f); }} />
+                {form.storageKey
+                    ? <span className="text-emerald-500">已设置形象图：保存后写回画布角色节点并锁定这套造型</span>
+                    : <span className="text-muted-foreground">当前用角色本体图；上传形象图或从素材库选择可替换这套造型的形象图</span>}
+            </div>
+            <div className="space-y-1 border-t border-border pt-2 text-[11px] text-muted-foreground">
+                <span className="block font-medium text-foreground">默认适用章节<span className="font-normal text-muted-foreground">（留空=不限）</span></span>
+                <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="shrink-0 whitespace-nowrap">起始章</span>
+                    <InputNumber size="small" min={0} precision={0} style={{ width: 88, height: 28, borderRadius: "12px" }} value={form.from === "" ? null : Number(form.from)}
+                        placeholder="留空" aria-label="起始章" onChange={(value) => setForm((f) => ({ ...f, from: value === null || value === undefined ? "" : String(value) }))} />
+                    <span className="shrink-0">至</span>
+                    <InputNumber size="small" min={0} precision={0} style={{ width: 88, height: 28, borderRadius: "12px" }} value={form.to === "" ? null : Number(form.to)}
+                        placeholder="留空" aria-label="结束章" onChange={(value) => setForm((f) => ({ ...f, to: value === null || value === undefined ? "" : String(value) }))} />
+                    <span className="shrink-0">结束章</span>
+                    <small className="w-full">当前 {chapterLabel(form.from === "" ? undefined : Number(form.from), form.to === "" ? undefined : Number(form.to))}</small>
+                </div>
+            </div>
+            <label className="flex flex-wrap items-center gap-1.5 border-t border-border pt-2 text-[11px] text-muted-foreground" data-studio-look-restyle-look
+                title="勾选后保存设定会把明确引用这套造型的剧情段视频标脏（按 outfitId 精确反查）">
+                <input type="checkbox" checked={restyle} onChange={(e) => setRestyle(e.target.checked)} />
+                让引用它的剧情段视频重新生成
+                <span className="ml-auto font-medium text-foreground" data-studio-look-restyle-look-impact>
+                    {impactLoading ? "查询中…" : impact ? `${impact.episodes} 集 · ${impact.segments} 段` : "0 集 · 0 段"}
+                </span>
+                <small className="w-full">
+                    {impact
+                        ? `按造型图 ID 精确反查：${impact.targets.filter(t => t.hasVideo && !t.inputOutdated && !t.hasActiveTask).length} 段已出片待重做；不拿角色级命中冒充。`
+                        : "按造型图 ID（characterImages[].id）精确反查引用段；无引用时如实显示 0。"}
+                </small>
+            </label>
+            <div className="flex flex-wrap items-center gap-1.5" data-studio-look-actions>
+                <button type="button" onClick={submitForm} disabled={saving || !formDirty || !form.name.trim() || !form.appearance.trim()} data-studio-look-save
+                    className="flex h-7 items-center gap-1 rounded-md bg-foreground px-2 text-[12px] font-medium text-background disabled:opacity-50">
+                    <Check className="size-3.5" /> {saving ? "保存中…" : "保存设定"}
+                </button>
+                <button type="button" onClick={() => customRef.current?.click()}
+                    className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-foreground hover:bg-muted">
+                    <Upload className="size-3.5" /> 上传形象图
+                </button>
+                <button type="button" onClick={() => setLibraryOpen(true)}
+                    title={imageAssets.length ? "从素材库挑一张已有图片作为这套造型的形象图" : "素材库还没有图片"}
+                    className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-foreground hover:bg-muted disabled:opacity-50">
+                    <Library className="size-3.5" /> 从素材库选择
+                </button>
+                {activeLookImage ? (
+                    <button type="button" onClick={onGenerateActiveLook} data-studio-look-generate
+                        disabled={!baseImage?.storageKey || activeLookStatus?.busy || formDirty}
+                        title={!baseImage?.storageKey
+                            ? "请先生成或上传角色本体参考图，造型图需要以它为底图"
+                            : formDirty
+                                ? "设定已修改，请先保存再生成"
+                                : activeLookStatus?.failed
+                                    ? "上次造型图生成失败，点此重试"
+                                    : activeLookImage.locked
+                                        ? "已锁定：重新生成会覆盖当前造型图"
+                                        : activeLookImage.storageKey ? "按外观描述重新生成造型图" : "生成这套造型图"}
+                        className={cn("flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-muted-foreground hover:bg-muted disabled:opacity-50",
+                            activeLookStatus?.busy && "text-primary", activeLookStatus?.failed && "text-rose-500")}>
+                        <Play className="size-3.5" /> {activeLookStatus?.busy ? "生成中…" : formDirty ? "保存后生成" : activeLookImage.storageKey ? "重新生成" : "生成造型图"}
+                    </button>
+                ) : null}
+                <button type="button" onClick={onRefineInCanvas} data-studio-look-to-canvas
+                    className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-foreground hover:bg-muted">
+                    <Sparkles className="size-3.5" /> 在画布中精修
+                </button>
+                {activeLookImage ? (
+                    <button type="button" onClick={onRemoveActiveLook}
+                        className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-rose-500 hover:bg-rose-500/10">
+                        <Trash2 className="size-3.5" /> 删除造型
+                    </button>
+                ) : null}
+            </div>
+            <p className="text-[11px] leading-relaxed text-muted-foreground">
+                旧版本保留在版本记录里；锁定后形象图不会被重新生成。上传或从素材库采用的形象图会自动锁定，生成剧情段视频时随请求发送，并要求外貌、发型与服装以它为准。
+            </p>
+            <div className="space-y-1 border-t border-border pt-2" data-studio-look-versions>
+                <div className="flex items-center justify-between text-[11px] font-semibold">
+                    <span>版本记录</span>
+                    <span className="font-normal text-muted-foreground">{activeLookVersions.length ? `${activeLookVersions.length} 个版本` : "暂无"}</span>
+                </div>
+                {activeLookVersions.length ? activeLookVersions.map((version, vi) => (
+                    <div key={version.id} className="flex items-center gap-1.5 text-[11px] text-muted-foreground" data-studio-look-version>
+                        <span className="font-medium text-foreground">V{activeLookVersions.length - vi}</span>
+                        <span>{version.status === "success" ? "生成" : version.status === "failed" ? "失败" : "生成中"}</span>
+                        {version.model ? <span>{version.model}</span> : null}
+                        <span className="ml-auto">{versionDate(version.createdAt)}</span>
+                        {vi === 0 ? <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">当前</span> : null}
+                    </div>
+                )) : (
+                    <p className="text-[11px] text-muted-foreground">没有匹配到生成日志（形象图可能来自素材库采用、上传或其它画布）；在本面板生成后按生成日志记录版本。</p>
+                )}
+            </div>
+            <div className="flex justify-end border-t border-border pt-2">
+                <button type="button" onClick={() => { setEditing(null); setSelectedLook(null); }} className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-muted-foreground hover:bg-muted">取消编辑</button>
+            </div>
+        </div>
+    );
     /** 当前造型唯一键：锁定写回的 saving/错误提示都按它定位，不串到别的造型。 */
     const activeLookKey = selected && activeLookImage && activeLookIndex !== null ? lookStateKey(activeLookImage, selected.castId, activeLookIndex) : "";
     /**
@@ -837,42 +1006,9 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
         <div className="flex min-h-0 flex-1 flex-col" data-studio-looks>
             {/* 缩略图生成中 shimmer（对齐影策 drama-look-busy；减少动态时停用）。 */}
             <style>{`@keyframes studio-look-shimmer{to{background-position:-200% 0}}@media(prefers-reduced-motion:reduce){.studio-look-busy{animation:none!important}}`}</style>
-            <div className="flex shrink-0 flex-wrap items-center gap-3 border-b border-border px-6 py-2.5">
-                <span className="flex items-center gap-1.5 text-xs font-semibold"><Shirt className="size-3.5" /> 剧目造型</span>
-                {characters.length > 1 ? (
-                    <select value={selectedCast} onChange={(e) => { setSelectedCast(e.target.value); setEditing(null); setSelectedLook(null); }}
-                        className="h-8 max-w-52 rounded-md border border-border bg-background px-2 text-xs outline-none" data-studio-look-cast>
-                        {characters.map((c) => <option key={c.castId} value={c.castId}>{c.castName}</option>)}
-                    </select>
-                ) : selected ? <span className="text-xs text-muted-foreground">{selected.castName}</span> : null}
-                <span className="text-[11px] text-muted-foreground">
-                    共 {characters.length} 个角色 · 全部造型 {extraTotal} 套 · 当前「{selected?.castName || "—"}」额外妆造 {extra.length}/{Math.max(MAX_EXTRA_LOOKS, extra.length)} · 画布角色节点真实数据
-                </span>
-                <div className="ml-auto flex items-center gap-3">
-                    <label className="flex items-center gap-1 text-[11px] text-muted-foreground" data-studio-look-restyle
-                        title="勾选后保存造型会真实查询引用该角色的剧情段，并把已出片视频标记为需重新生成（对齐影策单设定 restyle）">
-                        <input type="checkbox" checked={restyle} onChange={(e) => setRestyle(e.target.checked)} />
-                        让引用它的剧情段重新生成
-                        {dramaId && impact ? (
-                            <span className="ml-1 font-medium text-primary" data-studio-look-restyle-impact>
-                                {impact.episodes} 集 · {impact.segments} 段
-                            </span>
-                        ) : (
-                            <span className="ml-1 text-[11px] opacity-70" data-studio-look-restyle-hint>
-                                {dramaId ? (impactLoading ? "影响段查询中…" : "影响段暂不可查") : "需从剧目页进入才可查影响段"}
-                            </span>
-                        )}
-                        {restyleSubmitting ? <span className="ml-1 text-[11px] text-primary">提交中…</span> : null}
-                    </label>
-                    {/* 影策页头工具按钮 ≥24px 高；这两个文字入口原只有 22px，热区偏小。 */}
-                    <button type="button" onClick={() => setRefreshTick((t) => t + 1)} className="flex h-6 items-center gap-1 rounded px-1 text-[11px] text-muted-foreground hover:bg-foreground/5 hover:text-foreground"><RefreshCw className="size-3" /> 刷新</button>
-                    <button type="button" onClick={onOpenCanvas} className="flex h-6 items-center rounded px-1 text-[11px] text-muted-foreground hover:bg-foreground/5 hover:text-foreground">在画布中精修造型 →</button>
-                </div>
-            </div>
-
-            <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_340px] xl:grid-cols-[minmax(0,1fr)_380px]">
-                {/* 左：每条造型独立卡片（全部角色；含所属角色名与真实状态徽标） */}
-                <div className="min-h-0 overflow-y-auto px-4 py-3 thin-scrollbar" data-studio-look-extra>
+            <div className={cn("grid min-h-0 flex-1", onlyDetail ? "grid-cols-1" : "grid-cols-[minmax(0,1fr)_340px] lg:grid-cols-[minmax(0,1fr)_380px]")}>
+                {/* 左：每条造型独立卡片（全部角色；含所属角色名与真实状态徽标）。嵌入角色详情时隐藏。 */}
+                <div className={cn("min-h-0 overflow-y-auto px-4 py-3 thin-scrollbar", onlyDetail && "hidden")} data-studio-look-extra>
                 {loading ? (
                     <div className="grid place-content-center gap-2 py-16 text-center text-xs text-muted-foreground" aria-busy="true">
                         <RefreshCw className="mx-auto size-5 animate-spin opacity-50" /> 读取画布角色节点造型…
@@ -963,7 +1099,13 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
                 </div>
 
                 {/* 右：造型设定（对齐影策右栏顺序：形象图 → 造型设定 → 名称/外观 → 章节 → restyle → 按钮组 → 说明 → 版本记录；本体选择器保留在底部） */}
-                <aside className="min-h-0 overflow-y-auto border-l border-border bg-card/30 p-4 thin-scrollbar" data-studio-look-detail>
+                <aside className={cn("min-h-0 overflow-y-auto border-l border-border bg-card/30 p-4 thin-scrollbar", onlyDetail && "border-l-0")} data-studio-look-detail>
+                    {onlyDetail ? (
+                        <div className="mb-3 flex items-center justify-between gap-2">
+                            <span className="text-[12px] font-semibold">造型设定</span>
+                            <button type="button" onClick={onClearFocus} className="flex h-6 items-center rounded px-1.5 text-[11px] text-muted-foreground hover:bg-muted">返回角色</button>
+                        </div>
+                    ) : null}
                     {selected ? (
                         <div className="space-y-3">
                             {activeLookIndex !== null && activeLookImage && activeLookStatus ? (
@@ -1006,164 +1148,12 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
                                 所属角色：{selected.castName}。造型沿用角色本体的五官与脸型，服装、发型与妆容独立设置；保存写回画布角色节点。
                             </p>
 
+                            {/* 影策造型 tab：左侧造型列表 + 右侧 CastForm 详情（行内展开只属于角色详情里的 CastLooks）。 */}
                             {editing && editing.castId === selected.castId ? (
-                                <div className="space-y-2" data-studio-look-form>
-                                    <label className="block text-[11px] text-muted-foreground" htmlFor="studio-look-name">造型名称</label>
-                                    <input id="studio-look-name" aria-label="造型名称" value={form.name} maxLength={60} onChange={(e) => setForm({ ...form, name: e.target.value })}
-                                        placeholder="造型名，如 农夫装、囚服"
-                                        className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 text-[13px] outline-none" />
-                                    <label className="block text-[11px] text-muted-foreground" htmlFor="studio-look-appearance">外貌描述</label>
-                                    <textarea id="studio-look-appearance" aria-label="外貌描述" value={form.appearance} maxLength={1000} onChange={(e) => setForm({ ...form, appearance: e.target.value })} rows={3}
-                                        placeholder="这套造型的服装、发型与妆容；五官脸型沿用角色本体"
-                                        className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 text-[13px] leading-[21px] outline-none" />
-                                    {/* 影策 CastImageFields：单独风格开关 + 风格选择器 + 画风约束 */}
-                                    <div className="space-y-2 rounded-[12px] border border-border bg-background/50 p-3" data-studio-look-style>
-                                        <button type="button" onClick={() => setForm((f) => ({ ...f, hasOwnStyle: !f.hasOwnStyle }))} className="flex w-full items-center gap-2 text-left text-[11px]">
-                                            <span className={cn("flex size-3.5 items-center justify-center rounded border", form.hasOwnStyle ? "border-primary bg-primary text-primary-foreground" : "border-border")}>
-                                                {form.hasOwnStyle ? "✓" : ""}
-                                            </span>
-                                            为此造型单独设置风格
-                                        </button>
-                                        {form.hasOwnStyle ? (
-                                            <>
-                                                <select value={form.imageStyleName || artStyleOptions("")[0] || ""} aria-label="造型风格"
-                                                    onChange={(e) => {
-                                                        const name = e.target.value;
-                                                        setForm((f) => ({ ...f, imageStyleName: name, imageStyleId: styleSlug(name), imageStylePrompt: withArtStyle("", name) }));
-                                                    }}
-                                                    className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 text-[13px] outline-none" data-studio-look-style-select>
-                                                    {artStyleOptions(form.imageStyleName).map((s) => <option key={s} value={s}>{s}</option>)}
-                                                </select>
-                                                <textarea value={form.imageStylePrompt} aria-label="单独风格画风约束" rows={2}
-                                                    onChange={(e) => setForm((f) => ({ ...f, imageStylePrompt: e.target.value }))}
-                                                    placeholder="单独风格的画风约束语句（留空则沿用所选风格名）"
-                                                    className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 text-[13px] leading-[21px] outline-none" />
-                                            </>
-                                        ) : (
-                                            <span className="block text-[11px] text-foreground/40">沿用作品风格；穿越、幼年或不同世界的造型可在此单独选择。</span>
-                                        )}
-                                    </div>
-                                    {/* 影策 CastImageFields：参考图生成提示词 + 重新编排（本地纯字符串，不调模型） */}
-                                    <div className="space-y-1" data-studio-look-image-prompt>
-                                        <div className="flex items-center justify-between gap-2">
-                                            <span className="text-[11px] text-muted-foreground">参考图生成提示词</span>
-                                            <button type="button" onClick={rebuildPrompt} disabled={!form.appearance.trim()}
-                                                className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] text-primary hover:bg-primary/10 disabled:opacity-40">
-                                                <RefreshCw className="size-3" /> 重新编排提示词
-                                            </button>
-                                        </div>
-                                        <textarea value={form.imagePrompt} aria-label="参考图生成提示词" rows={3}
-                                            onChange={(e) => setForm((f) => ({ ...f, imagePrompt: e.target.value }))}
-                                            placeholder="留空按外观、风格和参考图方案自动编排；也可填写自己的生图要求"
-                                            className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 text-[13px] leading-[21px] outline-none" />
-                                        <small className="block text-[11px] text-muted-foreground">切换风格后可重新编排提示词。编排不调用模型；保存设定后，点击生成才开始生图。</small>
-                                    </div>
-                                    <div className="flex flex-wrap items-center gap-2 text-[11px]" data-studio-look-image-source>
-                                        <input ref={(el) => { customRef.current = el; }} type="file" accept="image/*" hidden data-studio-look-upload
-                                            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void uploadCustom(f); }} />
-                                        {form.storageKey
-                                            ? <span className="text-emerald-500">已设置形象图：保存后写回画布角色节点并锁定这套造型</span>
-                                            : <span className="text-muted-foreground">当前用角色本体图；上传形象图或从素材库选择可替换这套造型的形象图</span>}
-                                    </div>
-
-                                    <div className="space-y-1 border-t border-border pt-2 text-[11px] text-muted-foreground">
-                                        <span className="block font-medium text-foreground">默认适用章节<span className="font-normal text-muted-foreground">（留空=不限）</span></span>
-                                        <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className="shrink-0 whitespace-nowrap">起始章</span>
-                                            <InputNumber size="small" min={0} precision={0} style={{ width: 88, height: 28, borderRadius: "12px" }} value={form.from === "" ? null : Number(form.from)}
-                                                placeholder="留空" aria-label="起始章" onChange={(value) => setForm((f) => ({ ...f, from: value === null || value === undefined ? "" : String(value) }))} />
-                                            <span className="shrink-0">至</span>
-                                            <InputNumber size="small" min={0} precision={0} style={{ width: 88, height: 28, borderRadius: "12px" }} value={form.to === "" ? null : Number(form.to)}
-                                                placeholder="留空" aria-label="结束章" onChange={(value) => setForm((f) => ({ ...f, to: value === null || value === undefined ? "" : String(value) }))} />
-                                            <span className="shrink-0">结束章</span>
-                                            <small className="w-full">当前 {chapterLabel(form.from === "" ? undefined : Number(form.from), form.to === "" ? undefined : Number(form.to))}</small>
-                                        </div>
-                                    </div>
-
-                                    {/* 单条造型的引用段统计：后端只提供按角色的影响集（/cast/:assetId/impact），
-                                        拿不到造型粒度就显示 —，不用角色数字冒充造型数字。 */}
-                                    <label className="flex flex-wrap items-center gap-1.5 border-t border-border pt-2 text-[11px] text-muted-foreground" data-studio-look-restyle-look
-                                        title="勾选后保存设定会把明确引用这套造型的剧情段视频标脏（按 outfitId 精确反查）">
-                                        <input type="checkbox" checked={restyle} onChange={(e) => setRestyle(e.target.checked)} />
-                                        让引用它的剧情段视频重新生成
-                                        <span className="ml-auto font-medium text-foreground" data-studio-look-restyle-look-impact>
-                                            {impactLoading ? "查询中…" : impact ? `${impact.episodes} 集 · ${impact.segments} 段` : "0 集 · 0 段"}
-                                        </span>
-                                        <small className="w-full">
-                                            {impact
-                                                ? `按造型图 ID 精确反查：${impact.targets.filter(t => t.hasVideo && !t.inputOutdated && !t.hasActiveTask).length} 段已出片待重做；不拿角色级命中冒充。`
-                                                : "按造型图 ID（characterImages[].id）精确反查引用段；无引用时如实显示 0。"}
-                                        </small>
-                                    </label>
-
-                                    <div className="flex flex-wrap items-center gap-1.5" data-studio-look-actions>
-                                        <button type="button" onClick={submitForm} disabled={saving || !formDirty || !form.name.trim() || !form.appearance.trim()} data-studio-look-save
-                                            className="flex h-7 items-center gap-1 rounded-md bg-foreground px-2 text-[12px] font-medium text-background disabled:opacity-50">
-                                            <Check className="size-3.5" /> {saving ? "保存中…" : "保存设定"}
-                                        </button>
-                                        <button type="button" onClick={() => customRef.current?.click()}
-                                            className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-foreground hover:bg-muted">
-                                            <Upload className="size-3.5" /> 上传形象图
-                                        </button>
-                                        <button type="button" onClick={() => setLibraryOpen(true)}
-                                            title={imageAssets.length ? "从素材库挑一张已有图片作为这套造型的形象图" : "素材库还没有图片"}
-                                            className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-foreground hover:bg-muted disabled:opacity-50">
-                                            <Library className="size-3.5" /> 从素材库选择
-                                        </button>
-                                        {activeLookImage ? (
-                                            <button type="button" onClick={onGenerateActiveLook} data-studio-look-generate
-                                                disabled={!baseImage?.storageKey || activeLookStatus?.busy || formDirty}
-                                                title={!baseImage?.storageKey
-                                                    ? "请先生成或上传角色本体参考图，造型图需要以它为底图"
-                                                    : formDirty
-                                                        ? "设定已修改，请先保存再生成"
-                                                        : activeLookStatus?.failed
-                                                            ? "上次造型图生成失败，点此重试"
-                                                            : activeLookImage.locked
-                                                                ? "已锁定：重新生成会覆盖当前造型图"
-                                                                : activeLookImage.storageKey ? "按外观描述重新生成造型图" : "生成这套造型图"}
-                                                className={cn("flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-muted-foreground hover:bg-muted disabled:opacity-50",
-                                                    activeLookStatus?.busy && "text-primary", activeLookStatus?.failed && "text-rose-500")}>
-                                                <Play className="size-3.5" /> {activeLookStatus?.busy ? "生成中…" : formDirty ? "保存后生成" : activeLookImage.storageKey ? "重新生成" : "生成造型图"}
-                                            </button>
-                                        ) : null}
-                                        <button type="button" onClick={onOpenCanvas}
-                                            className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-foreground hover:bg-muted">
-                                            <Sparkles className="size-3.5" /> 在画布中精修
-                                        </button>
-                                        {activeLookImage ? (
-                                            <button type="button" onClick={onRemoveActiveLook}
-                                                className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[12px] text-rose-500 hover:bg-rose-500/10">
-                                                <Trash2 className="size-3.5" /> 删除造型
-                                            </button>
-                                        ) : null}
-                                    </div>
-
-                                    <p className="text-[11px] leading-relaxed text-muted-foreground">
-                                        旧版本保留在版本记录里；锁定后形象图不会被重新生成。上传或从素材库采用的形象图会自动锁定，生成剧情段视频时随请求发送，并要求外貌、发型与服装以它为准。
-                                    </p>
-
-                                    <div className="space-y-1 border-t border-border pt-2" data-studio-look-versions>
-                                        <div className="flex items-center justify-between text-[11px] font-semibold">
-                                            <span>版本记录</span>
-                                            <span className="font-normal text-muted-foreground">{activeLookVersions.length ? `${activeLookVersions.length} 个版本` : "暂无"}</span>
-                                        </div>
-                                        {activeLookVersions.length ? activeLookVersions.map((version, vi) => (
-                                            <div key={version.id} className="flex items-center gap-1.5 text-[11px] text-muted-foreground" data-studio-look-version>
-                                                <span className="font-medium text-foreground">V{activeLookVersions.length - vi}</span>
-                                                <span>{version.status === "success" ? "生成" : version.status === "failed" ? "失败" : "生成中"}</span>
-                                                {version.model ? <span>{version.model}</span> : null}
-                                                <span className="ml-auto">{versionDate(version.createdAt)}</span>
-                                                {vi === 0 ? <span className="rounded-full bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">当前</span> : null}
-                                            </div>
-                                        )) : (
-                                            <p className="text-[11px] text-muted-foreground">没有匹配到生成日志（形象图可能来自素材库采用、上传或其它画布）；在本面板生成后按生成日志记录版本。</p>
-                                        )}
-                                    </div>
-                                </div>
+                                renderLookForm()
                             ) : (
                                 <div className="rounded-lg border border-dashed border-border p-3 text-[11px] text-muted-foreground" data-studio-look-detail-hint>
-                                    点左侧造型卡，在右栏编辑名称、外观与章节区间，或生成/上传造型图；「添加造型」给当前角色新建。
+                                    点左侧造型卡，在右栏编辑名称、外观与章节区间；「添加造型」给当前角色新建。
                                 </div>
                             )}
 
@@ -1207,25 +1197,9 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
                 {preview ? <img src={backendMediaUrl(preview.key)} alt={preview.title} className="mx-auto max-h-[70vh] max-w-full object-contain" /> : null}
             </Modal>
 
-            {/* 从素材库选择：点图走 pickLibraryImage 真值写入（storageKey/url），保存设定才写回画布。 */}
-            <Modal title="从素材库选择形象图" open={libraryOpen} onCancel={() => setLibraryOpen(false)} footer={null} width={640} centered>
-                {imageAssets.length ? (
-                    <div className="grid max-h-[60vh] grid-cols-4 gap-2 overflow-y-auto thin-scrollbar" data-studio-look-library>
-                        {imageAssets.map((asset) => (
-                            <button type="button" key={asset.id} onClick={() => { pickLibraryImage(asset.id); setLibraryOpen(false); }}
-                                className="overflow-hidden rounded-[8px] border border-border bg-card/40 text-left transition hover:border-foreground/50">
-                                <span className="block aspect-square overflow-hidden bg-muted/40">
-                                    <img src={asset.data.dataUrl || (asset.data.storageKey ? backendMediaUrl(asset.data.storageKey) : "")} alt={asset.title}
-                                        className="size-full object-cover" loading="lazy" draggable={false} />
-                                </span>
-                                <span className="block truncate px-1.5 py-1 text-[11px]">{asset.title}</span>
-                            </button>
-                        ))}
-                    </div>
-                ) : (
-                    <p className="py-6 text-center text-[11px] text-muted-foreground" data-studio-look-library-empty>素材库还没有图片；先到资产库上传，或用「上传形象图」直接选本地文件。</p>
-                )}
-            </Modal>
+            {/* 从素材库选择：复用画布共享 AssetPickerModal（与设定面板同一套搜索/分类/远程库），
+                选中后写入 form 的真值 storageKey/url，保存设定才写回画布。 */}
+            <AssetPickerModal open={libraryOpen} allowedKinds={["image"]} onClose={() => setLibraryOpen(false)} onInsert={pickLibraryPayload} />
         </div>
     );
 }

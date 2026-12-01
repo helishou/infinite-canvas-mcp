@@ -204,18 +204,18 @@ test("Shot.camera 是编译器要求的结构体，framing 与 editorial_reason 
     assert.equal(plan.shots[2].camera.framing, "MS", "认不出景别时退回中景");
 });
 
-test("Clip 的 mode 落在编译器枚举内，默认 T2VA，可显式覆盖为 Ref2VA", () => {
+test("Clip 的 mode 落在编译器枚举内，新版默认 Ref2VA，可显式覆盖为 T2VA", () => {
     const build = (executionMode?: "T2VA" | "Ref2VA") => planChapterStoryboard({
         chapterId: "EP-MODE",
         ...(executionMode ? { executionMode } : {}),
         scenes: [{ sceneKey: "s", environmentId: "env-庙", beats: [{ title: "一", visual: "雨落。", seconds: 3 }] }],
     });
     const allowed = ["T2VA", "I2VA", "FL2VA", "L2VA", "Ref2VA"];
-    for (const plan of [build(), build("Ref2VA")]) {
+    for (const plan of [build(), build("T2VA")]) {
         for (const segment of plan.segments) assert.ok(allowed.includes(segment.mode), `非法 mode: ${segment.mode}`);
     }
-    assert.equal(build().segments[0].mode, "T2VA");
-    assert.equal(build("Ref2VA").segments[0].mode, "Ref2VA");
+    assert.equal(build().segments[0].mode, "Ref2VA");
+    assert.equal(build("T2VA").segments[0].mode, "T2VA");
 });
 
 test("beat.sceneId 透传到 shotInputs.sceneAssetId，不改写 shot.scene_id", () => {

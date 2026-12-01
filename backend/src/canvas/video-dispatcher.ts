@@ -442,6 +442,12 @@ export class CanvasVideoDispatcher {
         await fill(slots.videos, plan.input.videoReferences || [], "视频");
         await fill(slots.audios, plan.input.audioReferences || [], "音频");
 
+        // 宽高是标准字段：H3 运行链只下发 width/height，但引擎的画幅下拉选取与
+        // megapixels.derive 都读顶层 size。缺了它，引擎会用工作流默认 0.8MP，
+        // 画布选的 480p（864x480）就变成 1216x672。按标准字段语法补齐。
+        const requestSize = plan.input.size
+            || (Number.isFinite(Number(values.width)) && Number.isFinite(Number(values.height)) && Number(values.width) > 0 && Number(values.height) > 0
+                ? `${Number(values.width)}x${Number(values.height)}` : undefined);
         const childId = `engine-video-child-${taskId}`;
         this.assertActive(taskId);
         this.track(taskId, childId);
@@ -451,7 +457,7 @@ export class CanvasVideoDispatcher {
                 prompt: plan.input.prompt,
                 fields: values,
                 seconds: plan.input.seconds,
-                size: plan.input.size,
+                size: requestSize,
             });
             this.engineTasks.set(childId, { taskId: created.taskId, target });
             // 进程内的 engineTasks 会在 waitVideo 结束后清掉；失败任务的回捞需要持久化映射。

@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
-import { App, InputNumber, Modal } from "antd";
-import { AlertTriangle, BookOpen } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import { App, Button, Checkbox, InputNumber, Modal } from "antd";
+import { AlertTriangle, X } from "lucide-react";
 
 import { analyzeNovelChapters } from "@basketikun/canvas-agent/drama/novel-chapters";
 import { buildEpisodeGroups, chapterCharsOf, groupSynopsis, type AdaptChapterRow } from "@/lib/drama/adapt";
@@ -12,6 +13,7 @@ import {
 } from "@/services/backend-api";
 import { useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
 import { cn } from "@/lib/utils";
+import "./studio-chapter-picker.css";
 
 const DEFAULT_MAX_CHARS = 3000;
 const DEFAULT_MIN_CHARS = 200;
@@ -23,16 +25,19 @@ const EPISODE_GROUP_CHARS = 40_000;
 const DEFAULT_SELECTED_CHAPTERS = 10;
 const MAX_CHAPTERS_PER_EPISODE = 12;
 const PREVIEW_CHARS = 8000;
+const ROW_HEIGHT = 34;
+
+/** 影策 drama-shared.tsx:173-176 formatCount：万级用 x.x万，否则千分位。 */
+function formatChapterCount(value: number): string {
+    if (value >= 10_000) return `${(value / 10_000).toFixed(value >= 100_000 ? 0 : 1)}万`;
+    return value.toLocaleString("zh-CN");
+}
 
 /**
- * 影策「原著还有 N 章 · 继续选章」的本地实现（受控 Modal 组件）。
- *
+ * 影策 ChapterPickerModal（projects/studio/chapter-picker.tsx）的本地实现：
+ * 左侧勾选目录 + 右侧只读原文预览 + 底部「每集 N 章 / 计数 / 加入制作」。
  * 真值只有一份：folder.productionPlan.sourceScript（原文）+ sourceSplit.excluded（预留章序号）。
- * 勾选预留章 → 写回 excluded（走 upsertBackendCanvasFolder，与剧目规划同源）→ 按共享拆章口径建集 → 立即建画布。
- * 不新增第二份章节真值；章数、编组全部由同一份拆章逻辑派生。
- *
- * 与影策 chapter-picker.tsx 对齐的四点：默认只选接下来 N 章、列表显示字数/超长/已归属集号、
- * 超限时给出 problem 并禁用「加入制作」（不再静默截断原文）、加入后可选触发逐集改编。
+ * 勾选预留章 → 写回 excluded → 按共享拆章口径建集 → 立即建画布。
  */
 export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDone, onProduced }: {
     folder: CanvasFolder | null;
@@ -45,9 +50,10 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
 }) {
     const { message } = App.useApp();
     const [creating, setCreating] = useState(false);
-    // 每集章数：真值在 folder.productionPlan.sourceSplit.perEpisode；弹窗内先编辑，点「加入制作」时与 excluded 一起显式 patch 落库。
     const [perEpisodeDraft, setPerEpisodeDraft] = useState(1);
     const [previewIndex, setPreviewIndex] = useState<number | null>(null);
+    const [quickCount, setQuickCount] = useState(DEFAULT_SELECTED_CHAPTERS);
+    const listRef = useRef<HTMLDivElement>(null);
 
     const plan = (folder?.productionPlan || {}) as Record<string, unknown>;
     const sourceScript = String(plan.sourceScript || "");
@@ -65,11 +71,11 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
 
     const rows = useMemo<AdaptChapterRow[]>(() => (analysis?.chapters || []).map((chapter) => ({
         ...chapter,
-        // 勾选状态由下面的 selected 集合持有；这里只保留 AdaptChapterRow 的形状。
         selected: false,
         titleOverride: "",
     })), [analysis]);
     const reservedRows = useMemo(() => rows.filter((row) => reserved.has(row.index)), [rows, reserved]);
+    const virtualizer = useVirtualizer({ count: rows.length, getScrollElement: () => listRef.current, estimateSize: () => ROW_HEIGHT, overscan: 12 });
 
     // 默认只选“接下来”的 N 章（第一个预留章起连续的预留章），用户仍可手动勾选更多。
     const [selected, setSelected] = useState<Set<number>>(
@@ -88,6 +94,7 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
                 .map((chapter) => chapter.index),
         ));
         setPreviewIndex(null);
+        setQuickCount(DEFAULT_SELECTED_CHAPTERS);
         setPerEpisodeDraft(Math.max(1, Math.min(MAX_CHAPTERS_PER_EPISODE, Number(split.perEpisode) || 1)));
     // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [open, folder?.id, excludedKey, split.perEpisode]);
@@ -123,6 +130,7 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
         const episodeNumber = chapterEpisode.get(row.title.trim());
         return episodeNumber ? `第 ${episodeNumber} 集` : "已加入";
     };
+    const selectedChars = chosenRows.reduce((sum, row) => sum + charsOf(row), 0);
 
     const startNumber = episodes.reduce((max, ep) => Math.max(max, ep.episodeNumber), 0) + 1;
     const groups = useMemo(() => buildEpisodeGroups(
@@ -133,10 +141,11 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
     // 与影策 chapter-picker 的 problem 同源：单章超限（拆不开）或每集合计超限都要拦下，不再静默截断原文。
     const longChapters = chosenRows.filter((row) => charsOf(row) > EPISODE_SOURCE_CHARS).length;
     const oversizedGroup = groups.find((group) => group.chars > EPISODE_GROUP_CHARS);
+    // 影策 chapter-picker.tsx:77-82：用 formatCount 万级口径，超长提示带「该集的」。
     const problem = longChapters
-        ? `选中的 ${longChapters} 章原文超过 ${EPISODE_SOURCE_CHARS / 10_000} 万字，请先在原文里拆开或取消选中`
+        ? `选中的 ${longChapters} 章原文超过 ${EPISODE_SOURCE_CHARS / 10_000} 万字，请先在该集的原文里拆开或取消选中`
         : oversizedGroup
-            ? `${oversizedGroup.title}合计 ${oversizedGroup.chars.toLocaleString("zh-CN")} 字，每集原文不超过 ${EPISODE_GROUP_CHARS / 10_000} 万字，请减少每集章数`
+            ? `${oversizedGroup.title}合计 ${formatChapterCount(oversizedGroup.chars)} 字，每集原文不超过 ${formatChapterCount(EPISODE_GROUP_CHARS)} 字，请减少每集章数`
             : "";
 
     const toggle = (index: number, checked: boolean) => {
@@ -193,7 +202,7 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
                 }
             }
             if (created) {
-                message.success(`已加入 ${created} 集到制作`);
+                message.success(`已加入 ${chosenRows.length} 章，新建 ${created} 集，开始改编`);
                 setSelected(new Set());
                 onClose();
                 await onDone();
@@ -217,82 +226,99 @@ export function StudioChapterPickerModal({ folder, episodes, open, onClose, onDo
     return (
         <Modal
             open={open}
-            title={<span className="flex items-center gap-2"><BookOpen className="size-4" /> 原著章节 · 继续选章</span>}
             onCancel={onClose}
-            onOk={() => void handleOk()}
-            okText={creating ? "建集中…" : "加入制作"}
-            cancelText="取消"
-            confirmLoading={creating}
-            okButtonProps={{ disabled: creating || !reservedRows.length || selected.size === 0 || Boolean(problem) }}
-            width={640}
+            footer={null}
+            title={null}
+            closable={false}
+            centered
+            width="min(1120px, calc(100vw - 48px))"
+            className="studio-chapter-picker-modal"
+            styles={{ body: { padding: 0 } }}
             destroyOnClose
         >
-            <div className="max-h-[55vh] space-y-3 overflow-y-auto">
-                {!sourceScript.trim() ? (
-                    <p className="text-xs text-muted-foreground">当前剧目没有原剧本正文，请先到「剧目规划 · 原剧本」录入或导入原文。</p>
-                ) : rows.length === 0 ? (
-                    <p className="text-xs text-muted-foreground">原文解析未产出章节，请到「剧目规划 · 原剧本」检查正文是否可用。</p>
-                ) : (
-                    <>
-                        <div className="flex flex-wrap items-center gap-3 text-xs">
-                            <span className="flex items-center gap-1"><span className="text-muted-foreground">每集</span>
-                                <InputNumber size="small" min={1} max={MAX_CHAPTERS_PER_EPISODE} precision={0} value={perEpisode}
-                                    onChange={(value) => setPerEpisodeDraft(Math.max(1, Math.min(MAX_CHAPTERS_PER_EPISODE, Number(value) || 1)))}
-                                    aria-label="每集章数" />
-                                <span className="text-muted-foreground">章（1–{MAX_CHAPTERS_PER_EPISODE}）</span>
-                            </span>
-                            <button type="button" className="text-primary hover:underline" onClick={() => selectAll(true)}>全选</button>
-                            <button type="button" className="text-muted-foreground hover:underline" onClick={() => selectAll(false)}>全不选</button>
-                            <span className="ml-auto text-muted-foreground">已选 {chosenRows.length} / {reservedRows.length} 章 · 将建成 {groups.length} 集（第 {startNumber} 集起）</span>
-                        </div>
-                        {problem ? (
-                            <div className="flex items-start gap-2 rounded-md border border-red-500/30 bg-red-500/10 p-2 text-xs text-red-500" role="alert">
-                                <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-                                <span>{problem}</span>
+            <div className="scp">
+                <header className="scp-head">
+                    <div className="min-w-0">
+                        <strong>原著章节</strong>
+                        <span>勾选导入时未加入制作的章节，按章节顺序建成新的集追加在末尾；已做好的集不受影响</span>
+                    </div>
+                    <button type="button" aria-label="关闭" onClick={onClose} className="scp-close"><X className="size-4" /></button>
+                </header>
+                <div className="scp-body">
+                    <aside className="scp-side">
+                        <div className="scp-pick">
+                            <div className="scp-pick-bar">
+                                <span aria-live="polite">已选 <b>{selected.size}</b> / {reservedRows.length} 章 · {selectedChars.toLocaleString("zh-CN")} 字</span>
+                                <span className="scp-quick">
+                                    接下来
+                                    <InputNumber size="small" min={1} max={Math.max(1, reservedRows.length)} precision={0} value={quickCount}
+                                        onChange={(value) => setQuickCount(value || 1)} aria-label="接下来几章" />
+                                    章
+                                    <Button size="small" disabled={!reservedRows.length}
+                                        onClick={() => setSelected(new Set(reservedRows.slice(0, quickCount).map((row) => row.index)))}>选取</Button>
+                                </span>
+                                <span className="scp-actions">
+                                    <Button size="small" type="text" disabled={!reservedRows.length || selected.size === reservedRows.length} onClick={() => selectAll(true)}>全选</Button>
+                                    <Button size="small" type="text" disabled={!selected.size} onClick={() => selectAll(false)}>清空</Button>
+                                </span>
                             </div>
-                        ) : null}
-                        <div className="grid gap-1.5">
-                            {rows.map((row) => {
-                                const disabled = !reserved.has(row.index);
-                                const warn = isWarn(row);
-                                const note = noteOf(row);
-                                return (
-                                    <label key={row.index} className={cn(
-                                        "flex cursor-pointer items-center gap-2 rounded-md border p-2 text-xs transition",
-                                        disabled && "cursor-not-allowed opacity-60",
-                                        !disabled && selected.has(row.index) ? "border-primary bg-primary/5" : "border-border hover:bg-muted/40",
-                                        warn && "border-red-500/50 bg-red-500/5",
-                                    )}>
-                                        <input type="checkbox" className="size-3.5" disabled={disabled} checked={!disabled && selected.has(row.index)} onChange={(e) => toggle(row.index, e.target.checked)} />
-                                        <span className="font-medium">第 {row.index} 章</span>
-                                        <span className="min-w-0 flex-1 truncate text-muted-foreground">{row.title || ""}</span>
-                                        <span className={cn("shrink-0 whitespace-nowrap tabular-nums", warn ? "font-semibold text-red-500" : "text-muted-foreground")}
-                                            title={warn ? "超长或已被拆章，请核对原文" : undefined}>
-                                            {warn ? <AlertTriangle className="mr-0.5 inline size-3 align-[-2px]" /> : null}
-                                            {charsOf(row).toLocaleString("zh-CN")} 字{note ? ` · ${note}` : ""}
-                                        </span>
-                                        <button type="button" title="查看该章原文" onClick={(e) => { e.preventDefault(); e.stopPropagation(); setPreviewIndex(row.index); }}
-                                            className="shrink-0 rounded px-1 text-[10px] text-primary hover:bg-primary/10">预览</button>
-                                    </label>
-                                );
-                            })}
-                        </div>
-                        <div className="rounded-md border border-border bg-muted/20 p-2.5" data-studio-chapter-preview>
-                            <div className="mb-1 flex items-baseline justify-between gap-2 text-[11px]">
-                                <span className="font-medium">原文预览{previewChapter ? ` · ${previewChapter.title || `第 ${previewChapter.index} 章`}` : ""}</span>
-                                <span className="shrink-0 text-muted-foreground">{previewChapter ? `${previewChapter.body.length} 字 · 最多展示 ${PREVIEW_CHARS} 字` : ""}</span>
-                            </div>
-                            <div className="max-h-32 overflow-y-auto whitespace-pre-wrap text-[11px] leading-relaxed text-muted-foreground">
-                                {!previewChapter
-                                    ? "没有可预览的章节。"
-                                    : (previewChapter.body.slice(0, PREVIEW_CHARS) || "该章正文为空（可能只有章节标题），请到「剧目规划 · 原剧本」补充原文。")}
+                            <div ref={listRef} className="scp-list thin-scrollbar" aria-label="章节">
+                                <div className="relative w-full" style={{ height: virtualizer.getTotalSize() }}>
+                                    {virtualizer.getVirtualItems().map((item) => {
+                                        const row = rows[item.index]!;
+                                        const disabled = !reserved.has(row.index);
+                                        const note = noteOf(row);
+                                        return (
+                                            <div key={row.index} className={cn("scp-pick-row", !disabled && selected.has(row.index) && "is-picked")}
+                                                style={{ height: item.size, transform: `translateY(${item.start}px)` }}>
+                                                <Checkbox checked={!disabled && selected.has(row.index)} disabled={disabled} aria-label={`选择第 ${row.index} 章`}
+                                                    onChange={(e) => toggle(row.index, e.target.checked)} />
+                                                <button type="button" className={cn("scp-row", isWarn(row) && "is-warn")}
+                                                    aria-current={previewTarget === row.index ? "true" : undefined} onClick={() => setPreviewIndex(row.index)}>
+                                                    <span className="scp-num">{String(row.index).padStart(3, "0")}</span>
+                                                    <span className="truncate text-left" title={row.title}>{row.title}</span>
+                                                    <span className="scp-count">{note || `${charsOf(row).toLocaleString("zh-CN")} 字`}</span>
+                                                </button>
+                                            </div>
+                                        );
+                                    })}
+                                </div>
                             </div>
                         </div>
-                        <p className="text-[10px] leading-relaxed text-muted-foreground">
-                            默认只选接下来 {DEFAULT_SELECTED_CHAPTERS} 章，可手动增减；已加入制作的章不可再选并标注所属集号。勾选的预留章按「每 {perEpisode} 章一集」建成新集追加在末尾，点「加入制作」时把 excluded 和每集章数一起写回剧目规划。原文直接读取剧目规划已加载的 sourceScript，不另发请求；超限时先处理原文，不会截断。
-                        </p>
-                    </>
-                )}
+                    </aside>
+                    <section className="scp-editor">
+                        {problem ? <div className="scp-notice" role="alert"><AlertTriangle className="size-4 shrink-0" />{problem}</div> : null}
+                        <div className="scp-preview thin-scrollbar" aria-label="原文预览">
+                            {previewChapter ? (
+                                <>
+                                    <h3>
+                                        {previewChapter.title}
+                                        <small>
+                                            {charsOf(previewChapter).toLocaleString("zh-CN")} 字
+                                            {noteOf(previewChapter) ? ` · ${noteOf(previewChapter)}` : reserved.has(previewChapter.index) ? " · 未加入制作" : ""}
+                                        </small>
+                                    </h3>
+                                    <p>{previewChapter.body.slice(0, PREVIEW_CHARS)}</p>
+                                </>
+                            ) : <p>没有原著章节</p>}
+                        </div>
+                    </section>
+                </div>
+                <footer className="scp-foot">
+                    <span className="scp-size">
+                        每集
+                        <InputNumber size="small" min={1} max={MAX_CHAPTERS_PER_EPISODE} precision={0} value={perEpisode}
+                            onChange={(value) => setPerEpisodeDraft(Math.max(1, Math.min(MAX_CHAPTERS_PER_EPISODE, Number(value) || 1)))} aria-label="每集章数" />章
+                    </span>
+                    <span className="scp-total">
+                        {reservedRows.length
+                            ? `未加入制作 ${reservedRows.length} 章 · 选中 ${chosenRows.length} 章将建成 ${groups.length} 集`
+                            : "原著章节已全部加入制作"}
+                    </span>
+                    <span className="flex-1" />
+                    <Button onClick={onClose}>取消</Button>
+                    <Button type="primary" disabled={creating || !chosenRows.length || Boolean(problem)} loading={creating} onClick={() => void handleOk()}>加入制作</Button>
+                </footer>
             </div>
         </Modal>
     );

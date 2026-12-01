@@ -20,7 +20,10 @@ type UserStatusActionsProps = {
     onOpenPlugins?: () => void;
 };
 
-export function UserStatusActions({ showConfig = true, variant = "default", onOpenShortcuts, onOpenPlugins }: UserStatusActionsProps) {
+export function UserStatusActions(props: UserStatusActionsProps) {
+    const { showConfig = true, onOpenShortcuts, onOpenPlugins } = props;
+    // 布尔快照：早退分支后 variant 会被 TS 收窄成 "default"，后续比较全是死码告警；用布尔避免收窄。
+    const isCanvas = props.variant === "canvas";
     const { i18n, t } = useTranslation();
     const { pathname, search } = useLocation();
     const [moreOpen, setMoreOpen] = useState(false);
@@ -30,7 +33,7 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const canvasTheme = canvasThemes[theme];
     const naturalIconClass = "ui-icon-button inline-flex shrink-0 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground";
-    const iconStyle: CSSProperties | undefined = variant === "canvas" ? { color: canvasTheme.node.text } : undefined;
+    const iconStyle: CSSProperties | undefined = isCanvas ? { color: canvasTheme.node.text } : undefined;
     const locale = i18n.resolvedLanguage as AppLocale;
     const nextLocale = locale === "zh-CN" ? "en-US" : "zh-CN";
     const languageLabel = t("topNav.switchLanguage", { language: t(nextLocale === "zh-CN" ? "locale.zhCN" : "locale.enUS") });
@@ -46,7 +49,7 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
     );
     const themeButton = <AnimatedThemeToggler theme={theme} onThemeChange={setTheme} className={naturalIconClass} style={iconStyle} aria-label={themeLabel} title={themeLabel} />;
 
-    if (variant === "canvas") {
+    if (isCanvas) {
         return (
             <div className="flex flex-col gap-1" data-canvas-shortcuts-ignore>
                 {onOpenPlugins || onOpenShortcuts ? <div className="flex items-center justify-end gap-1 px-1">
@@ -81,12 +84,12 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
                     <Keyboard className="size-4" />
                 </button>
             ) : null}
-            {showConfig && variant !== "canvas" ? (
+            {showConfig && !isCanvas ? (
                 <button type="button" className={naturalIconClass} style={iconStyle} onClick={() => openConfigDialog(false)} aria-label={t("workspaceNavigation.settings")} title={t("workspaceNavigation.settings")}>
                     <Settings2 className="size-4" />
                 </button>
             ) : null}
-            {variant !== "canvas" ? (
+            {!isCanvas ? (
                 <div className="hidden items-center gap-1 sm:inline-flex">
                     {languageButton}
                     {themeButton}
@@ -100,14 +103,14 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
                 title={t("workspaceNavigation.more")}
                 content={
                     <div className="w-56" data-canvas-shortcuts-ignore>
-                        <div className={`mb-2 flex items-center justify-between gap-3 border-b border-border pb-2 ${variant === "canvas" ? "" : "sm:hidden"}`}>
+                        <div className={`mb-2 flex items-center justify-between gap-3 border-b border-border pb-2 ${isCanvas ? "" : "sm:hidden"}`}>
                             <span className="text-xs text-muted-foreground">{t("workspaceNavigation.appearance")}</span>
                             <div className="flex items-center">
                                 {languageButton}
                                 {themeButton}
                             </div>
                         </div>
-                        {showConfig && variant === "canvas" ? (
+                        {showConfig && isCanvas ? (
                             <button type="button" className={popoverRowClass} onClick={() => openConfigDialog(false)}>
                                 <Settings2 className="size-4" />
                                 {t("workspaceNavigation.settings")}
@@ -127,7 +130,7 @@ export function UserStatusActions({ showConfig = true, variant = "default", onOp
                         </a>
                         <div className="mt-2 flex items-center justify-between border-t border-border px-2 pt-2">
                             <VersionReleaseModal className="rounded-md py-2 text-xs text-muted-foreground transition-colors hover:text-foreground" />
-                            <GitHubLink href={variant === "canvas" ? CANVAS_GITHUB_URL : undefined} className={naturalIconClass} />
+                            <GitHubLink href={isCanvas ? CANVAS_GITHUB_URL : undefined} className={naturalIconClass} />
                         </div>
                     </div>
                 }

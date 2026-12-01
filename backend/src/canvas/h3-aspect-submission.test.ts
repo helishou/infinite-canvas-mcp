@@ -66,3 +66,13 @@ test("9:16 + 1.8MP 段换算成竖屏 width/height", async (t) => {
     assert.equal(f.captured!.width, 1024);
     assert.equal(f.captured!.height, 1824);
 });
+
+test("标准 resolution 档位覆盖 Clip 保存尺寸，按 H3 对齐尺寸下发", async (t) => {
+    const f = fixture(t, "16:9", 0.4);
+    const task = f.runner.start({ projectId: "p", nodeId: "n", segmentId: "clip-a", params: { resolution: "1080p" } } as never, "aspect-standard-tier");
+    await settle(f, task.id);
+    assert.ok(f.captured);
+    assert.equal(f.captured!.width, 1920);
+    assert.equal(f.captured!.height, 1088);
+    assert.equal(f.captured!.size, "1920x1088");
+});

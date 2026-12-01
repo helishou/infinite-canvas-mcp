@@ -50,6 +50,8 @@ export type AuditSegment = {
 export type AuditUsage = {
     segments: AuditSegment[];
     unassignedShots: AuditShotRow[];
+    /** 已登记但没有镜头引用的资产（典型：建档并出图后拆镜未绑定的环境）。真值来自 asset_plan，不是占位。 */
+    unassignedAssets: AuditAssetRow[];
     warnings: string[];
     counts: Record<AuditKind, number>;
     assetCount: number;
@@ -72,9 +74,9 @@ export const auditRows = (v: unknown): Array<Record<string, unknown>> =>
     Array.isArray(v) ? v.filter((x): x is Record<string, unknown> => Boolean(x) && typeof x === "object" && !Array.isArray(x)) : [];
 export const auditStr = (v: unknown): string => (typeof v === "string" || typeof v === "number") ? String(v) : "";
 
+/** 影策段/镜头时长口径：整数秒 + 「秒」，不用 mm:ss。 */
 export function auditDuration(frames: number): string {
-    const total = Math.max(0, Math.round(frames / 24));
-    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
+    return `${Math.max(0, Math.round(frames / 24))}秒`;
 }
 
 export function auditKind(raw: string): AuditKind {
@@ -156,9 +158,34 @@ export function buildAuditUsage(
             .map((p) => auditStr(p.id || p.asset_id))
             .filter(Boolean);
     };
+    /** 场景实体绑定：新拆镜把实体 id 放在 sceneEnvironmentId，旧稿可能直接在 scene_id。
+     *  只认 asset_plan.entity_id 这个真映射，剧本场次占位名不会被当成场景资产。 */
+    const sceneUsage = (shot: Record<string, unknown>): string[] => [
+        auditStr(shot.sceneEnvironmentId), auditStr(shot.scene_id),
+    ].map(id => registryToAsset.get(id)).filter((id): id is string => Boolean(id));
+    /** 影策用 shot.subject_usages 的结构化引用；本地拆镜把角色写在 shot.characters、道具写在 prop_ids，
+     *  同样按 character_registry / asset_plan 的实体 id 解析，优先于画面文字匹配。 */
+    const characterToAsset = new Map<string, string>();
+    for (const ch of auditRows(src.character_registry)) {
+        const id = auditStr(ch.id);
+        const asset = id ? registryToAsset.get(id) : undefined;
+        if (asset) characterToAsset.set(id, asset);
+    }
+    const propIds = new Set([...planById].filter(([, p]) => auditKind(auditStr(p.kind)) === "prop").map(([id]) => id));
+    const idUsage = (shot: Record<string, unknown>): string[] => {
+        const out: string[] = [];
+        for (const raw of Array.isArray(shot.characters) ? shot.characters.map(auditStr) : []) {
+            const asset = characterToAsset.get(raw);
+            if (asset) out.push(asset);
+        }
+        for (const raw of [...(Array.isArray(shot.prop_ids) ? shot.prop_ids.map(auditStr) : []), ...(Array.isArray(shot.propAssetIds) ? shot.propAssetIds.map(auditStr) : [])]) {
+            if (propIds.has(raw)) out.push(raw);
+        }
+        return out;
+    };
     const shotAssetIds = (shot: Record<string, unknown>): string[] => {
-        const explicit = explicitUsage(shot);
-        return explicit.length ? explicit : textUsage(shot);
+        const explicit = [...explicitUsage(shot), ...sceneUsage(shot), ...idUsage(shot)];
+        return explicit.length ? [...new Set(explicit)] : textUsage(shot);
     };
 
     const assetName = (aid: string): string => {
@@ -170,8 +197,9 @@ export function buildAuditUsage(
         const p = planById.get(aid) || {};
         return auditKind(auditStr(p.kind || p.asset_type || p.role));
     };
+    /** 影策口径：优先展示本段请求实际携带的那张参考图（对应的造型），没有才回退资产主图。 */
     const storageOf = (aid: string, ref?: Record<string, unknown>): string =>
-        auditStr(((assets[aid] || {}) as Record<string, unknown>).storageKey) || auditStr(ref?.storageKey);
+        auditStr(ref?.storageKey) || auditStr(((assets[aid] || {}) as Record<string, unknown>).storageKey);
 
     /** 单机 issue 判定：资产在不在 → 有没有图 → 本次 h3 请求有没有带上它。 */
     const issueOf = (aid: string, refs: Array<Record<string, unknown>>): AuditIssue | undefined => {
@@ -252,8 +280,9 @@ export function buildAuditUsage(
         }));
 
         const first = segShots[0] || {};
-        const title = auditStr(seg.summary || seg.title)
-            || [sceneName.get(auditStr(first.scene_id)), auditStr(first.title)].filter(Boolean).join(" / ")
+        // 影策段标题取镜头所属的场景环境名（scene_registry），不是剧本场次占位名或镜头小标题。
+        const title = sceneName.get(auditStr(first.scene_id))
+            || [auditStr(seg.summary || seg.title), auditStr(first.title)].filter(Boolean).join(" / ")
             || segId;
         const frames = segShots.reduce((sum, s) => sum + (Number(s.duration_frames) || 0), 0);
         const row = {
@@ -297,7 +326,21 @@ export function buildAuditUsage(
         }
     }
 
+    // 已建档/出图但没有任何镜头引用的资产（尤其是环境）也要出现在分集核查里，
+    // 否则「环境 0」会掩盖已经登记好的资产。状态按真值判：有图未引用=未选为本段参考，无图=缺少参考图。
+    const unassignedAssets: AuditAssetRow[] = [];
+    for (const [aid] of planById) {
+        if (uniqueAssets.has(aid)) continue;
+        const issue = issueOf(aid, []);
+        const row: AuditAssetRow = {
+            assetId: aid, castId: aid, name: assetName(aid), kind: assetKind(aid),
+            storageKey: storageOf(aid), status: auditStatusOf(issue), issue, refLabel: "", shotCount: 0,
+        };
+        unassignedAssets.push(row);
+        uniqueAssets.set(aid, row);
+    }
+
     const counts: Record<AuditKind, number> = { character: 0, scene: 0, prop: 0, image: 0 };
     for (const asset of uniqueAssets.values()) counts[asset.kind] += 1;
-    return { segments, unassignedShots, warnings: [...new Set(warnings)], counts, assetCount: uniqueAssets.size };
+    return { segments, unassignedShots, unassignedAssets, warnings: [...new Set(warnings)], counts, assetCount: uniqueAssets.size };
 }

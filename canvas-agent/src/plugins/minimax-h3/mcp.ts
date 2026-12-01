@@ -4,9 +4,9 @@ import { H3_PARAM_KEYS } from "./runtime-params.js";
 import type { AgentCanvasNode, McpToolHandler, PluginMcpContext, PluginMcpModule, PluginMcpToolWire } from "../../server/plugin-mcp.js";
 import { H3_PLUGIN_VERSION } from "./version.js";
 import { normalizeH3GenerationSettings, normalizePlannedSegment, validateVideoPlan, type H3PlannedSegment } from "./video-plan.js";
-import { REFERENCE_ROLES, compileReferenceSubmission, inferReferenceMediaType, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation } from "../../canvas/reference-contract.js";
+import { REFERENCE_ROLES, compileReferenceSubmission, inferReferenceMediaType, inferReferenceRole, referenceBindingsOf, referenceCatalogOf, resolveCharacterGroupBindings, assertReferenceCompilation, type ReferenceBinding } from "../../canvas/reference-contract.js";
 import { validateH3CharacterGroups } from "../../canvas/character-reference-contract.js";
-import { buildCharacterGroupFromExistingNode } from "./character-groups.js";
+import { buildCharacterGroupFromExistingNode, buildLookReplacementRefs } from "./character-groups.js";
 import { mergeStoryboardInput, writeStoryboardPrompt } from "./storyboard-write.js";
 import { aspectRatioOf, buildStoryboardAsset, findStoryboardAsset, listStoryboardGroups, matchesAspectRatio, parseAspectRatio, readNodeImage, resolveStoryboardGroupSlots } from "./storyboard-slots.js";
 import { isReferenceNameEcho } from "./prompt-rules.js";
@@ -420,6 +420,16 @@ const TOOLS: PluginMcpToolWire[] = [
         },
     },
     { id: "h3_bind_existing_character_groups", version: "1.2.0", name: "绑定或移除 Clip 角色组", description: "从已有 character 节点构建当前 Clip 的角色组；也可按稳定 groupId 移除角色组及其角色参考绑定。characters 与 removeGroupIds 至少提供一项；不删除角色节点或画布连线。", inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string" }, characters: { type: "array", items: { type: "object", properties: { characterNodeId: { type: "string" }, subjectId: { type: "string", description: "提示词使用的稳定 subjectId；将同步写入角色组和全部角色参考绑定" }, selectedOutfitStorageKeys: { type: "array", items: { type: "string" } }, voiceEnabled: { type: "boolean" } }, required: ["characterNodeId", "selectedOutfitStorageKeys"] } }, removeGroupIds: { type: "array", items: { type: "string" }, description: "要从当前 Clip 移除的稳定角色组 ID；对应角色组参考绑定也会一起移除" } }, required: ["projectId", "nodeId", "segmentId"] } },
+    {
+        id: "h3_set_character_look", version: "1.0.0", name: "替换 Clip 角色造型",
+        description: "把一个角色的造型设为该角色节点 characterImages 中的指定一套，原位替换其现有参考图槽位（复用 <Picture N> 编号，提示词正文无需改动）。用于多造型角色按镜头指定嫁衣/真身等；直接改共享派生绑定的 storageKey 会被源覆盖，本工具把造型写入正式 h3CharacterGroups 字段并移除旧普通角色绑定，一次画布事务完成。storageKey 必须属于该 character 节点的服装目录。",
+        inputJsonSchema: { type: "object", properties: {
+            projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string" },
+            characterNodeId: { type: "string", description: "已有 character 节点；传共享节点 ID 时自动反查本集引用节点" },
+            storageKey: { type: "string", description: "要选用的造型图 storageKey，必须来自该 character 节点的 characterImages" },
+            subjectId: { type: "string", description: "提示词使用的稳定 subjectId，省略时沿用现有绑定" },
+        }, required: ["projectId", "nodeId", "segmentId", "characterNodeId", "storageKey"] },
+    },
     { id: "canvas_validate_generation", annotations: { readOnlyHint: true }, version: "1.1.0", name: "生成预检", description: "使用与 Backend 实际提交相同的编译器预检语义提示词、参考顺序、模式上限和缺失媒体。调用成功即代表预检已跑完；是否可生成看返回的 ready（true 可生成）与 blockingIssues 列表，不要把 ready:false 当作工具调用失败。", inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string" } }, required: ["projectId", "nodeId", "segmentId"] } },
 ];
 
@@ -978,6 +988,84 @@ export const pluginMcp: PluginMcpModule = {
                     removedGroupIds: [...removedGroupIds],
                     bindingCount: refreshedCompilation.references.filter((reference) => reference.groupId).length,
                     connectionCount: refreshedConnections.filter((connection) => requestedNodeIds.has(String(connection.fromNodeId || "")) && String(connection.toNodeId || "") === nodeId).length,
+                };
+            },
+            h3_set_character_look: async (input) => {
+                const projectId = String(input.projectId || "");
+                const nodeId = String(input.nodeId || "");
+                const segmentId = String(input.segmentId || "");
+                const requestedNodeId = String(input.characterNodeId || "");
+                const storageKey = String(input.storageKey || "");
+                if (!requestedNodeId || !storageKey) throw new Error("characterNodeId 与 storageKey 必填");
+                const { project, node } = await getProjectNode(context, projectId, nodeId, undefined, undefined, h3ContextDependencies(input, nodeId));
+                const projectNodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
+                if (!isH3Node(node)) throw new Error(`节点 ${nodeId} 不是 MiniMax H3 节点`);
+                const segment = segmentsOf(node).find((item) => String(item.id || "") === segmentId);
+                if (!segment) throw new Error(`找不到片段:${segmentId}`);
+                // 反查本集 character 节点（共享节点 ID 也映射到本集引用节点）
+                const localNode = projectNodes.find((item) => String(item.id || "") === requestedNodeId)
+                    || projectNodes.find((item) => {
+                        const meta = item.metadata && typeof item.metadata === "object" ? item.metadata as Record<string, unknown> : undefined;
+                        return [meta?.sharedAssetReference, meta?.sharedAssetOrigin].some((value) => {
+                            const ref = value && typeof value === "object" ? value as Record<string, unknown> : undefined;
+                            return Boolean(ref) && [ref!.sourceNodeId, ref!.nodeId].some((id) => String(id || "") === requestedNodeId);
+                        });
+                    });
+                if (!localNode || String(localNode.type || "") !== "character") throw new Error(`找不到 character 节点:${requestedNodeId}`);
+                const characterNodeId = String(localNode.id || requestedNodeId);
+                const previousBindings = referenceBindingsOf(segment).bindings;
+                // 定位该角色的普通派生参考槽位：共享绑定不保存 sourceNodeId，按稳定 assetId 反查。
+                // 本集 character 节点的 sharedAssetReference.assetId 即绑定的权威身份（含派生后缀时归一同比较）。
+                const localMeta = localNode.metadata && typeof localNode.metadata === "object" ? localNode.metadata as Record<string, unknown> : {};
+                const refMeta = [localMeta.sharedAssetReference, localMeta.sharedAssetOrigin].find((value) => value && typeof value === "object") as Record<string, unknown> | undefined;
+                const nodeAssetId = String(refMeta?.assetId || localMeta.characterAssetId || "");
+                const canonicalAssetId = (id: string) => id.replace(/-[0-9a-f]{8,}$/, "");
+                const slot = previousBindings.find((binding) => !binding.groupId
+                    && binding.role === "character_identity"
+                    && (binding.mediaType === "image" || !binding.mediaType)
+                    && nodeAssetId && canonicalAssetId(binding.assetId) === canonicalAssetId(nodeAssetId));
+                if (!slot) throw new Error(`片段 ${segmentId} 没有角色 ${characterNodeId}(asset=${nodeAssetId || '?'}) 的普通参考槽位可替换；若已是角色组造型请用 h3_bind_existing_character_groups 调整`);
+                const existingGroups = segment.h3CharacterGroups && typeof segment.h3CharacterGroups === "object" && !Array.isArray(segment.h3CharacterGroups) ? segment.h3CharacterGroups as Record<string, unknown> : {};
+                const existingGroup = Object.values(existingGroups).map((value) => value as Record<string, unknown>).find((group) => String(group.characterNodeId || "") === characterNodeId);
+                const subjectId = typeof input.subjectId === "string" && input.subjectId.trim()
+                    ? input.subjectId.trim()
+                    : String((slot as Record<string, unknown>).subjectId || existingGroup?.subjectId || characterNodeId);
+                const built = buildCharacterGroupFromExistingNode(localNode, { selectedOutfitStorageKeys: [storageKey], subjectId, existingGroup });
+                const lookRefs = buildLookReplacementRefs(built, slot as ReferenceBinding);
+                const nextGroups: Record<string, unknown> = { ...existingGroups, [built.group.id]: built.group };
+                // 原位替换普通槽位（保持数组顺序与 <Picture N> 编号对齐），声线绑定追加到末尾
+                const slotId = String((slot as Record<string, unknown>).id || "");
+                const audioRefs = lookRefs.filter((ref) => ref.mediaType === "audio");
+                const nextBindings = previousBindings.map((binding) => String((binding as Record<string, unknown>).id || "") === slotId ? lookRefs[0] : binding)
+                    .concat(audioRefs);
+                // 造型 binding 原位替换普通槽位（复用其 id/label），编译后占用同一 <Picture N>。
+                // 提示词正文的 <Subject N> in <Picture N> 保持原样即语义正确，不改 prompt。
+                const candidate = { ...segment, h3CharacterGroups: nextGroups, referenceBindings: nextBindings };
+                const compilation = compileReferenceSubmission(project, candidate);
+                assertReferenceCompilation(compilation);
+                const expectedFields = { h3CharacterGroups: segment.h3CharacterGroups, referenceBindings: segment.referenceBindings };
+                const operations: Record<string, unknown>[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { h3CharacterGroups: nextGroups, referenceBindings: nextBindings }, expectedFields }];
+                const connections = Array.isArray(project.connections) ? project.connections as Array<Record<string, unknown>> : [];
+                if (!connections.some((connection) => String(connection.fromNodeId || "") === characterNodeId && String(connection.toNodeId || "") === nodeId)) {
+                    operations.push({ type: "connect_nodes", fromNodeId: characterNodeId, toNodeId: nodeId, role: "reference", order: connections.filter((connection) => String(connection.toNodeId || "") === nodeId).length });
+                }
+                const result = await context.backend.applyCanvasOperations(projectId, operations, Number(project.revision || 0));
+                const refreshedProject = result.project;
+                const refreshedNode = refreshedProject && (Array.isArray(refreshedProject.nodes) ? refreshedProject.nodes : []).find((item) => String((item as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined;
+                const refreshedSegment = refreshedNode && segmentsOf(refreshedNode).find((item) => String(item.id || "") === segmentId);
+                if (!refreshedProject || !refreshedSegment) throw new Error(`造型写入后读取失败:${segmentId}`);
+                const refreshedCompilation = compileReferenceSubmission(refreshedProject, refreshedSegment);
+                assertReferenceCompilation(refreshedCompilation);
+                const lookBinding = refreshedCompilation.references.find((reference) => String((reference as Record<string, unknown>).groupId || "") === built.group.id);
+                return {
+                    ok: true,
+                    projectId, nodeId, segmentId,
+                    revision: result.revision,
+                    characterNodeId,
+                    groupId: built.group.id,
+                    look: { storageKey, label: lookBinding?.label || "", picture: lookBinding?.token || (String((slot as Record<string, unknown>).label || "").startsWith("<Picture") ? String((slot as Record<string, unknown>).label) : "") },
+                    reusedPicture: String((slot as Record<string, unknown>).label || "").startsWith("<Picture") ? String((slot as Record<string, unknown>).label) : null,
+                    bindingCount: refreshedCompilation.references.length,
                 };
             },
             h3_prepare_clip: async (input) => {

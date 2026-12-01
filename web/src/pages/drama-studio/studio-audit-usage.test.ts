@@ -71,6 +71,59 @@ test("buildAuditUsage：not-sent / not-selected 与未关联镜头来自真实�
     assert.equal(usage.counts.image, 1);
 });
 
+test("影策口径：资产卡显示本段请求携带的造型图，而不是资产主图", () => {
+    const usage = buildAuditUsage({
+        asset_plan: [{ id: "AST-CHAR", kind: "character", asset_name: "崇良" }],
+        shots: [{ id: "S1", visual: "崇良出现", duration_frames: 48 }],
+        segments: [{ id: "SEG1", shot_ids: ["S1"] }],
+    }, { "AST-CHAR": { storageKey: "image:main" } }, [
+        { kind: "h3", targetId: "SEG1", references: [{ assetId: "AST-CHAR", storageKey: "image:look-2", sent: true }] },
+    ]);
+    assert.equal(usage.segments[0].assets[0].storageKey, "image:look-2");
+});
+
+test("影策口径：段时长用整数秒、段标题取场景环境名、资产按 shot 实体 id 解析", () => {
+    const usage = buildAuditUsage({
+        scene_registry: [{ id: "ENV_1", name: "七绝山道" }],
+        character_registry: [{ id: "CHAR_1", name: "崇良" }],
+        asset_plan: [
+            { id: "AST_CHAR", entity_id: "CHAR_1", kind: "character", asset_name: "崇良" },
+            { id: "AST_SCENE", entity_id: "ENV_1", kind: "scene", asset_name: "七绝山道" },
+            { id: "AST_PROP", kind: "prop", asset_name: "铁鞭" },
+        ],
+        shots: [{ id: "S1", scene_id: "ENV_1", characters: ["CHAR_1"], prop_ids: ["AST_PROP"], visual: "无资产名", duration_frames: 240 }],
+        segments: [{ id: "SEG1", summary: "剧本场次级标题", title: "镜头小标题", shot_ids: ["S1"] }],
+    }, { AST_CHAR: { storageKey: "image:c" }, AST_SCENE: { storageKey: "image:s" }, AST_PROP: { storageKey: "image:p" } }, []);
+    assert.equal(usage.segments[0].title, "七绝山道", "段标题取场景环境名，不用剧本场次/镜头标题");
+    assert.equal(usage.segments[0].durationLabel, "10秒", "影策时长是整数秒 + 秒");
+    assert.deepEqual(usage.segments[0].assets.map(a => a.assetId).sort(), ["AST_CHAR", "AST_PROP", "AST_SCENE"]);
+    assert.deepEqual(usage.counts, { character: 1, scene: 1, prop: 1, image: 0 });
+});
+
+test("buildAuditUsage：已登记但镜头未引用的环境仍出现在分集核查里", () => {
+    const usage = buildAuditUsage({
+        asset_plan: [{ id: "AST-SCENE", entity_id: "entity-scene-1", kind: "scene", asset_name: "官道" }],
+        shots: [{ id: "S1", scene_id: "第一章占位", visual: "山道上行走", duration_frames: 48 }],
+        segments: [{ id: "SEG1", shot_ids: ["S1"] }],
+    }, { "AST-SCENE": { storageKey: "image:scene" } }, []);
+    assert.equal(usage.counts.scene, 1, "环境资产不能因为拆分没绑定就显示为 0");
+    assert.equal(usage.unassignedAssets.length, 1);
+    assert.equal(usage.unassignedAssets[0].assetId, "AST-SCENE");
+    assert.equal(usage.unassignedAssets[0].kind, "scene");
+    assert.equal(usage.unassignedAssets[0].status, "未选为本段参考");
+    assert.equal(usage.assetCount, 1);
+});
+
+test("buildAuditUsage：镜头绑定场景实体时按 entity_id 命中环境资产，占位场景名不误命中", () => {
+    const usage = buildAuditUsage({
+        asset_plan: [{ id: "AST-SCENE", entity_id: "entity-scene-1", kind: "scene", asset_name: "官道" }],
+        shots: [{ id: "S1", sceneEnvironmentId: "entity-scene-1", scene_id: "第一章占位", visual: "山道", duration_frames: 48 }],
+        segments: [{ id: "SEG1", shot_ids: ["S1"] }],
+    }, { "AST-SCENE": { storageKey: "image:scene" } }, []);
+    assert.equal(usage.segments[0].assets[0].assetId, "AST-SCENE");
+    assert.equal(usage.unassignedAssets.length, 0);
+});
+
 test("buildAuditUsage：keyframe 归附加素材，无 source 时全部为空且无告警", () => {
     const usage = buildAuditUsage({ ...source, subject_registry: [{ id: "SUB-KF", pictureBindings: [{ assetId: "KF-1" }] }] }, assets, []);
     assert.equal(usage.segments[0].assets.some((a) => a.kind === "image"), false);

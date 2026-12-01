@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { App } from "antd";
+import { App, Modal } from "antd";
 import { BookMarked, FileText, Search, X } from "lucide-react";
 
 import { fetchMarketSkills, fetchSkillDetail, type MarketSkill } from "@/services/api/skill-market";
@@ -121,8 +121,10 @@ function SkillModal({ step, initial, onClose, onPick }: {
     const skill = skills.find((s) => s.name === selected);
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="dialog" aria-modal="true" aria-label={copy.title}>
-            <div className="flex h-[600px] w-full max-w-4xl flex-col overflow-hidden rounded-lg border border-border bg-card shadow-xl" data-studio-skill-modal>
+        // 影策没有技能库，但浮层行为走 antd Modal：Esc 关闭、焦点圈定、层级与其它弹窗一致。
+        <Modal open onCancel={onClose} footer={null} width={960} centered destroyOnClose
+            aria-label={copy.title} styles={{ body: { padding: 0 } }} data-studio-skill-dialog>
+            <div className="flex h-[560px] w-full flex-col overflow-hidden bg-card" data-studio-skill-modal>
                 <div className="border-b border-border px-4 py-3">
                     <div className="text-sm font-semibold">{copy.title}</div>
                     <div className="mt-0.5 text-[11px] text-muted-foreground">{copy.detail}</div>
@@ -173,6 +175,6 @@ function SkillModal({ step, initial, onClose, onPick }: {
                     </div>
                 </div>
             </div>
-        </div>
+        </Modal>
     );
 }

@@ -6,7 +6,18 @@ export function productionTarget(owner: ProductionPresentation["owner"]): Produc
     return owner.id;
 }
 
-export function productionPresentationPath(presentation: ProductionPresentation, mountedCanvas?: { id: string; path: string }) {
+const STUDIO_WORKSPACES = new Set(["story", "shots", "clips", "overview", "assets", "continuity", "production", "advanced"]);
+
+export function productionPresentationPath(presentation: ProductionPresentation, mountedCanvas?: { id: string; path: string }, options?: { view?: "director" | "studio" }) {
+    if (options?.view === "studio") {
+        if (presentation.owner.kind !== "episode") throw new Error("剧目制作台只支持分集对象");
+        const query = new URLSearchParams();
+        query.set("episodeId", presentation.owner.id);
+        if (STUDIO_WORKSPACES.has(presentation.workspace)) query.set("workspace", presentation.workspace);
+        if (presentation.targetKind && presentation.targetId) query.set("target", `${presentation.targetKind}:${presentation.targetId}`);
+        if (presentation.runId) query.set("runId", presentation.runId);
+        return `/drama-studio?${query.toString()}`;
+    }
     const canvasId = presentation.canvasId || (presentation.owner.kind === "canvas" ? presentation.owner.id : "");
     // An already mounted canvas receives a focus event; routing through /canvas
     // would tear down its production workbench before the entry redirect returns.

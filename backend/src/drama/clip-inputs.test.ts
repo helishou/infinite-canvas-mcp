@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapPromptPicturesByBinding, resolveChapterLookMedia } from "./clip-inputs.js";
+import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapPromptPicturesByBinding, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
 import { refsForSegment } from "../../../plugins/canvas/minimax-h3/src/services/h3-data.js";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
@@ -188,6 +188,41 @@ test("a Clip inserted mid-timeline inherits scene bindings, character groups, an
     assert.equal((derivedAdded as any).segment.taskMode, "t2v", "derived source mode overrides the sibling-inherited mode");
 });
 
+test("a new Clip inherits one scene image even when every sibling holds the same media", () => {
+    const siblings = [1, 2, 3].map(i => ({
+        ...projectedClip(`clip-a${i}`, `CLIP_A${i}`), taskMode: "ref2va",
+        referenceBindings: [
+            { id: `scene-binding-${i}`, role: "scene", usage: "reference", assetId: "scene", storageKey: "image:same-scene", mediaType: "image", enabled: true, order: 0 },
+            { id: `shot-binding-${i}`, role: "storyboard", usage: "first_last", storageKey: `image:frame-${i}`, mediaType: "image", enabled: true, order: 1 },
+        ],
+    }));
+    const inserted = structuredClone(twoSceneProduction);
+    inserted.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    const sameNodeLayout = layoutFor({ id: "CLIP_A", nodeId: "H3-A", sceneId: "SC-A" }, { id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" });
+    const added = clipInputOperations(project(h3Node("H3-A", "SC-A", siblings)), inserted, sameNodeLayout, {}, new Set(["CLIP_B"])).operations
+        .find(operation => operation.type === "add_h3_segment" && operation.nodeId === "H3-A") as any;
+    assert.ok(added);
+    assert.deepEqual(added.segment.referenceBindings.map((binding: any) => binding.id), ["scene-binding-1"],
+        "the same scene image owned by many sibling Clips occupies one Picture slot");
+    assert.equal(added.segment.referenceBindings[0].order, 0);
+});
+
+test("a pending T2V Clip inherits no image references from sibling rows", () => {
+    const sibling = {
+        ...projectedClip("clip-a", "CLIP_A"), taskMode: "ref2va",
+        referenceBindings: [{ id: "scene-binding", role: "scene", usage: "reference", assetId: "scene", storageKey: "image:room", mediaType: "image", enabled: true, order: 0 }],
+    };
+    const inserted = structuredClone(twoSceneProduction);
+    inserted.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    inserted.director.source.segments[1].mode = "T2VA";
+    const sameNodeLayout = layoutFor({ id: "CLIP_A", nodeId: "H3-A", sceneId: "SC-A" }, { id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" });
+    const added = clipInputOperations(project(h3Node("H3-A", "SC-A", [sibling])), inserted, sameNodeLayout, {}, new Set(["CLIP_B"])).operations
+        .find(operation => operation.type === "add_h3_segment" && operation.nodeId === "H3-A") as any;
+    assert.ok(added);
+    assert.equal(added.segment.taskMode, "t2v");
+    assert.deepEqual(added.segment.referenceBindings, [], "T2V ignores references, so none may be inherited");
+});
+
 test("a formal character group inherited from a sibling is scoped by the new Clip's Shot subjects", () => {
     const sibling = {
         ...projectedClip("clip-a", "CLIP_A"), taskMode: "ref2va",
@@ -328,6 +363,65 @@ test("regenerated character-group identity does not freeze an obsolete Clip as m
     assert.deepEqual(deletes(clipInputOperations(clip(), onlyClipA, layout, {}, new Set()).operations), ["clip-stale"]);
     assert.deepEqual(deletes(clipInputOperations(clip({ title: "人工改过的标题" }), onlyClipA, layout, {}, new Set()).operations), [], "a real edit must keep the Clip");
     assert.deepEqual(deletes(clipInputOperations(clip({ h3CharacterGroups: { "character-group-asset-1": { ...characterGroup("outfit-binding-regenerated")["character-group-asset-1"], outfitEnabled: false } } }), onlyClipA, layout, {}, new Set()).operations), [], "disabling outfits is an authored edit");
+});
+
+test("编译砍掉后源稿直投：无编译回执时从 source.segments 投影 prompt/参考图/尾帧开关", () => {
+    // 源稿段带可执行提示词与参考绑定，incoming boundary 开启尾帧；无 H3 编译产物。
+    const data = structuredClone(twoSceneProduction);
+    data.director.source.segments[0] = {
+        id: "CLIP_A", mode: "Ref2VA", prompt: "<Picture 1> 场景图", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "scene-1", role: "scene", mediaType: "image", storageKey: "image:scene", enabled: true, order: 0 }],
+    };
+    data.director.boundaries = [{ from: "CLIP_PREV", to: "CLIP_A", tailFrame: true, motionContext: false, videoContinuation: false, reason: "test" }];
+    // 画布上还没有 CLIP_A 行，materializeTargets 强制新建。
+    const current = project(h3Node("H3-A", "SC-A", []));
+    const result = clipInputOperations(current, data, layout, {}, new Set(["CLIP_A"]));
+    const added = kinds(result.operations, "add_h3_segment").find(op => op.segment?.productionClipProjection?.targetId === "CLIP_A");
+    assert.ok(added, "无编译回执也应产出画布段，而非 blocked");
+    assert.equal(added.segment.prompt, "<Picture 1> 场景图", "提示词从源稿直投");
+    assert.equal(added.segment.referenceBindings[0].storageKey, "image:scene", "参考图从源稿直投");
+    assert.equal(added.segment.tailFrameContinuation, true, "尾帧开关从 incoming boundary 直投");
+    assert.equal(result.referenceSync.find(s => s.targetId === "CLIP_A")?.status, "ready");
+});
+
+test("重拆镜后新段即使源稿不存绑定，也按镜头结构化引用现算真实参考图", () => {
+    const data = structuredClone(twoSceneProduction);
+    const shots = (data.director.source.shots || []) as Array<Record<string, any>>;
+    const first = shots[0];
+    data.director.source.asset_plan = [
+        { id: "AC-SCENE", kind: "scene", entity_id: "SC-1", asset_name: "场景" },
+        { id: "AC-CHAR", kind: "character", entity_id: "CH-1", asset_name: "角色" },
+    ];
+    data.director.source.character_registry = [{ id: "CH-1", name: "角色" }];
+    first.scene_id = "SC-1";
+    first.characters = [{ id: "CH-1" }];
+    data.director.source.segments[0] = { id: "CLIP_A", shot_ids: [String(first.id)], mode: "ref2va", referenceBindings: [] };
+    data.director.assets = {
+        "AC-SCENE": { storageKey: "image:scene-key", status: "generated" },
+        "AC-CHAR": { storageKey: "image:char-key", status: "generated" },
+    };
+    const segment = sourceDirectSegment(project(h3Node("H3-A", "SC-A", [])), data as any,
+        { id: "CLIP_A", nodeId: "H3-A", shotIds: [String(first.id)] } as any, "clip-new", undefined, {}, true);
+    assert.ok(segment, "应产出段");
+    const keys = (segment!.referenceBindings || []).map((binding: any) => binding.storageKey).sort();
+    assert.deepEqual(keys, ["image:char-key", "image:scene-key"], "场景与角色都进段，不再只剩一张或零张");
+    assert.equal(segment!.prompt, "", "仍不伪造提示词");
+});
+
+test("源稿为空时不覆盖画布段：保护未经改编的剧集（ep3 安全）", () => {
+    // source.segments 的 CLIP_A 段 prompt/bindings 全空；编译产物也空。
+    const data = structuredClone(twoSceneProduction);
+    data.director.source.segments[0] = { id: "CLIP_A", mode: "Ref2VA", prompt: "", referenceBindings: [] };
+    data.director.boundaries = [];
+    // 画布上保留一条字段齐全的旧段（模拟 ep3 编译时代数据）。
+    const rich = { ...projectedClip("clip-a", "CLIP_A"), prompt: "compiled prompt", tailFrameContinuation: true,
+        referenceBindings: [{ id: "rb-old", storageKey: "image:old" }] };
+    const current = project(h3Node("H3-A", "SC-A", [rich]));
+    const result = clipInputOperations(current, data, layout, {}, new Set(["CLIP_A"]));
+    assert.equal(result.referenceSync.find(s => s.targetId === "CLIP_A")?.status, "blocked", "源稿空应保持 blocked");
+    const overwrites = kinds(result.operations, "update_h3_segment").filter(op =>
+        Object.hasOwn(op.patch || {}, "prompt") || Object.hasOwn(op.patch || {}, "tailFrameContinuation") || Object.hasOwn(op.patch || {}, "referenceBindings"));
+    assert.equal(overwrites.length, 0, "不得用空壳覆盖画布段的 prompt/尾帧/参考图现状");
 });
 
 test("a Clip row carried by a node copied from another episode still binds and re-claims its owner", () => {

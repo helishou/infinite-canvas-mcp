@@ -55,13 +55,16 @@ type Fixture = {
         opsBatches: Array<Array<Record<string, any>>>;
         promoteCalls: string[];
         generationPrompts: string[];
+        chapterRequests: number;
         failOps: boolean;
+        failCanvasEnsure: boolean;
+        canvasEnsureCalls: number;
         production: any;
     };
     close: () => Promise<void>;
 };
 
-async function fixture(options?: { emptyChapters?: boolean }): Promise<Fixture> {
+async function fixture(options?: { emptyChapters?: boolean; failChapters?: boolean; flakyChapters?: number; badStoryboard?: boolean; extraEpisodes?: string[]; emptyCharacterRegistry?: boolean; siblingProduction?: any }): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-rescript-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -70,8 +73,8 @@ async function fixture(options?: { emptyChapters?: boolean }): Promise<Fixture> 
     const store = new PipelineStore(file);
 
     const state: Fixture["state"] = {
-        proposalBodies: [], episodePatches: [], opsBatches: [], promoteCalls: [], generationPrompts: [],
-        failOps: false,
+        proposalBodies: [], episodePatches: [], opsBatches: [], promoteCalls: [], generationPrompts: [], chapterRequests: 0,
+        failOps: false, failCanvasEnsure: false, canvasEnsureCalls: 0,
         production: {
             revision: 3,
             draft: {
@@ -98,6 +101,12 @@ async function fixture(options?: { emptyChapters?: boolean }): Promise<Fixture> 
             },
         },
     };
+    if (options?.emptyCharacterRegistry) {
+        state.production.draft.director.source.character_registry = [];
+        state.production.draft.director.source.asset_plan = [
+            { id: "PROP-DAO", kind: "prop", asset_name: "长刀" },
+        ];
+    }
 
     const server = http.createServer((req, res) => {
         const chunks: Buffer[] = [];
@@ -112,12 +121,19 @@ async function fixture(options?: { emptyChapters?: boolean }): Promise<Fixture> 
                 return send({ ok: true, episode: { id: EP, dramaId: DRAMA, title: "第1集" }, canvas: { id: "canvas-rescript", nodes: [] } });
             }
             if (req.method === "GET" && url === `/drama/${DRAMA}/stage`) return send({ ok: true, states: {} });
-            if (req.method === "GET" && url === `/drama/projects/${DRAMA}/episodes`) return send({ ok: true, episodes: [{ id: EP, episodeNumber: 1 }] });
+            if (req.method === "GET" && url === `/drama/projects/${DRAMA}/episodes`) return send({ ok: true, episodes: [
+                { id: EP, episodeNumber: 1 },
+                ...(options?.extraEpisodes || []).map((id, index) => ({ id, episodeNumber: index + 2 })),
+            ] });
             if (req.method === "POST" && url === `/drama/episodes/${EP}/script-proposal`) {
                 state.proposalBodies.push(JSON.parse(body || "{}"));
                 return send({ ok: true, text: "【场景：山神庙】\n新稿分场正文：刀客推门、少年抬头、雨停月出。", synopsis: "新稿梗概" });
             }
             if (req.method === "GET" && url === `/drama/episodes/${EP}/chapters`) {
+                state.chapterRequests++;
+                if (options?.failChapters || (options?.flakyChapters && state.chapterRequests <= options.flakyChapters)) {
+                    return send({ ok: false, error: "BACKEND_RELOADING" }, 503);
+                }
                 if (options?.emptyChapters) return send({ ok: true, chapters: [] });
                 return send({ ok: true, chapters: [{ body: "刀客推门而入。少年抬起头。雨停月出。" }] });
             }
@@ -130,6 +146,9 @@ async function fixture(options?: { emptyChapters?: boolean }): Promise<Fixture> 
                 return send({ ok: true, episode: { id: EP } });
             }
             if (req.method === "GET" && url === `/drama/episodes/${EP}/production`) return send({ ok: true, production: state.production });
+            if (req.method === "GET" && url.endsWith("/production") && options?.siblingProduction) {
+                return send({ ok: true, production: options.siblingProduction });
+            }
             if (req.method === "POST" && url === `/drama/episodes/${EP}/production/ops`) {
                 const parsed = JSON.parse(body || "{}");
                 const ops = (parsed.ops || []) as Array<Record<string, any>>;
@@ -166,8 +185,15 @@ async function fixture(options?: { emptyChapters?: boolean }): Promise<Fixture> 
                 const parsed = JSON.parse(body || "{}");
                 state.promoteCalls.push(`prepare:${(parsed.targets || []).join(",")}`); return send({ ok: true });
             }
+            if (req.method === "POST" && url === `/drama/episodes/${EP}/canvas/ensure`) {
+                state.canvasEnsureCalls++;
+                state.promoteCalls.push("canvas-ensure");
+                if (state.failCanvasEnsure) return send({ ok: false, error: "画布准备失败" }, 409);
+                return send({ ok: true, projectId: "canvas-rescript" });
+            }
             if (req.method === "POST" && url === `/drama/episodes/${EP}/production/sync-clips`) {
-                state.promoteCalls.push("sync"); return send({ ok: true });
+                const parsed = JSON.parse(body || "{}");
+                state.promoteCalls.push(parsed.allowBlocked ? "sync:allowBlocked" : "sync"); return send({ ok: true });
             }
             if (req.method === "POST" && url === "/canvas/generation") {
                 const parsed = JSON.parse(body || "{}");
@@ -175,7 +201,10 @@ async function fixture(options?: { emptyChapters?: boolean }): Promise<Fixture> 
                 return send({ ok: true, taskId: "task-storyboard-1" });
             }
             if (req.method === "GET" && url === "/tasks/task-storyboard-1") {
-                return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content: NEW_DEMAND }] } } });
+                const content = options?.badStoryboard
+                    ? "场1｜外景｜夜｜没有 JSON 回包，只有分场正文段落。"
+                    : NEW_DEMAND;
+                return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content }] } } });
             }
             return send({ ok: false, error: `unexpected ${req.method} ${url}` }, 404);
         });
@@ -218,20 +247,44 @@ test("已有镜头时分集仍重拆：清旧镜 + 新 shots/segments 数量与�
         assert.equal(batch[0].type, "set_director_production");
         assert.deepEqual(batch[0].director.source.shots, []);
         assert.deepEqual(batch[0].director.source.segments, []);
+        // 影策 episodeRewind 等价：本集显式 generation 标记，禁止旧绑定复活，前端从 video 退回 script。
+        const rewind = (batch[0].director.workflow as Record<string, unknown> | undefined)?.pipelineRewind as Record<string, unknown> | undefined;
+        assert.equal(rewind?.episodeId, EP);
+        assert.ok(String(rewind?.generation || "").length > 0, "每次重新分镜带新 generation");
         assert.equal(batch[1].type, "replace_director_scene_storyboard");
         const newShots = batch[1].shots as Array<Record<string, unknown>>;
         assert.equal(newShots.length, 3);
         assert.ok(newShots.every((shot) => String(shot.id) !== OLD_SHOT), "旧镜 ID 不再复用");
         assert.ok(newShots.some((shot) => String(shot.visual).includes("新稿镜头甲")), "新镜内容来自新稿");
         assert.notEqual((batch[1].segments as Array<Record<string, unknown>>)[0].id, OLD_SEG, "新 Clip ID，段数可与旧的不同");
-        // 5) 画布同步链真跑到底：sync-clips 用新段 ID。
+        // 5) 新制作台不走编译门禁：发布 + 带 allowBlocked 的 sync-clips 直接同步段结构。
+        assert.equal(f.state.canvasEnsureCalls, 1, "改编拆镜在 sync-clips 前先确保画布已建并绑定");
+        assert.equal(f.state.promoteCalls[0], "canvas-ensure", "画布准备必须早于 publish/sync-clips");
         assert.ok(f.state.promoteCalls.includes("publish"));
-        assert.ok(f.state.promoteCalls.includes("compile"));
-        assert.ok(f.state.promoteCalls.includes("apply"));
-        assert.ok(f.state.promoteCalls.includes("sync"));
-        const prepare = f.state.promoteCalls.find((c) => c.startsWith("prepare:")) || "";
-        const newSegIds = (batch[1].segments as Array<Record<string, unknown>>).map((seg) => String(seg.id));
-        assert.ok(newSegIds.every((id) => prepare.includes(id)), "准备节点用的是重拆后的新 Clip");
+        assert.ok(f.state.promoteCalls.includes("sync:allowBlocked"));
+        assert.ok(!f.state.promoteCalls.includes("compile"), "不再调用编译");
+        assert.ok(!f.state.promoteCalls.includes("apply"), "不再应用编译产物");
+    } finally { await f.close(); }
+});
+
+test("画布准备失败时不进入发布/同步：不会在缺画布的情况下调用 sync-clips", async () => {
+    const f = await fixture();
+    try {
+        f.state.failCanvasEnsure = true;
+        await assert.rejects(() => (f.p as any).runScript(EP, DRAMA, {}), /画布准备失败/);
+        assert.equal(f.state.canvasEnsureCalls, 1);
+        assert.equal(f.state.promoteCalls.length, 1, "只调用画布准备，publish/sync 都不应执行");
+        assert.ok(!f.state.promoteCalls.includes("sync:allowBlocked"));
+    } finally { await f.close(); }
+});
+
+test("拆镜模型回包不是结构化 JSON 时拒绝写稿，绝不把场次当镜头写进正式制作稿", async () => {
+    const f = await fixture({ badStoryboard: true });
+    try {
+        await assert.rejects(() => (f.p as any).runScript(EP, DRAMA, {}), /STORYBOARD_DEMAND_INVALID|CHAPTER_DEMAND_JSON/);
+        assert.equal(f.state.opsBatches.length, 0, "解析失败不能写入任何 director ops");
+        assert.equal(f.state.production.draft.director.source.shots[0].id, OLD_SHOT, "旧镜头保持不变，不被节拍占位覆盖");
+        assert.ok(!f.state.promoteCalls.some(call => call.startsWith("sync")), "不进入发布/同步链");
     } finally { await f.close(); }
 });
 
@@ -267,10 +320,25 @@ test("rescript 幂等重置本集全部作业，script payload 保留 instructio
         assert.equal(payload.model, "plan-model-x");
         assert.equal(String(scriptJob.error || ""), "", "旧错误被清掉");
         assert.equal(Number(scriptJob.attempt), 0, "attempt 归零");
+        assert.deepEqual(JSON.parse(scriptJob.attempts_json || "[]"), [], "旧尝试记录（含修复前的报错）一并清空，不再刷成当前错误");
         assert.equal(String(f.store.get(DRAMA)?.status), "running", "改编强制流水线 running");
         const second = await (f.p as any).rescript(EP, { instruction: "写作技能要点" });
         assert.equal(second.resetJobs, 5);
         assert.equal(f.store.listJobs(DRAMA).filter((j) => j.episode_id === EP).length, 5, "幂等：第二次仍是 5 条");
+    } finally { await f.close(); }
+});
+
+test("单集重新改编不给同剧目其它集补作业（plan 按集过滤）", async () => {
+    const other = "ep-other-rescript";
+    const f = await fixture({ extraEpisodes: [other] });
+    try {
+        for (const stage of ["script", "assets", "prompts", "video", "render"]) {
+            f.store.enqueue({ id: `${DRAMA}:${EP}:${stage}`, dramaId: DRAMA, episodeId: EP, kind: stage as any, stage, dedupeKey: `${DRAMA}:${EP}:${stage}`, payload: { episodeId: EP } });
+        }
+        await (f.p as any).rescript(EP, { instruction: "只改本集" });
+        const otherJobs = f.store.listJobs(DRAMA).filter((j) => j.episode_id === other);
+        assert.deepEqual(otherJobs, [], "没有给其它集入队 script/assets/... 作业");
+        assert.equal(f.store.listJobs(DRAMA).filter((j) => j.episode_id === EP).length, 5, "本集作业照常重建");
     } finally { await f.close(); }
 });
 
@@ -316,6 +384,99 @@ test("无本集章节映射时拆镜不注入整份 sourceScript（避免跨集�
     } finally { await f.close(); }
 });
 
+test("拆镜登记 subject 并写 shot.subject_usages（按集核查结构化资产口径）", async () => {
+    const f = await fixture();
+    try {
+        await (f.p as any).runScript(EP, DRAMA, {});
+        const clear = f.state.opsBatches[0]?.[0];
+        assert.equal(clear?.type, "set_director_production");
+        const subjects = (clear?.director?.source?.subject_registry || []) as Array<{ id: string }>;
+        assert.ok(subjects.some(s => s.id === "CHAR-DAOKE"), "角色登记为 subject");
+        assert.ok(subjects.every(s => Array.isArray((s as any).pictureBindings)), "subject 带 pictureBindings 数组");
+        const withUsage = f.state.opsBatches[0]
+            .filter(op => op.type === "replace_director_scene_storyboard")
+            .flatMap(op => op.shots as Array<Record<string, unknown>>)
+            .filter(shot => Array.isArray(shot.subject_usages) && shot.subject_usages.length > 0);
+        assert.ok(withUsage.length > 0, "镜头带结构化 subject_usages");
+        assert.ok(withUsage.some(shot => (shot.subject_usages as Array<{ subjectId: string }>).some(u => u.subjectId === "CHAR-DAOKE")));
+    } finally { await f.close(); }
+});
+
+test("章节读取短暂 503 会重试并注入原文，不让拆镜退化成梗概", async () => {
+    const f = await fixture({ flakyChapters: 2 });
+    try {
+        await (f.p as any).runScript(EP, DRAMA, {});
+        assert.equal(f.state.chapterRequests, 3, "读失败两次后第三次成功");
+        assert.ok(f.state.generationPrompts.join("\n").includes("刀客推门而入"), "章节正文必须进入拆镜提示词");
+    } finally { await f.close(); }
+});
+
+test("章节读取持续失败时拒绝写稿，不用分场梗概生成低质分镜", async () => {
+    const f = await fixture({ failChapters: true });
+    try {
+        await assert.rejects(() => (f.p as any).runScript(EP, DRAMA, {}), /EPISODE_CHAPTERS_UNAVAILABLE/);
+        assert.equal(f.state.opsBatches.length, 0, "读不到原文时不能落任何写稿批次");
+    } finally { await f.close(); }
+});
+
+test("造型绑定指向本集实体节点，并在镜头 usage 里选中对应造型", async () => {
+    const { registerStoryboardSubjects } = await import("./pipeline.js");
+    const ops = [{
+        type: "replace_director_scene_storyboard", sceneId: "SC1",
+        shots: [{ id: "SH1", scene_id: "ENV1", characters: ["CHAR1"], duration_frames: 96 }],
+        segments: [{ id: "SEG1", shot_ids: ["SH1"] }], shotInputs: { SH1: { keyframePolicy: "none", assetIds: [] } },
+    }];
+    const subjects = registerStoryboardSubjects(
+        {
+            character_registry: [{ id: "CHAR1", name: "甲" }],
+            scene_registry: [{ id: "ENV1", name: "场景" }],
+            asset_plan: [
+                { id: "AST_CHAR", entity_id: "CHAR1", kind: "character", asset_name: "甲" },
+                { id: "AST_SCENE", entity_id: "ENV1", kind: "scene", asset_name: "场景" },
+            ],
+        },
+        ops as any, "ep1", "canvas1",
+        { AST_CHAR: { nodeId: "node-char" }, AST_SCENE: { nodeId: "node-scene" } },
+    );
+    const char = subjects.find(s => s.id === "CHAR1")!;
+    assert.equal(char.pictureBindings[0].assetId, "AST_CHAR");
+    assert.deepEqual(char.pictureBindings[0].sourceNode, { projectId: "canvas1", nodeId: "node-char" });
+    assert.deepEqual(char.pictureBindings[0].provides, ["identity"]);
+    const scene = subjects.find(s => s.id === "ENV1")!;
+    assert.deepEqual(scene.pictureBindings[0].provides, ["environment"]);
+    const usage = (ops[0].shots as Array<Record<string, any>>)[0].subject_usages as Array<Record<string, any>>;
+    assert.deepEqual(usage.find(u => u.subjectId === "CHAR1")?.pictureBindingIds, [char.pictureBindings[0].id]);
+    assert.deepEqual(usage.find(u => u.subjectId === "ENV1")?.referencePurpose, ["environment"]);
+    const { resolveSubjectPictureBindingIds } = await import("@basketikun/canvas-agent/drama/production-contract");
+    const resolved = resolveSubjectPictureBindingIds(char, usage.find(u => u.subjectId === "CHAR1"));
+    assert.deepEqual(resolved.bindingIds, [char.pictureBindings[0].id], "编译会选中本镜对应的造型绑定");
+    assert.deepEqual(resolved.issues, []);
+});
+
+test("subject_usages 通过真实 directorSourceV2Diagnostics 校验", async () => {
+    const { directorSourceV2Diagnostics } = await import("@basketikun/canvas-agent/drama/production-contract");
+    const source = {
+        version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
+        subject_registry: [
+            { id: "CHAR-A", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "CHAR-A" },
+              pictureBindings: [{ id: "pb-CHAR-A", assetId: "AST_CHAR", sourceNode: { projectId: "canvas", nodeId: "node-char" }, selection: { mode: "node_selection" }, provides: ["identity"], retain: [], exclude: [], applicableState: {}, defaultFor: ["identity"] }] },
+            { id: "ENV-A", kind: "scene", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "scene", id: "ENV-A" },
+              pictureBindings: [{ id: "pb-ENV-A", assetId: "AST_SCENE", sourceNode: { projectId: "canvas", nodeId: "node-scene" }, selection: { mode: "node_selection" }, provides: ["environment"], retain: [], exclude: [], applicableState: {}, defaultFor: ["environment"] }] },
+        ],
+        character_registry: [{ id: "CHAR-A", name: "甲" }], scene_registry: [{ id: "ENV-A", name: "场景" }],
+        script_scenes: [{ id: "SC1", scene_id: "ENV-A", text: "正文" }],
+        asset_plan: [], asset_cards: [], utterances: [],
+        shots: [{ id: "SH1", scene_id: "ENV-A", source_scene_id: "SC1", timeline_id: "main", story_order: 0, duration_frames: 96,
+            subject_usages: [
+                { subjectId: "CHAR-A", presentation: "visible", referencePurpose: ["identity"], pictureBindingIds: ["pb-CHAR-A"] },
+                { subjectId: "ENV-A", presentation: "state_context", referencePurpose: ["environment"], pictureBindingIds: ["pb-ENV-A"] },
+            ] }],
+        segments: [{ id: "SEG1", shot_ids: ["SH1"], mode: "auto" }],
+        ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] },
+    };
+    assert.deepEqual(directorSourceV2Diagnostics(source), [], "subject 与 usage 必须被真实契约接受");
+});
+
 test("真实 scene-storyboard 校验：不清空会撞 Clip 集合约束，清空后不同 Clip 数可整批写回", () => {
     const example = productionOperationContract("set_director_production").operations[0].example;
     assert.equal(example.type, "set_director_production");
@@ -349,4 +510,60 @@ test("真实 scene-storyboard 校验：不清空会撞 Clip 集合约束，清�
     replaceDirectorSceneStoryboard(cleared, replacement as any);
     assert.deepEqual((cleared.source.shots as any[]).map(s => s.id), ["NEW-1", "NEW-2", "NEW-3"]);
     assert.deepEqual((cleared.source.segments as any[]).map(s => s.id), ["NEW-SEG-A", "NEW-SEG-B"]);
+});
+
+test("段提示词作业已失败时，重写提示词的扇出会复活它而不是永久跳过", async () => {
+    const f = await fixture();
+    try {
+        (f.state.production.draft.director.source as any).segments = [
+            { id: "SEG-A", shot_ids: ["SH-A"], mode: "ref2va" },
+            { id: "SEG-B", shot_ids: ["SH-B"], mode: "ref2va" },
+        ];
+        const keyA = `${DRAMA}:${EP}:segment_prompt:0`;
+        f.store.enqueue({ id: keyA, dramaId: DRAMA, episodeId: EP, kind: "segment_prompt", stage: "segment_prompt", priority: 0, dedupeKey: keyA,
+            label: "段1", payload: { episodeId: EP, episodeNumber: 1, segmentIndex: 0, segmentId: "SEG-A" } });
+        // 模拟历史失败（重试耗尽后停在 failed）。
+        f.store.db.prepare("UPDATE drama_pipeline_jobs SET status='failed', error='TASK_FAILED: fixture' WHERE id=?").run(keyA);
+
+        await (f.p as any).fanoutSegmentJobs(EP, DRAMA, { id: `${DRAMA}:${EP}:prompts`, payload_json: JSON.stringify({ episodeId: EP, episodeNumber: 1 }) } as any, "segment_prompt");
+
+        const revived = f.store.job(keyA)!;
+        assert.equal(revived.status, "queued", "失败过的段作业要被重新排队");
+        assert.equal(revived.error, null);
+        const fresh = f.store.job(`${DRAMA}:${EP}:segment_prompt:1`)!;
+        assert.equal(fresh.status, "queued", "缺失的段作业照常新建");
+    } finally {
+        await f.close();
+    }
+});
+
+test("本集角色 registry 为空时，runScript 先从兄弟集真实登记补齐再拆镜", async () => {
+    const siblingSource = {
+        asset_plan: [
+            { id: "asset-character-daoke", kind: "character", entity_id: "CHAR-DAOKE", asset_name: "刀客" },
+            { id: "asset-character-shaonian", kind: "character", entity_id: "CHAR-SHAONIAN", asset_name: "少年" },
+        ],
+        character_registry: [
+            { id: "CHAR-DAOKE", name: "刀客" },
+            { id: "CHAR-SHAONIAN", name: "少年" },
+        ],
+        scene_registry: [{ id: ENV, name: "山神庙" }],
+    };
+    const f = await fixture({
+        emptyCharacterRegistry: true,
+        extraEpisodes: ["ep-sibling"],
+        siblingProduction: { revision: 1, draft: { director: { source: siblingSource, assets: {}, artifacts: [], shotInputs: {} } } },
+    });
+    try {
+        await (f.p as any).runScript(EP, DRAMA, { instruction: "按新原文改编" });
+        const setDirector = f.state.opsBatches.flat().find(op => op.type === "set_director_production") as any;
+        assert.ok(setDirector, "应有整份源稿写回");
+        const ids = (setDirector.director.source.character_registry || []).map((row: any) => String(row.id));
+        assert.ok(ids.includes("CHAR-DAOKE") && ids.includes("CHAR-SHAONIAN"), `拆镜前需补齐兄弟集角色，实际 ${ids.join(",")}`);
+        const planIds = (setDirector.director.source.asset_plan || []).map((row: any) => String(row.id));
+        assert.ok(planIds.includes("asset-character-daoke"));
+        assert.ok(f.state.generationPrompts.some(prompt => prompt.includes("刀客")), "拆镜 prompt 应拿到补齐的角色引用");
+    } finally {
+        await f.close();
+    }
 });

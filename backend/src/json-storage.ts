@@ -11,14 +11,18 @@ export function compressStoredJsonText(json: string): Uint8Array {
     return Buffer.concat([BROTLI_ENVELOPE, compressed]);
 }
 
-export function encodeStoredJson(value: unknown): StoredJson {
-    const json = JSON.stringify(value);
+/** 已序列化好的文本无需再次 JSON.stringify：大批量画布操作每次写入可省一次全量序列化。 */
+export function encodeStoredJsonText(json: string): StoredJson {
     const bytes = Buffer.byteLength(json, "utf8");
     // Encoding choice only: small values avoid compression work and header overhead.
     if (bytes < 1024) return json;
     // Online writes use a single current-codec pass.
     const compressed = compressStoredJsonText(json);
     return compressed.byteLength < bytes ? compressed : json;
+}
+
+export function encodeStoredJson(value: unknown): StoredJson {
+    return encodeStoredJsonText(JSON.stringify(value));
 }
 
 export function storedJsonText(value: unknown): string {

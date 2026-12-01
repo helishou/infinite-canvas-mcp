@@ -124,21 +124,54 @@ export function cleanWrittenPrompt(text: string): string {
  * 素材稿：时间码 + 台词 + 参考图编号，是写作与时间码校验的唯一依据。
  * 台词逐字来自 shots，模型不得改写。
  */
+/**
+ * 影策 segment_prompt.go:203-225 的「空间锁定」：场景环境只在段头写一次，后续镜头只写变化。
+ * 这里对连续镜头里被整段复述的环境前缀去重——否则写作模型拿到 N 份同样的
+ * 「夜色笼罩…两侧黑林…」，会把环境重复 N 遍进最终提示词。
+ */
+function dropRepeatedEnvPrefix(text: string, seenPrefixes: string[]): string {
+    const value = text.trim();
+    if (!value) return "";
+    for (const prefix of seenPrefixes) {
+        if (prefix && value.startsWith(prefix)) {
+            const rest = value.slice(prefix.length).replace(/^[，,；;。\s]+/, "").trim();
+            // 去掉前缀后仍有实质内容才用差异，否则保留原文（避免只剩标点/空串）。
+            if (rest.length >= 8) return `（同上场景）${rest}`;
+        }
+    }
+    return value;
+}
+
 export function buildSegmentDraft(shots: SegmentWriterShot[], noReferenceBindings = false): string {
     // 一句台词一行：台词：speaker：“text”。多句来自 dialogues；单条 dialogue/speaker 路径保留兼容。
     const dialogueLine = (text: string, speaker: string) =>
         `台词：${speaker ? `${speaker}：` : ""}“${text}”`;
+    // 段内环境前缀记忆：首镜的完整环境句记为前缀，后续同前缀镜头只保留差异。
+    const seenEnvPrefixes: string[] = [];
     return shots.map((s) => {
         const refs = noReferenceBindings ? [] : (s.references || []).filter((n) => Number.isFinite(n) && n > 0).map((n) => `参考图${n}`);
         const head = `${secText(s.startSec)}–${secText(s.endSec)}秒`;
+        // 环境去重只作用于画面/动作/起幅三类（它们最容易被模型整段复述）；镜内运动/原文依据保留原文。
+        const visual = dropRepeatedEnvPrefix(String(s.visual || ""), seenEnvPrefixes);
+        const action = dropRepeatedEnvPrefix(String(s.action || ""), seenEnvPrefixes);
+        const imagePrompt = dropRepeatedEnvPrefix(String(s.imagePrompt || ""), seenEnvPrefixes);
+        // 首镜画面句作为环境基线：按中文标点（，。；）取前 2 个完整分句作为前缀，
+        // 避免硬切字数把词截断（如「…湿滑石阶反着一点冷月光」被切成「…着一点冷月光」）。
+        const baseline = String(s.visual || s.imagePrompt || "").trim();
+        if (seenEnvPrefixes.length === 0 && baseline.length >= 24) {
+            const clauses = baseline.split(/(?<=[，。；,;])/).filter(Boolean);
+            // 前 3 个分句通常覆盖完整环境（地点+光线+地面），第 4 句起才是本镜人物/动作。
+            const prefix = clauses.slice(0, 3).join("").trim();
+            if (prefix.length >= 12) seenEnvPrefixes.push(prefix);
+        }
         // 素材稿要把分镜的真实信息全交出去：只给「画面」一句时，写作模型只能复述这一句，
         // 起幅构图、镜内运动、原文依据全部丢失（ep1 的 32 字镜头就是这么来的）。
         // 字段顺序按写作模型的使用顺序：起幅 → 动作 → 镜内运动 → 原文依据。
         const parts = [
             s.camera && `运镜：${s.camera.trim()}`,
-            s.visual && `画面：${s.visual.trim()}`,
-            s.action && `动作：${s.action.trim()}`,
-            s.imagePrompt && `起幅：${s.imagePrompt.trim()}`,
+            visual && `画面：${visual}`,
+            action && `动作：${action}`,
+            imagePrompt && `起幅：${imagePrompt}`,
             s.videoPrompt && `镜内运动：${s.videoPrompt.trim()}`,
             s.sourceQuote && `原文依据：${s.sourceQuote.trim()}`,
         ].filter(Boolean) as string[];

@@ -126,7 +126,8 @@ test("runPrompts: performance/cameraDynamics/textSkills.prompt 注入 SegmentWri
                     name: "prompt-skill",
                     title: "爆款提示词写法",
                     path: ".agents/skills/prompt-skill/SKILL.md",
-                    content: "---\ndescription: 强化镜头节奏\n---\n# 方法\n每个镜头先写站位再写光线。",
+                    // prompt 槽走全文：长度超过旧的 1900 字摘要上限，尾部硬规则必须原样进入提示词。
+                    content: "---\ndescription: 强化镜头节奏\n---\n# 方法\n每个镜头先写站位再写光线。\n" + "镜头规则细节。".repeat(400) + "\n尾部硬规则：末镜必须收势。",
                 },
             },
         });
@@ -138,8 +139,8 @@ test("runPrompts: performance/cameraDynamics/textSkills.prompt 注入 SegmentWri
     assert.match(generationPrompt, /表演强烈张力，情绪大幅起伏/, "performance=10 → 第5档表演文字进入 style");
     assert.match(generationPrompt, /运镜强烈动感，跟拍环绕甩镜并用/, "cameraDynamics=9 → 第5档运镜文字进入 cameraMotion");
     assert.match(generationPrompt, /对白密集|节奏快/, "分镜规则软约束仍与档位文字共存，未被覆盖");
-    assert.match(generationPrompt, /写作方法参考「爆款提示词写法」/, "textSkills.prompt.skillName 注入");
     assert.match(generationPrompt, /每个镜头先写站位再写光线/, "textSkills.prompt.content 真进入提示词 prompt");
+    assert.ok(generationPrompt.includes("尾部硬规则：末镜必须收势。"), "prompt 槽传全文，超过 1900 字的尾部硬规则不被截断");
     assert.equal(generationParams, undefined, "本测试未设置 textThinking.prompt，不写 params");
 });
 

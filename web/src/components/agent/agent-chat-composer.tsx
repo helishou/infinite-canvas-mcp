@@ -78,7 +78,7 @@ export function AgentChatComposer({
     };
     return (
         <div className={`px-4 pb-3 pt-1.5 ${className || ""}`} onWheelCapture={(event) => event.stopPropagation()}>
-            <div className="rounded-[16px] border bg-muted/50 p-3 shadow-sm" style={{ borderColor: theme.node.stroke }}>
+            <div className="rounded-2xl border bg-muted/50 p-2.5 shadow-sm" style={{ borderColor: theme.node.stroke }}>
                 {attachments.length ? (
                     <div className="thin-scrollbar mb-2 flex gap-2 overflow-x-auto pb-1">
                         {attachments.map((item) => (

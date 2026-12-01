@@ -42,6 +42,40 @@ export function AgentPanel() {
     const homePage = pathname === "/" || ["/production", "/drama"].includes(pathname) && !new URLSearchParams(search).has("dramaId");
     const [welcomeDismissed, setWelcomeDismissed] = useState(false);
     const [creativeEntryOpen, setCreativeEntryOpen] = useState(false);
+    // 面板宽度可拖动调整并持久化，影策式左边缘把手；关闭按钮在标题栏右侧。
+    const PANEL_WIDTH_KEY = "agent-panel-width";
+    const [panelWidth, setPanelWidth] = useState<number>(() => {
+        try {
+            const value = Number(localStorage.getItem(PANEL_WIDTH_KEY));
+            return Number.isFinite(value) && value >= 360 && value <= 760 ? value : 460;
+        } catch { return 460; }
+    });
+    const panelResize = useRef<{ startX: number; startWidth: number } | null>(null);
+    const onPanelResizeDown = (event: React.PointerEvent<HTMLDivElement>) => {
+        event.currentTarget.setPointerCapture(event.pointerId);
+        panelResize.current = { startX: event.clientX, startWidth: panelWidth };
+    };
+    const onPanelResizeMove = (event: React.PointerEvent<HTMLDivElement>) => {
+        const drag = panelResize.current;
+        if (!drag) return;
+        const max = Math.max(360, window.innerWidth - 24);
+        const next = drag.startWidth + (event.clientX - drag.startX) * -1;
+        setPanelWidth(Math.min(Math.max(360, next), Math.min(760, max)));
+    };
+    const onPanelResizeEnd = (event: React.PointerEvent<HTMLDivElement>) => {
+        if (!panelResize.current) return;
+        panelResize.current = null;
+        try { localStorage.setItem(PANEL_WIDTH_KEY, String(panelWidth)); } catch { /* 存储不可用不影响本次宽度 */ }
+        try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* ignore */ }
+    };
+    const onPanelResizeKey = (event: React.KeyboardEvent<HTMLDivElement>) => {
+        const step = event.shiftKey ? 40 : 16;
+        const delta = event.key === "ArrowLeft" ? step : event.key === "ArrowRight" ? -step : 0;
+        if (!delta) return;
+        event.preventDefault();
+        const max = Math.max(360, window.innerWidth - 24);
+        setPanelWidth((current) => Math.min(Math.max(360, current + delta), Math.min(760, max)));
+    };
     const welcomeOpen = homePage && chatOpen && creativeEntryOpen;
 
     // 导演悬浮按钮可拖动：位置持久化到 localStorage，拖动阈值避免误触发点开对话。
@@ -156,7 +190,15 @@ export function AgentPanel() {
                 useProductionFollowStore.getState().resume();
             }} />
     </Tooltip>;
-    const headerControls = <>{reminderControl}{progressControl}</>;
+    const connected = useAgentStore(state => state.connected);
+    const connectError = useAgentStore(state => state.connectError);
+    const headerControls = <>
+        <span className="mr-1 inline-flex items-center gap-1.5 text-xs font-medium" title={connectError || (connected ? t("agent.status.connected") : t("agent.status.disconnected"))}>
+            <span className="size-1.5 rounded-full" style={{ background: connectError ? "#dc2626" : connected ? "#16a34a" : "#d97706" }} />
+            {t("productionCanvas.director")}
+        </span>
+        {reminderControl}{progressControl}
+    </>;
     const objectAgentSwitch = owner ? <div className="flex items-center gap-1" role="group" aria-label={t("productionCanvas.object")}>
         <Button type={panelTab === "object" ? "primary" : "text"} size="small" aria-pressed={panelTab === "object"} onClick={() => { useProductionWorkspaceStore.getState().setPanelTab("object"); useAgentStore.getState().openPanel(); }}>{t("productionCanvas.object")}</Button>
         <Button type={panelTab === "director" ? "primary" : "text"} size="small" aria-pressed={panelTab === "director"} onClick={() => { useProductionWorkspaceStore.getState().setPanelTab("director"); useAgentStore.getState().openPanel(); }}>Agent</Button>
@@ -165,7 +207,7 @@ export function AgentPanel() {
         ? { left: launcherPos.left, top: launcherPos.top, right: "auto", bottom: "auto" }
         : {};
     const launcher = <div ref={launcherRef}
-        className={`fixed bottom-4 right-4 flex max-w-[calc(100vw-24px)] cursor-grab touch-none flex-col items-end gap-3 active:cursor-grabbing ${workbenchCanvasOverlay ? "z-[1000]" : "z-[80]"} sm:bottom-5`}
+        className={`fixed bottom-4 right-4 flex max-w-[calc(100vw-24px)] cursor-grab touch-none flex-col items-end gap-3 transition-opacity active:cursor-grabbing ${chatOpen ? "pointer-events-none opacity-0" : "opacity-100"} ${workbenchCanvasOverlay ? "z-[1000]" : "z-[80]"} sm:bottom-5`}
         style={launcherStyle}
         data-agent-launcher data-chat-open={chatOpen} data-canvas-shortcuts-ignore
         onPointerDown={onLauncherPointerDown} onPointerMove={onLauncherPointerMove}
@@ -178,13 +220,17 @@ export function AgentPanel() {
             <button type="button" className="grid size-7 shrink-0 place-items-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring" aria-label={t("productionCanvas.dismissWelcome")} onClick={() => setWelcomeDismissed(true)}><X className="size-3.5" /></button>
         </div>}
         <Badge count={reminders.count} size="small">
-            <Button type={chatOpen ? "default" : "primary"} shape="round" className="!h-10 !rounded-full !px-4 !text-sm !font-medium !shadow-lg" aria-label={t("productionCanvas.openChat")} aria-expanded={chatOpen} aria-controls="canvas-director-dialog" icon={busy ? <LoaderCircle className="size-4 animate-spin" /> : <MessageSquare className="size-4" />} onClick={() => { if (suppressClick.current) return; openChat(); }}>{t("productionCanvas.director")}</Button>
+            <Button type={chatOpen ? "default" : "primary"} shape="round" className="!h-10 !rounded-2xl !px-3.5 !text-[13px] !font-medium !shadow-md backdrop-blur" aria-label={t("productionCanvas.openChat")} aria-expanded={chatOpen} aria-controls="canvas-director-dialog" icon={busy ? <LoaderCircle className="size-4 animate-spin" /> : <MessageSquare className="size-4" />} onClick={() => { if (suppressClick.current) return; openChat(); }}>{t("productionCanvas.director")}</Button>
         </Badge>
     </div>;
     const chatDialog = <section id="canvas-director-dialog" role="dialog" aria-label={t("productionCanvas.chatDialog")} aria-hidden={!chatOpen} inert={!chatOpen}
         data-canvas-shortcuts-ignore data-canvas-no-zoom
-        className="fixed inset-y-0 right-0 z-[75] flex w-[min(760px,100vw)] flex-col overflow-hidden rounded-l-xl border border-border bg-card text-foreground shadow-xl transition-transform duration-300 ease-out motion-reduce:transition-none"
-        style={{ zIndex: workbenchCanvasOverlay ? 950 : undefined, transform: chatOpen ? "translateX(0)" : "translateX(100%)", pointerEvents: chatOpen ? "auto" : "none" }}>
+        className="fixed inset-y-3 right-3 z-[75] flex flex-col overflow-hidden rounded-2xl border border-border bg-card/95 text-foreground shadow-2xl backdrop-blur transition-transform duration-300 ease-out motion-reduce:transition-none sm:inset-y-4 sm:right-4"
+        style={{ width: panelWidth, maxWidth: "calc(100vw - 24px)", zIndex: workbenchCanvasOverlay ? 950 : undefined, transform: chatOpen ? "translateX(0)" : "translateX(calc(100% + 24px))", pointerEvents: chatOpen ? "auto" : "none" }}>
+        <div data-agent-panel-resize role="separator" tabIndex={0} aria-orientation="vertical" aria-label={t("agent.panel.resize")} title={t("agent.panel.resize")}
+            className="absolute bottom-3 left-0 top-3 z-20 w-2 cursor-ew-resize touch-none rounded-full transition-colors hover:bg-foreground/10 focus-visible:bg-foreground/10 focus-visible:outline-none"
+            onPointerDown={onPanelResizeDown} onPointerMove={onPanelResizeMove} onPointerUp={onPanelResizeEnd} onPointerCancel={onPanelResizeEnd} onKeyDown={onPanelResizeKey}
+            onKeyUp={() => { try { localStorage.setItem(PANEL_WIDTH_KEY, String(panelWidth)); } catch { /* ignore */ } }} />
         {owner && <div className="shrink-0 border-b border-border px-3 py-2">{objectAgentSwitch}</div>}
         {canvasPage && owner && (current || recoveryPending) && <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-4 py-2.5" data-director-production-controls>
             <button type="button" className="min-w-0 flex-1 truncate rounded-md px-1.5 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-muted hover:text-foreground" onClick={() => {

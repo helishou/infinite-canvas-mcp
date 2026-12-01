@@ -1242,7 +1242,11 @@ function AssetCard({ asset, selected, onSelect, onOpen, onEdit, onCopy, onDownlo
     const { t } = useTranslation();
     const missingSource = asset.metadata?.sharedAssetMissing === true;
     const cover = useResolvedCoverUrl(asset);
-    const summary = missingSource ? t("assets.sharedAssetMissing") : assetSummary(asset);
+    // 影策 asset-rich-cover.tsx:68-72 的角色摘要：角色定位/描述 + 形象状态 + 声音绑定；
+    // 本地无 visualStatus 字段，按「是否有真实形象图」派生，不写死已就绪。
+    const summary = missingSource ? t("assets.sharedAssetMissing") : asset.kind === "character"
+        ? `${assetSummary(asset)} · ${t(asset.data.images.length ? "assets.character.visualReady" : "assets.character.visualPending")} · ${asset.data.voiceName ? t("assets.character.voiceBound", { name: asset.data.voiceName }) : t("assets.character.voiceUnbound")}`
+        : assetSummary(asset);
     return (
         <Card
             hoverable
@@ -1251,10 +1255,19 @@ function AssetCard({ asset, selected, onSelect, onOpen, onEdit, onCopy, onDownlo
             cover={
                 <div className="relative">
                     <button type="button" className="block w-full overflow-hidden text-left focus-visible:outline-primary" onClick={onOpen}>
-                        {cover ? (
+                        {asset.kind === "character" && cover ? (
+                            // 影策 asset-rich-cover.tsx:37-65：同图模糊铺底 + object-contain 立绘 + 声音胶囊，立绘不裁切。
+                            <div className="relative aspect-[4/3] w-full overflow-hidden">
+                                <img src={cover} alt="" aria-hidden className="absolute inset-0 size-full scale-125 object-cover opacity-45 blur-2xl" loading="lazy" />
+                                <img src={cover} alt={asset.title} className="relative size-full object-contain p-2" loading="lazy" />
+                                {asset.data.voiceName ? (
+                                    <span className="absolute bottom-2 right-2 max-w-[70%] truncate rounded-full bg-black/55 px-2 py-0.5 text-[11px] text-white/85 backdrop-blur">{asset.data.voiceName}</span>
+                                ) : null}
+                            </div>
+                        ) : cover ? (
                             <img src={cover} alt={asset.title} className="aspect-[4/3] w-full object-cover" loading="lazy" />
                         ) : (
-                            <div className="ui-body flex aspect-[4/3] items-center justify-center bg-muted/60 p-5 text-center text-muted-foreground"><span className="line-clamp-5">{asset.kind === "text" ? asset.data.content : t("assets.noCover")}</span></div>
+                            <div className="ui-body flex aspect-[4/3] items-center justify-center bg-muted/60 p-5 text-center text-muted-foreground"><span className="line-clamp-5">{asset.kind === "text" ? asset.data.content : asset.kind === "character" ? (Array.from(asset.title.trim())[0] || t("assets.noCover")) : t("assets.noCover")}</span></div>
                         )}
                     </button>
                     <label className="absolute right-1 top-1 flex size-9 cursor-pointer items-center justify-center max-sm:size-11">
@@ -1364,6 +1377,10 @@ function AssetDrawer({ asset, onClose, onCopy, onDownload, onDownloadCharacter }
                             </div>
                         ) : asset.kind === "character" ? (
                             <div className="mt-2 space-y-3">
+                                 <div className="flex flex-wrap items-center gap-2" data-asset-character-status>
+                                     <Tag color={asset.data.images.length ? "green" : "default"}>{t(asset.data.images.length ? "assets.character.visualReady" : "assets.character.visualPending")}</Tag>
+                                     <Tag>{asset.data.voiceName ? t("assets.character.voiceBound", { name: asset.data.voiceName }) : t("assets.character.voiceUnbound")}</Tag>
+                                 </div>
                                  {asset.data.description ? (
                                      <Typography.Paragraph className="!mb-0 whitespace-pre-wrap">{asset.data.description}</Typography.Paragraph>
                                  ) : null}

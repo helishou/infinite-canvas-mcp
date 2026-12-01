@@ -101,7 +101,7 @@ type Props = {
     onNavigate: (workspace: DirectorWorkspace, target?: { kind: string; id: string }) => void;
 };
 
-type TranslationProgressDetail = H3PromptBatchProgress & { phase: "preparing" | "translating" | "writing" | "complete" | "failed"; targetIds: string[]; writingIds: string[]; writtenIds: string[] };
+type TranslationProgressDetail = Omit<H3PromptBatchProgress, "phase"> & { phase: "preparing" | "translating" | "writing" | "complete" | "failed"; targetIds: string[]; writingIds: string[]; writtenIds: string[] };
 
 function compileDiagnosticTaskContext(diagnostics: ProductionCompilationDiagnostic[]) {
     type Group = { severity: string; code: string; path: string; message: string; blocksCompilation?: boolean; blockingActions: string[]; count: number; targetIds: Set<string>; shotIds: Set<string> };
@@ -974,7 +974,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                     </div>
                     {translationProgress && <span className="shrink-0 font-mono text-lg font-semibold tabular-nums">{translationPercent}%</span>}
                 </div>
-                {translationProgress && <Progress percent={translationPercent} showInfo={false} status={translationProgress.phase === "failed" ? "exception" : translationProgress.phase === "complete" ? "success" : "active"} strokeColor={translationProgress.phase === "failed" ? "#ef4444" : undefined} />}
+                {translationProgress && <Progress percent={translationPercent} showInfo={false} status={translationProgress.phase === "failed" ? "exception" : translationProgress.completed >= translationProgress.total && translationProgress.total > 0 ? "success" : "active"} strokeColor={translationProgress.phase === "failed" ? "#ef4444" : undefined} />}
                 {translationProgress && <div className="flex flex-wrap gap-2 text-xs">
                     <span className="rounded-full border border-border px-2.5 py-1">{t("director.atomic.translationMetricCompleted", { count: translationProgress.completed })}</span>
                     {translationInFlightCount > 0 && <span className="rounded-full border border-blue-500/30 bg-blue-500/5 px-2.5 py-1 text-blue-700 dark:text-blue-300">{t("director.atomic.translationMetricActive", { count: translationInFlightCount })}</span>}

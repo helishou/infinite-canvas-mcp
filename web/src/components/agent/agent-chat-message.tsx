@@ -111,6 +111,47 @@ export type AgentChatMessageItem = {
     streamId?: string;
 };
 
+/** 连续工具调用合成一条可展开活动行；影策式默认折叠，流式中的目标仍单独显示。 */
+export function AgentToolRunGroup({ items, theme }: { items: Array<{ id: string; title?: string; text?: string; detail?: unknown; streamId?: string }>; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
+    const done = items.filter((item) => {
+        const status = String((item.detail as { status?: unknown } | undefined)?.status || "").toLowerCase();
+        return ["completed", "succeeded", "success"].includes(status);
+    }).length;
+    const running = items.some((item) => Boolean(item.streamId) || ["running", "pending", "inprogress", "in_progress"].includes(String((item.detail as { status?: unknown } | undefined)?.status || "").toLowerCase()));
+    return (
+        <details open={running} className="group min-w-0 rounded-xl border px-3 py-2 text-left" style={{ borderColor: theme.node.stroke, color: theme.node.text }}>
+            <summary className="flex min-w-0 cursor-pointer list-none items-center gap-2 text-sm leading-5">
+                <Wrench aria-hidden className="size-4 shrink-0" style={{ color: theme.node.muted }} />
+                <span className="min-w-0 flex-1 truncate font-medium">{items[0]?.title}</span>
+                <span className="shrink-0 text-[11px] tabular-nums" style={{ color: theme.node.muted }}>{done}/{items.length}</span>
+                <ChevronDown className="size-3.5 shrink-0 opacity-60 transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="mt-2 space-y-1.5 border-t pt-2" style={{ borderColor: theme.node.stroke }}>
+                {items.map((item) => <AgentToolCard key={item.id} title={item.title || ""} text={item.text || ""} detail={item.detail} theme={theme} />)}
+            </div>
+        </details>
+    );
+}
+
+/** 连续的运行时错误合成一条可展开活动行，避免 ACP 断开时刷出一屏红条。 */
+export function AgentErrorGroup({ items, theme }: { items: Array<{ id: string; title?: string; text?: string }>; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
+    const { t } = useTranslation();
+    const first = items[0];
+    return (
+        <details className="group min-w-0 rounded-xl border px-3 py-2 text-left" style={{ borderColor: "rgba(220,38,38,.28)", background: "rgba(220,38,38,.025)", color: theme.node.text }}>
+            <summary className="flex min-w-0 cursor-pointer list-none items-center gap-2 text-sm leading-5">
+                <CircleAlert aria-hidden className="size-4 shrink-0 text-red-600" />
+                <span className="min-w-0 flex-1 truncate font-medium">{first.title || t("agent.message.failed")}</span>
+                <span className="shrink-0 rounded-full bg-red-500/10 px-1.5 text-[10px] tabular-nums text-red-600">{items.length}</span>
+                <ChevronDown className="size-3.5 shrink-0 opacity-60 transition-transform group-open:rotate-180" />
+            </summary>
+            <div className="mt-2 space-y-1.5 border-t pt-2 text-xs leading-5" style={{ borderColor: theme.node.stroke, color: theme.node.muted }}>
+                {items.map((item) => <p key={item.id} className="break-words"><span className="font-medium" style={{ color: theme.node.text }}>{item.title || t("agent.message.failed")}</span>{item.text ? ` · ${item.text}` : ""}</p>)}
+            </div>
+        </details>
+    );
+}
+
 export function AgentChatMessage({ item, theme, onRejectTool, onApproveTool }: { item: AgentChatMessageItem; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; onRejectTool?: (id: string) => void; onApproveTool?: (id: string) => void }) {
     const isUser = item.role === "user";
     const isSystem = item.role === "system";
@@ -295,8 +336,11 @@ export function AgentToolCard({ title, text, detail, theme }: { title: string; t
     const state = toolCardState(title, text, detail);
     const view = userDetail(detail);
     const characters = toolCharacters(detail);
-    const showText = title !== "读取画布" || text !== "已读取当前画布内容";
-    const className = "group min-w-0 rounded-xl border px-3 py-2.5 text-left";
+    // 影策式紧凑活动行：工具标题已含完整摘要时不再重复一遍正文。
+    const trimmedTitle = title.trim(), trimmedText = text.trim();
+    const duplicateText = trimmedText === trimmedTitle || trimmedText.startsWith(`${trimmedTitle} `) && trimmedText.length - trimmedTitle.length < 24;
+    const showText = !duplicateText && !(title === "读取画布" && text === "已读取当前画布内容");
+    const className = "group min-w-0 rounded-xl border px-3 py-2 text-left";
     const style = { borderColor: theme.node.stroke, background: "transparent", color: theme.node.text };
     const content = (
         <>

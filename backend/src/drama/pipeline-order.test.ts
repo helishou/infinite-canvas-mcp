@@ -37,7 +37,15 @@ test("plan：只入队到达阶段的作业，render 要等 video 成功才出�
     store.upsert({ dramaId: DRAMA, status: "running", reviewMode: "auto", mediaMode: "auto" });
 
     await pipeline.plan(DRAMA);
-    assert.deepEqual(store.listJobs(DRAMA).map((job) => job.stage), ["script"], "初始只入队剧本作业");
+    assert.deepEqual(store.listJobs(DRAMA).map((job) => job.stage), ["bible"], "剧目级 bible 先于任何逐集作业");
+
+    // 影策顺序：bible → plan → 逐集 script；plan 未成功前不排 script。
+    store.succeed(store.job(`${DRAMA}::bible`)!.id, {});
+    await pipeline.plan(DRAMA);
+    assert.deepEqual(store.listJobs(DRAMA).map((job) => job.stage), ["bible", "plan"], "bible 成功后入队 plan，仍无 script");
+    store.succeed(store.job(`${DRAMA}::plan`)!.id, {});
+    await pipeline.plan(DRAMA);
+    assert.ok(store.job(`${DRAMA}:ep1:script`), "plan 成功后才入队剧本作业");
 
     for (const [stage, next] of [["script", "assets"], ["assets", "prompts"], ["prompts", "video"]] as const) {
         store.succeed(store.job(`${DRAMA}:ep1:${stage}`)!.id, {});

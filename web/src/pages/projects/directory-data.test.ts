@@ -38,6 +38,10 @@ test("one case-insensitive, whitespace-tolerant search matches canvas and drama 
     assert.equal(matchesProjectQuery("春日剧目", "春日"), true);
     assert.equal(matchesProjectQuery("Canvas", ""), true);
     assert.equal(matchesProjectQuery("Canvas", "Drama"), false);
+    // 旧缓存/缺 title 的项目不能让目录页渲染崩溃。
+    assert.equal(matchesProjectQuery(undefined, "anything"), false);
+    assert.equal(matchesProjectQuery(null, ""), true);
+    assert.equal(matchesProjectQuery(123, "123"), true);
 });
 
 test("the free directory excludes actual shared and episode bindings, not legacy drama folder membership", () => {

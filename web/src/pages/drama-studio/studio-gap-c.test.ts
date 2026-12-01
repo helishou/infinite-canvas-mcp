@@ -2,12 +2,14 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import "@/i18n";
 import {
+    PROMPT_WRITE_WAIT,
     boardData,
     isPromptOverModelLimit,
     modelPromptMaxChars,
     promptCharStats,
     referenceMissingLabel,
     referenceSourceLabel,
+    sceneDisplayName,
     segmentCardState,
     videoWaitLabel,
 } from "./studio-detail-panel.js";
@@ -134,6 +136,34 @@ test("draft segment.state 真值接进段卡片：状态细分与未附图原因
     assert.equal(legacy.state.label, "视频已生成");
     assert.equal(legacy.thumbnails[0].sent, undefined);
     assert.equal(referenceMissingLabel(legacy.thumbnails[0]), null);
+});
+
+test("前端段卡参考图缩略图以画布段真实绑定为准，不被旧编译快照覆盖", () => {
+    const production = {
+        draft: {
+            director: {
+                source: {
+                    shots: [{ id: "sh1", segment_id: "seg1", duration_frames: 24, title: "镜1" }],
+                    segments: [{ id: "seg1", shot_ids: ["sh1"], mode: "ref2va" }],
+                },
+                artifacts: [{
+                    kind: "h3", targetId: "seg1", prompt: "old", status: "stale", receipt: {},
+                    references: [{ label: "<Picture 1>", storageKey: "image:old-artifact" }],
+                }],
+            },
+        },
+    } as any;
+    const clip = [{
+        id: "c1", targetId: "seg1", nodeId: "node-1", title: "镜1", prompt: "new",
+        referenceBindings: [
+            { id: "b1", label: "<Picture 1>", assetId: "AC-SCENE", storageKey: "image:new-scene", role: "scene" },
+            { id: "b2", label: "<Picture 2>", assetId: "AC-CHAR", storageKey: "image:new-char", role: "character" },
+        ],
+    }] as any;
+    const card = boardData(production, clip).cards[0];
+    assert.deepEqual(card.thumbnails.map((t: any) => t.storageKey), ["image:new-scene", "image:new-char"]);
+    assert.deepEqual(card.thumbnails.map((t: any) => t.label), ["图 1", "图 2"]);
+    assert.equal(card.thumbnails.some((t: any) => t.storageKey === "image:old-artifact"), false);
 });
 
 test("参考图来源只取 artifact.references 真字段", () => {
@@ -320,4 +350,94 @@ test("boardData 的 videoReprocessable 分流对 state.videoStatus 同样生效"
     const pending = structuredClone(base);
     pending.draft.director.source.segments[0].state = { videoStatus: "loading", request: { firstFramePending: true, operation: "generate", referencesSent: 2, referenceLimited: false } };
     assert.deepEqual(boardData(pending).cards[0].state, { tone: "blocked", label: "等待上一段" });
+});
+
+test("拆镜完成后无画布绑定时从 state.references 占位 chip，灰态不伪造 URL", () => {
+    const production = {
+        draft: {
+            director: {
+                source: {
+                    shots: [{ id: "sh1", segment_id: "seg1", duration_frames: 24 }],
+                    segments: [{
+                        id: "seg1", shot_ids: ["sh1"], mode: "auto",
+                        state: { references: [{ label: "<Picture 1>", sent: false, ordinal: 1, assetId: "ASSET_SCENE", missingReason: "参考图未生成" }] },
+                    }],
+                },
+                artifacts: [],
+            },
+        },
+    } as any;
+    const card = boardData(production).cards[0];
+    assert.equal(card.thumbnails.length, 1);
+    assert.equal(card.thumbnails[0].label, "图 1");
+    assert.equal(card.thumbnails[0].storageKey, "");
+    assert.equal(card.thumbnails[0].missingReason, "参考图未生成");
+    assert.equal(card.thumbnails[0].sent, false);
+});
+
+test("场名剥掉画布资产节点前缀，剧本场次名优先", () => {
+    assert.equal(sceneDisplayName("资产图-南漳城中告示处"), "南漳城中告示处");
+    assert.equal(sceneDisplayName("资产图：七绝山"), "七绝山");
+    assert.equal(sceneDisplayName("荒野古道"), "荒野古道");
+    const production = {
+        draft: {
+            director: {
+                source: {
+                    shots: [{ id: "sh1", segment_id: "seg1", duration_frames: 24, scene_id: "env-1", title: "撕黄榜" }],
+                    segments: [{ id: "seg1", shot_ids: ["sh1"], mode: "auto" }],
+                    scene_registry: [{ id: "env-1", name: "资产图-南漳城中告示处" }],
+                    script_scenes: [{ id: "SC1", scene_id: "env-1", scene_name: "南漳城门前" }],
+                },
+                artifacts: [],
+            },
+        },
+    } as any;
+    assert.equal(boardData(production).cards[0].title, "南漳城门前 / 撕黄榜");
+    delete production.draft.director.source.script_scenes;
+    assert.equal(boardData(production).cards[0].title, "南漳城中告示处 / 撕黄榜", "无剧本场次名时回退剥前缀后的环境名");
+});
+
+test("画布已有提示词时不被后端 none/stale 快照误报为待撰写", () => {
+    const production = {
+        draft: {
+            director: {
+                source: {
+                    shots: [{ id: "sh1", segment_id: "seg1", duration_frames: 24 }],
+                    segments: [{ id: "seg1", shot_ids: ["sh1"], mode: "auto", state: { promptStatus: "none" } }],
+                },
+                artifacts: [{ kind: "h3", targetId: "seg1", prompt: "旧快照", status: "ok", receipt: {} }],
+            },
+        },
+    } as any;
+    const clip = [{ id: "c1", targetId: "seg1", storageKey: "image:ref", status: "idle", prompt: "已写好的提示词" }] as any;
+    assert.equal(boardData(production, clip).cards[0].state.label, "待生成视频");
+    production.draft.director.source.segments[0].state.promptStatus = "stale";
+    assert.equal(boardData(production, clip).cards[0].state.label, "待生成视频", "stale 快照也不覆盖画布真值");
+    production.draft.director.source.segments[0].state.promptStatus = "running";
+    assert.equal(boardData(production, clip).cards[0].state.label, "撰写提示词中", "真在写仍显示进行中");
+    production.draft.director.source.segments[0].state.promptStatus = "failed";
+    assert.equal(boardData(production, clip).cards[0].state.label, "提示词撰写失败", "写失败仍保留失败态");
+});
+
+test("本地逐段撰写进度进段卡：排队/进行中实时显示，不占用其他段", () => {
+    const production = {
+        draft: {
+            director: {
+                source: {
+                    shots: [{ id: "sh1", segment_id: "seg1", duration_frames: 24 }],
+                    segments: [{ id: "seg1", shot_ids: ["sh1"], mode: "auto", state: { promptStatus: "stale" } }],
+                },
+                artifacts: [{ kind: "h3", targetId: "seg1", prompt: "p", status: "ok", receipt: {} }],
+            },
+        },
+    } as any;
+    // 未发起撰写：沿用服务端 state，「提示词已过期」不回归。
+    assert.equal(boardData(production).cards[0].state.label, "提示词已过期");
+    // 进行中：段卡 busy + 转圈文案，不是只把按钮置灰。
+    assert.deepEqual(boardData(production, [], {}, {}, { seg1: "running" }).cards[0].state, { tone: "busy", label: "撰写提示词中" });
+    // 排队：blocked + 真实原因短标签，完整原因留给 tooltip。
+    assert.deepEqual(boardData(production, [], {}, {}, { seg1: "queued" }).cards[0].state, {
+        tone: "blocked", label: "排队撰写中", detail: "排队撰写中：等待前一段提示词撰写完成",
+    });
+    assert.equal(videoWaitLabel(PROMPT_WRITE_WAIT), "排队撰写中");
 });

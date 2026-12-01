@@ -27,6 +27,9 @@ import { H3_PARAM_KEYS, resolveH3Runtime, normalizeH3Params, randomH3Seed, estim
 import { diagnoseH3Clips } from "./h3-diagnose.js";
 import type { CanvasOperation } from "./project-ops.js";
 import { mediaToolPath } from "../engine-contract/media-tools.js";
+import { archivedMediaDigest } from "./archived-media-digest.js";
+import { buildMediaCheckpoint, readCheckpoint, canAutoRecover, markAutoAttempt, nextRecoveryDelay } from "../drama/media-recovery.js";
+import { dramaVideoPixels, dramaVideoResolutionToH3 } from "@basketikun/canvas-agent/drama/video-resolution";
 
 type H3RunInput = {
     projectId: string;
@@ -125,6 +128,8 @@ export class CanvasH3Runner {
     private readonly currentChildren = new Map<string, string>();
     private readonly cancelled = new Set<string>();
     private readonly executing = new Set<string>();
+    /** 自动恢复调度去重：同一 task 在窗口内只挂一个定时器。 */
+    private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
     constructor(
         private readonly stores: Stores,
@@ -214,8 +219,7 @@ export class CanvasH3Runner {
                         const key = String(reference.storageKey || "");
                         if (!key) return { ...reference, sha256: null };
                         if (!hashedReferences.has(key)) {
-                            const media = this.stores.media.meta(key);
-                            const digest = media && fs.existsSync(media.filePath) ? createHash('sha256').update(fs.readFileSync(media.filePath)).digest('hex') : null;
+                            const digest = archivedMediaDigest(this.stores.media.meta(key));
                             hashedReferences.set(key, digest);
                             if (digest) inspectedReferenceDigests?.set(key, digest);
                         }
@@ -562,7 +566,7 @@ export class CanvasH3Runner {
             const node = nodes.find((item) => String(item.id || "") === plan.nodeId);
             const segments = Array.isArray(recordOf(node?.metadata).segments) ? recordOf(node!.metadata).segments as H3Segment[] : [];
             const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
-            if (!segment || !segment.result) return null;
+            if (!segment || !(segment.result || segment.resultStorageKey)) return null;
         }
         const noOpPlan: H3RunPlan = {
             version: 1,
@@ -664,8 +668,8 @@ export class CanvasH3Runner {
         const referenceDigests = Object.fromEntries(referenceKeys.flatMap(key => {
             const inspected = inspectedReferenceDigests?.get(key);
             if (inspected) return [[key, inspected]];
-            const media = this.stores.media.meta(key);
-            return media && fs.existsSync(media.filePath) ? [[key, createHash("sha256").update(fs.readFileSync(media.filePath)).digest("hex")]] : [];
+            const digest = archivedMediaDigest(this.stores.media.meta(key));
+            return digest ? [[key, digest]] : [];
         }));
         Object.assign(referenceDigests, recordOf((before as any).canvasReferenceDigests));
         return structuredClone({
@@ -725,8 +729,26 @@ export class CanvasH3Runner {
         const child = this.stores.tasks.get(childId);
         if (!child || !["failed", "cancelled"].includes(child.status)) return false;
         // 子任务已终态失败而父任务仍 running —— 执行循环已随进程重启消失，收敛它。
-        this.fail(task.id, child.error || "H3 子任务已失败，但父任务执行循环因后端重启丢失，启动时收敛");
+        this.fail(task.id, child.error || "H3 子任务已失败，但父任务执行循环因后端重启丢失，收敛僵尸父任务");
         return true;
+    }
+
+    /**
+     * 运行期僵尸父任务巡检。启动时的 reconcileOrphanedRunning 只跑一次：若子任务在
+     * 巡检之后才超时失败（如本进程重启时子任务还在跑，1 小时后 waitVideo 超时），
+     * 父任务与画布段会永远停在 running/loading。定时扫描补上这个窗口，只收敛
+     * 「父 running + 当前子任务已 failed/cancelled」的僵尸，不碰仍在执行的任务。
+     */
+    startOrphanSweep(intervalMs = 30_000): () => void {
+        const timer = setInterval(() => {
+            try {
+                for (const task of this.stores.tasks.list({ kind: "canvas-h3-run", limit: 200 })) {
+                    if (task.status === "running") this.reconcileOrphanedRunning(task);
+                }
+            } catch { /* 巡检失败不影响下一次 */ }
+        }, intervalMs);
+        timer.unref?.();
+        return () => clearInterval(timer);
     }
 
     /**
@@ -1133,7 +1155,9 @@ export class CanvasH3Runner {
             while (groupHead > 0 && motionContext(groupHead - 1)) groupHead--;
             continuationIndex = selected - groupHead;
         }
-        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !segments[index].result).map((segmentIndex) => {
+        // 成片身份以 resultStorageKey 为准（result 只是旧读路径的媒体 URL）；
+        // v4/v5 迁移后可能只剩 storageKey，不能因此把已成功的段再次提交。
+        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !(segments[index].result || segments[index].resultStorageKey)).map((segmentIndex) => {
             const segment = segments[segmentIndex];
             if (!segment.id) throw new Error(`H3 Clip ${segmentIndex + 1} 缺少身份标识`);
             const incoming = (segmentIndex === selected && resumesGroup) || (runSequence && segmentIndex > selected && motionContext(segmentIndex - 1));
@@ -1404,18 +1428,40 @@ export class CanvasH3Runner {
             }
         }
         let runtimeTaskMode = taskMode;
-        const anchorAlreadyCompiled = Boolean(segment.tailFrameAnchor?.storageKey);
-        if (previousPath && useTailFrame && !anchorAlreadyCompiled) {
-            const tail = await this.captureTailFrame(previousPath, `h3-tail-${parent.id}-${plan.segmentIndex}.png`);
-            if (previous?.id) this.patchSegment(input.projectId, plan.nodeId, String(previous.id), { tailFrameAnchor: { storageKey: tail.storageKey, capturedAt: Date.now() } });
-            const routed = routeTailFrameInput(taskMode, images, actualReferences, {
-                id: `runtime-tail-${plan.segmentId}`, name: `Clip ${plan.segmentIndex} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
-                runtime: true, sourceSegmentId: previous?.id, resolved: tail.filePath, url: this.stores.media.url(tail), storageKey: tail.storageKey,
-            });
-            images.splice(0, images.length, ...routed.images);
-            actualReferences = routed.actualReferences;
-            runtimeTaskMode = routed.taskMode;
-            prompt = appendTailFramePrompt(prompt, `Clip ${plan.segmentIndex}`, routed.tailImageOrdinal);
+        // 尾帧锚点写在「上一段」（previous），不是当前段：影策 TailFrameResourceID 口径——
+        // 视频就绪时尾帧已抽出并持久化，下一段直接消费；没有才现场从成片截帧（兼容存量画布）。
+        // CAS 保护：锚点必须绑定上一段「当前」视频（sourceStorageKey），视频换过则旧尾帧作废重抽，
+        // 对齐影策 WHERE video_resource_id=? AND tail_frame_resource_id='' 的迟到旧尾帧防护。
+        const anchor = previous?.tailFrameAnchor as { storageKey?: string; sourceStorageKey?: string } | undefined;
+        const anchorMatchesVideo = Boolean(anchor?.sourceStorageKey)
+            && String(anchor?.sourceStorageKey || "") === String(previous?.resultStorageKey || "");
+        const persistedTailKey = anchorMatchesVideo ? String(anchor?.storageKey || "") : "";
+        if (useTailFrame && (persistedTailKey || previousPath)) {
+            let tailStorageKey = persistedTailKey;
+            let tailUrl = persistedTailKey ? `/media/${encodeURIComponent(persistedTailKey)}` : "";
+            let tailResolved = "";
+            if (persistedTailKey) {
+                tailResolved = await this.resolveRef({ url: tailUrl, storageKey: persistedTailKey, name: `clip-${plan.segmentIndex - 1}-tail.png`, type: "image" });
+            } else {
+                // 存量兼容：上一段还没抽出尾帧，现场截帧并写回持久槽。
+                const tail = await this.captureTailFrame(previousPath, `h3-tail-${parent.id}-${plan.segmentIndex}.png`);
+                if (previous?.id) this.patchSegment(input.projectId, plan.nodeId, String(previous.id), {
+                    tailFrameAnchor: { storageKey: tail.storageKey, sourceStorageKey: String(previous.resultStorageKey || ""), capturedAt: Date.now() },
+                });
+                tailStorageKey = tail.storageKey;
+                tailUrl = this.stores.media.url(tail);
+                tailResolved = tail.filePath;
+            }
+            if (tailResolved) {
+                const routed = routeTailFrameInput(taskMode, images, actualReferences, {
+                    id: `runtime-tail-${plan.segmentId}`, name: `Clip ${plan.segmentIndex} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
+                    runtime: true, sourceSegmentId: previous?.id, resolved: tailResolved, url: tailUrl, storageKey: tailStorageKey,
+                });
+                images.splice(0, images.length, ...routed.images);
+                actualReferences = routed.actualReferences;
+                runtimeTaskMode = routed.taskMode;
+                prompt = appendTailFramePrompt(prompt, `Clip ${plan.segmentIndex}`, routed.tailImageOrdinal);
+            }
         }
         prompt = applyH3StyleTemplate(prompt, taskMode, styleTemplateId as string | null, styleTemplates);
         // Only explicitly bound video references enter model conditioning.
@@ -1425,21 +1471,36 @@ export class CanvasH3Runner {
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
         }
-        const selectedVideoDuration = Number(params.duration || segment.duration || 5);
+        // 段时长优先级：显式 params > segment.duration > storyboardShots 求和 > 兜底 5。
+        // v2 段本身常不带 duration（画布段 duration=0），但 storyboardShots[].duration 是
+        // 由 shot.duration_frames/fps 派生的权威值；不从这里取就会一律落 5 秒。
+        const storyboardSeconds = Array.isArray(segment.storyboardShots)
+            ? (segment.storyboardShots as Array<Record<string, unknown>>)
+                .reduce((sum: number, shot) => sum + Number(shot?.duration || 0), 0) : 0;
+        const selectedVideoDuration = Number(params.duration)
+            || Number(segment.duration)
+            || (storyboardSeconds > 0 ? Number(storyboardSeconds.toFixed(3)) : 5);
         const requestedEngine = String(params.minimaxEngine || params.engine || metadata.minimaxEngine || "auto");
-        const sizeDims = estimateH3Dimensions(params);
+        // 本次运行的分辨率档位（标准 resolution）优先于 Clip 保存值：
+        // 只往顶层发 size 会被引擎 fields 里的显式 width/height 覆盖（custom 通道最后写），
+        // 所以在这里按共享换算得到 H3 对齐尺寸，直接决定真正写入工作流字段的 width/height。
+        const requestedResolution = String(params.resolution ?? "").trim();
+        const resolutionTier = requestedResolution ? dramaVideoResolutionToH3(requestedResolution, params.aspectRatio) : null;
+        const resolutionDims = resolutionTier ? dramaVideoPixels(resolutionTier.aspectRatio, resolutionTier.megapixels) : null;
+        const sizeDims = resolutionDims || estimateH3Dimensions(params);
         const selectedVideoParams = {
             mode: runtimeTaskMode, taskMode: runtimeTaskMode, duration: selectedVideoDuration,
             selectedVideoModelFieldValues: params.selectedVideoModelFieldValues,
-            // 画幅真值：段的 aspectRatio+megapixels 换算成对齐后的 width/height 一并下发。
             // 自选视频模型工作流只认 width/height（不认 aspectRatio/megapixels），缺了就
-            // 回落引擎默认 9:16，段上写 16:9 也不生效。轮询兜底（video-dispatcher 把
-            // params 里的 width/height 提到顶层）只有在它们出现在 params 时才生效。
+            // 回落引擎默认 9:16，段上写 16:9 也不生效。
             ...(sizeDims ? { width: sizeDims.width, height: sizeDims.height } : {}),
-            // 剧目级 videoResolution 派生尺寸：size/resolution 非 H3_PARAM_KEYS，随请求下发到
-            // 自选模型工作流（video-dispatcher 的 workflowValues → engine.createVideo），真正影响出片。
-            ...(params.size !== undefined ? { size: String(params.size) } : {}),
-            ...(params.resolution !== undefined ? { resolution: String(params.resolution) } : {}),
+            // size/resolution 非 H3_PARAM_KEYS，随请求下发到自选模型工作流
+            // （video-dispatcher 的 workflowValues → engine.createVideo）供日志与标准字段映射使用。
+            ...(resolutionTier ? { size: resolutionTier.size, resolution: requestedResolution }
+                : {
+                    ...(params.size !== undefined ? { size: String(params.size) } : {}),
+                    ...(params.resolution !== undefined ? { resolution: String(params.resolution) } : {}),
+                }),
         };
         const selectedVideoRunTarget = requestedEngine === "auto" ? "hybrid" : requestedEngine === "runninghub" ? "cloud" : "local";
         Object.assign(params, {
@@ -1698,14 +1759,89 @@ export class CanvasH3Runner {
 
     private publish(task: RuntimeTask, type: string) { this.events.publish({ type, entityId: task.id, payload: task }); }
 
+    /**
+     * 影策自动 requeue：结果已落凭证但回写失败的 task，按 4 档退避延时自动重放保存（不新建/不调模型/不扣费）。
+     * 递增 attempts 写回 checkpoint（防无限循环），超预算/超窗则停止、留给用户手动「重试保存」。
+     */
+    private scheduleAutoRecovery(id: string): void {
+        if (this.recoveryTimers.has(id)) return;
+        const current = this.stores.tasks.get(id);
+        if (!current || current.status !== "failed") return;
+        const cp = readCheckpoint(current.params);
+        if (!canAutoRecover(cp, current.status)) return;
+        const attempts = cp!.attempts;
+        // 先把本次尝试计数写回，进程重启后启动时扫描据此判断剩余预算。
+        this.stores.tasks.update(id, { params: { mediaRecovery: markAutoAttempt(cp!) } });
+        const delay = nextRecoveryDelay(attempts);
+        const timer = setTimeout(() => {
+            this.recoveryTimers.delete(id);
+            void this.recoverTaskMedia(id).then((ok) => {
+                if (!ok) return; // 恢复失败（如绑定已变），不再自动重试，交由用户判断
+                const done = this.stores.tasks.get(id);
+                if (done?.status === "failed") this.scheduleAutoRecovery(id);
+            }).catch(() => undefined);
+        }, delay);
+        // 定时器不阻塞进程退出（dev 热重载/关停）。
+        if (typeof timer.unref === "function") timer.unref();
+        this.recoveryTimers.set(id, timer);
+    }
+
+    /** 启动扫描：进程重启后内存定时器丢失，对仍 failed 且可恢复的 task 重新挂调度。 */
+    reconcileRecovery(): number {
+        let scheduled = 0;
+        for (const task of this.stores.tasks.list({ status: "failed" })) {
+            if (!readCheckpoint(task.params)) continue;
+            const before = this.recoveryTimers.size;
+            this.scheduleAutoRecovery(task.id);
+            if (this.recoveryTimers.size > before) scheduled += 1;
+        }
+        return scheduled;
+    }
+
+    /**
+     * 影策媒体恢复的本地等价：结果凭证已在 params.mediaRecovery，只重放「保存/回写」这一动作。
+     * 不新建 task、不重新调用模型、不重复扣费——同一 task 从 failed 直接收敛。
+     * 返回是否确已恢复；无凭证/无画布绑定时返回 false（交给调用方走常规重试）。
+     */
+    async recoverTaskMedia(id: string): Promise<boolean> {
+        const current = this.stores.tasks.get(id);
+        if (!current || current.status !== "failed") return false;
+        const cp = readCheckpoint(current.params);
+        if (!cp) return false;
+        // 用 checkpoint 里已落盘的本地凭证重建 result.media（结果身份不变），再走统一写回。
+        const media = cp.items.map(item => ({
+            storageKey: item.storageKey, mimeType: item.mimeType, name: item.name,
+            bytes: item.size, url: `/media/${encodeURIComponent(item.storageKey)}`, status: "success",
+        }));
+        const restored: RuntimeTask = { ...current, status: "succeeded", result: { ...recordOf(current.result), media }, error: null };
+        const written = await writeBackH3Task(this.stores, this.events, restored, { firstPassReady: false });
+        if (!written) return false;
+        const succeeded = this.update(id, { status: "succeeded", error: null,
+            result: { ...recordOf(restored.result), failureLayer: "", recoveredFromCheckpoint: cp.fingerprint },
+            params: { mediaRecovery: { ...cp, stage: "completed" } } });
+        this.finishParentNode(succeeded, "success");
+        return true;
+    }
+
     private fail(id: string, error: unknown) {
         if (this.stores.tasks.get(id)?.status === "cancelled") return;
         const message = describeFailure(error);
         const failureLayer = classifyH3Failure(message);
         const current = this.stores.tasks.get(id);
-        const task = this.update(id, { status: "failed", error: message, result: { ...recordOf(current?.result), failureLayer } });
+        // 影策媒体恢复：结果已拿到但保存/回写失败（archive 层）时，先把结果凭证落 checkpoint，
+        // 使后续「重试保存」能只重放回写、不重新生成/扣费。checkpoint 只存本地 storageKey（脱敏）。
+        let recoveryParams: Record<string, unknown> | undefined;
+        if (failureLayer === "archive") {
+            const existing = readCheckpoint(current?.params);
+            const cp = existing || buildMediaCheckpoint(current?.result, "archive");
+            if (cp) recoveryParams = { mediaRecovery: cp };
+        }
+        const task = this.update(id, { status: "failed", error: message, result: { ...recordOf(current?.result), failureLayer },
+            ...(recoveryParams ? { params: recoveryParams } : {}) });
         this.finishParentNode(task, "error", message, failureLayer);
         this.currentChildren.delete(id);
+        // 影策自动 requeue：可恢复的归档失败按退避延时自动重放保存。
+        if (recoveryParams) this.scheduleAutoRecovery(id);
     }
 
     private async resolveRef(ref: H3Ref) {

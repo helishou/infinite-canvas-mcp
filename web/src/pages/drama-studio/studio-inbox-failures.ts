@@ -72,6 +72,9 @@ export const SEGMENT_VIDEO_PLATFORMS = new Set(["comfyui", "local", "selected-vi
 
 export type FailureKind = "cast_failed" | "segment_failed" | "episode_error";
 
+/** 当前制作稿中仍存在的段的视频失败态（来自 segment.state 或画布 Clip status/errorDetails）。 */
+export type InboxSegmentFailureState = { segmentId: string; status?: string; error?: string };
+
 /** 按真实日志字段归类失败；不认识的保持 episode_error，不伪造。 */
 export function classifyFailureKind(log: InboxLog): FailureKind {
     const platform = String(log.platform || "").toLowerCase();
@@ -165,4 +168,112 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
         }
     }
     return items;
+}
+
+/**
+ * 从当前制作稿的段视频失败态派生待处理项。
+ * generation_logs 可能尚未到达（后台未连接/日志延迟），但画布 Clip 与 segment.state
+ * 已经带着真实失败原因；这时段卡显示「视频生成失败」，待处理页也必须能看到同一条。
+ * 只接受当前制作稿里仍存在的段，且必须有非空失败原因，不编造 detail。
+ */
+export function deriveInboxSegmentFailureItems(
+    episodes: InboxEpisode[],
+    statesByEpisode: Map<string, InboxSegmentFailureState[]>,
+): StudioInboxItem[] {
+    const items: StudioInboxItem[] = [];
+    for (const ep of episodes) {
+        for (const state of statesByEpisode.get(ep.id) || []) {
+            const status = String(state.status || "").toLowerCase();
+            if (status !== "failed" && status !== "error") continue;
+            const detail = String(state.error || "").trim().slice(0, 160);
+            if (!detail) continue;
+            const segmentId = String(state.segmentId || "").trim();
+            if (!segmentId) continue;
+            items.push({
+                id: `segment-state:${ep.id}:${segmentId}`,
+                kind: "segment_failed", severity: "error",
+                title: `第 ${ep.no} 集 · 剧情段 ${segmentId}`,
+                detail, episodeId: ep.id, episodeNo: ep.no, segmentId,
+            });
+        }
+    }
+    return items;
+}
+
+/** 待处理页的一张卡：影策 groupInbox 的同构形状（真实 kind + 具体原因 + 命中的 items）。 */
+export type InboxGroup = {
+    key: string;
+    kind: "episode_error" | "review" | "stage_gap" | "cast_failed" | "segment_failed";
+    title: string;
+    detail: string;
+    reason?: string;
+    items: StudioInboxItem[];
+    episodeId?: string;
+    segmentId?: string;
+    severity: "error" | "warning" | "info";
+};
+
+/**
+ * 分组用的原因类：剥掉 detail 里每次都不同的 ID/URL，只留真正的故障类型。
+ * 否则 6 条「分集不存在」只因 episodeId 不同就被拆成 6 张卡，与影策同因折叠的口径不符。
+ * 原始 detail 仍留在 group.reason 供查看，不丢证据。
+ */
+export function reasonClassOf(detail: string): string {
+    const raw = String(detail || "");
+    if (/分集不存在|EPISODE_NOT_FOUND/.test(raw)) return "EPISODE_GONE";
+    // 尾帧链的连锁失败：前一段没成片 → 本段无法截尾帧。同一条链上的若干段是同一个根因，
+    // 不能各自算一项独立失败，也不能把某个具体 clip id 当整组原因展示。
+    if (/上一段尚未成功收片|无法截取最新尾帧/.test(raw)) return "TAIL_CHAIN_BROKEN";
+    // ComfyUI 连接/任务状态查询失败：同一类环境故障，归一后避免同一原因拆成多张卡。
+    if (/ComfyUI WebSocket 连接出错|查询 ComfyUI 任务状态失败|提交 ComfyUI 工作流失败/.test(raw)) return "COMFYUI_UNAVAILABLE";
+    return raw
+        .replace(/episode-[A-Za-z0-9_-]+/gi, "episode:<id>")
+        .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "<uuid>")
+        .replace(/[0-9a-f]{12,}/gi, "<id>")
+        .replace(/https?:\/\/\S+/gi, "<url>")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+/** 对齐影策 groupInbox：按「kind + 原因类」分组，同因折叠成一张卡并保留逐项 chip。 */
+export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
+    const guidance = (item: StudioInboxItem) => {
+        if (item.kind === "cast_failed") return "参考图生成失败：可到项目资产页修改外观后重做，或重试失败任务。";
+        if (item.kind === "segment_failed") return "剧情段视频生成失败：可定位到对应段查看原因，或重试失败任务。";
+        if (item.kind === "stage_gap") return "剧情制作尚未推进到下一阶段，按提示继续改编或生成。";
+        return item.retryExhausted ? "作业已达重试上限被自动重试熔断。确认根因已处理可点「手动重试」；否则先重新改编本集或重跑流水线。" : "该集生成任务失败，查看原因后可重试。";
+    };
+    const groups = new Map<string, InboxGroup>();
+    for (const item of items) {
+        if (!["episode_error", "job_failed", "cast_failed", "segment_failed", "stage_gap"].includes(item.kind)) continue;
+        const kind: InboxGroup["kind"] = item.kind === "job_failed" ? "episode_error" : item.kind as InboxGroup["kind"];
+        const reasonClass = reasonClassOf(item.detail);
+        const key = `${kind}|${reasonClass}`;
+        const existing = groups.get(key);
+        if (existing) { existing.items.push(item); continue; }
+        const reason = reasonClass === "EPISODE_GONE"
+            ? "分集不存在：该作业引用的分集已被删除，原失败记录仍在后台历史中。"
+            : reasonClass === "TAIL_CHAIN_BROKEN"
+                ? "尾帧链断裂：上一段没有成功成片，本段无法截取其尾帧作为首帧。先重试链上最早的失败段，后续段会自动恢复。"
+                : reasonClass === "COMFYUI_UNAVAILABLE"
+                    ? "ComfyUI 连接或任务状态查询失败：请确认本地 ComfyUI（127.0.0.1:8188）已启动且可访问，再重试。"
+                    : item.detail;
+        groups.set(key, {
+            key, kind, severity: kind === "stage_gap" ? "warning" : "error",
+            title: item.title, detail: guidance(item),
+            reason,
+            items: [item], episodeId: item.episodeId, segmentId: item.segmentId,
+        });
+    }
+    const order: InboxGroup["kind"][] = ["episode_error", "cast_failed", "segment_failed", "stage_gap"];
+    for (const group of groups.values()) {
+        if (group.items.length <= 1) continue;
+        const label = group.kind === "cast_failed" ? "参考图生成失败"
+            : group.kind === "segment_failed" ? "剧情段视频生成失败"
+                : group.kind === "stage_gap" ? "阶段缺口" : "改编拆镜失败";
+        group.title = group.reason?.includes("分集不存在")
+            ? `${group.items.length} 个已删除分集的改编拆镜作业失败`
+            : `${group.items.length} 项${label}`;
+    }
+    return [...groups.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
 }

@@ -2,11 +2,14 @@ import { z } from "zod";
 import { productionNumbering } from "./production-numbering.js";
 import { productionSourceFieldsSchema, projectProductionSourceFields, validateProductionSourceFields } from "./production-source-fields.js";
 
-export const productionSourceSectionSchema = z.enum(["context", "script", "production_shots", "clip_groups", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger.facts", "ledger.timelines", "ledger.initial", "ledger.events", "ledger.requirements", "ledger.coverage"]);
+// v2 源稿的 Shot/Segment 只存在于 source.shots / source.segments（见下方运行时守卫），
+// 因此不再把 production_shots / clip_groups 暴露成可读段：声明可选的段必须在 v2 上真能读到。
+export const productionSourceSectionSchema = z.enum(["context", "script", "keyframes", "keyframe_reviews", "settings", "asset_plan", "asset_cards", "shots", "segments", "script_scenes", "character_registry", "scene_registry", "subject_registry", "utterances", "ledger.facts", "ledger.timelines", "ledger.initial", "ledger.events", "ledger.requirements", "ledger.coverage"]);
 export const productionReadSchema = z.object({
     view: z.enum(["summary", "numbering", "source", "artifacts", "artifact_index", "full", "subject_workbench", "shot_workbench", "clip_workbench"]).default("summary"),
     snapshot: z.enum(["draft", "published"]).default("draft"),
     targetIds: z.array(z.string().min(1)).optional(),
+    targetName: z.string().trim().min(1).optional().describe("按显示名称定位单个工作台目标；仅在 subject/shot/clip_workbench 可用，歧义时要求改用稳定 ID"),
     clipNumber: z.coerce.number().int().positive().optional(),
     shotNumber: z.coerce.number().int().positive().optional(),
     shotInClip: z.coerce.number().int().positive().optional(),
@@ -17,6 +20,11 @@ export const productionReadSchema = z.object({
     pageSize: z.coerce.number().int().positive().optional(),
     cursor: z.string().optional(),
     chunkBytes: z.coerce.number().int().positive().optional(),
+    // 生成回执（clipRefreshes）单条可达数百字节、整包几十 KB，读摘要时通常是噪音。
+    // 默认保持既有行为（附带），调用方显式传 false 才剔除；MCP 读工具默认 false，网页默认不变。
+    // 查询串里布尔值永远是字符串（includeRefreshes=false），必须先归一成布尔再交给路由校验，
+    // 否则后端 zod 会以 invalid_type 400 拒掉整次读取。
+    includeRefreshes: z.preprocess((value) => value === "true" || value === "1" ? true : value === "false" || value === "0" ? false : value, z.boolean().optional()),
     includeContext: z.preprocess(value => value === "true" ? true : value === "false" ? false : value, z.boolean().optional()),
     includeRuntime: z.preprocess(value => value === "true" ? true : value === "false" ? false : value, z.boolean().optional()),
     ifRevision: z.coerce.number().int().nonnegative().optional().describe("仅当已完整持有同一对象、snapshot、view 和筛选范围的数据时传其读取 revision；相同则返回 unchanged 短确认。分页续读 cursor 不使用此参数。写回执 revision 不能替代已读内容的版本。"),
@@ -29,7 +37,7 @@ export function productionReadQuery(raw: unknown) {
     const query = new URLSearchParams({ view: input.view, snapshot: input.snapshot });
     if (input.targetIds) query.set("targetIds", input.targetIds.join(","));
     if (input.fields) query.set("fields", JSON.stringify(input.fields));
-    for (const key of ["sourceSection", "pageSize", "cursor", "chunkBytes", "includeContext", "includeRuntime", "ifRevision", "clipNumber", "shotNumber", "shotInClip"] as const) if (input[key] !== undefined) query.set(key, String(input[key]));
+    for (const key of ["sourceSection", "pageSize", "cursor", "chunkBytes", "includeContext", "includeRuntime", "ifRevision", "targetName", "clipNumber", "shotNumber", "shotInClip", "includeRefreshes"] as const) if (input[key] !== undefined) query.set(key, String(input[key]));
     if (input.sourceSections) query.set("sourceSections", input.sourceSections.join(","));
     return `?${query}`;
 }
@@ -46,7 +54,7 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
     if (input.snapshot === "published" && selected?.director && !subjectPromptV2(selected.director.source)) throw new Error("UNSUPPORTED_PRODUCTION_FORMAT: 历史发布稿是旧版 Director 格式，只能通过维护命令检查；当前 v2 草稿仍可继续编辑。");
     const d = selected?.director;
     const numbering = productionNumbering(d?.source || {});
-    const selection = JSON.stringify({ owner: production.episodeId, snapshot: input.snapshot, revision: production.revision, versionHash: production.versionHash, workbenchVersion: production.workbenchVersion, sourceHash: d?.sourceHash, view: input.view, targetIds: input.targetIds, clipNumber: input.clipNumber, shotNumber: input.shotNumber, shotInClip: input.shotInClip, pageSize: input.pageSize, section: input.sourceSection, sections: input.sourceSections, chunkBytes: input.chunkBytes, ...(input.fields ? { fields: input.fields } : {}), includeContext: input.includeContext, includeRuntime: input.includeRuntime });
+    const selection = JSON.stringify({ owner: production.episodeId, snapshot: input.snapshot, revision: production.revision, versionHash: production.versionHash, workbenchVersion: production.workbenchVersion, sourceHash: d?.sourceHash, view: input.view, targetIds: input.targetIds, targetName: input.targetName, clipNumber: input.clipNumber, shotNumber: input.shotNumber, shotInClip: input.shotInClip, pageSize: input.pageSize, section: input.sourceSection, sections: input.sourceSections, chunkBytes: input.chunkBytes, ...(input.fields ? { fields: input.fields } : {}), includeContext: input.includeContext, includeRuntime: input.includeRuntime });
     let offset = 0;
     // 多段读取没有游标语义；在解码旧游标之前就明确拒绝，避免报成 INVALID_CURSOR 误导调用方。
     if (input.cursor && input.sourceSections?.length) throw new Error("SOURCE_SECTIONS_CURSOR: 多段读取不支持续页；需要分页请退回单段 sourceSection + pageSize");
@@ -108,7 +116,9 @@ export function projectProductionRead(production: any, raw: unknown = {}, digest
         if (sections && input.cursor) throw new Error("SOURCE_SECTIONS_CURSOR: 多段读取不支持续页；需要分页请退回单段 sourceSection + pageSize");
         if (input.targetIds && !input.sourceSection && !sections) throw new Error("定向源稿读取必须指定 sourceSection 或 sourceSections");
         const source = d?.source || null;
-        if (subjectPromptV2(source) && (input.sourceSection === "production_shots" || input.sourceSection === "clip_groups")) throw new Error("UNSUPPORTED_PRODUCTION_FORMAT: Acheng v2 的 Shot/Segment 只能从 source.shots/source.segments 读取");
+        // 枚举已不再暴露 production_shots / clip_groups；这里保留对旧调用方（绕过 zod 直传字符串）的守卫。
+        const legacyShotSection = String(input.sourceSection ?? "");
+        if (subjectPromptV2(source) && (legacyShotSection === "production_shots" || legacyShotSection === "clip_groups")) throw new Error("UNSUPPORTED_PRODUCTION_FORMAT: Acheng v2 的 Shot/Segment 只能从 source.shots/source.segments 读取");
         const rootSections: Record<string, unknown> = { script: subjectPromptV2(source) ? source.script_scenes : selected?.scenes,
             production_shots: selected?.shots, clip_groups: selected?.clipGroups, keyframes: selected?.keyframes, keyframe_reviews: selected?.keyframeReviews, settings: selected?.settings };
         // 多段合并读取：同一秒内 15–20 个并发读往往只是同一份源稿的不同 section，
@@ -316,7 +326,7 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
             conflicts: sync.filter((item: any) => (item.diagnostics || []).some((d: any) => String(d.code).includes("CONFLICT"))).length, referenceSync: sync.length },
         ...(syncIssues.length ? { syncIssues } : {}),
         warnings: { count: sync.reduce((n: number, item: any) => n + count(item.diagnostics), 0) + count(layout.diagnostics), codes: diagnosticCodes },
-        ...(["production_edit", "production_publish", "production_restore", "production_sync_clips"].includes(context.tool || "") ? { readPolicy: { nextReadRequired: false, guidance: "成功回执已给出 revision/sourceHash；复用已知输入。仅缺少任务所需字段或遇到冲突时定向读取，不整稿回读或对已保存源稿重复计算哈希。" } } : {}),
+        ...(["production_edit", "production_publish", "production_restore", "production_sync_clips", "production_write_storyboard"].includes(context.tool || "") ? { readPolicy: { nextReadRequired: false, guidance: "成功回执已给出 revision/sourceHash；复用已知输入。仅缺少任务所需字段或遇到冲突时定向读取，不整稿回读或对已保存源稿重复计算哈希。" } } : {}),
         ...(result.project ? { nextRead: { tool: "production_get_canvas_context", input: { projectId: result.project.id } } } : ownerId ? { nextRead: { tool: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? "production_get_scene_work" : tool,
             input: context.tool?.includes("scene_work") || context.tool === "production_start_shared_review" ? { kind, id: ownerId } : readInput } } : {}) };
 }

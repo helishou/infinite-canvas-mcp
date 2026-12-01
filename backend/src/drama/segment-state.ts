@@ -74,7 +74,15 @@ export type SegmentStateInputs = {
 /** 段 targetId → 该段额外真值；供 deriveSegmentStates / withSegmentState 按段下发。 */
 export type SegmentStateInputsBySegment = Record<string, SegmentStateInputs>;
 
-export type SegmentReferenceState = { label: string; sent: boolean; missingReason?: string };
+export type SegmentReferenceState = {
+    label: string; sent: boolean; missingReason?: string;
+    /** 与画布绑定/提示词 token 对齐的序号（1 起）。无真值缺省，不编造。 */
+    ordinal?: number;
+    /** 参考图真值身份：画布绑定 assetId 或共享节点 id；无则缺省。 */
+    assetId?: string;
+    /** 已归档媒体 storageKey（含共享节点权威图）；无则灰态占位，前端不伪造 URL。 */
+    storageKey?: string;
+};
 
 export type SegmentState = {
     promptStatus: PromptStatus;
@@ -167,6 +175,8 @@ function referenceMissingReason(reference: any, segment: any, director: any): st
         const assetStatus = str(director?.assets?.[assetId]?.status);
         if (assetStatus === "planned") return "参考图未生成";
         if (assetStatus === "rejected") return "参考图未通过";
+        // 占位绑定（拆镜完成但图还没生成）：有身份、无 storageKey，如实说明图尚未就绪。
+        if (!str(reference?.storageKey).trim()) return "参考图未生成";
     }
     return undefined;
 }
@@ -188,9 +198,20 @@ function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: 
         const label = firstText(reference?.label)
             ?? (Number.isFinite(ordinal) && ordinal > 0 ? `<Picture ${ordinal}>` : "");
         const storageKey = str(reference?.storageKey).trim();
-        if (storageKey && reference?.enabled !== false) return { label, sent: true };
+        const assetId = str(reference?.assetId).trim();
+        // 已归档图必须把 storageKey 一并下发：前端段卡据此生成 /media URL 画缩略图，
+        // 只给 label+sent 会让段卡只剩「图N」灰 chip（实测重拆后 ep4 截图正是这种假就绪）。
+        if (storageKey && reference?.enabled !== false) return {
+            label, sent: true, storageKey,
+            ...(Number.isFinite(ordinal) && ordinal > 0 ? { ordinal } : {}),
+            ...(assetId ? { assetId } : {}),
+        };
+        // 只有带 assetId 的读时占位才附带序号/身份；旧的无 storageKey 绑定形状保持不变。
+        const identity = assetId
+            ? { label, ...(Number.isFinite(ordinal) && ordinal > 0 ? { ordinal } : {}), assetId }
+            : { label };
         const missingReason = referenceMissingReason(reference, segment, director);
-        return missingReason ? { label, sent: false, missingReason } : { label, sent: false };
+        return missingReason ? { ...identity, sent: false, missingReason } : { ...identity, sent: false };
     });
     const withMedia = truth.filter((reference: any) => str(reference?.storageKey).trim() && reference?.enabled !== false).length;
     return {
@@ -286,7 +307,13 @@ export function deriveSegmentState(
     const segmentId = str(segment?.id);
     const artifact = artifacts.find((candidate: any) => str(candidate?.targetId) === segmentId && segmentId.length > 0);
     const clip = inputs?.clipState ?? runtime?.clipStates?.[segmentId];
-    const bindings = inputs?.bindings ?? clip?.referenceBindings ?? runtime?.bindingsBySegment?.[segmentId];
+    // 画布空绑定数组（[]）不是「本段没有参考图」的终态：拆镜完成、prompts 未派发时它是空，
+    // 此时让位给 route 从结构化镜头引用派生的占位绑定，段卡才能像影策一样先挂上「参考图N」。
+    const canvasBindings = clip?.referenceBindings;
+    const bindings = inputs?.bindings
+        ?? (Array.isArray(canvasBindings) && canvasBindings.length ? canvasBindings : undefined)
+        ?? runtime?.bindingsBySegment?.[segmentId]
+        ?? canvasBindings;
     const foundIndex = segmentId ? segments.findIndex((candidate: any) => str(candidate?.id) === segmentId) : -1;
     const segmentIndex = typeof inputs?.segmentIndex === "number" && Number.isInteger(inputs.segmentIndex)
         ? inputs.segmentIndex

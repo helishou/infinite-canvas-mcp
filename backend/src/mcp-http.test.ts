@@ -63,14 +63,15 @@ test("HTTP MCP exposes located compilation blockers, replay and complete diagnos
   console.log(JSON.stringify({ compilationRegression: { calls, bytes, compilerCalls, durationMs: Math.round(performance.now() - started) } }));
 });
 
-test("production workspace writes return compact receipts and scene reads use explicit selectors", async t => {
+test("production workspace writes return compact receipts and source reads use explicit selectors", async t => {
   const app = express(); app.use(express.json());
   app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
   app.post("/mcp/observability/events", (_req, res) => res.status(201).json({ ok: true }));
   const longText = "Authored source and prompt. ".repeat(10000);
   const production = { episodeId: "owner", revision: 4, publishedVersion: 2, draft: { director: { sourceHash: "a".repeat(64), engine: { runtimeId: "fixed" }, workflow: {}, source: { brief: longText }, artifacts: [{ prompt: longText }] } }, referenceSync: [{ targetId: "SEG_A", status: "ready", referenceCount: 2 }] };
-  for (const endpoint of ["/canvas/projects/owner/production/prepare-targets", "/drama/scenes/scene/production/ops", "/drama/scenes/scene/production/publish"]) app.post(endpoint, (_req, res) => res.json({ ok: true, production, layoutReceipt: { planHash: "layout" }, mediaSubmitted: false }));
-  app.get("/drama/scenes/scene/production", (req, res) => {
+  // 场次制作族已按 DEPRECATED_WORKSPACE_TOOLS 下线（新制作台按分集操作），这里改用分集级等价入口。
+  for (const endpoint of ["/drama/episodes/owner/production/prepare-targets", "/drama/episodes/owner/production/ops", "/drama/episodes/owner/production/publish"]) app.post(endpoint, (_req, res) => res.json({ ok: true, production, layoutReceipt: { planHash: "layout" }, mediaSubmitted: false }));
+  app.get("/drama/episodes/owner/production", (req, res) => {
     assert.equal(req.query.view, "source"); assert.equal(req.query.sourceSection, "segments"); assert.equal(req.query.targetIds, "SEG_A");
     res.json({ ok: true, production: { revision: 4, source: [{ id: "SEG_A", styleTemplateId: "soft-light" }] } });
   });
@@ -79,16 +80,16 @@ test("production workspace writes return compact receipts and scene reads use ex
   const address = server.address(); if (!address || typeof address === "string") throw new Error("missing address");
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
   for (const [name, args] of [
-    ["production_prepare_targets", { kind: "canvas", id: "owner", operationId: "prepare", expectedRevision: 3, targets: ["segment:SEG_A"] }],
-    ["production_edit_scene_production", { sceneId: "scene", operationId: "edit", expectedRevision: 3, ops: [{ type: "patch_director_source", entity: "segment", id: "SEG_A", patch: { styleTemplateId: "soft-light" } }] }],
-    ["production_publish_scene_production", { sceneId: "scene", operationId: "publish", expectedRevision: 3, stage: "director" }],
+    ["production_prepare_targets", { kind: "episode", id: "owner", operationId: "prepare", expectedRevision: 3, targets: ["segment:SEG_A"] }],
+    ["production_edit", { kind: "episode", id: "owner", operationId: "edit", expectedRevision: 3, ops: [{ type: "patch_director_source", entity: "segment", id: "SEG_A", patch: { styleTemplateId: "soft-light" } }] }],
+    ["production_publish", { kind: "episode", id: "owner", operationId: "publish", expectedRevision: 3, stage: "director" }],
   ] as const) {
     const result = textPayload(await client.callTool({ name, arguments: args }));
     assert.equal(result.production.revision, 4); assert.equal(result.production.draft, undefined);
     assert.equal(result.counts.referenceSync, 1); assert.equal(result.production.referenceSync, undefined); assert.equal(result.layoutReceipt.planHash, "layout");
     assert.equal(JSON.stringify(result).includes(longText), false);
   }
-  const read = textPayload(await client.callTool({ name: "production_get_scene_production", arguments: { sceneId: "scene", view: "source", sourceSection: "segments", targetIds: ["SEG_A"] } }));
+  const read = textPayload(await client.callTool({ name: "production_get_source", arguments: { kind: "episode", id: "owner", sourceSection: "segments", targetIds: ["SEG_A"] } }));
   assert.deepEqual(read.production.source, [{ id: "SEG_A", styleTemplateId: "soft-light" }]);
 });
 

@@ -1,7 +1,7 @@
 import { runPromptSource, type RawPrompt } from "./prompt-source-runtime";
 import { usePromptSourceStore } from "@/stores/use-prompt-source-store";
 import { CUSTOM_PROMPTS_CATEGORY, CUSTOM_PROMPTS_SOURCE_ID, useCustomPromptsStore } from "@/stores/use-custom-prompts-store";
-import { fetchBackendPromptCache, saveBackendPromptCache } from "@/services/backend-api";
+import { fetchBackendPromptCache, fetchBackendPromptCacheSummary, saveBackendPromptCache } from "@/services/backend-api";
 import i18n from "@/i18n";
 import type { PromptSource } from "./prompt-source-presets";
 
@@ -48,6 +48,7 @@ type SourceCache = PromptSourceStatus & {
     lastAttemptAt?: number;
     lastAttemptSignature?: string;
 };
+type SourceCacheMeta = Omit<SourceCache, "items">;
 
 const cacheTtlMs = 1000 * 60 * 60;
 const promptCache = new Map<string, SourceCache>();
@@ -139,7 +140,7 @@ function getOrStartRefresh(source: PromptSource) {
 
 // A failed fetch does not make cached content fresh, but it must still respect
 // the configured refresh interval at every automatic entry point.
-function shouldRefreshSource(source: PromptSource, cached: SourceCache | null, maxAgeMs: number, now = Date.now()) {
+function shouldRefreshSource(source: PromptSource, cached: SourceCacheMeta | null, maxAgeMs: number, now = Date.now()) {
     if (!cached) return true;
     const signature = sourceSignature(source);
     const attemptedSignature = cached.lastAttemptSignature ?? cached.signature;
@@ -230,25 +231,33 @@ export async function refreshAllSources(): Promise<PromptSourceRefreshSummary> {
     return summarizeRefresh(results);
 }
 
+/** 到期判定只需要元字段；一次批量读取替代 N 次整份缓存 GET。失败时退回逐源读取。 */
+async function readSourceMetaMap(sources: PromptSource[]): Promise<Map<string, SourceCacheMeta>> {
+    if (!sources.length) return new Map();
+    try {
+        const { entries } = await fetchBackendPromptCacheSummary(sources.map((source) => source.id));
+        return new Map(Object.entries(entries).map(([id, value]) => [id, value as SourceCacheMeta]));
+    } catch {
+        const pairs = await Promise.all(sources.map(async (source) => [source.id, await readSourceCache(source.id)] as const));
+        return new Map(pairs.filter((entry): entry is readonly [string, SourceCache] => Boolean(entry[1])));
+    }
+}
+
 export async function refreshDueSources(maxAgeMs: number): Promise<PromptSourceRefreshSummary> {
-    const sources = await Promise.all(
-        enabledSources().map(async (source) => {
-            const cached = await readSourceCache(source.id);
-            return shouldRefreshSource(source, cached, maxAgeMs) ? source : null;
-        }),
-    );
-    const results = await Promise.all(sources.filter((source): source is PromptSource => Boolean(source)).map(getOrStartRefresh));
+    const all = enabledSources();
+    const meta = await readSourceMetaMap(all);
+    const sources = all.filter((source) => shouldRefreshSource(source, meta.get(source.id) || null, maxAgeMs));
+    const results = await Promise.all(sources.map(getOrStartRefresh));
     return summarizeRefresh(results);
 }
 
 export async function fetchPromptSourceStatuses(): Promise<Record<string, PromptSourceStatus>> {
-    const entries = await Promise.all(
-        usePromptSourceStore.getState().sources.map(async (source) => {
-            const cache = await readSourceCache(source.id);
-            return [source.id, { sourceId: source.id, count: cache?.items?.length || 0, lastSuccessAt: cache?.lastSuccessAt || "", lastError: cache?.lastError || "" }] as const;
-        }),
-    );
-    return Object.fromEntries(entries);
+    const sources = usePromptSourceStore.getState().sources;
+    const meta = await readSourceMetaMap(sources);
+    return Object.fromEntries(sources.map((source) => {
+        const cache = meta.get(source.id);
+        return [source.id, { sourceId: source.id, count: Number(cache?.count) || 0, lastSuccessAt: cache?.lastSuccessAt || "", lastError: cache?.lastError || "" }];
+    }));
 }
 
 function summarizeRefresh(results: PromptSourceRefreshResult[]): PromptSourceRefreshSummary {

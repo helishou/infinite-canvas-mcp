@@ -49,11 +49,12 @@ test("sampleBlocked 对齐影策：样片未批准时阻断所有非第1集，�
     assert.equal(sampleBlocked("every", 2, false), false);
 });
 
-test("needsReview 三模式：sample 第1集要审+其余等样片；every 逐集；auto 放行", () => {
+test("needsReview 三模式：sample 第1集样片自动放行+其余等样片；every 逐集；auto 放行", () => {
     assert.equal(needsReview("auto", 2, new Set(), "ep2"), false);
     assert.equal(needsReview("every", 2, new Set(), "ep2"), true);
     assert.equal(needsReview("every", 2, new Set(["ep2"]), "ep2"), false);
-    assert.equal(needsReview("sample", 1, new Set(), "ep1"), true);
+    // 影策 sample：第1集是样片本身，自动出片，不需要本集 approve。
+    assert.equal(needsReview("sample", 1, new Set(), "ep1"), false);
     assert.equal(needsReview("sample", 1, new Set(["ep1"]), "ep1"), false);
     assert.equal(needsReview("sample", 2, new Set(), "ep2"), true, "样片未批准 → 非第1集要挡");
     assert.equal(needsReview("sample", 2, new Set(), "ep2", false, true), false, "样片批准 → 放行");

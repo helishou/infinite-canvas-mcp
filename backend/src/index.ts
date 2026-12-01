@@ -40,12 +40,14 @@ import { DirectVideoBackend } from "./engine-contract/direct-video.js";
 import { DirectAudioBackend } from "./engine-contract/direct-audio.js";
 import { CanvasAudioDispatcher } from "./canvas/audio-dispatcher.js";
 import { CanvasH3Runner, boundH3ParentTaskIds } from "./canvas/h3-runner.js";
+import { TailFrameWorker } from "./drama/tail-frame-worker.js";
 import { CANVAS_BROWSER_TASK_KIND, CanvasBrowserScriptDispatcher } from "./canvas/browser-script-dispatcher.js";
 import { registerCanvasBrowserScriptRoutes } from "./server/browser-script-routes.js";
 import { acquireBackendInstanceLock } from "./instance-lock.js";
 import { CanvasReferenceService } from "./canvas/reference-service.js";
 import { createDevReloadGate } from "./runtime/dev-reload.js";
 import { startRuntimeMonitor } from "./engine-contract/slow-operation.js";
+import { withSlowDiagnostics } from "./engine-contract/slow-operation-diagnostics.js";
 import { registerCanvasCollaborationRoutes } from "./server/canvas-collaboration-routes.js";
 import { registerCanvasReferenceRoutes } from "./server/canvas-reference-routes.js";
 import { EpisodeProductionService } from "./drama/production.js";
@@ -54,9 +56,11 @@ import { NativeProductionGeneration } from "./drama/native-generation.js";
 import { EpisodeProductionRunner } from "./drama/production-runner.js";
 import { PipelineStore } from "./drama/pipeline-store.js";
 import { DramaPipeline } from "./drama/pipeline.js";
-import { resolveOutlineModel } from "./drama/outline-proposal.js";
+import { readCheckpoint } from "./drama/media-recovery.js";
+import { resolveDramaTextModel } from "./drama/outline-proposal.js";
 import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model-video-capability.js";
 import { registerDramaPipelineRoutes } from "./server/drama-pipeline-routes.js";
+import { HermesAuthoring, registerHermesAuthoringRoutes } from "./drama/hermes-authoring.js";
 import { registerDramaProductionRoutes } from "./server/drama-production-routes.js";
 import { registerDramaPrerunRoutes } from "./server/drama-prerun-routes.js";
 import { registerDramaVideoReprocessRoutes } from "./server/drama-video-reprocess-routes.js";
@@ -221,6 +225,15 @@ async function startBackendHttpServer() {
       return await canvasVideoDispatcher.reclaim(task.id);
     },
     retryTask: async (task) => {
+      // 影策媒体恢复：有 checkpoint 的失败 task 走「只重放回写」——同一 task、不新建、不调模型、不扣费。
+      if (readCheckpoint(task.params)) {
+        const recovered = await canvasH3Runner.recoverTaskMedia(task.id);
+        if (recovered) {
+          const done = runtime.stores.tasks.get(task.id);
+          if (done) return done;
+        }
+        throw new Error("该任务的结果保存失败且已超出恢复次数/窗口，请重新生成");
+      }
       if (task.kind === "canvas-image")
         return canvasImageDispatcher.retry(task);
       if (task.kind === "canvas-text") return canvasTextDispatcher.retry(task);
@@ -272,7 +285,7 @@ async function startBackendHttpServer() {
   registerCanvasGenerationRoutes(app, canvasGeneration);
   registerDramaRestyleRoutes(app, runtime.db, runtime.stores, canvasGeneration);
   // 影策审计缺口#6：按当前方案一键重做参考图（资产卡反查 → 真出图 → 写回 → 可选标脏）。
-  registerDramaAssetRegenerateRoutes(app, runtime.db, runtime.stores, canvasGeneration);
+  // 路由在全自动编排器创建之后注册，才能把 requestDramaWork 注入：产出类动作（含 MCP 直调）自动恢复暂停。
   episodeProduction = new EpisodeProductionService(runtime.db, runtime.events);
 
   // 成片自动重合成（影策 finalStale 真链路）：复用 VideoConcatBackend 这个后端合成引擎。
@@ -310,77 +323,300 @@ async function startBackendHttpServer() {
     }
   });
   const productionHermes = new HermesAgent(runtime.stores.settings, config.url, config.token);
-  // ACP 单例客户端不能并发 prompt：多阶段作业同时调用时，第二个会拿到 "Internal error"。
-  // 用 promise 链把所有 Hermes structured 调用串行化，根治并发冲突（不是绕过）。
-  let hermesQueue: Promise<unknown> = Promise.resolve();
-  const runHermesSerial = <T>(work: () => Promise<T>): Promise<T> => {
-    const result = hermesQueue.then(work, work);
-    hermesQueue = result.then(() => undefined, () => undefined);
-    return result;
+  // 无状态文本调用（script/outline/topic/grouping/translation/prompts 的 structured，onThread 不落盘）
+  // 走 HermesAgent 实例池：每个实例独占一个 Hermes ACP 子进程，真正并行。
+  // 之前的全局串行队列虽能避免 ACP 并发 "Internal error"，但多集拆镜只能一个接一个，
+  // 一个长调用挂住就把整条队列（及所有集）拖成「运行中」。池化后各集独立，互不影响。
+  // 有状态的多轮会话（productionAgents / hermesAuthoring）仍用 productionHermes / authoringHermes 单例，不走池。
+  // 池实例全部独立创建，不复用 productionHermes：后者还被 productionAgents 用于有状态多轮会话，
+  // 共用会让无状态文本调用与代理回合抢同一个 ACP 客户端的 this.active / prompt。
+  const HERMES_POOL_SIZE = Math.max(1, Math.min(8, Number(process.env.HERMES_TEXT_POOL_SIZE) || 4));
+  const hermesPool: HermesAgent[] = [];
+  for (let i = 0; i < HERMES_POOL_SIZE; i++) hermesPool.push(new HermesAgent(runtime.stores.settings, config.url, config.token));
+  const hermesIdle: HermesAgent[] = [...hermesPool];
+  // 池满时必须有等待上限：某个回合挂起未归还实例时，旧实现让后续拆镜/改编永久停在「运行中」。
+  // 超时抛可归类错误，交给 pipeline 退避/attempt 上限处理，不把内部等待变成用户可见的假死。
+  // 但 60 秒太短：写回类会话含强制质量校验要 3-5 分钟，并发段排队 60 秒就熔断，
+  // 把正常排队误判为资源占用。放宽到 8 分钟（可配），真正的挂起由 runHermesPooled 的
+  // HERMES_TURN_STALL_MS 无进展看门狗兜底，不会永久等待。
+  const HERMES_POOL_ACQUIRE_TIMEOUT_MS = Math.max(60_000, Number(process.env.HERMES_TEXT_POOL_ACQUIRE_TIMEOUT_MS) || 8 * 60_000);
+  // 无进展判定窗口（照影策 cloud_agent_stuck.go 的「既没有新事件、也没有在跑的任务」口径）：
+  // 期间只要 ACP 还在推事件就不算卡死，避免误杀正常但很慢的长回合。
+  const HERMES_TURN_STALL_MS = Math.max(60_000, Number(process.env.HERMES_TEXT_TURN_STALL_MS) || 5 * 60_000);
+  const hermesWaiters: Array<{ resolve: (agent: HermesAgent) => void; reject: (error: Error) => void }> = [];
+  const acquireHermes = (): Promise<HermesAgent> => {
+    const agent = hermesIdle.pop();
+    if (agent) return Promise.resolve(agent);
+    return new Promise((resolve, reject) => {
+      let timer!: ReturnType<typeof setTimeout>;
+      const waiter = {
+        resolve: (next: HermesAgent) => { clearTimeout(timer); resolve(next); },
+        reject: (error: Error) => { clearTimeout(timer); reject(error); },
+      };
+      timer = setTimeout(() => {
+        const index = hermesWaiters.indexOf(waiter);
+        if (index >= 0) hermesWaiters.splice(index, 1);
+        waiter.reject(new Error(`HERMES_POOL_BUSY: 等待 Hermes 文本池槽位超过 ${HERMES_POOL_ACQUIRE_TIMEOUT_MS / 1000} 秒，可能有回合挂起未归还`));
+      }, HERMES_POOL_ACQUIRE_TIMEOUT_MS);
+      timer.unref?.();
+      hermesWaiters.push(waiter);
+    });
   };
+  const releaseHermes = (agent: HermesAgent): void => {
+    const waiter = hermesWaiters.shift();
+    if (waiter) waiter.resolve(agent); else hermesIdle.push(agent);
+  };
+  const runHermesPooled = <T>(work: (agent: HermesAgent) => Promise<T>): Promise<T> => {
+    let agent!: HermesAgent;
+    let acquired = false;
+    let poisoned = false;
+    return acquireHermes().then(async (a) => {
+      agent = a; acquired = true;
+      let timer: ReturnType<typeof setInterval> | undefined;
+      try {
+        return await Promise.race([
+          work(agent),
+          // 卡死判定按「无进展」而不是总时长：只要 ACP 还在推事件就续命。
+          // 实测正常改编回合会跑 9 分钟以上，按墙钟一刀切会误杀好回合（曾出现 480 秒误杀后作业整段重跑）。
+          new Promise<never>((_, reject) => {
+            timer = setInterval(() => {
+              const idleMs = Date.now() - (agent.lastActivityAt || Date.now());
+              if (idleMs < HERMES_TURN_STALL_MS) return;
+              poisoned = true;
+              reject(new Error(`HERMES_TURN_STALLED: Hermes 回合已有 ${Math.round(idleMs / 1000)} 秒没有任何进展（无事件、无输出），已丢弃该实例`));
+            }, 15_000);
+            timer.unref?.();
+          }),
+        ]);
+      } catch (error) {
+        // 会话级错误说明这个 ACP 客户端已不可用：原样放回池里会立刻毒化下一次调用。
+        const message = error instanceof Error ? error.message : String(error);
+        if (/会话|断连|timeout|超时|Internal error|ACP|closed|ECONN/i.test(message)) poisoned = true;
+        throw error;
+      } finally { if (timer) clearTimeout(timer); }
+    }).finally(() => {
+      if (!acquired) return;
+      if (!poisoned) { releaseHermes(agent); return; }
+      // 丢弃坏实例并按原位置补一个新实例：挂起的子进程不再占槽位，后续拆镜/改编能继续排队。
+      const index = hermesPool.indexOf(agent);
+      const replacement = new HermesAgent(runtime.stores.settings, config.url, config.token);
+      if (index >= 0) hermesPool[index] = replacement;
+      releaseHermes(index >= 0 ? replacement : agent);
+    });
+  };
+  // Hermes 文本回包的宽松契约：技能常把答案放在 demand/content/answer/type 等字段，
+  // 旧的死板 {text, additionalProperties:false} 会让 Ajv 拒绝并报 missingProperty text。
+  // 放宽为「任何对象都合法」+ 代码按优先级提取文本，避免把格式差异误判成模型/会话故障。
+  const HERMES_TEXT_SCHEMA = { type: "object", properties: {
+    text: { type: "string" }, demand: { type: "string" }, content: { type: "string" },
+    answer: { type: "string" }, type: { type: "string" }, output: { type: "string" }, result: { type: "string" },
+  }, additionalProperties: true } as const;
+  const hermesTextFromOutput = (output: unknown): string => {
+    if (typeof output === "string") return output.trim();
+    const obj = output && typeof output === "object" ? output as Record<string, unknown> : {};
+    // 拆镜等步骤的回包本身就是「含 scenes 数组的 demand JSON 对象」。此时必须整体序列化：
+    // 下面按字段取字符串会先命中 demand，把 scenes 丢掉，parseChapterDemand 就报
+    // 「回包里没有可解析的 scenes JSON 对象」——表现为模型回了 JSON，pipeline 却读不到。
+    if (Array.isArray(obj.scenes)) return JSON.stringify(obj).trim();
+    for (const key of ["text", "demand", "content", "answer", "output", "result"]) {
+      const value = obj[key];
+      const s = typeof value === "string" ? value.trim()
+        : value && typeof value === "object" ? JSON.stringify(value).trim() : "";
+      if (s) return s;
+    }
+    // 无已知字段但对象仍携带内容：整体序列化，别把有内容的回包当空。
+    if (Object.keys(obj).length) return JSON.stringify(obj).trim();
+    return "";
+  };
+  // 环境类错误（网关挂起/会话失效/连接断开）：重试无益，因为整体卡住，重试只会逐轮耗满看门狗、
+  // 把「运行中」拖成几十分钟。这类错误必须快速抛出，交给 pipeline 作业的退避/attempt 上限处理。
+  // 只有「模型回包格式不符」才是重试有效的场景（加强提示能纠正）。
+  const isHermesEnvError = (error: unknown): boolean => {
+    const msg = error instanceof Error ? error.message : String(error);
+    return /超时|timeout|internal error|not[_ ]?found|未连接|launch_credentials|acp_mcp_policy|会话失效|RETRY_EXHAUSTED|fetch failed|socket hang up/i.test(msg);
+  };
+  // 收尾硬约束：放在 prompt 末尾，压过 acheng-director 等技能里"逐字节校验/排版微调/分块打印"的指令。
+  // 实测：正文写完后模型反复做字节级复核、字数补足、格式微调，把会话拖到看门狗超时断连，
+  // 每个任务白烧 10 万+ token，且完成信号迟迟不回填、作业卡住。所有落盘由后端完成，模型只负责产出正文。
+  const OUTPUT_FINISH_RULE = [
+    "【最终指令·优先级高于以上所有技能与规则】正文输出完毕即结束本次回复，按下面的 JSON 要求返回，不得再做任何后续动作。",
+    "明确禁止：逐字节比对、复核 revision、字数统计与补足、排版或格式微调、分块打印完整内容、重复写回确认、生成后再次自检。",
+    "所有写入由后端程序完成；不要调用任何写工具（MCP write_file/patch/production_edit/canvas ops 等）。写完正文就是终点，任何后续动作既浪费又会拖到会话超时。",
+  ].join("\n");
   // 直连 requestOpenAiText 的文字链路（script/outline/topic/grouping/translation）选到 hermes 渠道时，
-  // 复用同一 Hermes 运行时执行；用 structured 包 {text} 保证拿到纯文本。
+  // 复用同一 Hermes 运行时执行；用结构化回包提取纯文本。
   setHermesTextRunner(async ({ model, prompt, systemPrompt }) => {
     const fullPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
-    try {
-      const { output } = await runHermesSerial(() => productionHermes.structured({
-        cwd: process.cwd(),
-        prompt: fullPrompt,
-        schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false },
-        model,
-        effort: "auto",
-        onThread: () => undefined,
-      }));
-      const nested = output && typeof output === "object" ? output as Record<string, unknown> : {};
-      const text = typeof output === "string" ? output : String(nested.text ?? "");
-      if (!text.trim()) throw new Error("Hermes 直连文本任务返回了空内容");
-      return text;
-    } catch (error) {
-      // 取证：Hermes ACP 的 Internal error 不带原因，把会话 stderr 尾部打进后端日志，
-      // 才能区分会话失效 / 模型不可用 / 网关重启，避免反复盲改。
-      const diag = (() => { try { return fs.readFileSync(path.join(process.env.TEMP || process.env.TMPDIR || "/tmp", "hermes-acp-stderr.log"), "utf8").slice(-1500); } catch { return ""; } })();
-      console.error(`[hermes-text-runner] 失败 model=${model} error=${error instanceof Error ? error.message : String(error)} diag=${diag}`);
-      throw error;
-    }
-  });
-  // 画布文本任务打通导演 agent：模型选到 hermes 渠道时由它执行（structured 单轮，
-  // 输出若是对象取 text/demand 字段，否则原样返回字符串）。
-  canvasTextDispatcher.setHermesRunner(async ({ model, prompt }) => {
-    // 导演 agent（Hermes structured）强制 JSON 输出；把回答包进 {text} 字段，
-    // 既给模型一个明确的落点，也避免它回显 schema。
-    // 模型偶发用散文回话（不按 JSON）：带逐次加强的纠正前缀重试（最多 3 次），
-    // 比把失败直接抛给前端更有用。
-    // 引擎自主回写：本次会话已挂 infinite-canvas MCP，先据当前真值写入制作稿，再返回 JSON 文本。
-    const HERMES_WRITE_BACK = [
-      "你可通过本次会话的 infinite-canvas MCP 工具回写画布与制作稿。",
-      "执行写作任务时，先用 h3_get_node / h3_get_clip / production_get_* 读取当前真值，不要凭记忆；",
-      "产出后用相应写工具（h3_apply_video_plan、h3_prepare_clip、canvas ops 等）写回 draft.director.source，不要只在文本里描述结果；",
-      "写回仅改你负责的字段，保留他人字段与已有成片绑定；无权限或读不到时如实说明，不猜写。",
-      "完成写回或确认无法写回后，严格按下面的 JSON 要求返回。",
-    ].join("\n");
-    const runStructured = async (extra?: string) => {
-      const { output } = await runHermesSerial(() => productionHermes.structured({
-        cwd: process.cwd(),
-        prompt: `${HERMES_WRITE_BACK}\n\n${extra ? `${extra}\n\n` : ""}${prompt}`,
-        schema: { type: "object", properties: { text: { type: "string" } }, required: ["text"], additionalProperties: false },
-        model,
-        effort: "auto",
-        onThread: () => undefined,
-      }));
-      return output;
+    // 内容寻址会话复用（对齐拆镜链路）：这条直连链路无 taskId，会话键从原始输入
+    // (model + fullPrompt) 派生。同一份创作请求重跑（前端超时/断连重试）命中同一键，
+    // 从原会话取回已完成结果；输入一改键就变，不会误返回旧内容。
+    const taskKey = crypto.createHash("sha256").update(JSON.stringify([model, fullPrompt])).digest("hex").slice(0, 40);
+    const mapKey = `hermes.text-map.${taskKey}`;
+    const readMap = (): { threadId: string; turnId: string } | undefined => {
+      try { return runtime.stores.settings.get(mapKey) as { threadId: string; turnId: string } | undefined; }
+      catch { return undefined; }
     };
-    const toText = (output: unknown) => {
-      const nested = (output && typeof output === "object" ? output : {}) as Record<string, unknown>;
-      const text = typeof output === "string" ? output : String(nested.text ?? "");
-      if (!text.trim()) throw new Error("Hermes 文本任务返回了空内容");
+    const writeMap = (value: { threadId: string; turnId: string }) => {
+      try { runtime.stores.settings.set(mapKey, value); }
+      catch (error) { logger.warn("Hermes 直连文本会话映射写入失败", { error: error instanceof Error ? error.message : String(error) }); }
+    };
+    // 重跑走断连恢复：从持久化的会话消息取回已生成结果，输入变了键就变、不误返回旧内容。
+    const prior = readMap();
+    if (prior?.threadId && prior?.turnId) {
+      try {
+        const { output } = await runHermesPooled((agent) => agent.structured({
+          cwd: process.cwd(),
+          prompt: "[recover] 取回原回合已完成的产出",
+          schema: HERMES_TEXT_SCHEMA,
+          model,
+          threadId: prior.threadId,
+          turnId: prior.turnId,
+          recoverOutput: true,
+          permissionMode: "full",
+          onThread: () => undefined,
+        }));
+        const recovered = hermesTextFromOutput(output);
+        if (recovered) return recovered;
+      } catch {
+        // 原回合无完整结果（仍在跑/被取消/session 失效）——落到下方重新生成。
+      }
+    }
+    // Hermes(Acheng) 文本任务常按技能格式回 {"demand"/"type"/"content"...} 而非死板的 {text}；
+    // 旧 schema 用 required:["text"] + additionalProperties:false 让 Ajv 直接拒绝这些回包，
+    // 报 missingProperty text，看似模型坏了其实是输出契约太窄。放宽 schema + 多字段提取，
+    // 让一次调用就能拿到文本，不靠纠正重试狂轰（反而拖慢并累加流水线 attempt）。
+    const runOnce = async (extra?: string, allowRawText = false) => {
+      let turnId = "";
+      // 感知到会话已存在但无完整结果：复用原 sessionId 重试，让 Hermes 按自身
+      // 状态机 redirect/queue；只有首次新建会话才写映射，避免链式覆盖。
+      let threadId = prior?.threadId || "";
+      const isFresh = !prior?.threadId;
+      const { output } = await runHermesPooled((agent) => agent.structured({
+        cwd: process.cwd(),
+        prompt: `${extra ? `${extra}\n\n` : ""}${fullPrompt}\n\n${OUTPUT_FINISH_RULE}`,
+        schema: HERMES_TEXT_SCHEMA,
+        model,
+        effort: "auto",
+        // 最后一轮仍不合 JSON 时按散文原样接受：剧情梗概/分场正文本来就是散文，
+        // 再抛错只会让作业层整段重跑，把「改编慢」放大成「改编卡死」。
+        allowRawText,
+        // 后端无头任务无人值守点审批卡：不传则 structured() 默认 request，
+        // 每个写工具都要等网页端批准，拖到 approvals.timeout 才被拒。
+        permissionMode: "full",
+        ...(threadId ? { threadId } : {}),
+        onThread: (id) => { threadId = id; },
+        onTurn: (id) => { turnId = id; if (isFresh && threadId && turnId) writeMap({ threadId, turnId }); },
+      }));
+      const text = hermesTextFromOutput(output);
+      if (!text) throw new Error("Hermes 直连文本任务返回了空内容");
       return text;
     };
     let lastError: unknown;
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
-        return toText(await runStructured(attempt === 1 ? undefined : "你上一次的回复不是合法 JSON，这是不合格的回答。重新回答：严格只输出一个 JSON 对象 {\"text\":\"你的回答\"}，不要代码块、不要解释、不要开场白，JSON 之外一个字都不要有。"));
+        return await runOnce(attempt === 1 ? undefined : "你上一次的回复不是合法 JSON，这是不合格的回答。重新回答：严格只输出一个 JSON 对象 {\"text\":\"你的回答\"}，不要代码块、不要解释、不要开场白，JSON 之外一个字都不要有。", attempt === 3);
       } catch (error) {
         lastError = error;
+        // 环境类错误（挂起/超时/会话失效）重试无益且会把「运行中」拖成几十分钟，立即抛出。
+        if (isHermesEnvError(error)) throw error;
+        if (attempt < 3) logger.warn(`[hermes-text-runner] 第 ${attempt} 轮未按 JSON 回复，重试`, { error: error instanceof Error ? error.message : String(error), model });
+      }
+    }
+    // 取证：Hermes ACP 的 Internal error 不带原因，把会话 stderr 尾部打进后端日志，
+    // 才能区分会话失效 / 模型不可用 / 网关重启，避免反复盲改。
+    const diag = (() => { try { return fs.readFileSync(path.join(process.env.TEMP || process.env.TMPDIR || "/tmp", "hermes-acp-stderr.log"), "utf8").slice(-1500); } catch { return ""; } })();
+    console.error(`[hermes-text-runner] 失败 model=${model} error=${lastError instanceof Error ? lastError.message : String(lastError)} diag=${diag}`);
+    throw lastError;
+  });
+  // 画布文本任务打通导演 agent：模型选到 hermes 渠道时由它执行（structured 单轮，
+  // 输出若是对象取 text/demand 字段，否则原样返回字符串）。
+  canvasTextDispatcher.setHermesRunner(async ({ model, prompt, signal, taskId }) => {
+    // 会话复用（对齐影策 applyJob）：把 taskId → {threadId, turnId} 持久化到 runtime_settings。
+    // 重启/重载/recovery 触发同 taskId 重跑时，直接从原 Hermes 会话取回已完成回合的结果，
+    // 不再重新提交 LLM。映射存库不存内存，避免进程重启丢失。
+    const mapKey = taskId ? `hermes.thread-map.${taskId}` : "";
+    const readMap = (): { threadId: string; turnId: string } | undefined => {
+      if (!mapKey) return undefined;
+      try { return runtime.stores.settings.get(mapKey) as { threadId: string; turnId: string } | undefined; }
+      catch { return undefined; }
+    };
+    const writeMap = (value: { threadId: string; turnId: string }) => {
+      if (!mapKey) return;
+      try { runtime.stores.settings.set(mapKey, value); }
+      catch (error) { logger.warn("Hermes 会话映射写入失败", { error: error instanceof Error ? error.message : String(error) }); }
+    };
+    // 重跑走断连恢复：canvas-agent 持久化的会话消息（thread.turns.display）里
+    // 若已有该回合的完整结果，直接取回，不再重新提交 LLM（对齐影策 applyJob）。
+    const prior = readMap();
+    if (prior?.threadId && prior?.turnId && !signal?.aborted) {
+      try {
+        const { output } = await runHermesPooled((agent) => agent.structured({
+          cwd: process.cwd(),
+          // recoverOutput 只读原回合结果，不消费 prompt；仍按契约给占位值。
+          prompt: "[recover] 取回原回合已完成的产出",
+          schema: HERMES_TEXT_SCHEMA,
+          model,
+          threadId: prior.threadId,
+          turnId: prior.turnId,
+          recoverOutput: true,
+          permissionMode: "full",
+          onThread: () => undefined,
+        }));
+        const recovered = hermesTextFromOutput(output);
+        if (recovered) return recovered;
+      } catch {
+        // 原回合没有完整结果（被取消/仍在进行/session 失效）——落到下方重新生成。
+      }
+    }
+    // 导演 agent（Hermes structured）强制 JSON 输出；把回答包进 {text} 字段，
+    // 既给模型一个明确的落点，也避免它回显 schema。
+    // 模型偶发用散文回话（不按 JSON）：带逐次加强的纠正前缀重试（最多 3 次），
+    // 比把失败直接抛给前端更有用。
+    // 写回统一由后端执行：Hermes 只产出正文，不再通过 MCP 自行写 draft.director.source。
+    // 原委托写回会触发模型逐字节自检、字数补足、格式微调，把会话拖到看门狗超时，每段白烧 10 万+ token。
+    // 画布文本节点由 text-dispatcher.writeBackCanvasText 落盘；剧目段 prompt 由 pipeline 清洗精简对齐后 ops 写回。
+    const runStructured = async (extra?: string, allowRawText = false) => {
+      let turnId = "";
+      // 感知到会话已存在但无完整结果（仍在运行/被中断）：复用原 sessionId 重试，
+      // 让 Hermes 按自身状态机 redirect/queue，而不是另起一个烧 token 的新会话。
+      let threadId = prior?.threadId || "";
+      // 只有首次新建会话时才写映射；复用会话重试时保留原 turnId，避免链式覆盖
+      // 导致下次恢复指向一个半途的新回合。
+      const isFresh = !prior?.threadId;
+      const { output } = await runHermesPooled((agent) => agent.structured({
+        cwd: process.cwd(),
+        prompt: `${extra ? `${extra}\n\n` : ""}${prompt}\n\n${OUTPUT_FINISH_RULE}`,
+        schema: HERMES_TEXT_SCHEMA,
+        model,
+        effort: "auto",
+        // 最后一轮不强制 JSON：文本任务正文是散文，硬重试只会把慢放大成卡死。
+        allowRawText,
+        // 这条就是画布文本节点写回分镜/大纲的链路：无人值守，必须自动批准写工具。
+        permissionMode: "full",
+        signal,
+        ...(threadId ? { threadId } : {}),
+        // thread/turn id 一产生就落库（不等结果返回）：断连若发生在生成中途，
+        // 重跑仍能查到映射、走 recoverOutput 取回原会话结果，避免新建空会话反复烧 token。
+        onThread: (id) => { threadId = id; },
+        onTurn: (id) => { turnId = id; if (isFresh && threadId && turnId) writeMap({ threadId, turnId }); },
+      }));
+      return output;
+    };
+    const toText = (output: unknown) => {
+      const text = hermesTextFromOutput(output);
+      if (!text) throw new Error("Hermes 文本任务返回了空内容");
+      return text;
+    };
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      // 任务已取消：不再发起后续轮次，直接抛出让池槽归还、后台会话停在当前回合。
+      if (signal?.aborted) throw new Error("TASK_CANCELLED");
+      try {
+        return toText(await runStructured(attempt === 1 ? undefined : "你上一次的回复不是合法 JSON，这是不合格的回答。重新回答：严格只输出一个 JSON 对象 {\"text\":\"你的回答\"}，不要代码块、不要解释、不要开场白，JSON 之外一个字都不要有。", attempt === 3));
+      } catch (error) {
+        lastError = error;
+        // 取消优先：即便错误是环境类，也不再重试。
+        if (signal?.aborted || isHermesEnvError(error)) throw error;
         if (attempt < 3) logger.warn(`Hermes 文本任务第 ${attempt} 轮未按 JSON 回复，重试`, { error: error instanceof Error ? error.message : String(error), model });
       }
     }
@@ -399,7 +635,8 @@ async function startBackendHttpServer() {
     ...(devReload ? { reload: { activeTask: Boolean(devActiveTask?.get()), mutationsInFlight: devReload.mutationsInFlight } } : {}),
   }));
   const episodeProductionRunner = new EpisodeProductionRunner(episodeProduction, runtime.stores, canvasGeneration);
-  registerDramaProductionRoutes(app, episodeProduction, episodeProductionRunner, undefined, runtime.events, productionAgents);
+  registerDramaProductionRoutes(app, episodeProduction, episodeProductionRunner, undefined, runtime.events, productionAgents,
+    (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
   // 视频生成前只读体检：GET/POST /drama/episodes/:episodeId/prerun（不创建任务、不写库）。
   registerDramaPrerunRoutes(app, episodeProduction);
   // 视频已生成但结果回写失败：只重跑本地后处理，不重新提交模型、不扣费。
@@ -418,7 +655,13 @@ async function startBackendHttpServer() {
     store: pipelineStore, token: config.token, baseUrl: config.url,
     // 剧目运行期设置持久化：重载后仍能从 runtime_settings 恢复 hermes 模型等选项。
     settings: runtime.stores.settings,
-    resolveTextModel: () => resolveOutlineModel(runtime.stores.settings.get("ai.config")),
+    // 剧目文字步骤默认走导演引擎当前模型（改编/拆镜本就是导演任务），
+    // 没配导演引擎再退回全局 textModel；显式 storyboardModel/planModel 优先。
+    resolveTextModel: (override?: string) => resolveDramaTextModel(
+        runtime.stores.settings.get("ai.config"),
+        runtime.stores.settings.get("frontend.settings"),
+        override,
+    ),
     // 资产参考图默认模型：设置页 ai.config.imageModel（制作设置 imageModelsByKind 可逐类型覆盖）。
     resolveImageModel: () => String((runtime.stores.settings.get("ai.config") as Record<string, unknown> | undefined)?.imageModel || "").trim(),
     // C5：段提示词字数上限真值取已登记视频模型的 promptMaxChars；无登记返回 undefined=不限制。
@@ -427,15 +670,41 @@ async function startBackendHttpServer() {
       // 剧目设置留空（跟随默认）时按全局默认视频模型查，空值不再让上限形同虚设。
       return videoCapabilitiesOf(aiConfig, resolveConfiguredVideoModel(aiConfig, modelValue)).promptMaxChars;
     },
+    // 账号级在途任务数：真实读取任务中心 running/queued，让「等待账号空位」闸门与文案同源
+    // （此前 globalLimit 只数流水线自己的作业，画布等其他任务没算进去）。
+    countActiveTasks: () => Number((runtime.db.db.prepare(
+      "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued','running')"
+    ).get() as { n?: number } | undefined)?.n || 0),
   });
+  registerDramaAssetRegenerateRoutes(app, runtime.db, runtime.stores, canvasGeneration, undefined,
+    (dramaId: string) => dramaPipeline.requestDramaWork(dramaId),
+    async (episodeId: string, assetId: string) => {
+      // 只为缺失实体节点的 episode 资产补正式节点：用 asset: 目标走 prepareTargets 的 entityNodeOperations，
+      // 幂等 operationId，revision 乐观锁；不伪造节点身份，也不碰共享源节点。
+      const record = episodeProduction.get(episodeId);
+      await episodeProductionRunner.prepareTargets(episodeId, record.revision,
+        [`asset:${assetId}`], `regen-prepare-${episodeId}-${assetId}`);
+    });
+  // Hermes 创作驱动层：独立 ACP 实例 + 全局串行，分镜/拆集走多轮会话 + 真数据校验。
+  const authoringHermes = new HermesAgent(runtime.stores.settings, config.url, config.token);
+  const hermesAuthoring = new HermesAuthoring(runtime.stores, runtime.events, authoringHermes, config.url, config.token);
+  registerHermesAuthoringRoutes(app, hermesAuthoring);
+  hermesAuthoring.reconcileStartup();
   registerDramaPipelineRoutes(app, dramaPipeline, runtime.db);
   dramaPipeline.startLoop();
+  // 影策 wakeDramaAfterTask：任务一落终态就唤醒对应剧目的调度循环，不等 3s tick。
+  // 用 Backend 事件总线而非 HTTP 回环，且只认本流水线 job.task_id 反查到的剧目。
+  runtime.events.subscribe((event) => {
+    if (!["task.completed", "task.failed", "task.cancelled"].includes(event.type)) return;
+    dramaPipeline.wakeForTask(String(event.entityId || ""));
+  });
   const canvasProduction = new EpisodeProductionService(runtime.db, runtime.events, undefined, true);
   const directorSubagents = new DirectorSubagents(runtime.stores, productionAgents, runtime.events, process.cwd(), (threadId, model) => productionHermes.delegationModel(threadId, model), kind => kind === "episode" ? episodeProduction : canvasProduction);
   directorSubagents.reconcileStartup();
   registerDirectorSubagentRoutes(app, directorSubagents);
   const canvasProductionRunner = new EpisodeProductionRunner(canvasProduction, runtime.stores, canvasGeneration);
-  registerDramaProductionRoutes(app, canvasProduction, canvasProductionRunner, "/canvas/projects/:episodeId/production", runtime.events, productionAgents);
+  registerDramaProductionRoutes(app, canvasProduction, canvasProductionRunner, "/canvas/projects/:episodeId/production", runtime.events, productionAgents,
+    (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
   const nativeProductionGeneration = new NativeProductionGeneration(runtime.db, runtime.stores, episodeProduction, canvasProduction, runtime.events);
   nativeProductionGeneration.start();
   canvasGeneration.observeProduction(nativeProductionGeneration);
@@ -482,6 +751,10 @@ async function startBackendHttpServer() {
   // 传空数组会让这些父任务被 SQL 排除；limit 太小会让僵尸任务永久漏检。
   const boundParents = [...boundH3ParentTaskIds(stores.projects.list())];
   const recoveryTasks = db.listStartupRecoveryTasks(boundParents, 100);
+  // 影策媒体恢复自动 requeue：进程重启后内存定时器丢失，扫描仍 failed 且有检查点的 task 重新挂调度。
+  // 只重放回写，不新建任务、不重新生成、不扣费（checkpoint 内 attempts 防无限循环）。
+  const recoveryScheduled = canvasH3Runner.reconcileRecovery();
+  if (recoveryScheduled) logger.info("媒体恢复自动重试已重新调度", { count: recoveryScheduled });
   markStartupStage("recoverySelection");
   for (const task of recoveryTasks) {
     const binding = task.params?.canvasBinding as { generationLogId?: string } | undefined;
@@ -642,7 +915,14 @@ async function startBackendHttpServer() {
     },
   );
   canvasRealtime.attach(server);
-  const stopRuntimeMonitor = startRuntimeMonitor(logger);
+  const stopRuntimeMonitor = startRuntimeMonitor(withSlowDiagnostics(logger));
+  // 运行期僵尸 H3 父任务巡检：子任务在启动收敛之后才超时失败时，父任务/画布段会
+  // 永久停在 running/loading。定时收敛这类父任务，避免段卡「生成中」再也点不动。
+  const stopH3OrphanSweep = canvasH3Runner.startOrphanSweep();
+  // 尾帧抽取后台 worker（影策 drama_tail_worker.go）：段视频成片后异步抽尾帧并写锚点，
+  // 不阻塞生成热路径；现场抽取保留作兜底。启动时 reconcile 过期租约。
+  const tailFrameWorker = new TailFrameWorker(db, runtime.stores.media);
+  tailFrameWorker.start();
 
   // ── 连接泄漏/僵尸连接防护 ────────────────────────────────────────────
   // 浏览器（Edge 等）频繁开关连接时，若 server 不主动释放半关闭 socket，
@@ -651,11 +931,9 @@ async function startBackendHttpServer() {
   server.keepAliveTimeout = 30_000;
   server.headersTimeout = 35_000;
   server.requestTimeout = 120_000;
-  try {
-    (server as unknown as { timeout: number }).timeout = 120_000;
-  } catch {
-    /* 部分 Node 版本只读 */
-  }
+  // 不设 server.timeout（socket 空闲超时）：LLM/Hermes 的同步自调用可能 2 分钟没有响应体，
+  // 设 120s 会把改编分场的在途请求当成僵尸掐断（HTTP 503 socket hang up）。
+  // 僵尸/慢连接防护由上面的 keepAliveTimeout + headersTimeout 负责。
 
   // ── 进程级异常兜底 ───────────────────────────────────────────────────
   // 已移到模块顶部（import 之后、首个 await 之前）：注册在这里太晚，
@@ -665,6 +943,8 @@ async function startBackendHttpServer() {
     const shutdownStartedAt = performance.now();
     logger.info(`${signal} received, shutting down…`);
     stopRuntimeMonitor();
+    stopH3OrphanSweep();
+    tailFrameWorker.stop();
     releaseInstanceLock();
     canvasRealtime.close();
     void mcpHttp.closeAll().finally(() => {
@@ -687,7 +967,7 @@ async function startBackendHttpServer() {
     process.on("message", (message: unknown) => {
       if (!message || typeof message !== "object" || (message as { type?: string }).type !== "dev:reload") return;
       const accepted = devReload.tryReload(() => agent.session.codexBusy || agent.session.runtimeStateSnapshot.conversation.status === "running" || productionAgents.busy
-        || productionCompilationBusy() || Boolean(devActiveTask?.get()));
+        || productionCompilationBusy() || Boolean(devActiveTask?.get()) || dramaPipeline.activeJobs > 0);
       process.send?.({ type: "dev:reload-status", accepted }, undefined, undefined, () => { if (accepted) shutdown("DEV_RELOAD"); });
     });
   }

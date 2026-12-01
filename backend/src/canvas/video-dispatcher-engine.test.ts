@@ -112,6 +112,34 @@ test.skip("TODO(引擎渠道): 视频分发：走 /v1/videos 异步协议，字�
     }
 });
 
+test("引擎视频分发：只有 width/height 时也按标准 size 下发，让工作流派生出对应 megapixels", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen);
+    const { db, stores, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const plan = {
+            kind: "engine" as const,
+            workflow: "custom/pipe.json",
+            engine: { baseUrl: fake.url, token: "t0ken", model: "custom/pipe.json" },
+            input: {
+                projectId: "p", nodeId: "n", model: "ch1::custom/pipe.json",
+                prompt: "镜头推进", seconds: "4",
+                references: [], videoReferences: [], audioReferences: [],
+                params: { width: 864, height: 480 },
+            },
+        };
+        await (dispatcher as unknown as {
+            dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<Record<string, unknown>>;
+        }).dispatchVideoViaEngine(plan, "canvas-video-parent");
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].size, "864x480", "宽高转成标准 size，驱动引擎 size_option 与 megapixels.derive");
+        assert.equal((seen[0].fields as Record<string, unknown>).width, 864, "原字段仍保留给有 width/height 字段的工作流");
+    } finally {
+        db.close();
+        await fake.close();
+    }
+});
+
 test.skip("TODO(引擎渠道): 视频分发：未配置引擎时 plan 不进入引擎分支", () => {
     const { db, dispatcher } = makeDispatcher(undefined);
     try {

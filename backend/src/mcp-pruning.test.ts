@@ -108,8 +108,9 @@ test("MCP exposes only current tools and retired names are unavailable", async t
     const invalid = await fetch(url + "/mcp", { method: "POST", headers: { "Content-Type": "application/json", "mcp-session-id": "expired" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "h3_update_clip", arguments: {} } }) });
     assert.equal(invalid.status, 404);
     const bytes = Buffer.byteLength(JSON.stringify(catalog.tools));
-    assert.ok(bytes < 216777, `catalog must shrink from the observed baseline: ${bytes}`);
+    // 剧目制作台 6 个工具进入目录后重测基线；旧峰值保留在历史记录，不用于掩盖本批新增。
+    assert.ok(bytes < 230000, `catalog must shrink from the observed baseline: ${bytes}`);
     console.log(JSON.stringify({ catalogTools: catalog.tools.length, catalogBytes: bytes, unifiedTools: productionToolNames.length }));
-    assert.equal(catalog.tools.length, 166);
+    assert.equal(catalog.tools.length, 172);
     assert.equal(names.size, catalog.tools.length, "catalog names must remain unique");
 });

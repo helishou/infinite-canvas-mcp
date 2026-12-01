@@ -205,6 +205,7 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
 }
 
 const completedClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", result: `/media/${id}.mp4`, resultStorageKey: `video:${id}` });
+const keyOnlyClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", resultStorageKey: `video:${id}` });
 const pendingClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 待生成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults" });
 
 test("skipCompleted 全完成：成功空跑，任务 succeeded 且不生成任何 Clip", async (t) => {
@@ -219,6 +220,14 @@ test("skipCompleted 全完成：成功空跑，任务 succeeded 且不生成任�
     assert.equal(String(f.nodeMeta().status), "success");
     assert.equal(String(f.segment("s1").result), "/media/s1.mp4");
     assert.equal(String(f.segment("s2").result), "/media/s2.mp4");
+});
+
+test("skipCompleted：只有 resultStorageKey 的迁移后成片也算已完成，不再重复生成", async (t) => {
+    const f = skipFixture(t, [keyOnlyClip("s1")]);
+    const task = f.runner.start({ projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: true } as any, "parent-key-only");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "succeeded");
+    assert.deepEqual(f.submitted, [], "已有归档成片的段不能再提交一次");
 });
 
 test("skipCompleted 部分完成：只生成未完成段，已完成段保持原样", async (t) => {

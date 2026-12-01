@@ -146,3 +146,32 @@ export function buildCharacterGroupFromExistingNode(node: JsonRecord, request: C
     }
     return { group, refs, ops: [] };
 }
+
+/**
+ * 用造型绑定替换某角色在 Clip 中的普通派生参考绑定，复用原 <Picture N> 编号。
+ *
+ * 场景：共享角色（如蟒妻）有多个造型，某镜需要指定其中一套（大红嫁衣/巨蟒真身等）。
+ * 直接改普通绑定的 storageKey 会被共享派生覆盖；正确做法是把造型写进正式字段
+ * h3CharacterGroups，并让造型参考绑定占用原普通绑定的 <Picture N> 槽位，
+ * 这样提示词正文的 <Subject N> in <Picture N> 无需改动。
+ *
+ * 输入 slot（被替换的普通绑定）必须无 groupId，避免把已派生造型再次替换。
+ * 返回的 refs 中，恰好启用一套服装：其 label/id/order 复用 slot，保持编号稳定；
+ * 其余服装不生成参考绑定（只在 group.outfits 里保留目录，enabled=false）。
+ */
+export function buildLookReplacementRefs(
+    built: CharacterGroupBuildResult,
+    slot: ReferenceBinding,
+): ReferenceBinding[] {
+    const enabledRefs = built.refs.filter((ref) => ref.mediaType === "image" && ref.enabled !== false);
+    if (!enabledRefs.length) throw new ReferenceCompilationError([{ severity: "error", code: "character_look_not_selected", message: "造型替换要求至少选择一套服装" }]);
+    const look = enabledRefs[0];
+    const replaced: ReferenceBinding = {
+        ...look,
+        id: slot.id,
+        label: slot.label.startsWith("<Picture") ? slot.label : look.label,
+    };
+    // 声线绑定不占用 Picture 编号，保持原样追加
+    const others = built.refs.filter((ref) => ref.mediaType !== "image" || ref.enabled === false);
+    return [replaced, ...others.filter((ref) => ref.mediaType === "audio")];
+}

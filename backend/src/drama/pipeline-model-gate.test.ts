@@ -1,5 +1,6 @@
 /**
  * C4 开工模型门禁单测：缺文本/图片模型拒绝 start 与 resume，点名缺失项；配齐后放行。
+ * rescript 与 start/resume 共用同一道门禁：模型缺失时在入口拒绝，不能入队后反复 PIPELINE_TEXT_MODEL_MISSING。
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -86,6 +87,24 @@ test("只有图片模型、缺文本：仍拒绝；imageModelsByKind 覆盖可�
             assert.equal(store.get("d1")?.status, "running");
         } finally { p.stop(); store.close(); }
     } finally { fs.rmSync(f2.dir, { recursive: true, force: true }); }
+});
+
+test("rescript 缺模型时拒绝：改编作业不能入队后反复 TEXT_MODEL_MISSING", async () => {
+    const { dir, file } = fixture();
+    try {
+        const store = new PipelineStore(file);
+        const p = new DramaPipeline({ store, token: "t" }); // 无模型
+        (p as unknown as { request: (method: string, path: string) => Promise<unknown> }).request = async (_method, urlPath) =>
+            urlPath.includes("/drama/episodes/ep1") ? { episode: { id: "ep1", dramaId: "d1" } } : {};
+        try {
+            await assert.rejects(() => p.rescript("ep1", { instruction: "改一下" }), (e: Error) => {
+                assert.match(e.message, /PIPELINE_MODEL_MISSING/);
+                assert.match(e.message, /文本/);
+                return true;
+            });
+            assert.equal(store.listJobs("d1").length, 0, "缺模型时没有重置/入队任何作业");
+        } finally { p.stop(); store.close(); }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test("resume 缺模型时拒绝：paused 流水线不得被裸放行", () => {

@@ -180,7 +180,7 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                 ]);
                 return { id, tasks: taskResult.tasks || [], project: projectResult?.project };
             }));
-            setTasks(results.flatMap(result => result.tasks).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)));
+            setTasks(results.flatMap(result => result.tasks).sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || "")));
             const nodeTitles = new Map<string, string>(), clipIndexes = new Map<string, number>();
             for (const result of results) {
                 if (!result.project) continue;
@@ -323,7 +323,7 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                                 <span className="truncate text-xs text-muted-foreground">{parent.id}</span>
                             </div>
                             <div className="flex shrink-0 gap-1">
-                                {recoveryAction(parent) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(parent) ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(parent) === "check" ? resumeLocal(parent.id) : void retry(parent.id)}>{t(`browserRecovery.${recoveryAction(parent)}`)}</Button> : terminal && parent.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => void retry(parent.id)}>重试</Button> : null}
+                                {recoveryAction(parent) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(parent) ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(parent) === "check" ? resumeLocal(parent.id) : void retry(parent.id)}>{t(`browserRecovery.${recoveryAction(parent)}`)}</Button> : terminal && parent.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} title={parent.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(parent.id)}>{parent.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
                                 {parent.status === "awaiting_confirmation" && parent.kind === "canvas-h3-run" ? <><Button type="text" size="small" onClick={() => void resolve(parent, "confirm")}>确认二采</Button><Button type="text" size="small" onClick={() => void resolve(parent, "keep_first_pass")}>保留一采</Button><Button danger type="text" size="small" onClick={() => void resolve(parent, "discard")}>放弃</Button></> : null}
                                 {!terminal && parent.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(parent.id)}>取消</Button> : null}
                             </div>
@@ -356,7 +356,7 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                                         <span className="truncate text-xs text-muted-foreground">{child.id}</span>
                                     </div>
                                     <div className="flex shrink-0 gap-1">
-                                        {recoveryAction(child) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(child) ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(child) === "check" ? resumeLocal(child.id) : void retry(child.id)}>{t(`browserRecovery.${recoveryAction(child)}`)}</Button> : childTerminal && child.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => void retry(child.id)}>重试</Button> : null}
+                                        {recoveryAction(child) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(child) ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(child) === "check" ? resumeLocal(child.id) : void retry(child.id)}>{t(`browserRecovery.${recoveryAction(child)}`)}</Button> : childTerminal && child.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} title={child.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(child.id)}>{child.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
                                         {!childTerminal && child.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(child.id)}>取消</Button> : null}
                                     </div>
                                 </div>

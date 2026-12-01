@@ -2214,7 +2214,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     setExporting(true);
     try {
       const owner = productionOwner;
-      const bundle = await exportAchengDeliveryBundle({ owner, title, projectId: canvasId, production, readiness, canvasNodes, includeGeneratedMedia, calibration });
+      const bundle = await exportAchengDeliveryBundle({ owner, title, projectId: canvasId, production, readiness, canvasNodes: canvasNodes as never, includeGeneratedMedia, calibration });
       const url = URL.createObjectURL(bundle);
       const anchor = document.createElement("a");
       anchor.href = url;

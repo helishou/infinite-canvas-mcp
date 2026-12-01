@@ -14,6 +14,8 @@ import { registerBackendMcpHttpRoutes } from "./mcp.js";
 const source = {
     shots: [{ id: "S27", title: "病猪与卖粮的解释", duration_frames: 132, story_order: 0 }, { id: "S39", title: "停雨威胁", duration_frames: 192, story_order: 1 }],
     segments: [{ id: "stable-explanation", shot_ids: ["S27"] }, { id: "E2-CLIP-11", shot_ids: ["S39"] }],
+    subject_registry: [{ id: "SUB_HERO", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "C_HERO" } }],
+    character_registry: [{ id: "C_HERO", name: "沈砚" }],
 };
 
 test("HTTP MCP catalog and workbench calls resolve page ordinals and retain stable identities after insertion", async t => {
@@ -23,6 +25,7 @@ test("HTTP MCP catalog and workbench calls resolve page ordinals and retain stab
     (service as any).getForRead = () => structuredClone(saved);
     (service as any).clipWorkbench = (_id: string, targetId: string) => ({ ...structuredClone(saved), clipWorkbench: { segment: saved.draft.director.source.segments.find(clip => clip.id === targetId) } });
     (service as any).shotWorkbench = (_id: string, targetId: string) => ({ ...structuredClone(saved), shotWorkbench: { shot: saved.draft.director.source.shots.find(shot => shot.id === targetId) } });
+    (service as any).subjectWorkbench = (_id: string, targetId: string) => ({ ...structuredClone(saved), subjectWorkbench: { subject: saved.draft.director.source.subject_registry.find((subject: any) => subject.id === targetId) } });
     const app = express(); app.use(express.json());
     app.get("/plugins/mcp", (_req, res) => res.json({ declarations: [{ id: "minimax-h3", enabled: true, version: KNOWN_FIRST_PARTY["minimax-h3"].version, tools: [] }] }));
     app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
@@ -35,6 +38,7 @@ test("HTTP MCP catalog and workbench calls resolve page ordinals and retain stab
     await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp")));
     const catalog = await client.listTools();
     assert.ok(catalog.tools.find(tool => tool.name === "production_get_workbench")!.inputSchema.properties!.clipNumber);
+    assert.ok(catalog.tools.find(tool => tool.name === "production_get_workbench")!.inputSchema.properties!.targetName);
     const call = async (name: string, input: Record<string, unknown>) => {
         const result = await client.callTool({ name, arguments: { kind: "episode", id: "ep", ...input } });
         assert.notEqual(result.isError, true, JSON.stringify(result));
@@ -50,8 +54,20 @@ test("HTTP MCP catalog and workbench calls resolve page ordinals and retain stab
     assert.equal(JSON.parse(shifted.chunk.text).segment.id, "stable-explanation");
     const stable = await call("production_get_workbench", { view: "clip_workbench", targetId: "stable-explanation" });
     assert.equal(stable.numbering.clipNumber, 2);
+    const named = await call("production_get_workbench", { view: "subject_workbench", targetName: "沈砚" });
+    assert.equal(JSON.parse(named.chunk.text).subject.id, "SUB_HERO");
+    const namedShot = await call("production_get_workbench", { view: "shot_workbench", targetName: "停雨威胁" });
+    assert.equal(JSON.parse(namedShot.chunk.text).shot.id, "S39");
+    const duplicate = structuredClone(saved.draft.director.source.subject_registry[0]);
+    duplicate.id = "SUB_HERO_2";
+    saved.draft.director.source.subject_registry.push(duplicate);
+    const ambiguous = await client.callTool({ name: "production_get_workbench", arguments: { kind: "episode", id: "ep", view: "subject_workbench", targetName: "沈砚" } });
+    assert.equal(ambiguous.isError, true);
+    assert.match(JSON.stringify(ambiguous.content), /TARGET_NAME_AMBIGUOUS/);
     const conflict = await client.callTool({ name: "production_get_workbench", arguments: { kind: "episode", id: "ep", view: "clip_workbench", targetId: "E2-CLIP-11", clipNumber: 1 } });
     assert.equal(conflict.isError, true);
+    const nameConflict = await client.callTool({ name: "production_get_workbench", arguments: { kind: "episode", id: "ep", view: "clip_workbench", targetName: "停雨威胁", clipNumber: 1 } });
+    assert.equal(nameConflict.isError, true);
 });
 
 test("H3 summary maps physical order to live source ordinals without rewriting canvas or old IDs", () => {

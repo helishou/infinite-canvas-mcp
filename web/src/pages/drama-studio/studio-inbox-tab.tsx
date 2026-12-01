@@ -1,10 +1,11 @@
 import { App } from "antd";
 import { useEffect, useMemo, useState } from "react";
 import {
-    CircleAlert, Clock3, Eye, Play, Sparkles, TriangleAlert, Inbox, RotateCcw, Settings, Unlock,
+    CircleAlert, CheckCheck, Eye, Play, Sparkles, TriangleAlert, Inbox, RotateCcw, Settings, Unlock,
     UserRound, Film,
 } from "lucide-react";
 import type { StudioInboxItem, StudioEpisode } from "./use-studio-data";
+import { groupInboxFailures, type InboxGroup } from "./studio-inbox-failures";
 
 /**
  * 影策「待处理」页原生复刻（对照 project studio/inbox）。
@@ -28,43 +29,19 @@ import type { StudioInboxItem, StudioEpisode } from "./use-studio-data";
  *   → episode.segmentCount>0 && publishedVersion===0（stage 已到 video，但只是提示词就绪，尚未成片）。
  */
 
-type GroupKind = "episode_error" | "review" | "stage_gap" | "cast_failed" | "segment_failed";
-type Group = {
-    key: string;
-    kind: GroupKind;
-    title: string;
-    detail: string;
-    reason?: string;
-    items: StudioInboxItem[];
-    episodeId?: string;
-    segmentId?: string;
-    severity: "error" | "warning" | "info";
-};
+type Group = InboxGroup;
+type GroupKind = Group["kind"];
 
-/**
- * 原因区展示用「码标签」——真实派生，不伪造后端字段：
- * cast_failed / segment_failed 来自 studio-inbox-failures.ts 按 generation_logs
- * 真实 platform + segment_id 的派生分类；其余 kind 直接映射。
- */
-function reasonCodeFor(g: Group): string {
-    if (g.items.length && g.items.every((i) => i.retryExhausted)) return "RETRY_LIMIT";
-    const kinds = new Set(g.items.map((i) => i.kind));
-    if (kinds.has("cast_failed")) return "CAST_FAILED";
-    if (kinds.has("segment_failed")) return "SEGMENT_FAILED";
-    if (kinds.has("episode_error")) return "EPISODE_ERROR";
-    if (kinds.has("job_failed")) return "JOB_FAILED";
-    if (kinds.has("stage_gap")) return "STAGE_GAP";
-    if (g.key === "media_ready") return "MEDIA_READY";
-    if (g.kind === "review") return "REVIEW";
-    return g.kind.toUpperCase();
-}
 
-export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJobs, onReleaseMedia, onOpenAssets, onOpenSegment }: {
+export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJobs, onReleaseMedia, onOpenAssets, onOpenSegment }: {
     inbox: StudioInboxItem[];
     episodes: StudioEpisode[];
     busy: boolean;
     /** 数据加载中（首屏/切剧目数据未返回时传 true）。可选：未传时靠组件自身首帧门控兜底，保持向后兼容 */
     loading?: boolean;
+    /** 影策 paused 分组：后端暂停时给「去设置」，不给「继续制作」。 */
+    paused?: boolean;
+    pauseReason?: string;
     onOpenEpisode: (episodeId: string) => void;
     onReview: (episodeId: string) => void;
     onOpenSettings: () => void;
@@ -91,6 +68,15 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenE
     };
     const groups = useMemo<Group[]>(() => {
         const out: Group[] = [];
+        // 影策 panels.tsx:624 paused 分组：制作停派发时进「待处理」，给「去设置」而不是继续按钮。
+        if (paused) {
+            out.push({
+                key: "paused", kind: "stage_gap" as GroupKind, severity: "warning",
+                title: "制作已暂停",
+                detail: pauseReason || "不会再派发新的生成任务；请检查设置或点顶栏「继续制作」。",
+                items: [],
+            });
+        }
         // 1) 剧本与分镜已就绪（stage=shots）：有分镜、无视频提示词、未发布成片 → 去画布开始生成画面
         const readyEps = episodes.filter((ep) => !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0);
         if (readyEps.length) {
@@ -111,60 +97,17 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenE
                 items: [], episodeId: reviewEps[0].id,
             });
         }
-        // 3) 失败：每集生成错误归并成一张卡（影策 episode_error）
-        const errors = inbox.filter((i) => i.kind === "episode_error" || i.kind === "job_failed");
-        if (errors.length) {
-            out.push({
-                key: "errors", kind: "episode_error", severity: "error",
-                title: errors.length > 1 ? `${errors.length} 项生成失败` : errors[0].title,
-                detail: errors.every((e) => e.retryExhausted)
-                    ? "作业已达重试上限被自动重试熔断。确认根因已处理可点「手动重试」（重置次数重新入队）；否则先重新改编本集或重跑流水线。"
-                    : errors.length > 1 ? "逐集查看失败原因，可在底部队列全部重试。" : "本集生成任务失败，查看原因后可重试。",
-                reason: errors.map((e) => e.detail).filter(Boolean).join("；").slice(0, 400),
-                items: errors,
-                episodeId: errors[0].episodeId,
-            });
-        }
-        // 3b) 参考图生成失败（cast_failed）：generation_logs.platform=canvas-image 的真实失败
-        const castFails = inbox.filter((i) => i.kind === "cast_failed");
-        if (castFails.length) {
-            out.push({
-                key: "cast_failed", kind: "cast_failed", severity: "error",
-                title: `${castFails.length} 项参考图生成失败`,
-                detail: "角色/场景/道具等参考图生成失败，可到项目资产页修改外观后重做，或重试失败任务。",
-                reason: castFails.map((e) => e.detail).filter(Boolean).join("；").slice(0, 400),
-                items: castFails,
-                episodeId: castFails[0].episodeId,
-            });
-        }
-        // 3c) 段视频生成失败（segment_failed）：generation_logs 有 segment_id 的视频平台真实失败
-        const segFails = inbox.filter((i) => i.kind === "segment_failed");
-        if (segFails.length) {
-            out.push({
-                key: "segment_failed", kind: "segment_failed", severity: "error",
-                title: `${segFails.length} 个剧情段视频生成失败`,
-                detail: "剧情段视频生成失败，可定位到对应段查看原因，或重试失败任务。",
-                reason: segFails.map((e) => e.detail).filter(Boolean).join("；").slice(0, 400),
-                items: segFails,
-                episodeId: segFails[0].episodeId,
-                segmentId: segFails[0].segmentId,
-            });
-        }
-        // 4) 阶段缺口：按 stage 归类
-        const gaps = inbox.filter((i) => i.kind === "stage_gap");
-        if (gaps.length) {
-            out.push({
-                key: "gaps", kind: "stage_gap", severity: "warning",
-                title: `${gaps.length} 项阶段缺口`,
-                detail: "各集剧情制作尚未推进到下一阶段，按提示继续改编或生成。",
-                reason: gaps.map((g) => g.detail).slice(0, 6).join("；"),
-                items: gaps,
-            });
-        }
+        // 3) 失败：对齐影策 groupInbox，按「kind + 具体原因」拆卡（纯函数在 studio-inbox-failures.ts）
+        out.push(...groupInboxFailures(inbox));
         return out;
-    }, [inbox, episodes]);
+    }, [inbox, episodes, paused, pauseReason]);
 
     const failCount = inbox.filter((i) => ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
+    // 影策 panels.tsx:699：列出上限 8，总失败多于已列出时提示「将重试全部失败项，不只是下列已列出的」。
+    // 同口径取失败组（episode_error/cast_failed/segment_failed）的 items，不用 inbox.kind 计数，避免两处打架。
+    const failureGroups = groups.filter((g) => ["episode_error", "cast_failed", "segment_failed"].includes(g.kind));
+    const totalFailCount = failureGroups.reduce((n, g) => n + g.items.length, 0);
+    const listedFailCount = failureGroups.reduce((n, g) => n + Math.min(g.items.length, 8), 0);
     // 对齐影策统计头「M 集待审阅」：仅计视频提示词待审阅（已就绪待开始生成的单列一类）
     const reviewCount = episodes.filter((ep) => !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
     const readyEpisodeCount = episodes.filter((ep) => !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
@@ -239,7 +182,32 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenE
         return <Eye className="size-4" />;
     };
     const actionFor = (g: Group) => {
-        if (g.kind === "episode_error") return { label: "查看原因", fn: () => g.episodeId && onOpenEpisode(g.episodeId) };
+        if (g.kind === "episode_error") {
+            // 已删除分集的作业没有可跳转的存活集：展示本组全部受影响 ID，而不是跳到空白页。
+            if (g.reason?.includes("分集不存在")) return {
+                label: "查看原因",
+                fn: () => modal.info({
+                    title: g.title,
+                    content: (
+                        <div className="space-y-1">
+                            <div>{g.reason}</div>
+                            {g.items.map((it) => (
+                                <div key={it.id} className="font-mono text-[11px]">
+                                    {it.detail.match(/episode-[A-Za-z0-9_-]+/)?.[0] || it.title}
+                                </div>
+                            ))}
+                        </div>
+                    ),
+                    width: 640,
+                }),
+            };
+            return {
+                label: "查看原因",
+                fn: () => g.episodeId
+                    ? onOpenEpisode(g.episodeId)
+                    : modal.info({ title: g.title, content: g.reason || g.detail, width: 560 }),
+            };
+        }
         // 参考图失败：跳项目资产页（真实导航，带出错集），与影策 cast_failed「查看/改外观」对齐。
         if (g.kind === "cast_failed") return { label: "去资产页", fn: () => onOpenAssets?.(g.episodeId) };
         // 段视频失败：跳到对应集的对应段（真实定位），与影策 segment_failed「查看」对齐。
@@ -254,11 +222,14 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenE
         if (it.kind === "cast_failed") { onOpenAssets?.(it.episodeId); return; }
         if (it.kind === "segment_failed") { onOpenSegment?.(it.episodeId, it.segmentId); return; }
         if (it.episodeId) onOpenEpisode(it.episodeId);
+        else modal.info({ title: it.title, content: it.detail || "暂无更多原因", width: 560 });
     };
     const chipLabel = (it: StudioInboxItem) => {
         if (it.kind === "cast_failed") return `第${it.episodeNo ?? "?"}集 · 参考图`;
         if (it.kind === "segment_failed") return `第${it.episodeNo ?? "?"}集 · 段${it.segmentId || ""}`;
-        return it.episodeNo ? `第${it.episodeNo}集` : it.title.replace("阶段缺口 · ", "");
+        // 已删除的分集没有 episodeNo，用错误串里的分集 ID 末段区分，避免 6 个一样的 chip。
+        const goneId = it.detail.match(/episode-[A-Za-z0-9_-]+/)?.[0];
+        return it.episodeNo ? `第${it.episodeNo}集` : goneId ? `分集 ${goneId.slice(-8)}` : it.title.replace("阶段缺口 · ", "");
     };
 
     return (
@@ -277,10 +248,15 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenE
                     ) : null}
                     {!statsPending && reviewCount ? (
                         <span className="inline-flex h-6 items-center gap-1 rounded-full border border-transparent bg-accent px-2 text-xs text-primary">
-                            <Clock3 className="size-3.5" /> {reviewCount} 集待审阅
+                            {/* 影策 panels.tsx:694 审阅用 CheckCheck（不是 Clock3）。 */}
+                            <CheckCheck className="size-3.5" /> {reviewCount} 集待审阅
                         </span>
                     ) : null}
                     {!statsPending ? <span className="inline-flex h-6 items-center rounded-full border border-border bg-muted px-2 text-xs text-muted-foreground">共 {groups.length} 类</span> : null}
+                    {/* 影策 panels.tsx:699：总失败多于列出上限时提示会重试全部失败项。 */}
+                    {!statsPending && totalFailCount > listedFailCount ? (
+                        <span className="text-[11px] text-muted-foreground" data-studio-inbox-retry-all-hint>将重试全部失败项，不只是下列已列出的</span>
+                    ) : null}
                 </div>
                 {isRefreshing ? (
                     <span className="inline-flex items-center gap-1 text-[11px] text-muted-foreground" data-studio-inbox-busy-hint>
@@ -326,10 +302,9 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenE
                                     </div>
                                     <div className="mt-0.5 text-xs leading-relaxed text-muted-foreground">{g.detail}</div>
                                     {g.reason ? <div className="mt-2 rounded-md border border-border/60 bg-background/50 p-2 text-[11px] leading-relaxed text-muted-foreground" title={g.reason}>
-                                        <span className="mr-1.5 rounded bg-muted px-1 py-0.5 align-middle font-mono text-[10px] text-foreground/70" data-studio-reason-code>{reasonCodeFor(g)}</span>
                                         <span className="align-middle">{g.reason}</span>
                                     </div> : null}
-                                    {g.items.length ? (
+                                    {g.items.length > 1 ? (
                                         <div className="mt-2 flex flex-wrap gap-1.5">
                                             {g.items.slice(0, 8).map((it) => (
                                                 <button key={it.id} type="button" onClick={() => openChip(it)}
@@ -359,7 +334,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, onOpenE
                                             title="独立全部重试：重新拉取制作数据并重试全部失败任务（与顶部按钮同一真实链路）"
                                             data-studio-group-retry
                                             className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50">
-                                            <RotateCcw className="size-3" /> 全部重试 {g.items.filter((i) => !i.retryExhausted).length} 项
+                                            <RotateCcw className="size-3" /> {g.items.length > 1 ? `全部重试 ${g.items.filter((i) => !i.retryExhausted).length} 项` : "重试"}
                                         </button>
                                     ) : null}
                                 </div>

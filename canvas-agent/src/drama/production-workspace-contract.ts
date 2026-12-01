@@ -4,7 +4,7 @@ const id = z.string().trim().min(1);
 const owner = z.object({ kind: z.enum(["canvas", "episode", "scene"]), id }).strict();
 const workOwner = z.object({ kind: z.enum(["canvas", "episode"]), id }).strict();
 const episodeOwner = z.object({ kind: z.literal("episode"), id }).strict();
-export const productionWorkspaceSchemas = {
+const productionWorkspaceSchemasAll = {
     production_hash_source: z.object({ source: z.record(z.unknown()) }).strict(),
     production_get_scene_work: workOwner.extend({ view: z.enum(["summary", "full"]).default("summary") }),
     production_start_shared_review: workOwner.extend({ operationId: id, expectedRevision: z.number().int().nonnegative(), model: id.optional(), effort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }),
@@ -30,8 +30,19 @@ export const productionWorkspaceSchemas = {
     production_get_shared_assets: owner,
     production_arrange_scene: owner.extend({ sceneId: id, expectedRevision: z.number().int().nonnegative(), operationId: id }),
 };
+/** 已下线：新制作台按分集操作，场次制作族不再有调用方；continuity / shared_assets 等仍在用，所以按名字过滤而不是摘模块。 */
+export const DEPRECATED_WORKSPACE_TOOLS = new Set<string>([
+    "production_list_scenes", "production_get_scene", "production_get_scene_production",
+    "production_edit_scene_production", "production_publish_scene_production", "production_get_scene_readiness",
+    "production_list_scene_versions", "production_get_scene_version", "production_restore_scene_production",
+    "production_get_scene_work", "production_start_scene_work", "production_pause_scene_work",
+    "production_resume_scene_work", "production_review_scene_work", "production_arrange_scene",
+]);
+export const productionWorkspaceSchemas = Object.fromEntries(
+    Object.entries(productionWorkspaceSchemasAll).filter(([name]) => !DEPRECATED_WORKSPACE_TOOLS.has(name)),
+) as typeof productionWorkspaceSchemasAll;
 export const productionWorkspaceToolNames = Object.keys(productionWorkspaceSchemas) as Array<keyof typeof productionWorkspaceSchemas>;
-export const productionWorkspaceDescriptions = {
+const productionWorkspaceDescriptionsAll = {
     production_hash_source: "仅在首次或明确整稿替换、准备提交新的完整 source 对象时计算 canonical sourceHash；同一候选对象复用已算哈希。读取已保存源稿使用返回的 sourceHash；局部修改用 production_edit 的源字段与对应版本台账条目操作，新合同用 edit_director_continuity，由 Backend 重算，不回读整稿逐次哈希。只读，不保存、发布或生成。",
     production_start_shared_review: "启动当前就绪共同资产或完整共同基础的自动审核；沿用生产代理池，不提交图片或视频，不自动重生成。",
     production_get_scene_work: "默认读取场次工作状态、审核输入哈希和媒体计数摘要；传 view='full' 才内联场次源稿与媒体清单。只读，不启动代理、编译或生成。",
@@ -104,3 +115,7 @@ export function productionWorkspaceRequest(name: string, raw: unknown) {
     const suffix = name === "production_arrange_scene" ? "arrange-scene" : "prepare-targets";
     return { method: "POST" as const, path: `${base}/${suffix}`, body };
 }
+
+export const productionWorkspaceDescriptions = Object.fromEntries(
+    Object.entries(productionWorkspaceDescriptionsAll).filter(([name]) => !DEPRECATED_WORKSPACE_TOOLS.has(name)),
+) as typeof productionWorkspaceDescriptionsAll;

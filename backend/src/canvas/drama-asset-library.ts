@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
+import { archivedMediaDigest } from "./archived-media-digest.js";
 import type { Asset, BackendDatabase, CanvasProject } from "../db.js";
 import type { CanvasCommandContext, CanvasCommit } from "./collaboration.js";
 import { commandFingerprint, collaborationError } from "./collaboration.js";
@@ -377,14 +377,13 @@ function syncSharedProductionOwners(db: BackendDatabase, source: SharedAssetSour
                 if (JSON.stringify(priorAsset) !== JSON.stringify(nextAsset)) { assets[picture.assetId] = nextAsset; changed = true; }
                 continue;
             }
-            const file = db.getMediaFile(picture.storageKey);
-            if (!file || !fs.existsSync(file.filePath)) {
+            const sha256 = archivedMediaDigest(db.getMediaFile(picture.storageKey));
+            if (!sha256) {
                 const nextAsset = { ...singleSourceAsset, version, nodeId: picture.nodeId, storageKey: picture.storageKey, status: "planned" };
                 delete nextAsset.sha256; delete nextAsset.generationTaskId; delete nextAsset.selectedResult;
                 if (JSON.stringify(priorAsset) !== JSON.stringify(nextAsset)) { assets[picture.assetId] = nextAsset; changed = true; }
                 continue;
             }
-            const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file.filePath)).digest("hex");
             const nextAsset = { ...singleSourceAsset, version, nodeId: picture.nodeId, storageKey: picture.storageKey, sha256, status: "generated",
                 selectedResult: { imageId: picture.resultId, storageKey: picture.storageKey, sha256, projectId: String(episode.canvasId), nodeId: picture.nodeId } };
             delete nextAsset.generationTaskId;

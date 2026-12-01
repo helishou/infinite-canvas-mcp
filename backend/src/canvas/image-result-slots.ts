@@ -27,6 +27,41 @@ export function linkedCharacterImageUpdates(project: CanvasProject, sourceNodeId
     });
 }
 
+/**
+ * 实体节点（角色/场景/道具）原地生成的结果写回权威图字段：
+ * 场景/道具直接替换 sceneImage/propImage；角色写入被选中的造型槽（characterGenerationTargetIndex，
+ * 缺省用 characterPrimaryIndex），并把旧图推进 generatedImageHistory 作为版本记录。
+ * 只认真实归档媒体（有 storageKey），不伪造。
+ */
+export function entityNodeImageUpdates(project: CanvasProject, nodeId: string, outputs: Record<string, unknown>[]) {
+    const media = outputs.filter(output => output.storageKey || output.url).at(-1);
+    if (!media) return [] as CanvasOperation[];
+    const node = (project.nodes as Array<Record<string, any>>).find(item => String(item.id || "") === nodeId);
+    if (!node) return [] as CanvasOperation[];
+    const type = String(node.type || "");
+    if (!["character", "scene", "prop"].includes(type)) return [] as CanvasOperation[];
+    const metadata = (node.metadata && typeof node.metadata === "object" ? node.metadata : {}) as Record<string, any>;
+    const image = { url: String(media.url || ""), storageKey: String(media.storageKey || ""),
+        mimeType: String(media.mimeType || "image/png"), bytes: Number(media.bytes || 0),
+        width: Number(media.width || 0), height: Number(media.height || 0) };
+    if (type === "character") {
+        const images = Array.isArray(metadata.characterImages) ? [...metadata.characterImages] : [];
+        const requested = Number(metadata.characterGenerationTargetIndex ?? metadata.characterPrimaryIndex ?? 0);
+        const index = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 0), Math.max(images.length - 1, 0)) : 0;
+        const prior = images[index];
+        if (images.length) images[index] = { ...(prior || {}), ...image, name: prior?.name || metadata.characterName || node.title || "" };
+        else images.push({ ...image, name: metadata.characterName || node.title || "" });
+        return [{ type: "update_node", id: nodeId, metadata: { characterImages: images,
+            ...(metadata.characterPrimaryIndex === undefined ? { characterPrimaryIndex: index } : {}) } } as CanvasOperation];
+    }
+    const field = type === "scene" ? "sceneImage" : "propImage";
+    const nameField = type === "scene" ? "sceneName" : "propName";
+    return [{ type: "update_node", id: nodeId, metadata: {
+        [field]: { ...image, name: metadata[nameField] || node.title || "" },
+        storageKey: image.storageKey, content: image.url,
+    } } as CanvasOperation];
+}
+
 /** 仅修改本次绑定的现有槽位；远端删除的槽位不能被迟到结果重建。 */
 export function imageSlotStatus(project: CanvasProject, nodeId: string, ids: string[] | undefined, status: string, errorDetails?: string) {
     if (!ids) return {};
