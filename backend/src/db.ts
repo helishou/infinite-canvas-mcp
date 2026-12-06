@@ -1,4 +1,4 @@
-import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta } from "./stores/canvas-project-storage.js";
+import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta  , type StoredProjectRows } from "./stores/canvas-project-storage.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
@@ -180,6 +180,12 @@ export class BackendDatabase {
     readonly db: DatabaseSync;
     private readonly filePath: string;
     private canvasCommitListener?: (commit: CanvasCommit) => void;
+    /**
+     * 解析后的画布快照缓存：一次 H3 提交要反复读同一张画布（预览/校验/计划/投影各一次），
+     * 每次 readRawProject 都要解压+解析 99 个节点（实测单次 ~400ms），是「提交卡半天」的主因。
+     * 只按「头版本 + 节点数 + 连线数」判活；命中时深拷贝给调用方，避免缓存对象被就地改写。
+     */
+    private projectReadCache = new Map<string, { signature: string; json: string }>();
 
     onCanvasCommit(listener: (commit: CanvasCommit) => void) { this.canvasCommitListener = listener; }
 
@@ -203,7 +209,9 @@ export class BackendDatabase {
         this.db = new DatabaseSync(file);
         // SQL routing queries still see ordinary JSON, including for compressed inputs.
         this.db.function("stored_json_text", { deterministic: true }, storedJsonText);
-        this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;");
+        // WAL 只允许一个写者：并发写（另一个 Backend 实例、备份脚本、维护命令）时默认会立刻抛
+        // SQLITE_BUSY「database is locked」，生成任务因此失败。给写锁排队 5 秒，短暂争用自动等待。
+        this.db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;");
         try { this.migrate(); }
         catch (error) { this.db.close(); throw error; }
         // 全自动流水线队列表 + 强一致分集表：独立 DDL 补建，不升 schema version（见 database-schema.ts 注释）。
@@ -543,6 +551,7 @@ export class BackendDatabase {
             project.updatedAt = now;
             const json = JSON.stringify(project);
             createStoredProject(this.db, project);
+        this.invalidateProjectReadCache(project.id);
             const archive = this.db.prepare("INSERT INTO h3_reference_legacy_archive (project_id, node_id, segment_id, legacy_json, archived_at) VALUES (?, ?, ?, ?, ?)");
             for (const item of referenceArchives) archive.run(project.id, item.nodeId, item.segmentId, item.legacy, now);
             this.db.prepare("INSERT INTO canvas_collaboration_checkpoints (project_id, revision, data_json) VALUES (?, 0, ?)").run(project.id, json);
@@ -920,7 +929,7 @@ export class BackendDatabase {
                     if (typeof frozenRevision === "number" && typeof submittedRevision === "number" && frozenRevision !== submittedRevision) throw collaborationError("MCP_COMMAND_MISMATCH", "提交版本与 Backend 冻结版本不一致");
                 }
             }
-            const previousRows = readStoredProjectRows(this.db, id);
+            const previousRows = this.readCanvasRows(id);
             let current = this.canvasProjectView(previousRows ? rawProjectFromStoredRows(previousRows) : null);
             if (!current) throw new Error(`画布不存在: ${id}`);
             if (context?.referenceSourceBefore) {
@@ -1188,6 +1197,7 @@ export class BackendDatabase {
             project.updatedAt = new Date().toISOString();
             if (!previousRows) throw new Error(`画布不存在: ${id}`);
             writeStoredProjectDelta(this.db, previousRows, stripProjectAssets(project));
+            this.invalidateProjectReadCache(id);
             // 嵌套调用（已有外层活动事务）时，派生同步需随外层一起提交，保留原路径；
             // 非嵌套（普通提交）时改在 COMMIT 后的独立短事务执行，见下方派生同步块。
             if (context?.withinTransaction) {
@@ -2314,7 +2324,64 @@ export class BackendDatabase {
     }
 
     getCanvasProject(id: string): CanvasProject | null {
-        return this.canvasProjectView(readRawProject(this.db, id));
+        const signature = this.projectReadSignature(id);
+        const cached = this.projectReadCache.get(id);
+        // 缓存存 JSON 文本而不是对象：字符串不可变，命中时解析回来就给调用方独立副本，
+        // 既不会被就地改写污染，也比 structuredClone 一份 538KB 的对象便宜。
+        if (cached && signature && cached.signature === signature) return JSON.parse(cached.json) as CanvasProject;
+        const project = this.canvasProjectView(readRawProject(this.db, id));
+        if (project && signature) {
+            if (this.projectReadCache.size >= 4) {
+                const oldest = this.projectReadCache.keys().next().value;
+                if (oldest !== undefined) this.projectReadCache.delete(oldest);
+            }
+            this.projectReadCache.set(id, { signature, json: JSON.stringify(project) });
+        }
+        return project;
+    }
+
+    /** 画布读取缓存的判活签名：头数据里的 revision/updatedAt 加节点与连线数量。 */
+    private projectReadSignature(id: string): string {
+        const row = this.db.prepare("SELECT data_json,node_count,connection_count FROM canvas_projects WHERE id=?").get(id) as
+            { data_json: string; node_count: number; connection_count: number } | undefined;
+        if (!row) return "";
+        let header: Record<string, unknown> = {};
+        try { header = JSON.parse(String(row.data_json)) as Record<string, unknown>; } catch { return ""; }
+        return `${String(header.revision ?? "")}|${String(header.updatedAt ?? "")}|${row.node_count}|${row.connection_count}`;
+    }
+
+    /** 写画布后立刻失效缓存，避免同一请求里读到提交前的快照。 */
+    private invalidateProjectReadCache(id: string) { this.projectReadCache.delete(id); this.projectRowsCache.delete(id); }
+
+    /**
+     * 写路径的原始行快照缓存（`readStoredProjectRows` 要解压并解析整张画布的所有节点，
+     * 单次 ~400ms，是每次 Clip 投影写入的主要成本）。命中时深拷贝，因为
+     * `rawProjectFromStoredRows` 会把节点对象直接交给调用方改写。
+     */
+    private projectRowsCache = new Map<string, { signature: string; rows: StoredProjectRows }>();
+    private readCanvasRows(id: string): StoredProjectRows | null {
+        const signature = this.projectReadSignature(id);
+        const cached = this.projectRowsCache.get(id);
+        if (cached && signature && cached.signature === signature) return this.materializeRows(cached.rows);
+        const rows = readStoredProjectRows(this.db, id);
+        if (rows && signature) {
+            if (this.projectRowsCache.size >= 2) {
+                const oldest = this.projectRowsCache.keys().next().value;
+                if (oldest !== undefined) this.projectRowsCache.delete(oldest);
+            }
+            // 只缓存原始字符串行，节点对象按需重新解析：字符串不可变，不会被调用方就地改写污染。
+            this.projectRowsCache.set(id, { signature, rows: { ...rows, nodes: [], connections: [] } });
+        }
+        return rows;
+    }
+
+    /** 从缓存的原始行重建节点/连线对象（纯 JSON.parse，不再解压整张画布）。 */
+    private materializeRows(stored: StoredProjectRows): StoredProjectRows {
+        return {
+            ...stored,
+            nodes: stored.nodeRows.map(row => JSON.parse(String(row.nodeJson)) as Record<string, unknown>),
+            connections: stored.connectionRows.map(row => JSON.parse(String(row.connectionJson)) as Record<string, unknown>),
+        };
     }
 
     getProductionLayoutPlan(projectId: string): ProductionLayoutPlan | null {

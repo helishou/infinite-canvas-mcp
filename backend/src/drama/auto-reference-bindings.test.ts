@@ -53,3 +53,11 @@ test("referenceBindingsChanged 只在资产集合或媒体真值变化时为真"
     assert.equal(referenceBindingsChanged(before, mergeAutoReferenceBindings(before, [binding("C", "image:c1")])), true, "补入新资产才算变化");
     assert.equal(referenceBindingsChanged(before, mergeAutoReferenceBindings(before, [binding("A", "image:a2")])), false, "已有资产换图不由本次合并改写");
 });
+
+test("duplicate <Picture N> labels are renumbered after the current max without touching existing ones", () => {
+    const existing = [binding("A", "image:a1", { label: "<Picture 1>" }), binding("B", "image:b1", { label: "<Picture 2>" })];
+    const incoming = [binding("C", "image:c1", { label: "<Picture 2>" }), binding("D", "image:d1", { label: "<Picture 3>" })];
+    const merged = mergeAutoReferenceBindings(existing, incoming);
+    assert.deepEqual(merged.map(item => item.label), ["<Picture 1>", "<Picture 2>", "<Picture 4>", "<Picture 3>"], "kept labels stay, duplicate shifts after max");
+    assert.deepEqual(merged.map(item => item.assetId), ["A", "B", "C", "D"]);
+});

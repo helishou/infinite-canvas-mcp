@@ -14,7 +14,7 @@ export function registerAgentRuntimeRoutes(app: Express, stores: Stores, videoCo
     // express 5 的 path-to-regexp v8 不再接受裸 `*`，通配段必须命名（`*splat`）。
     app.all("/agent/runninghub/*splat", createRunningHubProxy(resolveEngine as never));
     app.get("/agent/ffmpeg/status", async (_req, res) => res.json({ ok: true, ...(await videoConcat.status()) }));
-    app.post("/agent/video-concat/tasks", async (req, res) => { const task = await videoConcat.run(Array.isArray(req.body?.videos) ? req.body.videos.map(String) : [], String(req.body?.output || ""), req.body?.longEdge === "auto" || req.body?.longEdge === undefined ? "auto" : Number(req.body.longEdge), undefined, undefined, req.body?.layout); events?.publish({ type: "task.created", entityId: task.id, payload: task }); res.status(202).json({ ok: true, task }); });
+    app.post("/agent/video-concat/tasks", async (req, res) => { const task = await videoConcat.run(Array.isArray(req.body?.videos) ? req.body.videos.map(String) : [], String(req.body?.output || ""), req.body?.longEdge === "auto" || req.body?.longEdge === undefined ? "auto" : Number(req.body.longEdge), undefined, undefined, req.body?.layout, Array.isArray(req.body?.durations) ? req.body.durations.map(Number) : undefined); events?.publish({ type: "task.created", entityId: task.id, payload: task }); res.status(202).json({ ok: true, task }); });
     app.post("/agent/video-concat/tasks/:id/cancel", (req, res) => { const task = videoConcat.cancel(req.params.id); events?.publish({ type: "task.updated", entityId: task.id, payload: task }); res.json({ ok: true, task }); });
     app.post("/agent/video-audio-extract/tasks", async (req, res) => {
         const storageKey = String(req.body?.storageKey || "").trim();

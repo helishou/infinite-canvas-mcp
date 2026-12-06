@@ -51,21 +51,35 @@ export function isFinalStale(final: FinalResource | undefined, segments: readonl
 /** 与 pipeline.runRender 共用的段视频收集：每段只取当前有效产物，results[] 只作审计历史。
  *  重试/换模型后一段会有多个 storageKey；若把历史全送进 concat，同一段会在成片里重复出现。 */
 export function collectFinalVideos(canvas: Record<string, any> | null | undefined): string[] {
+    return collectFinalClips(canvas).map((clip) => clip.storageKey);
+}
+
+/**
+ * 段视频 + 该段的声明时长（秒）。时长用于合成时按段裁齐：
+ * 模型实际出片普遍比声明长 0.2–0.7s，不裁的话成片总时长会多出几秒、分镜时间码从中间开始漂移。
+ */
+export function collectFinalClips(canvas: Record<string, any> | null | undefined): Array<{ storageKey: string; duration: number }> {
     const nodes = Array.isArray(canvas?.nodes) ? canvas!.nodes as Array<Record<string, any>> : [];
-    const videos: string[] = [];
+    const clips: Array<{ storageKey: string; duration: number }> = [];
     for (const node of nodes) {
         const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments as Array<Record<string, any>> : [];
         for (const segment of segments) {
+            const duration = Math.max(0, Number(segment?.duration) || 0);
             const current = String(segment?.resultStorageKey || "");
-            if (current) { videos.push(current); continue; }
+            if (current) { clips.push({ storageKey: current, duration }); continue; }
             // 无当前产物时才从历史里取最后一个有效项，且只取一个。
             const history = Array.isArray(segment?.results) ? segment.results as Array<Record<string, any>> : [];
             const last = [...history].reverse().find((result) => String(result?.storageKey || ""));
             const key = String(last?.storageKey || "");
-            if (key) videos.push(key);
+            if (key) clips.push({ storageKey: key, duration });
         }
     }
-    return [...new Set(videos)].filter(Boolean);
+    const seen = new Set<string>();
+    return clips.filter((clip) => {
+        if (!clip.storageKey || seen.has(clip.storageKey)) return false;
+        seen.add(clip.storageKey);
+        return true;
+    });
 }
 
 /**
@@ -109,7 +123,7 @@ export type ProductionLike = {
 };
 
 export type VideoConcatLike = {
-    run(videos: string[], output?: string, longEdge?: number | "auto", clientTaskId?: string, parentTaskId?: string, layout?: unknown): Promise<RuntimeTask>;
+    run(videos: string[], output?: string, longEdge?: number | "auto", clientTaskId?: string, parentTaskId?: string, layout?: unknown, durations?: number[]): Promise<RuntimeTask>;
 };
 
 export type RecomposeDeps = {
@@ -209,7 +223,8 @@ export class FinalComposer {
         if (!final?.storageKey) return { status: "skipped", episodeId, reason: "no-final" };
 
         const canvas = this.deps.db.getCanvasProject(episode.canvasId);
-        const videos = collectFinalVideos(canvas);
+        const clips = collectFinalClips(canvas);
+        const videos = clips.map((clip) => clip.storageKey);
         if (!videos.length) return { status: "skipped", episodeId, reason: "no-videos" };
 
         if (!opts?.force && !isFinalStale(final, segmentArtifacts(canvas, this.deps.db))) {
@@ -219,7 +234,7 @@ export class FinalComposer {
         this.composing.add(episodeId);
         try {
             const clientTaskId = `final-recompose-${episodeId}-${videosFingerprint(videos)}`;
-            const started = await this.deps.videoConcat.run(videos, "", "auto", clientTaskId, undefined, "sequence");
+            const started = await this.deps.videoConcat.run(videos, "", "auto", clientTaskId, undefined, "sequence", clips.map((clip) => clip.duration));
             const task = await this.waitTerminal(started.id);
             if (task.status !== "succeeded") throw new Error(task.error || `RECOMPOSE_${task.status.toUpperCase()}`);
             const storageKey = concatStorageKey(task.result);

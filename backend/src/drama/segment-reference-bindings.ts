@@ -152,6 +152,32 @@ export function deriveSegmentReferenceBindings(
     includeMissing = false,
 ): DerivedSegmentReferenceBindings {
     const { resolve, byAssetId } = buildEntityAssetMap(source);
+    // 资产 → 制作稿主体/图片绑定身份：源稿直投的绑定也带上 subjectId/sourceNodeId/pictureBindingId，
+    // 制作台才能按段换造型（造型候选与 set_segment_subject_look 都靠这些身份），投影也才能建角色组。
+    const entityByAsset = new Map<string, string>();
+    for (const plan of rows(source?.asset_plan)) {
+        const assetId = textOf(plan.id || plan.asset_id), entityId = textOf(plan.entity_id);
+        if (assetId && entityId) entityByAsset.set(assetId, entityId);
+    }
+    const bindingByAsset = new Map<string, { subjectId: string; pictureBindingId: string; sourceNodeId: string }>();
+    const subjectByEntity = new Map<string, Rec>();
+    for (const subject of rows(source?.subject_registry)) {
+        const subjectId = textOf(subject.id), entityId = textOf(recordOf(subject.entityRef).id);
+        if (entityId) subjectByEntity.set(entityId, subject);
+        for (const binding of rows(subject.pictureBindings)) {
+            const assetId = textOf(binding.assetId);
+            if (!assetId || !subjectId) continue;
+            bindingByAsset.set(assetId, { subjectId, pictureBindingId: textOf(binding.id), sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId) });
+        }
+    }
+    const identityFor = (assetId: string) => {
+        const direct = bindingByAsset.get(assetId);
+        if (direct) return direct;
+        const subject = subjectByEntity.get(entityByAsset.get(assetId) || "");
+        const binding = subject ? rows(subject.pictureBindings)[0] : undefined;
+        if (!subject || !binding) return undefined;
+        return { subjectId: textOf(subject.id), pictureBindingId: textOf(binding.id), sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId) };
+    };
     const assets = recordOf(director?.assets);
     // 权威源：共享画布资产节点的真图 storageKey（override）；分集 director.assets 只是冗余缓存，
     // 可能与节点真值漂移（重拆/生图失败后尤其），只在 override 缺失时兜底。
@@ -321,6 +347,7 @@ export function deriveSegmentReferenceBindings(
         const desc = descriptor.get(kept[index].assetId) || kept[index];
         const bindingId = stableReferenceId("binding", `${segmentId}:${desc.assetId}`, 0);
         const role = roleForKind(desc.kind);
+        const identity = identityFor(desc.assetId);
         bindings.push({
             id: bindingId,
             bindingId,
@@ -333,6 +360,9 @@ export function deriveSegmentReferenceBindings(
             mediaType: "image",
             storageKey: keyOf(desc.assetId),
             order: index,
+            ...(identity?.subjectId ? { subjectId: identity.subjectId } : {}),
+            ...(identity?.pictureBindingId ? { pictureBindingId: identity.pictureBindingId } : {}),
+            ...(identity?.sourceNodeId ? { sourceNodeId: identity.sourceNodeId } : {}),
         });
         legend.push({ ordinal: index + 1, assetId: desc.assetId, name: desc.name || desc.assetId, kind: desc.kind, role });
     }

@@ -45,7 +45,6 @@ import { cn } from "@/lib/utils";
 import { WorkspaceViewSwitcher } from "@/components/production/workspace-view-switcher";
 import { backendMediaUrl } from "@/services/backend-api";
 import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/comfyui";
-import { saveAs } from "file-saver";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
@@ -3248,23 +3247,26 @@ function DramaStudioInner() {
                                     rescripting={rescriptingIds.has(current.id)}
                                     onCompose={() => void (async () => {
                                         const composeId = current.id;
-                                        const videos = clipMedia
-                                            .filter((c) => String(c.storageKey || "").startsWith("video:"))
-                                            .map((c, i) => ({ name: `Clip-${i + 1}.mp4`, storageKey: c.storageKey, url: "" }));
+                                        const clips = clipMedia.filter((c) => String(c.storageKey || "").startsWith("video:"));
+                                        const videos = clips.map((c, i) => ({ name: `Clip-${i + 1}.mp4`, storageKey: c.storageKey, url: "" }));
                                         if (!videos.length) { message.warning("本集还没有可用的段视频，无法合成"); return; }
                                         markComposing(composeId, true);
                                         try {
                                             // 影策 render 是产出阶段：暂停中合成也先恢复，成片写回才不会被闸门挡住。
                                             await resumeIfPaused();
                                             const { endpoint, token } = resolveBackendAgentEndpoint();
+                                            // 合成只落库、不自动下载：下载是下面「下载成片」按钮的事。
                                             const result = videos.length === 1
                                                 ? { url: backendMediaUrl(videos[0].storageKey!), storageKey: videos[0].storageKey }
-                                                : await runVideoConcatTask(endpoint, token, videos, undefined, { layout: "sequence", longEdge: "auto" });
-                                            saveAs(result.url, `${current?.title || "成片"}-合成.mp4`);
+                                                : await runVideoConcatTask(endpoint, token, videos, undefined, {
+                                                    layout: "sequence", longEdge: "auto",
+                                                    // 按段声明时长裁齐：模型实际出片比声明长 0.2~0.7s，不裁成片会越拼越长、分镜时间码错位。
+                                                    durations: clips.map((c) => Number(c.duration) || 0),
+                                                });
                                             // 影策 render：成片 storageKey 落库，供「下载成片」与真实状态文案使用。
                                             const finalKey = result.storageKey || (videos.length === 1 ? videos[0].storageKey : undefined);
                                             if (finalKey) await data.saveFinalResource(current.id, finalKey);
-                                            message.success(`已合成 ${videos.length} 段视频并开始下载，成片已保存`);
+                                            message.success(`已合成 ${videos.length} 段视频，成片已保存（需要文件时点「下载成片」）`);
                                             await refreshAll();
                                         } catch (error: unknown) {
                                             message.error(`合成失败：${error instanceof Error ? error.message : String(error)}`);
@@ -3304,7 +3306,8 @@ function DramaStudioInner() {
                                     onListSegmentVersions={(segmentId) => data.listSegmentVideoVersions(current.id, segmentId)}
                                     onSetSegmentCurrentVideo={(segmentId, version) => data.setSegmentCurrentVideo(current.id, segmentId, version)}
                                     onListSegmentVideoModels={() => data.listSegmentVideoModels(current.id)}
-                                    onSetSegmentVideoModel={(segmentId, model) => data.setSegmentVideoModel(current.id, segmentId, model)}
+                                    onSetSegmentVideoModel={(segmentId, model, options) => data.setSegmentVideoModel(current.id, segmentId, model, options)}
+                                onSetSegmentVideoModels={(targets, model) => data.setSegmentVideoModels(String(current.canvasId || ""), targets, model)}
                                     onApproveVideo={handleApproveVideo}
                                     onSwitchToAssets={(asset) => {
                                         // 影策 segment-parts.tsx:143-150：点未附图跳到该资产卡；本地落到资产库并聚焦，
@@ -3394,8 +3397,9 @@ function DramaStudioInner() {
                 </section>
             </div>
 
-            {/* 底部任务队列栏 */}
-            <div className="relative shrink-0 border-t border-border bg-card/40" data-studio-queue-bar>
+            {/* 底部任务队列栏：用不透明 bg-card（与左侧剧集栏一致）。之前是 bg-card/40，
+                40% 透明度让底栏透出页面底色，整块看着发灰发虚。 */}
+            <div className="relative shrink-0 border-t border-border bg-card" data-studio-queue-bar>
                 {/* 展开区在底部汇总条上方 in-flow 占位（影策 queue-bar 同款）：不再用 absolute 浮层盖住画布内容。 */}
                 {queueOpen ? (
                     <div className="border-b border-border px-2 pb-2 pt-2" data-studio-queue-panel id="studio-queue-panel">

@@ -69,7 +69,7 @@ import { canonicalH3AspectRatio } from "@basketikun/canvas-agent/plugins/minimax
 import { learnedRulesCompact } from "./learned-rules.js";
 
 import { PipelineStore, type JobRow, type PipelineRow } from "./pipeline-store.js";
-import { collectFinalVideos, renderReadiness } from "./final-composer.js";
+import { collectFinalClips, collectFinalVideos, renderReadiness } from "./final-composer.js";
 import { productionSubtitleTracks } from "./jianying-export.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
@@ -229,6 +229,13 @@ const DRAMA_LEVEL_JOBS = STAGE_REGISTRY.filter(spec => spec.scope === "drama")
 const STAGE_JOBS = STAGE_REGISTRY.filter(spec => spec.scope === "episode").map(spec => ({ stage: spec.stage, kind: spec.kind }));
 /** 每个作业阶段的前置阶段（严格保序；auto 只跳过审批闸门，不跳过真实前置作业）。 */
 const STAGE_REQUIRES: Record<string, string[]> = Object.fromEntries(STAGE_REGISTRY.map(spec => [spec.stage, spec.requires]));
+/** 阶段先后顺序（自愈时判断「这个失败是否还挡着后面的作业」）。 */
+const STAGE_ORDER = STAGE_REGISTRY.map(spec => String(spec.stage));
+const stageRank = (stage: string) => { const index = STAGE_ORDER.indexOf(String(stage || "")); return index < 0 ? STAGE_ORDER.length : index; };
+/** 环境性失败：恢复环境后应自动重排，不该把整条段级链永久卡死。 */
+const RECOVERABLE_FAILURE_PATTERN = /RESOURCE_BUSY_CIRCUIT|fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|socket hang up|提交 ComfyUI 工作流失败|HTTP 5\d\d|engine offline/i;
+/** 同一作业每进程最多自愈次数：引擎长期离线时不无限重排。 */
+const MAX_BLOCKER_RECOVERIES = 5;
 /** 集级阶段中文名（与段级「段 N · 视频提示词 / 视频」区分粒度）。 */
 const STAGE_LABEL: Record<string, string> = Object.fromEntries(STAGE_REGISTRY.map(spec => [spec.stage, spec.label]));
 const STAGE_SHORT_LABEL: Record<string, string> = Object.fromEntries(STAGE_REGISTRY.map(spec => [spec.stage, spec.shortLabel]));
@@ -290,6 +297,32 @@ function assetEntityReferenceKey(node: Record<string, unknown> | null | undefine
 export function assetHasReference(input: { draftStorageKey?: string; node?: Record<string, unknown> | null }): boolean {
     if (String(input.draftStorageKey || "").trim()) return true;
     return Boolean(assetEntityReferenceKey(input.node));
+}
+
+/**
+ * 阶段卡死判定的唯一裁决点：超时到点先问引擎侧的任务状态，而不是由流水线自己判死。
+ *
+ * - 任务仍 queued/running/claimed → 引擎没判失败，延长一档（上限 maxExtensions 档）；
+ * - 任务已终态 / 任务 id 丢了 → 作业却还挂着，是真卡住，立即失败；
+ * - 延长次数用完仍无终态 → 失败（兜底，避免无限占用池槽位）。
+ */
+export function stallWatchdogDecision(input: {
+    taskState: string;
+    deadlineMs: number;
+    stallMs: number;
+    maxExtensions?: number;
+}): { action: "extend" | "fail"; reason: string } {
+    const alive = ["queued", "running", "claimed"].includes(input.taskState);
+    const maxExtensions = input.maxExtensions ?? 3;
+    if (alive) {
+        const used = Math.round(input.deadlineMs / Math.max(1, input.stallMs)) - 1;
+        if (used < maxExtensions) return { action: "extend", reason: `任务仍在 ${input.taskState}` };
+        return { action: "fail", reason: `任务仍是 ${input.taskState}，但已延长 ${used} 档（约 ${Math.round(input.deadlineMs / 60_000)} 分钟）仍无终态` };
+    }
+    if (!input.taskState) {
+        return { action: "fail", reason: `超过 ${Math.round(input.deadlineMs / 60_000)} 分钟没有终态，且作业没有可核对的 canvas 任务` };
+    }
+    return { action: "fail", reason: `任务已是 ${input.taskState}，作业却仍未收尾；按卡住处理，可重试` };
 }
 
 export type PromptShotRef = {
@@ -360,16 +393,22 @@ export function knownCharactersFromSources(sources: Array<Record<string, any> | 
     return result;
 }
 
-/** 把跨集复用的角色登记转成拆镜可用的 registry/asset_plan 种子；id 全部来自真实登记或按名字稳定派生。 */
-export function buildReusedCharacterSeeds(known: KnownCharacter[], hash: (value: string) => string): Array<{ registry: Record<string, any>; plan: Record<string, any> }> {
+/** 把跨集复用的角色登记转成拆镜可用的 registry/asset_plan 种子；id 全部来自真实登记或按名字稳定派生。
+ *  `sharedSources` 命中时（名字/别名对上共享画布角色）把计划行标成共享来源：本集实体节点建成
+ *  write-through 引用而不是又建一份独立档案，这是「同一个人全剧只有一份档案」的源头保证。 */
+export function buildReusedCharacterSeeds(known: KnownCharacter[], hash: (value: string) => string,
+    sharedSources?: Map<string, { dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string }>): Array<{ registry: Record<string, any>; plan: Record<string, any> }> {
     return known.map(item => {
         const entityId = item.entityId || `entity-character-${hash(item.name)}`;
         const assetId = item.id || `asset-character-${hash(`character:${item.name}`)}`;
         const appearance = `「${item.name}」的参考图，复用本剧已建档设定。`;
+        const shared = sharedSources
+            ? [item.name, ...item.aliases].map(alias => sharedSources.get(normalizeName(alias))).find(Boolean)
+            : undefined;
         return {
             registry: { id: entityId, name: item.name, aliases: item.aliases },
             plan: { id: assetId, kind: "character", entity_id: entityId, asset_name: item.name, version: "v1", status: "planned",
-                description: appearance, purpose: appearance, depends_on: [] },
+                description: appearance, purpose: appearance, depends_on: [], ...(shared ? { sharedSource: shared } : {}) },
         };
     });
 }
@@ -974,6 +1013,17 @@ export function canReuseSegmentVideo(segment: unknown): boolean {
  * 视频模型写回 Clip 的 patch（纯函数，便于锁定「同一数据源」语义）。
  * 模型/开关/参考图上限都属于 Clip 保存值，h3-run 只从 Clip 读，不再接受请求覆盖。
  */
+/**
+ * 自动派发时是否保留段上的手选视频模型：已有且与剧目默认值不同就保留。
+ * 用户在某段选的模型（例如「爱屋导演台·转标准H3流」）不能被剧目默认值静默覆盖；
+ * 只有「制作设置里显式改模型」那种动作才允许整集覆盖。
+ */
+export function keepsPinnedVideoModel(existing: string, wanted: string): boolean {
+    const current = String(existing || "").trim();
+    const target = String(wanted || "").trim();
+    return Boolean(current) && current !== target;
+}
+
 export function h3VideoModelPatch(model: string, referenceLimit: number | undefined, existingOverrides: unknown): Record<string, unknown> | null {
     const wanted = String(model || "").trim();
     if (!wanted) return null;
@@ -1461,6 +1511,12 @@ export class DramaPipeline {
     startLoop(): void {
         if (this.timer) return;
         this.timer = setInterval(() => { void this.tick(); }, TICK_MS);
+        // 巡检自愈：引擎掉线/重启造成的环境性失败会把整条段级链卡在「排队中」，
+        // 每 5 分钟扫一次，环境恢复后自动接着跑，不用等人工点重试。
+        this.recoverTimer = setInterval(() => {
+            try { this.recoverStaleBlockers(); } catch (error) { this.store.log("", `阻塞自愈巡检失败：${errText(error)}`, "warn"); }
+        }, 5 * 60_000);
+        this.recoverTimer.unref?.();
         this.wake();
     }
 
@@ -1468,6 +1524,7 @@ export class DramaPipeline {
         this.stopped = true;
         if (this.timer) { clearInterval(this.timer); this.timer = null; }
         if (this.wakeTimer) { clearTimeout(this.wakeTimer); this.wakeTimer = null; }
+        if (this.recoverTimer) { clearInterval(this.recoverTimer); this.recoverTimer = null; }
         for (const dramaId of this.leases.keys()) this.store.releaseLease(dramaId, this.leaseOwner);
         this.leases.clear();
     }
@@ -1827,17 +1884,37 @@ export class DramaPipeline {
 
         // 阶段卡死判定：Hermes/生成链一旦假死，内联 execute 的 Promise 永不 settle，
         // 作业就会永远停在「运行中」并长期占住池槽位与阶段闸门（实测整条流水线卡十几小时）。
-        // 这里给整段执行加墙钟上限，超时按失败进入既有退避/重试；迟到的真实结果会因 runToken 已被清理而忽略。
+        // 但「超时」不能由这里说了算：真正的失败判定在 comfyui2api（它知道 ComfyUI 掉线、
+        // prompt 丢失、引擎任务终态）。所以墙钟到点先看作业挂的 canvas 任务：
+        // 任务还在 queued/running/claimed → 引擎没判失败，延长一档继续等；
+        // 任务已终态或消失、作业却还没收尾 → 才是真卡住，立即失败。
         const stallMs = STAGE_STALL_MS[job.stage] || DEFAULT_STAGE_STALL_MS;
         const execution = this.execute(job);
         const guarded = new Promise<Record<string, unknown>>((resolve, reject) => {
-            const timer = setTimeout(() => reject(new Error(
-                `JOB_STALLED: ${job.stage}/${job.kind} 超过 ${Math.round(stallMs / 60_000)} 分钟没有进展，已判定卡住；释放槽位后可按重试继续`,
-            )), stallMs);
-            timer.unref?.();
+            let deadline = stallMs;
+            let timer: ReturnType<typeof setTimeout> | null = null;
+            const arm = (delayMs: number) => {
+                timer = setTimeout(() => {
+                    const lookup = (this.store as Partial<PipelineStore>).job;
+                    const taskId = String((typeof lookup === "function" ? lookup.call(this.store, job.id)?.task_id : "") || "");
+                    const taskState = taskId ? String(this.store.taskStatus(taskId) || "") : "";
+                    const decision = stallWatchdogDecision({ taskState, deadlineMs: deadline, stallMs });
+                    if (decision.action === "extend") {
+                        deadline += stallMs;
+                        this.store.log(pipeline.drama_id,
+                            `${job.stage}/${job.kind} 已等待 ${Math.round(deadline / 60_000)} 分钟：任务 ${taskId.slice(0, 8)} 仍是 ${taskState}，引擎未判失败，继续等`,
+                            "info", job.episode_id, job.id);
+                        arm(stallMs);
+                        return;
+                    }
+                    reject(new Error(`JOB_STALLED: ${job.stage}/${job.kind} ${decision.reason}`));
+                }, delayMs);
+                timer.unref?.();
+            };
+            arm(stallMs);
             execution.then(
-                (value) => { clearTimeout(timer); resolve(value); },
-                (error) => { clearTimeout(timer); reject(error); },
+                (value) => { if (timer) clearTimeout(timer); resolve(value); },
+                (error) => { if (timer) clearTimeout(timer); reject(error); },
             );
         });
         void guarded.then(
@@ -2281,7 +2358,33 @@ export class DramaPipeline {
             const storyText = normalizeName(`${synopsis}\n${text}\n${episodeSource}`);
             const known = knownCharactersFromSources([source, ...siblingSources]).filter(item =>
                 [item.name, ...item.aliases].some(alias => normalizeName(alias) && storyText.includes(normalizeName(alias))));
-            reusedCharacterSeeds = buildReusedCharacterSeeds(known, value => this.shortHash(value));
+            // 共享画布是同一人物的权威档案：名字/别名对上时按共享来源建 write-through 引用，
+            // 不再在本集新建一份独立角色档案（否则同名角色会按集不断分叉）。
+            let sharedSources: Map<string, { dramaId: string; assetId: string; sourceProjectId: string; sourceNodeId: string }> | undefined;
+            try {
+                const dramaRes = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}`);
+                const sharedId = String(dramaRes?.drama?.sharedAssetCanvasId || "").trim();
+                if (sharedId) {
+                    const sharedProject = await this.getCanvasProject(sharedId);
+                    const sharedNodes = (Array.isArray(sharedProject?.nodes) ? sharedProject.nodes : []) as Array<Record<string, any>>;
+                    for (const node of sharedNodes) {
+                        if (String(node?.type || "") !== "character") continue;
+                        const meta = (node.metadata || {}) as Record<string, any>;
+                        const name = textOf(meta.characterName || node.title);
+                        if (!name) continue;
+                        const aliases = Array.isArray(meta.characterAliases) ? meta.characterAliases.map(textOf).filter(Boolean) : [];
+                        const assetId = textOf(meta.productionAssetId || meta.sharedLibraryAssetId || meta.characterAssetId || node.id);
+                        const source = { dramaId, assetId, sourceProjectId: sharedId, sourceNodeId: String(node.id) };
+                        for (const alias of [name, ...aliases]) {
+                            const key = normalizeName(alias);
+                            if (!key || !storyText.includes(key)) continue;
+                            sharedSources = sharedSources || new Map();
+                            if (!sharedSources.has(key)) sharedSources.set(key, source);
+                        }
+                    }
+                }
+            } catch { /* 共享画布读不到时退化为仅复用兄弟集登记，不阻断拆镜 */ }
+            reusedCharacterSeeds = buildReusedCharacterSeeds(known, value => this.shortHash(value), sharedSources);
             if (reusedCharacterSeeds.length) {
                 const existingPlan = rowsOf(source.asset_plan);
                 const existingRegistry = rowsOf(source.character_registry);
@@ -3387,18 +3490,31 @@ export class DramaPipeline {
      * 直接报 `H3_UI_PARAMETER_MISMATCH: selectedVideoModel`，段视频永远起不来。
      * 与 applyVideoResolution 同一做法：先落成 Clip 保存值，再提交不带覆盖参数的请求。
      */
-    private async applyVideoModelToSegments(canvasId: string, targets: Array<{ nodeId: string; segmentIds: string[] }>, model: string, referenceLimit?: number): Promise<number> {
+    private async applyVideoModelToSegments(canvasId: string, targets: Array<{ nodeId: string; segmentIds: string[] }>, model: string, referenceLimit?: number,
+        options: { onlyWhenEmpty?: boolean } = {}): Promise<number> {
         const wanted = String(model || "").trim();
         if (!wanted) return 0;
         const project = await this.getCanvasProject(canvasId);
+        // 段级手选模型优先：自动派发时只给「还没选过模型」的段补剧目默认值，
+        // 否则用户在某段上选的模型（例如「爱屋导演台·转标准H3流」）会被剧目默认值静默覆盖。
+        const segmentById = new Map<string, Record<string, any>>();
+        for (const node of rowsOf((project as Record<string, any>)?.nodes)) {
+            for (const segment of rowsOf((node.metadata as Record<string, any>)?.segments)) {
+                const id = String(segment.id || "");
+                if (id) segmentById.set(id, segment);
+            }
+        }
         const operations: Array<Record<string, unknown>> = [];
+        let kept = 0;
         for (const target of targets) {
             for (const segmentId of target.segmentIds) {
+                if (options.onlyWhenEmpty && keepsPinnedVideoModel(String(segmentById.get(segmentId)?.selectedVideoModel || ""), wanted)) { kept += 1; continue; }
                 const patch = h3VideoModelPatch(wanted, referenceLimit, (target as any).segment?.h3ParameterOverrides);
                 if (!patch) continue;
                 operations.push({ type: "update_h3_segment", nodeId: target.nodeId, segmentId, patch });
             }
         }
+        if (kept) this.store.log("", `保留 ${kept} 段的手选视频模型（剧目默认 ${wanted}）`, "info");
         if (!operations.length) return 0;
         await this.request("POST", `/canvas/projects/${encodeURIComponent(canvasId)}/ops`, {
             operationId: randomUUID(),
@@ -3563,8 +3679,9 @@ export class DramaPipeline {
         if (model) {
             const applied = await this.applyVideoModelToSegments(String(canvas.id),
                 [{ nodeId: String(h3Node.id), segmentIds: [canvasSegmentId] }],
-                model, videoOpts.referenceLimit || undefined);
-            if (!applied) throw new Error(`SEGMENT_VIDEO_MODEL_NOT_APPLIED: 段 ${canvasSegmentId} 的视频模型未写入画布`);
+                model, videoOpts.referenceLimit || undefined, { onlyWhenEmpty: true });
+            // 段上已有手选模型（如「爱屋导演台·转标准H3流」）时 applied=0：h3-run 会读该段自己的模型。
+            if (!applied) this.store.log(dramaId, `段 ${canvasSegmentId} 已有手选视频模型，保留段级选择（剧目默认 ${model}）`);
         } else if (videoOpts.referenceLimit && videoOpts.referenceLimit > 0) {
             params.referenceLimit = videoOpts.referenceLimit;
         }
@@ -3618,9 +3735,11 @@ export class DramaPipeline {
             const applied = await this.applyVideoModelToSegments(String(canvas.id),
                 h3Nodes.map(node => ({ nodeId: String(node.id),
                     segmentIds: (Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []).map((seg: any) => String(seg?.id || "")).filter(Boolean) })),
-                selectedVideoModel, videoOpts.referenceLimit || undefined);
-            if (!applied) throw new Error("VIDEO_MODEL_NOT_APPLIED: 视频模型未写入画布 Clip");
-            this.store.log(String(job.drama_id || ""), `视频模型「${selectedVideoModel}」已写入 ${applied} 段 Clip（与画布同一数据源）`);
+                selectedVideoModel, videoOpts.referenceLimit || undefined, { onlyWhenEmpty: true });
+            // 全部段都已手选过模型时 applied=0 是正常情况：h3-run 会用各段自己的模型，
+            // 不能因此判成「模型未写入」把整集视频挡死。
+            if (!applied) this.store.log(String(job.drama_id || ""), `本集各段已有手选视频模型，保留段级选择（剧目默认 ${selectedVideoModel}）`);
+            else this.store.log(String(job.drama_id || ""), `视频模型「${selectedVideoModel}」已补写到 ${applied} 段 Clip（已有手选模型的段不动）`);
         } else if (videoOpts.referenceLimit && videoOpts.referenceLimit > 0) {
             videoParams.referenceLimit = videoOpts.referenceLimit;
         }
@@ -3706,6 +3825,8 @@ export class DramaPipeline {
         // 每段只取当前有效产物（复用 final-composer 的同一口径）；results[] 是审计历史，
         // 把全部历史 storageKey 送进 concat 会让重试过的段在成片里重复出现。
         const unique = collectFinalVideos(canvas);
+        // 声明时长与 unique 一一对应：合成时按段裁齐，避免实际出片时长逐段累加把分镜时间码顶偏。
+        const declaredDurations = collectFinalClips(canvas).map((clip) => clip.duration);
         const recoveredKey = String(this.store.jobPayload(job).renderRecoveryStorageKey || "");
         if (!unique.length && !recoveredKey) {
             throw new Error("RENDER_NO_VIDEO: 画布还没有可用的分镜视频 storageKey");
@@ -3730,6 +3851,7 @@ export class DramaPipeline {
             await this.assertNotPaused(dramaId);
             const started = await this.request("POST", "/agent/video-concat/tasks", {
                 videos: unique,
+                ...(declaredDurations.length === unique.length ? { durations: declaredDurations } : {}),
                 layout: "sequence",
                 longEdge: "auto",
             });
@@ -4142,6 +4264,69 @@ export class DramaPipeline {
         this.pauseReports.set(dramaId, report);
         this.wake(dramaId);
         return report;
+    }
+
+    /**
+     * 启动/巡检自愈：把「环境性失败」留下的死队列解开。
+     *
+     * 两类会永久卡死队列的失败：
+     * 1) `RESOURCE_BUSY_CIRCUIT`：同一 Clip 被别的任务占用，熔断成终态并把 attempt 顶到硬上限；
+     * 2) 引擎/网络类失败（ComfyUI 未启动 fetch failed、5xx、连接被重置等）：attempt 用尽后作业终态，
+     *    而段级视频链是「上一段成功才能跑下一段」，整集后续段于是永远停在「排队中，等待调度」。
+     *
+     * 只解除「确实阻塞了同集后续作业」的失败，并按静默期去抖（熔断 30 分钟 / 环境失败 10 分钟）；
+     * 每个作业每进程最多自愈 5 次，避免引擎长期离线时无限重排。恢复后 attempt 归零重新计数。
+     */
+    recoverStaleBlockers(options: { olderThanMs?: number; circuitOlderThanMs?: number } = {}): number {
+        const now = Date.now();
+        const olderThanMs = options.olderThanMs ?? 10 * 60_000;
+        const circuitOlderThanMs = options.circuitOlderThanMs ?? 30 * 60_000;
+        const queuedByDrama = new Map<string, JobRow[]>();
+        const queuedOf = (dramaId: string) => {
+            if (!queuedByDrama.has(dramaId)) queuedByDrama.set(dramaId, this.store.listJobs(dramaId, ["queued"]));
+            return queuedByDrama.get(dramaId)!;
+        };
+        let recovered = 0;
+        for (const job of this.failedJobsSnapshot()) {
+            const message = String(job.error || "");
+            const circuit = /RESOURCE_BUSY_CIRCUIT/i.test(message);
+            if (!circuit && !RECOVERABLE_FAILURE_PATTERN.test(message)) continue;
+            const age = now - (Date.parse(String(job.updated_at || "")) || 0);
+            if (age < (circuit ? circuitOlderThanMs : olderThanMs)) continue;
+            if (circuit) {
+                const occupying = message.match(/任务\s+([0-9a-zA-Z-]{8,})/)?.[1] || "";
+                if (occupying && ["queued", "running", "claimed"].includes(this.store.taskStatus(occupying))) continue;
+            }
+            const recoveredTimes = this.recoveredJobs.get(job.id) || 0;
+            if (recoveredTimes >= MAX_BLOCKER_RECOVERIES) continue;
+            // 只有它确实挡住了同集后面的作业才动，避免把无人等待的历史失败反复重跑（会重新花钱）。
+            const mine = Number(this.store.jobPayload(job).segmentIndex ?? -1);
+            const blocks = queuedOf(job.drama_id).some((item) => {
+                if (item.episode_id !== job.episode_id) return false;
+                const theirs = Number(this.store.jobPayload(item).segmentIndex ?? -1);
+                if (mine >= 0 && theirs > mine) return true;
+                return stageRank(item.stage) > stageRank(job.stage);
+            });
+            if (!blocks) continue;
+            this.store.requeueForRetry(job.id);
+            this.recoveredJobs.set(job.id, recoveredTimes + 1);
+            this.store.log(job.drama_id, `解除阻塞并重新排队 ${job.stage}/${job.kind}（${job.id}，第 ${recoveredTimes + 1} 次自愈）：${message.slice(0, 80)}`, "warn", job.episode_id, job.id);
+            this.wake(job.drama_id);
+            recovered += 1;
+        }
+        return recovered;
+    }
+
+    /** 兼容旧调用名：只处理资源占用熔断。 */
+    recoverStaleBusyCircuits(options: { olderThanMs?: number } = {}): number {
+        return this.recoverStaleBlockers({ circuitOlderThanMs: options.olderThanMs ?? 30 * 60_000 });
+    }
+
+    private recoverTimer: ReturnType<typeof setInterval> | null = null;
+    private recoveredJobs = new Map<string, number>();
+    private failedJobsSnapshot(): JobRow[] {
+        const dramas = this.store.all().map((row) => row.drama_id);
+        return dramas.flatMap((dramaId) => this.store.listJobs(dramaId, ["failed"]));
     }
 
     resume(dramaId: string): void {
@@ -4658,7 +4843,23 @@ export class DramaPipeline {
                         });
                     };
                     add("prompts", "视频提示词", promptStatus, promptError, waitReason);
-                    add("video", "视频", videoStatus, videoError, waitReason);
+                    // 段视频排队时如果没有现成等待原因，至少说清「被哪一段挡住、那段为什么没成」。
+                    // 之前这里只回落到 segment.state.waitReason，段级链被前一段失败卡住时队列行是空白的，
+                    // 看起来就像「点了生成没反应」。
+                    const chainWait = (() => {
+                        const real = this.store.job(this.segmentJobKey(dramaId, episodeId, "segment_video", index));
+                        if (!real || String(real.status || "") !== "queued") return "";
+                        for (let prior = index - 1; prior >= 0; prior -= 1) {
+                            const job = this.store.job(this.segmentJobKey(dramaId, episodeId, "segment_video", prior));
+                            if (!job) continue;
+                            const status = String(job.status || "");
+                            if (status === "succeeded") continue;
+                            if (status === "failed") return `等待第 ${prior + 1} 段重试（该段失败：${String(job.error || "未知原因").slice(0, 60)}）`;
+                            return `等待第 ${prior + 1} 段出片（前一段成功后才能继续）`;
+                        }
+                        return "";
+                    })();
+                    add("video", "视频", videoStatus, videoError, waitReason || chainWait);
                 });
             }
         } catch (error) {

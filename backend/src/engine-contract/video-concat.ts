@@ -23,6 +23,75 @@ export function validateVideoTrimRange(start: unknown, end: unknown) {
     return { start, end };
 }
 
+export type ConcatProbe = { width: number; height: number; duration: number; hasAudio: boolean };
+
+/**
+ * 顺序拼接 ffmpeg 参数：每一路按「段声明时长」裁齐。
+ *
+ * 为什么要裁：H3/模型按帧数出片，实际时长普遍比声明长 0.2–0.7s（实测 13s 出 13.667s、
+ * 15s 出 15.083s）。整集 11 段直接拼会多出约 5.2s，且偏移逐段累加，分镜时间码从 1:27 起
+ * 就和画面对不上。这里用 `-t` 逐路裁剪，再用 filter concat 合成，输出时长等于声明总时长。
+ *
+ * 各路的尺寸/帧率/SAR 统一到首路（或 longEdge），缺少音轨的段补静音，
+ * 实际比声明短的段用末帧补足——保证 concat 的输入规格一致。
+ */
+export function buildTrimmedConcatArgs(input: {
+    inputs: string[];
+    durations: number[];
+    probes: ConcatProbe[];
+    longEdge: number;
+    output: string;
+}): string[] {
+    const { inputs, durations, probes } = input;
+    const first = probes[0] || { width: 0, height: 0, duration: 0, hasAudio: false };
+    const even = (value: number) => Math.max(2, Math.round(value / 2) * 2);
+    const longEdge = input.longEdge;
+    const width = longEdge > 0 && first.width && first.height
+        ? even(first.width >= first.height ? longEdge : (longEdge * first.width) / first.height)
+        : even(first.width || 864);
+    const height = longEdge > 0 && first.width && first.height
+        ? even(first.width >= first.height ? (longEdge * first.height) / first.width : longEdge)
+        : even(first.height || 480);
+    const args = ["-hide_banner", "-loglevel", "error", "-y"];
+    const silences: string[] = [];
+    inputs.forEach((file, index) => {
+        const target = Math.max(0, Number(durations[index]) || 0);
+        if (target > 0) args.push("-t", target.toFixed(3));
+        args.push("-i", file);
+        const probe = probes[index];
+        if (!probe?.hasAudio && target > 0) {
+            args.push("-f", "lavfi", "-t", target.toFixed(3), "-i", "anullsrc=r=48000:cl=stereo");
+            silences[index] = `[${inputs.length + silences.filter(Boolean).length}:a]`;
+        }
+    });
+    const filters: string[] = [];
+    inputs.forEach((_, index) => {
+        const target = Math.max(0, Number(durations[index]) || 0);
+        const probe = probes[index] || { width: 0, height: 0, duration: 0, hasAudio: false };
+        const chain = [
+            `scale=${width}:${height}:force_original_aspect_ratio=decrease`,
+            `pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2`,
+            "setsar=1",
+            "fps=30",
+            "setpts=PTS-STARTPTS",
+        ];
+        const short = target > 0 && probe.duration > 0 ? target - probe.duration : 0;
+        if (short > 0.05) chain.push(`tpad=stop_mode=clone:stop_duration=${short.toFixed(3)}`);
+        filters.push(`[${index}:v]${chain.join(",")}[v${index}]`);
+        const audioChain = ["aresample=48000", "aformat=sample_fmts=fltp:channel_layouts=stereo", "asetpts=PTS-STARTPTS", "apad"];
+        if (target > 0) audioChain.push(`atrim=0:${target.toFixed(3)}`);
+        filters.push(`${silences[index] || `[${index}:a]`}${audioChain.join(",")}[a${index}]`);
+    });
+    filters.push(`${inputs.map((_, index) => `[v${index}][a${index}]`).join("")}concat=n=${inputs.length}:v=1:a=1[outv][outa]`);
+    args.push(
+        "-filter_complex", filters.join(";"),
+        "-map", "[outv]", "-map", "[outa]",
+        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+        "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", input.output,
+    );
+    return args;
+}
+
 /** Backend 的 FFmpeg 视频拼接与裁剪服务；任务状态统一写入 TaskStore。 */
 export class VideoConcatBackend {
     private readonly processes = new Map<string, ChildProcess>();
@@ -31,14 +100,20 @@ export class VideoConcatBackend {
     /** 拼接布局：sequence = 首尾相接；adaptive 根据首路视频方向选用横向或纵向并排。 */
     private static layout(value: unknown): "sequence" | "hstack" | "vstack" | "adaptive" { return value === "hstack" || value === "vstack" || value === "adaptive" ? value : "sequence"; }
     status() { return new Promise<{ available: boolean; path: string; error?: string }>((resolve) => { const child = spawn(this.ffmpeg, ["-version"], { stdio: "ignore" }); child.once("error", (error) => resolve({ available: false, path: this.ffmpeg, error: error.message })); child.once("exit", (code) => resolve({ available: code === 0, path: this.ffmpeg, ...(code === 0 ? {} : { error: `ffmpeg exited with ${code}` }) })); }); }
-    async run(videos: string[], output = "", longEdge: number | "auto" = "auto", clientTaskId?: string, parentTaskId?: string, layout: unknown = "sequence") {
+    async run(videos: string[], output = "", longEdge: number | "auto" = "auto", clientTaskId?: string, parentTaskId?: string, layout: unknown = "sequence", durations?: number[]) {
         if (!videos.length) throw new Error("视频拼接至少需要一个视频"); if (videos.some((file) => !file.trim())) throw new Error("视频输入无效");
         const mode = VideoConcatBackend.layout(layout);
         if (["hstack", "vstack", "adaptive"].includes(mode) && videos.length < 2) throw new Error("并排拼接至少需要两个视频");
+        // 按段声明时长裁齐：模型产出的实际时长通常比声明长 0.2~0.7s，直接拼会让成片长度
+        // 逐段累加偏移，分镜时间码最后对不上画面（实测 11 段多出 5.2s）。
+        const clipDurations = Array.isArray(durations) && durations.length === videos.length
+            ? durations.map((value) => Math.max(0, Number(value) || 0))
+            : [];
         const existing = clientTaskId ? this.tasks.get(clientTaskId) : null;
         if (existing && (!["queued", "running"].includes(existing.status) || this.executing.has(existing.id))) return existing;
         const params = { output, longEdge, layout: mode, ...(parentTaskId ? { parentTaskId } : {}) };
-        const task = existing || (clientTaskId ? this.tasks.create(clientTaskId, "video-concat", { videos }, params) : this.tasks.create("video-concat", { videos }, params));
+        const input = { videos, ...(clipDurations.length ? { durations: clipDurations } : {}) };
+        const task = existing || (clientTaskId ? this.tasks.create(clientTaskId, "video-concat", input, params) : this.tasks.create("video-concat", input, params));
         this.executing.add(task.id); void this.execute(task).catch((error) => this.fail(task.id, error)).finally(() => this.executing.delete(task.id)); return task;
     }
     async trim(storageKey: string, start: number, end: number, clientTaskId: string, parentTaskId: string) {
@@ -155,10 +230,15 @@ export class VideoConcatBackend {
             if (layout === "hstack") await this.runHstackFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0);
             else if (layout === "vstack") await this.runVstackFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0);
             else {
-                const concatList = path.join(os.tmpdir(), `video-concat-${crypto.randomUUID()}.txt`);
-                await writeFile(concatList, inputs.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n"), "utf8");
-                temporaryFiles.push(concatList);
-                await this.runFfmpeg(task.id, concatList, output, Number(task.params.longEdge) || 0);
+                const durations = Array.isArray(task.input.durations) ? task.input.durations.map((value) => Number(value) || 0) : [];
+                if (durations.length === inputs.length && durations.some((value) => value > 0)) {
+                    await this.runSequenceTrimmedFfmpeg(task.id, inputs, output, Number(task.params.longEdge) || 0, durations);
+                } else {
+                    const concatList = path.join(os.tmpdir(), `video-concat-${crypto.randomUUID()}.txt`);
+                    await writeFile(concatList, inputs.map((file) => `file '${file.replace(/'/g, "'\\''")}'`).join("\n"), "utf8");
+                    temporaryFiles.push(concatList);
+                    await this.runFfmpeg(task.id, concatList, output, Number(task.params.longEdge) || 0);
+                }
             }
             const stored = this.media ? await this.media.storeStream(createReadStream(output), { name: path.basename(output), mimeType: "video/mp4", category: "output" }) : null;
             const result = { ...(requestedOutput ? { path: output } : {}), longEdge: task.params.longEdge, layout, ...(stored ? { media: { url: this.media!.url(stored), storageKey: stored.storageKey, mimeType: stored.mimeType, filename: path.basename(output) } } : {}) };
@@ -182,6 +262,11 @@ export class VideoConcatBackend {
         const scale = longEdge > 0 ? ["-vf", `scale='if(gte(iw,ih),${longEdge},-2)':'if(gte(iw,ih),-2,${longEdge})'`] : [];
         const args = ["-hide_banner", "-loglevel", "error", "-y", "-f", "concat", "-safe", "0", "-i", list, ...scale, "-c:v", "libx264", "-c:a", "aac", "-movflags", "+faststart", output];
         return this.spawnFfmpeg(taskId, args);
+    }
+    /** 顺序拼接 + 按段声明时长裁齐（见 buildTrimmedConcatArgs 的契约说明）。 */
+    private async runSequenceTrimmedFfmpeg(taskId: string, inputs: string[], output: string, longEdge: number, durations: number[]) {
+        const probes = await Promise.all(inputs.map((file) => this.probe(file)));
+        await this.spawnFfmpeg(taskId, buildTrimmedConcatArgs({ inputs, durations, probes, longEdge, output }));
     }
     /**
      * 横向并排（hstack）多路视频：所有格子等高、保持各自宽高比，短片用末帧补齐到最长时长，

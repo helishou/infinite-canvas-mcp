@@ -72,6 +72,21 @@ test("终态父任务但段卡 loading 时，reconcileTerminal 收敛段绑定",
     assert.notEqual(seg.status, "loading");
 });
 
+test("启动恢复：running 但没有当前子任务的父任务也必须收敛（否则永远 loading 并阻塞热重载）", async (t) => {
+    const f = fixture(t);
+    const parent = f.stores.tasks.create("orphan-no-child", "canvas-h3-run", { projectId: "p", nodeId: "n" } as never, {});
+    f.stores.tasks.update(parent.id, { status: "running", result: { plans: [{ nodeId: "n", segmentId: "clip-a" }] } });
+    f.stores.projects.applyOperations("p", undefined, [
+        { type: "update_h3_segment", nodeId: "n", segmentId: "clip-a", patch: { runtimeTaskId: parent.id, parentTaskId: parent.id, status: "loading" } },
+    ], { runtimeWrite: true });
+    const runner = f.runner();
+    assert.equal(runner.reconcileOrphanedRunning(f.stores.tasks.get(parent.id)!), false, "既有规则不处理无子任务的僵尸");
+    assert.equal(runner.reconcileOrphanedOnStartup(f.stores.tasks.get(parent.id)!), true);
+    assert.equal(f.stores.tasks.get(parent.id)!.status, "failed");
+    const seg = (f.stores.projects.get("p")!.nodes[0] as any).metadata.segments[0];
+    assert.notEqual(seg.status, "loading", "收敛后段不应继续 loading");
+});
+
 test("启动恢复：真正在跑的子任务（running）不得被误收敛", async (t) => {
     const f = fixture(t);
     const { parent } = seedOrphan(f.stores, "running", "");

@@ -161,11 +161,13 @@ export async function getLocalH3Task(endpoint: string, token: string, taskId: st
 
 export type VideoConcatLayout = "sequence" | "hstack" | "vstack" | "adaptive";
 
-export async function runVideoConcatTask(endpoint: string, token: string, videos: LocalReference[], signal?: AbortSignal, options: { layout?: VideoConcatLayout; longEdge?: number | "auto" } = {}) {
+export async function runVideoConcatTask(endpoint: string, token: string, videos: LocalReference[], signal?: AbortSignal, options: { layout?: VideoConcatLayout; longEdge?: number | "auto"; durations?: number[] } = {}) {
     const inputs = videos.map((video) => video.storageKey || video.url || "").filter(Boolean);
     if (!inputs.length) throw new Error("视频拼接至少需要两个视频输入");
     if (["hstack", "vstack", "adaptive"].includes(options.layout || "") && inputs.length < 2) throw new Error("并排拼接至少需要两个视频");
     const body: Record<string, unknown> = { videos: inputs };
+    // 逐段声明时长：后端据此把每段裁到计划长度（模型实际出片更长，不裁会越拼越长）。
+    if (options.durations?.length === inputs.length) body.durations = options.durations;
     if (options.layout) body.layout = options.layout;
     // sequence 限制单片长边；横/纵并排分别以每格高/宽作为 longEdge。
     if (options.longEdge !== undefined) body.longEdge = options.longEdge;

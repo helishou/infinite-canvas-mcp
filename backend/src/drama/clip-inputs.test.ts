@@ -384,6 +384,25 @@ test("编译砍掉后源稿直投：无编译回执时从 source.segments 投影
     assert.equal(result.referenceSync.find(s => s.targetId === "CLIP_A")?.status, "ready");
 });
 
+test("段级换造型的 lookOverrides 覆盖画布已有绑定，而不是只补缺", () => {
+    const data = structuredClone(twoSceneProduction);
+    data.director.source.segments[0] = {
+        id: "CLIP_A", mode: "Ref2VA", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "char-1", role: "character", mediaType: "image", storageKey: "image:old", enabled: true, order: 0 }],
+        referenceOverrides: { mode: "auto", order: [], disabled: [], lookOverrides: [{ subjectId: "SUB-1", fromStorageKey: "image:old", toStorageKey: "image:new" }] },
+    } as any;
+    const existing = {
+        id: "clip-a", prompt: "",
+        referenceBindings: [{ id: "rb-1", assetId: "char-1", role: "character", mediaType: "image", storageKey: "image:old", enabled: true, order: 0 }],
+        referenceOrder: ["rb-1"],
+    } as any;
+    const segment = sourceDirectSegment(project(h3Node("H3-A", "SC-A", [])), data as any,
+        { id: "CLIP_A", nodeId: "H3-A", shotIds: [] } as any, "clip-a", existing, {}, false);
+    assert.ok(segment, "应产出段");
+    assert.equal(segment!.referenceBindings[0].storageKey, "image:new", "显式换造型必须压过画布已有绑定");
+    assert.equal(segment!.referenceBindings[0].subjectId, "SUB-1", "同时补齐主体身份");
+});
+
 test("重拆镜后新段即使源稿不存绑定，也按镜头结构化引用现算真实参考图", () => {
     const data = structuredClone(twoSceneProduction);
     const shots = (data.director.source.shots || []) as Array<Record<string, any>>;
@@ -422,6 +441,31 @@ test("源稿为空时不覆盖画布段：保护未经改编的剧集（ep3 安�
     const overwrites = kinds(result.operations, "update_h3_segment").filter(op =>
         Object.hasOwn(op.patch || {}, "prompt") || Object.hasOwn(op.patch || {}, "tailFrameContinuation") || Object.hasOwn(op.patch || {}, "referenceBindings"));
     assert.equal(overwrites.length, 0, "不得用空壳覆盖画布段的 prompt/尾帧/参考图现状");
+});
+
+test("投影不刷新提示词出处：镜头改过之后，画布段的 promptSourceHash 仍是写稿时的源哈希", () => {
+    const data = structuredClone(twoSceneProduction);
+    // 镜头被改：当前源稿哈希已经和写提示词时不同。
+    data.director.sourceHash = "hash-after-shot-edit";
+    data.director.source.segments[0] = { id: "CLIP_A", mode: "Ref2VA", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "scene-1", mediaType: "image", storageKey: "image:scene", enabled: true, order: 0 }] };
+    const authored = { ...projectedClip("clip-a", "CLIP_A"), prompt: "写这段提示词时的旧稿", promptSourceHash: "hash-when-authored" };
+    const result = clipInputOperations(project(h3Node("H3-A", "SC-A", [authored])), data, layout, {}, new Set(["CLIP_A"]));
+    const patch = kinds(result.operations, "update_h3_segment").find(op => op.segmentId === "clip-a");
+    assert.ok(patch, "应产出画布段更新");
+    assert.equal(patch.patch.promptSourceHash, "hash-when-authored", "出处不能被 live 源哈希刷成最新，否则旧稿永远显示正常");
+});
+
+test("老数据没有提示词出处时补一次基线，不制造假过期", () => {
+    const data = structuredClone(twoSceneProduction);
+    data.director.sourceHash = "hash-now";
+    data.director.source.segments[0] = { id: "CLIP_A", mode: "Ref2VA", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "scene-1", mediaType: "image", storageKey: "image:scene", enabled: true, order: 0 }] };
+    const legacy = { ...projectedClip("clip-a", "CLIP_A"), prompt: "编译时代留下的提示词" };
+    const result = clipInputOperations(project(h3Node("H3-A", "SC-A", [legacy])), data, layout, {}, new Set(["CLIP_A"]));
+    const patch = kinds(result.operations, "update_h3_segment").find(op => op.segmentId === "clip-a");
+    assert.ok(patch, "应产出画布段更新");
+    assert.equal(patch.patch.promptSourceHash, "hash-now", "缺出处时以本次投影为基线；之后镜头再改才会过期");
 });
 
 test("a Clip row carried by a node copied from another episode still binds and re-claims its owner", () => {

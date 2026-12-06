@@ -345,7 +345,8 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
             }
             const resolvedTarget = items.find(item => fieldId(item) === id)!;
             const forbidden = Object.keys(patch).filter(key => !(directorPatchFields[entity] as readonly string[]).includes(key));
-            if (forbidden.length) throw new Error(`不允许直接修改字段：${forbidden.join(", ")}`);
+            if (forbidden.some(key => key === "performance" || key === "combat")) throw new Error(`字段 ${forbidden.filter(key => key === "performance" || key === "combat").join(", ")} 已下线（旧制作台字段族）：新版制作台不写它，请改用 action / imagePrompt / videoPrompt / state_description 描述表演与打戏`);
+        if (forbidden.length) throw new Error(`不允许直接修改字段：${forbidden.join(", ")}`);
             if (entity === "shot") for (const field of ["camera", "performance"] as const) {
                 if (patch[field] && typeof patch[field] === "object" && !Array.isArray(patch[field])) patch[field] = mergeSourcePatchObject(resolvedTarget[field], patch[field]);
             }
@@ -384,21 +385,11 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
                 if (!features || typeof features !== "object" || Array.isArray(features)) throw new Error("镜头特性必须是布尔标记对象");
                 for (const [key, value] of Object.entries(features)) if (typeof value !== "boolean") throw new Error(`镜头特性 ${key} 只能是 true 或 false`);
             }
-            if (entity === "shot" && Object.hasOwn(patch, "combat") && patch.combat !== null) {
-                if (!patch.combat || typeof patch.combat !== "object" || Array.isArray(patch.combat)) throw new Error("打戏数据必须是对象，或用 null 清除");
-                if (record(patch.features).combat === false) throw new Error("features.combat 关闭时不能保存打戏数据");
-            }
-            if (entity === "shot" && Object.hasOwn(patch, "performance") && patch.performance !== null) {
-                const performance = patch.performance;
-                if (!performance || typeof performance !== "object" || Array.isArray(performance)) throw new Error("表演设计必须是对象，或用 null 清除");
-                const data = record(performance);
-                const tracks = data.tracks;
-                if (tracks !== undefined && (!tracks || typeof tracks !== "object" || Array.isArray(tracks))) throw new Error("表演轨道必须是对象");
-                if (tracks && typeof tracks === "object" && !Array.isArray(tracks)) for (const [name, raw] of Object.entries(tracks)) {
-                    const track = record(raw);
-                    if (!Number.isInteger(track.start) || !Number.isInteger(track.end) || Number(track.start) < 0 || Number(track.end) < Number(track.start)) throw new Error(`表演轨道 ${name} 的 start/end 帧无效`);
-                    if (typeof track.cue !== "string" || typeof track.visibility !== "string") throw new Error(`表演轨道 ${name} 需要 cue 与 visibility 文本`);
-                }
+            // performance / combat 已退出写入白名单（旧制作台字段族），这里不再校验；
+            // 新流程的表演意图写在 action / imagePrompt 里，最终由 segment.prompt 承载。
+            // performance / combat 属旧制作台字段族，新版不再写入；白名单已移除，这里只留可执行的提示。
+            for (const legacy of ["performance", "combat"] as const) {
+                if (Object.hasOwn(patch, legacy)) throw new Error(`字段 ${legacy} 已下线（旧制作台字段族）：新版制作台不写它，请改用 action / imagePrompt / videoPrompt / state_description 描述表演与打戏`);
             }
             if (entity === "shot" && Object.hasOwn(patch, "camera")) requireShotFraming(patch.camera, id);
             if (entity === "segment" && Object.hasOwn(patch, "animation_term_ids")) {

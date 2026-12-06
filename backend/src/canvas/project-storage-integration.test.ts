@@ -94,12 +94,15 @@ test("database views stay detached without cloning freshly decoded graphs", t =>
     let cloneCalls = 0;
     t.mock.method(globalThis, "structuredClone", ((...args: Parameters<typeof clone>) => { cloneCalls++; return clone(...args); }) as typeof clone);
     const first = db.getCanvasProject("read-owned")!;
+    // 首次解码结果直接交给调用方，不再为「交付」额外克隆；缓存里存的是一份隔离副本
+    // （每个版本最多克隆一次，换来后续读不再解压整张画布）。
+    assert.equal(cloneCalls, 0, "缓存用 JSON 文本，不再克隆对象");
     ((first.nodes as any[])[0].metadata.nested).value = 99;
     (first.nodes as any[]).push({ id: "local-only" });
     const second = db.getCanvasProject("read-owned")!;
     assert.equal((second.nodes as any[]).length, 1);
     assert.equal((second.nodes as any[])[0].metadata.nested.value, 1);
-    assert.equal(cloneCalls, 0);
+    assert.notEqual(second, first, "缓存命中要返回独立副本");
 });
 
 test("ops reuse the decoded before-image and still persist exactly the changed node", t => {

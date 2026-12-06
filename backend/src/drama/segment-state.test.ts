@@ -75,6 +75,20 @@ test("有 prompt 且 receipt.diagnostics.accepted → ready，reference 有 stor
     assert.deepEqual(state.references, [{ label: "<Picture 1>", sent: true, storageKey: "image:abc" }]);
 });
 
+test("画布段记的提示词出处与当前源稿不同 → stale，并提示重新撰写", () => {
+    const d = draft();
+    const runtime = { jobs: [], runs: [], clipStates: { "E01-SEG01": { prompt: "写这段提示词时的旧稿正文", promptSourceHash: "hash-when-authored" } } };
+    const state = deriveSegmentState(segmentOf(d), d, runtime as any, "E01");
+    assert.equal(state.promptStatus, "stale");
+    assert.match(String(state.promptError), /重新撰写/);
+});
+
+test("提示词出处与当前源稿一致（刚写完）→ 不标 stale", () => {
+    const d = draft();
+    const runtime = { jobs: [], runs: [], clipStates: { "E01-SEG01": { prompt: "刚写好的正文", promptSourceHash: HASH } } };
+    assert.notEqual(deriveSegmentState(segmentOf(d), d, runtime as any, "E01").promptStatus, "stale");
+});
+
 test("artifact.status=stale → stale（即便 sourceHash 相同）", () => {
     const d = draft({ artifacts: [artifact({ status: "stale" })] });
     assert.equal(deriveSegmentState(segmentOf(d), d).promptStatus, "stale");

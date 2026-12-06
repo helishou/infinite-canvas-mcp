@@ -241,6 +241,27 @@ test("skipCompleted 部分完成：只生成未完成段，已完成段保持原
     assert.notEqual(String(f.segment("s2").result), String(f.segment("s1").result));
 });
 
+test("skipCompleted 不跳过「需重新生成」的过期段：有结果但输入改过必须真重拍", async (t) => {
+    // 制作台卡片按 inputOutdated 显示「需重新生成」；批量生成若把它当已完成跳过，
+    // 用户会收到「都已有最新成片」而实际拍的是旧参数。
+    const f = skipFixture(t, [{ ...completedClip("s1"), inputOutdated: true }, completedClip("s2")]);
+    const task = f.runner.start({ projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: true } as any, "parent-outdated");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "succeeded");
+    assert.deepEqual(f.submitted, ["s1"], "只重拍过期段，新鲜成片仍跳过");
+    assert.match(String(f.segment("s1").result), /^\/media\/h3-/);
+    assert.equal(String(f.segment("s2").result), "/media/s2.mp4");
+});
+
+test("skipCompleted 全是过期段时不能收口成「全完成空跑」", async (t) => {
+    const f = skipFixture(t, [{ ...keyOnlyClip("s1"), inputOutdated: true }]);
+    const task = f.runner.start({ projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: true } as any, "parent-outdated-only");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "succeeded");
+    assert.equal((finished.result as any)?.phase, "complete");
+    assert.deepEqual(f.submitted, ["s1"], "过期段必须进计划，而不是空跑");
+});
+
 test("没有符合条件的 Clip：错误 nodeId / 节点无 segments 仍抛原错误", (t) => {
     const f = skipFixture(t, [completedClip("s1")]);
     for (const nodeId of ["missing", "empty"]) {

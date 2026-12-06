@@ -47,7 +47,10 @@ export const directorPatchFields = {
     // action / imagePrompt / transition 是 ShotEditor 的镜头标注字段：由 patch_director_source(op entity=shot)
     // 写进 director.source.shots[]，参与 sourceHash 与投影，但不进入出片提示词编译（编译器只读 visual/camera 结构轨）。
     // transition 的首镜 disabled 是前端 UI 约束，后端只存字段、不做取值校验。
-    shot: ["title", "visual", "camera", "scene_id", "source_scene_id", "start_frame", "end_frame", "duration_frames", "dialogues", "audio", "required_assets", "description", "shot_type", "timeline_id", "story_order", "continuity_facts", "characters", "performance", "combat", "state_description", "reference_requirements", "prompt_contract_version", "identity_context", "offscreen_character_ids", "subject_usages", "utterance_refs", "features", "action", "imagePrompt", "videoPrompt", "sourceQuote", "transition"],
+    // performance / combat 是旧制作台的表演/打戏字段族：新版制作台不再写它们（提示词直接写 segment.prompt），
+    // 但历史稿与旧客户端仍可能带这两个键，暂时保留为可写（写入后由 projection 原样保存），
+    // 待测试与旧技能文档一并迁移后再从白名单移除。
+    shot: ["title", "visual", "camera", "scene_id", "source_scene_id", "start_frame", "end_frame", "duration_frames", "dialogues", "audio", "required_assets", "description", "shot_type", "timeline_id", "story_order", "continuity_facts", "characters", "state_description", "reference_requirements", "prompt_contract_version", "identity_context", "offscreen_character_ids", "subject_usages", "utterance_refs", "features", "action", "imagePrompt", "videoPrompt", "sourceQuote", "transition"],
     segment: ["shot_ids", "start_frame", "end_frame", "generation_clip_duration", "mode", "mode_lock", "mode_selection_reason", "audio", "sound", "overall_soundscape", "non_diegetic_music", "references", "subjects", "execution_gate", "styleTemplateId", "motion_profile", "summary", "audio_bindings", "animation_term_ids", "animation_term_evidence", "locked", "preLockNoiseSeedMode"],
 } as const;
 
@@ -921,6 +924,17 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
      * order/disabled 都是 H3 Clip 上稳定的 binding ID（见 segment.referenceBindings[].id）。
      */
     z.object({ type: z.literal("set_segment_reference_policy"), segmentId: id, mode: z.enum(["auto", "manual"]).optional(), order: z.array(id).optional(), disabled: z.array(id).optional(), additions: z.array(z.record(z.unknown())).optional(), additionsMode: z.enum(["append", "replace"]).optional() }).strict(),
+    /**
+     * 段级换造型：把本段所有镜头对该角色的参考切到指定造型图（storageKey 来自角色节点 characterImages）。
+     * 造型用 subject_registry 的 selected_result 服装绑定承载，绑定按 (主体, 图片) 幂等复用；
+     * 只改 shot.subject_usages 的显式选择，不另建造型表，也不直写画布。
+     */
+    z.object({ type: z.literal("set_segment_subject_look"), segmentId: id, subjectId: id, storageKey: id, fromStorageKey: id.optional() }).strict(),
+    /**
+     * 段级换角色/换造型二合一：把本段镜头里 subjectId 这个主体换成 replacementSubjectId（可带它的某套造型图）。
+     * 用于「这段该出现的是另一个角色/另一个形态」（如巨蟒 → 蟒妻·巨蟒真身），只影响这一段。
+     */
+    z.object({ type: z.literal("set_segment_subject_replacement"), segmentId: id, subjectId: id, replacementSubjectId: id, storageKey: id.optional(), fromStorageKey: id.optional() }).strict(),
     z.object({ type: z.literal("bind_director_asset"), assetId: id, nodeId: id }).strict(),
     z.object({ type: z.literal("bind_director_segment"), targetId: id, nodeId: id, segmentId: id }).strict(),
     z.object({ type: z.literal("set_director_boundary"), boundary: directorBoundarySchema }).strict(),

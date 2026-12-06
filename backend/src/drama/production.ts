@@ -4066,6 +4066,20 @@ export class EpisodeProductionService {
             return ids.size || hasSubjectBindingEdit ? ids : undefined;
         })();
         const refreshes = input.ops.filter(op => op.type === "request_director_clip_refresh" || op.type === "request_director_shot_refresh");
+        // 编译链路已下线：新版制作台不再走 Acheng 编译器，提示词只认人工/Agent 直接写入 segment.prompt。
+        // 旧返修 op 会把人送进只认旧字段（performance / speaker_name）的 Python 编译器，直接给可执行的拒绝说明。
+        const legacyRefresh = refreshes[0];
+        if (legacyRefresh) {
+            const scope = legacyRefresh.type === "request_director_shot_refresh"
+                ? `Shot ${legacyRefresh.shotIds.join(", ")}`
+                : `Clip ${legacyRefresh.segmentId}`;
+            throw new ProductionValidationError([{
+                code: "LEGACY_COMPILE_RETIRED",
+                path: "request.ops",
+                message: `${scope} 的返修编译已下线：新版制作台不再调用 Acheng 编译器。请直接把新提示词写入该段 segment.prompt（production_edit + patch_director_source，entity=segment，patch.prompt），画布 H3 段会立即使用；不要再调用 request_director_shot_refresh / request_director_clip_refresh。`,
+                severity: "error",
+            }]);
+        }
         const refreshTargetIds = refreshes.flatMap(op => op.type === "request_director_clip_refresh" ? [op.segmentId] : []);
         const refreshShotIds = refreshes.flatMap(op => op.type === "request_director_shot_refresh" ? op.shotIds : []);
         // 段级参考图策略是源稿编辑，按与 request_director_clip_refresh 相同的方式登记目标以触发重编译。
@@ -4195,18 +4209,11 @@ export class EpisodeProductionService {
                     } catch { return true; }
                 }));
                 for (const targetId of [...changedTargets, ...requestedTargets, ...(overwriteCompiledPromptTargets || []), ...forceBoundaryTargets]) clipSync.targets?.add(targetId);
-                const store = this.clipRefreshStore(episodeId);
-                measure("clip_refresh_binding_resolution", () => {
-                    // 同一操作内的逐 Segment 解析共享画布解析结果与 H3 mode 映射；
-                    // 画布在本次事务里不会再变，逐次全量重解析是纯浪费。
-                    const shared: SubjectPictureResolutionContext = { canvasProjects: new Map() };
-                    for (const segmentId of changedTargets.filter(id => !overwriteCompiledPromptTargets?.has(id))) {
-                        let resolvedAfter = after;
-                        try { resolvedAfter = this.resolveSubjectPictureInputs(episodeId, after, [segmentId], true, undefined, undefined, shared); } catch { /* Saving the draft is allowed; the refresh job will report the unresolved source. */ }
-                        store.register(input.operationId, record.revision + 1, before, resolvedAfter, segmentId);
-                        clipSync.pending.add(segmentId);
-                    }
-                });
+                // 编译链路已下线：这里原本给每个改动段登记一个「返修编译」作业（status=queued），
+                // 由它去重编译提示词再回写画布。新版制作台不编译、提示词由人工/Agent 直写 segment.prompt，
+                // 登记出来只会留下永远 queued 的僵尸作业（实测拆分段落时自动生成两条，mediaSubmitted=false）。
+                // 仍然需要的是「画布段跟着源稿重投影」，所以只标记 pending，不建作业。
+                for (const segmentId of changedTargets.filter(id => !overwriteCompiledPromptTargets?.has(id))) clipSync.pending.add(segmentId);
             } else if (refreshes.length || referencePolicyTargetIds.length) {
                 if (refreshes.some(op => op.type === "request_director_shot_refresh")) throw new Error("SHOT_REFRESH_REQUIRES_V2: 按稳定 Shot 身份返修仅支持 Prompt Assembly v2");
                 if (!record.draft.director || !draft.director) throw new Error("CLIP_REFRESH_SOURCE_MISSING");

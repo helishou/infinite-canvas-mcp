@@ -11,6 +11,12 @@ const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value
 
 const bindingKey = (binding: Record<string, any>) => String(binding.assetId || binding.id || "").trim();
 
+/** `<Picture N>` 里的编号；不是该形式返回 0。 */
+const pictureNumber = (label: unknown) => {
+    const matched = /^<Picture (\d+)>/.exec(String(label || ""));
+    return matched ? Number(matched[1]) : 0;
+};
+
 /**
  * 合并：`existing`（画布当前）在前且顺序不变，`incoming`（按源稿派生）只补缺。
  * 同一资产已有行时，仅回填空的媒体快照字段，避免共享资产换图后画布锁死旧图。
@@ -56,7 +62,24 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         }
         if (current.enabled === undefined && candidate.enabled !== undefined) current.enabled = candidate.enabled;
     }
-    return merged.map((binding, order) => ({ ...binding, order }));
+    /**
+     * `<Picture N>` 是提示词里的引用编号，同一段内必须唯一。
+     * 保留第一次出现的行（已生效的指向不动），后面的重复项顺延到当前最大编号之后。
+     * 实测 ep2 有 6 段、ep1/ep3 各 1 段出现过两个 `<Picture 3>`（道具与角色同号），模型会指错图。
+     */
+    const seenLabels = new Set<string>();
+    let nextPicture = merged.reduce((max, binding) => Math.max(max, pictureNumber(binding.label)), 0) + 1;
+    return merged.map((binding, order) => {
+        const label = String(binding.label || "");
+        if (label && seenLabels.has(label)) {
+            const relabeled = `<Picture ${nextPicture}>`;
+            nextPicture += 1;
+            seenLabels.add(relabeled);
+            return { ...binding, label: relabeled, order };
+        }
+        if (label) seenLabels.add(label);
+        return { ...binding, order };
+    });
 }
 
 /** 合并结果是否真的改变了画布绑定（用于避免无意义写入与 revision 抖动）。 */

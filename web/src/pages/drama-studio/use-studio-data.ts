@@ -1367,6 +1367,9 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         // 影策双轨：模型稿 basePrompt + 用户改写 prompt（出片读 prompt，改写优先）。
         // 首次手写改写时把当前模型稿存进 basePrompt，之后可一键恢复；LLM 重写时同步更新模型稿。
         const patch: Record<string, unknown> = { prompt: promptText, promptCustom: custom };
+        // 记录写入时的源稿哈希：之后镜头/台词再改，后端据此把提示词标成「已过期，需要重新撰写」。
+        const sourceHashAtWrite = String((draft?.director as any)?.sourceHash || "");
+        if (sourceHashAtWrite) patch.promptSourceHash = sourceHashAtWrite;
         if (custom && !String(canvasSeg?.basePrompt || "").trim()) {
             patch.basePrompt = String(canvasSeg?.prompt || "");
         } else if (!custom) {
@@ -1780,15 +1783,30 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 同时写 selectedVideoModelEnabled:true —— 画布 H3 现在只保留「自选视频模型」一条链路，
      * 缺这个标志 resolveH3Runtime 会退回原生 H3，表现为「切了不生效」。
      */
-    const setSegmentVideoModel = async (episodeId: string, segmentId: string, model: string) => {
+    /** options.refresh=false：批量提交时逐段写模型会重复全量刷新，交给调用方在最后刷新一次。 */
+    const setSegmentVideoModel = async (episodeId: string, segmentId: string, model: string, options?: { refresh?: boolean }) => {
         const target = await resolveSegmentCanvasTarget(episodeId, segmentId);
         await applyBackendCanvasOperations(target.canvasId, [{
             type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.canvasSegmentId,
             patch: { selectedVideoModel: model, selectedVideoModelEnabled: true },
         }], Number(target.project.revision || 0));
-        await refreshAll();
+        if (options?.refresh !== false) await refreshAll();
     };
 
+    /**
+     * 批量设视频模型：18 段各写一次整图（单次 ~400ms）会把后端占满，这里合成一次画布 ops 提交。
+     * targets 由段卡直接给出（段卡已有 nodeId），不再逐段解析制作稿→画布段。
+     */
+    const setSegmentVideoModels = async (canvasId: string, targets: Array<{ nodeId: string; segmentId: string }>, model: string) => {
+        if (!canvasId || !targets.length) return;
+        const res = await fetchBackendProject(canvasId);
+        const project = ((res as { project?: Record<string, unknown> }).project || res) as Record<string, unknown>;
+        await applyBackendCanvasOperations(canvasId, targets.map((target) => ({
+            type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.segmentId,
+            patch: { selectedVideoModel: model, selectedVideoModelEnabled: true },
+        })), Number(project.revision || 0));
+        await refreshAll();
+    };
     const toggleBatch = async (runId: string, action: "pause" | "resume") => {
         if (!episodeId) return;
         if (action === "pause") await pauseProductionBatch(episodeId, runId);
@@ -1831,6 +1849,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         error: episodesQuery.error || stageQuery.error || productionQuery.error || batchesQuery.error,
         connected,
         refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, restoreSegmentPrompt, approveEpisodeVideo, saveFinalResource, renameEpisode, toggleBatch,
-        listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels, setSegmentVideoModel,
+        listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels, setSegmentVideoModel, setSegmentVideoModels,
     };
 }

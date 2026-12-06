@@ -1,0 +1,198 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { directorModules, directorProductionSchema, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
+import { BackendDatabase } from "../db.js";
+import { BackendEventBus } from "../events.js";
+import { EpisodeProductionService } from "./production.js";
+import { directorHash } from "./director.js";
+
+function fixture(t: test.TestContext, shared = false) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "segment-look-"));
+    const db = new BackendDatabase(path.join(directory, "runtime.sqlite")), events = new BackendEventBus();
+    db.upsertCanvasFolder({ id: "drama", name: "Drama", createdAt: new Date().toISOString(), isDrama: true });
+    db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Episode", synopsis: "" });
+    const looks = [{ storageKey: "image:look-a", outfit: "常服" }, { storageKey: "image:look-b", outfit: "嫁衣" }];
+    if (shared) {
+        // 共享资产真值节点在共享画布；分集节点只是 writeThrough 投影，没有本地 characterImages。
+        db.createCanvasProject({
+            id: "SHARED", title: "Shared canvas", connections: [],
+            nodes: [{ id: "shared-char", type: "character", title: "人物", position: { x: 0, y: 0 }, width: 240, height: 320,
+                metadata: { characterName: "人物", characterPrimaryIndex: 0, characterImages: looks } }],
+        });
+    }
+    db.createCanvasProject({
+        id: "CANVAS_EP", title: "Fixture canvas", connections: [],
+        nodes: [
+            { id: "IMAGE_P", type: "character", title: "人物", position: { x: 0, y: 0 }, width: 240, height: 320,
+                metadata: { productionEntity: { ownerKind: "episode", ownerId: "ep", kind: "character", entityId: "P" }, ...(shared
+                    ? { characterName: "人物", sharedAssetReference: { dramaId: "drama", assetId: "shared-char", sourceProjectId: "SHARED", sourceNodeId: "shared-char", writeThrough: true } }
+                    : { characterName: "人物", characterPrimaryIndex: 0, characterImages: looks }) } },
+            { id: "IMAGE_Q", type: "character", title: "替身", position: { x: 300, y: 0 }, width: 240, height: 320,
+                metadata: { characterName: "替身", characterPrimaryIndex: 0, characterImages: [{ storageKey: "image:q-1", outfit: "替身常服" }, { storageKey: "image:q-2", outfit: "替身真身" }] } },
+        ],
+    });
+    db.updateDramaEpisode("ep", { canvasId: "CANVAS_EP" });
+    const service = new EpisodeProductionService(db, events, directory, false, () => {});
+    t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+    return service;
+}
+
+function directorV2(): DirectorProduction {
+    const source = {
+        version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
+        character_registry: [{ id: "P", name: "人物" }], scene_registry: [{ id: "SCENE", name: "鸡窝外" }],
+        script_scenes: [{ id: "SCENE", scene_id: "SCENE", scene_name: "鸡窝外", text: "", beat_ids: [] }],
+        subject_registry: [{ id: "P", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "P" }, pictureBindings: [
+            { id: "P_ID", assetId: "A1", sourceNode: { projectId: "CANVAS_EP", nodeId: "IMAGE_P" }, selection: { mode: "node_selection" }, provides: ["identity"], retain: ["identity"], exclude: ["pose"], applicableState: {}, defaultFor: ["identity"] },
+        ] }],
+        asset_plan: [{ id: "A1", kind: "character", shot_ids: ["S1"] }], asset_cards: [], utterances: [],
+        shots: [{ id: "S1", scene_id: "SCENE", timeline_id: "main", story_order: 0, duration_frames: 48,
+            subject_usages: [{ subjectId: "P", presentation: "visible", pictureBindingIds: ["P_ID"], referencePurpose: ["identity"], continuityFactIds: [], stateRequirements: [] }],
+            camera: { framing: "MCU", attention_subject_ids: ["P"], editorial_reason: "Keep the character readable." },
+            visual: "The character looks toward the window.", keyframes: [], utterance_refs: [] }],
+        segments: [{ id: "C1", shot_ids: ["S1"], mode: "Ref2VA", mode_lock: "Ref2VA", mode_selection_reason: "Use the approved identity reference." }],
+        ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] },
+        unrelated_story_material: "unrelated archived production notes ".repeat(200),
+    };
+    const director = directorProductionSchema.parse({ schemaVersion: 1,
+        engine: { commit: "a".repeat(40), patchVersion: "fixture", runtimeId: "fixture", version: "4.3.9" },
+        source, sourceHash: "b".repeat(64),
+        modules: Object.fromEntries(directorModules.map(module => [module, { status: "planned", evidence: [], unresolved: [] }])),
+        artifacts: [], assets: { A1: { assetId: "A1", version: "v1", status: "planned" } },
+        shotInputs: { S1: { keyframePolicy: "none", assetIds: [] } }, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {},
+    });
+    director.sourceHash = directorHash(director.source);
+    return director;
+}
+
+test("段级换造型：写 shot.subject_usages 显式选造型绑定，幂等复用同图绑定", t => {
+    const service = fixture(t), director = directorV2();
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+
+    const before = service.get("ep");
+    const saved = service.edit("ep", { operationId: "set-look", expectedRevision: before.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "P", storageKey: "image:look-b", fromStorageKey: "image:look-a" },
+    ] });
+    const source = saved.draft.director!.source as Record<string, any>;
+    const segment = (source.segments as any[]).find(row => row.id === "C1");
+    assert.deepEqual(segment.referenceOverrides.lookOverrides, [{ subjectId: "P", fromStorageKey: "image:look-a", toStorageKey: "image:look-b" }], "投影要依靠这条覆写压过画布旧图");
+    const subject = (source.subject_registry as any[]).find(row => row.id === "P");
+    const look = subject.pictureBindings.find((binding: any) => binding.selection?.mode === "selected_result");
+    assert.ok(look, "应补一条 selected_result 造型绑定");
+    assert.deepEqual(look.provides, ["clothing"]);
+    assert.equal(look.selection.resultId, "IMAGE_P:character-image:image:look-b");
+    assert.equal(look.sourceNode.nodeId, "IMAGE_P");
+    const usage = (source.shots as any[])[0].subject_usages[0];
+    assert.equal(usage.pictureBindingMode, "explicit");
+    assert.deepEqual(usage.pictureBindingIds, [look.id]);
+
+    // 再选回常服：同图绑定复用，不重复增长。
+    const again = service.get("ep");
+    const back = service.edit("ep", { operationId: "set-look-a", expectedRevision: again.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "P", storageKey: "image:look-a" },
+    ] });
+    const after = back.draft.director!.source as Record<string, any>;
+    const looks = (after.subject_registry as any[]).find(row => row.id === "P").pictureBindings
+        .filter((binding: any) => binding.selection?.mode === "selected_result");
+    assert.equal(looks.length, 2, "两套造型各一条绑定，不重复");
+    assert.equal((after.shots as any[])[0].subject_usages[0].pictureBindingIds[0],
+        looks.find((binding: any) => binding.selection.resultId === "IMAGE_P:character-image:image:look-a")!.id);
+});
+
+test("段级换造型：共享资产 writeThrough 角色从共享画布节点读造型目录", t => {
+    const service = fixture(t, true), director = directorV2();
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+    const before = service.get("ep");
+    const saved = service.edit("ep", { operationId: "shared-look", expectedRevision: before.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "P", storageKey: "image:look-b" },
+    ] });
+    const source = saved.draft.director!.source as Record<string, any>;
+    const look = (source.subject_registry as any[]).find(row => row.id === "P").pictureBindings
+        .find((binding: any) => binding.selection?.mode === "selected_result");
+    assert.equal(look?.selection.resultId, "IMAGE_P:character-image:image:look-b");
+    assert.deepEqual((source.shots as any[])[0].subject_usages[0].pictureBindingIds, [look.id]);
+});
+
+test("段级换角色/换造型：把本段角色换成另一个主体的指定造型", t => {
+    const service = fixture(t), director = directorV2();
+    const source = director.source as Record<string, any>;
+    // 追加第二个角色 Q（替身），带两条造型绑定与一条镜头出镜记录。
+    (source.character_registry as any[]).push({ id: "Q", name: "替身" });
+    (source.asset_plan as any[]).push({ id: "A2", kind: "character", shot_ids: ["S1"] });
+    (source.subject_registry as any[]).push({ id: "Q", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "Q" }, pictureBindings: [
+        { id: "Q_ID", assetId: "A2", sourceNode: { projectId: "CANVAS_EP", nodeId: "IMAGE_Q" }, selection: { mode: "node_selection" }, provides: ["identity"], retain: ["identity"], exclude: [], applicableState: {}, defaultFor: ["identity"] },
+    ] });
+    director.sourceHash = directorHash(director.source);
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+
+    const before = service.get("ep");
+    const saved = service.edit("ep", { operationId: "swap-look", expectedRevision: before.revision, ops: [
+        { type: "set_segment_subject_replacement", segmentId: "C1", subjectId: "P", replacementSubjectId: "Q", storageKey: "image:q-2" },
+    ] });
+    const after = saved.draft.director!.source as Record<string, any>;
+    const usages = (after.shots as any[])[0].subject_usages;
+    assert.equal(usages.some((usage: any) => usage.subjectId === "P"), false, "旧角色条目应被替换掉");
+    const swapped = usages.find((usage: any) => usage.subjectId === "Q");
+    assert.ok(swapped, "应出现替换后的角色");
+    const look = (after.subject_registry as any[]).find(row => row.id === "Q").pictureBindings
+        .find((binding: any) => binding.selection?.mode === "selected_result");
+    assert.equal(look?.selection.resultId, "IMAGE_Q:character-image:image:q-2");
+    assert.deepEqual(swapped.pictureBindingIds, [look.id]);
+});
+
+test("段级换造型：主体没有图片绑定时按 entityRef 定位本集角色节点并补身份绑定", t => {
+    const service = fixture(t), director = directorV2();
+    const source = director.source as Record<string, any>;
+    (source.subject_registry as any[])[0].pictureBindings = [];
+    (source.shots as any[])[0].subject_usages[0].pictureBindingIds = [];
+    director.sourceHash = directorHash(director.source);
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+
+    const before = service.get("ep");
+    const saved = service.edit("ep", { operationId: "look-without-binding", expectedRevision: before.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "P", storageKey: "image:look-b" },
+    ] });
+    const after = saved.draft.director!.source as Record<string, any>;
+    const bindings = (after.subject_registry as any[]).find(row => row.id === "P").pictureBindings;
+    const identity = bindings.find((binding: any) => binding.selection?.mode === "node_selection");
+    assert.equal(identity?.sourceNode?.nodeId, "IMAGE_P", "应补一条指向本集角色节点的身份绑定");
+    const look = bindings.find((binding: any) => binding.selection?.mode === "selected_result");
+    assert.equal(look?.selection.resultId, "IMAGE_P:character-image:image:look-b");
+    assert.deepEqual((after.shots as any[])[0].subject_usages[0].pictureBindingIds, [look.id]);
+});
+
+test("段级换造型：subjectId 传成历史实体节点 ID 时也能定位到主体（老绑定兼容）", t => {
+    const service = fixture(t), director = directorV2();
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+    const before = service.get("ep");
+    // 历史投影里 binding.subjectId 存的是制作实体节点 ID，不是 subject_registry 的 subjectId。
+    const saved = service.edit("ep", { operationId: "look-by-node-id", expectedRevision: before.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "IMAGE_P", storageKey: "image:look-b" },
+    ] });
+    const source = saved.draft.director!.source as Record<string, any>;
+    const usage = (source.shots as any[])[0].subject_usages[0];
+    const look = (source.subject_registry as any[]).find(row => row.id === "P").pictureBindings
+        .find((binding: any) => binding.selection?.mode === "selected_result");
+    assert.deepEqual(usage.pictureBindingIds, [look.id], "节点 ID 也要能落到真实主体上");
+});
+
+test("段级换造型：非本角色节点的图与不在本段的角色都明确拒绝", t => {
+    const service = fixture(t), director = directorV2();
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+    const current = service.get("ep");
+    assert.throws(() => service.edit("ep", { operationId: "bad-image", expectedRevision: current.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "P", storageKey: "image:not-this-node" },
+    ] }), /SEGMENT_LOOK_IMAGE_UNKNOWN/);
+    assert.throws(() => service.edit("ep", { operationId: "bad-subject", expectedRevision: current.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "NOPE", storageKey: "image:look-b" },
+    ] }), /SEGMENT_LOOK_SUBJECT_UNKNOWN/);
+});

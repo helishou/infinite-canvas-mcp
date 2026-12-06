@@ -10,8 +10,8 @@ import { useAgentStore, type AgentChatItem, type AgentPendingApproval, type Agen
 import { AgentApprovalCard, AgentChatMessage, AgentCommandGroup, AgentErrorGroup, AgentPendingToolCard, AgentToolRunGroup, AgentWorkingMessage } from "./agent-chat-message";
 import { agentMessageToChatMessage, currentPlanMessage, isPlanMessage, latestPlanMessage, planFlow, toolCallDetail, toolName, workingActivity } from "./agent-event-formatters";
 import { planFlowRows } from "./agent-plan-flow";
-import { looksLikeOutlineWork, outlineFlowRows } from "./agent-outline-flow";
 import { productionFlowRows } from "./agent-production-flow";
+import { inferProductionStageKey, studioFlowSignals } from "./agent-studio-flow";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { AgentScrollToBottom } from "./agent-scroll-to-bottom";
 
@@ -125,9 +125,15 @@ export function AgentTaskProgress({ theme, busy }: { theme: (typeof canvasThemes
     const flow = planFlow(plan);
     const turnTexts = busy && !flow ? currentTurnTexts(messages) : [];
     // 有制作源稿阶段游标时，六段制作阶段就是「其他流程」的进度表（真值，不是推断）；当前阶段展开它自己的子步。
-    const stageRows = flow ? [] : productionFlowRows(production?.draft?.settings?.productionStage ?? null, turnTexts, busy, i18n.language.startsWith("en"));
-    // 没有制作游标、但这一轮明显在写大纲/剧本时，才用技能里的大纲六段顶上。
-    const outline = flow || stageRows.length ? null : looksLikeOutlineWork(turnTexts) ? outlineFlowRows(turnTexts, busy) : null;
+    // 没有游标时按已有数据推断当前阶段，绝不退回旧的「写作大纲六步」——那是写作辅助镜头，不是制作台进度。
+    const stageCursor = production?.draft?.settings?.productionStage ?? null;
+    const inferredStage = stageCursor?.current ? null : inferProductionStageKey(studioFlowSignals(production));
+    const stageRows = flow ? [] : productionFlowRows(
+        stageCursor?.current ? stageCursor : inferredStage ? { current: inferredStage } : null,
+        turnTexts,
+        busy,
+        i18n.language.startsWith("en"),
+    );
     const [open, setOpen] = useState(true);
     const [elapsed, setElapsed] = useState(0);
     // 计时按「本轮还在跑」算：清单每更新一次都会换 id，用 id 当键会把计时反复归零，所以只在 busy 翻转时重置。
@@ -149,14 +155,14 @@ export function AgentTaskProgress({ theme, busy }: { theme: (typeof canvasThemes
         ? planFlowRows(flow).map((row) => ({ ...row, depth: 0 as const }))
         : stageRows.length
             ? stageRows.map((row) => ({ index: row.index, label: row.labelKey ? t(row.labelKey) : row.label ?? "", tone: row.tone, statusKey: row.statusKey, depth: row.depth }))
-            : (outline ?? []).map((row) => ({ ...row, depth: 0 as const }));
+            : [];
     if (!rows.length) return null;
     const topRows = rows.filter((row) => row.depth === 0);
     const done = topRows.filter((row) => row.tone === "done").length;
     const running = busy && rows.some((row) => row.tone === "running");
     const allDone = done === topRows.length;
     return (
-        <div className="shrink-0 px-4 pt-2" data-agent-flow={flow ? "plan" : stageRows.length ? "stage" : "outline"}>
+        <div className="shrink-0 px-4 pt-2" data-agent-flow={flow ? "plan" : "stage"}>
             <div className="min-w-0 overflow-hidden rounded-xl border" style={{ borderColor: theme.node.stroke, color: theme.node.text }}>
                 <button type="button" className="flex w-full min-w-0 items-center gap-2 px-3 py-2 text-left focus-visible:outline focus-visible:outline-2" aria-expanded={open} onClick={() => setOpen((value) => !value)}>
                     <ListChecks className="size-3.5 shrink-0" style={{ color: allDone ? "#16a34a" : theme.node.muted }} />

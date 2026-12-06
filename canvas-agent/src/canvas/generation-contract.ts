@@ -74,6 +74,8 @@ export const canvasGenerationCommandSchema = z
     sourceNodeId: z.string().optional(),
     nodeIds: z.array(z.string()).optional(),
     segmentId: z.string().optional(),
+    /** 显式多段提交：一个任务覆盖同一节点的多个 Clip（制作台批量生成用它代替 N 次单段提交）。 */
+    segmentIds: z.array(z.string().min(1)).max(200).optional(),
     endSegmentId: z.string().optional(),
     segmentIndex: z.number().optional(),
     runFromCurrent: z.boolean().optional(),

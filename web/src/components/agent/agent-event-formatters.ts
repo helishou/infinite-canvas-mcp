@@ -335,20 +335,35 @@ export function isConnectionErrorMessage(item: AgentChatItem) {
     return item.role === "error" && /连接失败|无法连接本地 Agent|本地 Agent 连接失败/.test(item.text);
 }
 
+/**
+ * 去掉 MCP 服务器前缀：导演面板拿到的是 `mcp__editor_infinite_canvas_<hash>__production_get_contract`，
+ * 直接展示就是截图里那串看不懂的 id。工具映射表按裸名索引，所以先还原成 `production_get_contract`。
+ * 只剥离开头两段（mcp + server），`web__run` 这类复合工具名保持原样。
+ */
+export function normalizeToolName(name: string) {
+    if (!name.startsWith("mcp__")) return name;
+    const rest = name.slice("mcp__".length);
+    const separator = rest.indexOf("__");
+    return separator >= 0 ? rest.slice(separator + 2) : rest;
+}
+
 export function toolName(name: string) {
-    if (name === "imagegen" || name.endsWith("__imagegen")) return tr("tools.generateImage");
-    if (name === "view_image" || name.endsWith("__view_image")) return tr("tools.viewImage");
-    if (name === "exec" || name === "exec_command" || name.endsWith("__exec_command")) return tr("tools.executeCommand");
-    if (name === "apply_patch" || name.endsWith("__apply_patch")) return tr("tools.editFiles");
-    if (name === "web__run" || name.endsWith("__web__run")) return tr("tools.searchWeb");
-    if (toolTranslationKeys[name]) return tr(`tools.${toolTranslationKeys[name]}`);
-    if (isSiteTool(name)) return SITE_TOOL_LABELS[name];
-    return name ? tr("toolNamed", { name }) : tr("toolOperation");
+    const bare = normalizeToolName(name);
+    if (bare === "imagegen" || bare.endsWith("__imagegen")) return tr("tools.generateImage");
+    if (bare === "view_image" || bare.endsWith("__view_image")) return tr("tools.viewImage");
+    if (bare === "exec" || bare === "exec_command" || bare.endsWith("__exec_command")) return tr("tools.executeCommand");
+    if (bare === "apply_patch" || bare.endsWith("__apply_patch")) return tr("tools.editFiles");
+    if (bare === "web__run" || bare.endsWith("__web__run")) return tr("tools.searchWeb");
+    if (toolTranslationKeys[bare]) return tr(`tools.${toolTranslationKeys[bare]}`);
+    if (isSiteTool(bare)) return SITE_TOOL_LABELS[bare];
+    return bare ? tr("toolNamed", { name: bare }) : tr("toolOperation");
 }
 
 const toolTranslationKeys: Record<string, string> = {
     director_subagent: "subagentTasks",
     production_preflight: "productionPreflight", production_get: "productionRead", production_get_source: "productionRead", production_get_version_source: "productionVersion", production_get_artifact_index: "productionRead", production_get_version_artifact_index: "productionVersion", production_get_artifact: "productionRead", production_get_version_artifact: "productionVersion", production_get_workbench: "productionRead", production_get_readiness: "productionReadiness", production_start_run: "productionStart", production_get_batch: "productionBatch", production_pause_run: "productionPause", production_resume_run: "productionResume", production_list_versions: "productionVersions", production_get_version: "productionVersion", production_preview_impact: "productionImpact", production_edit: "productionEdit", production_publish: "productionPublish", production_restore: "productionRestore", production_sync_clips: "productionSync", production_get_run: "productionRun", production_export_markdown: "productionExport",
+    // 新版制作台（production_*）里其余常用工具：不映射就会退化成原始 snake_case 名字。
+    production_get_contract: "productionContract", production_get_continuity: "productionContinuity", production_check_continuity: "productionContinuity", production_compile: "productionCompile", production_get_compilation: "productionCompilation", production_apply_compilation: "productionApplyCompilation", production_diagnose_bindings: "productionDiagnose", production_diagnose_clips: "productionDiagnose", production_arrange_scene: "productionArrangeScene", production_hash_source: "productionHashSource", production_initialize_from_current_demand: "productionInitialize", production_get_scene_production: "productionScene", production_get_scene_version: "productionScene", production_operation_keys: "productionOperationKeys", production_list_legacy: "productionLegacy",
     canvas_apply_ops: "canvasOps", canvas_get_state: "readCanvas", canvas_get_selection: "readSelection", canvas_export_snapshot: "exportSnapshot", canvas_create_node: "createSmartNode", canvas_create_config_node: "createSmartNode", canvas_create_image_prompt_flow: "createImageFlow", canvas_create_generation_flow: "createGenerationFlow", canvas_generate_text: "generateText", canvas_generate_image: "generateImage", canvas_generate_video: "generateVideo", canvas_generate_audio: "generateAudio", canvas_update_node: "updateNode", canvas_update_node_text: "updateText", canvas_move_nodes: "moveNodes", canvas_resize_node: "resizeNode", canvas_delete_nodes: "deleteNodes", canvas_connect_nodes: "connectNodes", canvas_set_generation_references: "setGenerationReferences", canvas_select_nodes: "selectNodes", canvas_run_generation: "runGeneration", mcp_get_command_receipt: "getCommandReceipt", site_navigate: "openPage",
 };
 
@@ -394,7 +409,38 @@ function toolInputRows(name: string, input: unknown) {
 
 function toolFailureText(item?: AgentEventItem) {
     const failure = toolResultFailure(item);
-    return [failure.message || tr("toolResultFailed"), failure.connection ? tr("toolConnectionRecovery") : ""].filter(Boolean).join("\n");
+    return [humanizeToolFailure(failure.message || tr("toolResultFailed")), failure.connection ? tr("toolConnectionRecovery") : ""].filter(Boolean).join("\n");
+}
+
+/**
+ * 失败正文里常带运行时外壳：`mcp__editor_infinite_canvas_<hash>__production_edit failed: {"ok":false,...}`。
+ * 面板已经知道这是哪个工具，正文再显示一遍 hash 只是噪音；这里换成中文动作名，
+ * 并把 `{"error":{"message":...}}` 里的 message 提出来，别让用户读一整串转义 JSON。
+ */
+export function humanizeToolFailure(text: string): string {
+    if (!text) return "";
+    let value = String(text);
+    const shell = value.match(/mcp__[A-Za-z0-9_]+?\s+(?:failed|error)\s*:\s*/i);
+    if (shell) {
+        const bare = normalizeToolName(shell[0].replace(/\s+(?:failed|error).*$/i, "").trim());
+        value = value.replace(shell[0], `${toolName(bare)}失败：`);
+    }
+    const jsonStart = value.indexOf("{");
+    if (jsonStart >= 0) {
+        const head = value.slice(0, jsonStart);
+        const tail = value.slice(jsonStart);
+        try {
+            const parsed = JSON.parse(tail) as Record<string, any>;
+            const error = parsed.error && typeof parsed.error === "object" ? parsed.error as Record<string, any> : null;
+            const message = String(error?.message || parsed.message || "");
+            const issues = Array.isArray(error?.issues) ? error.issues as Array<Record<string, any>> : [];
+            if (message) {
+                const detail = issues.map((issue) => String(issue?.message || "")).filter(Boolean).find((item) => item !== message);
+                value = `${head}${message}${detail ? `\n${detail}` : ""}`;
+            }
+        } catch { /* 不是完整 JSON：保留原文 */ }
+    }
+    return value.trim();
 }
 
 export function toolSummary(item?: AgentEventItem) {
@@ -403,6 +449,12 @@ export function toolSummary(item?: AgentEventItem) {
     if (compilation) return describeCompilation(compilation, tr);
     const result = parseToolResult(item?.result);
     const name = String(item?.tool || "");
+    // 制作台工具：回执里带着「第几版 / 几段 / 几镜 / 几项诊断」，直接说清楚这次改了什么，
+    // 否则卡片只显示「已完成」，导演到底动了哪里看不出来。
+    if (normalizeToolName(name).startsWith("production_")) {
+        const production = productionResultSummary(result);
+        if (production) return production;
+    }
     if (name === "site_navigate" || isSiteTool(name)) return siteToolSummary(name, result, parseToolArguments(item?.arguments));
     const nodeField = objectField(result, "nodes");
     const connectionField = objectField(result, "connections");
@@ -509,6 +561,38 @@ export function stringText(value: unknown) {
 
 export function objectField(value: unknown, key: string) {
     return value && typeof value === "object" ? (value as Record<string, unknown>)[key] : undefined;
+}
+
+/**
+ * 制作台回执的一句话摘要：只输出回执里真实存在的字段，拼不出任何一条就返回空串，
+ * 由调用方退回「已完成」。顺序按用户最关心的来：版本 → 发布版本 → 段/剧情段 → 诊断/待处理。
+ */
+export function productionResultSummary(result: unknown): string {
+    if (!result || typeof result !== "object") return "";
+    const row = result as Record<string, any>;
+    const production = (row.production && typeof row.production === "object" ? row.production : row) as Record<string, any>;
+    const parts: string[] = [];
+    const revision = Number(row.revision ?? production.revision ?? 0);
+    if (Number.isFinite(revision) && revision > 0) parts.push(tr("productionRevision", { revision }));
+    const publishedVersion = Number(
+        production.published?.version ?? row.publishedVersion ?? production.publishedVersion ?? 0,
+    );
+    if (Number.isFinite(publishedVersion) && publishedVersion > 0) parts.push(tr("productionPublishedVersion", { version: publishedVersion }));
+    const source = production.draft?.director?.source || production.published?.director?.source;
+    const segments = Array.isArray(source?.segments) ? source.segments.length : 0;
+    if (segments) parts.push(tr("productionSegments", { count: segments }));
+    const clips = Array.isArray(production.draft?.clipGroups) ? production.draft.clipGroups.length
+        : Array.isArray(production.published?.clipGroups) ? production.published.clipGroups.length : 0;
+    if (clips) parts.push(tr("productionClips", { count: clips }));
+    const diagnostics = Array.isArray(row.diagnostics) ? row.diagnostics
+        : Array.isArray(production.diagnostics) ? production.diagnostics : [];
+    if (diagnostics.length) parts.push(tr("productionDiagnostics", { count: diagnostics.length }));
+    const readiness = row.readiness || production.readiness;
+    const blocked = Number(readiness?.blocked ?? readiness?.blockedTargets?.length ?? 0);
+    if (Number.isFinite(blocked) && blocked > 0) parts.push(tr("productionBlocked", { count: blocked }));
+    const run = row.run || production.run;
+    if (run && typeof run.status === "string" && run.status) parts.push(String(run.status));
+    return parts.slice(0, 4).join(" · ");
 }
 
 function numberField(value: unknown, key: string) {

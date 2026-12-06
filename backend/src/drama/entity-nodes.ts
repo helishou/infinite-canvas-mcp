@@ -68,7 +68,7 @@ export const entityNodeId = (owner: Owner, kind: string, id: string) => producti
  * 避免同一主体出现第二个图片来源。
  */
 export function entitySubjectPictureBinding(source: Record<string, any>, owner: Owner, kind: "character" | "scene" | "prop",
-    entityId: string, canvasId: string, nodeId: string) {
+    entityId: string, canvasId: string, nodeId: string, assetId?: string) {
     const entityRefKind = kind === "prop" ? "asset" : kind;
     const subject = (Array.isArray(source.subject_registry) ? source.subject_registry : []).find((item: Record<string, any>) =>
         item?.entityRef?.ownerKind === owner.kind && item.entityRef?.ownerId === owner.id
@@ -77,6 +77,21 @@ export function entitySubjectPictureBinding(source: Record<string, any>, owner: 
     const pictureBindings = (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []) as Array<Record<string, any>>;
     if (pictureBindings.some(binding => binding?.sourceNode?.projectId === canvasId && String(binding.sourceNode?.nodeId || "") === nodeId)) return undefined;
     const purpose = kind === "scene" ? "environment" : kind === "prop" ? "prop" : "identity";
+    // 旧剧目/新登记主体可能一条图片绑定都没有（实测 ep3/ep5 多个角色如此），此前只能改指向、不能新建，
+    // 于是这些角色永远拿不到参考图。这里按实体节点补一条身份绑定，让段参考与造型入口都有来源。
+    if (!pictureBindings.length) {
+        if (!assetId) return undefined;
+        return { type: "upsert_director_subject" as const, subject: { ...subject, pictureBindings: [{
+            id: `picture:${String(subject.id)}:${encodeURIComponent(canvasId)}:${encodeURIComponent(nodeId)}`,
+            assetId,
+            sourceNode: { projectId: canvasId, nodeId },
+            selection: { mode: "node_selection" },
+            provides: [purpose],
+            retain: [kind === "scene" ? "场景环境与布局" : kind === "prop" ? "道具身份、形状与材质" : "主体身份与已登记外观"],
+            exclude: ["姿势、机位与背景"],
+            applicableState: {}, defaultFor: [purpose],
+        }] } };
+    }
     const purposeIndex = pictureBindings.findIndex(binding => Array.isArray(binding?.provides) && binding.provides.map(String).includes(purpose));
     const index = purposeIndex >= 0 ? purposeIndex : pictureBindings.length === 1 ? 0 : -1;
     if (index < 0) return undefined;
@@ -91,9 +106,11 @@ type EntityIdentityResolver = (kind: "character" | "scene" | "prop", name: strin
 const asRecord = (value: unknown): Record<string, any> => value && typeof value === "object" ? value as Record<string, any> : {};
 const readAliases = (value: unknown): string[] => Array.isArray(value)
     ? value.filter((item): item is string => typeof item === "string" && Boolean(item.trim())).map(item => item.trim()) : [];
-function entityAliases(source: Record<string, any>, characterRow: Record<string, any> | undefined,
+export function entityAliases(source: Record<string, any>, characterRow: Record<string, any> | undefined,
     linkedPlan: Record<string, any> | undefined, node: Record<string, any> | undefined) {
-    const identity = source.identity;
+    // 别名真值在角色档案行（character_registry[].identity.aliasNames/aliases），不在 director.source 顶层；
+    // 这里兼容 JSON 字符串与对象两种存法（旧稿把 identity 存成字符串）。
+    const identity = characterRow?.identity ?? source.identity;
     const extra = typeof identity === "string" && identity.trim().startsWith("{")
         ? (() => { try { return JSON.parse(identity) as Record<string, any>; } catch { return {}; } })()
         : asRecord(identity);
@@ -146,14 +163,16 @@ export function entityNodeOperations(project: Record<string, any>, data: Episode
         const sharedAssetReference = sharedSource?.dramaId && sharedSource.assetId && sharedSource.sourceProjectId && sharedSource.sourceNodeId
             ? { dramaId: sharedSource.dramaId, assetId: sharedSource.assetId, sourceProjectId: sharedSource.sourceProjectId, sourceNodeId: sharedSource.sourceNodeId, writeThrough: true }
             : undefined;
-        const resolvedIdentity = resolver?.(entity.kind, entity.name, entityAliases(data.director!.source as Record<string, any>, characterRow, linkedPlan, node), sharedSource);
+        const aliases = entityAliases(data.director!.source as Record<string, any>, characterRow, linkedPlan, node);
+        const aliasProjection = entity.kind === "character" && aliases.length ? { characterAliases: aliases } : {};
+        const resolvedIdentity = resolver?.(entity.kind, entity.name, aliases, sharedSource);
         const backfill = resolvedIdentity ? identityBackfill(entity.kind, resolvedIdentity, node) : undefined;
         if (!node) return [{ type: "add_node", id: member.nodeId, nodeType: entity.kind, title: entity.name, position: member.position, width: member.size.width, height: member.size.height,
             metadata: { productionEntity: binding, [nameKey]: entity.name, [descriptionKey]: entity.description, productionLayoutUnitId: unit!.id, productionLayoutBounds: member.size,
-                ...(sharedAssetReference ? { sharedAssetReference } : {}), ...voiceProjection, ...(imageProjection || {}), ...(backfill || {}) } }];
+                ...aliasProjection, ...(sharedAssetReference ? { sharedAssetReference } : {}), ...voiceProjection, ...(imageProjection || {}), ...(backfill || {}) } }];
         if (node.type !== entity.kind) throw new Error("制作实体节点类型冲突，未覆盖原节点");
         if (node.metadata?.productionEntity && JSON.stringify(node.metadata.productionEntity) !== JSON.stringify(binding)) throw new Error("制作实体节点来源冲突");
-        const metadata: Record<string, any> = { productionEntity: binding, productionLayoutUnitId: unit!.id, productionLayoutBounds: member.size };
+        const metadata: Record<string, any> = { productionEntity: binding, productionLayoutUnitId: unit!.id, productionLayoutBounds: member.size, ...aliasProjection };
         Object.assign(metadata, voiceProjection);
         if (backfill) Object.assign(metadata, backfill);
         if (sharedAssetReference) metadata.sharedAssetReference = sharedAssetReference;

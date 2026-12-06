@@ -36,6 +36,8 @@ type H3RunInput = {
     nodeId?: string;
     nodeIds?: string[];
     segmentId?: string;
+    /** 显式多段（同一节点的多个 Clip）：一个任务覆盖多段，避免逐段各写一次整张画布。 */
+    segmentIds?: string[];
     endSegmentId?: string;
     segmentIndex?: number;
     runFromCurrent?: boolean;
@@ -60,6 +62,18 @@ export type H3ConfirmationAction = { action: "confirm" | "keep_first_pass" | "di
 
 const H3_DEFAULTS_KEY = "plugin:minimax-h3:defaults:v1";
 const logger = createLogger("h3-runner");
+
+/**
+ * 「这一段可以跳过吗」的唯一判定：有归档成片，且输入没有过期。
+ *
+ * 只看 `result/resultStorageKey` 会把制作台标着「需重新生成」（inputOutdated）的段当成已完成，
+ * 批量生成就变成「都已有最新成片」的空跑，用户以为在重拍、实际拍的是旧参数。
+ */
+export function h3SegmentCompleted(segment: Record<string, unknown> | undefined | null): boolean {
+    if (!segment) return false;
+    if (!segment.result && !segment.resultStorageKey) return false;
+    return segment.inputOutdated !== true;
+}
 
 /** 只重放仍被画布节点或 Clip 绑定的父任务；已收口的历史任务不会再改变画布。 */
 export function boundH3ParentTaskIds(projects: CanvasProject[]): Set<string> {
@@ -163,7 +177,7 @@ export class CanvasH3Runner {
         for (const plan of plans) {
             if (!staleStoryboard.includes(plan.segmentId)) continue;
             diagnostics.push({ code: 'STORYBOARD_TRACK_STALE', nodeId: plan.nodeId, segmentId: plan.segmentId,
-                message: '该 Clip 的分镜格图片集合已按制作稿变更，Picture 编号会重排；请先编译并应用该 Clip 再生成' });
+                message: '该 Clip 的分镜已按新镜头变化（新增/删除镜头格），Picture 编号会重排；新版制作台不再编译，请重写本段提示词后再生成' });
         }
         const firstPlan = plans[0];
         if (firstPlan?.continuation && firstPlan.continuation.index > 1) {
@@ -299,24 +313,34 @@ export class CanvasH3Runner {
             }
             return duplicate;
         }
+        const stages: Record<string, number> = {};
+        let stageAt = performance.now();
+        const mark = (name: string) => { const now = performance.now(); stages[name] = Math.round(now - stageAt); stageAt = now; };
         const preview = preparedPlan ? { diagnostics: [], planHash: "" } : this.preview(normalized);
+        mark("preview");
         if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error('生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
         const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
         if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !("readyTargets" in preview && preview.readyTargets.length))) throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
         // 单个 Clip 的参考素材不完整只跳过它自己；其余 Clip 必须照常入队，不能整批卡死。
         const blockedPlans = preparedPlan ? [] : this.validatePlannedReferences(project, normalized);
+        mark("validate");
         for (const issue of blocking) if (!blockedPlans.some(plan => plan.nodeId === issue.nodeId && plan.segmentId === issue.segmentId)) blockedPlans.push({ nodeId: issue.nodeId, segmentId: issue.segmentId, clipNumber: 0, reason: issue.message });
         const allPlans = preparedPlan ? [] : this.plansFor(normalized);
+        mark("plansFor");
         const failedGroups = new Set(allPlans.filter(plan => plan.continuation && blockedPlans.some(block => block.nodeId === plan.nodeId && block.segmentId === plan.segmentId)).map(plan => plan.continuation!.group));
         for (const plan of allPlans) if (plan.continuation && failedGroups.has(plan.continuation.group) && !blockedPlans.some(block => block.nodeId === plan.nodeId && block.segmentId === plan.segmentId)) blockedPlans.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, clipNumber: plan.segmentIndex + 1, reason: "前置连续组不可执行" });
         const runPlan = preparedPlan || this.buildRunPlan(normalized, blockedPlans);
+        mark("buildRunPlan");
         if (blockedPlans.length) logger.warn("H3 批量运行跳过参考素材不完整的 Clip", { projectId: normalized.projectId, blocked: blockedPlans.map((item) => `${item.segmentId}: ${item.reason}`) });
         const frozenInput = { ...normalized, runPlan };
         const created = clientTaskId
             ? this.stores.tasks.create(clientTaskId, "canvas-h3-run", frozenInput, {})
             : this.stores.tasks.create("canvas-h3-run", frozenInput, {});
+        mark("taskCreate");
         const task = this.stores.tasks.update(created.id, { result: { plans: runPlan.plans } });
         this.publish(task, "task.created");
+        mark("taskUpdatePublish");
+        if (Object.values(stages).reduce((sum, ms) => sum + ms, 0) >= 200) logger.warn("h3-start-stages", { ...stages, plans: runPlan.plans.length });
         this.bindParent(task);
         void this.runWithSlot(task).catch((error) => this.fail(task.id, error));
         return task;
@@ -479,12 +503,32 @@ export class CanvasH3Runner {
         const nodes = project.nodes as Array<Record<string, unknown>>;
         const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
         const requirements = this.stores.projects.getH3DraftRequirements?.(input.projectId);
-        return nodes.filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || "")))).flatMap((node) => this.planNode(node, input).map(plan => {
+        const decorate = (node: Record<string, unknown>, plans: H3Plan[]) => {
             const segments = recordOf(node.metadata).segments as H3Segment[];
-            const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
-            const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
-            return { ...plan, ...(targetId ? { numbering: numbering || null } : {}) };
-        }));
+            return plans.map(plan => {
+                const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
+                const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
+                return { ...plan, ...(targetId ? { numbering: numbering || null } : {}) };
+            });
+        };
+        return nodes.filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || "")))).flatMap((node) => {
+            // 显式多段：只取被点选的这些 Clip，每段各算一份计划（不按区间展开，也不连带未点选的段）。
+            if (input.segmentIds?.length) {
+                const nodeSegmentIds = new Set((recordOf(node.metadata).segments as H3Segment[] || []).map(segment => String(segment.id || "")));
+                const requested = new Set(input.segmentIds.map(String));
+                const collected = new Map<string, H3Plan>();
+                // 跨节点的段列表：只处理确实属于这个节点的段，别把别的节点的段当成「找不到所选 Clip」。
+                for (const requestId of requested) {
+                    if (!nodeSegmentIds.has(requestId)) continue;
+                    for (const plan of decorate(node, this.planNode(node, { ...input, segmentId: requestId, segmentIds: undefined, endSegmentId: undefined }))) {
+                        if (!requested.has(String(plan.segmentId)) || collected.has(String(plan.segmentId))) continue;
+                        collected.set(String(plan.segmentId), plan);
+                    }
+                }
+                return [...collected.values()].sort((a, b) => a.segmentIndex - b.segmentIndex);
+            }
+            return decorate(node, this.planNode(node, input));
+        });
     }
 
     /** Resolve only the task that produced the predecessor currently bound to this canvas Clip. */
@@ -566,7 +610,8 @@ export class CanvasH3Runner {
             const node = nodes.find((item) => String(item.id || "") === plan.nodeId);
             const segments = Array.isArray(recordOf(node?.metadata).segments) ? recordOf(node!.metadata).segments as H3Segment[] : [];
             const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
-            if (!segment || !(segment.result || segment.resultStorageKey)) return null;
+            // 过期段（inputOutdated）不算「全完成」：它必须真重拍，不能收口成空跑。
+            if (!h3SegmentCompleted(segment)) return null;
         }
         const noOpPlan: H3RunPlan = {
             version: 1,
@@ -593,7 +638,7 @@ export class CanvasH3Runner {
         const derivedProject = this.projectWithDerivedStoryboard(input.projectId);
         const before = derivedProject.project!;
         const stalePlan = plans.find(plan => derivedProject.stale.includes(plan.segmentId));
-        if (stalePlan) throw new Error(`Clip ${stalePlan.numbering?.clipNumber ?? stalePlan.segmentIndex + 1} 的分镜格图片集合已按制作稿变更，Picture 编号会重排；请先编译并应用该 Clip 再生成`);
+        if (stalePlan) throw new Error(`Clip ${stalePlan.numbering?.clipNumber ?? stalePlan.segmentIndex + 1} 的分镜已按新镜头变化（新增/删除镜头格），Picture 编号会重排；新版制作台不再编译，请重写本段提示词后再生成`);
         const defaults = this.h3Defaults();
         if (plans[0].continuation?.index && plans[0].continuation.index > 1 && new Set(plans.map((plan) => plan.nodeId)).size !== 1) {
             throw new Error("从组中间接入潜变量时只能选择一个 H3 节点");
@@ -734,6 +779,19 @@ export class CanvasH3Runner {
     }
 
     /**
+     * 启动时收敛「running 但没有当前子任务」的父任务：执行循环只存在于内存，进程重启后这类任务
+     * 不可能再被推进；旧实现只在子任务已终态时收敛，于是 currentChildTaskId 为空（从未派发或已清空）
+     * 的僵尸任务会永远 running —— 画布段永远 loading，且开发热重载会一直判定「有任务在跑」而拒绝重载。
+     * 只在启动阶段调用；运行期巡检不能据此误杀两帧之间尚未派发子任务的正常任务。
+     */
+    reconcileOrphanedOnStartup(task: RuntimeTask) {
+        if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
+        if (String(task.result?.currentChildTaskId || "")) return false;
+        this.fail(task.id, "后端重启后该生成任务已没有执行循环，也没有在跑的子任务；已收敛为失败，可重新生成这一段");
+        return true;
+    }
+
+    /**
      * 运行期僵尸父任务巡检。启动时的 reconcileOrphanedRunning 只跑一次：若子任务在
      * 巡检之后才超时失败（如本进程重启时子任务还在跑，1 小时后 waitVideo 超时），
      * 父任务与画布段会永远停在 running/loading。定时扫描补上这个窗口，只收敛
@@ -847,7 +905,11 @@ export class CanvasH3Runner {
                     throw new Error("Clip 续跑前上一段活动成片已改变，请重新提交本次任务");
                 }
             }
+            const clipFailures: Array<{ nodeId: string; segmentId: string; message: string }> = [];
             for (let planIndex = 0; planIndex < plans.length; planIndex++) {
+                // 每段之间让出事件循环：Clip 投影是整画布同步写入（实测单次 ops 约 430ms），
+                // 连续多段不让出会把 Backend 单线程占满，健康检查与其他接口一起卡住。
+                if (planIndex > 0) await new Promise<void>((resolve) => setImmediate(resolve));
                 this.assertActive(task.id);
                 const plan = plans[planIndex];
                 const key = `${plan.nodeId}:${plan.segmentId}`;
@@ -953,10 +1015,18 @@ export class CanvasH3Runner {
                     });
                     continue;
                 }
-                if (child.status !== "succeeded" || !output) throw new Error(child.error || `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 生成失败或缺少视频`);
+                if (child.status !== "succeeded" || !output) {
+                    const message = String(child.error || `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 生成失败或缺少视频`);
+                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
+                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "failed", errorDetails: message, runtimeTaskId: "", parentTaskId: "" });
+                    continue;
+                }
                 const segment = this.segmentFor(input.projectId, plan);
                 const alreadyWritten = String(segment.resultStorageKey || "") === String(output.storageKey || "") && segment.status === "success";
-                if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: cache.fingerprint, firstPassReady: false })) throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 终态回写失败`);
+                if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: cache.fingerprint, firstPassReady: false })) {
+                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message: `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 终态回写失败` });
+                    continue;
+                }
                 if (alreadyWritten && (segment.cacheFingerprint !== cache.fingerprint || segment.firstPassReady !== false)) {
                     this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { cacheFingerprint: cache.fingerprint, firstPassReady: false });
                 }
@@ -984,6 +1054,25 @@ export class CanvasH3Runner {
             const finished = this.stores.tasks.get(initial.id)!;
             if (finished.status !== "running" || confirmationOf(finished).pending.length) return;
             const result = recordOf(finished.result);
+            // 一次任务覆盖多段时，单段失败不能让后面的段不再执行：失败逐段记录，跑完再统一收口。
+            if (clipFailures.length) {
+                const failureSummary = clipFailures.map((item, index) => `Clip ${index + 1} ${item.message}`).join('；');
+                const completedCount = Math.max(0, plans.length - clipFailures.length - specificationMismatches.size);
+                const error = completedCount
+                    ? `${failureSummary}；其余 ${completedCount} 个 Clip 已继续完成。`
+                    : `${failureSummary}。`;
+                task = this.stores.tasks.transitionH3(finished.id, "running", confirmationOf(finished).revision, {
+                    status: "failed",
+                    progress: 1,
+                    error,
+                    result: { ...result, phase: "complete_with_clip_failures", clipFailures, media: completedOutput() },
+                }, { type: "h3_completed_with_clip_failures", payload: { taskId: finished.id, clipFailures } })!;
+                if (!task) throw new Error("H3 分段失败收口状态冲突");
+                this.publish(task, "task.failed");
+                this.finishParentNode(task, "error", error, "clip");
+                this.cancelled.delete(task.id);
+                return;
+            }
             // 空计划的成功空跑没有本轮 Clip，历史事件里的规格不符不能把它误判成失败。
             if (specificationMismatches.size && plans.length) {
                 const mismatches = [...specificationMismatches.values()];
@@ -1157,7 +1246,9 @@ export class CanvasH3Runner {
         }
         // 成片身份以 resultStorageKey 为准（result 只是旧读路径的媒体 URL）；
         // v4/v5 迁移后可能只剩 storageKey，不能因此把已成功的段再次提交。
-        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !(segments[index].result || segments[index].resultStorageKey)).map((segmentIndex) => {
+        // 但「有结果」不等于「最新」：输入改过（inputOutdated）的段在制作台显示「需重新生成」，
+        // 批量生成若照样按已完成跳过，用户会收到「都已有最新成片」而实际拍的是旧参数。
+        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !h3SegmentCompleted(segments[index])).map((segmentIndex) => {
             const segment = segments[segmentIndex];
             if (!segment.id) throw new Error(`H3 Clip ${segmentIndex + 1} 缺少身份标识`);
             const incoming = (segmentIndex === selected && resumesGroup) || (runSequence && segmentIndex > selected && motionContext(segmentIndex - 1));
@@ -1977,7 +2068,7 @@ function normalizeInput(input: H3RunInput): H3RunInput {
     const rawParams = recordOf(input.params);
     // Normalize after merging each Clip's settings. Resolving defaults here
     // would give the whole batch one seed and override unrelated fixed seeds.
-    return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined,
+    return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
         endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: input.skipCompleted === true, forceRegenerate: input.forceRegenerate === true,
         ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
 }

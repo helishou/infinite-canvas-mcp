@@ -6,7 +6,7 @@ import { backendConnection } from "@/lib/backend-connection";
 import { coalesceInFlightRequest } from "@/lib/in-flight-request";
 import { nanoid } from "nanoid";
 import type { CanvasGenerationCommand, CanvasGenerationStartResult, CanvasLoopPrepare } from "@basketikun/canvas-agent/generation-contract";
-import { CANVAS_GENERATION_PATH, CANVAS_LOOP_PREPARE_PATH, CANVAS_TASKS_PATH, canvasTaskActionPath, canvasTaskPath, h3ConfirmationPath } from "@basketikun/canvas-agent/generation-api";
+import { CANVAS_GENERATION_BATCH_PATH, CANVAS_GENERATION_PATH, CANVAS_LOOP_PREPARE_PATH, CANVAS_TASKS_PATH, canvasTaskActionPath, canvasTaskPath, h3ConfirmationPath } from "@basketikun/canvas-agent/generation-api";
 import { ensureCanvasDraftLease } from "@/lib/canvas/canvas-draft-session";
 import { browserOperationName, watchSlowBrowserOperation } from "@/lib/slow-operation-monitor";
 import type { EpisodeProductionData, ProductionOperation, DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
@@ -195,6 +195,20 @@ export async function startCanvasGeneration(input: CanvasGenerationCommand, sign
     return result;
 }
 
+export type CanvasGenerationBatchResult = {
+    ok: boolean;
+    tasks: Array<{ nodeId: string; segmentId: string; segmentIds?: string[]; taskId: string; executor?: string; plans?: number }>;
+    failures: Array<{ nodeId: string; segmentId: string; error: string; code?: string }>;
+};
+
+/**
+ * 一次请求提交多个 Clip：与逐段提交等价（同一 command，各自 nodeId/segmentId），
+ * 但只走一次 HTTP、只解析一次画布，避免 18 段全选时把后端单线程占满。
+ */
+export async function startCanvasGenerationBatch(input: CanvasGenerationCommand, targets: Array<{ nodeId: string; segmentId: string }>, signal?: AbortSignal) {
+    // 常量来自共享契约 dist：开发环境偶发拿到旧 dist 时它是 undefined，退化成字面路径也不会发错地址。
+    return request<CanvasGenerationBatchResult>("POST", CANVAS_GENERATION_BATCH_PATH || "/canvas/generation/batch", { command: input, targets }, { signal });
+}
 export function previewH3Generation(input: CanvasGenerationCommand) {
     return request<import('@basketikun/canvas-agent/generation-contract').H3ExecutionPreview>('POST', '/canvas/generation/h3-preview', input);
 }

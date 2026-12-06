@@ -140,6 +140,7 @@ export class CanvasGenerationService {
             ...(command.nodeIds?.length ? { nodeIds: command.nodeIds } : {}),
             ...(command.endSegmentId ? { endSegmentId: command.endSegmentId } : {}),
             ...(command.segmentId ? { segmentId: command.segmentId } : {}),
+            ...(command.segmentIds?.length ? { segmentIds: command.segmentIds } : {}),
             ...(command.segmentIndex !== undefined ? { segmentIndex: command.segmentIndex } : {}),
             ...(command.runFromCurrent !== undefined ? { runFromCurrent: command.runFromCurrent } : {}),
             ...(command.skipCompleted !== undefined ? { skipCompleted: command.skipCompleted } : {}),

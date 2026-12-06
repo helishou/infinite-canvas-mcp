@@ -1,3 +1,6 @@
+/** 提示词出处「未核对」哨兵：编译时代老稿没有出处时由维护脚本写入，段状态据此提示重新撰写。 */
+export const UNVERIFIED_PROMPT_SOURCE = "unverified";
+
 /**
  * draft segment 状态纯派生（只读，不写库、不改 draft_json）。
  *
@@ -38,6 +41,10 @@ export type SegmentRequestState = {
 /** 画布 H3 段的真实字段（只读拷贝）。 */
 export type SegmentStateClip = {
     status?: string;
+    /** 画布段上直写的提示词（新版制作台不再编译，提示词真值就在画布段）。 */
+    prompt?: string;
+    /** 写入提示词时的 director.sourceHash；与当前源稿哈希不一致即「提示词已过期」。 */
+    promptSourceHash?: string;
     /** 画布真实 errorDetails 可能是字符串或结构化对象；只有文本真值才会下发。 */
     errorDetails?: unknown;
     inputOutdated?: boolean;
@@ -357,7 +364,24 @@ export function deriveSegmentState(
     // 显式错误字段是真值：即便不在 failed 分支，也不要把已记录的错误吞掉。
     const explicitError = firstText(artifact?.promptError, diagnostics?.error);
     if (explicitError) base.promptError = explicitError;
-    if (!artifact || !str(artifact.prompt)) return base;
+    // 新版制作台不走编译，提示词直接写在画布段上（segment.prompt + promptSourceHash）。
+    // 镜头/台词被改过（director.sourceHash 变了）而提示词还是旧稿时，必须显式标成「已过期，需要重新撰写」，
+    // 否则用户改完镜头照常出片，用的还是旧提示词。
+    const promptText = str(clip?.prompt);
+    const promptSourceHash = str(clip?.promptSourceHash);
+    const directorSourceHash = str(director?.sourceHash);
+    const promptStaleBySource = Boolean(promptText && promptSourceHash && directorSourceHash && promptSourceHash !== directorSourceHash);
+    // 画布段提示词出处过期时优先于编译产物：新版制作台只认 segment.prompt，旧产物 ready 也不代表这段正文还对不对。
+    if (promptStaleBySource) {
+        base.promptStatus = "stale";
+        base.promptError = promptSourceHash === UNVERIFIED_PROMPT_SOURCE
+            ? "这段提示词是编译时代的老稿，出处无法核对；请重新撰写本段提示词后再出片"
+            : "镜头或台词已修改，提示词仍是旧稿；请重新撰写本段提示词再出片";
+        return base;
+    }
+    if (!artifact || !str(artifact.prompt)) {
+        return base;
+    }
 
     const blockers = Array.isArray(diagnostics?.blockers)
         ? diagnostics.blockers.map((blocker: unknown) => str(blocker).trim()).filter(Boolean)

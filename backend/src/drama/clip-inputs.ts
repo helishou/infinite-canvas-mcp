@@ -624,9 +624,11 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
             : ref;
     };
     const bindings: Array<Record<string, unknown>> = authored.references.map((rawRef, index) => {
-        const ref = chapterRef(rawRef);
-        const subjectIds = subjectIdsByAsset.get(String(ref.assetId || ""));
-        const subjectId = ref.role === "keyframe" || ref.role === "storyboard" || subjectIds?.size !== 1 ? undefined : [...subjectIds][0];
+        // 段级显式选中的造型（selected_result 绑定）优先于章节默认造型，与影策「镜头指定 > 本集默认」同序；
+        // 否则用户按段换过的造型会被章节覆写悄悄改回去。其余引用仍按章节区间选图。
+        const rawSubjectIds = subjectIdsByAsset.get(String(rawRef.assetId || ""));
+        const subjectId = rawRef.role === "keyframe" || rawRef.role === "storyboard" || rawSubjectIds?.size !== 1 ? undefined : [...rawSubjectIds][0];
+        const ref = pictureBindingFor(rawRef, subjectId)?.selection?.mode === "selected_result" ? rawRef : chapterRef(rawRef);
         const pictureBinding = pictureBindingFor(ref, subjectId);
         const pictureBindingId = String(pictureBinding?.id || "") || undefined;
         const picturePurpose = Array.isArray(pictureBinding?.provides) ? pictureBinding.provides.map(String) : undefined;
@@ -1281,6 +1283,12 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 所以这里不再从 srcSegment.prompt 读——那只会读到空值或历史残留，并在投影时覆盖画布段的正确结果。
     // 投影只从源稿取结构（镜头、时长、模式、尾帧边界），prompt 沿用画布段现有值。
     const prompt = String(object(existing).prompt || "").trim();
+    // 提示词来源哈希＝「写这段提示词时的制作源」：投影只搬运结构，绝不能把它的来源刷新成当前源稿。
+    // 之前投影把 directorSourceHash 刷成 live，镜头被改后哈希跟着变，于是旧提示词永远显示「正常」。
+    // 规则：画布段已有来源哈希就原样保留（真实出处）；老数据没有时，用本次投影的源稿哈希补一次基线，
+    // 不制造假过期；没有提示词的段不带该字段。
+    const existingPromptSourceHash = String(object(existing).promptSourceHash || "").trim();
+    const promptSourceHash = prompt ? (existingPromptSourceHash || String(director.sourceHash || "").trim()) : "";
     const sourceBindings = (Array.isArray(srcSegment.referenceBindings) ? srcSegment.referenceBindings : []).map(object)
         .filter(binding => String(binding.storageKey || "").trim());
     // prompts 阶段把按当前资产派生的绑定写进画布段并打标记；源稿段按契约不存 referenceBindings。
@@ -1291,6 +1299,23 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 不再需要 pipelineReferenceBindings 标记来猜这批绑定是谁写的。
     const keptBindings = (Array.isArray(existing?.referenceBindings) ? existing.referenceBindings : []).map(object);
     let bindings = mergeAutoReferenceBindings(keptBindings, sourceBindings);
+    // 段级换造型/换角色是「用户对这一段显式做的选择」，必须压过画布已有绑定的权威：
+    // 源稿 referenceOverrides.lookOverrides 记录 from→to 的媒体替换，投影时按序落到画布绑定。
+    // 没有这条，换完再 prepare 会被 mergeAutoReferenceBindings「只补缺不覆盖」原样保留旧图（表现为换了个寂寞）。
+    const overrideValue = object(srcSegment.referenceOverrides).lookOverrides;
+    const lookOverrides = (Array.isArray(overrideValue) ? overrideValue : [])
+        .map(object).filter(entry => String(entry.fromStorageKey || "") && String(entry.toStorageKey || ""));
+    if (lookOverrides.length) {
+        for (const entry of lookOverrides) {
+            const from = String(entry.fromStorageKey), to = String(entry.toStorageKey);
+            for (const binding of bindings) {
+                if (String(binding.storageKey || "") !== from) continue;
+                binding.storageKey = to;
+                delete binding.url;
+                if (entry.subjectId) binding.subjectId = String(entry.subjectId);
+            }
+        }
+    }
     // 重新分镜后新段既无画布绑定也无源稿绑定：此前投影成「零参考图」，段卡只能显示没有图，
     // 要等逐段 LLM 提示词作业跑完才可能补上（实测 ep2/ep4 长时间 0 绑定）。
     // 影策是提交时从镜头结构化引用现算参考图，本地等价做法就在这里按镜头现算一次，
@@ -1353,6 +1378,8 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
         modelName: object(node?.metadata).modelName || object(h3Defaults).modelName || BASE_H3_NODE_METADATA.modelName,
     };
     if (!segment.storyboardShots) delete segment.storyboardShots;
+    // 提示词出处随段一起落地：段状态用它判定「镜头改过、提示词还是旧稿」。
+    if (promptSourceHash) segment.promptSourceHash = promptSourceHash;
     segment.productionClipProjection = { targetId: group.id, sourceHash: String(director.sourceHash || ""),
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
     segment.productionClipProjection.inputHash = clipInputHash(segment);

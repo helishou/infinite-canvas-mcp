@@ -167,6 +167,16 @@ export function storyboardTrackIdentity(track: { storyboardShots?: unknown } | u
 }
 
 /**
+ * 参考图身份：只看「哪几张图、什么顺序」，不看槽位 id。
+ * 新版制作台不再编译，重新分镜会让槽位 id 变但图片顺序不变——那种情况 `<Picture N>` 仍然对得上，
+ * 不能因为槽位 id 变了就把旧提示词判成过期（旧逻辑要求先编译，而编译已下线）。
+ */
+export function storyboardTrackBindingIdentity(track: { storyboardShots?: unknown } | undefined) {
+    return (Array.isArray(track?.storyboardShots) ? track!.storyboardShots as Array<Record<string, any>> : [])
+        .map(slot => String(slot?.referenceBindingId || "")).join("|");
+}
+
+/**
  * 生成准备只能吸收「同槽位换图」的派生（编号不变，提示词仍然对得上）。
  * 槽位或绑定身份变了意味着 `<Picture N>` 会重排：必须重新编译，不能拿旧提示词配新参考出片。
  */
@@ -177,7 +187,13 @@ export function splitStoryboardTracks(segments: Array<Record<string, any>>, trac
         const id = String(segment.id || "");
         const track = tracks[id];
         if (!track) continue;
-        if (storyboardTrackIdentity(segment) === storyboardTrackIdentity(track)) applicable[id] = track;
+        // 槽位 id 变了但参考图顺序没变（重新分镜/加镜头标题）→ 编号仍然对得上，直接吸收派生。
+        // 画布段没有分镜格（纯参考图 Ref2VA，提示词自己写画面）时不存在「Picture 编号重排」，
+        // 也不该要求先编译；直接吸收派生，否则每次拆分/新建段都会被门禁挡死。
+        const livePanels = Array.isArray(segment.storyboardShots) ? segment.storyboardShots : [];
+        if (!livePanels.length
+            || storyboardTrackIdentity(segment) === storyboardTrackIdentity(track)
+            || storyboardTrackBindingIdentity(segment) === storyboardTrackBindingIdentity(track)) applicable[id] = track;
         else stale.push(id);
     }
     return { applicable, stale };

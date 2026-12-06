@@ -4,7 +4,7 @@ import { App, Modal, Input, Checkbox, Switch, Select } from "antd";
 import {
     Users, Shirt, Package, MapPin, Sparkles, Plus, Lock, LockOpen, Image as ImageIcon,
     Save, Wand2, RefreshCw, Upload, Mic, Maximize2, Play, Volume2, History,
-    MicOff, AlertCircle, Pause, Link2, RotateCcw,
+    MicOff, AlertCircle, Pause, Link2, RotateCcw, AlertTriangle,
 } from "lucide-react";
 
 import {
@@ -33,6 +33,8 @@ import { createManualDirectorAsset } from "@/pages/drama/manual-director-assets"
 import { withArtStyle } from "@basketikun/canvas-agent/drama/art-style";
 import { ASSET_SCHEMES, defaultSchemeFor, schemeAppliesTo, type AssetSchemeId } from "@basketikun/canvas-agent/drama/asset-spec";
 import { dedupeCastEntries, type CastEntry, type CastKind, type Entity, type GenStatus, type CastLookThumb } from "./studio-cast-dedupe";
+import { parseCastExtra, readCastAliases } from "./studio-cast-alias";
+import { findCharacterDuplicates, findSharedCharacterByName } from "./studio-character-duplicates";
 import { sharedCastNodeOperation, sharedAssetKeyForNode, sharedAssetStatus, nextSharedAssetStatus, sharedAssetLockedByNode } from "./studio-cast-save-target";
 import { artStyleOptions } from "@/pages/drama/planning-topic-logic";
 import { uploadMediaFile } from "@/services/file-storage";
@@ -79,21 +81,12 @@ type CastExtra = {
     imageStylePrompt?: string;
 };
 function parseExtra(v: unknown): CastExtra {
-    if (typeof v !== "string" || !v.trim().startsWith("{")) return {};
-    try {
-        const o = JSON.parse(v);
-        return o && typeof o === "object" && !Array.isArray(o) ? o as CastExtra : {};
-    } catch { return {}; }
+    return parseCastExtra(v);
 }
 const stringifyExtra = (extra: CastExtra): string => JSON.stringify(extra);
 /** 影策 definition.aliases 归一读取：共享节点 characterAliases > draft identity.aliasNames/aliases > registry.aliases/alias > asset.data.aliases。 */
 function readAliases(identity: unknown, row: Row | undefined, dataAliases: unknown): string[] {
-    const extra = parseExtra(identity);
-    const pick = (value: unknown): string[] => Array.isArray(value) ? value.filter((x): x is string => typeof x === "string" && Boolean(x.trim())).map(x => x.trim()) : [];
-    const fromExtra = pick(extra.aliasNames).length ? pick(extra.aliasNames) : pick((extra as Record<string, unknown>).aliases);
-    const fromRow = pick(row?.aliases ?? row?.alias);
-    const candidates = fromExtra.length ? fromExtra : fromRow.length ? fromRow : pick(dataAliases);
-    return Array.from(new Set(candidates));
+    return readCastAliases(identity, row, dataAliases);
 }
 /**
  * 画面指令的兜底来源：只用外观/描述这类自然语言，绝不带 name 前缀。
@@ -405,6 +398,48 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     const [sharedNodesCanvasId, setSharedNodesCanvasId] = useState<string | null>(null);
     const sharedNodes = sharedNodesCanvasId === sharedAssetCanvasId ? rawSharedNodes : [];
     const [sharedCanvasRev, setSharedCanvasRev] = useState(0);
+    // 疑似重复角色：同名/别名有交集、但档案还没互相声明别名的角色组。只提示，不自动改数据；
+    // 合并写制作稿 aliasNames（可逆），与手工在「别名与称呼」里加别名等价。
+    const duplicateGroups = useMemo(() => {
+        const episodes = sources.filter(source => source.source).map(source => ({
+            episodeId: source.episodeId,
+            episodeNo: source.episodeNo,
+            characters: rows(source.source?.character_registry).map(raw => {
+                const identity = raw.identity && typeof raw.identity === "object" ? raw.identity as Record<string, unknown> : undefined;
+                return {
+                    episodeId: source.episodeId, episodeNo: source.episodeNo,
+                    entityId: str(raw.id), name: str(raw.name || raw.character_name) || str(raw.id),
+                    aliases: readAliases(raw.identity, raw as Row, undefined), identity,
+                };
+            }),
+        }));
+        const shared = sharedNodes.filter(node => node.type === "character").map(node => ({
+            nodeId: String(node.id), name: String(node.metadata?.characterName || node.title || node.id),
+            aliases: Array.isArray(node.metadata?.characterAliases) ? node.metadata.characterAliases.map(String) : [],
+        }));
+        return findCharacterDuplicates(episodes, shared);
+    }, [sources, sharedNodes]);
+    const [duplicateOpen, setDuplicateOpen] = useState(false);
+    const [duplicateBusy, setDuplicateBusy] = useState<string | null>(null);
+    const mergeDuplicateGroup = async (group: (typeof duplicateGroups)[number]) => {
+        setDuplicateBusy(group.canonical);
+        try {
+            const names = Array.from(new Set([group.canonical, ...group.members.map(member => member.name)]));
+            for (const member of group.members) {
+                const current = sources.find(source => source.episodeId === member.episodeId);
+                if (!current?.source || member.name === group.canonical) continue;
+                const merged = Array.from(new Set([...member.aliases, ...names]));
+                await editEpisodeProduction(member.episodeId as never, current.revision, [{
+                    type: "patch_director_source", entity: "character", id: member.entityId,
+                    patch: { identity: { ...(member.identity || {}), aliasNames: merged, aliases: merged } },
+                } as ProductionOperation]);
+            }
+            message.success(`已把 ${group.members.length} 份角色档案并到「${group.canonical}」`);
+            setDuplicateOpen(false);
+            onChanged();
+        } catch (error) { message.error(`合并失败：${(error as Error).message}`); }
+        finally { setDuplicateBusy(null); }
+    };
     // 共享卡片的锁定标记真值：读共享制作稿 director.assets[*].status，按画布节点投影。
     // 共享条目本身没有分集 locked 字段（历史实现恒 false），不投影就会出现「锁上了图标不变」。
     const [sharedLockedState, setSharedLockedState] = useState<{ canvasId: string | null; byNode: Record<string, boolean> }>({ canvasId: null, byNode: {} });
@@ -1820,26 +1855,41 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 ...(built.subject ? { subject: built.subject } : {}),
             } as Extract<ProductionOperation, { type: "create_manual_director_asset" }>;
             await editEpisodeProduction(targetEpisode.episodeId as never, targetEpisode.revision, [operation]);
-            // 统一数据源：新设定同时写入共享画布 canonical。分集制作稿只保留注册项供本集引用，
-            // 制作台资产卡按共享节点优先展示，避免新建的设定只落在一集、共享画布缺失。
-            try {
-                const stampNow = new Date().toISOString();
-                const image = { url: "", name, width: 0, height: 0, bytes: 0, mimeType: "" };
-                const base = { id: assetId, title: name, coverUrl: "", tags: [] as string[], folderId: null, dramaId, source: "studio", createdAt: stampNow, updatedAt: stampNow, metadata: { source: "studio" } };
-                let sharedAsset: Asset;
-                if (k === "character") sharedAsset = { ...base, kind: "character", data: { name, englishName: "", description: addDraft.description.trim(), voice: "", voiceName: "", voiceDescription: addDraft.voice.trim(), voiceAssetId: "", images: [], primaryIndex: 0, aliases: [], role: "" } };
-                else if (k === "scene") sharedAsset = { ...base, kind: "scene", data: { name, description: addDraft.description.trim(), image, colorCardPrompt: "" } };
-                else sharedAsset = { ...base, kind: "prop", data: { name, description: addDraft.description.trim(), image } };
-                await saveLibraryAsset(sharedAsset, { operationId: nanoid() });
-            } catch (error) {
-                message.warning(`设定已写入第 ${targetEpisode.episodeNo} 集，但同步共享画布失败：${(error as Error).message}`);
+            // 同一人物已在共享画布：这次只是把本集登记成引用（后端把档案归到 canonical 资产），
+            // 再写一份库资产只会多出一张卡，所以跳过。
+            const existingShared = k === "character"
+                ? findSharedCharacterByName(sharedNodes.filter(node => node.type === "character").map(node => ({
+                    nodeId: String(node.id), name: String(node.metadata?.characterName || node.title || node.id),
+                    aliases: Array.isArray(node.metadata?.characterAliases) ? node.metadata.characterAliases.map(String) : [],
+                })), name)
+                : undefined;
+            if (existingShared) {
+                message.success(`已把「${existingShared.name}」关联到第 ${targetEpisode.episodeNo} 集（共享画布已有同一人物，不新建档案）`);
+            } else {
+                // 统一数据源：新设定同时写入共享画布 canonical。分集制作稿只保留注册项供本集引用，
+                // 制作台资产卡按共享节点优先展示，避免新建的设定只落在一集、共享画布缺失。
+                try {
+                    const stampNow = new Date().toISOString();
+                    const image = { url: "", name, width: 0, height: 0, bytes: 0, mimeType: "" };
+                    const base = { id: assetId, title: name, coverUrl: "", tags: [] as string[], folderId: null, dramaId, source: "studio", createdAt: stampNow, updatedAt: stampNow, metadata: { source: "studio" } };
+                    let sharedAsset: Asset;
+                    if (k === "character") sharedAsset = { ...base, kind: "character", data: { name, englishName: "", description: addDraft.description.trim(), voice: "", voiceName: "", voiceDescription: addDraft.voice.trim(), voiceAssetId: "", images: [], primaryIndex: 0, aliases: [], role: "" } };
+                    else if (k === "scene") sharedAsset = { ...base, kind: "scene", data: { name, description: addDraft.description.trim(), image, colorCardPrompt: "" } };
+                    else sharedAsset = { ...base, kind: "prop", data: { name, description: addDraft.description.trim(), image } };
+                    await saveLibraryAsset(sharedAsset, { operationId: nanoid() });
+                } catch (error) {
+                    message.warning(`设定已写入第 ${targetEpisode.episodeNo} 集，但同步共享画布失败：${(error as Error).message}`);
+                }
+                message.success(`已新增${addDraft.kind}「${name}」到第 ${targetEpisode.episodeNo} 集`);
             }
-            message.success(`已新增${addDraft.kind}「${name}」到第 ${targetEpisode.episodeNo} 集`);
             setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
             onChanged();
             setAdding(false); // 成功才关闭弹窗（对齐影策 onSuccess 的 onClose）；失败保留草稿供重试
         } catch (error) {
-            message.error(`新增失败：${(error as Error).message}`);
+            // 后端角色身份守卫会拒绝「同一人物第二次建档」，把操作码剥掉只留可执行的那句话。
+            const raw = (error as Error).message || "";
+            const guarded = raw.match(/CHARACTER_ALREADY_IN_(?:EPISODE|PRODUCTION):\s*(.+)$/s);
+            message.error(guarded ? `未新增：${guarded[1].trim()}` : `新增失败：${raw}`);
         } finally {
             setAddPending(false);
         }
@@ -1907,6 +1957,14 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                             <RotateCcw className="size-3.5" /> 重试失败的 {failedCount} 个
                         </button>
                     ) : null}
+                    <button type="button" aria-label="角色查重" onClick={() => setDuplicateOpen(true)}
+                        className={cn("inline-flex h-8 items-center gap-1.5 rounded-lg border px-3 text-[12px] font-medium transition",
+                            duplicateGroups.length
+                                ? "border-amber-500/40 bg-amber-500/10 text-amber-500 hover:bg-amber-500/20"
+                                : "border-border bg-card text-foreground hover:bg-muted")}
+                        data-asset-toolbar-duplicates>
+                        <AlertTriangle className="size-3.5" /> {duplicateGroups.length ? `疑似重复角色 ${duplicateGroups.length}` : "角色查重"}
+                    </button>
                     <button type="button" aria-label="关联已有作品素材" onClick={openWorkImport}
                         className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-[12px] font-medium text-foreground transition hover:bg-muted"
                         data-asset-toolbar-import>
@@ -2427,6 +2485,33 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     </aside>
                 </div>
             ))}
+
+            {/* 疑似重复角色：名字/别名有交集但档案未互认的角色组，合并只写别名（可逆）。 */}
+            <Modal open={duplicateOpen} title="疑似重复角色" onCancel={() => setDuplicateOpen(false)} footer={null} width={680} centered>
+                <p className="text-[12px] leading-relaxed text-muted-foreground">这些角色的名字或别名有交集，但档案之间还没声明别名。合并=把各组名称写成别名（与手工在「别名与称呼」里添加等价），不改图片、段引用与绑定，可随时在多栏里改回。</p>
+                <div className="mt-3 space-y-3">
+                    {duplicateGroups.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-border px-3 py-6 text-center text-[12px] text-muted-foreground" data-duplicate-empty>
+                            没有发现疑似重复角色：同名、名字带「设定/定妆/v2」尾缀、或别名有交集但未互相声明别名的角色才会出现在这里。
+                        </div>
+                    ) : null}
+                    {duplicateGroups.map(group => (
+                        <div key={`${group.canonical}:${group.members.map(member => member.entityId).join(",")}`} className="rounded-lg border border-border p-3" data-duplicate-group={group.canonical}>
+                            <div className="flex items-start justify-between gap-3">
+                                <div className="min-w-0">
+                                    <div className="text-[13px] font-semibold text-foreground">并到「{group.canonical}」</div>
+                                    <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">{group.evidence}</div>
+                                </div>
+                                <button type="button" disabled={duplicateBusy !== null} onClick={() => void mergeDuplicateGroup(group)}
+                                    className="inline-flex h-7 shrink-0 items-center rounded-lg border border-border bg-card px-2.5 text-[12px] font-medium transition hover:bg-muted disabled:opacity-50"
+                                    data-duplicate-merge={group.canonical}>
+                                    {duplicateBusy === group.canonical ? "合并中…" : "合并"}
+                                </button>
+                            </div>
+                        </div>
+                    ))}
+                </div>
+            </Modal>
 
             {/* 关联已有作品素材：作品来自真实剧目目录，资产来自该作品共享画布真值节点 */}
             <Modal open={workImportOpen} title="关联已有作品素材"

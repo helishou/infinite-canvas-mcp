@@ -289,9 +289,27 @@ export class PipelineStore {
         this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE id=?").run(now, now, id);
     }
 
+    /**
+     * 启动自愈用的查询：找出「资源占用熔断」且已经过时（早于 olderThanMs）的作业。
+     * 熔断设计上等占用任务结束或人工介入，但占用任务随进程重启消失后没人会解除它。
+     */
+    staleBusyCircuits(olderThanMs: number): Array<{ id: string; dramaId: string; updatedAt: string; error: string }> {
+        const cutoff = new Date(Date.now() - olderThanMs).toISOString();
+        const rows = this.db.prepare(
+            "SELECT id, drama_id, updated_at, error FROM drama_pipeline_jobs WHERE status='failed' AND error LIKE 'RESOURCE_BUSY_CIRCUIT:%' AND updated_at < ?",
+        ).all(cutoff) as Array<{ id: string; drama_id: string; updated_at: string; error: string }>;
+        return rows.map((row) => ({ id: row.id, dramaId: row.drama_id, updatedAt: row.updated_at, error: String(row.error || "") }));
+    }
+
+    /** 任务当前状态（占用任务是否还在跑）；查不到返回空串。 */
+    taskStatus(taskId: string): string {
+        if (!taskId) return "";
+        const row = this.db.prepare("SELECT status FROM tasks WHERE id = ?").get(taskId) as { status?: string } | undefined;
+        return String(row?.status || "").toLowerCase();
+    }
+
     /** 手动/分级重试：退回 queued 且重置 attempt，让重跑从干净计数开始（避免历史 attempt 累加触发硬上限死循环）。 */
-    requeueForRetry(id: string) {
-        const now = new Date().toISOString();
+    requeueForRetry(id: string) {        const now = new Date().toISOString();
         this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE id=?")
             .run(now, now, id);
     }

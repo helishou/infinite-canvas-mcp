@@ -191,7 +191,16 @@ async function startBackendHttpServer() {
   const canvasReferences = new CanvasReferenceService(runtime.stores, (alert) => logger.warn("疑似参考资产循环写入", alert));
   let episodeProduction: EpisodeProductionService;
   const devReload = process.env.INFINITE_CANVAS_DEV_WATCH === "1" && process.send ? createDevReloadGate() : null;
-  const devActiveTask = devReload ? db.db.prepare("SELECT 1 FROM tasks WHERE status IN ('queued','running','awaiting_confirmation') LIMIT 1") : null;
+  // 开发热重载的「有任务在跑」判据必须带新鲜度：进程重启遗留的 running 行（无执行循环、无子任务）
+  // 会让重载永远 pending，改后端代码后旧进程一直不退出，前端拿到的是旧 schema（实测报
+  // invalid_union_discriminator）。30 分钟内无更新才可能阻塞重载；真在跑的任务每步都会刷新 updated_at。
+  const devActiveTaskTtlMs = 30 * 60 * 1000;
+  const devActiveTask = devReload ? db.db.prepare("SELECT 1 FROM tasks WHERE status IN ('queued','running','awaiting_confirmation') AND updated_at >= ? LIMIT 1") : null;
+  const devActiveTaskRunning = () => Boolean(devActiveTask?.get(new Date(Date.now() - devActiveTaskTtlMs).toISOString()));
+  // 流水线作业同样要新鲜度：库里存在 11-29 起就 queued 的 render/segment_video 行，
+  // 只看 activeJobs>0 会让热重载永久 pending，改完后端也永远不生效。
+  const devActiveJob = devReload ? db.db.prepare("SELECT 1 FROM drama_pipeline_jobs WHERE status IN ('queued','running') AND updated_at >= ? LIMIT 1") : null;
+  const devActiveJobRunning = () => Boolean(devActiveJob?.get(new Date(Date.now() - devActiveTaskTtlMs).toISOString()));
   const { app, drainHttpConnections } = startServer(runtime.db, config, {
     devReloadMiddleware: devReload?.middleware,
     events: runtime.events,
@@ -632,7 +641,7 @@ async function startBackendHttpServer() {
     ok: true,
     busy: productionAgents.busy,
     compilationBusy: productionCompilationBusy(),
-    ...(devReload ? { reload: { activeTask: Boolean(devActiveTask?.get()), mutationsInFlight: devReload.mutationsInFlight } } : {}),
+    ...(devReload ? { reload: { activeTask: devActiveTaskRunning(), mutationsInFlight: devReload.mutationsInFlight } } : {}),
   }));
   const episodeProductionRunner = new EpisodeProductionRunner(episodeProduction, runtime.stores, canvasGeneration);
   registerDramaProductionRoutes(app, episodeProduction, episodeProductionRunner, undefined, runtime.events, productionAgents,
@@ -691,6 +700,12 @@ async function startBackendHttpServer() {
   registerHermesAuthoringRoutes(app, hermesAuthoring);
   hermesAuthoring.reconcileStartup();
   registerDramaPipelineRoutes(app, dramaPipeline, runtime.db);
+  // 启动自愈：上一个进程里「同一 Clip 被占用」的熔断终态，以及引擎离线/网络类失败，都会把段级链卡死。
+  // 段级视频链是「上一段成功才跑下一段」，不解除就会让整集后面所有段一直显示「排队中，等待调度」。
+  try {
+    const recoveredBlockers = dramaPipeline.recoverStaleBlockers();
+    if (recoveredBlockers) console.info(`[pipeline] 解除 ${recoveredBlockers} 个阻塞作业并重新排队`);
+  } catch (error) { console.warn("[pipeline] 阻塞自愈失败", error); }
   dramaPipeline.startLoop();
   // 影策 wakeDramaAfterTask：任务一落终态就唤醒对应剧目的调度循环，不等 3s tick。
   // 用 Backend 事件总线而非 HTTP 回环，且只认本流水线 job.task_id 反查到的剧目。
@@ -774,6 +789,9 @@ async function startBackendHttpServer() {
       // 后端重启杀掉父任务执行循环后，子任务可能已终态失败而父任务仍 running，
       // 画布段永远 loading、界面永远「生成中」。收敛这类僵尸父任务，不重新提交生成任务。
       if (canvasH3Runner.reconcileOrphanedRunning(task)) continue;
+      // 没有当前子任务的 running 父任务同样不可能跨进程存活：启动阶段一并收敛，
+      // 否则它会让画布段永远 loading，并让开发热重载永远判定「有任务在跑」。
+      if (canvasH3Runner.reconcileOrphanedOnStartup(task)) continue;
       // 终态父任务但节点投影没收口（写回 CAS 被拒/进程在写回窗口被杀）：
       // 重放缺失的 Clip 回写并按父任务终态收敛节点，避免段永久 loading。
       if (["succeeded", "failed", "cancelled"].includes(task.status)) {
@@ -967,7 +985,7 @@ async function startBackendHttpServer() {
     process.on("message", (message: unknown) => {
       if (!message || typeof message !== "object" || (message as { type?: string }).type !== "dev:reload") return;
       const accepted = devReload.tryReload(() => agent.session.codexBusy || agent.session.runtimeStateSnapshot.conversation.status === "running" || productionAgents.busy
-        || productionCompilationBusy() || Boolean(devActiveTask?.get()) || dramaPipeline.activeJobs > 0);
+        || productionCompilationBusy() || devActiveTaskRunning() || devActiveJobRunning());
       process.send?.({ type: "dev:reload-status", accepted }, undefined, undefined, () => { if (accepted) shutdown("DEV_RELOAD"); });
     });
   }

@@ -240,7 +240,7 @@ export class EpisodeProductionRunner {
                         .filter(operation => String((operation as Record<string, any>).id || "") === entityMember.nodeId));
                     plannedNodeIds.add(entityMember.nodeId);
                     if (director.assets[assetId]?.nodeId !== entityMember.nodeId) bindings.push({ type: "bind_director_asset", assetId, nodeId: entityMember.nodeId });
-                    const subjectBinding = entitySubjectPictureBinding(director.source, owner, entityKind!, entityId, canvasId, entityMember.nodeId);
+                    const subjectBinding = entitySubjectPictureBinding(director.source, owner, entityKind!, entityId, canvasId, entityMember.nodeId, assetId);
                     if (subjectBinding) bindings.push(subjectBinding);
                     continue;
                 }

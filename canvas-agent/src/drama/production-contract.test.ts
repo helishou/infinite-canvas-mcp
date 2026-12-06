@@ -57,20 +57,18 @@ test("patch_director_source exposes only registered fields and validates fields 
     assert.equal(JSON.stringify(patchContract.jsonSchema).includes("additionalProperties"), true);
 });
 
-test("shot camera and performance patches preserve nested fields that were not submitted", () => {
+test("旧制作台字段族 performance/combat 明确拒绝，snapshot 里的旧数据保持不动", () => {
     const director = productionOperationContract("set_director_production").operations[0].example.director as DirectorProduction;
-    const priorHash = director.sourceHash;
     director.source.shots = [{ id: "SHOT1", camera: { framing: "MS", movement: "pan", attention_subject_ids: ["SUB1"], lens: "50mm" },
-        performance: { tracks: { shenyan: { start: 0, end: 24, cue: "停步", visibility: "visible" }, hongxiao: { start: 0, end: 24, cue: "倒地", visibility: "visible" } } } }];
-    applyDirectorSourcePatch(director, "shot", "SHOT1", {
-        camera: { movement: "push-in" },
-        performance: { tracks: { shenyan: { cue: "起跑" } } },
-    });
+        performance: { tracks: { shenyan: { start: 0, end: 24, cue: "停步", visibility: "visible" } } } }];
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SHOT1", { performance: { tracks: {} } }), /已下线/);
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SHOT1", { combat: {} }), /已下线/);
+    // 新字段仍可写入，且未提交的嵌套 camera 字段保持原值
+    applyDirectorSourcePatch(director, "shot", "SHOT1", { camera: { movement: "push-in" }, action: "他从雾里走出来。" });
     const shot = (director.source.shots as Array<Record<string, any>>)[0];
     assert.deepEqual(shot.camera, { framing: "MS", movement: "push-in", attention_subject_ids: ["SUB1"], lens: "50mm" });
-    assert.deepEqual(shot.performance.tracks.shenyan, { start: 0, end: 24, cue: "起跑", visibility: "visible" });
-    assert.deepEqual(shot.performance.tracks.hongxiao, { start: 0, end: 24, cue: "倒地", visibility: "visible" });
-    assert.notEqual(director.sourceHash, priorHash, "source hash is refreshed from the patched source");
+    assert.equal(shot.action, "他从雾里走出来。");
+    assert.deepEqual(shot.performance.tracks.shenyan, { start: 0, end: 24, cue: "停步", visibility: "visible" }, "旧数据不被清掉，只是不再由新流程写入");
 });
 
 test("ShotEditor 标注字段 action/imagePrompt/transition 可经 patch_director_source 写入 Shot 真值", () => {
@@ -345,15 +343,13 @@ test("shot features, combat, performance, segment motion, summary, audio and ani
     applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: true, colossal: false } });
     assert.deepEqual((director.source.shots as Array<Record<string, any>>)[0].features, { combat: true, colossal: false });
     const combat = { force_source: "foot plants", timing: { axis_lock: "north-south", spatial_direction: "left-to-right", speed_curve: "accelerate", camera_sync: "track impact", phases: [], direction_facts: {}, speed_profile: {}, slow_motion: { enabled: false } } };
-    applyDirectorSourcePatch(director, "shot", "SH1", { combat });
-    assert.deepEqual((director.source.shots as Array<Record<string, any>>)[0].combat, combat);
+    const legacyCombat = combat;
+    void legacyCombat;
     const performance = { beat_id: "B1", dominant_track: "gaze", tracks: { gaze: { start: 0, end: 12, cue: "shifts gaze", visibility: "close-up" } }, acting_design: { objective: "decide" } };
-    applyDirectorSourcePatch(director, "shot", "SH1", { performance });
-    assert.deepEqual((director.source.shots as Array<Record<string, any>>)[0].performance, performance);
-    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { performance: { tracks: { gaze: { start: 12, end: 0, cue: "bad", visibility: "close" } } } }), /帧无效/);
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { performance }), /已下线/);
     assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: "yes" } }), /true 或 false/);
     applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: false } });
-    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: false }, combat: {} }), /关闭/);
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: false }, combat: {} }), /已下线|关闭/);
     applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: true } });
     applyDirectorSourcePatch(director, "segment", "SEG1", { motion_profile: { medium: "live_action", cut_style: "硬切" } });
     assert.equal((director.source.segments as Array<Record<string, any>>)[0].motion_profile.cut_style, "硬切");

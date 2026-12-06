@@ -66,6 +66,9 @@ type ClipStateTruth = {
     segmentIndex?: number;
     /** 渠道排队原因：tasks/generation_logs 的 params.waitReason，拿到槽位后会被清空，只有非空才填。 */
     waitReason?: string;
+    /** 画布段上人工/Agent 写入的提示词真值，以及写入时的制作源哈希（用于判定「提示词是否已过期」）。 */
+    prompt?: string;
+    promptSourceHash?: string;
 };
 
 type BindingTruth = { storageKey?: string; label?: string; ordinal?: number; enabled?: boolean; assetId?: string };
@@ -95,6 +98,9 @@ function collectClipState(segment: any, bindings?: BindingTruth[]): ClipStateTru
     if (typeof segment?.taskMode === "string" && segment.taskMode) state.taskMode = segment.taskMode;
     if (bindings) state.referenceBindings = bindings;
     if (typeof segment?.segmentIndex === "number" && Number.isFinite(segment.segmentIndex)) state.segmentIndex = segment.segmentIndex;
+    // 提示词真值与写入时的制作源哈希要一起下发：segment-state 判定 stale 需要两者同源，缺一不可。
+    if (typeof segment?.prompt === "string" && segment.prompt.trim()) state.prompt = segment.prompt;
+    if (typeof segment?.promptSourceHash === "string" && segment.promptSourceHash) state.promptSourceHash = segment.promptSourceHash;
     return state;
 }
 

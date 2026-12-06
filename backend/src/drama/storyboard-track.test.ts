@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyStoryboardTracks, deriveStoryboardTrack, derivedStoryboardTracks } from "./storyboard-track.js";
+import { applyStoryboardTracks, deriveStoryboardTrack, derivedStoryboardTracks, splitStoryboardTracks } from "./storyboard-track.js";
 
 const production = (keyframes: Record<string, unknown[]>, assets: Record<string, unknown>) => ({
     director: {
@@ -120,8 +120,7 @@ test("legacy canvas segment (no productionClipProjection) also keeps its own dur
     assert.equal(segment.duration, 7.5, "老画布段自身时长同样应保留");
 });
 
-test("segment with missing duration falls back to track duration", () => {
-    const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:new", nodeId: "N" } });
+test("segment with missing duration falls back to track duration", () => {    const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:new", nodeId: "N" } });
     const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] }, {})!;
     const segment = { id: "clip-1", duration: 0, storyboardShots: [], referenceBindings: [] } as any;
     const project = { nodes: [{ id: "H3", metadata: { segments: [segment] } }] };
@@ -129,3 +128,18 @@ test("segment with missing duration falls back to track duration", () => {
     assert.equal(segment.duration, 3, "段自身无有效时长时用 track 兜底");
 });
 
+test("???????? id????????????????????????", () => {
+    const live = { id: "clip-1", storyboardShots: [{ id: "OLD-1", referenceBindingId: "b1" }, { id: "OLD-2", referenceBindingId: "b2" }] } as any;
+    const track = { storyboardShots: [{ id: "NEW-1", referenceBindingId: "b1" }, { id: "NEW-2", referenceBindingId: "b2" }] } as any;
+    const { applicable, stale } = splitStoryboardTracks([live], { "clip-1": track });
+    assert.deepEqual(stale, [], "???????<Picture N> ????????????");
+    assert.equal(applicable["clip-1"], track);
+});
+
+test("????????????????????????????????", () => {
+    const live = { id: "clip-1", storyboardShots: [{ id: "S1", referenceBindingId: "b1" }, { id: "S3", referenceBindingId: "b3" }] } as any;
+    const track = { storyboardShots: [{ id: "S1", referenceBindingId: "b1" }, { id: "S2", referenceBindingId: "b2" }, { id: "S3", referenceBindingId: "b3" }] } as any;
+    const { applicable, stale } = splitStoryboardTracks([live], { "clip-1": track });
+    assert.deepEqual(stale, ["clip-1"], "??????????????????");
+    assert.equal(applicable["clip-1"], undefined);
+});
