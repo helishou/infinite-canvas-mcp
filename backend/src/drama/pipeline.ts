@@ -1805,9 +1805,12 @@ export class DramaPipeline {
         const episodeNumber = Number(payload.episodeNumber || 0);
 
         // 前置阶段必须全部 succeeded（auto 只跳过审批闸门，不跳过真实作业）。
+        // 剧目级作业（bible/plan）的 episode_id 是 NULL，status() 的 succeededByEpisode
+        // 已用 String(episode_id || "") 把它们折进空串桶；派发闸门必须同桶比较，
+        // 否则 plan 的上游检查拿 null === "" 永远匹配不到 bible，整条剧目级链死锁在 queued。
         const succeededJobs = this.store.listJobs(pipeline.drama_id, ["succeeded"]);
         for (const required of STAGE_REQUIRES[job.stage] || []) {
-            const upstream = succeededJobs.find(item => item.episode_id === episodeId && item.stage === required);
+            const upstream = succeededJobs.find(item => String(item.episode_id || "") === episodeId && item.stage === required);
             if (!upstream) return false;
         }
         // P4 段级依赖：逐段视频必须等「同段提示词」成功 + 「同集上一段视频」成功（尾帧/续接靠上一段成片）；

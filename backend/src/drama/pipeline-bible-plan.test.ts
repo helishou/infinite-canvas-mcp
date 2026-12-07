@@ -118,3 +118,21 @@ test("bible/plan 通过 HTTP 真路由生成；剧目级作业不产生「第?�
         assert.ok(!(status.waitingSummary as Array<Record<string, unknown>>).some(row => String(row.label).includes("第?集")));
     } finally { f.close(); }
 });
+
+test("剧目级 plan 过上游闸门：bible 的 NULL 集行与空串同桶，派发 tick 能领取", async () => {
+    const f = fixture([]);
+    try {
+        await (f.pipeline as any).plan("d1");
+        f.store.succeed(f.store.listJobs("d1")[0].id, {});
+        await (f.pipeline as any).plan("d1");
+        const plan = f.store.listJobs("d1").find(j => j.stage === "plan")!;
+        assert.equal(plan.episode_id, null, "剧目级作业集行为 NULL");
+        const allowed = (f.pipeline as any).jobAllowed(f.store.get("d1"), plan, new Set(), new Set());
+        assert.equal(allowed, true, "bible 已成功（NULL 集行），plan 的上游检查必须放行");
+        (f.pipeline as any).dispatch(f.store.get("d1"));
+        const after = f.store.listJobs("d1").find(j => j.stage === "plan")!;
+        assert.notEqual(after.status, "queued", "派发 tick 应领取 plan，而不是永久排队");
+        // dispatch 异步发起 execute；等回写落地再关库，否则关闭后的回写触发 unhandledRejection。
+        await new Promise(resolve => setTimeout(resolve, 150));
+    } finally { f.close(); }
+});
