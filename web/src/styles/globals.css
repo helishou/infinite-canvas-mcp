@@ -935,7 +935,7 @@ body { font-family: var(--font-sans); }
 /* Composer：单层浮起卡片 + 聚焦光环 */
 .ch-composer {
     position: relative;
-    max-width: 920px;
+    max-width: 1120px;
     margin: 0 auto;
     overflow: hidden;
     border: 1px solid color-mix(in srgb, var(--border) 88%, transparent);
