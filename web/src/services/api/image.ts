@@ -1093,6 +1093,29 @@ export async function fetchChannelModels(channel: ModelChannel) {
     return fetchImageModels({ baseUrl: channel.baseUrl, apiKey: channel.apiKey, apiFormat: channel.apiFormat });
 }
 
+/** Hermes 桌面端收藏的模型（`provider::model`）→ 画布可导入的 ACP modelId。 */
+export type HermesFavoriteItem = {
+    favorite: string;
+    provider: string;
+    model: string;
+    id: string;
+    status: "ready" | "needs-setup" | "unavailable";
+    reason?: "provider-not-in-profile" | "model-not-found" | "provider-not-configured";
+};
+export type HermesFavoriteReport = { profile: string; items: HermesFavoriteItem[]; missingProviders: string[] };
+
+export async function fetchHermesFavorites(): Promise<HermesFavoriteReport> {
+    const { request } = await import("@/services/backend-api");
+    const response = await request<{ data?: HermesFavoriteReport }>("GET", "/agent/codex/hermes-favorites");
+    return { profile: response.data?.profile || "", items: response.data?.items || [], missingProviders: response.data?.missingProviders || [] };
+}
+
+/** 把收藏引用、但画布 profile 没配置的 provider 从全局 Hermes 配置同步进来。 */
+export async function syncHermesFavoriteProviders(providers: string[]) {
+    const { request } = await import("@/services/backend-api");
+    return await request<{ data?: { synced?: string[]; skipped?: string[]; restarted?: boolean; restartError?: string } }>("POST", "/agent/codex/hermes-favorites/sync", { providers });
+}
+
 const defaultGeminiConfig: Pick<AiConfig, "baseUrl" | "apiKey" | "apiFormat" | "model" | "systemPrompt"> = {
     baseUrl: "https://generativelanguage.googleapis.com",
     apiKey: "",

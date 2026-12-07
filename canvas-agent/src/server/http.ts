@@ -20,6 +20,7 @@ import express, {
 import { runClaudeTurn } from "../agent/claude.js";
 import { refreshDramaStageContext } from "../agent/stage-hint.js";
 import { HermesAgent, isHermesThread, type HermesSettings } from "../agent/hermes-agent.js";
+import { resolveHermesFavorites, syncHermesProviders } from "../agent/hermes-favorites.js";
 import {
   archiveCodexThread,
   CodexSkillLookupError,
@@ -884,6 +885,43 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       // 否则前端在旧值失效时会退到 Codex 那行，看起来又像「引擎被还原」。
       const merged = channels.some(entry => entry.isDefault) ? native.map(entry => ({ ...entry, isDefault: false })) : native;
       res.json({ ok: true, data: [...merged, ...channels], ...(errors.length ? { errors } : {}) });
+    }),
+  );
+  app.get(
+    agentRoute("/codex/hermes-favorites"),
+    route(async (_req, res) => {
+      if (!hermes) return void res.status(503).json({ ok: false, error: "Hermes 运行时不可用" });
+      const cwd = ensureSiteWorkspace(config).workspacePath;
+      try {
+        // 目录只用 session/new 的 availableModels：收藏能不能用要按真实目录判断，不能只做字符串拼接。
+        const catalog = await hermes.catalog(cwd);
+        return void res.json({ ok: true, data: await resolveHermesFavorites(catalog) });
+      } catch (error) {
+        return void res.status(500).json({ ok: false, error: `Hermes 收藏读取失败：${error instanceof Error ? error.message : String(error)}` });
+      }
+    }),
+  );
+  app.post(
+    agentRoute("/codex/hermes-favorites/sync"),
+    route(async (req, res) => {
+      if (!hermes) return void res.status(503).json({ ok: false, error: "Hermes 运行时不可用" });
+      const providers = Array.isArray(req.body?.providers) ? (req.body.providers as unknown[]).map((value) => String(value)) : [];
+      if (!providers.length) return void res.status(400).json({ ok: false, error: "请提供要同步的 provider" });
+      try {
+        const result = await syncHermesProviders(providers);
+        // 新 provider 只有新的 ACP 进程才会读进目录；正在跑导演回合时先不重启，等本轮结束。
+        let restarted = true;
+        let restartError = "";
+        try {
+          await hermes.restart();
+        } catch (error) {
+          restarted = false;
+          restartError = error instanceof Error ? error.message : String(error);
+        }
+        return void res.json({ ok: true, data: { ...result, restarted, ...(restartError ? { restartError } : {}) } });
+      } catch (error) {
+        return void res.status(500).json({ ok: false, error: `同步 Hermes 渠道失败：${error instanceof Error ? error.message : String(error)}` });
+      }
     }),
   );
   app.get(

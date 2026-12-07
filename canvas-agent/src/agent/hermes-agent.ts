@@ -258,6 +258,24 @@ export class HermesAgent {
         return await client.catalog(cwd);
     }
 
+    /**
+     * 重建 ACP 连接：Hermes 只在进程启动时读 profile 配置，
+     * 刚同步进去的 provider 必须换一个 ACP 进程才会出现在 availableModels 里。
+     */
+    async restart() {
+        if (this.active) throw new Error("导演对话正在进行，等本轮结束或中断后再试");
+        const pending = this.client;
+        this.client = undefined;
+        this.sessions.clear();
+        if (!pending) return;
+        try {
+            const client = await pending;
+            client.close();
+        } catch {
+            /* 没连上就没什么可关的 */
+        }
+    }
+
     interrupt(id?: string) {
         const targets = id ? [id] : [...this.sessions.keys()];
         let cancelled = false;

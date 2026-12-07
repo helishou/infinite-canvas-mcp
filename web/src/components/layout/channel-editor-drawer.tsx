@@ -1,10 +1,10 @@
 import { App, Button, Drawer, Input, InputNumber, Segmented, Select, Space, Tooltip } from "antd";
-import { ListPlus, Network, Trash2 } from "lucide-react";
+import { Heart, ListPlus, Network, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { defaultBaseUrlForApiFormat, guessCapability, MODEL_INPUT_SCENARIOS, MODEL_SCENARIO_LABELS, normalizeChannelModels, normalizeModelVideoCapabilities, WORKFLOW_ROUTE_UNSUPPORTED, type ApiCallFormat, type ChannelModel, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
-import { fetchChannelModelItems, fetchChannelModels, type ChannelModelHint } from "@/services/api/image";
+import { fetchChannelModelItems, fetchChannelModels, fetchHermesFavorites, syncHermesFavoriteProviders, type ChannelModelHint } from "@/services/api/image";
 import { ModelScriptEditor } from "./model-script-editor";
 import { ModelSelectModal } from "./model-select-modal";
 
@@ -12,11 +12,12 @@ type ScriptTarget = { name: string; capability: ModelCapability; value: string }
 
 export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind = false }: { open: boolean; channel: ModelChannel | null; onSave: (channel: ModelChannel) => void; onClose: () => void; lockKind?: boolean }) {
     const { t } = useTranslation();
-    const { message } = App.useApp();
+    const { message, modal } = App.useApp();
     const [draft, setDraft] = useState<ModelChannel | null>(channel);
     const [selectOpen, setSelectOpen] = useState(false);
     const [scriptTarget, setScriptTarget] = useState<ScriptTarget | null>(null);
     const [testingModels, setTestingModels] = useState<string[]>([]);
+    const [importingFavorites, setImportingFavorites] = useState(false);
     const [extraText, setExtraText] = useState("");
     const apiFormatOptions: Array<{ label: string; value: ApiCallFormat }> = [
         { label: "OpenAI", value: "openai" },
@@ -31,6 +32,30 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
             setExtraText(channel?.extraBody && Object.keys(channel.extraBody).length ? JSON.stringify(channel.extraBody, null, 2) : "");
             setTestingModels([]);
         }
+    }, [open, channel]);
+
+    // 打开一个还没配模型的 Hermes 渠道时，自动把 Hermes 收藏里「当前可用」的模型填进草稿。
+    // 只动草稿、不落盘（保存仍由用户点），也不弹同步对话框；手动按钮负责补齐缺失 provider。
+    useEffect(() => {
+        if (!open || !channel || channel.kind !== "hermes" || channel.models.length) return;
+        let cancelled = false;
+        void (async () => {
+            try {
+                const report = await fetchHermesFavorites();
+                const ready = report.items.filter((item) => item.status === "ready").map((item) => item.id);
+                if (cancelled || !ready.length) return;
+                setDraft((current) => {
+                    if (!current || current.kind !== "hermes") return current;
+                    const seen = new Set(current.models.map((model) => model.name));
+                    const fresh = ready.filter((id) => !seen.has(id));
+                    if (!fresh.length) return current;
+                    return { ...current, models: [...current.models, ...fresh.map((id) => ({ name: id, capability: "text" as ModelCapability }))] };
+                });
+            } catch {
+                /* 自动预填失败不影响手动「从 Hermes 收藏导入」 */
+            }
+        })();
+        return () => { cancelled = true; };
     }, [open, channel]);
 
     if (!draft) return null;
@@ -90,6 +115,61 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
     const setSupportsImages = (name: string, value: "auto" | "yes" | "no") => setModels(draft.models.map((model) => (model.name === name ? { ...model, supportsImages: value === "auto" ? undefined : value === "yes" } : model)));
     const setScript = (name: string, script: string) => setModels(draft.models.map((model) => (model.name === name ? { ...model, script: script || undefined } : model)));
     const removeModel = (name: string) => setModels(draft.models.filter((model) => model.name !== name));
+
+    /** 把可用的收藏模型并入渠道模型；已存在的模型保留手工字段，只补新增项。 */
+    const mergeFavoriteModels = (ids: string[]) => {
+        const seen = new Set(draft.models.map((model) => model.name));
+        const fresh: string[] = [];
+        const next = [...draft.models];
+        for (const id of ids) {
+            if (seen.has(id)) continue;
+            seen.add(id);
+            fresh.push(id);
+            next.push({ name: id, capability: "text" });
+        }
+        if (fresh.length) setModels(next);
+        return fresh.length;
+    };
+
+    const importHermesFavorites = async () => {
+        setImportingFavorites(true);
+        try {
+            let report = await fetchHermesFavorites();
+            let ready = report.items.filter((item) => item.status === "ready");
+            if (report.missingProviders.length) {
+                const providers = report.missingProviders.join("、");
+                const confirmed = await new Promise<boolean>((resolve) => {
+                    modal.confirm({
+                        title: t("config.channelEditor.favoriteSyncTitle"),
+                        content: t("config.channelEditor.favoriteSyncContent", { providers }),
+                        okText: t("config.channelEditor.favoriteSyncConfirm"),
+                        cancelText: t("config.channelEditor.favoriteSyncSkip"),
+                        onOk: () => resolve(true),
+                        onCancel: () => resolve(false),
+                    });
+                });
+                if (confirmed) {
+                    try {
+                        await syncHermesFavoriteProviders(report.missingProviders);
+                        // 新 provider 需要重启 ACP 后才进目录，同步接口已经重启，这里重读一次状态。
+                        report = await fetchHermesFavorites();
+                        ready = report.items.filter((item) => item.status === "ready");
+                    } catch (error) {
+                        message.error(t("config.channelEditor.favoriteSyncFailed", { error: error instanceof Error ? error.message : String(error) }));
+                    }
+                }
+            }
+            const added = mergeFavoriteModels(ready.map((item) => item.id));
+            const skipped = report.items.length - ready.length;
+            if (added) message.success(t("config.channelEditor.favoriteImported", { added, skipped }));
+            else if (skipped) message.info(t("config.channelEditor.favoriteNothingNew", { skipped }));
+            else message.info(t("config.channelEditor.favoriteNone"));
+        } catch (error) {
+            message.error(t("config.channelEditor.favoriteFailed", { error: error instanceof Error ? error.message : String(error) }));
+        } finally {
+            setImportingFavorites(false);
+        }
+    };
 
     const save = () => {
         if (isCodex && draft.models.some(model => model.capability !== "text" || model.script?.trim())) { message.error(t("config.channelEditor.codexModelsOnly")); return; }
@@ -182,6 +262,11 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
                     <div className="mt-0.5 text-xs text-muted-foreground">{t("config.channelEditor.modelDescription", { count: draft.models.length })}</div>
                 </div>
                 <Space>
+                    {draft.kind === "hermes" && (
+                        <Button icon={<Heart className="size-4" />} loading={importingFavorites} onClick={() => void importHermesFavorites()}>
+                            {t("config.channelEditor.importFavorites")}
+                        </Button>
+                    )}
                     <Button type="primary" icon={<ListPlus className="size-4" />} onClick={() => setSelectOpen(true)}>
                         {t("config.channelEditor.selectModels")}
                     </Button>
