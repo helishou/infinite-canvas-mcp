@@ -2,7 +2,7 @@ import { normalizeEntityPrimaryMedia } from "./shared-asset-reference.js";
 
 type Node = Record<string, unknown>;
 type Project = Record<string, unknown>;
-export type StateInput = { view?: "index" | "graph"; nodeIds?: string[]; nodeOffset?: number; nodeLimit?: number; ifRevision?: number; projectId?: string; projection?: "summary" | "media" | "generation" | "full"; includeConnections?: boolean };
+export type StateInput = { view?: "index" | "graph"; nodeIds?: string[]; nodeOffset?: number; nodeLimit?: number; ifRevision?: number; projectId?: string; projection?: "summary" | "media" | "generation" | "full" | "trim"; includeConnections?: boolean };
 
 function record(value: unknown): Node {
     return value && typeof value === "object" && !Array.isArray(value) ? value as Node : {};
@@ -22,7 +22,7 @@ export function validateCanvasStateInput(input: StateInput) {
     if ((input.projection !== undefined || input.includeConnections !== undefined) && !Array.isArray(input.nodeIds)) {
         throw new Error("projection/includeConnections 仅支持 nodeIds 定向读取");
     }
-    if (input.projection !== undefined && !["summary", "media", "generation", "full"].includes(input.projection)) throw new Error("projection 必须为 summary/media/generation/full");
+    if (input.projection !== undefined && !["summary", "media", "generation", "full", "trim"].includes(input.projection)) throw new Error("projection 必须为 summary/media/generation/full/trim");
     if (input.includeConnections !== undefined && typeof input.includeConnections !== "boolean") throw new Error("includeConnections 必须为 boolean");
     if (input.ifRevision !== undefined && (!input.projectId || input.nodeIds !== undefined || input.nodeOffset !== undefined || input.nodeLimit !== undefined || input.view === "graph")) {
         throw new Error("ifRevision 只适用于指定 projectId 的完整默认节点目录，不可与 nodeIds、分页或 view: graph 混用");
@@ -32,6 +32,7 @@ export function validateCanvasStateInput(input: StateInput) {
 /** Explicit allowlists keep prompts, references and history out of lightweight reads. */
 function projectNode(node: Node, projection: NonNullable<StateInput["projection"]>): Node {
     if (projection === "full") return node;
+    if (projection === "trim") return trimHeavyNodeMetadata(node);
     const metadata = record(node.metadata);
     const summary = { ...canvasNodeIndex(node), ...(typeof metadata.status === "string" ? { status: metadata.status } : {}) };
     if (projection === "summary") return summary;
@@ -75,6 +76,27 @@ function canvasNodeGraph(node: Node) {
     };
 }
 
+/** 默认 nodeIds 读取剔除生成历史与风格模板负载，保留正文、绑定与当前媒体字段；需要全部时传 projection="full"。 */
+function trimHeavyNodeMetadata(node: Node): Node {
+    const metadata = record(node.metadata);
+    let changed = false;
+    const trimmed: Node = {};
+    for (const [key, value] of Object.entries(metadata)) {
+        if (Array.isArray(value) && (key === "styleTemplates" || key === "tasks")) { trimmed[`${key}Count`] = value.length; changed = true; continue; }
+        if (key === "segments" && Array.isArray(value)) {
+            trimmed.segments = (value as Node[]).map(segment => {
+                if (!Array.isArray(segment.results)) return segment;
+                const { results, ...rest } = segment;
+                changed = true;
+                return { ...rest, resultsCount: results.length };
+            });
+            continue;
+        }
+        trimmed[key] = value;
+    }
+    return changed ? { ...node, metadata: trimmed } : node;
+}
+
 /** Backend MCP and the Agent compatibility route use the same read projection and pagination. */
 export function summarizeCanvasState(project: Project, input: StateInput, maxBytes = 0) {
     validateCanvasStateInput(input);
@@ -107,7 +129,10 @@ export function summarizeCanvasState(project: Project, input: StateInput, maxByt
             if (maxBytes && bytes(result) > maxBytes) throw new CanvasStateOverflowError(bytes(result), JSON.stringify(result).length);
             return result;
         }
-        const full = { ...base, nodes: selected, connections: related, truncated: false };
+        const trimmedNodes = selected.map(trimHeavyNodeMetadata);
+        const trimmedAny = trimmedNodes.some((node, index) => node !== selected[index]);
+        const full = { ...base, nodes: trimmedNodes, connections: related, truncated: false,
+            ...(trimmedAny ? { metadataTrimmed: true, hint: '默认读取已裁剪重历史字段（styleTemplates/tasks 与逐段 results 以计数代替）；需要完整 metadata 时传 projection="full"。' } : {}) };
         if (!maxBytes || bytes(full) <= maxBytes) return full;
         return { ...base, nodes: selected.map(canvasNodeGraph), connections: related, truncated: false, metadataTruncated: true,
             hint: "完整 metadata 超过输出上限；H3 内容请使用 h3_get_node 与 h3_get_clip 定向读取。" };

@@ -380,7 +380,7 @@ export const toolInputSchemas = {
       .describe("只评判这一批 H3 节点；省略时评判画布上全部 H3 节点"),
   }),
   canvas_get_state: canvasProjectSchema.passthrough().extend({
-    projection: z.enum(["summary", "media", "generation", "full"]).optional().describe("仅配合 nodeIds；显式轻量投影不返回正文、参考或历史；省略保持旧完整节点行为"),
+    projection: z.enum(["summary", "media", "generation", "full", "trim"]).optional().describe("仅配合 nodeIds；显式轻量投影不返回正文、参考或历史；省略＝裁剪式完整节点（styleTemplates/tasks 与逐段 results 历史以计数代替并标 metadataTrimmed），要全部 metadata 传 full"),
     includeConnections: z.boolean().optional().describe("仅配合 nodeIds；显式 projection 默认不带连线，旧请求默认包含"),
     view: z.enum(["index", "graph"]).optional().describe("默认 index：全部节点的 ID、类型、标题及生成模式；graph：节点布局摘要和连线"),
     ifRevision: z.number().int().min(0).optional().describe("只用于指定 projectId 的默认完整节点目录；revision 相同则返回 unchanged"),
@@ -389,7 +389,7 @@ export const toolInputSchemas = {
       .array(z.string())
       .optional()
       .describe(
-        "只取这些节点的完整数据及其相关连线；超出输出上限时返回节点摘要并标记 metadataTruncated。传 nodeIds 时忽略分页参数",
+        "只取这些节点及其相关连线（省略 projection 时为裁剪式完整节点，重历史字段以计数代替）；超出输出上限时返回节点摘要并标记 metadataTruncated。传 nodeIds 时忽略分页参数",
       ),
     nodeOffset: z.number().int().min(0).optional().describe("目录/图关系分页起点；返回 nextNodeOffset 时用该值继续读取"),
     nodeLimit: z.number().int().min(1).optional().describe("本次节点数上限；默认 100 条。返回 nextNodeOffset 时用它继续分页，全部读取必须读到 nextNodeOffset 缺失"),

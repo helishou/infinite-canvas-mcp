@@ -57,7 +57,7 @@ export const directorPatchFields = {
 const directorPatchSourceEntities = Object.keys(directorPatchFields).filter((entity): entity is Exclude<keyof typeof directorPatchFields, "continuity"> => entity !== "continuity") as [Exclude<keyof typeof directorPatchFields, "continuity">, ...Exclude<keyof typeof directorPatchFields, "continuity">[]];
 const directorPatchObjectSchema = z.object(Object.fromEntries(
     [...new Set(Object.values(directorPatchFields).flat())].map(field => [field, z.unknown()]),
-)).strict();
+)).strict().describe(`按 entity 白名单裁剪（提交边界按 entity 严格校验）：${Object.entries(directorPatchFields).filter(([entity]) => entity !== "continuity").map(([entity, fields]) => `${entity}:${fields.join("/")}`).join(" | ")}。prompt 仅 asset_card/asset 可写；shot 用 imagePrompt/videoPrompt；segment 无 prompt。`);
 
 export const directorModules = ["story", "assets", "shots", "performance", "effects", "model", "continuity"] as const;
 const hash = z.string().regex(/^[a-f0-9]{64}$/);

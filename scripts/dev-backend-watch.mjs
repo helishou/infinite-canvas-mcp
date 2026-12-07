@@ -112,7 +112,7 @@ export function startBackendWatch({ cwd = backend, directories = [path.join(back
                     if (stopped || child !== readyChild) return;
                     ready = true;
                     proxy.setBackendReady(true);
-                    log.log(`[backend-watch] ready PID=${message.pid} publicHost=${proxy.server.address()?.address}`);
+                    log.log(`[backend-watch] ready PID=${message.pid} publicHost=${proxy.server.address()?.address} at ${new Date().toISOString()}`);
                     log.log(`[backend-watch] timings ${JSON.stringify({ mode: watchSources ? 'watch' : 'stable', startupMs: Math.round(performance.now() - startedAt), ...(reloadStartedAt !== undefined ? { unavailableMs: Math.round(performance.now() - reloadStartedAt) } : {}) })}`);
                     reloadStartedAt = undefined;
                     requestReload();
@@ -126,11 +126,11 @@ export function startBackendWatch({ cwd = backend, directories = [path.join(back
                 reloadStartedAt = performance.now();
                 proxy.setBackendReady(false);
                 clearTimeout(retry);
-                log.log('[backend-watch] idle; reloading Backend');
+                log.log(`[backend-watch] idle; reloading Backend at ${new Date().toISOString()}`);
                 log.log(`[backend-watch] trigger ${JSON.stringify({ file: lastChangedFile, waitForIdleMs: changedAt === undefined ? 0 : Math.round(performance.now() - changedAt) })}`);
                 changedAt = undefined;
             } else {
-                if (!reportedBusy) log.log('[backend-watch] reload pending; waiting for tasks, Agent turns and writes to finish');
+                if (!reportedBusy) log.log(`[backend-watch] reload pending; waiting for tasks, Agent turns and writes to finish at ${new Date().toISOString()}`);
                 reportedBusy = true;
                 retry = setTimeout(requestReload, 1000);
             }

@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { productionOperationSchema } from "./production-contract.js";
+import { directorPatchFields, productionOperationSchema } from "./production-contract.js";
 import { productionToolSchemas } from "./production-tools.js";
 
 export const MCP_SCHEMA_MODES = ["full", "compact"] as const;
@@ -20,16 +20,25 @@ function discloseField(schema: z.ZodTypeAny): z.ZodTypeAny {
     return schema.description ? result.describe(schema.description) : result;
 }
 
-const operationShapes = productionOperationSchema.options.map(operation => operation.extend(Object.fromEntries(
-    Object.entries(operation.shape).map(([field, schema]) => [field, discloseField(schema as z.ZodTypeAny)]),
-)));
+const patchWhitelistDescription = Object.entries(directorPatchFields)
+    .filter(([entity]) => entity !== "continuity")
+    .map(([entity, fields]) => `${entity}:${fields.join("/")}`)
+    .join(" | ");
+const operationShapes = productionOperationSchema.options.map(operation => {
+    const disclosed = operation.extend(Object.fromEntries(
+        Object.entries(operation.shape).map(([field, schema]) => [field, discloseField(schema as z.ZodTypeAny)]),
+    ));
+    if ((operation.shape.type as { value?: unknown }).value === "patch_director_source")
+        return disclosed.extend({ patch: z.object({}).passthrough().describe(`按 entity 白名单裁剪，patch 只能含该 entity 的字段（prompt 仅 asset_card/asset 可写；shot 用 imagePrompt/videoPrompt，segment 无 prompt）：${patchWhitelistDescription}`) });
+    return disclosed;
+});
 const operations = z.discriminatedUnion("type", operationShapes as unknown as [z.ZodDiscriminatedUnionOption<"type">, ...z.ZodDiscriminatedUnionOption<"type">[]]);
 
 export const compactProductionEditSchema = productionToolSchemas.production_edit.extend({
     ops: new z.ZodArray({ ...productionToolSchemas.production_edit.shape.ops._def, type: operations }),
 });
 
-export const COMPACT_EDIT_DESCRIPTION = "精简声明：以 kind/id、operationId/expectedRevision 原子编辑制作稿。操作名、必填字段与标量约束在此声明；嵌套对象及对象数组只声明容器形状，提交仍执行原完整严格校验。复杂操作详情未知时用 production_get_contract(operationType) 按需查询，patch_director_source 可附 includePatchFields；同引擎与合同版本已读信息直接复用。结果未知沿原 operationId 恢复，不新增预检或媒体授权。";
+export const COMPACT_EDIT_DESCRIPTION = "精简声明：以 kind/id、operationId/expectedRevision 原子编辑制作稿。操作名、必填字段与标量约束在此声明；嵌套对象及对象数组只声明容器形状，提交仍执行原完整严格校验。复杂操作详情未知时用 production_get_contract(operationType) 按需查询，patch_director_source 可附 includePatchFields；同引擎与合同版本已读信息直接复用。patch_director_source 的 patch 字段描述已按 entity 列出白名单，白名单外字段在提交边界直接拒绝、不落库。结果未知沿原 operationId 恢复，不新增预检或媒体授权。";
 
 export function compactEditOperationForIssue(input: Record<string, unknown>, path: Array<string | number>): string | undefined {
     if (path[0] !== "ops" || typeof path[1] !== "number" || path.length < 3 || !Array.isArray(input.ops)) return;

@@ -650,7 +650,7 @@ export function startServer(
       } catch { return void res.status(400).json({ ok: false, error: "nodeIds JSON 无效" }); }
       const projection = req.query.projection;
       const connections = req.query.includeConnections;
-      if (projection !== undefined && (typeof projection !== "string" || !["summary", "media", "generation", "full"].includes(projection))) return void res.status(400).json({ ok: false, error: "projection 必须为 summary/media/generation/full" });
+      if (projection !== undefined && (typeof projection !== "string" || !["summary", "media", "generation", "full", "trim"].includes(projection))) return void res.status(400).json({ ok: false, error: "projection 必须为 summary/media/generation/full/trim" });
       if (connections !== undefined && connections !== "true" && connections !== "false") return void res.status(400).json({ ok: false, error: "includeConnections 必须为 true/false" });
       const input: StateInput = { nodeIds, ...(projection !== undefined ? { projection: projection as StateInput["projection"] } : {}), ...(connections !== undefined ? { includeConnections: connections === "true" } : {}) };
       validateCanvasStateInput(input);
