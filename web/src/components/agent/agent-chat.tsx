@@ -10,8 +10,9 @@ import { useAgentStore, type AgentChatItem, type AgentPendingApproval, type Agen
 import { AgentApprovalCard, AgentChatMessage, AgentCommandGroup, AgentErrorGroup, AgentPendingToolCard, AgentToolRunGroup, AgentWorkingMessage } from "./agent-chat-message";
 import { agentMessageToChatMessage, currentPlanMessage, isPlanMessage, latestPlanMessage, planFlow, toolCallDetail, toolName, workingActivity } from "./agent-event-formatters";
 import { planFlowRows } from "./agent-plan-flow";
-import { productionFlowRows } from "./agent-production-flow";
-import { inferProductionStageKey, studioFlowSignals } from "./agent-studio-flow";
+import { dramaFlowRows, productionFlowRows } from "./agent-production-flow";
+import { inferProductionStageValue, studioFlowSignals } from "./agent-studio-flow";
+import { useStudioFlowStore } from "@/stores/use-studio-flow-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { AgentScrollToBottom } from "./agent-scroll-to-bottom";
 
@@ -120,19 +121,31 @@ type PanelRow = { index: number | string; label: string; tone: "done" | "running
 export function AgentTaskProgress({ theme, busy }: { theme: (typeof canvasThemes)[keyof typeof canvasThemes]; busy: boolean }) {
     const { t, i18n } = useTranslation();
     const messages = useAgentStore((state) => state.messages);
-    const production = useProductionWorkspaceStore((state) => state.production);
+    const workspaceProduction = useProductionWorkspaceStore((state) => state.production);
+    const studioSignals = useStudioFlowStore((state) => state.signals);
+    const studioCursor = useStudioFlowStore((state) => state.stageCursor);
+    const studioDramaStage = useStudioFlowStore((state) => state.dramaStage);
+    const studioFlow = studioSignals || studioCursor ? { signals: studioSignals, cursor: studioCursor } : null;
     const plan = busy ? currentPlanMessage(messages) : latestPlanMessage(messages);
-    const flow = planFlow(plan);
-    const turnTexts = busy && !flow ? currentTurnTexts(messages) : [];
+    // 制作台里导演按剧目步骤推进，「总流程」直接排后端 /drama/:id/stage 的六段（选题→大纲→剧本→资产→分镜→成片）；
+    // 画布工作区没有剧目阶段时，才退回分集制作游标/推断。
+    const english = i18n.language.startsWith("en");
+    const dramaRows = studioDramaStage?.states?.length
+        ? dramaFlowRows(studioDramaStage.states, studioDramaStage.next?.stage ?? null, busy ? currentTurnTexts(messages) : [], busy, english)
+        : [];
     // 有制作源稿阶段游标时，六段制作阶段就是「其他流程」的进度表（真值，不是推断）；当前阶段展开它自己的子步。
     // 没有游标时按已有数据推断当前阶段，绝不退回旧的「写作大纲六步」——那是写作辅助镜头，不是制作台进度。
-    const stageCursor = production?.draft?.settings?.productionStage ?? null;
-    const inferredStage = stageCursor?.current ? null : inferProductionStageKey(studioFlowSignals(production));
-    const stageRows = flow ? [] : productionFlowRows(
-        stageCursor?.current ? stageCursor : inferredStage ? { current: inferredStage } : null,
+    const stageCursor = studioFlow?.cursor ?? workspaceProduction?.draft?.settings?.productionStage ?? null;
+    const signals = studioFlow ? studioFlow.signals : studioFlowSignals(workspaceProduction);
+    const inferredStage = stageCursor?.current ? null : inferProductionStageValue(signals);
+    // 制作台/画布有制作真值时，六段制作阶段优先于模型自报的写作计划；只有没有任何制作数据才退回计划流。
+    const flow = dramaRows.length ? null : stageCursor?.current || inferredStage ? null : planFlow(plan);
+    const turnTexts = busy && !flow ? currentTurnTexts(messages) : [];
+    const stageRows = dramaRows.length ? dramaRows : flow ? [] : productionFlowRows(
+        stageCursor?.current ? stageCursor : inferredStage,
         turnTexts,
         busy,
-        i18n.language.startsWith("en"),
+        english,
     );
     const [open, setOpen] = useState(true);
     const [elapsed, setElapsed] = useState(0);

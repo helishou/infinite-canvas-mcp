@@ -131,6 +131,10 @@ export type StudioEpisode = {
     finalStale?: boolean;
     /** 该集真实成片时长（毫秒）；无任何真值来源时为 null。 */
     durationMs?: number | null;
+    /** 手动归档：归档后本集只读，并按「已完成」对待（不再纳入自动编排）。 */
+    archived?: boolean;
+    /** 制作稿修订号：归档/取消归档按它做乐观锁。 */
+    productionRevision?: number;
 };
 
 export type StudioAsset = {
@@ -307,8 +311,10 @@ const CURRENT_TO_PROGRESS: Record<string, number> = {
 const SOURCE_PREFIX = "【章】";
 
 /** 从制作稿真实结构派生每集阶段（对齐影策 stage 语义）。 */
-function deriveStageFromProduction(production: EpisodeProduction | undefined, hasScript: boolean): { stage: StudioStage; shotCount: number; segmentCount: number; publishedVersion: number; rewind?: { episodeId: string; generation: string } } {
+function deriveStageFromProduction(production: EpisodeProduction | undefined, hasScript: boolean): { stage: StudioStage; shotCount: number; segmentCount: number; publishedVersion: number; archived: boolean; revision: number; rewind?: { episodeId: string; generation: string } } {
     const publishedVersion = production?.publishedVersion || 0;
+    const archived = Boolean(production?.archivedAt);
+    const revision = Number(production?.revision || 0);
     const draft = (production?.draft || {}) as Record<string, unknown>;
     const source = (draft.director as Record<string, unknown> | undefined)?.source as Record<string, unknown> | undefined;
     const scenes = Array.isArray(draft.scenes) ? draft.scenes : Array.isArray(source?.script_scenes) ? source!.script_scenes : [];
@@ -331,7 +337,7 @@ function deriveStageFromProduction(production: EpisodeProduction | undefined, ha
     else if (shotCount > 0 || segmentCount > 0) stage = "shots";
     else if (sceneCount > 0 || registryCount > 0) stage = "assets";
     else if (hasScript) stage = "script";
-    return { stage, shotCount, segmentCount, publishedVersion, ...(rewind ? { rewind } : {}) };
+    return { stage, shotCount, segmentCount, publishedVersion, archived, revision, ...(rewind ? { rewind } : {}) };
 }
 
 type LogStat = { failed: number; succeeded: number; running: number; lastError: string | null };
@@ -475,13 +481,16 @@ function deriveEpisode(
     // 对齐影策 done = finalResourceID && !finalStale：必须「有发布 + 有成片时长 + 当前段全出片」，
     // 不再因旧的 publishedVersion 标记或 0 段就判已完成（那正是「0 视频却 5/5 集成片」的来源）。
     const allVideoReady = prodDerive.segmentCount > 0 && readyCount >= prodDerive.segmentCount;
-    const status: StudioStatus = logStat.lastError
-        ? "需要处理"
-        : prodDerive.publishedVersion > 0 && hasFinal && allVideoReady
-            ? "已完成"
-            : prodDerive.shotCount > 0
-                ? "待生成"
-                : progress > 0 || current || logStat.running > 0 ? "制作中" : "需要处理";
+    // 手动归档即「视为已完成」：归档集的人为终态优先于自动派生（不再因失败红条或视频未齐改判）。
+    const status: StudioStatus = prodDerive.archived
+        ? "已完成"
+        : logStat.lastError
+            ? "需要处理"
+            : prodDerive.publishedVersion > 0 && hasFinal && allVideoReady
+                ? "已完成"
+                : prodDerive.shotCount > 0
+                    ? "待生成"
+                    : progress > 0 || current || logStat.running > 0 ? "制作中" : "需要处理";
 
     return {
         id: ep.id,
@@ -507,6 +516,8 @@ function deriveEpisode(
         promptReady: truth.promptReady ?? derivePromptReady(truth.source as Record<string, unknown> | undefined),
         finalStale,
         durationMs: deriveEpisodeDurationMs(truth),
+        archived: prodDerive.archived,
+        productionRevision: prodDerive.revision,
     };
 }
 
@@ -565,7 +576,7 @@ function toAsset(raw: unknown): StudioAsset | null {
 }
 
 const emptyLogStat: LogStat = { failed: 0, succeeded: 0, running: 0, lastError: null };
-const emptyProdDerive: ReturnType<typeof deriveStageFromProduction> = { stage: "draft", shotCount: 0, segmentCount: 0, publishedVersion: 0 };
+const emptyProdDerive: ReturnType<typeof deriveStageFromProduction> = { stage: "draft", shotCount: 0, segmentCount: 0, publishedVersion: 0, archived: false, revision: 0 };
 
 /**
  * 成片页总时长真值补齐（只读派生，不改后端、不伪造）：
@@ -887,7 +898,13 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     // 只统计本剧分集画布的日志（generation-log.projectId === episode.canvasId），
     // 避免把全局日志算进本剧；同时过滤 [object Object] 这类无意义错误串。
     const logStatByCanvas = useMemo(() => {
-        const canvasIds = new Set(rawEpisodes.map((ep) => ep.canvasId).filter(Boolean) as string[]);
+        const canvasIds = new Set<string>(rawEpisodes.map((ep) => ep.canvasId).filter(Boolean) as string[]);
+        // 归档集：历史成功日志照常计入「已完成」，失败/进行中一律不计（归档 = 视为完成，红字不该挂着）。
+        const archivedCanvasIds = new Set<string>();
+        for (const ep of rawEpisodes) {
+            if (!ep.canvasId) continue;
+            if (prodByEpisodeId.get(ep.id)?.archivedAt) archivedCanvasIds.add(String(ep.canvasId));
+        }
         // 每集当前资产节点集合（canvas-image 失败是否仍算数，看目标节点是否还在制作链路）。
         const activeNodesByCanvas = new Map<string, Set<string>>();
         const activeSegmentsByCanvas = new Map<string, Set<string>>();
@@ -922,6 +939,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             if (!key || !canvasIds.has(key)) continue;
             const status = String(log.status || "").toLowerCase();
             const platform = String(log.platform || "").toLowerCase();
+            // 归档集：失败与进行中日志不计（历史成功照算），否则「待重试」红字与失败徽标会一直挂在这集上。
+            if (archivedCanvasIds.has(key) && status !== "success" && status !== "succeeded") continue;
             // 已被新资产体系取代的旧 image-canvas 节点失败日志，是历史残留：
             // 不计入 failed（与 inbox 口径一致），避免底部「待重试」红色数字虚高。
             if (status === "failed" || status === "error") {
@@ -1113,12 +1132,16 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      *  分类来自 generation_logs 写入时即落库的真实字段 platform + segment_id，见 studio-inbox-failures.ts。
      *  只按每集真实错误/失败任务派生，不把规划台 stage gaps 当待处理。
      *  传入 inboxActiveRefs 过滤已被新资产体系取代的孤儿失败日志。 */
+    /** 手动归档集：其历史失败日志一律不再进待处理（归档即「视为已完成」，见 stageFills/状态派生）。 */
+    const archivedEpisodeIds = useMemo(() => new Set(episodes.filter((ep) => ep.archived).map((ep) => ep.id)), [episodes]);
+
     const inbox: StudioInboxItem[] = useMemo(() => {
         const fromLogs = deriveInboxFailureItems(episodes, logsQuery.data || [], inboxActiveRefs);
         const fromState = deriveInboxSegmentFailureItems(episodes, segmentFailureStates);
         const seen = new Set(fromLogs.filter((item) => item.kind === "segment_failed").map((item) => `${item.episodeId}::${item.segmentId}`));
-        return [...fromLogs, ...fromState.filter((item) => !seen.has(`${item.episodeId}::${item.segmentId}`))];
-    }, [episodes, logsQuery.data, inboxActiveRefs, segmentFailureStates]);
+        return [...fromLogs, ...fromState.filter((item) => !seen.has(`${item.episodeId}::${item.segmentId}`))]
+            .filter((item) => !item.episodeId || !archivedEpisodeIds.has(String(item.episodeId)));
+    }, [episodes, logsQuery.data, inboxActiveRefs, segmentFailureStates, archivedEpisodeIds]);
 
     /** 影策 production 状态机（本地派生） */
     const productionState: StudioProductionState = useMemo(() => {
@@ -1139,6 +1162,9 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         };
     }, [stage, episodes.length, counts]);
 
+    /** 当前选中集是否已归档：归档集的历史批次（含 failed）不再计入底部队列的「待重试」。 */
+    const currentEpisodeArchived = Boolean(episodeId && prodByEpisodeId.get(episodeId)?.archivedAt);
+
     const queue = useMemo(() => {
         let running = 0, queued = 0, done = 0, retry = 0;
         for (const batch of batches) {
@@ -1146,10 +1172,11 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             if (["running", "checking", "compiling", "applying"].includes(status)) running += 1;
             else if (["queued", "pending", "paused"].includes(status)) queued += 1;
             else if (["succeeded", "completed", "done"].includes(status)) done += 1;
-            else if (["failed", "blocked", "interrupted"].includes(status)) retry += 1;
+            // 归档集的失败批次不计「待重试」，但历史成功批次照常计入「已完成」——成就不抹掉，红字不再挂。
+            else if (["failed", "blocked", "interrupted"].includes(status) && !currentEpisodeArchived) retry += 1;
         }
         return { running, queued, done, retry };
-    }, [batches]);
+    }, [batches, currentEpisodeArchived]);
 
     const refreshAll = async () => {
         await Promise.all([
@@ -1841,7 +1868,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         || anyPendingProduction;
 
     return {
-        dramaId, episodeId, episodes, rawEpisodes, assets, stage, production, batches, counts, queue,
+        dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
         jobCounts, inbox, productionState, clipMedia, clipFailureByTarget, legacyClipHistory,
         sourceChapterTruth, bibleReady, firstSampleReady,
         loading: dataPending,

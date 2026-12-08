@@ -197,3 +197,42 @@ test("治本：分镜写回早于资产登记时 shot 只留名字，资产齐�
     assert.deepEqual(derived.bindings.map((b) => b.assetId), [SCENE_A, SCENE_B, CHAR_1, CHAR_2, PROP]);
     assert.equal(derived.bindings.length, 5, "名字留痕应兜底派出全部五张参考图，而非空绑定");
 });
+
+// 第4集实测：asset_plan 的共享角色 id 是 SHARED_…_LUCHEN，director.assets 缓存键却是
+// SHARED_CHAR_…_LUCHEN，直接查缓存拿不到图 → 派生跳过陆沉，10 段只剩慕璃一张角色图。
+test("缓存键多 SHARED_CHAR_ 前缀时仍解析到角色造型图", () => {
+    const planId = "SHARED_production-shared-assets-x_library-AST-CHAR-LUCHEN";
+    const cachedId = `SHARED_CHAR_${planId.slice("SHARED_".length)}`;
+    const source = {
+        asset_plan: [
+            { id: SCENE_A, kind: "scene", asset_name: "雪夜街道", entity_id: "ENV_A" },
+            { id: planId, kind: "character", asset_name: "陆沉", entity_id: "CHAR_LUCHEN" },
+        ],
+        character_registry: [{ id: "CHAR_LUCHEN", name: "陆沉" }],
+        scene_registry: [{ id: "ENV_A", name: "雪夜街道" }],
+        shots: [{ id: "shot-1", scene_id: "ENV_A", characters: ["CHAR_LUCHEN"] }],
+    };
+    const director = { assets: { [SCENE_A]: { storageKey: "image:sceneA" }, [cachedId]: { storageKey: "image:luchen" } }, shotInputs: {} };
+    const derived = deriveSegmentReferenceBindings(source, director, "seg-1", ["shot-1"], source.shots as any);
+    assert.deepEqual(derived.bindings.map((b) => b.assetId), [SCENE_A, planId]);
+    assert.equal(derived.bindings[1].storageKey, "image:luchen", "前缀漂移不能把角色造型图当成无图跳过");
+    assert.deepEqual(derived.warnings, []);
+});
+
+test("PROPERTY: 任意共享前缀组合下造型图按唯一实体键回查", () => {
+    const prefixes = ["SHARED_", "SHARED_CHAR_", "CHAR_", ""];
+    for (let i = 0; i < 120; i += 1) {
+        const suffix = `production-shared-assets-${i}_library-AST-CHAR-C${i}`;
+        const planId = `${prefixes[i % prefixes.length]}${suffix}`;
+        const cachedId = `${prefixes[(i * 3 + 1) % prefixes.length]}${suffix}`;
+        const source = {
+            asset_plan: [{ id: planId, kind: "character", asset_name: `角色${i}`, entity_id: `CHAR_${i}` }],
+            character_registry: [{ id: `CHAR_${i}`, name: `角色${i}` }],
+            shots: [{ id: "shot-1", scene_id: "", characters: [`CHAR_${i}`] }],
+        };
+        const director = { assets: { [cachedId]: { storageKey: `image:c${i}` } }, shotInputs: {} };
+        const derived = deriveSegmentReferenceBindings(source, director, "seg-x", ["shot-1"], source.shots as any);
+        assert.deepEqual(derived.bindings.map((b) => b.assetId), [planId], `iter=${i}`);
+        assert.equal(derived.bindings[0].storageKey, `image:c${i}`);
+    }
+});

@@ -92,3 +92,43 @@ export function productionFlowRows(stage: ProductionStageValue, texts: readonly 
 }
 
 export const PRODUCTION_STAGE_ORDER = PRODUCTION_STAGE_KEYS;
+
+/** 剧目六段（选题→大纲→剧本→资产→分镜→成片）到制作台子步的映射；剧目段是导演实际推进的口径。 */
+const DRAMA_STAGE_SUBSTEPS: Record<string, StageSubstep[]> = {
+    topic: STAGE_SUBSTEPS.script.slice(0, 2),
+    outline: STAGE_SUBSTEPS.script,
+    script: STAGE_SUBSTEPS.script,
+    assets: STAGE_SUBSTEPS.assets,
+    shots: STAGE_SUBSTEPS.shots,
+    video: STAGE_SUBSTEPS.clips,
+};
+
+/**
+ * 制作台剧目步骤条的六段进度（后端 /drama/:id/stage 的 states/next）。
+ * 完成度由后端按剧目字段与分集制作数据派生，这里只排版；done 与 current 直接取后端判定。
+ */
+export function dramaFlowRows(
+    states: readonly { key: string; done: boolean; doneCount: number; total: number }[],
+    next: string | null,
+    texts: readonly string[],
+    busy: boolean,
+    english = false,
+): ProductionFlowRow[] {
+    const rows: ProductionFlowRow[] = [];
+    states.forEach((state, order) => {
+        const tone: FlowTone = state.done ? "done" : state.key === next ? "running" : "pending";
+        rows.push({ index: String(order + 1), labelKey: `planningSteps.${state.key}`, tone, statusKey: toneStatusKey(tone), depth: 0 });
+        if (tone !== "running" || !busy) return;
+        (DRAMA_STAGE_SUBSTEPS[state.key] || []).forEach((substep, subOrder) => {
+            const subTone = substepTone(texts, substep.keywords);
+            rows.push({
+                index: `${order + 1}.${subOrder + 1}`,
+                label: english ? substep.en : substep.label,
+                tone: subTone,
+                statusKey: toneStatusKey(subTone),
+                depth: 1,
+            });
+        });
+    });
+    return rows;
+}

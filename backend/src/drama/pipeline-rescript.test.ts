@@ -2,7 +2,7 @@
  * 级联重拆镜单测（按章编辑原文 → 确定保存并重新改编）：
  * - runScript 在已有 shots 的分集上不再跳过拆镜，而是清旧镜 + 按新稿重拆，shots/segments 数量与内容都变；
  * - 清旧与写新在同一个 productionOps 批次（整批原子），任一步失败都不进入 promote，杜绝半写；
- * - promoteToCanvas 真跑 发布→编译→应用→再发布→准备节点→sync-clips，画布 H3 segments 同步到新 Clip；
+ * - syncCanvasDirect 走新版发布→准备节点→sync-clips（不走编译门禁），画布 H3 segments 同步到新 Clip；
  * - rescript 幂等重置本集作业（script/assets/prompts/video/render）并保持 instruction 透传。
  * 用本地 HTTP 服务替身只隔离网络边界；DramaPipeline、planChapterStoryboard、toSceneStoryboardOps、
  * promoteToCanvas、PipelineStore 都是真实代码路径。

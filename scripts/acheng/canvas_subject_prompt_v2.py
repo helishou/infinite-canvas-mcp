@@ -1042,7 +1042,7 @@ def _source_map_inputs(source, segment, shot_ids, windows, subject_uses):
     mappings = []
     for shot_id in shot_ids:
         shot = next(item for item in rows(source.get("shots")) if str(item.get("id")) == shot_id)
-        for field in ("visual", "action", "audio"):
+        for field in ("visual", "imagePrompt", "action", "audio"):
             value = shot.get(field)
             if isinstance(value, str) and value:
                 mappings.append({"sourceKind": "shot", "sourceId": shot_id, "field": field, "sourceValue": value, "sourceStart": 0, "sourceEnd": utf16_length(value), "needle": value})
@@ -1376,7 +1376,8 @@ def render_shot_text_v2(shot, production, speakers, speech_parts, referenced_sub
     if reason:
         parts.append("Editorial reason: " + reason)
     parts.extend(_camera_prompt_lines(camera))
-    visual = str(shot.get("visual") or "").strip()
+    # 画面主源改为 imagePrompt（影策起幅构图栏）；visual 是遗留兼容位，只在没有 imagePrompt 时用。
+    visual = (str(shot.get("imagePrompt") or "").strip() or str(shot.get("visual") or "").strip())
     if visual:
         parts.append(visual)
     action = str(shot.get("action") or shot.get("action_description") or "").strip()
@@ -1638,7 +1639,8 @@ def _shot_prompt_v2(production, segment, shot, shot_number, speakers, *, state_l
     if editorial_reason:
         parts.append("Editorial reason for this shot and cut: " + editorial_reason)
     parts.extend(_camera_prompt_lines(camera, camera_suppressed))
-    visual = str(shot.get("visual") or "").strip()
+    # 画面主源改为 imagePrompt（影策起幅构图栏）；visual 是遗留兼容位，只在没有 imagePrompt 时用。
+    visual = (str(shot.get("imagePrompt") or "").strip() or str(shot.get("visual") or "").strip())
     if visual:
         parts.append(visual)
     action = str(shot.get("action") or shot.get("action_description") or "").strip()

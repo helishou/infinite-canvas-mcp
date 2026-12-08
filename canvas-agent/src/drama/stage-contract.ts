@@ -1,11 +1,12 @@
-import { episodeHasScript } from "./production-contract.js";
+import { episodeHasScript, productionStageNames, type ProductionStageName } from "./production-contract.js";
 
 /**
  * 剧目级阶段合同：选题 → 大纲 → 剧本 → 资产 → 分镜 → 视频。
  *
  * 只做派生，不新增第二份真值：
  * - 预约前四段看剧目级字段（topic / outline / outlineDetail / 分集剧本）；
- * - 资产、分镜、视频看每个分集既有的 productionStage 游标（script/assets/spatial/shots/keyframes/clips）。
+ * - 资产、分镜、视频看每个分集既有的 productionStage 游标（script/assets/spatial/shots/keyframes/clips）；
+ *   游标缺失时用 deriveEpisodeProductionStage 按制作数据（镜/段/成片/关键帧/资产）派生，界面不再自己猜。
  *
  * 后端 /drama/:dramaId/stage 与 agent 的 drama_stage_status 共用这一份判定，
  * 界面步骤条也从这里取，避免"页面说完成、agent 说没写"。
@@ -44,9 +45,12 @@ export type DramaStageOutlineDetail = {
 /** 分集在制作侧的真实游标（来自 episode_productions.draft_json.settings.productionStage）。 */
 export type DramaStageEpisode = {
     episodeNumber: number;
+    episodeId?: string;
     fullPlot?: string | null;
     synopsis?: string | null;
     stage?: { current?: string; done?: readonly string[] } | null;
+    /** 阶段来源：游标优先，缺游标时为按证据派生；两者都没有为 null。 */
+    stageSource?: "cursor" | "derived" | null;
 };
 
 export type DramaStageInput = {
@@ -76,6 +80,39 @@ const outlineOk = (input: DramaStageInput) =>
 
 const doneStages = (episode: DramaStageEpisode) => new Set(Array.isArray(episode.stage?.done) ? episode.stage!.done! : []);
 const stageReached = (episode: DramaStageEpisode, key: string) => episode.stage?.current === key || doneStages(episode).has(key);
+
+/**
+ * 六段制作进度的证据计数（缺项一律 0/false，不编造进度）。
+ * 只有 Backend 能凑齐这些数：制作稿分区在 episode_productions，逐段成片在分集画布的 H3 段上。
+ */
+export type EpisodeProductionSignals = {
+    shots: number;
+    segments: number;
+    /** 画布上已有成片的段数；hasFinal（整集成片）不足以判定正在剪辑。 */
+    videoClips: number;
+    keyframes: number;
+    assets: number;
+    hasFinal: boolean;
+};
+
+/**
+ * 没有 productionStage 游标时按证据派生六段进度：current 取最靠后的有证据段，
+ * done 单调取 current 之前的全部段（到达某段即意味着它前面的段做过）。
+ * 完全无证据返回 null，由界面退回写作计划流。
+ */
+export function deriveEpisodeProductionStage(signals: Partial<EpisodeProductionSignals> | null | undefined): { current: ProductionStageName; done: ProductionStageName[] } | null {
+    const value = signals || {};
+    const shots = Number(value.shots) || 0, segments = Number(value.segments) || 0, videoClips = Number(value.videoClips) || 0;
+    const keyframes = Number(value.keyframes) || 0, assets = Number(value.assets) || 0;
+    if (!shots && !segments && !videoClips && !keyframes && !assets && !value.hasFinal) return null;
+    const current: ProductionStageName = videoClips > 0 ? "clips"
+        : keyframes > 0 ? "keyframes"
+        : (segments > 0 || shots > 0) ? "shots"
+        : assets > 0 ? "assets"
+        // 只剩一份遗留成片资源、没有任何镜/段/关键帧/资产证据：按成片阶段收尾。
+        : "clips";
+    return { current, done: productionStageNames.slice(0, productionStageNames.indexOf(current)) };
+}
 
 /** 六段状态，全部由数据派生。 */
 export function dramaStageStates(input: DramaStageInput): DramaStageState[] {

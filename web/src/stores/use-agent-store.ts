@@ -9,7 +9,7 @@ import type { CanvasAgentOp, CanvasAgentSnapshot } from "@/lib/canvas/canvas-age
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { productionObjectForPresentation, type ProductionObject } from "@/lib/production-object";
 import type { AgentPromptQueueItem } from "@/lib/agent/agent-prompt-queue";
-import { rememberedModelForEngine } from "@/lib/agent/agent-engine-memory";
+import { rememberedModelForEngine, modelEngine } from "@/lib/agent/agent-engine-memory";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 
 export type AgentChatRole = "user" | "assistant" | "system" | "tool" | "error";
@@ -23,7 +23,7 @@ export type AgentPendingToolCall = { requestId: string; name: string; input?: { 
 export type AgentPermissionMode = "request" | "automatic" | "full";
 export type AgentReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type AgentModel = {
-    runtime?: "llm" | "codex" | "hermes";
+    runtime?: "llm" | "codex" | "hermes" | "loop";
     id: string;
     model: string;
     displayName: string;
@@ -109,8 +109,8 @@ type AgentStore = {
     model: string;
     reasoningEffort: AgentReasoningEffort | "";
     /** 导演运行时渠道（设置页只管这个）；模型由对话面板决定并记在 modelByEngine。 */
-    agentEngine: "hermes" | "codex" | "";
-    modelByEngine: Partial<Record<"hermes" | "codex", string>>;
+    agentEngine: "hermes" | "codex" | "loop" | "";
+    modelByEngine: Partial<Record<"hermes" | "codex" | "loop", string>>;
     activity: string;
     conversation: AgentConversationState;
     bootstrapStatus: AgentBootstrapStatus | null;
@@ -146,7 +146,7 @@ function debouncedSaveAgentSettings(patch: Partial<AgentStore>) {
     if (patch.permissionMode !== undefined) settingsPatch.agentPermissionMode = patch.permissionMode;
     if (patch.model !== undefined) settingsPatch.agentModel = patch.model;
     if (patch.reasoningEffort !== undefined) settingsPatch.agentReasoningEffort = patch.reasoningEffort;
-    if (patch.agentEngine === "hermes" || patch.agentEngine === "codex") settingsPatch.agentEngine = patch.agentEngine;
+    if (patch.agentEngine === "hermes" || patch.agentEngine === "codex" || patch.agentEngine === "loop") settingsPatch.agentEngine = patch.agentEngine;
     if (patch.modelByEngine !== undefined) settingsPatch.agentModelByEngine = patch.modelByEngine;
     if (Object.keys(settingsPatch).length === 0) return;
     if (saveSettingsTimer) clearTimeout(saveSettingsTimer);
@@ -345,16 +345,26 @@ async function hydrateAgentSettings() {
     const patch: Partial<AgentStore> = {};
     if (settings.agentPanelWidth) patch.width = settings.agentPanelWidth;
     if (settings.agentPermissionMode) patch.permissionMode = settings.agentPermissionMode as AgentPermissionMode;
-    if (settings.agentEngine === "hermes" || settings.agentEngine === "codex") patch.agentEngine = settings.agentEngine;
+    if (settings.agentEngine === "hermes" || settings.agentEngine === "codex" || settings.agentEngine === "loop") patch.agentEngine = settings.agentEngine;
     if (settings.agentModelByEngine) patch.modelByEngine = settings.agentModelByEngine;
     if (modelSelectionRevision === agentModelSelectionRevision) {
-        const engine = settings.agentEngine === "hermes" || settings.agentEngine === "codex" ? settings.agentEngine : "";
+        const engine = settings.agentEngine === "hermes" || settings.agentEngine === "codex" || settings.agentEngine === "loop" ? settings.agentEngine : "";
         const models = useAgentStore.getState().models;
-        const engineModel = engine && models.length
-            ? rememberedModelForEngine(models, engine, settings.agentModelByEngine, settings.agentModel)
-            : "";
-        const target = engineModel || settings.agentModel;
-        if (target) patch.model = target;
+        if (engine && models.length) {
+            // 回退模型必须属于目标引擎：否则（如 loop 引擎没有记住模型时回退到 hermes 模型）
+            // 会造成 engine=loop 但 model=hermes 的错配——对话仍走旧引擎、甚至卡住初始化。
+            const inEngine = models.filter((item) => modelEngine(item) === engine);
+            const remembered = settings.agentModelByEngine?.[engine];
+            const currentBelongs = modelEngine(models.find((item) => item.model === settings.agentModel)) === engine;
+            const target = (remembered && inEngine.some((item) => item.model === remembered) && remembered)
+                || (currentBelongs ? settings.agentModel : "")
+                || inEngine[0]?.model
+                || "";
+            if (target) patch.model = target;
+        } else {
+            const target = rememberedModelForEngine(models, engine, settings.agentModelByEngine, settings.agentModel) || settings.agentModel;
+            if (target) patch.model = target;
+        }
     }
     if (settings.agentReasoningEffort && modelSelectionRevision === agentModelSelectionRevision) patch.reasoningEffort = settings.agentReasoningEffort as AgentReasoningEffort;
     if (Object.keys(patch).length > 0) useAgentStore.setState(patch);

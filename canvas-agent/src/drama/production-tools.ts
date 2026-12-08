@@ -29,6 +29,13 @@ const workbenchRead = z.object({ ...owner, ...readSnapshot, targetId: z.string()
     view: z.enum(["subject_workbench", "shot_workbench", "clip_workbench"]), includeContext: z.boolean().default(false), includeRuntime: z.boolean().default(false), chunkBytes: z.number().int().min(1).max(65536).default(32768), cursor: z.string().optional() }).strict();
 const write = { operationId: z.string().min(1), expectedRevision: z.number().int().nonnegative() };
 const edit = productionEditSchema.extend(owner).strict();
+/** shotInputs 定点补丁工具：只改镜头输入字段，走 production_edit 的 patch_shot_inputs 操作。 */
+const patchShotInputs = z.object({
+    ...owner,
+    operationId: z.string().min(1),
+    expectedRevision: z.number().int().min(0).optional().describe("可省略；省略时不做基线比较"),
+    patch: z.record(z.record(z.unknown())).describe("shotId → 要修改/删除的输入字段。值 null 删除该字段。常用于 sceneAssetId、keyframePolicy、keyframeAssetId。"),
+}).strict();
 /** 场景级写镜：beats 沿用改编草案结构，不接受调用方手拼 ops。 */
 const storyboardScene = z.object({
     sceneKey: z.string().optional(),
@@ -106,6 +113,7 @@ export const productionToolSchemas = {
     production_get_version_artifact: versionArtifactRead,
     production_preview_impact: identity.extend({ stage }),
     production_edit: edit,
+    production_patch_shot_inputs: patchShotInputs,
     production_write_storyboard: storyboardWrite,
     production_publish: identity.extend({ ...write, stage }),
     production_restore: version.extend(write),
@@ -135,7 +143,8 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
     production_get_version_artifact_index: "分页读取指定历史版本的轻量产物目录，不含提示词和引用。",
     production_get_version_artifact: "按 targetId 分块读取历史正式编译提示词及引用绑定；Picture 编号对应该产物引用列表。Clip 应用时若画布参考顺序不同，Backend 按绑定身份同步重编号。使用 cursor 读完并核对 sha256。",
     production_preview_impact: "按 kind/id/stage 预览发布影响，不提交媒体。",
-    production_edit: "以 operationId/expectedRevision 原子编辑 Subject Prompt Assembly v2 + continuity ledger v2 制作稿。expectedRevision 是基线游标，旧于当前 revision 时 patch 仍按事务顺序应用到 Backend 读取的最新稿；不同字段自动保留，同字段后提交的写入生效。revision 增长本身不要求重读全部分区。set_director_production 将 source 作为整体原子字段，只有基于当前稿重建的完整 source 才可用于替换，不能提交旧快照覆盖后来编辑。patch_director_source 的 patch 字段按 entity 校验，可读取 production_get_contract.patchFields 查看 allowlist；Shot 的 camera/performance 对象按嵌套字段合并，数组、null 和标量按提交值替换。写入的新模型指令文本会检查注册的 Shot/Segment/连续性内部 ID，命中时返回 INTERNAL_ID_IN_PROMPT 并拒绝本次编辑；对白和带引号的可见文字沿用编译校验的豁免规则。Shot、局部帧事件、Subject 图片绑定、关键帧、对白与 Clip 分区均写入唯一当前格式；Clip 音频引用使用 audio_bindings。replace_director_clip_storyboard 默认要求完整 segment/shots/shotInputs；只改当前 Clip 已有镜头的部分字段时传 patch: true，此时只需给出被改镜头（按 id 合并，未提及的镜头与输入沿用当前值），新增镜头用 edit_director_shot：传 shotId 表示插入到现有 Clip；省略 shotId 表示新建 Clip——单镜给 shot，整张镜表给 shots[]，段落时长按合计校验；传 anchorShotId 落在该 Shot 之后，省略则追加到末尾。segment.id 可省略并由 Backend 生成，执行模式继承锚点或末尾 Clip，segment.mode 可显式覆盖。若新 Clip 插入到多镜头 Clip 中间，Backend 会原子拆分原 Clip 并检查连续性、对白和 4–15 秒时长。要在一次编辑中新增镜头后再自定义多个 Clip 分组，可把 edit_director_shot 和 repartition_director_clips 按顺序放进同一 ops。repartition_director_clips 中仅当 shot_ids 完全相同时沿用 Clip ID；范围变化时 Backend 自动生成新 ID，无需调用方手工换号。人工 Prompt 仅在编译器 SourceMap 可唯一定位时用 reverse_sync_director_prompt 回写，否则保留画布文本并返回诊断。选择正式历史媒体时可传精确 generationLogId 或 canvas_task_status 返回的 taskId。一次编辑可登记多个明确 Clip 目标的后台局部编译同步，不提交媒体或发布；新合同返修优先在同批 ops 使用 request_director_shot_refresh({shotIds})，Backend 在源稿事务中按稳定 Shot ID 解析当前 Segment 映射，并校验目标唯一；若本次同时重分组，会按提交后的映射处理而不依赖旧 Segment ID。旧稿/旧调用仍可使用 request_director_clip_refresh({segmentId})。回执汇总目标状态并提供 production_get_compilation 单次查询入口。阻塞/冲突目标会在 syncIssues 中返回 targetId 与首条诊断。响应丢失恢复原 operationId 回执。删除类 op 的三条硬约束（后端会 400，调用方必须先满足）：delete_shot 不能删掉某条 Clip 的最后一个镜头，要整条删除用 delete_director_clip；delete_director_clip 的 expectedCanvasRevision 必须是提交前紧邻读取的画布版本，且一次 ops 只删一条（同一批删第二条会 CLIP_DELETE_CANVAS_STALE）；对已有场次调用 replace_director_scene_storyboard 时必须保留原 Clip ID 集合，要改分段先整条删除该场 Clip 再整场写，或用 repartition_director_clips。",
+    production_edit: "以 operationId/expectedRevision 原子编辑 Subject Prompt Assembly v2 + continuity ledger v2 制作稿。expectedRevision 可省略（省略即不做基线比较，局部返修打包无需先读制作稿 revision）；它是基线游标，旧于当前 revision 时 patch 仍按事务顺序应用到 Backend 读取的最新稿；不同字段自动保留，同字段后提交的写入生效。revision 增长本身不要求重读全部分区。set_director_production 将 source 作为整体原子字段，只有基于当前稿重建的完整 source 才可用于替换，不能提交旧快照覆盖后来编辑。patch_director_source 的 patch 字段按 entity 校验，可读取 production_get_contract.patchFields 查看 allowlist；Shot 的 camera/performance 对象按嵌套字段合并，数组、null 和标量按提交值替换。写入的新模型指令文本会检查注册的 Shot/Segment/连续性内部 ID，命中时返回 INTERNAL_ID_IN_PROMPT 并拒绝本次编辑；对白和带引号的可见文字沿用编译校验的豁免规则。Shot、局部帧事件、Subject 图片绑定、关键帧、对白与 Clip 分区均写入唯一当前格式；Clip 音频引用使用 audio_bindings。replace_director_clip_storyboard 默认要求完整 segment/shots/shotInputs；只改当前 Clip 已有镜头的部分字段时传 patch: true，此时只需给出被改镜头（按 id 合并，未提及的镜头与输入沿用当前值），新增镜头用 edit_director_shot：传 shotId 表示插入到现有 Clip；省略 shotId 表示新建 Clip——单镜给 shot，整张镜表给 shots[]，段落时长按合计校验；传 anchorShotId 落在该 Shot 之后，省略则追加到末尾。segment.id 可省略并由 Backend 生成，执行模式继承锚点或末尾 Clip，segment.mode 可显式覆盖。若新 Clip 插入到多镜头 Clip 中间，Backend 会原子拆分原 Clip 并检查连续性、对白和 4–15 秒时长。要在一次编辑中新增镜头后再自定义多个 Clip 分组，可把 edit_director_shot 和 repartition_director_clips 按顺序放进同一 ops。repartition_director_clips 中仅当 shot_ids 完全相同时沿用 Clip ID；范围变化时 Backend 自动生成新 ID，无需调用方手工换号。人工 Prompt 仅在编译器 SourceMap 可唯一定位时用 reverse_sync_director_prompt 回写，否则保留画布文本并返回诊断。set_director_clip_prompt 可只传 shotId（服务端按当前分组解析所在 Clip 的节点与段），canvasRevision 可省略；改镜+改词一次 production_edit 打包完成。选择正式历史媒体时可传精确 generationLogId 或 canvas_task_status 返回的 taskId。一次编辑可登记多个明确 Clip 目标的后台局部编译同步，不提交媒体或发布；新合同返修优先在同批 ops 使用 request_director_shot_refresh({shotIds})，Backend 在源稿事务中按稳定 Shot ID 解析当前 Segment 映射，并校验目标唯一；若本次同时重分组，会按提交后的映射处理而不依赖旧 Segment ID。旧稿/旧调用仍可使用 request_director_clip_refresh({segmentId})。回执汇总目标状态并提供 production_get_compilation 单次查询入口。阻塞/冲突目标会在 syncIssues 中返回 targetId 与首条诊断。响应丢失恢复原 operationId 回执。删除类 op 的三条硬约束（后端会 400，调用方必须先满足）：delete_shot 不能删掉某条 Clip 的最后一个镜头，要整条删除用 delete_director_clip；delete_director_clip 的 expectedCanvasRevision 必须是提交前紧邻读取的画布版本，且一次 ops 只删一条（同一批删第二条会 CLIP_DELETE_CANVAS_STALE）；对已有场次调用 replace_director_scene_storyboard 时必须保留原 Clip ID 集合，要改分段先整条删除该场 Clip 再整场写，或用 repartition_director_clips。",
+    production_patch_shot_inputs: "镜头输入定点补丁：只改指定镜头的 shotInputs 字段（sceneAssetId、keyframePolicy、keyframeAssetId 等），不触碰 source、不触发 Clip 分镜校验、不重算 sourceHash。值为 null 删除该字段。用于场景重映射等只需调整输入、无需走 replace_director_clip_storyboard 全量校验的场景。底层是 production_edit 的 patch_shot_inputs 操作，可与其他 op 合并提交。",
     production_write_storyboard: "按场景一次性写入分镜（改编草案 beats 直接开写，不必手拼 ops）。入参 chapterId + scene{environmentId, sceneName?, sourceSceneId?, beats[]} + operationId/expectedRevision；beats 沿用改编草案字段：title/action/shotSize/camera/imagePrompt/videoPrompt/seconds/dialogue/speaker/sourceQuote/characterIds/propIds。内部复用制作台改编的同一套装箱与诊断（shotSize 定景别、单镜钳 15s、可拍性诊断），整场以 replace_director_scene_storyboard 一次原子替换，因此不会触发“不能单独删 Clip 最后一个镜头”。dryRun=true 只回 preview（镜头数、Clip 数、总秒、景别分布、诊断）不写库；真写返回写入回执。新增/重排后需要编译器跟进时，另在同批用 production_edit 的 request_director_shot_refresh，或用 production_compile 按范围编译。",
     production_publish: "按 kind/id 发布指定制作阶段；保留 operationId、expectedRevision，返回短回执。",
     production_restore: "按 kind/id 恢复历史版本为草稿；保留 operationId 和 expectedRevision，不修改历史快照。",
@@ -173,6 +182,14 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
         case "production_get_version_artifact": return get(`${base}/versions/${input.version}${productionReadQuery({ ...input, view: "artifacts", targetIds: [input.targetId] })}`);
         case "production_preview_impact": return get(`${base}/impact?stage=${input.stage}`);
         case "production_edit": return post(base + "/ops", input);
+        case "production_patch_shot_inputs": {
+            const { kind: _kind, id: _id, operationId, expectedRevision, patch } = input as { kind: string; id: string; operationId: string; expectedRevision?: number; patch: Record<string, Record<string, unknown>> };
+            return post(base + "/ops", {
+                operationId,
+                ...(expectedRevision === undefined ? {} : { expectedRevision }),
+                ops: [{ type: "patch_shot_inputs", patch }],
+            });
+        }
         case "production_write_storyboard": {
             if (input.dryRun) throw new Error("STORYBOARD_WRITE_DRYRUN_LOCAL: dryRun 由调用层直接返回 preview，不发起写入");
             const planned = planStoryboardWrite(input as StoryboardWriteInput);
@@ -364,7 +381,7 @@ export async function executeProductionTool(api: { get(path: string): Promise<un
     }
     // 写工具一律只回操作投影（契约要求）：写镜与准备目标都走同一类写端点，返回结构含完整 production，
     // 此前漏登记导致把后端完整响应（写镜实测一次 239,651 字符）原样交给模型。
-    const projected = ["production_edit", "production_publish", "production_restore", "production_sync_clips", "production_write_storyboard", "production_prepare_targets"].includes(name)
+    const projected = ["production_edit", "production_patch_shot_inputs", "production_publish", "production_restore", "production_sync_clips", "production_write_storyboard", "production_prepare_targets"].includes(name)
         ? productionWriteReceipt(result, { tool: name, input: raw as Record<string, any> }) : result;
     if (name === "production_start_run" || (["production_get_batch", "production_get_run"].includes(name) && (raw as Record<string, any>)?.view !== "full")) return productionBatchSummary(projected);
     return projected;

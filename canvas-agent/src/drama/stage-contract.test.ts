@@ -4,6 +4,7 @@ import {
     dramaCurrentStage,
     dramaNextAction,
     dramaStageStates,
+    deriveEpisodeProductionStage,
     DRAMA_STAGE_SKILLS,
     stageForToolCall,
     renderDramaStageContext,
@@ -118,4 +119,23 @@ test("读类工具不算在干活", () => {
     for (const tool of ["drama_stage_status", "drama_get_planning", "drama_get_episode", "production_get"]) {
         assert.equal(stageForToolCall(tool, {}), null, tool);
     }
+});
+
+test("无游标时按制作数据派生六段：成片证据决定剪辑段，done 单调", () => {
+    const signals = { shots: 12, segments: 6, videoClips: 0, keyframes: 0, assets: 4, hasFinal: false };
+    assert.deepEqual(deriveEpisodeProductionStage(signals), { current: "shots", done: ["script", "assets", "spatial"] });
+    // 有真正的成片段才进剪辑段；只有遗留成片资源不算。
+    assert.deepEqual(deriveEpisodeProductionStage({ ...signals, videoClips: 6 }), { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] });
+    assert.deepEqual(deriveEpisodeProductionStage({ ...signals, videoClips: 0, keyframes: 3 }), { current: "keyframes", done: ["script", "assets", "spatial", "shots"] });
+    assert.deepEqual(deriveEpisodeProductionStage({ shots: 0, segments: 0, videoClips: 0, keyframes: 0, assets: 2, hasFinal: false }), { current: "assets", done: ["script"] });
+    // 只剩成片资源、没有任何镜/段/关键帧/资产证据：停在剪辑段。
+    assert.deepEqual(deriveEpisodeProductionStage({ shots: 0, segments: 0, videoClips: 0, keyframes: 0, assets: 0, hasFinal: true }), { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] });
+    assert.equal(deriveEpisodeProductionStage({ shots: 0, segments: 0, videoClips: 0, keyframes: 0, assets: 0, hasFinal: false }), null);
+    assert.equal(deriveEpisodeProductionStage(null), null);
+});
+
+test("派生阶段接进剧目六段：无游标的集不再被报成「还没进入资产/分镜」", () => {
+    const derived = deriveEpisodeProductionStage({ shots: 8, segments: 4, videoClips: 4, keyframes: 0, assets: 3, hasFinal: true })!;
+    const states = dramaStageStates({ ...full(), episodes: [{ episodeNumber: 1, fullPlot: "剧情", stage: derived }] });
+    assert.deepEqual(states.filter(state => state.done).map(state => state.key), ["topic", "outline", "script", "assets", "shots", "video"]);
 });

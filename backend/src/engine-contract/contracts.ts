@@ -133,7 +133,7 @@ export type GenerationLog = {
 };
 
 export type GenerationLogInput = Omit<GenerationLog, "id" | "createdAt" | "updatedAt">;
-export type GenerationLogFilter = { projectId?: string; projectIds?: string[]; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: GenerationLogStatus; from?: string; to?: string; limit?: number; offset?: number };
+export type GenerationLogFilter = { projectId?: string; projectIds?: string[]; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: GenerationLogStatus; from?: string; to?: string; limit?: number; offset?: number; /** summary=true 时跳过 references/inputCounts/params 三大列的解码（调用方会丢弃它们），列表轮询显著提速。 */ summary?: boolean };
 
 // ── 工作流契约 ────────────────────────────────────────────────────────────────
 

@@ -6,6 +6,22 @@ from pathlib import Path
 from fractions import Fraction
 import importlib.util
 
+# Standalone validator spawns (post-compile source contract check) run this overlay file
+# directly with cwd at the managed runtime package, while sys.path[0] is this overlay
+# directory. Runtime helper modules (audit_storyboard_quality etc.) must resolve from there.
+# 两处来源都要试：托管运行时包的 scripts/，以及本仓库 .agents/skills/acheng-director/scripts/。
+# 只认 cwd/scripts 会让从仓库根或 backend 目录发起的编译直接 ModuleNotFoundError。
+_script_dir = Path(__file__).resolve().parent
+_runtime_candidates = [
+    Path.cwd() / "scripts",
+    _script_dir,
+    _script_dir.parents[1] / ".agents/skills/acheng-director/scripts",
+]
+for _candidate in _runtime_candidates:
+    if (_candidate / "audit_storyboard_quality.py").is_file() and str(_candidate) not in sys.path:
+        sys.path.insert(0, str(_candidate))
+        break
+
 continuity_module = sys.modules.get("continuity_v2")
 if continuity_module is None:
     continuity_path = Path(__file__).with_name("continuity_v2.py")
@@ -468,7 +484,7 @@ def validate_prompt_source_maps(artifacts):
             if start < last_end:
                 fail("SourceMap output spans overlap.")
             last_end = end
-            if entry.get("sourceKind") not in ("shot", "utterance") or entry.get("field") not in ("visual", "action", "audio", "camera.editorial_reason", "text"):
+            if entry.get("sourceKind") not in ("shot", "utterance") or entry.get("field") not in ("visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "text"):
                 fail("SourceMap entry points to an unsupported source kind or field.")
     return issues
 

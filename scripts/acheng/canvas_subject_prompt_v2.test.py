@@ -740,5 +740,29 @@ class CameraMovementPromptTest(unittest.TestCase):
             self.assertEqual(_camera_movement_prompt_value("一镜到底：连续跟拍"), "一镜到底：连续跟拍")
 
 
+
+class ShotVisualSourceTest(unittest.TestCase):
+    """画面主源 = imagePrompt（影策起幅构图栏）；visual 只在没有 imagePrompt 时兜底。"""
+
+    def test_image_prompt_beats_legacy_visual(self):
+        shot = {"id": "S1", "start_frame": 0, "end_frame": 96,
+                "imagePrompt": "起幅：雨中官道，马车侧翻，车夫跪在货箱旁。",
+                "visual": "旧画面描述。",
+                "action": "车夫撑起上身，扑向货箱。",
+                "camera": {"framing": "MS"}}
+        prompt = _shot_prompt_v2({"fps_num": 24, "fps_den": 1, "subject_registry": []},
+                                 {"start_frame": 0, "subjects": []}, shot, 1, [])
+        self.assertIn("起幅：雨中官道，马车侧翻，车夫跪在货箱旁。", prompt)
+        self.assertNotIn("旧画面描述。", prompt)
+        self.assertIn("Action: 车夫撑起上身，扑向货箱。", prompt)
+
+    def test_legacy_visual_still_used_when_image_prompt_absent(self):
+        shot = {"id": "S1", "start_frame": 0, "end_frame": 96,
+                "visual": "旧画面描述。", "camera": {"framing": "MS"}}
+        prompt = _shot_prompt_v2({"fps_num": 24, "fps_den": 1, "subject_registry": []},
+                                 {"start_frame": 0, "subjects": []}, shot, 1, [])
+        self.assertIn("旧画面描述。", prompt)
+
+
 if __name__ == "__main__":
     unittest.main()

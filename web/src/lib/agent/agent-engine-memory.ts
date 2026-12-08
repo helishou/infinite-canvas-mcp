@@ -1,15 +1,16 @@
 import type { AgentModel } from "@/stores/use-agent-store";
 
-export type AgentEngine = "hermes" | "codex";
+export type AgentEngine = "hermes" | "codex" | "loop";
 
 /**
  * 模型的 runtime 归一到"渠道"。codex-cli 与原生 codex 都算 codex 渠道；
- * hermes 算 hermes 渠道；llm（旧目录行）或无 runtime 的返回空，不参与记忆。
+ * hermes 算 hermes 渠道；loop 算自托管循环渠道；llm（旧目录行）或无 runtime 的返回空，不参与记忆。
  */
 export function modelEngine(model: AgentModel | undefined): AgentEngine | "" {
     const runtime = model?.runtime;
     if (runtime === "hermes") return "hermes";
     if (runtime === "codex") return "codex";
+    if (runtime === "loop") return "loop";
     return "";
 }
 
@@ -45,6 +46,6 @@ export function rememberModelByEngine(
 /** 当前 thread 的 runtime 与新选渠道是否冲突（冲突需要新建对话）。 */
 export function engineMismatch(currentThreadId: string, wantedEngine: AgentEngine | ""): boolean {
     if (!wantedEngine || !currentThreadId) return false;
-    const current: AgentEngine = currentThreadId.startsWith("hermes-") ? "hermes" : "codex";
+    const current: AgentEngine = currentThreadId.startsWith("hermes-") ? "hermes" : currentThreadId.startsWith("loop-") ? "loop" : "codex";
     return current !== wantedEngine;
 }

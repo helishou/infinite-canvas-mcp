@@ -47,12 +47,36 @@ export function entityNodeImageUpdates(project: CanvasProject, nodeId: string, o
     if (type === "character") {
         const images = Array.isArray(metadata.characterImages) ? [...metadata.characterImages] : [];
         const requested = Number(metadata.characterGenerationTargetIndex ?? metadata.characterPrimaryIndex ?? 0);
-        const index = Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 0), Math.max(images.length - 1, 0)) : 0;
-        const prior = images[index];
-        if (images.length) images[index] = { ...(prior || {}), ...image, name: prior?.name || metadata.characterName || node.title || "" };
-        else images.push({ ...image, name: metadata.characterName || node.title || "" });
+        // 空槽位 = 「新增一套造型」：前端点「+」会先追加一个只有占位 id 的空槽并把生成目标指向它，
+        // 结果回来时若该槽还没有媒体，就原地填充而不是覆盖上一套造型。
+        const isEmptySlot = (slot: Record<string, any> | undefined) => !slot?.storageKey && !slot?.url;
+        const rawIndex = Number.isFinite(requested) ? Math.trunc(requested) : 0;
+        const atEnd = rawIndex >= images.length;
+        const index = atEnd ? images.length : Math.min(Math.max(rawIndex, 0), Math.max(images.length - 1, 0));
+        const prior = atEnd ? undefined : images[index];
+        const outfitName = String(metadata.characterPendingOutfitName || "").trim();
+        if (atEnd || isEmptySlot(prior)) {
+            images[index] = { ...(prior || {}), ...image,
+                name: prior?.name || outfitName || metadata.characterName || node.title || "",
+                ...(prior?.outfit ? { outfit: prior.outfit } : outfitName ? { outfit: outfitName } : {}) };
+        } else {
+            // 覆盖前把旧图推进该造型的 history，便于制作台按造型切回历史版本。
+            const history = Array.isArray(prior?.history) ? [...prior.history] : [];
+            if (prior && (prior.storageKey || prior.url) && prior.storageKey !== image.storageKey) {
+                history.push({
+                    storageKey: prior.storageKey, url: prior.url, mimeType: prior.mimeType,
+                    width: prior.width, height: prior.height, bytes: prior.bytes,
+                    outfit: prior.outfit, name: prior.name,
+                    replacedAt: new Date().toISOString(),
+                });
+            }
+            images[index] = { ...(prior || {}), ...image, name: prior?.name || metadata.characterName || node.title || "",
+                history };
+        }
         return [{ type: "update_node", id: nodeId, metadata: { characterImages: images,
-            ...(metadata.characterPrimaryIndex === undefined ? { characterPrimaryIndex: index } : {}) } } as CanvasOperation];
+            characterGenerationTargetIndex: index,
+            ...(metadata.characterPrimaryIndex === undefined ? { characterPrimaryIndex: index } : {}) },
+            ...(outfitName ? { metadataDelete: ["characterPendingOutfitName"] } : {}) } as CanvasOperation];
     }
     const field = type === "scene" ? "sceneImage" : "propImage";
     const nameField = type === "scene" ? "sceneName" : "propName";

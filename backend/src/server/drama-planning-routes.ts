@@ -3,7 +3,7 @@ import { z } from "zod";
 import { createHash, randomUUID } from "node:crypto";
 import { dramaBibleSchema, dramaOutlineDetailSchema, dramaProductionPlanSchema, dramaTopicSchema, episodeHasScript, modelEpisodeGroupSchema, type ModelEpisodeGroup } from "@basketikun/canvas-agent/drama/production-contract";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
-import { dramaNextAction, dramaStageStates, renderDramaStageContext, type DramaStageEpisode } from "@basketikun/canvas-agent/drama/stage-contract";
+import { deriveEpisodeProductionStage, dramaNextAction, dramaStageStates, renderDramaStageContext, type DramaStageEpisode } from "@basketikun/canvas-agent/drama/stage-contract";
 import { freshestStageActivity } from "../drama/stage-activity.js";
 import { learnedRulesCompact } from "../drama/learned-rules.js";
 import { EpisodeProductionService } from "../drama/production.js";
@@ -629,17 +629,27 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
 function stagePayload(db: BackendDatabase, folder: { id: string; name?: string | null; outline?: string | null; productionPlan?: unknown }) {
     const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
     const episodes = db.listDramaEpisodes(folder.id);
-    const stages = db.listEpisodeProductionStages(episodes.map((episode) => episode.id));
+    const episodeIds = episodes.map((episode) => episode.id);
+    const stages = db.listEpisodeProductionStages(episodeIds);
+    const signals = db.listEpisodeProductionSignals(episodeIds);
     const input = {
         topic: plan.topic,
         outline: String(folder.outline || ""),
         outlineDetail: plan.outlineDetail,
-        episodes: episodes.map((episode) => ({
-            episodeNumber: episode.episodeNumber,
-            fullPlot: episode.fullPlot,
-            synopsis: episode.synopsis,
-            stage: stages[episode.id] || null,
-        })) as DramaStageEpisode[],
+        episodes: episodes.map((episode) => {
+            const cursor = stages[episode.id] || null;
+            const derived = deriveEpisodeProductionStage(signals[episode.id]);
+            // 游标是权威；没有游标的历史集按制作数据派生，界面与 agent 读同一份判定。
+            const stage = cursor?.current ? cursor : derived;
+            return {
+                episodeNumber: episode.episodeNumber,
+                episodeId: episode.id,
+                fullPlot: episode.fullPlot,
+                synopsis: episode.synopsis,
+                stage,
+                stageSource: cursor?.current ? "cursor" as const : derived ? "derived" as const : null,
+            };
+        }) as DramaStageEpisode[],
     };
     const states = dramaStageStates(input);
     const next = dramaNextAction(states);
@@ -652,9 +662,11 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
         context: renderDramaStageContext({ dramaName: String(folder.name || ""), dramaId: folder.id, states }),
         activity: freshestStageActivity([folder.id, ...episodes.flatMap((episode) => [episode.id, String(episode.canvasId || "")])]),
         episodes: input.episodes.map((episode) => ({
+            episodeId: episode.episodeId || "",
             episodeNumber: episode.episodeNumber,
             stage: episode.stage?.current || null,
             done: episode.stage?.done || [],
+            stageSource: episode.stageSource || null,
         })),
     };
 }

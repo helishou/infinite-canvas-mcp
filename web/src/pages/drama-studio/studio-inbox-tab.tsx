@@ -78,7 +78,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
             });
         }
         // 1) 剧本与分镜已就绪（stage=shots）：有分镜、无视频提示词、未发布成片 → 去画布开始生成画面
-        const readyEps = episodes.filter((ep) => !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0);
+        // 归档集一律不提示：用户已认定这集做完，不再要求审阅（与状态派生、待处理过滤同一口径）。
+        const readyEps = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0);
         if (readyEps.length) {
             out.push({
                 key: "media_ready", kind: "review" as GroupKind, severity: "info",
@@ -88,7 +89,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
             });
         }
         // 2) 视频提示词待审阅：segments 已生成但还没发布成片 → 去审阅各段提示词与参考图
-        const reviewEps = episodes.filter((ep) => !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0);
+        const reviewEps = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0);
         if (reviewEps.length) {
             out.push({
                 key: "review", kind: "review", severity: "info",
@@ -109,8 +110,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
     const totalFailCount = failureGroups.reduce((n, g) => n + g.items.length, 0);
     const listedFailCount = failureGroups.reduce((n, g) => n + Math.min(g.items.length, 8), 0);
     // 对齐影策统计头「M 集待审阅」：仅计视频提示词待审阅（已就绪待开始生成的单列一类）
-    const reviewCount = episodes.filter((ep) => !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
-    const readyEpisodeCount = episodes.filter((ep) => !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
+    const reviewCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
+    const readyEpisodeCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
 
     // 首帧未定态自门控：首屏挂载或切剧目清空时 inbox/episodes 同时为 []，
     // 这正是「还没加载」而非「全部就绪」。父级未传 loading 时也靠这里兜底。
@@ -278,13 +279,14 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
             </div>
 
             <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto px-5 pt-4 pb-7" aria-busy={isRefreshing || undefined}>
-                {/* 对齐影策 .drama-inbox：auto-fill 两列自适应网格，铺满宽屏，gap16 */}
-                <div className="grid items-start gap-4" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 460px), 1fr))" }}>
+                {/* 瀑布流：卡片高度天然不一（有的带错误日志、有的只有一行），
+                    网格会把整行拉到最高项的高度，短卡片下方留大片空白。改用多列布局，各卡片按内容高度紧排。 */}
+                <div style={{ columnWidth: 460, columnGap: 16 }}>
                 {groups.map((g) => {
                     const action = actionFor(g);
                     const manualJobIds = g.items.filter((i) => i.retryExhausted && i.jobId).map((i) => i.jobId!);
                     return (
-                        <article key={g.key} data-studio-group={g.key} className={`rounded-xl border bg-card p-4 ${
+                        <article key={g.key} data-studio-group={g.key} className={`mb-4 break-inside-avoid rounded-xl border bg-card p-4 ${
                             g.severity === "error" ? "border-destructive/30"
                                 : g.severity === "warning" ? "border-amber-400/60 dark:border-amber-500/30"
                                     : "border-border"

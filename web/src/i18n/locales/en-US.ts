@@ -161,7 +161,7 @@ export default {
         denied: "Notifications are blocked. Allow them in this site's browser permissions; the tab title still shows pending confirmations.", notAllowed: "System notifications are not allowed yet. Pending confirmations remain in the tab title and director badge.", failed: "The system notification could not be sent. Click confirmation reminders to retry; the tab title still shows pending confirmations.",
     },
     planningSteps: {
-        label: "Drama steps", topic: "Topic", outline: "Outline", script: "Script", assets: "Assets", shots: "Storyboard", package: "Director pack",
+        label: "Drama steps", topic: "Topic", outline: "Outline", script: "Script", assets: "Assets", shots: "Storyboard", package: "Director pack", video: "Final cut",
         next: "Next: {{step}}", needEpisode: "Create an episode before entering episode production.",
     },
     newDrama: {
@@ -2158,7 +2158,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         savedContinue: "Settings saved. Continue with your previous request.",
         channels: {
             agentEngine: "Directing channel",
-            agentEngineHint: "Switch the runtime channel (Codex CLI or Hermes) and set its default model here. Each channel remembers its own model, which new conversations will use. The two runtimes cannot be swapped mid-conversation — switching channels starts a new conversation while keeping history.",
+            agentEngineHint: "Switch the runtime channel (Codex CLI, Hermes, or the self-hosted Agent Loop) and set its default model here. Each channel remembers its own model, which new conversations will use. Runtimes cannot be swapped mid-conversation — switching channels starts a new conversation while keeping history.",
             agentEnginePlaceholder: "Pick the channel for new conversations",
             agentDefaultModel: "Default model for this channel",
             agentDefaultModelPlaceholder: "Pick the default model for this channel",
@@ -2170,6 +2170,9 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
             agentEngineSaveFailed: "Could not save, please retry",
             agentEngineCodex: "Codex CLI (local Codex)",
             agentEngineHermes: "Hermes (local hermes acp)",
+            agentEngineLoop: "Agent Loop (self-hosted)",
+            agentEngineSwitched: "Switched to the new engine and started a new conversation",
+            agentEngineSwitchBusy: "Engine switched; the current conversation is busy — click New Conversation later to use it",
             description: "Manage cloud API providers, model capabilities, and request scripts. Configure local ComfyUI models and workflows from the Workflows entry in the top navigation.",
             add: "Add provider",
             unnamed: "Unnamed provider",

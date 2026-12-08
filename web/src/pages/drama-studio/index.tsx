@@ -72,6 +72,9 @@ import {
     retryFailedDramaPipeline, retryDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
 } from "@/services/backend-api";
 import { StudioDetailPanel, formatTruthOf, type DetailTab } from "./studio-detail-panel";
+import { studioFlowSignals } from "@/components/agent/agent-studio-flow";
+import { useStudioFlowStore } from "@/stores/use-studio-flow-store";
+import type { ProductionStageValue } from "@/pages/drama/production-progress";
 import { deriveReviewBanners, mediaHeld } from "./studio-review-banner";
 import type { DirectorWorkspace } from "@/pages/drama/director-panel";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
@@ -176,6 +179,8 @@ function formatEpisodeDurationMs(ms: number): string {
 }
 function episodeStatusText(ep: StudioEpisode): string {
     const truth = ep as StudioEpisode & EpisodeVideoTruth;
+    // 手动归档：人为终态，直接按已完成显示，不再被失败条或视频未齐改判。
+    if (ep.archived) return "已归档 · 视为已完成";
     // 只有当前未恢复的失败(ep.error=lastError)才算需要处理；累计历史失败(jobs.failed)
     // 已被后续成功覆盖时不该永久挂红条——与影策 episodeTone 的 latest-failure-recovered 语义一致。
     if (ep.error) return "需要处理";
@@ -254,6 +259,8 @@ const EPISODE_TONE_CELL: Record<EpisodeTone, string> = {
     failed: "bg-rose-500 text-white hover:bg-rose-500/90",
 };
 function episodeTone(ep: StudioEpisode, awaitingIds?: ReadonlySet<string>, failedIds?: ReadonlySet<string>): EpisodeTone {
+    // 手动归档按「完成」落格：用户已经认定这集做完，不再受失败/等待信号影响。
+    if (ep.archived) return "done";
     if (ep.status === "需要处理" || ep.error || failedIds?.has(ep.id)) return "failed";
     // 影策 dramaService.go:463 / drama_orchestrator.go:627：ready = 手动媒体模式未放行、
     // 卡在资产闸门的集。只凭「有镜头但还没视频」会把排队中的集也算成待生成，
@@ -493,11 +500,16 @@ function headStageLabel(ep: StudioEpisode, hint?: { reviewing?: boolean; renderi
  * 剧本=有正文；提示词=promptReady/segments；视频=videoReady/segments；成片=已完成且非过期。
  */
 function stageFills(ep: StudioEpisode): number[] {
+    // 手动归档 = 视为已完成：四格全绿，与状态文案一致。
+    // 否则会出现「前三格绿、中间一格只有 8% 的小暗段」这种断裂视觉（归档集视频往往没出齐）。
+    if (ep.archived) return [1, 1, 1, 1];
     const total = Math.max(ep.segmentCount, 0);
     const promptReady = Math.max(0, ep.promptReady ?? 0);
     const videoReady = Math.max(0, ep.videoReady ?? 0);
-    const ratio = (ready: number) => total > 0 ? Math.max(0.08, Math.min(1, ready / total)) : 0;
+    const ratio = (ready: number) => total > 0 && ready > 0 ? Math.max(0.08, Math.min(1, ready / total)) : 0;
     const script = ep.hasScript ? 1 : 0;
+    // 有段数但一段都没就绪时必须是 0：早先无条件 Math.max(0.08, …) 会把「提示词 0/15」画成一个小绿段，
+    // 与状态文案「提示词 0/15」自相矛盾（第 4 集实测）。
     const prompts = total > 0 ? ratio(promptReady) : script ? 0.08 : 0;
     const video = total > 0 ? ratio(videoReady) : 0;
     const render = ep.status === "已完成" ? 1 : 0;
@@ -650,7 +662,7 @@ function DramaStudioInner() {
         return out;
     }, [data.assets]);
     const {
-        episodes, rawEpisodes, assets, stage, production, batches, counts, queue,
+        episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
         jobCounts, inbox: hookInbox, productionState, clipMedia, clipFailureByTarget,
         sourceChapterTruth, bibleReady, firstSampleReady,
         loading, detailLoading, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
@@ -1071,6 +1083,10 @@ function DramaStudioInner() {
         let failedStreak = 0;
         while (Date.now() < deadline) {
             const status = await fetchDramaPipelineStatus(dramaId);
+            // 改编脚本作业是真 pipeline job；本循环独占等待时若不同步队列共用的 pipeline state，
+            // 队列/状态栏会一直读改编提交前的旧快照（0 运行中），看起来像「改编没进队列」。
+            // 用同一份 signature 去重，避免无变化也触发整页重渲染。
+            if (status?.ok) setPipeline(prev => pipelineStateSignature(prev) === pipelineStateSignature(status) ? prev : status);
             const job = (status?.jobs || []).find((j) => String(j.episodeId) === episodeId && String(j.stage) === "script");
             if (job && String(job.status) === "succeeded") { done = true; break; }
             // 后端失败会带退避自动 requeue，单次 failed 是重试中间态；连续多次仍 failed 才判终态。
@@ -1100,7 +1116,12 @@ function DramaStudioInner() {
                     try {
                         // 影策 ReleaseDramaMedia → requestDramaWork：暂停时显式产出先恢复。
                         await resumeIfPaused();
-                        await startDramaPipeline(dramaId, pipelineOpts);
+                        // 「全部开始」是用户亲手点名：把等待中的集（有分镜、未成片、未归档）显式传给后端，
+                        // plan 才会对这批老集放宽「已有分镜不再自动编排」的闸门，否则点了也推不动。
+                        const startTargets = episodes
+                            .filter((ep) => !ep.archived && Number(ep.publishedVersion || 0) === 0 && Number(ep.segmentCount || 0) > 0)
+                            .map((ep) => ep.id);
+                        await startDramaPipeline(dramaId, startTargets.length ? { ...pipelineOpts, episodes: startTargets } : pipelineOpts);
                         message.success(`已为 ${awaitingCount} 集启动生成（${pipelineModeLabel}）`);
                         setPipeline(await fetchDramaPipelineStatus(dramaId));
                     } catch (error) { message.error(`操作失败：${(error as Error).message}`); }
@@ -1236,6 +1257,15 @@ function DramaStudioInner() {
 
     const selectedId = query.get("episodeId");
     const current: StudioEpisode | undefined = episodes.find((ep) => ep.id === selectedId) || episodes[0];
+    // 导演面板「总流程」排后端剧目六段（选题/大纲/剧本/资产/分镜/成片）：完成度与下一步都由 /drama/:id/stage 给。
+    // 分集游标与信号只作为画布工作区单独开面板时的兜底，不在制作台里冒充剧目进度。
+    useEffect(() => {
+        if (!current?.id || !production) { useStudioFlowStore.getState().setFlow("", null, null, stageReport ?? null); return; }
+        const draft = (production as { draft?: Record<string, any> }).draft || {};
+        const signals = { ...studioFlowSignals(production as Record<string, any>), videoClips: clipMedia.filter((item) => String(item.storageKey || "")).length };
+        const backendStage = current.stageCurrent ? { current: current.stageCurrent, done: current.doneStages } : null;
+        useStudioFlowStore.getState().setFlow(String(current.id), signals, backendStage ?? ((draft.settings?.productionStage as ProductionStageValue | null) ?? null), stageReport ?? null);
+    }, [current?.id, current?.stageCurrent, current?.doneStages, production, clipMedia, stageReport]);
     const episodeById = useMemo(() => new Map(episodes.map((ep) => [ep.id, ep])), [episodes]);
     /**
      * 影策 script-view.tsx:118-122「改编过程」：只在**本集 script 作业**存在时可用，
@@ -2373,11 +2403,32 @@ function DramaStudioInner() {
 
     // 影策 detail.tsx:821：规划未完成时插入集禁用并给出原因（title）。
     const insertDisabled = !planningState.planDone;
+
+    /** 手动归档：走制作稿记录级开关 set_archived。归档后本集只读，并按「已完成」对待。 */
+    const handleToggleArchive = async (ep: StudioEpisode) => {
+        const next = !ep.archived;
+        setBusy(`archive:${ep.id}`);
+        try {
+            await editEpisodeProduction(ep.id as never, ep.productionRevision ?? 0, [
+                { type: "set_archived", archived: next } as never,
+            ]);
+            await refreshAll();
+            message.success(next
+                ? `第 ${ep.no} 集已归档，按已完成对待（只读，可随时取消归档）`
+                : `第 ${ep.no} 集已取消归档，恢复制作`);
+        } catch (error) {
+            message.error(`归档操作失败：${(error as Error).message}`);
+        } finally {
+            setBusy(null);
+        }
+    };
+
     const episodeMenu = (ep: StudioEpisode): MenuProps => ({
         items: [
             { key: "before", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在前面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "before") },
             { key: "after", label: <span title={insertDisabled ? PLAN_GATE_TIP_INSERT : undefined}>在后面插入一集</span>, disabled: insertDisabled, onClick: () => void handleInsertEpisode(ep.no, "after") },
             { type: "divider" },
+            { key: "archive", label: ep.archived ? "取消归档（恢复制作）" : "归档本集（视为已完成）", disabled: Boolean(busy), onClick: () => void handleToggleArchive(ep) },
             { key: "delete", label: "删除本集", danger: true, disabled: episodes.length <= 1, onClick: () => void handleRemoveEpisode(ep) },
         ],
     });

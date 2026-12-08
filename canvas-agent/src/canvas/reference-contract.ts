@@ -111,6 +111,24 @@ export function inferReferenceMediaType(value: { mediaType?: unknown; type?: unk
     return "image";
 }
 
+/**
+ * 参考槽位身份：只按「媒体身份」认图，不看绑定 id、不看是否来自角色组、不看角色。
+ *
+ * 同一张图可以有两条绑定来源：制作稿投影的独立绑定（id 形如 `binding-xxxxx`）与
+ * 角色组造型派生的绑定（id 形如 `outfit-binding-xxxxx`）。两者 id 天然不同，
+ * 只按 id 判重会让同一张图占两个 Picture 槽位（实测段卡 2 张、实际提交 4 张）。
+ *
+ * 按用户 2026-12-08 的决定：同图多角色也只算一个槽位，因此键里不含 subjectId/role。
+ */
+export function referenceSlotKey(value: {
+    mediaType?: unknown; type?: unknown; kind?: unknown;
+    storageKey?: unknown; url?: unknown; mimeType?: unknown; name?: unknown;
+}): string | undefined {
+    const media = String(value.storageKey || "").trim() || String(value.url || "").trim();
+    if (!media) return undefined;
+    return `${inferReferenceMediaType(value)}\u0000${media}`;
+}
+
 export function stableReferenceId(prefix: "asset" | "binding", value: string, index = 0) {
     let hash = 2166136261;
     for (const char of `${value}:${index}`) hash = Math.imul(hash ^ char.charCodeAt(0), 16777619);
@@ -219,11 +237,33 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
     const derivedIds = new Set(derived.map((binding) => binding.id));
     const used = new Set<string>();
     const ordered = bindings.flatMap((binding) => {
-        if (!binding.groupId) return derivedIds.has(binding.id) ? [] : [binding];
+        const mediaType = binding.mediaType || inferReferenceMediaType(binding);
+        if (!binding.groupId) {
+            if (derivedIds.has(binding.id)) return [];
+            // 制作稿投影来的独立绑定天然没有 groupId，而同一张图往往正挂在角色组的造型里
+            // （referenceBindings 与 h3CharacterGroups 是两条互不知情的写入通道）。
+            // 判重统一走 referenceSlotKey：只按媒体身份认，不看绑定 id。
+            const slot = referenceSlotKey(binding);
+            if (slot) {
+                const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot);
+                if (twin) {
+                    used.add(twin.id);
+                    // 身份归角色组，展示字段（label/Picture 编号、pictureBindingId）沿用制作稿给出的那份。
+                    const authored = binding as ReferenceBinding & { order?: number };
+                    return [{
+                        ...twin,
+                        ...(authored.label ? { label: authored.label } : {}),
+                        ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
+                        ...(authored.order !== undefined ? { order: authored.order } : {}),
+                    } as ReferenceBinding];
+                }
+            }
+            return [binding];
+        }
         // Legacy IDs may differ from today's derived IDs; the group/outfit identifies the slot.
         const current = derived.find((item) => item.groupId === binding.groupId
             && item.outfitId === binding.outfitId
-            && item.mediaType === (binding.mediaType || inferReferenceMediaType(binding)));
+            && item.mediaType === mediaType);
         if (!current || used.has(current.id)) return [];
         used.add(current.id);
         return [current];

@@ -103,5 +103,5 @@ export function collectReviewNotes(
 export function formatReviewFocus(notes: readonly FinalReviewNote[]): string {
     if (!notes.length) return "";
     const lines = notes.map((note) => `第 ${note.no} 镜：${note.text}`).join("\n");
-    return `【成片逐镜修改意见】共 ${notes.length} 条\n${lines}\n请逐条核对，能直接改的用 drama_* 工具写回制作稿；不要只回建议。`;
+    return `【成片逐镜修改意见】共 ${notes.length} 条\n${lines}\n请逐条核对，能直接改的用 drama_* 工具写回制作稿；不要只回建议。某镜写回成功后该镜意见会被系统自动核销，未处理的保留为待办，不要手工改写 finalReviewNotes。`;
 }

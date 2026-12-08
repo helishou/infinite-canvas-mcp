@@ -331,6 +331,7 @@ async function startBackendHttpServer() {
       res.status(500).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
     }
   });
+  markStartupStage("beforeHermes");
   const productionHermes = new HermesAgent(runtime.stores.settings, config.url, config.token);
   // 无状态文本调用（script/outline/topic/grouping/translation/prompts 的 structured，onThread 不落盘）
   // 走 HermesAgent 实例池：每个实例独占一个 Hermes ACP 子进程，真正并行。
@@ -643,6 +644,7 @@ async function startBackendHttpServer() {
     compilationBusy: productionCompilationBusy(),
     ...(devReload ? { reload: { activeTask: devActiveTaskRunning(), mutationsInFlight: devReload.mutationsInFlight } } : {}),
   }));
+  markStartupStage("hermesSetup");
   const episodeProductionRunner = new EpisodeProductionRunner(episodeProduction, runtime.stores, canvasGeneration);
   registerDramaProductionRoutes(app, episodeProduction, episodeProductionRunner, undefined, runtime.events, productionAgents,
     (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
@@ -659,6 +661,7 @@ async function startBackendHttpServer() {
   registerDramaStageRoutes(app, runtime.db);
   registerAssetSpecRoutes(app, runtime.db);
   // 全自动流水线：独立 store + 编排器，HTTP 自调用复用现成生成/编译/op 能力。
+  markStartupStage("productionRoutes");
   const pipelineStore = new PipelineStore();
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
@@ -684,6 +687,16 @@ async function startBackendHttpServer() {
     countActiveTasks: () => Number((runtime.db.db.prepare(
       "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued','running')"
     ).get() as { n?: number } | undefined)?.n || 0),
+    // 手动归档集：重试与待办统计一律跳过（归档 = 用户认定这集做完，不再被自动/手动拉起）。
+    resolveArchivedEpisodes: (dramaId: string) => {
+      const archived = new Set<string>();
+      try {
+        for (const [episodeId, summary] of Object.entries(runtime.db.listEpisodeProductionSummaries(dramaId))) {
+          if (summary.archived) archived.add(episodeId);
+        }
+      } catch { /* 摘要不可读时按无归档处理，不阻塞流水线 */ }
+      return archived;
+    },
   });
   registerDramaAssetRegenerateRoutes(app, runtime.db, runtime.stores, canvasGeneration, undefined,
     (dramaId: string) => dramaPipeline.requestDramaWork(dramaId),
@@ -695,6 +708,7 @@ async function startBackendHttpServer() {
         [`asset:${assetId}`], `regen-prepare-${episodeId}-${assetId}`);
     });
   // Hermes 创作驱动层：独立 ACP 实例 + 全局串行，分镜/拆集走多轮会话 + 真数据校验。
+  markStartupStage("pipelineSetup");
   const authoringHermes = new HermesAgent(runtime.stores.settings, config.url, config.token);
   const hermesAuthoring = new HermesAuthoring(runtime.stores, runtime.events, authoringHermes, config.url, config.token);
   registerHermesAuthoringRoutes(app, hermesAuthoring);
@@ -743,6 +757,7 @@ async function startBackendHttpServer() {
       basePath: "/agent",
     },
   );
+  markStartupStage("agentPrep");
   const agent = createAgentRuntime({
     backendUrl: config.url,
     backendToken: config.token,
@@ -752,6 +767,7 @@ async function startBackendHttpServer() {
   app.use("/agent", agent.app);
   const canvasRealtime = new CanvasRealtimeHub(config, db, events);
   setSelectionRealtime(canvasRealtime);
+  markStartupStage("agentRuntime");
   const mcpHttp = registerBackendMcpHttpRoutes(
     app,
     config,
@@ -911,6 +927,22 @@ async function startBackendHttpServer() {
   void canvasProductionRunner.resumePending().catch((error) =>
     logger.warn("resume-pending-failed", { runner: "canvas", ...describeError(error) }),
   );
+  // 孤儿生成日志核对：任务恢复循环只救任务，日志侧的孤儿（建了日志没建成任务/任务已终态）
+  // 会把队列统计永久顶成「运行中 1」。启动清一次，之后每 10 分钟再核对一次。
+  // 启动清理放到事件循环空闲后：真实运行库里这张表有上万行，同步 UPDATE 会直接
+  // 推迟 Backend ready；孤儿日志只影响队列计数，晚几百毫秒清理不影响正确性。
+  setTimeout(() => {
+    try {
+      const closed = db.reconcileStaleGenerationLogs();
+      if (closed) logger.info("reconcile-orphan-logs", { closed });
+    } catch (error) {
+      logger.warn("reconcile-orphan-logs failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  }, 0).unref();
+  setInterval(() => {
+    const closed = db.reconcileStaleGenerationLogs();
+    if (closed) logger.info("reconcile-orphan-logs", { closed });
+  }, 10 * 60 * 1000).unref();
   markStartupStage("recoveryDispatch");
   registerCanvasCollaborationRoutes(app, db, canvasRealtime);
   registerBackendErrorHandler(app);

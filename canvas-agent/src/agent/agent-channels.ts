@@ -3,15 +3,16 @@ import type { JsonRecord } from "../utils/value.js";
 /**
  * 导演（Agent 对话）可用的渠道。
  *
- * 只有两种运行方式，都是"原生引擎 + 自有事件流"：
- *   - `codex-cli`：本机 Codex app-server（原生 Codex 线程）
- *   - `hermes`   ：`hermes acp`（ACP over stdio，模型 id 形如 `provider/model`）
+ * 三种运行方式：
+ *   - `codex-cli` ：本机 Codex app-server（原生 Codex 线程）
+ *   - `hermes`    ：`hermes acp`（ACP over stdio，模型 id 形如 `provider/model`）
+ *   - `agent-loop`：canvas-agent 进程内的自托管 OpenAI 兼容 tool-calling 循环
+ *     （LoopAgent；与原生引擎 A/B 对比，工具面走 Backend /mcp）
  *
- * 这里不再接受任意 OpenAI/Gemini 兼容端点作为导演模型：那套自建工具循环口径与原生引擎
- * 不一致（工具清单、审批、历史都各一套），已从导演链路移除。图像/视频生成、文案翻译等
- * 仍走 Backend 侧的渠道配置，与这里无关。
+ * agent-loop 只认 OpenAI 兼容 chat/completions 口径，不为它保留其他协议分支。
+ * 图像/视频生成、文案翻译等仍走 Backend 侧的渠道配置，与这里无关。
  */
-export type AgentChannelKind = "codex-cli" | "hermes";
+export type AgentChannelKind = "codex-cli" | "hermes" | "agent-loop";
 
 export type AgentChannelModel = {
     /** 渠道限定 id：`<channelId>::<modelName>`，与网页选择器一致。 */
@@ -31,7 +32,7 @@ export function configuredAgentChannels(config: unknown): AgentChannelModel[] {
     const root = record(config);
     return rows(root.channels).flatMap((channel) => {
         const kind = String(channel.kind || "");
-        if (kind !== "codex-cli" && kind !== "hermes") return [];
+        if (kind !== "codex-cli" && kind !== "hermes" && kind !== "agent-loop") return [];
         const channelId = String(channel.id || "");
         if (!channelId) return [];
         return rows(channel.models)

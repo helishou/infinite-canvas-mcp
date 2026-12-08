@@ -10,6 +10,7 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { buildCharacterGroupFromExistingNode } from "@basketikun/canvas-agent/plugins/minimax-h3/character-groups";
 import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character-image-selection";
+import { referenceSlotKey } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { assertReferenceCompilation, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
@@ -345,13 +346,17 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                 return [groupId, nextGroup];
             }));
             if (!changed) continue;
-            const nextSegment: Record<string, any> = { ...segment, referenceBindings, h3CharacterGroups };
+            // 写入前按参考槽位归并：同一张图（referenceSlotKey 相同）只留一条，避免
+            // 「独立绑定 + 角色组造型行」各存一份，提交时占两个 Picture 槽位。
+            const deduped = dedupeReferenceSlotRows(referenceBindings as Array<Record<string, any>>);
+            if (deduped.length !== referenceBindings.length) changed = true;
+            const nextSegment: Record<string, any> = { ...segment, referenceBindings: deduped, h3CharacterGroups };
             const inputChanged = clipInputHash(nextSegment) !== priorHash;
             const projection = object(segment.productionClipProjection);
             const fieldHashes = { ...object(projection.fieldHashes),
-                referenceBindings: clipFieldHash(referenceBindings), h3CharacterGroups: clipFieldHash(h3CharacterGroups) };
+                referenceBindings: clipFieldHash(deduped), h3CharacterGroups: clipFieldHash(h3CharacterGroups) };
             nextSegment.productionClipProjection = { ...projection,
-                nextValues: { ...object(projection.nextValues), referenceBindings, h3CharacterGroups }, fieldHashes,
+                nextValues: { ...object(projection.nextValues), referenceBindings: deduped, h3CharacterGroups }, fieldHashes,
                 inputHash: clipInputHash(nextSegment) };
             if (segment.resultStorageKey && inputChanged) nextSegment.inputOutdated = true;
             operations.push({ type: "update_h3_segment", nodeId: String(node.id), segmentId: String(segment.id), patch: nextSegment });
@@ -359,6 +364,31 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
     }
     return operations;
 }
+/**
+ * 按参考槽位归并绑定：`referenceSlotKey` 相同即同一张图，只留第一条（角色组身份优先，
+ * 因为它带 groupId/outfitId，换装与音色要靠它）。
+ * 保留者若缺展示字段（label/pictureBindingId/order），用被丢弃的那条补齐。
+ */
+function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record<string, any>> {
+    const kept = new Map<string, Record<string, any>>();
+    const passthrough: Record<string, any>[] = [];
+    for (const row of rows) {
+        const slot = referenceSlotKey(row);
+        if (!slot) { passthrough.push(row); continue; }
+        const prior = kept.get(slot);
+        if (!prior) { kept.set(slot, row); continue; }
+        // 角色组派生行优先；若新来的才带组身份，则用它替换并回填展示字段。
+        const preferNew = !prior.groupId && Boolean(row.groupId);
+        const winner = preferNew ? { ...row } : prior;
+        const loser = preferNew ? prior : row;
+        if (!winner.label && loser.label) winner.label = loser.label;
+        if (!winner.pictureBindingId && loser.pictureBindingId) winner.pictureBindingId = loser.pictureBindingId;
+        if (winner.order === undefined && loser.order !== undefined) winner.order = loser.order;
+        kept.set(slot, winner);
+    }
+    return [...passthrough, ...kept.values()];
+}
+
 function hasMissingPromptReferenceBindings(segment: Record<string, any>) {
     const bindings = Array.isArray(segment.referenceBindings) ? segment.referenceBindings.filter((binding: any) => binding?.enabled !== false) : [];
     const maximum: Record<string, number> = { Picture: 0, Video: 0, Audio: 0 };

@@ -9,10 +9,10 @@ export type EngineSetting = { url?: string; token?: string };
 export type FrontendSettings = {
     /** Individual keys let concurrent windows pin different projects without replacing a shared list. */
     [key: `homePinnedProject:${string}`]: boolean | undefined;
-    /** 导演运行时渠道：hermes(acp) 或 codex(原生)。设置页只管切这个，模型由对话面板决定。 */
-    agentEngine?: "hermes" | "codex";
+    /** 导演运行时渠道：hermes(acp)、codex(原生) 或 loop(自托管 OpenAI 兼容循环)。设置页只管切这个，模型由对话面板决定。 */
+    agentEngine?: "hermes" | "codex" | "loop";
     /** 每个渠道上次选用的模型，作为该渠道新对话的初始模型。 */
-    agentModelByEngine?: Partial<Record<"hermes" | "codex", string>>;
+    agentModelByEngine?: Partial<Record<"hermes" | "codex" | "loop", string>>;
     agentModel?: string;
     agentReasoningEffort?: string;
     agentPermissionMode?: string;

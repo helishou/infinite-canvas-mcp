@@ -9,7 +9,7 @@ import i18n from "@/i18n";
 import { readAgentUrlBootstrap } from "@/lib/agent/agent-url-bootstrap";
 import { ACHENG_DIRECTOR_SKILL_NAME, findProjectAchengDirectorSkill, creativeLaunchPrompt } from "@/lib/agent/creative-launch";
 import { selectAvailableAgentModel } from "@/lib/agent/agent-model-selection";
-import { engineMismatch, modelEngine, rememberModelByEngine, rememberedModelForEngine } from "@/lib/agent/agent-engine-memory";
+import { engineMismatch, modelEngine, rememberModelByEngine, rememberedModelForEngine, type AgentEngine } from "@/lib/agent/agent-engine-memory";
 import { subscribeUseMarketSkill } from "@/lib/market-skill-bus";
 import { enqueueAgentPrompt } from "@/lib/agent/agent-prompt-queue";
 import { canvasThemes } from "@/lib/canvas-theme";
@@ -115,9 +115,9 @@ function agentErrorState(error: unknown) {
     return error instanceof AgentApiError ? (error.response as { state?: AgentConversationState }).state : undefined;
 }
 
-/** 线程 id 前缀就是这个对话的运行方式：`hermes-` 走 ACP，其余都是原生 Codex。 */
+/** 线程 id 前缀就是这个对话的运行方式：`hermes-` 走 ACP，`loop-` 走自托管循环，其余是原生 Codex。 */
 function threadRuntime(threadId: string) {
-    return threadId.startsWith("hermes-") ? "hermes" : "codex";
+    return threadId.startsWith("hermes-") ? "hermes" : threadId.startsWith("loop-") ? "loop" : "codex";
 }
 
 function modelNeedsNewConversation(model: AgentModel | undefined, threadId: string) {
@@ -375,7 +375,8 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         try {
             // 历史来源只由设置里的导演渠道决定：未选 Codex 时一律读 Hermes，
             // 不从会话 id 推断，避免遗留会话把请求带进 Codex 分支并拉起本机 Codex。
-            const source = useAgentStore.getState().agentEngine === "codex" ? "codex" : "hermes";
+            const engine = useAgentStore.getState().agentEngine;
+            const source = engine === "codex" ? "codex" : engine === "loop" ? "loop" : "hermes";
             const data = await fetchAgentJson<AgentThreadsResponse>(endpoint, token, `/codex/threads?source=${source}`);
             if (sequence !== loadThreadsSequenceRef.current) return;
             if (data.conversation) {
@@ -1653,6 +1654,42 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         })().catch(error => reject(error instanceof Error ? error.message : rt("sendFailed")));
     }, [scopedTask, enabled, connected, clientReady, skillsLoaded, skillCount, sending, waiting, loadingThreads, conversation.status]);
 
+    // 设置里切换「导演渠道」后自动联动：把选中模型换到该引擎、并起新对话。
+    // 旧线程绑死旧引擎（hermes-/loop-/codex 前缀），不新建对话就会一直走旧引擎——
+    // 这正是「切了引擎却还走 Hermes」的根因。面板忙时不强行新建，提示用户稍后。
+    useEffect(() => {
+        if (!enabled || !connected) return;
+        const onEngineChanged = (event: Event) => {
+            const engine = (event as CustomEvent<{ engine?: AgentEngine }>).detail?.engine;
+            if (!engine) return;
+            const current = useAgentStore.getState();
+            // 回退模型必须属于目标引擎：否则（如 loop 引擎没有记住模型时回退到当前 hermes 模型）
+            // 会造成 engine=loop 但 model=hermes 的错配——对话仍走旧引擎、甚至卡住初始化。
+            const inEngine = current.models.filter((item) => modelEngine(item) === engine);
+            const remembered = current.modelByEngine[engine];
+            const nextModel = (remembered && inEngine.some((item) => item.model === remembered) && remembered)
+                || (modelEngine(current.models.find((item) => item.model === current.model)) === engine ? current.model : "")
+                || inEngine[0]?.model
+                || "";
+            const selected = current.models.find((item) => item.model === nextModel);
+            if (selected) {
+                const effort = selected.defaultReasoningEffort || selected.supportedReasoningEfforts[0]?.reasoningEffort;
+                setAgentState({ model: selected.model, reasoningEffort: effort || "", agentEngine: engine });
+            }
+            // 当前线程引擎与新引擎不一致才需要新建；一致（如本就在新引擎线程里）不打扰。
+            if (!engineMismatch(current.activeThreadId, engine)) return;
+            if (current.sending || current.waiting || current.loadingThreads || current.codexRuntime.busy || ["preparing", "running"].includes(current.conversation.status)) {
+                message.info(rt("agentEngineSwitchBusy"));
+                return;
+            }
+            void startNewThread({ preserveSkill: true }).then((created) => {
+                if (created) message.success(rt("agentEngineSwitched"));
+            });
+        };
+        window.addEventListener("agent-engine-changed", onEngineChanged);
+        return () => window.removeEventListener("agent-engine-changed", onEngineChanged);
+    }, [enabled, connected]);
+
     const deleteThreads = async (threadIds: string[]) => {
         if (!connected || !threadIds.length || sending || waiting || loadingThreads) return;
         const operation = beginThreadOperation();
@@ -1830,7 +1867,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             return;
         }
         if (event.type === "item.completed" && event.item?.type === "agent_message" && event.item.id) {
-            const scoped = scopeEventChatItem(event, { id: event.item.id, role: "assistant", title: event.agent === "hermes" || event.agent === "llm" ? event.item.model || "Hermes" : "Codex", text: stringText(event.item.text) }, event.item.id);
+            const scoped = scopeEventChatItem(event, { id: event.item.id, role: "assistant", title: event.agent === "hermes" || event.agent === "llm" || event.agent === "loop" ? event.item.model || "Hermes" : "Codex", text: stringText(event.item.text) }, event.item.id);
             const currentMessages = useAgentStore.getState().messages;
             const index = currentMessages.findIndex((message) => message.id === scoped.id);
             if (index >= 0) {
@@ -1899,7 +1936,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         if (!text) return;
         const itemId = event.item?.id;
         if (!itemId) return;
-        const scoped = scopeEventChatItem(event, { id: itemId, role: "assistant", title: event.agent === "hermes" || event.agent === "llm" ? event.item?.model || "Hermes" : "Codex", text, streamId: itemId }, itemId);
+        const scoped = scopeEventChatItem(event, { id: itemId, role: "assistant", title: event.agent === "hermes" || event.agent === "llm" || event.agent === "loop" ? event.item?.model || "Hermes" : "Codex", text, streamId: itemId }, itemId);
         const currentMessages = useAgentStore.getState().messages;
         const index = currentMessages.findIndex((message) => message.id === scoped.id);
         if (index < 0) {

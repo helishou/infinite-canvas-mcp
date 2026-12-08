@@ -2,6 +2,7 @@ import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, create
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
+import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
 import { resolveSharedAssetNode, type AssetNode } from "@basketikun/canvas-agent/shared-asset-reference";
 import { effectiveTargetInput, inputHash } from "./drama/canvas-inputs.js";
@@ -2032,8 +2033,45 @@ export class BackendDatabase {
         return out;
     }
 
-    updateDramaEpisode(id: string, patch: { episodeNumber?: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; canvasId?: string | null }): DramaEpisode | null {
-        const existing = this.getDramaEpisode(id);
+    /**
+     * 分集六段进度的证据计数：制作稿镜/段/关键帧/资产绑定、画布逐段成片、整集成片。
+     * 游标（listEpisodeProductionStages）缺失时由 stage-contract 用它派生阶段，界面不再各自猜。
+     */
+    listEpisodeProductionSignals(episodeIds: readonly string[]): Record<string, EpisodeProductionSignals> {
+        const ids = episodeIds.filter(Boolean);
+        if (!ids.length) return {};
+        const placeholders = ids.map(() => "?").join(",");
+        const episodes = this.db.prepare(`SELECT id, canvas_id, final_resource FROM drama_episodes WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: string; canvas_id?: string | null; final_resource?: string | null }>;
+        const canvasIds = episodes.map((episode) => String(episode.canvas_id || "")).filter(Boolean);
+        const clipRows = canvasIds.length
+            ? this.db.prepare(`SELECT n.project_id AS canvasId, COUNT(*) AS clips FROM canvas_nodes n, json_each(n.node_json, '$.metadata.segments') s WHERE n.project_id IN (SELECT value FROM json_each(?)) AND (json_extract(s.value, '$.resultStorageKey') IS NOT NULL OR json_type(s.value, '$.result') IS NOT NULL) GROUP BY n.project_id`).all(JSON.stringify(canvasIds)) as Array<{ canvasId: string; clips: number }>
+            : [];
+        const clipsByCanvas = new Map(clipRows.map((row) => [String(row.canvasId), Number(row.clips) || 0]));
+        const draftRows = this.db.prepare(`SELECT episode_id, draft_json FROM episode_productions WHERE episode_id IN (${placeholders})`).all(...ids) as Array<{ episode_id: string; draft_json?: string | null }>;
+        const out: Record<string, EpisodeProductionSignals> = {};
+        for (const episode of episodes) {
+            const draftRow = draftRows.find((row) => row.episode_id === episode.id);
+            let draft: Record<string, any> = {};
+            try { draft = draftRow?.draft_json ? JSON.parse(String(draftRow.draft_json)) : {}; } catch { draft = {}; }
+            const source = (draft?.director?.source || {}) as Record<string, any>;
+            const segments = Array.isArray(source.segments) ? source.segments : [];
+            const assetPlan = Array.isArray(source.asset_plan) ? source.asset_plan : [];
+            const bindings = Array.isArray(source.subject_registry)
+                ? source.subject_registry.reduce((total: number, subject: Record<string, any>) => total + (Array.isArray(subject?.pictureBindings) ? subject.pictureBindings.length : 0), 0)
+                : 0;
+            out[episode.id] = {
+                shots: Array.isArray(source.shots) ? source.shots.length : 0,
+                segments: segments.length,
+                videoClips: clipsByCanvas.get(String(episode.canvas_id || "")) || 0,
+                keyframes: draft?.keyframes && typeof draft.keyframes === "object" ? Object.keys(draft.keyframes).length : 0,
+                assets: assetPlan.filter((asset: Record<string, any>) => String(asset?.storageKey || asset?.draftStorageKey || "")).length + bindings,
+                hasFinal: Boolean(episode.final_resource || draft?.director?.workflow?.finalResource?.storageKey),
+            };
+        }
+        return out;
+    }
+
+    updateDramaEpisode(id: string, patch: { episodeNumber?: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; canvasId?: string | null }): DramaEpisode | null {        const existing = this.getDramaEpisode(id);
         if (!existing) return null;
         const nextNumber = patch.episodeNumber ?? existing.episodeNumber;
         const nextTitle = patch.title ?? existing.title;
@@ -2072,6 +2110,33 @@ export class BackendDatabase {
     listDramaEpisodes(dramaId: string): DramaEpisode[] {
         const rows = this.db.prepare("SELECT * FROM drama_episodes WHERE drama_id = ? ORDER BY episode_number ASC").all(dramaId) as Array<Record<string, unknown>>;
         return rows.map((row) => this.mapDramaEpisodeRow(row));
+    }
+
+    /**
+     * 分集制作稿摘要：全剧自动编排用。老剧目从影策迁移过来时没有流水线作业历史，
+     * 若只看 jobs 就会被当成「缺改编拆镜」整集重跑，把已有成片覆盖掉。
+     * 这里给出每集是否已有实质制作稿（镜头数）与发布版本，作为「已完成」判据。
+     */
+    listEpisodeProductionSummaries(dramaId: string): Record<string, { shots: number; segments: number; revision: number; publishedVersion: number; archived: boolean }> {
+        const rows = this.db.prepare(`SELECT e.id AS episode_id,
+            COALESCE(json_array_length(json_extract(p.draft_json, '$.director.source.shots')), 0) AS shots,
+            COALESCE(json_array_length(json_extract(p.draft_json, '$.director.source.segments')), 0) AS segments,
+            COALESCE(p.revision, 0) AS revision,
+            COALESCE(p.published_version, 0) AS published_version,
+            p.archived_at AS archived_at
+            FROM drama_episodes e LEFT JOIN episode_productions p ON p.episode_id = e.id
+            WHERE e.drama_id = ?`).all(dramaId) as Array<Record<string, unknown>>;
+        const result: Record<string, { shots: number; segments: number; revision: number; publishedVersion: number; archived: boolean }> = {};
+        for (const row of rows) {
+            result[String(row.episode_id)] = {
+                shots: Number(row.shots || 0),
+                segments: Number(row.segments || 0),
+                revision: Number(row.revision || 0),
+                publishedVersion: Number(row.published_version || 0),
+                archived: Boolean(row.archived_at),
+            };
+        }
+        return result;
     }
 
     listDramaEpisodeSummaries(dramaId: string, page = 1, pageSize = 20) {
@@ -2779,12 +2844,36 @@ export class BackendDatabase {
         return this.getGenerationLog(id)!;
     }
 
+    /**
+     * 孤儿生成日志：停在 queued/running，但绑定的任务已不存在或已到终态（进程在派发中途被打断常见）。
+     * 不清理会永久把队列统计顶成「运行中 1」，而队列列表又没有对应行。
+     * graceMinutes 给正常派发留「日志先建、任务 ID 后补」的窗口。
+     */
+    reconcileStaleGenerationLogs(graceMinutes = 10): number {
+        const cutoff = new Date(Date.now() - graceMinutes * 60_000).toISOString();
+        const now = new Date().toISOString();
+        const result = this.db.prepare(`
+            UPDATE generation_logs SET
+                status = 'cancelled',
+                error = COALESCE(error, '调度孤儿：日志停在排队/运行，但任务已不存在或已到终态，自动关闭'),
+                finished_at = COALESCE(finished_at, updated_at),
+                updated_at = ?
+            WHERE status IN ('queued', 'running')
+                AND COALESCE(created_at, started_at) < ?
+                AND (runtime_task_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM tasks WHERE tasks.id = generation_logs.runtime_task_id
+                        AND tasks.status IN ('running', 'queued', 'awaiting_confirmation')
+                ))
+        `).run(now, cutoff);
+        return result.changes;
+    }
+
     getGenerationLog(id: string): GenerationLog | null {
         const row = this.db.prepare("SELECT * FROM generation_logs WHERE id = ?").get(id) as Record<string, unknown> | undefined;
         return row ? generationLogFromRow(row) : null;
     }
 
-    listGenerationLogs(options: { projectId?: string; projectIds?: string[]; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: GenerationLogStatus; from?: string; to?: string; limit?: number; offset?: number } = {}): GenerationLog[] {
+    listGenerationLogs(options: { projectId?: string; projectIds?: string[]; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: GenerationLogStatus; from?: string; to?: string; limit?: number; offset?: number; summary?: boolean } = {}): GenerationLog[] {
         const clauses: string[] = [];
         const values: Array<string | number> = [];
         if (options.projectId) { clauses.push("project_id = ?"); values.push(options.projectId); }
@@ -2802,7 +2891,7 @@ export class BackendDatabase {
         const rows = this.db.prepare(
             `SELECT * FROM generation_logs ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
         ).all(...values, limit, offset) as Array<Record<string, unknown>>;
-        return rows.map((row) => this.withLegacyTailFrameMedia(generationLogFromRow(row)));
+        return rows.map((row) => this.withLegacyTailFrameMedia(generationLogFromRow(row, options.summary === true)));
     }
 
     /** Older H3 logs saved a captured tail's file path without its media key. Resolve it for display without rewriting the historical log. */
@@ -3795,7 +3884,9 @@ function mediaFromRow(row: Record<string, unknown>): MediaFile {
     };
 }
 
-function generationLogFromRow(row: Record<string, unknown>): GenerationLog {
+function generationLogFromRow(row: Record<string, unknown>, summary = false): GenerationLog {
+    // summary 模式：调用方（列表轮询）会丢弃 references/inputCounts/params，这里跳过三大列的解码。
+    // params_json 是 Brotli 压缩的 Uint8Array，逐行解压是列表轮询的主要开销；跳过它可大幅提速且响应不变。
     return {
         id: String(row.id),
         projectId: String(row.project_id),
@@ -3808,8 +3899,8 @@ function generationLogFromRow(row: Record<string, unknown>): GenerationLog {
         model: row.model ? String(row.model) : undefined,
         taskMode: row.task_mode ? String(row.task_mode) : undefined,
         prompt: row.prompt ? String(row.prompt) : undefined,
-        references: parseJsonArray(row.references_json) as Array<Record<string, unknown>>,
-        inputCounts: Object.fromEntries(Object.entries(parseJsonObject(row.input_counts_json)).map(([key, value]) => [key, Number(value) || 0])),
+        references: summary ? [] : parseJsonArray(row.references_json) as Array<Record<string, unknown>>,
+        inputCounts: summary ? {} : Object.fromEntries(Object.entries(parseJsonObject(row.input_counts_json)).map(([key, value]) => [key, Number(value) || 0])),
         runtimeTaskId: row.runtime_task_id ? String(row.runtime_task_id) : undefined,
         promptId: row.prompt_id ? String(row.prompt_id) : undefined,
         startedAt: String(row.started_at),
@@ -3817,7 +3908,7 @@ function generationLogFromRow(row: Record<string, unknown>): GenerationLog {
         durationMs: Number(row.duration_ms || 0),
         outputs: parseJsonArray(row.outputs_json) as Array<Record<string, unknown>>,
         error: row.error ? String(row.error) : undefined,
-        params: parseJsonObject(row.params_json),
+        params: summary ? {} : parseJsonObject(row.params_json),
         createdAt: String(row.created_at),
         updatedAt: String(row.updated_at),
     };

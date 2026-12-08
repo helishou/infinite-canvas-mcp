@@ -655,7 +655,7 @@ export type DramaStageReport = {
     next: { stage: DramaStageState["key"] | null; action: string; skill: string; skillPath: string; gaps: string[]; line: string };
     context: string;
     activity: { stage: DramaStageState["key"]; label: string; tool: string; at: number } | null;
-    episodes: Array<{ episodeNumber: number; stage: string | null; done: string[] }>;
+    episodes: Array<{ episodeId?: string; episodeNumber: number; stage: string | null; done: string[]; stageSource?: "cursor" | "derived" | null }>;
 };
 
 /** 剧目阶段（选题→大纲→剧本→资产→分镜→视频）的派生状态，判定在 canvas-agent/drama/stage-contract。 */
@@ -1539,10 +1539,11 @@ export type DramaPipelineStartOptions = {
         prompt?: { name: string; title?: string; path?: string; content?: string; instruction?: string } | null;
     };
 };
-export function startDramaPipeline(dramaId: string, opts?: { reviewMode?: string; mediaMode?: string; options?: DramaPipelineStartOptions }) {
+export function startDramaPipeline(dramaId: string, opts?: { reviewMode?: string; mediaMode?: string; options?: DramaPipelineStartOptions; episodes?: string[] }) {
     return request<{ ok: boolean; [k: string]: unknown }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/start`, {
         reviewMode: opts?.reviewMode ?? "auto", mediaMode: opts?.mediaMode ?? "auto",
         ...(opts?.options ? { options: opts.options } : {}),
+        ...(opts?.episodes?.length ? { episodes: opts.episodes } : {}),
     });
 }
 /** 制作设置保存后热更新剧目运行选项；视频模型会同步写进各分集 H3 Clip。 */

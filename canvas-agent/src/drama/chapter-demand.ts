@@ -84,7 +84,7 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         "3b. 单镜台词超过约 16 字时，必须拆成两个或更多连续 beat，每个 beat 只带其中一段逐字台词并给出 speaker，各自配独立的画面与景别；不要把一个长句塞进一个 beat 并把 seconds 拉到 6 秒以上。",
         "2. environmentId 只能填下面场景清单里 environmentId: 后面引号中的 ID 原值（只填 ID，不要带引号、场景名或「｜」）；清单为空时才允许留空串。",
         "3. 原文里每段引号内的对白都必须逐字提取到某个 beat 的 dialogue，并同时给出 speaker；这是硬要求，不是可选项。宁可把带对白的段落拆成独立镜头，也不要把台词省略或只写进 visual 叙述。",
-        "3c. 旁白（画外音）：原文里承担叙事串联、时间跳跃、因果交代的叙述句（非角色对白），确需时用一个 beat 的 dialogue 逐字摘取该原文叙述句，speaker 填「旁白」；不要自己写旁白，旁白只能逐字取自原文，不要编造旁白。旁白镜头画面要有明确的动作或反应承接。没有合适叙述句就不设旁白，不要用旁白复述画面。",
+        "3c. 旁白（画外音）默认不用，是稀有例外而非凑台词数的手段：只有原文明示由叙述者讲述、或承担时间跳跃/因果交代且画面无法表达的句子才可设旁白；绝不自动新增旁白、不用旁白复述画面或补充解说——无对白的镜头就静音。旁白只能逐字摘取原文已有叙述句、speaker 填「旁白」，不得自写或编造。特别注意：角色说的话、惊呼、系统提示、问答，无论多短，都是角色对白，必须用真实角色名作 speaker，禁止标成「旁白」；判断依据是这句话在原文里是谁说的，不是它像不像叙述。",
         "4. demand 是给人看的需求正文：【场景：X】与【时间：Y】各占一行（不要写在同一行），每个镜头用【镜头 N】单独起行，镜头正文原样叙述，不要写 JSON。",
         "5. 不要新增原文没有的人物关系；不要写音乐、字幕、转场特效。",
         "6. 每个 beat 的 character_ids / prop_ids / scene_id 用于自动绑定参考图：id 只能从下方对应清单里逐字复制，不得新编、不得改写、不得用名称代替 id；清单里没有就 character_ids/prop_ids 给空数组、scene_id 给空串；同一镜内按出场顺序去重，同一个 id 只写一次。",
@@ -103,7 +103,7 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
     if (Number.isFinite(input.episodeSeconds) && (input.episodeSeconds ?? 0) > 0) {
         const targetSeconds = Number(input.episodeSeconds);
         systemLines.push(
-            `7. 目标单集约 ${targetSeconds} 秒：影策估算约 ${ShotTarget(targetSeconds, PacingRelaxed)} 镜、${LineTarget(targetSeconds, DialogueStandard)} 条台词/旁白。这是软参考，按剧情实际需要取舍。`,
+            `7. 目标单集约 ${targetSeconds} 秒：影策估算约 ${ShotTarget(targetSeconds, PacingRelaxed)} 镜、${LineTarget(targetSeconds, DialogueStandard)} 条角色台词（不含旁白）。这是软参考，按剧情实际需要取舍；原文没几句对白就宁可少，不要靠新增旁白凑数。`,
         );
     }
     systemLines.push("角色清单：", characters);

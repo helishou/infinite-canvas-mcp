@@ -3750,6 +3750,50 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         }));
     }, []);
 
+    /**
+     * 角色节点：新增一套造型。追加一个只有占位 id 的空槽并把「生成替换目标」指向它。
+     * 之后用户用提示词生成，结果回来时后端 entityNodeImageUpdates 发现该槽没有媒体，
+     * 就地填充而不是覆盖已有造型，从而得到新造型。
+     */
+    const switchCharacterOutfitVersion = useCallback((nodeId: string, outfitIndex: number, versionIndex: number) => {
+        setNodes((prev) => prev.map((node) => {
+            if (node.id !== nodeId || node.type !== CanvasNodeType.Character) return node;
+            const images = Array.isArray(node.metadata?.characterImages) ? [...node.metadata.characterImages] : [];
+            const cur = images[outfitIndex];
+            if (!cur) return node;
+            const hist = Array.isArray((cur as any).history) ? [...(cur as any).history] : [];
+            if (versionIndex < 0 || versionIndex >= hist.length) return node;
+            const chosen = hist[versionIndex];
+            const newHistory = [...hist.slice(0, versionIndex), ...hist.slice(versionIndex + 1)];
+            if (cur.storageKey || cur.url) newHistory.push({ storageKey: cur.storageKey, url: cur.url, mimeType: cur.mimeType, width: cur.width, height: cur.height, bytes: cur.bytes, outfit: cur.outfit, name: cur.name, replacedAt: new Date().toISOString() });
+            images[outfitIndex] = { ...cur, ...chosen, history: newHistory };
+            return { ...node, metadata: { ...node.metadata, characterImages: images, characterPrimaryIndex: outfitIndex, characterGenerationTargetIndex: outfitIndex } };
+        }));
+    }, []);
+    const addCharacterOutfitSlot = useCallback((nodeId: string, outfitName?: string) => {
+        setNodes((prev) => prev.map((node) => {
+            if (node.id !== nodeId || node.type !== CanvasNodeType.Character) return node;
+            const images = Array.isArray(node.metadata?.characterImages) ? [...node.metadata.characterImages] : [];
+            // 已存在一个空的待填槽时直接复用它，避免连点「+」堆出多个空槽。
+            let index = images.findIndex((image) => !image?.storageKey && !image?.url);
+            if (index < 0) {
+                index = images.length;
+                images.push({ id: `pending-outfit-${Date.now()}`, name: outfitName?.trim() || "",
+                    outfit: outfitName?.trim() || "", role: "character_turnaround" } as (typeof images)[number]);
+            }
+            return {
+                ...node,
+                metadata: {
+                    ...node.metadata,
+                    characterImages: images,
+                    characterGenerationTargetIndex: index,
+                    characterPrimaryIndex: index,
+                    ...(outfitName?.trim() ? { characterPendingOutfitName: outfitName.trim() } : {}),
+                },
+            };
+        }));
+    }, []);
+
     const setBatchPrimary = useCallback((nodeId: string, itemId: string) => {
         setNodes((prev) =>
             prev.map((node) => {
@@ -7466,6 +7510,8 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                                 onToggleBatch={toggleBatchExpanded}
                                 onSetBatchPrimary={setBatchPrimary}
                                 onSetCharacterGenerationTarget={setCharacterGenerationTarget}
+                                onAddCharacterOutfitSlot={addCharacterOutfitSlot}
+                                onSwitchCharacterVersion={switchCharacterOutfitVersion}
                                 onDuplicateBatchImage={duplicateBatchImage}
                                 onDownloadBatchImage={downloadBatchImage}
                                 onRetryBatchImage={retryBatchImage}

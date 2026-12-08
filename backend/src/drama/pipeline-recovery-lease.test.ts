@@ -110,6 +110,74 @@ test("任务终态即时唤醒：按 taskId 反查剧目并清掉节流，无关
     } finally { f.close(); }
 });
 
+const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\ndetailed_description:\n[Shot 1] 00:00-00:02 A quiet night.\n";
+
+function promptRecoveryFixture(promptText: string) {
+    const f = fixture();
+    const ops: Array<Record<string, any>> = [];
+    (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, any>) => {
+        if (method === "GET" && url === "/tasks/t-prompt") return { task: { status: "succeeded", result_json: JSON.stringify({ texts: [{ content: promptText }] }) } };
+        if (method === "GET" && url.startsWith("/drama/projects/")) return { drama: {} };
+        if (method === "GET" && url.startsWith("/api/skill-market/detail")) return { data: { content: "" } };
+        if (method === "GET" && url === "/drama/episodes/ep1") return {
+            episode: { dramaId: DRAMA, episodeNumber: 4 },
+            canvas: { id: "canvas1", nodes: [{
+                id: "h3-1", type: "minimax-h3:video", metadata: { segments: [{
+                    id: "canvas-seg-0", prompt: "", referenceBindings: [],
+                    productionClipProjection: { targetId: "clip-0" },
+                }] },
+            }] },
+        };
+        if (method === "GET" && url === "/drama/episodes/ep1/production") return {
+            production: { revision: 1, draft: { director: { source: {
+                fps_num: 24, fps_den: 1, segments: [{ id: "clip-0", shot_ids: ["shot-1"] }],
+                shots: [{ id: "shot-1", duration_frames: 24, visual: "雨夜", dialogues: [] }],
+                asset_plan: [], utterances: [],
+            }, assets: {} } } },
+        };
+        if (method === "GET" && url === "/canvas/projects/canvas1") return {
+            project: { revision: 1, nodes: [{
+                id: "h3-1", type: "minimax-h3:video", metadata: { segments: [{
+                    id: "canvas-seg-0", prompt: "", referenceBindings: [],
+                    productionClipProjection: { targetId: "clip-0" },
+                }] },
+            }] },
+        };
+        if (method === "POST" && url === "/canvas/projects/canvas1/ops") { ops.push(body || {}); return { ok: true }; }
+        return { ok: true };
+    };
+    f.store.enqueue({ id: "j-prompt", dramaId: DRAMA, episodeId: "ep1", kind: "segment_prompt", stage: "segment_prompt",
+        dedupeKey: "kp", payload: { episodeId: "ep1", episodeNumber: 4, segmentIndex: 0, segmentId: "clip-0" } });
+    const job = f.store.claimById("j-prompt")!;
+    f.store.markRunning(job.id, "t-prompt");
+    return { ...f, ops };
+}
+
+test("付费结果回收：段提示词任务成功后必须用原文本补写画布，不重复调用 LLM", async () => {
+    const f = promptRecoveryFixture(H3_PROMPT);
+    let llmCalls = 0;
+    (f.pipeline as any).generateText = async () => { llmCalls += 1; throw new Error("不应重复调用 LLM"); };
+    try {
+        await (f.pipeline as any).reconcileRunningJobs(DRAMA);
+        assert.equal(f.store.job("j-prompt")!.status, "succeeded", "补写成功后作业才收敛");
+        assert.equal(llmCalls, 0, "回收文本必须原样复用，不得再次付费");
+        const patch = f.ops.find(op => Array.isArray(op.operations) && op.operations.some((o: any) => o.type === "update_h3_segment")) as any;
+        assert.ok(patch, "必须向画布写 update_h3_segment");
+        assert.equal(patch.operations[0].patch.prompt, H3_PROMPT.trim(), "写回的必须是已付费文本");
+        assert.ok((f.store.logs(DRAMA, 20) as Array<Record<string, any>>).some(row => String(row.message).includes("复用已完成文本任务结果补写画布")));
+    } finally { f.close(); }
+});
+
+test("付费结果回收：非 H3 六段式文本拒绝写回并把作业显式失败", async () => {
+    const f = promptRecoveryFixture("不是六段式提示词");
+    try {
+        await (f.pipeline as any).reconcileRunningJobs(DRAMA);
+        assert.equal(f.store.job("j-prompt")!.status, "failed");
+        assert.equal(f.ops.length, 0, "非法文本不得污染画布");
+        assert.match(String(f.store.job("j-prompt")!.error), /PROMPT_RECOVERY_INVALID|PROMPT_RECOVERY_WRITEBACK_FAILED/);
+    } finally { f.close(); }
+});
+
 test("取消：排队作业可取消；已派发作业不写假 canceled", () => {
     const f = fixture();
     try {

@@ -776,8 +776,13 @@ export function resetAchengSourceValidationCache() { sourceContractResponseCache
 function validateAchengSourceInCompileWorker(director: DirectorProduction, stage: "edit" | "publish" | "generate", runtime: AchengRuntime): ProductionDiagnostic[] {
     if (!runtime.sourceContract) return [...ref2vaPromptDiagnostics(director, 2900), continuityBoundaryDiagnostics(director, stage), { code: "SOURCE_CONTRACT_UNAVAILABLE", path: "director.engine", message: "Active runtime has no source contract; final checks remain with the compiler", severity: "unverified" }].flat() as ProductionDiagnostic[];
     const inputJson = JSON.stringify({ source: director.source, artifacts: director.artifacts || [], stage });
-    const scriptPath = path.join(runtime.path, "scripts", "canvas_source_contract.py");
-    const cacheKey = crypto.createHash("sha256").update(`${runtime.runtimeId}\\u0000${scriptPath}\\u0000${inputJson}`).digest("hex");
+    // Dev overlay: the compile worker runs project-owned compiler code (scripts/acheng), so the
+    // post-compile source contract check must read the same overlay file. Otherwise the immutable
+    // runtime baseline rejects project-owned fields (e.g. shot.imagePrompt) that the overlay just emitted.
+    const scriptPath = runtime.liveCompiler
+        ? path.join(runtime.liveCompiler.directory, "source-contract.py")
+        : path.join(runtime.path, "scripts", "canvas_source_contract.py");
+    const cacheKey = crypto.createHash("sha256").update(`${runtime.runtimeId}\u0000${scriptPath}\u0000${inputJson}`).digest("hex");
     let response = sourceContractResponseCache.get(cacheKey);
     if (response === undefined) {
         response = runAchengPython(["-B", "-X", "utf8", scriptPath], { cwd: runtime.path, windowsHide: true, encoding: "utf8", input: inputJson });
@@ -795,7 +800,9 @@ export async function validateAchengSource(director: DirectorProduction, stage: 
         ? { ...director.source, _canvas_source_validation_scope: { shotIds: scope.shotIds } }
         : director.source;
     const inputJson = JSON.stringify({ source, artifacts: director.artifacts || [], stage });
-    const scriptPath = path.join(runtime.path, "scripts", "canvas_source_contract.py");
+    const scriptPath = runtime.liveCompiler
+        ? path.join(runtime.liveCompiler.directory, "source-contract.py")
+        : path.join(runtime.path, "scripts", "canvas_source_contract.py");
     // 内容寻址缓存：同 runtime + 同 payload 的重复校验直接复用，不再每次起 Python 子进程。
     const cacheKey = crypto.createHash("sha256").update(`${runtime.runtimeId}\u0000${scriptPath}\u0000${inputJson}`).digest("hex");
     let response = sourceContractResponseCache.get(cacheKey);

@@ -90,7 +90,7 @@ export type ModelChannel = {
     apiKey: string;
     apiFormat: ApiCallFormat;
     models: ChannelModel[];
-    kind?: "api" | "local" | "comfyui" | "codex-cli" | "hermes";
+    kind?: "api" | "local" | "comfyui" | "codex-cli" | "hermes" | "agent-loop";
     /**
      * 渠道级额外参数（仅 OpenAI 协议有意义）：原样并入 /v1/images/generations 请求体。
      * 普通 OpenAI 服务忽略未知键；本地 media-engine 用它传 params / overrides 这类自定义参数。

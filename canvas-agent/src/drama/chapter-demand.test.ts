@@ -9,9 +9,9 @@ const propRefs = [{ id: "PROP-SWORD", name: "长刀" }, { id: "PROP-LANTERN", na
 
 test("提示词带上环境清单、JSON 结构与时长上限", () => {
     const { system, user } = buildChapterDemandPrompt({ chapterTitle: "第二章 破庙", chapterBody: "雨夜。", environments });
-    assert.ok(system.includes("env-temple｜破庙"));
-    assert.ok(system.includes("3–8")); // 影策节奏：让 LLM 按剧情给 3-8 秒时长提示（动作短/情绪长）
-    assert.ok(system.includes("情绪戏"));
+    assert.ok(system.includes('environmentId: "env-temple"（场景名：破庙）'));
+    assert.ok(system.includes("2–5")); // 影策节奏：单镜上限 5 秒，按剧情给 2–5 秒时长提示（动作短/情绪长）
+    assert.ok(system.includes("情绪与关键场面"));
     assert.ok(system.includes("【镜头 N】"));
     assert.ok(user.includes("第二章 破庙"));
     assert.ok(user.includes("雨夜。"));
@@ -20,8 +20,11 @@ test("提示词带上环境清单、JSON 结构与时长上限", () => {
 test("拆镜提示词把原文叙述句标为 speaker=旁白（对齐影策 prompts.go）", () => {
     const { system } = buildChapterDemandPrompt({ chapterTitle: "第三章", chapterBody: "雨夜。", environments });
     assert.match(system, /旁白/, "拆镜提示词必须提到旁白");
-    assert.match(system, /逐字摘.*原文叙述|逐字.*旁白|speaker.*旁白/, "必须要求 model 把原文叙述句逐字摘成 speaker=旁白");
-    assert.match(system, /不要自己写旁白|不要编造旁白/, "必须禁止 model 自编旁白");
+    assert.match(system, /逐字摘.*原文叙述|逐字.*旁白|逐字摘取原文/, "必须要求 model 把原文叙述句逐字摘成 speaker=旁白");
+    assert.match(system, /不得自写或编造|不要自己写旁白|不要编造旁白/, "必须禁止 model 自编旁白");
+    assert.match(system, /默认不用|不自动新增旁白/, "旁白必须是稀有例外，不是默认配音手段");
+    assert.match(system, /禁止标成「旁白」|必须用真实角色名/, "角色对白禁止标成旁白");
+    assert.match(system, /无对白的镜头就静音/, "无对白不追加解说");
 });
 
 test("解析容忍 ```json 围栏与前后闲聊", () => {
@@ -74,10 +77,10 @@ test("提示词含角色/道具/场景三段清单、schema 新字段与禁编�
     const { system } = buildChapterDemandPrompt({
         chapterTitle: "第二章", chapterBody: "雨夜。", environments, characterRefs, propRefs,
     });
-    // 三段「id｜名称」清单
+    // 角色/道具是「id｜名称」，环境用 environmentId + 场景名
     assert.ok(system.includes("CHAR-CHEN｜陈九"));
     assert.ok(system.includes("PROP-SWORD｜长刀"));
-    assert.ok(system.includes("env-temple｜破庙"));
+    assert.ok(system.includes('environmentId: "env-temple"（场景名：破庙）'));
     assert.ok(system.includes("角色清单："));
     assert.ok(system.includes("道具清单："));
     assert.ok(system.includes("场景清单："));
@@ -129,7 +132,7 @@ test("解析：白名单过滤 + 保序去重 + 非法 id 丢弃", () => {
 test("解析：未提供白名单时兼容老调用方（不过滤但保序去重）", () => {
     const reply = JSON.stringify({
         demand: "【场景：X】",
-        scenes: [{ sceneKey: "x", beats: [{ visual: "画面", character_ids: ["A", "A", "B"], prop_ids: ["P", "P"], scene_id: "S" }] }],
+        scenes: [{ sceneKey: "x", sceneName: "场地", beats: [{ visual: "画面", character_ids: ["A", "A", "B"], prop_ids: ["P", "P"], scene_id: "S" }] }],
     });
     const beat = parseChapterDemand(reply).scenes[0].beats[0];
     assert.deepEqual(beat.characterIds, ["A", "B"]);

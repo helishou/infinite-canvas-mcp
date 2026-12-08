@@ -170,6 +170,15 @@ export function deriveSegmentReferenceBindings(
             bindingByAsset.set(assetId, { subjectId, pictureBindingId: textOf(binding.id), sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId) });
         }
     }
+    // subjectId → 可选参考图资产：拆镜时登记的 subject_usages 只带主体 id，
+    // 这里反查它登记过的图（优先 pictureBindings[0]，否则退回 entityRef 的资产计划项）。
+    const assetBySubject = new Map<string, string>();
+    for (const subject of rows(source?.subject_registry)) {
+        const subjectId = textOf(subject.id);
+        if (!subjectId) continue;
+        const assetId = textOf(rows(subject.pictureBindings)[0]?.assetId) || textOf(recordOf(subject.entityRef).id);
+        if (assetId) assetBySubject.set(subjectId, assetId);
+    }
     const identityFor = (assetId: string) => {
         const direct = bindingByAsset.get(assetId);
         if (direct) return direct;
@@ -179,12 +188,24 @@ export function deriveSegmentReferenceBindings(
         return { subjectId: textOf(subject.id), pictureBindingId: textOf(binding.id), sourceNodeId: textOf(recordOf(binding.sourceNode).nodeId) };
     };
     const assets = recordOf(director?.assets);
+    // director.assets 的键可能比 asset_plan 多/少一段共享前缀（实测第4集陆沉：
+    // plan=SHARED_…_LUCHEN、缓存=SHARED_CHAR_…_LUCHEN）。按剥掉前缀后的实体键回查，
+    // 命中唯一项才认，避免把同图不同实体或不同图同前缀误配。
+    const entityKeyOf = (assetId: string) => assetId.replace(/^(?:SHARED_CHAR_|SHARED_|CHAR_)/, "");
+    const cachedKeyOf = (assetId: string): string => {
+        const direct = textOf(recordOf(assets[assetId]).storageKey);
+        if (direct) return direct;
+        const entityKey = entityKeyOf(assetId);
+        if (!entityKey) return "";
+        const matches = Object.entries(assets).filter(([key]) => entityKeyOf(key) === entityKey);
+        return matches.length === 1 ? textOf(recordOf(matches[0][1]).storageKey) : "";
+    };
     // 权威源：共享画布资产节点的真图 storageKey（override）；分集 director.assets 只是冗余缓存，
     // 可能与节点真值漂移（重拆/生图失败后尤其），只在 override 缺失时兜底。
     const keyOf = (assetId: string): string => {
         const authoritative = storageOverride?.get(assetId);
         if (authoritative) return authoritative;
-        return textOf(recordOf(assets[assetId]).storageKey);
+        return cachedKeyOf(assetId);
     };
     const shotInputs = recordOf(director?.shotInputs);
     const shotById = new Map(rows(shots).map((shot) => [textOf(shot.id), shot]));
@@ -245,11 +266,20 @@ export function deriveSegmentReferenceBindings(
         const structuredCharacters = Array.isArray(shot.characters) && shot.characters.length
             ? shot.characters.map((value: unknown) => textOf((value as Rec)?.id || (value as Rec)?.character_id || value))
             : [];
+        // characters 缺失时退回拆镜登记的 subject_usages（presentation 非 state_context 即可见主体）：
+        // 实测第 4 集双婢镜头 characters 为空、usages 里却有 EP4-SUBJ-MAID-ENSEMBLE，
+        // 只读 characters 会让整段派生为空并被 ref2va 出片门禁拦死。
+        const usageCharacters = structuredCharacters.length ? [] : rows(shot.subject_usages)
+            .filter((usage) => textOf(usage.presentation).toLowerCase() !== "state_context")
+            .map((usage) => assetBySubject.get(textOf(usage.subjectId)) || "")
+            .filter(Boolean);
         const characterIds = structuredCharacters.length
             ? structuredCharacters
-            : (fallbackIds(shot.hermesCharacterNames, refIndex.characters).length
-                ? fallbackIds(shot.hermesCharacterNames, refIndex.characters)
-                : byText(shot, refIndex.characters));
+            : (usageCharacters.length
+                ? usageCharacters
+                : (fallbackIds(shot.hermesCharacterNames, refIndex.characters).length
+                    ? fallbackIds(shot.hermesCharacterNames, refIndex.characters)
+                    : byText(shot, refIndex.characters)));
         for (const entityId of characterIds) {
             const character = resolve(entityId);
             if (character) byCategory.character.push(character);

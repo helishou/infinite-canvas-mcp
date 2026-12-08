@@ -57,3 +57,33 @@ test("非实体节点与无媒体结果不产生写回操作", () => {
     assert.deepEqual(entityNodeImageUpdates(project({ id: "s", type: "scene", metadata: {} }), "s", []), []);
     assert.deepEqual(entityNodeImageUpdates(project({ id: "missing", type: "scene", metadata: {} }), "other", [output("x")]), []);
 });
+
+test("角色节点点「+」新增空槽后，生成结果填充该槽而不覆盖既有造型", () => {
+    // 前端 addCharacterOutfitSlot 追加的空槽：只有占位 id，没有 url/storageKey。
+    const existing = [
+        { url: "/media/a", storageKey: "image:a", name: "常服", outfit: "常服" },
+        { id: "pending-outfit-1", name: "战袍", outfit: "战袍", role: "character_turnaround" },
+    ];
+    const ops = entityNodeImageUpdates(project({ id: "c4", type: "character", title: "慕璃",
+        metadata: { characterName: "慕璃", characterImages: existing, characterPrimaryIndex: 0, characterGenerationTargetIndex: 1 } }),
+        "c4", [output("armor")]);
+    const metadata = (ops[0] as any).metadata;
+    const images = metadata.characterImages;
+    assert.equal(images.length, 2, "新增造型不改变槽位数");
+    assert.equal(images[0].storageKey, "image:a", "已有造型不被覆盖");
+    assert.equal(images[1].storageKey, "image:armor", "空槽被填成新造型");
+    assert.equal(images[1].outfit, "战袍", "保留空槽预设的造型名");
+    assert.equal(metadata.characterGenerationTargetIndex, 1, "生成目标仍指向新造型");
+});
+
+test("目标下标越过末尾时追加新造型，不覆盖最后一张", () => {
+    const existing = [{ url: "/media/a", storageKey: "image:a", name: "常服", outfit: "常服" }];
+    const ops = entityNodeImageUpdates(project({ id: "c5", type: "character", title: "陆沉",
+        metadata: { characterName: "陆沉", characterImages: existing, characterPrimaryIndex: 0, characterGenerationTargetIndex: 1 } }),
+        "c5", [output("second")]);
+    const metadata = (ops[0] as any).metadata;
+    assert.equal(metadata.characterImages.length, 2, "追加而不是覆盖");
+    assert.equal(metadata.characterImages[0].storageKey, "image:a", "原造型保持");
+    assert.equal(metadata.characterImages[1].storageKey, "image:second", "末尾追加新造型");
+    assert.equal(metadata.characterGenerationTargetIndex, 1);
+});

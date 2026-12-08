@@ -46,12 +46,6 @@ export function registerCanvasModel(declaration: CanvasModelDeclaration) {
   else modelRegistry.push(declaration);
 }
 
-export function listCanvasModels(): CanvasModelDeclaration[] {
-  return modelRegistry.map(({ matches: _matches, ...declaration }) => ({
-    ...declaration,
-  }));
-}
-
 /** 统一模型到执行器的唯一分发规则；新增模型只需注册匹配项，不新增 MCP 工具。 */
 export function resolveCanvasExecutor(
   request: CanvasExecutionRequest,

@@ -218,9 +218,10 @@ export function ChannelEditorDrawer({ open, channel, onSave, onClose, lockKind =
                 </label>}
                 <label className="block">
                     <span className="mb-1 block text-sm font-medium">{t("config.channelEditor.kind")}</span>
-                    <Select aria-label={t("config.channelEditor.kind")} disabled={lockKind} className="w-full" value={draft.kind || "api"} options={[{ label: t("config.channelEditor.apiKind"), value: "api" }, { label: t("config.channelEditor.localKind"), value: "local" }, { label: "Codex CLI", value: "codex-cli" }, { label: "Hermes", value: "hermes" }]} onChange={(kind) => patch({ kind })} />
+                    <Select aria-label={t("config.channelEditor.kind")} disabled={lockKind} className="w-full" value={draft.kind || "api"} options={[{ label: t("config.channelEditor.apiKind"), value: "api" }, { label: t("config.channelEditor.localKind"), value: "local" }, { label: "Codex CLI", value: "codex-cli" }, { label: "Hermes", value: "hermes" }, { label: "Agent Loop", value: "agent-loop" }]} onChange={(kind) => patch({ kind })} />
                 </label>
                 {isCodex && <p className="text-sm text-muted-foreground md:col-span-2">{draft.kind === "hermes" ? "Hermes 渠道：模型名直接写 Hermes 的 modelId，形如 opencode-go:deepseek-v4.1-flash。对话由本机 hermes acp 执行，工具、技能、记忆都在 Hermes 侧。" : t("config.channelEditor.codexHint")}</p>}
+                {draft.kind === "agent-loop" && <p className="text-sm text-muted-foreground md:col-span-2">自托管导演循环：baseUrl 填 OpenAI 兼容端点（如 https://api.example.com/v1），模型名填该端点的模型 id。对话由画布 Agent 进程内的循环执行，工具面来自本机画布 Backend。</p>}
                 {!isCodex && <label className="block md:col-span-2">
                     <span className="mb-1 block text-sm font-medium">{t("config.channelEditor.baseUrl")}</span>
                     {draft.apiFormat === "openai" && !isCodex ? (

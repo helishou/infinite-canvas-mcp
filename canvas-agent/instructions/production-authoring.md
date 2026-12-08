@@ -7,3 +7,8 @@
 - MCP 的 production_edit 默认使用精简参数声明，完整校验仍在提交边界执行。已知操作字段可直接提交；嵌套对象详情不明时定向读取 `production_get_contract(operationType)`，已持有相同引擎和合同版本的内容就复用。不得将精简声明当作完整字段白名单；需要完整工具声明的客户端可新建 `schema=full` 连接。
 - 含视频的 ledger v2 可用本机当前激活 runtime 的 continuity 模块检查当前范围；报告供导演查看，不作为每次保存、编译、发布或生成的前置关卡。不要从旧 `state_in/state_out`、空事件或历史 evidence 字符串推断新事实，不修改派生快照。若缺共同事实，保留 needs_human 与未解项，不猜测事实；旧稿需要转换合同时仍使用显式 `upgrade_director_continuity` 并匹配预览 sourceHash/revision。
 - 查询正式源稿的局部字段时，使用 production_get_source 的 sourceSection、targetIds 和 fields，不读取整条 Shot 的无关正文。fields 仅选择顶层键，稳定 ID 会保留，缺失字段看 missingFields；partialSource 结果只用于核对和局部编辑，不能填成完整 source 进行整稿替换。未请求 fields 时仍可完整读取，分页与分块需要读完。条件复用必须持有相同 fields/范围的已读内容；SOURCE_FIELDS_UNSUPPORTED 时先确认 Backend 加载版本，不原样重复或静默拉取整稿。
+- 同一修订里的多处改动用一次 production_edit 的 ops 数组打包提交（如 patch_director_source + set_director_clip_prompt），不按字段分次写；写成功后回读一次核对即可，不整稿回读。
+成片逐镜修改意见写在 workflow.finalReviewNotes；导演对某镜成功 patch_director_source(entity=shot) 落稿即自动消费该镜意见，无需手工清理或原样回写。
+set_director_clip_prompt 改写已出片 Clip 的正文会自动标记「视频需重新生成（输入已更改）」，正文未变或段无视频则不标；无需手工维护 inputOutdated。
+局部返修最省路径：一次 production_edit 打包 patch_director_source(entity=shot) + set_director_clip_prompt(shotId, prompt, confirmed:true)，expectedRevision 与 canvasRevision 都可省略（服务端事务内以当前版本提交，只拒绝比库内更新的基线），无需先读制作稿或画布 revision。
+H3 编译画面主源是 shot.imagePrompt（影策起幅构图栏）；visual 是遗留兼容位，只有 imagePrompt 为空时才被读取，新镜头不必再写 visual。

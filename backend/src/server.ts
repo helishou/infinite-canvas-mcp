@@ -1158,7 +1158,9 @@ export function startServer(
       return void res.json({ ok: true, dramaId, ...db.listDramaEpisodeSummaries(dramaId, page, pageSize) });
     }
     const episodes = db.listDramaEpisodes(dramaId);
-    res.json({ ok: true, dramaId, episodes });
+    // 制作稿摘要随分集一起给：全剧自动编排据此跳过已有制作稿的老集（迁移剧目没有作业历史）。
+    const productions = db.listEpisodeProductionSummaries(dramaId);
+    res.json({ ok: true, dramaId, episodes, productions });
   });
   app.get("/dramas/:dramaId/scenes", (req, res) => {
     const dramaId = String(req.params.dramaId || "");
@@ -2125,6 +2127,9 @@ export function startServer(
         status,
         limit,
         offset: Number(req.query.offset || 0),
+        // summary=true 时下游会丢弃 references/inputCounts/params，让存储层直接跳过这三列的解码
+        // （params 是 Brotli 压缩，逐行解压是列表轮询的主要开销）。响应形状不变。
+        summary: req.query.summary === "true",
         segmentId:
           typeof req.query.segmentId === "string"
             ? req.query.segmentId

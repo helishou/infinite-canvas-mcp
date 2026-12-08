@@ -534,7 +534,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
             diagnostics.push(`镜头数明显少于估算：实际 ${shots.length} 镜，估算 ${shotTarget} 镜；可增加镜头或降低单镜时长`);
         }
         if (actualLines < Math.floor(lineTarget * 0.6)) {
-            diagnostics.push(`台词数明显少于估算：实际 ${actualLines} 条，估算 ${lineTarget} 条；可补充对白或旁白`);
+            diagnostics.push(`台词数明显少于估算：实际 ${actualLines} 条，估算 ${lineTarget} 条；若原文确有未提取的角色对白请补上，不要用旁白凑数`);
         }
     }
 

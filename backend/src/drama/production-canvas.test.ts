@@ -2470,3 +2470,25 @@ test("共享绑定会顶掉同实体的本地副本绑定，含没有 entity_id 
     const ids = legacySharedBindingIds(director, bindings, "SHARED_ROLE", "ROLE", "entity-node", "identity");
     assert.deepEqual([...ids].sort(), ["legacy-copy"], "只顶掉占用同一用途的本地副本，服装变体/其他用途/其他角色保留");
 });
+
+test("set_director_clip_prompt 用 shotId 解析所在 Clip：免读画布、免修订号打包改镜+改词", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    Object.values(d.shotInputs).forEach(input => { input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId; });
+    d.sourceHash = directorHash(d.source);
+    d.artifacts = d.artifacts.map(artifact => ({ ...artifact, sourceHash: d.sourceHash, receipt: { ...artifact.receipt, sourceHash: d.sourceHash } }));
+    save(f.episode, "ep", d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const prepared = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1"], "prepare-shotid-prompt");
+    const group = prepared.draft.clipGroups.find(item => item.id === "seg1")!;
+    const shotId = String((d.source.segments as any[]).find(segment => segment.id === "seg1")!.shot_ids[0]);
+    const after = await f.episode.edit("ep", { operationId: "shotid-prompt-batch", ops: [
+        { type: "patch_director_source", entity: "shot", id: shotId, patch: { title: "雨夜官道" } },
+        { type: "set_director_clip_prompt", shotId, prompt: "新版正文：雨夜官道，马车侧翻。", confirmed: true },
+    ] });
+    assert.equal(after.revision, prepared.revision + 1);
+    assert.equal((after.draft.director!.source.shots as any[]).find(item => item.id === shotId)?.title, "雨夜官道");
+    const node = (f.db.getCanvasProject(projectId)!.nodes as any[]).find(item => item.id === group.nodeId)!;
+    const clip = node.metadata.segments.find((item: any) => item.id === group.segmentId)!;
+    assert.equal(clip.prompt, "新版正文：雨夜官道，马车侧翻。");
+});

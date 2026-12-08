@@ -2,7 +2,8 @@
  * Hermes 创作驱动层（分镜拆镜 / 拆集）。
  *
  * 影策流程为主：每一步是「派发 → Hermes 多轮思考 → 真实数据校验 → 不达标自动追问 →
- * 达标后写正式稿并推进 stage」。Hermes 固定 beam-free，原生加载 Acheng 技能；
+ * 达标后写正式稿并推进 stage」。Hermes 固定 beam-contributor（上游 beam-free 已于 2026-12
+ * 弃用并提示改用该模型），原生加载 Acheng 技能；
  * 驱动层负责持久作业、串行、监视、按数据校验，并在校验通过后用真写入口回写。
  *
  * 实验范围由 ALLOWED_DRAMA_IDS 限定（第1、2集），第3集不动。
@@ -15,7 +16,7 @@ import type { Stores } from "../stores/types.js";
 import type { BackendEventBus } from "../events.js";
 
 export const HERMES_AUTHOR_KIND = "drama-hermes-author";
-export const HERMES_AUTHOR_MODEL = "hermes-local::opencode-go:beam-free";
+export const HERMES_AUTHOR_MODEL = "hermes-local::opencode-go:beam-contributor";
 const MAX_ROUNDS = 5;
 const ALLOWED_DRAMA_IDS = new Set(["VamH8sPw4qM_1H3Y0zWVb"]);
 

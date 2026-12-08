@@ -59,9 +59,9 @@ export function normalizeClipStoryboardPatch(d: DirectorProduction, op: Record<s
     return { ...op, patch: false, segment, shots: merged, shotInputs };
 }
 
-export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { segmentId: string; segment?: Record<string, unknown>; patch?: boolean; shots: Record<string, any>[]; shotInputs?: Record<string, unknown>; keyframeBindings?: Array<{ shotId: string; assetId: string; bindingId: string; nodeId?: string; containerNodeId?: string; clearNodeId?: boolean; storageKey?: string; label?: string }>; removedStoryboardBindingIds?: string[] }) {
+export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { segmentId: string; segment?: Record<string, unknown>; patch?: boolean; shots: Record<string, any>[]; shotInputs?: Record<string, unknown>; keyframeBindings?: Array<{ shotId: string; assetId: string; bindingId: string; nodeId?: string; containerNodeId?: string; clearNodeId?: boolean; storageKey?: string; label?: string }>; removedStoryboardBindingIds?: string[]; allowSceneChange?: boolean; allowCrossScene?: boolean }) {
     // 局部修补（patch: true）在这里归一化成完整替换；函数体其余部分仍按全量语义校验。
-    const op = normalizeClipStoryboardPatch(d, rawOp) as { segmentId: string; segment: Record<string, unknown>; patch?: boolean; shots: Record<string, any>[]; shotInputs: Record<string, unknown>; keyframeBindings?: Array<{ shotId: string; assetId: string; bindingId: string; nodeId?: string; containerNodeId?: string; clearNodeId?: boolean; storageKey?: string; label?: string }>; removedStoryboardBindingIds?: string[] };
+    const op = normalizeClipStoryboardPatch(d, rawOp) as { segmentId: string; segment: Record<string, unknown>; patch?: boolean; shots: Record<string, any>[]; shotInputs: Record<string, unknown>; keyframeBindings?: Array<{ shotId: string; assetId: string; bindingId: string; nodeId?: string; containerNodeId?: string; clearNodeId?: boolean; storageKey?: string; label?: string }>; removedStoryboardBindingIds?: string[]; allowSceneChange?: boolean; allowCrossScene?: boolean };
     const { segment, shots: old } = clipShots(d, op.segmentId), oldIds = new Set(old.map(s => s.id));
     const v2 = (d.source.prompt_assembly as Record<string, unknown> | undefined)?.version === 2;
     if (op.segment.id !== segment.id || !v2 && (op.segment.start_frame !== segment.start_frame || op.segment.end_frame !== segment.end_frame))
@@ -76,9 +76,10 @@ export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { se
     if (old.some(s => s.timeline_id !== timeline)) reject("CLIP_CROSS_TIMELINE", "shots", "跨时间线须使用场次返修");
     const sourceScene = old[0].source_scene_id;
     const mappedScenes = [...new Set(productionSceneEntries(d.source).filter(scene => old.some(shot => scene.shotIds.includes(String(shot.id)))).map(scene => scene.id))];
-    if (mappedScenes.length > 1 || sourceScene && mappedScenes.some(sceneId => sceneId !== sourceScene)) reject("CLIP_CROSS_SCENE", "shots", "Clip 镜头映射到多个场次，拒绝猜测归属");
+    // allowCrossScene: 迁移/重映射场景时允许 Clip 跨场（默认仍拒绝）
+    if (!op.allowCrossScene && (mappedScenes.length > 1 || sourceScene && mappedScenes.some(sceneId => sceneId !== sourceScene))) reject("CLIP_CROSS_SCENE", "shots", "Clip 镜头映射到多个场次，拒绝猜测归属");
     const mappedScene = sourceScene || mappedScenes[0];
-    if (old.some(s => sourceScene && s.source_scene_id !== sourceScene)) reject("CLIP_CROSS_SCENE", "shots", "跨场次须使用场次返修");
+    if (!op.allowCrossScene && old.some(s => sourceScene && s.source_scene_id !== sourceScene)) reject("CLIP_CROSS_SCENE", "shots", "跨场次须使用场次返修");
     if (v2) {
         const firstOrder = Number(old[0].story_order), totalFrames = old.reduce((sum, shot) => sum + Number(shot.duration_frames || 0), 0);
         if (!Number.isInteger(firstOrder) || old.some((shot, index) => shot.story_order !== firstOrder + index) || totalFrames <= 0) reject("CLIP_SHOT_ORDER", "shots", "Prompt v2 Clip 镜头须在同一时间线连续排序");
@@ -87,9 +88,11 @@ export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { se
         let frames = 0;
         for (const [index, shot] of op.shots.entries()) {
             const prior = old.find(item => item.id === shot.id);
-            if (!Number.isInteger(shot.duration_frames) || shot.duration_frames <= 0 || Object.hasOwn(shot, "start_frame") || Object.hasOwn(shot, "end_frame")
-                || shot.story_order !== firstOrder + index || prior?.source_scene_id && shot.source_scene_id !== prior.source_scene_id
-                || !prior && mappedScene && shot.source_scene_id !== mappedScene) reject("CLIP_FRAME_WINDOW", `shots.${shot.id}`, "Prompt v2 镜头须使用正整数时长帧，并保持场次与连续顺序");
+            // v2 不允许 start_frame/end_frame 字段（值为 undefined 才算合法；null 也拒）
+            // allowSceneChange: 迁移时允许 source_scene_id 变更（默认仍拒绝）
+            if (!Number.isInteger(shot.duration_frames) || shot.duration_frames <= 0 || shot.start_frame !== undefined || shot.end_frame !== undefined
+                || shot.story_order !== firstOrder + index || (!op.allowSceneChange && prior?.source_scene_id && shot.source_scene_id !== prior.source_scene_id)
+                || !op.allowSceneChange && !prior && mappedScene && shot.source_scene_id !== mappedScene) reject("CLIP_FRAME_WINDOW", `shots.${shot.id}`, "Prompt v2 镜头须使用正整数时长帧，并保持场次与连续顺序");
             frames += shot.duration_frames;
         }
         if (frames !== totalFrames) reject("CLIP_COVERAGE", `segments.${segment.id}.shot_ids`, "Prompt v2 分镜时长须完整覆盖当前 Clip");
@@ -97,7 +100,7 @@ export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { se
         let cursor = Number(segment.start_frame);
         for (const s of op.shots) {
             if (!Number.isInteger(s.start_frame) || !Number.isInteger(s.end_frame) || s.start_frame !== cursor || s.end_frame <= cursor) reject("CLIP_FRAME_WINDOW", `shots.${s.id}`, "镜头时间窗缺口或重叠");
-            if (sourceScene && s.source_scene_id !== sourceScene) reject("CLIP_CROSS_SCENE", `shots.${s.id}`, "镜头场次身份不能改变");
+            if (!op.allowSceneChange && sourceScene && s.source_scene_id !== sourceScene) reject("CLIP_CROSS_SCENE", `shots.${s.id}`, "镜头场次身份不能改变");
             cursor = s.end_frame;
         }
         if (cursor !== segment.end_frame) reject("CLIP_COVERAGE", `segments.${segment.id}.shot_ids`, "新镜头须完整覆盖当前 Clip 一次");

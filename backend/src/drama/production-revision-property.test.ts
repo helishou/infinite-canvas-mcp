@@ -1,0 +1,153 @@
+/**
+ * 属性测试：制作稿编辑事务的 revision 语义（重放 / 冲突拒绝 / 推进）。
+ *
+ * 对应历史 bug 区：重复提交推进版本、重放再次执行写、过期请求覆盖新稿无提示。
+ * 钉住 commitCore 的现行契约（见 production.ts 内注释「乐观锁放行」）：
+ * 1. 实质写入把 revision 恰好推进 1，且不是重放。
+ * 2. 同 operationId + 同请求 → replayed=true，revision 不推进。
+ * 3. 同 operationId + 不同内容 → 拒绝（operationId 已用于不同制作稿操作）。
+ * 4. expectedRevision 超过当前 revision（未来版本）→ ProductionConflictError。
+ * 5. 过期但非未来的 expectedRevision → 乐观锁放行（last-write-wins），
+ *    revision 仍推进 1，且写入内容生效。
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { BackendDatabase } from "../db.js";
+import { createStores } from "../stores/index.js";
+import { BackendEventBus } from "../events.js";
+import { EpisodeProductionService, ProductionConflictError } from "./production.js";
+import { directorHash, promptHash } from "./director.js";
+import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
+
+function fixture(t: test.TestContext) {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), "production-revision-"));
+    const file = path.join(directory, "db.sqlite"), db = new BackendDatabase(file), stores = createStores(db), events = new BackendEventBus();
+    db.onCanvasCommit(commit => events.publishCanvasDelta({ entityId: commit.projectId, revision: commit.revision, operations: commit.operations }));
+    db.upsertCanvasFolder({ id: "drama", name: "Drama", createdAt: new Date().toISOString(), isDrama: true });
+    db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Episode", synopsis: "" });
+    const episode = new EpisodeProductionService(db, events, directory, false, () => {});
+    t.after(() => { db.close(); fs.rmSync(directory, { recursive: true, force: true }); });
+    return { db, stores, events, episode, directory };
+}
+
+function director(): DirectorProduction {
+    const source = { version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1, style_policy: "waived", style_policy_reason: "one existing identity reference",
+        subject_registry: [], character_registry: [], scene_registry: [{ id: "room", name: "Room" }], script_scenes: [{ id: "morning", scene_id: "room", scene_name: "Morning", text: "First visit", beat_ids: ["b1"] }, { id: "night", scene_id: "room", scene_name: "Night", text: "Return", beat_ids: ["b2"] }],
+        asset_plan: [{ asset_id: "ROLE", asset_name: "Character", version: "v1", depends_on: [] }, { asset_id: "FRAME", asset_name: "Opening frame", version: "v1", depends_on: ["ROLE"] }],
+        shots: [{ id: "s1", title: "Entrance", scene_id: "room", timeline_id: "main", story_beat_ids: ["b1"], story_order: 0, duration_frames: 120, visual: "Enter", camera: "static" },
+            { id: "s2", title: "Return", scene_id: "room", timeline_id: "main", story_beat_ids: ["b2"], story_order: 1, duration_frames: 120, visual: "Return", camera: "static" }],
+        segments: [{ id: "seg1", timeline_id: "main", shot_ids: ["s1"], mode: "T2VA" }, { id: "seg2", timeline_id: "main", shot_ids: ["s2"], mode: "T2VA" }], ledger: { contract_version: 2, facts: [], timelines: [{ id: "main", start_frame: 0 }], initial: [], events: [], requirements: [], coverage: [] } };
+    const sourceHash = directorHash(source), engine = { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test-engine", version: "4.3.9" };
+    const artifacts: DirectorProduction["artifacts"] = ["ROLE", "FRAME", "seg1", "seg2"].map(id => {
+        const prompt = `integrated_multimodal_description:\n[Shot 1] Complete ${id}.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A\n`, sha256 = promptHash(prompt);
+        return { id, targetId: id, kind: id.startsWith("seg") ? "h3" : "image", prompt, sha256, sourceHash, status: "ready", references: [], receipt: { sourceHash, promptHash: sha256, engineRuntimeId: engine.runtimeId, validator: "fixture" } };
+    });
+    return { schemaVersion: 1, engine, source, sourceHash, artifacts, assets: { ROLE: { version: "v1", status: "planned" } },
+        modules: { story: { status: "committed", evidence: [], unresolved: [] } }, shotInputs: { s1: { assetIds: ["ROLE"], keyframePolicy: "new", keyframeAssetId: "FRAME" }, s2: { assetIds: ["ROLE"], keyframePolicy: "none" } },
+        boundaries: [{ from: "seg1", to: "seg2", tailFrame: false, motionContext: false, reason: "Authored cut" }], executionAuthorized: false, unresolved: [], workflow: { mediaProductionMode: "automatic" } };
+}
+
+/** 与 production-canvas.test.ts 的 save() 相同：把 sourceHash 对齐到当前 source。 */
+function normalize(d: DirectorProduction): DirectorProduction {
+    d.sourceHash = directorHash(d.source);
+    for (const artifact of d.artifacts) {
+        if (artifact.status === "ready") {
+            artifact.sourceHash = d.sourceHash;
+            artifact.receipt.sourceHash = d.sourceHash;
+        }
+    }
+    return d;
+}
+
+function editRaw(service: EpisodeProductionService, id: string, operationId: string, expectedRevision: number, d: DirectorProduction) {
+    const director = normalize(structuredClone(d));
+    const compiledTargets = new Set(director.artifacts.filter(artifact => artifact.status === "ready").map(artifact => artifact.targetId));
+    return service.edit(id, { operationId, expectedRevision, ops: [{ type: "set_director_production", director }] }, undefined, false, undefined, undefined, compiledTargets);
+}
+
+async function captureResult(action: () => unknown): Promise<{ value?: unknown; error?: unknown }> {
+    try {
+        const result = action();
+        return { value: result instanceof Promise ? await result : result };
+    } catch (error) { return { error }; }
+}
+
+function mulberry32(seed: number) {
+    let state = seed >>> 0;
+    return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let value = state;
+        value = Math.imul(value ^ (value >>> 15), value | 1);
+        value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+        return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+    };
+}
+
+test("property: 实质写入推进 1、同请求重放不推进、同 ID 不同内容拒绝、未来版本冲突", async (t) => {
+    const f = fixture(t);
+    const service = f.episode;
+    const rand = mulberry32(20261208);
+    let revision = service.get("ep").revision;
+    for (let step = 1; step <= 8; step += 1) {
+        const d = director();
+        const sceneIndex = Math.floor(rand() * d.source.script_scenes.length);
+        d.source.script_scenes[sceneIndex].text = `第 ${step} 轮场景文本修订 ${Math.floor(rand() * 1e6)}`;
+        const operationId = `op-${step}`;
+        const before = revision;
+
+        // 1. 当前 revision 实质写入：恰好推进 1，且不是重放。
+        const first = await captureResult(() => editRaw(service, "ep", operationId, before, d));
+        assert.ok(!first.error, `step ${step}: 意外错误 ${String((first.error as Error)?.message ?? first.error)}`);
+        assert.notEqual((first.value as { replayed?: boolean }).replayed, true, `step ${step}: 首写不应是重放`);
+        revision = service.get("ep").revision;
+        assert.equal(revision, before + 1, `step ${step}: revision 应恰好推进 1`);
+
+        // 2. 同 operationId + 同请求重放：revision 不推进，标记 replayed。
+        const replay = await captureResult(() => editRaw(service, "ep", operationId, before, d));
+        assert.ok(!replay.error, `step ${step}: 重放意外错误 ${String((replay.error as Error)?.message ?? replay.error)}`);
+        assert.equal((replay.value as { replayed?: boolean }).replayed, true, `step ${step}: 重放应标记 replayed`);
+        assert.equal(service.get("ep").revision, before + 1, `step ${step}: 重放不应推进 revision`);
+
+        // 3. 同 operationId + 不同内容：拒绝，revision 不动。
+        const different = structuredClone(d);
+        const scenes = different.source.script_scenes as Array<Record<string, unknown>>;
+        scenes[sceneIndex].text = `${String(scenes[sceneIndex].text)}-changed`;
+        const conflict = await captureResult(() => editRaw(service, "ep", operationId, before + 1, different));
+        assert.ok(conflict.error instanceof Error, `step ${step}: 同 ID 不同内容应被拒绝`);
+        assert.match((conflict.error as Error).message, /operationId 已用于不同制作稿操作/, `step ${step}`);
+        assert.equal(service.get("ep").revision, before + 1, `step ${step}: 拒绝后 revision 不应变化`);
+
+        // 4. expectedRevision 超过当前 revision（未来版本）：ProductionConflictError。
+        const future = await captureResult(() => editRaw(service, "ep", `op-future-${step}`, before + 3, director()));
+        assert.ok(future.error instanceof ProductionConflictError, `step ${step}: 未来版本应抛 ProductionConflictError`);
+        assert.equal(service.get("ep").revision, before + 1, `step ${step}: 冲突后 revision 不应变化`);
+
+        revision = before + 1;
+    }
+});
+
+test("property: 过期但非未来的 expectedRevision 乐观锁放行，写入生效且 revision 推进", async (t) => {
+    const f = fixture(t);
+    const service = f.episode;
+    const r0 = service.get("ep").revision;
+    const d1 = director();
+    (d1.source.script_scenes as Array<Record<string, unknown>>)[0].text = "第一次写入";
+    const first = await captureResult(() => editRaw(service, "ep", "op-first", r0, d1));
+    assert.ok(!first.error, `首写意外错误 ${String((first.error as Error)?.message ?? first.error)}`);
+    const r1 = service.get("ep").revision;
+    assert.equal(r1, r0 + 1);
+
+    const d2 = director();
+    (d2.source.script_scenes as Array<Record<string, unknown>>)[1].text = "过期写入";
+    // commitCore 现行语义（源码注释）：乐观锁放行，客户端过期 revision 不再拦截，版本号继续自增。
+    const stale = await captureResult(() => editRaw(service, "ep", "op-stale", r0, d2));
+    assert.ok(!stale.error, `过期写入意外错误 ${String((stale.error as Error)?.message ?? stale.error)}`);
+    assert.notEqual((stale.value as { replayed?: boolean }).replayed, true);
+    assert.equal(service.get("ep").revision, r1 + 1, "过期写入仍应推进 revision");
+    const draft = service.get("ep").draft as { director?: DirectorProduction };
+    const scenes = draft.director?.source.script_scenes as Array<Record<string, unknown>> | undefined;
+    assert.equal(String(scenes?.[1]?.text), "过期写入", "last-write-wins：过期请求的内容应生效");
+});

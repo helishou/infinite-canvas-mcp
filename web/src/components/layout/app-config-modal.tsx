@@ -65,8 +65,8 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
     const configInputRef = useRef<HTMLInputElement>(null);
     const [activeTab, setActiveTab] = useState<ConfigTabKey>(initialTab);
     const [editingChannelId, setEditingChannelId] = useState("");
-    /** 导演运行时渠道：设置页只切 hermes / codex，模型由对话面板决定并各自记住。 */
-    const [agentEngine, setAgentEngine] = useState<"hermes" | "codex" | "">("");
+    /** 导演运行时渠道：设置页只切 hermes / codex / loop，模型由对话面板决定并各自记住。 */
+    const [agentEngine, setAgentEngine] = useState<"hermes" | "codex" | "loop" | "">("");
     /** 每个导演渠道记住的默认模型（settings.agentModelByEngine），在渠道下拉右侧配置。 */
     const [agentModelByEngine, setAgentModelByEngine] = useState<Partial<Record<AgentEngine, string>>>({});
     const [testingWebdav, setTestingWebdav] = useState(false);
@@ -100,18 +100,24 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
         }).catch(() => undefined);
         return () => { cancelled = true; };
     }, [active, activeTab]);
-    /** 导演渠道选项：hermes 需要存在 hermes 渠道；codex 是原生 Codex CLI，恒可用。 */
+    /** 导演渠道选项：hermes / loop 需要存在对应渠道；codex 是原生 Codex CLI，恒可用。 */
     const agentEngineOptions = [
         { value: "codex" as const, label: t("config.channels.agentEngineCodex") },
         ...(config.channels.some((channel) => channel.kind === "hermes")
             ? [{ value: "hermes" as const, label: t("config.channels.agentEngineHermes") }]
             : []),
+        ...(config.channels.some((channel) => channel.kind === "agent-loop")
+            ? [{ value: "loop" as const, label: t("config.channels.agentEngineLoop") }]
+            : []),
     ];
-    const changeAgentEngine = async (value: "hermes" | "codex") => {
+    const changeAgentEngine = async (value: "hermes" | "codex" | "loop") => {
         setAgentEngine(value);
         try {
             await saveSettings({ agentEngine: value });
             window.dispatchEvent(new CustomEvent("agent-settings-changed"));
+            // 通知导演面板：引擎已切换，需要把选中模型换到该引擎并自动起新对话
+            // （旧线程引擎不匹配本就无用）。面板忙时会自行提示稍后新建。
+            window.dispatchEvent(new CustomEvent("agent-engine-changed", { detail: { engine: value } }));
             message.success(t("config.channels.agentEngineSaved"));
         } catch {
             message.error(t("config.channels.agentEngineSaveFailed"));
@@ -119,7 +125,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
     };
     /** 红框：当前导演渠道的默认模型选项。从 ai.config 对应渠道派生存 channel 编码值，
      *  不依赖导演面板是否已连接加载 models——设置页打开就能配。codex 渠道也能用已登记的模型。 */
-    const agentChannelKind = agentEngine === "hermes" ? "hermes" : "codex-cli";
+    const agentChannelKind = agentEngine === "hermes" ? "hermes" : agentEngine === "loop" ? "agent-loop" : "codex-cli";
     const agentModelOptions = agentEngine
         ? config.channels
             .filter((channel) => channel.kind === agentChannelKind)
@@ -146,7 +152,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
     };
 
     const finishConfig = () => {
-        const ready = config.channels.some((channel) => channel.baseUrl.trim() && channel.models.length && (channel.kind === "codex-cli" || channel.kind === "hermes" || channel.apiKey.trim()));
+        const ready = config.channels.some((channel) => channel.baseUrl.trim() && channel.models.length && (channel.kind === "codex-cli" || channel.kind === "hermes" || channel.kind === "agent-loop" || channel.apiKey.trim()));
         setConfigDialogOpen(false);
         if (!ready) return;
         message.success(t(shouldPromptContinue ? "config.savedContinue" : "config.saved"));
@@ -291,7 +297,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                                             <div className="min-w-0 flex-1 basis-48">
                                                 <div className="truncate text-sm font-medium">{channel.name || t("config.channels.unnamed")}</div>
                                                 <div className="mt-1 truncate text-xs leading-relaxed text-muted-foreground">
-                                                    {(channel.kind === "codex-cli" ? "Codex CLI" : channel.kind === "hermes" ? "Hermes" : channel.kind === "local" ? t("config.channelEditor.localKind") : apiFormatLabel(channel.apiFormat))} · {t("config.channels.modelCount", { count: channel.models.length })} · {channel.kind === "codex-cli" ? t("config.channelEditor.codexLocal") : channel.baseUrl || t("config.channels.missingUrl")}
+                                                    {(channel.kind === "codex-cli" ? "Codex CLI" : channel.kind === "hermes" ? "Hermes" : channel.kind === "agent-loop" ? "Agent Loop" : channel.kind === "local" ? t("config.channelEditor.localKind") : apiFormatLabel(channel.apiFormat))} · {t("config.channels.modelCount", { count: channel.models.length })} · {channel.kind === "codex-cli" ? t("config.channelEditor.codexLocal") : channel.baseUrl || t("config.channels.missingUrl")}
                                                 </div>
                                             </div>
                                             <div className="flex shrink-0 items-center gap-2">

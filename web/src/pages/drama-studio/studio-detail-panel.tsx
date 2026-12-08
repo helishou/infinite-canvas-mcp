@@ -4112,7 +4112,7 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
                                     const startFrame = c.shots.slice(0, si).reduce((sum: number, prev: any) => sum + Number(prev?.duration_frames || prev?.durationMs || 0), 0);
                                     const cam = sh?.camera && typeof sh.camera === "object" ? sh.camera : {};
                                     const lines = utterancesOfShot(editorSource, sh);
-                                    const kind = lines.length ? "对白" : str(sh?.action) ? "动作" : str(sh?.visual) ? "画面" : "";
+                                    const kind = lines.length ? "对白" : str(sh?.action) ? "动作" : str(sh?.visual) || str(sh?.imagePrompt) ? "画面" : "";
                                     const shotId = str(sh?.id);
                                     const movement = str(cam.movement) || str(cam.description) || str(sh?.movement);
                                     const scene = str(sh?.scene_name) || shotSceneNames.get(str(sh?.scene_id)) || str(sh?.scene) || str(sh?.scene_id);
@@ -4127,7 +4127,8 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
                                     const fields: Array<[string, string]> = [
                                         ["景别", [framing ? framingLabel(framing) : "", movement].filter(Boolean).join(" · ") || "—"],
                                         ["场景", scene || "—"],
-                                        ["画面", str(sh?.visual) || "—"],
+                                        // 画面行按 visual → imagePrompt（起幅画面即画面真值）回退，卡上折叠态不展示 imagePrompt，不能让它凭空显示「—」。
+                                        ["画面", str(sh?.visual) || str(sh?.imagePrompt) || "—"],
                                         ["动作", str(sh?.action) || "—"],
                                         // 运镜真值 = camera.description；镜内动作+运镜时序在 shot.videoPrompt。都没有才留「—」。
                                         ["运动", str(cam.description) || str(sh?.videoPrompt) || "—"],
@@ -4942,6 +4943,32 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const noteDraftRef = useRef<Record<string, string>>({});
     // 每条输入中的意见是对着哪一版段视频写的（镜 key → videoKey）；视频换版后据此清空。
     const noteVideoKeyRef = useRef<Record<string, string>>({});
+    // 提交给导演的意见 key：导演落稿消费（workflow 里消失）后据此清空输入框，防止旧草稿被再次写回。
+    const sentNoteKeysRef = useRef<Set<string>>(new Set());
+    // 分镜表缩略图按视口懒加载：行进入视口（留 200px 余量）即加载一次并保持，
+    // 修掉“远离活动镜的行永远显示省略号、有画面也不出图”的问题。
+    const [thumbLoaded, setThumbLoaded] = useState<Set<number>>(new Set());
+    const thumbRefs = useRef<Array<HTMLSpanElement | null>>([]);
+    const thumbObserverRef = useRef<IntersectionObserver | null>(null);
+    useEffect(() => {
+        thumbObserverRef.current = new IntersectionObserver(entries => {
+            setThumbLoaded(prev => {
+                let changed = false;
+                const next = new Set(prev);
+                for (const entry of entries) {
+                    if (!entry.isIntersecting) continue;
+                    const idx = Number((entry.target as HTMLElement).dataset.studioThumbIndex);
+                    if (Number.isInteger(idx) && !next.has(idx)) { next.add(idx); changed = true; }
+                }
+                return changed ? next : prev;
+            });
+        }, { rootMargin: "200px 0px" });
+        return () => { thumbObserverRef.current?.disconnect(); thumbObserverRef.current = null; };
+    }, []);
+    const thumbRefSetter = (index: number) => (el: HTMLSpanElement | null) => {
+        thumbRefs.current[index] = el;
+        if (el) thumbObserverRef.current?.observe(el);
+    };
     const [noteFeedback, setNoteFeedback] = useState("");
     const [submittingNotes, setSubmittingNotes] = useState(false);
     // 只在制作稿首次到达时回填一次；后续 refetch 不再覆盖用户正在输入的意见，避免清空/编辑被旧值冲掉。
@@ -4958,6 +4985,18 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         noteDraftRef.current = texts;
         noteVideoKeyRef.current = videoKeys;
         setNoteDraft(texts);
+    }, [production, activeSavedNotes]);
+    // 导演成功改镜后消费掉的意见：本地若仍是当初提交的那段文字就清掉输入框；用户改写过则不动。
+    useEffect(() => {
+        if (!production || !sentNoteKeysRef.current.size) return;
+        const drop: string[] = [];
+        for (const shotId of sentNoteKeysRef.current) {
+            if (!(shotId in activeSavedNotes) && String(noteDraftRef.current[shotId] || "").trim()) drop.push(shotId);
+        }
+        if (!drop.length) return;
+        for (const shotId of drop) { delete noteDraftRef.current[shotId]; delete noteVideoKeyRef.current[shotId]; }
+        sentNoteKeysRef.current = new Set();
+        setNoteDraft({ ...noteDraftRef.current });
     }, [production, activeSavedNotes]);
     // 清空旧意见只做一次：同一次 revision + 同一批过期意见不重复提交。
     const notePurgeRef = useRef("");
@@ -5074,6 +5113,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         setNoteFeedback("");
         try {
             await commitNotes();
+            sentNoteKeysRef.current = new Set(notes.map(note => note.shotId));
             const result = launchPlanningDirector(planningPrompt("script", {
                 dramaId: targetDramaId,
                 name: String(ep.title || ep.no || targetDramaId),
@@ -5098,6 +5138,22 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const skipPreviewShot = (delta: number) => {
         const target = previewTimeline.shots[activeShotIndex + delta];
         if (target) seekPreviewShot(target);
+    };
+    const togglePreviewPlay = () => {
+        const v = videoRef.current;
+        if (!v) return;
+        if (v.paused) void v.play().catch(() => { /* 媒体未就绪时忽略 */ });
+        else v.pause();
+    };
+    const focusRowNote = (index: number) => {
+        previewRowRefs.current[index]?.querySelector<HTMLInputElement>("input[data-studio-shot-note]")?.focus({ preventScroll: true });
+    };
+    const seekPreviewSeconds = (delta: number) => {
+        const v = videoRef.current;
+        if (!v) return;
+        const cap = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
+        v.currentTime = Math.max(0, Math.min(cap, v.currentTime + delta));
+        syncPreviewTime(v);
     };
     // 跟随播放：高亮镜始终锁定在 sticky 表头正下方，切镜时平滑滚一行；镜内进度由进度条表达。
     // 早期按镜内进度插值滚动会让高亮行一路飘到表头上方被遮住，与画面错开，这里改为按镜锁定。
@@ -5210,7 +5266,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                     {previewTimeline.shots.length ? (
                         <div className="shrink-0 rounded-lg border border-border bg-card/40" data-studio-preview-board>
                             <div className="relative flex items-center gap-2 border-b border-border px-2.5 py-1.5 text-[11px]">
-                                <span className="min-w-0 flex-1 truncate font-medium">分镜描述 · 随播放同步 <span className="ml-1 font-normal text-muted-foreground">共 {previewTimeline.shots.length} 镜</span></span>
+                                <span className="min-w-0 flex-1 truncate font-medium">分镜描述 · 随播放同步 <span className="ml-1 font-normal text-muted-foreground">共 {previewTimeline.shots.length} 镜 · 空格播放/暂停 · ↑↓切镜 · ←→±3秒</span></span>
                                 {noteFeedback ? <span className="max-w-[220px] shrink-0 truncate text-[10px] text-muted-foreground" title={noteFeedback} data-studio-notes-feedback>{noteFeedback}</span> : null}
                                 <div className="flex shrink-0 items-center gap-1" data-studio-shot-nav>
                                     <button type="button" onClick={() => skipPreviewShot(-1)} disabled={!canSeekPrev}
@@ -5254,7 +5310,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 {previewTimeline.shots.map((shot, i) => (
                                     <div key={shot.key} role="button" tabIndex={0}
                                         ref={(el) => { previewRowRefs.current[i] = el; }}
-                                        onClick={() => seekPreviewShot(shot)}
+                                        onClick={(e) => { seekPreviewShot(shot); e.currentTarget.querySelector<HTMLInputElement>("input[data-studio-shot-note]")?.focus({ preventScroll: true }); }}
                                         onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); seekPreviewShot(shot); } }}
                                         title={`跳转到分镜 ${shot.no} · ${formatPreviewTimecode(shot.start)}`}
                                         data-studio-preview-row
@@ -5265,8 +5321,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                         <span className="tabular-nums">{fmtDur(shot.sec)}</span>
                                         <span className="truncate" title={shot.framing}>{shot.framing ? framingLabel(shot.framing) : "—"}</span>
                                         <span className="truncate" title={shot.movement}>{shot.movement || "—"}</span>
-                                        <span className="h-10 w-[70px] overflow-hidden rounded bg-black/60">
-                                            {shot.clipKey && Math.abs(i - activeShotIndex) <= 8 ? (
+                                        <span className="h-10 w-[70px] overflow-hidden rounded bg-black/60" ref={thumbRefSetter(i)} data-studio-thumb-index={i}>
+                                            {shot.clipKey && (Math.abs(i - activeShotIndex) <= 8 || thumbLoaded.has(i)) ? (
                                                 <video src={`${backendMediaUrl(shot.clipKey)}#t=${Math.max(0, shot.clipLocalStart + 0.12).toFixed(3)}`}
                                                     muted playsInline preload="metadata" className="size-full object-cover" />
                                             ) : (
@@ -5283,9 +5339,18 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                                 value={noteDraft[shot.key] ?? ""}
                                                 onChange={(e) => updateNote(shot.key, e.target.value)}
                                                 onBlur={saveNoteOnBlur}
-                                                onKeyDown={(e) => { e.stopPropagation(); if (e.key === "Enter") e.currentTarget.blur(); }}
+                                                onKeyDown={(e) => {
+                                                e.stopPropagation();
+                                                if (e.nativeEvent.isComposing) return;
+                                                if (e.key === "Enter") { e.currentTarget.blur(); return; }
+                                                if (e.key === " ") { e.preventDefault(); togglePreviewPlay(); return; }
+                                                if (e.key === "ArrowUp" && i > 0) { e.preventDefault(); seekPreviewShot(previewTimeline.shots[i - 1]); focusRowNote(i - 1); }
+                                                else if (e.key === "ArrowDown" && i < previewTimeline.shots.length - 1) { e.preventDefault(); seekPreviewShot(previewTimeline.shots[i + 1]); focusRowNote(i + 1); }
+                                                else if (e.key === "ArrowLeft") { e.preventDefault(); seekPreviewSeconds(-3); }
+                                                else if (e.key === "ArrowRight") { e.preventDefault(); seekPreviewSeconds(3); }
+                                            }}
                                                 placeholder="填写修改意见…"
-                                                title="填写后失焦自动保存；点「提交给导演」汇总交回导演"
+                                                title="空格播放/暂停，↑↓切换镜头，←→快退/快进3秒；失焦自动保存，点「提交给导演」汇总交回导演"
                                                 className="w-full rounded border border-border bg-background/70 px-1.5 py-0.5 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
                                                 data-studio-shot-note={shot.no}
                                             />

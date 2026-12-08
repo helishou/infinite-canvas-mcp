@@ -289,7 +289,7 @@ export const promptSourceMapSchema = z.object({
     entries: z.array(z.object({
         start: z.number().int().nonnegative(), end: z.number().int().nonnegative(),
         sourceKind: z.enum(["shot", "utterance"]), sourceId: id,
-        field: z.enum(["visual", "action", "audio", "camera.editorial_reason", "text"]), sourceText: z.string(),
+        field: z.enum(["visual", "imagePrompt", "action", "audio", "camera.editorial_reason", "text"]), sourceText: z.string(),
         sourceValue: z.string(), sourceStart: z.number().int().nonnegative(), sourceEnd: z.number().int().nonnegative(),
     }).strict()),
 }).strict().superRefine((map, context) => {
@@ -878,7 +878,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
     z.object({ type: z.literal("rebuild_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
-    z.object({ type: z.literal("set_director_clip_prompt"), nodeId: id, segmentId: id, canvasRevision: z.number().int().nonnegative().optional(), prompt: z.string().min(1), confirmed: z.literal(true) }).strict(),
+    z.object({ type: z.literal("set_director_clip_prompt"), shotId: id.optional().describe("传 shotId 即可：服务端按 clipGroups 解析该镜所在 Clip 的 nodeId/segmentId，免读画布；与显式 nodeId+segmentId 二选一"), nodeId: id.optional(), segmentId: id.optional(), canvasRevision: z.number().int().nonnegative().optional(), prompt: z.string().min(1), confirmed: z.literal(true) }).strict().describe("shotId 与 nodeId+segmentId 二选一（服务端校验；shotId 路径自动解析所在 Clip 与画布段）"),
     z.object({ type: z.literal("archive_director_scene"), sceneId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
     z.object({ type: z.literal("restore_director_scene"), archiveId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("delete_director_clip"), segmentId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
@@ -907,6 +907,12 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("replace_director_clip_storyboard"), segmentId: id, segment: z.record(z.unknown()).optional(), patch: z.boolean().optional(), shots: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()).optional(), keyframeBindings: z.array(z.object({ shotId: id, assetId: id, bindingId: id, nodeId: id.optional(), containerNodeId: id.optional(), clearNodeId: z.boolean().optional(), storageKey: id.optional(), label: z.string().optional() }).strict()).optional(), removedStoryboardBindingIds: z.array(id).optional() }).strict(),
     z.object({ type: z.literal("request_director_clip_refresh"), segmentId: id }).strict(),
     z.object({ type: z.literal("request_director_shot_refresh"), shotIds: z.array(id).min(1).refine(values => new Set(values).size === values.length, "Shot ID 不能重复") }).strict(),
+    /**
+     * 镜头输入（shotInputs）定点补丁：只改指定镜头的输入字段（如 sceneAssetId、keyframePolicy、keyframeAssetId），
+     * 不触碰 source、不触发 Clip 分镜校验。值为 null 表示删除该字段。用于场景重映射等只需改输入、
+     * 不需要走 replace_director_clip_storyboard 全量校验的场景。
+     */
+    z.object({ type: z.literal("patch_shot_inputs"), patch: z.record(z.record(z.unknown())).refine(value => Object.keys(value).length > 0 && Object.values(value).every(entry => Object.keys(entry).length > 0), "patch_shot_inputs 的 patch 不能为空，且每个镜头的字段对象不能为空") }).strict(),
     z.object({ type: z.literal("set_director_brief"), brief: z.string() }).strict(),
     z.object({ type: z.literal("set_director_story_beats"), hook: z.string().max(500), cliffhanger: z.string().max(500) }).strict(),
     z.object({ type: z.literal("initialize_director_from_demand") }).strict(),
@@ -969,7 +975,7 @@ const productionOperationInputSchema = productionOperationSchema.superRefine((op
     }
 });
 
-export const productionEditSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；同字段写入按 Backend 成功提交顺序以后写入者为准；set_director_production 将 source 作为原子字段"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
+export const productionEditSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
 export const productionPublishSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；发布按当前目标输入与发布版本检查，不因无关 revision 增长拒绝"), stage: z.enum(["script", "shots", "director"]), scope: productionCompilationScopeSchema.optional() }).strict();
 export const directorRunStartSchema = z.object({ runId: id, idempotencyKey: id, workId: id.optional(), expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；运行按所选目标的冻结输入校验"), version: z.number().int().min(0).default(0), inputBasis: z.enum(["canvas", "published"]).default("canvas"), expectedCanvasRevision: z.number().int().nonnegative().optional().describe("读取画布输入的基线 revision；不作为全局写锁"), expectedPlanHash: hash.optional().describe("生成预检返回的目标输入 manifest；传入时用于拒绝目标输入已变化的提交"), targets: z.array(id).min(1), scope: z.enum(["selected", "all_ready"]).default("selected") }).strict();
 export const directorRunControlSchema = z.object({ runId: id }).strict();

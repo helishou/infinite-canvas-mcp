@@ -29,6 +29,15 @@ function fixture(t: test.TestContext) {
     return { db, dir, file, service };
 }
 
+test("省略 expectedRevision：不做基线比较、事务内以当前版本提交；更新基线仍拒绝", async (t) => {
+    const { service } = fixture(t);
+    await service.edit("episode", { operationId: "rev-free-seed", ops: [{ type: "set_director_brief", brief: "A quiet scene." }] });
+    const rev1 = service.get("episode").revision;
+    await service.edit("episode", { operationId: "rev-free-second", ops: [{ type: "set_director_brief", brief: "Another quiet scene." }] });
+    assert.equal(service.get("episode").revision, rev1 + 1);
+    await assert.rejects(async () => await service.edit("episode", { operationId: "rev-too-new", expectedRevision: 99, ops: [{ type: "set_director_brief", brief: "x" }] }));
+});
+
 test("background music defaults off and the saved setting owns the compiler source flag", async (t) => {
     const { service } = fixture(t);
     assert.equal(service.get("episode").draft.settings.backgroundMusicEnabled, false);
@@ -161,6 +170,21 @@ test("initializes the first v2 Director draft from the saved demand and projects
     assert.equal(director.sourceHash, directorHash(source));
     assert.equal((await service.edit("episode", { operationId: "init-from-demand", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] })).replayed, true);
     await assert.rejects(async () => await service.edit("episode", { operationId: "init-again", expectedRevision: 1, ops: [{ type: "initialize_director_from_demand" }] }), /DIRECTOR_ALREADY_INITIALIZED/);
+});
+
+test("initialize_director_from_demand never registers an episode/chapter title as a scene when the demand has no 场景 marker", async (t) => {
+    // 集名回退组：需求无「场景：」标记，标题是纯编号「第 4 集」。复用 fixture 内置 episode（重绑回它自己的 canvas）。
+    const { db, service } = fixture(t);
+    db.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "第 4 集", synopsis: "少年剑客雨夜遇少女，反派追至。", fullPlot: "fallback", canvasId: "canvas" });
+    const saved = await service.edit("episode", { operationId: "init-no-scene-marker", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
+    const source = saved.draft.director!.source as Record<string, any>;
+    assert.deepEqual(source.scene_registry, [], "纯集名标题不得被写进 scene_registry 当场景");
+    // 对照组：地点式标题仍按回退写入场景登记。用第二个独立 fixture（各自内置 episode/canvas）。
+    const { db: db2, service: service2 } = fixture(t);
+    db2.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "澜河河底", synopsis: "没有场景标记的正文。", fullPlot: "fallback", canvasId: "canvas" });
+    const saved2 = await service2.edit("episode", { operationId: "init-location-title", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
+    const source2 = saved2.draft.director!.source as Record<string, any>;
+    assert.equal(source2.scene_registry[0].id, "澜河河底", "地点式标题回退仍应登记为场景");
 });
 
 test("initializes explicit shot-marked demand as editable script blocks without inventing production Shots", async (t) => {

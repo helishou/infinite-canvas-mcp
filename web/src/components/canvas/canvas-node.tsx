@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
-import { ChevronRight, X, Copy, Download, FileText, Image as ImageIcon, ListRestart, MapPinned, Move, Music2, Package, Puzzle, RefreshCw, Settings2, Star, Trash2, User, Video, CircleAlert, Check } from "lucide-react";
+import { ChevronRight, X, Copy, Download, FileText, Image as ImageIcon, ListRestart, MapPinned, Move, Music2, Package, Plus, Puzzle, RefreshCw, Settings2, Star, Trash2, User, Video, CircleAlert, Check } from "lucide-react";
 
 import { isH3NodeType } from "@/lib/canvas/canvas-delta";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
@@ -98,6 +98,9 @@ export type CanvasNodeProps = {
     onSetBatchPrimary?: (nodeId: string, itemId: string) => void;
     /** 角色节点：选中某个造型作为「生成替换目标」，选择持久化到 metadata.characterGenerationTargetIndex。 */
     onSetCharacterGenerationTarget?: (nodeId: string, index: number) => void;
+    /** 角色节点：追加一个空的造型槽并把生成目标指向它，随后用新提示词生成即得到新造型。 */
+    onAddCharacterOutfitSlot?: (nodeId: string, outfitName: string) => void;
+    onSwitchCharacterVersion?: (nodeId: string, outfitIndex: number, versionIndex: number) => void;
     onDuplicateBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onDownloadBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onRetryBatchImage?: (node: CanvasNodeData, imageId: string) => void;
@@ -637,6 +640,8 @@ type NodeContentRendererProps = {
     onToggleBatch?: () => void;
     onSetBatchPrimary?: (itemId: string) => void;
     onSetCharacterGenerationTarget?: (index: number) => void;
+    onAddCharacterOutfitSlot?: (outfitName: string) => void;
+    onSwitchCharacterVersion?: (outfitIndex: number, versionIndex: number) => void;
     onDuplicateBatchImage?: (imageId: string) => void;
     onDownloadBatchImage?: (imageId: string) => void;
     onRetryBatchImage?: (imageId: string) => void;
@@ -696,6 +701,8 @@ export const CanvasNode = React.memo(function CanvasNode({
     onToggleBatch,
     onSetBatchPrimary,
     onSetCharacterGenerationTarget,
+    onAddCharacterOutfitSlot,
+    onSwitchCharacterVersion,
     onDuplicateBatchImage,
     onDownloadBatchImage,
     onRetryBatchImage,
@@ -968,6 +975,8 @@ export const CanvasNode = React.memo(function CanvasNode({
             onToggleBatch={() => onToggleBatch?.(data.id)}
             onSetBatchPrimary={(itemId) => onSetBatchPrimary?.(data.id, itemId)}
             onSetCharacterGenerationTarget={(index) => onSetCharacterGenerationTarget?.(data.id, index)}
+            onAddCharacterOutfitSlot={(outfitName) => onAddCharacterOutfitSlot?.(data.id, outfitName)}
+            onSwitchCharacterVersion={(outfitIndex, versionIndex) => onSwitchCharacterVersion?.(data.id, outfitIndex, versionIndex)}
             onDuplicateBatchImage={(imageId) => onDuplicateBatchImage?.(data, imageId)}
             onDownloadBatchImage={(imageId) => onDownloadBatchImage?.(data, imageId)}
             onRetryBatchImage={(imageId) => onRetryBatchImage?.(data, imageId)}
@@ -976,7 +985,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             groupChildCount={groupChildCount}
             compact={compact}
         />
-    ), [projectId, data, theme, scale, onEditCharacter, onEditScene, onEditProp, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
+    ), [projectId, data, theme, scale, onEditCharacter, onEditScene, onEditProp, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onAddCharacterOutfitSlot, onSwitchCharacterVersion, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
 
     return (
         <div
@@ -1751,10 +1760,12 @@ function PropNodeContent({ node, theme, scale, onEditEntity }: NodeContentRender
 /** 角色节点：主图（大）+ 底部 outfit 缩略图条；多图时像多图片输出节点一样可横向展开，点缩略图或“设为主图”切换主图。
  *  角色封面始终由 metadata.characterPrimaryIndex 决定；引用它的生成节点选了哪张参考图，只在生成节点自己的参考卡上体现。 */
 function CharacterNodeContent(props: NodeContentRendererProps) {
-    const { node, theme, scale, batchExpanded, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onDeleteBatchImage, onViewBatchImage } = props;
+    const { node, theme, scale, batchExpanded, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onAddCharacterOutfitSlot, onSwitchCharacterVersion, onDeleteBatchImage, onViewBatchImage } = props;
     const { t } = useTranslation();
     const images = useMemo(() => node.metadata?.characterImages || [], [node.metadata?.characterImages]);
     const primaryIndex = Math.min(Math.max(node.metadata?.characterPrimaryIndex || 0, 0), Math.max(images.length - 1, 0));
+    const [versionOpen, setVersionOpen] = useState(false);
+    const historyVersions = ((images[primaryIndex] as any)?.history as any[]) || [];
     const primary = images[primaryIndex];
     // 「生成替换目标」造型：在下方缩略条点选，持久化到 metadata.characterGenerationTargetIndex；
     // 未选过时回退主图，避免旧数据出现「无目标」。
@@ -1887,6 +1898,31 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
                         </div>
                     )}
                     {primary?.outfit ? <div className="absolute left-2 top-2 max-w-[calc(100%-16px)] truncate rounded-md bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white">{primary.outfit}</div> : null}
+                    {historyVersions.length > 0 ? (
+                        <div className="absolute right-2 top-2 z-20">
+                            <button
+                                type="button"
+                                className="rounded-md bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur hover:bg-black/70"
+                                onClick={(e) => { e.stopPropagation(); setVersionOpen((v) => !v); }}
+                            >
+                                历史 {historyVersions.length}
+                            </button>
+                            {versionOpen ? (
+                                <div className="mt-1 flex flex-wrap gap-1 rounded-md bg-black/70 p-1.5 backdrop-blur">
+                                    {historyVersions.map((v, vi) => (
+                                        <button
+                                            key={vi}
+                                            type="button"
+                                            className="size-10 overflow-hidden rounded border border-white/30"
+                                            onClick={(e) => { e.stopPropagation(); onSwitchCharacterVersion?.(primaryIndex, vi); setVersionOpen(false); }}
+                                        >
+                                            <img src={previewUrlFor(v.storageKey) || v.url} alt="" className="size-full object-cover" />
+                                        </button>
+                                    ))}
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5 border-t px-2 py-1.5" style={{ borderColor: theme.node.stroke, background: theme.node.fill }}>
                     {visibleThumbs.map((image, idx) => {
@@ -1919,6 +1955,26 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
                         <div className="grid size-7 shrink-0 place-items-center rounded-md border text-[10px] font-semibold" style={{ borderColor: theme.node.stroke, color: theme.node.muted }}>
                             +{overflow}
                         </div>
+                    ) : null}
+                    {/* 新增造型：追加一个空槽并把生成目标指向它，接着在下方输入框写新提示词生成，
+                        结果回来后端按空槽追加，不会覆盖已有造型（见 image-result-slots 的 entityNodeImageUpdates）。 */}
+                    {onAddCharacterOutfitSlot ? (
+                        <button
+                            type="button"
+                            className="grid size-7 shrink-0 place-items-center rounded-md border border-dashed transition hover:opacity-100"
+                            style={{ borderColor: theme.node.stroke, color: theme.node.muted, background: theme.toolbar.panel }}
+                            title="新增一套造型：点这里后，用下方提示词生成即为新造型，不覆盖已有造型"
+                            aria-label="新增造型槽位"
+                            data-character-add-outfit-slot="true"
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                onAddCharacterOutfitSlot("");
+                            }}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onPointerDown={(event) => event.stopPropagation()}
+                        >
+                            <Plus className="size-3.5" />
+                        </button>
                     ) : null}
                     {voiceUrl ? (
                         <span className="flex items-center gap-1 text-[10px] tabular-nums" style={{ color: theme.node.muted }} title={[voiceName || t("canvas.character.voice"), voiceDescription].filter(Boolean).join("\n")}>

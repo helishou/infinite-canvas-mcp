@@ -3749,7 +3749,7 @@ export class EpisodeProductionService {
         try {
             const current = this.get(episodeId);
             if (current.archivedAt) throw new ProductionArchivedError(episodeId);
-            if (input.expectedRevision > current.revision) throw new ProductionConflictError(current);
+            if (input.expectedRevision != null && input.expectedRevision > current.revision) throw new ProductionConflictError(current);
             assertSingleSourceStorage(current);
             this.ensureSourceLifecycleBaseline(episodeId, current);
             const candidate = this.editedCandidate(episodeId, current, input, canvasCommits, sceneRuntime, undefined, overwriteCompiledPromptTargets);
@@ -3787,7 +3787,7 @@ export class EpisodeProductionService {
             };
             const draft = measure("candidate_draft_clone", () => structuredClone(record.draft));
             const published = record.published ? measure("candidate_published_clone", () => structuredClone(record.published)) : null;
-            const allowMissingSourceEntityCreate = input.expectedRevision >= record.revision;
+            const allowMissingSourceEntityCreate = (input.expectedRevision ?? record.revision) >= record.revision;
             const deferredProjectionOps = new Set(["patch_director_source", "set_director_shot_keyframes", "set_director_shot_utterances"]);
             let directorProjectionDirty = false, lastProjectionOperation = -1;
             const flushDirectorProjection = () => {
@@ -3808,9 +3808,9 @@ export class EpisodeProductionService {
                     : operation.type === "archive_director_scene" ? { entity: "scene" as const, id: operation.sceneId }
                     : operation.type === "edit_director_shot" && operation.action === "delete" ? { entity: "shot" as const, id: operation.shotId }
                     : operation.type === "remove_shared_director_asset" ? { entity: "asset" as const, id: String(operation.id || "") } : undefined;
-                if (lifecycleDelete?.id && this.ignoreStaleSourceDelete(episodeId, record.revision, input.expectedRevision, lifecycleDelete.entity, lifecycleDelete.id)) continue;
+                if (lifecycleDelete?.id && this.ignoreStaleSourceDelete(episodeId, record.revision, input.expectedRevision ?? record.revision, lifecycleDelete.entity, lifecycleDelete.id)) continue;
                 if (operation.type === "patch_director_source" && operation.id && !allowMissingSourceEntityCreate && draft.director) {
-                    this.restoreSourceEntityFromLifecycle(episodeId, record.revision, input.expectedRevision, draft.director, operation.entity, operation.id);
+                    this.restoreSourceEntityFromLifecycle(episodeId, record.revision, input.expectedRevision ?? record.revision, draft.director, operation.entity, operation.id);
                 }
                 const deferProjection = deferredProjectionOps.has(operation.type);
                 if (directorProjectionDirty && !deferProjection) flushDirectorProjection();
@@ -3848,6 +3848,20 @@ export class EpisodeProductionService {
                 }
             }
             flushDirectorProjection();
+            // 成片逐镜修改意见（workflow.finalReviewNotes）是工单：本批 ops 成功对某镜写回正式
+            // source 字段（patch_director_source entity=shot）即消费该镜意见；未落稿的镜头意见保留。
+            // 意见 shotKey 可能带预览索引后缀（`${shotId}:${index}`），按前缀匹配。
+            const reviewedShotIds = new Set(input.ops
+                .filter(operation => operation.type === "patch_director_source" && operation.entity === "shot" && operation.id)
+                .map(operation => String((operation as { id?: string }).id)));
+            if (draft.director && reviewedShotIds.size && Array.isArray(draft.director.workflow.finalReviewNotes)) {
+                const consumed = Array.from(reviewedShotIds);
+                draft.director.workflow.finalReviewNotes = (draft.director.workflow.finalReviewNotes as Array<Record<string, unknown>>)
+                    .filter(note => {
+                        const key = String(note?.shotId || "");
+                        return !key || !consumed.some(id => key === id || key.startsWith(`${id}:`));
+                    });
+            }
             const hasRequiredKeyframePolicy = draft.director && measure("required_keyframe_policy", () => defaultRequiredShotKeyframes(draft.director!.source));
             if (hasRequiredKeyframePolicy && draft.director) {
                 draft.director.sourceHash = directorHash(draft.director.source);
@@ -4302,7 +4316,7 @@ export class EpisodeProductionService {
         };
         const commitPrepared = () => {
             const commitStartedAt = performance.now();
-            const result = this.commit(episodeId, input.operationId, input.expectedRevision, requestHash, mutate, commitOptions);
+            const result = this.commit(episodeId, input.operationId, input.expectedRevision ?? null, requestHash, mutate, commitOptions);
             canvasCommits.forEach(commit => this.db.notifyCanvasCommit(commit));
             const editRefreshes = this.clipRefreshStore(episodeId).byEditAll(input.operationId);
             if (editRefreshes.length) {
@@ -4556,7 +4570,16 @@ export class EpisodeProductionService {
         const runtime = resolveAchengEngine();
         const source = { version: 2, prompt_assembly: { version: 2 }, background_music_enabled: data.settings.backgroundMusicEnabled === true, brief, fps_num: 24, fps_den: 1,
             script_scenes: initialScriptScenes || [], shots: [], utterances: [], subject_registry: [],
-            character_registry: [], scene_registry: initialScriptScenes?.length ? [{ id: String(initialScriptScenes[0].scene_id || initialScriptScenes[0].id), name: String(initialScriptScenes[0].scene_name || initialScriptScenes[0].scene_id || initialScriptScenes[0].id), location: String(initialScriptScenes[0].location || ""), time_of_day: String(initialScriptScenes[0].time_of_day || "") }] : [], asset_plan: [], asset_cards: [], segments: [],
+            character_registry: [], scene_registry: (() => {
+                // 场景登记只用真实场景标识：scene_id/scene_name/location 任一非空才种子化。
+                // 三者全空（需求无场景标记）时留空，绝不拿脚本块 id 伪造场景——那会随拆镜
+                // 登记成 Subject 并扩散进镜头 subject_usages，触发「未登记 Subject」让整集无法保存。
+                const first = initialScriptScenes?.[0] as Record<string, unknown> | undefined;
+                if (!first) return [];
+                const sceneKey = String(first.scene_id || first.scene_name || first.location || "").trim();
+                if (!sceneKey) return [];
+                return [{ id: sceneKey, name: String(first.scene_name || sceneKey), location: String(first.location || ""), time_of_day: String(first.time_of_day || "") }];
+            })(), asset_plan: [], asset_cards: [], segments: [],
             ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] } };
         data.director = {
             schemaVersion: 1,
@@ -4659,7 +4682,7 @@ export class EpisodeProductionService {
         return null;
     }
 
-    private commitCore(episodeId: string, operationId: string, expectedRevision: number, requestHash: string, mutate: (record: ProductionRecord) => ProductionRecord & { impact?: ProductionImpact }, options: {
+    private commitCore(episodeId: string, operationId: string, expectedRevision: number | null, requestHash: string, mutate: (record: ProductionRecord) => ProductionRecord & { impact?: ProductionImpact }, options: {
         beforeMutation?: (record: ProductionRecord, canvasCommits: CanvasCommit[]) => void;
         beforeCommit?: (record: ProductionRecord) => void;
         onStage?: (name: string, durationMs: number) => void;
@@ -4693,7 +4716,7 @@ export class EpisodeProductionService {
             }
             if (!current) throw new Error("制作稿读取失败");
             if (current.archivedAt && !options.allowArchived) throw new ProductionArchivedError(episodeId);
-            if (expectedRevision > current.revision) throw new ProductionConflictError(current);
+            if (expectedRevision != null && expectedRevision > current.revision) throw new ProductionConflictError(current);
             assertSingleSourceStorage(current);
             this.ensureSourceLifecycleBaseline(episodeId, current);
             // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。
@@ -4830,7 +4853,7 @@ export class EpisodeProductionService {
         } catch (error) { this.db.db.exec("ROLLBACK"); throw error; }
     }
 
-    private commit(episodeId: string, operationId: string, expectedRevision: number, requestHash: string, mutate: (record: ProductionRecord) => ProductionRecord & { impact?: ProductionImpact }, options: Parameters<EpisodeProductionService["commitCore"]>[5] = {}) {
+    private commit(episodeId: string, operationId: string, expectedRevision: number | null, requestHash: string, mutate: (record: ProductionRecord) => ProductionRecord & { impact?: ProductionImpact }, options: Parameters<EpisodeProductionService["commitCore"]>[5] = {}) {
         return this.commitCore(episodeId, operationId, expectedRevision, requestHash, mutate, options);
     }
 
@@ -5263,7 +5286,12 @@ export class EpisodeProductionService {
             if (!episode) throw new Error(`分集不存在：${episodeId}`);
             const demand = String(episode.synopsis || "").trim() || String(episode.fullPlot || "").trim();
             if (!demand) throw new Error("CURRENT_DEMAND_EMPTY: 当前分集没有已保存的需求正文");
-            const location = demand.match(/(?:【)?场景(?:】|[：:])\s*([^\r\n]+)/)?.[1]?.trim() || episode.title;
+            // 需求没有「场景：」标记时不要拿集名/章名当场景地点：「第 4 集」「第三章」这类纯编号
+            // 不是地点，写进 scene_registry 后会随拆镜登记成 Subject 并扩散进每个镜头的
+            // subject_usages，校验时触发「Shot 引用了未登记 Subject」让整集无法保存。
+            const demandScene = demand.match(/(?:【)?场景(?:】|[：:])\s*([^\r\n]+)/)?.[1]?.trim();
+            const fallbackTitle = String(episode.title || "").trim();
+            const location = demandScene || (/^第[\s\d一二三四五六七八九十百零两]+[集章话节回卷部篇]$/.test(fallbackTitle) ? "" : fallbackTitle);
             const timeOfDay = demand.match(/(?:【)?时间(?:】|[：:])\s*([^\r\n]+)/)?.[1]?.trim() || "";
             const scriptId = `script-${crypto.createHash("sha256").update(episode.id).digest("hex").slice(0, 12)}`;
             const scriptScenes = importDemandScriptBlocks(demand, { blockId: scriptId, sceneId: location, sceneName: location, location, timeOfDay });
@@ -5288,7 +5316,9 @@ export class EpisodeProductionService {
                     && Object.keys(director.shotInputs).length === 0 && director.executionAuthorized !== true && !hasWorkflowActivity;
                 if (!emptyShell) throw new Error("DIRECTOR_ALREADY_INITIALIZED: 当前正式稿已有内容或工作状态；拒绝覆盖");
                 source.script_scenes = scriptScenes;
-                source.scene_registry = [{ id: location, name: location, location, time_of_day: timeOfDay }];
+                // 只有解析出合法地点才种子化场景登记；location 为空（需求无场景标记且标题是集/章编号）
+                // 时留空，真实场景由后续拆镜登记，避免把集名或脚本块 id 伪造成场景。
+                if (location) source.scene_registry = [{ id: location, name: location, location, time_of_day: timeOfDay }];
                 director.sourceHash = directorHash(source);
                 director.artifacts = director.artifacts.map(artifact => ({ ...artifact, status: "stale" as const }));
                 director.executionAuthorized = false;
@@ -6074,6 +6104,26 @@ export class EpisodeProductionService {
             if (!deferDirectorProjection) projectDirector(draft);
             return;
         }
+        if (op.type === "patch_shot_inputs") {
+            // 镜头输入定点补丁：只改 director.shotInputs，不触碰 source，不重算 sourceHash。
+            // 值为 null 删除该字段。用于场景重映射等无需走 Clip 分镜全量校验的输入调整。
+            if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+            const shotInputs = draft.director.shotInputs as Record<string, Record<string, unknown>>;
+            const knownShotIds = new Set((Array.isArray(draft.director.source.shots) ? draft.director.source.shots : [])
+                .map(shot => String((shot as Record<string, unknown>).id || "")).filter(Boolean));
+            for (const [shotId, fields] of Object.entries(op.patch)) {
+                if (!knownShotIds.has(shotId)) throw new Error(`patch_shot_inputs: 镜头 ${shotId} 不存在于源稿`);
+                const current = shotInputs[shotId] || {};
+                const next: Record<string, unknown> = { ...current };
+                for (const [key, value] of Object.entries(fields)) {
+                    if (value === null) delete next[key];
+                    else next[key] = value;
+                }
+                shotInputs[shotId] = next;
+            }
+            if (!deferDirectorProjection) projectDirector(draft);
+            return;
+        }
         if (op.type === "update_shot_dialogue") {
             // 镜头内联编辑器的台词写入口：真值在 director.source.utterances[]，
             // shot.utterance_refs 只负责定位，不写投影字段；改完必须重算 sourceHash 并 projectDirector，
@@ -6460,15 +6510,26 @@ export class EpisodeProductionService {
             // 让一次 production_edit 可连续写多段而不被逐段推进的画布版本打断。
             if (!project || (op.canvasRevision !== undefined && Number(project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
             const canvasRevision = Number(project.revision);
-            const node = (project.nodes as any[]).find(node => node.id === op.nodeId);
-            const segment = node?.metadata?.segments?.find((row: any) => row.id === op.segmentId);
+            // shotId 快捷路径：服务端按 clipGroups 的 shotIds 解析该镜所在 Clip，免让调用方先读画布拿 nodeId/segmentId。
+            let nodeId = op.nodeId, segmentId = op.segmentId;
+            if (!nodeId || !segmentId) {
+                if (!op.shotId) throw new Error("set_director_clip_prompt 需要 shotId，或显式 nodeId + segmentId");
+                const group = draft.clipGroups.find(item => Array.isArray(item.shotIds) && item.shotIds.includes(String(op.shotId)));
+                if (!group?.nodeId || !group.segmentId) throw new Error(`Shot ${op.shotId} 当前不在任何 Clip 段，请显式传 nodeId + segmentId`);
+                nodeId = group.nodeId; segmentId = group.segmentId;
+            }
+            const node = (project.nodes as any[]).find(node => node.id === nodeId);
+            const segment = node?.metadata?.segments?.find((row: any) => row.id === segmentId);
             if (!segment) throw new Error("目标 H3 Clip 不存在");
             const projection = segment.productionClipProjection;
-            if (!projection?.targetId || !draft.clipGroups.some(group => group.id === projection.targetId && group.nodeId === op.nodeId && group.segmentId === op.segmentId)) {
+            if (!projection?.targetId || !draft.clipGroups.some(group => group.id === projection.targetId && group.nodeId === nodeId && group.segmentId === segmentId)) {
                 throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
             }
             if (typeof op.prompt !== "string" || !op.prompt.trim()) throw new Error("prompt 必须为非空字符串");
-            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId: op.nodeId, segmentId: op.segmentId, patch: { prompt: op.prompt } }];
+            // runtimeWrite 提交不走 editorialBefore 脏标比较：已出片的 Clip 正文被改写时必须就地标
+            // inputOutdated，段卡才会立即显示「视频需重新生成（输入已更改）」；无视频或正文未变则不动。
+            const promptDirty = Boolean(segment.resultStorageKey) && String(segment.prompt || "") !== op.prompt;
+            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { prompt: op.prompt, ...(promptDirty ? { inputOutdated: true } : {}) } }];
             if (canvasCommits) this.db.applyCanvasProjectOperations(project.id, canvasRevision, operations, { runtimeWrite: true, withinTransaction: true, deferredCommits: canvasCommits, source: { kind: "system", clientId: "production:set-clip-prompt", label: "写入人工 Ref2VA 提示词" } });
             return;
         }

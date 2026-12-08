@@ -76,6 +76,8 @@ const startSchema = z.object({
     reviewMode: z.enum(["auto", "sample", "every"]).default("auto"),
     mediaMode: z.enum(["auto", "manual"]).default("auto"),
     options: pipelineOptionsSchema.optional(),
+    // 用户在制作台亲手点名的集：plan 对这些集放宽「老集不自动编排」闸门。
+    episodes: z.array(z.string().min(1)).optional(),
 }).strict();
 
 const rewritePromptsSchema = z.object({ episodeId: z.string().min(1), segments: z.array(z.number().int().nonnegative()).optional() }).strict();
@@ -171,12 +173,26 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
     const pipelineStatus = async (req: { params: Record<string, string>; query: Record<string, unknown> }, res: { json: (v: unknown) => void; status: (n: number) => { json: (v: unknown) => void } }) => {
         try {
             const history = String(req.query.history || "") === "1";
-            const result = pipeline.status(String(req.params.dramaId), { excludeMissingEpisodes: true });
+            const dramaId = String(req.params.dramaId);
+            // 手动归档集按「已完成」对待：其历史失败作业不再计入待处理、待重试与队列数字。
+            const archivedEpisodeIds = new Set<string>();
+            if (db) {
+                try {
+                    for (const [episodeId, summary] of Object.entries(db.listEpisodeProductionSummaries(dramaId))) {
+                        if (summary.archived) archivedEpisodeIds.add(episodeId);
+                    }
+                } catch { /* 摘要查询失败不影响状态主体 */ }
+            }
+            const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, excludeEpisodeIds: archivedEpisodeIds });
             // 段级可视化：对齐影策每集每段的「提示词 / 视频」记录，只读派生、不进作业表。
             // 段级明细实测可达 182 条 / 1.08 MB（占整个响应的 94%），是 MCP 单次返回超限的主因：
             // 网页默认仍需明细，非网页读取可传 segmentJobs=0 换成同口径摘要，需要明细时再显式读取。
             const segmentJobsDetail = String(req.query.segmentJobs ?? "1") !== "0";
-            const segmentQueue = await pipeline.segmentQueue(String(req.params.dramaId));
+            let segmentQueue = await pipeline.segmentQueue(dramaId);
+            if (archivedEpisodeIds.size) {
+                segmentQueue = (segmentQueue as Array<Record<string, unknown>>)
+                    .filter(row => !row.episodeId || !archivedEpisodeIds.has(String(row.episodeId)));
+            }
             result.segmentJobs = segmentJobsDetail ? segmentQueue as never : undefined;
             if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(segmentQueue as Array<Record<string, unknown>>) as never;
             // 历史模式只回最近 120 条（listJobs 按加入时间升序），与影策 listDramaJobs(projectId, 120) 同量级。

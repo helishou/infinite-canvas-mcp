@@ -35,20 +35,24 @@ const isRecord = (value: unknown): value is JsonRecord => Boolean(value) && type
  * 而是把一轮对话交给 `hermes acp`——Hermes 自己加载 MCP（本轮会把画布 MCP 作为 session 级
  * server 传进去）、skills、memory，canvas 只负责会话映射与事件转发。
  */
+type HermesSession = { sessionId: string; model: string; instructionsSent?: boolean; contextHash?: string };
+
 export class HermesAgent {
     private client?: Promise<HermesAcpClient>;
     private permissionMode: () => AgentPermissionMode = () => "request";
     private spare: { sessionId: string; cwd: string } | null = null;
     private disabledCache: { names: Set<string>; at: number } | null = null;
     private spareTask: Promise<void> | null = null;
-    private readonly sessions = new Map<string, { sessionId: string; model: string }>();
+    private readonly sessions = new Map<string, HermesSession>;
     private active?: { thread: HermesThread; turn: HermesTurn; emit: AgentEmit; messageText: string; itemId: string };
     /** 最近一次收到 ACP 事件的时间戳；池守卫用它判断回合是否还有进展。 */
     lastActivityAt = 0;
 
     constructor(private settings: HermesSettings, private backendUrl: string, private backendToken: string) {}
 
-    providers(): AgentChannelModel[] { return configuredAgentChannels(this.settings.get("ai.config")); }
+    // 只返回 Hermes/Codex 渠道：agent-loop 渠道归 LoopAgent 管，混进来会让 models() 把
+    // loop 模型多产出一行（runtime 还误标 hermes），与 loop.models() 的行重复。
+    providers(): AgentChannelModel[] { return configuredAgentChannels(this.settings.get("ai.config")).filter((provider) => provider.kind !== "agent-loop"); }
 
     provider(id?: string) {
         const providers = this.providers();
@@ -317,7 +321,7 @@ export class HermesAgent {
             thread.sessionId = spare.sessionId;
             this.save(thread);
             // model 记空：备用会话是按 Hermes 默认模型建的，第一轮由 run() 显式 setModel 到用户选的模型。
-            const session = { sessionId: spare.sessionId, model: "" };
+            const session: HermesSession = { sessionId: spare.sessionId, model: "" };
             this.sessions.set(thread.id, session);
             this.replenishSpare(thread.cwd);
             return session;
@@ -327,7 +331,7 @@ export class HermesAgent {
                 // 带上编辑器 MCP 规格：网关重启后只有指纹落盘，规格必须由客户端补交，
                 // 否则那一轮会报「此聊天的 API 密钥已更改」(launch_credentials_unavailable)。
                 await client.loadSession(thread.sessionId, thread.cwd, mcpServers);
-                const session = { sessionId: thread.sessionId, model: thread.model };
+                const session: HermesSession = { sessionId: thread.sessionId, model: thread.model };
                 this.sessions.set(thread.id, session);
                 return session;
             } catch (error) {
@@ -338,7 +342,7 @@ export class HermesAgent {
         const created = await client.newSession(thread.cwd, this.acpModel(thread.model) || undefined, mcpServers);
         thread.sessionId = created.acpSessionId;
         this.save(thread);
-        const session = { sessionId: created.acpSessionId, model: thread.model };
+        const session: HermesSession = { sessionId: created.acpSessionId, model: thread.model };
         this.sessions.set(thread.id, session);
         return session;
     }
@@ -350,7 +354,7 @@ export class HermesAgent {
         return provider.kind === "hermes" ? provider.model.replace(/::/g, ":") : "";
     }
 
-    async run(prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[], options: { threadId?: string; cwd?: string; model?: string; effort?: string; skill?: { name: string; path: string }; messageText?: string; appEmit?: AgentEmit; onStart?: () => void; onThread?: (id: string) => void; onTurn?: (id: string) => void; onFinish?: () => void; permissionMode?: AgentPermissionMode } = {}, projectId?: string) {
+    async run(prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[], options: { threadId?: string; cwd?: string; model?: string; effort?: string; skill?: { name: string; path: string }; messageText?: string; contextText?: string; appEmit?: AgentEmit; onStart?: () => void; onThread?: (id: string) => void; onTurn?: (id: string) => void; onFinish?: () => void; permissionMode?: AgentPermissionMode } = {}, projectId?: string) {
         const emit = options.appEmit || lifecycleEmit;
         const threadId = options.threadId || "";
         const thread = this.load(threadId, options.cwd);
@@ -397,9 +401,16 @@ export class HermesAgent {
                 await client.setModel(session.sessionId, wanted);
                 session.model = thread.model;
             }
-            const instructions = [`${AGENT_PROMPT}`, `导演委派上下文：parentThreadId=${thread.id}，parentTurnId=${turn.id}，projectId=${projectId || "未绑定"}。调用 director_subagent 时使用这些身份；子代理只返回建议，结果由你核对后保存。`, "画布工具通过本次会话的 infinite-canvas MCP 提供；写操作前先用 production_get_* / h3_get_* 读当前状态，不要凭记忆。"].join("\n\n");
+            const delegation = `导演委派上下文：parentThreadId=${thread.id}，parentTurnId=${turn.id}，projectId=${projectId || "未绑定"}。调用 director_subagent 时使用这些身份；子代理只返回建议，结果由你核对后保存。`;
+            // 前言（AGENTS＋MCP 提醒）只在会话首轮或上下文重置后的第一轮发一次；委派上下文每轮都带。
+            const instructions = session.instructionsSent ? delegation : [`${AGENT_PROMPT}`, delegation, "画布工具通过本次会话的 infinite-canvas MCP 提供；写操作前先用 production_get_* / h3_get_* 读当前状态，不要凭记忆。"].join("\n\n");
+            // 阶段/规则块只在内容变化时重发；会话重置后 session 记录重建，必然重发。
+            const contextText = String(options.contextText || "").trim();
+            const contextBlock = contextText && contextText !== session.contextHash ? `${contextText}\n\n---\n用户请求：` : "";
             const skillText = options.skill ? `\n\n本轮用户调用的 Skill：\n${await fs.readFile(options.skill.path, "utf8")}` : "";
-            const result = await client.prompt(session.sessionId, `${instructions}\n\n${prompt}${skillText}`, attachmentDataUrls(attachments), thread.id, turn.id);
+            const result = await client.prompt(session.sessionId, `${instructions}\n\n${contextBlock}${prompt}${skillText}`, attachmentDataUrls(attachments), thread.id, turn.id);
+            session.instructionsSent = true;
+            if (contextText) session.contextHash = contextText;
             turn.status = result.status === "interrupted" ? "interrupted" : "completed";
             if (result.usage) turn.usage = result.usage;
             if (!turn.display.some((message) => message.role === "assistant")) {

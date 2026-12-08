@@ -34,7 +34,7 @@ export const CLIP_FIELD_AUTHORITY: Readonly<Record<string, FieldAuthority>> = {
     prompt: {
         owner: "director-source",
         scope: "clip",
-        entry: "改源稿对应 Shot 的 visual 后重新编译；或在制作台「采用导演稿」走 production_edit(ops:[{type:'adopt_director_fields',fields:['prompt']}])；若已写好完整 Ref2VA 六字段提示词需显式覆盖，走 production_edit(ops:[{type:'set_director_clip_prompt',nodeId,segmentId,canvasRevision,prompt,confirmed:true}])",
+        entry: "改源稿对应 Shot 的 visual 后重新编译；或在制作台「采用导演稿」走 production_edit(ops:[{type:'adopt_director_fields',fields:['prompt']}])；若已写好完整 Ref2VA 六字段提示词需显式覆盖，走 production_edit(ops:[{type:'set_director_clip_prompt',shotId(或 nodeId+segmentId),prompt,confirmed:true}]，canvasRevision 可省略)",
     },
     referenceBindings: {
         owner: "director-source",

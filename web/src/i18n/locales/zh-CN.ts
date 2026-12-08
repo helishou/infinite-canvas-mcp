@@ -162,7 +162,7 @@ export default {
         denied: "浏览器已阻止通知，请在该站点的浏览器权限中允许通知；标签标题仍会提醒。", notAllowed: "尚未允许系统通知，标签标题和导演角标仍会显示待确认事项。", failed: "系统通知发送未成功，点击确认提醒可重试；标签标题仍会提醒。",
     },
     planningSteps: {
-        label: "剧目步骤", topic: "选题", outline: "大纲", script: "剧本", assets: "资产", shots: "分镜", package: "导演包",
+        label: "剧目步骤", topic: "选题", outline: "大纲", script: "剧本", assets: "资产", shots: "分镜", package: "导演包", video: "成片",
         next: "下一步 进入{{step}}", needEpisode: "先建一个分集，再进入分集制作。",
     },
     newDrama: {
@@ -2159,7 +2159,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         savedContinue: "配置已保存，请继续刚才的请求",
         channels: {
             agentEngine: "导演渠道",
-            agentEngineHint: "这里切换运行时渠道（Codex CLI 或 Hermes），并为该渠道指定默认模型。每个渠道各自记住所选模型，新对话会用它。两条运行时不能中途互换，跨渠道切换会自动新建对话并保留历史。",
+            agentEngineHint: "这里切换运行时渠道（Codex CLI、Hermes 或自托管 Agent Loop），并为该渠道指定默认模型。每个渠道各自记住所选模型，新对话会用它。不同运行时不能中途互换，跨渠道切换会自动新建对话并保留历史。",
             agentEnginePlaceholder: "选择新对话使用的渠道",
             agentDefaultModel: "该渠道默认模型",
             agentDefaultModelPlaceholder: "选择该渠道默认使用的模型",
@@ -2171,6 +2171,9 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
             agentEngineSaveFailed: "保存失败，请重试",
             agentEngineCodex: "Codex CLI（本机 Codex）",
             agentEngineHermes: "Hermes（本机 hermes acp）",
+            agentEngineLoop: "Agent Loop（自托管循环）",
+            agentEngineSwitched: "已切换到新引擎并新建对话",
+            agentEngineSwitchBusy: "已切换引擎；当前对话忙，稍后点「新建对话」即走新引擎",
             description: "管理云端 API 渠道、模型能力和调用脚本；本地 ComfyUI 模型与工作流请到顶部「工作流」入口配置。",
             add: "新增渠道",
             unnamed: "未命名渠道",

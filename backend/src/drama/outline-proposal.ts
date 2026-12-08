@@ -78,6 +78,7 @@ const SYSTEM_PROMPT = [
     "只输出要求的内容本身：不要客套话、不要解释你的思路、不要 Markdown 标题、不要重复题目。",
     "人物、地点、事件必须来自原剧本或已定选题，不得新增原作没有的设定；信息不足时按最保守的写法留白，不要编造。",
     "全部用中文。",
+    "禁止把思考过程写进回复：不要英文草稿、不要自我纠正、不要开场白，只输出最终的中文正文。",
 ].join("\n");
 
 export function buildOutlinePrompt(input: { step: DramaOutlineStep; source: string; plan: Partial<DramaProductionPlan>; outline: string; name?: string; instruction?: string }) {
@@ -150,6 +151,7 @@ const EPISODE_SYSTEM_PROMPT = [
     "人物、地点、事件必须来自已定的全剧大纲、原剧本或本集简介，不得新增设定；信息不足就少写几场，不要编。",
     "卡点必须紧扣本集剧情：开场钩子是抓人开场的那一瞬，结尾悬念是逼人追下一集的卡点，各一句、20 字内。",
     "全部用中文。",
+    "禁止把思考过程写进回复：不要英文草稿、不要自我纠正、不要开场白，只输出最终的中文正文。",
 ].join("\n");
 
 /**
