@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { applyCanvasProjectOperations } from "./project-ops.js";
+import { applyCanvasProjectOperations, type CanvasOperation } from "./project-ops.js";
 
 test("smart image reference selection preserves generation settings and rejects unarchived results", () => {
     const project = { nodes: [{ id: "IMG", type: "config", metadata: { smart: true, generationMode: "image", prompt: "Current prompt", model: "Current model", primaryImageId: "displayed",
@@ -312,6 +312,54 @@ test("referenceBindings CAS 与写入去重规则一致：带重复项的脏快�
     assert.throws(() => applyCanvasProjectOperations(project, [
         { type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { prompt: "ok" }, expectedFields: { referenceBindings: [first, { ...second, assetId: "a9" }, first] } },
     ]), /CAS 失败/, "去重后仍有真实改动时必须明确拒绝");
+});
+
+test("跨进程 CAS 缺失哨兵：JSON 往返后的 null 基线仍拦截并发新增角色组/绑定", () => {
+    // 发送端把「读取时字段缺失」编码为已定义的 null（expectedFieldValue），经 JSON 传输键不再丢失；
+    // 服务端对 referenceBindings/h3CharacterGroups 还原为 undefined 再比较。
+    const viaJson = (operation: Record<string, unknown>) => JSON.parse(JSON.stringify(operation)) as CanvasOperation;
+    const peerGroup = { "group-peer": { id: "group-peer", characterNodeId: "char-peer", subjectId: "PEER", outfits: [] } };
+    const peerBinding = { id: "peer-binding", assetId: "peer-asset", label: "同伴绑定", role: "character_identity", enabled: true, usage: "reference" };
+
+    // 段初无角色组与绑定：同伴并发只新增角色组（不碰绑定）时，null 基线必须拦截整单，且不落盘我的 patch。
+    const groupRace = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "原稿" }] })]) as Project & Record<string, unknown>;
+    applyCanvasProjectOperations(groupRace, [{ type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { h3CharacterGroups: peerGroup } }]);
+    assert.throws(() => applyCanvasProjectOperations(groupRace, [viaJson({
+        type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { prompt: "我的改动", h3CharacterGroups: { mine: { id: "mine" } } },
+        expectedFields: { h3CharacterGroups: null, referenceBindings: null },
+    })]), /CAS 失败/, "并发新增角色组后旧基线提交必须被拒绝");
+    const groupSeg = ((groupRace.nodes as Array<Record<string, unknown>>)[0].metadata as Record<string, unknown>).segments as Array<Record<string, unknown>>;
+    assert.equal(groupSeg[0].prompt, "原稿");
+    assert.deepEqual(groupSeg[0].h3CharacterGroups, peerGroup);
+
+    // 段初无绑定：同伴并发新增绑定时，null 基线同样拦截。
+    const bindingRace = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "原稿" }] })]) as Project & Record<string, unknown>;
+    applyCanvasProjectOperations(bindingRace, [{ type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { referenceBindings: [peerBinding] } }]);
+    assert.throws(() => applyCanvasProjectOperations(bindingRace, [viaJson({
+        type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { referenceBindings: [{ id: "mine-binding", assetId: "mine-asset", label: "我的绑定", role: "scene", enabled: true, usage: "reference" }] },
+        expectedFields: { referenceBindings: null },
+    })]), /CAS 失败/, "并发新增绑定后旧基线提交必须被拒绝");
+
+    // 无并发改写时 null 基线正常放行：字段仍缺失判一致并写入。
+    const clean = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "原稿" }] })]) as Project & Record<string, unknown>;
+    assert.doesNotThrow(() => applyCanvasProjectOperations(clean, [viaJson({
+        type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { prompt: "我的改动", h3CharacterGroups: { mine: { id: "mine" } } },
+        expectedFields: { h3CharacterGroups: null, referenceBindings: null },
+    })]));
+    const cleanSeg = ((clean.nodes as Array<Record<string, unknown>>)[0].metadata as Record<string, unknown>).segments as Array<Record<string, unknown>>;
+    assert.equal(cleanSeg[0].prompt, "我的改动");
+    assert.deepEqual(cleanSeg[0].h3CharacterGroups, { mine: { id: "mine" } });
+
+    // 进程内直传 undefined 的既有路径不受影响：同伴并发新增后仍拦截。
+    const inProcess = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: "原稿" }] })]) as Project & Record<string, unknown>;
+    applyCanvasProjectOperations(inProcess, [{ type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { h3CharacterGroups: peerGroup } }]);
+    assert.throws(() => applyCanvasProjectOperations(inProcess, [{
+        type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1",
+        patch: { prompt: "我的改动" }, expectedFields: { h3CharacterGroups: undefined },
+    }]), /CAS 失败/, "进程内 undefined 基线保持原有拦截行为");
 });
 
 test("移除 H3 绑定时允许请求夹带与保存前绑定相同的旧参考副本", () => {

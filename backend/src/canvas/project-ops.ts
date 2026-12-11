@@ -267,7 +267,11 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             // expectedFields 是提交时的一次性校验条件，会随 ops 落进 canvas_operation_batches；
             // 历史重放只重建已提交状态，再校验旧期望值会让无关节点的请求整批回滚。
             if (!options.committedReplay && operation.expectedFields && typeof operation.expectedFields === "object") {
-                for (const [field, expected] of Object.entries(operation.expectedFields as Record<string, unknown>)) {
+                for (const [field, expectedRaw] of Object.entries(operation.expectedFields as Record<string, unknown>)) {
+                    // 跨进程缺失哨兵：Agent→Backend 经 JSON 传输时 undefined 键会被整体剥离，
+                    // 发送端改用已定义的 null 表达「读取时该字段缺失」；对复合 CAS 字段在此还原为
+                    // undefined 再比较，当前值仍缺失判一致、已被并发写入判冲突。进程内直传 undefined 不受影响。
+                    const expected = expectedRaw === null && ["referenceBindings", "h3CharacterGroups"].includes(field) ? undefined : expectedRaw;
                     const current = segments[index][field];
                     if (!sameExpectedFieldValue(field, current, expected)) {
                         throw Object.assign(

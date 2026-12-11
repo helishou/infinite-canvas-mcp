@@ -39,6 +39,13 @@ test("H3 设置参考绑定公开完整 ReferenceBinding 契约", () => {
     assert.throws(() => validator.validateInput({ ...input, bindings: [{ ...input.bindings[0], assetId: undefined }] }), /assetId/);
 });
 
+test("整表替换绑定时段初无绑定的 CAS 基线编码为 null 哨兵", async () => {
+    const { calls, handlers } = fixture();
+    await handlers.h3_set_reference_bindings!({ projectId: "project-1", nodeId: "h3-1", segmentId: "s2", bindings: [] });
+    assert.equal(calls.length, 1);
+    assert.deepEqual(calls[0][0].expectedFields, { referenceBindings: null });
+});
+
 function fixture() {
     const project: any = {
         id: "project-1",
@@ -131,6 +138,9 @@ test("h3_prepare_clip 一次原子写入继承参数、角色组和已有节点�
     assert.equal(calls.length, 1);
     assert.equal(calls[0].some((operation: any) => operation.type === "add_node"), false);
     assert.equal(calls[0].filter((operation: any) => operation.type === "update_h3_segment").length, 1);
+    // 段初无角色组/绑定时，跨进程 CAS 基线必须编码为 null 哨兵，JSON 传输后键不丢失（见 expectedFieldValue）。
+    const prepareOp = calls[0].find((operation: any) => operation.type === "update_h3_segment");
+    assert.deepEqual(prepareOp.expectedFields, { h3CharacterGroups: null, referenceBindings: null });
     assert.equal(calls[0].filter((operation: any) => operation.type === "connect_nodes").length, 1);
     const target = project.nodes[0].metadata.segments[1];
     assert.equal(target.modelName, "b25-49");
@@ -249,7 +259,7 @@ test("h3_write_storyboard_prompt 拒绝写入正式制作 Clip，草稿 Clip 不
 test("绑定角色组时共享资产节点 id 自动解析为本集引用节点，不需要导入副本", async () => {
     // 共享资产画布上的节点 id 与本节画布引用节点的 id 不同。以前只能导入一份副本，
     // 画布上就会出现两张一模一样的参考图。现在按 sharedAssetReference 反查引用节点。
-    const { project, handlers } = fixture();
+    const { project, calls, handlers } = fixture();
     const template = project.nodes[1];
     project.nodes.push({ ...structuredClone(template), id: "entity-muli", title: "慕璃",
         metadata: { ...structuredClone(template.metadata), characterName: "慕璃", characterAssetId: "asset-muli",
@@ -257,6 +267,8 @@ test("绑定角色组时共享资产节点 id 自动解析为本集引用节点�
     const result: any = await handlers.h3_bind_existing_character_groups!({ projectId: project.id, nodeId: "h3-1", segmentId: "s2",
         characters: [{ characterNodeId: "library-char-muli", subjectId: "muli", selectedOutfitStorageKeys: ["image:1"] }] });
     assert.equal(result.groups[0].characterNodeId, "entity-muli");
+    const bindOp = calls[0].find((operation: any) => operation.type === "update_h3_segment");
+    assert.deepEqual(bindOp.expectedFields, { h3CharacterGroups: null, referenceBindings: null });
     const group = Object.values(project.nodes[0].metadata.segments[1].h3CharacterGroups)[0] as any;
     assert.equal(group.characterNodeId, "entity-muli");
     assert.ok(project.connections.some((connection: any) => connection.fromNodeId === "entity-muli" && connection.toNodeId === "h3-1"));

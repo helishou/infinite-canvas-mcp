@@ -48,6 +48,21 @@ function nodeProjection(patch: H3Segment): H3Segment {
     return projection;
 }
 
+// expectedFields 会经 JSON 跨进程发送到 Backend，值为 undefined 的键会被 JSON.stringify
+// 整体剥离，「读取时字段缺失」这条 CAS 基线就会静默丢失（并发新增角色组/绑定无人拦截）。
+// 改用已定义的 null 作缺失哨兵；Backend 对 referenceBindings / h3CharacterGroups 归一化回
+// undefined 后再比较（见 backend project-ops.ts CAS 循环）。
+function expectedFieldValue(value: unknown): unknown {
+    return value === undefined ? null : value;
+}
+
+function expectedFieldsForSegment(segment: H3Segment) {
+    return {
+        h3CharacterGroups: expectedFieldValue(segment.h3CharacterGroups),
+        referenceBindings: expectedFieldValue(segment.referenceBindings),
+    };
+}
+
 function assertH3ClipPatch(project: Record<string, unknown>, target: H3Segment, patch: H3Segment, compileAll = false) {
     if (Object.hasOwn(patch, "h3CharacterGroups") || Object.hasOwn(patch, "characterGroups")) throw new Error("角色组必须通过 h3_bind_existing_character_groups 写入");
     if (compileAll || Object.hasOwn(patch, "referenceBindings")) assertReferenceCompilation(compileReferenceSubmission(project, { ...target, ...patch }));
@@ -797,8 +812,7 @@ export const pluginMcp: PluginMcpModule = {
                 if (bindings.length !== rawBindings.length) throw new Error("每个参考绑定都必须包含稳定的 id 和 assetId");
                 const expectedBindings = Array.isArray(input.expectedBindings) ? input.expectedBindings : segment.referenceBindings;
                 assertReferenceCompilation(compileReferenceSubmission(project, { ...segment, referenceBindings: bindings }));
-                const operation: Record<string, unknown> = { type: "update_h3_segment", nodeId, segmentId, patch: { referenceBindings: bindings } };
-                if (expectedBindings !== undefined) operation.expectedFields = { referenceBindings: expectedBindings };
+                const operation: Record<string, unknown> = { type: "update_h3_segment", nodeId, segmentId, patch: { referenceBindings: bindings }, expectedFields: { referenceBindings: expectedFieldValue(expectedBindings) } };
                 const result = await context.backend.applyCanvasOperations(projectId, [operation], Number(project.revision || 0));
                 return { ok: true, projectId, nodeId, segmentId, bindingCount: bindings.length, revision: result.revision };
             },
@@ -962,7 +976,7 @@ export const pluginMcp: PluginMcpModule = {
                 const candidate = { ...segment, h3CharacterGroups: nextGroups, referenceBindings: nextBindings };
                 const compilation = compileReferenceSubmission(project, candidate);
                 assertReferenceCompilation(compilation);
-                const expectedFields = { h3CharacterGroups: segment.h3CharacterGroups, referenceBindings: segment.referenceBindings };
+                const expectedFields = expectedFieldsForSegment(segment);
                 const operations: Record<string, unknown>[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { h3CharacterGroups: nextGroups, referenceBindings: nextBindings }, expectedFields }];
                 const connections = Array.isArray(project.connections) ? project.connections as Array<Record<string, unknown>> : [];
                 let nextOrder = connections.filter((connection) => String(connection.toNodeId || "") === nodeId).length;
@@ -1043,7 +1057,7 @@ export const pluginMcp: PluginMcpModule = {
                 const candidate = { ...segment, h3CharacterGroups: nextGroups, referenceBindings: nextBindings };
                 const compilation = compileReferenceSubmission(project, candidate);
                 assertReferenceCompilation(compilation);
-                const expectedFields = { h3CharacterGroups: segment.h3CharacterGroups, referenceBindings: segment.referenceBindings };
+                const expectedFields = expectedFieldsForSegment(segment);
                 const operations: Record<string, unknown>[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { h3CharacterGroups: nextGroups, referenceBindings: nextBindings }, expectedFields }];
                 const connections = Array.isArray(project.connections) ? project.connections as Array<Record<string, unknown>> : [];
                 if (!connections.some((connection) => String(connection.fromNodeId || "") === characterNodeId && String(connection.toNodeId || "") === nodeId)) {
@@ -1115,8 +1129,8 @@ export const pluginMcp: PluginMcpModule = {
                     segmentId,
                     patch: preparedPatch,
                     expectedFields: {
-                        ...(segment.h3CharacterGroups !== undefined || preparedPatch.h3CharacterGroups !== undefined ? { h3CharacterGroups: segment.h3CharacterGroups } : {}),
-                        ...(segment.referenceBindings !== undefined || preparedPatch.referenceBindings !== undefined ? { referenceBindings: segment.referenceBindings } : {}),
+                        ...(segment.h3CharacterGroups !== undefined || preparedPatch.h3CharacterGroups !== undefined ? { h3CharacterGroups: expectedFieldValue(segment.h3CharacterGroups) } : {}),
+                        ...(segment.referenceBindings !== undefined || preparedPatch.referenceBindings !== undefined ? { referenceBindings: expectedFieldValue(segment.referenceBindings) } : {}),
                     },
                 }];
                 if (characterCandidate) {
