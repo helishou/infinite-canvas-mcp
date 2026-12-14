@@ -24,7 +24,7 @@ function fixture(episodes: Array<Record<string, unknown>>) {
     seed.exec(DRAMA_PIPELINE_DDL);
     seed.close();
     const store = new PipelineStore(file);
-    const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9" });
+    const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9", resolveTextModel: () => "test-text-model" });
     store.upsert({ dramaId: "d1", status: "running", reviewMode: "auto", mediaMode: "auto" });
     const calls: string[] = [];
     const bodies: Array<Record<string, unknown>> = [];
