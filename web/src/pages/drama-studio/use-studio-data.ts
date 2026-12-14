@@ -84,7 +84,7 @@ import { toChapterRows, buildEpisodeGroups, groupSynopsis } from "@/lib/drama/ad
  * 直接进 useMemo deps 会让所有下游派生每帧失效。这里只在 query.data 真变时更新数组引用；
  * query 对象本身继续保留，供 refetch / isPending 使用。
  */
-function useStableQueryData<T>(results: ReadonlyArray<{ data: T | undefined }>): ReadonlyArray<T | undefined> {
+export function useStableQueryData<T>(results: ReadonlyArray<{ data: T | undefined }>): ReadonlyArray<T | undefined> {
     const stable = useRef<ReadonlyArray<T | undefined>>([]);
     const next = results.map((result) => result.data);
     if (stable.current.length !== next.length || next.some((value, index) => value !== stable.current[index])) {
@@ -595,12 +595,32 @@ function withSegmentDurations(production: EpisodeProduction | undefined): Episod
     return { ...production, draft: nextDraft };
 }
 
+/** 轮询持续跟随已提交的视图，查询结果或列表刷新不会重启定时器。 */
+export function useStudioPoll(active: boolean, read: (options: { cancelRefetch: false }) => void) {
+    const latest = useRef(read);
+    useEffect(() => { latest.current = read; });
+    useEffect(() => {
+        if (!active) return;
+        const timer = window.setInterval(() => latest.current({ cancelRefetch: false }), 4_000);
+        return () => window.clearInterval(timer);
+    }, [active]);
+}
+
+/** 集卡、详情、资产库和按集核查共用同一份制作稿；各视图只选择自己需要的字段。 */
+export function studioProductionQuery(backendUrl: string, episodeId: string | null) {
+    return {
+        queryKey: ["drama-studio-production", backendUrl, episodeId],
+        queryFn: async () => (await fetchEpisodeProduction(episodeId!)).production,
+    };
+}
+
 export function useStudioData(dramaId: string | null, episodeId: string | null, options?: { pollActive?: boolean }) {
     const queryClient = useQueryClient();
     const backendUrl = useBackendStore((state) => state.url);
     const connected = useBackendStore((state) => state.connected);
     const config = useConfigStore((state) => state.config);
     const enabled = Boolean(dramaId) && connected;
+    const detailReady = Boolean(episodeId) && connected;
 
     const episodesQuery = useQuery({
         queryKey: ["drama-studio-episodes", backendUrl, dramaId],
@@ -643,24 +663,21 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 选中态在页面层），按第一集猜会把首屏内容推迟到 6s 后才出来（实测 剧本 2.1s → 8.3s）。
      * 所以保留全量并发，「只拉当前集」需要后端轻量投影才安全（见 report 的未做项）。
      */
-    const episodeProductionEnabled = () => connected;
     const productionQueries = useQueries({
         queries: rawEpisodes.map((ep) => ({
-            queryKey: ["drama-studio-production", backendUrl, ep.id],
-            enabled: episodeProductionEnabled() && Boolean(ep.canvasId),
-            queryFn: async () => (await fetchEpisodeProduction(ep.id)).production,
+            ...studioProductionQuery(backendUrl, ep.id),
+            enabled: connected && Boolean(ep.canvasId),
         })),
     });
 
     const productionQuery = useQuery({
-        queryKey: ["drama-studio-production", backendUrl, episodeId],
-        enabled: Boolean(episodeId) && connected,
-        queryFn: async () => (await fetchEpisodeProduction(episodeId!)).production,
+        ...studioProductionQuery(backendUrl, episodeId),
+        enabled: detailReady,
     });
 
     const batchesQuery = useQuery({
         queryKey: ["drama-studio-batches", backendUrl, episodeId],
-        enabled: Boolean(episodeId) && connected,
+        enabled: detailReady,
         queryFn: async () => (await fetchProductionBatches(episodeId!)).runs || [],
     });
 
@@ -692,7 +709,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      *  同时收集节点级 errorDetails → 段 targetId 映射，供段卡片失败态显示真实原因（失败段无成片，进不了 clips）。 */
     const clipMediaQuery = useQuery({
         queryKey: ["drama-studio-clip-media", backendUrl, episodeId],
-        enabled: Boolean(episodeId) && connected,
+        enabled: detailReady,
         queryFn: async (): Promise<{ clips: StudioClipMedia[]; errorsByTarget: ClipFailureByTarget; h3Segments: LegacyH3Segment[] }> => {
             const detail = await fetchBackendDramaEpisode(episodeId!);
             const nodes = (detail.canvas?.nodes || []) as Array<Record<string, unknown>>;
@@ -804,7 +821,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     const currentClipVideosQueries = useQueries({
         queries: rawEpisodes.map((ep) => ({
             queryKey: ["drama-studio-clip-videos-current", backendUrl, ep.id],
-            enabled: episodeProductionEnabled() && Boolean(ep.canvasId),
+            enabled: connected && Boolean(ep.canvasId),
             queryFn: async (): Promise<{ clipVideos: ClipVideoTruth[]; promptReady?: number }> => {
                 const data = await fetchClipVideosCurrent(ep.id);
                 return { clipVideos: data.clipVideos || [], promptReady: data.promptReady };
@@ -816,7 +833,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     const versionDurationQueries = useQueries({
         queries: rawEpisodes.map((ep) => ({
             queryKey: ["drama-studio-version-duration", backendUrl, ep.id],
-            enabled: episodeProductionEnabled() && Boolean(ep.canvasId),
+            enabled: connected && Boolean(ep.canvasId),
             queryFn: async (): Promise<{ version: number; durationMs: number | null; durationSource: string | null } | null> => {
                 const versions = (await fetchVersionCompareVersions(ep.id)).versions || [];
                 if (!versions.length) return null;
@@ -1065,36 +1082,19 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             assets: assetsBusy,
         };
     }, [clipMediaQuery.data, assetsQuery.data, batchesQuery.data, options?.pollActive, logsQuery.data, productionQuery.data, clipTaskIndex]);
-    // refetch 句柄单独存 ref：query 对象每次渲染都是新引用，直接进 deps 会让 interval 每帧重建（等于轮询风暴）。
-    const pollerRef = useRef({
-        episodes: episodesQuery.refetch, stage: stageQuery.refetch, logs: logsQuery.refetch,
-        production: productionQuery.refetch, clipMedia: clipMediaQuery.refetch,
-        batches: batchesQuery.refetch, assets: assetsQuery.refetch, canvasTasks: canvasTasksQuery.refetch,
+    useStudioPoll(enabled && busyNow.any, (poll) => {
+        if (document.hidden) return;
+        void episodesQuery.refetch(poll);
+        void stageQuery.refetch(poll);
+        void logsQuery.refetch(poll);
+        if (episodeId) {
+            void productionQuery.refetch(poll);
+            void clipMediaQuery.refetch(poll);
+            void batchesQuery.refetch(poll);
+            if (currentCanvasId) void canvasTasksQuery.refetch(poll);
+        }
+        if (busyNow.assets) void assetsQuery.refetch(poll);
     });
-    pollerRef.current = {
-        episodes: episodesQuery.refetch, stage: stageQuery.refetch, logs: logsQuery.refetch,
-        production: productionQuery.refetch, clipMedia: clipMediaQuery.refetch,
-        batches: batchesQuery.refetch, assets: assetsQuery.refetch, canvasTasks: canvasTasksQuery.refetch,
-    };
-    useEffect(() => {
-        if (!connected || !dramaId || !busyNow.any) return;
-        const timer = window.setInterval(() => {
-            // 后台标签页不发轮询请求：恢复可见后下一个 tick 会补上，不丢状态。
-            if (document.hidden) return;
-            const poller = pollerRef.current;
-            void poller.episodes();
-            void poller.stage();
-            void poller.logs();
-            if (episodeId) {
-                void poller.production();
-                void poller.clipMedia();
-                void poller.batches();
-                void poller.canvasTasks();
-            }
-            if (busyNow.assets) void poller.assets();
-        }, 4000);
-        return () => window.clearInterval(timer);
-    }, [connected, dramaId, episodeId, busyNow.any, busyNow.assets]);
 
     /** 制作台开场四步卡真值：章节字数来自 source_chapters.chars（正文真实字符数），无章节则不编造字数。 */
     const sourceChapterTruth = useMemo<{ count: number; wordCount: number } | null>(() => {
@@ -1224,10 +1224,12 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     }, [batches, currentEpisodeArchived]);
 
     const refreshAll = async () => {
+        // 同集可同时被列表、详情和核查订阅。按活跃 key 刷新一次，不重复取消在途请求，也不读空 id。
         await Promise.all([
-            episodesQuery.refetch(), stageQuery.refetch(), assetsQuery.refetch(),
-            logsQuery.refetch(), productionQuery.refetch(), batchesQuery.refetch(), clipMediaQuery.refetch(), sourceChaptersQuery.refetch(),
-            ...productionQueries.map((q) => q.refetch()),
+            ...(enabled ? [episodesQuery.refetch(), stageQuery.refetch(), assetsQuery.refetch(), logsQuery.refetch(), sourceChaptersQuery.refetch()] : []),
+            ...(detailReady ? [batchesQuery.refetch(), clipMediaQuery.refetch()] : []),
+            queryClient.refetchQueries({ queryKey: ["drama-studio-production", backendUrl], type: "active" }),
+            queryClient.refetchQueries({ queryKey: ["drama-studio-cast-images", backendUrl], type: "active" }),
         ]);
     };
 
@@ -1276,7 +1278,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 created += 1;
             } catch { break; }
         }
-        await Promise.all([episodesQuery.refetch(), stageQuery.refetch()]);
+        if (created) await refreshAll();
+        else await Promise.all([episodesQuery.refetch(), stageQuery.refetch()]);
         return created;
     };
 
@@ -1376,7 +1379,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         } catch {
             extracted = fallbackAssetExtract({ chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
         }
-        if (!extracted.length) return 0;
 
         // 映射为 create_manual_director_asset op：逐条建，每条重取 revision（乐观锁）。
         let created = 0;
@@ -1885,7 +1887,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      *  调用方用下面的 loading/detailLoading 做门控，不要把空数组当成「确认无数据」。 */
     const pendingWhenEnabled = (query: { isPending: boolean }, queryEnabled: boolean): boolean =>
         queryEnabled && query.isPending;
-    const detailReady = connected && Boolean(episodeId);
     const anyPendingProduction = productionQueries.some(
         (q, i) => connected && Boolean(rawEpisodes[i]?.canvasId) && q.isPending,
     );

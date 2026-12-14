@@ -1797,25 +1797,6 @@ function DramaStudioInner() {
         setTopTab("项目资产");
     };
 
-    /** 按集核查/资产库：读某集制作稿 source + revision + 生成状态（真实数据，不经第二份真值）。 */
-    // 稳定引用：作为 StudioAssetsTab 汇总 effect 的依赖，渲染体内新建会让每次父级重渲染都重拉全剧制作稿。
-    const productionOf = useCallback(async (episodeId: string): Promise<{ source: Record<string, unknown> | null; revision: number; assets: Record<string, unknown>; assetCards: unknown[]; artifacts: Array<Record<string, unknown>> } | null> => {
-        try {
-            const result = await fetchEpisodeProduction(episodeId as never);
-            const draft = (result.production?.draft || {}) as Record<string, unknown>;
-            const director = (draft.director || {}) as Record<string, unknown>;
-            const source = (director.source as Record<string, unknown>) || null;
-            return {
-                source,
-                revision: result.production?.revision ?? 0,
-                assets: (director.assets && typeof director.assets === "object" ? director.assets : {}) as Record<string, unknown>,
-                assetCards: Array.isArray(source?.asset_cards) ? source.asset_cards : [],
-                // h3 artifact.references 是该段真实附图请求记录；按集核查据此判 not-sent/not-selected。
-                artifacts: Array.isArray(director.artifacts) ? director.artifacts as Array<Record<string, unknown>> : [],
-            };
-        } catch { return null; }
-    }, []);
-
     /** 与本集「小影/导演」讨论：复用本地导演 agent 面板，带上剧目与本集上下文。 */
     const discussWithDirector = () => {
         if (!dramaId || !current) return void message.warning("请先选一集");
@@ -1857,7 +1838,6 @@ function DramaStudioInner() {
             const created = await batchCreateEpisodes();
             if (created > 0) {
                 message.success(`已按原文批量建 ${created} 集`);
-                void refreshAll();
             } else {
                 message.info("没有可新建的集（原文已全部建集，或还没有原文）");
             }
@@ -3415,8 +3395,8 @@ function DramaStudioInner() {
                                             // 影策 render：成片 storageKey 落库，供「下载成片」与真实状态文案使用。
                                             const finalKey = result.storageKey || (videos.length === 1 ? videos[0].storageKey : undefined);
                                             if (finalKey) await data.saveFinalResource(current.id, finalKey);
+                                            else await refreshAll();
                                             message.success(`已合成 ${videos.length} 段视频，成片已保存（需要文件时点「下载成片」）`);
-                                            await refreshAll();
                                         } catch (error: unknown) {
                                             message.error(`合成失败：${error instanceof Error ? error.message : String(error)}`);
                                         } finally { markComposing(composeId, false); }
@@ -3483,7 +3463,6 @@ function DramaStudioInner() {
                             onOpenSharedCanvas={openSharedCanvas}
                             onAutoResume={resumeIfPaused}
                             onChanged={() => void refreshAll()}
-                            productionOf={productionOf}
                             voiceProfiles={studioSettings.voiceProfiles}
                             onExtractAssets={(episodeId) => (async () => {
                                 // 「提取设定」写作技能真实注入：与改编/提示词一致，取 SKILL.md 方法要点作 instruction。
