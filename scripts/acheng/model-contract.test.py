@@ -301,6 +301,22 @@ class PromptDiagnosticTests(unittest.TestCase):
         shot["visual"] = shot["visual"].replace("Keep the same camera axis as the preceding segment.", "Use an eye-level camera facing the courtyard doorway.")
         self.assertFalse(any(d["matchedText"] == "preceding segment" for d in external_context_diagnostics(value, {segment["id"]})))
 
+    def test_rendered_clip_scan_never_recompiles_or_reads_unselected_prose(self):
+        from canvas_prompt_diagnostics import external_context_diagnostics
+        from unittest.mock import patch
+        source = {
+            "shots": [{"id": name, "visual": "Keep the preceding segment.", "notes": "as above"}
+                      for name in ("A", "B")],
+            "segments": [{"id": name, "shot_ids": [name]} for name in ("A", "B")],
+        }
+        with patch("audit_storyboard_quality.compile_segment", side_effect=AssertionError("must use rendered bytes")):
+            self.assertEqual(external_context_diagnostics(source, rendered_prompts={
+                "B": 'A sign reads "preceding segment". <d>as above</d>'
+            }), [])
+            found = external_context_diagnostics(source, rendered_prompts={"B": "Keep the preceding segment."})
+        self.assertEqual([(d["targetId"], d["shotId"], d["path"]) for d in found],
+                         [("B", "B", "director.source.shots.B.visual")])
+
     def test_literal_and_binding_origins(self):
         from canvas_prompt_diagnostics import external_context_diagnostics
         value, segment, _ = production()

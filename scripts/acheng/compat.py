@@ -394,6 +394,18 @@ def compile_segment(p, seg, *, draft=False):
                 text = compile_prompt_v2(production, resolved_seg, draft=True)
             else:
                 text = compile_segment(production, resolved_seg, draft=True)''')
+    # The v2 source audit precedes rendering. Locate shorthand in the actual
+    # model-facing prose only; do not recompile, rewrite, or block a Clip.
+    replace(compiler,
+            '    write_json(output / "audit.json", report)',
+            """    if production.get("_canvas_prompt_assembly_version") == 2:
+        from canvas_prompt_diagnostics import external_context_diagnostics
+        rendered = {seg["id"]: text for seg, _, _, text, _, _ in prepared}
+        warnings = external_context_diagnostics(production, rendered_prompts=rendered)
+        report.setdefault("diagnostics", []).extend(
+            {**item, "severity": "warning", "blocksCompilation": False, "blockingActions": []}
+            for item in warnings)
+    write_json(output / "audit.json", report)""")
     source_map_marker = '        source_map_input = v2_source_maps.get(seg["id"])'
     if source_map_marker not in compiler.read_text(encoding="utf-8"):
         compiler_text = compiler.read_text(encoding="utf-8")

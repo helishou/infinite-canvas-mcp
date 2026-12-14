@@ -2,14 +2,16 @@
 import re
 
 
-def external_context_diagnostics(production, segment_ids=None):
+def external_context_diagnostics(production, segment_ids=None, *, rendered_prompts=None):
+    """Scan only the delivered Clips when the compiler has already rendered them."""
     from audit_storyboard_quality import compile_segment
     from prompt_delivery import EXTERNAL, expand_prompt, prose_only
     from canvas_model_contract import validation_input
 
-    production = validation_input(production)
+    if rendered_prompts is None:
+        production = validation_input(production)
     result = []
-    bindings = production.get("prompt_bindings", {})
+    bindings = production.get("prompt_bindings") or {}
 
     def leaves(value, path, shot_id=None):
         if isinstance(value, str):
@@ -40,11 +42,16 @@ def external_context_diagnostics(production, segment_ids=None):
     for segment in production.get("segments", []):
         if segment_ids is not None and segment["id"] not in segment_ids:
             continue
-        try:
-            text = compile_segment(production, segment, draft=True)
-        except (ValueError, KeyError, TypeError, IndexError):
-            # Preserve the original compiler's diagnostics for malformed inputs.
-            continue
+        if rendered_prompts is not None:
+            if segment["id"] not in rendered_prompts:
+                continue
+            text = rendered_prompts[segment["id"]]
+        else:
+            try:
+                text = compile_segment(production, segment, draft=True)
+            except (ValueError, KeyError, TypeError, IndexError):
+                # Preserve the original compiler's diagnostics for malformed inputs.
+                continue
         prose = prose_only(text)
         matches = list(EXTERNAL.finditer(prose))
         if not matches:
@@ -56,9 +63,9 @@ def external_context_diagnostics(production, segment_ids=None):
         for shot in selected:
             candidates.extend(leaves(shot, "director.source.shots." + shot["id"], shot["id"]))
         character_ids = {ch["id"] for shot in selected for ch in shot.get("characters", [])}
-        scene_ids = {shot["scene_id"] for shot in selected}
+        scene_ids = {shot.get("scene_id") for shot in selected if shot.get("scene_id")}
         for section, ids in (("character_registry", character_ids), ("scene_registry", scene_ids)):
-            for entry in production.get(section, []):
+            for entry in production.get(section) or []:
                 if entry["id"] in ids:
                     candidates.append(("director.source." + section + "." + entry["id"] + ".prompt_description", entry.get("prompt_description", ""), None))
         located = set()

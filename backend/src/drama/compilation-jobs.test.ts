@@ -10,30 +10,70 @@ import { directorHash } from "./director.js";
 import { ProductionCompilationService, productionCompilationBusy } from "./compilation.js";
 const director: any = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "1" }, source: { version: 2, prompt_assembly: { version: 2 }, brief: "source", fps_num: 24, fps_den: 1, subject_registry: [], character_registry: [], scene_registry: [], shots: [], segments: [], utterances: [], asset_plan: [], asset_cards: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } }, sourceHash: "b".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
 
+// The installed template is a style stage, not a standalone production.
+// Keep its real asset card and style lock inside the authored v2 envelope.
+function styleAnchorSource(runtimePath: string) {
+    const stage = JSON.parse(fs.readFileSync(path.join(runtimePath, "templates", "style-anchor-stage.json"), "utf8"));
+    return { ...structuredClone(director.source), ...stage };
+}
+
 test("active Python audit preserves standalone quality-warning provenance through the shared compiler adapter", async t => {
     const { resolveAchengEngine, compileAchengDirector, achengEngineIdentity } = await import("@basketikun/canvas-agent/skills/acheng");
-    const { canonicalProduction } = await import("@basketikun/canvas-agent/drama/production-contract");
-    const crypto = await import("node:crypto");
+    const { diagnosticBlocksAction } = await import("@basketikun/canvas-agent/drama/production-contract");
     const runtime = resolveAchengEngine();
     const candidate = structuredClone(director);
     candidate.engine = achengEngineIdentity(runtime);
-    candidate.source = JSON.parse(fs.readFileSync(path.join(runtime.path, "examples", "01-mecha.production.json"), "utf8"));
-    delete candidate.source.prompt_detail_policy;
-    const segment = candidate.source.segments[0]; delete segment.prompt_detail_policy;
-    const shot = candidate.source.shots.find((item: any) => item.id === segment.shot_ids[0]);
-    shot.visual += " Keep the same camera axis as the preceding segment.";
-    candidate.sourceHash = crypto.createHash("sha256").update(canonicalProduction(candidate.source)).digest("hex");
+    const block = { id: "DOOR", text: "Light spills across the kitchen tiles." };
+    const clean = {
+        id: "OPEN", scene_id: "ROOM", timeline_id: "main", story_order: 0, duration_frames: 96,
+        camera: { framing: "MS", attention_subject_ids: [], editorial_reason: "Hold the doorway." },
+        visual: "Light spills across the kitchen tiles.", notes: "as above",
+        story_beat_ids: ["BEAT"], subject_usages: [], keyframes: [], utterance_refs: [],
+    };
+    const shot = { ...clean, id: "HOLD", story_order: 1, visual: "Keep the same camera axis as the preceding segment." };
+    const segment = { id: "SECOND", shot_ids: [shot.id], mode: "T2VA", mode_lock: "T2VA", mode_selection_reason: "An empty room without picture bindings." };
+    candidate.source = {
+        ...candidate.source, project_id: "KITCHEN",
+        scene_registry: [{ id: "ROOM", name: "Kitchen", prompt_description: "A tiled kitchen with a single door." }],
+        script_scenes: [{ id: "SCENE", scene_id: "ROOM", scene_name: "Kitchen", text: block.text, blocks: [block], beat_ids: ["BEAT"] }],
+        shots: [clean, shot], segments: [{ ...segment, id: "FIRST", shot_ids: [clean.id] }, segment],
+        ledger: { ...candidate.source.ledger, timelines: [{ id: "main" }], coverage: [{
+            id: "LIGHT", timeline_id: "main", source_anchor: { block_id: block.id }, source_digest: directorHash({ scene_id: "ROOM", block }),
+            evidence_kind: "not_applicable_with_rule", rule: "transition_without_registered_fact", reason: "Unoccupied establishing view.",
+            review_ref: "SCENE", shot_ids: [clean.id, shot.id], fact_ids: [], event_ids: [],
+        }] },
+    };
+    candidate.sourceHash = directorHash(candidate.source);
+    const original = structuredClone(candidate);
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "actual-prompt-diagnostic-"));
     t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-    const reference = path.join(root, "fixture.png");
-    fs.writeFileSync(reference, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aL9sAAAAASUVORK5CYII=", "base64"));
-    const compiled = compileAchengDirector(candidate, root, () => reference, runtime.runtimeId);
-    const error = compiled.diagnostics.find(item => item.code === "PROMPT_EXTERNAL_CONTEXT" && item.shotId === shot.id);
-    assert.ok(error, JSON.stringify(compiled.diagnostics));
-    assert.equal(error.path, `director.source.shots.${shot.id}.visual`);
-    assert.equal(error.targetId, segment.id); assert.equal(error.origin, "source");
-    assert.equal(error.severity, "warning"); assert.equal(error.blocksCompilation, false);
-    assert.deepEqual(error.blockingActions, []);
+    const compiled = compileAchengDirector(candidate, root, () => undefined, runtime.runtimeId);
+    assert.deepEqual(candidate, original);
+    assert.deepEqual(compiled.director.source, original.source);
+    assert.equal(compiled.director.executionAuthorized, false);
+    assert.equal(compiled.exitCode, 0, JSON.stringify(compiled.diagnostics));
+    assert.deepEqual(compiled.director.artifacts.map(item => [item.id, item.status]), [["h3-FIRST", "ready"], ["h3-SECOND", "ready"]]);
+    for (const [index, item] of compiled.director.artifacts.entries()) {
+        assert.ok(item.prompt.includes(original.source.shots[index].visual));
+        assert.equal(item.receipt.promptHash, crypto.createHash("sha256").update(item.prompt).digest("hex"));
+        assert.equal(item.receipt.sourceHash, original.sourceHash);
+        assert.equal(item.receipt.engineRuntimeId, runtime.runtimeId);
+        assert.equal(item.receipt.sourceMap?.segmentId, item.targetId);
+        assert.equal(item.receipt.sourceMap?.sourceHash, original.sourceHash);
+        assert.equal(item.receipt.sourceMap?.promptHash, item.sha256);
+    }
+    assert.deepEqual(compiled.diagnostics.map(item => item.code), ["PROMPT_EXTERNAL_CONTEXT"]);
+    const warning = compiled.diagnostics[0];
+    assert.equal(warning.shotId, shot.id);
+    assert.equal(warning.matchedText, "preceding segment");
+    assert.equal(warning.path, `director.source.shots.${shot.id}.visual`);
+    assert.equal(warning.targetId, segment.id);
+    assert.equal(warning.origin, "source");
+    assert.equal(warning.severity, "warning");
+    assert.equal(warning.blocksCompilation, false);
+    assert.deepEqual(warning.blockingActions, []);
+    assert.equal(diagnosticBlocksAction(warning, "generate"), false);
+    assert.deepEqual(compiled.audit.diagnostics, [warning]);
 });
 function setup(t: any, compiler: any) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "compilation-jobs-")); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -222,19 +262,19 @@ test("active Python compiler succeeds in the worker and returns only compact pro
     const runtime = resolveAchengEngine();
     const candidate = structuredClone(director);
     candidate.engine = { commit: runtime.commit, patchVersion: runtime.patchVersion, runtimeId: runtime.runtimeId, version: runtime.version };
-    candidate.source = JSON.parse(fs.readFileSync(path.join(runtime.path, "templates", "style-anchor-stage.json"), "utf8"));
+    candidate.source = styleAnchorSource(runtime.path);
     candidate.sourceHash = crypto.createHash("sha256").update(canonicalProduction(candidate.source)).digest("hex");
     const f = setup(t, undefined); const base = f.service.get(); base.draft.director = candidate; f.service.get = () => structuredClone(base);
     const jobs = new ProductionCompilationService(f.service, f.root); jobs.enqueue("e", "owner", "python", 1);
-    const { setTimeout: pause } = await import("node:timers/promises"); let status: any;
-    for (let i = 0; i < 1000; i++) { await pause(10); status = jobs.getCompilation("e", "owner", "python"); if (!["queued", "running"].includes(status.status)) break; }
+    const status = await done(jobs, "python");
     assert.equal(status.status, "succeeded", JSON.stringify(jobs.getCompilation("e", "owner", "python", "diagnostics", 0, 20)));
     assert.ok(status.preparedId); assert.ok(status.targetCount > 0);
     const index: any = jobs.getCompilation("e", "owner", "python", "targets", 0, 10);
+    assert.deepEqual(index.items.map((item: any) => item.targetId), ["STYLE_MOTHER"]);
     assert.ok(index.items.every((item: any) => !('prompt' in item)));
 });
 
-test("queued and synchronous real compilation retain their captured runtime across activation changes", async t => {
+test("an engine switch blocks the frozen compilation; replay stays blocked and only a new request uses the active runtime", async t => {
     const { resolveAchengEngine } = await import("@basketikun/canvas-agent/skills/acheng");
     const { canonicalProduction } = await import("@basketikun/canvas-agent/drama/production-contract");
     const crypto = await import("node:crypto");
@@ -256,43 +296,54 @@ test("queued and synchronous real compilation retain their captured runtime acro
     process.env.INFINITE_CANVAS_ACHENG_HOME = home; activate(next);
     const candidate = structuredClone(director);
     candidate.engine = { commit: old.commit, patchVersion: old.patchVersion, runtimeId: old.runtimeId, version: old.version };
-    candidate.source = JSON.parse(fs.readFileSync(path.join(installed.path, "templates", "style-anchor-stage.json"), "utf8"));
+    candidate.source = styleAnchorSource(installed.path);
     candidate.sourceHash = crypto.createHash("sha256").update(canonicalProduction(candidate.source)).digest("hex");
     const baseline = f.service.get(); baseline.draft.director = candidate; f.service.get = () => structuredClone(baseline);
-    // Hold all three slots so activation changes before the real worker starts.
-    let release!: () => void;
-    const gate = new Promise<void>(resolve => { release = resolve; });
-    t.after(release);
-    const blockers = new ProductionCompilationService(f.service, f.root, (async (input: any) => { await gate; return result(input); }) as any);
-    for (let i = 0; i < 3; i++) blockers.enqueue("e", "owner", `block-${i}`, 1);
     const jobs = new ProductionCompilationService(f.service, f.root);
-    jobs.enqueue("e", "owner", "captured", 1);
-    assert.equal(jobs.getCompilation("e", "owner", "captured").status, "queued");
+    // Enqueue captures the runtime synchronously. Change it before yielding to
+    // the worker, independent of the host's configured compiler pool size.
+    const queued = jobs.enqueue("e", "owner", "captured", 1);
+    assert.equal(queued.status, "queued");
+    assert.equal(queued.engineRuntimeId, next.runtimeId);
     activate(old);
-    assert.equal((jobs.enqueue("e", "owner", "captured", 1) as any).replayed, true);
-    release();
-    const { setTimeout: pause } = await import("node:timers/promises");
-    let status: any;
-    for (let i = 0; i < 1000; i++) {
-        await pause(10); status = jobs.getCompilation("e", "owner", "captured");
-        if (!["queued", "running"].includes(status.status)) break;
-    }
-    assert.equal(status.status, "succeeded", JSON.stringify(jobs.getCompilation("e", "owner", "captured", "diagnostics", 0, 20)));
-    const packet = JSON.parse(fs.readFileSync(path.join(f.root, status.preparedId, "packet.json"), "utf8"));
-    assert.equal(packet.director.engine.runtimeId, next.runtimeId);
-    assert.ok(packet.director.artifacts.every((artifact: any) => artifact.receipt.engineRuntimeId === next.runtimeId));
+    assert.deepEqual(jobs.enqueue("e", "owner", "captured", 1), { ...queued, replayed: true });
+
+    const blocked = await done(jobs, "captured");
+    assert.equal(blocked.status, "blocked");
+    assert.equal(blocked.blockingDiagnostic?.code, "COMPILATION_INPUT_CHANGED");
+    assert.equal(blocked.engineRuntimeId, next.runtimeId);
+    assert.equal(blocked.preparedId, undefined);
+    assert.equal(blocked.application, undefined);
     assert.deepEqual(f.service.get(), baseline);
-    assert.equal((jobs.enqueue("e", "owner", "captured", 1) as any).replayed, true);
-    activate(next);
-    f.service.preflight = (_id: string, _request: unknown, runtimeId: string) => {
-        assert.equal(runtimeId, next.runtimeId);
-        activate(old); return { valid: true, diagnostics: [] };
+    assert.deepEqual(jobs.enqueue("e", "owner", "captured", 1), { ...blocked, replayed: true });
+    assert.equal(productionCompilationBusy(), false);
+
+    const retry = jobs.enqueue("e", "owner", "explicit-retry", 1);
+    assert.equal(retry.engineRuntimeId, old.runtimeId);
+    const completed = await done(jobs, "explicit-retry");
+    assert.equal(completed.status, "succeeded", JSON.stringify(completed));
+    assert.notEqual(completed.compilerInputFingerprint, blocked.compilerInputFingerprint);
+    const assertPacket = (preparedId: string, runtimeId: string) => {
+        const packet = JSON.parse(fs.readFileSync(path.join(f.root, preparedId, "packet.json"), "utf8"));
+        assert.equal(packet.director.engine.runtimeId, runtimeId);
+        assert.deepEqual(packet.director.artifacts.map((artifact: any) => artifact.targetId), ["STYLE_MOTHER"]);
+        assert.ok(packet.director.artifacts.every((artifact: any) => artifact.receipt.engineRuntimeId === runtimeId));
     };
-    f.service.compilationReferenceFile = () => undefined;
+    assertPacket(completed.preparedId!, old.runtimeId);
+
+    // A new prepare on the reactivated runtime must not use the draft's old stamp.
+    activate(next);
+    assert.deepEqual(jobs.enqueue("e", "owner", "captured", 1), { ...blocked, replayed: true });
+    let preflightRuntime: string | undefined;
+    f.service.preflight = (_id: string, input: { request: { director: typeof candidate } }) => {
+        preflightRuntime = input.request.director.engine.runtimeId;
+        return { valid: true, diagnostics: [] };
+    };
     const prepared = await jobs.prepare("e", "owner", 1);
+    assert.equal(preflightRuntime, next.runtimeId);
     assert.equal(prepared.engine.runtimeId, next.runtimeId);
-    const synchronous = JSON.parse(fs.readFileSync(path.join(f.root, prepared.preparedId, "packet.json"), "utf8"));
-    assert.ok(synchronous.director.artifacts.every((artifact: any) => artifact.receipt.engineRuntimeId === next.runtimeId));
+    assertPacket(prepared.preparedId, next.runtimeId);
+    assert.deepEqual(f.service.get(), baseline);
 });
 
 test("recovery ignores a running file-backed job and cancellation is owner-scoped", async t => {
