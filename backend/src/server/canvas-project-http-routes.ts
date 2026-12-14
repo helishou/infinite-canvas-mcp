@@ -127,10 +127,11 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
   });
   app.get("/canvas/projects/:id/storyboard-track", (req, res) => {
     const nodeId = typeof req.query.nodeId === "string" && req.query.nodeId ? req.query.nodeId : undefined;
-    const project = db.getCanvasProject(req.params.id);
+    const project = nodeId
+      ? db.getCanvasProjectNodeSnapshot(req.params.id, [nodeId], false, { includeConnections: false })
+      : db.getCanvasProject(req.params.id);
     if (!project) return void res.status(404).json({ ok: false, error: "画布不存在" });
-    const scoped = { ...project, nodes: (project.nodes as Array<Record<string, any>> || []).filter(node => !nodeId || String(node.id) === nodeId) };
-    const derived = withDerivedStoryboardTracks(db, req.params.id, scoped);
+    const derived = withDerivedStoryboardTracks(db, req.params.id, project);
     const tracks: Record<string, unknown> = {};
     for (const node of (derived.project?.nodes as Array<Record<string, any>> || [])) {
       for (const segment of (node.metadata?.segments as Array<Record<string, any>> || [])) {
@@ -179,7 +180,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
     }
   });
   app.get("/canvas/projects/:id/drama", (req, res) => {
-    if (!db.getCanvasProject(req.params.id))
+    if (db.getCanvasProjectRevision(req.params.id) === null)
       return void res.status(404).json({ ok: false, error: "画布不存在" });
     const episode = db.getDramaEpisodeByCanvasId(req.params.id);
     const drama = stores.canvasFolders.list().find(item => episode ? item.id === episode.dramaId : item.sharedAssetCanvasId === req.params.id) || null;
@@ -342,6 +343,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         .status(400)
         .json({ ok: false, error: "operations 不能为空" });
     try {
+      const response = req.query.response === "delta" ? "delta" : "full";
       const result = db.applyCanvasProjectOperations(
         req.params.id,
         expectedRevision,
@@ -356,6 +358,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
             ? { mcpCommand: req.body.mcpCommand as { tool: string; targetId: string; request: unknown } }
             : {}),
         },
+        response,
       );
       res.json({
         ok: true,
@@ -365,7 +368,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         duplicated: result.duplicated,
         operationResults: result.operationResults,
         operations: result.operations,
-        ...(req.query.response === "delta"
+        ...(response === "delta"
           ? { updatedAt: result.project.updatedAt }
           : { project: result.project }),
       });
@@ -460,7 +463,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
   app.get("/canvas/projects/:id/nodes/:nodeId/materials", (req, res) => {
     const projectId = req.params.id;
     const nodeId = req.params.nodeId;
-    if (!stores.projects.get(projectId))
+    if (db.getCanvasProjectRevision(projectId) === null)
       return void res
         .status(404)
         .json({ ok: false, error: `画布不存在: ${projectId}` });

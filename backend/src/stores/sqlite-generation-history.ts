@@ -10,7 +10,7 @@ import { parseJsonArray, parseJsonObject } from "./sqlite-json-rows.js";
 export class SqliteGenerationHistory {
     constructor(
         private readonly db: DatabaseSync,
-        private readonly readCanvasProject: (id: string) => CanvasProject | null,
+        private readonly readCanvasPoint: (id: string, nodeId: string) => CanvasProject | null,
         private readonly readMediaFile: (key: string) => MediaFile | null,
     ) {}
 
@@ -188,7 +188,7 @@ export class SqliteGenerationHistory {
                 });
             }
         }
-        const project = this.readCanvasProject(projectId);
+        const project = this.readCanvasPoint(projectId, nodeId);
         const node = (project?.nodes as Array<Record<string, any>> | undefined)?.find(item => String(item.id) === nodeId);
         const segments = Array.isArray(node?.metadata?.segments) ? node!.metadata.segments as Array<Record<string, any>> : [];
         for (const segment of segments) {

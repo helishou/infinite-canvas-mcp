@@ -1,4 +1,4 @@
-import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta  , type StoredProjectRows } from "./stores/canvas-project-storage.js";
+import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
@@ -188,11 +188,7 @@ export class BackendDatabase {
     private readonly mcpObservability: SqliteMcpObservability;
     private readonly filePath: string;
     private canvasCommitListener?: (commit: CanvasCommit) => void;
-    /**
-     * 解析后的画布快照缓存：一次 H3 提交要反复读同一张画布（预览/校验/计划/投影各一次），
-     * 每次 readRawProject 都要解压+解析 99 个节点（实测单次 ~400ms），是「提交卡半天」的主因。
-     * 只按「头版本 + 节点数 + 连线数」判活；命中时深拷贝给调用方，避免缓存对象被就地改写。
-     */
+    /** Cache only the local snapshot. Shared sources may change independently of this revision. */
     private projectReadCache = new Map<string, { signature: string; json: string }>();
 
     onCanvasCommit(listener: (commit: CanvasCommit) => void) { this.canvasCommitListener = listener; }
@@ -216,7 +212,7 @@ export class BackendDatabase {
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
         this.db = new DatabaseSync(file);
         this.mediaCatalog = new SqliteMediaCatalog(this.db);
-        this.generationHistory = new SqliteGenerationHistory(this.db, id => this.getCanvasProject(id), key => this.getMediaFile(key));
+        this.generationHistory = new SqliteGenerationHistory(this.db, (id, nodeId) => this.canvasPointView(id, nodeId), key => this.getMediaFile(key));
         this.mcpObservability = new SqliteMcpObservability(this.db, { get: key => this.getSetting(key), set: (key, value) => this.setSetting(key, value) });
         // SQL routing queries still see ordinary JSON, including for compressed inputs.
         this.db.function("stored_json_text", { deterministic: true }, storedJsonText);
@@ -476,21 +472,17 @@ export class BackendDatabase {
     }
 
     getCanvasProjectNodeSnapshot(id: string, nodeIds?: string[], selection = false, options: { includeConnections?: boolean } = {}): Record<string, unknown> | null {
-        this.db.exec("BEGIN DEFERRED");
-        try {
+        return withProjectRead(this.db, () => {
             const header = this.db.prepare("SELECT id, updated_at AS updatedAt, json_extract(data_json, '$.title') AS title, COALESCE(json_extract(data_json, '$.revision'),0) AS revision, json_extract(data_json, '$.selectedNodeIds') AS selectedNodeIds, node_count AS nodeCount, connection_count AS connectionCount FROM canvas_projects WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-            if (!header) { this.db.exec("COMMIT"); return null; }
+            if (!header) return null;
+            const selected = selection ? JSON.parse(String(header.selectedNodeIds || "[]")) : undefined;
             const ids = selection
-                ? (Array.isArray(JSON.parse(String(header.selectedNodeIds || "[]"))) ? JSON.parse(String(header.selectedNodeIds || "[]")) as unknown[] : []).map(String)
+                ? (Array.isArray(selected) ? selected.map(String) : [])
                 : [...new Set((nodeIds || []).map(String).filter(Boolean))];
-            const idJson = JSON.stringify(ids);
-            const nodes = ids.length ? this.db.prepare("SELECT n.node_json AS value FROM canvas_nodes n WHERE n.project_id = ? AND n.node_id IN (SELECT value FROM json_each(?)) ORDER BY n.ordinal").all(id, idJson) as Array<{ value: string }> : [];
-            const connections = ids.length && options.includeConnections !== false ? this.db.prepare("SELECT c.connection_json AS value FROM canvas_connections c WHERE c.project_id = ? AND (json_extract(c.connection_json, '$.fromNodeId') IN (SELECT value FROM json_each(?)) OR json_extract(c.connection_json, '$.toNodeId') IN (SELECT value FROM json_each(?))) ORDER BY c.ordinal").all(id, idJson, idJson) as Array<{ value: string }> : [];
-            const nodeValues = nodes.map(row => JSON.parse(row.value));
-            const connectionValues = connections.map(row => JSON.parse(row.value));
-            this.db.exec("COMMIT");
-            return { id, title: String(header.title || ""), updatedAt: String(header.updatedAt || ""), revision: Number(header.revision || 0), nodeCount: Number(header.nodeCount || 0), connectionCount: Number(header.connectionCount || 0), nodes: resolveProjectAssets(this, { id, nodes: nodeValues }).nodes, connections: connectionValues };
-        } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+            const nodes = readOrderedNodes(this.db, id, ids);
+            const connections = ids.length && options.includeConnections !== false ? readOrderedConnections(this.db, id, ids) : [];
+            return { id, title: String(header.title || ""), updatedAt: String(header.updatedAt || ""), revision: Number(header.revision || 0), nodeCount: Number(header.nodeCount || 0), connectionCount: Number(header.connectionCount || 0), nodes: resolveProjectAssets(this, { id, nodes }).nodes, connections };
+        });
     }
 
     getCanvasH3NodeSummary(id: string, nodeId: string): Record<string, unknown> | null {
@@ -510,13 +502,11 @@ export class BackendDatabase {
     }
 
     getCanvasProjectH3Context(id: string, nodeId: string, segmentId?: string, requestedDependencies: { sourceNodeIds?: string[]; assetIds?: string[]; segmentIds?: string[]; savedOnly?: boolean } = {}): Record<string, unknown> | null {
-        this.db.exec("BEGIN DEFERRED");
-        try {
+        return withProjectRead(this.db, () => {
             const header = this.db.prepare("SELECT id, updated_at AS updatedAt, json_extract(data_json, '$.title') AS title, COALESCE(json_extract(data_json, '$.revision'),0) AS revision FROM canvas_projects WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-            if (!header) { this.db.exec("COMMIT"); return null; }
-            const targetRow = this.db.prepare("SELECT n.node_json AS value FROM canvas_nodes n WHERE n.project_id = ? AND n.node_id = ?").get(id, nodeId) as { value: string } | undefined;
-            if (!targetRow) { this.db.exec("COMMIT"); return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: [], referenceCatalog: [] }; }
-            const target = JSON.parse(targetRow.value) as Record<string, unknown>;
+            if (!header) return null;
+            const [target] = readOrderedNodes(this.db, id, [nodeId]);
+            if (!target) return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: [], referenceCatalog: [] };
             const metadata = target.metadata && typeof target.metadata === "object" ? target.metadata as Record<string, unknown> : {};
             const allSegments = Array.isArray(metadata.segments) ? metadata.segments as Array<Record<string, unknown>> : [];
             const requested = requestedDependencies.segmentIds ? new Set(requestedDependencies.segmentIds) : undefined;
@@ -531,7 +521,6 @@ export class BackendDatabase {
                     : allSegments)
                 : requested ? allSegments.filter(segment => requested.has(segmentIdOf(segment)) || (Boolean(targetIdOf(segment)) && requested.has(targetIdOf(segment)))) : allSegments;
             if (requestedDependencies.savedOnly) {
-                this.db.exec("COMMIT");
                 return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: [{ id: target.id, type: target.type, title: target.title, metadata: { segments } }] };
             }
             const assetIds = new Set((requestedDependencies.assetIds || []).map(String).map(value => value.trim()).filter(Boolean));
@@ -559,13 +548,11 @@ export class BackendDatabase {
             const assets = assetList.length ? this.db.prepare("SELECT r.value AS value FROM canvas_projects p, json_each(p.data_json, '$.referenceCatalog') r WHERE p.id = ? AND json_extract(r.value, '$.id') IN (SELECT value FROM json_each(?))").all(id, JSON.stringify(assetList)) as Array<{ value: string }> : [];
             for (const row of assets) { const source = (JSON.parse(row.value) as Record<string, unknown>).sourceNodeId; if (source) sourceNodeIds.add(String(source)); }
             const sourceIds = [...sourceNodeIds].filter(value => value !== nodeId);
-            const sources = sourceIds.length ? this.db.prepare("SELECT n.node_json AS value FROM canvas_nodes n WHERE n.project_id = ? AND n.node_id IN (SELECT value FROM json_each(?)) ORDER BY n.ordinal").all(id, JSON.stringify(sourceIds)) as Array<{ value: string }> : [];
             const referenceAssets = assets.map(row => JSON.parse(row.value));
-            const referenceNodes = sources.map(row => JSON.parse(row.value));
+            const referenceNodes = readOrderedNodes(this.db, id, sourceIds);
             if (segmentId) metadata.segments = segments;
-            this.db.exec("COMMIT");
             return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: resolveProjectAssets(this, { id, nodes: [target, ...referenceNodes] }).nodes, referenceCatalog: referenceAssets };
-        } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+        });
     }
 
     createCanvasProject(input: CanvasProject, withinTransaction = false) {
@@ -616,9 +603,19 @@ export class BackendDatabase {
         }
     }
 
+    /** Text and archived Clip origins need a projected node, never the surrounding graph. */
+    private canvasPointView(id: string, nodeId?: string): CanvasProject | null {
+        return withProjectRead(this.db, () => {
+            const header = readProjectHeader(this.db, id);
+            if (!header) return null;
+            const nodes = nodeId ? readOrderedNodes(this.db, id, [nodeId]) : [];
+            return this.canvasProjectView({ ...header, nodes });
+        });
+    }
+
     getCanvasText(id: string, input: unknown) {
         const target = textTargetSchema.parse(input);
-        const project = this.getCanvasProject(id);
+        const project = this.canvasPointView(id, target.nodeId);
         if (!project) throw new Error(`画布不存在: ${id}`);
         const text = readText(project, target);
         const row = this.db.prepare("SELECT state FROM canvas_text_documents WHERE project_id = ? AND target_key = ?").get(id, textKey(target)) as { state: Uint8Array } | undefined;
@@ -660,7 +657,7 @@ export class BackendDatabase {
     }
 
     listCanvasTextSuggestions(id: string, input?: unknown): CanvasTextSuggestion[] {
-        if (!this.getCanvasProject(id)) throw new Error(`画布不存在: ${id}`);
+        if (this.getCanvasProjectRevision(id) === null) throw new Error(`画布不存在: ${id}`);
         const target = input === undefined ? undefined : textTargetSchema.parse(input);
         const rows = (target
             ? this.db.prepare("SELECT data_json FROM canvas_text_suggestions WHERE project_id = ? AND target_key = ?").all(id, textKey(target))
@@ -754,14 +751,24 @@ export class BackendDatabase {
     }
 
     readCanvasChanges(id: string, afterRevision: number) {
-        const project = this.getCanvasProject(id);
-        if (!project) throw new Error(`画布不存在: ${id}`);
+        return withProjectRead(this.db, () => {
+            const revision = this.getCanvasProjectRevision(id);
+            if (revision === null) throw new Error(`画布不存在: ${id}`);
+            const commits = this.canvasCommitsSince(id, afterRevision, revision);
+            if (commits) return { projectId: id, revision, reset: false, commits };
+            const project = this.getCanvasProject(id);
+            if (!project) throw new Error(`画布不存在: ${id}`);
+            return { projectId: id, revision, reset: true, commits: [], project };
+        });
+    }
+
+    /** null is a gap, [] means caught up. Only public reset responses need a snapshot. */
+    private canvasCommitsSince(id: string, afterRevision: number, revision: number): CanvasCommit[] | null {
         if (!Number.isSafeInteger(afterRevision) || afterRevision < 0) throw new Error("afterRevision 必须为非负整数");
-        const revision = Number(project.revision || 0);
         const rows = this.db.prepare("SELECT * FROM canvas_operation_batches WHERE project_id = ? AND revision > ? ORDER BY revision").all(id, afterRevision) as Array<Record<string, unknown>>;
         const commits: CanvasCommit[] = rows.map((row) => ({ projectId: id, operationId: String(row.operation_id), baseRevision: Number(row.base_revision), revision: Number(row.revision), source: JSON.parse(String(row.source_json)), operations: decodeStoredJson(row.operations_json), operationResults: decodeStoredJson(row.results_json), updatedAt: String(row.created_at) }));
         const complete = afterRevision <= revision && commits.length === revision - afterRevision && commits.every((commit, index) => commit.baseRevision === afterRevision + index && commit.revision === afterRevision + index + 1);
-        return { projectId: id, revision, reset: !complete, commits: complete ? commits : [], ...(!complete ? { project } : {}) };
+        return complete ? commits : null;
     }
 
     private canvasProjectAt(id: string, revision: number): CanvasProject {
@@ -957,7 +964,7 @@ export class BackendDatabase {
         }
     }
 
-    applyCanvasProjectOperations(id: string, expectedRevision: number | undefined, inputOperations: CanvasOperation[], context?: CanvasCommandContext) {
+    applyCanvasProjectOperations(id: string, expectedRevision: number | undefined, inputOperations: CanvasOperation[], context?: CanvasCommandContext, response: "full" | "delta" = "full") {
         const beginSql = context?.withinTransaction ? "SAVEPOINT production_canvas_ops" : "BEGIN IMMEDIATE";
         const commitSql = context?.withinTransaction ? "RELEASE SAVEPOINT production_canvas_ops" : "COMMIT";
         const rollbackSql = context?.withinTransaction ? "ROLLBACK TO SAVEPOINT production_canvas_ops; RELEASE SAVEPOINT production_canvas_ops" : "ROLLBACK";
@@ -982,7 +989,9 @@ export class BackendDatabase {
                     if (typeof frozenRevision === "number" && typeof submittedRevision === "number" && frozenRevision !== submittedRevision) throw collaborationError("MCP_COMMAND_MISMATCH", "提交版本与 Backend 冻结版本不一致");
                 }
             }
-            const previousRows = this.readCanvasRows(id);
+            // A successful write invalidates the before-image immediately. Never
+            // reuse a failed attempt's mutable nested header (e.g. referenceCatalog).
+            const previousRows = readStoredProjectRows(this.db, id);
             let current = this.canvasProjectView(previousRows ? rawProjectFromStoredRows(previousRows) : null);
             if (!current) throw new Error(`画布不存在: ${id}`);
             if (context?.referenceSourceBefore) {
@@ -1000,7 +1009,10 @@ export class BackendDatabase {
                     }
                     if (existing.projectId !== id || existing.requestHash !== fingerprint) throw collaborationError("OPERATION_ID_REUSED", "operationId 已用于不同请求，请勿修改重试请求内容");
                     if (existing.operationsJson === null || existing.resultsJson === null) throw Object.assign(collaborationError("RECEIPT_UNAVAILABLE", "操作已提交，历史快照已清理；请读取最新画布确认同步"), { committed: true, revision: Number(existing.revision), snapshotAvailable: false });
-                    const project = this.canvasProjectAt(id, Number(existing.revision));
+                    // Recovery still checks the checkpoint and contiguous history. The
+                    // timestamp must come from the original commit, not the current head.
+                    const snapshot = this.canvasProjectAt(id, Number(existing.revision));
+                    const project: CanvasProject = response === "delta" ? { id, updatedAt: snapshot.updatedAt } : snapshot;
                     this.db.exec(commitSql);
                     return { project, revision: Number(existing.revision), operationId, operationResults: decodeStoredJson<CanvasOperationResult[]>(existing.resultsJson), operations: decodeStoredJson<CanvasOperation[]>(existing.operationsJson), duplicated: true };
                 }
@@ -1017,22 +1029,15 @@ export class BackendDatabase {
             // baseRevision is a cursor for recovering the caller's intended base, not a
             // global lock. Patch operations are applied to the transaction's latest snapshot
             // so independent paths merge and same-path writes resolve by commit order.
-            let intervening: CanvasCommit[] = [];
-            let baseProject: CanvasProject | undefined;
-            let baseHistoryUnavailable = false;
-            if (context?.baseRevision !== undefined) {
-                if (context.baseRevision > currentRevision) throw collaborationError("BASE_REVISION_AHEAD", "请求基线版本晚于当前画布版本");
-                const history = this.readCanvasChanges(id, context.baseRevision);
-                if (!history.reset) {
-                    intervening = history.commits;
-                    try { baseProject = this.canvasProjectAt(id, context.baseRevision); }
-                    catch { /* Only operations that need a historical object image require this snapshot. */ }
-                } else baseHistoryUnavailable = context.baseRevision < currentRevision;
-            }
+            const baseRevision = context?.baseRevision;
+            if (baseRevision !== undefined && baseRevision > currentRevision) throw collaborationError("BASE_REVISION_AHEAD", "请求基线版本晚于当前画布版本");
+            const history = baseRevision === undefined ? [] : this.canvasCommitsSince(id, baseRevision, currentRevision);
+            const intervening = history || [];
+            const baseHistoryUnavailable = history === null && baseRevision !== undefined && baseRevision < currentRevision;
             // 乐观锁放行（last-write-wins）：客户端传的 expectedRevision 不再与 currentRevision 比对拦截，
             // 画布版本号仍照常自增；事务内读到的快照即本次写入基线（SQLite 单写者保证一致性）。
             // expectedRevision 仍参与命令指纹，同载荷重试的回放匹配不受影响。
-            // getCanvasProject parses a fresh snapshot for this transaction; it has no shared owner.
+            // The before-image was freshly decoded for this transaction.
             const project = current as CanvasProject;
             const assetBefore = structuredClone(current);
             const sourceAssetsBefore = this.listSharedAssetRecordsForProject(id);
@@ -1049,16 +1054,29 @@ export class BackendDatabase {
             // 方案二：画布与制作台对等维护 Clip。操作前保存 H3 节点段列表快照，供回写制作稿时对比增删重排。
             const segmentBaseline = !context?.runtimeWrite && !String(context?.source?.clientId || "").startsWith("production:")
                 ? { nodes: structuredClone((Array.isArray(project.nodes) ? project.nodes as Record<string, any>[] : []).filter(node => String((node as Record<string, any>).type || "").startsWith("minimax-h3:"))) } : undefined;
-            if (!this.db.prepare("SELECT 1 FROM canvas_collaboration_checkpoints WHERE project_id = ?").get(id)) {
+            const checkpoint = this.db.prepare("SELECT 1 FROM canvas_collaboration_checkpoints WHERE project_id = ?").get(id);
+            if (!checkpoint) {
                 this.db.prepare("INSERT INTO canvas_collaboration_checkpoints (project_id, revision, data_json) VALUES (?, ?, ?)").run(id, currentRevision, JSON.stringify(current));
             }
             const committedOperations: CanvasOperation[] = [];
             const lifecycleResults: CanvasOperationResult[] = [];
-            const historicalNodes = Array.isArray(baseProject?.nodes) ? baseProject!.nodes as AssetNode[] : [];
+            // A live patch needs no old object image. A missing target (even after
+            // a delete in this same batch) or a stale delete needs the exact base.
+            let baseNodes: AssetNode[] | undefined;
+            const historicalNodes = (): AssetNode[] => {
+                if (baseNodes) return baseNodes;
+                if (checkpoint && history && baseRevision !== undefined) {
+                    try {
+                        const nodes = this.canvasProjectAt(id, baseRevision).nodes;
+                        if (Array.isArray(nodes)) return baseNodes = nodes as AssetNode[];
+                    } catch { /* Report unavailable history only if an object image is required. */ }
+                }
+                return baseNodes = [];
+            };
             const operationResults = operations.flatMap((operation, index) => {
                 if (!context?.runtimeWrite) operations[index] = operation = normalizeEntityNodeOperation(project, operation);
                 if (operation.type === "update_node" && !(project.nodes as AssetNode[]).some(node => node.id === operation.id)) {
-                    const historical = historicalNodes.find(node => node.id === operation.id);
+                    const historical = historicalNodes().find(node => node.id === operation.id);
                     if (!historical) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", `节点 ${operation.id} 已删除，且无法从请求基线恢复；本地草稿已保留`), { project: current, revision: currentRevision, conflictTargets: [String(operation.id)] });
                     // A stale edit after a delete is an explicit later write. Restore only
                     // the deleted object image; its former connections remain separately deleted.
@@ -1073,7 +1091,7 @@ export class BackendDatabase {
                     const nodeId = String(operation.nodeId || ""), segmentId = String(operation.segmentId || "");
                     let liveNode = (project.nodes as AssetNode[]).find(node => node.id === nodeId);
                     if (!liveNode) {
-                        const historicalNode = historicalNodes.find(node => node.id === nodeId);
+                        const historicalNode = historicalNodes().find(node => node.id === nodeId);
                         if (!historicalNode) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", `H3 节点 ${nodeId} 已删除，且无法从请求基线恢复；本地草稿已保留`), { project: current, revision: currentRevision, conflictTargets: [nodeId] });
                         const restore: CanvasOperation = { type: "add_node", id: historicalNode.id, nodeType: historicalNode.type, title: historicalNode.title,
                             position: structuredClone(historicalNode.position), width: historicalNode.width, height: historicalNode.height,
@@ -1084,7 +1102,7 @@ export class BackendDatabase {
                     }
                     const liveSegments = Array.isArray(liveNode?.metadata?.segments) ? liveNode!.metadata!.segments as Array<Record<string, unknown>> : [];
                     if (!liveSegments.some(segment => String(segment.id || "") === segmentId)) {
-                        const oldNode = historicalNodes.find(node => node.id === nodeId);
+                        const oldNode = historicalNodes().find(node => node.id === nodeId);
                         const oldSegments = Array.isArray(oldNode?.metadata?.segments) ? oldNode!.metadata!.segments as Array<Record<string, unknown>> : [];
                         const historicalIndex = oldSegments.findIndex(segment => String(segment.id || "") === segmentId);
                         const historical = oldSegments[historicalIndex];
@@ -1108,8 +1126,8 @@ export class BackendDatabase {
                 if (operation.type === "delete_node" && context?.baseRevision !== undefined) {
                     if (baseHistoryUnavailable) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", "删除目标的生命周期历史已压缩；请保留草稿并读取当前目标后重试"), { project: current, revision: currentRevision });
                     const ids = Array.isArray(operation.ids) ? operation.ids.map(String) : [String(operation.id || "")];
-                    const staleDelete = ids.some(nodeId => {
-                        if (!historicalNodes.some(node => node.id === nodeId)) return false;
+                    const staleDelete = intervening.length > 0 && ids.some(nodeId => {
+                        if (!historicalNodes().some(node => node.id === nodeId)) return false;
                         let deleted = false;
                         for (const commit of intervening) for (const prior of commit.operations) {
                             if (prior.type === "delete_node" && ((prior.ids as unknown[] | undefined) || [prior.id]).map(String).includes(nodeId)) deleted = true;
@@ -1309,7 +1327,10 @@ export class BackendDatabase {
         }
         // 已提交的数据不能因为通知失败而被报告成事务失败，更不能尝试 ROLLBACK。
         if (context?.withinTransaction) context.deferredCommits?.push(commit, ...dependentCommits); else { this.notifyCanvasCommit(commit); for (const dependent of dependentCommits) this.notifyCanvasCommit(dependent); }
-        return { project: this.getCanvasProject(id)!, revision: commit.revision, operationId, operationResults: commit.operationResults, operations: commit.operations, duplicated: false,
+        // A delta only exposes commit identity. Full callers retain an independent,
+        // freshly projected project including any write-through source changes.
+        const project: CanvasProject = response === "delta" ? { id, updatedAt: commit.updatedAt } : this.getCanvasProject(id)!;
+        return { project, revision: commit.revision, operationId, operationResults: commit.operationResults, operations: commit.operations, duplicated: false,
             ...(commit.productionUpdates?.length ? { productionUpdates: commit.productionUpdates } : {}),
             ...(commit.derivedSyncError ? { derivedSyncError: commit.derivedSyncError } : {}) };
     }
@@ -2464,20 +2485,21 @@ export class BackendDatabase {
     }
 
     getCanvasProject(id: string): CanvasProject | null {
-        const signature = this.projectReadSignature(id);
-        const cached = this.projectReadCache.get(id);
-        // 缓存存 JSON 文本而不是对象：字符串不可变，命中时解析回来就给调用方独立副本，
-        // 既不会被就地改写污染，也比 structuredClone 一份 538KB 的对象便宜。
-        if (cached && signature && cached.signature === signature) return JSON.parse(cached.json) as CanvasProject;
-        const project = this.canvasProjectView(readRawProject(this.db, id));
-        if (project && signature) {
-            if (this.projectReadCache.size >= 4) {
-                const oldest = this.projectReadCache.keys().next().value;
-                if (oldest !== undefined) this.projectReadCache.delete(oldest);
+        return withProjectRead(this.db, () => {
+            const signature = this.projectReadSignature(id);
+            const cached = this.projectReadCache.get(id);
+            if (cached && signature && cached.signature === signature) return this.canvasProjectView(JSON.parse(cached.json));
+            const raw = readRawProject(this.db, id);
+            const project = this.canvasProjectView(raw);
+            if (project && signature) {
+                if (this.projectReadCache.size >= 4) {
+                    const oldest = this.projectReadCache.keys().next().value;
+                    if (oldest !== undefined) this.projectReadCache.delete(oldest);
+                }
+                this.projectReadCache.set(id, { signature, json: JSON.stringify(raw) });
             }
-            this.projectReadCache.set(id, { signature, json: JSON.stringify(project) });
-        }
-        return project;
+            return project;
+        });
     }
 
     /** 画布读取缓存的判活签名：头数据里的 revision/updatedAt 加节点与连线数量。 */
@@ -2491,38 +2513,7 @@ export class BackendDatabase {
     }
 
     /** 写画布后立刻失效缓存，避免同一请求里读到提交前的快照。 */
-    private invalidateProjectReadCache(id: string) { this.projectReadCache.delete(id); this.projectRowsCache.delete(id); }
-
-    /**
-     * 写路径的原始行快照缓存（`readStoredProjectRows` 要解压并解析整张画布的所有节点，
-     * 单次 ~400ms，是每次 Clip 投影写入的主要成本）。命中时深拷贝，因为
-     * `rawProjectFromStoredRows` 会把节点对象直接交给调用方改写。
-     */
-    private projectRowsCache = new Map<string, { signature: string; rows: StoredProjectRows }>();
-    private readCanvasRows(id: string): StoredProjectRows | null {
-        const signature = this.projectReadSignature(id);
-        const cached = this.projectRowsCache.get(id);
-        if (cached && signature && cached.signature === signature) return this.materializeRows(cached.rows);
-        const rows = readStoredProjectRows(this.db, id);
-        if (rows && signature) {
-            if (this.projectRowsCache.size >= 2) {
-                const oldest = this.projectRowsCache.keys().next().value;
-                if (oldest !== undefined) this.projectRowsCache.delete(oldest);
-            }
-            // 只缓存原始字符串行，节点对象按需重新解析：字符串不可变，不会被调用方就地改写污染。
-            this.projectRowsCache.set(id, { signature, rows: { ...rows, nodes: [], connections: [] } });
-        }
-        return rows;
-    }
-
-    /** 从缓存的原始行重建节点/连线对象（纯 JSON.parse，不再解压整张画布）。 */
-    private materializeRows(stored: StoredProjectRows): StoredProjectRows {
-        return {
-            ...stored,
-            nodes: stored.nodeRows.map(row => JSON.parse(String(row.nodeJson)) as Record<string, unknown>),
-            connections: stored.connectionRows.map(row => JSON.parse(String(row.connectionJson)) as Record<string, unknown>),
-        };
-    }
+    private invalidateProjectReadCache(id: string) { this.projectReadCache.delete(id); }
 
     getProductionLayoutPlan(projectId: string): ProductionLayoutPlan | null {
         const row = this.db.prepare("SELECT plan_json FROM production_layout_plans WHERE project_id=?").get(projectId) as { plan_json: string } | undefined;

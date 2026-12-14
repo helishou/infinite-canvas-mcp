@@ -9,7 +9,7 @@ import { directorHash, withoutDirectorProjection } from "../drama/director.js";
 import { sharedSubjectPictureMedia } from "../drama/shared-subject-picture.js";
 import { sharedAssetClipInputOperations } from "../drama/clip-inputs.js";
 import { decodeStoredJson } from "../json-storage.js";
-import { iterateRawProjects, readRawProject } from "../stores/canvas-project-storage.js";
+import { iterateRawProjects, readRawProject, readOrderedNodes, readProjectHeader, withProjectRead } from "../stores/canvas-project-storage.js";
 import type { EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import { productionNodePosition } from "../drama/production-layout-geometry.js";
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
@@ -181,12 +181,19 @@ function missingSharedSourceAsset(asset: Asset, reason: "source_project_missing"
     };
     return { ...asset, coverUrl: "", metadata };
 }
+/** Read raw, not recursively projected, sources; only a missing project returns null. */
+function sourceNodes(db: BackendDatabase, projectId: string, ids: string[]): AssetNode[] | null {
+    return withProjectRead(db.db, () => readProjectHeader(db.db, projectId)
+        ? readOrderedNodes(db.db, projectId, ids.filter(id => typeof id === "string")) as AssetNode[]
+        : null);
+}
+
 export function projectAsset(db: BackendDatabase, asset: Asset): Asset {
     const source = sourceOf(asset);
     if (!source) return asset;
-    const project = rawProject(db, source.sourceProjectId);
-    if (!project) return missingSharedSourceAsset(asset, "source_project_missing");
-    const node = nodes(project).find(n => n.id === source.sourceNodeId);
+    const selected = sourceNodes(db, source.sourceProjectId, [source.sourceNodeId]);
+    if (!selected) return missingSharedSourceAsset(asset, "source_project_missing");
+    const node = selected[0];
     if (!node) return missingSharedSourceAsset(asset, "source_node_missing");
     const m = effectiveSourceNode(node, asset.kind).metadata || {};
     let data: Record<string, any> = {};
@@ -199,12 +206,25 @@ export function projectAsset(db: BackendDatabase, asset: Asset): Asset {
     return { ...asset, title: node.title || "", data, coverUrl };
 }
 export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject): CanvasProject {
-    const cache = new Map<string, CanvasProject | null>();
+    // Batch references by source canvas, then project each consumer with its own
+    // edits and type. No full source canvas or per-reference linear search.
+    const requested = new Map<string, Set<string>>();
+    for (const node of nodes(project)) {
+        const ref = node.metadata?.sharedAssetReference as SharedAssetReference | undefined;
+        if (!ref) continue;
+        let ids = requested.get(ref.sourceProjectId);
+        if (!ids) requested.set(ref.sourceProjectId, ids = new Set());
+        ids.add(ref.sourceNodeId);
+    }
+    const sources = new Map<string, Map<string, AssetNode>>();
+    for (const [projectId, ids] of requested) {
+        const selected = sourceNodes(db, projectId, [...ids]) || [];
+        sources.set(projectId, new Map(selected.map(node => [node.id, node])));
+    }
     return { ...project, nodes: nodes(project).map(node => {
         const ref = node.metadata?.sharedAssetReference as SharedAssetReference | undefined;
         if (!ref) return node;
-        if (!cache.has(ref.sourceProjectId)) cache.set(ref.sourceProjectId, rawProject(db, ref.sourceProjectId));
-        const source = nodes(cache.get(ref.sourceProjectId)!).find(n => n.id === ref.sourceNodeId);
+        const source = sources.get(ref.sourceProjectId)?.get(ref.sourceNodeId);
         return source ? resolveSharedAssetNode(node, effectiveSourceNode(source, node.type)) : { ...node, metadata: { ...node.metadata, sharedAssetMissing: true } };
     }) };
 }
@@ -301,7 +321,7 @@ export function normalizeAssetInsertion(db: BackendDatabase, operation: CanvasOp
     const metadata = operation.metadata as Record<string, any> | undefined;
     const ref = metadata?.sharedAssetReference as SharedAssetReference | undefined;
     if (!ref) return;
-    const source = nodes(rawProject(db, ref.sourceProjectId)).find(n => n.id === ref.sourceNodeId);
+    const source = sourceNodes(db, ref.sourceProjectId, [ref.sourceNodeId])?.[0];
     if (!source) throw new Error("共享资产源不存在");
     const type = rawAsset(db, ref.assetId)?.kind || source.type;
     const effective = resolveSharedAssetNode({ id: String(operation.id || ""), type, title: operation.title as string, metadata }, effectiveSourceNode(source, type));
@@ -316,9 +336,9 @@ export function captureAssetEdits(db: BackendDatabase, project: CanvasProject, o
     const node = nodes(project).find(n => n.id === (isText ? textTarget?.nodeId : operation.id));
     const ref = node?.metadata?.sharedAssetReference as SharedAssetReference | undefined;
     if (!node || !ref) return [];
-    const rawSource = nodes(rawProject(db, ref.sourceProjectId)).find(n => n.id === ref.sourceNodeId);
-    const source = rawSource ? effectiveSourceNode(rawSource, node.type) : undefined;
-    if (!source) throw new Error("共享资产源不存在，保留本地编辑后重试");
+    const rawSource = sourceNodes(db, ref.sourceProjectId, [ref.sourceNodeId])?.[0];
+    if (!rawSource) throw new Error("共享资产源不存在，保留本地编辑后重试");
+    const source = effectiveSourceNode(rawSource, node.type);
     const edits = { ...ref.edits };
     const touched = new Set([...(isText ? ["metadata.content"] : []), ...(Object.keys(operation.patch || {}).includes("title") ? ["title"] : []), ...Object.keys(operation.metadata || {}).map(k => `metadata.${k}`), ...(operation.metadataDelete as string[] || []).map(k => `metadata.${k}`)]);
     if (ref.writeThrough) {
@@ -330,9 +350,7 @@ export function captureAssetEdits(db: BackendDatabase, project: CanvasProject, o
             if (!task || task.status !== "succeeded" || task.projectId !== project.id || task.nodeId !== node.id || node.metadata?.inputOutdated === true
                 || !storageKey || !outputs.some(output => String(output.storageKey || "") === storageKey)) return [];
         }
-        const sourceProject = rawProject(db, ref.sourceProjectId);
-        const sourceNode = nodes(sourceProject).find(n => n.id === ref.sourceNodeId);
-        if (!sourceNode) throw new Error("共享资产源不存在，引用修改未提交");
+        const sourceNode = rawSource;
         const before = previousNode || node;
         const changes = sharedAssetFields(node.type).filter(field => touched.has(field) && !sameAssetValue(assetField(before, field), assetField(node, field)));
         const conflicts = changes.filter(field => !sameAssetValue(assetField(sourceNode, field), assetField(before, field)) && !sameAssetValue(assetField(sourceNode, field), assetField(node, field)));
