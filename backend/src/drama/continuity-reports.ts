@@ -18,9 +18,11 @@ export type ContinuityConsumerBlocker = { code: "CONTINUITY_REPORT_REQUIRED" | "
 /** Shared H3 readiness rule for publication, readiness summaries, and native execution. */
 export function continuityTargetBlockers(result: ContinuityConsumerResult, targetIds: string[]): ContinuityConsumerBlocker[] {
     const report = result.report;
+    // 口径1（连续性模块已弃用）：无有效报告不再产出回执信号，消除源稿每次变更后
+    // 全目标刷屏"缺少有效连续性检查回执"的噪音；已有有效报告的真实范围与诊断问题照常返回。
     if (!report || report.stale || !result.sourceHash || !result.runtime?.runtimeId || report.sourceHash !== result.sourceHash || report.runtimeId !== result.runtime.runtimeId ||
         !["passed", "partial", "blocked", "unresolved"].includes(String(result.status))) {
-        return [{ code: "CONTINUITY_REPORT_REQUIRED", message: "当前制作源缺少有效连续性检查回执" }];
+        return [];
     }
     const selected = new Set(Array.isArray(report.selectedTargets) ? report.selectedTargets : []);
     const blockers: ContinuityConsumerBlocker[] = targetIds.filter(targetId => !selected.has(targetId)).map(targetId => ({

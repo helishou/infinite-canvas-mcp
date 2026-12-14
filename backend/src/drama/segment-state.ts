@@ -23,6 +23,13 @@ export const UNVERIFIED_PROMPT_SOURCE = "unverified";
 
 export type PromptStatus = "none" | "queued" | "running" | "ready" | "stale" | "failed";
 
+/** 段提示词 canvas-text 撰写任务的最小真值形状（route 只读 tasks/generation_logs 的列）。 */
+export type SegmentPromptWriteTask = {
+    status?: string;
+    error?: string;
+    updatedAt?: string;
+};
+
 /** 画布段 status 的规范化态；空 / idle 等不可确证的出片态不下发（undefined）。 */
 export type VideoStatus = "ready" | "failed" | "running" | "queued" | "cancelled" | "stale";
 
@@ -66,6 +73,8 @@ export type SegmentStateBinding = { storageKey?: string; label?: string; ordinal
 /** 单个段的额外真值入口；不传则不派生对应字段。 */
 export type SegmentStateInputs = {
     clipState?: SegmentStateClip;
+    /** 最近一次段提示词 canvas-text 任务的终态/进行态真值；由 route 按 (projectId,targetId) 查得，不派生则缺省。 */
+    promptWriteTask?: SegmentPromptWriteTask;
     /** 画布 referenceBindings，优先于 artifact.references。 */
     bindings?: SegmentStateBinding[];
     /** 段序（0 起）；缺省时从 draft 段数组顺序派生。 */
@@ -145,6 +154,10 @@ export type SegmentStateRuntime = {
     clipStates?: Record<string, SegmentStateClip>;
     /** 段 targetId → 画布 referenceBindings（references 的真值源）。 */
     bindingsBySegment?: Record<string, SegmentStateBinding[]>;
+    /** 段 targetId → 最近一次段提示词 canvas-text 撰写任务真值。 */
+    promptWriteTasks?: Record<string, SegmentPromptWriteTask>;
+    /** 阶段1双跑：状态表段行（episode_segment_prompt_states），阶段2起为现行判据（有行直读；缺行回退旧派生并标记 _promptStateFallback）。 */
+    promptStates?: Record<string, { status: string; error?: string | null; revision?: number; inputHash?: string; taskId?: string | null }>;
 };
 
 /** 从 Set/Record 读段级布尔真值；缺席即 undefined（不编造 false）。 */
@@ -371,12 +384,40 @@ export function deriveSegmentState(
     const promptSourceHash = str(clip?.promptSourceHash);
     const directorSourceHash = str(director?.sourceHash);
     const promptStaleBySource = Boolean(promptText && promptSourceHash && directorSourceHash && promptSourceHash !== directorSourceHash);
-    // 画布段提示词出处过期时优先于编译产物：新版制作台只认 segment.prompt，旧产物 ready 也不代表这段正文还对不对。
-    if (promptStaleBySource) {
+    // 段提示词撰写任务真值（canvas-text，按 (projectId,targetId) 归属落库）：进行中/终态失败直接派生。
+    // 它与下面的 artifact 派生互不覆盖：撰写链现在直写画布段、不产 artifact，所以这里必须先消费任务真值，
+    // 否则刷新后段卡只剩 artifact 的 stale/none，失败原因与进行态全部丢失（假装没写过）。
+    const writeTask = inputs?.promptWriteTask ?? runtime?.promptWriteTasks?.[segmentId];
+    const writeStatus = str(writeTask?.status).toLowerCase();
+    const writeError = firstText(writeTask?.error);
+    // 阶段2裁决（a）：事件驱动状态表为真值，优先于整集哈希派生过期。撰写终态 ready/failed 优先于 promptSourceHash 派生 stale；整集哈希与段级 input_hash 仅作对账诊断，不再作段卡判据。缺行回退旧派生并标记 _promptStateFallback，禁止缺行冒充 none。
+    const stateTable = runtime?.promptStates?.[segmentId];
+    if (stateTable) {
+        const st = str(stateTable.status).toLowerCase();
+        if (["none", "queued", "running", "ready", "stale", "failed"].includes(st)) {
+            base.promptStatus = st as never;
+            if (st === "failed") { const e = firstText(stateTable.error); if (e) base.promptError = e; }
+            else if (st === "stale" && !base.promptError) base.promptError = promptSourceHash === UNVERIFIED_PROMPT_SOURCE ? "这段提示词是编译时代的老稿，出处无法核对；请重新撰写本段提示词后再出片" : "镜头或台词已修改，提示词仍是旧稿；请重新撰写本段提示词再出片";
+            return base;
+        }
+    }
+    (base as any)._promptStateFallback = true;
+    if (promptStaleBySource && !["queued", "running"].includes(writeStatus)) {
         base.promptStatus = "stale";
         base.promptError = promptSourceHash === UNVERIFIED_PROMPT_SOURCE
             ? "这段提示词是编译时代的老稿，出处无法核对；请重新撰写本段提示词后再出片"
             : "镜头或台词已修改，提示词仍是旧稿；请重新撰写本段提示词再出片";
+        return base;
+    }
+    // 撰写任务进行中（queued/running）：压过 artifact 的 stale/ready 与无 artifact 的 none。
+    if (writeStatus === "queued" || writeStatus === "running" || writeStatus === "awaiting_confirmation") {
+        base.promptStatus = writeStatus === "awaiting_confirmation" ? "queued" : writeStatus;
+        return base;
+    }
+    // 撰写任务终态失败：压过 artifact（直写链失败时 artifact 根本不存在，或仍是上一轮的 stale/ready）。
+    if (writeStatus === "failed") {
+        base.promptStatus = "failed";
+        if (writeError) base.promptError = writeError;
         return base;
     }
     if (!artifact || !str(artifact.prompt)) {

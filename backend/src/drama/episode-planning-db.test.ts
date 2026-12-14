@@ -7,6 +7,7 @@ import { DatabaseSync } from "node:sqlite";
 import { dramaProductionPlanSchema } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase, type PlannedEpisode } from "../db.js";
 import { CURRENT_DATABASE_SCHEMA } from "../database-schema.js";
+import { DATABASE_SCHEMA_VERSION } from "../database-upgrade.js";
 
 const sourceText = () => {
     let text = "";
@@ -32,13 +33,13 @@ function planned(index: number, id: string, number: number): PlannedEpisode {
     };
 }
 
-test("现有 v53 运行库直接补表补列，不升 schema version、不要求迁移", () => {
+test("现有当前版运行库直接补表补列，不升 schema version、不要求迁移", () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "episode-planning-migrate-"));
     const file = path.join(directory, "db.sqlite");
     const raw = new DatabaseSync(file);
     try {
         raw.exec(CURRENT_DATABASE_SCHEMA);
-        raw.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)").run(53, new Date().toISOString());
+        raw.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)").run(DATABASE_SCHEMA_VERSION, new Date().toISOString());
     } finally { raw.close(); }
     const db = new BackendDatabase(file);
     try {
@@ -46,7 +47,7 @@ test("现有 v53 运行库直接补表补列，不升 schema version、不要求
         assert.ok(db.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='drama_episode_planning_state'").get());
         const columns = db.db.prepare("PRAGMA table_info(drama_episodes)").all() as Array<{ name: string }>;
         assert.ok(columns.some((column) => column.name === "chapter_ids_json"));
-        assert.equal((db.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get() as { version: number }).version, 53);
+        assert.equal((db.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get() as { version: number }).version, DATABASE_SCHEMA_VERSION);
     } finally {
         db.close();
         fs.rmSync(directory, { recursive: true, force: true });

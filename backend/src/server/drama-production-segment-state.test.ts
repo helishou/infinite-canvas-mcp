@@ -116,12 +116,13 @@ test("readSegmentStateRuntime 采集画布段 clipStates 真值（status/errorDe
         inputOutdated: true,
         tailFrameContinuation: true,
         taskMode: "ref2va",
+        prompt: "手写提示词",
         referenceBindings: [
             { storageKey: "image:hero", label: "<Picture 1>", ordinal: 0 },
             { storageKey: "image:scene", label: "<Picture 2>", ordinal: 1 },
         ],
         segmentIndex: 3,
-    }, "order 与 ordinal 都归一到 ordinal 真值，空 resultStorageKey 不编造");
+    }, "order 与 ordinal 都归一到 ordinal 真值，空 resultStorageKey 不编造，提示词真值原样下发");
     assert.deepEqual(runtime.clipStates["E01-SEG02"].referenceBindings, [], "空绑定数组是真值，保留");
     assert.deepEqual(runtime.bindingsBySegment["E01-SEG01"], runtime.clipStates["E01-SEG01"].referenceBindings, "bindingsBySegment 与 clipStates 同源");
     assert.equal(runtime.clipStates["E01-SEG02"].waitReason, undefined, "没有排队原因就不填");
@@ -262,4 +263,36 @@ test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessabl
         { id: "E01-SEG01", custom: true, videoReprocessable: true },
         { id: "E01-SEG02", custom: false, videoReprocessable: false },
     ], "GET 响应必须把两门控真值下发到每段 state");
+});
+
+test("readSegmentStateRuntime 按段消费 canvas-text 撰写任务：failed/running 派生段 promptStatus 且不被 artifact 覆盖", (t) => {
+    const { db, service } = fixture(t);
+    const now = new Date().toISOString();
+    // SEG01：最近撰写任务 failed（真实错误）；SEG02：running 且有一条更早的 succeeded——最近者胜。
+    db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, segment_id, error) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run("pw-failed-1", "canvas-text", "failed", "{}", "{}", "2026-01-01T00:00:00.000Z", "2026-01-02T00:00:00.000Z", "canvas", "E01-SEG01", "local is not ready (target fixture); switch or start it");
+    db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, segment_id) VALUES (?,?,?,?,?,?,?,?,?)")
+        .run("pw-ok-1", "canvas-text", "succeeded", "{}", "{}", "2026-01-01T00:00:00.000Z", "2026-01-01T01:00:00.000Z", "canvas", "E01-SEG02");
+    db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, segment_id) VALUES (?,?,?,?,?,?,?,?,?)")
+        .run("pw-run-1", "canvas-text", "running", "{}", "{}", now, now, "canvas", "E01-SEG02");
+
+    const runtime = readSegmentStateRuntime(service, "ep") as any;
+    assert.equal(runtime.promptWriteTasks["E01-SEG01"].status, "failed", "按段取最近撰写任务终态");
+    assert.match(runtime.promptWriteTasks["E01-SEG01"].error, /local is not ready/);
+    assert.equal(runtime.promptWriteTasks["E01-SEG02"].status, "running", "更晚的 running 压过更早 succeeded");
+
+    const production = {
+        episodeId: "ep", revision: 1,
+        draft: { director: { source: { segments: [{ id: "E01-SEG01" }, { id: "E01-SEG02" }] }, artifacts: [
+            // artifact 仍是旧 ready 快照：不得盖住撰写终态（刷新后假 ready 就是这个 bug）。
+            { kind: "h3", targetId: "E01-SEG01", prompt: "旧稿", status: "ready", sourceHash: "f".repeat(64), receipt: { accepted: true } },
+            { kind: "h3", targetId: "E01-SEG02", prompt: "旧稿", status: "stale", sourceHash: "0".repeat(64), receipt: {} },
+        ] } },
+    };
+    (production.draft.director as any).sourceHash = "f".repeat(64);
+    const out = withSegmentState(production, runtime, "ep");
+    const segs = out.draft.director.source.segments as Array<Record<string, any>>;
+    assert.equal(segs[0].state.promptStatus, "failed", "撰写失败派生段 failed，刷新后不回落 artifact ready");
+    assert.match(segs[0].state.promptError, /local is not ready/, "段 state 必须带真实失败原因供段卡显示");
+    assert.equal(segs[1].state.promptStatus, "running", "撰写进行中派生段 running，段卡忙碌与底部计数同源");
 });

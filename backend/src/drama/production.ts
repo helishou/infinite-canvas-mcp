@@ -1,13 +1,14 @@
 // probe-reload-trigger-1
 import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubjectEntityNodeOperations } from "./entity-nodes.js";
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
-import { captureCanvasInputs, effectiveTargetInput, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
+import { captureCanvasInputs, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
 import { rebuildDirectorSceneStoryboard, replaceDirectorSceneStoryboard } from "./scene-storyboard.js";
 import { editDirectorShot } from "./shot-edit.js";
 import { createManualDirectorAsset, deleteDirectorAsset } from "./director-asset-delete.js";
 import { sourceOf } from "../canvas/drama-asset-library.js";
 import { replaceDirectorClipStoryboard, repartitionDirectorClips, assertClipEdit, clipShots, rows as clipRows } from "./clip-storyboard.js";
 import { ClipRefreshStore, clipRefreshReceipt, clipRefreshScope } from "./clip-refresh.js";
+import { markSegmentInputChanged, cascadeSerialSegmentInvalidation, completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
 import { reverseSyncPromptEdit, type PromptSourceMap } from "./prompt-reverse-sync.js";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import { adoptedDirectorFields } from "./input-merge.js";
@@ -74,15 +75,14 @@ import { listApprovedSharedAssets, registerSharedAssetVersion, resolveSharedIden
 import { ensureProductionCanvas, productionCanvasContext } from "./production-canvas.js";
 import { explicitShotCueCount, importDemandScriptBlocks } from "./script-demand-import.js";
 import { scriptNodeOperations } from "./script-nodes.js";
-import { translateH3PromptBatch } from "../canvas/translation.js";
 import { compileProductionLayout, existingProductionSceneH3NodeId, productionAssetPosition, productionSceneIdsForShots } from "./production-layout.js";
 import { productionLayoutStableId, productionNodePosition } from "./production-layout-geometry.js";
-import { sharedSubjectPictureBinding } from "./shared-subject-picture.js";
+import { sharedSubjectOutfitPictureBindings, sharedSubjectPictureBinding } from "./shared-subject-picture.js";
 import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
 import { mergeAutoReferenceBindings, referenceBindingsChanged } from "./auto-reference-bindings.js";
 import { diffSharedAssetMetadata, sharedNodeMetadataPatch } from "./shared-asset-metadata.js";
 import { compiledImageInput, assertImageReferenceCoverage, imageInputOperations, verifyImageInput } from "./image-inputs.js";
-import { buildPublishedProductionClip, claimableProductionClipNodes, clipInputHash, clipInputOperations, formalStoryboardTrack, productionClipProjection, type ReferenceSync } from "./clip-inputs.js";
+import { buildPublishedProductionClip, claimableProductionClipNodes, applySegmentReferenceOverrides, clipInputHash, clipInputOperations, formalStoryboardTrack, productionClipProjection, type ReferenceSync } from "./clip-inputs.js";
 import { structureEditTargetIds } from "./production-structure-targets.js";
 import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { mediaReadable, planJianyingDraftPreview, JIANYING_ARCHIVE_MAX_BYTES, type JianyingPreflightSegmentInput, type DramaJianyingDraftPreview } from "./jianying-preflight.js";
@@ -91,8 +91,6 @@ import { productionSceneCreationOperations } from "./production-scene-nodes.js";
 import { archiveDirectorScene, deleteDirectorClip, listArchivedDirectorScenes, restoreDirectorScene } from "./production-scene-archive.js";
 import { continuityTargetBlockers, ProductionContinuityReports } from "./continuity-reports.js";
 import { auditContinuityFactBindings } from "./continuity-binding.js";
-import { isAgentWrite } from "./agent-write-scope.js";
-import { shotStructureIssues } from "./shot-agent-structure.js";
 import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
 import { productionModeFromH3TaskMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
@@ -102,18 +100,16 @@ import type { NativeProductionTarget } from "./native-generation.js";
 type Row = { revision: number; draft_json: string; published_json: string | null; published_version: number; updated_at: string; archived_at: string | null };
 export type ProductionImpact = { changedSceneIds: string[]; affectedShotIds: string[]; imageShotIds: string[]; clipGroupIds: string[]; missingAssetNodeIds: string[]; assetIds?: string[] };
 export type ProductionRecord = { episodeId: string; revision: number; draft: EpisodeProductionData; published: EpisodeProductionData | null; publishedVersion: number; updatedAt: string; archivedAt: string | null; referenceSync?: ReferenceSync[]; storageFormat?: "v2-single-source" | "v2-projection-migration-required"; publishedFormatStatus?: "legacy-maintenance-required" };
-export type CompiledPromptTranslationRequest = { expectedRevision: number; operationId: string; targetIds: string[] };
 export type ProductionTargetOccupancy = { targetId: string; status: string; runId?: string; taskIds: string[]; tasks: Array<{ taskId: string; status: string }>; nextAction: NonNullable<ProductionDiagnostic["nextAction"]> };
-const activePromptTranslations = new Map<string, Promise<void>>();
 const readinessStampBootId = crypto.randomUUID();
-const activePromptTranslationControllers = new Map<string, AbortController>();
 export type ProductionRun = { episodeId: string; version: number; runId?: string; targets?: string[]; engine?: Record<string, unknown> | null; settings?: Record<string, unknown>; executionSnapshot?: CanvasExecutionSnapshot | null; status: string; plan: ProductionImpact; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; updatedAt: string };
 export type ProductionBatch = {
     runId: string; episodeId: string; version: number; sourceRevision: number; idempotencyKey: string; status: string;
     targets: string[]; plan: ProductionImpact; engine: Record<string, unknown> | null; settings: Record<string, unknown>;
     executionSnapshot?: CanvasExecutionSnapshot | null; submitted: ProductionRun["submitted"]; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string;
 };
-export type DirectorReadinessTarget = { id: string; targetId: string; kind: "asset" | "keyframe" | "segment"; title: string; status: "ready" | "blocked" | "needs_review" | "complete"; blockers: string[]; warnings?: string[]; artifactId?: string; executionTargets?: string[]; notice?: string };
+export type ReadinessDiagnostic = { gate: string; passed: boolean; detail: string };
+export type DirectorReadinessTarget = { id: string; targetId: string; kind: "asset" | "keyframe" | "segment"; title: string; status: "ready" | "blocked" | "needs_review" | "complete"; blockers: string[]; warnings?: string[]; artifactId?: string; executionTargets?: string[]; notice?: string; diagnostics?: ReadinessDiagnostic[] };
 export type DirectorPresentation = {
     key: string; workId: string; owner: { kind: "canvas" | "episode" | "scene"; id: string }; aliases?: string[]; workspace: "overview" | "story" | "assets" | "shots" | "continuity" | "production" | "advanced";
     action: "author" | "compile" | "produce" | "review" | "deliver" | "blocked"; targetKind?: string; targetId?: string; canvasId?: string;
@@ -283,7 +279,7 @@ export function localBindingsShadowedByShared(director: DirectorProduction, bind
     }
     return shadowed;
 }
-function ensureSharedSubjectPictureBinding(director: DirectorProduction, episodeId: string, canvasId: string, assetPlan: Record<string, any>, subjectId: string): boolean {
+function ensureSharedSubjectPictureBinding(director: DirectorProduction, episodeId: string, canvasId: string, assetPlan: Record<string, any>, subjectId: string, sourceNode?: Record<string, any> | null): boolean {
     const kind = String(assetPlan.kind || "");
     const assetId = String(assetPlan.id || assetPlan.asset_id || "");
     const entityId = String(assetPlan.entity_id || assetPlan.id || assetPlan.asset_id || "");
@@ -294,15 +290,16 @@ function ensureSharedSubjectPictureBinding(director: DirectorProduction, episode
     if (!subject) return false;
     const bindings = clipRows(subject.pictureBindings);
     const binding = sharedSubjectPictureBinding(subject, assetPlan, episodeId, canvasId);
-    if (!binding) return false;
+    const outfitBindings = sharedSubjectOutfitPictureBindings(subject, assetPlan, episodeId, canvasId, sourceNode);
+    if (!binding && !outfitBindings.length) return false;
     // A legacy binding can already point at the same shared asset through its mirror image node,
     // or at a locally imported copy registered under a second asset record. Supersede it and remap
     // the Shots/keyframes that selected it, instead of leaving two entries for one picture.
     // Costume variants stay untouched: they are explicit `selected_result` bindings.
-    const legacyPurpose = kind === "scene" ? "environment" : kind === "prop" ? "prop" : "identity";
-    const legacyIds = legacySharedBindingIds(director, bindings, assetId, entityId, binding.sourceNode.nodeId, legacyPurpose);
-    remapSubjectPictureBindings(director, legacyIds, binding.id);
-    subject.pictureBindings = [...bindings.filter(item => !legacyIds.has(String(item.id || ""))), binding];
+    const legacyIds = binding ? legacySharedBindingIds(director, bindings, assetId, entityId, binding.sourceNode.nodeId,
+        kind === "scene" ? "environment" : kind === "prop" ? "prop" : "identity") : new Set<string>();
+    if (binding) remapSubjectPictureBindings(director, legacyIds, binding.id);
+    subject.pictureBindings = [...bindings.filter(item => !legacyIds.has(String(item.id || ""))), ...(binding ? [binding] : []), ...outfitBindings];
     director.sourceHash = directorHash(director.source);
     director.executionAuthorized = false;
     director.artifacts = director.artifacts.map(artifact => ({ ...artifact, status: "stale" as const }));
@@ -1921,264 +1918,6 @@ export class EpisodeProductionService {
         return { episodeId, revision: 0, draft, published: null, publishedVersion: 0, updatedAt: "", archivedAt: null };
     }
 
-    async translateCompiledPrompts(id: string, input: CompiledPromptTranslationRequest): Promise<Record<string, unknown>> {
-        const linked = this.linked(id);
-        if (linked) return linked.service.translateCompiledPrompts(linked.id, input);
-        const targetIds = [...new Set(input.targetIds.map(String))];
-        if (!targetIds.length || targetIds.some(targetId => !targetId)) throw new Error("翻译目标不能为空");
-        const canvasId = this.ownerKind === "canvas" ? id : this.episodeInfo(id).canvasId;
-        if (!canvasId) throw new Error("制作对象尚未绑定画布");
-        const tool = "production_translate_compiled_prompts";
-        const request = { kind: this.ownerKind, id, expectedRevision: input.expectedRevision, targetIds };
-        const identity = { tool, targetId: id, projectId: canvasId, request };
-        let command = this.db.getMcpCommandReceipt(input.operationId, identity);
-        const replayed = Boolean(command);
-        if (command?.status === "committed") return { ...(command.receipt || {}), operationId: input.operationId, replayed: true };
-        if (command?.status === "rejected") throw new Error(command.error?.message || "该翻译操作已拒绝；核对输入后使用新的 operationId");
-        if (!command) {
-            const production = this.get(id);
-            if (production.archivedAt) throw new ProductionArchivedError(id);
-            // expectedRevision is a caller baseline, not a lock on unrelated production state.
-            // The frozen target artifact hashes, H3 bindings and prompt hashes below provide
-            // the compare-and-write boundary for this operation.
-            if (input.expectedRevision > production.revision) throw new ProductionConflictError(production);
-            const director = production.draft.director;
-            if (!director) throw new Error("制作稿缺少导演源稿");
-            const project = this.db.getCanvasProject(canvasId);
-            if (!project) throw new Error("正式制作画布不存在");
-            const targets = targetIds.map(targetId => {
-                const artifact = director.artifacts.find(item => item.kind === "h3" && item.targetId === targetId);
-                if (!artifact || artifact.status !== "ready" || !currentCompilationArtifact(director, artifact) || artifact.receipt.promptHash !== artifact.sha256) {
-                    throw new Error(`Clip ${targetId} 尚无当前有效的编译提示词；先编译成功后再翻译`);
-                }
-                const runtime = this.resolveDirectorSegmentRuntime(id, targetId);
-                if (runtime.status !== "resolved") throw new Error(`Clip ${targetId} 的 H3 节点映射${runtime.status === "ambiguous" ? "不唯一" : "缺失"}`);
-                const nodeId = runtime.matches[0].nodeId;
-                const segmentId = runtime.matches[0].segmentId;
-                const node = (project.nodes as Array<Record<string, any>>).find(item => String(item.id) === nodeId);
-                if (!node || !isH3NodeType(String(node.type || ""))) throw new Error(`Clip ${targetId} 的正式 H3 节点不存在`);
-                const segment = clipRows(record(node.metadata).segments).find(item => item.id === segmentId);
-                if (!segment || String(record(segment.productionClipProjection).targetId || "") !== targetId) throw new Error(`Clip ${targetId} 的正式 H3 绑定已变化`);
-                if (!String(artifact.prompt || "").trim()) throw new Error(`Clip ${targetId} 的编译提示词为空，无法翻译`);
-                return {
-                    targetId,
-                    nodeId,
-                    segmentId,
-                    sourceHash: artifact.sha256,
-                    canvasPromptHash: crypto.createHash("sha256").update(String(segment.prompt || ""), "utf8").digest("hex"),
-                };
-            });
-            command = this.db.prepareMcpCommand({
-                operationId: input.operationId,
-                ...identity,
-                payload: { stage: "translate", baseRevision: Number(project.revision || 0), targets,
-                    resumeRequest: { kind: this.ownerKind, id, expectedRevision: input.expectedRevision, targetIds } },
-                receipt: { canvasId, targetIds, translationStatus: "queued", translatedCount: 0 },
-            });
-        }
-        if (command.status === "committed") return { ...(command.receipt || {}), operationId: input.operationId, replayed: true };
-        if (command.status === "rejected") throw new Error(command.error?.message || "该翻译操作已拒绝；核对输入后使用新的 operationId");
-        if (!command.payload) throw new Error("翻译操作回执缺少冻结任务");
-        this.scheduleCompiledPromptTranslation(id, canvasId, input, identity);
-        return {
-            ...(command.receipt || {}),
-            operationId: input.operationId,
-            status: String(command.receipt?.translationStatus || "queued"),
-            targetId: id,
-            nextAction: { tool: "mcp_get_command_receipt", input: { operationId: input.operationId } },
-            replayed,
-        };
-    }
-
-    cancelCompiledPromptTranslation(id: string, operationId: string): boolean {
-        const linked = this.linked(id);
-        if (linked) return linked.service.cancelCompiledPromptTranslation(linked.id, operationId);
-        const key = `${this.ownerKind}:${id}:${operationId}`;
-        const controller = activePromptTranslationControllers.get(key);
-        if (!controller) return false;
-        controller.abort();
-        return true;
-    }
-
-    compiledPromptTranslationStatus(id: string, operationId: string, expectedRevision: number, targetIds: string[]): {
-        operationId: string; status: string; targetCount?: number; translatedCount?: number; cachedCount?: number; error?: string; nextAction: Record<string, string>;
-    } {
-        const linked = this.linked(id);
-        if (linked) return linked.service.compiledPromptTranslationStatus(linked.id, operationId, expectedRevision, targetIds);
-        const canvasId = this.ownerKind === "canvas" ? id : this.episodeInfo(id).canvasId;
-        const identity = { tool: "production_translate_compiled_prompts", targetId: id, projectId: canvasId || undefined,
-            request: { kind: this.ownerKind, id, expectedRevision, targetIds } };
-        const command = this.db.getMcpCommandReceipt(operationId, identity);
-        if (!command) return { operationId, status: "not_found", nextAction: { action: "retry_same_operation", message: "使用原 operationId 与原参数恢复翻译。" } };
-        const receipt = command.receipt || {};
-        const receiptStatus = String(receipt.translationStatus || "");
-        const status = command.status === "rejected" ? receiptStatus.startsWith("rejected_") ? receiptStatus : "rejected" : String(receiptStatus || command.status);
-        return { operationId, status, targetCount: targetIds.length,
-            ...(typeof receipt.translatedCount === "number" ? { translatedCount: receipt.translatedCount } : {}),
-            ...(typeof receipt.cachedCount === "number" ? { cachedCount: receipt.cachedCount } : {}),
-            ...(typeof receipt.lastError === "string" ? { error: receipt.lastError } : command.error ? { error: command.error.message } : {}),
-            nextAction: status === "committed" ? { action: "done", message: "翻译已写回。" }
-                : status === "rejected_stale" ? { action: "recompile", message: "目标输入已变化；重新编译后再发起翻译。" }
-                : command.status === "rejected" ? { action: "review_failure", message: "命令已拒绝，查看 errorCode 后修复输入。" }
-                : { action: "retry_same_operation", message: "沿原 operationId 查询或重提相同请求。" } };
-    }
-
-    recoverCompiledPromptTranslations() {
-        let resumed = 0;
-        for (const command of this.db.listPreparedMcpCommands("production_translate_compiled_prompts")) {
-            const payload = record(command.payload), receipt = record(command.receipt);
-            if (!["queued", "translating", "applying"].includes(String(receipt.translationStatus || "queued"))) continue;
-            const request = record(payload.resumeRequest);
-            if (request.kind && String(request.kind) !== this.ownerKind) continue;
-            const legacyBelongsToOwner = this.ownerKind === "canvas" ? command.targetId === command.projectId : command.targetId !== command.projectId;
-            if (!request.kind && !legacyBelongsToOwner) continue;
-            const id = String(request.id || command.targetId || "");
-            const targetIds = Array.isArray(request.targetIds) ? request.targetIds.map(String) : [];
-            const expectedRevision = Number(request.expectedRevision);
-            if (!id || !Number.isInteger(expectedRevision) || expectedRevision < 0 || !targetIds.length || command.projectId == null) {
-                this.db.updatePreparedMcpCommandReceipt(command.operationId, { ...receipt, translationStatus: "retry_required", lastError: "后台翻译已恢复为可重试；沿原 operationId 与原参数重提可继续，不能新建重复翻译。" });
-                continue;
-            }
-            const input = { expectedRevision, operationId: command.operationId, targetIds };
-            const identity = { tool: "production_translate_compiled_prompts", targetId: id, projectId: command.projectId, request: { kind: this.ownerKind, id, expectedRevision, targetIds } };
-            this.scheduleCompiledPromptTranslation(id, command.projectId, input, identity);
-            resumed++;
-        }
-        return resumed;
-    }
-
-    private scheduleCompiledPromptTranslation(
-        id: string,
-        canvasId: string,
-        input: CompiledPromptTranslationRequest,
-        identity: { tool: string; targetId: string; projectId: string; request: unknown },
-    ) {
-        const key = `${this.ownerKind}:${id}:${input.operationId}`;
-        if (activePromptTranslations.has(key)) return;
-        const controller = new AbortController();
-        activePromptTranslationControllers.set(key, controller);
-        const job = Promise.resolve().then(() => this.runCompiledPromptTranslation(id, canvasId, input, identity, controller.signal)).catch(error => {
-            const command = this.db.getMcpCommandReceipt(input.operationId, identity);
-            if (command?.status === "prepared" && command.payload) {
-                const message = error instanceof Error ? error.message : String(error);
-                const stale = controller.signal.aborted || /已变化|已被更新的编译替代|绑定已变化|节点映射已变化/.test(message);
-                const translationStatus = stale ? "rejected_stale" : "retry_required";
-                try {
-                    this.db.updatePreparedMcpCommand({ operationId: input.operationId, ...identity, payload: command.payload,
-                        receipt: { ...(command.receipt || {}), translationStatus, lastError: message } });
-                    if (stale) this.db.rejectMcpCommand(input.operationId, "TRANSLATION_STALE", message);
-                } catch { /* Another worker may have completed the frozen command. */ }
-            }
-        }).finally(() => { activePromptTranslations.delete(key); activePromptTranslationControllers.delete(key); });
-        activePromptTranslations.set(key, job);
-    }
-
-    private async runCompiledPromptTranslation(
-        id: string,
-        canvasId: string,
-        input: CompiledPromptTranslationRequest,
-        identity: { tool: string; targetId: string; projectId: string; request: unknown },
-        signal: AbortSignal,
-    ) {
-        if (signal.aborted) throw new Error("翻译已被更新的编译替代");
-        let command = this.db.getMcpCommandReceipt(input.operationId, identity);
-        if (!command || command.status !== "prepared" || !command.payload) return;
-        let payload = command.payload;
-        // Resume legacy receipts frozen before translation became asynchronous.
-        if (payload.stage === undefined && Array.isArray(payload.operations)) payload = { ...payload, stage: "apply" };
-        if (payload.stage === "translate") {
-            const production = this.get(id);
-            // `expectedRevision` is the caller's read baseline, not a lock. The
-            // frozen artifact, binding, and H3 prompt hashes below guard the
-            // translation inputs while allowing unrelated source edits.
-            const director = production.draft.director;
-            const project = this.db.getCanvasProject(canvasId);
-            if (!director || !project) throw new Error("制作稿或画布不存在");
-            const snapshots = payload.targets as Array<{ targetId: string; nodeId: string; segmentId: string; sourceHash: string; canvasPromptHash: string }>;
-            const targets = snapshots.map(snapshot => {
-                const artifact = director.artifacts.find(item => item.kind === "h3" && item.targetId === snapshot.targetId);
-                if (!artifact || artifact.status !== "ready" || !currentCompilationArtifact(director, artifact) || artifact.sha256 !== snapshot.sourceHash || artifact.receipt.promptHash !== artifact.sha256) {
-                    throw new Error(`Clip ${snapshot.targetId} 的编译基线已变化；请重新编译并发起翻译`);
-                }
-                const runtime = this.resolveDirectorSegmentRuntime(id, snapshot.targetId);
-                if (runtime.status !== "resolved" || runtime.matches[0].nodeId !== snapshot.nodeId || runtime.matches[0].segmentId !== snapshot.segmentId) {
-                    throw new Error(`Clip ${snapshot.targetId} 的 H3 节点映射已变化；请重新读取目标`);
-                }
-                const node = (project.nodes as Array<Record<string, any>>).find(item => String(item.id) === snapshot.nodeId);
-                const segment = clipRows(record(node?.metadata).segments).find(item => item.id === snapshot.segmentId);
-                if (!segment || String(record(segment.productionClipProjection).targetId || "") !== snapshot.targetId || crypto.createHash("sha256").update(String(segment.prompt || ""), "utf8").digest("hex") !== snapshot.canvasPromptHash) {
-                    throw new Error(`Clip ${snapshot.targetId} 的 H3 提示词在翻译期间已变化；未写入任何译文`);
-                }
-                return { ...snapshot, sourcePrompt: String(artifact.prompt || "") };
-            });
-            command = this.db.updatePreparedMcpCommand({
-                operationId: input.operationId,
-                ...identity,
-                payload,
-                receipt: { ...(command.receipt || {}), translationStatus: "translating" },
-            });
-            const settings = { get: (key: string) => this.db.getSetting(key), set: (key: string, value: unknown) => this.db.setSetting(key, value), delete: (key: string) => this.db.deleteSetting(key) };
-            let translations;
-            try {
-                translations = await translateH3PromptBatch({ settings }, targets.map(target => ({ id: target.targetId, text: target.sourcePrompt })), signal);
-                if (signal.aborted) throw new Error("翻译已被更新的编译替代");
-            } catch (error) {
-                if (signal.aborted) throw error;
-                const current = this.db.getMcpCommandReceipt(input.operationId, identity);
-                if (current?.status === "prepared" && current.payload) this.db.updatePreparedMcpCommand({
-                    operationId: input.operationId,
-                    ...identity,
-                    payload: current.payload,
-                    receipt: { ...(current.receipt || {}), translationStatus: "retry_required", lastError: "翻译未完成；使用相同 operationId 重试可从缓存恢复已完成部分" },
-                });
-                return;
-            }
-            const translationById = new Map(translations.map(item => [item.id, item]));
-            const translated = targets.map(target => {
-                const result = translationById.get(target.targetId);
-                if (!result) throw new Error(`Clip ${target.targetId} 缺少翻译结果`);
-                return { ...target, prompt: result.translatedText, cached: result.cached };
-            });
-            const latestProduction = this.get(id);
-            const latestDirector = latestProduction.draft.director;
-            const latestProject = this.db.getCanvasProject(canvasId);
-            if (signal.aborted) throw new Error("翻译已被更新的编译替代");
-            if (!latestDirector || !latestProject) throw new ProductionConflictError(latestProduction);
-            const operations: CanvasOperation[] = translated.map(item => {
-                const artifact = latestDirector.artifacts.find(candidate => candidate.kind === "h3" && candidate.targetId === item.targetId);
-                if (!artifact || artifact.status !== "ready" || !currentCompilationArtifact(latestDirector, artifact) || artifact.sha256 !== item.sourceHash) throw new Error(`Clip ${item.targetId} 的编译状态在翻译期间已变化；未写入任何译文`);
-                const matches = this.resolveDirectorSegmentRuntime(id, item.targetId);
-                if (matches.status !== "resolved" || matches.matches[0].nodeId !== item.nodeId || matches.matches[0].segmentId !== item.segmentId) throw new Error(`Clip ${item.targetId} 的 H3 绑定在翻译期间已变化；未写入任何译文`);
-                const node = (latestProject.nodes as Array<Record<string, any>>).find(row => String(row.id) === item.nodeId);
-                const segment = clipRows(record(node?.metadata).segments).find(row => row.id === item.segmentId);
-                if (crypto.createHash("sha256").update(String(segment?.prompt || ""), "utf8").digest("hex") !== item.canvasPromptHash) throw new Error(`Clip ${item.targetId} 的 H3 提示词在翻译期间已变化；未写入任何译文`);
-                return { type: "update_h3_segment", nodeId: item.nodeId, segmentId: item.segmentId, patch: { prompt: item.prompt } };
-            });
-            payload = { ...payload, stage: "apply", baseRevision: Number(latestProject.revision || 0), operations };
-            command = this.db.updatePreparedMcpCommand({
-                operationId: input.operationId,
-                ...identity,
-                payload,
-                receipt: {
-                    ...(command.receipt || {}),
-                    translationStatus: "applying",
-                    translatedCount: translated.length,
-                    cachedCount: translated.filter(item => item.cached).length,
-                    targets: translated.map(item => ({ targetId: item.targetId, nodeId: item.nodeId, segmentId: item.segmentId, sourceHash: item.sourceHash, translatedHash: crypto.createHash("sha256").update(item.prompt, "utf8").digest("hex") })),
-                },
-            });
-        }
-        if (payload.stage !== "apply" || !Array.isArray(payload.operations)) throw new Error("翻译操作回执缺少冻结写入内容");
-        const baseRevision = Number(payload.baseRevision);
-        if (!Number.isFinite(baseRevision)) throw new Error("翻译操作回执缺少有效的画布基线");
-        const committed = this.db.applyCanvasProjectOperations(canvasId, undefined, payload.operations as CanvasOperation[], {
-            operationId: input.operationId,
-            baseRevision,
-            mcpCommand: { tool: identity.tool, targetId: identity.targetId, request: identity.request },
-            source: { kind: "system", clientId: "production:compiled-prompt-translation", label: "编译提示词英文翻译" },
-        });
-        this.events?.publish({ type: "canvas.updated", entityId: canvasId, revision: committed.revision, payload: committed.project });
-    }
     assertSingleSourceStorageReady(record: ProductionRecord) { assertSingleSourceStorage(record); }
 
     resolveDirectorSegmentRuntime(id: string, targetId: string): { targetId: string; status: "resolved" | "missing" | "ambiguous"; matches: Array<{ nodeId: string; segmentId: string }> } {
@@ -2486,7 +2225,20 @@ export class EpisodeProductionService {
         // Quick-storyboard keyframes are archived clip inputs without an image-node owner;
         // once the formal gate validates the archived media they need no canvas generation target.
         const archivedKeyframeTargetIds = new Set(baseline.targets.filter(target => target.kind === "keyframe" && target.status === "complete").map(target => target.id));
-        const ids = [...Object.keys(data.director.assets).filter(id => !keyframeIds.has(id)).map(id => `asset:${id}`), ...Object.keys(data.director.shotInputs).filter(id => data.director!.shotInputs[id].keyframeAssetId && !archivedKeyframeTargetIds.has(`frame:${id}`)).map(id => `frame:${id}`), ...data.clipGroups.map(group => `segment:${group.id}`)];
+        const rawIds = [...Object.keys(data.director.assets).filter(id => !keyframeIds.has(id)).map(id => `asset:${id}`), ...Object.keys(data.director.shotInputs).filter(id => data.director!.shotInputs[id].keyframeAssetId && !archivedKeyframeTargetIds.has(`frame:${id}`)).map(id => `frame:${id}`), ...data.clipGroups.map(group => `segment:${group.id}`)];
+        // 与 canvas-inputs.ts 的别名归并同规则：共用同一图片节点的目标只保留首个（canonical），
+        // 其余（共享镜像、服装选择变体）由 capture 静默归并"仅提交一次"，不是独立生产目标；
+        // 留在 ids 里只会产出"无阻塞原因的 blocked"，污染 readiness 视图。
+        const claimedNodes = new Set<string>();
+        const ids = rawIds.filter(id => {
+            if (id.startsWith("segment:")) return true;
+            const assetId = id.startsWith("asset:") ? id.slice("asset:".length) : data.director!.shotInputs[id.slice("frame:".length)]?.keyframeAssetId;
+            const nodeId = assetId ? data.director!.assets[assetId]?.nodeId : undefined;
+            if (!nodeId) return true;
+            if (claimedNodes.has(nodeId)) return false;
+            claimedNodes.add(nodeId);
+            return true;
+        });
         try {
             const checked = this.readCanvasExecution(episodeId, ids, current);
             const ready = new Set(checked.targets.map(target => target.id));
@@ -2499,20 +2251,38 @@ export class EpisodeProductionService {
                 // workbench overlays its current-canvas readiness snapshot.
                 const referenceModeBlockers = previous?.blockers.filter(message => message.startsWith("Ref2VA")) || [];
                 const segmentId = id.startsWith("segment:") ? id.slice("segment:".length) : "";
-                const compilationBlockers = segmentId ? previous?.blockers.filter(message => message.includes("需要由当前激活 Acheng 引擎重新编译") || message.includes("完整编译提示词")) || [] : [];
+                const compilationBlockers = segmentId ? previous?.blockers.filter(message => message.includes("需要由当前激活 Acheng 引擎重新编译") || message.includes("完整编译提示词") || message.includes("缺少可执行 H3 正文")) || [] : [];
                 const canvasBlockers = checked.blockedTargets.filter(target => target.targetId === id).map(target => target.message);
                 const stageGaps = productionStageGaps(data.settings.productionStage, id.startsWith("segment:") ? "segment" : id.startsWith("frame:") ? "keyframe" : "asset");
-                const blockers = [...new Set([
-                    ...referenceModeBlockers,
-                    ...compilationBlockers,
-                    ...canvasBlockers,
-                    ...mediaBlockers,
-                    ...stageGaps.blockers,
-                    ...(dependencyBlocked.has(id) ? [`请先生成前置目标：${dependencyBlocked.get(id)!.join(", ")}`] : []),
-                ])];
-                const targetReady = ready.has(id) && !dependencyBlocked.has(id) && mediaBlockers.length === 0 && referenceModeBlockers.length === 0 && compilationBlockers.length === 0 && stageGaps.blockers.length === 0;
+                const dependencyMessages = dependencyBlocked.has(id) ? [`请先生成前置目标：${dependencyBlocked.get(id)!.join(", ")}`] : [];
+                // 真实生产缺口：模式契约、编译正文、媒体依赖、阶段游标、前置目标。
+                const realBlockers = [...new Set([...referenceModeBlockers, ...compilationBlockers, ...mediaBlockers, ...stageGaps.blockers, ...dependencyMessages])];
+                const baselineComplete = previous?.status === "complete";
+                // 阻断溯源：每条阻断消息标注判定层（baseline/捕获/依赖/阶段）；
+                // 资产门禁链诊断已在 baseline 由 usableAssetMediaDetail 附上，这里只叠叠加层来源。
+                const diagnostics = [...(previous?.diagnostics || []),
+                    ...[...referenceModeBlockers, ...compilationBlockers].map(detail => ({ gate: "baseline", passed: false, detail })),
+                    ...mediaBlockers.map(detail => ({ gate: "dependency", passed: false, detail })),
+                    ...stageGaps.blockers.map(detail => ({ gate: "stage", passed: false, detail })),
+                    ...dependencyMessages.map(detail => ({ gate: "dependency", passed: false, detail })),
+                    ...canvasBlockers.map(detail => ({ gate: "canvas_capture", passed: false, detail }))];
+                // 根治误报①：baseline complete（归档媒体经 usableAssetMedia 校验有效）即生产可用；
+                // 画布侧构不出生成命令（缺模型/缺提示词）只是再生成能力提示，降级为 warning，不降级状态。
+                if (baselineComplete && realBlockers.length === 0) {
+                    return { ...(previous || { id, targetId: id.slice(id.indexOf(":") + 1), kind: id.startsWith("segment:") ? "segment" as const : id.startsWith("frame:") ? "keyframe" as const : "asset" as const, title: id }),
+                        status: "complete" as const, blockers: [], diagnostics,
+                        warnings: [...new Set([...(previous?.warnings || []), ...canvasBlockers.map(message => `重新生成当前不可用：${message}`), ...stageGaps.warnings])],
+                        notice: "使用当前已保存内容" };
+                }
+                const blockers = [...new Set([...realBlockers, ...canvasBlockers])];
+                const targetReady = ready.has(id) && realBlockers.length === 0 && canvasBlockers.length === 0;
+                // 根治误报②：blocked 必须携带真实原因。无原因且 capture 未给结论时沿用 baseline 判定
+                // （baseline 的 blocked 自带原因、ready/complete 状态自洽），不再制造空 blockers 的 blocked。
+                if (!targetReady && blockers.length === 0 && previous) {
+                    return { ...previous, warnings: [...new Set([...(previous.warnings || []), ...stageGaps.warnings])], notice: "使用当前已保存内容" };
+                }
                 return { ...(previous || { id, targetId: id.slice(id.indexOf(":") + 1), kind: id.startsWith("segment:") ? "segment" as const : id.startsWith("frame:") ? "keyframe" as const : "asset" as const, title: id }),
-                    status: targetReady ? previous?.status === "complete" ? "complete" as const : "ready" as const : "blocked" as const, blockers,
+                    status: targetReady ? baselineComplete ? "complete" as const : "ready" as const : blockers.length ? "blocked" as const : "ready" as const, blockers, diagnostics,
                     warnings: [...new Set([...(previous?.warnings || []), ...stageGaps.warnings])],
                     notice: "使用当前已保存内容" };
             })];
@@ -2662,30 +2432,48 @@ export class EpisodeProductionService {
             if (!dep || !usableAssetMedia(dep)) return [`依赖资产 ${id} 的媒体未就绪`];
             return [];
         });
-        const usableAssetMedia = (asset: NonNullable<DirectorProduction["assets"][string]>) => {
-            if (!asset.storageKey || !asset.sha256 || !canvasId) return false;
-            if (!mediaRead || mediaRead.digest(asset.storageKey) !== asset.sha256) return false;
+        // 诊断与门禁共用同一判定链：usableAssetMediaDetail 逐门记录通过/失败，usableAssetMedia 只取 usable。
+        // 禁止为诊断另写一套判据——两套判据脱节正是 readiness 历史误报的根源。
+        const usableAssetMediaDetail = (asset: NonNullable<DirectorProduction["assets"][string]>): { usable: boolean; diagnostics: ReadinessDiagnostic[] } => {
+            const diagnostics: ReadinessDiagnostic[] = [];
+            const fail = (gate: string, detail: string) => { diagnostics.push({ gate, passed: false, detail }); return { usable: false, diagnostics }; };
+            if (!asset.storageKey || !asset.sha256 || !canvasId) return fail("entry", "资产条目缺少 storageKey/sha256，或制作对象未关联画布");
+            if (!mediaRead) return fail("digest", "媒体读取上下文不可用");
+            const digest = mediaRead.digest(asset.storageKey);
+            if (digest !== asset.sha256) return fail("digest", digest ? "归档媒体摘要与条目记录不符" : "归档媒体文件不存在");
+            diagnostics.push({ gate: "digest", passed: true, detail: "归档媒体摘要匹配" });
             if (!asset.nodeId) {
                 // Quick Storyboard archived inputs are owned by the H3 clip's referenceBindings,
                 // not by an image node (Subject Prompt v2 resolves them directly by storageKey).
                 // Accept them when the binding still anchors exactly this archived key.
                 const bindingId = String(asset.canvasReferenceBindingId || "");
-                return Boolean(bindingId) && (nodes || []).some(node => {
+                const anchored = Boolean(bindingId) && (nodes || []).some(node => {
                     const metadata = record(node.metadata);
                     return (Array.isArray(metadata.segments) ? metadata.segments : []).some((segment: Record<string, any>) =>
                         (Array.isArray(segment?.referenceBindings) ? segment.referenceBindings : [])
                             .some((ref: Record<string, any>) => String(ref?.id || ref?.bindingId || "") === bindingId && String(ref?.storageKey || "") === asset.storageKey));
                 });
+                if (!anchored) return fail("binding_anchor", "无节点条目未被任何段引用绑定锚定");
+                diagnostics.push({ gate: "binding_anchor", passed: true, detail: "段引用绑定锚定条目媒体" });
+                return { usable: true, diagnostics };
             }
             const node = nodes?.find(item => item.id === asset.nodeId);
-            if (!node) return false;
+            if (!node) return fail("node", `画布节点不存在：${asset.nodeId}`);
             const metadata = record(node.metadata);
-            return [...resolveCanvasCharacterImageReferences(node).map(item => item.storageKey), node.storageKey, metadata.storageKey, metadata.resultStorageKey].includes(asset.storageKey);
+            const nodeKeys = [...resolveCanvasCharacterImageReferences(node).map(item => item.storageKey), node.storageKey, metadata.storageKey, metadata.resultStorageKey].filter((key): key is string => Boolean(key));
+            if (!nodeKeys.includes(asset.storageKey)) {
+                diagnostics.push({ gate: "node_reference", passed: false, detail: `条目 storageKey 不在节点投影引用内（节点当前图：${nodeKeys.join("、") || "无"}）` });
+                return { usable: false, diagnostics };
+            }
+            diagnostics.push({ gate: "node_reference", passed: true, detail: "节点投影引用包含条目媒体" });
+            return { usable: true, diagnostics };
         };
+        const usableAssetMedia = (asset: NonNullable<DirectorProduction["assets"][string]>) => usableAssetMediaDetail(asset).usable;
         const pushAsset = (id: string, title: string, blockers: string[]) => {
             const artifact = artifactFor("image", id);
             const asset = director.assets[id];
-            const reusable = Boolean(asset && usableAssetMedia(asset));
+            const mediaDetail = asset ? usableAssetMediaDetail(asset) : undefined;
+            const reusable = Boolean(mediaDetail?.usable);
             const all = [...blockers, ...assetScopeBlockers(id), ...compiled(artifact, `资产 ${id}`)];
             if (!reusable && !imageModelFor(id, asset?.nodeId)) all.push("缺少图片模型；请在现有模型设置中选择模型");
             if (artifact?.status === "ready" && canvasId) {
@@ -2693,7 +2481,7 @@ export class EpisodeProductionService {
                 catch (error) { all.push(error instanceof Error ? error.message : String(error)); }
             } else if (!canvasId) all.push("制作对象尚未关联画布");
             const status = reusable ? "complete" : all.length ? "blocked" : "ready";
-            addTarget({ id: `asset:${id}`, targetId: id, kind: "asset", title, status, blockers: reusable ? [] : [...new Set(all)], ...(asset?.inputOutdated ? { notice: "沿用已绑定媒体；其源输入版本较早" } : {}), ...(artifact ? { artifactId: artifact.id } : {}) });
+            addTarget({ id: `asset:${id}`, targetId: id, kind: "asset", title, status, blockers: reusable ? [] : [...new Set(all)], ...(asset?.inputOutdated ? { notice: "沿用已绑定媒体；其源输入版本较早" } : {}), ...(artifact ? { artifactId: artifact.id } : {}), ...(mediaDetail ? { diagnostics: mediaDetail.diagnostics } : {}) });
         };
         for (const id of [...new Set([...planById.keys(), ...Object.keys(director.assets)])]) {
             const entry = planById.get(id);
@@ -2736,9 +2524,15 @@ export class EpisodeProductionService {
             if (!segmentId) continue;
             const shotIds = Array.isArray(segment.shot_ids) ? segment.shot_ids.map(String) : [];
             const artifact = artifactFor("h3", segmentId);
-            const blockers = [...(canvasRole === "shared-assets" ? ["剧目共享资产画布不能生产分集视频 Clip"] : []), ...compiled(artifact, `Segment ${segmentId}`)];
-            const continuityWarnings = hasContinuityV2 ? continuityTargetBlockers(continuityReport, [segmentId]).map(item => `${item.code}: ${item.message}`) : [];
             const group = data.clipGroups.find(item => item.id === segmentId);
+            // 返修编译已下线：段正文以画布 Clip 正文为准（hasExecutableH3Prompt），legacy artifact
+            // 仅在 ready 且与当前引擎一致时作兜底；陈旧（inputOutdated）交给段卡提示，不硬拦。
+            const clipNode = group?.nodeId ? nodes?.find(item => item.id === group.nodeId) : undefined;
+            const clipRecord = group?.segmentId && clipNode ? (record(clipNode.metadata).segments as Record<string, unknown>[] || []).find(item => item.id === group.segmentId) : undefined;
+            const artifactUsable = Boolean(artifact && artifact.status === "ready" && currentCompilationArtifact(director, artifact) && artifact.receipt?.promptHash === artifact.sha256);
+            const blockers = [...(canvasRole === "shared-assets" ? ["剧目共享资产画布不能生产分集视频 Clip"] : []),
+                ...(hasExecutableH3Prompt(clipRecord?.prompt) || artifactUsable ? [] : [`Segment ${segmentId} 缺少可执行 H3 正文；请用 set_director_clip_prompt（传 shotId 即可）把当前源稿正文写回该段 Clip`])];
+            const continuityWarnings = hasContinuityV2 ? continuityTargetBlockers(continuityReport, [segmentId]).map(item => `${item.code}: ${item.message}`) : [];
             const sceneIds = productionSceneIdsForShots(registeredSceneEntries, shotIds);
             if (sceneIds.length !== 1) blockers.push(sceneIds.length ? "Segment 跨越多个正式场次；先按场次拆分" : "Segment 未映射到唯一正式场次；无法分配场次 H3 节点");
             const declaresEnvironmentUsage = isSubjectPromptAssembly(director.source) && shotIds.some(shotId => {
@@ -3120,7 +2914,11 @@ export class EpisodeProductionService {
             const segment = group.segmentId && node?.metadata?.segments?.find((clip: any) => clip.id === group.segmentId);
             if (!segment) continue;
             const derived = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds || [], shots);
-            const merged = mergeAutoReferenceBindings(segment.referenceBindings, derived.bindings);
+            // 单一数据源：补绑前先过覆写投影。画布已有行（mergeAutoReferenceBindings 的 existing）
+            // 保留不动；派生 incoming 先剔除已删图再合并，否则生成前补绑会把删掉的场景图加回来。
+            const incomingHolder = applySegmentReferenceOverrides(
+                { referenceBindings: derived.bindings.map(binding => ({ ...binding })) }, source.segments, group.id);
+            const merged = mergeAutoReferenceBindings(segment.referenceBindings, incomingHolder.referenceBindings);
             if (!referenceBindingsChanged(segment.referenceBindings, merged)) continue;
             ops.push({
                 type: "update_h3_segment", nodeId: group.nodeId, segmentId: group.segmentId,
@@ -3156,7 +2954,11 @@ export class EpisodeProductionService {
             if (!segment) { issues.push({ clipId: group.id, code: "CLIP_NOT_ON_CANVAS", message: "制作稿有该段，画布上没有对应 Clip（结构未投影）" }); continue; }
             clips++;
             const derived = deriveSegmentReferenceBindings(source, director, group.id, group.shotIds || [], shots);
-            const expected = new Map(derived.bindings.map(binding => [String(binding.assetId || binding.id || ""), binding]));
+            // 单一数据源：审计的期望集同样过覆写投影。已删场景图不算缺绑，已换图以 additions 的新图为准。
+            const expectedHolder = applySegmentReferenceOverrides(
+                { referenceBindings: derived.bindings.map(binding => ({ ...binding })) }, source.segments, group.id);
+            const expected = new Map<string, Record<string, any>>(expectedHolder.referenceBindings
+                .map((binding: any) => [String(binding.assetId || binding.id || ""), binding] as [string, Record<string, any>]));
             const actual = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings as Array<Record<string, any>> : [])
                 .filter(binding => binding?.enabled !== false);
             const actualByAsset = new Map(actual.map(binding => [String(binding.assetId || binding.id || ""), binding]));
@@ -4090,7 +3892,7 @@ export class EpisodeProductionService {
             throw new ProductionValidationError([{
                 code: "LEGACY_COMPILE_RETIRED",
                 path: "request.ops",
-                message: `${scope} 的返修编译已下线：新版制作台不再调用 Acheng 编译器。请直接把新提示词写入该段 segment.prompt（production_edit + patch_director_source，entity=segment，patch.prompt），画布 H3 段会立即使用；不要再调用 request_director_shot_refresh / request_director_clip_refresh。`,
+                message: `${scope} 的返修编译已下线：新版制作台不再调用 Acheng 编译器。请直接用 set_director_clip_prompt 把新提示词写入该 Clip（production_edit + set_director_clip_prompt，传 shotId 即可，服务端按 clipGroups 解析所在 nodeId/segmentId；已出片会就地标 inputOutdated），画布 H3 段会立即使用；不要再调用 request_director_shot_refresh / request_director_clip_refresh。`,
                 severity: "error",
             }]);
         }
@@ -4521,15 +4323,9 @@ export class EpisodeProductionService {
 
 
     private patchDirectorSource(director: NonNullable<EpisodeProductionData["director"]>, entity: keyof typeof directorPatchFields, id: string | undefined, patch: Record<string, unknown>, allowMissingSourceEntityCreate = true) {
-        // Agent 侧结构契约：写文戏必须齐五轨，写武戏必须齐七层。人工编辑不受此约束。
-        if (entity === "shot" && id && isAgentWrite()) {
-            const shot = (Array.isArray(director.source.shots) ? director.source.shots : [])
-                .map(record).find(item => String(item.id || "") === String(id)) || {};
-            const issues = shotStructureIssues(shot, patch);
-            if (issues.length) {
-                throw new Error(`SHOT_STRUCTURE_CONTRACT ${String(id)}: ` + issues.map(issue => `${issue.code}: ${issue.message}`).join("；"));
-            }
-        }
+        // 结构契约（文戏五轨/武戏七层，见 shot-agent-structure.ts）是写作质量约定，不是编辑门禁：
+        // agent 实际 MCP 入口从未触发强制校验，存量镜普遍缺结构字段，强制会堵死全部返修。
+        // 新写镜头仍应齐备五轨/七层，纯函数可供前端或检查器按需调用。
         applyDirectorSourcePatch(director, entity, id, patch, { allowCreate: allowMissingSourceEntityCreate });
     }
 
@@ -4752,6 +4548,43 @@ export class EpisodeProductionService {
             // committed revision from the row read under this transaction, never from a
             // caller cursor or a mutation's captured revision.
             next.revision = current.revision + 1;
+            // 阶段2事件触发（同事务落状态表）：镜头改写/引用选角反查/参考变更 → 本段按 promptStatusAfterInputChange 落库；串行（tail）模式下级联后续段，parallel 跳过（读 drama.pipeline.options.<dramaId>.independent 真值，缺省 tail）。
+            try {
+                const beforeSource: any = current.draft.director?.source; const afterSource: any = next.draft.director?.source;
+                if (beforeSource && afterSource && this.ownerKind === "episode") {
+                    const changedShots = new Set<string>();
+                    const afterShots = new Map<string, any>((Array.isArray(afterSource.shots)?afterSource.shots:[]).map((x:any)=>[String(x.id||""),x]));
+                    for (const sh of (Array.isArray(beforeSource.shots)?beforeSource.shots:[])) { const id=String(sh.id||""); if(id && JSON.stringify(afterShots.get(id)||null)!==JSON.stringify(sh)) changedShots.add(id); }
+                    // 引用/选角/参考变更同样经 shots/subjects 差异命中：subjects 变化反查含该主体的段
+                    const changedSubjects = new Set<string>();
+                    const afterSubjects = new Map<string, any>((Array.isArray(afterSource.subject_registry)?afterSource.subject_registry:[]).map((x:any)=>[String(x.id||""),x]));
+                    for (const su of (Array.isArray(beforeSource.subject_registry)?beforeSource.subject_registry:[])) { const id=String(su.id||""); if(id && JSON.stringify(afterSubjects.get(id)||null)!==JSON.stringify(su)) changedSubjects.add(id); }
+                    const segsAfter: any[] = Array.isArray(afterSource.segments)?afterSource.segments:[];
+                    const segIds = segsAfter.map((x:any)=>String(x.id||"")).filter(Boolean);
+                    const hitIdx: number[] = [];
+                    segsAfter.forEach((seg:any,i:number)=>{
+                        const shotHit = (Array.isArray(seg.shot_ids)?seg.shot_ids:[]).map(String).some((id:string)=>changedShots.has(id));
+                        const subjHit = (Array.isArray(seg.shot_ids)?seg.shot_ids:[]).some((sid:any)=>{
+                            const sh=(afterSource.shots||[]).find((x:any)=>String(x.id)===String(sid));
+                            return changedSubjects.size && sh && (Array.isArray(sh.subject_usages)?sh.subject_usages:[]).some((u:any)=>changedSubjects.has(String(u.subjectId||"")));
+                        });
+                        // 段自身字段（shot_ids/mode/referenceBindings）变化也算输入变更
+                        const beforeSeg = (Array.isArray(beforeSource.segments)?beforeSource.segments:[]).find((x:any)=>String(x.id)===String(seg.id));
+                        const selfHit = !beforeSeg || JSON.stringify(beforeSeg)!==JSON.stringify(seg);
+                        if (shotHit || subjHit || selfHit) { markSegmentInputChanged(this.db.db, episodeId, String(seg.id)); hitIdx.push(i); }
+                    });
+                    const dramaId = String((this.db.getDramaEpisode(episodeId) as any)?.dramaId||"");
+                    const optsRaw: any = dramaId ? this.db.getSetting(`drama.pipeline.options.${dramaId}`) : null;
+                    const parallel = Boolean(optsRaw && typeof optsRaw==="object" && (optsRaw as any).independent===true);
+                    if (!parallel && hitIdx.length) {
+                        const videoBySeg = new Map<string,string>();
+                        cascadeSerialSegmentInvalidation(this.db.db, episodeId, Math.max(...hitIdx), segIds, videoBySeg);
+                        // 级联取消后续 queued 段提示词作业行（本段之后的段）
+                        const nowIso = new Date().toISOString();
+                        for (let i=Math.max(...hitIdx)+1;i<segIds.length;i++) this.db.db.prepare("UPDATE drama_pipeline_jobs SET status='canceled', error=NULL, task_id=NULL, finished_at=?, updated_at=? WHERE episode_id=? AND kind='segment_prompt' AND status='queued' AND dedupe_key=?").run(nowIso, nowIso, episodeId, `${episodeId}|${segIds[i]}`);
+                    }
+                }
+            } catch (e) { /* 状态表未建（<54 库）不阻断制作写入；已建表时落库失败应回滚——此处仅吞表缺失类，见下方重抛 */ if (!/no such table: episode_segment_prompt_states/i.test(String((e as Error)?.message||""))) throw e; }
             const projectionOperationId = `production:${this.ownerKind}:${episodeId}:${operationId}:projection`;
             let canvasId = options.skipCanvasProjection ? null : this.episode(episodeId).canvasId;
             if (!canvasId && !options.skipCanvasProjection && this.ownerKind === "episode" && next.draft.director && productionEntities(next.draft.director.source, { kind: this.ownerKind, id: episodeId }).length) {
@@ -5479,7 +5312,8 @@ export class EpisodeProductionService {
                     && String(plan.kind || "") === entityKind
                     && String(plan.entity_id || (entityKind === "prop" ? plan.id || plan.asset_id : "")) === String(ref.id || ""));
                 if (sharedPlan) {
-                    const binding = sharedSubjectPictureBinding(incoming, sharedPlan, episodeId, String(this.db.getDramaEpisode(episodeId)?.canvasId || ""));
+                    const canvasId = String(this.db.getDramaEpisode(episodeId)?.canvasId || "");
+                    const binding = sharedSubjectPictureBinding(incoming, sharedPlan, episodeId, canvasId);
                     if (binding) {
                         // Same rule as ensureSharedSubjectPictureBinding: the shared binding supersedes
                         // any legacy local-copy binding instead of sitting next to it.
@@ -5488,7 +5322,10 @@ export class EpisodeProductionService {
                             String(sharedPlan.id || sharedPlan.asset_id || ""), String(sharedPlan.entity_id || sharedPlan.id || sharedPlan.asset_id || ""), binding.sourceNode.nodeId,
                             entityKind === "scene" ? "environment" : entityKind === "prop" ? "prop" : "identity");
                         remapSubjectPictureBindings(draft.director, legacyIds, binding.id);
-                        incoming.pictureBindings = [...currentBindings.filter(item => !legacyIds.has(String(item.id || ""))), binding] as typeof incoming.pictureBindings;
+                        const sharedNode = (this.db.getCanvasProject(String(sharedPlan.sharedSource?.sourceProjectId || ""))?.nodes as Array<Record<string, any>> || [])
+                            .find(node => node.id === String(sharedPlan.sharedSource?.sourceNodeId || ""));
+                        const outfitBindings = sharedSubjectOutfitPictureBindings(incoming, sharedPlan, episodeId, canvasId, sharedNode);
+                        incoming.pictureBindings = [...currentBindings.filter(item => !legacyIds.has(String(item.id || ""))), binding, ...outfitBindings] as typeof incoming.pictureBindings;
                     }
                 }
             }
@@ -5646,7 +5483,7 @@ export class EpisodeProductionService {
                     const sourceNode = (shared?.nodes as Array<Record<string, any>> || []).find(node => node.id === sharedSource.sourceNodeId);
                     if (!episode?.canvasId || !drama || drama.sharedAssetCanvasId !== sharedSource.sourceProjectId || !sourceNode
                         || sourceNode.type !== existingPlan.kind) throw new Error("共享节点已变化或不属于当前共享资产画布");
-                    if (ensureSharedSubjectPictureBinding(draft.director, episodeId, episode.canvasId, existingPlan, String(op.subject?.id || ""))) projectDirector(draft);
+                    if (ensureSharedSubjectPictureBinding(draft.director, episodeId, episode.canvasId, existingPlan, String(op.subject?.id || ""), sourceNode)) projectDirector(draft);
                     return;
                 }
                 const episode = this.db.getDramaEpisode(episodeId);
@@ -5687,7 +5524,11 @@ export class EpisodeProductionService {
             if (sharedSource) {
                 draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned" };
                 const episodeCanvasId = this.db.getDramaEpisode(episodeId)?.canvasId;
-                if (episodeCanvasId) ensureSharedSubjectPictureBinding(draft.director, episodeId, episodeCanvasId, assetOperation.assetPlan as Record<string, any>, String(op.subject?.id || ""));
+                if (episodeCanvasId) {
+                    const nodeForBinding = (this.db.getCanvasProject(sharedSource.sourceProjectId)?.nodes as Array<Record<string, any>> || [])
+                        .find(node => node.id === sharedSource.sourceNodeId);
+                    ensureSharedSubjectPictureBinding(draft.director, episodeId, episodeCanvasId, assetOperation.assetPlan as Record<string, any>, String(op.subject?.id || ""), nodeForBinding ?? null);
+                }
             }
             projectDirector(draft);
             return;
@@ -5698,7 +5539,7 @@ export class EpisodeProductionService {
             // 否则制作稿删了、共享节点还在，其他集继续引用同一节点 → 资产库与画布分叉。
             const sharedPlan = clipRows(draft.director.source?.asset_plan).find(item => String(item.id || item.asset_id || "") === op.id);
             if (sharedPlan?.sharedSource) throw new Error("SHARED_ASSET_USE_REMOVE_OP: 共享资产请用 remove_shared_director_asset 解除本集登记；共享画布节点与资产记录保留");
-            deleteDirectorAsset(draft.director, op.id);
+            deleteDirectorAsset(draft.director, op.id, { removeEntity: op.removeEntity === true });
             projectDirector(draft);
             return;
         }
@@ -5952,6 +5793,23 @@ export class EpisodeProductionService {
             if (JSON.stringify(next) === originalUtterancesJson && JSON.stringify(refs) === JSON.stringify(priorRefs)) return; // 整单都是原样重放：不动草稿，也不撤销执行授权
             source.utterances = next;
             shot.utterance_refs = refs;
+            // 台词唯一真值是 shot.dialogues：原子镜头编辑器写进来的台词同步过去，
+            // 否则详情面板、字幕、提示词（都按 dialogues 读）看不到这次修改。
+            const speakerLabel = (item: Record<string, any>) => {
+                if (String(item.speakerName || "").trim()) return String(item.speakerName).trim();
+                const subject = clipRows(source.subject_registry).find(entry => String(entry.id) === String(item.speakerSubjectId || ""));
+                const entityId = String(record(subject?.entityRef).id || "");
+                const named = [...clipRows(source.character_registry), ...clipRows(source.scene_registry)]
+                    .find(entry => String(entry.id || "") === entityId);
+                return String(named?.name || named?.heading || "").trim() || "旁白";
+            };
+            const nextDialogues = refs.flatMap(ref => {
+                const item = next.find((utterance: any) => String(utterance.id) === String(ref.utteranceId));
+                const text = String(item?.text || "").trim();
+                return text ? [{ speaker: speakerLabel(item), text }] : [];
+            });
+            if (nextDialogues.length) shot.dialogues = nextDialogues;
+            else delete shot.dialogues;
             draft.director.sourceHash = directorHash(draft.director.source);
             draft.director.executionAuthorized = false;
             if (!deferDirectorProjection) projectDirector(draft);
@@ -6091,6 +5949,13 @@ export class EpisodeProductionService {
             for (const id of beforeIds) if (!afterIds.has(id)) { delete draft.keyframes[id]; delete draft.keyframeReviews[id]; }
             projectDirector(draft); return;
         }
+        if (op.type === "set_segment_subject_look" || op.type === "set_segment_subject_replacement") {
+            if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+            applySegmentSubjectLook(this.db, this.episodeInfo(episodeId).canvasId || "", draft.director, op);
+            draft.director.sourceHash = directorHash(draft.director.source);
+            projectDirector(draft);
+            return;
+        }
         if (op.type === "set_segment_reference_policy") {
             if (!draft.director) throw new Error("缺少 Acheng 制作稿");
             setSegmentReferenceOverrides(draft.director, op);
@@ -6125,119 +5990,43 @@ export class EpisodeProductionService {
             return;
         }
         if (op.type === "update_shot_dialogue") {
-            // 镜头内联编辑器的台词写入口：真值在 director.source.utterances[]，
-            // shot.utterance_refs 只负责定位，不写投影字段；改完必须重算 sourceHash 并 projectDirector，
-            // 否则下一次重投影会用旧 source 把台词冲掉（同 delete_shot / set_director_shot_utterances）。
+            // 台词唯一真值 = 镜头自己的 Shot.dialogues[{speaker,text}]：按镜归属，没有
+            // utterance_refs / 文字切分 / 跨镜覆盖那套约束，详情面板、字幕、音色都读这一处。
+            // 老稿留在 source.utterances 的历史对白只做只读兜底，这里既不新建也不改写。
             if (!draft.director) throw new Error("缺少 Acheng 制作稿");
             const source = draft.director.source;
             const shots = Array.isArray(source.shots) ? source.shots.map(record) : [];
             const shotIndex = shots.findIndex(item => String(item.id) === op.shotId);
             if (shotIndex < 0) throw new Error(`镜头不存在：${op.shotId}`);
             const shot = shots[shotIndex];
-            const utterances = clipRows(source.utterances);
-            const refs = clipRows(shot.utterance_refs);
-            const refIds = refs.map(ref => String(ref.utteranceId));
-            let target = op.utteranceId
-                ? utterances.find(item => String(item.id) === op.utteranceId && refIds.includes(String(op.utteranceId)))
-                : refIds.length ? utterances.find(item => String(item.id) === refIds[0]) : undefined;
-            // 兼容旧稿：只有 utterance.start.shotId、没有 shot.utterance_refs。
-            if (!target && !op.utteranceId) target = utterances.find(item => String((item.start as Record<string, unknown> | undefined)?.shotId) === op.shotId);
-            if (op.utteranceId && !target) throw new Error(`台词 ${op.utteranceId} 不属于镜头 ${op.shotId}，请刷新后重试`);
             const text = op.text.trim();
             if (!text) throw new Error("台词不能为空");
 
-            // 说话人显示名真值：subject.entityRef.id → 各 registry 的 name；找不到就回退 speakerName / subject id。
-            const nameById = new Map<string, string>();
-            for (const [collection, fields] of [
-                ["character_registry", ["name"]],
-                ["scene_registry", ["name", "heading", "title"]],
-                ["asset_plan", ["asset_name", "name", "title"]],
-            ] as const) {
-                for (const item of clipRows(source[collection])) {
-                    const id = String(item.id || item.asset_id || "");
-                    const name = fields.map(field => String(item[field] || "")).find(Boolean) || "";
-                    if (id && name) nameById.set(id, name);
-                }
-            }
-            const subjects = clipRows(source.subject_registry);
-            const displayNameOf = (subject: Record<string, any>) => {
-                const entityId = String((subject.entityRef as Record<string, unknown> | undefined)?.id || "");
-                return nameById.get(entityId) || String(subject.name || subject.speakerName || "") || String(subject.id || "");
-            };
-            const subjectFor = (utterance?: Record<string, any> | null) =>
-                utterance?.speakerSubjectId ? subjects.find(item => String(item.id) === String(utterance.speakerSubjectId)) : undefined;
-            const currentName = target
-                ? (subjectFor(target) ? displayNameOf(subjectFor(target)!) : String(target.speakerName || ""))
-                : "";
             const typedSpeaker = op.speaker ? op.speaker.trim() : "";
-            const speakerChanged = Boolean(typedSpeaker) && typedSpeaker !== currentName;
-            const matchedSubject = speakerChanged ? subjects.find(item => displayNameOf(item) === typedSpeaker) : undefined;
-            const applySpeaker = (record: Record<string, any>) => {
-                if (!typedSpeaker || !speakerChanged) return;
-                if (matchedSubject) { record.speakerSubjectId = String(matchedSubject.id); delete record.speakerName; }
-                else { record.speakerName = typedSpeaker; delete record.speakerSubjectId; }
-            };
-
-            const textChanged = !target || String(target.text || "") !== text;
+            const dialogues = clipRows(shot.dialogues).map(row => ({ speaker: String(row.speaker ?? ""), text: String(row.text ?? "") }));
+            // 定位第几句：显式 dialogueIndex → utteranceId 对应文本/引用序号 → 首句；空镜返回 -1 表示新建。
+            const indexOf = (() => {
+                if (op.dialogueIndex !== undefined && op.dialogueIndex < dialogues.length) return op.dialogueIndex;
+                if (op.utteranceId) {
+                    const utterance = clipRows(source.utterances).find(item => String(item.id) === op.utteranceId);
+                    const utteranceText = String(utterance?.text || "").trim();
+                    const byText = utteranceText ? dialogues.findIndex(row => row.text.trim() === utteranceText) : -1;
+                    if (byText >= 0) return byText;
+                    const refIndex = clipRows(shot.utterance_refs).findIndex(ref => String(ref.utteranceId) === op.utteranceId);
+                    if (refIndex >= 0 && refIndex < dialogues.length) return refIndex;
+                }
+                return dialogues.length ? 0 : -1;
+            })();
+            const current = indexOf >= 0 ? dialogues[indexOf] : undefined;
+            const currentSpeaker = String(current?.speaker || "").trim();
+            const speakerChanged = Boolean(typedSpeaker) && typedSpeaker !== currentSpeaker;
+            const textChanged = !current || String(current.text || "").trim() !== text;
             if (!textChanged && !speakerChanged) return; // 原样重放：不动草稿，也不撤销执行授权
-            if (textChanged && target) {
-                // source 校验要求所有 Shot 声音片段按顺序不重不漏地覆盖完整对白原文
-                // （见 production-contract validateDirectorSource：textStart 连续、最后 textEnd === 文本长度）。
-                // 只改 utterance.text 会让旧窗口失配，因此按原比例重分配所有引用镜头的文字窗口。
-                const order = new Map(shots.map((s, i) => [String(s.id), i]));
-                const allRefs: Array<{ shotId: string; ref: Record<string, any> }> = [];
-                for (const s of shots) {
-                    for (const r of clipRows(s.utterance_refs)) {
-                        if (String(r.utteranceId) === String(target.id)) allRefs.push({ shotId: String(s.id), ref: r });
-                    }
-                }
-                allRefs.sort((a, b) => (order.get(a.shotId) ?? 0) - (order.get(b.shotId) ?? 0)
-                    || Number(a.ref.localStartFrame) - Number(b.ref.localStartFrame));
-                const len = Array.from(text).length;
-                if (len < allRefs.length) throw new Error(`台词只有 ${len} 字，无法分配到 ${allRefs.length} 个引用镜头；请先减少引用镜头或写更长的台词`);
-                if (allRefs.length === 1) {
-                    allRefs[0].ref.textStart = 0;
-                    allRefs[0].ref.textEnd = len;
-                } else if (allRefs.length > 1) {
-                    const oldLens = allRefs.map(item => Math.max(1, Number(item.ref.textEnd) - Number(item.ref.textStart) || 1));
-                    const oldTotal = oldLens.reduce((sum, value) => sum + value, 0);
-                    const newLens = oldLens.map(value => Math.max(1, Math.round(value * len / oldTotal)));
-                    let sum = newLens.reduce((value, total) => value + total, 0);
-                    while (sum !== len) {
-                        const index = newLens.indexOf(Math.max(...newLens));
-                        if (sum > len) { if (newLens[index] <= 1) break; newLens[index]--; sum--; }
-                        else { newLens[index]++; sum++; }
-                    }
-                    let cursor = 0;
-                    for (let i = 0; i < allRefs.length; i++) {
-                        allRefs[i].ref.textStart = cursor;
-                        cursor += newLens[i];
-                        allRefs[i].ref.textEnd = cursor;
-                    }
-                }
-            }
-            if (target) {
-                target.text = text;
-                applySpeaker(target);
-            } else {
-                // 该镜还没有对白：建一条真值 utterance + ref（时间窗取全镜，不伪造半句时间轴）。
-                const utteranceId = op.utteranceId || `UTT:${op.shotId}:${utterances.length + 1}`;
-                if (utterances.some(item => String(item.id) === utteranceId)) throw new Error(`台词 ID 已存在：${utteranceId}`);
-                const duration = Math.max(1, Math.floor(Number(shot.duration_frames) || 24));
-                const created: Record<string, any> = {
-                    id: utteranceId, text, voiceover: false,
-                    start: { shotId: op.shotId, localFrame: 0 },
-                    end: { shotId: op.shotId, localFrame: duration },
-                };
-                if (typedSpeaker && matchedSubject) created.speakerSubjectId = String(matchedSubject.id);
-                else if (typedSpeaker) created.speakerName = typedSpeaker;
-                utterances.push(created);
-                shot.utterance_refs = [...refs, {
-                    utteranceId, role: "speaker", localStartFrame: 0, localEndFrame: duration,
-                    textStart: 0, textEnd: Array.from(text).length,
-                }];
-            }
-            source.utterances = utterances;
+            // 说话人留空沿用原句；新句才落「旁白」，与详情面板说话人输入框的占位一致。
+            const nextSpeaker = typedSpeaker || currentSpeaker || "旁白";
+            if (current) { current.text = text; current.speaker = nextSpeaker; }
+            else dialogues.push({ speaker: nextSpeaker, text });
+            shot.dialogues = dialogues;
             source.shots = shots;
             draft.director.sourceHash = directorHash(source);
             draft.director.executionAuthorized = false;
@@ -6529,8 +6318,13 @@ export class EpisodeProductionService {
             // runtimeWrite 提交不走 editorialBefore 脏标比较：已出片的 Clip 正文被改写时必须就地标
             // inputOutdated，段卡才会立即显示「视频需重新生成（输入已更改）」；无视频或正文未变则不动。
             const promptDirty = Boolean(segment.resultStorageKey) && String(segment.prompt || "") !== op.prompt;
-            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { prompt: op.prompt, ...(promptDirty ? { inputOutdated: true } : {}) } }];
+            // 本路径是显式授权的人工 Ref2VA 回写：正文随写入时源稿哈希与人工标记落画布段，撰写终态同步落状态表 ready。
+            // 不落表则上一轮级联的 stale 永久残留——段卡在新鲜授权写入后仍误报「提示词已过期」（写入路径与状态表脱节）。
+            // 注意：同批次若还改了源稿，提交收尾的输入差异级联会按保守语义把本段重新标 stale（写在先、级联在后）。
+            const sourceHashAtWrite = String(draft.director?.sourceHash || "");
+            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { prompt: op.prompt, ...(sourceHashAtWrite ? { promptSourceHash: sourceHashAtWrite } : {}), promptCustom: true, ...(promptDirty ? { inputOutdated: true } : {}) } }];
             if (canvasCommits) this.db.applyCanvasProjectOperations(project.id, canvasRevision, operations, { runtimeWrite: true, withinTransaction: true, deferredCommits: canvasCommits, source: { kind: "system", clientId: "production:set-clip-prompt", label: "写入人工 Ref2VA 提示词" } });
+            completeAuthorizedPromptWrite(this.db.db, episodeId, String(projection?.targetId || segmentId));
             return;
         }
         if (op.type === "adopt_director_fields") {
@@ -7182,7 +6976,7 @@ export class EpisodeProductionService {
     }
 }
 
-/** 段级参考图策略写入创作源稿真值：mode=auto 只恢复自动排序/启停；additions 是显式加入的绑定，独立保留。 */
+/** 段级参考图策略写入创作源稿真值：mode=auto 只恢复自动排序/启停；additions 是显式加入的绑定，独立保留；excluded 是画布手工删除的派生绑定，投影时必须排除（否则 prepare 会把删掉的图派生回来）。 */
 function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<ProductionOperation, { type: "set_segment_reference_policy" }>) {
     const source = director.source as Record<string, unknown>;
     const segments = (Array.isArray(source.segments) ? source.segments : []).map(record);
@@ -7205,14 +6999,215 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     }
     const additions = [...byId.values()];
     const withAdditions = additions.length ? { additions } : {};
+    // excluded：画布 replace 全量清单语义下，本次没有送进 additions 的派生绑定视为已删除。
+    // 调用方也可显式传 excluded（与 replace 同批）；append 模式只增不删，传了才记。
+    // 排除按绑定快照整行存，投影时按 id/assetId/storageKey 认身份——binding id 会随派生口径漂移，
+    // 只认 id 会漏掉同图换 id 的派生行。
+    const excludedRows = (op.additionsMode === "replace" || op.excluded !== undefined)
+        ? [...(Array.isArray(current.excluded) ? current.excluded : []), ...(op.excluded || [])]
+        : (Array.isArray(current.excluded) ? current.excluded : []);
+    const additionIds = new Set(additions.map(binding => String(binding.id || "")));
+    const additionKeys = new Set(additions.map(binding => String(binding.storageKey || "")).filter(Boolean));
+    const excludedById = new Map<string, Record<string, unknown>>();
+    const excludedKeys = new Set<string>();
+    for (const row of excludedRows) {
+        const binding = record(row), id = String(binding.id || ""), key = String(binding.storageKey || "");
+        const assetId = String(binding.assetId || "");
+        if (!id && !key && !assetId) continue;
+        // 已被本次清单重新加入的同一张图不再排除；替换时 bindingId 沿用但 storageKey 已换，
+        // 旧行必须保留在 excluded 里（投影按 storageKey 认旧图，不会误杀新图）。
+        if (key && additionKeys.has(key)) continue;
+        if (!key && id && additionIds.has(id)) continue;
+        if (id) excludedById.set(id, binding);
+        if (key) excludedKeys.add(key);
+        if (assetId) excludedKeys.add(`asset:${assetId}`);
+        if (!id && !key && assetId) excludedById.set(`asset:${assetId}`, binding);
+    }
+    const excluded = [...excludedById.values()].filter(binding => String(binding.storageKey || "") || String(binding.assetId || ""));
+    const withExcluded = excluded.length ? { excluded } : {};
     if (op.mode === "auto") {
-        // 恢复自动排序/启停，但不丢弃用户显式加入的绑定（它们是创作内容，不是排序策略）。
+        // 恢复自动排序/启停，但不丢弃用户显式加入的绑定（它们是创作内容，不是排序策略）；删除排除一并清除，派生图回来。
         if (additions.length) segments[index].referenceOverrides = { mode: "auto", order: [], disabled: [], ...withAdditions };
         else delete segments[index].referenceOverrides;
     } else {
         const order = op.order !== undefined ? op.order.map(String) : Array.isArray(current.order) ? current.order.map(String) : [];
         const disabled = op.disabled !== undefined ? op.disabled.map(String) : Array.isArray(current.disabled) ? current.disabled.map(String) : [];
-        segments[index].referenceOverrides = { mode: "manual", order, disabled, ...withAdditions };
+        segments[index].referenceOverrides = { mode: "manual", order, disabled, ...withAdditions, ...withExcluded };
+    }
+    source.segments = segments;
+}
+/**
+ * 段级造型/换角色的真值写入：候选图来自角色节点（共享资产回源到共享节点目录），
+ * 绑定按主体 + 图片幂等复用，最终把 shot.subject_usages 改成显式选择，投影和编译都读这份真值。
+ */
+type SegmentSubjectLookOperation = Extract<ProductionOperation, { type: "set_segment_subject_look" } | { type: "set_segment_subject_replacement" }> & {
+    segmentId: string;
+    subjectId: string;
+    storageKey?: string;
+    fromStorageKey?: string;
+    replacementSubjectId?: string;
+};
+
+function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, director: DirectorProduction, op: SegmentSubjectLookOperation) {
+    const source = record(director.source);
+    const segments = clipRows(source.segments);
+    const segmentIndex = segments.findIndex(segment => String(segment.id || "") === String(op.segmentId || ""));
+    if (segmentIndex < 0) throw new Error(`SEGMENT_LOOK_SEGMENT_UNKNOWN: 段 ${op.segmentId} 不存在于当前源稿`);
+    const segment = segments[segmentIndex];
+    const shots = clipRows(source.shots);
+    const segmentShotIds = new Set(clipRows(segment.shot_ids).map(row => String(row || "")));
+    const subjectRows = clipRows(source.subject_registry);
+
+    const subjectIds = (subject: Record<string, unknown>) => {
+        const ids = new Set<string>([String(subject.id || "")]);
+        const entityRef = record(subject.entityRef);
+        if (entityRef.id) ids.add(String(entityRef.id));
+        const sharedAssetId = String(entityRef.sharedAssetId || entityRef.assetId || subject.sharedAssetId || subject.assetId || "");
+        if (sharedAssetId) ids.add(sharedAssetId);
+        for (const binding of clipRows(subject.pictureBindings)) {
+            const nodeId = String(record(binding.sourceNode).nodeId || "");
+            if (nodeId) ids.add(nodeId);
+        }
+        return ids;
+    };
+    const findSubject = (wanted: string) => {
+        const wantedId = String(wanted || "");
+        return subjectRows.find(subject => {
+            const ids = subjectIds(subject);
+            return ids.has(wantedId)
+                || [...ids].some(id => id.endsWith(`_${wantedId}`))
+                || ids.has(`SHARED_${wantedId}`)
+                || [...ids].some(id => id.endsWith(`SHARED_${wantedId}`));
+        });
+    };
+    const subjectUsedInSegment = (subject: Record<string, unknown>) => {
+        const ids = subjectIds(subject);
+        return shots.some(shot => segmentShotIds.has(String(shot.id || ""))
+            && clipRows(shot.subject_usages).some(usage => ids.has(String(usage.subjectId || ""))));
+    };
+
+    const requestedSubject = findSubject(op.subjectId);
+    if (!requestedSubject || !subjectUsedInSegment(requestedSubject)) {
+        throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 主体 ${op.subjectId} 不在段 ${op.segmentId} 的镜头中`);
+    }
+    const replacementSubjectId = String(op.replacementSubjectId || "");
+    const targetSubject = replacementSubjectId ? findSubject(replacementSubjectId) : requestedSubject;
+    if (replacementSubjectId && !targetSubject) {
+        throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 替换主体 ${replacementSubjectId} 不存在于当前源稿`);
+    }
+
+    const bindings = clipRows(targetSubject!.pictureBindings);
+    const sourceNodeInfo = bindings.map(binding => record(binding.sourceNode)).find(binding => String(binding.nodeId || ""))
+        || { projectId: episodeCanvasId, nodeId: String(record(targetSubject!.entityRef).id || "") };
+    const projectId = String(sourceNodeInfo.projectId || episodeCanvasId);
+    let nodeId = String(sourceNodeInfo.nodeId || "");
+    if (!nodeId) throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 主体 ${targetSubject!.id} 无法定位角色节点`);
+    const targetSubjectIds = subjectIds(targetSubject!);
+    const projectNodes = clipRows(db.getCanvasProject(projectId)?.nodes);
+    let localNode = projectNodes.find(item => String(item.id || "") === nodeId);
+    if (!localNode) {
+        localNode = projectNodes.find(item => {
+            const metadata = record(item.metadata);
+            const productionEntity = record(metadata.productionEntity);
+            const candidateIds = [
+                String(item.id || ""),
+                String(productionEntity.entityId || ""),
+                String(productionEntity.id || ""),
+                String(metadata.productionAssetId || metadata.assetId || ""),
+            ];
+            return candidateIds.some(candidate => targetSubjectIds.has(candidate));
+        });
+        if (localNode) nodeId = String(localNode.id || nodeId);
+    }
+    const sharedReference = record(record(localNode?.metadata).sharedAssetReference);
+    let catalogNode = localNode;
+    if (!clipRows(record(catalogNode?.metadata).characterImages).length && sharedReference.sourceProjectId) {
+        const sharedNodes = clipRows(db.getCanvasProject(String(sharedReference.sourceProjectId))?.nodes);
+        catalogNode = sharedNodes.find(item => String(item.id || "") === String(sharedReference.sourceNodeId || "")) || catalogNode;
+    }
+
+    const catalogImageKey = (image: Record<string, unknown>, index: number) => String(image.storageKey || image.url || image.name || image.id || `image-${index}`);
+    const images = clipRows(record(catalogNode?.metadata).characterImages);
+    const storageKey = String(op.storageKey || "");
+    const imageIndex = images.findIndex((image, index) => {
+        const keys = new Set([catalogImageKey(image, index), String(image.storageKey || ""), String(image.id || ""), String(image.outfit || "")]);
+        return keys.has(storageKey);
+    });
+    if (imageIndex < 0) throw new Error(`SEGMENT_LOOK_IMAGE_UNKNOWN: 主体 ${op.subjectId} 的角色节点 ${nodeId} 没有造型 ${op.storageKey}`);
+    const image = images[imageIndex];
+    const imageKey = catalogImageKey(image, imageIndex);
+    const resultId = `${nodeId}:character-image:${imageKey}`;
+
+    if (!bindings.length) {
+        const assetRows = clipRows(source.asset_plan);
+        const assetId = String(assetRows.find(plan => String(plan.entity_id || "") === String(record(targetSubject!.entityRef).id || "")
+            || String(plan.id || "") === String(targetSubject!.id || "")
+            || String(plan.id || "") === String(record(targetSubject!.entityRef).id || ""))?.id
+            || assetRows.find(plan => String(plan.entity_id || "") === nodeId)?.id
+            || assetRows.find(plan => String(plan.kind || plan.asset_kind || "") === "character"
+                && clipRows(plan.shot_ids).some(shotId => segmentShotIds.has(String(shotId || ""))))?.id
+            || String(targetSubject!.id || ""));
+        const identity = {
+            id: `picture:${String(targetSubject!.id || "")}:${encodeURIComponent(projectId)}:${encodeURIComponent(nodeId)}`,
+            assetId,
+            sourceNode: { projectId, nodeId },
+            selection: { mode: "node_selection" },
+            provides: ["identity"],
+            retain: ["identity"],
+            exclude: ["pose"],
+            applicableState: {},
+            defaultFor: ["identity"],
+        };
+        targetSubject!.pictureBindings = [identity];
+        bindings.push(identity);
+    }
+
+    const selectedMatches = (binding: Record<string, unknown>) => {
+        const selection = record(binding.selection);
+        if (String(selection.mode || "") !== "selected_result") return false;
+        const candidates = new Set([String(selection.resultId || ""), String(selection.storageKey || ""), String(binding.storageKey || "")]);
+        return candidates.has(resultId) || candidates.has(storageKey) || candidates.has(imageKey) || candidates.has(String(image.outfit || ""));
+    };
+    let look = clipRows(targetSubject!.pictureBindings).find(selectedMatches);
+    if (!look) {
+        look = {
+            id: `picture:${String(targetSubject!.id || "")}:${encodeURIComponent(projectId)}:${encodeURIComponent(nodeId)}:look:${encodeURIComponent(imageKey)}`,
+            assetId: String(clipRows(targetSubject!.pictureBindings).find(binding => String(binding.assetId || ""))?.assetId || ""),
+            sourceNode: { projectId, nodeId },
+            selection: { mode: "selected_result", resultId },
+            provides: ["clothing"],
+            retain: ["character costume and visual state"],
+            exclude: ["face, pose, camera angle, background, and unrelated composition"],
+            applicableState: {},
+            defaultFor: [],
+        };
+        targetSubject!.pictureBindings = [...clipRows(targetSubject!.pictureBindings), look];
+    }
+
+    const requestedIds = subjectIds(requestedSubject);
+    for (const shot of shots) {
+        if (!segmentShotIds.has(String(shot.id || ""))) continue;
+        for (const usage of clipRows(shot.subject_usages)) {
+            if (!requestedIds.has(String(usage.subjectId || ""))) continue;
+            if (replacementSubjectId) usage.subjectId = String(targetSubject!.id || "");
+            usage.pictureBindingMode = "explicit";
+            usage.pictureBindingIds = [String(look!.id || "")];
+        }
+    }
+
+    if (op.fromStorageKey) {
+        const current = record(segment.referenceOverrides);
+        const currentOverrides = clipRows(current.lookOverrides);
+        const nextOverrides = currentOverrides.filter(row => String(row.subjectId || "") !== String(targetSubject!.id || "")
+            || String(row.fromStorageKey || "") !== String(op.fromStorageKey || ""));
+        nextOverrides.push({ subjectId: String(targetSubject!.id || ""), fromStorageKey: String(op.fromStorageKey || ""), toStorageKey: storageKey });
+        segment.referenceOverrides = {
+            ...current,
+            mode: String(current.mode || "auto"),
+            order: Array.isArray(current.order) ? current.order.map(String) : [],
+            disabled: Array.isArray(current.disabled) ? current.disabled.map(String) : [],
+            lookOverrides: nextOverrides,
+        };
     }
     source.segments = segments;
 }

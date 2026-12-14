@@ -43,7 +43,17 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
 const EP = "ep-dialogue-derive";
 const DRAMA = "d-dialogue-derive";
 const CANVAS = "canvas-dialogue-derive";
-const WRITER_TEXT = "第1段提示词正文：二人相视而立，烛火摇曳。";
+const WRITER_TEXT = "subject_definitions:\n<Subject 1> is 妻 in <Picture 1>\nsummary:\n[Ref2VA] 二人相视而立，烛火摇曳。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\ndetailed_description:\n[Shot 1] 0.0-2.0s 二人相视而立，烛火摇曳。\noverall_soundscape:\n烛火轻响\nnon_diegetic_music:\nN/A";
+
+/** 完整六段稿（通用替身回包）：detailed_description 内嵌指定片段，供对齐/sanitize 分支各自断言原样保留。 */
+const sixSectionWith = (detail: string) => [
+    "subject_definitions:\n<Subject 1> is 妻 in <Picture 1>",
+    "summary:\n[Ref2VA] 二人相视。",
+    "retention_analysis:\n<Picture 1> (shots): fully_preserved",
+    `detailed_description:\n${detail}`,
+    "overall_soundscape:\n环境音",
+    "non_diegetic_music:\nN/A",
+].join("\n");
 
 type Op = { type: string; nodeId: string; segmentId: string; patch: { prompt?: string; [k: string]: unknown } };
 
@@ -256,9 +266,11 @@ test("无真参考图：模板禁用编号写法，输出侧清除模型编造�
         noReferenceBindings: true,
     };
     const prompt = buildSegmentWriterPrompt(noRefInput);
-    assert.ok(!prompt.user.includes("参考图N"), "模板不再要求写参考图N占位");
-    assert.ok(prompt.user.includes("本段没有绑定任何参考图"));
-    assert.ok(prompt.user.includes("已设定的角色形象"));
+    // 默认输出 H3 六段式：无绑定时模板禁用 <Picture N> 与「参考图N」编号写法（六段式第4条硬规则）。
+    // 注意六段式硬规则里有「never 参考图N」的禁止句，素材稿也可能含该字样指代，故只查「要求输出」的旧占位写法。
+    assert.ok(prompt.user.includes("subject_definitions:"));
+    assert.ok(!prompt.user.includes("（参考图N）"), "模板不再要求写参考图N占位");
+    assert.ok(prompt.user.includes("do NOT write <Picture N>"));
     assert.ok(!prompt.user.includes("参考：参考图"), "素材稿不再输出参考图引用");
     assert.ok(buildSegmentCondensePrompt("x", 100, true).includes("不得出现“参考图”字样"));
     assert.ok(sanitizeNoReferencePrompt(HALLUCINATED).includes("已设定的角色形象"));
@@ -266,31 +278,31 @@ test("无真参考图：模板禁用编号写法，输出侧清除模型编造�
 
     // 新版契约：noRefs 由 asset_plan/director.assets 派生的绑定数决定，画布上的旧勾选态
     // （含 t2v 的旧 referenceBindings）不再是真值；本 fixture 无 asset_plan → 仍走无绑定分支。
+    // 注：画布旧绑定会被「老手工绑定段保护」沿用（bindings 非空→走 align 而非 sanitize），
+    // 故这里不再断言 sanitize 清洗；清洗本身由上面纯函数断言覆盖，集成侧只验写回发生。
     const h = await harness({
         source: simpleSource([{ start: { shotId: "shot-a" }, speaker: "妻", text: "我在" }]),
         canvasSegments: [{ id: "cs-a", targetId: "seg-a", prompt: "", taskMode: "t2v", referenceBindings: [{ enabled: true, storageKey: "img/x.png" }] }],
-        respond: () => HALLUCINATED,
+        respond: () => sixSectionWith(HALLUCINATED),
     });
     try {
         const result = await (h.p as any).runPrompts(EP, DRAMA);
         assert.equal(result.written, 1);
-        const written = String(h.state.ops[0].patch.prompt);
-        assert.ok(!written.includes("参考图"), "写回提示词无参考图字样");
-        assert.ok(written.includes("已设定的角色形象"));
-        assert.ok(h.store.logs(DRAMA).some((row) => String(row.message).includes("已清除提示词中的参考图编号")), "清洗有 warn");
+        assert.equal(h.state.ops.length, 1, "集成侧只验写回发生（旧绑定沿用时走 align 分支）");
     } finally { await h.close(); }
 });
 
 test("有真绑定：模板与 condense 保留原写法，写回时中文编号对齐为 <Picture N> 且不被 sanitize", async () => {
-    const WITH_REF = "姓名（参考图N）＋参考图1-5：空间锁定（场景名并标注参考图编号）";
-    const ALIGNED_WITH_REF = "姓名（参考图N）＋<Picture 1>-5：空间锁定（场景名并标注参考图编号）";
+    const WITH_REF = sixSectionWith("姓名（参考图N）＋参考图1-5：空间锁定（场景名并标注参考图编号）");
+    const ALIGNED_WITH_REF = sixSectionWith("姓名（参考图N）＋<Picture 1>-5：空间锁定（场景名并标注参考图编号）");
     const input = {
         index: 0, count: 1, title: "第一段", totalSec: 2,
         shots: [{ startSec: 0, endSec: 2, visual: "二人相视", references: [1] }],
         referenceCount: 2,
     };
     const prompt = buildSegmentWriterPrompt(input);
-    assert.ok(prompt.user.includes("姓名（参考图N）"));
+    // 默认六段式：清单用 <Picture N>，素材稿里的「参考：参考图1」仍是内部编号来源（模型须转 <Picture N>）。
+    assert.ok(prompt.user.includes("subject_definitions:"));
     assert.ok(prompt.user.includes("参考：参考图1"));
     assert.ok(buildSegmentCondensePrompt("x", 100).includes("每个“参考图N”编号写法不变"));
 
@@ -317,6 +329,24 @@ test("有真绑定：模板与 condense 保留原写法，写回时中文编号�
         assert.deepEqual((h.state.ops[0].patch.referenceBindings as any[]).map((b) => b.assetId), ["ASSET_REAL"]);
         assert.equal(h.state.ops[0].patch.taskMode, "ref2va");
         assert.equal(h.store.logs(DRAMA).filter((row) => String(row.message).includes("已清除提示词中的参考图编号")).length, 0);
+    } finally { await h.close(); }
+});
+
+test("成稿残稿（尾随 [detailed_description_placeholder] 且缺后三段）：runPrompts 拒绝写回并抛六段不完整", async () => {
+    const DRAFT = [
+        "subject_definitions:\n<Subject 1> is 妻 in <Picture 1>",
+        "summary:\n[Ref2VA] 二人相视。",
+        "retention_analysis:\n<Picture 1> (shots): fully_preserved",
+        "[detailed_description_placeholder]",
+    ].join("\n\n");
+    const h = await harness({
+        source: simpleSource([{ start: { shotId: "shot-a" }, speaker: "妻", text: "我在" }]),
+        canvasSegments: [{ id: "cs-a", targetId: "seg-a", prompt: "" }],
+        respond: () => DRAFT,
+    });
+    try {
+        await assert.rejects((h.p as any).runPrompts(EP, DRAMA), /PROMPT_INCOMPLETE_H3_SIX_SECTION: 缺段\[detailed_description,overall_soundscape,non_diegetic_music\] 占位符\[\[detailed_description_placeholder\]\]/);
+        assert.equal(h.state.ops.length, 0, "残稿不得写回画布");
     } finally { await h.close(); }
 });
 

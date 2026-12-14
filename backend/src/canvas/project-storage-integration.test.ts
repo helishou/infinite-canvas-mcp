@@ -57,6 +57,27 @@ test("index, selection and H3 context use split rows without full-project hydrat
     assert.deepEqual((context!.nodes as any[]).map(node => node.id), ["h3", "source"]);
 });
 
+test("H3 定向读取同时命中画布 Clip ID 与制作段 ID，未命中返回完整时间线供纠错", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    db.createCanvasProject({ id: "alias", nodes: [
+        { id: "h3", type: "minimax-h3:video", title: "H3", metadata: { segments: [
+            { id: "clip-1", prompt: "one", productionClipProjection: { targetId: "EP1-SEG-01" }, referenceBindings: [] },
+            { id: "clip-2", prompt: "two", referenceBindings: [] },
+        ] } },
+    ], connections: [] });
+    const segmentIdsOf = (result: Record<string, unknown> | null) =>
+        ((result!.nodes as any[])[0].metadata.segments as any[]).map(segment => segment.id);
+    // 制作段 ID 命中：只返回对应段。
+    assert.deepEqual(segmentIdsOf(db.getCanvasProjectH3Context("alias", "h3", "EP1-SEG-01")), ["clip-1"]);
+    // 画布 Clip ID 命中：原行为不变。
+    assert.deepEqual(segmentIdsOf(db.getCanvasProjectH3Context("alias", "h3", "clip-2")), ["clip-2"]);
+    // 未命中：返回全量段，让调用方错误回执能列出当前时间线。
+    assert.deepEqual(segmentIdsOf(db.getCanvasProjectH3Context("alias", "h3", "no-such-segment")), ["clip-1", "clip-2"]);
+    // segmentIds 依赖过滤同样兼容制作段 ID。
+    assert.deepEqual(segmentIdsOf(db.getCanvasProjectH3Context("alias", "h3", undefined, { segmentIds: ["EP1-SEG-01", "clip-2"] })), ["clip-1", "clip-2"]);
+});
+
 test("real v52 file upgrades with verified old backup and retains edits across reopening", t => {
     const directory = mkdtempSync(path.join(tmpdir(), "canvas-v51-upgrade-"));
     const file = path.join(directory, "runtime.sqlite");

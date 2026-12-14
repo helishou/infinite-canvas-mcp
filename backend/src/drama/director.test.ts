@@ -1036,3 +1036,39 @@ test("asset deletion removes only the current draft when the asset is in an immu
     assert.ok(after.published?.director?.source.asset_plan?.some(item => item.id === "PROP_PUBLISHED"));
 });
 
+test("readiness keeps complete assets complete, drops node aliases and reports asset gate diagnostics", async t => {
+    const { service, db, dir } = fixture(t);
+    const bytes = "ready-image-bytes";
+    const filePath = join(dir, "ready.png"); writeFileSync(filePath, bytes);
+    const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+    db.upsertMediaFile({ storageKey: "image:ready", filePath, mimeType: "image/png", bytes: bytes.length, width: 8, height: 8, durationMs: 0, createdAt: new Date().toISOString() });
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "add_node", id: "node-ready", nodeType: "character", title: "测试角色", position: { x: 0, y: 0 }, width: 240, height: 320,
+            metadata: { prompt: "身份图生成提示词", characterName: "测试角色", characterImages: [{ storageKey: "image:ready", name: "身份图" }], characterPrimaryIndex: 0 } },
+        { type: "add_node", id: "node-other", nodeType: "character", title: "另一角色", position: { x: 300, y: 0 }, width: 240, height: 320,
+            metadata: { prompt: "另一角色提示词", characterName: "另一角色", characterImages: [{ storageKey: "image:other", name: "别图" }], characterPrimaryIndex: 0 } },
+    ], { runtimeWrite: true });
+    const director = doc(1);
+    director.assets["AST-READY"] = { nodeId: "node-ready", version: "v1", status: "generated", storageKey: "image:ready", sha256 };
+    director.assets["AST-READY:selection:variant"] = { nodeId: "node-ready", version: "v1", status: "generated", storageKey: "image:ready", sha256 };
+    director.assets["AST-DRIFT"] = { nodeId: "node-other", version: "v1", status: "generated", storageKey: "image:ready", sha256 };
+    await service.edit("ep", { operationId: "readiness-alias-seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    const readiness = service.workflowReadiness("ep");
+    const target = readiness.targets.find(item => item.id === "asset:AST-READY");
+    assert.equal(target?.status, "complete", "valid archived media must not be downgraded because the canvas cannot rebuild a regeneration command");
+    assert.deepEqual(target?.blockers, []);
+    assert.ok((target?.warnings || []).some(warning => warning.includes("重新生成当前不可用：请选择图片模型")), "the capture failure stays visible as a regeneration warning");
+    const readyGates = Object.fromEntries((target?.diagnostics || []).map(item => [item.gate, item]));
+    assert.equal(readyGates.digest?.passed, true, "the healthy gate chain is reported per gate");
+    assert.equal(readyGates.node_reference?.passed, true);
+    assert.ok((target?.diagnostics || []).some(item => item.gate === "canvas_capture" && !item.passed), "blocker provenance tags the capture layer");
+    assert.equal(readiness.targets.find(item => item.id === "asset:AST-READY:selection:variant"), undefined, "entries sharing an image node with a canonical target are aliases, not independent readiness targets");
+    const drift = readiness.targets.find(item => item.id === "asset:AST-DRIFT");
+    assert.equal(drift?.status, "blocked");
+    assert.ok((drift?.blockers || []).length > 0, "a drifted entry stays blocked with a real reason");
+    const driftGates = Object.fromEntries((drift?.diagnostics || []).map(item => [item.gate, item]));
+    assert.equal(driftGates.digest?.passed, true, "the archived media itself is intact");
+    assert.equal(driftGates.node_reference?.passed, false, "the entry drift is reported at its own gate");
+    assert.ok(driftGates.node_reference?.detail.includes("image:other"), "the diagnostic names the node's current images");
+    assert.ok(readiness.targets.every(item => item.status !== "blocked" || item.blockers.length > 0), "blocked targets must carry a real reason");
+});

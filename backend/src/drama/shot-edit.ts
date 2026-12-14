@@ -367,6 +367,9 @@ export function editDirectorShot(director: DirectorProduction, operation: Edit) 
         if (!Number.isInteger(cut) || cut < 1 || cut >= duration) reject("SHOT_SPLIT_FRAME", `shots.${shot.id}.duration_frames`, "切点必须位于镜头内部，两侧至少各保留一帧");
         const original = structuredClone(shot), right = structuredClone(shot);
         shot.duration_frames = cut; right.id = newId; right.duration_frames = duration - cut; right.title = `${shot.title || "镜头"} · 后半段`;
+        // 台词真值是镜头自带的 dialogues（没有时间轴，无法判断哪句跨切点）：整段留在前半镜，
+        // 后半镜清空，避免 structuredClone 复制成两份重复台词；需要时在详情面板补后半镜台词。
+        right.dialogues = [];
         shot.subject_usages = sliceUsages(original, 0, cut); right.subject_usages = sliceUsages(original, cut, duration);
         ensureAttendedUsages(source, shot); ensureAttendedUsages(source, right);
         shot.performance = slicePerformance(original.performance, 0, cut); right.performance = slicePerformance(original.performance, cut, duration);
@@ -462,6 +465,7 @@ export function editDirectorShot(director: DirectorProduction, operation: Edit) 
         const audioPatch = operation.firstShotPatch?.audio;
         left.audio = typeof audioPatch === "string" ? { ...mergedAudio, description: audioPatch } : audioPatch !== undefined ? audioPatch : mergedAudio;
         left.utterance_refs = mergeUtteranceRefs(rows(left.utterance_refs), rows(right.utterance_refs), offset);
+        left.dialogues = [...rows(left.dialogues), ...rows(right.dialogues)];
         const legacyCompositionReferences = (shot: Row) => rows(shot.keyframes).filter(frame => frame.anchor === "composition").map(frame => ({
             id: String(frame.id), asset_id: String(frame.assetId || frame.id), asset_version: String(frame.asset_version || `node:${frame.sourceNode?.nodeId || frame.id}`), purpose: "构图参考", sourceNode: frame.sourceNode,
             selection: frame.selection, retain: frame.retain || [], exclude: frame.exclude || [], requiredForSubmission: frame.requiredForSubmission !== false,

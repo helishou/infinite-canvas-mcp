@@ -189,7 +189,9 @@ export function entityNodeOperations(project: Record<string, any>, data: Episode
         const reference = node.metadata?.sharedAssetReference;
         if (reference) {
             if (reference.writeThrough) {
-                metadata.sharedAssetReference = { ...reference };
+                // 正式资产计划选出的共享来源（sharedAssetReference，行177）是当前真值，
+                // 节点上残留的旧声明不能反盖新来源；本地编辑记录仍按原逻辑清理。
+                if (!metadata.sharedAssetReference) metadata.sharedAssetReference = { ...reference };
                 delete metadata.sharedAssetReference.edits;
             } else {
             const edits = { ...reference.edits };

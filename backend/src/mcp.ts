@@ -558,7 +558,6 @@ const BACKEND_OWNED_TOOL_NAMES = new Set<string>([
   "production_compile",
   "production_get_compilation",
   "production_apply_compilation",
-  "production_translate_compiled_prompts",
   "production_diagnose_bindings",
   "production_diagnose_clips",
   "drama_delete_project",
@@ -758,23 +757,10 @@ async function executeDirectCanvasTool(
     const command = recordOf(result.command);
     if (!result.command) return { found: false, status: "not_found" };
     const receipt = recordOf(command.receipt);
-    const translationStatus = receipt.translationStatus;
-    const status = command.status === "rejected"
-      ? typeof translationStatus === "string" && translationStatus.startsWith("rejected_") ? translationStatus : "rejected"
-      : typeof translationStatus === "string" ? translationStatus : String(command.status || "unknown");
-    const translation = command.tool === "production_translate_compiled_prompts";
-    const targetIds = Array.isArray(receipt.targetIds) ? receipt.targetIds.map(String) : [];
+    const status = String(command.status || "unknown");
     return {
       found: true,
       status,
-      ...(translation ? { targetCount: targetIds.length, ...(targetIds.length ? { targetIds } : {}),
-        ...(typeof receipt.translatedCount === "number" ? { translatedCount: receipt.translatedCount } : {}),
-        ...(typeof receipt.cachedCount === "number" ? { cachedCount: receipt.cachedCount } : {}),
-        nextAction: status === "committed" ? { action: "done" }
-          : status === "rejected_stale" ? { action: "recompile" }
-          : command.status === "rejected" ? { action: "review_failure" }
-          : status === "retry_required" ? { action: "retry_same_operation", operationId: String(command.operationId || "") }
-          : { action: "wait", operationId: String(command.operationId || "") } } : {}),
       ...(command.status === "rejected" && typeof recordOf(command.error).code === "string"
         ? { errorCode: recordOf(command.error).code }
         : {}),
@@ -2011,7 +1997,7 @@ function registerBackendCanvasTools(
       return textResult(request.method === "GET" ? result : productionWriteReceipt(result, { tool: name, input: raw }));
     });
   }
-  for (const name of ["production_compile", "production_get_compilation", "production_apply_compilation", "production_translate_compiled_prompts", "production_diagnose_bindings"] as const) {
+  for (const name of ["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"] as const) {
     server.registerTool(name, { description: toolDescriptions[name], inputSchema: toolInputSchemas[name] }, async (rawInput: Record<string, unknown>) => {
       const input = toolInputSchemas[name].parse(rawInput);
       const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production`
@@ -2030,10 +2016,6 @@ function registerBackendCanvasTools(
       if (name === "production_apply_compilation") {
         const apply = toolInputSchemas.production_apply_compilation.parse(rawInput);
         return textResult(await backendApi.post(`${base}/apply-compilation`, { preparedId: apply.preparedId }));
-      }
-      if (name === "production_translate_compiled_prompts") {
-        const translate = toolInputSchemas.production_translate_compiled_prompts.parse(rawInput);
-        return textResult(await backendApi.post(`${base}/translate-compiled-prompts`, { expectedRevision: translate.expectedRevision, operationId: translate.operationId, targetIds: translate.targetIds }));
       }
       if (name === "production_compile") {
         const compile = toolInputSchemas.production_compile.parse(rawInput);

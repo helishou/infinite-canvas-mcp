@@ -12,7 +12,7 @@ import type { BackendEventBus } from "../events.js";
 
 import type { BackendDatabase, SourceChapter, EpisodePlanningState, PlannedEpisode, DramaEpisode } from "../db.js";
 import type { Stores } from "../stores/types.js";
-import { dramaOutlineSteps, proposeDramaOutlineStep, proposeEpisodeScript } from "../drama/outline-proposal.js";
+import { dramaOutlineSteps, proposeDramaOutlineStep, proposeEpisodeScript, assertEpisodeSourceWithinLimit } from "../drama/outline-proposal.js";
 import { proposeTopicFromSource } from "../drama/topic-proposal.js";
 
 const proposalBodySchema = z.object({
@@ -54,9 +54,15 @@ export function registerDramaPlanningRoutes(router: Router, db: BackendDatabase,
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
         const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
         try {
+            // 大纲生成的原文真值只读 source_chapters（整剧合集），不再读 production_plan_json.sourceScript 旧副本；
+            // 老剧目章节表为空时回退旧副本（仅此一次切章落表，之后只读章节表）——见 sourcedChapters 的回退策略。
+            const chapters = db.listSourceChapters(folder.id);
+            const source = chapters.length
+                ? chapters.map((chapter) => chapter.body).filter(Boolean).join("\n\n")
+                : plan.sourceScript;
             const result = await proposeDramaOutlineStep(stores, {
                 step: parsed.data.step,
-                source: plan.sourceScript,
+                source,
                 plan,
                 outline: String(folder.outline || ""),
                 name: String(folder.name || ""),
@@ -78,8 +84,15 @@ const PLAN_BATCH_MAX_CHARS = 30000;
 
 type PlanFolder = { id: string; name?: string | null; productionPlan?: unknown; updatedAt?: string };
 
-/** 首次调用落稳定章节 ID，之后复用同一批 ID 与正文（不再每次从 sourceScript 重算）。 */
+/**
+ * 章节真值只读 source_chapters。老剧目回退策略：章节表为空且旧副本 sourceScript 非空时，
+ * 用旧副本一次性切章落表（syncSourceChapters），之后只读章节表，旧副本留档不再读；
+ * 章节表与旧副本都为空时返回 []，由调用方报「先填原剧本」。
+ */
 function sourcedChapters(db: BackendDatabase, folder: PlanFolder, plan: { sourceScript: string; sourceSplit: { excluded: number[]; maxChars: number }; episodeMode?: string }): SourceChapter[] {
+    const existing = db.listSourceChapters(folder.id);
+    if (existing.length) return existing;
+    if (!plan.sourceScript.trim()) return [];
     return db.syncSourceChapters(folder.id, plan.sourceScript, {
         excluded: plan.sourceSplit?.excluded || [],
         maxChars: Number(plan.sourceSplit?.maxChars) || NOVEL_MAX_CHARS,
@@ -281,7 +294,7 @@ export async function autoPlanAllBatches(
     let folder = db.listCanvasFolders(dramaId)[0];
     if (!folder) return outcome(false, { status: 404, error: "剧目不存在" });
     let plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
-    if (!plan.sourceScript.trim()) return outcome(false, { status: 400, error: "先把「原剧本」填上，再来自动规划分集" });
+    if (!plan.sourceScript.trim() && !db.listSourceChapters(dramaId).length) return outcome(false, { status: 400, error: "先把「原剧本」填上，再来自动规划分集" });
     if (db.getEpisodePlanningState(dramaId)?.planDone) {
         return outcome(true, { message: "全部分集已完成，分集结果已锁定" });
     }
@@ -344,7 +357,7 @@ export function registerDramaEpisodeGroupingRoutes(router: Router, db: BackendDa
         const folder = db.listCanvasFolders(String(req.params.dramaId))[0];
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
         const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
-        if (!plan.sourceScript.trim()) return void res.status(400).json({ ok: false, error: "先把「原剧本」填上，再来预览模型自动分集" });
+        if (!plan.sourceScript.trim() && !db.listSourceChapters(folder.id).length) return void res.status(400).json({ ok: false, error: "先把「原剧本」填上，再来预览模型自动分集" });
         const existingState = db.getEpisodePlanningState(folder.id);
         // 完成后只读已锁定的章节 IR，不再重算原文，避免悄悄改写已锁定的分集依据。
         if (existingState?.planDone) {
@@ -472,6 +485,12 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
                 .filter(Boolean);
             if (chapterTexts.length) episodeSource = chapterTexts.join("\n\n");
         } catch { /* 取不到章节就不注入原文 */ }
+        // 入口单章字数护栏：本集原文合并超 12000 字直接拒绝（不截断，避免台词被吞），与章节写入入口同一阈值。
+        try {
+            assertEpisodeSourceWithinLimit(episodeSource, `第 ${episode.episodeNumber} 集原文`);
+        } catch (limitError) {
+            return void res.status(400).json({ ok: false, error: limitError instanceof Error ? limitError.message : String(limitError) });
+        }
         try {
             // 影策制作设置真生效：把用户指定的钩子/悬念倾向合进 instruction（作为补充要求引导分场），
             // 思考等级随请求透传给 proposeEpisodeScript（不再写死 auto）。
@@ -582,6 +601,39 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
         const current = dramaProductionPlanSchema.parse(folder.productionPlan || {});
         const patch = parsed.data;
         const planning = db.getEpisodePlanningState(folder.id);
+        // sourceScript 停写留档：原文真值只在 source_chapters。若章节表尚为空（老剧目/首次导入尚未切章），
+        // 本次 PATCH 作为一次性导入网关：落进章节表后清掉副本；已有章节时拒绝改副本（改走按章编辑）。
+        if (patch.sourceScript !== undefined) {
+            if (planning?.planDone) {
+                return void res.status(409).json({ ok: false, error: "分集已完成，不能修改分集方式或分集结果" });
+            }
+            if ((planning?.planCursor ?? 0) > 0) {
+                return void res.status(409).json({ ok: false, error: "分集已开始规划，不能修改原剧本（否则稳定章节 ID 会漂移）；请用按章编辑改原文" });
+            }
+            if (db.listSourceChapters(folder.id).length) {
+                return void res.status(409).json({ ok: false, error: "原文已存入章节表（source_chapters），请用按章编辑修改；sourceScript 旧副本只读留档" });
+            }
+            try {
+                const saved = db.upsertCanvasFolder({
+                    ...folder,
+                    productionPlan: dramaProductionPlanSchema.parse({ ...current, sourceScript: "" }),
+                    updatedAt: new Date().toISOString(),
+                    expectedPlanningUpdatedAt: patch.expectedUpdatedAt || folder.updatedAt,
+                });
+                db.syncSourceChapters(folder.id, patch.sourceScript, {
+                    excluded: current.sourceSplit?.excluded || [],
+                    maxChars: Number(current.sourceSplit?.maxChars) || NOVEL_MAX_CHARS,
+                }, current.episodeMode || "chapter");
+                const episodes = db.listDramaEpisodes(String(req.params.dramaId));
+                return void res.json({
+                    ok: true, dramaId: saved.id, updatedAt: String(saved.updatedAt || ""), applied: ["sourceScript"],
+                    source: "source_chapters", chapters: db.listSourceChapters(folder.id).length,
+                    steps: planningSteps(saved, dramaProductionPlanSchema.parse(saved.productionPlan || {}), episodes),
+                });
+            } catch (error) {
+                return void res.status(409).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+            }
+        }
         if (planning?.planDone && (patch.episodeMode !== undefined || patch.modelEpisodeGroups !== undefined || patch.sourceScript !== undefined)) {
             return void res.status(409).json({ ok: false, error: "分集已完成，不能修改分集方式或分集结果" });
         }

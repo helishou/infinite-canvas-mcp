@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BackendDatabase } from "./db.js";
+import { DATABASE_SCHEMA_VERSION } from "./database-upgrade.js";
 
 type TestFn = (name: string, fn: () => void | Promise<void>) => void;
 let test: TestFn;
@@ -28,8 +29,8 @@ function fixture(oldSchema = false) {
             CREATE TABLE episode_productions(episode_id TEXT PRIMARY KEY,revision INTEGER,draft_json TEXT NOT NULL,published_json TEXT,published_version INTEGER DEFAULT 0,updated_at TEXT,archived_at TEXT);
             CREATE TABLE generation_logs(id TEXT PRIMARY KEY,project_id TEXT,status TEXT,platform TEXT,started_at TEXT,created_at TEXT,updated_at TEXT);
             CREATE TABLE source_chapters(id TEXT PRIMARY KEY,drama_id TEXT,chapter_index INTEGER,title TEXT,body TEXT,body_hash TEXT,chars INTEGER,created_at TEXT);
-            CREATE TABLE schema_migrations(version INTEGER,applied_at TEXT);
-            INSERT INTO schema_migrations VALUES(53,'2026-01-01');`);
+            CREATE TABLE schema_migrations(version INTEGER,applied_at TEXT);`);
+        seed.prepare("INSERT INTO schema_migrations VALUES(?,?)").run(DATABASE_SCHEMA_VERSION, '2026-01-01');
         seed.close();
     }
     const db = new BackendDatabase(file);

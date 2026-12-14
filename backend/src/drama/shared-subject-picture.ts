@@ -96,6 +96,46 @@ export function sharedSubjectPictureMedia(source: { sourceProjectId: string; sou
     return result;
 }
 
+function outfitKey(image: Row, index: number): string {
+    return String(image.outfit || image.name || image.id || image.storageKey || `image-${index}`);
+}
+
+/** Expand every outfit on the shared character node into a selectable binding. */
+export function sharedSubjectOutfitPictureBindings(subject: Row, assetPlan: Row, episodeId: string, canvasId: string, sourceNode?: Row | null): SharedSubjectPictureBinding[] {
+    if (String(assetPlan.kind || "") !== "character" || !sourceNode) return [];
+    const images = rows(sourceNode.metadata?.characterImages);
+    if (!images.length) return [];
+    const localNodeId = productionLayoutStableId("production-entity", "episode", episodeId, "character", String(assetPlan.entity_id || assetPlan.id || assetPlan.asset_id || ""));
+    const bindings = rows(subject.pictureBindings);
+    const result: SharedSubjectPictureBinding[] = [];
+    images.forEach((image, index) => {
+        const key = outfitKey(image, index);
+        const bindingId = `picture:${subject.id}:${encodeURIComponent(canvasId)}:${encodeURIComponent(localNodeId)}:outfit:${encodeURIComponent(key)}`;
+        const imageKey = String(image.storageKey || image.url || image.name || `image-${index}`);
+        const resultId = `${localNodeId}:character-image:${imageKey}`;
+        const already = bindings.some(binding => {
+            if (String(binding.id || "") === bindingId) return true;
+            if (!Array.isArray(binding.provides) || !binding.provides.map(String).includes("clothing")) return false;
+            const selection = rows(binding.selection)[0] || binding.selection || {};
+            const candidates = new Set([String(selection.resultId || ""), String(selection.storageKey || ""), String(binding.storageKey || "")]);
+            return candidates.has(resultId) || candidates.has(imageKey) || candidates.has(String(image.storageKey || "")) || candidates.has(key);
+        });
+        if (already) return;
+        result.push({
+            id: bindingId,
+            assetId: String(assetPlan.id || assetPlan.asset_id || ""),
+            sourceNode: { projectId: canvasId, nodeId: localNodeId },
+            selection: { mode: "selected_result", resultId } as any,
+            provides: ["clothing"],
+            retain: ["character costume and visual state"],
+            exclude: ["face, pose, camera angle, background, and unrelated composition"],
+            applicableState: {},
+            defaultFor: [],
+        });
+    });
+    return result;
+}
+
 /** Build a live picture binding to the episode's shared-reference entity node. */
 export function sharedSubjectPictureBinding(subject: Row, assetPlan: Row, episodeId: string, canvasId: string): SharedSubjectPictureBinding | undefined {
     const kind = String(assetPlan.kind || "");

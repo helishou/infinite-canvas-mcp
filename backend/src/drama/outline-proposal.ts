@@ -1,5 +1,7 @@
 import type { Stores } from "../stores/types.js";
 import { requestOpenAiText, resolveTextProvider } from "../canvas/text-dispatcher.js";
+import { CHAPTER_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
+import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
 import type { DramaProductionPlan } from "@basketikun/canvas-agent/drama/production-contract";
 
 /**
@@ -17,6 +19,27 @@ export type DramaOutlineStep = (typeof dramaOutlineSteps)[number];
 type StepSpec = { title: string; goal: string; shape: string; context: (plan: Partial<DramaProductionPlan>, outline: string) => string };
 
 const SOURCE_LIMIT = 12000;
+
+/** 单章原文上限（对齐影策 ScriptSourceChapterRunes=12000）：超限直接拒绝，不截断——截断会吞台词。 */
+export const MAX_EPISODE_SOURCE_CHARS = CHAPTER_SOURCE_CHARS;
+
+export function assertEpisodeSourceWithinLimit(source: string, label = "本集原文") {
+    const chars = String(source || "").length;
+    if (chars > MAX_EPISODE_SOURCE_CHARS) {
+        throw new Error(`${label} ${chars} 字，单章不超过 ${MAX_EPISODE_SOURCE_CHARS} 字，请拆成多集/多章分别改编（超限会被拒绝，不会截断，以免台词被吞）`);
+    }
+}
+
+/**
+ * 产出台词逐句核对：从原文引号内提取应有台词，与产出文本逐句比对（复用 shot-dialogue-backfill 的
+ * quotedSourceLines/missingDialogue，与前端核查、拆镜回填同源）。只回显缺失，不阻断——
+ * 分场大纲按口径不写对白时仍可能整段缺失，但必须让用户看到缺了哪些台词。
+ */
+export function checkDialogueCompleteness(source: string, produced: string): { expected: number; missing: string[] } {
+    const expectedLines = quotedSourceLines(String(source || ""));
+    if (!expectedLines.length) return { expected: 0, missing: [] };
+    return { expected: expectedLines.length, missing: missingDialogue(expectedLines, [String(produced || "")]) };
+}
 
 /** 原剧本过长时保留头尾：开头给设定，结尾给终局，避免把上下文挤爆。 */
 export function trimSource(source: string, limit = SOURCE_LIMIT) {
@@ -102,7 +125,7 @@ export function buildOutlinePrompt(input: { step: DramaOutlineStep; source: stri
     if (context) parts.push(`本步补充：\n${context}`);
     if (input.instruction?.trim()) parts.push(`用户补充要求：${input.instruction.trim()}`);
     const source = trimSource(input.source);
-    parts.push(source ? `原剧本：\n${source}` : "原剧本：尚未提供（按已知信息尽力完成，缺的留给用户补）");
+    parts.push(source ? `原剧本：\n${source}` : "原剧本：尚未提供（按已知信息尽力完成，以已有大纲/选题为准）");
     return parts.join("\n\n");
 }
 
@@ -145,10 +168,11 @@ export async function proposeDramaOutlineStep(
 }
 
 const EPISODE_SYSTEM_PROMPT = [
-    "你是短剧编剧，负责把全剧大纲落成单集的剧本大纲（分场），并给出本集的开场钩子与结尾悬念。",
-    "先输出一段「本集梗概」：用自然语言把这一集的来龙去脉讲清楚（谁、为什么、经过、结果），100-200 字，是一段连贯的话，不是分场、不要列表、不要场次编号。",
+    "你是短剧编剧，负责把本集原文落成单集的剧本大纲（分场），并给出本集的开场钩子与结尾悬念。",
+    "原文优先：本集原文是唯一权威。原文里的每一句台词都必须逐字保留并按原顺序出现，不得改写、润色、缩写、合并或删除，也不得编造原文没有的台词。",
+    "先输出一段「本集梗概」：用自然语言把这一集的来龙去脉讲清楚（谁、为什么、经过、结果），100-200 字，是一段连贯的话，不是分场、不要列表、不要场次编号。梗概只能概括原文已经写出的内容；原文没有的剧情（包括其他章节的情节）不得写进梗概或分场。",
     "再输出场次行：每行一场。不要客套话、不要解释思路、不要 Markdown 标题、不要写对白和镜头。",
-    "人物、地点、事件必须来自已定的全剧大纲、原剧本或本集简介，不得新增设定；信息不足就少写几场，不要编。",
+    "人物、地点、事件必须来自本集原文；本集简介与设定只供参考，与原文冲突时以原文为准；信息不足就少写几场，不要编。",
     "卡点必须紧扣本集剧情：开场钩子是抓人开场的那一瞬，结尾悬念是逼人追下一集的卡点，各一句、20 字内。",
     "全部用中文。",
     "禁止把思考过程写进回复：不要英文草稿、不要自我纠正、不要开场白，只输出最终的中文正文。",
@@ -162,7 +186,8 @@ export function buildEpisodeScriptPrompt(input: {
     episodeNumber: number;
     title: string;
     synopsis: string;
-    outline: string;
+    /** 全剧故事线：已不再注入剧本提示词（只会把别集剧情带进本集），保留入参仅兼容调用方。 */
+    outline?: string;
     worldContext?: string;
     threeActs?: readonly string[];
     ending?: string;
@@ -177,15 +202,19 @@ export function buildEpisodeScriptPrompt(input: {
         "2) 之后每行一场：场N｜内景/外景·地点｜日/夜｜出场人物｜这一场发生什么（一句因果，写清本场钩子）",
         "3) 分场行写完后另起两段，格式严格为「开场钩子：……」和「结尾悬念：……」（各一句、20 字内），不要加序号或项目符号",
     ];
-    if (input.synopsis.trim()) parts.push(`本集简介：${input.synopsis.trim()}`);
-    if (input.outline.trim()) parts.push(`全剧故事线：\n${input.outline.trim()}`);
+    // 旧梗概只作参考，不当权威输入；与原文冲突时以原文为准（影策 ScriptPrompt 同口径）。
+    parts.push(input.synopsis.trim()
+        ? `本集简介（仅供参考，与原文冲突时以原文为准）：${input.synopsis.trim()}`
+        : "本集简介：尚未提供，以原文为准");
     if (input.worldContext?.trim()) parts.push(`时空背景：${input.worldContext.trim()}`);
     if (input.threeActs?.filter(Boolean).length) parts.push(`三幕：${input.threeActs.filter(Boolean).join(" / ")}`);
     if (input.ending?.trim()) parts.push(`结局与卡点：${input.ending.trim()}`);
-    if (input.previousTail?.trim()) parts.push(`上一集最后一场（用于承接）：\n${input.previousTail.trim()}`);
+    if (input.previousTail?.trim()) parts.push(`上一集最后一场（用于承接，不得覆盖本集原文）：\n${input.previousTail.trim()}`);
     if (input.instruction?.trim()) parts.push(`用户补充要求：${input.instruction.trim()}`);
     const source = trimSource(input.source);
-    parts.push(source ? `原剧本：\n${source}` : "原剧本：尚未提供（按上面的已知信息完成）");
+    parts.push(source
+        ? `本集原文（唯一权威，放在最后）：\n${source}`
+        : "本集原文：尚未提供（以本集简介与设定为准，不得编造原文没有的剧情）");
     return parts.join("\n\n");
 }
 
@@ -217,17 +246,21 @@ export function parseEpisodeScriptBeats(text: string): { text: string; hook: str
 
 export async function proposeEpisodeScript(
     stores: Pick<Stores, "settings">,
-    input: { episodeNumber: number; title: string; synopsis: string; outline: string; worldContext?: string; threeActs?: readonly string[]; ending?: string; source: string; previousTail?: string; model?: string; instruction?: string; reasoningEffort?: string; signal?: AbortSignal },
+    input: { episodeNumber: number; title: string; synopsis: string; outline?: string; worldContext?: string; threeActs?: readonly string[]; ending?: string; source: string; previousTail?: string; model?: string; instruction?: string; reasoningEffort?: string; signal?: AbortSignal },
 ) {
     const aiConfig = stores.settings.get("ai.config");
     const model = resolveOutlineModel(aiConfig, input.model);
     if (!model) throw new Error("请先在设置里为「文本模型」选择一个模型，或在剧目规划里指定大纲模型");
-    if (!input.synopsis.trim() && !input.outline.trim() && !trimSource(input.source)) throw new Error("先写好本集简介或全剧大纲，再来生成分场");
+    if (!input.synopsis.trim() && !trimSource(input.source)) throw new Error("先写好本集简介或原文，再来生成分场");
+    // 单章超限直接拒绝：不能静默截断原文，否则台词会被吞掉（与入口护栏同一阈值）。
+    assertEpisodeSourceWithinLimit(input.source, `第 ${input.episodeNumber} 集原文`);
     const provider = resolveTextProvider(aiConfig, model, { systemPrompt: EPISODE_SYSTEM_PROMPT, reasoningEffort: input.reasoningEffort || "auto" });
     const raw = await requestOpenAiText(provider, buildEpisodeScriptPrompt(input), [], input.signal);
     const cleaned = String(raw || "").replace(/^```[a-zA-Z]*\n?/, "").replace(/```$/, "").trim();
     if (!cleaned) throw new Error("模型返回了空内容");
     const beats = parseEpisodeScriptBeats(cleaned);
     if (!beats.text) throw new Error("模型返回了空内容");
-    return { text: beats.text, model, hook: beats.hook, cliffhanger: beats.cliffhanger, synopsis: beats.synopsis };
+    // 产出台词逐句核对（回显缺失，不阻断）：分场文本与梗概拼起来比对原文引号台词。
+    const dialogueCheck = checkDialogueCompleteness(input.source, `${beats.synopsis}\n${beats.text}`);
+    return { text: beats.text, model, hook: beats.hook, cliffhanger: beats.cliffhanger, synopsis: beats.synopsis, dialogueCheck };
 }

@@ -214,6 +214,67 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             } catch {
                 // waitReason 只是诊断信息：读不到（旧库无列/损坏 BLOB）不影响其它真值。
             }
+            // 段提示词撰写任务真值：制作台直写链的 canvas-text 任务按 (projectId, targetId) 归属落库，
+            // 取最近一条的终态/进行态派生段 promptStatus，刷新后失败原因与进行态不再回落 artifact 的 stale/none。
+            try {
+                const draftSegIds: string[] = [];
+                try {
+                    const sourceSegs = service.get(episodeId).draft?.director?.source?.segments;
+                    if (Array.isArray(sourceSegs)) for (const seg of sourceSegs as Array<Record<string, any>>) {
+                        const id = String(seg?.id || "");
+                        if (id) draftSegIds.push(id);
+                    }
+                } catch { /* 制作稿读不到时只用画布段 targetId 集合，撰写真值仍可按画布段派生 */ }
+                const targetIds = [...new Set([
+                    ...Object.keys(clipStates),
+                    ...segments.map((segment: any) => String(segment?.productionClipProjection?.targetId || segment?.id || "")).filter(Boolean),
+                    ...draftSegIds,
+                ])];
+                if (canvasId && targetIds.length) {
+                    const placeholders = targetIds.map(() => "?").join(",");
+                    const promptWriteTasks: Record<string, { status?: string; error?: string; updatedAt?: string }> = {};
+                    const consider = (targetId: string, status: unknown, error: unknown, updatedAt: unknown) => {
+                        if (!targetId) return;
+                        const time = updatedAt ? Date.parse(String(updatedAt)) : NaN;
+                        const prevTime = promptWriteTasks[targetId]?.updatedAt ? Date.parse(String(promptWriteTasks[targetId]!.updatedAt)) : NaN;
+                        if (promptWriteTasks[targetId] && Number.isFinite(prevTime) && (!Number.isFinite(time) || time < prevTime)) return;
+                        const next: { status?: string; error?: string; updatedAt?: string } = {};
+                        if (typeof status === "string" && status) next.status = status;
+                        if (typeof error === "string" && error.trim()) next.error = error.trim();
+                        if (typeof updatedAt === "string" && updatedAt) next.updatedAt = updatedAt;
+                        if (Object.keys(next).length || !promptWriteTasks[targetId]) promptWriteTasks[targetId] = next;
+                    };
+                    const taskRows = db.prepare(
+                        `SELECT segment_id, status, error, updated_at FROM tasks
+                         WHERE project_id=? AND kind IN ('canvas-text','canvas-browser-script') AND segment_id IN (${placeholders})`,
+                    ).all(canvasId, ...targetIds) as Array<{ segment_id: unknown; status: unknown; error: unknown; updated_at: unknown }>;
+                    for (const row of taskRows) consider(String(row.segment_id || ""), row.status, row.error, row.updated_at);
+                    const logRows = db.prepare(
+                        `SELECT segment_id, status, error, updated_at FROM generation_logs
+                         WHERE project_id=? AND platform='canvas-text' AND segment_id IN (${placeholders})`,
+                    ).all(canvasId, ...targetIds) as Array<{ segment_id: unknown; status: unknown; error: unknown; updated_at: unknown }>;
+                    for (const row of logRows) {
+                        const status = String(row.status || "").toLowerCase() === "success" ? "succeeded" : row.status;
+                        consider(String(row.segment_id || ""), status, row.error, row.updated_at);
+                    }
+                    if (Object.keys(promptWriteTasks).length) runtime.promptWriteTasks = promptWriteTasks;
+                }
+            } catch {
+                // 撰写任务真值读不到（旧库缺列）不影响其它段状态真值。
+            }
+            // 阶段1双跑：状态表段行旁路读取（仅诊断，不参与现行下发；表不存在时静默跳过）。
+            try {
+                const stateRows = db.prepare(
+                    "SELECT segment_id, prompt_status, prompt_error, prompt_revision, input_hash, task_id FROM episode_segment_prompt_states WHERE episode_id=?",
+                ).all(episodeId) as Array<{ segment_id: string; prompt_status: string; prompt_error: string | null; prompt_revision: number; input_hash: string; task_id: string | null }>;
+                if (stateRows.length) {
+                    const promptStates: Record<string, { status: string; error?: string | null; revision?: number; inputHash?: string; taskId?: string | null }> = {};
+                    for (const r of stateRows) promptStates[r.segment_id] = { status: r.prompt_status, error: r.prompt_error, revision: r.prompt_revision, inputHash: r.input_hash, taskId: r.task_id };
+                    runtime.promptStates = promptStates;
+                }
+            } catch {
+                // 状态表未建（<54 库）或读不到：双跑跳过，现行派生不受影响。
+            }
             // 读时占位：拆镜刚完成、画布段还没有 referenceBindings 时，从制作稿的结构化镜头引用
             // 派生「参考图N」条目（含未归档图的灰态），让段卡一拆完就挂图，与影策 request.references 同语义。
             // storageOverride 取画布实体节点的真图，director.assets 缓存被 compile/apply 清空也不影响。
@@ -302,7 +363,6 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         }
     }
     refreshes.recover();
-    service.recoverCompiledPromptTranslations();
     const handle = (res: { status: (code: number) => { json: (body: unknown) => void } }, error: unknown) => {
         if (error instanceof ProductionValidationError) return res.status(400).json({ ok: false, code: error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: error.message, diagnostics: error.diagnostics, nextActions: error.diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []) });
         if (error instanceof ZodError) {
@@ -370,12 +430,6 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         try {
             const query = z.object({ view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.coerce.number().int().nonnegative().default(0), pageSize: z.coerce.number().int().positive().optional() }).strict().parse(queryWithoutToken(req.query));
             res.json({ ok: true, compilation: refreshes.inspect(req.params.episodeId, req.params.operationId, query.view, query.offset, query.pageSize) || compilations.getCompilation(req.params.episodeId, base, req.params.operationId, query.view, query.offset, query.pageSize) });
-        } catch (error) { handle(res, error); }
-    });
-    router.post<Record<string, string>>(`${base}/translate-compiled-prompts`, async (req, res) => {
-        try {
-            const input = z.object({ expectedRevision: z.number().int().nonnegative(), operationId: z.string().min(1), targetIds: z.array(z.string().min(1)).min(1) }).strict().parse(req.body);
-            res.json({ ok: true, receipt: await service.translateCompiledPrompts(req.params.episodeId, input) });
         } catch (error) { handle(res, error); }
     });
     router.post<Record<string, string>>(`${base}/apply-compilation`, async (req, res) => {

@@ -22,6 +22,7 @@ function fixture(t: test.TestContext) {
     return { db, service };
 }
 
+/** 台词唯一真值在 Shot.dialogues；这里造一镜两句、第二镜无台词。 */
 function directorWithDialogue() {
     const source = {
         version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1, style_policy: "waived", style_policy_reason: "test",
@@ -33,13 +34,13 @@ function directorWithDialogue() {
         shots: [{
             id: "s1", title: "镜一", scene_id: "room", source_scene_id: "sc", timeline_id: "main", story_order: 0,
             duration_frames: 120, visual: "甲站在门口", camera: { framing: "MS", movement: "static" },
-            utterance_refs: [{ utteranceId: "U1", role: "speaker", localStartFrame: 10, localEndFrame: 60, textStart: 0, textEnd: 4 }],
+            dialogues: [{ speaker: "甲", text: "哪来的？" }, { speaker: "旁白", text: "山雨欲来。" }],
+        }, {
+            id: "s2", title: "镜二", scene_id: "room", source_scene_id: "sc", timeline_id: "main", story_order: 1,
+            duration_frames: 96, visual: "空镜", camera: { framing: "WS", movement: "static" },
         }],
-        utterances: [{
-            id: "U1", speakerSubjectId: "SUB_A", text: "哪来的？", delivery: "轻", voiceover: false,
-            start: { shotId: "s1", localFrame: 10 }, end: { shotId: "s1", localFrame: 60 },
-        }],
-        segments: [{ id: "seg1", timeline_id: "main", shot_ids: ["s1"], mode: "T2VA" }],
+        utterances: [],
+        segments: [{ id: "seg1", timeline_id: "main", shot_ids: ["s1", "s2"], mode: "T2VA" }],
         ledger: { contract_version: 2, facts: [], timelines: [{ id: "main", start_frame: 0 }], initial: [], events: [], requirements: [], coverage: [] },
     };
     return {
@@ -61,58 +62,75 @@ function seed(t: test.TestContext) {
 }
 const edit = (service: EpisodeProductionService, revision: number, ops: any[]) =>
     service.edit("ep", { operationId: crypto.randomUUID(), expectedRevision: revision, ops });
+const dialoguesOf = (production: any, shotId = "s1") =>
+    production.draft.director!.source.shots.find((shot: any) => shot.id === shotId).dialogues as Array<{ speaker: string; text: string }>;
 
-test("update_shot_dialogue 改真值 utterance.text + 文字窗口，并走 sourceHash / 取消执行授权 / 重投影", async t => {
+test("改台词只写镜头 dialogues，并重算 sourceHash、撤销执行授权", async t => {
     const { service } = seed(t);
     const before = service.get("ep");
     const text = "改过的台词文本，长度明显不同";
-    const after = await edit(service, before.revision, [{ type: "update_shot_dialogue", shotId: "s1", utteranceId: "U1", text }]);
-    const source = after.draft.director!.source;
-    assert.equal(source.utterances[0].text, text);
-    assert.equal(source.shots[0].utterance_refs[0].textStart, 0);
-    assert.equal(source.shots[0].utterance_refs[0].textEnd, Array.from(text).length);
+    const after = await edit(service, before.revision, [{ type: "update_shot_dialogue", shotId: "s1", dialogueIndex: 0, text }]);
+    assert.equal(dialoguesOf(after)[0].text, text);
+    assert.equal(dialoguesOf(after)[0].speaker, "甲", "没改说话人时原说话人保留");
     assert.notEqual(after.draft.director!.sourceHash, before.draft.director!.sourceHash);
     assert.equal(after.draft.director!.executionAuthorized, false);
-    assert.equal(source.utterances[0].start.shotId, "s1"); // 时间窗没有被改写
+    assert.equal((after.draft.director!.source.utterances as unknown[]).length, 0, "不再顺带新建 utterances");
+    assert.equal(after.draft.director!.source.shots[0].utterance_refs, undefined, "也不再建 utterance_refs");
 });
 
-test("说话人改名落到 speakerName 并清掉 speakerSubjectId；原样重放不改 revision 内容", async t => {
+test("dialogueIndex 定位第几句；说话人改名只改指定那句", async t => {
     const { service } = seed(t);
-    const first = await edit(service, service.get("ep").revision, [
-        { type: "update_shot_dialogue", shotId: "s1", utteranceId: "U1", text: "哪来的？", speaker: "临时路人" },
+    const changed = await edit(service, service.get("ep").revision, [
+        { type: "update_shot_dialogue", shotId: "s1", dialogueIndex: 1, text: "风满楼。", speaker: "旁白甲" },
     ]);
-    const u = first.draft.director!.source.utterances[0];
-    assert.equal(u.speakerName, "临时路人");
-    assert.equal(u.speakerSubjectId, undefined);
-    const noop = await edit(service, first.revision, [
-        { type: "update_shot_dialogue", shotId: "s1", utteranceId: "U1", text: "哪来的？", speaker: "临时路人" },
-    ]);
-    assert.equal(noop.draft.director!.sourceHash, first.draft.director!.sourceHash);
-    // 改成已登记角色名应回绑到 Subject
-    const rebound = await edit(service, noop.revision, [
-        { type: "update_shot_dialogue", shotId: "s1", utteranceId: "U1", text: "哪来的？", speaker: "甲" },
-    ]);
-    const reboundU = rebound.draft.director!.source.utterances[0];
-    assert.equal(reboundU.speakerSubjectId, "SUB_A");
-    assert.equal(reboundU.speakerName, undefined);
+    const rows = dialoguesOf(changed);
+    assert.equal(rows[0].text, "哪来的？");
+    assert.equal(rows[1].text, "风满楼。");
+    assert.equal(rows[1].speaker, "旁白甲");
 });
 
-test("无对白镜头可新建 utterance + ref；不属于该镜头的 utteranceId 被拒绝", async t => {
+test("空镜新增台词不填说话人落「旁白」，不再触发二选一 400", async t => {
+    const { service } = seed(t);
+    const created = await edit(service, service.get("ep").revision, [
+        { type: "update_shot_dialogue", shotId: "s2", text: "谁在外面？" },
+    ]);
+    const rows = dialoguesOf(created, "s2");
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].text, "谁在外面？");
+    assert.equal(rows[0].speaker, "旁白");
+});
+
+test("原样重放不改 sourceHash；对不存在的镜头报错", async t => {
     const { service } = seed(t);
     const first = service.get("ep");
-    first.draft.director!.source.shots[0].utterance_refs = [];
-    first.draft.director!.source.utterances = [];
-    const created = await edit(service, first.revision, [
-        { type: "update_shot_dialogue", shotId: "s1", text: "新台词", speaker: "甲" },
-    ]);
-    const source = created.draft.director!.source;
-    assert.equal(source.utterances.length, 1);
-    assert.equal(source.utterances[0].text, "新台词");
-    assert.equal(source.utterances[0].speakerSubjectId, "SUB_A");
-    assert.equal(source.shots[0].utterance_refs[0].utteranceId, source.utterances[0].id);
-    assert.equal(source.shots[0].utterance_refs[0].textEnd, 3);
+    const noop = await edit(service, first.revision, [{ type: "update_shot_dialogue", shotId: "s1", dialogueIndex: 0, text: "哪来的？" }]);
+    assert.equal(noop.draft.director!.sourceHash, first.draft.director!.sourceHash);
     await assert.rejects(
-        async () => { await edit(service, created.revision, [{ type: "update_shot_dialogue", shotId: "s1", utteranceId: "OTHER", text: "x" }]); },
-        /不属于镜头/,
+        async () => { await edit(service, noop.revision, [{ type: "update_shot_dialogue", shotId: "nope", text: "x" }]); },
+        /镜头不存在/,
     );
+});
+
+test("老稿只有 source.utterances 时，用 utteranceId 定位并把改动写成镜头台词", async t => {
+    const f = fixture(t);
+    const draft = emptyEpisodeProduction();
+    const director = structuredClone(directorWithDialogue());
+    director.source.shots[0].dialogues = undefined;
+    director.source.shots[0].utterance_refs = [{ utteranceId: "U1", role: "speaker", localStartFrame: 10, localEndFrame: 60, textStart: 0, textEnd: 4 }];
+    director.source.utterances = [{
+        id: "U1", speakerSubjectId: "SUB_A", text: "哪来的？", delivery: "轻", voiceover: false,
+        start: { shotId: "s1", localFrame: 10 }, end: { shotId: "s1", localFrame: 60 },
+    }];
+    director.sourceHash = directorHash(director.source);
+    draft.director = director;
+    projectDirector(draft);
+    f.db.db.prepare("INSERT INTO episode_productions (episode_id, revision, draft_json, published_json, published_version, updated_at) VALUES (?, 1, ?, NULL, 0, ?)")
+        .run("ep", JSON.stringify(withoutDirectorProjection(draft)), new Date().toISOString());
+
+    const changed = await edit(f.service, f.service.get("ep").revision, [
+        { type: "update_shot_dialogue", shotId: "s1", utteranceId: "U1", text: "谁准你上龙背。" },
+    ]);
+    const source = changed.draft.director!.source;
+    assert.deepEqual(source.shots[0].dialogues, [{ speaker: "旁白", text: "谁准你上龙背。" }]);
+    assert.equal((source.utterances as Array<{ text: string }>)[0].text, "哪来的？", "历史 utterances 保持只读，不被改写");
 });

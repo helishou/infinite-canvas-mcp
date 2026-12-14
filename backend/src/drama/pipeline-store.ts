@@ -8,6 +8,30 @@
 import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { DB_FILE } from "../config.js";
+import { storedJsonText } from "../json-storage.js";
+
+/** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
+function parseStoredJson(value: unknown, fallback: unknown): unknown {
+    try {
+        const text = value instanceof Uint8Array || typeof value === "string" ? storedJsonText(value) : JSON.stringify(value ?? "");
+        const parsed: unknown = JSON.parse(text);
+        return parsed ?? fallback;
+    } catch { return fallback; }
+}
+
+/** references/outputs 瘦身投影：只留展示/预览必要字段，丢弃文件内容等大字段。 */
+function slimMediaRefs(value: unknown): Array<Record<string, unknown>> {
+    const parsed = parseStoredJson(value, []);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === "object" && !Array.isArray(item))
+        .map((item) => {
+            const picked: Record<string, unknown> = {};
+            for (const key of ["id", "bindingId", "assetId", "label", "role", "name", "filename", "type", "mediaType", "mimeType", "storageKey", "url", "subjectId", "ordinal", "token", "enabled"]) {
+                if (item[key] !== undefined && item[key] !== null && String(item[key]).trim() !== "") picked[key] = item[key];
+            }
+            return picked;
+        });
+}
 
 export type PipelineStatus = "running" | "paused" | "completed";
 export type JobStatus = "queued" | "running" | "succeeded" | "failed" | "canceled";
@@ -57,6 +81,7 @@ export class PipelineStore {
 
     constructor(file: string = DB_FILE) {
         this.db = new DatabaseSync(file);
+        this.db.function("stored_json_text", { deterministic: true }, storedJsonText);
         this.db.exec("PRAGMA journal_mode = WAL; PRAGMA busy_timeout = 5000;");
     }
 
@@ -241,6 +266,27 @@ export class PipelineStore {
         this.appendAttempt(id, { at: now, attempt: Number(row?.attempt || 0), result });
     }
 
+    /** 孤儿对账预检：同集同 kind 是否另有更新的终态/活动行指向同一 segmentId（改派复活行）。
+     *  段重拆后旧行（旧 index 键）与新行（当前 index 键）可并存且 segmentId 相同；
+     *  孤儿收敛必须避开已被新行接管的旧行队列位，避免把活段的排队当孤儿作废。 */
+    hasNewerSegmentPeer(dramaId: string, episodeId: string, kind: string, segmentId: string, excludeId: string, afterUpdatedAt: string): boolean {
+        const peer = this.listJobs(dramaId)
+            .filter(item => item.id !== excludeId && item.episode_id === episodeId && item.kind === kind
+                && String(this.jobPayload(item).segmentId || "") === segmentId
+                && String(item.updated_at || "") > afterUpdatedAt
+                && ["queued", "running", "succeeded", "failed"].includes(String(item.status || "")))
+            .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
+        return Boolean(peer);
+    }
+
+    /** 追加尝试留痕（对账作废等）：复用 succeed/fail 的 attempts_json 格式，仅追加一条 error 记录。 */
+    appendAttemptRecord(id: string, entry: Record<string, unknown>): void { this.appendAttempt(id, entry); }
+
+    /** 回填 queued 作业的运行任务号（直写对账：任务仍在跑时补齐，供 updateTask 同步命中）。 */
+    backfillTaskId(id: string, taskId: string): void {
+        this.db.prepare("UPDATE drama_pipeline_jobs SET task_id=?, updated_at=? WHERE id=? AND status='queued'").run(taskId, new Date().toISOString(), id);
+    }
+
     /** 取消单条作业：终态 canceled，不再被调度；保留 attempts_json 供追溯。 */
     cancelById(id: string): boolean {
         const now = new Date().toISOString();
@@ -372,7 +418,8 @@ export class PipelineStore {
     }
 
     resetJobsForEpisode(dramaId: string, episodeId: string, scriptPatch?: Record<string, unknown>): number {
-        const rows = this.listJobs(dramaId).filter(job => job.episode_id === episodeId);
+        // 直写行（payload.directWrite）不属于流水线：重编/重排不得把它重置为 queued 被调度领取，也不得清掉任务号。
+        const rows = this.listJobs(dramaId).filter(job => job.episode_id === episodeId && !this.jobPayload(job).directWrite);
         const now = new Date().toISOString();
         // attempts_json 一并清空：重新改编是全新一次尝试，旧失败的逐次记录（含修复前的 400）
         // 若留在作业里，队列详情会把它们当当前错误反复列出，看起来像「猛猛报错」。
@@ -392,7 +439,7 @@ export class PipelineStore {
      */
     resetJobsForEpisodeStages(dramaId: string, episodeId: string, stages: string[], scriptPatch?: Record<string, unknown>): number {
         const wanted = new Set(stages);
-        const rows = this.listJobs(dramaId).filter(job => job.episode_id === episodeId && wanted.has(job.stage));
+        const rows = this.listJobs(dramaId).filter(job => job.episode_id === episodeId && wanted.has(job.stage) && !this.jobPayload(job).directWrite);
         const now = new Date().toISOString();
         // 与 resetJobsForEpisode 同口径：重排后的阶段作业从干净尝试记录开始。
         const update = this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, attempts_json='[]', payload_json=?, created_at=?, updated_at=? WHERE id=?");
@@ -413,6 +460,13 @@ export class PipelineStore {
      * 跨剧目统计 running 作业（对齐影策 syncJobs 按池累加 running）。
      * 返回 kind 计数，供调度器从 DB 真值重建并发计数——进程重启/多实例不再各自从 0 计。
      */
+    /** 阶段3计数单源：按 drama_id GROUP BY status。段记录展示行（attempt=0 且从未派发领取的 segment_prompt/segment_video 行）与真作业同表同行（阶段2统一作业行），故计数直接按状态聚合，不再另行排除——双计已在写入侧消除（记录行即作业行）。displayRows 仅供诊断拆分。 */
+    jobCountsByDrama(dramaId: string): { running: number; queued: number; succeeded: number; failed: number; byStatus: Record<string, number> } {
+        const rows = this.db.prepare("SELECT status, COUNT(*) AS c FROM drama_pipeline_jobs WHERE drama_id=? GROUP BY status").all(dramaId) as Array<{ status: string; c: number }>;
+        const byStatus: Record<string, number> = {};
+        for (const r of rows) byStatus[String(r.status)] = Number(r.c || 0);
+        return { running: byStatus.running || 0, queued: byStatus.queued || 0, succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, byStatus };
+    }
     runningCounts(): Array<{ kind: string; count: number }> {
         return this.db.prepare(
             "SELECT kind, COUNT(*) AS count FROM drama_pipeline_jobs WHERE status='running' GROUP BY kind"
@@ -496,6 +550,54 @@ export class PipelineStore {
 
     logs(dramaId: string, limit = 100): Array<Record<string, unknown>> {
         return this.db.prepare("SELECT * FROM drama_pipeline_events WHERE drama_id=? ORDER BY id DESC LIMIT ?").all(dramaId, limit) as Array<Record<string, unknown>>;
+    }
+
+    /**
+     * 段级队列的生成日志真值（进程内直查 generation_logs，不走 HTTP 自调用）：
+     * 自调用在重载/高负载下会被 terminated 整段打掉，整集的时间/模型/taskId 全空；
+     * 本类与 BackendDatabase 同库（WAL 多连接），直查不受自调用存活影响。
+     * 只取队列行需要的列（不解码 params/references/inputCounts 大列，prompt 直读 TEXT），
+     * 按 segment_id 取最近一次（started_at 最新，与 HTTP summary 口径一致）。
+     */
+    latestGenerationLogsBySegment(projectId: string): Array<Record<string, unknown>> {
+        if (!projectId) return [];
+        return this.db.prepare(
+            `SELECT segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at, duration_ms, error, created_at
+             FROM generation_logs
+             WHERE project_id=? AND segment_id IS NOT NULL AND segment_id<>''
+             ORDER BY segment_id, started_at DESC, created_at DESC`
+        ).all(projectId) as Array<Record<string, unknown>>;
+    }
+
+    /**
+     * 按 runtimeTaskId 或其子任务精确取段视频日志（详情弹窗输入/产物）。
+     * H3 父任务（canvas-h3-run）本身不写 generation_logs，日志记在子任务
+     * （params.parentTaskId=父任务）上；只查 runtime_task_id=父任务会整段落空。
+     * references/outputs 只投影展示必要字段（名称/类型/引用/storageKey/mimeType），
+     * 不把完整输入文件内容或 params/workflowJson 带进队列响应。
+     */
+    generationLogsForTask(taskId: string): Array<Record<string, unknown>> {
+        if (!taskId) return [];
+        const rows = this.db.prepare(
+            `SELECT id, segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at, duration_ms, error, created_at, references_json, outputs_json, input_counts_json, params_json
+             FROM generation_logs
+             WHERE runtime_task_id=? OR runtime_task_id IN (
+               SELECT id FROM tasks WHERE params_json LIKE ? AND CASE WHEN json_valid(stored_json_text(params_json)) THEN json_extract(stored_json_text(params_json), '$.parentTaskId') END=?
+             )
+             ORDER BY started_at DESC, created_at DESC
+             LIMIT 20`
+        ).all(taskId, `%${taskId}%`, taskId) as Array<Record<string, unknown>>;
+        return rows.map((row) => ({
+            ...row,
+            references: slimMediaRefs(row.references_json),
+            outputs: slimMediaRefs(row.outputs_json),
+            inputCounts: parseStoredJson(row.input_counts_json, {}) as Record<string, unknown>,
+            params: parseStoredJson(row.params_json, {}) as Record<string, unknown>,
+            references_json: undefined,
+            outputs_json: undefined,
+            input_counts_json: undefined,
+            params_json: undefined,
+        }));
     }
 
     /** 阶段游标：存 director.workflow.pipelineStages，但队列状态用本表 job.stage 聚合即可。 */

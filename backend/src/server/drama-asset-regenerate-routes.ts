@@ -421,8 +421,16 @@ function listRegenerationTargets(db: BackendDatabase, dramaId: string, episodeId
     const wanted = assetIds?.length ? new Set(assetIds) : null;
     const seen = new Set<string>();
     const targets: BatchTarget[] = [];
+    // 归档集按已完成对待、画布只读：批量生成不得把它们重新拉起来（与流水线 retryFailed 同口径）。
+    const archivedIds = new Set<string>();
+    try {
+        for (const [eid, summary] of Object.entries(db.listEpisodeProductionSummaries(dramaId))) {
+            if (summary.archived) archivedIds.add(eid);
+        }
+    } catch { /* 汇总不可用时按未归档处理，不静默漏掉全部集 */ }
     for (const episode of db.listDramaEpisodes(dramaId) || []) {
         if (episodeId && episode.id !== episodeId) continue;
+        if (archivedIds.has(episode.id)) continue;
         const stored = readProduction(db, episode.id);
         if (!stored) continue;
         for (const production of [stored.draft, stored.published]) {

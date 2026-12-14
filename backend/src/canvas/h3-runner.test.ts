@@ -4,7 +4,7 @@ import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
 
-import { appendPreviousReference, appendTailFramePrompt, boundH3ParentTaskIds, buildH3ContinuationTask, collectH3Refs, resolveClipContinuation, routeTailFrameInput, CanvasH3Runner } from "./h3-runner.js";
+import { appendPreviousReference, appendTailFramePrompt, boundH3ParentTaskIds, buildH3ContinuationTask, collectH3Refs, resolveClipContinuation, routeTailFrameInput, CanvasH3Runner, ENGINE_DEFAULT_PROGRESS_STALL_MS, H3_CHILD_NO_PROGRESS_GRACE_MS, H3_CHILD_NO_PROGRESS_STALE_MS, h3ChildNoProgressFallbackMs, isH3ChildNoProgressFallbackExceeded, resolveEngineStallMs } from "./h3-runner.js";
 
 test("启动恢复只选仍绑定在节点或 Clip 上的 H3 父任务", () => {
     const projects = [{ id: "p", nodes: [
@@ -280,4 +280,206 @@ test("blockedPlans 非空：即使目标全完成也不算成功空跑", (t) => 
     const f = skipFixture(t, [completedClip("s1")]);
     const input = { projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: true } as any;
     assert.throws(() => (f.runner as any).buildRunPlan(input, [{ nodeId: "n", segmentId: "s1", clipNumber: 1, reason: "参考素材不完整" }]), /没有可运行的 H3 Clip/);
+});
+
+test("skipCompleted：有结果、未标过期但输入指纹已变（手工改提示词漏标）仍进计划", async (t) => {
+    // 第4集段1形态：已出片后手工保存了新提示词，编辑路径未落 inputOutdated=true。
+    // 后端只看标志位会把它判已完成跳过；权威指纹现算与归档不一致时必须视为已过期进计划。
+    const f = skipFixture(t, [{ ...completedClip("s1"), cacheFingerprint: "stale-fingerprint" }, completedClip("s2")]);
+    const task = f.runner.start({ projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: true } as any, "parent-fingerprint-changed");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "succeeded");
+    assert.deepEqual(f.submitted, ["s1"], "指纹已变的段必须进计划，新鲜成片仍跳过");
+});
+
+// ---- 僵尸父任务看门狗回归：running 冻住、子任务未提交、无任何日志收口 ----
+
+function staleParentFixture(t: TestContext, updatedAt: string) {
+    const f = skipFixture(t, [pendingClip("s1")]);
+    const parent = f.stores.tasks.create("parent-zombie", "canvas-h3-run", { projectId: "p", nodeId: "n", runPlan: { version: 1, project: { nodes: [], referenceCatalog: [] }, defaults: {}, plans: [{ nodeId: "n", segmentId: "s1", segmentIndex: 0 }] } } as any, {});
+    f.stores.tasks.update(parent.id, { status: "running", result: { plans: [{ nodeId: "n", segmentId: "s1", segmentIndex: 0 }] } });
+    // 画布段绑到该父任务（field-match 口径：status=loading、parentTaskId=父任务），
+    // 与现场 b70a... 的投影一致；node 顶层 runtimeTaskId 同样指向父任务。
+    // skipFixture 已建项目 p，这里直接以 ops 增量改投影，不重建整图。
+    const project = f.db.getCanvasProject("p")!;
+    f.stores.projects.applyOperations("p", Number(project.revision || 0), [
+        { type: "update_node", id: "n", metadata: { runtimeTaskId: parent.id, status: "loading", runProgress: 0 } },
+        { type: "update_h3_segment", nodeId: "n", segmentId: "s1", patch: { status: "loading", parentTaskId: parent.id, runtimeTaskId: parent.id } },
+    ], { runtimeWrite: true, source: { clientId: `task:${parent.id}`, kind: "task", label: "僵尸父任务 fixture" } });
+    f.db.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(updatedAt, parent.id);
+    return { ...f, parentId: parent.id };
+}
+
+test("空 child 僵尸：父 running + 无子任务 + updated_at 超阈值 → 巡检收口 failed 且段 errorDetails 非空", async (t) => {
+    // 固定过期时长（6 分钟 > 5 分钟看门狗阈值）：不用常量派生，
+    // 这样把阈值临时放大到极大值时本用例必红（红绿验证有效）。
+    const staleAt = new Date(Date.now() - 6 * 60_000).toISOString();
+    const f = staleParentFixture(t, staleAt);
+    const stop = f.runner.startOrphanSweep(5);
+    t.after(() => stop());
+    const deadline = Date.now() + 2_000;
+    let task = f.db.getTask(f.parentId)!;
+    while (task.status !== "failed" && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+        task = f.db.getTask(f.parentId)!;
+    }
+    assert.equal(task.status, "failed");
+    assert.match(String(task.error || ""), /长时间无子任务派发/);
+    const seg = f.segment("s1") as Record<string, unknown>;
+    assert.equal(String(seg.status), "error");
+    assert.ok(String(seg.errorDetails || "").length > 0, "画布段 errorDetails 必须非空");
+    assert.equal(String(seg.parentTaskId || ""), "");
+});
+
+test("空 child 未超阈值：父 running + 无子任务 + updated_at 刚更新 → 不收口，保持 running", async (t) => {
+    const f = staleParentFixture(t, new Date().toISOString());
+    const stop = f.runner.startOrphanSweep(5);
+    t.after(() => stop());
+    // 等巡检至少跑一轮（30ms 量级），任务仍应保持 running、段仍 loading。
+    await new Promise((resolve) => setTimeout(resolve, 80));
+    const task = f.db.getTask(f.parentId)!;
+    assert.equal(task.status, "running");
+    assert.equal(String(f.segment("s1").status), "loading");
+});
+
+test("无进展阈值一致性：Backend 兜底由引擎 effective 推导，不再是独立 10 分钟", () => {
+    // 引擎默认 30 分钟（comfyui2api DEFAULT_PROGRESS_STALL_MS），Backend 兜底 = effective + 宽限。
+    assert.equal(ENGINE_DEFAULT_PROGRESS_STALL_MS, 30 * 60_000, "与引擎 DEFAULT_PROGRESS_STALL_MS 同步（引擎改默认时两边一起改）");
+    assert.equal(H3_CHILD_NO_PROGRESS_STALE_MS, 31 * 60_000, "兜底 = 30 分钟 + 1 分钟宽限，不许再写独立 10 分钟先判死");
+    assert.equal(h3ChildNoProgressFallbackMs(ENGINE_DEFAULT_PROGRESS_STALL_MS), ENGINE_DEFAULT_PROGRESS_STALL_MS + H3_CHILD_NO_PROGRESS_GRACE_MS);
+    assert.equal(h3ChildNoProgressFallbackMs(45 * 60_000), 46 * 60_000, "引擎调到 45 分钟时兜底随之变为 46 分钟");
+    // 解析口径与引擎 resolveProgressStallMs 一致：未传/空恢复默认，0 关闭，钳制 1min–4h。
+    assert.equal(resolveEngineStallMs(undefined), ENGINE_DEFAULT_PROGRESS_STALL_MS);
+    assert.equal(resolveEngineStallMs(""), ENGINE_DEFAULT_PROGRESS_STALL_MS, "空串 = 恢复默认，不能静默关闭");
+    assert.equal(resolveEngineStallMs(0), 0, "0 = 引擎关闭");
+    assert.equal(resolveEngineStallMs(1), 60_000, "低于下限收敛到 1 分钟");
+    assert.equal(resolveEngineStallMs(24 * 60 * 60_000), 4 * 60 * 60_000, "高于上限收敛到 4 小时");
+    // 判定口径：引擎默认下 20 分钟无进展不判死（旧 10 分钟口径会误杀），超过 31 分钟兜底才判。
+    const now = 100 * 60_000;
+    assert.equal(isH3ChildNoProgressFallbackExceeded(now, now - 20 * 60_000, now - 20 * 60_000, ENGINE_DEFAULT_PROGRESS_STALL_MS), false, "20 分钟无进展：引擎还没判，Backend 不许先判死");
+    assert.equal(isH3ChildNoProgressFallbackExceeded(now, now - 32 * 60_000, now - 5 * 60_000, ENGINE_DEFAULT_PROGRESS_STALL_MS), true, "超过 effective+宽限仍无终态 → 兜底收敛");
+    assert.equal(isH3ChildNoProgressFallbackExceeded(now, now - 46 * 60_000, now - 46 * 60_000, 45 * 60_000), false, "引擎 45 分钟时 46 分钟整（含等号）不判，须严格超过");
+    assert.equal(isH3ChildNoProgressFallbackExceeded(now, now - 47 * 60_000, now - 47 * 60_000, 45 * 60_000), true);
+});
+
+test("引擎关闭（stallTimeoutMs=0）时 Backend 不据无进展判死：纯判定 + 等待循环集成", async (t) => {
+    assert.equal(h3ChildNoProgressFallbackMs(0), 0);
+    assert.equal(isH3ChildNoProgressFallbackExceeded(Date.now(), 0, 0, 0), false, "effective=0 → 永不据无进展判死");
+    // 集成：子任务 params 带 stallTimeoutMs=0 且 updated_at 钉死在很久以前，
+    // 正常推进到 succeeded 应成功（旧 10 分钟口径会在首轮就误判失败）。
+    const f = skipFixture(t, [pendingClip("s1")]);
+    const dispatcher = {
+        start(request: any, bind?: (task: any) => void) {
+            const id = String(request?.clientTaskId || "video-stalloff-1");
+            const child = f.stores.tasks.create(id, "canvas-video", { model: request?.model }, { ...(request?.params || {}), stallTimeoutMs: 0 });
+            bind?.(child);
+            f.stores.tasks.update(id, { status: "running", progress: 0 });
+            f.db.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?")
+                .run(new Date(Date.now() - 60 * 60_000).toISOString(), id);
+            setTimeout(() => {
+                const cur = f.stores.tasks.get(id);
+                if (cur && ["queued", "running"].includes(cur.status)) {
+                    f.stores.media.store(Buffer.from("fake-video-off"), { name: `${id}.mp4`, storageKey: id, mimeType: "video/mp4", category: "output" });
+                    f.stores.tasks.update(id, { status: "succeeded", progress: 1, result: { media: [{ url: `/media/${id}`, storageKey: id, mimeType: "video/mp4" }] } });
+                }
+            }, 120);
+            return { taskId: id };
+        },
+        generationSettings() { return {}; },
+        resume() {},
+        cancel() {},
+    };
+    const runner2 = new CanvasH3Runner(f.stores, f.events, dispatcher as never);
+    const task = runner2.start({ projectId: "p", nodeId: "n", runFromCurrent: true } as any, "parent-stall-off");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "succeeded", "引擎关闭时 Backend 仅等子任务终态，不得先判无进展死");
+    assert.equal(String(f.segment("s1").status), "success");
+});
+
+test("兜底收敛仍生效：引擎已判停滞（子任务 failed）时父任务经既有路径收口，不重提", async (t) => {
+    // 引擎权威判定后子任务进入终态 failed，waitForTerminal 直接返回该子任务，
+    // 父任务按既有失败路径收口——与「Backend 先判死」无关，属正常透传引擎结论。
+    const submitted: string[] = [];
+    const f = skipFixture(t, [pendingClip("s1")]);
+    const dispatcher = {
+        start(request: any, bind?: (task: any) => void) {
+            const id = String(request?.clientTaskId || `video-engine-stalled-1`);
+            submitted.push(id);
+            const child = f.stores.tasks.create(id, "canvas-video", { model: request?.model }, request?.params || {});
+            bind?.(child);
+            f.stores.tasks.update(id, { status: "running", progress: 0.3 });
+            setTimeout(() => {
+                const cur = f.stores.tasks.get(id);
+                if (cur && ["queued", "running"].includes(cur.status)) {
+                    f.stores.tasks.addEvent(id, "watchdog_stalled", { progress: 0.3, stagnantForMs: 30 * 60_000, queueState: "running" });
+                    f.stores.tasks.update(id, { status: "failed", error: "ComfyUI 任务无进展超时：1800 秒没有任何进度/预览/节点事件" });
+                }
+            }, 80);
+            return { taskId: id };
+        },
+        generationSettings() { return {}; },
+        resume() {},
+        cancel() {},
+    };
+    const runner2 = new CanvasH3Runner(f.stores, f.events, dispatcher as never);
+    const task = runner2.start({ projectId: "p", nodeId: "n", runFromCurrent: true } as any, "parent-engine-stalled");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "failed", "引擎判停滞的子任务终态应透传为父失败");
+    assert.equal(submitted.length, 1, "引擎终态透传后不得重复提交");
+    assert.ok(String(f.segment("s1").errorDetails || "").length > 0);
+});
+
+test("孤儿情形仍收敛：子任务行不存在时 waitForTerminal 立即抛错收口", async (t) => {
+    const f = skipFixture(t, [pendingClip("s1")]);
+    const dispatcher = {
+        start(request: any, bind?: (task: any) => void) {
+            const id = String(request?.clientTaskId || "video-orphan-1");
+            const child = f.stores.tasks.create(id, "canvas-video", { model: request?.model }, request?.params || {});
+            bind?.(child);
+            setTimeout(() => { try { f.db.db.prepare("DELETE FROM tasks WHERE id = ?").run(id); } catch { /* 已删 */ } }, 60);
+            return { taskId: id };
+        },
+        generationSettings() { return {}; },
+        resume() {},
+        cancel() {},
+    };
+    const runner2 = new CanvasH3Runner(f.stores, f.events, dispatcher as never);
+    const task = runner2.start({ projectId: "p", nodeId: "n", runFromCurrent: true } as any, "parent-orphan-child");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "failed", "子任务行消失属孤儿，Backend 兜底收敛，不必等任何阈值");
+    assert.match(String(finished.error || ""), /子任务不存在|不存在/);
+    assert.ok(String(f.segment("s1").errorDetails || "").length > 0);
+});
+
+test("waitForTerminal 子任务无进展超时：抛错后父任务 failed 收口，不重复提交", async (t) => {
+    const submitted: string[] = [];
+    const f = skipFixture(t, [pendingClip("s1")]);
+    // 子任务在排队且永不终态、progress/updated_at 永不变化：模拟 dispatcher 提交前卡住。
+    const dispatcher = {
+        start(request: any, bind?: (task: any) => void) {
+            const id = String(request?.clientTaskId || `video-stuck-${submitted.length + 1}`);
+            submitted.push(id);
+            const child = f.stores.tasks.create(id, "canvas-video", { model: request?.model }, request?.params || {});
+            bind?.(child);
+            f.stores.tasks.update(id, { status: "running", progress: 0 });
+            // updated_at 钉死在 32 分钟前（> 引擎默认 30 分钟 + 1 分钟宽限的兜底）且不再变化：
+            // waitForTerminal 的基线取首轮读到的值，此后每轮都读到同一 progress/updated_at，
+            // 超过兜底后抛错。固定时长而非常量派生，保证阈值放宽时本用例必红；
+            // 32 分钟 < 旧口径之外的任何「Backend 先判死」窗口，证明兜底确实随引擎 effective 走。
+            f.db.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?")
+                .run(new Date(Date.now() - 32 * 60_000).toISOString(), id);
+            return { taskId: id };
+        },
+        generationSettings() { return {}; },
+        resume() {},
+        cancel() {},
+    };
+    const runner2 = new CanvasH3Runner(f.stores, f.events, dispatcher as never);
+    const task = runner2.start({ projectId: "p", nodeId: "n", runFromCurrent: true } as any, "parent-stuck-child");
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "failed");
+    assert.match(String(finished.error || ""), /长时间无进展且引擎侧已超过无进展阈值/);
+    assert.match(String(finished.error || ""), /不重复提交生成/);
+    assert.equal(submitted.length, 1, "看门狗触发后不得重复提交第二次生成");
+    assert.ok(String(f.segment("s1").errorDetails || "").length > 0);
 });

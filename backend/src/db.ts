@@ -1,6 +1,8 @@
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta  , type StoredProjectRows } from "./stores/canvas-project-storage.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
+import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
+import { markSegmentPromptRequested, completeSegmentPromptWrite, promptStatusAfterInputChange } from "./segment-prompt-events.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
@@ -12,7 +14,7 @@ import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
 import { mcpEfficiencyReport } from "./mcp-efficiency-report.js";
 import { decodeStoredJson, encodeStoredJson, encodeStoredJsonText, storedJsonText, type StoredJson } from "./json-storage.js";
-import { analyzeNovelChapters } from "@basketikun/canvas-agent/drama/novel-chapters";
+import { analyzeNovelChapters, MAX_CHAPTER_CHARS } from "@basketikun/canvas-agent/drama/novel-chapters";
 import { productionImageModel, dramaProductionPlanSchema, type DramaProductionPlan } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { DB_FILE, MEDIA_DIR, ensureDataDirs } from "./config.js";
@@ -329,13 +331,46 @@ export class BackendDatabase {
         const versions = this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations'").get();
         const version = versions ? Number(this.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get()?.version ?? 0) : 0;
         if (version === DATABASE_SCHEMA_VERSION) return;
-        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
+        // schema 54（阶段1）：加 episode_segment_prompt_states 并回填。53 库直接走本步；52 库先跑存储格式收敛再走本步。
+        // 旧库重开若只差本表（53→54），不重放 52 存储格式（该格式已在 53 收敛，重复执行会误判旧 gzip）。
+        const PREVIOUS_SCHEMA_VERSION = 53;
+        if (version !== 0 && version !== MINIMUM_DATABASE_SCHEMA_VERSION && version !== PREVIOUS_SCHEMA_VERSION) throw new Error(`Unsupported database schema version ${version}; upgrade to schema 52 with the previous Backend first.`);
         if (!versions && this.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'").get()) throw new Error("Unversioned existing database; refusing to initialize over user data.");
         if (versions && version === 0) throw new Error("Empty schema version history; refusing to modify existing data.");
         this.db.exec("BEGIN IMMEDIATE");
         try {
             if (!versions) this.db.exec(CURRENT_DATABASE_SCHEMA);
-            else migrateStorageFormat(this.db);
+            else if (version === MINIMUM_DATABASE_SCHEMA_VERSION) {
+                migrateStorageFormat(this.db);
+                this.db.exec(`CREATE TABLE IF NOT EXISTS episode_segment_prompt_states (
+                        episode_id TEXT NOT NULL REFERENCES drama_episodes(id) ON DELETE CASCADE,
+                        segment_id TEXT NOT NULL,
+                        prompt_status TEXT NOT NULL DEFAULT 'none',
+                        prompt_error TEXT,
+                        prompt_revision INTEGER NOT NULL DEFAULT 0,
+                        input_hash TEXT NOT NULL DEFAULT '',
+                        task_id TEXT,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (episode_id, segment_id)
+                    )`);
+                this.db.exec("CREATE INDEX IF NOT EXISTS episode_segment_prompt_states_task ON episode_segment_prompt_states(task_id)");
+                backfillSegmentPromptStates(this.db, new Date().toISOString());
+            } else {
+                // 53 → 54：仅建表 + 回填，不动 52 存储格式列。
+                this.db.exec(`CREATE TABLE IF NOT EXISTS episode_segment_prompt_states (
+                        episode_id TEXT NOT NULL REFERENCES drama_episodes(id) ON DELETE CASCADE,
+                        segment_id TEXT NOT NULL,
+                        prompt_status TEXT NOT NULL DEFAULT 'none',
+                        prompt_error TEXT,
+                        prompt_revision INTEGER NOT NULL DEFAULT 0,
+                        input_hash TEXT NOT NULL DEFAULT '',
+                        task_id TEXT,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (episode_id, segment_id)
+                    )`);
+                this.db.exec("CREATE INDEX IF NOT EXISTS episode_segment_prompt_states_task ON episode_segment_prompt_states(task_id)");
+                backfillSegmentPromptStates(this.db, new Date().toISOString());
+            }
             this.db.prepare("INSERT INTO schema_migrations(version,applied_at) VALUES(?,?)").run(DATABASE_SCHEMA_VERSION, new Date().toISOString());
             this.db.exec("COMMIT");
         } catch (error) { if (this.db.isTransaction) this.db.exec("ROLLBACK"); throw error; }
@@ -477,7 +512,16 @@ export class BackendDatabase {
             const metadata = target.metadata && typeof target.metadata === "object" ? target.metadata as Record<string, unknown> : {};
             const allSegments = Array.isArray(metadata.segments) ? metadata.segments as Array<Record<string, unknown>> : [];
             const requested = requestedDependencies.segmentIds ? new Set(requestedDependencies.segmentIds) : undefined;
-            const segments = segmentId ? allSegments.filter(segment => String(segment.id || "") === segmentId) : requested ? allSegments.filter(segment => requested.has(String(segment.id))) : allSegments;
+            // segmentId/segmentIds 同时接受画布 Clip ID 与制作段 ID（productionClipProjection.targetId）：
+            // 制作侧调用方手里拿到的往往是制作段 ID，两套身份都要能命中。
+            // segmentId 未命中时返回全量段而不是空数组，让调用方错误回执能列出当前时间线供纠错。
+            const segmentIdOf = (segment: Record<string, unknown>) => String(segment.id || "");
+            const targetIdOf = (segment: Record<string, unknown>) => String((segment.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "");
+            const segments = segmentId
+                ? (allSegments.some(segment => segmentIdOf(segment) === segmentId || targetIdOf(segment) === segmentId)
+                    ? allSegments.filter(segment => segmentIdOf(segment) === segmentId || targetIdOf(segment) === segmentId)
+                    : allSegments)
+                : requested ? allSegments.filter(segment => requested.has(segmentIdOf(segment)) || (Boolean(targetIdOf(segment)) && requested.has(targetIdOf(segment)))) : allSegments;
             if (requestedDependencies.savedOnly) {
                 this.db.exec("COMMIT");
                 return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: [{ id: target.id, type: target.type, title: target.title, metadata: { segments } }] };
@@ -808,7 +852,7 @@ export class BackendDatabase {
         if (!row) return;
         const preview = row.receipt_json ? JSON.parse(row.receipt_json) as Record<string, unknown> : {};
         const taskIds = operations.filter(operation => operation.type === "run_generation" && operation.idempotencyKey).map(operation => String(operation.idempotencyKey));
-        const receipt = { ...preview, ...(row.tool === "production_translate_compiled_prompts" ? { translationStatus: "committed" } : {}), ok: true, committed: true, operationId, replayed: false, ...(row.target_id ? { targetId: row.target_id } : {}), revision, ...(taskIds.length ? { taskIds } : {}), changesHash: commandFingerprint(operations) };
+        const receipt = { ...preview, ok: true, committed: true, operationId, replayed: false, ...(row.target_id ? { targetId: row.target_id } : {}), revision, ...(taskIds.length ? { taskIds } : {}), changesHash: commandFingerprint(operations) };
         this.db.prepare("UPDATE mcp_command_receipts SET status = 'committed', payload_json = NULL, receipt_json = ?, committed_revision = ?, updated_at = ? WHERE operation_id = ? AND status = 'prepared'")
             .run(JSON.stringify(receipt), revision, new Date().toISOString(), operationId);
     }
@@ -1410,7 +1454,16 @@ export class BackendDatabase {
             const nodes = Array.isArray(project.nodes) ? structuredClone(project.nodes) as Array<Record<string, any>> : [];
             const connections = Array.isArray(project.connections) ? structuredClone(project.connections) as Array<Record<string, any>> : [];
             const source = nodes.find((item) => String(item.id || "") === input.nodeId);
-            if (!source || String(recordOf(source.metadata).runtimeTaskId || "") !== task.id) return null;
+            if (!source) return null;
+            // runtimeTaskId 守卫：目标节点必须仍由本任务持有。目标缺失时按源节点回退，
+            // 否则预建独立结果节点未落库的旧提交会静默丢图且源节点永久 loading。
+            const runtimeTaskId = String(recordOf(source.metadata).runtimeTaskId || "");
+            const sourceNodeId = String(recordOf(task.input).sourceNodeId || "");
+            const sourceCarrier = sourceNodeId && sourceNodeId !== input.nodeId
+                ? nodes.find((item) => String(item.id || "") === sourceNodeId)
+                : undefined;
+            const sourceCarriesTask = Boolean(sourceCarrier && String(recordOf(sourceCarrier.metadata).runtimeTaskId || "") === task.id);
+            if (runtimeTaskId !== task.id && !sourceCarriesTask) return null;
             const sourceMetadata = recordOf(source.metadata);
             const frozenHash = recordOf(recordOf(task.input).params).canvasControlHash || recordOf(recordOf(task.input).params).canvasInputHash;
             let changed = false;
@@ -1471,7 +1524,8 @@ export class BackendDatabase {
                     metadata: { ...slots, status: "success", runProgress: 1, generationTaskId: task.id },
                     metadataDelete: ["runtimeTaskId", "errorDetails"] },
                     ...linkedCharacterImageUpdates(project, input.nodeId, media),
-                    ...imageSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, "success")];
+                    ...imageSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, "success"),
+                    ...(sourceCarriesTask ? [{ type: "update_node" as const, id: sourceNodeId, metadata: { status: "success" }, metadataDelete: ["runtimeTaskId", "errorDetails"] }] : [])];
                 const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
                     { runtimeWrite: true, operationId: `image-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "图片生成任务" } });
                 return { project: result.project, operations: result.operations };
@@ -1547,7 +1601,15 @@ export class BackendDatabase {
             if (!project) return null;
             const nodes = Array.isArray(project.nodes) ? structuredClone(project.nodes) as Array<Record<string, any>> : [];
             const source = nodes.find((item) => String(item.id || "") === input.nodeId);
-            if (!source || String(recordOf(source.metadata).runtimeTaskId || "") !== task.id) return null;
+            if (!source) return null;
+            // 与 writeBackCanvasImageTask 同口径：目标未持有时按源节点回退，避免源节点残留 loading。
+            const runtimeTaskId = String(recordOf(source.metadata).runtimeTaskId || "");
+            const sourceNodeId = String(recordOf(task.input).sourceNodeId || "");
+            const sourceCarrier = sourceNodeId && sourceNodeId !== input.nodeId
+                ? nodes.find((item) => String(item.id || "") === sourceNodeId)
+                : undefined;
+            const sourceCarriesTask = Boolean(sourceCarrier && String(recordOf(sourceCarrier.metadata).runtimeTaskId || "") === task.id);
+            if (runtimeTaskId !== task.id && !sourceCarriesTask) return null;
             const status = task.status === "cancelled" ? "cancelled" : "error";
             const errorDetails = task.status === "cancelled" ? undefined : error;
             const failedIds = Array.isArray(task.input.imageIds) ? task.input.imageIds.map(String).filter(Boolean) : [];
@@ -1556,6 +1618,7 @@ export class BackendDatabase {
             source.metadata = { ...recordOf(source.metadata), ...metadataPatch };
             const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: metadataPatch, metadataDelete: task.status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] }];
             operations.push(...imageSourceStatus(project, input.nodeId, task.input.sourceNodeId as string | undefined, task.id, status));
+            if (sourceCarriesTask) operations.push({ type: "update_node", id: sourceNodeId, metadata: { status, ...(status === "error" ? { errorDetails: error } : {}) }, metadataDelete: status === "cancelled" ? ["runtimeTaskId", "errorDetails"] : ["runtimeTaskId"] });
             const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "图片生成任务" } });
             return { project: result.project, operations: result.operations };
     }
@@ -1832,6 +1895,7 @@ export class BackendDatabase {
      * 单章原文写入（影策 UpdateDramaChapter 同款语义）：只改正文/标题/素材类型，
      * 不改章节数、稳定 ID 与分集结果；plan_done 后依然允许改，改完由前端提示「重新改编」。
      * 写 source_chapters.body 并重算 body_hash/chars；revision/updatedAt 乐观锁 + 同值幂等重放。
+     * 入口护栏：单章正文不超过 12000 字（对齐影策 ScriptSourceChapterRunes），超限拒绝、不截断。
      */
     updateSourceChapter(input: {
         chapterId: string;
@@ -1853,6 +1917,9 @@ export class BackendDatabase {
 
             if (input.body !== undefined && (!input.body.trim() || input.body.length > 400000)) {
                 throw new SourceChapterWriteError("原文不能为空，且不能超过 40 万字", "VALIDATION");
+            }
+            if (input.body !== undefined && input.body.length > MAX_CHAPTER_CHARS) {
+                throw new SourceChapterWriteError(`单章原文 ${input.body.length} 字，单章不超过 ${MAX_CHAPTER_CHARS} 字（超限会被拒绝，不会截断，以免台词被吞）；请拆成多章`, "VALIDATION");
             }
             if (input.title !== undefined && (!input.title.trim() || [...input.title.trim()].length > 200)) {
                 throw new SourceChapterWriteError("章节标题需为 1 到 200 字", "VALIDATION");
@@ -2865,7 +2932,7 @@ export class BackendDatabase {
                         AND tasks.status IN ('running', 'queued', 'awaiting_confirmation')
                 ))
         `).run(now, cutoff);
-        return result.changes;
+        return Number(result.changes);
     }
 
     getGenerationLog(id: string): GenerationLog | null {
@@ -3423,8 +3490,9 @@ export class BackendDatabase {
             id = crypto.randomUUID();
         }
         const now = new Date().toISOString();
+        const taskFields = taskSearchFields(kind, input, params);
         try {
-            const fields = taskSearchFields(kind, input, params);
+            const fields = taskFields;
             this.db.prepare(
                 "INSERT INTO tasks (id, kind, status, progress, input_json, params_json, created_at, updated_at, project_id, node_id, segment_id, model, is_image, is_video) VALUES (?, ?, 'queued', 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             ).run(id, kind, encodeStoredJson(input), encodeStoredJson(params), now, now, fields.projectId, fields.nodeId, fields.segmentId, fields.model, fields.isImage, fields.isVideo);
@@ -3443,7 +3511,111 @@ export class BackendDatabase {
             }
             throw error;
         }
+        this.syncSegmentPromptStateOnCreate(id, kind, taskFields);
         return this.getTask(id)!;
+    }
+
+    /** 阶段2裁决（a）+统一作业行：canvas-text 段撰写任务创建时同事务补 segment_prompt 作业行并把段置 queued（修订号+1）。直写链与流水线链共用此漏斗，记录行即作业行（attempt=0 展示行），不再双计。 */
+    private syncSegmentPromptStateOnCreate(taskId: string, kind: string, fields: { projectId: string | null; segmentId: string | null }) {
+        if (kind !== "canvas-text" && kind !== "canvas-browser-script") return;
+        if (!fields.projectId || !fields.segmentId) return;
+        // 已在外层事务（如测试直插）时仍走同连接语句，天然同事务；无外层事务时本函数不自开事务（createTask 为单语句插入，随后作业行紧跟，崩溃窗口仅中间态可由下次读取派生兜底）。
+        try { this.markSegmentPromptRequestedInternal(fields.projectId, fields.segmentId, taskId); } catch { /* 状态表未建（<54 库）不阻断任务创建 */ }
+    }
+    private markSegmentPromptRequestedInternal(projectId: string, segmentId: string, taskId: string | null) {
+        const ep = this.getDramaEpisodeByCanvasId(projectId);
+        if (!ep) return;
+        const existing = this.db.prepare("SELECT prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(ep.id, segmentId) as { prompt_revision: number } | undefined;
+        if (!existing) {
+            const now = new Date().toISOString();
+            this.db.prepare("INSERT INTO episode_segment_prompt_states (episode_id, segment_id, prompt_status, prompt_error, prompt_revision, input_hash, task_id, updated_at) VALUES (?,?,?,?,1,'',?,?)").run(ep.id, segmentId, "queued", null, taskId, now);
+        } else {
+            markSegmentPromptRequested(this.db, ep.id, segmentId, taskId);
+        }
+        this.ensureSegmentPromptJobRow(ep, segmentId, taskId);
+    }
+    /** 统一作业行（直写链）：与流水线扇出/段级派发同键（drama:episode:segment_prompt:index），
+     *  这样底部队列的 segmentQueue 按 index 查真行、status 的 segment_ 过滤与 jobCounts 同源计数才认得；
+     *  payload 同形状（episodeId/episodeNumber/segmentIndex/segmentId + 直写标记），供 jobAllowed/render/
+     *  等待汇总按 payload 查同段行。该行由前端直写链的 canvas-text 任务真实驱动（非调度派发），
+     *  终态由 syncSegmentPromptStateOnUpdate 同步，调度领取侧按直写标记跳过避免重复执行。 */
+    ensureSegmentPromptJobRow(ep: { id: string; dramaId?: string | number | null; episodeNumber?: number }, segmentId: string, taskId: string | null) {
+        const dramaId = ep.dramaId ? String(ep.dramaId) : "";
+        if (!dramaId) return;
+        const existing = this.db.prepare("SELECT id, payload_json FROM drama_pipeline_jobs WHERE episode_id=? AND kind='segment_prompt' AND json_extract(payload_json, '$.segmentId')=? ORDER BY created_at DESC LIMIT 1").get(ep.id, segmentId) as { id: string; payload_json?: string } | undefined;
+        const now = new Date().toISOString();
+        if (!existing) {
+            const index = this.nextSegmentPromptIndex(ep.id);
+            const key = `${dramaId}:${ep.id}:segment_prompt:${index}`;
+            this.db.prepare("INSERT INTO drama_pipeline_jobs(id,drama_id,episode_id,kind,stage,status,priority,attempt,dedupe_key,label,payload_json,attempts_json,created_at,updated_at,task_id) VALUES(?,?,?,?,?,'queued',0,0,?,?,?, '[]',?,?,?)")
+                .run(key, dramaId, ep.id, "segment_prompt", "segment_prompt", key, this.segmentPromptJobLabel(ep, index), JSON.stringify({ episodeId: ep.id, episodeNumber: Number(ep.episodeNumber || 0), segmentIndex: index, segmentId, directWrite: true }), now, now, taskId);
+        } else if (taskId) {
+            // 复用同段既有行（扇出或先前直写）：只回填任务并置 queued，payload 原样保留——
+            // segmentQueue 已按 payload.segmentId 命中本段行（见 pipeline.segmentQueue），
+            // 不再要求行落在当前生产 index 键上；强行改键会与扇出行主键冲突并吞掉历史。
+            // 补 directWrite 标记：扇出行被直写复用后须退出调度领取，避免调度与直写双跑；
+            // 仅当 payload 无此标记时重写一次（同形状合并，不动其余字段）。
+            let payload: Record<string, unknown> | null = null;
+            try { payload = JSON.parse(String(existing.payload_json || "{}")) as Record<string, unknown>; } catch { payload = null; }
+            if (payload && payload.directWrite !== true) {
+                payload.directWrite = true;
+                this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, task_id=?, payload_json=?, updated_at=? WHERE id=?")
+                    .run(taskId, JSON.stringify(payload), now, existing.id);
+            } else {
+                this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, task_id=?, updated_at=? WHERE id=?").run(taskId, now, existing.id);
+            }
+        }
+    }
+    /** 该集尚无同段行时分配未占用的 segmentIndex（避开扇出已建的 0..n，保证直写行与扇出行键互不冲突）。 */
+    private nextSegmentPromptIndex(episodeId: string): number {
+        const rows = this.db.prepare("SELECT payload_json FROM drama_pipeline_jobs WHERE episode_id=? AND kind='segment_prompt'").all(episodeId) as Array<{ payload_json: string }>;
+        const used = new Set<number>();
+        for (const row of rows) {
+            try { const p = JSON.parse(String(row.payload_json || "{}")); const n = Number(p?.segmentIndex); if (Number.isInteger(n) && n >= 0) used.add(n); } catch { /* 坏 payload 不占号 */ }
+        }
+        let index = 0;
+        while (used.has(index)) index += 1;
+        return index;
+    }
+    private segmentPromptJobLabel(ep: { episodeNumber?: number }, index: number): string {
+        const no = Number(ep.episodeNumber || 0);
+        return `第${no || "?"}集 · 段 ${index + 1} · 视频提示词`;
+    }
+    /** 直写链任务同步时按 task_id 定位统一作业行（新旧任务共用一行，取最新绑定）。 */
+    private syncSegmentPromptJobRow(taskId: string, status: string, error: string | null) {
+        try {
+            const row = this.db.prepare("SELECT id, payload_json FROM drama_pipeline_jobs WHERE task_id=? AND kind='segment_prompt' ORDER BY updated_at DESC LIMIT 1").get(taskId) as { id: string; payload_json: string } | undefined;
+            if (!row) return;
+            const st = status.toLowerCase();
+            const now = new Date().toISOString();
+            if (st === "running") this.db.prepare("UPDATE drama_pipeline_jobs SET status='running', started_at=COALESCE(started_at, ?), updated_at=? WHERE id=?").run(now, now, row.id);
+            else if (st === "awaiting_confirmation") this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', updated_at=? WHERE id=?").run(now, row.id);
+            else if (st === "succeeded" || st === "success") this.db.prepare("UPDATE drama_pipeline_jobs SET status='succeeded', error=NULL, finished_at=?, updated_at=? WHERE id=?").run(now, now, row.id);
+            else if (st === "failed" || st === "cancelled" || st === "error") this.db.prepare("UPDATE drama_pipeline_jobs SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?").run(error || "撰写失败", now, now, row.id);
+        } catch { /* 作业行表缺失不阻断任务终态写入 */ }
+    }
+    /** 任务终态→段状态：succeeded→ready（仅当仍为本次请求修订时，CAS 见 completeSegmentPromptWrite 的修订读取；此处任务即请求方，无显式 expectedRevision 时以当前修订为请求修订）；failed/cancelled→failed 带错误。running 同步。awaiting_confirmation→queued。 */
+    private syncSegmentPromptStateOnUpdate(taskId: string, status: string, error: string | null) {
+        this.syncSegmentPromptJobRow(taskId, status, error);
+        try {
+            const row = this.db.prepare("SELECT project_id, segment_id, kind FROM tasks WHERE id=?").get(taskId) as { project_id: string; segment_id: string; kind: string } | undefined;
+            if (!row || (row.kind !== "canvas-text" && row.kind !== "canvas-browser-script") || !row.project_id || !row.segment_id) return;
+            const ep = this.getDramaEpisodeByCanvasId(row.project_id);
+            if (!ep) return;
+            const st = status.toLowerCase();
+            const now = new Date().toISOString();
+            if (st === "running") {
+                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='running', updated_at=? WHERE episode_id=? AND segment_id=? AND prompt_status='queued'").run(now, ep.id, row.segment_id);
+            } else if (st === "awaiting_confirmation") {
+                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='queued', updated_at=? WHERE episode_id=? AND segment_id=?").run(now, ep.id, row.segment_id);
+            } else if (st === "succeeded" || st === "success") {
+                const cur = this.db.prepare("SELECT prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(ep.id, row.segment_id) as { prompt_revision: number } | undefined;
+                if (cur) completeSegmentPromptWrite(this.db, ep.id, row.segment_id, { expectedRevision: Number(cur.prompt_revision), ok: true, taskId, now });
+            } else if (st === "failed" || st === "cancelled" || st === "error") {
+                const cur = this.db.prepare("SELECT prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(ep.id, row.segment_id) as { prompt_revision: number } | undefined;
+                if (cur) completeSegmentPromptWrite(this.db, ep.id, row.segment_id, { expectedRevision: Number(cur.prompt_revision), ok: false, error: error || "撰写失败", taskId, now });
+            }
+        } catch { /* 状态表未建时不阻断任务终态写入 */ }
     }
 
     updateTask(id: string, patch: { status?: RuntimeTaskStatus; progress?: number; result?: Record<string, unknown> | null; error?: string | null; executor?: string; params?: Record<string, unknown> }): RuntimeTask {
@@ -3472,6 +3644,7 @@ export class BackendDatabase {
         // 任务终态由多个入口写入（dispatcher、孤儿回收、运维清理）。在这里集中把仍挂在
         // running/queued 的生成日志收敛到同一终态，避免制作台队列一直显示假「运行中」。
         if (patch.status && next.status !== current.status) this.syncTerminalGenerationLogs(next);
+        if (patch.status && next.status !== current.status) this.syncSegmentPromptStateOnUpdate(id, next.status, next.error || null);
         return this.getTask(id)!;
     }
 

@@ -4,6 +4,7 @@ import { productionCompilationBusy } from "./drama/compilation.js";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
+import type { AddressInfo } from "node:net";
 
 import { DATA_DIR, loadConfig, saveConfig, ensureDataDirs } from "./config.js";
 import { BackendDatabase } from "./db.js";
@@ -40,6 +41,7 @@ import { DirectVideoBackend } from "./engine-contract/direct-video.js";
 import { DirectAudioBackend } from "./engine-contract/direct-audio.js";
 import { CanvasAudioDispatcher } from "./canvas/audio-dispatcher.js";
 import { CanvasH3Runner, boundH3ParentTaskIds } from "./canvas/h3-runner.js";
+import { backfillCanonicalSharedLibraryAssetIds } from "./canvas/drama-asset-library.js";
 import { TailFrameWorker } from "./drama/tail-frame-worker.js";
 import { CANVAS_BROWSER_TASK_KIND, CanvasBrowserScriptDispatcher } from "./canvas/browser-script-dispatcher.js";
 import { registerCanvasBrowserScriptRoutes } from "./server/browser-script-routes.js";
@@ -961,7 +963,7 @@ async function startBackendHttpServer() {
         startupTimingsMs,
         startupTotalMs: Math.round(performance.now()),
       });
-      process.send?.({ type: "dev:ready", pid: process.pid, listenHost: config.listenHost });
+      process.send?.({ type: "dev:ready", pid: process.pid, listenHost: config.listenHost, listenPort: (server.address() as AddressInfo | null)?.port ?? null });
     },
   );
   canvasRealtime.attach(server);
@@ -973,6 +975,16 @@ async function startBackendHttpServer() {
   // 不阻塞生成热路径；现场抽取保留作兜底。启动时 reconcile 过期租约。
   const tailFrameWorker = new TailFrameWorker(db, runtime.stores.media);
   tailFrameWorker.start();
+  // 一次性回填（幂等）：为缺规范 ID 的共享生产节点补 sharedLibraryAssetId，
+  // 使资产库不再因“裸节点回退节点 ID”把同一道具裂成两张卡。启动后异步跑，不阻塞 listen。
+  setTimeout(() => {
+    try {
+      const backfilled = backfillCanonicalSharedLibraryAssetIds(db);
+      if (backfilled) logger.info("shared-library-asset-id-backfill", { written: backfilled });
+    } catch (error) {
+      logger.warn("shared-library-asset-id-backfill-failed", { error: error instanceof Error ? error.message : String(error) });
+    }
+  }, 0).unref();
 
   // ── 连接泄漏/僵尸连接防护 ────────────────────────────────────────────
   // 浏览器（Edge 等）频繁开关连接时，若 server 不主动释放半关闭 socket，

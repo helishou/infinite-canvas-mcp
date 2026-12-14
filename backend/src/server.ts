@@ -673,7 +673,11 @@ export function startServer(
         project = db.getCanvasProjectNodeSnapshot(req.params.id, nodeIds, false, { includeConnections });
       }
       if (!project) return void res.status(404).json({ ok: false, error: "画布不存在" });
-      input.nodeIds = (project.nodes as Array<{ id: string }>).map(node => String(node.id));
+      // nodeIds 保持请求的原样：summarizeCanvasState 用 wanted−found 计算 missingNodeIds，
+      // 不能覆盖成实际取到的节点，否则不存在的 id 被静默抹掉（selection 视图则用合并后的有效选区）。
+      input.nodeIds = req.query.view === "selection"
+        ? (project.nodes as Array<{ id: string }>).map(node => String(node.id))
+        : nodeIds;
       return void res.json({ ok: true, project: projection !== undefined || connections !== undefined ? summarizeCanvasState(project, input) : project });
     }
     if (req.query.view === "index") {
@@ -2369,9 +2373,10 @@ export function startServer(
     }
   });
   app.post(canvasTaskActionRoute("cancel"), (req, res) => {
+    let current: ReturnType<typeof stores.tasks.get> | undefined;
     try {
       const taskId = String(req.params.id);
-      const current = stores.tasks.get(taskId);
+      current = stores.tasks.get(taskId);
       if (!current)
         return void res
           .status(404)
@@ -2395,7 +2400,14 @@ export function startServer(
       });
       res.json({ ok: true, task: h3TaskSummary || task });
     } catch (error) {
-      res.status(409).json({ ok: false, error: (error as Error).message });
+      const message = error instanceof Error ? error.message : String(error);
+      // 终态任务（succeeded/failed/cancelled）不可取消：409 附带 code+task，
+      // 前端据此重新对账并退出生成中，而不是只弹 toast 后原地卡住。
+      const terminal = current && ["succeeded", "failed", "cancelled"].includes(String(current.status));
+      if (terminal) {
+        return void res.status(409).json({ ok: false, error: message, code: "TASK_TERMINAL", task: current });
+      }
+      res.status(409).json({ ok: false, error: message });
     }
   });
   app.post(canvasTaskActionRoute("reclaim"), async (req, res) => {

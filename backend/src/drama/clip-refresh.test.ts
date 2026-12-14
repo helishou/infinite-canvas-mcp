@@ -151,12 +151,12 @@ test("a parent edit operation returns one aggregated status for all its targeted
   const summary: any = coordinator.inspect("EP", "parent");
   assert.equal(summary.targetCount, 2);
   assert.equal(summary.status, "running");
-  assert.deepEqual(summary.counts, { ready: 1, running: 1, blocked: 0, failed: 0, translated: 0, translating: 0, translationRetryRequired: 0, translationRejectedStale: 0 });
-  assert.deepEqual(summary.phases, { source: "saved", compilation: "running", application: "pending", translation: "not_started", mediaSubmitted: false });
+  assert.deepEqual(summary.counts, { ready: 1, running: 1, blocked: 0, failed: 0 });
+  assert.deepEqual(summary.phases, { source: "saved", compilation: "running", application: "pending", mediaSubmitted: false });
   assert.deepEqual(summary.targets.map((item: any) => item.segmentId), ["CLIP_A", "CLIP_B"]);
   assert.equal(summary.mediaSubmitted, false);
   const one: any = coordinator.inspect("EP", first.operationId);
-  assert.deepEqual(one.phases, { source: "saved", compilation: "succeeded", application: "ready", translation: "not_started", mediaSubmitted: false });
+  assert.deepEqual(one.phases, { source: "saved", compilation: "succeeded", application: "ready", mediaSubmitted: false });
   assert.deepEqual(one.referenceSync.map((item: any) => item.targetId), ["CLIP_A"], "a per-Clip receipt never carries unrelated sync blockers");
  } finally { db.close(); }
 });

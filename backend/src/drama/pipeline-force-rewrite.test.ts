@@ -36,10 +36,10 @@ const EP = "ep-force-rewrite";
 const DRAMA = "d-force-rewrite";
 const CANVAS = "canvas-force-rewrite";
 const OLD_PROMPT = "旧的烂提示词-待重写";
-/** LLM 原始回包（中文编号，写作模板约定）。 */
-const GENERATED_PROMPT = "全新重写提示词-A1B2C3 参考图1与参考图2";
-/** 写回画布前的对齐结果：中文编号 → <Picture N>。 */
-const ALIGNED_PROMPT = "全新重写提示词-A1B2C3 <Picture 1>与<Picture 2>";
+/** LLM 原始回包（六段式英文段名 + 对白协议；含中文「参考图N」仅测对齐兜底）。 */
+const GENERATED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A 参考图1与参考图2";
+/** 写回画布前的对齐结果：正文里残留的中文编号 → <Picture N>。 */
+const ALIGNED_PROMPT = "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>\nsummary:\n[Ref2VA] 甲撑伞。\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n<Subject 1> (S1) says with <voice>: <d>[Chinese] 我等你</d>\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A <Picture 1>与<Picture 2>";
 const SHOT_VISUAL = "雪夜街道，主角撑伞远去";
 
 type Op = { type: string; nodeId: string; segmentId: string; patch: { prompt?: string; [k: string]: unknown }; patchDelete?: string[] };
@@ -168,20 +168,21 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     };
 }
 
-test("默认不传 forceRewrite：画布已有非空 prompt 的段被跳过，不跑 LLM、不写回", async () => {
+test("默认不传 forceRewrite：画布已有非空 prompt 的段被跳过，不跑 LLM、不写回（仅 H3 六段式跳过；旧格式重写）", async () => {
     const f = await fixture();
     try {
-        // execute() 里 prompts 段的调用形态：不传第三参数。
+        // execute() 里 prompts 段的调用形态：不传第三参数。现行契约：只有 H3 六段式才跳过，
+        // 旧素材稿 prompt（fixture 的 OLD_PROMPT）不是六段式，必须重写而不是被永久跳过。
         const result = await (f.p as any).runPrompts(EP, DRAMA);
         assert.equal(result.segments, 1);
-        assert.equal(result.written, 0);
-        assert.equal(result.skipped, 1, "旧 prompt 段被跳过");
-        assert.equal(f.state.generationCalls, 0, "没有调用文本 LLM");
-        assert.equal(f.state.ops.length, 0, "没有写回画布");
+        assert.equal(result.written, 1, "旧格式 prompt 不是六段式，应被重写");
+        assert.equal(result.skipped, 0);
+        assert.equal(f.state.generationCalls, 1, "调用文本 LLM 重写旧格式");
+        assert.equal(f.state.ops.length, 1, "写回六段式链路");
     } finally { await f.close(); }
 });
 
-test("forceRewrite=true：写回 prompt/referenceBindings/referenceOrder/taskMode 四字段，且中文编号已对齐", async () => {
+test("forceRewrite=true：写回 prompt/promptSourceHash/referenceBindings/referenceOrder/taskMode，且中文编号已对齐", async () => {
     const f = await fixture();
     try {
         const result = await (f.p as any).runPrompts(EP, DRAMA, { forceRewrite: true });
@@ -190,8 +191,9 @@ test("forceRewrite=true：写回 prompt/referenceBindings/referenceOrder/taskMod
         assert.equal(result.skipped, 0, "force 模式下旧 prompt 不再跳过");
         assert.equal(f.state.generationCalls, 1, "真跑了一次文本 LLM");
         assert.match(f.state.generationPrompts[0], /雪夜街道/, "生成请求带真实素材稿（含镜头画面）");
-        assert.match(f.state.generationPrompts[0], /【参考图清单】/, "生成请求带参考图清单段落");
-        assert.match(f.state.generationPrompts[0], /参考图1：雪夜街道/, "清单用 asset_plan.asset_name");
+        assert.match(f.state.generationPrompts[0], /REFERENCE PICTURES/, "生成请求带参考图清单段落（六段式英文）");
+        assert.match(f.state.generationPrompts[0], /<Picture 1>：雪夜街道/, "清单用 asset_plan.asset_name");
+        assert.match(f.state.generationPrompts[0], /subject_definitions:/, "默认输出 H3 六段式段名");
         assert.match(f.state.generationPrompts[0], /参考：参考图1、参考图2、参考图3/, "每镜 references 进入素材稿");
         assert.equal(f.state.ops.length, 1);
 
@@ -199,9 +201,12 @@ test("forceRewrite=true：写回 prompt/referenceBindings/referenceOrder/taskMod
         assert.equal(op.type, "update_h3_segment");
         assert.equal(op.nodeId, "h3-node-1");
         const patch = op.patch as Record<string, any>;
-        for (const field of ["prompt", "referenceBindings", "referenceOrder", "taskMode"]) {
+        for (const field of ["prompt", "promptSourceHash", "referenceBindings", "referenceOrder", "taskMode"]) {
             assert.ok(Object.hasOwn(patch, field), `patch 必须显式带 ${field}`);
         }
+        // 出处哈希必须显式随 patch 写回（fixture 的 director 无 sourceHash → 空串），
+        // 否则 segment-state 判不出「镜头改过、提示词过期」。
+        assert.equal(patch.promptSourceHash, "");
         assert.equal(patch.prompt, ALIGNED_PROMPT, "写回的是对齐后的新提示词");
         assert.match(patch.prompt, /<Picture 1>/);
         assert.doesNotMatch(patch.prompt, /参考图/, "中文参考图编号已全部转成 <Picture N>");
@@ -228,7 +233,7 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
         assert.equal(result.written, 1);
         assert.equal(f.state.generationCalls, 1, "一次 writer LLM 调用承载全部台词");
         const prompt = f.state.generationPrompts[0];
-        const draft = prompt.slice(prompt.indexOf("【本段素材稿】"));
+        const draft = prompt.slice(prompt.indexOf("SOURCE DRAFT"));
         const lines = draft.split("\n").filter(line => line.startsWith("台词："));
         assert.deepEqual(lines, [
             "台词：甲：“第一句台词”",

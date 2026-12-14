@@ -72,6 +72,53 @@ export function syncSharedCanvasAssetRecords(db: BackendDatabase, projectId: str
 }
 
 /**
+ * 为缺失规范 ID 的共享生产节点回填 sharedLibraryAssetId（幂等，可重复执行）。
+ *
+ * 经“图片生成→提为道具/角色”进入共享库的节点不走 writeDramaAsset 的存入回写（见 580-581
+ * 的 else 分支），syncSharedCanvasAssetRecords 也只建资产记录、不回写节点，于是节点缺
+ * sharedLibraryAssetId。前端 sharedIdentity 只能回退裸节点 ID，与分集 asset_plan 引用的
+ * 库 ID 对不上，同一资产在资产库裂成两张卡（场景有跨源去重兜底，道具/角色没有）。
+ *
+ * 回写规则：仅当派生规范 ID sharedNodeAssetId(dramaId, nodeId) 确有指向该节点的资产记录时
+ * 才补写，保证不产生孤儿引用；记录用旧 SHARED_… ID（与派生 ID 不一致）的节点跳过、留待
+ * 人工判定。已带任一显式身份字段的节点跳过。
+ */
+export function backfillCanonicalSharedLibraryAssetIds(db: BackendDatabase): number {
+    const explicitIdentity = (md: Record<string, unknown> | undefined): string => {
+        const meta = md || {};
+        for (const field of ["productionAssetId", "characterAssetId", "sceneAssetId", "assetId", "sharedLibraryAssetId"]) {
+            const value = String(meta[field] || "").trim();
+            if (value) return value;
+        }
+        const entity = meta.productionEntity as Record<string, unknown> | undefined;
+        return String(entity?.entityId || "").trim();
+    };
+    const dramas = db.db.prepare("SELECT folder_id, shared_asset_canvas_id AS canvasId FROM drama_projects WHERE shared_asset_canvas_id IS NOT NULL AND shared_asset_canvas_id <> ''").all() as Array<{ folder_id: string; canvasId: string }>;
+    let written = 0;
+    for (const drama of dramas) {
+        const project = rawProject(db, drama.canvasId);
+        if (!project) continue;
+        const operations: CanvasOperation[] = [];
+        for (const node of nodes(project)) {
+            if (!sharedProductionNodeKinds.has(node.type)) continue;
+            const metadata = (node.metadata || {}) as Record<string, unknown>;
+            if (metadata.sharedAssetReference || explicitIdentity(metadata)) continue;
+            const nodeId = String(node.id);
+            const canonicalId = sharedNodeAssetId(drama.folder_id, nodeId);
+            const record = rawAsset(db, canonicalId);
+            const source = sourceOf(record);
+            if (!record || source?.sourceProjectId !== drama.canvasId || source?.sourceNodeId !== nodeId) continue;
+            operations.push({ type: "update_node", id: nodeId, metadata: { sharedLibraryAssetId: canonicalId } });
+            written++;
+        }
+        if (operations.length) {
+            db.applyCanvasProjectOperations(drama.canvasId, undefined, operations, { runtimeWrite: true, source: { clientId: "system:shared-library-backfill", kind: "system", label: "回填共享资产规范 ID" } });
+        }
+    }
+    return written;
+}
+
+/**
  * A shared source node is one library item even when old writes left multiple asset IDs
  * pointing at it. Keep the row referenced by the source node when projecting list views;
  * the other IDs remain readable for existing production references.
@@ -357,10 +404,17 @@ function syncSharedProductionOwners(db: BackendDatabase, source: SharedAssetSour
         }
         const episodeCanvasRaw = episode.canvasId ? db.getCanvasProject(episode.canvasId) : null;
         const episodeCanvas = episodeCanvasRaw ? { ...episodeCanvasRaw, nodes: nodes(episodeCanvasRaw).map(episodeNode => {
+            const reference = episodeNode.metadata?.sharedAssetReference;
             const origin = episodeNode.metadata?.sharedAssetOrigin;
-            if (episodeNode.metadata?.sharedAssetReference || origin?.sourceProjectId !== source.sourceProjectId || origin?.sourceNodeId !== source.sourceNodeId) return episodeNode;
-            const reference = { dramaId: source.dramaId, assetId: source.assetId, sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId, writeThrough: true };
-            return resolveSharedAssetNode({ ...episodeNode, metadata: { ...episodeNode.metadata, sharedAssetReference: reference } }, node);
+            const refMatches = !!reference && reference.sourceProjectId === source.sourceProjectId && reference.sourceNodeId === source.sourceNodeId;
+            const originMatches = !!origin && origin.sourceProjectId === source.sourceProjectId && origin.sourceNodeId === source.sourceNodeId;
+            // 临时投影视图必须把匹配本 source 的引用节点（sharedAssetReference，如分集 episode-ref）也用 canonical 新节点重基，
+            // 不能只重基 sharedAssetOrigin 节点：否则 sharedSubjectPictureMedia 在采用/生成落地前读到分集节点旧投影，
+            // 把旧图写回 director.assets，造成「画布节点已是新图、制作稿 assets 仍是旧图」的割裂。
+            if (!refMatches && !originMatches) return episodeNode;
+            const ref = refMatches ? reference
+                : { dramaId: source.dramaId, assetId: source.assetId, sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId, writeThrough: true };
+            return resolveSharedAssetNode({ ...episodeNode, metadata: { ...episodeNode.metadata, sharedAssetReference: ref } }, node);
         }) } : null;
         for (const linkedPlan of plans.filter(item => item.sharedSource?.sourceProjectId === source.sourceProjectId && item.sharedSource?.sourceNodeId === source.sourceNodeId)) {
             if (String(linkedPlan.version || "") !== version) { linkedPlan.version = version; changed = true; }

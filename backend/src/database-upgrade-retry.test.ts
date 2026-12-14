@@ -31,7 +31,7 @@ test("format migration rolls back payloads and marker together, then retries wit
     migrated = new BackendDatabase(file);
     assert.equal(migrated.db.prepare("SELECT MAX(version) v FROM schema_migrations").get()!.v, DATABASE_SCHEMA_VERSION);
     assert.equal(storedJsonText(migrated.db.prepare("SELECT input_json v FROM tasks").get()!.v), raw);
-    const snapshots = fs.readdirSync(directory).filter(name => name.includes("pre-schema-v52-to-v53"));
+    const snapshots = fs.readdirSync(directory).filter(name => name.includes(`pre-schema-v52-to-v${DATABASE_SCHEMA_VERSION}`));
     assert.equal(snapshots.length, 2);
     for (const name of snapshots) {
         const backup = new DatabaseSync(path.join(directory, name), { readOnly: true });
@@ -42,6 +42,6 @@ test("format migration rolls back payloads and marker together, then retries wit
         } finally { backup.close(); }
     }
     migrated.close(); migrated = new BackendDatabase(file);
-    assert.equal(fs.readdirSync(directory).filter(name => name.includes("pre-schema-v52-to-v53")).length, 2);
+    assert.equal(fs.readdirSync(directory).filter(name => name.includes(`pre-schema-v52-to-v${DATABASE_SCHEMA_VERSION}`)).length, 2);
     assert.deepEqual(migrated.getTask("old")!.input, JSON.parse(raw));
 });

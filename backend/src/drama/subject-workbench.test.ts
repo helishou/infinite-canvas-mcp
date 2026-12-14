@@ -175,7 +175,7 @@ test("saving unchanged Shot content neither recompiles nor reports existing miss
     assert.deepEqual(saved.referenceSync || [], []);
 });
 
-test("an automatically registered refresh applies compiled input once and reaches translation without submitting media", async t => {
+test("an automatically registered refresh applies compiled input once without submitting media", async t => {
     let database!: BackendDatabase;
     const service = fixture(t, true, db => { database = db; }), director = directorV2();
     director.source.subject_registry = [];
@@ -191,7 +191,7 @@ test("an automatically registered refresh applies compiled input once and reache
         ops: [{ type: "set_director_production", director }] });
     const saved = service.edit("ep", { operationId: "pipeline-edit", expectedRevision: initial.revision,
         ops: [{ type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The door opens slowly." } }] }) as any;
-    let enqueues = 0, applications = 0, translations = 0;
+    let enqueues = 0, applications = 0;
     const prompt = "integrated_multimodal_description:\n[Shot 1] The door opens slowly.\n\noverall_soundscape:\nRoom tone.\n\nnon_diegetic_music:\nNone.\n";
     const compilations = {
         enqueue: () => { enqueues++; return { status: "succeeded", preparedId: "pipeline-prepared" }; },
@@ -208,19 +208,18 @@ test("an automatically registered refresh applies compiled input once and reache
                 ops: [{ type: "set_director_production", director: compiled }] }, undefined, false, undefined, undefined, new Set(["C1"]));
         },
     };
-    Object.assign(service, { translateCompiledPrompts: async () => { translations++; return {}; } });
     const coordinator = new ClipRefreshCoordinator(service, compilations as any, "fixture");
     coordinator.wake("ep");
     await new Promise<void>(resolve => setImmediate(resolve));
     const job = service.clipRefreshStore("ep").get(saved.clipRefresh.operationId)!;
     assert.equal(job.status, "succeeded");
-    assert.deepEqual([enqueues, applications, translations], [1, 1, 1]);
+    assert.deepEqual([enqueues, applications], [1, 1]);
     assert.deepEqual(job.application.referenceSync.map((item: any) => [item.targetId, item.status]), [["C1", "ready"]]);
     const node = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.type === "minimax-h3:video");
     assert.equal(node.metadata.segments[0].prompt, prompt);
     assert.equal(service.clipRefreshStore("ep").byEditAll("pipeline-apply").length, 0, "applying compiled input must not queue another compile");
     coordinator.wake("ep");
-    assert.deepEqual([enqueues, applications, translations], [1, 1, 1]);
+    assert.deepEqual([enqueues, applications], [1, 1]);
     assert.equal((productionWriteReceipt({ ok: true, production: saved }, { tool: "production_edit", input: { operationId: "pipeline-edit" } }) as any).mediaSubmitted, false);
 });
 

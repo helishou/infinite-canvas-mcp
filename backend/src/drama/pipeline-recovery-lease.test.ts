@@ -110,7 +110,7 @@ test("任务终态即时唤醒：按 taskId 反查剧目并清掉节流，无关
     } finally { f.close(); }
 });
 
-const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\ndetailed_description:\n[Shot 1] 00:00-00:02 A quiet night.\n";
+const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\nretention_analysis:\n<Picture 1> (shots): fully_preserved\ndetailed_description:\n[Shot 1] 00:00-00:02 A quiet night.\noverall_soundscape:\nrain\nnon_diegetic_music:\nN/A\n";
 
 function promptRecoveryFixture(promptText: string) {
     const f = fixture();

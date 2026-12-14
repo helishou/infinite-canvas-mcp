@@ -160,7 +160,7 @@ export function createManualDirectorAsset(director: DirectorProduction, operatio
 }
 
 /** Removes an asset definition and its asset-ID links while preserving its registered scene/character entity. */
-export function deleteDirectorAsset(director: DirectorProduction, assetId: string): void {
+export function deleteDirectorAsset(director: DirectorProduction, assetId: string, options: { removeEntity?: boolean } = {}): void {
     const id = assetId.trim();
     if (!id) throw new Error("ASSET_ID_REQUIRED: 资产 ID 不能为空");
     const source = director.source as Record<string, any>;
@@ -175,9 +175,44 @@ export function deleteDirectorAsset(director: DirectorProduction, assetId: strin
     const entityKind = kind === "character" || kind === "person" || kind === "role" ? "character"
         : kind === "scene" || kind === "environment" || kind === "location" ? "scene" : "asset";
     const allSubjects = rows(source.subject_registry);
-    const relatedSubjects = entityKind === "asset"
+    let relatedSubjects = entityKind === "asset"
         ? allSubjects.filter(subject => subject.entityRef?.kind === "asset" && String(subject.entityRef?.id || "") === id)
         : [];
+
+    // 显式 removeEntity：删除素材的同时清掉它登记的角色/场景实体与关联主体。默认关闭，
+    // 保留现有「删素材只删定义、实体与场次结构不动」的语义。仅在实体确实无人引用时允许，
+    // 否则会留下指向已删实体的镜头/台词/连续性悬空引用，制作稿合同反而不可读。
+    let entityRegistryKey: "character_registry" | "scene_registry" | undefined;
+    let entityIdToRemove: string | undefined;
+    if (options.removeEntity === true) {
+        if (!plan) throw new Error(`ASSET_REMOVE_ENTITY_NO_PLAN: ${id}`);
+        entityIdToRemove = String(plan.entity_id || "").trim();
+        if (!entityIdToRemove) throw new Error(`ASSET_ENTITY_ID_REQUIRED: ${id}`);
+        entityRegistryKey = entityKind === "character" ? "character_registry" : entityKind === "scene" ? "scene_registry" : undefined;
+        if (!entityRegistryKey) throw new Error(`ASSET_REMOVE_ENTITY_UNSUPPORTED: ${entityKind}`);
+        // 关联主体：按实体身份或指向本素材的图片绑定命中；与原有 asset 型主体合并去重。
+        const extraSubjects = allSubjects.filter(subject => {
+            const ref = subject.entityRef && typeof subject.entityRef === "object" ? subject.entityRef as Row : {};
+            const byEntity = String(ref.kind || "") === entityKind && String(ref.id || "") === entityIdToRemove;
+            const byBinding = rows(subject.pictureBindings).some(binding => String(binding.assetId || binding.asset_id || "") === id);
+            return byEntity || byBinding;
+        });
+        relatedSubjects = [...new Set([...relatedSubjects, ...extraSubjects])];
+        const removingSubjectIds = new Set(relatedSubjects.map(subject => String(subject.id || "")));
+        const hasSubjectRef = (ids: unknown): boolean => Array.isArray(ids) && ids.some(item => removingSubjectIds.has(String(item)));
+        const ledger = source.ledger && typeof source.ledger === "object" ? source.ledger as Row : undefined;
+        const stillReferenced = rows(source.shots).some(shot =>
+            rows(shot.subject_usages).some(usage => removingSubjectIds.has(String(usage.subjectId ?? usage.subject_id ?? "")))
+            || hasSubjectRef(shot.camera?.attention_subject_ids)
+            || rows(shot.keyframes).some(frame => hasSubjectRef(frame.subjectIds ?? frame.subject_ids))
+            || rows(shot.reference_requirements).some(ref => hasSubjectRef(ref.subjectIds ?? ref.subject_ids))
+            || (entityKind === "character" && Array.isArray(shot.characters) && shot.characters.some(row => String(((row && typeof row === "object") ? (row.id ?? row.character_id) : row) || "") === entityIdToRemove))
+            || (entityKind === "scene" && String(shot.scene_id || "") === entityIdToRemove))
+            || rows(source.utterances).some(line => removingSubjectIds.has(String(line.speakerSubjectId || "")))
+            || rows(ledger?.facts).some(fact => String(fact.object_id || "") === entityIdToRemove)
+            || (entityKind === "scene" && rows(source.script_scenes).some(scene => String(scene.scene_id || scene.id || "") === entityIdToRemove));
+        if (stillReferenced) throw new Error(`ASSET_ENTITY_STILL_REFERENCED: ${entityIdToRemove} 仍被镜头/台词/连续性/场次引用，不能连同实体删除`);
+    }
     const subjectIds = new Set(relatedSubjects.map(subject => String(subject.id || "")));
     // Character and scene subjects stay registered on purpose, but the picture bindings that point
     // at this asset must disappear from the Subject *and* from every Shot/keyframe that selected
@@ -202,6 +237,10 @@ export function deleteDirectorAsset(director: DirectorProduction, assetId: strin
         asset_cards: cards.filter(row => valueOf(row) !== id),
     };
     if (relatedSubjects.length) sourceWithoutAsset.subject_registry = allSubjects.filter(subject => !relatedSubjects.includes(subject));
+    if (entityRegistryKey && entityIdToRemove) {
+        sourceWithoutAsset[entityRegistryKey] = rows(source[entityRegistryKey])
+            .filter(row => String(row.id || "") !== entityIdToRemove);
+    }
     if (ledger) {
         const nextLedger = { ...ledger };
         if (Array.isArray(ledger.facts)) nextLedger.facts = ledger.facts.filter((fact: Row) => !removedFacts.has(String(fact?.id || "")));

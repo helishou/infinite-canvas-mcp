@@ -26,6 +26,8 @@ export const pipelineOptionsSchema = z.object({
     assetExtractModel: z.string().optional(),
     videoPromptModel: z.string().optional(),
     planModel: z.string().optional(),
+    bibleModel: z.string().optional(),
+    scriptModel: z.string().optional(),
     imageResolution: z.enum(["1k", "2k", "4k"]).optional(),
     // 剧目级段视频分辨率档位（影策 videoResolution）：短边像素档 + 画幅，联动写进 H3 段真实出片参数。
     videoResolution: z.enum(["480p", "720p", "1080p", ""]).optional(),
@@ -188,13 +190,33 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             // 段级明细实测可达 182 条 / 1.08 MB（占整个响应的 94%），是 MCP 单次返回超限的主因：
             // 网页默认仍需明细，非网页读取可传 segmentJobs=0 换成同口径摘要，需要明细时再显式读取。
             const segmentJobsDetail = String(req.query.segmentJobs ?? "1") !== "0";
-            let segmentQueue = await pipeline.segmentQueue(dramaId);
+            // 详细段队列派生每集串行请求 production+logs+canvas（600s 自调用超时，单进程下
+            // 并发轮询会互相 terminated 且整份 status 长时间不返回——前端拿不到 jobCounts 时
+            // 回退 generation_logs 求和「已完成160/待重试5」，与底部计数双源不一致）。
+            // 主体先返回，段队列在响应后仍异步填充缓存：本次先带缓存行（无则空），下轮轮询即齐。
+            // 注意：底部计数 jobCounts 已在主体中同源返回，不再被段派生阻塞。
+            let segmentQueue: Array<Record<string, unknown>> = [];
+            try {
+                const cached = (pipeline as any).peekSegmentQueueCache?.(dramaId) as Array<Record<string, unknown>> | undefined;
+                segmentQueue = cached ? [...cached] : [];
+            } catch { segmentQueue = []; }
             if (archivedEpisodeIds.size) {
-                segmentQueue = (segmentQueue as Array<Record<string, unknown>>)
+                segmentQueue = segmentQueue
                     .filter(row => !row.episodeId || !archivedEpisodeIds.has(String(row.episodeId)));
             }
-            result.segmentJobs = segmentJobsDetail ? segmentQueue as never : undefined;
-            if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(segmentQueue as Array<Record<string, unknown>>) as never;
+            // status().segmentJobs 是与 jobCounts 同源同过滤的段真作业行（路由过滤口径一致）：
+            // 派生缓存为空时用它兜底，保证进行中/失败列表第一轮就与计数对齐；缓存齐后以派生行（含日志时间）为准。
+            // 两源并集去重（按行 id）：派生行带日志真值（模型/taskId/时间/prompt），真作业行带
+            // jobCounts 覆盖的孤儿/直写行——只二选一时，第一轮或派生失败那几轮整段行全是空模型。
+            const statusSegmentJobs = (result as any).segmentJobs as Array<Record<string, unknown>> | undefined;
+            const byRowId = new Map<string, Record<string, unknown>>();
+            for (const row of statusSegmentJobs || []) byRowId.set(String(row.id || ""), row);
+            for (const row of segmentQueue) byRowId.set(String(row.id || ""), row);
+            const mergedSegmentJobs = [...byRowId.values()];
+            result.segmentJobs = segmentJobsDetail ? mergedSegmentJobs as never : undefined;
+            if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(mergedSegmentJobs) as never;
+            // 响应后异步刷新段队列缓存（不 await：不阻塞本次状态返回）。
+            void pipeline.segmentQueue(dramaId).catch(() => undefined);
             // 历史模式只回最近 120 条（listJobs 按加入时间升序），与影策 listDramaJobs(projectId, 120) 同量级。
             if (history && Array.isArray(result.jobs)) result.jobs = result.jobs.slice(-120);
             res.json({ ok: true, ...result });

@@ -184,6 +184,28 @@ test("段级换造型：subjectId 传成历史实体节点 ID 时也能定位到
     assert.deepEqual(usage.pictureBindingIds, [look.id], "节点 ID 也要能落到真实主体上");
 });
 
+test("段级换造型：共享资产裸 id library-AST-CHAR-MULI 能落到长 subjectId 主体", (t: test.TestContext) => {
+    const service = fixture(t), director = directorV2();
+    const source = director.source as Record<string, any>;
+    const fullSubjectId = "CHAR_production-shared-assets-x_library-AST-CHAR-MULI";
+    source.subject_registry[0].id = fullSubjectId;
+    source.subject_registry[0].entityRef.id = fullSubjectId;
+    source.shots[0].subject_usages[0].subjectId = fullSubjectId;
+    director.sourceHash = directorHash(director.source);
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
+
+    const before = service.get("ep");
+    const saved = service.edit("ep", { operationId: "look-by-asset-suffix", expectedRevision: before.revision, ops: [
+        { type: "set_segment_subject_look", segmentId: "C1", subjectId: "library-AST-CHAR-MULI", storageKey: "image:look-b" },
+    ] });
+    const after = (saved as any).draft.director!.source as Record<string, any>;
+    const look = (after.subject_registry as any[]).find(row => row.id === fullSubjectId).pictureBindings
+        .find((binding: any) => binding.selection?.mode === "selected_result");
+    assert.ok(look, "裸资产后缀也要定位到主体并补服装绑定");
+    assert.deepEqual((after.shots as any[])[0].subject_usages[0].pictureBindingIds, [look.id]);
+});
+
 test("段级换造型：非本角色节点的图与不在本段的角色都明确拒绝", t => {
     const service = fixture(t), director = directorV2();
     const created = service.get("ep");

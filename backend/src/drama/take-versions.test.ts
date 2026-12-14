@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BackendDatabase } from "../db.js";
+import { DATABASE_SCHEMA_VERSION } from "../database-upgrade.js";
 import { adoptTake, listTakes, recordTake } from "./clip-video-versions.js";
 
 type TestFn = (name: string, fn: () => void | Promise<void>) => void;
@@ -28,7 +29,8 @@ function fixture(oldSchema = false) {
             CREATE TABLE canvas_projects(id TEXT PRIMARY KEY,title TEXT,created_at TEXT,updated_at TEXT);
             CREATE TABLE drama_projects(folder_id TEXT PRIMARY KEY,outline TEXT,description TEXT,cover_storage_key TEXT,tags_json TEXT,updated_at TEXT,shared_asset_canvas_id TEXT,production_plan_json TEXT);
             CREATE TABLE drama_episodes(id TEXT PRIMARY KEY,drama_id TEXT,episode_number INTEGER,title TEXT,synopsis TEXT,full_plot TEXT,canvas_id TEXT,created_at TEXT,updated_at TEXT,source_format TEXT,source_text TEXT,chapter_ids_json TEXT);
-            CREATE TABLE schema_migrations(version INTEGER,applied_at TEXT);INSERT INTO schema_migrations VALUES(53,'2026-01-01');`);
+            CREATE TABLE schema_migrations(version INTEGER,applied_at TEXT);`);
+        seed.prepare("INSERT INTO schema_migrations VALUES(?,?)").run(DATABASE_SCHEMA_VERSION, '2026-01-01');
         seed.close();
     }
     const db = new BackendDatabase(file);

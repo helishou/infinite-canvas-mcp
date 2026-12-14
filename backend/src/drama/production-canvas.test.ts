@@ -1711,7 +1711,7 @@ test("Clip synchronization also assigns unbound segments to their scene H3 nodes
     }
 });
 
-test("draft readiness blocks a Segment whose compiled artifact is stale instead of reporting ready", async t => {
+test("draft readiness blocks a Segment without an executable Clip prompt and guides write-back instead of the retired compile gate", async t => {
     const f = referenceClipFixture(t), projectId = f.projectId;
     const before = f.episode.get("ep");
     await f.episode.edit("ep", { operationId: "stale-compiled-segment", expectedRevision: before.revision,
@@ -1719,7 +1719,14 @@ test("draft readiness blocks a Segment whose compiled artifact is stale instead 
     assert.equal(f.episode.get("ep").draft.director!.artifacts.find(item => item.targetId === "seg1")!.status, "stale");
     const target = f.episode.workflowReadiness("ep").targets.find(item => item.id === "segment:seg1")!;
     assert.equal(target.status, "blocked", JSON.stringify({ target, artifact: f.episode.get("ep").draft.director!.artifacts.find(item => item.targetId === "seg1") }));
-    assert.match(target.blockers.join("; "), /重新编译/);
+    // 新口径：stale artifact 不再硬拦；缺可执行正文才拦，且文案指引起 set_director_clip_prompt 回写。
+    assert.match(target.blockers.join("; "), /缺少可执行 H3 正文|set_director_clip_prompt/);
+    // 正例：画布段写入可执行正文后，即使 artifact 仍 stale，"缺正文"指引也应消失。
+    const group = f.episode.get("ep").draft.clipGroups.find(item => item.id === "seg1")!;
+    const project = f.db.getCanvasProject(projectId)!;
+    f.db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: "subject_definitions:\n<Subject 1> fixture entrance.\n" } }], { runtimeWrite: true });
+    const afterPrompt = f.episode.workflowReadiness("ep").targets.find(item => item.id === "segment:seg1")!;
+    assert.doesNotMatch(afterPrompt.blockers.join("; "), /缺少可执行 H3 正文|set_director_clip_prompt/);
     assert.ok(f.db.getCanvasProject(projectId));
 });
 
@@ -2491,4 +2498,27 @@ test("set_director_clip_prompt 用 shotId 解析所在 Clip：免读画布、免
     const node = (f.db.getCanvasProject(projectId)!.nodes as any[]).find(item => item.id === group.nodeId)!;
     const clip = node.metadata.segments.find((item: any) => item.id === group.segmentId)!;
     assert.equal(clip.prompt, "新版正文：雨夜官道，马车侧翻。");
+});
+
+test("set_director_clip_prompt 授权回写落状态表终态：ready + 画布段带当前源哈希与人工标记", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    Object.values(d.shotInputs).forEach(input => { input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId; });
+    d.sourceHash = directorHash(d.source);
+    d.artifacts = d.artifacts.map(artifact => ({ ...artifact, sourceHash: d.sourceHash, receipt: { ...artifact.receipt, sourceHash: d.sourceHash } }));
+    save(f.episode, "ep", d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const prepared = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1"], "prepare-prompt-state");
+    const group = prepared.draft.clipGroups.find(item => item.id === "seg1")!;
+    const shotId = String((d.source.segments as any[]).find(segment => segment.id === "seg1")!.shot_ids[0]);
+    const hashAtWrite = f.episode.get("ep").draft.director!.sourceHash;
+    const written = await f.episode.edit("ep", { operationId: "prompt-state-write", ops: [
+        { type: "set_director_clip_prompt", shotId, prompt: "授权回写正文：夜雨长街，灯笼高悬。", confirmed: true },
+    ] });
+    const row = f.db.db.prepare("SELECT prompt_status, prompt_error FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get("ep", "seg1") as { prompt_status: string; prompt_error: string | null } | undefined;
+    assert.equal(row?.prompt_status, "ready", "授权回写的撰写终态必须落状态表；段卡不得在新鲜写入后继续误报过期");
+    const node = (f.db.getCanvasProject(projectId)!.nodes as any[]).find(item => item.id === group.nodeId)!;
+    const clip = node.metadata.segments.find((item: any) => item.id === group.segmentId)!;
+    assert.equal(clip.promptCustom, true, "显式授权的人工回写应带人工标记");
+    assert.equal(clip.promptSourceHash, hashAtWrite, "画布段应记录写入时库内状态下的源稿哈希（提交收尾的规范化重算不在写入路径内）");
 });

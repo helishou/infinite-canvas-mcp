@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapPromptPicturesByBinding, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
-import { refsForSegment } from "../../../plugins/canvas/minimax-h3/src/services/h3-data.js";
+import { refsForSegment } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
 
@@ -386,6 +386,13 @@ test("编译砍掉后源稿直投：无编译回执时从 source.segments 投影
 
 test("段级换造型的 lookOverrides 覆盖画布已有绑定，而不是只补缺", () => {
     const data = structuredClone(twoSceneProduction);
+    data.director.source.subject_registry = [{
+        id: "SUB-1", kind: "character", entityRef: { ownerKind: "episode", ownerId: "EP", kind: "character", id: "SUB-1" },
+        pictureBindings: [
+            { id: "PB-OLD", assetId: "char-1", sourceNode: { nodeId: "CHAR" }, selection: { mode: "node_selection" }, provides: ["identity"] },
+            { id: "PB-NEW", assetId: "char-1", sourceNode: { nodeId: "CHAR" }, selection: { mode: "selected_result", resultId: "CHAR:character-image:image:new" }, provides: ["clothing"] },
+        ],
+    }];
     data.director.source.segments[0] = {
         id: "CLIP_A", mode: "Ref2VA", duration: 4,
         referenceBindings: [{ id: "rb-1", assetId: "char-1", role: "character", mediaType: "image", storageKey: "image:old", enabled: true, order: 0 }],
@@ -401,6 +408,8 @@ test("段级换造型的 lookOverrides 覆盖画布已有绑定，而不是只�
     assert.ok(segment, "应产出段");
     assert.equal(segment!.referenceBindings[0].storageKey, "image:new", "显式换造型必须压过画布已有绑定");
     assert.equal(segment!.referenceBindings[0].subjectId, "SUB-1", "同时补齐主体身份");
+    assert.equal(segment!.referenceBindings[0].pictureBindingId, "PB-NEW", "投影要落到被选中的服装绑定，而不是停在默认身份绑定");
+    assert.deepEqual(segment!.referenceBindings[0].picturePurpose, ["clothing"], "参考绑定应带服装用途");
 });
 
 test("重拆镜后新段即使源稿不存绑定，也按镜头结构化引用现算真实参考图", () => {

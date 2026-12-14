@@ -379,25 +379,6 @@ test("saving a shot's dialogue edits its shared text slice and keeps the other s
     assert.equal(temporaryLine.speakerSubjectId, undefined, "a temporary speaker does not create or reference a registered Subject");
 });
 
-test("Backend recovery resumes prepared translations by their persisted operation identity", (t) => {
-    const { db, service } = fixture(t);
-    const request = { kind: "episode", id: "episode", expectedRevision: 3, targetIds: ["SEG1", "SEG2"] };
-    db.prepareMcpCommand({ operationId: "recover-translation", tool: "production_translate_compiled_prompts", targetId: "episode", projectId: "canvas",
-        request, payload: { stage: "translate", resumeRequest: request }, receipt: { translationStatus: "applying" } });
-    db.prepareMcpCommand({ operationId: "legacy-translation", tool: "production_translate_compiled_prompts", targetId: "episode", projectId: "canvas",
-        request: { ...request, expectedRevision: 2 }, payload: { stage: "translate" }, receipt: { translationStatus: "translating" } });
-    let scheduled: any;
-    (service as any).scheduleCompiledPromptTranslation = (...args: unknown[]) => { scheduled = args; };
-
-    assert.equal(service.recoverCompiledPromptTranslations(), 1);
-    assert.equal(scheduled[0], "episode");
-    assert.equal(scheduled[1], "canvas");
-    assert.deepEqual(scheduled[2], { expectedRevision: 3, operationId: "recover-translation", targetIds: ["SEG1", "SEG2"] });
-    assert.deepEqual(scheduled[3].request, request);
-    assert.equal(db.getMcpCommandReceipt("legacy-translation")?.receipt?.translationStatus, "retry_required");
-    assert.equal(db.getMcpCommandReceipt("legacy-translation")?.status, "prepared", "recoverable request remains on the original receipt");
-});
-
 const governEngine = { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" };
 
 function governSource() {

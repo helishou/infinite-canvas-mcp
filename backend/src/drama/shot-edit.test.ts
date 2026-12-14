@@ -281,3 +281,25 @@ test("insert 不传 shotId 时可用 shots[] 一次建多镜段落，并按合�
     assert.throws(() => editDirectorShot(tooShort, { type: "edit_director_shot", action: "insert", anchorShotId: "S2",
         shots: [shot("S8", 24), shot("S9", 12)] } as any), /4–15 秒/);
 });
+
+test("split 把镜头台词整段留在前半镜、后半镜清空，merge 再原样合回（不再按 utterance_refs 切字）", () => {
+    const d = fixture(), source = d.source as any;
+    source.shots[0].dialogues = [{ speaker: "栓子", text: "回来先问蛋" }];
+    editDirectorShot(d, { type: "edit_director_shot", action: "split", shotId: "S1", newShotId: "N", splitFrame: 24, textOffsets: { U: 2 } });
+    const [first, second] = (d.source as any).shots;
+    assert.deepEqual(first.dialogues, [{ speaker: "栓子", text: "回来先问蛋" }]);
+    assert.deepEqual(second.dialogues, []);
+    editDirectorShot(d, { type: "edit_director_shot", action: "merge", shotId: "S1", targetShotId: "N" });
+    assert.deepEqual((d.source as any).shots[0].dialogues, [{ speaker: "栓子", text: "回来先问蛋" }]);
+});
+
+test("merge 合并两镜各自的台词，一句不丢", () => {
+    const d = fixture(), source = d.source as any;
+    source.shots[0].dialogues = [{ speaker: "栓子", text: "回来先问蛋" }];
+    source.shots[1].dialogues = [{ speaker: "旁白", text: "屋外有人应了一声。" }];
+    editDirectorShot(d, { type: "edit_director_shot", action: "merge", shotId: "S1", targetShotId: "S2" });
+    assert.deepEqual((d.source as any).shots[0].dialogues, [
+        { speaker: "栓子", text: "回来先问蛋" },
+        { speaker: "旁白", text: "屋外有人应了一声。" },
+    ]);
+});

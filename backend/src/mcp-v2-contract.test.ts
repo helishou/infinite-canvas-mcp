@@ -40,8 +40,8 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   backend.get("/drama/episodes/multi/production/compilations/:operationId", (req, res) => {
     requestedCompilationId = req.params.operationId;
     res.json({ ok: true, compilation: { sourceSaved: true, operationId: requestedCompilationId, status: "running", targetCount: 2, targetIds: ["SEG1", "SEG2"],
-      counts: { ready: 1, running: 1, blocked: 0, failed: 0, translated: 0, translating: 1 },
-      phases: { source: "saved", compilation: "running", application: "pending", translation: "translating", mediaSubmitted: false }, mediaSubmitted: false } });
+      counts: { ready: 1, running: 1, blocked: 0, failed: 0 },
+      phases: { source: "saved", compilation: "running", application: "pending", mediaSubmitted: false }, mediaSubmitted: false } });
   });
   backend.get("/comfy/tasks/comfy-summary-task", (req, res) => {
     requestedComfyView = String(req.query.view || "");
@@ -113,7 +113,6 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   const combinedStatus = JSON.parse(textOf(combinedStatusResult));
   assert.equal(requestedCompilationId, "parent-edit");
   assert.equal(combinedStatus.compilation.targetCount, 2);
-  assert.equal(combinedStatus.compilation.phases.translation, "translating");
   assert.equal(combinedStatus.compilation.mediaSubmitted, false);
   assert.ok(Buffer.byteLength(textOf(combinedStatusResult), "utf8") < 1500, "one aggregate status read stays compact for the two-target task");
   const materialsResult = await client.callTool({ name: "h3_get_node_materials", arguments: { projectId: "material-project", nodeId: "material-node" } });
@@ -193,18 +192,6 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.deepEqual(receiptValue, { found: true, status: "committed" });
   const crossSessionReceipt = await secondClient.callTool({ name: "mcp_get_command_receipt", arguments: { operationId: "asset-add-v2-1" } });
   assert.deepEqual(commandReceiptOf(crossSessionReceipt), { found: true, status: "committed" });
-
-  const translatingOperationId = "translation-status-only";
-  db.prepareMcpCommand({ operationId: translatingOperationId, tool: "production_translate_compiled_prompts", targetId: "episode-1", request: { operationId: translatingOperationId }, payload: { stage: "translate" }, receipt: { translationStatus: "translating", targetIds: ["SEG1", "SEG2"], translatedCount: 1, cachedCount: 0 } });
-  const translationReceipt = await client.callTool({ name: "mcp_get_command_receipt", arguments: { operationId: translatingOperationId } });
-  assert.deepEqual(commandReceiptOf(translationReceipt), { found: true, status: "translating", targetCount: 2, targetIds: ["SEG1", "SEG2"], translatedCount: 1, cachedCount: 0, nextAction: { action: "wait", operationId: translatingOperationId } });
-
-  const rejectedTranslationId = "translation-rejected-status";
-  db.prepareMcpCommand({ operationId: rejectedTranslationId, tool: "production_translate_compiled_prompts", targetId: "episode-1", request: { operationId: rejectedTranslationId }, payload: { stage: "translate" }, receipt: { translationStatus: "applying" } });
-  db.rejectMcpCommand(rejectedTranslationId, "TRANSLATION_FAILED", "failed before commit");
-  const rejectedTranslation = await client.callTool({ name: "mcp_get_command_receipt", arguments: { operationId: rejectedTranslationId } });
-  assert.deepEqual(commandReceiptOf(rejectedTranslation), { found: true, status: "rejected", targetCount: 0, nextAction: { action: "review_failure" }, errorCode: "TRANSLATION_FAILED" },
-    "a rejected command must not keep advertising its last in-flight phase");
 
   const rejectedOperationId = "rejected-status-only";
   db.prepareMcpCommand({ operationId: rejectedOperationId, tool: "assets_upsert_batch", targetId: "asset-library", request: { operationId: rejectedOperationId }, payload: {}, receipt: {} });

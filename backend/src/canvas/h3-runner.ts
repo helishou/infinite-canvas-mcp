@@ -64,15 +64,95 @@ const H3_DEFAULTS_KEY = "plugin:minimax-h3:defaults:v1";
 const logger = createLogger("h3-runner");
 
 /**
+ * 无进展判定权威在引擎侧（comfyui2api/src/comfyui/progress-watchdog.ts）：
+ * 默认 30 分钟（DEFAULT_PROGRESS_STALL_MS），设置页 comfy.stallTimeoutMs 或
+ * 环境变量 COMFY_STALL_TIMEOUT_MS 可调（1 分钟–4 小时，0 = 关闭），引擎只在
+ * running 阶段判 watchdog_stalled 并停掉本次执行、写任务终态。画布 Backend
+ * 不许用更短的墙钟先判死——否则引擎还认为「没超时、还在跑」，Backend 已把
+ * 父任务收成失败，同一段会被误判失败/重复提交。
+ *
+ * Backend 只保留兜底收敛（见 waitForTerminal）：
+ * - 引擎 effective 阈值 > 0：兜底 = effective + 宽限（引擎没在阈值+宽限内给终态
+ *   时才收敛，防引擎进程死了永远没人收口）。
+ * - 引擎 effective = 0（关闭）：Backend 也不许据「无进展」先判死，只留孤儿兜底
+ *   （子任务行不存在 / 父任务脱离执行循环等与引擎执行无关的情形，见
+ *   reconcileOrphanedRunning / reconcileNoChildStale，口径不变）。
+ * Backend 读不到引擎设置的存储（引擎 runtime_settings 在 comfyui2api 进程内，
+ * Backend 只有 HTTP 客户端且 /api/settings 不在该客户端上；子任务 params 也不
+ * 透传有效阈值），故默认从引擎 effective 推导、拿不到时回退到与引擎一致的
+ * 默认 30 分钟 + 宽限——不要再引入第三个独立数字。effective 的来源见
+ * resolveEngineStallMs（子任务 params.stallTimeoutMs → 引擎侧常量镜像）。
+ */
+export const H3_PARENT_NO_CHILD_STALE_MS = 5 * 60_000;
+/** 与引擎 comfyui2api/src/comfyui/progress-watchdog.ts 的 DEFAULT_PROGRESS_STALL_MS 同步。 */
+export const ENGINE_DEFAULT_PROGRESS_STALL_MS = 30 * 60_000;
+export const ENGINE_MIN_PROGRESS_STALL_MS = 60_000;
+export const ENGINE_MAX_PROGRESS_STALL_MS = 4 * 60 * 60_000;
+/** 引擎在阈值内没给终态时，Backend 兜底收敛前额外等待的宽限（覆盖轮询/回写延迟量级）。 */
+export const H3_CHILD_NO_PROGRESS_GRACE_MS = 60_000;
+
+/**
+ * 从子任务 params 解析引擎 effective 无进展阈值（与引擎 resolveProgressStallMs 同口径）：
+ * 未传/空串/null → 引擎默认；0/负数 → 0（引擎关闭）；其余钳制 1 分钟–4 小时。
+ * Backend 目前拿不到引擎设置存储里的实时值（见上方常量块说明），子任务 params
+ * 里若带显式 stallTimeoutMs 就是权威单任务覆盖；没带则按引擎默认值推导兜底。
+ * 引擎侧将来若把 effective 透传进任务查询回执，优先读那个字段（见任务透传）。
+ */
+export function resolveEngineStallMs(raw: unknown): number {
+    if (raw === undefined || raw === null) return ENGINE_DEFAULT_PROGRESS_STALL_MS;
+    if (typeof raw === "string" && raw.trim() === "") return ENGINE_DEFAULT_PROGRESS_STALL_MS;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return ENGINE_DEFAULT_PROGRESS_STALL_MS;
+    if (value <= 0) return 0;
+    return Math.max(ENGINE_MIN_PROGRESS_STALL_MS, Math.min(ENGINE_MAX_PROGRESS_STALL_MS, Math.round(value)));
+}
+
+/**
+ * Backend 无进展兜底收敛阈值：由引擎 effective 推导（effective + 宽限）。
+ * effective = 0 表示引擎关了 → 返回 0 = Backend 不据无进展判死（只留孤儿收敛）。
+ * 不要再硬编码独立数字：阈值变化只改引擎側 effective / 上面的镜像常量。
+ */
+export function h3ChildNoProgressFallbackMs(engineStallMs: number): number {
+    if (!(engineStallMs > 0)) return 0;
+    return engineStallMs + H3_CHILD_NO_PROGRESS_GRACE_MS;
+}
+
+/**
+ * waitForTerminal 无进展兜底判定（纯函数，便于单测）：
+ * - engineStallMs = 0（引擎关闭）→ 永不据无进展判死；
+ * - 否则静止时长超过「effective + 宽限」才判死（引擎本应在 effective 内
+ *   给 watchdog_stalled + 终态，Backend 只是引擎进程死亡时的最后收口）。
+ */
+export function isH3ChildNoProgressFallbackExceeded(
+    now: number, lastProgressAt: number, lastUpdatedAt: number, engineStallMs: number,
+): boolean {
+    const fallbackMs = h3ChildNoProgressFallbackMs(engineStallMs);
+    if (!(fallbackMs > 0)) return false;
+    if (now - lastProgressAt > fallbackMs) return true;
+    return Number.isFinite(lastUpdatedAt) && now - lastUpdatedAt > fallbackMs;
+}
+
+/** 旧导出别名（兼容既有引用）：值已改为引擎默认 + 宽限，不再是独立 10 分钟。 */
+export const H3_CHILD_NO_PROGRESS_STALE_MS = h3ChildNoProgressFallbackMs(ENGINE_DEFAULT_PROGRESS_STALL_MS);
+
+/**
  * 「这一段可以跳过吗」的唯一判定：有归档成片，且输入没有过期。
  *
  * 只看 `result/resultStorageKey` 会把制作台标着「需重新生成」（inputOutdated）的段当成已完成，
  * 批量生成就变成「都已有最新成片」的空跑，用户以为在重拍、实际拍的是旧参数。
+ *
+ * `inputChanged` 是权威输入指纹现算结果（有归档指纹且与当前输入不一致 → true）：手工保存提示词的
+ * 编辑路径（applyCanvasProjectOperations 的 editorialBefore 对账）可能漏标 `inputOutdated`，
+ * 只看标志位会把已改提示词的段误判成已完成而跳过。算不出指纹时回落标志位，不反转现有口径。
  */
-export function h3SegmentCompleted(segment: Record<string, unknown> | undefined | null): boolean {
+export function h3SegmentCompleted(
+    segment: Record<string, unknown> | undefined | null,
+    inputChanged?: boolean,
+): boolean {
     if (!segment) return false;
     if (!segment.result && !segment.resultStorageKey) return false;
-    return segment.inputOutdated !== true;
+    if (segment.inputOutdated === true) return false;
+    return inputChanged !== true;
 }
 
 /** 只重放仍被画布节点或 Clip 绑定的父任务；已收口的历史任务不会再改变画布。 */
@@ -792,16 +872,39 @@ export class CanvasH3Runner {
     }
 
     /**
+     * 运行期收敛「父 running + currentChildTaskId 为空 + updated_at 长期不动」的僵尸父任务。
+     * 根因：execute 的内存 executing 互斥在 startChild 之前断掉（热重载关停等）时，父任务
+     * 永久 running 且从未派发子任务；reconcileOrphanedRunning 要求 childId 非空、
+     * reconcileOrphanedOnStartup 只在启动阶段调用（运行期刚创建正派发的任务会被误杀）。
+     * 正常派发在秒级内写 currentChildTaskId，阈值（见 H3_PARENT_NO_CHILD_STALE_MS）只针对
+     * 「长时间完全不动」，故运行期调用不会误杀正在派发的任务；executing 中的活任务也不收；
+     * 确认僵尸后走既有 fail 路径，经 finishParentNode 写回画布段 errorDetails。
+     */
+    reconcileNoChildStale(task: RuntimeTask, now = Date.now()) {
+        if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
+        if (String(task.result?.currentChildTaskId || "")) return false;
+        if (this.executing.has(task.id)) return false;
+        const updatedAt = Date.parse(task.updatedAt || "");
+        if (!Number.isFinite(updatedAt) || now - updatedAt <= H3_PARENT_NO_CHILD_STALE_MS) return false;
+        this.fail(task.id, "父任务长时间无子任务派发，已收敛为失败，可重新生成");
+        return true;
+    }
+
+    /**
      * 运行期僵尸父任务巡检。启动时的 reconcileOrphanedRunning 只跑一次：若子任务在
      * 巡检之后才超时失败（如本进程重启时子任务还在跑，1 小时后 waitVideo 超时），
      * 父任务与画布段会永远停在 running/loading。定时扫描补上这个窗口，只收敛
      * 「父 running + 当前子任务已 failed/cancelled」的僵尸，不碰仍在执行的任务。
+     * 同时收敛「父 running + 无当前子任务 + updated_at 长期不动」的僵尸（见 reconcileNoChildStale）。
      */
     startOrphanSweep(intervalMs = 30_000): () => void {
         const timer = setInterval(() => {
             try {
                 for (const task of this.stores.tasks.list({ kind: "canvas-h3-run", limit: 200 })) {
-                    if (task.status === "running") this.reconcileOrphanedRunning(task);
+                    if (task.status === "running") {
+                        this.reconcileOrphanedRunning(task);
+                        this.reconcileNoChildStale(task);
+                    }
                 }
             } catch { /* 巡检失败不影响下一次 */ }
         }, intervalMs);
@@ -1246,9 +1349,28 @@ export class CanvasH3Runner {
         }
         // 成片身份以 resultStorageKey 为准（result 只是旧读路径的媒体 URL）；
         // v4/v5 迁移后可能只剩 storageKey，不能因此把已成功的段再次提交。
-        // 但「有结果」不等于「最新」：输入改过（inputOutdated）的段在制作台显示「需重新生成」，
+        // 但「有结果」不等于「最新」：输入改过（inputOutdated）或权威输入指纹已变
+        // （手工保存提示词漏标 inputOutdated 时以指纹现算为准）的段在制作台显示「需重新生成」，
         // 批量生成若照样按已完成跳过，用户会收到「都已有最新成片」而实际拍的是旧参数。
-        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !h3SegmentCompleted(segments[index])).map((segmentIndex) => {
+        // 指纹与生成时冻结的 cacheFingerprint 对比（回写时写入段上，与 cache.output 的复用判定同源）：
+        // 手工保存提示词漏标 inputOutdated 时，现算指纹与归档指纹不一致即「输入已变」，必须重拍；
+        // 无归档指纹（老段）回落标志位，不反转口径。
+        const inputChangedBySegment = new Map<string, boolean>();
+        if (input.skipCompleted) {
+            for (const index of indices) {
+                const segment = segments[index];
+                if (!segment?.id || !segment.resultStorageKey) continue;
+                const stored = String(segment.cacheFingerprint || "");
+                if (!stored) continue;
+                try {
+                    const plan = { nodeId: String(node.id || ""), segmentId: String(segment.id), segmentIndex: index } as H3Plan;
+                    const { fingerprint } = this.clipCacheState(input, plan, input.params || {}, new Map());
+                    inputChangedBySegment.set(String(segment.id), fingerprint !== stored);
+                } catch { /* 算不出指纹回落标志位 */ }
+            }
+        }
+        const inputChangedOf = (segment: H3Segment) => inputChangedBySegment.get(String(segment.id || ""));
+        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !h3SegmentCompleted(segments[index], inputChangedOf(segments[index]))).map((segmentIndex) => {
             const segment = segments[segmentIndex];
             if (!segment.id) throw new Error(`H3 Clip ${segmentIndex + 1} 缺少身份标识`);
             const incoming = (segmentIndex === selected && resumesGroup) || (runSequence && segmentIndex > selected && motionContext(segmentIndex - 1));
@@ -1814,6 +1936,18 @@ export class CanvasH3Runner {
     }
 
     private async waitForTerminal(parentId: string, childId: string, base: number, weight: number) {
+        // 无进展兜底（权威在引擎，见常量块）：引擎在 effective 阈值内判
+        // watchdog_stalled 并写终态，Backend 本轮只在「远超 effective + 宽限
+        // 仍无终态」或子任务行不存在（孤儿）时收敛；引擎关闭（effective=0）
+        // 时永不据无进展判死。子任务行不存在仍立即抛错（孤儿情形，与
+        // 引擎执行无关，保留原口径）。
+        let lastProgress = Number.NaN;
+        let lastUpdatedAt = Number.NaN;
+        let lastProgressAt = Date.now();
+        // 引擎 effective 阈值：子任务 params 的单任务覆盖优先，未带时按
+        // 引擎默认值推导（Backend 读不到引擎设置存储，见常量块说明）。
+        // 每轮重读：params 若被后续写回修正，兜底口径随之更新。
+        let engineStallMs = ENGINE_DEFAULT_PROGRESS_STALL_MS;
         while (true) {
             this.assertActive(parentId);
             const child = this.stores.tasks.get(childId);
@@ -1828,6 +1962,22 @@ export class CanvasH3Runner {
                 if (progress > parent.progress) this.update(parentId, { progress });
             }
             if (["succeeded", "failed", "cancelled"].includes(child.status)) return child;
+            if (child.params && "stallTimeoutMs" in child.params) engineStallMs = resolveEngineStallMs(child.params.stallTimeoutMs);
+            const childProgress = Number(child.progress);
+            const childUpdatedAt = Date.parse(child.updatedAt || "");
+            // updated_at 解析失败时用墙钟兜底：仍按「本轮进度基线时刻」判断无进展时长。
+            // 若 DB 里的 updated_at 自本轮首读起就从未变化（基线未刷新），
+            // 已静止的时长比「本轮已等待时长」更长，直接据此判超时——这样能立即收口
+            // 已在等待前冻住的子任务，而不是再等一个完整的阈值窗口。
+            const effectiveUpdatedAt = Number.isFinite(childUpdatedAt) ? childUpdatedAt : lastProgressAt;
+            if (childProgress !== lastProgress || effectiveUpdatedAt !== lastUpdatedAt) {
+                lastProgress = childProgress;
+                lastUpdatedAt = effectiveUpdatedAt;
+                lastProgressAt = Date.now();
+            }
+            if (isH3ChildNoProgressFallbackExceeded(Date.now(), lastProgressAt, lastUpdatedAt, engineStallMs)) {
+                throw new Error(`H3 子任务长时间无进展且引擎侧已超过无进展阈值仍无终态（${childId}），已停止等待并收敛为失败，不重复提交生成`);
+            }
             await new Promise((resolve) => setTimeout(resolve, 500));
         }
     }

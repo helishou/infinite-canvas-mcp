@@ -37,7 +37,10 @@ function productionFinal(draft: unknown): FinalResource | undefined {
  */
 export function isFinalStale(final: FinalResource | undefined, segments: readonly SegmentVideoArtifact[]): boolean {
     if (!final?.storageKey) return false;
-    if (segments.some((segment) => segment.inputOutdated === true)) return true;
+    // inputOutdated 是段级标记（段提示词/引用改过、段视频取自旧输入），不单独判成片过期：
+    // 它在合成落库后不清、且先于段视频重新生成置真，只凭它判过期会把刚合成的成片误标过期
+    // （第4集实证：20:50 合成的成片因 8 段 inputOutdated 被误标过期且无法手动重合成）。
+    // 成片是否过期由时间对账定：当前段视频生成时间晚于成片合成时间即未进成片。
     if (!final.at) return false;
     const composed = Date.parse(final.at);
     if (!Number.isFinite(composed)) return false;
@@ -83,9 +86,10 @@ export function collectFinalClips(canvas: Record<string, any> | null | undefined
 }
 
 /**
- * render 准入（影策：整集所有段视频就绪且未过期才合成）。
- * 与前端 composeReady 同口径：每段要有当前/历史产物且未被标成 inputOutdated；
- * 锁定的段跳过。missing/stale 都大于 0 时不应合成，否则会产出半成品成片。
+ * render 准入（影策：整集所有段视频就绪才合成）。
+ * 只看每段是否有当前/历史产物；inputOutdated 是段级「需重新生成」标记，
+ * 不挡手动/流水线合成——成片过期由 isFinalStale 的时间对账判定（当前段视频晚于合成时间）。
+ * 锁定的段跳过。missing 大于 0 时不应合成，否则会产出半成品成片。
  */
 export function renderReadiness(
     canvas: Record<string, any> | null | undefined,
@@ -106,6 +110,7 @@ export function renderReadiness(
         const results = Array.isArray(segment?.results) ? segment.results as Array<Record<string, any>> : [];
         const hasVideo = Boolean(segment?.resultStorageKey || results.some((item) => Boolean(item?.storageKey)));
         if (!hasVideo) missing += 1;
+        // inputOutdated 不再计入准入：它是段级需重生成信号，不是「无产物」；stale 作为观测计数保留。
         else if (segment?.inputOutdated === true) stale += 1;
     }
     return { total, missing, stale };
@@ -154,13 +159,15 @@ export function segmentArtifacts(canvas: Record<string, any> | null | undefined,
         const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments as Array<Record<string, any>> : [];
         for (const segment of segments) {
             const key = String(segment?.resultStorageKey || "");
+            // 只认当前产物的日志时间：results[] 是按时间累加的历史，取首个命中会拿到旧版本的时间、
+            // 漏掉「当前段视频在合成后重新生成」（第4集实证）。按 storageKey 对齐当前产物再查日志。
             let generatedAt = "";
-            for (const result of (Array.isArray(segment?.results) ? segment.results : [])) {
-                const logId = String((result as Record<string, any>)?.generationLogId || "");
-                if (!logId) continue;
+            const results = Array.isArray(segment?.results) ? segment.results : [];
+            const current = key ? results.find((result) => String((result as Record<string, any>)?.storageKey || "") === key) : undefined;
+            const logId = String((current as Record<string, any>)?.generationLogId || "");
+            if (logId) {
                 const log = db.getGenerationLog(logId);
                 generatedAt = String(log?.finishedAt || log?.startedAt || "");
-                if (generatedAt) break;
             }
             artifacts.push({
                 ...(key ? { storageKey: key } : {}),

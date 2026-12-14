@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { parseEpisodeScriptBeats, resolveDramaTextModel } from "./outline-proposal.ts";
 
-// 改编/拆镜的文字模型：导演引擎当前模型第一优先 > 剧目步骤显式模型 > 全局 textModel。
+// 改编/拆镜的文字模型：步骤显式模型优先 > 导演引擎当前模型 > 全局 textModel。
 const director = { agentEngine: "hermes", agentModelByEngine: { hermes: "hermes-local::hy4-flash" } };
 assert.equal(resolveDramaTextModel({}, director), "hermes-local::hy4-flash");
 assert.equal(resolveDramaTextModel({ textModel: "global-text" }, director), "hermes-local::hy4-flash");
-assert.equal(resolveDramaTextModel({}, director, "episode-storyboard-model"), "hermes-local::hy4-flash", "导演引擎压过步骤显式模型");
+assert.equal(resolveDramaTextModel({}, director, "episode-storyboard-model"), "episode-storyboard-model", "步骤显式模型压过导演引擎模型");
 assert.equal(resolveDramaTextModel({ textModel: "global-text" }, { agentEngine: "codex" }, "episode-storyboard-model"), "episode-storyboard-model");
 assert.equal(resolveDramaTextModel({ textModel: "global-text" }, { agentEngine: "codex" }), "global-text");
 assert.equal(resolveDramaTextModel({}, { agentModel: "hermes-local::legacy-direct" }), "hermes-local::legacy-direct");

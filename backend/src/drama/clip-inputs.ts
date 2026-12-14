@@ -21,9 +21,20 @@ import type { CanvasOperation } from "../canvas/project-ops.js";
 const stableId = (kind: string, ...parts: string[]) => `${kind}-${crypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 24)}`;
 const object = (value: any): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value : {};
 /**
- * 段级参考图策略从真值（director.source.segments[].referenceOverrides）投影到 H3 Clip 编译产物。
- * 只重排/启停编译已产出的绑定身份，不复制也不臆造引用；auto 或未配置时不干预自动派生。
- * order/disabled 是 H3 Clip 上稳定的 binding ID；未列入 order 的绑定保持原相对顺序排在末尾。
+ * 段级参考图策略从真值（director.source.segments[].referenceOverrides）投影到 H3 Clip。
+ * 单一数据源口径：段参考绑定只有一份权威清单 —— director.source.shots 的结构化引用
+ * 自动派生（deriveSegmentReferenceBindings），加上 referenceOverrides 的用户覆写
+ * （additions/excluded/order/disabled）。每条写画布的投影路径（编译产物、源稿直投、
+ * 空段继承、自动补绑、prompts、审计）都必须先过这个函数再落画布，禁止任何路径直接把
+ * 派生结果写回画布——那是第二份数据源，也是删图复活/替换无效的根因
+ * （excluded 只在编译投影入口生效、其余入口绕过照样复活）。纯函数，就地更新
+ * segment.referenceBindings/referenceOrder 后返回同一对象。
+ * 重排/启停编译已产出的绑定身份；excluded 是画布手工删除的派生绑定，投影时必须真正过滤掉，
+ * 否则每次 prepare 都会把已删的场景/角色图派生回来（实测：删 Picture 1 后 prepare 投影复活）。
+ * 排除只认 storageKey（媒体主键）：删除命中被删图的 key，替换时旧图 key 被排除、新图 key
+ * 不在排除集里不会被误杀；assetId/binding id 不参与判定（同资产换图/同 id 替换都会误杀新图）。
+ * auto 且无新增/排除时不干预自动派生。order/disabled 是 H3 Clip 上稳定的 binding ID；
+ * 未列入 order 的绑定保持原相对顺序排在末尾。
  */
 export function applySegmentReferenceOverrides(segment: Record<string, any>, sourceSegments: unknown, targetId: string): Record<string, any> {
     const policy = object((Array.isArray(sourceSegments) ? sourceSegments : [])
@@ -31,13 +42,25 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
         .find(item => String(item.id || "") === String(targetId))?.referenceOverrides);
     if (!Array.isArray(segment.referenceBindings)) return segment;
     const additions = (Array.isArray(policy.additions) ? policy.additions : []).map(object);
-    // auto 且无新增绑定时完全不干预（既有契约：自动派生不改写排序/启停）。
-    if (policy.mode !== "manual" && !additions.length) return segment;
-    const existing = (segment.referenceBindings as Array<Record<string, any>>).map(object);
+    const excluded = (Array.isArray(policy.excluded) ? policy.excluded : []).map(object);
+    // auto 且无新增/排除时完全不干预（既有契约：自动派生不改写排序/启停）。
+    if (policy.mode !== "manual" && !additions.length && !excluded.length) return segment;
+    const excludedKeys = new Set(excluded.map(binding => String(binding.storageKey || "")).filter(Boolean));
+    // 身份口径只认 storageKey（媒体主键）：删除命中被删图的 key，替换时旧图 key 被排除、
+    // 新图 key 不在排除集里不会被误杀。assetId/binding id 不参与排除判定（同资产换图/同 id 替换都会误杀新图）。
+    const isExcluded = (binding: Record<string, any>) => {
+        const key = String(binding.storageKey || "");
+        return Boolean(key) && excludedKeys.has(key);
+    };
+    const existing = (segment.referenceBindings as Array<Record<string, any>>).map(object).filter(binding => !isExcluded(binding));
     const seenIds = new Set(existing.map(binding => String(binding.id || "")));
     const seenKeys = new Set(existing.map(binding => String(binding.storageKey || "")));
     const appended = additions.filter(binding => {
-        const id = String(binding.id || ""), key = String(binding.storageKey || "");
+        const key = String(binding.storageKey || "");
+        // additions 是用户本次明确加入的清单：只按 storageKey 排除（同图重加即恢复），
+        // 不按 id/assetId 连带排除替换进来的新图。
+        if (key && excludedKeys.has(key)) return false;
+        const id = String(binding.id || "");
         if (!id || !key || seenIds.has(id) || seenKeys.has(key)) return false;
         seenIds.add(id); seenKeys.add(key); return true;
     });
@@ -52,7 +75,7 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
         bindings.sort((a, b) => (position.get(String(a.id || "")) ?? Number.MAX_SAFE_INTEGER) - (position.get(String(b.id || "")) ?? Number.MAX_SAFE_INTEGER));
     }
     segment.referenceBindings = bindings;
-    if (policy.mode === "manual" || appended.length) {
+    if (policy.mode === "manual" || appended.length || excluded.length) {
         segment.referenceOrder = bindings.map(binding => String(object(binding).id || "")).filter(Boolean);
     }
     return segment;
@@ -969,6 +992,15 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         // 结构、prompt 待 prompts 阶段填，此时允许投影空段，prompts 才有 segmentId 可写回。
         const direct = sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty);
         if (direct) {
+            // 单一数据源：直投也必须过覆写投影（excluded 过滤/ additions/排序），否则与编译路径两套口径。
+            applySegmentReferenceOverrides(direct, data.director?.source.segments, group.id);
+            // 投影哈希在覆写后重算：apply 改了 referenceBindings，旧哈希会误判手动编辑/触发无谓重投。
+            const proj = object(direct.productionClipProjection);
+            if (Object.keys(proj).length) {
+                direct.productionClipProjection = { ...proj,
+                    fieldHashes: { ...object(proj.fieldHashes), referenceBindings: clipFieldHash(direct.referenceBindings), ...(Array.isArray(direct.referenceOrder) ? { referenceOrder: clipFieldHash(direct.referenceOrder) } : {}) },
+                    inputHash: clipInputHash(direct) };
+            }
             result.status = "ready";
             result.referenceCount = (direct.referenceBindings || []).length;
             result.inputHash = String(object(direct.productionClipProjection).inputHash || "");
@@ -1191,7 +1223,16 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 ...(repairDuration ? { fieldHashes: { ...segment.productionClipProjection.fieldHashes, duration: clipFieldHash(storyboardTotal) } } : {}),
                 nextValues, fieldGroups: projectionGroups, conflicts, manualFields };
             segment = { ...mergedSegment, inputOutdated, productionClipProjection: projection };
-        applySegmentReferenceOverrides(segment, data.director?.source.segments, group.id);
+            applySegmentReferenceOverrides(segment, data.director?.source.segments, group.id);
+            // apply 改了 referenceBindings/referenceOrder：nextValues 里必须同步最终数组，
+            // 否则 hasManualProjectionEdits 会把刚投影的内容判成人工改动，下次 prepare 又按旧 nextValues 复活。
+            const finalProj = object(segment.productionClipProjection);
+            if (Array.isArray(segment.referenceBindings)) {
+                segment.productionClipProjection = { ...finalProj,
+                    nextValues: { ...object(finalProj.nextValues), referenceBindings: segment.referenceBindings, ...(Array.isArray(segment.referenceOrder) ? { referenceOrder: segment.referenceOrder } : {}) },
+                    fieldHashes: { ...object(finalProj.fieldHashes), referenceBindings: clipFieldHash(segment.referenceBindings), ...(Array.isArray(segment.referenceOrder) ? { referenceOrder: clipFieldHash(segment.referenceOrder) } : {}) },
+                    inputHash: clipInputHash(segment) };
+            }
             if (inputOutdated) group.inputOutdated = true;
             if (conflicts.length) result.diagnostics.push({ code: "MANUAL_INPUT_CONFLICT", message: `存在人工修改与正式源稿冲突，已保留画布输入：${conflicts.join(",")}` });
         }
@@ -1289,6 +1330,8 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
         h3CharacterGroups: structuredClone(scopedInheritedGroups), aspectRatio: object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
         modelName: object(node?.metadata).modelName || defaults.modelName || BASE_H3_NODE_METADATA.modelName,
     };
+    // 单一数据源：空段继承的场景图也必须过覆写投影，已删场景图不能借新段复活。
+    applySegmentReferenceOverrides(segment, director.source.segments, group.id);
     segment.productionClipProjection = { targetId: group.id, sourceHash: director.sourceHash,
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
     segment.productionClipProjection.inputHash = clipInputHash(segment);
@@ -1318,6 +1361,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 规则：画布段已有来源哈希就原样保留（真实出处）；老数据没有时，用本次投影的源稿哈希补一次基线，
     // 不制造假过期；没有提示词的段不带该字段。
     const existingPromptSourceHash = String(object(existing).promptSourceHash || "").trim();
+    // 阶段2降级：整集 promptSourceHash 仅作画布对账诊断（非段卡判据）；段状态真值在 episode_segment_prompt_states 事件表。
     const promptSourceHash = prompt ? (existingPromptSourceHash || String(director.sourceHash || "").trim()) : "";
     const sourceBindings = (Array.isArray(srcSegment.referenceBindings) ? srcSegment.referenceBindings : []).map(object)
         .filter(binding => String(binding.storageKey || "").trim());
@@ -1336,13 +1380,50 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     const lookOverrides = (Array.isArray(overrideValue) ? overrideValue : [])
         .map(object).filter(entry => String(entry.fromStorageKey || "") && String(entry.toStorageKey || ""));
     if (lookOverrides.length) {
+        const subjectRows = (Array.isArray(source.subject_registry) ? source.subject_registry : []).map(object);
+        const subjectAliases = (subject: Record<string, any>) => {
+            const ids = new Set<string>([String(subject.id || "")]);
+            const entityRef = object(subject.entityRef);
+            if (entityRef.id) ids.add(String(entityRef.id));
+            const sharedAssetId = String(entityRef.sharedAssetId || entityRef.assetId || subject.sharedAssetId || subject.assetId || "");
+            if (sharedAssetId) ids.add(sharedAssetId);
+            for (const binding of (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object)) {
+                const nodeId = String(object(binding.sourceNode).nodeId || "");
+                if (nodeId) ids.add(nodeId);
+            }
+            return [...ids].filter(Boolean);
+        };
+        const exactBindingForLook = (subjectId: string, storageKey: string) => {
+            const wanted = String(subjectId || "");
+            const subject = subjectRows.find(row => subjectAliases(row).some(id =>
+                id === wanted || id.endsWith(`_${wanted}`) || id.endsWith(`SHARED_${wanted}`)));
+            if (!subject) return undefined;
+            return (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object)
+                .find(binding => {
+                    const selection = object(binding.selection);
+                    const resultId = String(selection.resultId || "");
+                    const imageKey = resultId.includes(":character-image:") ? resultId.slice(resultId.indexOf(":character-image:") + ":character-image:".length) : "";
+                    return [String(binding.storageKey || ""), String(selection.storageKey || ""), imageKey].includes(storageKey);
+                });
+        };
         for (const entry of lookOverrides) {
             const from = String(entry.fromStorageKey), to = String(entry.toStorageKey);
+            const exact = entry.subjectId ? exactBindingForLook(String(entry.subjectId), to) : undefined;
+            const pictureBindingId = String(exact?.id || "");
+            const picturePurpose = Array.isArray(exact?.provides) ? exact.provides.map((value: unknown) => String(value)) : undefined;
             for (const binding of bindings) {
                 if (String(binding.storageKey || "") !== from) continue;
                 binding.storageKey = to;
                 delete binding.url;
                 if (entry.subjectId) binding.subjectId = String(entry.subjectId);
+                if (pictureBindingId) binding.pictureBindingId = pictureBindingId;
+                if (picturePurpose?.length) {
+                    binding.picturePurpose = picturePurpose;
+                    binding.tags = Array.from(new Set([
+                        ...(Array.isArray(binding.tags) ? binding.tags.map((value: unknown) => String(value)) : []),
+                        ...picturePurpose,
+                    ]));
+                }
             }
         }
     }

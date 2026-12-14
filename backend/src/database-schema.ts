@@ -204,6 +204,18 @@ CREATE TABLE drama_scene_instances (
                     UNIQUE(drama_id, source_scene_key)
                 );
 
+CREATE TABLE episode_segment_prompt_states (
+                        episode_id TEXT NOT NULL REFERENCES drama_episodes(id) ON DELETE CASCADE,
+                        segment_id TEXT NOT NULL,
+                        prompt_status TEXT NOT NULL DEFAULT 'none',
+                        prompt_error TEXT,
+                        prompt_revision INTEGER NOT NULL DEFAULT 0,
+                        input_hash TEXT NOT NULL DEFAULT '',
+                        task_id TEXT,
+                        updated_at TEXT NOT NULL,
+                        PRIMARY KEY (episode_id, segment_id)
+                    );
+
 CREATE TABLE episode_production_batches (
                         run_id TEXT PRIMARY KEY,
                         episode_id TEXT NOT NULL REFERENCES drama_episodes(id) ON DELETE CASCADE,
@@ -607,6 +619,8 @@ CREATE INDEX drama_scene_instances_episode ON drama_scene_instances(episode_id);
 CREATE INDEX drama_scene_instances_order ON drama_scene_instances(drama_id, scene_order);
 
 CREATE UNIQUE INDEX drama_shared_asset_canvas ON drama_projects(shared_asset_canvas_id);
+
+CREATE INDEX episode_segment_prompt_states_task ON episode_segment_prompt_states(task_id);
 
 CREATE INDEX episode_production_batches_status ON episode_production_batches(status, updated_at);
 

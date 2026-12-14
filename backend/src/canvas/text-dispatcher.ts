@@ -26,6 +26,11 @@ export type CanvasTextReference = {
 export type CanvasTextGenerationInput = {
     projectId?: string;
     nodeId?: string;
+    /**
+     * 制作台段提示词撰写的归属段 id（targetId 级别）：只作任务/日志的段维度归属，
+     * 不触发任何画布回写（无 nodeId 时下文画布绑定/回写全部跳过）。后端据此把终态派生回段状态。
+     */
+    segmentId?: string;
     sourceNodeId?: string;
     model: string;
     prompt: string;
@@ -166,6 +171,7 @@ export class CanvasTextDispatcher {
         const task = this.stores.tasks.create(taskId, "canvas-text", input, {
             projectId: input.projectId,
             nodeId: input.nodeId,
+            segmentId: input.segmentId,
             executor,
             model: provider.model,
             count: input.count,
@@ -309,6 +315,7 @@ export class CanvasTextDispatcher {
             return this.stores.logs.create({
                 projectId: input.projectId,
                 nodeId: input.nodeId,
+                segmentId: input.segmentId,
                 status: "running",
                 platform: "canvas-text",
                 model,

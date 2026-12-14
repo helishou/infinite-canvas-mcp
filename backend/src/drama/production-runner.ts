@@ -21,7 +21,7 @@ import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { productionSceneIdsForShots, productionSceneLayout } from "./production-layout.js";
 import { entityNodeOperations, entitySubjectPictureBinding } from "./entity-nodes.js";
 import { productionSceneCreationOperations } from "./production-scene-nodes.js";
-import { sharedSubjectPictureBinding } from "./shared-subject-picture.js";
+import { sharedSubjectOutfitPictureBindings, sharedSubjectPictureBinding } from "./shared-subject-picture.js";
 import { resolveSharedIdentity, type SharedIdentityResolution, type SharedIdentitySource } from "./shared-assets.js";
 import { productionCanvasContext } from "./production-canvas.js";
 
@@ -205,7 +205,11 @@ export class EpisodeProductionRunner {
             });
             if (!subject) continue;
             const pictureBinding = sharedSubjectPictureBinding(subject, plan, id, canvasId);
-            if (pictureBinding) bindings.push({ type: "upsert_director_subject", subject: { ...subject, pictureBindings: [...(Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []), pictureBinding] } });
+            const sharedSource = plan.sharedSource as Record<string, any> | undefined;
+            const sharedNode = (this.stores.projects.get(String(sharedSource?.sourceProjectId || ""))?.nodes as Array<Record<string, any>> || [])
+                .find(node => node.id === String(sharedSource?.sourceNodeId || ""));
+            const outfitBindings = sharedSubjectOutfitPictureBindings(subject, plan, id, canvasId, sharedNode);
+            if (pictureBinding || outfitBindings.length) bindings.push({ type: "upsert_director_subject", subject: { ...subject, pictureBindings: [...(Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []), ...(pictureBinding ? [pictureBinding] : []), ...outfitBindings] } });
         }
         for (const sceneId of sceneIds) for (const unit of compiled.units) if (unit.area === "script" && unit.sceneId === sceneId) add(unit);
         const units = frozen?.plan.units || compiled.units;

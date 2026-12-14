@@ -37,11 +37,22 @@ function seedPromptJobs(store: PipelineStore, count: number) {
     }
 }
 
-function stubProduction(pipeline: DramaPipeline, segments: Array<Record<string, unknown>>, canvasId = "") {
+function stubProduction(pipeline: DramaPipeline, segments: Array<Record<string, unknown>>, canvasIdOrOptions: string | { canvasId?: string; canvasSegments?: Array<Record<string, unknown>> } = "canvas-1") {
+    const canvasId = typeof canvasIdOrOptions === "string" ? canvasIdOrOptions : (canvasIdOrOptions.canvasId ?? "canvas-1");
+    // 默认画布段与制作稿段一一对应（prompt/bindings 同源、targetId 桥接），与既有用例入队前 resolve 同口径；
+    // 需要「制作稿空、画布非空」等分岔时显式传 canvasSegments 覆盖。
+    const canvasSegments = (typeof canvasIdOrOptions !== "string" && canvasIdOrOptions.canvasSegments)
+        ? canvasIdOrOptions.canvasSegments
+        : segments.map(segment => ({
+            id: `canvas-${String(segment.id || "")}`,
+            prompt: segment.prompt ?? "",
+            referenceBindings: segment.referenceBindings ?? [],
+            productionClipProjection: { targetId: segment.id },
+        }));
     (pipeline as any).request = async (method: string, url: string) => {
         if (url.includes("/production")) return { production: { revision: 1, draft: { director: { source: { segments } } } } };
         if (url.includes(`/drama/episodes/`)) return { episode: { canvasId }, canvas: canvasId ? { id: canvasId, nodes: [] } : null };
-        if (url.includes("/canvas/projects/")) return { nodes: [] };
+        if (url.includes("/canvas/projects/")) return { project: { nodes: canvasId ? [{ id: "node-1", metadata: { segments: canvasSegments } }] : [] } };
         return { ok: true };
     };
 }
@@ -78,5 +89,405 @@ test("审阅放行后：按段 ID 建作业、跳过无效 ID、提示词为空�
         try {
             await assert.rejects(() => empty.pipeline.generateSegments("d1", "ep1", ["seg-x"]), /SEGMENT_PROMPT_EMPTY/);
         } finally { empty.close(); }
+    } finally { f.close(); }
+});
+
+/** 段视频作业 key 与 pipeline.segmentJobKey 同构：`${dramaId}:${episodeId}:${kind}:${index}`。 */
+function segmentVideoKey(index = 0) {
+    return `d1:ep1:segment_video:${index}`;
+}
+
+function seedSegmentVideoJob(store: PipelineStore, input: { status: "queued" | "succeeded"; canvasSegmentId?: string }) {
+    const key = segmentVideoKey(0);
+    store.enqueue({
+        id: key, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: key,
+        label: "第1集 · 段 1 · 视频",
+        payload: { episodeId: "ep1", episodeNumber: 1, segmentIndex: 0, segmentId: "seg-a", canvasSegmentId: input.canvasSegmentId ?? "canvas-seg-a" },
+    });
+    if (input.status === "succeeded") store.succeed(key, {});
+    return key;
+}
+
+test("已 succeeded 的段再次生成：requeue 重排队（created=1、reused=0、job 变 queued），不再误报已在队列中", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments);
+    const key = seedSegmentVideoJob(f.store, { status: "succeeded" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 1, "succeeded 段应计 created（走 requeue），不是 reused");
+        assert.equal(result.reused, 0, "succeeded 段不应计 reused");
+        const job = f.store.job(key);
+        assert.ok(job);
+        assert.equal(job!.status, "queued", "requeue 后作业应回到 queued 等调度");
+        assert.equal(job!.attempt, 0, "requeueForRetry 应重置 attempt");
+        // payload 不动：segmentIndex/segmentId/canvasSegmentId 保持原样（执行层凭此定位段）。
+        const payload = f.store.jobPayload(job!);
+        assert.equal(Number(payload.segmentIndex), 0);
+        assert.equal(String(payload.segmentId), "seg-a");
+        assert.equal(String(payload.canvasSegmentId), "canvas-seg-a");
+    } finally { f.close(); }
+});
+
+test("queued 复用不变：已有 queued 作业时 reused=1、created=0，防重复提交", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments, { canvasId: "" });
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 0, "queued 作业不应再建/重排队");
+        assert.equal(result.reused, 1, "queued 作业应计 reused");
+        assert.equal(f.store.job(key)?.status, "queued");
+    } finally { f.close(); }
+});
+
+test("制作稿段 prompt 为空、画布段 prompt 非空：入队预检读画布段，created=1 不误杀", async () => {
+    const f = fixture();
+    // 正式 Prompt 按设计不回写制作稿段（连 prompt 键都没有）；真值只在画布段 clip.prompt。
+    stubProduction(f.pipeline, [{ id: "seg-a" }], {
+        canvasSegments: [{
+            id: "canvas-seg-a",
+            prompt: "画布段正式提示词（数千字组装结果）",
+            referenceBindings: [{ id: "r1", storageKey: "image:a" }],
+            productionClipProjection: { targetId: "seg-a" },
+        }],
+    });
+    const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "canvas-seg-a" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 1, "画布段 prompt 非空应走 requeue，不再 SEGMENT_PROMPT_EMPTY");
+        assert.equal(result.reused, 0);
+        assert.equal(f.store.job(key)?.status, "queued");
+    } finally { f.close(); }
+});
+
+test("制作稿段 prompt 为空、画布段 prompt 也为空：仍报 SEGMENT_PROMPT_EMPTY（真空仍挡、不入队）", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, [{ id: "seg-a" }], {
+        canvasSegments: [{
+            id: "canvas-seg-a",
+            prompt: "   ",
+            referenceBindings: [],
+            productionClipProjection: { targetId: "seg-a" },
+        }],
+    });
+    const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "canvas-seg-a" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        await assert.rejects(() => f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /GENERATE_SEGMENTS_SEGMENT_PROMPT_EMPTY/);
+        assert.equal(f.store.job(key)?.status, "succeeded", "预检失败应不 requeue（顺序：先 resolve+preflight，后 requeue/enqueue）");
+    } finally { f.close(); }
+});
+
+test("payload.canvasSegmentId 为空时 resolve 定位画布段（复用同一次 resolve 写回 payload），制作稿空不误杀", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, [{ id: "seg-a" }], {
+        canvasSegments: [{
+            id: "canvas-seg-a",
+            prompt: "画布段正式提示词",
+            referenceBindings: [{ id: "r1", storageKey: "image:a" }],
+            productionClipProjection: { targetId: "seg-a" },
+        }],
+    });
+    const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 1);
+        assert.equal(String(f.store.jobPayload(f.store.job(key)!).canvasSegmentId), "canvas-seg-a", "resolve 到的画布段 id 应写回 payload 再 requeue");
+        assert.equal(f.store.job(key)?.status, "queued");
+    } finally { f.close(); }
+});
+
+test("本集未绑画布时入队预检区分报错：GENERATE_SEGMENTS_NO_CANVAS，不回退制作稿段 prompt", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments, { canvasId: "" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        await assert.rejects(() => f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /GENERATE_SEGMENTS_NO_CANVAS/);
+        assert.equal(f.store.listJobs("d1").filter(job => job.kind === "segment_video").length, 0, "未绑画布不应 enqueue");
+    } finally { f.close(); }
+});
+
+test("画布找不到对应段时入队预检区分报错：GENERATE_SEGMENTS_CANVAS_SEGMENT_NOT_FOUND，不回退制作稿段 prompt", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments, { canvasSegments: [] });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        await assert.rejects(() => f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /GENERATE_SEGMENTS_CANVAS_SEGMENT_NOT_FOUND/);
+        assert.equal(f.store.listJobs("d1").filter(job => job.kind === "segment_video").length, 0, "画布无对应段时不应 enqueue");
+    } finally { f.close(); }
+});
+
+test("succeeded 且 payload.canvasSegmentId 为空：重新 resolve 并写回 payload 后 requeue，避免 SEGMENT_VIDEO_NO_ID", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments, "canvas-1");
+    const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "" });
+    // 入队预检现在读画布段真值（旧实现只对制作稿段预检）：补齐画布段投影（含 prompt）供 resolve 命中并过预检。
+    const original = (f.pipeline as any).request as (method: string, url: string) => Promise<unknown>;
+    (f.pipeline as any).request = async (method: string, url: string) => {
+        if (url.includes("/canvas/projects/")) {
+            return { project: { nodes: [{ id: "node-1", metadata: { segments: [{ id: "canvas-seg-a", prompt: "第一位侠客走过长廊", referenceBindings: [{ id: "r1", storageKey: "image:a" }], productionClipProjection: { targetId: "seg-a" } }] } }] } };
+        }
+        return original(method, url);
+    };
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 1);
+        assert.equal(result.reused, 0);
+        const job = f.store.job(key);
+        assert.ok(job);
+        assert.equal(job!.status, "queued");
+        assert.equal(String(f.store.jobPayload(job!).canvasSegmentId), "canvas-seg-a", "空 canvasSegmentId 应 resolve 后写回 payload");
+        assert.equal(String(f.store.jobPayload(job!).segmentId), "seg-a", "原 payload 其余字段保持不变");
+    } finally { f.close(); }
+});
+
+// ── 回归：第4集 idx=2 段重拆后旧 segmentId 过期，复活行须同步 payload 映射，否则孤儿对账立刻作废 ──
+
+const orphanCurrentSegments = [
+    { id: "seg-0", prompt: "", referenceBindings: [] },
+    { id: "seg-1", prompt: "", referenceBindings: [] },
+    { id: "seg-new", prompt: "" },
+];
+
+const orphanCanvasSegments = [
+    { id: "canvas-old", prompt: "旧画布段提示词（非空）", referenceBindings: [{ id: "r-old", storageKey: "image:old" }], productionClipProjection: { targetId: "clip-old" } },
+    { id: "canvas-seg-new", prompt: "当前画布段提示词（非空）", referenceBindings: [{ id: "r-new", storageKey: "image:new" }], productionClipProjection: { targetId: "seg-new" } },
+];
+
+function seedStaleSegmentVideoJob(store: PipelineStore, index: number, status: "succeeded" | "failed") {
+    const key = `d1:ep1:segment_video:${index}`;
+    store.enqueue({
+        id: key, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: key,
+        label: `第1集 · 段 ${index + 1} · 视频`,
+        payload: { episodeId: "ep1", episodeNumber: 1, segmentIndex: index, segmentId: "clip-old", canvasSegmentId: "canvas-old" },
+    });
+    if (status === "succeeded") store.succeed(key, {});
+    else store.fail(key, "stale failure");
+    return key;
+}
+
+test("已 succeeded 行 payload.segmentId 过期：generateSegments 复活时同步当前段映射，不被孤儿对账作废", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, orphanCurrentSegments, { canvasSegments: orphanCanvasSegments });
+    const key = seedStaleSegmentVideoJob(f.store, 2, "succeeded");
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-new"]);
+        assert.equal(result.created, 1, "过期行应走 requeue 复活并计 created");
+        assert.equal(result.reused, 0);
+        const job = f.store.job(key);
+        assert.ok(job);
+        assert.equal(job!.status, "queued", "复活后应回到 queued，且未被孤儿对账二次作废");
+        const payload = f.store.jobPayload(job!);
+        assert.equal(String(payload.segmentId), "seg-new", "payload.segmentId 应同步为当前制作稿段 id");
+        assert.equal(Number(payload.segmentIndex), 2, "payload.segmentIndex 应为当前解析 index");
+        assert.ok(String(payload.canvasSegmentId || ""), "canvasSegmentId 非空（保留旧值或写回 resolve 结果）");
+        const currentIds = new Set(orphanCurrentSegments.map(segment => segment.id));
+        assert.ok(currentIds.has(String(payload.segmentId)), "复活行 segmentId 应在当前制作稿段集内，不会命中孤儿判定");
+        // 能调用真实对账入口时再验证一次：stub 补上 episodes 列表端点后，queued 行应保持 queued。
+        const original = (f.pipeline as any).request as (method: string, url: string) => Promise<unknown>;
+        (f.pipeline as any).request = async (method: string, url: string) => {
+            if (url.includes("/drama/projects/d1/episodes")) return { episodes: [{ id: "ep1" }] };
+            return original(method, url);
+        };
+        await (f.pipeline as any).reconcileOrphanQueuedJobs("d1", ["succeeded", "failed", "canceled"]);
+        assert.equal(f.store.job(key)?.status, "queued", "孤儿对账后仍 queued");
+    } finally { f.close(); }
+});
+
+test("旧行 canvasSegmentId 过期指向相邻段：点段1按 targetId 精确命中段1画布段，不生成段2", async () => {
+    const f = fixture();
+    const canvasSegA = { id: "canvas-seg-a", prompt: "段1画布提示词", referenceBindings: [{ id: "r1", storageKey: "image:a" }], productionClipProjection: { targetId: "seg-a" } };
+    const canvasSegB = { id: "canvas-seg-b", prompt: "段2画布提示词", referenceBindings: [{ id: "r2", storageKey: "image:b" }], productionClipProjection: { targetId: "seg-b" } };
+    stubProduction(f.pipeline, segments, { canvasSegments: [canvasSegA, canvasSegB] });
+    // index=0 的旧行 payload.segmentId/canvasSegmentId 都已过期指向 seg-b（模拟段重拆后错位一格）
+    const key = segmentVideoKey(0);
+    f.store.enqueue({ id: key, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: key, label: "第1集 · 段 2 · 视频", payload: { episodeId: "ep1", episodeNumber: 1, segmentIndex: 0, segmentId: "seg-b", canvasSegmentId: "canvas-seg-b" } });
+    f.store.succeed(key, {});
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    let submittedSegmentId = "";
+    const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
+    (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
+        if (method === "POST" && url.includes("/canvas/generation")) { submittedSegmentId = String(((body as Record<string, unknown>) || {}).segmentId || ""); return { taskId: "task-seg1" }; }
+        if (url.includes("/tasks/task-seg1")) return { task: { status: "succeeded", id: "task-seg1", result: { media: { storageKey: "video:seg1", durationMs: 3000 } } } };
+        if (url.includes("/production")) return original(method, url, body);
+        if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegA, canvasSegB] } }] } };
+        return original(method, url, body);
+    };
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 1);
+        const payload = f.store.jobPayload(f.store.job(key)!);
+        assert.equal(String(payload.segmentId), "seg-a", "复活行 segmentId 应同步为本次请求的制作段");
+        assert.equal(String(payload.canvasSegmentId), "canvas-seg-a", "canvasSegmentId 应按 targetId 精确命中段1，禁止残留段2旧映射");
+        const exec = await (f.pipeline as any).runSegmentVideo("ep1", f.store.job(key));
+        assert.equal(submittedSegmentId, "canvas-seg-a", "h3-run 应提交段1画布段，不是段2");
+        assert.notEqual(exec.reused, true);
+    } finally { f.close(); }
+});
+
+test("fanout 复活 failed 行：payload.segmentId 过期时同步当前 segmentId/segmentIndex/canvasSegmentId 后再 requeue", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, orphanCurrentSegments, { canvasSegments: orphanCanvasSegments });
+    const key = seedStaleSegmentVideoJob(f.store, 2, "failed");
+    try {
+        const fanoutJob = { id: "ep1-video", drama_id: "d1", episode_id: "ep1", kind: "video", stage: "video" };
+        const result = await (f.pipeline as any).fanoutSegmentJobs("ep1", "d1", fanoutJob, "segment_video");
+        assert.equal(result.revived, 1, "failed 的同 key 行应被扇出复活");
+        const job = f.store.job(key);
+        assert.ok(job);
+        assert.equal(job!.status, "queued");
+        const payload = f.store.jobPayload(job!);
+        assert.equal(String(payload.segmentId), "seg-new", "fanout 复活应同步当前 productionSegId");
+        assert.equal(Number(payload.segmentIndex), 2);
+        assert.equal(String(payload.canvasSegmentId), "canvas-seg-new", "应写回当前画布段 id");
+        const currentIds = new Set(orphanCurrentSegments.map(segment => segment.id));
+        assert.ok(currentIds.has(String(payload.segmentId)), "复活行 segmentId 应在当前段集内");
+    } finally { f.close(); }
+});
+
+// ── 回归：第4集「需重新生成」手动重拍被执行层复用分支静默吞掉 ──
+// 画布段已有成片且 inputOutdated!==true（canReuseSegmentVideo 命中形态）时，手动请求必须带
+// payload.manualForceRegenerate=true 落行；runSegmentVideo 见标记跳过复用、真调 h3-run；
+// 成功收口清标记；自动扇出复活清标记（自动重试仍受复用保护）；queued 已在队时补标记；running 不补。
+
+test("手动重拍 succeeded 段（画布段已有成片且 inputOutdated 未标）：payload.manualForceRegenerate=true 落行，执行跳过复用真调 h3-run 并清标记", async () => {
+    const f = fixture();
+    const canvasSegment = {
+        id: "canvas-seg-a", prompt: "第一位侠客走过长廊", referenceBindings: [{ id: "r1", storageKey: "image:a" }],
+        productionClipProjection: { targetId: "seg-a" }, resultStorageKey: "video:old", inputOutdated: false,
+    };
+    stubProduction(f.pipeline, segments, { canvasSegments: [canvasSegment] });
+    const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "canvas-seg-a" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    let h3RunCalls = 0;
+    const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
+    (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
+        if (method === "POST" && url.includes("/canvas/generation")) {
+            h3RunCalls += 1;
+            assert.equal((body as Record<string, unknown>)?.forceRegenerate, true, "手动重拍应硬重拍（forceRegenerate:true）");
+            assert.equal((body as Record<string, unknown>)?.skipCompleted, false);
+            return { taskId: "task-manual-1" };
+        }
+        if (url.includes(`/tasks/task-manual-1`)) return { task: { status: "succeeded", id: "task-manual-1", result: { media: { storageKey: "video:new", durationMs: 3000 } } } };
+        if (url.includes("/production")) return original(method, url, body);
+        if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegment] } }] } };
+        return original(method, url, body);
+    };
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 1);
+        assert.equal(result.reused, 0);
+        const job = f.store.job(key);
+        assert.ok(job);
+        assert.equal(job!.status, "queued");
+        assert.equal(f.store.jobPayload(job!).manualForceRegenerate, true, "手动强制标记必须落 payload（manualForceRegenerate）");
+
+        // 驱动执行层：带标记 → 不走 reused 分支，真调 /canvas/generation。
+        const exec = await (f.pipeline as any).runSegmentVideo("ep1", job);
+        assert.notEqual(exec.reused, true, "带 manualForceRegenerate 不得返回 reused");
+        assert.equal(h3RunCalls, 1, "带标记应真调一次 h3-run");
+        assert.equal(f.store.jobPayload(f.store.job(key)!).manualForceRegenerate, false, "成功收口应清标记，防后续自动路径误当手动强制");
+    } finally { f.close(); }
+});
+
+test("手动新建段作业（无既有行）：enqueue payload 带 manualForceRegenerate=true", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments);
+    seedPromptJobs(f.store, segments.length);
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 1);
+        const job = f.store.listJobs("d1").find(item => item.kind === "segment_video");
+        assert.ok(job);
+        assert.equal(job!.status, "queued");
+        assert.equal(f.store.jobPayload(job!).manualForceRegenerate, true, "新建行 payload 应带 manualForceRegenerate=true");
+    } finally { f.close(); }
+});
+
+test("无标记执行仍复用既有成片（自动路径保护未变）：不调 h3-run、返回 reused:true", async () => {
+    const f = fixture();
+    const canvasSegment = {
+        id: "canvas-seg-a", prompt: "第一位侠客走过长廊", referenceBindings: [{ id: "r1", storageKey: "image:a" }],
+        productionClipProjection: { targetId: "seg-a" }, resultStorageKey: "video:old", inputOutdated: false,
+    };
+    stubProduction(f.pipeline, segments, { canvasSegments: [canvasSegment] });
+    const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "canvas-seg-a" });
+    let h3RunCalls = 0;
+    const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
+    (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
+        if (method === "POST" && url.includes("/canvas/generation")) { h3RunCalls += 1; return { taskId: "should-not-call" }; }
+        if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegment] } }] } };
+        return original(method, url, body);
+    };
+    try {
+        const exec = await (f.pipeline as any).runSegmentVideo("ep1", f.store.job(key));
+        assert.equal(exec.reused, true, "无标记仍应命中复用分支");
+        assert.equal(exec.storageKey, "video:old");
+        assert.equal(h3RunCalls, 0, "无标记不得调 h3-run");
+    } finally { f.close(); }
+});
+
+test("手动点击已 queued 的段：补 manualForceRegenerate=true（不是 reused 跳过），仍计 reused=1", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments);
+    const key = seedSegmentVideoJob(f.store, { status: "queued", canvasSegmentId: "canvas-seg-a" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 0);
+        assert.equal(result.reused, 1);
+        const job = f.store.job(key);
+        assert.ok(job);
+        assert.equal(job!.status, "queued");
+        assert.equal(f.store.jobPayload(job!).manualForceRegenerate, true, "queued 行应补上手动强制标记");
+    } finally { f.close(); }
+});
+
+test("手动点击 running 的段：不补标记、reused=1 且 skippedRunning=1 可区分", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, segments);
+    const key = seedSegmentVideoJob(f.store, { status: "queued", canvasSegmentId: "canvas-seg-a" });
+    // markRunning 只在 status='running' 时更新（claim 路径）；测试直接置 running 模拟已派发占用。
+    f.store.markRunning(key, "task-running-1");
+    if (f.store.job(key)?.status !== "running") {
+        const db = (f.store as any).db;
+        db.prepare("UPDATE drama_pipeline_jobs SET status='running', task_id=? WHERE id=?").run("task-running-1", key);
+    }
+    assert.equal(f.store.job(key)?.status, "running");
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
+        assert.equal(result.created, 0);
+        assert.equal(result.reused, 1);
+        assert.equal(result.skippedRunning, 1, "running 无法补标记，须以 skippedRunning 与 queued 补标记区分");
+        assert.ok(f.store.jobPayload(f.store.job(key)!).manualForceRegenerate !== true, "running 行不得补标记");
+    } finally { f.close(); }
+});
+
+test("自动扇出复活带旧手动标记的 failed 行：清 manualForceRegenerate（自动重试仍受复用保护）", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, orphanCurrentSegments, { canvasSegments: orphanCanvasSegments });
+    const key = "d1:ep1:segment_video:2";
+    f.store.enqueue({
+        id: key, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: key,
+        label: "第1集 · 段 3 · 视频",
+        payload: { episodeId: "ep1", episodeNumber: 1, segmentIndex: 2, segmentId: "clip-old", canvasSegmentId: "canvas-old", manualForceRegenerate: true },
+    });
+    f.store.fail(key, "manual attempt failed");
+    try {
+        const fanoutJob = { id: "ep1-video", drama_id: "d1", episode_id: "ep1", kind: "video", stage: "video" };
+        const result = await (f.pipeline as any).fanoutSegmentJobs("ep1", "d1", fanoutJob, "segment_video");
+        assert.equal(result.revived, 1);
+        const payload = f.store.jobPayload(f.store.job(key)!);
+        assert.ok(payload.manualForceRegenerate !== true, "自动扇出复活必须清掉手动强制标记");
+        assert.equal(payload.manualForceRegenerate, false, "setJobRecovery 按字段合并，须显式写 false");
+        assert.equal(f.store.job(key)?.status, "queued");
     } finally { f.close(); }
 });

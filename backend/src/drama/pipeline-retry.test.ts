@@ -195,3 +195,24 @@ test("failCircuit 熔断作业：attempt 顶到硬上限，retryFailed 不捞起
         } finally { p.stop(); store.close(); }
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("已作废孤儿失败：retryFailed 跳过计 skippedOrphan，单项人工重试明确拒绝", () => {
+    const { dir, file } = fixture();
+    try {
+        const store = new PipelineStore(file);
+        const p = new DramaPipeline({ store, token: "t" });
+        try {
+            store.upsert({ dramaId: "d1", status: "running", reviewMode: "auto", mediaMode: "auto" });
+            enqueue(store, "j_orphan", "video");
+            store.fail("j_orphan", "ORPHAN_SEGMENT_CANCELED: 该段已不在当前制作稿（已重拆/重排），作业行作废");
+            enqueue(store, "j_ok", "script");
+            store.fail("j_ok", "boom");
+            const r = p.retryFailed("d1");
+            assert.equal(r.skippedOrphan, 1, "孤儿作废须单独计数，不静默吞");
+            assert.equal(r.requeued, 1, "仅正常失败重排");
+            assert.equal(store.job("j_orphan")!.status, "failed", "孤儿行不复活、仍终态留痕");
+            assert.equal(store.job("j_ok")!.status, "queued");
+            assert.throws(() => p.retryJobManually("d1", "j_orphan"), /已作废/, "单项重试明确拒绝错段复活");
+        } finally { p.stop(); store.close(); }
+    } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

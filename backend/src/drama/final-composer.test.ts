@@ -98,9 +98,10 @@ test("isFinalStale：无成片 / stale 字段都不算过期", () => {
     assert.equal(isFinalStale({ storageKey: "video:f", stale: true }, [{}]), false);
 });
 
-test("isFinalStale：inputOutdated 或段视频晚于合成时间（含 1s 容差）", () => {
+test("isFinalStale：inputOutdated 不单独判过期，段视频晚于合成时间才过期（含 1s 容差）", () => {
     const final = { storageKey: "video:f", at: FINAL_AT };
-    assert.equal(isFinalStale(final, [{ inputOutdated: true }]), true);
+    assert.equal(isFinalStale(final, [{ inputOutdated: true }]), false);
+    assert.equal(isFinalStale(final, [{ inputOutdated: true, generatedAt: "2026-01-01T00:10:00Z" }]), true);
     assert.equal(isFinalStale(final, [{ generatedAt: "2026-01-01T00:10:00Z" }]), true);
     assert.equal(isFinalStale(final, [{ generatedAt: "2025-12-31T23:00:00Z" }]), false);
     assert.equal(isFinalStale(final, [{ generatedAt: "2026-01-01T00:00:00.500Z" }]), false);
@@ -147,10 +148,12 @@ test("段视频在成片后重新生成 → 自动重合成并写真实 finalRes
     assert.equal(f.state.runCalls.length, 1);
 });
 
-test("inputOutdated 段也能触发自动重合成", async () => {
-    const f = fixture({ generatedAt: "2025-12-31T00:00:00Z", inputOutdated: true });
-    const result = await new FinalComposer(f.deps).recomposeIfStale("ep");
-    assert.equal(result.status, "composed");
+test("仅 inputOutdated（段视频未晚于成片）不自动重合成；段视频晚于成片才触发", async () => {
+    const onlyFlag = fixture({ generatedAt: "2025-12-31T00:00:00Z", inputOutdated: true });
+    assert.deepEqual(await new FinalComposer(onlyFlag.deps).recomposeIfStale("ep"), { status: "skipped", episodeId: "ep", reason: "not-stale" });
+    assert.equal(onlyFlag.state.runCalls.length, 0);
+    const lateVideo = fixture({ generatedAt: "2026-01-01T00:10:00Z", inputOutdated: true });
+    assert.equal((await new FinalComposer(lateVideo.deps).recomposeIfStale("ep")).status, "composed");
 });
 
 test("合成中重复触发返回 busy，不重复发起拼接；结束后解锁", async () => {
@@ -196,7 +199,7 @@ test("render 准入：未出片/过期的段不允许合成，锁定段跳过", 
     ];
     const source = [{ id: "clip-locked", locked: true }];
     const ready = renderReadiness({ nodes: [{ id: "h3", metadata: { segments } }] }, groups, source);
-    assert.deepEqual(ready, { total: 2, missing: 0, stale: 1 }, "锁定段不计入，过期段挡住合成");
+    assert.deepEqual(ready, { total: 2, missing: 0, stale: 1 }, "锁定段不计入；过期段只计数不挡合成（missing=0 才放行）");
 
     const halfDone = renderReadiness({ nodes: [{ id: "h3", metadata: { segments: [segments[0], { id: "seg-b", resultStorageKey: "" }] } }] }, groups, source);
     assert.deepEqual(halfDone, { total: 2, missing: 1, stale: 0 }, "只出一段视频不能合成整集");

@@ -419,3 +419,28 @@ test("resolveTextProvider 校验 Hermes 渠道模型必须登记为 text", () =>
     const config = { channels: [{ id: "hermes-local", kind: "hermes", models: [{ name: "vision-only", capability: "image" }] }] };
     assert.throws(() => resolveTextProvider(config, "hermes-local::vision-only"), /只能使用已登记的文本模型/);
 });
+
+test("段提示词撰写任务（projectId+segmentId、无 nodeId）落任务与日志并归段计数，失败终态保留真实错误", async () => {
+    const db = new BackendDatabase(":memory:");
+    try {
+        const stores = createStores(db);
+        stores.settings.set("ai.config", {
+            channels: [{ id: "c1", name: "主渠道", baseUrl: "http://127.0.0.1:8000/v1", apiKey: "test-key", apiFormat: "openai", models: [{ name: "m1", capability: "text" }] }],
+        });
+        const dispatcher = new CanvasTextDispatcher({ url: "http://unused" } as any, stores, async () => { throw new Error("local is not ready; switch or start it"); });
+        const started = dispatcher.start({ model: "c1::m1", prompt: "撰写提示词 fixture", projectId: "canvas-ep", segmentId: "E01-SEG01", count: 1 });
+        const deadline = Date.now() + 3000;
+        while (stores.tasks.get(started.taskId)?.status !== "failed" && Date.now() < deadline) await new Promise((r) => setTimeout(r, 10));
+        const task = stores.tasks.get(started.taskId)!;
+        assert.equal(task.status, "failed", "撰写失败必须落 failed 终态");
+        assert.match(task.error || "", /local is not ready/, "任务错误列保留真实失败原因");
+        assert.equal(task.projectId, "canvas-ep", "任务按 projectId 归属，底部按画布聚合必须能数到");
+        assert.equal(task.segmentId, "E01-SEG01", "任务按 segmentId 归属，段状态须能按段消费");
+        assert.equal(task.nodeId, undefined, "段撰写不带 nodeId，不得触发画布节点回写");
+        const logs = stores.logs.list({ projectId: "canvas-ep", platform: "canvas-text", segmentId: "E01-SEG01", limit: 10 });
+        assert.equal(logs.length, 1, "须产生一条归属该段的 canvas-text 日志供底部计数与对账");
+        assert.equal(logs[0].status, "failed");
+        assert.match(logs[0].error || "", /local is not ready/);
+        assert.equal(logs[0].nodeId, undefined);
+    } finally { db.close(); }
+});
