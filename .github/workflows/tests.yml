@@ -35,6 +35,7 @@ jobs:
       - run: pnpm --filter @basketikun/canvas-agent run build
       - name: Build pinned Acheng test runtime
         run: pnpm run acheng:vendor
+      - run: pnpm --filter @basketikun/media-engine run build
       - run: pnpm --filter infinite-canvas run typecheck
       - run: pnpm --filter @helishou/infinite-canvas-backend run build
       - name: Build Web
