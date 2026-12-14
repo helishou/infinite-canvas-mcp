@@ -1,3 +1,4 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import React, { useState } from "react";
 import { createRoot } from "react-dom/client";
 import { App, Button, ConfigProvider, Input } from "antd";
@@ -25,8 +26,13 @@ function Editor({ changeOwner }: { changeOwner: () => void }) {
         <SubjectShotEditor shot={{ id: "shot-fixture", title: "分镜图入口测试", duration_frames: 24, visual: "保留镜头草稿。", camera: { framing: "CU" }, subject_usages: [], keyframes: [] }} source={{ prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1, subject_registry: [], shots: [], ledger: {} }} canvasNodes={canvasNodes} canvasId="overlay-test-main" busy={false} draftValue={shotDraft} onDraftChange={setShotDraft} onSave={async () => false} />
     </main>;
 }
+const AgentPanel = React.lazy(() => import("../src/components/agent/agent-panel").then(module => ({ default: module.AgentPanel })));
 function Fixture() {
     const [owner, setOwner] = useState(0);
-    return <ConfigProvider><App><MemoryRouter initialEntries={["/production?episodeId=fixture"]}><WorkbenchCanvas key={owner}><Editor changeOwner={() => setOwner(value => value + 1)} /></WorkbenchCanvas></MemoryRouter></App></ConfigProvider>;
+    return <ConfigProvider><App><MemoryRouter initialEntries={["/production?episodeId=fixture"]}>
+        {new URLSearchParams(location.search).has("director") && <React.Suspense fallback={null}><AgentPanel /></React.Suspense>}
+        <WorkbenchCanvas key={owner}><Editor changeOwner={() => setOwner(value => value + 1)} /></WorkbenchCanvas>
+    </MemoryRouter></App></ConfigProvider>;
 }
-createRoot(document.getElementById("root")!).render(<React.StrictMode><Fixture /></React.StrictMode>);
+const queryClient = new QueryClient();
+createRoot(document.getElementById("root")!).render(<React.StrictMode><QueryClientProvider client={queryClient}><Fixture /></QueryClientProvider></React.StrictMode>);

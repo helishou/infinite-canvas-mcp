@@ -5,6 +5,16 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Canvas: in both themes, verify node editors and anchored pop-ups, Clip drops, clipboard ownership, result batches and asset writes. Browser fixtures cover mocked services; test file import and mobile gestures on a physical device separately.
+
+- Production and media: exercise stale task recovery, approval gates, atomic rollback, active reloading and cancellation during file/channel waits. A superseded task must not overwrite its replacement or leave a held budget. Use stubbed providers before trying real generation.
+
+- Legacy compilation: a generation-only diagnostic must not block compilation. If one target succeeds while a sibling is blocked, the usable target can be applied. Recovery must keep the same receipt or mark an interrupted run accurately.
+
+- Canvas entity editing: open a character, scene, and prop in both themes; select a compatible image or cancel with Escape. Verify draft values survive cancellation, the scene color card keeps its own slot, and choosing a reference does not replace a character’s primary look.
+
+- Local engine development: several saves during an active job should coalesce into one rebuild/restart after idle; if task status cannot be read, keep the running process. This launcher check does not replace end-to-end testing against the separate comfyui2api checkout.
+
 - Batch reference generation for props: with several props whose display names differ from asset-card names, generation must resolve the exact production-entity node by asset ID instead of failing with REGEN_NODE_NOT_FOUND or writing to another prop. If the entity node is genuinely missing, the existing prepareTargets path must materialize it idempotently before generation.
 
 - Single reference-image generation: clicking 生成参考图 on any character/prop/scene must no longer produce `HTTP 400 unrecognized_key: entity_id` or the asset_card/asset_name rejection. It must actually create a canvas-image task, archive media, and refresh derived status. Shared-canvas entries must generate on the canonical node and propagate to consuming episodes.

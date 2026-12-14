@@ -19,7 +19,7 @@ import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
 import { assignReferenceOrdinals } from "./studio-reference-ordinals";
 import { batchForcePrompt, forcedBatchResult } from "./studio-batch-force";
-import { buildSegmentTargetIndex } from "./studio-segment-targets";
+import { buildSegmentTargetIndex, findSegmentTarget } from "./studio-segment-targets";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
 import { deriveFinalStale, SOURCE_LABEL } from "./use-studio-data";
@@ -710,37 +710,27 @@ type SegmentVoiceTruth = {
     notes: VoiceReferenceNoteView[];
 };
 
-/** 段 → 画布 H3 目标解析（与 use-studio-data 的 resolveSegmentCanvasTarget 同构，避免新增父组件 prop）。 */
-async function resolveSegmentVoiceTruth(ep: StudioEpisode, segmentId: string): Promise<SegmentVoiceTruth> {
+/** 音色、参考图与重跑共用一次单段定位。制作稿暂不可读时仍可按画布投影定位。 */
+async function loadPanelSegment(ep: StudioEpisode, segmentId: string) {
     if (!ep?.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
     const projectRes = await fetchBackendProject(ep.canvasId);
-    const project = ((projectRes as any).project || projectRes) as Row;
+    const project = (projectRes.project || projectRes) as Row;
     const nodes = (Array.isArray(project?.nodes) ? project.nodes : []) as Row[];
-    let nodeId = "";
-    let canvasSegmentId = "";
+    let clipGroups: unknown;
     try {
-        const prodRes = await fetchEpisodeProduction(ep.id as never);
-        const draft = ((prodRes?.production?.draft || {}) as Record<string, unknown>);
-        const clipGroups = (Array.isArray(draft.clipGroups) ? draft.clipGroups : []) as Row[];
-        const group = clipGroups.find(g => str(g?.id) === segmentId);
-        nodeId = str(group?.nodeId);
-        canvasSegmentId = str(group?.segmentId);
+        clipGroups = (await fetchEpisodeProduction(ep.id)).production?.draft?.clipGroups;
     } catch { /* clipGroups 只是加速路径，解析不到就按 targetId 扫画布 */ }
-    if (!nodeId || !canvasSegmentId) {
-        outer: for (const n of nodes) {
-            if (!String(n?.type || "").includes("minimax-h3")) continue;
-            for (const cs of (Array.isArray(n?.metadata?.segments) ? n.metadata.segments : []) as Row[]) {
-                if (str((cs?.productionClipProjection as Row | undefined)?.targetId) === segmentId) {
-                    nodeId = str(n.id);
-                    canvasSegmentId = str(cs.id);
-                    break outer;
-                }
-            }
-        }
-    }
+    const target = findSegmentTarget({ clipGroups, nodes }, segmentId, "panel");
+    const nodeId = target?.nodeId;
+    const canvasSegmentId = target?.segmentId;
     if (!nodeId || !canvasSegmentId) throw new Error("该段尚未同步到画布 H3 节点，请先在画布中打开本集");
     const node = nodes.find(n => str(n.id) === nodeId);
     const seg = ((Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Row[]).find(s => str(s.id) === canvasSegmentId);
+    return { canvasId: ep.canvasId, nodeId, canvasSegmentId, revision: Number(project.revision || 0), nodes, node, seg };
+}
+
+async function resolveSegmentVoiceTruth(ep: StudioEpisode, segmentId: string): Promise<SegmentVoiceTruth> {
+    const { canvasId, nodeId, canvasSegmentId, revision, node, seg } = await loadPanelSegment(ep, segmentId);
     const groups = (seg?.h3CharacterGroups || {}) as Record<string, Row>;
     const overrides = (seg?.voiceOverrides || {}) as Record<string, unknown>;
     const voices: SegmentVoiceView[] = Object.entries(groups).map(([groupId, g]) => {
@@ -773,8 +763,7 @@ async function resolveSegmentVoiceTruth(ep: StudioEpisode, segmentId: string): P
     // 段级 Note 随段详情从画布 H3 段 voiceReferenceNotes 读出（不只在生成日志 warnings 里）。
     const notes = projectVoiceReferenceNotes(seg?.voiceReferenceNotes);
     return {
-        canvasId: ep.canvasId, nodeId, canvasSegmentId,
-        revision: Number(project?.revision || 0), voices,
+        canvasId, nodeId, canvasSegmentId, revision, voices,
         audioLimit, videoModel,
         audioReferenceMode: seg?.audioReferenceMode === "custom" ? "custom" : "auto",
         autoVoiceGroupIds, notes,
@@ -802,37 +791,9 @@ async function applySegmentVoicePatch(truth: SegmentVoiceTruth, buildPatch: (gro
 
 /** 段 → 画布 H3 Clip 目标解析（参考图策略 / 视频重跑共用；generation_logs.segmentId 用画布 Clip id）。 */
 async function resolveSegmentCanvasTargetForPanel(ep: StudioEpisode, segmentId: string) {
-    if (!ep?.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
-    const projectRes = await fetchBackendProject(ep.canvasId);
-    const project = ((projectRes as any).project || projectRes) as Row;
-    const nodes = (Array.isArray(project?.nodes) ? project.nodes : []) as Row[];
-    let nodeId = "";
-    let canvasSegmentId = "";
-    try {
-        const prodRes = await fetchEpisodeProduction(ep.id as never);
-        const draft = ((prodRes?.production?.draft || {}) as Record<string, unknown>);
-        const clipGroups = (Array.isArray(draft.clipGroups) ? draft.clipGroups : []) as Row[];
-        const group = clipGroups.find(g => str(g?.id) === segmentId);
-        nodeId = str(group?.nodeId);
-        canvasSegmentId = str(group?.segmentId);
-    } catch { /* clipGroups 只是加速路径，解析不到就按 targetId 扫画布 */ }
-    if (!nodeId || !canvasSegmentId) {
-        outer: for (const n of nodes) {
-            if (!String(n?.type || "").includes("minimax-h3")) continue;
-            for (const cs of (Array.isArray(n?.metadata?.segments) ? n.metadata.segments : []) as Row[]) {
-                if (str((cs?.productionClipProjection as Row | undefined)?.targetId) === segmentId) {
-                    nodeId = str(n.id);
-                    canvasSegmentId = str(cs.id);
-                    break outer;
-                }
-            }
-        }
-    }
-    if (!nodeId || !canvasSegmentId) throw new Error("该段尚未同步到画布 H3 节点，请先在画布中打开本集");
-    const node = nodes.find(n => str(n.id) === nodeId);
-    const seg = ((Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Row[]).find(s => str(s.id) === canvasSegmentId);
+    const { canvasId, nodeId, canvasSegmentId, revision, seg, nodes } = await loadPanelSegment(ep, segmentId);
     if (!seg) throw new Error("段数据已变化，请刷新后重试");
-    return { canvasId: ep.canvasId, nodeId, canvasSegmentId, revision: Number(project?.revision || 0), seg, nodes };
+    return { canvasId, nodeId, canvasSegmentId, revision, seg, nodes };
 }
 
 /**
@@ -2237,14 +2198,6 @@ export function compactStateLabel(label: string) {
     return label.replace(/（[^）]*）/g, "").replace(/^视频/, "").trim() || label;
 }
 
-/** 影策 .drama-sg-actions 的按钮文案状态机：等上一段 / 生成中 / 重新生成 / 生成。 */
-export function segmentGenerateLabel(tone: string) {
-    if (tone === "busy") return "生成中…";
-    if (tone === "blocked") return "等上一段";
-    if (tone === "ready" || tone === "stale") return "重新生成";
-    return "生成";
-}
-
 export function boardData(production: EpisodeProduction | undefined, clipMedia: readonly StudioClipMedia[] = [], clipFailureByTarget: Readonly<Record<string, string>> = {}, assetNames: Readonly<Record<string, string>> = {}, promptWritingById: Readonly<Record<string, PromptWritePhase>> = {}, promptWriteErrorsById: Readonly<Record<string, string>> = {}) {
     const draft = (production?.draft || {}) as Record<string, unknown>;
     const director = (draft.director || {}) as Record<string, unknown>;
@@ -2433,7 +2386,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     return { shots, segments, cards, totalSec, promptReady, videoReady, fps };
 }
 
-function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onApproveVideo, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot }: {
+function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
     /** 资产真名表：参考图绑定缺 name 时用它兜底显示「角色 参考图 2 · 崇良」。 */
     assetNames?: Readonly<Record<string, string>>;
@@ -2449,7 +2402,6 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
     onWriteSegmentPrompt?: (segmentId: string) => Promise<{ text: string; warnings: string[] }>;
     onSaveSegmentPrompt?: (segmentId: string, text: string) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
-    onApproveVideo?: () => Promise<{ ok: boolean; missing: string[]; assetCount: number }>;
     /** 未附图 chip 点击：带资产身份跳到资产库并聚焦该资产（影策 segment-parts.tsx:143-150 的 onOpenCast 同语义）。 */
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
@@ -2497,10 +2449,8 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
     const [matrix, setMatrix] = useState(false);
     const [selected, setSelected] = useState<Set<string>>(new Set());
-    const [approving, setApproving] = useState(false);
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
     const [prerunReport, setPrerunReport] = useState<VideoPrerunReport | null>(null);
-    const [prerunning, setPrerunning] = useState(false);
     // 影策「段编辑弹窗」：点「打开剧情段」进这里，不再只跳画布
     const [editIdx, setEditIdx] = useState<number | null>(null);
     const [editPrompt, setEditPrompt] = useState("");
@@ -2619,23 +2569,6 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
     const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy);
     const batchSkipped = selected.size - toGenerate.length;
     const prerunBannerView = prerunReport ? prerunBanner(prerunReport.failed, prerunReport.warnings, prerunReport.total) : null;
-    /** 影策「体检」：批量生成前只读检查每段参考图/提示词/时长，绝不创建任务、不写库、不扣费。 */
-    const handlePrerun = async () => {
-        if (prerunning) return;
-        if (!ep.canvasId) return void message.warning("本集画布尚未就绪，请先打开本集画布后再体检");
-        setPrerunning(true);
-        try {
-            // 体检必须全量：skipCompleted 会跳过已有结果段，而断链段(T2VA+空绑定)的"成功结果"
-            // 恰恰是最该体检的坏产物；只读体检不创建任务/不扣费，全量检查才是正确语义。
-            const report = await prerunEpisode(ep.id, { model: batchVideoModel || undefined, includeAll: true });
-            setPrerunReport(report);
-            const banner = prerunBanner(report.failed, report.warnings, report.total);
-            if (banner.tone === "error") message.warning(banner.text);
-            else message.success(banner.text);
-        } catch (error) {
-            message.error(`体检失败：${(error as Error).message}`);
-        } finally { setPrerunning(false); }
-    };
     /**
      * 工具栏「视频模型」一选就写到当前选中的段。
      *
@@ -3612,22 +3545,6 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
             message.success("已恢复模型生成的原版提示词");
         } catch (error) { message.error(`恢复失败：${(error as Error).message}`); }
         finally { setSavingPrompt(false); }
-    };
-    const approval = (((production?.draft as Record<string, any> | undefined)?.director as Record<string, any> | undefined)?.workflow as Record<string, any> | undefined)?.reviewApproval as { approvedAt?: string; assetCount?: number } | undefined;
-    const handleApprove = async () => {
-        if (!onApproveVideo) return void onOpenCanvas();
-        setApproving(true);
-        try {
-            const result = await onApproveVideo();
-            if (!result.ok) {
-                message.warning(`还有 ${result.missing.length} 项资产未生成参考图：${result.missing.slice(0, 4).join("、")}${result.missing.length > 4 ? "…" : ""}。请到「项目资产」先生成并锁定。`);
-                onSwitchToAssets?.();
-                return;
-            }
-            message.success("放行已记录；流水线按放行闸门继续推进，视频生成由队列派发");
-            onOpenCanvas();
-        } catch (error) { message.error(`放行失败：${(error as Error).message}`); }
-        finally { setApproving(false); }
     };
 
     // 影策 .drama-studio-board.is-landscape：横屏项目卡片最小 400px，竖屏 320px。
@@ -5573,7 +5490,7 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, production, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onApproveVideo, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: {
+export function StudioDetailPanel({ tab, episode, production, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: {
     tab: DetailTab;
     episode: StudioEpisode;
     production: EpisodeProduction | undefined;
@@ -5602,7 +5519,6 @@ export function StudioDetailPanel({ tab, episode, production, clipMedia, clipFai
     onSetSegmentVideoModel?: (segmentId: string, model: string, options?: { refresh?: boolean }) => Promise<void>;
     /** 批量设模型：一次画布 ops 写入，不再逐段整图提交。 */
     onSetSegmentVideoModels?: (targets: Array<{ nodeId: string; segmentId: string }>, model: string) => Promise<void>;
-    onApproveVideo?: () => Promise<{ ok: boolean; missing: string[]; assetCount: number }>;
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;
     onChanged?: () => void;
     /** 本集正在重新改编：按集独立，改编按钮各自显示 loading，不占用其它集。 */
@@ -5620,6 +5536,6 @@ export function StudioDetailPanel({ tab, episode, production, clipMedia, clipFai
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} failure={failure} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel ep={episode} production={production} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModel={onSetSegmentVideoModel} onChanged={onChanged} onApproveVideo={onApproveVideo} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} />;
+    if (tab === "shots") return <ShotsPanel ep={episode} production={production} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModel={onSetSegmentVideoModel} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} />;
     return <FinalPanel ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onOpenCanvas={onOpenCanvas} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

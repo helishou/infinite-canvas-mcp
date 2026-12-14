@@ -1,10 +1,12 @@
 import test from "node:test";
+import { waitForCompilation } from "../../tests/compilation.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import express from "express";
+import { directorHash } from "./director.js";
 import { ProductionCompilationService, productionCompilationBusy } from "./compilation.js";
 const director: any = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "1" }, source: { version: 2, prompt_assembly: { version: 2 }, brief: "source", fps_num: 24, fps_den: 1, subject_registry: [], character_registry: [], scene_registry: [], shots: [], segments: [], utterances: [], asset_plan: [], asset_cards: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } }, sourceHash: "b".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
 
@@ -36,6 +38,7 @@ test("active Python audit preserves standalone quality-warning provenance throug
 function setup(t: any, compiler: any) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "compilation-jobs-")); t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     let current: any = { revision: 1, draft: { director: structuredClone(director) } };
+    current.draft.director.sourceHash = directorHash(current.draft.director.source);
     const service: any = { get: () => structuredClone(current), canvasStyleAnchorInput: () => undefined, verifyCompilationBindings: () => {}, compilationReferenceFiles: () => ({}),
         resolveSubjectPictureInputs: (_id: string, input: any) => structuredClone(input), preflight: (_id: string, request: any) => request.action === "compile" &&
             !request.request?.director?.source?.asset_cards?.length && !request.request?.director?.source?.segments?.length
@@ -56,9 +59,8 @@ test("queued and running compilations keep development reload busy until settlem
     await done(f.compilations, "busy-guard");
     assert.equal(productionCompilationBusy(), false);
 });
-async function done(compilations: ProductionCompilationService, op: string) {
-    for (let i = 0; i < 300; i++) { await new Promise<void>(resolve => setTimeout(resolve, 1)); const status = compilations.getCompilation("e", "owner", op); if (!["queued", "running"].includes(status.status)) return status; }
-    throw new Error("job did not finish");
+function done(compilations: ProductionCompilationService, op: string) {
+    return waitForCompilation(compilations, "e", "owner", op);
 }
 test("lost response and identical submissions retain one compiler invocation and a prompt-free receipt", async t => {
     let calls = 0; const f = setup(t, (input: any) => { calls++; return result(input); });
@@ -291,4 +293,44 @@ test("queued and synchronous real compilation retain their captured runtime acro
     assert.equal(prepared.engine.runtimeId, next.runtimeId);
     const synchronous = JSON.parse(fs.readFileSync(path.join(f.root, prepared.preparedId, "packet.json"), "utf8"));
     assert.ok(synchronous.director.artifacts.every((artifact: any) => artifact.receipt.engineRuntimeId === next.runtimeId));
+});
+
+test("recovery ignores a running file-backed job and cancellation is owner-scoped", async t => {
+    let start!: () => void, release!: () => void;
+    const started = new Promise<void>(resolve => { start = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    const { compilations, root, service } = setup(t, async (input: any) => {
+        start();
+        await gate;
+        return result(input);
+    });
+    compilations.enqueue("e", "owner", "active", 1);
+    await started;
+    const peer = new ProductionCompilationService(service, root, result);
+    peer.recover("owner");
+    assert.equal(peer.getCompilation("e", "owner", "active").status, "running");
+    assert.equal(compilations.cancel("e", "other", "active"), false);
+    assert.equal(compilations.cancel("e", "owner", "active"), true);
+    const settled = new Promise<void>(resolve => { compilations.onSettled = () => resolve(); });
+    release();
+    await settled;
+    assert.equal(peer.getCompilation("e", "owner", "active").status, "interrupted");
+    assert.equal(productionCompilationBusy(), false);
+});
+
+test("file recovery retains completed results without running the compiler twice", async t => {
+    const { compilations, root, service } = setup(t, result);
+    compilations.enqueue("e", "owner", "pending-write", 1);
+    const completed = await done(compilations, "pending-write");
+    const file = path.join(root, "operations", fs.readdirSync(path.join(root, "operations"))[0]);
+    const job = JSON.parse(fs.readFileSync(file, "utf8"));
+    job.status = "running";
+    delete job.result;
+    fs.writeFileSync(file, JSON.stringify(job));
+    const peer = new ProductionCompilationService(service, root, () => { throw new Error("must not run"); });
+    peer.recover("owner");
+    assert.deepEqual(peer.getCompilation("e", "owner", "pending-write"), completed);
+    await assert.rejects(peer.apply("e", "other", completed.preparedId!), /different production/);
+    assert.equal(service.get().revision, 1);
 });

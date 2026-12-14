@@ -372,33 +372,6 @@ function queueAttemptsOf(value: unknown): QueueAttemptRecord[] {
     return value.filter((item): item is QueueAttemptRecord => Boolean(item) && typeof item === "object");
 }
 
-/** 从同一段生成日志的 params 里取画布段 id（submission.numbering 是字符串 JSON，键 segmentId=制作稿段 id、clipNumber）。
- *  段行详情没有 runtimeTaskId 时，按制作稿 segmentId 认领本段最新日志就靠这条桥；取不到回退顶层 segmentId。 */
-function queueDetailCanvasSegmentOf(log: { segmentId?: string; params?: unknown } | undefined | null): string {
-    if (!log) return "";
-    const params = (log.params || {}) as Record<string, unknown>;
-    const submission = params.submission && typeof params.submission === "object" && !Array.isArray(params.submission)
-        ? params.submission as Record<string, unknown> : {};
-    const numberingRaw = submission.numbering;
-    if (typeof numberingRaw === "string" && numberingRaw.trim()) {
-        try {
-            const numbering = JSON.parse(numberingRaw) as Record<string, unknown>;
-            const seg = String(numbering.segmentId || "");
-            if (seg) return seg;
-        } catch { /* numbering 不是 JSON 时走顶层 segmentId */ }
-    }
-    return String(log.segmentId || "");
-}
-/** 认领本段日志：numbering.segmentId === 制作稿 segmentId 才算本段；按 startedAt 最新取一条（与后端段行同口径）。 */
-function queueDetailLogForSegment<T extends { segmentId?: string; startedAt?: string; createdAt?: string; params?: unknown }>(
-    logs: T[] | null | undefined, productionSegmentId: string,
-): T | undefined {
-    if (!logs?.length || !productionSegmentId) return undefined;
-    const matched = logs.filter((l) => queueDetailCanvasSegmentOf(l) === productionSegmentId
-        || String(l.segmentId || "") === productionSegmentId);
-    if (!matched.length) return undefined;
-    return matched.slice().sort((a, b) => String(b.startedAt || b.createdAt || "").localeCompare(String(a.startedAt || a.createdAt || "")))[0];
-}
 /** 成功记录的简短摘要：把制作稿/流水线常见结果字段翻成中文，未知字段回退成 key 列表。
  *  只做展示层翻译，不改结果真值；数组/对象不展开，避免一行塞满。 */
 const ATTEMPT_RESULT_LABEL: Record<string, string> = {
@@ -433,53 +406,6 @@ const JOB_STATUS_LABEL: Record<string, string> = {
 function jobStatusText(status?: string): string {
     const key = String(status || "").toLowerCase();
     return JOB_STATUS_LABEL[key] || localizeJobText(key) || "—";
-}
-
-/** 影策 job-detail.tsx:57-65 的请求参数显示名；未列出的键按原始 key 展示，不编造参数。 */
-const GENERATION_PARAM_LABEL: Record<string, string> = {
-    size: "尺寸", imageResolution: "分辨率", quality: "质量", count: "张数",
-    videoSeconds: "时长（秒）", vquality: "清晰度", videoGenerateAudio: "同步生成声音",
-    width: "宽度", height: "高度", seed: "随机种子", steps: "步数", model: "模型",
-};
-function formatParamValue(value: unknown): string {
-    if (value == null) return "—";
-    if (typeof value === "object") {
-        try { return JSON.stringify(value); } catch { return String(value); }
-    }
-    return String(value);
-}
-
-/** 生成结果：只渲染 generation_logs.outputs 里真实存在的 storageKey / 文本；没有就显示「无」。 */
-function GenerationOutputs({ outputs }: { outputs: Array<Record<string, unknown>> }) {
-    const rows = outputs.filter((o) => o && typeof o === "object");
-    if (!rows.length) return <span className="text-[11px] text-muted-foreground">无</span>;
-    return (
-        <div className="space-y-1.5">
-            {rows.map((o, i) => {
-                const sk = String(o.storageKey || "");
-                const mime = String(o.mimeType || "");
-                const rawUrl = String(o.url || "");
-                const src = sk ? backendMediaUrl(sk) : /^(https?:\/\/|\/)/.test(rawUrl) ? rawUrl : "";
-                const text = typeof o.text === "string" ? o.text
-                    : typeof o.resultText === "string" ? o.resultText
-                        : typeof o.content === "string" ? o.content : "";
-                if (mime.startsWith("video/") || sk.startsWith("video:") || (!mime && sk.startsWith("video"))) {
-                    return src
-                        ? <video key={i} src={src} controls playsInline preload="metadata" className="max-h-40 w-full rounded border border-border bg-black" />
-                        : <div key={i} className="text-[11px] text-muted-foreground">视频产物缺少可读取地址</div>;
-                }
-                if (mime.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(sk)) {
-                    return src
-                        ? <img key={i} src={src} alt={String(o.name || `生成结果 ${i + 1}`)} className="max-h-40 rounded border border-border object-contain" loading="lazy" />
-                        : <div key={i} className="text-[11px] text-muted-foreground">图片产物缺少可读取地址</div>;
-                }
-                if (mime.startsWith("text/") || text) {
-                    return <pre key={i} className="max-h-40 overflow-auto whitespace-pre-wrap rounded border border-border bg-muted/40 p-2 text-[11px] leading-relaxed">{text || rawUrl}</pre>;
-                }
-                return <div key={i} className="break-all text-[11px] text-muted-foreground">{rawUrl || formatParamValue(o)}</div>;
-            })}
-        </div>
-    );
 }
 
 /** 剪映草稿目录示例（照影策 drama-export.ts:100-103）。 */
@@ -799,7 +725,6 @@ function DramaStudioInner() {
         inputCounts?: Record<string, unknown> | null; generationLogId?: string | null;
     } | null>(null);
     const [queueAttempts, setQueueAttempts] = useState<BackendGenerationLog[] | null>(null);
-    const [queueAttemptsLoading, setQueueAttemptsLoading] = useState(false);
     /** 详情日志与选中作业的关联口径：job=按 runtimeTaskId 命中本作业；episode=仅本集上下文（非本作业）。 */
     const [queueLogScope, setQueueLogScope] = useState<"job" | "episode" | "none">("none");
     // 队列行只来自流水线作业（影策 DramaJob）：generation_logs 是单次模型请求，
@@ -931,7 +856,6 @@ function DramaStudioInner() {
     const [importModalOpen, setImportModalOpen] = useState(false);
     const [importPack, setImportPack] = useState<DirectorPack | null>(null);
     const [importFileName, setImportFileName] = useState("");
-    const [importOpening, setImportOpening] = useState(false);
     const [importRefs, setImportRefs] = useState(true);
     const [importPrompts, setImportPrompts] = useState(true);
     // 详情弹窗的任务是否活跃收敛成基础类型，避免 episodes 数组身份变化重启轮询。
@@ -947,20 +871,18 @@ function DramaStudioInner() {
         // 例外：段行 segmentId 是制作稿段 id，日志里是画布段 id（桥在 params.submission.numbering）；
         // 没有 runtimeTaskId 时按本集画布拉日志、按 numbering.segmentId 认领本段最新一条补模型/参数/产物。
         if (!queueDetailRuntimeTaskId && !queueDetailSegmentId) {
-            setQueueAttempts([]); setQueueAttemptsLoading(false); setQueueLogScope("none");
+            setQueueAttempts([]); setQueueLogScope("none");
             return;
         }
         let alive = true;
         let timer: ReturnType<typeof setTimeout> | null = null;
         let active = queueDetailActive;
-        setQueueAttemptsLoading(true);
         setQueueLogScope("job");
         const episodeCanvasId = queueDetail?.episodeId
             ? String(episodes.find((ep) => ep.id === queueDetail.episodeId)?.canvasId || "")
             : "";
         // 弹窗开着且任务含 running/queued 时每 3 秒真拉一次 generation logs，全部终态即停。
-        // 只在首次/切换任务时翻 loading，轮询刷新不翻，避免卸载列表重置用户滚动位置。
-        const load = (first: boolean) => {
+        const load = () => {
             // 详情弹窗必须读全量日志：summary=true 会把 params 清成 {}（server.ts:1949-1953），
             // 「请求参数」表取自这里真实返回的 params，不用 summary 的假空值充数。
             // 父任务精确日志（generationLogId）是子任务日志，按父 runtimeTaskId 查必空；此时按本集画布拉并按 id 认领。
@@ -983,16 +905,15 @@ function DramaStudioInner() {
                     active = scopedLogs.length
                         ? scopedLogs.some((l) => l.status === "running" || l.status === "queued")
                         : active;
-                    if (active) timer = setTimeout(() => load(false), 3000);
+                    if (active) timer = setTimeout(load, 3000);
                 })
                 .catch(() => {
                     if (!alive) return;
                     setQueueAttempts([]);
-                    if (active) timer = setTimeout(() => load(false), 3000);
-                })
-                .finally(() => { if (alive && first) setQueueAttemptsLoading(false); });
+                    if (active) timer = setTimeout(load, 3000);
+                });
         };
-        load(true);
+        load();
         return () => { alive = false; if (timer) clearTimeout(timer); };
     }, [queueDetail?.id, queueDetailRuntimeTaskId, queueDetailSegmentId, queueDetailActive]);
     /** #6 真实导入计划：全部数量从已解包的 DirectorPack 内容算出，不编造接口或数字。 */
@@ -1757,7 +1678,6 @@ function DramaStudioInner() {
     /** #6 导入资产包：先解包并算出真实 plan 供预览，确认前不写入任何数据。 */
     const importPackFile = async (file: File) => {
         if (!current) return void message.warning("请先选一集");
-        setImportOpening(true);
         try {
             const bytes = new Uint8Array(await file.arrayBuffer());
             const pack = zipToPack(bytes);
@@ -1769,7 +1689,6 @@ function DramaStudioInner() {
         } catch (error) {
             message.error(`无法读取资产包：${(error as Error).message}`);
         } finally {
-            setImportOpening(false);
             if (packFileRef.current) packFileRef.current.value = "";
         }
     };
@@ -2224,16 +2143,10 @@ function DramaStudioInner() {
     const pipelineLabel = pipelineBusy ? "处理中…" : pipelineAllDone ? "已全部完成" : pipeline?.pipeline?.status === "running" ? "全自动·运行中" : "一键全自动";
     const pipelineRunning = !pipelineBusy && !pipelineAllDone && pipeline?.pipeline?.status === "running";
 
-    // v2 制作稿把场次/镜头/剧情段放在 director.source；同时兼容老结构的顶层数组。
-    // 真实字段名：script_scenes / shots / segments（对齐 use-studio-data.deriveStageFromProduction）。
+    // 时长读取顶层镜头，兼容 v2 director.source。
     const draft = (production?.draft || {}) as Record<string, unknown>;
     const directorSource = (draft.director as Record<string, unknown> | undefined)?.source as Record<string, unknown> | undefined;
-    const scenes = Array.isArray(draft.scenes) ? draft.scenes
-        : Array.isArray(directorSource?.script_scenes) ? directorSource!.script_scenes
-            : Array.isArray(directorSource?.scenes) ? directorSource!.scenes : [];
     const shots = Array.isArray(draft.shots) ? draft.shots : Array.isArray(directorSource?.shots) ? directorSource!.shots : [];
-    const clipGroups = Array.isArray(draft.clipGroups) ? draft.clipGroups
-        : Array.isArray(directorSource?.segments) ? directorSource!.segments : [];
     // 影策详情头显示时长：帧按制作稿 fps_num/fps_den 换算（默认 24）。
     const headFps = Number(directorSource?.fps_num || 24) / Number(directorSource?.fps_den || 1) || 24;
     const headDurationSec = shots.reduce((sum, s) => {
@@ -3545,7 +3458,6 @@ function DramaStudioInner() {
                                     onListSegmentVideoModels={() => data.listSegmentVideoModels(current.id)}
                                     onSetSegmentVideoModel={(segmentId, model, options) => data.setSegmentVideoModel(current.id, segmentId, model, options)}
                                 onSetSegmentVideoModels={(targets, model) => data.setSegmentVideoModels(String(current.canvasId || ""), targets, model)}
-                                    onApproveVideo={handleApproveVideo}
                                     onSwitchToAssets={(asset) => {
                                         // 影策 segment-parts.tsx:143-150：点未附图跳到该资产卡；本地落到资产库并聚焦，
                                         // 卡上「生成参考图/重新生成」按钮就在眼前，不再落到只读的按集核查页。

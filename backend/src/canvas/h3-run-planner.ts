@@ -1,0 +1,613 @@
+import { assertReferenceCompilation, type compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import type { CanvasProject, RuntimeTask } from "../db.js";
+import { applyStoryboardTracks, splitStoryboardTracks } from "../drama/storyboard-track.js";
+import type { Stores } from "../stores/types.js";
+import { archivedMediaDigest } from "./archived-media-digest.js";
+import { stableH3Fingerprint } from "./h3-cache.js";
+import { compileH3Submission } from "./h3-clip-compilation.js";
+import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
+import { H3_PARAM_KEYS, normalizeH3Params, randomH3Seed, estimateH3Dimensions, h3StoryboardIssues } from "./h3-params.js";
+import {
+    effectiveH3Runtime, extractParams, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, normalizeTaskMode, recordOf,
+    type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
+} from "./h3-run-input.js";
+import type { CanvasOperation } from "./project-ops.js";
+
+type BlockedClip = { nodeId: string; segmentId: string; clipNumber: number; reason: string };
+
+/**
+ * 「这一段可以跳过吗」的唯一判定：有归档成片，且输入没有过期。
+ *
+ * 只看 `result/resultStorageKey` 会把制作台标着「需重新生成」（inputOutdated）的段当成已完成，
+ * 批量生成就变成「都已有最新成片」的空跑，用户以为在重拍、实际拍的是旧参数。
+ *
+ * `inputChanged` 是权威输入指纹现算结果（有归档指纹且与当前输入不一致 → true）：手工保存提示词的
+ * 编辑路径（applyCanvasProjectOperations 的 editorialBefore 对账）可能漏标 `inputOutdated`，
+ * 只看标志位会把已改提示词的段误判成已完成而跳过。算不出指纹时回落标志位，不反转现有口径。
+ */
+export function h3SegmentCompleted(
+    segment: Record<string, unknown> | undefined | null,
+    inputChanged?: boolean,
+): boolean {
+    if (!segment) return false;
+    if (!segment.result && !segment.resultStorageKey) return false;
+    if (segment.inputOutdated === true) return false;
+    return inputChanged !== true;
+}
+
+/** Selection, preflight and canonicalization. Never creates tasks, logs or provider requests. */
+export class H3RunPlanner {
+    readonly clips: H3ClipInputs;
+
+    constructor(private readonly stores: Stores, private readonly snapshot?: H3DraftSnapshot) {
+        this.clips = new H3ClipInputs(stores, snapshot);
+    }
+
+    /** Public preview stays read-only and does not expose internal execution plans. */
+    preview(input: H3RunInput, inspectedReferenceDigests?: Map<string, string>) {
+        return this.inspect(normalizeInput(input), inspectedReferenceDigests).preview;
+    }
+
+    private inspect(normalized: H3RunInput, inspectedReferenceDigests?: Map<string, string>) {
+        const { project, stale: staleStoryboard } = this.projectWithDerivedStoryboard(normalized.projectId);
+        if (!project) throw new Error(`画布不存在: ${normalized.projectId}`);
+        const defaults = this.clips.defaults();
+        const requirements = this.stores.projects.getH3ProductionRequirements?.(normalized.projectId) || null;
+        const diagnostics: Array<{ code: string; nodeId: string; segmentId: string; message: string }> = [];
+        const plans = this.plansFor(normalized);
+        for (const plan of plans) {
+            if (!staleStoryboard.includes(plan.segmentId)) continue;
+            diagnostics.push({ code: 'STORYBOARD_TRACK_STALE', nodeId: plan.nodeId, segmentId: plan.segmentId,
+                message: '该 Clip 的分镜已按新镜头变化（新增/删除镜头格），Picture 编号会重排；新版制作台不再编译，请重写本段提示词后再生成' });
+        }
+        const firstPlan = plans[0];
+        if (firstPlan?.continuation && firstPlan.continuation.index > 1) {
+            try { this.resolveResumeSeed(normalized, firstPlan, project, defaults); }
+            catch (error) { diagnostics.push({ code: 'H3_LATENT_RESUME_UNAVAILABLE', nodeId: firstPlan.nodeId, segmentId: firstPlan.segmentId, message: (error as Error).message }); }
+        }
+        const hashedReferences = new Map<string, string | null>();
+        const inspected = plans.map(plan => {
+            const node = (project.nodes as Array<Record<string, unknown>>).find(item => item.id === plan.nodeId)!;
+            const metadata = recordOf(node.metadata);
+            const segment = (metadata.segments as H3Segment[]).find(item => item.id === plan.segmentId)!;
+            const effective = effectiveH3Runtime(segment, normalized.params || {}, metadata, defaults, true);
+            const issue = (code: string, message: string) => diagnostics.push({ code, nodeId: plan.nodeId, segmentId: plan.segmentId, message });
+            // Every run must use the same saved values the Clip UI resolves. Execution
+            // controls may travel in params, but settings cannot silently replace them:
+            // a divergent params value used to be written back over the Clip, which let
+            // an MCP call quietly change the panel and the produced footage.
+            {
+                // 老 Clip 没有自选模型时，基线也要按同一套默认值解析：否则「默认展开流」会被当成用户改了参数。
+                const saved = effectiveH3Runtime(segment, {}, metadata, defaults, true).params;
+                const changed = Object.keys(effective.params).filter(key => (H3_PARAM_KEYS as readonly string[]).includes(key)
+                    && stableH3Fingerprint(effective.params[key]) !== stableH3Fingerprint(saved[key]));
+                if (changed.length) issue('H3_UI_PARAMETER_MISMATCH', `H3 参数必须与 Clip 保存值一致：${changed.join('、')}；请先保存 Clip 参数，再重新预检提交`);
+            }
+            for (const message of effective.parameterIssues) issue('INVALID_H3_PARAMETERS', message);
+            if (effective.params.selectedVideoModelEnabled === true && !String(effective.params.selectedVideoModel || "").trim()) issue("SELECTED_VIDEO_MODEL_REQUIRED", "已启用自选视频模型，请先选择一个已配置的视频模型");
+
+            // Canvas runs consume the saved manual edit. Published prose and shot tracks
+            // remain compilation baselines, not content locks on this generation entry.
+            for (const message of h3StoryboardIssues(segment)) issue('STORYBOARD_MISMATCH', message);
+            let compilation: ReturnType<typeof compileReferenceSubmission> | undefined;
+            try { compilation = compileH3Submission(project, segment, String(effective.params.taskMode)).compilation; assertReferenceCompilation(compilation); }
+            catch (error) { issue('REFERENCE_INVALID', (error as Error).message); }
+            if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
+            const { params, sources, policy } = effective;
+            const clip = { nodeId: plan.nodeId, segmentId: plan.segmentId, savedRuntime: Object.fromEntries(H3_PARAM_KEYS.filter(key => segment[key] !== undefined).map(key => [key, segment[key]])), effectiveRuntime: params, parameterSources: sources, policy,
+                expectedDimensions: { firstPass: estimateH3Dimensions(params), final: estimateH3Dimensions(params, params.latentUpscaleEnabled === true) },
+                promptHash: stableH3Fingerprint(compilation?.compiledPrompt || segment.prompt || ''), referenceMap: compilation?.references.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) || [] };
+            return { segment, clip };
+        });
+        const clips = inspected.map(({ clip }) => clip);
+        const planHash = stableH3Fingerprint({ projectId: normalized.projectId,
+            selection: { nodeId: normalized.nodeId, nodeIds: normalized.nodeIds, segmentId: normalized.segmentId, segmentIndex: normalized.segmentIndex, endSegmentId: normalized.endSegmentId,
+                runFromCurrent: normalized.runFromCurrent, skipCompleted: normalized.skipCompleted, forceRegenerate: normalized.forceRegenerate },
+            clips: inspected.map(({ clip, segment }) => {
+                return { nodeId: clip.nodeId, segmentId: clip.segmentId, promptHash: clip.promptHash,
+                    params: Object.fromEntries(Object.entries(clip.effectiveRuntime).filter(([key]) => (H3_PARAM_KEYS as readonly string[]).includes(key))),
+                    storyboard: segment.storyboardShots || [], composite: segment.storyboardCompositeEnabled === true,
+                    references: clip.referenceMap.map(reference => {
+                        const key = String(reference.storageKey || "");
+                        if (!key) return { ...reference, sha256: null };
+                        if (!hashedReferences.has(key)) {
+                            const digest = archivedMediaDigest(this.stores.media.meta(key));
+                            hashedReferences.set(key, digest);
+                            if (digest) inspectedReferenceDigests?.set(key, digest);
+                        }
+                        return { ...reference, sha256: hashedReferences.get(key) || null };
+                    }),
+                };
+            }),
+        });
+        const blockedKeys = new Set(diagnostics.map(issue => `${issue.nodeId}:${issue.segmentId}`));
+        const readyTargets = clips.filter(clip => !blockedKeys.has(`${clip.nodeId}:${clip.segmentId}`)).map(clip => ({ nodeId: clip.nodeId, segmentId: clip.segmentId }));
+        return { plans, preview: { ready: readyTargets.length > 0, readyTargets, blockedTargets: diagnostics, warnings: [], revision: Number(project.revision || 0), planHash, requirements, clips, diagnostics } };
+    }
+
+    prepareFrozen(normalized: H3RunInput) {
+        const inspectedReferenceDigests = new Map<string, string>();
+        const { preview: checked, plans } = this.inspect(normalized, inspectedReferenceDigests);
+        if (!checked.ready || checked.diagnostics.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH')) throw new Error(checked.diagnostics.map(issue => issue.message).join("；"));
+        if (normalized.expectedPlanHash && normalized.expectedPlanHash !== checked.planHash) throw new Error("所选生成输入已变化，请刷新预览");
+        return this.buildRunPlan(normalized, [], inspectedReferenceDigests, plans);
+    }
+
+    prepare(normalized: H3RunInput, project: CanvasProject, mark: (stage: string) => void) {
+        const inspectedReferenceDigests = new Map<string, string>();
+        const { preview, plans } = this.inspect(normalized, inspectedReferenceDigests);
+        mark("preview");
+        if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error('生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
+        const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
+        if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !preview.readyTargets.length)) throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
+        // 单个 Clip 的参考素材不完整只跳过它自己；其余 Clip 必须照常入队，不能整批卡死。
+        const blockedPlans = this.validatePlannedReferences(project, normalized);
+        mark("validate");
+        for (const issue of blocking) if (!blockedPlans.some(plan => plan.nodeId === issue.nodeId && plan.segmentId === issue.segmentId)) blockedPlans.push({ nodeId: issue.nodeId, segmentId: issue.segmentId, clipNumber: 0, reason: issue.message });
+        const failedGroups = new Set<string>();
+        const blocked = new Set(blockedPlans.map(item => `${item.nodeId}:${item.segmentId}`));
+        for (const plan of plans) {
+            if (plan.continuation && blocked.has(`${plan.nodeId}:${plan.segmentId}`)) failedGroups.add(plan.continuation.group);
+        }
+        for (const plan of plans) {
+            if (!plan.continuation || !failedGroups.has(plan.continuation.group) || blocked.has(`${plan.nodeId}:${plan.segmentId}`)) continue;
+            blockedPlans.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, clipNumber: plan.segmentIndex + 1, reason: "前置连续组不可执行" });
+        }
+        mark("plansFor");
+        return { runPlan: this.buildRunPlan(normalized, blockedPlans, inspectedReferenceDigests, plans), blockedPlans };
+    }
+
+    private validatePlannedReferences(project: Record<string, unknown>, input: H3RunInput) {
+        const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
+        const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
+        // 逐 Clip 收集：坏 Clip 只影响自己，不能因为一个 Clip 而否掉整批计划。
+        const blocked: BlockedClip[] = [];
+        for (const node of nodes.filter((item) => String(item.type || "").includes("minimax") && (!wanted || wanted.has(String(item.id || ""))))) {
+            const segments = Array.isArray(recordOf(node.metadata).segments) ? recordOf(node.metadata).segments as H3Segment[] : [];
+            for (const plan of this.planNode(node, input)) {
+                const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
+                if (!segment) continue;
+                const taskMode = normalizeTaskMode(input.params?.taskMode || input.params?.mode || segment.taskMode || segment.mode);
+                try {
+                    assertReferenceCompilation(compileH3Submission(project, segment, taskMode).compilation);
+                } catch (error) {
+                    blocked.push({ nodeId: String(node.id || ""), segmentId: String(plan.segmentId || ""), clipNumber: plan.segmentIndex + 1, reason: (error as Error).message });
+                }
+            }
+        }
+        return blocked;
+    }
+
+    /**
+     * 幂等边界必须落在 H3 编排器，而不是依赖每个调用方传来的随机 key。
+     * 浏览器刷新、MCP 重试、SSE 重连都可能产生不同的 key；只按 key 去重
+     * 会再次创建父任务，进而再次创建 ComfyUI 子任务。
+     */
+    findActiveDuplicate(input: H3RunInput) {
+        const project = this.clips.getProject(input.projectId);
+        if (!project) return null;
+        const requested = new Set(this.targetKeys(project, input));
+        if (!requested.size) for (const key of this.targetKeys(project, { ...input, skipCompleted: false })) requested.add(key);
+        if (!requested.size) return null;
+        const active: RuntimeTask[] = [];
+        for (const status of ["queued", "running", "awaiting_confirmation"] as const) {
+            for (let offset = 0; ; offset += 500) {
+                const page = this.stores.tasks.list({ kind: "canvas-h3-run", projectId: input.projectId, status, limit: 500, offset });
+                active.push(...page);
+                if (page.length < 500) break;
+            }
+        }
+        const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
+        return active.find((task) => {
+                const targets = task.result?.plans;
+                const original = normalizeInput(task.input as H3RunInput);
+                const keys = Array.isArray(targets) ? targets.map((plan) => `${String(recordOf(plan).nodeId || "")}:${String(recordOf(plan).segmentId || "")}`) : this.targetKeys(project, { ...original, skipCompleted: false });
+                // 方案二：尾帧链一次规划整条链，但段是逐段绑定/释放的。已终态释放的段
+                // （error/cancelled/success 且无 parentTaskId 与 runtimeTaskId）不再被该任务
+                // 占用，允许单独重提；仍活动绑定的段继续拒绝，保障同段不被两个任务同时生成。
+                // 段不存在或无法判定时保守算占用，保留刚创建未绑定段的并发保护。
+                const occupied = keys.filter((key) => {
+                    const split = key.indexOf(":");
+                    const nodeId = key.slice(0, split), segmentId = key.slice(split + 1);
+                    const node = nodes.find((item) => String(item.id || "") === nodeId);
+                    const segments = Array.isArray(recordOf(node?.metadata).segments) ? recordOf(node?.metadata).segments as H3Segment[] : [];
+                    const segment = segments.find((item) => String(item.id || "") === segmentId);
+                    if (!segment) return true;
+                    const released = ["error", "cancelled", "success", "succeeded", "ready"].includes(String(segment.status || "").toLowerCase())
+                        && !String(segment.parentTaskId || "") && !String(segment.runtimeTaskId || "");
+                    return !released;
+                });
+                return occupied.some((key) => requested.has(key));
+            }) || null;
+    }
+
+    private targetKeys(project: Record<string, unknown>, input: H3RunInput) {
+        const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
+        const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
+        return nodes
+            .filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || ""))))
+            .flatMap((node) => this.planNode(node, input).map((plan) => `${plan.nodeId}:${plan.segmentId}`));
+    }
+
+    plansForTask(task: RuntimeTask): H3Plan[] {
+        const frozen = (task.input as H3RunInput).runPlan;
+        if (frozen?.version === 1) return frozen.plans;
+        const plans = task.result?.plans;
+        if (Array.isArray(plans)) return plans as H3Plan[];
+        return this.plansFor(normalizeInput(task.input as H3RunInput));
+    }
+
+    plansFor(input: H3RunInput) {
+        const project = this.clips.getProject(input.projectId);
+        if (!project) throw new Error("H3 画布不存在");
+        const nodes = project.nodes as Array<Record<string, unknown>>;
+        const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
+        const requirements = this.stores.projects.getH3DraftRequirements?.(input.projectId);
+        const decorate = (node: Record<string, unknown>, plans: H3Plan[]) => {
+            const segments = recordOf(node.metadata).segments as H3Segment[];
+            return plans.map(plan => {
+                const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
+                const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
+                return { ...plan, ...(targetId ? { numbering: numbering || null } : {}) };
+            });
+        };
+        return nodes.filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || "")))).flatMap((node) => {
+            // 显式多段：只取被点选的这些 Clip，每段各算一份计划（不按区间展开，也不连带未点选的段）。
+            if (input.segmentIds?.length) {
+                const nodeSegmentIds = new Set((recordOf(node.metadata).segments as H3Segment[] || []).map(segment => String(segment.id || "")));
+                const requested = new Set(input.segmentIds.map(String));
+                const collected = new Map<string, H3Plan>();
+                // 跨节点的段列表：只处理确实属于这个节点的段，别把别的节点的段当成「找不到所选 Clip」。
+                for (const requestId of requested) {
+                    if (!nodeSegmentIds.has(requestId)) continue;
+                    for (const plan of decorate(node, this.planNode(node, { ...input, segmentId: requestId, segmentIds: undefined, endSegmentId: undefined }))) {
+                        if (!requested.has(String(plan.segmentId)) || collected.has(String(plan.segmentId))) continue;
+                        collected.set(String(plan.segmentId), plan);
+                    }
+                }
+                return [...collected.values()].sort((a, b) => a.segmentIndex - b.segmentIndex);
+            }
+            return decorate(node, this.planNode(node, input));
+        });
+    }
+
+    /** Resolve only the task that produced the predecessor currently bound to this canvas Clip. */
+    private resolveResumeSeed(input: H3RunInput, plan: H3Plan, project: Record<string, unknown>, defaults: Record<string, unknown>): H3ResumeSeed {
+        const continuation = plan.continuation;
+        if (!continuation || continuation.index < 2 || plan.segmentIndex < 1) throw new Error("H3 续跑缺少上一段身份");
+        const node = (project.nodes as Array<Record<string, unknown>>).find((item) => String(item.id || "") === plan.nodeId);
+        const metadata = recordOf(node?.metadata);
+        const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
+        const previous = segments[plan.segmentIndex - 1];
+        const selected = segments[plan.segmentIndex];
+        const storageKey = String(previous?.resultStorageKey || "");
+        if (!previous?.id) throw new Error(`H3_RESUME_PREVIOUS_CLIP_MISSING: Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 找不到上一段 Clip 身份`);
+        if (!selected) throw new Error(`H3_RESUME_TARGET_CLIP_MISSING: Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 不在当前运行快照中`);
+        if (!storageKey) throw new Error(`H3_RESUME_PREVIOUS_RESULT_MISSING: 上一段 Clip ${previous.id} 缺少已归档结果 storageKey；需从组首运行`);
+        const selectedParams = extractParams(selected, input.params || {}, metadata, defaults);
+        for (const status of ["succeeded", "cancelled"] as const) {
+            for (let offset = 0; ; offset += 500) {
+                const parents = this.stores.tasks.list({ kind: "canvas-h3-run", projectId: input.projectId, status, limit: 500, offset });
+                for (const parent of parents) {
+                    const completed = [...this.stores.tasks.events(parent.id)].reverse().find((event) => event.type === "clip_completed"
+                        && event.payload.segmentId === previous.id
+                        && String(recordOf(event.payload.output).storageKey || "") === storageKey);
+                    if (!completed) continue;
+                    const sourceNodeId = String(completed.payload.nodeId || "");
+                    const sourcePlan = (parent.input as H3RunInput).runPlan?.plans.find((item) => item.nodeId === sourceNodeId && item.segmentId === previous.id);
+                    if (sourcePlan?.continuation?.group !== continuation.group || sourcePlan?.continuation?.index !== continuation.index - 1) continue;
+                    const child = this.stores.tasks.get(String(completed.payload.childTaskId || ""));
+                    const binding = recordOf(child?.params.canvasBinding);
+                    if (child?.status !== "succeeded" || child.parentTaskId !== parent.id || binding.projectId !== input.projectId
+                        || binding.nodeId !== sourceNodeId || binding.segmentId !== previous.id) continue;
+                    let descriptor: Record<string, unknown>;
+                    try { descriptor = JSON.parse(String(child.params.continuationTask || "")) as Record<string, unknown>; } catch { continue; }
+                    if (descriptor.workflow !== input.projectId || descriptor.node !== "nf_v15" || descriptor.group !== continuation.group
+                        || descriptor.run !== parent.id || descriptor.index !== continuation.index - 1) continue;
+                    for (const key of ["aspectRatio", "megapixels", "latentUpscaleAlign", "modelName", "videoVae", "audioVae"] as const) {
+                        if (JSON.stringify(child.params[key]) !== JSON.stringify(selectedParams[key])) {
+                            throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 的 ${key} 与上一段潜变量不匹配，请恢复参数或从组首运行`);
+                        }
+                    }
+                    return {
+                        nodeId: plan.nodeId, sourceNodeId, group: continuation.group, previousIndex: continuation.index - 1,
+                        sourceParentTaskId: parent.id, sourceChildTaskId: child.id, sourceSegmentId: String(previous.id), sourceStorageKey: storageKey,
+                        contextParams: Object.fromEntries(H3_OUTGOING_CONTEXT_KEYS.filter((key) => child.params[key] !== undefined).map((key) => [key, child.params[key]])),
+                    };
+                }
+                if (parents.length < 500) break;
+            }
+        }
+        throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 找不到与上一段当前成片匹配的潜空间续写任务，请从组首运行`);
+    }
+
+    /**
+     * skipCompleted=true 且目标段的成片都已存在时，这是一次「全部已完成」的成功空跑：
+     * 返回合法的空计划，让 start() 照常建任务并由 execute() 收口为 succeeded。
+     * 只有目标确实存在（wanted 节点齐全且有段）、没有显式 segmentId 找不到、且没有
+     * blockedPlans 时才成立；其余情况返回 null，交还原路径按原逻辑报错。
+     */
+    private completedSkipRunPlan(input: H3RunInput, blockedPlans: BlockedClip[]): H3RunPlan | null {
+        if (!input.skipCompleted || blockedPlans.length) return null;
+        const project = this.clips.getProject(input.projectId);
+        const nodes = Array.isArray(project?.nodes) ? project!.nodes as Array<Record<string, unknown>> : [];
+        const wanted = input.nodeIds?.length ? new Set(input.nodeIds.map(String)) : input.nodeId ? new Set([String(input.nodeId)]) : null;
+        if (wanted?.size) {
+            const matched = nodes.filter((node) => String(node.type || "").includes("minimax") && wanted.has(String(node.id || "")));
+            if (matched.length !== wanted.size) return null;
+            if (matched.some((node) => !(recordOf(node.metadata).segments as unknown[] | undefined)?.length)) return null;
+        }
+        let targets: H3Plan[];
+        try {
+            // 去掉 skipCompleted 重算目标：段已被过滤掉不等于「没有目标」。
+            // 显式 segmentId 找不到等契约错误会在这里按原逻辑抛出，交回调用方继续抛出。
+            targets = this.plansFor({ ...input, skipCompleted: false });
+        } catch {
+            return null;
+        }
+        if (!targets.length) return null;
+        for (const plan of targets) {
+            const node = nodes.find((item) => String(item.id || "") === plan.nodeId);
+            const segments = Array.isArray(recordOf(node?.metadata).segments) ? recordOf(node!.metadata).segments as H3Segment[] : [];
+            const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
+            // 过期段（inputOutdated）不算「全完成」：它必须真重拍，不能收口成空跑。
+            if (!h3SegmentCompleted(segment)) return null;
+        }
+        const noOpPlan: H3RunPlan = {
+            version: 1,
+            plans: [],
+            referenceDigests: {},
+            project: { nodes: [], referenceCatalog: [] },
+            defaults: this.clips.defaults(),
+            requirements: this.stores.projects.getH3ProductionRequirements?.(input.projectId) || null,
+        };
+        return structuredClone(noOpPlan);
+    }
+
+    buildRunPlan(input: H3RunInput, blockedPlans: BlockedClip[] = [], inspectedReferenceDigests?: Map<string, string>, allPlans = this.plansFor(input)): H3RunPlan {
+        const blockedKeys = new Set(blockedPlans.map((item) => `${item.nodeId}:${item.segmentId}`));
+        const plans = allPlans.filter((plan) => !blockedKeys.has(`${plan.nodeId}:${plan.segmentId}`));
+        if (!plans.length) {
+            const completedNoOp = this.completedSkipRunPlan(input, blockedPlans);
+            if (completedNoOp) return completedNoOp;
+            throw new Error(blockedPlans.length
+                ? `没有可运行的 H3 Clip：${blockedPlans.slice(0, 3).map((item) => `Clip ${item.clipNumber}：${item.reason}`).join("；")}`
+                : "没有符合条件的 H3 Clip");
+        }
+        const derivedProject = this.projectWithDerivedStoryboard(input.projectId);
+        const before = derivedProject.project!;
+        const stalePlan = plans.find(plan => derivedProject.stale.includes(plan.segmentId));
+        if (stalePlan) throw new Error(`Clip ${stalePlan.numbering?.clipNumber ?? stalePlan.segmentIndex + 1} 的分镜已按新镜头变化（新增/删除镜头格），Picture 编号会重排；新版制作台不再编译，请重写本段提示词后再生成`);
+        const defaults = this.clips.defaults();
+        if (plans[0].continuation?.index && plans[0].continuation.index > 1 && new Set(plans.map((plan) => plan.nodeId)).size !== 1) {
+            throw new Error("从组中间接入潜变量时只能选择一个 H3 节点");
+        }
+        const resumeSeed = plans[0].continuation && plans[0].continuation.index > 1
+            ? this.resolveResumeSeed(input, plans[0], before, defaults)
+            : undefined;
+        const sizeOps = (before.nodes as Array<Record<string, unknown>>).flatMap((node) => {
+            const groups = new Map<string, H3Plan[]>();
+            for (const plan of plans.filter((item) => item.nodeId === node.id && item.continuation)) {
+                const group = plan.continuation!.group;
+                groups.set(group, [...(groups.get(group) || []), plan]);
+            }
+            if (!groups.size) return [];
+            // A latent chain cannot skip its head or any middle clip, even if that clip's references are invalid.
+            const metadata = recordOf(node.metadata);
+            const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
+            return [...groups.values()].flatMap((nodePlans) => {
+                const firstIndex = resumeSeed && nodePlans[0].nodeId === resumeSeed.nodeId && nodePlans[0].continuation?.group === resumeSeed.group ? resumeSeed.previousIndex + 1 : 1;
+                if (nodePlans[0].continuation?.index !== firstIndex || nodePlans.some((plan, index) => plan.continuation?.index !== firstIndex + index)) {
+                    throw new Error("潜空间续写不能跳过连续组中的 Clip；请修复参考素材后从组首重新运行");
+                }
+                const head = segments.find((segment) => segment.id === nodePlans[0].segmentId);
+                if (!head) throw new Error("潜空间续写组首 Clip 已不存在");
+                const headParams = extractParams(head, input.params || {}, metadata, defaults);
+                const aspectRatio = String(headParams.aspectRatio || "");
+                const megapixels = Number(headParams.megapixels);
+                const latentUpscaleAlign = Number(headParams.latentUpscaleAlign || 2);
+                if (!aspectRatio || aspectRatio === "原图比例" || !Number.isFinite(megapixels) || megapixels <= 0 || !Number.isFinite(latentUpscaleAlign) || latentUpscaleAlign <= 0) {
+                    throw new Error("潜空间续写需要组首 Clip 使用固定画幅和有效分辨率，才能让后续 Clip 继承同一潜变量尺寸");
+                }
+                if (nodePlans.some((plan) => {
+                    const segment = segments.find((item) => item.id === plan.segmentId);
+                    return segment && extractParams(segment, input.params || {}, metadata, defaults).latentUpscaleEnabled === true;
+                })) throw new Error("潜空间续写当前不能与 H3 潜空间放大二采混用；二采会改变保存的潜变量尺寸");
+                const inherited = { aspectRatio, megapixels, latentUpscaleAlign };
+                return nodePlans.slice(1).flatMap((plan) => {
+                    const segment = segments.find((item) => item.id === plan.segmentId);
+                    if (!segment) throw new Error(`潜空间续写 Clip ${plan.segmentId} 已不存在`);
+                    const patch = Object.fromEntries(Object.entries(inherited).filter(([key, value]) => segment[key] !== value));
+                    return Object.keys(patch).length ? [{ type: "update_h3_segment", nodeId: plan.nodeId, segmentId: plan.segmentId, patch }] : [];
+                });
+            });
+        });
+        const canonicalOps = plans.flatMap((plan) => {
+            const patch = this.canonicalSegmentPatch(before, plan, input.params || {}, true);
+            return Object.keys(patch).length ? [{ type: "update_h3_segment", nodeId: plan.nodeId, segmentId: plan.segmentId, patch }] : [];
+        });
+        this.applyCanonicalEdits(input.projectId, before, [...canonicalOps, ...sizeOps]);
+        const project = this.projectWithDerivedStoryboard(input.projectId).project!;
+        const nodes = project.nodes as Array<Record<string, unknown>>;
+        const selectedNodeIds = new Set(plans.map((plan) => plan.nodeId));
+        const sourceNodeIds = new Set<string>();
+        const assetIds = new Set<string>();
+        for (const node of nodes.filter((item) => selectedNodeIds.has(String(item.id)))) {
+            const segments = recordOf(node.metadata).segments as H3Segment[];
+            for (const plan of plans.filter((item) => item.nodeId === node.id)) {
+                const segment = segments.find((item) => item.id === plan.segmentId);
+                for (const binding of segment?.referenceBindings || []) {
+                    if (binding.sourceNodeId) sourceNodeIds.add(String(binding.sourceNodeId));
+                    if (binding.assetId) assetIds.add(String(binding.assetId));
+                }
+                for (const group of Object.values(recordOf(segment?.h3CharacterGroups))) {
+                    const characterNodeId = recordOf(group).characterNodeId;
+                    if (characterNodeId) sourceNodeIds.add(String(characterNodeId));
+                }
+            }
+        }
+        const catalog = Array.isArray(project.referenceCatalog) ? project.referenceCatalog as Array<Record<string, unknown>> : [];
+        for (const asset of catalog) if (assetIds.has(String(asset.id)) && asset.sourceNodeId) sourceNodeIds.add(String(asset.sourceNodeId));
+        const referenceKeys = [...new Set([...assetIds].map(id => String(catalog.find(asset => asset.id === id)?.storageKey || "")).filter(Boolean))];
+        const referenceDigests = Object.fromEntries(referenceKeys.flatMap(key => {
+            const inspected = inspectedReferenceDigests?.get(key);
+            if (inspected) return [[key, inspected]];
+            const digest = archivedMediaDigest(this.stores.media.meta(key));
+            return digest ? [[key, digest]] : [];
+        }));
+        Object.assign(referenceDigests, recordOf((before as any).canvasReferenceDigests));
+        return structuredClone({
+            version: 1, plans,
+            referenceDigests,
+            project: {
+                nodes: nodes.filter((node) => selectedNodeIds.has(String(node.id)) || sourceNodeIds.has(String(node.id))),
+                referenceCatalog: catalog.filter((asset) => assetIds.has(String(asset.id))),
+            },
+            defaults,
+            requirements: this.stores.projects.getH3ProductionRequirements?.(input.projectId) || null,
+            ...(resumeSeed ? { resumeSeed } : {}),
+        });
+    }
+
+    /** A batch edits only its own private snapshot; regular starts still use the versioned ops transaction. */
+    private applyCanonicalEdits(projectId: string, before: CanvasProject, ops: CanvasOperation[]) {
+        if (!ops.length) return;
+        if (!this.snapshot) {
+            this.stores.projects.applyOperations(projectId, Number(before.revision || 0), ops, {
+                runtimeWrite: true, source: { clientId: "task:h3", kind: "task", label: "H3 参数规范化" },
+            });
+            return;
+        }
+        const nodes = this.snapshot.project.nodes as Record<string, unknown>[];
+        for (const op of ops) {
+            if (op.type !== "update_h3_segment") continue;
+            const node = nodes.find(node => node.id === op.nodeId);
+            const segments = recordOf(node?.metadata).segments as H3Segment[] | undefined;
+            const segment = segments?.find(segment => segment.id === op.segmentId);
+            if (segment) Object.assign(segment, op.patch);
+        }
+    }
+
+    /**
+     * 分镜格是制作稿 `shot.keyframes` 的派生视图：生成准备（预检 / 计划 / 快照）按 owner 现算。
+     * 只吸收「同槽位换图」——槽位或绑定身份变了会重排 `<Picture N>`，必须重新编译后才行；
+     * 这类 Clip 进 `stale`，由调用方给诊断而不是拿旧提示词配新参考出片。
+     */
+    private projectWithDerivedStoryboard(projectId: string): { project: CanvasProject | undefined; stale: string[] } {
+        const project = this.clips.getProject(projectId);
+        if (!project) return { project: undefined, stale: [] as string[] };
+        const tracks = this.stores.projects.getStoryboardTracks?.(projectId);
+        if (!tracks || !Object.keys(tracks).length) return { project, stale: [] as string[] };
+        const segments = (project.nodes as Array<Record<string, any>>).flatMap(node => Array.isArray(recordOf(node.metadata).segments) ? recordOf(node.metadata).segments as Array<Record<string, any>> : []);
+        const { applicable, stale } = splitStoryboardTracks(segments, tracks);
+        if (!Object.keys(applicable).length) return { project, stale };
+        const copy = structuredClone(project) as Record<string, any>;
+        applyStoryboardTracks(copy, applicable);
+        return { project: copy as typeof project, stale };
+    }
+
+    planNode(node: Record<string, unknown>, input: H3RunInput): H3Plan[] {
+        const metadata = recordOf(node.metadata);
+        const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
+        if (!segments.length) return [];
+        const selected = input.segmentId
+            ? segments.findIndex((segment) => String(segment.id || "") === input.segmentId)
+            : input.segmentIndex ?? Math.max(0, segments.findIndex((segment) => !segment.result));
+        if (selected < 0) throw new Error("找不到所选 Clip，请刷新画布后重试");
+        let end = input.endSegmentId ? segments.findIndex(segment => segment.id === input.endSegmentId) : segments.length - 1;
+        if (end < selected) throw new Error("连续组结束 Clip 不存在或早于起点");
+        const defaults = this.clips.defaults(input.runPlan?.defaults);
+        // Group boundaries must match the effective settings shown by the UI,
+        // including inherited defaults. Never conceal conflicting saved switches.
+        const isSelectedVideoClip = (index: number) => Boolean(segments[index])
+            && extractParams(segments[index], input.params || {}, metadata, defaults).selectedVideoModelEnabled === true;
+        const motionContext = (index: number) => {
+            const segment = segments[index];
+            const params = extractParams(segment, input.params || {}, metadata, defaults);
+            if (params.tailFrameContinuation === true && params.motionContextEnabled === true) throw new Error(`Clip ${String(segment.id)} 尾帧参考与潜空间续写的保存值同时开启，请先选择一种衔接方式并保存`);
+            // 自选视频模型不执行潜空间续写，既不接收也不产出连续组上下文。
+            if (isSelectedVideoClip(index) || isSelectedVideoClip(index + 1)) return false;
+            return params.motionContextEnabled === true;
+        };
+        const resumesGroup = selected > 0 && motionContext(selected - 1);
+        // Running the group head authorizes the whole connected group, bounded by
+        // the first disabled outgoing edge. Explicit run-from-current keeps its range.
+        const group = !input.runFromCurrent && !resumesGroup ? h3MotionGroup(segments.length, selected, motionContext) : null;
+        const runGroup = Boolean(group && group.head === selected);
+        if (runGroup) end = Math.min(end, group!.tail);
+        const runSequence = input.runFromCurrent === true || runGroup;
+        const indices = runSequence ? segments.map((_, index) => index).filter((index) => index >= selected && index <= end) : [selected];
+        if (runSequence && input.skipCompleted && indices.some((index) => index < end && motionContext(index))) {
+            throw new Error("V15 潜空间续写不能跳过已完成 Clip，请从连续组首段重新运行。");
+        }
+        let groupHead = -1;
+        let continuationIndex = 0;
+        if (resumesGroup) {
+            groupHead = selected;
+            while (groupHead > 0 && motionContext(groupHead - 1)) groupHead--;
+            continuationIndex = selected - groupHead;
+        }
+        // 成片身份以 resultStorageKey 为准（result 只是旧读路径的媒体 URL）；
+        // v4/v5 迁移后可能只剩 storageKey，不能因此把已成功的段再次提交。
+        // 但「有结果」不等于「最新」：输入改过（inputOutdated）或权威输入指纹已变
+        // （手工保存提示词漏标 inputOutdated 时以指纹现算为准）的段在制作台显示「需重新生成」，
+        // 批量生成若照样按已完成跳过，用户会收到「都已有最新成片」而实际拍的是旧参数。
+        // 指纹与生成时冻结的 cacheFingerprint 对比（回写时写入段上，与 cache.output 的复用判定同源）：
+        // 手工保存提示词漏标 inputOutdated 时，现算指纹与归档指纹不一致即「输入已变」，必须重拍；
+        // 无归档指纹（老段）回落标志位，不反转口径。
+        const inputChangedBySegment = new Map<string, boolean>();
+        if (input.skipCompleted) {
+            for (const index of indices) {
+                const segment = segments[index];
+                if (!segment?.id || !segment.resultStorageKey) continue;
+                const stored = String(segment.cacheFingerprint || "");
+                if (!stored) continue;
+                try {
+                    const plan = { nodeId: String(node.id || ""), segmentId: String(segment.id), segmentIndex: index } as H3Plan;
+                    const { fingerprint } = this.clips.cacheState(input, plan, input.params || {}, new Map());
+                    inputChangedBySegment.set(String(segment.id), fingerprint !== stored);
+                } catch { /* 算不出指纹回落标志位 */ }
+            }
+        }
+        const inputChangedOf = (segment: H3Segment) => inputChangedBySegment.get(String(segment.id || ""));
+        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !h3SegmentCompleted(segments[index], inputChangedOf(segments[index]))).map((segmentIndex) => {
+            const segment = segments[segmentIndex];
+            if (!segment.id) throw new Error(`H3 Clip ${segmentIndex + 1} 缺少身份标识`);
+            const incoming = (segmentIndex === selected && resumesGroup) || (runSequence && segmentIndex > selected && motionContext(segmentIndex - 1));
+            const outgoing = runSequence && segmentIndex < end && motionContext(segmentIndex);
+            if (!incoming && !outgoing) {
+                groupHead = -1;
+                continuationIndex = 0;
+                return { nodeId: String(node.id || ""), segmentId: String(segment.id), segmentIndex };
+            }
+            if (!incoming) {
+                groupHead = segmentIndex;
+                continuationIndex = 0;
+            }
+            if (groupHead < 0) throw new Error("潜空间续写缺少连续组首段，请从组首重新运行");
+            const head = segments[groupHead];
+            const group = `${String(head.continuationGroupId || "h3-chain")}:${String(head.id)}`;
+            return { nodeId: String(node.id || ""), segmentId: String(segment.id), segmentIndex, continuation: { group, index: ++continuationIndex } };
+        });
+    }
+
+    canonicalSegmentPatch(project: Record<string, unknown>, plan: H3Plan, override: Record<string, unknown>, newRun = false) {
+        const node = project && (project.nodes as Array<Record<string, unknown>>).find((item) => String(item.id || "") === plan.nodeId);
+        const metadata = node ? recordOf(node.metadata) : {};
+        const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
+        const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
+        if (!segment) return {};
+        const defaults = this.clips.defaults();
+        const normalized = normalizeH3Params(extractParams(segment, override, metadata, defaults), true);
+        if (newRun && normalized.noiseSeedMode === "random") {
+            normalized.seed = randomH3Seed();
+            normalized.noiseSeed = normalized.seed;
+        }
+        const patch: Record<string, unknown> = {};
+        for (const key of ["mode", "taskMode", "noiseSeedMode", "seed", "noiseSeed", "loraSlots"] as const) {
+            if (JSON.stringify(segment[key]) !== JSON.stringify(normalized[key])) patch[key] = normalized[key];
+        }
+        return patch;
+    }
+}

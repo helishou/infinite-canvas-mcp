@@ -1,3 +1,4 @@
+import type { SceneEdit } from "@/lib/canvas/entity-node-edit";
 import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import { Image as AntImage, Button, Input, Modal, message } from "antd";
 import { ImagePlus, Save, Upload as UploadIcon, X } from "lucide-react";
@@ -20,7 +21,7 @@ type Props = {
     node: CanvasNodeData | null;
     onClose: () => void;
     onPickCanvasImage: (slot: "image" | "colorCard") => void;
-    onSave: (patch: { title: string; sceneName: string; sceneDescription: string; sceneImage?: SceneImage; sceneColorCard?: SceneImage; sceneColorPalette?: string[]; sceneColorCardPrompt: string }) => void | Promise<void>;
+    onSave: (patch: SceneEdit) => void | Promise<void>;
 };
 
 export function SceneNodeEditModal({ open, selectingCanvasImage, canvasImagePick, node, onClose, onPickCanvasImage, onSave }: Props) {

@@ -1,4 +1,3 @@
-import type { AiTextMessage } from "@/services/api/image";
 import { productionImageInput, resolveCharacterImageKeys } from "@basketikun/canvas-agent/reference-contract";
 import i18n from "@/i18n";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
@@ -378,12 +377,6 @@ export function splitLoopPromptItems(value: string) {
     return lines.length >= 2 ? lines : [text];
 }
 
-function selectLoopBatch<T extends NodeGenerationResourceInput>(items: T[], index: number, batchSize: number) {
-    if (!items.length) return [];
-    const size = Math.max(1, Math.min(100, Math.floor(batchSize) || 1));
-    return items.slice(index, index + size);
-}
-
 function renderLoopPrompt(prompt: string, index: number, total: number) {
     return prompt
         .replaceAll("《计数》", String(index + 1))
@@ -428,20 +421,6 @@ function readCharacterGenerationResources(node: CanvasNodeData, selection?: Canv
             storageKey: voiceStorageKey,
         },
     }];
-}
-
-export function buildNodeResponseMessages(context: NodeGenerationContext): AiTextMessage[] {
-    const images = [...context.loopInputImages, ...context.referenceImages];
-    if (!images.length) {
-        return [{ role: "user", content: context.prompt }];
-    }
-
-    return [
-        {
-            role: "user",
-            content: [{ type: "text" as const, text: context.prompt }, ...images.map((image) => ({ type: "image_url" as const, image_url: { url: image.dataUrl } }))],
-        },
-    ];
 }
 
 export async function hydrateNodeGenerationContext(context: NodeGenerationContext, options: { preserveStorageKeys?: boolean } = {}) {

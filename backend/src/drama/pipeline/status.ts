@@ -1,0 +1,218 @@
+import type { PipelineRow, JobRow } from "../pipeline-store.js";
+import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
+import { MAX_ATTEMPTS_HARD, STAGE_LABEL, STAGE_SHORT_LABEL, POOL_OF_KIND, POOL_LABEL, type PoolName, type JobKind } from "./stages.js";
+
+/**
+ * 作业真实耗时（毫秒）。DB 只存 started_at/finished_at（ISO 串），不落 duration，故在此计算：
+ * 任一端缺失、时间不可解析或 finished < started 一律 null（前端显示 —），不猜、不用整集聚合值。
+ */
+export function jobDurationMs(startedAt: unknown, finishedAt: unknown): number | null {
+    if (typeof startedAt !== "string" || typeof finishedAt !== "string" || !startedAt || !finishedAt) return null;
+    const started = Date.parse(startedAt);
+    const finished = Date.parse(finishedAt);
+    if (!Number.isFinite(started) || !Number.isFinite(finished) || finished < started) return null;
+    return finished - started;
+}
+
+/**
+ * attempts_json → 逐次尝试数组 [{ at, attempt?, error?, result? }]（按写入顺序，最旧在前）。
+ * 旧作业/脏数据解析失败给 []，前端据此显示「历史数据未采集」，不猜也不伪造。
+ */
+export function jobAttempts(attemptsJson: unknown): Array<Record<string, unknown>> {
+    if (typeof attemptsJson !== "string" || !attemptsJson) return [];
+    try {
+        const rows: unknown = JSON.parse(attemptsJson);
+        return Array.isArray(rows) ? rows.filter(item => item && typeof item === "object") : [];
+    } catch { return []; }
+}
+
+interface StatusInput {
+    pipeline: PipelineRow | null;
+    queue: QueueIndex;
+    gates: GateState;
+    accountFull: boolean;
+    poolRunning: Readonly<Record<PoolName, number>>;
+    poolLimit(pool: PoolName): number;
+    retryAt: ReadonlyMap<string, number>;
+    now: number;
+}
+
+/** Equal creation timestamps share the same position, regardless of priority order in SQL. */
+function jobsAhead(jobs: JobRow[]) {
+    const byPool = new Map<PoolName, JobRow[]>();
+    for (const job of jobs) {
+        if (job.status !== "queued") continue;
+        const pool = POOL_OF_KIND[job.kind as JobKind];
+        if (!pool) continue;
+        const group = byPool.get(pool) || [];
+        group.push(job);
+        byPool.set(pool, group);
+    }
+    const ahead = new Map<string, number>();
+    for (const group of byPool.values()) {
+        group.sort((a, b) => a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0);
+        let rank = 0;
+        group.forEach((job, index) => {
+            if (index && job.created_at !== group[index - 1].created_at) rank = index;
+            ahead.set(job.id, rank);
+        });
+    }
+    return ahead;
+}
+
+function waitReason(job: JobRow, input: StatusInput, ahead: number): string | null {
+    const { pipeline, queue, gates } = input;
+    if (!pipeline || job.status !== "queued") return null;
+    const payload = queue.payload(job);
+    const episodeId = episodeOf(job, payload);
+    if (input.accountFull) return "等待账号空位：同时排队或运行的任务已达上限（含画布等其他任务），有任务完成后自动提交";
+    const pool = POOL_OF_KIND[job.kind as JobKind];
+    if (pool) {
+        const limit = input.poolLimit(pool);
+        if (input.poolRunning[pool] >= limit) {
+            return `等待作品空位：${POOL_LABEL[pool]}同时生成 ${limit} 个已满，${ahead ? `前面还有 ${ahead} 项排队` : "完成一个后提交"}`;
+        }
+    }
+    const dependency = queue.dependency(job);
+    if (dependency) return dependency;
+    const progress = queue.progress(episodeId);
+    if (progress?.lateAssets.length) return `等待补全后出现角色、道具或场景的外貌：${progress.lateAssets.join("、")}`;
+    if (input.now < (input.retryAt.get(job.id) || 0)) return "等待重试";
+    const permission = queue.permission(job, pipeline, gates);
+    if (permission) return permission;
+    if (progress && ["video", "segment_video", "prompts", "assets"].includes(job.stage)) {
+        const images = progress.pendingImages.filter(image => image.id !== job.id);
+        if (images.length) return `等待参考图生成：${images.map(image => image.label || image.id).join("、")}`;
+    }
+    if (pipeline.media_mode !== "auto" && !gates.released.has("all") && !gates.released.has(episodeId)) return "本集尚未放行生图";
+    return "排队中，等待调度提交";
+}
+
+function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateState) {
+    const { approvals, sampleMode, sampleApproved } = gates;
+    const jobs = queue.jobs;
+    const failedSegments = new Set<string>();
+    const items: Array<Record<string, unknown>> = [];
+    for (const job of jobs) {
+        if (job.status !== "failed") continue;
+        // 影策 inbox 分类：cast_failed / segment_failed / episode_error，前端不再靠 platform+segment_id 猜。
+        const payload = queue.payload(job);
+        const no = Number(payload.episodeNumber || 0);
+        const segmentIndex = payload.segmentIndex === undefined ? null : Number(payload.segmentIndex);
+        const kind = job.kind === "cast_image" || job.stage === "assets" ? "cast_failed"
+            : job.stage.startsWith("segment_") ? "segment_failed"
+                : "episode_error";
+        if (kind === "segment_failed") {
+            const key = JSON.stringify([job.episode_id || "", String(payload.segmentId || (payload.segmentIndex ?? ""))]);
+            if (failedSegments.has(key)) continue;
+            failedSegments.add(key);
+        }
+        items.push({
+            id: `failed:${job.id}`, kind, severity: "error",
+            title: kind === "cast_failed" ? `第${no || "?"}集 · 参考图生成失败`
+                : kind === "segment_failed" ? `第${no || "?"}集 · 第${segmentIndex === null ? "?" : segmentIndex + 1}段失败`
+                    : `第${no || "?"}集 · ${STAGE_LABEL[job.stage] || job.stage}失败`,
+            detail: job.error || "生成失败",
+            episodeId: job.episode_id || null, jobId: job.id, stage: job.stage,
+            episodeNumber: no || null, segmentIndex,
+        });
+    }
+    const seen = new Set<string>();
+    for (const job of jobs) {
+        if (job.status !== "queued" || (job.stage !== "video" && job.stage !== "segment_video")) continue;
+        const payload = queue.payload(job);
+        const episodeId = String(payload.episodeId || job.episode_id || "");
+        if (!episodeId || seen.has(episodeId)) continue;
+        if (!needsReview(pipeline?.review_mode || "auto", Number(payload.episodeNumber || 0), approvals, episodeId, sampleMode, sampleApproved)) continue;
+        seen.add(episodeId);
+        const no = Number(payload.episodeNumber || 0);
+        items.push({
+            id: `review:${episodeId}`, kind: "review", severity: "info",
+            title: no ? `第 ${no} 集待审阅` : "待审阅", detail: "确认后继续生成视频",
+            episodeId, jobId: job.id, episodeNumber: no || null,
+        });
+    }
+    // 样片模式：第1集已完成但全局样片未批准时，影策 inbox 会单列一条待确认样片。
+    if ((sampleMode || pipeline?.review_mode === "sample") && !sampleApproved) {
+        const sampleJob = jobs.find(job => Number(queue.payload(job).episodeNumber || 0) === 1 && job.stage === "render" && job.status === "succeeded");
+        if (sampleJob) items.push({
+            id: "sample", kind: "sample", severity: "info", title: "第 1 集样片待确认",
+            detail: "确认样片后继续其余集视频", episodeId: sampleJob.episode_id || null, episodeNumber: 1,
+        });
+    }
+    // 成片就绪但仍有失败项：影策 media_ready 提醒用户成片可预览/需返修。
+    if (jobs.some(job => job.stage === "render" && job.status === "succeeded")) {
+        const unresolved = jobs.filter(job => job.status === "failed").length;
+        if (unresolved) items.push({
+            id: "media_ready", kind: "media_ready", severity: "warn", title: "成片已合成，但仍有未完成项",
+            detail: `还有 ${unresolved} 个失败作业，建议核查后再交付`,
+        });
+    }
+    if (pipeline?.status === "paused") {
+        items.push({
+            id: "paused", kind: "paused", severity: "warn", title: "制作已暂停",
+            detail: pipeline.pause_reason || "点继续制作后恢复",
+        });
+    }
+    return items;
+}
+
+function waitingSummary(queue: QueueIndex) {
+    const jobs = queue.jobs;
+    const byEpisode = new Map<string, { stages: string[]; firstMissing: string; no: number }>();
+    for (const job of jobs) {
+        if (job.status !== "queued") continue;
+        const payload = queue.payload(job);
+        const episodeId = String(payload.episodeId || job.episode_id || "");
+        if (!episodeId) continue; // 剧目级 bible/plan 不产生「第?集」等待汇总
+        const missing = queue.missingStage(job);
+        if (!missing) continue;
+        const entry = byEpisode.get(episodeId) || { stages: [], firstMissing: missing, no: Number(payload.episodeNumber || 0) || 0 };
+        entry.stages.push(STAGE_SHORT_LABEL[job.stage] || job.stage);
+        byEpisode.set(episodeId, entry);
+    }
+    return [...byEpisode.entries()].map(([episodeId, entry]) => ({
+        id: `waiting:${episodeId}`,
+        label: `第${entry.no || "?"}集 · 等待${STAGE_SHORT_LABEL[entry.firstMissing] || entry.firstMissing}完成（后续 ${entry.stages.length} 个阶段待跑）`,
+        episodeId, status: "queued", kind: "等待汇总", stage: "waiting",
+        error: null, waitReason: null, createdAt: null, startedAt: null, finishedAt: null, durationMs: null,
+        runtimeTaskId: null, attempt: 0, retryExhausted: false, attempts: [],
+    }));
+}
+
+/** Project once from the already owner-filtered rows. No per-job SQLite lookups. */
+export function projectQueueStatus(input: StatusInput) {
+    const { queue, pipeline, gates } = input;
+    const ahead = jobsAhead(queue.jobs);
+    const byStatus: Record<string, number> = {};
+    const stages: Record<string, Record<string, number>> = {};
+    const jobs: Record<string, unknown>[] = [], segmentJobs: Record<string, unknown>[] = [];
+    for (const job of queue.jobs) {
+        byStatus[job.status] = (byStatus[job.status] || 0) + 1;
+        const stage = stages[job.stage] ??= {};
+        stage[job.status] = (stage[job.status] || 0) + 1;
+        const common = {
+            status: job.status, label: job.label ?? null, episodeId: job.episode_id, error: job.error, attempt: job.attempt,
+            retryExhausted: job.attempt >= MAX_ATTEMPTS_HARD,
+            createdAt: job.created_at ?? null, startedAt: job.started_at ?? null, finishedAt: job.finished_at ?? null,
+            durationMs: jobDurationMs(job.started_at, job.finished_at), runtimeTaskId: job.task_id ?? null,
+            attempts: jobAttempts(job.attempts_json), waitReason: waitReason(job, input, ahead.get(job.id) ?? 0),
+        };
+        if (!job.stage.startsWith("segment_")) jobs.push({ id: job.id, stage: job.stage, kind: job.kind, ...common });
+        if (job.kind === "segment_video" || job.kind === "segment_prompt") {
+            const kind = job.kind === "segment_video" ? "video" : "prompts";
+            const segmentId = String(queue.payload(job).segmentId || "");
+            segmentJobs.push({ id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId });
+        }
+    }
+    const inbox = inboxOf(queue, pipeline, gates);
+    return {
+        jobs, segmentJobs, stages, totals: byStatus,
+        jobCounts: {
+            running: byStatus.running || 0, queued: byStatus.queued || 0,
+            succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, byStatus,
+        },
+        waitingSummary: waitingSummary(queue),
+        inbox, inboxCount: inbox.length, inboxFailureCount: inbox.filter(item => item.severity === "error").length,
+    };
+}

@@ -1,0 +1,167 @@
+import type { JobRow, PipelineStore } from "../pipeline-store.js";
+import { MAX_ATTEMPTS } from "./stages.js";
+
+type Payload = Record<string, unknown>;
+type Task = { id?: string; status: string; error?: unknown; result?: unknown; result_json?: unknown };
+type Observation =
+    | { state: "succeeded" | "failed" | "active"; task: Task }
+    | { state: "missing" | "unknown" };
+type Recovery =
+    | { action: "ignore" }
+    | { action: "attach" }
+    | { action: "succeed"; repair?: Task }
+    | { action: "fail"; message: string; retry: boolean };
+
+export interface RecoveryPorts {
+    store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
+        | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
+        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId">;
+    episodeIds(dramaId: string): Promise<string[]>;
+    segmentIds(episodeId: string): Promise<Set<string> | undefined>;
+    readTask(taskId: string): Promise<Task | undefined>;
+    locallyRunning(jobId: string): boolean;
+    repairPrompt(job: JobRow, task: Task): Promise<unknown>;
+    recordVideo(job: JobRow, payload: Payload, taskId: string): void;
+    retryTime(attempt: number): number;
+    afterCommit(job: JobRow, retryAt?: number): void;
+}
+
+const success = new Set(["succeeded", "success", "completed", "done"]);
+const failed = new Set(["failed", "error", "canceled", "cancelled", "interrupted"]);
+const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
+
+/** 网络故障、缺失状态和任务号不匹配都不能作为取消或重试的依据。 */
+async function observe(ports: RecoveryPorts, taskId: string): Promise<Observation> {
+    try {
+        const task = await ports.readTask(taskId);
+        if (!task?.status || (task.id && task.id !== taskId)) return { state: "unknown" };
+        if (success.has(task.status)) return { state: "succeeded", task };
+        if (failed.has(task.status)) return { state: "failed", task };
+        return { state: "active", task };
+    } catch (error) {
+        return { state: /^HTTP 404\b/.test(errorText(error)) ? "missing" : "unknown" };
+    }
+}
+
+/** 直写由任务中心负责，不能重提；旧视频按原协议可无凭证收敛，文本必须补写后才算成功。 */
+function planRecovery(job: JobRow, payload: Payload, taskId: string, observation: Observation): Recovery {
+    if (observation.state === "active" && payload.directWrite && job.task_id !== taskId) return { action: "attach" };
+    if (observation.state !== "succeeded" && observation.state !== "failed") return { action: "ignore" };
+    if (observation.state === "succeeded") {
+        if (payload.directWrite || job.kind === "segment_video") return { action: "succeed" };
+        if (payload.recoveryTaskId === taskId) {
+            return job.kind === "segment_prompt" ? { action: "succeed", repair: observation.task } : { action: "succeed" };
+        }
+    }
+    const { status, error } = observation.task;
+    const message = observation.state === "succeeded"
+        ? `JOB_RESULT_LOST_AFTER_RELOAD: 任务 ${taskId} 已完成，但本轮写回上下文丢失；重跑以落产物`
+        : `TASK_${status.toUpperCase()}: ${String(error || status)}`;
+    return { action: "fail", message, retry: !payload.directWrite && job.attempt < MAX_ATTEMPTS };
+}
+
+function matchesEpisode(job: JobRow, payload: Payload) {
+    return !job.episode_id || !payload.episodeId || String(payload.episodeId) === job.episode_id;
+}
+
+/** 仅对仍归本剧目且有可验证段清单的分集作废孤儿；不让无法读取制作稿的情况变成空清单。 */
+export async function retireOrphans(dramaId: string, ports: RecoveryPorts) {
+    const { store } = ports;
+    const candidates = new Map<string, Array<{ job: JobRow; segmentId: string; taskId: string }>>();
+    for (const job of store.listJobs(dramaId, ["queued"])) {
+        if (job.kind !== "segment_prompt" && job.kind !== "segment_video") continue;
+        const payload = store.jobPayload(job);
+        const episodeId = String(job.episode_id || payload.episodeId || "");
+        const segmentId = String(payload.segmentId || "");
+        if (!episodeId || !segmentId || !matchesEpisode(job, payload)) continue;
+        const rows = candidates.get(episodeId) ?? [];
+        rows.push({ job, segmentId, taskId: String(job.task_id || payload.recoveryTaskId || "") });
+        candidates.set(episodeId, rows);
+    }
+    if (!candidates.size) return;
+    const episodes = await ports.episodeIds(dramaId).catch(() => []);
+    for (const episodeId of episodes) {
+        const rows = candidates.get(episodeId);
+        if (!rows) continue;
+        const live = await ports.segmentIds(episodeId).catch(() => undefined);
+        if (!live) continue;
+        for (const { job, segmentId, taskId } of rows) {
+            if (live.has(segmentId)) continue;
+            let tail = "；从未派发真实任务";
+            if (taskId) {
+                const result = await observe(ports, taskId);
+                if (result.state === "missing") tail = `；原任务 ${taskId} 已不可查`;
+                else if (result.state === "succeeded" || result.state === "failed") {
+                    const { status, error } = result.task;
+                    tail = `；原任务 ${taskId} 已终态 ${status}${error ? "：" + String(error).slice(0, 120) : ""}`;
+                } else continue;
+            }
+            const reason = `ORPHAN_SEGMENT_CANCELED: 该段已不在当前制作稿（已重拆/重排），作业行作废不再计入排队${tail}`;
+            store.commitCurrentJob(job, () => {
+                // 重拆后旧 index 键与新键可同时存在，同段被较新的作业接管时保留旧行。
+                if (store.hasNewerSegmentPeer(dramaId, episodeId, job.kind, segmentId, job.id, job.updated_at)) return false;
+                if (!store.cancelQueuedById(job.id)) return false;
+                store.appendAttemptRecord(job.id, { at: new Date().toISOString(), attempt: job.attempt, error: reason });
+                store.log(dramaId, `孤儿作业对账作废：${job.id} ${reason}`, "warn", episodeId, job.id);
+                return true;
+            });
+        }
+    }
+}
+
+/** 收敛任务中心的直写行与本地 Promise 已丢失的 running 行。所有等候都在事务外。 */
+export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
+    const { store } = ports;
+    for (const job of store.listJobs(dramaId, ["queued", "running"])) {
+        const payload = store.jobPayload(job);
+        const direct = Boolean(payload.directWrite);
+        if (direct ? job.status !== "queued" || job.kind !== "segment_prompt" : job.status !== "running") continue;
+        if (!matchesEpisode(job, payload) || ports.locallyRunning(job.id)) continue;
+        // ensureSegmentPromptJobRow can reuse a scheduler row without replacing its old
+        // recoveryTaskId. Only a missing live binding permits that historical fallback.
+        const taskId = String(job.task_id || (direct ? payload.recoveryTaskId : "") || "");
+        if (!taskId) continue;
+        const observation = await observe(ports, taskId);
+        let plan = planRecovery(job, payload, taskId, observation);
+        if (plan.action === "ignore") continue;
+        if (plan.action === "succeed" && plan.repair) {
+            if (ports.locallyRunning(job.id) || !store.isCurrentJob(job)) continue;
+            try {
+                await ports.repairPrompt(job, plan.repair);
+            } catch (error) {
+                plan = { action: "fail", message: `PROMPT_RECOVERY_WRITEBACK_FAILED: ${errorText(error)}`, retry: false };
+            }
+        }
+        const retryAt = plan.action === "fail" && plan.retry ? ports.retryTime(job.attempt) : undefined;
+        const committed = store.commitCurrentJob(job, () => {
+            if (ports.locallyRunning(job.id)) return false;
+            if (plan.action === "attach") {
+                store.backfillTaskId(job.id, taskId);
+            } else if (plan.action === "succeed") {
+                if (!direct) store.markRunning(job.id, taskId);
+                store.succeed(job.id, direct
+                    ? { recoveredFromTask: taskId, directWriteReconciled: true }
+                    : { recoveredFromTask: taskId, recoveryFingerprint: String(payload.recoveryFingerprint || ""),
+                        segmentId: String(payload.segmentId || "") });
+                if (job.kind === "segment_video") ports.recordVideo(job, payload, taskId);
+                const message = direct
+                    ? `直写队列对账：${job.id} 的撰写任务 ${taskId} 已成功，作业行收敛为 succeeded（不重复调用）`
+                    : `付费结果回收：${job.stage}/${job.kind} (${job.id}) 的任务 ${taskId} 已成功、产物已写回，直接收敛为成功（不重复调用、不重复扣费）`;
+                store.log(dramaId, message, "info", job.episode_id, job.id);
+            } else if (plan.action === "fail") {
+                // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
+                if (!direct) store.markRunning(job.id, null);
+                store.fail(job.id, plan.message);
+                const context = direct ? "直写队列对账" : "任务终态对账";
+                store.log(dramaId, `${context}：${job.stage}/${job.kind} (${job.id}) ${plan.message}`,
+                    plan.message.startsWith("PROMPT_RECOVERY_WRITEBACK_FAILED") ? "error" : "warn", job.episode_id, job.id);
+                if (retryAt !== undefined) {
+                    store.requeue(job.id);
+                    store.setRetryAfter(job.id, retryAt);
+                }
+            } else return false;
+            return true;
+        });
+        if (committed && !direct) ports.afterCommit(job, retryAt);
+    }
+}

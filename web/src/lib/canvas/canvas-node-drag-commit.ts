@@ -2,8 +2,7 @@ import { findContainingGroupId, findGroupDropTarget, keepNodesInLockedGroups, sn
 import {
     orderedGroupColumnCount,
     orderedGroupDisplaySlots,
-    orderedGroupMemberPosition,
-    orderedGroupMemberSize,
+    orderedGroupMemberBounds,
     orderedGroupSlots,
 } from "@/lib/canvas/ordered-group";
 import { CanvasNodeType, type CanvasNodeData, type Position } from "@/types/canvas";
@@ -64,7 +63,6 @@ export function buildCanvasNodeDragCommit(
         if (!memberReflow) return node;
         const slotIndex = memberReflow.slots.indexOf(node.id);
         if (slotIndex < 0) return node;
-        const size = orderedGroupMemberSize(memberReflow.group, slotIndex, node, memberReflow.displayCount);
-        return { ...node, position: orderedGroupMemberPosition(memberReflow.group, slotIndex, node, memberReflow.displayCount), width: size.width, height: size.height };
+        return { ...node, ...orderedGroupMemberBounds(memberReflow.group, slotIndex, node, memberReflow.displayCount) };
     });
 }

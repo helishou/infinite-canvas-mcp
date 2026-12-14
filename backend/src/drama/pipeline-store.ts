@@ -76,6 +76,11 @@ const parseJson = (value: unknown, fallback: unknown) => {
     } catch { return fallback; }
 };
 
+// 一个快照仅对应一次执行或一次直写接管；不能仅比较精度为毫秒的时间戳。
+const snapshotWhere = "drama_id=? AND episode_id IS ? AND kind=? AND stage=? AND attempt=? AND task_id IS ? AND updated_at=? AND payload_json=?";
+const snapshotValues = (job: JobRow) => [job.drama_id, job.episode_id, job.kind, job.stage, job.attempt,
+    job.task_id, job.updated_at, job.payload_json];
+
 export class PipelineStore {
     private db: DatabaseSync;
 
@@ -200,38 +205,60 @@ export class PipelineStore {
     /** 原子领取一条 queued job（集号 ASC、priority DESC、created_at ASC）。领取即清掉暂停留下的 error。 */
     claim(dramaId: string): JobRow | undefined {
         const row = this.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE drama_id=? AND status='queued' ORDER BY COALESCE(json_extract(payload_json, '$.episodeNumber'), 999999) ASC, priority DESC, created_at ASC LIMIT 1").get(dramaId) as JobRow | undefined;
-        if (!row) return undefined;
-        const now = new Date().toISOString();
-        const changed = this.db.prepare("UPDATE drama_pipeline_jobs SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=? WHERE id=? AND status='queued'").run(now, now, row.id);
-        if (changed.changes !== 1) return undefined;
-        return { ...row, status: "running", attempt: row.attempt + 1, error: null };
+        return row ? this.claimById(row.id, row) : undefined;
     }
 
-    /** 原子领取指定 id 的 queued job（dispatch 选定具体 job 后用）。领取即清掉暂停留下的 error。 */
-    claimById(id: string): JobRow | undefined {
-        const row = this.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE id=? AND status='queued'").get(id) as JobRow | undefined;
-        if (!row) return undefined;
+    /**
+     * 原子领取。调度期间有人换了恢复凭证、改成 directWrite 或重建作业时，
+     * 不得按旧快照放行。updated_at 只有毫秒精度，不能代替任务、载荷和归属校验。
+     */
+    claimById(id: string, observed?: JobRow): JobRow | undefined {
+        if (observed && (observed.id !== id || observed.status !== "queued")) return;
         const now = new Date().toISOString();
-        const changed = this.db.prepare("UPDATE drama_pipeline_jobs SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=? WHERE id=? AND status='queued'").run(now, now, id);
-        if (changed.changes !== 1) return undefined;
-        return { ...row, status: "running", attempt: row.attempt + 1, error: null };
+        const guard = observed ? " AND " + snapshotWhere : "";
+        const args = observed ? snapshotValues(observed) : [];
+        return this.db.prepare(`UPDATE drama_pipeline_jobs
+            SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=?
+            WHERE id=? AND status='queued'${guard} RETURNING *`).get(now, now, id, ...args) as JobRow | undefined;
     }
 
-    /** 记录作业当前任务号；已暂停（status 不再是 running）时不复活作业状态。 */
-    markRunning(id: string, taskId: string | null) {
-        this.db.prepare("UPDATE drama_pipeline_jobs SET status='running', task_id=?, updated_at=? WHERE id=? AND status='running'").run(taskId, new Date().toISOString(), id);
-        // 影策式付费结果回收凭证：拿到 provider taskId 就落恢复点。进程重载后 reconcileRunningJobs
-        // 凭 taskId + 指纹直接收敛，不再重跑已成功且产物已写回权威位置的作业（不重复扣费）。
-        if (taskId) {
-            const row = this.db.prepare("SELECT stage, kind, payload_json, status FROM drama_pipeline_jobs WHERE id=?").get(id) as
-                | { stage: string; kind: string; payload_json: string; status: string } | undefined;
-            if (row?.status === "running") {
-                const fingerprint = createHash("sha256")
-                    .update(JSON.stringify({ stage: row.stage, kind: row.kind, payload: parseJson(row.payload_json, {}) }))
-                    .digest("hex");
-                this.setJobRecovery(id, { recoveryTaskId: String(taskId), recoveryStage: row.stage, recoveryFingerprint: fingerprint });
-            }
+    isCurrentJob(observed: JobRow): boolean {
+        return Boolean(this.db.prepare(`SELECT 1 FROM drama_pipeline_jobs WHERE id=? AND status=? AND ${snapshotWhere}`)
+            .get(observed.id, observed.status, ...snapshotValues(observed)));
+    }
+
+    /**
+     * HTTP 对账返回后再加写锁。只允许同步写入，状态、重试时间、attempt 记录与事件共同提交。
+     * 一旦换任务、撤回、暂停或直写已收敛，旧结果整批丢弃。
+     */
+    commitCurrentJob(observed: JobRow, apply: () => boolean): boolean {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const accepted = this.isCurrentJob(observed) && apply();
+            this.db.exec(accepted ? "COMMIT" : "ROLLBACK");
+            return accepted;
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
         }
+    }
+
+    /** 任务号与回收凭证同时写入；暂停或被直写接管的行不再归本地执行所有。 */
+    markRunning(id: string, taskId: string | null) {
+        const row = this.job(id);
+        if (!row || row.status !== "running") return;
+        const payload = this.jobPayload(row);
+        if (payload.directWrite) return;
+        let encoded = row.payload_json;
+        if (taskId) {
+            const recoveryFingerprint = createHash("sha256")
+                .update(JSON.stringify({ stage: row.stage, kind: row.kind, payload }))
+                .digest("hex");
+            encoded = JSON.stringify({ ...payload, recoveryTaskId: taskId, recoveryStage: row.stage, recoveryFingerprint });
+        }
+        this.db.prepare(`UPDATE drama_pipeline_jobs SET task_id=?, payload_json=?, updated_at=?
+            WHERE id=? AND status='running' AND ${snapshotWhere}`)
+            .run(taskId, encoded, new Date().toISOString(), id, ...snapshotValues(row));
     }
 
     /**
@@ -240,11 +267,12 @@ export class PipelineStore {
      */
     setSegmentJobState(id: string, status: "running" | "succeeded" | "failed", error: string | null, taskId: string | null, at: string) {
         const existing = this.job(id);
-        if (!existing) return;
-        const started = status === "running" ? (existing.started_at || at) : (existing.started_at || at);
+        if (!existing || this.jobPayload(existing).directWrite) return;
+        const started = existing.started_at || at;
         const finished = status === "running" ? null : at;
-        this.db.prepare("UPDATE drama_pipeline_jobs SET status=?, error=?, task_id=?, started_at=?, finished_at=?, updated_at=? WHERE id=?")
-            .run(status, error, taskId ?? existing.task_id, started, finished, at, id);
+        this.db.prepare(`UPDATE drama_pipeline_jobs SET status=?, error=?, task_id=?, started_at=?, finished_at=?, updated_at=?
+            WHERE id=? AND status=? AND ${snapshotWhere}`)
+            .run(status, error, taskId ?? existing.task_id, started, finished, at, id, existing.status, ...snapshotValues(existing));
     }
 
     /**
@@ -270,13 +298,11 @@ export class PipelineStore {
      *  段重拆后旧行（旧 index 键）与新行（当前 index 键）可并存且 segmentId 相同；
      *  孤儿收敛必须避开已被新行接管的旧行队列位，避免把活段的排队当孤儿作废。 */
     hasNewerSegmentPeer(dramaId: string, episodeId: string, kind: string, segmentId: string, excludeId: string, afterUpdatedAt: string): boolean {
-        const peer = this.listJobs(dramaId)
-            .filter(item => item.id !== excludeId && item.episode_id === episodeId && item.kind === kind
-                && String(this.jobPayload(item).segmentId || "") === segmentId
-                && String(item.updated_at || "") > afterUpdatedAt
-                && ["queued", "running", "succeeded", "failed"].includes(String(item.status || "")))
-            .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
-        return Boolean(peer);
+        return Boolean(this.db.prepare(`SELECT 1 FROM drama_pipeline_jobs
+            WHERE drama_id=? AND episode_id=? AND kind=? AND id<>? AND updated_at>?
+            AND status IN ('queued','running','succeeded','failed')
+            AND CAST(json_extract(payload_json, '$.segmentId') AS TEXT)=? LIMIT 1`)
+            .get(dramaId, episodeId, kind, excludeId, afterUpdatedAt, segmentId));
     }
 
     /** 追加尝试留痕（对账作废等）：复用 succeed/fail 的 attempts_json 格式，仅追加一条 error 记录。 */

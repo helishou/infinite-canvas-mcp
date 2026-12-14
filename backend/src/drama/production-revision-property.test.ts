@@ -15,6 +15,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import type { CanvasGenerationService } from "../canvas/generation-service.js";
+import { ensureProductionCanvas } from "./production-canvas.js";
+import { EpisodeProductionRunner } from "./production-runner.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { BackendEventBus } from "../events.js";
@@ -150,4 +153,97 @@ test("property: 过期但非未来的 expectedRevision 乐观锁放行，写入�
     const draft = service.get("ep").draft as { director?: DirectorProduction };
     const scenes = draft.director?.source.script_scenes as Array<Record<string, unknown>> | undefined;
     assert.equal(String(scenes?.[1]?.text), "过期写入", "last-write-wins：过期请求的内容应生效");
+});
+test("property: direct prompt batches are atomic at every failure point and replay only for their owner", async t => {
+    const { db, stores, episode, directory, events } = fixture(t);
+    const standalone = new EpisodeProductionService(db, events, directory, true, () => {});
+    const episodeProject = ensureProductionCanvas(db, "episode", "ep").project.id;
+    db.createCanvasProject({ id: "ep", title: "Standalone", nodes: [], connections: [], viewport: { x: 0, y: 0, k: 1 } });
+    const owners = [
+        { kind: "episode", service: episode, project: episodeProject },
+        { kind: "canvas", service: standalone, project: "ep" },
+    ] as const;
+    for (const { kind, service } of owners) {
+        const data = director();
+        for (const input of Object.values(data.shotInputs)) {
+            input.assetIds = [];
+            input.keyframePolicy = "none";
+            delete input.keyframeAssetId;
+        }
+        await editRaw(service, "ep", kind + "-source", service.get("ep").revision, data);
+        const runner = new EpisodeProductionRunner(service, stores, {} as CanvasGenerationService);
+        await runner.prepareTargets("ep", service.get("ep").revision, ["segment:seg1", "segment:seg2"], kind + "-prepare");
+    }
+
+    const notices: string[] = [];
+    db.onCanvasCommit(commit => notices.push(commit.projectId + ":" + commit.revision));
+    const prompts = () => db.db.prepare("SELECT * FROM episode_segment_prompt_states ORDER BY episode_id,segment_id").all();
+    const snapshot = () => ({
+        owners: owners.map(({ service, project }) => ({ record: service.get("ep"), project: db.getCanvasProject(project) })),
+        prompts: prompts(),
+        keys: db.db.prepare("SELECT * FROM production_operation_keys ORDER BY rowid").all(),
+        receipts: owners.map(({ kind }) => db.db.prepare(`SELECT * FROM ${kind}_production_operations ORDER BY rowid`).all()),
+        notices: notices.slice(),
+    });
+    const write = (shot: number, prompt: string) => ({
+        type: "set_director_clip_prompt", shotId: "s" + shot, confirmed: true, prompt,
+    });
+    let rollbacks = 0, batches = 0;
+    // Exhaust all nonempty words over two targets with length <= 2. This includes repeated writes to a single Clip.
+    for (const word of [[1], [2], [1, 1], [1, 2], [2, 1], [2, 2]]) {
+        for (const [index, { service, project, kind }] of owners.entries()) {
+            const before = snapshot();
+            const peer = 1 - index;
+            const operationId = "batch-" + word.join(""); // identical IDs across both namespaces
+            const trace = JSON.stringify({ word, kind });
+            const request = {
+                operationId, expectedRevision: service.get("ep").revision,
+                ops: word.map((shot, i) => write(shot, [kind, operationId, i].join("-"))),
+            };
+            for (let failure = 0; failure <= word.length; failure++) {
+                const ops: Array<ReturnType<typeof write> & { canvasRevision?: number }> = request.ops.slice();
+                if (failure < word.length) ops[failure] = { ...ops[failure], canvasRevision: 0 };
+                const abort = () => {
+                    const key = db.db.prepare("SELECT 1 FROM production_operation_keys WHERE owner_kind=? AND owner_id='ep' AND operation_id=?")
+                        .get(kind, operationId);
+                    assert.ok(key, "the commit hook must observe the staged key");
+                    throw new Error("abort after receipt");
+                };
+                await assert.rejects(async () => service.edit("ep", { ...request, ops }, undefined, false,
+                    failure === word.length ? abort : undefined), failure < word.length ? /画布版本/ : /abort after receipt/, trace);
+                assert.deepEqual(snapshot(), before, trace + " failure=" + failure);
+                rollbacks++;
+            }
+            const committed = await service.edit("ep", request);
+            const after = snapshot();
+            assert.deepEqual(after.owners[peer], before.owners[peer], trace);
+            if (kind === "canvas") assert.deepEqual(after.prompts, before.prompts, trace);
+            assert.equal(after.keys.length, before.keys.length + 1, trace);
+            assert.equal(after.receipts[index].length, before.receipts[index].length + 1, trace);
+            assert.equal(after.receipts[peer].length, before.receipts[peer].length, trace);
+            assert.ok(after.notices.length > before.notices.length, trace);
+            const model = new Map(word.map((shot, i) => ["seg" + shot, request.ops[i].prompt]));
+            for (const [target, expected] of model) {
+                const group = committed.draft.clipGroups.find(group => group.id === target)!;
+                const nodes = db.getCanvasProject(project)!.nodes as Array<{
+                    id: string; metadata: { segments: Array<{ id: string; prompt: string }> };
+                }>;
+                const node = nodes.find(node => node.id === group.nodeId)!;
+                assert.equal(node.metadata.segments.find(segment => segment.id === group.segmentId)!.prompt, expected, trace);
+                if (kind === "episode") assert.ok(after.prompts.some(row => row.segment_id === target && row.prompt_status === "ready"), trace);
+            }
+            const replay = await service.edit("ep", request);
+            assert.equal(replay.replayed, true, trace);
+            assert.equal(replay.revision, committed.revision, trace);
+            await assert.rejects(async () => service.edit("ep", { ...request, ops: [write(1, "different")] }), /operationId/, trace);
+            assert.deepEqual(snapshot(), after, trace);
+            db.db.prepare(`DELETE FROM ${kind}_production_operations WHERE operation_id=?`).run(operationId);
+            const pruned = snapshot();
+            await assert.rejects(async () => service.edit("ep", request), { code: "OPERATION_RECEIPT_UNAVAILABLE" }, trace);
+            assert.deepEqual(snapshot(), pruned, trace);
+            batches++;
+        }
+    }
+    assert.deepEqual({ batches, rollbacks }, { batches: 12, rollbacks: 32 });
+    assert.equal(stores.tasks.list().length, 0);
 });

@@ -1,3 +1,4 @@
+import { H3RunPlanner } from "./h3-run-planner.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CanvasH3Runner } from "./h3-runner.js";
@@ -6,8 +7,8 @@ import { createStores } from "../stores/index.js";
 import { BackendEventBus } from "../events.js";
 
 function plans(segments: Record<string, unknown>[], defaults: Record<string, unknown> = {}, options: Record<string, unknown> = {}) {
-    const runner = new CanvasH3Runner({ settings: { get: () => defaults } } as never, {} as never, {} as never, {} as never);
-    return (runner as unknown as { planNode(node: unknown, input: unknown): Array<{ segmentId: string; continuation?: { index: number } }> }).planNode(
+    const planner = new H3RunPlanner({ settings: { get: () => defaults } } as never);
+    return planner.planNode(
         { id: "h3", metadata: { segments } },
         { projectId: "p", segmentId: "b", ...options },
     );

@@ -633,12 +633,7 @@ export { productionReadSchema, productionReadQuery, projectProductionRead, proje
 export { productionNumbering, resolveProductionTarget, type ProductionNumbering } from "./production-numbering.js";
 export { assertProductionSourceFields, validateProductionSourceFields } from "./production-source-fields.js";
 
-/** Stable wire hashing input shared by offline adapters and Backend. */
-export function canonicalProduction(value: unknown): string {
-    if (Array.isArray(value)) return `[${value.map(canonicalProduction).join(",")}]`;
-    if (value && typeof value === "object") return `{${Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => `${JSON.stringify(k)}:${canonicalProduction(v)}`).join(",")}}`;
-    return JSON.stringify(value);
-}
+export { canonicalProduction } from "./production-canonical.js";
 
 export const scriptBlockSchema = z.object({
     id,
@@ -975,6 +970,18 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
 ]);
 
 const productionOperationInputSchema = productionOperationSchema.superRefine((operation, context) => {
+    if (operation.type === "set_director_clip_prompt") {
+        // Reject mixed addresses before the writer can silently ignore one of two conflicting targets.
+        const shotOnly = operation.shotId && !operation.nodeId && !operation.segmentId;
+        const clipOnly = !operation.shotId && operation.nodeId && operation.segmentId;
+        if (!shotOnly && !clipOnly) context.addIssue({
+            code: z.ZodIssueCode.custom, message: "请只传 shotId，或只传完整的 nodeId + segmentId",
+        });
+        if (!operation.prompt.trim()) context.addIssue({
+            code: z.ZodIssueCode.custom, path: ["prompt"], message: "prompt 必须为非空字符串",
+        });
+        return;
+    }
     if (operation.type !== "patch_director_source") return;
     const allowed = new Set<string>(directorPatchFields[operation.entity as keyof typeof directorPatchFields] as readonly string[]);
     for (const field of Object.keys(operation.patch)) if (!allowed.has(field)) {
@@ -1038,8 +1045,30 @@ export type ProductionDiagnosticDetails = {
 export type ProductionDiagnostic = { code: string; path: string; targetId?: string; shotId?: string; origin?: "source" | "compiler"; matchedText?: string; blockingActions?: ProductionBlockingAction[]; blocksCompilation?: boolean; message: string; severity: "error" | "warning" | "unverified"; example?: unknown; details?: ProductionDiagnosticDetails; blockingRun?: { runId: string; status: string; taskIds: string[] }; nextAction?: ProductionNextAction;
     /** 写操作校验失败时定位到具体操作与字段，供调用方一次改对后重提。 */
     opIndex?: number; opType?: string; fieldPath?: string; unexpectedKeys?: string[]; allowedFields?: string[] };
-export const diagnosticBlocksAction = (diagnostic: ProductionDiagnostic, action: ProductionBlockingAction) =>
-    diagnostic.blockingActions ? diagnostic.blockingActions.includes(action) : diagnostic.severity === "error" && (action !== "compile" || diagnostic.blocksCompilation !== false);
+// Worker messages, stored receipts and compact Web diagnostics do not all carry
+// the complete diagnostic. Policy only depends on these fields, not the text.
+type DiagnosticActionFields = { severity?: string; blockingActions?: readonly string[]; blocksCompilation?: boolean };
+export function diagnosticBlocksAction(diagnostic: ProductionDiagnostic | DiagnosticActionFields, action: ProductionBlockingAction) {
+    // An explicit empty array means advisory, even for an error.
+    if (Array.isArray(diagnostic.blockingActions)) return diagnostic.blockingActions.includes(action);
+    return diagnostic.severity === "error" && (action !== "compile" || diagnostic.blocksCompilation !== false);
+}
+
+/** Old compiler records with no recognized severity were treated as errors. */
+export function blocksCompilationDiagnostic(item: DiagnosticActionFields) {
+    const severity = item.severity === "warning" || item.severity === "unverified" ? item.severity : "error";
+    return diagnosticBlocksAction({ severity, blockingActions: item.blockingActions, blocksCompilation: item.blocksCompilation }, "compile");
+}
+
+// A missing target alone does not turn a quality issue into a global rejection.
+const globalCompilationFailures = new Set([
+    "COMPILE_STAGE_NOT_READY", "COMPILE_HISTORICAL_FIXTURE", "COMPILE_PREFLIGHT_UNAVAILABLE",
+    "ENGINE_UNAVAILABLE", "ENGINE_MISMATCH", "INVALID_SCHEMA", "SOURCE_HASH_MISMATCH",
+]);
+export function isGlobalCompilationBlocker(item: DiagnosticActionFields & { code?: string; targetId?: string }) {
+    return !item.targetId && globalCompilationFailures.has(item.code || "") && blocksCompilationDiagnostic(item);
+}
+
 export type ProductionPreflight = { readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string; code: string; message: string }>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; compileReady?: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
 export type DirectorRunStart = z.infer<typeof directorRunStartSchema>;
 

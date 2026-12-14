@@ -11,7 +11,10 @@ import { iterateRawProjects } from "../stores/canvas-project-storage.js";
 export function reconstructCanvasHistory(db: DatabaseSync, id: string, revision: number) {
     const checkpoint = db.prepare("SELECT revision, data_json FROM canvas_collaboration_checkpoints WHERE project_id = ?").get(id) as { revision: number; data_json: string } | undefined;
     if (!checkpoint || checkpoint.revision > revision) throw collaborationError("RECEIPT_UNAVAILABLE", "旧请求没有可恢复的历史快照");
-    const project = stripCanvasLocalViewState(JSON.parse(checkpoint.data_json) as Record<string, unknown>);
+    // The checkpoint and operations are decoded afresh for each recovery.
+    // No caller shares this graph, so strip local view fields on both sides
+    // of replay without duplicating the full snapshot at each boundary.
+    const project = stripCanvasLocalViewState(JSON.parse(checkpoint.data_json) as Record<string, unknown>, { clone: false });
     const rows = db.prepare("SELECT base_revision, revision, operations_json, created_at FROM canvas_operation_batches WHERE project_id = ? AND revision > ? AND revision <= ? ORDER BY revision").all(id, checkpoint.revision, revision) as Array<{ base_revision: number; revision: number; operations_json: StoredJson; created_at: string }>;
     if (rows.length !== revision - checkpoint.revision || rows.some((row, index) => row.base_revision !== checkpoint.revision + index || row.revision !== checkpoint.revision + index + 1)) {
         throw collaborationError("RECEIPT_UNAVAILABLE", "操作历史不连续，不能还原旧请求回执");
@@ -21,7 +24,7 @@ export function reconstructCanvasHistory(db: DatabaseSync, id: string, revision:
         project.revision = row.revision;
         project.updatedAt = row.created_at;
     }
-    return stripCanvasLocalViewState(project);
+    return stripCanvasLocalViewState(project, { clone: false });
 }
 
 export type CanvasHistoryPrunePlan = {

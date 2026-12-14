@@ -10,6 +10,16 @@ function source(relativePath: string) {
     return readFileSync(path.join(repoRoot, relativePath), "utf8");
 }
 
+function canvasGenerationSources() {
+    return [
+        "project.tsx",
+        "hooks/use-canvas-generation.ts",
+        "hooks/use-canvas-generation-requests.ts",
+        "hooks/use-canvas-generation-retry.ts",
+        "hooks/use-canvas-generation-loop.ts",
+    ].map(file => source("web/src/pages/canvas/" + file)).join("\n");
+}
+
 test("前端、Agent 和 Backend 的生成调用方共用唯一 HTTP 入口", () => {
     const api = source("canvas-agent/src/canvas/generation-api.ts");
     assert.match(api, /CANVAS_GENERATION_PATH = "\/canvas\/generation"/);
@@ -54,7 +64,7 @@ test("取消与重试由所有客户端共用 Backend 任务端点", () => {
 
 test("浏览器自定义脚本也先创建 Backend 权威任务", () => {
     const service = source("backend/src/canvas/generation-service.ts");
-    const page = source("web/src/pages/canvas/project.tsx");
+    const page = canvasGenerationSources();
     const worker = source("web/src/services/api/canvas-browser-task.ts");
     assert.match(service, /resolveModelScript[\s\S]*browserScript\.start/);
     assert.match(service, /requiresBrowserProvider[\s\S]*browser-provider/);
@@ -69,7 +79,7 @@ test("浏览器自定义脚本也先创建 Backend 权威任务", () => {
 
 test("媒体结果占位节点只由 Backend 创建，网页不再复制一套布局逻辑", () => {
     const target = source("backend/src/canvas/generation-target.ts");
-    const page = source("web/src/pages/canvas/project.tsx");
+    const page = canvasGenerationSources();
     for (const dispatcher of ["image-dispatcher.ts", "video-dispatcher.ts", "audio-dispatcher.ts", "browser-script-dispatcher.ts"]) {
         assert.match(source(`backend/src/canvas/${dispatcher}`), /prepareCanvasGenerationTarget/);
     }

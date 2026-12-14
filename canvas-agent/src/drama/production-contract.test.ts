@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applyDirectorSourcePatch, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
 import { productionEntities } from "./production-entities.js";
-import { diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, productionCompileSchema, productionCompileSubmissionSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionCompileSubmissionSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 import { toolInputSchemas } from "../canvas/schemas.js";
 
 test("all published operation examples use the actual edit contract", () => {
@@ -295,6 +295,23 @@ test("diagnostic actions override severity and retain legacy error compatibility
 
     const legacy: ProductionDiagnostic = { code: "LEGACY_SOURCE_INVALID", path: "director.source", message: "Invalid source", severity: "error" };
     assert.equal(diagnosticBlocksAction(legacy, "compile"), true);
+});
+
+test("compact compiler diagnostics distinguish action, target and global failures, including older receipts", () => {
+    const advisory = { severity: "error", blocksCompilation: true, blockingActions: [] };
+    const missingMedia = { ...advisory, blockingActions: ["generate"] };
+    const explicit = { severity: "warning", blocksCompilation: false, blockingActions: ["compile"] };
+    assert.equal(blocksCompilationDiagnostic(advisory), false);
+    assert.equal(blocksCompilationDiagnostic(missingMedia), false);
+    assert.equal(diagnosticBlocksAction(missingMedia, "generate"), true);
+    assert.equal(blocksCompilationDiagnostic(explicit), true);
+    assert.equal(blocksCompilationDiagnostic({ severity: "unverified" }), false);
+    assert.equal(blocksCompilationDiagnostic({ severity: "error", blocksCompilation: false }), false);
+    assert.equal(blocksCompilationDiagnostic({ blocksCompilation: true }), true);
+    assert.equal(isGlobalCompilationBlocker({ code: "ENGINE_UNAVAILABLE" }), true);
+    assert.equal(isGlobalCompilationBlocker({ code: "ENGINE_UNAVAILABLE", ...missingMedia }), false);
+    assert.equal(isGlobalCompilationBlocker({ code: "INVALID_SCHEMA", targetId: "A", ...explicit }), false);
+    assert.equal(isGlobalCompilationBlocker({ code: "UNSCOPED_QUALITY_DIAGNOSTIC", ...explicit }), false);
 });
 
 test("production spec fields patch document-level settings with strict shapes", () => {

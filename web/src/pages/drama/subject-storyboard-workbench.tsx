@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { Alert, App, Button, Dropdown, Input, Modal, Radio, Select, Tag } from "antd";
 import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronDown, Eye, GripHorizontal, Image as ImageIcon, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { productionNumbering, isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
+import { blocksCompilationDiagnostic, productionNumbering, isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness, type CompilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import { backendMediaUrl, fetchProductionWorkbench, type EpisodeProduction, type ProductionCompilationDiagnostic, type ProductionTarget } from "@/services/backend-api";
@@ -11,6 +11,7 @@ import { records, formatSeconds, readableText } from "./director-display";
 import { productionWorkbenchValue, subjectDisplayName } from "./subject-shot-draft";
 import { productionSegmentRuntimeMatches } from "@/lib/production-source";
 import { continuityPresentation } from "./continuity-presentation";
+import { orderedCompilationDiagnostics, targetCompileReasons } from "./compilation-diagnostics";
 import { currentClipRefreshes } from "./production-refresh-display";
 import { compileElapsedSeconds, isCompileActive, useCompileClock } from "./compile-progress";
 import { ReferenceNodeLink } from "./reference-node-link";
@@ -106,10 +107,11 @@ function compileDiagnosticTaskContext(diagnostics: ProductionCompilationDiagnost
         const severity = String(item.severity || "warning"), code = String(item.code || "UNKNOWN_COMPILATION_DIAGNOSTIC");
         const path = String(item.path || "compile"), message = String(item.message || code).replace(/\s+/g, " ").trim();
         const blockingActions = [...new Set(item.blockingActions || [])].sort();
-        const key = JSON.stringify([severity, code, path, message, item.blocksCompilation, blockingActions]);
+        const blocksCompilation = blocksCompilationDiagnostic(item);
+        const key = JSON.stringify([severity, code, path, message, blocksCompilation, blockingActions]);
         let group = groups.get(key);
         if (!group) {
-            group = { severity, code, path, message, blocksCompilation: item.blocksCompilation, blockingActions, count: 0, targetIds: new Set(), shotIds: new Set() };
+            group = { severity, code, path, message, blocksCompilation, blockingActions, count: 0, targetIds: new Set(), shotIds: new Set() };
             groups.set(key, group);
         }
         group.count += 1;
@@ -522,23 +524,13 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         const targetClip = clips.find(entry => String(entry.id) === String(targetId));
         for (const shotId of targetClip?.shot_ids || []) failedCompileTargetIds.add(String(shotId));
     }
-    const orderedCompileDiagnostics = compileDiagnostics.map((item, index) => {
-        const relatedToFailedTarget = [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && failedCompileTargetIds.has(String(id)));
-        const blocksCompile = item.blocksCompilation === true || item.severity === "error" || item.severity === "unverified" || item.blockingActions?.includes("compile");
-        return { item, index, priority: relatedToFailedTarget ? 0 : blocksCompile ? 1 : 2 };
-    }).sort((left, right) => left.priority - right.priority || left.index - right.index).map(entry => entry.item);
+    const orderedCompileDiagnostics = orderedCompilationDiagnostics(compileDiagnostics, failedCompileTargetIds);
     const clipCompileMessages = (clipId: string) => {
         const group = clips.find(item => String(item.id) === clipId), scopeIds = new Set([clipId, ...(group?.shot_ids || []).map(String)]);
-        const related = orderedCompileDiagnostics.filter(item => [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && scopeIds.has(String(id))));
-        const blockers = related.filter(item => item.blocksCompilation === true || item.severity === "error" || item.severity === "unverified" || item.blockingActions?.includes("compile"));
         const artifact = director.artifacts.find(item => item.kind === "h3" && String(item.targetId) === clipId);
         const receiptDiagnostics = artifact?.receipt?.diagnostics as Record<string, unknown> | undefined;
         const persisted = Array.isArray(receiptDiagnostics?.blockers) ? receiptDiagnostics.blockers.map(String) : [];
-        return [...new Set([
-            ...blockers.map(item => item.message || item.code || ""),
-            ...persisted,
-            ...related.filter(item => !blockers.includes(item)).map(item => item.message || item.code || ""),
-        ].map(value => String(value).trim()).filter(Boolean))];
+        return targetCompileReasons(orderedCompileDiagnostics, scopeIds, persisted);
     };
     const clipsWithCompileErrors = visibleClipStates.filter(item => item.tone === "blocked").map(item => ({ ...item, messages: clipCompileMessages(item.id) }));
     // 分割块：拖动或右键调整相邻片段之间的分镜归属。芯片按 id 登记，拖动时按实际布局吸附到镜头边界。

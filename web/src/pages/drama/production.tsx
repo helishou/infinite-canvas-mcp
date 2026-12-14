@@ -1,4 +1,4 @@
-import { productionEntities } from "@basketikun/canvas-agent/drama/production-contract";
+import { diagnosticTouches, mergeScopedCompilationDiagnostics, orderedCompilationDiagnostics, targetCompileReasons } from "./compilation-diagnostics";
 import { matchesProductionAssetNode } from "./production-asset-identity";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { useQuery } from "@tanstack/react-query";
@@ -11,7 +11,7 @@ import { nanoid } from "nanoid";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams, useSearchParams, createSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
-import { diagnosticBlocksAction, isSubjectPromptAssembly, productionSceneEntries, type ProductionBlockingAction, type ProductionDiagnostic, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { blocksCompilationDiagnostic, isSubjectPromptAssembly, productionEntities, productionSceneEntries, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { backendConnection } from "@/lib/backend-connection";
 import { ensureCanvasDraftLease, getCanvasDraftSessionId } from "@/lib/canvas/canvas-draft-session";
 import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
@@ -86,29 +86,6 @@ function sourceDraftDiffersFromSaved(key: string, value: string, director: NonNu
     return !scene || String(scene.text || "") !== value;
   }
   return true;
-}
-function blocksCompilationDiagnostic(item: ProductionCompilationDiagnostic) {
-  const severity = item.severity === "error" || item.severity === "unverified" ? item.severity : "warning";
-  return diagnosticBlocksAction({
-    code: item.code || "UNKNOWN_COMPILATION_DIAGNOSTIC",
-    path: item.path || "compile",
-    message: item.message || "",
-    severity,
-    ...(item.targetId ? { targetId: item.targetId } : {}),
-    ...(Array.isArray(item.blockingActions) ? { blockingActions: item.blockingActions as ProductionBlockingAction[] } : {}),
-    ...(typeof item.blocksCompilation === "boolean" ? { blocksCompilation: item.blocksCompilation } : {}),
-  } as ProductionDiagnostic, "compile");
-}
-function mergeScopedCompilationDiagnostics(previous: ProductionCompilationDiagnostic[], current: ProductionCompilationDiagnostic[], touchedTargets: Set<string>, replaceAll: boolean) {
-  if (replaceAll) return current;
-  const retained = previous.flatMap(item => {
-    const directHit = [item.targetId, item.shotId].some(id => id && touchedTargets.has(String(id)));
-    const affected = item.affectedTargets || [], remainingAffected = affected.filter(id => !touchedTargets.has(String(id)));
-    if (!directHit && remainingAffected.length === affected.length) return [item];
-    if (!remainingAffected.length && (directHit || affected.length)) return [];
-    return [{ ...item, ...(directHit ? { targetId: undefined } : {}), ...(affected.length ? { affectedTargets: remainingAffected } : {}) }];
-  });
-  return [...retained, ...current];
 }
 // 制作工作台以数据库为唯一数据源，不再有本机草稿存储；进入页面时一次性清理旧版本遗留的「unfinished」记录。
 const legacyDraftPurge = (() => { let purged = false; return () => { if (purged) return; purged = true; void localforage.createInstance({ name: "episode-production-drafts", storeName: "unfinished" }).clear().catch(() => undefined); }; })();
@@ -751,11 +728,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
         for (const shotId of Array.isArray(segment.shot_ids) ? segment.shot_ids : []) failedCompileScopeIds.add(String(shotId));
       }
       const diagnosticsForView = mergeScopedCompilationDiagnostics(compileDiagnostics, diagnostics, touchedCompileScopeIds, !pending.scope);
-      const orderedDiagnostics = diagnosticsForView.map((item, index) => {
-        const relatedToNotReady = [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && failedCompileScopeIds.has(String(id)));
-        const blocksCompile = item.blocksCompilation === true || item.severity === "error" || item.severity === "unverified" || item.blockingActions?.includes("compile");
-        return { item, index, relatedToNotReady, priority: relatedToNotReady ? 0 : blocksCompile ? 1 : 2 };
-      }).sort((left, right) => left.priority - right.priority || left.index - right.index).map(entry => entry.item);
+      const orderedDiagnostics = orderedCompilationDiagnostics(diagnosticsForView, failedCompileScopeIds);
       setCompileDiagnostics(orderedDiagnostics);
       const recordSyncedTargets = (referenceSync?: Array<{ targetId: string; status: string }>) => {
         if (!status.sourceHash) return;
@@ -818,7 +791,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       };
       const groupedDiagnostics = new Map<string, ProductionCompilationDiagnostic[]>();
       for (const item of orderedDiagnostics) {
-        const relatedToNotReady = [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && failedCompileScopeIds.has(String(id)));
+        const relatedToNotReady = diagnosticTouches(item, failedCompileScopeIds);
         const scope = relatedToNotReady ? "not-ready:" : "other:";
         const key = item.code === "CONTINUITY_COVERAGE_MISSING" || item.code === "PROMPT_SOURCE_MAP_INVALID"
           ? scope + item.code
@@ -840,9 +813,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
         for (const shotId of sourceSegment?.shot_ids || []) scopeIds.add(String(shotId));
         const segment = productionSegments(compileSource).find(item => String(item.id) === targetId);
         for (const shotId of segmentShotIds(segment || {})) scopeIds.add(String(shotId));
-        const related = orderedDiagnostics.filter(item => [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && scopeIds.has(String(id))));
-        const blockers = related.filter(blocksCompilationDiagnostic);
-        const reasons = [...new Set((blockers.length ? blockers : related).map(item => describe(item)).filter(Boolean))];
+        const reasons = targetCompileReasons(orderedDiagnostics, scopeIds);
         const label = clipContext([targetItem]);
         return `${label}：${reasons.length ? reasons.join("；") : t("director.atomic.compileTargetNoReason", { status: targetItem.status })}`;
       });

@@ -1,0 +1,138 @@
+import type { Response, Express } from "express";
+import { assetConsumers, sourceOf, type AssetWriteCommand } from "../canvas/drama-asset-library.js";
+import type { Asset, AssetFolder } from "../db.js";
+import type { Stores } from "../stores/types.js";
+import type { BackendEventBus } from "../events.js";
+import { redactInlineMedia } from "../engine-contract/redact-inline-media.js";
+import type { BackendDatabase } from "../db.js";
+
+export function registerAssetLibraryHttpRoutes(app: Express, { db, stores, events }: {
+  db: BackendDatabase;
+  stores: Pick<Stores, "assets">;
+  events: BackendEventBus;
+}) {
+  // ── Assets ───────────────────────────────────────────────────────────
+  app.get("/canvas/assets", (req, res) => {
+    if (req.query.view === "summary") {
+      return void res.json({ ok: true, ...db.listAssetsPage({ kind: req.query.kind as string | undefined, keyword: req.query.keyword as string | undefined, page: Number(req.query.page) || 1, pageSize: Number(req.query.pageSize) || 20 }) });
+    }
+    const kind = req.query.kind as string | undefined;
+    const folderId = req.query.folderId as string | undefined;
+    const dramaId = req.query.dramaId as string | undefined;
+    res.json({
+      ok: true,
+      assets: stores.assets.list({ kind, folderId, dramaId }),
+      folders: stores.assets.folders(),
+    });
+  });
+  app.get("/canvas/assets/:id", (req, res) => {
+    const asset = db.getAsset(String(req.params.id));
+    if (!asset) return void res.status(404).json({ ok: false, code: "ASSET_NOT_FOUND", error: "素材不存在" });
+    res.json({ ok: true, asset });
+  });
+  app.post("/canvas/assets/mcp-upsert-batch", (req, res) => {
+    const body = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body as Record<string, unknown> : {};
+    if (!Array.isArray(body.assets) || !body.request || typeof body.request !== "object" || typeof body.operationId !== "string" || typeof body.tool !== "string")
+      return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "素材命令参数不完整" });
+    try {
+      const receipt = db.commitMcpAssetCommand({ operationId: body.operationId, tool: body.tool, request: body.request, assets: body.assets as Asset[] });
+      const assetIds = Array.isArray(receipt.assetIds) ? receipt.assetIds.map(String) : [];
+      if (receipt.replayed === false) for (const id of assetIds) {
+        const asset = db.getAsset(id);
+        if (asset) events.publish({ type: "asset.updated", entityId: id, payload: redactInlineMedia(asset) });
+      }
+      res.json(receipt);
+    } catch (error) {
+      const value = error as Error & { code?: string };
+      res.status(value.code === "OPERATION_ID_REUSED" ? 409 : 400).json({ ok: false, code: value.code || "MCP_COMMAND_REJECTED", error: value.message });
+    }
+  });
+  app.put("/canvas/assets", (req, res) => {
+    const body = req.body as { assets?: Asset[]; folders?: AssetFolder[] };
+    const assets = Array.isArray(body.assets)
+      ? body.assets.filter(
+          (a): a is Asset =>
+            a && typeof a === "object" && !Array.isArray(a) && !!a.id,
+        )
+      : [];
+    const folders = Array.isArray(body.folders)
+      ? body.folders.filter(
+          (f): f is AssetFolder =>
+            f && typeof f === "object" && !Array.isArray(f) && !!f.id,
+        )
+      : [];
+    stores.assets.replaceAll(assets, folders);
+    const result = {
+      assets: stores.assets.list(),
+      folders: stores.assets.folders(),
+    };
+    events.publish({ type: "asset.updated", payload: result });
+    res.json({ ok: true, ...result });
+  });
+  const assetError = (res: Response, error: unknown) => {
+    const value = error as Error & { code?: string; consumers?: unknown; conflictTargets?: unknown };
+    res.status(value.code === "FIELD_CONFLICT" || value.code === "ASSET_IN_USE" || value.code === "OPERATION_ID_REUSED" ? 409 : 400)
+      .json({ ok: false, code: value.code || "INVALID_ASSET", error: value.message, consumers: value.consumers, conflictTargets: value.conflictTargets });
+  };
+  app.post("/canvas/assets", (req, res) => {
+    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...asset } = req.body;
+    if (!asset?.id) return void res.status(400).json({ ok: false, error: "asset.id 必填" });
+    try {
+      const current = db.getAssetRecord(asset.id);
+      if (sourceOf(current) && asset.dramaId !== undefined && asset.dramaId !== current?.dramaId)
+        throw new Error("共享资产剧目归属请使用单项编辑入口；拒绝旧资产列表覆盖共享来源");
+      const replayed = Boolean(operationId && db.db.prepare("SELECT 1 FROM shared_library_receipts WHERE operation_id=?").get(operationId));
+      const result = db.upsertAsset(asset as Asset, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request: req.body } as AssetWriteCommand);
+      events.publish({ type: "asset.updated", entityId: result.id, payload: result });
+      const source = sourceOf(result);
+      res.status(201).json({ ok: true, asset: result, operationId, replayed,
+        ...(source ? { source, sourceRevision: db.getCanvasProjectRevision(source.sourceProjectId) } : {}) });
+    } catch (error) { assetError(res, error); }
+  });
+  app.patch("/canvas/assets/:id", (req, res) => {
+    const current = stores.assets.get(req.params.id);
+    if (!current) return void res.status(404).json({ ok: false, error: "asset not found" });
+    const { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, ...patch } = req.body;
+    try {
+      const replayed = Boolean(operationId && db.db.prepare("SELECT 1 FROM shared_library_receipts WHERE operation_id=?").get(operationId));
+      const result = db.upsertAsset({ ...current, ...patch, id: current.id }, { operationId, canvasSource, discardLocal, resolveConflicts, assetBase, request: { id: current.id, ...req.body } });
+      events.publish({ type: "asset.updated", entityId: result.id, payload: result });
+      const source = sourceOf(result);
+      res.json({ ok: true, asset: result, operationId, replayed,
+        ...(source ? { source, sourceRevision: db.getCanvasProjectRevision(source.sourceProjectId) } : {}) });
+    } catch (error) { assetError(res, error); }
+  });
+  app.delete("/canvas/assets/:id", (req, res) => {
+    try {
+      const source = sourceOf(db.getAssetRecord(req.params.id));
+      if (source && !assetConsumers(db, source).length && (req.query.sourceProjectId !== source.sourceProjectId || req.query.sourceNodeId !== source.sourceNodeId))
+        throw Object.assign(new Error("资产已成为共享来源，请刷新资产库后再删除"), { code: "ASSET_SOURCE_CHANGED" });
+      const deleted = stores.assets.delete(req.params.id);
+      events.publish({ type: "asset.updated", entityId: req.params.id, payload: { deleted } });
+      res.json({ ok: true, deleted });
+    } catch (error) { assetError(res, error); }
+  });
+
+  // ── Asset folders ────────────────────────────────────────────────────
+  app.post("/canvas/assets/folders", (req, res) => {
+    const folder = req.body as AssetFolder;
+    if (!folder?.id)
+      return void res.status(400).json({ ok: false, error: "folder.id 必填" });
+    const result = stores.assets.upsertFolder(folder);
+    events.publish({
+      type: "asset.updated",
+      entityId: result.id,
+      payload: result,
+    });
+    res.status(201).json({ ok: true, folder: result });
+  });
+  app.delete("/canvas/assets/folders/:id", (req, res) => {
+    const deleted = stores.assets.deleteFolder(req.params.id);
+    events.publish({
+      type: "asset.updated",
+      entityId: req.params.id,
+      payload: { deleted },
+    });
+    res.json({ ok: true, deleted });
+  });
+}

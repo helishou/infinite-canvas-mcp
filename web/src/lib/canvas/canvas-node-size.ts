@@ -7,6 +7,10 @@ function positiveOr(value: number, fallback: number) {
     return Number.isFinite(value) && value > 0 ? value : fallback;
 }
 
+export function fitVideoNodeSize(width: number, height: number) {
+    return fitNodeSize(width, height, 420, 420);
+}
+
 export function fitNodeSize(width: number, height: number, maxWidth = 640, maxHeight = 640) {
     const w = positiveOr(width, maxWidth);
     const h = positiveOr(height, maxHeight);

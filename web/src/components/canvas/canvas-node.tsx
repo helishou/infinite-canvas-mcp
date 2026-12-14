@@ -24,7 +24,8 @@ import { useCanvasNodePreview } from "@/lib/canvas/canvas-drag-preview";
 import { ensureVideoPreview, getVideoPreviewRevision, subscribeVideoPreview, videoPreviewUrlFor } from "@/lib/canvas/canvas-video-frame";
 import { getPluginNodeView } from "@/stores/canvas/plugin-node-view";
 import { orderedGroupColumnCount, orderedGroupDisplaySlots, orderedGroupLayout } from "@/lib/canvas/ordered-group";
-import { canvasNodeImage, hasRenderableCanvasImage } from "@/lib/canvas/canvas-image-renderability";
+import type { EntityDrop } from "@/lib/canvas/entity-node-edit";
+import { canvasNodeImage, hasRenderableCanvasImage, isEntityAssetNode } from "@/lib/canvas/canvas-image-renderability";
 import { SmartImageHistoryActions } from "./smart-image-history-actions";
 import { fitImageNodeSize, IMAGE_NODE_MIN_SIDE, isAspectLockedImageNode } from "@/lib/canvas/canvas-node-size";
 import { shouldStartCanvasNodeDrag } from "./canvas-node-drag";
@@ -85,14 +86,8 @@ export type CanvasNodeProps = {
     onResizeStart: (nodeId: string) => void;
     onResize: (nodeId: string, width: number, height: number, position?: Position) => void;
     onResizeEnd: (nodeId: string, bounds?: { width: number; height: number; position: Position }) => void;
-    // 角色节点双击标题：打开完整编辑面板（名字/描述/参考图/声线）
-    onEditCharacter?: (node: CanvasNodeData) => void;
-    // 拖入图片/音频到角色节点
-    onCharacterDrop?: (node: CanvasNodeData, ref: { url: string; type: "image" | "audio"; name?: string; storageKey?: string; mimeType?: string }) => void;
-    onEditScene?: (node: CanvasNodeData) => void;
-    onSceneDrop?: (node: CanvasNodeData, ref: { url: string; name?: string; storageKey?: string; mimeType?: string }) => void;
-    onEditProp?: (node: CanvasNodeData) => void;
-    onPropDrop?: (node: CanvasNodeData, ref: { url: string; name?: string; storageKey?: string; mimeType?: string }) => void;
+    onEditEntity?: (node: CanvasNodeData) => void;
+    onEntityDrop?: (node: CanvasNodeData, ref: EntityDrop) => void;
     onTitleChange: (nodeId: string, title: string) => void;
     onToggleBatch?: (nodeId: string) => void;
     onSetBatchPrimary?: (nodeId: string, itemId: string) => void;
@@ -724,12 +719,8 @@ export const CanvasNode = React.memo(function CanvasNode({
     onViewImage,
     onSelectReference,
     onContextMenu,
-    onEditCharacter,
-    onCharacterDrop,
-    onEditScene,
-    onSceneDrop,
-    onEditProp,
-    onPropDrop,
+    onEditEntity,
+    onEntityDrop,
 }: CanvasNodeProps) {
     const { t } = useTranslation();
     const [hovered, setHovered] = useState(false);
@@ -974,7 +965,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             node={data}
             theme={theme}
             scale={scale}
-            onEditEntity={data.type === CanvasNodeType.Character ? onEditCharacter : data.type === CanvasNodeType.Scene ? onEditScene : data.type === CanvasNodeType.Prop ? onEditProp : undefined}
+            onEditEntity={isEntityAssetNode(data) ? onEditEntity : undefined}
             isEditingContent={isEditingContent}
             textareaRef={textareaRef}
             isBatchRoot={isBatchRoot}
@@ -998,7 +989,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             groupChildCount={groupChildCount}
             compact={compact}
         />
-    ), [projectId, data, theme, scale, onEditCharacter, onEditScene, onEditProp, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onAddCharacterOutfitSlot, onSwitchCharacterVersion, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
+    ), [projectId, data, theme, scale, onEditEntity, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onAddCharacterOutfitSlot, onSwitchCharacterVersion, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
 
     return (
         <div
@@ -1116,12 +1107,8 @@ export const CanvasNode = React.memo(function CanvasNode({
                             title={t("canvas.node.renameHint")}
                             onDoubleClick={(event) => {
                                 event.stopPropagation();
-                                if (data.type === CanvasNodeType.Character && onEditCharacter) {
-                                    onEditCharacter(data);
-                                } else if (data.type === CanvasNodeType.Scene && onEditScene) {
-                                    onEditScene(data);
-                                } else if (data.type === CanvasNodeType.Prop && onEditProp) {
-                                    onEditProp(data);
+                                if (isEntityAssetNode(data) && onEditEntity) {
+                                    onEditEntity(data);
                                 } else {
                                     setIsEditingTitle(true);
                                 }
@@ -1174,24 +1161,13 @@ export const CanvasNode = React.memo(function CanvasNode({
                         onViewImage?.(data, activeImageId || undefined);
                         return;
                     }
-                    if (data.type === CanvasNodeType.Character) {
+                    if (isEntityAssetNode(data)) {
                         event.stopPropagation();
-                        onEditCharacter?.(data);
-                        return;
-                    }
-                    if (data.type === CanvasNodeType.Scene) {
-                        event.stopPropagation();
-                        onEditScene?.(data);
-                        return;
-                    }
-                    if (data.type === CanvasNodeType.Prop) {
-                        event.stopPropagation();
-                        onEditProp?.(data);
-                        return;
+                        onEditEntity?.(data);
                     }
                 }}
                 onDragOver={(event) => {
-                    if (data.type !== CanvasNodeType.Character && data.type !== CanvasNodeType.Scene && data.type !== CanvasNodeType.Prop) return;
+                    if (!isEntityAssetNode(data)) return;
                     const types = Array.from(event.dataTransfer?.types || []);
                     if (types.includes("application/x-infinite-canvas-ref")) {
                         event.preventDefault();
@@ -1199,22 +1175,16 @@ export const CanvasNode = React.memo(function CanvasNode({
                     }
                 }}
                 onDrop={(event) => {
-                    if (data.type !== CanvasNodeType.Character && data.type !== CanvasNodeType.Scene && data.type !== CanvasNodeType.Prop) return;
+                    if (!isEntityAssetNode(data)) return;
                     const raw = event.dataTransfer.getData("application/x-infinite-canvas-ref") || event.dataTransfer.getData("application/json") || event.dataTransfer.getData("text/plain");
                     if (!raw) return;
                     try {
                         const ref = JSON.parse(raw) as { url?: string; type?: string; kind?: string; storageKey?: string; name?: string; mimeType?: string };
                         const kind = ref.kind || ref.type;
-                        if (kind === "image" && ref.url) {
+                        if (ref.url && (kind === "image" || (kind === "audio" && data.type === CanvasNodeType.Character))) {
                             event.preventDefault();
                             event.stopPropagation();
-                            if (data.type === CanvasNodeType.Character) onCharacterDrop?.(data, { url: ref.url, type: "image", name: ref.name, storageKey: ref.storageKey, mimeType: ref.mimeType });
-                            else if (data.type === CanvasNodeType.Scene) onSceneDrop?.(data, { url: ref.url, name: ref.name, storageKey: ref.storageKey, mimeType: ref.mimeType });
-                            else onPropDrop?.(data, { url: ref.url, name: ref.name, storageKey: ref.storageKey, mimeType: ref.mimeType });
-                        } else if (kind === "audio" && ref.url && data.type === CanvasNodeType.Character) {
-                            event.preventDefault();
-                            event.stopPropagation();
-                            onCharacterDrop?.(data, { url: ref.url, type: "audio", name: ref.name, storageKey: ref.storageKey, mimeType: ref.mimeType });
+                            onEntityDrop?.(data, { url: ref.url, type: kind, name: ref.name, storageKey: ref.storageKey, mimeType: ref.mimeType });
                         }
                     } catch {
                         // ignore

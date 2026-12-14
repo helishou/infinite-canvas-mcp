@@ -4,8 +4,7 @@ import {
     orderedGroupColumnCount,
     orderedGroupDisplaySlots,
     orderedGroupDropTarget,
-    orderedGroupMemberPosition,
-    orderedGroupMemberSize,
+    orderedGroupMemberBounds,
     orderedGroupSlots,
     replaceOrderedGroupSlot,
     swapOrderedGroupSlot,
@@ -64,8 +63,7 @@ export function buildOrderedGroupDragCommit(
         if (item.id === target.id) return { ...item, metadata: { ...item.metadata, orderedGroup: true, groupSlots: nextTargetSlots } };
         if (sourceGroup && item.id === sourceGroup.id && sourceGroup.id !== target.id) return { ...item, metadata: { ...item.metadata, groupSlots: nextSourceSlots || [] } };
         if (item.id === dragged.id) {
-            const size = orderedGroupMemberSize(target, targetSlotIndex, item, targetDisplayCount);
-            return { ...item, metadata: { ...item.metadata, groupId: target.id }, position: orderedGroupMemberPosition(target, targetSlotIndex, item, targetDisplayCount), width: size.width, height: size.height };
+            return { ...item, metadata: { ...item.metadata, groupId: target.id }, ...orderedGroupMemberBounds(target, targetSlotIndex, item, targetDisplayCount) };
         }
         if (item.id === displacedId && !sourceGroup) {
             const { groupId: _groupId, ...metadata } = item.metadata || {};
@@ -73,13 +71,11 @@ export function buildOrderedGroupDragCommit(
         }
         const targetSlot = targetSlotMap.get(item.id);
         if (targetSlot !== undefined) {
-            const size = orderedGroupMemberSize(target, targetSlot, item, targetDisplayCount);
-            return { ...item, metadata: { ...item.metadata, groupId: target.id }, position: orderedGroupMemberPosition(target, targetSlot, item, targetDisplayCount), width: size.width, height: size.height };
+            return { ...item, metadata: { ...item.metadata, groupId: target.id }, ...orderedGroupMemberBounds(target, targetSlot, item, targetDisplayCount) };
         }
         const sourceSlot = sourceSlotMap.get(item.id);
         if (sourceGroup && sourceGroup.id !== target.id && sourceSlot !== undefined) {
-            const size = orderedGroupMemberSize(sourceGroup, sourceSlot, item, sourceDisplayCount);
-            return { ...item, metadata: { ...item.metadata, groupId: sourceGroup.id }, position: orderedGroupMemberPosition(sourceGroup, sourceSlot, item, sourceDisplayCount), width: size.width, height: size.height };
+            return { ...item, metadata: { ...item.metadata, groupId: sourceGroup.id }, ...orderedGroupMemberBounds(sourceGroup, sourceSlot, item, sourceDisplayCount) };
         }
         return item;
     });

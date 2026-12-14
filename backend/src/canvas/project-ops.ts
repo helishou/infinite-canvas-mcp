@@ -71,6 +71,10 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
     const nodes = nodesOf(project);
     const connections = connectionsOf(project);
     const results: CanvasOperationResult[] = [];
+    // History replay submits a whole batch; live edits often submit a single
+    // operation. Keep the first few probes linear so small changes do not pay
+    // for indexing a large canvas. Never retain indexes between snapshots.
+    const lookup = new BatchLookup(nodes, connections);
     const previousH3Segments = new Map<string, Map<string, Record<string, unknown>>>();
     for (const operation of operations) {
         const touchesReferences = operation.type === "update_h3_segment" && Object.hasOwn(recordOf(operation.patch), "referenceBindings")
@@ -79,7 +83,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             ? String(operation.id || "")
             : touchesReferences ? String(operation.nodeId || "") : "";
         if (!nodeId || previousH3Segments.has(nodeId)) continue;
-        const node = nodes.find((item) => String(item.id) === nodeId);
+        const node = lookup.node(nodeId);
         if (isH3CanvasNode(node)) previousH3Segments.set(nodeId, new Map(segmentsOf(node!).map((segment) => [String(segment.id || ""), segment])));
     }
 
@@ -93,7 +97,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
         } else if (operation.type === "add_node") {
             const id = String(operation.id || `${String(operation.nodeType || "node")}-${crypto.randomUUID()}`);
             operation.id = id;
-            if (nodes.some((node) => String(node.id) === id)) throw new Error(`节点已存在：${id}`);
+            if (lookup.node(id)) throw new Error(`节点已存在：${id}`);
             const entityType = String(operation.nodeType || "text");
             if (["character", "scene", "prop"].includes(entityType)) {
                 const metadata = recordOf(operation.metadata);
@@ -122,21 +126,24 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const requestedIndex = Number(operation.index);
             if (Number.isInteger(requestedIndex) && requestedIndex >= 0 && requestedIndex < nodes.length) nodes.splice(requestedIndex, 0, created);
             else nodes.push(created);
-            syncOrderedGroupMembership(nodes, id);
-            const createdNode = nodes.find((node) => String(node.id) === id);
-            if (createdNode?.metadata && orderedGroupForMember(nodes, createdNode)) {
-                operation.position = createdNode.position;
-                operation.width = Number(createdNode.width);
-                operation.height = Number(createdNode.height);
+            lookup.addNode(id, created);
+            const groupId = String(recordOf(created.metadata).groupId || "");
+            if (groupId) syncOrderedGroupMembership(nodes, id);
+            // An empty legacy group ID can still be present on an old snapshot.
+            if (lookup.node(groupId) && orderedGroupForMember(nodes, created)) {
+                operation.position = created.position;
+                operation.width = Number(created.width);
+                operation.height = Number(created.height);
             }
             result.createdNodeIds = [id];
         } else if (operation.type === "update_node") {
             const id = String(operation.id || "");
-            const node = nodes.find((item) => String(item.id) === id);
+            const node = lookup.node(id);
             if (!node) throw new Error(`找不到节点：${id}`);
             const previousNode = { ...node, metadata: { ...recordOf(node.metadata) } };
             const previousGroupId = String(recordOf(node.metadata).groupId || "");
             Object.assign(node, operation.patch || {});
+            if (String(node.id) !== id) lookup.resetNodes();
             if (operation.metadata && typeof operation.metadata === "object" && !Array.isArray(operation.metadata)) {
                 const metadata = recordOf(node.metadata);
                 let metadataPatch = operation.metadata as Record<string, unknown>;
@@ -202,12 +209,12 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             }
             if (!options.committedReplay) {
                 for (const update of linkedCharacterPrimaryUpdate(previousNode, node, nodes)) {
-                    const target = nodes.find((item) => String(item.id) === String(update.id || ""))!;
+                    const target = lookup.node(String(update.id || ""))!;
                     target.metadata = { ...recordOf(target.metadata), ...recordOf(update.metadata) };
                     derived.push(update);
                 }
                 for (const update of characterReferenceUpdates(previousNode, node, nodes)) {
-                    const target = nodes.find((item) => String(item.id) === update.id)!;
+                    const target = lookup.node(update.id)!;
                     target.metadata = { ...recordOf(target.metadata), ...update.metadata };
                     derived.push({ type: "update_node", ...update });
                 }
@@ -247,7 +254,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             }
             if (!nodeId) throw new Error("update_h3_segment 缺少 nodeId");
             if (!segmentId) throw new Error("update_h3_segment 缺少 segmentId");
-            const node = nodes.find((item) => String(item.id) === nodeId);
+            const node = lookup.node(nodeId);
             if (!node) throw new Error(`找不到节点：${nodeId}`);
             if (!isH3CanvasNode(node)) throw new Error(`节点 ${nodeId} 不是 H3 节点，不能使用 update_h3_segment`);
             const segments = segmentsOf(node);
@@ -297,7 +304,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const incoming = recordOf(operation.segment);
             if (!nodeId) throw new Error("add_h3_segment 缺少 nodeId");
             if (!incoming.id) throw new Error("add_h3_segment.segment.id 必填");
-            const node = nodes.find((item) => String(item.id) === nodeId);
+            const node = lookup.node(nodeId);
             if (!node) throw new Error(`找不到节点：${nodeId}`);
             if (!isH3CanvasNode(node)) throw new Error(`节点 ${nodeId} 不是 H3 节点，不能使用 add_h3_segment`);
             const segments = segmentsOf(node);
@@ -339,7 +346,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const nodeId = String(operation.nodeId || "");
             const incoming = Array.isArray(operation.segments) ? operation.segments as Array<Record<string, unknown>> : [];
             if (!nodeId) throw new Error("replace_h3_segments 缺少 nodeId");
-            const node = nodes.find((item) => String(item.id) === nodeId);
+            const node = lookup.node(nodeId);
             if (!node) throw new Error(`找不到节点：${nodeId}`);
             if (!isH3CanvasNode(node)) throw new Error(`节点 ${nodeId} 不是 H3 节点，不能使用 replace_h3_segments`);
             const seen = new Set<string>();
@@ -365,7 +372,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const segmentId = String(operation.segmentId || "");
             if (!nodeId) throw new Error("delete_h3_segment 缺少 nodeId");
             if (!segmentId) throw new Error("delete_h3_segment 缺少 segmentId");
-            const node = nodes.find((item) => String(item.id) === nodeId);
+            const node = lookup.node(nodeId);
             if (!node) throw new Error(`找不到节点：${nodeId}`);
             if (!isH3CanvasNode(node)) throw new Error(`节点 ${nodeId} 不是 H3 节点，不能使用 delete_h3_segment`);
             const segments = segmentsOf(node);
@@ -388,7 +395,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             if (!segmentId) throw new Error("move_h3_segment 缺少 segmentId");
             if (beforeSegmentId && afterSegmentId) throw new Error("move_h3_segment 不能同时指定 beforeSegmentId 和 afterSegmentId");
             if (segmentId === beforeSegmentId || segmentId === afterSegmentId) throw new Error("不能将 Clip 移动到自身相邻位置");
-            const node = nodes.find((item) => String(item.id) === nodeId);
+            const node = lookup.node(nodeId);
             if (!node) throw new Error(`找不到节点：${nodeId}`);
             if (!isH3CanvasNode(node)) throw new Error(`节点 ${nodeId} 不是 H3 节点，不能使用 move_h3_segment`);
             const segments = segmentsOf(node);
@@ -422,6 +429,8 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             for (let index = connections.length - 1; index >= 0; index--) {
                 if (ids.has(String(connections[index].fromNodeId)) || ids.has(String(connections[index].toNodeId))) connections.splice(index, 1);
             }
+            lookup.resetNodes();
+            lookup.resetConnections();
             result.deletedNodeIds = deletedNodeIds;
             if (!deletedNodeIds.length) result.skipped = true;
         } else if (operation.type === "delete_connections") {
@@ -431,19 +440,17 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                 ? connections.splice(0, connections.length)
                 : connections.filter((connection) => ids.has(String(connection.id)));
             if (!operation.all) for (let index = connections.length - 1; index >= 0; index--) if (ids.has(String(connections[index].id))) connections.splice(index, 1);
+            if (deleted.length) lookup.resetConnections();
             result.deletedConnectionIds = deleted.map((connection) => String(connection.id));
             result.deletedCount = result.deletedConnectionIds.length;
             if (!result.deletedCount) result.skipped = true;
         } else if (operation.type === "connect_nodes") {
             const fromNodeId = String(operation.fromNodeId || "");
             const toNodeId = String(operation.toNodeId || "");
-            if (!nodes.some((node) => String(node.id) === fromNodeId)) throw new Error(`找不到连线起点：${fromNodeId}`);
-            if (!nodes.some((node) => String(node.id) === toNodeId)) throw new Error(`找不到连线终点：${toNodeId}`);
+            if (!lookup.node(fromNodeId)) throw new Error(`找不到连线起点：${fromNodeId}`);
+            if (!lookup.node(toNodeId)) throw new Error(`找不到连线终点：${toNodeId}`);
             const role = operation.role ? String(operation.role) : "";
-            const duplicate = connections.find((connection) => String(connection.fromNodeId) === fromNodeId
-                && String(connection.toNodeId) === toNodeId
-                && String(connection.role || "") === role);
-            if (duplicate) {
+            if (!lookup.claimConnection(fromNodeId, toNodeId, role)) {
                 result.skipped = true;
             } else {
                 const id = String(operation.id || `connection-${crypto.randomUUID()}`);
@@ -453,12 +460,12 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             }
         } else if (operation.type === "select_nodes") {
             const ids = Array.isArray(operation.ids) ? operation.ids.map(String) : [];
-            const missingNodeIds = ids.filter((id) => !nodes.some((node) => String(node.id) === id));
+            const missingNodeIds = lookup.missingNodes(ids);
             if (missingNodeIds.length) throw new Error(`找不到节点：${missingNodeIds.join(",")}`);
             project.selectedNodeIds = ids;
         } else if (operation.type === "run_generation") {
             const id = String(operation.nodeId || "");
-            if (!nodes.some((node) => String(node.id) === id)) throw new Error(`找不到生成节点：${id}`);
+            if (!lookup.node(id)) throw new Error(`找不到生成节点：${id}`);
         } else if (operation.type === "upsert_reference_asset") {
             const asset = recordOf(operation.asset);
             const id = String(asset.id || "");
@@ -484,7 +491,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
         } else {
             throw new Error(`未知画布操作：${operation.type}`);
         }
-        const timelineNode = nodes.find((node) => String(node.id) === String(operation.nodeId || operation.id || ""));
+        const timelineNode = lookup.node(String(operation.nodeId || operation.id || ""));
         if (isH3CanvasNode(timelineNode) && Array.isArray(recordOf(timelineNode!.metadata).segments)) {
             const metadata = recordOf(timelineNode!.metadata);
             metadata.segments = compactH3SegmentStarts(segmentsOf(timelineNode!), metadata.duration);
@@ -503,7 +510,7 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
         if (operation.type === "update_node" && Object.hasOwn(recordOf(operation.metadata), "segments")) referenceNodes.add(String(operation.id || ""));
     }
     for (const nodeId of referenceNodes) {
-        const node = nodes.find((item) => String(item.id) === nodeId);
+        const node = lookup.node(nodeId);
         if (isH3CanvasNode(node)) {
             canonicalizeH3References(node!, undefined, previousH3Segments.get(nodeId), options.committedReplay === true);
             registerH3ReferenceAssets(project, node!);
@@ -512,6 +519,85 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
     project.nodes = nodes;
     project.connections = connections;
     return results;
+}
+
+// A short batch costs less to scan than to index. Count probes rather than
+// operations: a single select_nodes can reference every node on the canvas.
+const LINEAR_PROBES = 8;
+
+class BatchLookup {
+    private nodeProbes = 0;
+    private edgeProbes = 0;
+    private byId?: Map<string, Record<string, unknown>>;
+    private edges?: Set<string>;
+
+    constructor(
+        private readonly nodes: Array<Record<string, unknown>>,
+        private readonly connections: Array<Record<string, unknown>>,
+    ) {}
+
+    private nodeIndex() {
+        if (!this.byId) {
+            this.byId = new Map();
+            // Match Array.find on legacy snapshots with duplicate IDs.
+            for (let i = this.nodes.length - 1; i >= 0; i--) {
+                const node = this.nodes[i];
+                this.byId.set(String(node.id), node);
+            }
+        }
+        return this.byId;
+    }
+
+    node(id: string) {
+        if (!this.byId && ++this.nodeProbes <= LINEAR_PROBES) return this.nodes.find(node => String(node.id) === id);
+        return this.nodeIndex().get(id);
+    }
+
+    missingNodes(ids: string[]) {
+        if (ids.length <= LINEAR_PROBES) return ids.filter(id => !this.node(id));
+        // A selection in canvas order (including a non-contiguous subset)
+        // can be checked in one pass with no map. If the order differs, or
+        // IDs repeat, index the entire graph before reporting missing IDs.
+        if (!this.byId) {
+            let next = 0;
+            for (const node of this.nodes) {
+                if (String(node.id) === ids[next] && ++next === ids.length) return [];
+            }
+        }
+        const index = this.nodeIndex();
+        return ids.filter(id => !index.has(id));
+    }
+
+    addNode(id: string, node: Record<string, unknown>) {
+        this.byId?.set(id, node); // the caller already verified uniqueness
+    }
+
+    resetNodes() {
+        this.byId = undefined;
+        this.nodeProbes = 0;
+    }
+
+    // Claim the identity before appending to the ordered connection array.
+    // Keep order and generated IDs out of the duplicate key, as on the wire.
+    claimConnection(from: string, to: string, role: string) {
+        if (!this.edges) {
+            if (++this.edgeProbes <= LINEAR_PROBES) return !this.connections.some(edge =>
+                String(edge.fromNodeId) === from && String(edge.toNodeId) === to && String(edge.role || "") === role);
+            this.edges = new Set();
+            for (const edge of this.connections) {
+                this.edges.add(JSON.stringify([String(edge.fromNodeId), String(edge.toNodeId), String(edge.role || "")]));
+            }
+        }
+        // No delimiter assumptions: IDs and roles can contain punctuation.
+        const before = this.edges.size;
+        this.edges.add(JSON.stringify([from, to, role]));
+        return this.edges.size !== before;
+    }
+
+    resetConnections() {
+        this.edges = undefined;
+        this.edgeProbes = 0;
+    }
 }
 
 function legacyMirrorsBindings(refs: Array<Record<string, unknown>>, bindings: Array<Record<string, unknown>>) {

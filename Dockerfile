@@ -4,6 +4,7 @@ WORKDIR /app
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
 COPY backend/package.json backend/package.json
 COPY canvas-agent/package.json canvas-agent/package.json
+COPY media-engine/package.json media-engine/package.json
 COPY web/package.json web/package.json
 COPY plugins/canvas/sdk/package.json plugins/canvas/sdk/package.json
 COPY plugins/canvas/minimax-h3/package.json plugins/canvas/minimax-h3/package.json
@@ -13,6 +14,7 @@ RUN npm install --global pnpm@12.12.1 \
 COPY . .
 RUN node scripts/build-official-plugins.mjs \
     && pnpm --filter @basketikun/canvas-agent run build \
+    && pnpm --filter @basketikun/media-engine run build \
     && pnpm --filter @helishou/infinite-canvas-backend run build \
     && VITE_PLUGIN_REGISTRY_URL=/plugins/official-plugins.json pnpm --filter infinite-canvas run build
 

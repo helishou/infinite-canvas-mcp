@@ -1,4 +1,4 @@
-import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
+import { CanvasNodeType, type CanvasGenerationMode, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
 
 export function upstreamLoopForGeneration(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]) {
     const byId = new Map(nodes.map((node) => [node.id, node]));
@@ -69,4 +69,27 @@ export async function runLoopGenerationRounds(
     await Promise.all(workers);
     if (firstFailure !== undefined) throw firstFailure;
     controller.signal.throwIfAborted();
+}
+
+/** Only one media kind can vary between rounds. A text-only loop may still use its own prompt or model. */
+export function loopInputIssue(
+    metadata: CanvasNodeMetadata,
+    mode: CanvasGenerationMode,
+    inputs: ReadonlyArray<{ type: "image" | "video" | "audio" | "text" }>,
+    plan: ReturnType<typeof resolveLoopInputPlan>,
+) {
+    const mediaKinds = new Set(inputs.map(input => input.type).filter(kind => kind !== "text"));
+    if (mediaKinds.size > 1) return "canvas.loopNode.mixedMedia";
+    const kind = mediaKinds.values().next().value;
+    if (kind && (plan.mediaKind && kind !== plan.mediaKind
+        || kind === "audio" && mode !== "audio"
+        || kind === "video" && mode !== "video"
+        || kind === "image" && mode === "audio")) return "canvas.loopNode.mediaMismatch";
+    if (plan.mediaKind && !plan.availableRounds) return "canvas.loopNode.noMediaAtStart";
+
+    const hasOwnInput = metadata.composerContent?.trim() || metadata.prompt?.trim() || metadata.model;
+    const hasPrompt = metadata.loopPromptEnabled && (metadata.loopPrompts !== undefined
+        ? metadata.loopPrompts.some(value => value.trim())
+        : metadata.loopPrompt?.trim());
+    if (!hasOwnInput && !hasPrompt && !plan.sourceCount && !inputs.some(input => input.type === "text")) return "canvas.loopNode.noInput";
 }

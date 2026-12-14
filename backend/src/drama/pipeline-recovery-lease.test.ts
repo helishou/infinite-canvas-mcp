@@ -194,3 +194,39 @@ test("取消：排队作业可取消；已派发作业不写假 canceled", () =>
         assert.equal(f.store.job("j-r")!.status, "running", "已派发作业状态不能被流水线改成 canceled");
     } finally { f.close(); }
 });
+
+test("property: direct-write takeover before the final canvas CAS suppresses both local and recovered prompt writes", async () => {
+    for (const mode of ["local", "recovery"]) {
+        const f = promptRecoveryFixture(H3_PROMPT);
+        try {
+            const p = f.pipeline as unknown as {
+                request(method: string, url: string, body?: unknown): Promise<unknown>;
+                reconcileRunningJobs(dramaId: string): Promise<void>;
+                runSegmentPrompt(episodeId: string, dramaId: string, job: ReturnType<PipelineStore["job"]>): Promise<unknown>;
+                generateText(): Promise<string>;
+                deriveUtterancesForPrompts(): Promise<never[]>;
+            };
+            p.deriveUtterancesForPrompts = async () => [];
+            p.generateText = async () => H3_PROMPT;
+            const request = p.request;
+            let taken = false;
+            p.request = async (method, url, body) => {
+                const response = await request(method, url, body);
+                if (method === "GET" && url === "/canvas/projects/canvas1") {
+                    f.store.setJobRecovery("j-prompt", { directWrite: true, recoveryTaskId: "new" });
+                    taken = true;
+                }
+                return response;
+            };
+            if (mode === "local") {
+                await assert.rejects(() => p.runSegmentPrompt("ep1", DRAMA, f.store.job("j-prompt")), /SUPERSEDED/);
+            } else {
+                await p.reconcileRunningJobs(DRAMA);
+            }
+            assert.ok(taken, mode);
+            assert.deepEqual(f.ops, [], mode);
+            assert.equal(f.store.job("j-prompt")!.status, "running", mode);
+            assert.equal(f.store.job("j-prompt")!.attempts_json, "[]", mode);
+        } finally { f.close(); }
+    }
+});

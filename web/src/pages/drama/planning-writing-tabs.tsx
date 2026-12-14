@@ -4,34 +4,7 @@ import type { DramaEpisode } from "@/services/backend-api";
 import type { DramaOutlineDetail } from "@basketikun/canvas-agent/drama/production-contract";
 import { PlanningEmpty, PlanningField, PlanningSection } from "./planning-ui";
 
-/**
- * 剧目级写作分区：原剧本、大纲。
- *
- * 都只是策划内容，保存进 folder.productionPlan，不参与任何制作真值：
- * - 原剧本（sourceScript）是原文备份与改编输入；
- * - 大纲（outlineDetail）只补故事线以外的几段：故事线就是 folder.outline 本身，不再存第二份。
- */
-
-export function SourceScriptTab({ value, onChange }: { value: string; onChange: (value: string) => void }) {
-    const { t } = useTranslation();
-    return <div className="max-w-4xl space-y-3 pt-1" data-planning-section="source">
-        <PlanningSection
-            title={t("productionCanvas.writing.sourceScript")}
-            hint={t("productionCanvas.writing.sourceScriptHint", { count: value.length })}
-        >
-            <Input.TextArea
-                aria-label={t("productionCanvas.writing.sourceScript")}
-                className="font-mono text-xs leading-relaxed"
-                autoSize={{ minRows: 16, maxRows: 40 }}
-                value={value}
-                placeholder={t("productionCanvas.writing.sourceScriptPlaceholder")}
-                onChange={(event) => onChange(event.target.value)}
-            />
-        </PlanningSection>
-        <p className="pl-1 text-[11px] text-muted-foreground">{t("productionCanvas.writing.saveHint")}</p>
-    </div>;
-}
-
+/** 大纲只补故事线以外的内容，故事线本身仍使用 folder.outline。 */
 export function OutlineTab({ outline, detail, characters, episodes, onOutline, onDetail }: {
     outline: string;
     detail: DramaOutlineDetail;

@@ -1,0 +1,149 @@
+import type { JobRow, PipelineRow } from "../pipeline-store.js";
+import { STAGE_REQUIRES } from "./stages.js";
+
+/** approve 哨兵：样片（第1集）已批准，放行 sample 模式其余集（对齐影策 production.SampleApproved）。 */
+export const SAMPLE_APPROVED_TARGET = "sample";
+
+/**
+ * sample 模式跨集闸门（对齐影策 drama_orchestrator.go:631 `sampleBlocked`）：
+ * reviewMode=sample 且样片（第1集）尚未批准时，阻断所有非第1集；第1集自身放行。
+ * auto / every 不走这条跨集闸门。
+ */
+export function sampleBlocked(reviewMode: string, episodeNumber: number, sampleApproved: boolean): boolean {
+    return reviewMode === "sample" && !sampleApproved && episodeNumber !== 1;
+}
+
+/** media 模式非 auto 且未放行目标（assets/all/某集）时挡住对应作业。 */
+export function mediaHeld(mediaMode: string, released: Set<string>, target: string): boolean {
+    if (mediaMode === "auto") return false;
+    return !released.has("all") && !released.has(target);
+}
+
+/**
+ * 某集的 video 作业是否需要人工 approve 才放行。对齐影策两条闸门：
+ * - sample（跨集闸门，对齐影策 needsReview/sampleBlocked）：第1集=样片本身自动出片，
+ *   无需本集 approve；非第1集在样片批准前一律阻断，批准后放行；
+ * - every（逐集闸门）：每集都要 approve；
+ * - auto：全放行。
+ * sampleMode 是逐剧目运行期开关（等价于启用样片模式），与 reviewMode=sample 取并集。
+ * "all" 是全集放行哨兵。
+ */
+export function needsReview(
+    reviewMode: string,
+    episodeNumber: number,
+    approved: Set<string>,
+    episodeId: string,
+    sampleMode = false,
+    sampleApproved = false,
+): boolean {
+    if (approved.has("all")) return false;
+    if (sampleMode || reviewMode === "sample") {
+        // 影策 sample：第1集是样片，自动出片；用户确认样片只放行其余集。
+        if (episodeNumber === 1) return false;
+        return sampleBlocked("sample", episodeNumber, sampleApproved);
+    }
+    if (reviewMode === "auto") return false;
+    if (reviewMode === "every") return !approved.has(episodeId);
+    return false;
+}
+
+type JobData = Record<string, unknown>;
+type Progress = {
+    stages: Set<string>;
+    prompts: Set<number>;
+    videos: Set<number>;
+    pendingVideos: number;
+    pendingImages: JobRow[];
+    lateAssets: string[];
+};
+
+export type GateState = {
+    approvals: Set<string>;
+    released: Set<string>;
+    sampleMode: boolean;
+    sampleApproved: boolean;
+};
+
+export function episodeOf(job: JobRow, payload: JobData) {
+    return String(payload.episodeId || job.episode_id || "");
+}
+
+/** A legacy approval may reference episode 1 by id, even when archived in the UI. */
+export function sampleApprovedFor(approvals: Set<string>, jobs: JobRow[], payload: (job: JobRow) => JobData) {
+    return approvals.has(SAMPLE_APPROVED_TARGET)
+        || jobs.some(job => job.episode_id && approvals.has(job.episode_id) && Number(payload(job).episodeNumber) === 1);
+}
+
+/** One short-lived snapshot per scheduling pass or status read. No cross-tick cache. */
+export class QueueIndex {
+    private readonly payloads = new Map<string, JobData>();
+    private readonly episodes = new Map<string, Progress>();
+
+    constructor(readonly jobs: JobRow[], readPayload: (job: JobRow) => JobData) {
+        for (const job of jobs) {
+            const payload = readPayload(job);
+            this.payloads.set(job.id, payload);
+            // Drama-level bible/plan jobs use the same empty bucket for a SQL NULL.
+            const id = String(job.episode_id || "");
+            const state: Progress = this.episodes.get(id) ?? {
+                stages: new Set<string>(), prompts: new Set<number>(), videos: new Set<number>(),
+                pendingVideos: 0, pendingImages: [], lateAssets: [],
+            };
+            this.episodes.set(id, state);
+            if (job.status === "succeeded") {
+                state.stages.add(job.stage);
+                const segment = Number(payload.segmentIndex ?? -1);
+                if (job.stage === "segment_prompt" && id && Number.isFinite(segment)) state.prompts.add(segment);
+                if (job.stage === "segment_video") state.videos.add(segment);
+            } else if (job.stage === "segment_video" && job.status !== "canceled") {
+                state.pendingVideos++;
+            }
+            if (job.kind === "cast_image" && (job.status === "running" || job.status === "queued")) state.pendingImages.push(job);
+            if (job.status === "running" && Array.isArray(payload.lateAssetsPending)) {
+                state.lateAssets.push(...payload.lateAssetsPending.map(String));
+            }
+        }
+    }
+
+    payload(job: JobRow) {
+        return this.payloads.get(job.id) ?? {};
+    }
+
+    progress(id: string) {
+        return this.episodes.get(id);
+    }
+
+    gates(approvals: Set<string>, released: Set<string>, sampleMode: boolean,
+        sampleApproved = sampleApprovedFor(approvals, this.jobs, job => this.payload(job))): GateState {
+        return { approvals, released, sampleMode, sampleApproved };
+    }
+
+    missingStage(job: JobRow) {
+        const state = this.progress(episodeOf(job, this.payload(job)));
+        return (STAGE_REQUIRES[job.stage] || []).find(name => !state?.stages.has(name));
+    }
+
+    /** Dispatch and the queued-row explanation must agree, including per-segment dependencies. */
+    dependency(job: JobRow): string | undefined {
+        const missing = this.missingStage(job);
+        if (missing) return `等待上游：${missing}`;
+        const payload = this.payload(job);
+        const state = this.progress(episodeOf(job, payload));
+        if (job.stage === "segment_video") {
+            const index = Number(payload.segmentIndex ?? -1);
+            if (!state?.prompts.has(index)) return "等待本段视频提示词完成";
+            if (index > 0 && !state.videos.has(index - 1)) return `等待上一段（第 ${index} 段）视频完成（尾帧/续接需要它）`;
+        }
+        if (job.stage === "render" && state?.pendingVideos) return `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`;
+    }
+
+    permission(job: JobRow, pipeline: PipelineRow, gates: GateState): string | undefined {
+        const payload = this.payload(job);
+        if ((job.stage === "video" || job.stage === "segment_video") && needsReview(pipeline.review_mode,
+            Number(payload.episodeNumber || 0), gates.approvals, episodeOf(job, payload), gates.sampleMode, gates.sampleApproved)) {
+            return "等待审阅";
+        }
+        const target = job.stage === "assets" ? "assets" : job.stage === "render" ? "all" : undefined;
+        if (target && mediaHeld(pipeline.media_mode, gates.released, target)) return "等待媒体放行";
+    }
+}

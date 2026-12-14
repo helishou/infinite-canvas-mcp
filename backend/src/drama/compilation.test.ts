@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { waitForCompilation } from "../../tests/compilation.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -22,13 +23,8 @@ test("a separate compiler-origin no-output error is not hidden by a located sour
     jobs.enqueue("episode", "episode", "mixed-two", 1); await done(jobs, "mixed-two");
     assert.equal(calls, 2);
 });
-async function done(compilations: ProductionCompilationService, operationId: string) {
-    for (let attempt = 0; attempt < 300; attempt++) {
-        await new Promise<void>(resolve => setTimeout(resolve, 1));
-        const status = compilations.getCompilation("episode", "episode", operationId);
-        if (!["queued", "running"].includes(status.status)) return status;
-    }
-    throw new Error(`Compilation did not finish: ${operationId}`);
+function done(compilations: ProductionCompilationService, operationId: string) {
+    return waitForCompilation(compilations, "episode", "episode", operationId);
 }
 
 test("located hard blockers reuse across IDs and restart without recompiling or editing production", async t => {
@@ -443,7 +439,7 @@ test("scoped asset-only compilation applies with ledger v2 before video continui
     assert.equal((await jobs.apply("episode", "episode", job.preparedId!)).replayed, true);
 });
 
-test("three scoped compiler jobs overlap and merge disjoint results without overwriting revisions", async t => {
+test("three scoped compiler jobs overlap and merge disjoint results without overwriting revisions", { timeout: 30_000 }, async t => {
     const { root, service, director } = fixture(t);
     director.source = { ...director.source, script_scenes: ["A", "B", "C"].map(id => ({ id, scene_id: id, text: "confirmed" })),
         shots: ["A", "B", "C"].map(id => ({ id: `S${id}`, source_scene_id: id, scene_id: id, timeline_id: id, story_order: 0, visual: id, duration_frames: 120, subject_usages: [] })),
@@ -453,10 +449,18 @@ test("three scoped compiler jobs overlap and merge disjoint results without over
     director.shotInputs = Object.fromEntries(["A", "B", "C"].map(id => [`S${id}`, { assetIds: [], keyframePolicy: "new", keyframeAssetId: `K${id}` }]));
     director.sourceHash = directorHash(director.source);
     service.edit("episode", { operationId: "scenes", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
-    const releases: Array<() => void> = []; let concurrent = 0, peak = 0;
+    // Hold the first two compiler calls until the third enters, regardless of worker startup time.
+    let release!: () => void;
+    const allEntered = new Promise<void>(resolve => { release = resolve; });
+    t.after(release);
+    let calls = 0, concurrent = 0, peak = 0;
     const compiler = async (input: DirectorProduction) => {
-        concurrent++; peak = Math.max(peak, concurrent);
-        await new Promise<void>(resolve => releases.push(resolve)); concurrent--;
+        calls++;
+        concurrent++;
+        peak = Math.max(peak, concurrent);
+        if (concurrent === 3) release();
+        await allEntered;
+        concurrent--;
         const targetId = String((input.source.asset_plan as any[])[0]?.id || `K${(input.source.shots as any[])[0]?.source_scene_id}`), prompt = `compiled ${targetId}`;
         const scope = (input.source as any)._canvas_compilation_scope.scope;
         const current = service.get("episode").draft.director!;
@@ -465,9 +469,9 @@ test("three scoped compiler jobs overlap and merge disjoint results without over
     };
     const jobs = new ProductionCompilationService(service, root, compiler as any);
     for (const sceneId of ["A", "B", "C"]) jobs.enqueue("episode", "episode", `compile-${sceneId}`, 2, undefined, { targetIds: [`K${sceneId}`] });
-    for (let attempt = 0; attempt < 30 && releases.length < 3; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
-    assert.equal(releases.length, 3); assert.equal(peak, 3); releases.forEach(release => release());
     for (const sceneId of ["A", "B", "C"]) await done(jobs, `compile-${sceneId}`);
+    assert.equal(calls, 3);
+    assert.equal(peak, 3);
     for (const sceneId of ["A", "B", "C"]) {
         const job = jobs.getCompilation("episode", "episode", `compile-${sceneId}`);
         assert.equal(job.status, "succeeded", JSON.stringify(job)); await jobs.apply("episode", "episode", job.preparedId!);
@@ -482,10 +486,8 @@ test("three scoped compiler jobs overlap and merge disjoint results without over
     const next = structuredClone(current.draft.director!);
     next.engine = { commit: "b".repeat(40), patchVersion: "next", runtimeId: "next", version: "next" };
     jobs.enqueue("episode", "episode", "compile-A-new-engine", current.revision, next, { targetIds: ["KA"] });
-    for (let attempt = 0; attempt < 30 && releases.length < 4; attempt++) await new Promise(resolve => setTimeout(resolve, 10));
-    assert.equal(releases.length, 4, "same-source artifacts from an older compiler must not skip the requested new compilation");
-    releases[3](); await done(jobs, "compile-A-new-engine");
-    const newer = jobs.getCompilation("episode", "episode", "compile-A-new-engine");
+    const newer = await done(jobs, "compile-A-new-engine");
+    assert.equal(calls, 4, "same-source artifacts from an older compiler must not skip the requested new compilation");
     assert.equal(newer.status, "blocked", "a candidate compiled with an engine not present in the current target manifest must not be applied");
     const mixed = service.get("episode");
     assert.equal(mixed.draft.director!.engine.runtimeId, "fixture");
@@ -544,6 +546,11 @@ test("tampered compiler packet is rejected without a revision change", async t =
 test("continuity issues remain target-level warnings while H3 prompts apply and publish", async t => {
     const { root, service, director, db } = fixture(t);
     director.source = { ...director.source, ledger: { contract_version: 2 }, script_scenes: [{ id: "SCENE", scene_id: "ROOM", scene_name: "Room", text: "", beat_ids: [] }], shots: [{ id: "SH1", scene_id: "ROOM", timeline_id: "main", story_order: 0, duration_frames: 120 }, { id: "SH2", scene_id: "ROOM", timeline_id: "main", story_order: 1, duration_frames: 120 }], segments: [{ id: "SEG01", shot_ids: ["SH1"], mode: "T2VA" }, { id: "SEG02", shot_ids: ["SH2"], mode: "T2VA" }] };
+    // The persisted report must cover this exact H3 mode projection.
+    for (const segment of director.source.segments as Record<string, unknown>[]) {
+        segment.mode_lock = segment.mode;
+        segment.mode_selection_reason = "Synchronized from the authoritative H3 Clip taskMode.";
+    }
     director.sourceHash = directorHash(director.source);
     service.edit("episode", { operationId: "ledger-v2", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
     const savedSourceHash = service.get("episode").draft.director!.sourceHash;
@@ -649,64 +656,36 @@ test("missing identity media leaves a draft prompt unapplied and generation unav
     assert.equal(stored.artifacts.find(item => item.targetId === "C1")?.status, undefined);
 });
 
-test("a compile without a valid receipt auto-runs the formal continuity check, then reuses that receipt", async t => {
+for (const stale of [false, true]) test(`a ${stale ? "stale" : "missing"} continuity report does not fabricate warnings or launch an audit`, async t => {
     const { root, db, service, director } = fixture(t);
     director.source = { ...director.source, script_scenes: [{ id: "SCENE", scene_id: "ROOM", scene_name: "Room", text: "", beat_ids: [] }],
         shots: [{ id: "SH1", scene_id: "ROOM", timeline_id: "main", story_order: 0, duration_frames: 120 }],
-        segments: [{ id: "SEG01", shot_ids: ["SH1"], mode: "T2VA" }] };
+        segments: [{ id: "SEG01", shot_ids: ["SH1"], mode: "T2VA", mode_lock: "T2VA", mode_selection_reason: "Synchronized from the authoritative H3 Clip taskMode." }] };
     director.sourceHash = directorHash(director.source);
-    service.edit("episode", { operationId: "ledger-v2-autocheck", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
+    service.edit("episode", { operationId: "ledger-v2-silent", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
+    if (stale) {
+        const owner = { kind: "episode", id: "episode" };
+        new ProductionContinuityReports(db).persist(owner, "old", "old-check", {
+            owner, snapshot: "draft", sourceHash: "0".repeat(64), runtimeId: director.engine.runtimeId,
+            verdict: "blocked", selectedTargets: ["SEG01"], checkedAt: "2026-10-06T00:00:00.000Z",
+            diagnostics: [{ code: "CONTINUITY_COVERAGE_MISSING", severity: "error", message: "Old warning", affectedTargets: ["SEG01"] }],
+        });
+    }
+    const reports = () => db.db.prepare("SELECT operation_id,report_gzip FROM production_continuity_reports").all();
+    const before = reports();
     const prompt = "compiled H3 prompt";
-    const compiler = (input: DirectorProduction) => ({
-        director: { ...structuredClone(input), artifacts: [{ id: "h3-SEG01", kind: "h3" as const, targetId: "SEG01", prompt, sha256: promptHash(prompt), sourceHash: input.sourceHash,
+    const jobs = new ProductionCompilationService(service, root, input => ({
+        director: { ...input, artifacts: [{ id: "h3-SEG01", kind: "h3" as const, targetId: "SEG01", prompt, sha256: promptHash(prompt), sourceHash: input.sourceHash,
             status: "ready" as const, references: [], receipt: { sourceHash: input.sourceHash, promptHash: promptHash(prompt), engineRuntimeId: input.engine.runtimeId, validator: "fixture" } }] },
-        exitCode: 0, diagnostics: [], audit: { status: "PASS" }, sourceAdjustments: [], acceptance: {},
-    });
-    const compilations = new ProductionCompilationService(service, path.join(root, "packets"), compiler);
-    const revision = () => service.get("episode").revision;
-    compilations.enqueue("episode", "episode", "autocheck-1", revision());
-    const first = await done(compilations, "autocheck-1");
-    assert.equal(first.status, "succeeded");
-    assert.equal(first.continuityReceipt?.autoChecked, true, "missing receipt must trigger the formal check automatically");
-    const diagnostics: any[] = compilations.getCompilation("episode", "episode", "autocheck-1", "diagnostics", 0, 50).items;
-    assert.ok(!diagnostics.some(item => item.code === "CONTINUITY_REPORT_REQUIRED"), "the fresh receipt replaces the missing-receipt warning");
-    const readReports = () => (db.db.prepare("SELECT report_gzip FROM production_continuity_reports WHERE owner_kind='episode' AND owner_id='episode'").all() as Array<{ report_gzip: Uint8Array }>)
-        .map(row => JSON.parse(gunzipSync(Buffer.from(row.report_gzip)).toString("utf8")));
-    assert.equal(readReports().length, 1);
-    const report = readReports()[0];
-    assert.ok(String(report.operationId).startsWith("compile-auto:"));
-    assert.equal(report.sourceHash, first.sourceHash);
-    assert.deepEqual(report.selectedTargets, ["SEG01"]);
-    await compilations.apply("episode", "episode", first.preparedId!);
-    assert.equal(service.get("episode").draft.director!.sourceHash, first.sourceHash);
-    compilations.enqueue("episode", "episode", "autocheck-2", revision());
-    const second = await done(compilations, "autocheck-2");
-    assert.equal(second.status, "succeeded");
-    assert.notEqual(second.continuityReceipt?.autoChecked, true, "a valid receipt is reused without rerunning the check");
-    assert.equal(readReports().length, 1, "reusing the receipt must not spawn another audit");
-});
-
-test("a failed auto continuity check falls back to the warning-only gate instead of blocking compilation", async t => {
-    const { root, service, director } = fixture(t);
-    director.source = { ...director.source, script_scenes: [{ id: "SCENE", scene_id: "ROOM", scene_name: "Room", text: "", beat_ids: [] }],
-        shots: [{ id: "SH1", scene_id: "ROOM", timeline_id: "main", story_order: 0, duration_frames: 120 }],
-        segments: [{ id: "SEG01", shot_ids: ["SH1"], mode: "T2VA" }] };
-    director.sourceHash = directorHash(director.source);
-    service.edit("episode", { operationId: "ledger-v2-fallback", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
-    (service as any).autoRecordContinuityForDirector = () => { throw new Error("validator offline"); };
-    const prompt = "compiled H3 prompt";
-    const compiler = (input: DirectorProduction) => ({
-        director: { ...structuredClone(input), artifacts: [{ id: "h3-SEG01", kind: "h3" as const, targetId: "SEG01", prompt, sha256: promptHash(prompt), sourceHash: input.sourceHash,
-            status: "ready" as const, references: [], receipt: { sourceHash: input.sourceHash, promptHash: promptHash(prompt), engineRuntimeId: input.engine.runtimeId, validator: "fixture" } }] },
-        exitCode: 0, diagnostics: [], audit: { status: "PASS" }, sourceAdjustments: [], acceptance: {},
-    });
-    const compilations = new ProductionCompilationService(service, path.join(root, "fallback-packets"), compiler);
-    const started = compilations.enqueue("episode", "episode", "autocheck-fallback", service.get("episode").revision);
-    const job = await done(compilations, started.operationId);
-    assert.equal(job.status, "succeeded", "an audit failure degrades to the old behavior, never blocks the compile");
-    assert.equal(job.continuityReceipt?.autoChecked, undefined);
-    const diagnostics: any[] = compilations.getCompilation("episode", "episode", started.operationId, "diagnostics", 0, 50).items;
-    assert.ok(diagnostics.some(item => item.code === "CONTINUITY_REPORT_REQUIRED" && item.severity === "warning"));
+        exitCode: 0, diagnostics: [], audit: {}, sourceAdjustments: [], acceptance: {},
+    }));
+    jobs.enqueue("episode", "episode", "silent", service.get("episode").revision);
+    const job = await done(jobs, "silent");
+    assert.equal(job.status, "succeeded");
+    assert.equal(job.diagnosticCount, 0);
+    await jobs.apply("episode", "episode", job.preparedId!);
+    assert.equal(service.get("episode").draft.director!.artifacts[0].status, "ready");
+    assert.deepEqual(reports(), before, "compilation must leave retained historical reports intact");
 });
 
 test("绑定诊断能发现共享资产副本、同主体重复绑定和片段重复参考", t => {
@@ -738,4 +717,72 @@ test("绑定诊断能发现共享资产副本、同主体重复绑定和片段�
         [sharedNode, { id: "config-gen", type: "config", title: "生成共享资产", metadata: { productionAssetId: "AST-CHAR-MULI", storageKey: "image:muli" } }]), []);
     // 干净数据不报
     assert.deepEqual(service.bindingIntegrityIssues({ source: { asset_plan: [], subject_registry: [] }, assets: {} } as any, [sharedNode]), []);
+});
+
+test("partial compile and SQLite restart agree on exact target blockers and generation-only diagnostics", async t => {
+    const { root, service, director, db } = fixture(t);
+    director.source.asset_plan = ["A", "B"].map(id => ({ id, kind: "prop", depends_on: [] }));
+    director.source.asset_cards = ["A", "B"].map(id => ({ id, prompt: `authored ${id}` }));
+    director.sourceHash = directorHash(director.source);
+    service.edit("episode", { operationId: "seed-pair", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
+    const jobs = new ProductionCompilationService(service, root, input => ({
+        director: { ...input, artifacts: ["A", "B"].map(targetId => ({
+            id: `image-${targetId}`, kind: "image" as const, targetId, prompt: targetId, sha256: promptHash(targetId), sourceHash: input.sourceHash,
+            status: "ready" as const, references: [], receipt: { sourceHash: input.sourceHash, promptHash: promptHash(targetId), engineRuntimeId: input.engine.runtimeId, validator: "fixture" },
+        })) },
+        exitCode: 1, audit: {}, sourceAdjustments: [], acceptance: {},
+        diagnostics: [
+            { code: "INVALID_SCHEMA", path: "A", targetId: "A", severity: "warning", message: "correct A", blockingActions: ["compile"] },
+            { code: "NO_MEDIA", path: "B", targetId: "B", severity: "error", message: "missing B", blockingActions: ["generate"] },
+        ],
+    }));
+    jobs.enqueue("episode", "episode", "partial", 2, undefined, { targetIds: ["A", "B"] });
+    const first = await done(jobs, "partial");
+    assert.equal(first.status, "succeeded");
+    const targets = jobs.getCompilation("episode", "episode", "partial", "targets", 0, 10);
+    assert.deepEqual(targets.items.map((item: any) => [item.targetId, item.status]), [["A", "draft"], ["B", "ready"]]);
+    const row = db.db.prepare("SELECT job_gzip FROM production_compilation_jobs WHERE operation_id='partial'").get() as { job_gzip: Uint8Array };
+    const pending = JSON.parse(gunzipSync(row.job_gzip).toString("utf8"));
+    pending.status = "running";
+    delete pending.result;
+    pending.diagnostics = [];
+    db.db.prepare("UPDATE production_compilation_jobs SET status='running',job_gzip=? WHERE operation_id='partial'").run(gzipSync(JSON.stringify(pending)));
+    const restored = new ProductionCompilationService(service, root, () => { throw new Error("must not run"); });
+    restored.recover("episode");
+    assert.deepEqual(restored.getCompilation("episode", "episode", "partial"), first);
+    assert.deepEqual(restored.getCompilation("episode", "episode", "partial", "targets", 0, 10), targets);
+    await restored.apply("episode", "episode", first.preparedId!);
+    const saved = service.get("episode").draft.director!.artifacts;
+    assert.ok(saved.some(item => item.targetId === "B" && item.status === "ready"));
+    assert.ok(!saved.some(item => item.targetId === "A" && item.status === "ready"));
+    assert.equal(db.listTasks().length, 0);
+});
+
+test("a scene-only draft cannot borrow a sibling's output or be applied by prepared ID", async t => {
+    const { root, service, director, db } = fixture(t);
+    director.source = { ...director.source,
+        script_scenes: ["A", "B"].map(id => ({ id, scene_id: id, text: "confirmed" })),
+        shots: ["A", "B"].map(id => ({ id: `S${id}`, source_scene_id: id, scene_id: id, timeline_id: id, story_order: 0, duration_frames: 120 })),
+        segments: ["A", "B"].map(id => ({ id: `CLIP${id}`, shot_ids: [`S${id}`], mode: "T2VA" })) };
+    director.sourceHash = directorHash(director.source);
+    service.edit("episode", { operationId: "seed-scenes", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
+    const jobs = new ProductionCompilationService(service, root, input => ({
+        director: { ...input, artifacts: ["CLIPA", "CLIPB"].map(targetId => ({
+            id: targetId, kind: "h3" as const, targetId, prompt: targetId, sha256: promptHash(targetId), sourceHash: input.sourceHash,
+            status: "ready" as const, references: [], receipt: { sourceHash: input.sourceHash, promptHash: promptHash(targetId), engineRuntimeId: input.engine.runtimeId, validator: "fixture" },
+        })) },
+        exitCode: 0, audit: {}, sourceAdjustments: [], acceptance: {},
+        diagnostics: [{ code: "REJECTED", path: "CLIPA", targetId: "CLIPA", severity: "error", message: "correct Clip A" }],
+    }));
+    const before = service.get("episode");
+    jobs.enqueue("episode", "episode", "scene-A", before.revision, undefined, { sceneId: "A" }, true);
+    const receipt = await done(jobs, "scene-A");
+    assert.equal(receipt.status, "blocked");
+    assert.equal(receipt.preparedId, undefined);
+    assert.equal(receipt.applyStatus, undefined);
+    const page = jobs.getCompilation("episode", "episode", "scene-A", "diagnostics", 0, 10);
+    assert.ok(page.items.some((item: any) => item.code === "SCOPED_COMPILATION_HAS_NO_READY_OUTPUT" && item.message.includes("correct Clip A")));
+    const row = db.db.prepare("SELECT prepared_id FROM production_compilation_jobs WHERE operation_id='scene-A'").get() as { prepared_id: string };
+    await assert.rejects(jobs.apply("episode", "episode", row.prepared_id), /没有可用产物/);
+    assert.deepEqual(service.get("episode"), before);
 });

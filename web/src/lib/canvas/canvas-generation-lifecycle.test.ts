@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { abortCanvasGenerationRequestsByRunningId, finishCanvasGenerationRequest, startCanvasGenerationRequest } from "./canvas-generation-lifecycle";
+import type { CanvasNodeData } from "@/types/canvas";
+import { reconcileTerminalGeneration, abortCanvasGenerationRequestsByRunningId, finishCanvasGenerationRequest, startCanvasGenerationRequest } from "./canvas-generation-lifecycle";
 import type { ActiveCanvasGenerationRequest } from "./canvas-generation-lifecycle";
 
 function registry() {
@@ -57,4 +58,24 @@ test("starting without explicit IDs or controller uses origin as the running ide
     const controller = startCanvasGenerationRequest(requests, "target", "origin");
     assert.equal(requests.get("target")?.runningNodeId, "origin");
     assert.ok(controller instanceof AbortController);
+});
+
+test("a late cancel reply cannot replace a newer task or overwrite an already settled image", () => {
+    const image = { id: "done", status: "success" as const, content: "old-url", mimeType: "image/png", bytes: 4, naturalWidth: 200, naturalHeight: 180 };
+    const node: CanvasNodeData = {
+        id: "n", type: "image", title: "n", width: 100, height: 100, position: { x: 0, y: 0 },
+        metadata: { runtimeTaskId: "t", status: "loading", images: [image, { ...image, id: "pending", status: "queued" }] },
+    };
+    const media = { url: "new-url", storageKey: "new-key", mimeType: "image/png", bytes: 5, width: 300, height: null, durationMs: null };
+    const task = { id: "t", status: "succeeded" as const, progress: 1, result: { media: [media] } };
+    assert.equal(reconcileTerminalGeneration(node, { ...task, id: "old" }, ""), node);
+    assert.equal(reconcileTerminalGeneration(node, { ...task, status: "running" }, ""), node);
+    const done = reconcileTerminalGeneration(node, task, "");
+    assert.equal(done.metadata?.images?.[0], image);
+    assert.equal(done.metadata?.images?.[1].storageKey, "new-key");
+    assert.equal(done.metadata?.images?.[1].naturalHeight, 180);
+    assert.equal(done.metadata?.runtimeTaskId, undefined);
+    assert.equal(node.metadata?.runtimeTaskId, "t");
+    assert.equal(reconcileTerminalGeneration(node, { ...task, status: "cancelled" }, "").metadata?.status, "idle");
+    assert.equal(reconcileTerminalGeneration(node, { ...task, status: "failed" }, "failed").metadata?.errorDetails, "failed");
 });

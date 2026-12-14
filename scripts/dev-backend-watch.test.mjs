@@ -25,7 +25,7 @@ process.on('message', message => {
  process.send({ type:'dev:reload-status', accepted }, undefined, undefined, () => { if(accepted) process.exit(0); });
 });
 
-process.send({ type:'dev:ready', pid:process.pid, listenHost:'0.0.0.0' });
+process.send({ type:'dev:ready', pid:process.pid, listenHost:'0.0.0.0', listenPort:Number(process.env.INFINITE_CANVAS_BACKEND_LISTEN_PORT) });
 `;
     const entry = path.join(source, 'index.ts'); await fs.writeFile(entry, program);
     const messages = [];
@@ -67,7 +67,7 @@ test('stable mode loads a built entry and ignores source and build edits', { tim
     const program = `const fs = require('node:fs');
 fs.appendFileSync(${JSON.stringify(pidFile)}, process.pid+'\\n');
 process.on('message', () => {});
-process.send({type:'dev:ready',pid:process.pid,listenHost:'127.0.0.1'});
+process.send({type:'dev:ready',pid:process.pid,listenHost:'127.0.0.1',listenPort:Number(process.env.INFINITE_CANVAS_BACKEND_LISTEN_PORT)});
 `;
     await fs.writeFile(entry, program);
     const messages = [];
@@ -110,7 +110,7 @@ process.on('message', message=>{
  });
 });
 setTimeout(()=>server.listen(Number(process.env.INFINITE_CANVAS_BACKEND_LISTEN_PORT),'127.0.0.1',()=>{
- process.send({type:'dev:ready',pid:process.pid,listenHost:'127.0.0.1'});
+ process.send({type:'dev:ready',pid:process.pid,listenHost:'127.0.0.1',listenPort:server.address().port});
 }),100);
 `;
     await fs.writeFile(entry, program);

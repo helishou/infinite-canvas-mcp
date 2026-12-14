@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { waitForCompilation } from "../../tests/compilation.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -42,13 +43,8 @@ const readyArtifact = (input: DirectorProduction, prompt: string, targetId = "ST
     receipt: { sourceHash: input.sourceHash, promptHash: promptHash(prompt), engineRuntimeId: input.engine.runtimeId, validator: "fixture" },
 });
 
-async function settled(jobs: ProductionCompilationService, operationId: string) {
-    for (let attempt = 0; attempt < 400; attempt++) {
-        await new Promise<void>(resolve => setTimeout(resolve, 1));
-        const status = jobs.getCompilation("episode", "episode", operationId) as any;
-        if (!["queued", "running"].includes(status.status)) return status;
-    }
-    throw new Error(`compilation did not settle: ${operationId}`);
+function settled(jobs: ProductionCompilationService, operationId: string) {
+    return waitForCompilation(jobs, "episode", "episode", operationId);
 }
 
 test("apply 默认关闭：回执不出现 applyStatus，行为与改动前一致", async t => {

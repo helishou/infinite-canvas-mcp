@@ -1,3 +1,4 @@
+import { H3RunPlanner } from "./h3-run-planner.js";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
@@ -279,7 +280,7 @@ test("显式 segmentId 找不到：仍按原逻辑报错，不当成全完成空
 test("blockedPlans 非空：即使目标全完成也不算成功空跑", (t) => {
     const f = skipFixture(t, [completedClip("s1")]);
     const input = { projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: true } as any;
-    assert.throws(() => (f.runner as any).buildRunPlan(input, [{ nodeId: "n", segmentId: "s1", clipNumber: 1, reason: "参考素材不完整" }]), /没有可运行的 H3 Clip/);
+    assert.throws(() => new H3RunPlanner(f.stores).buildRunPlan(input, [{ nodeId: "n", segmentId: "s1", clipNumber: 1, reason: "参考素材不完整" }]), /没有可运行的 H3 Clip/);
 });
 
 test("skipCompleted：有结果、未标过期但输入指纹已变（手工改提示词漏标）仍进计划", async (t) => {
@@ -482,4 +483,31 @@ test("waitForTerminal 子任务无进展超时：抛错后父任务 failed 收�
     assert.match(String(finished.error || ""), /不重复提交生成/);
     assert.equal(submitted.length, 1, "看门狗触发后不得重复提交第二次生成");
     assert.ok(String(f.segment("s1").errorDetails || "").length > 0);
+});
+
+test("frozen preview and start use a private draft; seed normalization never edits the caller or live Clip", async t => {
+    const f = skipFixture(t, [{ id: "a", mode: "t2v", prompt: "Live prompt" }]);
+    const draft = f.stores.projects.get("p")!;
+    const segment = (draft.nodes as Array<{ metadata: { segments: Record<string, unknown>[] } }>)[0].metadata.segments[0];
+    Object.assign(segment, { prompt: "Frozen prompt", noiseSeedMode: "fixed", seed: 23 });
+    const before = structuredClone(draft);
+    const defaults = { selectedVideoModel: "fixture::frozen", selectedVideoModelEnabled: true };
+    const input = { projectId: "p", nodeId: "n", segmentId: "a" };
+    const preview = f.runner.previewFrozen(input, draft, defaults);
+    assert.equal(preview.ready, true);
+    assert.equal(preview.clips[0].effectiveRuntime.selectedVideoModel, "fixture::frozen");
+    assert.notEqual(preview.planHash, f.runner.preview(input).planHash);
+    assert.throws(() => f.runner.startFrozen({ ...input, expectedPlanHash: "stale" }, "reject", draft, defaults), /已变化/);
+    assert.equal(f.stores.tasks.list().length, 0);
+    const task = f.runner.startFrozen({ ...input, expectedPlanHash: preview.planHash }, "frozen", draft, defaults);
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "succeeded", finished.error || "no video returned");
+    assert.deepEqual(draft, before);
+    const frozen = (finished.input.runPlan as { project: { nodes: typeof before.nodes } }).project;
+    const saved = (frozen.nodes as Array<{ metadata: { segments: Record<string, unknown>[] } }>)[0].metadata.segments[0];
+    assert.equal(saved.prompt, "Frozen prompt");
+    assert.equal(saved.noiseSeed, 23);
+    assert.equal(f.segment("a").prompt, "Live prompt");
+    assert.notEqual(f.segment("a").noiseSeed, 23);
+    assert.deepEqual(f.submitted, ["a"]);
 });

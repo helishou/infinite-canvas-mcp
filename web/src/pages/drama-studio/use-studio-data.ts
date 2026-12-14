@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
+import { findSegmentTarget } from "./studio-segment-targets";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
     fetchBackendDramaEpisodes,
@@ -331,7 +332,6 @@ function deriveStageFromProduction(production: EpisodeProduction | undefined, ha
     const revision = Number(production?.revision || 0);
     const draft = (production?.draft || {}) as Record<string, unknown>;
     const source = (draft.director as Record<string, unknown> | undefined)?.source as Record<string, unknown> | undefined;
-    const scenes = Array.isArray(draft.scenes) ? draft.scenes : Array.isArray(source?.script_scenes) ? source!.script_scenes : [];
     const shots = Array.isArray(draft.shots) ? draft.shots : Array.isArray(source?.shots) ? source!.shots : [];
     const segments = Array.isArray(draft.clipGroups) ? draft.clipGroups : Array.isArray(source?.segments) ? source!.segments : [];
     const shotCount = shots.length;
@@ -355,40 +355,6 @@ function deriveStageFromProduction(production: EpisodeProduction | undefined, ha
 }
 
 type LogStat = { failed: number; succeeded: number; running: number; lastError: string | null };
-
-/**
- * 从生成日志派生集级统计与「当前错误」。
- * 关键：lastError 只取【时间上最新】的一条失败，且若之后有更新的 success/运行日志则视为已恢复，
- * 不显示过时错误（例如 ComfyUI 曾 ECONNREFUSED、后来已成功出片，红条不该一直挂着）。
- * failed 计数仍累计用于徽标，与影策 stats.failed 语义一致。
- */
-function deriveLogStat(logs: BackendGenerationLog[]): LogStat {
-    let failed = 0, succeeded = 0, running = 0;
-    const timeOf = (l: BackendGenerationLog): number => {
-        const t = Date.parse(String(l.finishedAt || l.startedAt || l.updatedAt || l.createdAt || ""));
-        return Number.isFinite(t) ? t : 0;
-    };
-    let newestFailedTime = -1;
-    let newestFailedError: string | null = null;
-    let newestOtherTime = -1;
-    for (const log of logs) {
-        const status = String(log.status || "").toLowerCase();
-        const t = timeOf(log);
-        if (status === "success" || status === "succeeded") {
-            succeeded += 1;
-            if (t > newestOtherTime) newestOtherTime = t;
-        } else if (status === "failed" || status === "error") {
-            failed += 1;
-            if (t > newestFailedTime) { newestFailedTime = t; newestFailedError = String(log.error || "生成失败").slice(0, 160); }
-        } else if (["running", "pending", "queued"].includes(status)) {
-            running += 1;
-            if (t > newestOtherTime) newestOtherTime = t;
-        }
-    }
-    // 只有最新失败严格晚于任何后续成功/运行日志时才当作当前错误。
-    const lastError = newestFailedError && newestFailedTime > newestOtherTime ? newestFailedError : null;
-    return { failed, succeeded, running, lastError };
-}
 
 /** 集级新字段的真值输入：全部来自本模块已有查询，缺源时留 undefined/null，不编造。 */
 type EpisodeTruthInput = {
@@ -488,7 +454,7 @@ function deriveEpisode(
     // 关键修正：只有 lastError（最新失败晚于任何后续成功/运行）才算「需要处理」。
     // 单看 failed>0 会把「历史失败早已成功重出覆盖」的集永久误标需要处理——
     // 例如蟒妻 ep1/ep2/ep4 的失败都是旧 gpt-image-2.6 残留，后来已用 2.1 重出并出成片，
-    // 不该再挂红条（与 deriveLogStat 的「latest failure recovered by later success」语义一致）。
+    // 不应再显示已被后续成功结果取代的历史错误。
     // 视频就绪段数取画布真实产物（video: 前缀），用于状态与阶段进度，避免「publish 标记在、视频没有」冒充已完成。
     const readyCount = deriveVideoReady(truth) ?? 0;
     const hasFinal = Number(deriveEpisodeDurationMs(truth) || 0) > 0;
@@ -590,7 +556,6 @@ function toAsset(raw: unknown): StudioAsset | null {
 }
 
 const emptyLogStat: LogStat = { failed: 0, succeeded: 0, running: 0, lastError: null };
-const emptyProdDerive: ReturnType<typeof deriveStageFromProduction> = { stage: "draft", shotCount: 0, segmentCount: 0, publishedVersion: 0, archived: false, revision: 0 };
 
 /**
  * 成片页总时长真值补齐（只读派生，不改后端、不伪造）：
@@ -1447,34 +1412,12 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 供「段编辑弹窗」手动保存与 writeSegmentPrompt 的 LLM 撰写共用同一条真实写回链路。
      */
     const saveSegmentPrompt = async (episodeId: string, segmentId: string, promptText: string, custom: boolean) => {
-        const ep = rawEpisodes.find((item) => item.id === episodeId);
-        if (!ep?.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
-        const projectRes = await fetchBackendProject(ep.canvasId);
-        const project = (projectRes as any).project || projectRes;
-        const draft = (((await fetchEpisodeProduction(episodeId)).production?.draft || {}) as Record<string, any>);
-        const groups = (Array.isArray(draft.clipGroups) ? draft.clipGroups : []) as any[];
-        const group = groups.find((g) => String(g.id) === segmentId) || null;
-        let nodeId = String(group?.nodeId || "");
-        let canvasSegmentId = String(group?.segmentId || "");
-        if (!nodeId || !canvasSegmentId) {
-            outer: for (const n of (Array.isArray(project?.nodes) ? project.nodes : []) as any[]) {
-                if (!String(n?.type || "").includes("minimax-h3")) continue;
-                for (const cs of ((Array.isArray(n?.metadata?.segments) ? n.metadata.segments : []) as any[])) {
-                    if (String(cs?.productionClipProjection?.targetId || "") === segmentId) {
-                        nodeId = String(n.id);
-                        canvasSegmentId = String(cs.id);
-                        break outer;
-                    }
-                }
-            }
-        }
-        if (!nodeId || !canvasSegmentId) throw new Error("该段尚未同步到画布 H3 节点，请先在画布中打开本集重新编译后再保存提示词");
-        const node = (project.nodes as any[] || []).find((n) => String(n.id) === nodeId);
+        const { canvasId, nodeId, canvasSegmentId, project, draft } = await resolveSegmentCanvasTarget(episodeId, segmentId, "保存提示词");
         // 记录写入时的源稿哈希：之后镜头/台词再改，后端据此把提示词标成「已过期，需要重新撰写」。
         const sourceHashAtWrite = String((draft?.director as any)?.sourceHash || "");
         const patch = buildSegmentPromptPatch(promptText, custom, sourceHashAtWrite);
         try {
-            await applyBackendCanvasOperations(ep.canvasId, [{
+            await applyBackendCanvasOperations(canvasId, [{
                 type: "update_h3_segment", nodeId, segmentId: canvasSegmentId, patch,
             }], Number(project.revision || 0));
         } catch (error) {
@@ -1751,30 +1694,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 而制作台 card.id 是制作稿 segment id（productionClipProjection.targetId）——两者不同，
      * 必须先解析再查日志/写回，否则查到 0 条（本地真实数据已核实）。
      */
-    const resolveSegmentCanvasTarget = async (episodeId: string, segmentId: string) => {
+    const resolveSegmentCanvasTarget = async (episodeId: string, segmentId: string, action: "操作" | "保存提示词" = "操作") => {
         const ep = rawEpisodes.find((item) => item.id === episodeId);
         if (!ep?.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
         const projectRes = await fetchBackendProject(ep.canvasId);
         const project = ((projectRes as any).project || projectRes) as Record<string, any>;
         const draft = (((await fetchEpisodeProduction(episodeId)).production?.draft || {}) as Record<string, any>);
-        const groups = (Array.isArray(draft.clipGroups) ? draft.clipGroups : []) as any[];
-        const group = groups.find((g) => String(g?.id) === segmentId) || null;
-        let nodeId = String(group?.nodeId || "");
-        let canvasSegmentId = String(group?.segmentId || "");
-        if (!nodeId || !canvasSegmentId) {
-            outer: for (const n of (Array.isArray(project?.nodes) ? project.nodes : []) as any[]) {
-                if (!String(n?.type || "").includes("minimax-h3")) continue;
-                for (const cs of ((Array.isArray(n?.metadata?.segments) ? n.metadata.segments : []) as any[])) {
-                    if (String(cs?.productionClipProjection?.targetId || "") === segmentId) {
-                        nodeId = String(n.id);
-                        canvasSegmentId = String(cs.id);
-                        break outer;
-                    }
-                }
-            }
-        }
-        if (!nodeId || !canvasSegmentId) throw new Error("该段尚未同步到画布 H3 节点，请先在画布中打开本集重新编译后再操作");
-        return { canvasId: ep.canvasId, nodeId, canvasSegmentId, project, draft };
+        const target = findSegmentTarget({ clipGroups: draft.clipGroups, nodes: project.nodes }, segmentId, "operation");
+        if (!target?.nodeId || !target.segmentId) throw new Error(`该段尚未同步到画布 H3 节点，请先在画布中打开本集重新编译后再${action}`);
+        return { canvasId: ep.canvasId, nodeId: target.nodeId, canvasSegmentId: target.segmentId, project, draft };
     };
 
     /** 段视频版本列表：真实 generation_logs + 画布当前 resultStorageKey，按 startedAt 倒序。 */

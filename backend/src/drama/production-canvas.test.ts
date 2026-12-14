@@ -2522,3 +2522,59 @@ test("set_director_clip_prompt 授权回写落状态表终态：ready + 画布�
     assert.equal(clip.promptCustom, true, "显式授权的人工回写应带人工标记");
     assert.equal(clip.promptSourceHash, hashAtWrite, "画布段应记录写入时库内状态下的源稿哈希（提交收尾的规范化重算不在写入路径内）");
 });
+
+test("direct prompt batch rolls back the canvas, episode state and receipt together; replay never re-applies a prompt", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director();
+    for (const input of Object.values(d.shotInputs)) {
+        input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId;
+    }
+    save(f.episode, "ep", d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const before = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg1", "segment:seg2"], "prepare-direct-write");
+    const canvas = () => f.db.getCanvasProject(projectId)!;
+    const state = () => f.db.db.prepare("SELECT * FROM episode_segment_prompt_states WHERE episode_id='ep' ORDER BY segment_id").all();
+    const oldCanvas = canvas(), oldState = state();
+    const observed: number[] = [];
+    f.db.onCanvasCommit(commit => observed.push(commit.revision));
+    const first = { type: "set_director_clip_prompt", confirmed: true, shotId: "s1", prompt: "新正文一" };
+    const second = { ...first, shotId: "s2", prompt: "新正文二" };
+    const operationId = "write-two-prompts";
+    await assertThrowsOrRejects(() => f.episode.edit("ep", { operationId, ops: [first, { ...second, shotId: "missing" }] }), /missing/);
+    assert.deepEqual(canvas(), oldCanvas);
+    assert.deepEqual(state(), oldState);
+    assert.deepEqual(observed, []);
+    assert.equal(f.episode.get("ep").revision, before.revision);
+    assert.equal(f.db.db.prepare("SELECT 1 FROM episode_production_operations WHERE operation_id=?").get(operationId), undefined);
+
+    const request = { operationId, expectedRevision: before.revision, ops: [first, second] };
+    const committed = await f.episode.edit("ep", request);
+    const afterCanvas = canvas(), afterState = state(), deltas = [...observed];
+    assert.ok(deltas.length >= 2);
+    assert.deepEqual(afterState.map(row => [row.segment_id, row.prompt_status]), [["seg1", "ready"], ["seg2", "ready"]]);
+    assert.equal((await f.episode.edit("ep", request)).revision, committed.revision);
+    assert.deepEqual(canvas(), afterCanvas);
+    assert.deepEqual(state(), afterState);
+    assert.deepEqual(observed, deltas);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("a canvas-owned prompt never changes an unrelated episode with the same ID", async t => {
+    const f = fixture(t);
+    f.db.createCanvasProject({ id: "ep", title: "Standalone", nodes: [], connections: [], viewport: { x: 0, y: 0, k: 1 } });
+    const d = director();
+    for (const input of Object.values(d.shotInputs)) {
+        input.assetIds = []; input.keyframePolicy = "none"; delete input.keyframeAssetId;
+    }
+    save(f.shared, "ep", d);
+    const runner = new EpisodeProductionRunner(f.shared, f.stores, {} as CanvasGenerationService);
+    await runner.prepareTargets("ep", f.shared.get("ep").revision, ["segment:seg1"], "prepare-standalone-prompt");
+    const written = await f.shared.edit("ep", { operationId: "standalone-prompt", ops: [
+        { type: "set_director_clip_prompt", shotId: "s1", prompt: "画布专用正文", confirmed: true },
+    ] });
+    const group = written.draft.clipGroups.find(g => g.id === "seg1")!;
+    const node = (f.db.getCanvasProject("ep")!.nodes as any[]).find(item => item.id === group.nodeId);
+    assert.equal(node.metadata.segments.find((item: any) => item.id === group.segmentId).prompt, "画布专用正文");
+    assert.equal(f.db.db.prepare("SELECT 1 FROM episode_segment_prompt_states WHERE episode_id='ep'").get(), undefined);
+    assert.equal(f.episode.get("ep").revision, 0);
+});

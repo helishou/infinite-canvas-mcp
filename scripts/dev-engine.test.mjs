@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -15,6 +16,177 @@ function fakeChild() {
     child.kill = () => { child.emit('exit', 0); return true; };
     return child;
 }
+
+// 向真实的 watcher 注入文件事件与时钟，精确控制网络回执和防抖、重试的先后。
+function watchFixture(t, options) {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    let change;
+    t.mock.method(fs, 'watch', (_dir, _options, listener) => {
+        change = () => listener('change', 'engine.ts');
+        return { close() {} };
+    });
+    const actions = [];
+    const controller = startEngineWatch({
+        directories: ['src'],
+        debounceMs: 10,
+        retryMs: 100,
+        build: () => actions.push('build'),
+        spawnChild: () => { actions.push('start'); return fakeChild(); },
+        log: () => {},
+        ...options,
+    });
+    t.after(() => controller.stop());
+    async function tick(ms) {
+        t.mock.timers.tick(ms);
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    return { change, tick, actions, stop: controller.stop };
+}
+
+test('任务查询未返回时继续保存，只合并重建一次', async (t) => {
+    const first = Promise.withResolvers();
+    let checks = 0;
+    const watch = watchFixture(t, { isBusy: () => ++checks === 1 ? first.promise : false });
+    watch.change();
+    await watch.tick(10);
+    watch.change();
+    await watch.tick(10);
+    assert.equal(checks, 1);
+    first.resolve(false);
+    await watch.tick(0);
+    assert.deepEqual(watch.actions, ['start', 'build', 'start']);
+});
+
+test('新保存替代等待空闲的定时器，旧回调不会再重启一次', async (t) => {
+    let busy = true;
+    const watch = watchFixture(t, { isBusy: () => busy });
+    watch.change();
+    await watch.tick(10);
+    busy = false;
+    watch.change();
+    await watch.tick(10);
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start', 'build', 'start']);
+});
+
+test('停止监听后忽略未返回的空闲检查', async (t) => {
+    const check = Promise.withResolvers();
+    const watch = watchFixture(t, { isBusy: () => check.promise });
+    watch.change();
+    await watch.tick(10);
+    watch.stop();
+    check.resolve(false);
+    await watch.tick(0);
+    assert.deepEqual(watch.actions, ['start']);
+});
+
+test('任务表不可读时保留引擎；构建期间接到的任务完成后直接用新产物重启', async (t) => {
+    let response = () => new Response(null, { status: 503 });
+    const observed = [];
+    t.mock.method(globalThis, 'fetch', async (raw) => {
+        const url = new URL(raw);
+        assert.equal(url.pathname, '/api/tasks');
+        assert.equal(url.searchParams.get('limit'), '1');
+        const status = url.searchParams.get('status');
+        observed.push(status);
+        return response(status);
+    });
+    const watch = watchFixture(t);
+    watch.change();
+    await watch.tick(10);
+    response = () => Response.json({ data: null });
+    await watch.tick(100);
+    response = () => Response.json({ data: [{}] });
+    await watch.tick(100);
+    response = () => { throw new Error('offline'); };
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start']);
+
+    let runningChecks = 0;
+    response = status => Response.json({ data: status === 'running' && ++runningChecks > 1 ? [{ status: 'running' }] : [] });
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start', 'build']);
+    // The queued query can independently keep the old process alive.
+    response = status => Response.json({ data: status === 'queued' ? [{ status: 'queued' }] : [] });
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start', 'build']);
+    response = () => Response.json({ data: [] });
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start', 'build', 'start']);
+    assert.deepEqual(new Set(observed), new Set(['running', 'queued']));
+});
+
+test('等待重启时继续保存，只加载最新构建', async (t) => {
+    let busy = false;
+    const watch = watchFixture(t, {
+        isBusy: () => busy,
+        build: () => { watch.actions.push('build'); busy = true; },
+    });
+    watch.change();
+    await watch.tick(10);
+    watch.change();
+    await watch.tick(10);
+    busy = false;
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start', 'build', 'build']);
+    busy = false;
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start', 'build', 'build', 'start']);
+});
+
+test('构建失败后只在下次保存时重试', async (t) => {
+    let attempts = 0;
+    const watch = watchFixture(t, {
+        isBusy: () => false,
+        build: () => { if (++attempts === 1) throw new Error('compile failed'); },
+    });
+    watch.change();
+    await watch.tick(10);
+    await watch.tick(100);
+    assert.deepEqual(watch.actions, ['start']);
+    watch.change();
+    await watch.tick(10);
+    assert.equal(attempts, 2);
+    assert.deepEqual(watch.actions, ['start', 'start']);
+});
+
+test('--build 识别空子模块；已有产物按热更新相同的源码范围判断是否过期', (t) => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-engine-cli-'));
+    t.after(() => fs.rmSync(tmp, { recursive: true, force: true }));
+    const script = path.join(tmp, 'scripts', 'dev-engine.mjs');
+    const engine = path.join(tmp, 'comfyui2api');
+    fs.mkdirSync(path.dirname(script));
+    fs.copyFileSync(new URL('./dev-engine.mjs', import.meta.url), script);
+    fs.mkdirSync(engine);
+    // 只运行 CLI：用本地替身记录 npm 调用，不安装依赖或执行子仓库脚本。
+    const windows = process.platform === 'win32';
+    fs.writeFileSync(path.join(tmp, windows ? 'npm.cmd' : 'npm'),
+        windows ? '@echo npm %*\r\n' : '#!/bin/sh\necho npm "$@"\n', { mode: 0o755 });
+    const run = () => spawnSync(process.execPath, [script, '--build'], {
+        cwd: tmp, encoding: 'utf8', env: { ...process.env, PATH: tmp },
+    });
+    const missing = run();
+    assert.equal(missing.status, 1);
+    assert.match(missing.stdout + missing.stderr, /git submodule update --init/);
+    assert.doesNotMatch(missing.stdout, /npm install/);
+
+    fs.writeFileSync(path.join(engine, 'package.json'), '{}');
+    fs.mkdirSync(path.join(engine, 'node_modules'));
+    const entry = path.join(engine, 'dist', 'cli', 'serve.js');
+    fs.mkdirSync(path.dirname(entry), { recursive: true });
+    fs.writeFileSync(entry, '');
+    fs.utimesSync(entry, 1, 1);
+    const src = path.join(engine, 'web', 'src');
+    fs.mkdirSync(src, { recursive: true });
+    fs.writeFileSync(path.join(src, 'engine.test.ts'), '');
+    const clean = run();
+    assert.equal(clean.status, 0, clean.stderr);
+    assert.doesNotMatch(clean.stdout, /npm run build/);
+    fs.writeFileSync(path.join(src, 'engine.mjs'), '');
+    const stale = run();
+    assert.equal(stale.status, 0, stale.stderr);
+    assert.match(stale.stdout, /npm run build/);
+});
 
 test('源码变化触发重建与重启；在途任务时推迟，空闲后补上', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-engine-watch-'));
