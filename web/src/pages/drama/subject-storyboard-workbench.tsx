@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { Alert, App, Button, Dropdown, Input, Modal, Radio, Select, Tag } from "antd";
@@ -222,6 +223,13 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     useEffect(() => { if (initialShotId) { setSelectedId(initialShotId); setSceneFilter(""); setMobileEditing(true); } }, [initialShotId, ownerKey]);
     const selected = shots.find(shot => String(shot.id) === selectedId) || shots[0];
     const activeId = String(selected?.id || "");
+    const chipRefs = useRef(new Map<string, HTMLElement>());
+    const mobileActions = useRef<HTMLDivElement>(null);
+    const returnToShots = () => {
+        setMobileEditing(false);
+        requestAnimationFrame(() => chipRefs.current.get(activeId)?.focus({ preventScroll: true }));
+    };
+    useMobileBack(mobileEditing && view === "shots", returnToShots, "editor", mobileActions);
     const clip = clips.find(item => (item.shot_ids || []).includes(activeId));
     const clipIndex = clips.findIndex(item => item.id === clip?.id);
     useEffect(() => {
@@ -534,7 +542,6 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     };
     const clipsWithCompileErrors = visibleClipStates.filter(item => item.tone === "blocked").map(item => ({ ...item, messages: clipCompileMessages(item.id) }));
     // 分割块：拖动或右键调整相邻片段之间的分镜归属。芯片按 id 登记，拖动时按实际布局吸附到镜头边界。
-    const chipRefs = useRef(new Map<string, HTMLElement>());
     const trackRef = useRef<HTMLDivElement | null>(null);
     const recordStoryboardScroll = (scrollTop: number) => {
         if (viewMemory?.current) viewMemory.current.scrollTop = scrollTop;
@@ -839,7 +846,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
             </div>
             <div className="storyboard-detail-panel" data-detail-view={detailView}>
                 {/* 桌面端标题行已删；仅剩的移动端全屏编辑返回键直接挂在面板下（CSS 按类名独立生效，无需原 header 外壳）。 */}
-                <div className="storyboard-mobile-actions"><Button type="text" icon={<ArrowLeft className="size-4" />} onClick={() => { setMobileEditing(false); requestAnimationFrame(() => chipRefs.current.get(activeId)?.focus({ preventScroll: true })); }}>{t("director.atomic.backToShots")}</Button></div>
+                <div ref={mobileActions} className="storyboard-mobile-actions"><Button type="text" icon={<ArrowLeft className="size-4" />} onClick={returnToShots}>{t("director.atomic.backToShots")}</Button></div>
             {selected && !visible.some(shot => shot.id === selected.id) && <div className="storyboard-selection-notice" role="status"><span>{t(sceneIds.has(activeId) ? "director.atomic.currentOutsideFilter" : "director.atomic.currentOutsideScene")}</span><button type="button" onClick={() => revealShot(activeId)}>{t("director.atomic.revealCurrent")}</button></div>}
             <div className="storyboard-detail-surfaces">
                 <section className="storyboard-editing" data-production-target={`shot:${activeId}`} data-production-section="shot-editing" tabIndex={-1}>

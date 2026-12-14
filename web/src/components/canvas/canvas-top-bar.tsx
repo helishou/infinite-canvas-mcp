@@ -74,8 +74,10 @@ export function CanvasTopBar({
     const theme = canvasThemes[colorTheme];
     const titleRef = useRef<HTMLDivElement>(null);
     const [shortcutsOpen, setShortcutsOpen] = useState(false);
+    const [menuOpen, setMenuOpen] = useState(false);
     const [toolsOpen, setToolsOpen] = useState(false);
     const [recoveryDialog, setRecoveryDialog] = useState<"suggestions" | "drafts" | null>(null);
+    useCanvasTransientEscape(menuOpen, () => setMenuOpen(false));
     useCanvasTransientEscape(toolsOpen, () => setToolsOpen(false));
     const sidePanelOpen = useCanvasSidePanelStore((state) => state.panelOpen);
     const toggleSidePanel = useCanvasSidePanelStore((state) => state.togglePanel);
@@ -105,7 +107,7 @@ export function CanvasTopBar({
                             {sidePanelOpen ? <PanelLeftClose className="size-4" /> : <PanelLeftOpen className="size-4" />}
                         </button>
                     </Tooltip>
-                    <Dropdown
+                    <Dropdown open={menuOpen} onOpenChange={setMenuOpen}
                         trigger={["click"]}
                         menu={{
                             items: [

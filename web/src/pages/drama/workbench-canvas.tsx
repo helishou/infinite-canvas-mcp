@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { ConfigProvider } from "antd";
@@ -50,6 +51,7 @@ export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode;
     const returnFocus = useRef<HTMLElement | null>(null), panel = useRef<HTMLDivElement>(null), overlay = useRef<HTMLDivElement>(null), workbench = useRef<HTMLDivElement>(null);
     const popupContainer = useCallback(() => panel.current || document.body, []);
     const collapse = useCallback(() => { panel.current?.querySelectorAll<HTMLMediaElement>("video, audio").forEach(media => media.pause()); useMediaPreviewStore.getState().close(); setVisible(false); requestAnimationFrame(() => returnFocus.current?.focus({ preventScroll: true })); }, []);
+    useMobileBack(visible, collapse, "canvas");
     const openCanvas = useCallback((next: CanvasTarget) => {
         returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
         if (next.nodeId || next.segmentId) useProductionFollowStore.getState().pause(t("productionCanvas.manualPause"));

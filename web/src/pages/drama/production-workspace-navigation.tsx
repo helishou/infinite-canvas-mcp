@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { useState } from "react";
 import { Button, Drawer } from "antd";
 import { Activity, Clapperboard, FileText, Images, Layers3, ListChecks, ListVideo, Menu, PackageOpen, Settings2 } from "lucide-react";
@@ -15,6 +16,7 @@ export function ProductionWorkspaceNavigation({ groups, selectedId, onSelect, co
 }) {
     const { t } = useTranslation();
     const [open, setOpen] = useState(false);
+    useMobileBack(open, () => setOpen(false));
     const selected = groups.flatMap(group => group.items).find(item => item.id === selectedId);
     const navigation = <nav aria-label={t("director.workspace.navigation")} className="space-y-6" data-production-hierarchy>
         {groups.map(group => <section key={group.id} data-production-scope={group.id}>

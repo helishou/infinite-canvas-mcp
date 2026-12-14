@@ -1,7 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { App, ConfigProvider } from "antd";
-import { createMemoryRouter, RouterProvider } from "react-router-dom";
+import { createBrowserRouter, createMemoryRouter, Link, RouterProvider } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import "../src/styles/globals.css";
 
@@ -83,5 +83,9 @@ const { useBackendStore } = await import("../src/stores/use-backend-store"); use
 const { default: i18n } = await import("../src/i18n"); await i18n.changeLanguage(params.get("lang") || "zh-CN");
 const { getAntThemeConfig } = await import("../src/lib/app-theme");
 const { default: UserLayout } = await import("../src/layouts/user-layout");
-const router = createMemoryRouter([{ path: "*", element: <UserLayout><ProductionEditor owner={owner} /></UserLayout> }], { initialEntries: ["/director/" + id + "?workspace=" + (params.get("workspace") || "shots")] });
+const entry = "/director/" + id + "?workspace=" + (params.get("workspace") || "shots");
+const workbench = { path: "*", element: <UserLayout><ProductionEditor owner={owner} /></UserLayout> };
+const router = params.has("browserHistory") ? createBrowserRouter([
+    { path: location.pathname, element: <Link to={entry}>打开制作台</Link> }, workbench,
+]) : createMemoryRouter([workbench], { initialEntries: [entry] });
 createRoot(document.getElementById("root")!).render(<ConfigProvider theme={getAntThemeConfig(dark)}><App><QueryClientProvider client={new QueryClient()}><RouterProvider router={router} /></QueryClientProvider></App></ConfigProvider>);

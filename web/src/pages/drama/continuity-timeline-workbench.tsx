@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityInlineReturnFocus, continuityRowInsertTarget } from "./continuity-workbench-interaction";
 import { ContinuityEventFields } from "./continuity-event-fields";
 import { continuityChangeFormInput, type ContinuityChangeInput } from "./continuity-event-draft";
@@ -136,6 +137,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const selectedFrame = selected ? selection?.frame ?? (selected.view.timelineWindows.at(-1)?.end ?? 1) - 1 : 0;
     const selectedState = selected?.view.segments.find(segment => selectedFrame >= segment.start && selectedFrame < segment.end)?.value;
     const inlineOpen = Boolean(inlinePoint && selected?.fact.id === inlinePoint.factId && selected?.shot.id === inlinePoint.shotId && visibleShots.some(shot => shot.id === inlinePoint.shotId) && groups.some(group => expanded.has(String(group.subject.id)) && group.facts.some(fact => fact.id === inlinePoint.factId)));
+    useMobileBack(inlineOpen, () => closeInline(true));
     useEffect(() => {
         if (!inlineOpen) return;
         const frame = requestAnimationFrame(() => {

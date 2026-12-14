@@ -6,7 +6,7 @@ import { createServer } from "vite";
 const root = path.resolve(import.meta.dirname, "..");
 
 // Real CanvasSurface + StrictMode, isolated service traffic and a fresh profile per theme.
-export async function checkCanvasSurface(project, verify, { director = false, viewport = { width: 1440, height: 960 }, hasTouch = false } = {}) {
+export async function checkCanvasSurface(project, verify, { director = false, viewport = { width: 1440, height: 960 }, hasTouch = false, isMobile = false, browserHistory = false } = {}) {
     const server = await createServer({
         root,
         server: { port: 0, host: "127.0.0.1", hmr: false },
@@ -19,7 +19,7 @@ export async function checkCanvasSurface(project, verify, { director = false, vi
         browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
         const colors = new Set();
         for (const theme of ["light", "dark"]) {
-            const page = await browser.newPage({ viewport, hasTouch });
+            const page = await browser.newPage({ viewport, hasTouch, isMobile });
             const errors = [], writes = [];
             page.on("pageerror", error => errors.push(error.message));
             await page.addInitScript(theme => {
@@ -39,7 +39,11 @@ export async function checkCanvasSurface(project, verify, { director = false, vi
                 if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(url.pathname);
                 return route.fulfill({ json });
             });
-            await page.goto(origin + "/tests/workbench-canvas-fixture.html" + (director ? "?director" : ""));
+            const url = new URL("/tests/workbench-canvas-fixture.html", origin);
+            if (director) url.searchParams.set("director", "");
+            if (browserHistory) url.searchParams.set("browserHistory", "");
+            await page.goto(url.href);
+            if (browserHistory) await page.getByRole("link", { name: "打开制作台" }).tap();
             await page.getByRole("button", { name: "打开画布", exact: true }).click();
             const canvas = page.locator("[data-canvas-project-id]");
             await canvas.locator("[data-node-id]").first().waitFor();

@@ -36,13 +36,21 @@ try {
             const nav = phone ? "[data-production-hierarchy]" : "[data-production-horizontal-navigation]";
             await activate(l(nav).getByRole("button", { name: label, exact: true }));
             await l(`[data-director-panel="${workspace}"]`).waitFor();
+            if (phone) await l(nav).waitFor({ state: "hidden" }); // the drawer restores focus after its closing animation
             await assertFit("[data-production-workspace-content], [data-production-mobile-navigation] button");
             assert.equal(await l("[data-production-workspace-content]").evaluate(el => el.scrollTop), 0, "New workspace opens at the top");
         };
         const snap = async name => {
             if (process.env.SCREEN_DIR) await page.screenshot({ path: path.join(process.env.SCREEN_DIR, `${name}-${width}.png`), animations: "disabled" });
         };
-        await page.goto(`${origin}/tests/clip-generation-preparation.html?workspace=shots&theme=${theme}&lang=${lang}`);
+        await page.goto(`${origin}/tests/clip-generation-preparation.html?workspace=shots&theme=${theme}&lang=${lang}${phone ? "&browserHistory" : ""}`);
+        if (phone) await page.getByRole("link", { name: "打开制作台" }).tap();
+        const back = async locator => {
+            const before = page.url();
+            await page.evaluate(() => history.back());
+            await locator.waitFor({ state: "hidden" });
+            assert.equal(page.url(), before, "Back must dismiss the foreground layer before changing route");
+        };
         await l("[data-clip-track]").waitFor();
         page.setDefaultTimeout(5500);
         await snap("shots");
@@ -76,7 +84,20 @@ try {
         await activate(tabs.getByRole("tab").last());
         await l(".storyboard-context").waitFor();
         await activate(tabs.getByRole("tab").first());
-        if (phone) await activate(l(".storyboard-mobile-actions button"));
+        if (phone) {
+            const title = l(".shot-editor-fields input");
+            const original = await title.inputValue();
+            await title.fill("未保存的分镜");
+            await back(l(".storyboard-mobile-actions"));
+            await activate(l("[data-track-shot=S1]"));
+            assert.equal(await title.inputValue(), "未保存的分镜");
+            await title.fill(original);
+            await activate(l(".storyboard-mobile-actions button"));
+            await activate(l("[data-production-mobile-navigation] button"));
+            const drawer = l(".ant-drawer-open");
+            await drawer.waitFor();
+            await back(drawer);
+        }
         assert.equal(await l("[data-track-shot=S1]").getAttribute("aria-pressed"), "true");
 
         await navigate("clips", en ? "Clip grouping" : "Clip 组合");
@@ -99,8 +120,25 @@ try {
         await snap("popover");
         const rect = await inline.boundingBox();
         assert.ok(rect.x >= 0 && rect.y >= 0 && rect.x + rect.width <= width && rect.y + rect.height <= height, JSON.stringify(rect));
-        await activate(inline.locator("footer button").last());
-        await activate(inline.locator("header button").last());
+        if (phone) {
+            await inline.locator("textarea:visible").first().fill("未保存的原因");
+            await inline.locator(".ant-select").first().tap();
+            const options = l(".ant-select-dropdown:visible");
+            await options.waitFor();
+            await back(options);
+            assert.ok(await inline.isVisible(), "Back closed the editor behind its open selector");
+            await back(inline);
+            const inspector = l(".continuity-live-inspector");
+            assert.equal(await inspector.locator("textarea:visible").first().inputValue(), "未保存的原因");
+            await page.evaluate(() => history.back());
+            const leaveAlert = l("[data-continuity-workspace] .ant-alert-warning");
+            await leaveAlert.waitFor();
+            await activate(leaveAlert.locator("button").first());
+            await activate(inspector.locator("footer button").last());
+        } else {
+            await activate(inline.locator("footer button").last());
+            await activate(inline.locator("header button").last());
+        }
         await inline.waitFor({ state: "hidden" });
 
         await navigate("production", en ? "Generate & deliver" : "生成与交付");

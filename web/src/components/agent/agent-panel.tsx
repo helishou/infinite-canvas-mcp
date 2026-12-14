@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Badge, Button, Drawer, Tooltip } from "antd";
@@ -39,6 +40,7 @@ export function AgentPanel() {
     const owner = canvasPage ? context?.owner : undefined;
     const objectOpen = Boolean(owner && panelOpen && panelTab === "object");
     const chatOpen = panelOpen && (!canvasPage || panelTab !== "object");
+    useMobileBack(chatOpen || objectOpen, closePanel);
     const homePage = pathname === "/" || ["/production", "/drama"].includes(pathname) && !new URLSearchParams(search).has("dramaId");
     const [welcomeDismissed, setWelcomeDismissed] = useState(false);
     const [creativeEntryOpen, setCreativeEntryOpen] = useState(false);
