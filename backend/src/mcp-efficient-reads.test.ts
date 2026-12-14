@@ -64,6 +64,34 @@ test("HTTP MCP lightweight reads preserve media identity, selection and batch sn
     assert.deepEqual(context.selection.map((node: any) => node.id), ["h3"]);
     assert.equal(context.capabilities, undefined);
     assert.equal(context.nodes, undefined);
+    // The REST hop of canvas_get_selection must exclude edges even in full mode;
+    // only the selected nodes are part of this MCP tool's response contract.
+    const selectedTitle = "甲".repeat(241);
+    const edgeFixture = Array.from({ length: 500 }, (_, i) => ({
+        id: `selection-edge-${i}`,
+        fromNodeId: "focus", toNodeId: `target-${i}`, metadata: { note: "edge".repeat(30) },
+    }));
+    db.createCanvasProject({ id: "selection", title: "Selection fixture", nodes: [
+        { id: "focus", type: "image", title: selectedTitle, metadata: { prompt: "preserve exact node" } },
+        ...edgeFixture.map((_, i) => ({ id: `target-${i}`, type: "image", metadata: {} })),
+    ], selectedNodeIds: ["focus"], connections: edgeFixture });
+    const oldRest = await (await fetch(url + "/canvas/projects/selection?view=selection&token=fixture")).json() as any;
+    assert.equal(oldRest.project.connections.length, edgeFixture.length);
+    const readSnapshot = db.getCanvasProjectNodeSnapshot.bind(db);
+    const snapshots: Array<Record<string, unknown>> = [];
+    db.getCanvasProjectNodeSnapshot = (...args) => {
+        const snapshot = readSnapshot(...args);
+        if (snapshot && args[0] === "selection") snapshots.push(snapshot);
+        return snapshot;
+    };
+    const selection = value(await call("canvas_get_selection", { projectId: "selection" }));
+    assert.deepEqual(selection.nodes, [{ id: "focus", type: "image", title: selectedTitle.slice(0, 240), titleLength: 241, titleTruncated: true }]);
+    assert.deepEqual(selection.nextRead.input, { projectId: "selection", nodeIds: ["focus"] });
+    assert.deepEqual(value(await call("canvas_get_selection", { projectId: "selection", view: "full" })).nodes, oldRest.project.nodes);
+    assert.ok(snapshots.length >= 2);
+    assert.ok(snapshots.every(read => !Array.isArray(read.connections) || read.connections.length === 0));
+    const bytes = (item: unknown) => Buffer.byteLength(JSON.stringify(item));
+    console.log(JSON.stringify({ selectionPreviousSnapshotBytes: bytes(oldRest.project), selectionIndexedSnapshotBytes: bytes(snapshots.at(-1)) }));
     db.createCanvasProject({ id: "oversized", title: "Full read fixture", revision: 0, nodes: [{ id: "large", type: "image", metadata: { prompt: "中文".repeat(150000) } }], connections: [] });
     const overflow: any = await call("canvas_get_state", { projectId: "oversized", nodeIds: ["large"], projection: "full" });
     assert.equal(overflow.isError, true);

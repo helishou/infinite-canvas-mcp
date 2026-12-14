@@ -1031,7 +1031,7 @@ async function executeDirectCanvasTool(
       ? project : compactProjectSummary(project as Record<string, unknown>, input);
   }
   if (name === "canvas_get_selection") {
-    const project = await fetchCanvasProjectSelection(config, projectId);
+    const project = await fetchCanvasProjectSelection(config, projectId, "nodes");
     const nodes = nodesOf(project as Record<string, unknown>);
     if (input.view === "full") return { nodes };
     const selected = nodes.map((node) => ({
@@ -3313,7 +3313,7 @@ async function inspectCanvasContext(
     state.activeProjectSource = "automatic";
   }
   if (input.view === "context") {
-    const selection = await fetchCanvasProjectSelection(config, project.id, false);
+    const selection = await fetchCanvasProjectSelection(config, project.id, "summary");
     return { ok: true, ready: true, view: "context", revision: selection.revision,
       currentState: { activeProjectId: state.activeProjectId, targetProjectId: project.id, source: requestedId ? "explicit-input" : target.source, project: projectSummary(project) },
       selection: nodesOf(selection as Record<string, unknown>).map(node => ({ id: String(node.id || ""), type: String(node.type || ""), title: String(node.title || "").slice(0, 240) })) };
@@ -3748,8 +3748,10 @@ async function fetchCanvasProjectNodes(config: ReturnType<typeof loadConfig>, pr
   return fetchCanvasProjectById(config, projectId, `&${query}`);
 }
 
-async function fetchCanvasProjectSelection(config: ReturnType<typeof loadConfig>, projectId: string, full = true) {
-  return fetchCanvasProjectById(config, projectId, full ? "&view=selection" : "&view=selection&projection=summary&includeConnections=false");
+async function fetchCanvasProjectSelection(config: ReturnType<typeof loadConfig>, projectId: string, mode: "nodes" | "summary") {
+  // Both tools return only nodes. Keep full node fields for the selection tool,
+  // including its exact 240-character title contract, but never fetch edges.
+  return fetchCanvasProjectById(config, projectId, `&view=selection&includeConnections=false${mode === "summary" ? "&projection=summary" : ""}`);
 }
 
 /**
@@ -3885,7 +3887,12 @@ function preflightExistingCanvasState(
 function buildCanvasImageInputManifest(project: CanvasProject, input: Record<string, unknown>) {
   const nodeId = String(input.nodeId || "");
   const nodes = nodesOf(project as Record<string, unknown>);
-  const target = nodes.find((node) => String(node.id || "") === nodeId);
+  const nodeById = new Map<string, Record<string, unknown>>();
+  for (const node of nodes) {
+    const id = String(node.id || "");
+    if (!nodeById.has(id)) nodeById.set(id, node);
+  }
+  const target = nodeById.get(nodeId);
   if (!target) throw new Error(`找不到图片生成节点:${nodeId}`);
   const mode = String(input.mode || recordOf(target.metadata).generationMode || (target.type === "image" ? "image" : ""));
   if (mode !== "image") throw new Error(`节点 ${nodeId} 不是图片生成节点`);
@@ -3894,16 +3901,17 @@ function buildCanvasImageInputManifest(project: CanvasProject, input: Record<str
     .filter((edge) => String(edge.toNodeId || "") === nodeId)
     .sort((a, b) => Number(a.order ?? Number.MAX_SAFE_INTEGER) - Number(b.order ?? Number.MAX_SAFE_INTEGER))
     .map((edge) => String(edge.fromNodeId || ""))
-    .filter((id) => nodes.find((node) => String(node.id || "") === id)?.type !== "text");
+    .filter((id) => nodeById.get(id)?.type !== "text");
+  const sourceIdSet = new Set(sourceIds);
   const metadata = recordOf(target.metadata);
   const selections = { ...recordOf(metadata.characterReferences) };
   const supplied = recordOf(input.characterImageKeys);
   for (const [id, imageKeys] of Object.entries(supplied))
     selections[id] = { ...recordOf(selections[id]), imageKeys };
   const issues: string[] = [];
-  for (const id of Object.keys(supplied)) if (!sourceIds.includes(id)) issues.push(`characterImageKeys 包含未连接的角色节点:${id}`);
+  for (const id of Object.keys(supplied)) if (!sourceIdSet.has(id)) issues.push(`characterImageKeys 包含未连接的角色节点:${id}`);
   for (const id of sourceIds) {
-    const source = nodes.find((node) => String(node.id || "") === id);
+    const source = nodeById.get(id);
     if (!source) { issues.push(`参考节点不存在:${id}`); continue; }
     if (source.type !== "character") continue;
     const images = Array.isArray(recordOf(source.metadata).characterImages) ? recordOf(source.metadata).characterImages as Array<Record<string, unknown>> : [];
