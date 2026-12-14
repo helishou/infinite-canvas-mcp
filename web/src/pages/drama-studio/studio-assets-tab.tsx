@@ -631,7 +631,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
             return {
                 episodeNo: ep.no, episodeId: ep.id, revision: prod?.revision ?? 0, source: prod?.source || null,
                 assets: prod?.assets || {}, assetCards: prod?.assetCards || [], canvasId: ep.canvasId || undefined,
-                entityImages,
+                entityImages, archived: Boolean(prod?.archived),
             } as CastSource;
         }))
             .then(list => { if (!disposed) setCastSources(list); });

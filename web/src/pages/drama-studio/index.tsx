@@ -1880,7 +1880,7 @@ function DramaStudioInner() {
 
     /** 按集核查/资产库：读某集制作稿 source + revision + 生成状态（真实数据，不经第二份真值）。 */
     // 稳定引用：作为 StudioAssetsTab 汇总 effect 的依赖，渲染体内新建会让每次父级重渲染都重拉全剧制作稿。
-    const productionOf = useCallback(async (episodeId: string): Promise<{ source: Record<string, unknown> | null; revision: number; assets: Record<string, unknown>; assetCards: unknown[]; artifacts: Array<Record<string, unknown>> } | null> => {
+    const productionOf = useCallback(async (episodeId: string): Promise<{ source: Record<string, unknown> | null; revision: number; assets: Record<string, unknown>; assetCards: unknown[]; artifacts: Array<Record<string, unknown>>; archived?: boolean } | null> => {
         try {
             const result = await fetchEpisodeProduction(episodeId as never);
             const draft = (result.production?.draft || {}) as Record<string, unknown>;
@@ -1893,6 +1893,7 @@ function DramaStudioInner() {
                 assetCards: Array.isArray(source?.asset_cards) ? source.asset_cards : [],
                 // h3 artifact.references 是该段真实附图请求记录；按集核查据此判 not-sent/not-selected。
                 artifacts: Array.isArray(director.artifacts) ? director.artifacts as Array<Record<string, unknown>> : [],
+                archived: Boolean(result.production?.archivedAt),
             };
         } catch { return null; }
     }, []);
