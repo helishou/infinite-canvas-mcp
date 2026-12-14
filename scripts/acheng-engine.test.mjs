@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import test from 'node:test';
+import { runAchengPython } from '@basketikun/canvas-agent/skills/acheng';
 import { AchengEngine, inventory, verifyRuntime, runtimePatchVersion, runtimeIdentity, applyRuntimeSkillOverlay, copySourceSnapshot, sourceSnapshotHash } from './acheng-engine.mjs';
 
 function fixture(t) {
@@ -253,4 +256,27 @@ test('director runtime entry routes typed entities and shared assets through rea
   for (const identity of ['entity:character:', 'entity:scene:', 'entity:prop:', 'entityNodeSource', 'create_manual_director_asset', 'assets_upsert_batch', 'canvas_apply_commands']) assert.ok(text.includes(identity), identity);
   assert.doesNotMatch(text, /assets_remove/);
   assert.ok(text.includes('不按名称匹配'));
+});
+
+test('pinned source restoration repairs checkout newlines but rejects authored text changes', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acheng-source-integrity-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.mkdirSync(path.join(root, 'data'));
+  const accepted = 'cinematography\nexact source\n';
+  // SHA-256 of the UTF-8 bytes in accepted. The caller must not bless a different body.
+  const fixturePath = path.join(root, 'camera.md');
+  const digest = createHash('sha256').update(accepted).digest('hex');
+  fs.writeFileSync(path.join(root, 'data/source-hashes.json'), JSON.stringify([{ file: 'camera.md', sha256: digest }]));
+  for (const name of ['director-inquiries.json', 'visual-style-materials.json']) {
+    fs.writeFileSync(path.join(root, 'data', name), JSON.stringify({ source_file: 'camera.md', source_sha256: digest }));
+  }
+  const script = new URL('./acheng/restore-source-bytes.py', import.meta.url);
+  const run = () => runAchengPython(['-B', fileURLToPath(script), root], { encoding: 'utf8', stdio: 'pipe' });
+  fs.writeFileSync(fixturePath, accepted.replaceAll('\n', '\r\n'));
+  run();
+  assert.equal(fs.readFileSync(fixturePath, 'utf8'), accepted);
+  const edited = accepted.replace('exact', 'edited');
+  fs.writeFileSync(fixturePath, edited);
+  assert.throws(run, /Upstream source hash mismatch: camera.md/);
+  assert.equal(fs.readFileSync(fixturePath, 'utf8'), edited);
 });

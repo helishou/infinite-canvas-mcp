@@ -36,3 +36,9 @@
 - Studio 小屏资产页改用可点触的列表和全宽详情；返回列表保留未保存草稿。日夜主题与中英文均有自动化覆盖。
 - 24 集夹具，5 次制作台操作的 GET 从 240 降至 5；针对性 Chromium 仪表测试通过。数字只代表相同模拟数据下的请求链路。
 - 在 `web` 运行：`CHROMIUM_PATH=/path/to/chromium node tests/production-responsive.mjs`；`CHROMIUM_PATH=/path/to/chromium node tests/studio-refresh.mjs --layout`；后者加 `--dark` 复测夜间主题。服务端请求为夹具，未运行真实媒体生成。此轮 Chromium 触控模拟不能替代 Android 真机与系统返回键测试。
+
+## CI：区分提交内容与校验故障
+
+当前 main 与此分支指向同一个 Acheng 子模块提交 `fbd3709189b13c999361317d174cd4a666e51676`。从该提交创建干净 Git archive，直接运行 `scripts/acheng/restore-source-bytes.py`，可重现 `references/sources/camera/SHOT-LIST.md` 的哈希错误。声明值开头为 `879edcc9`，与上一次改动该文档前的 `287b5ac` 对应；当前文件为 `7dd0e2da`。仅转换换行无法恢复声明值。新增的合成回归用例确认正常 CRLF 恢复通过、实际措辞变更被拒绝且测试文件原样保留。此 PR 不调整上游内容或签入绕过校验的替代文件。
+
+部署测试是另一条独立链路。失败发生在初始匿名配置请求，Compose 重建与持久化回归随后被跳过。参见 [Deployment smoke](https://github.com/helishou/infinite-canvas-mcp/actions/runs/49296461222/job/151677065541)。
