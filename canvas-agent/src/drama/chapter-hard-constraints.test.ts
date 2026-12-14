@@ -206,3 +206,20 @@ function planShot(plan: ReturnType<typeof planChapterStoryboard>, id: string) {
     assert.ok(shot, `找不到镜头 ${id}`);
     return shot;
 }
+
+test("pacing=standard 时 5 秒 hint 不被拉长、20 秒 hint 被夹到 6 秒上限（与提示词时长带一致）", () => {
+    const plan = planChapterStoryboard({
+        chapterId: "EP-PACING-STD",
+        fps: 24,
+        pacing: "standard",
+        dialogueMode: "standard",
+        scenes: [{ sceneKey: "s", environmentId: "env", beats: [
+            { title: "五秒", visual: "画面。", seconds: 5 },
+            { title: "二十秒", visual: "画面。", seconds: 20 },
+            { title: "一秒", visual: "画面。", seconds: 1 },
+        ] }],
+    });
+    assert.equal(plan.shots[0].duration_frames, Math.round(5 * 24), "5s hint 在标准档（2–6s）内原样保留，不被拉长");
+    assert.equal(plan.shots[1].duration_frames, Math.round(6 * 24), "20s hint 被标准档上限 6s 夹住");
+    assert.equal(plan.shots[2].duration_frames, Math.round(2 * 24), "1s hint 被标准档下限 2s 抬起");
+});

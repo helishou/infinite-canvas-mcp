@@ -355,3 +355,102 @@ test("同一主体同一张图占两个 Picture 槽位只提示不阻断，不�
     assert.ok(shared.issues.some((issue) => issue.code === "shared_reference_media" && issue.severity === "warning"));
     assert.equal(shared.issues.some((issue) => issue.code === "duplicate_reference_media"), false);
 });
+
+test("绑定快照被资产库或源节点媒体覆盖时报 binding_storage_key_overridden 警告", () => {
+    const project = {
+        referenceCatalog: [{ id: "asset-1", label: "角色主图", mediaType: "image", role: "character_identity", tags: [], storageKey: "image:main" }],
+        nodes: [{ id: "smart", type: "config", metadata: { smart: true, generationMode: "image", primaryImageId: "new", images: [{ id: "new", content: "/media/new", storageKey: "image:node", mimeType: "image/png" }] } }],
+    };
+    const binding = (extra: Record<string, unknown>) => ({ id: "b1", assetId: "asset-1", label: "片段级造型", role: "character_identity", tags: [], enabled: true, usage: "reference", storageKey: "image:outfit", subjectId: "SUB", ...extra });
+    // 资产库主图覆盖绑定快照：警告说明覆盖来源与两个 storageKey。
+    const byAsset = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [binding({})] });
+    const assetWarning = byAsset.issues.find((issue) => issue.code === "binding_storage_key_overridden");
+    assert.ok(assetWarning, byAsset.issues.map((issue) => issue.message).join("；"));
+    assert.equal(assetWarning!.severity, "warning");
+    assert.match(assetWarning!.message, /项目参考库快照/);
+    assert.match(assetWarning!.message, /image:outfit/);
+    assert.match(assetWarning!.message, /image:main/);
+    // 源节点媒体参与合并时优先报告为覆盖来源。
+    const bySource = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [binding({ sourceNodeId: "smart" })] });
+    const sourceWarning = bySource.issues.find((issue) => issue.code === "binding_storage_key_overridden");
+    assert.ok(sourceWarning);
+    assert.match(sourceWarning!.message, /源节点媒体/);
+    assert.match(sourceWarning!.message, /image:node/);
+    // 快照与生效媒体一致、或绑定本就没有快照时不误报。
+    const consistent = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [binding({ storageKey: "image:main" })] });
+    assert.equal(consistent.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
+    const noSnapshot = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [binding({ storageKey: undefined })] });
+    assert.equal(noSnapshot.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
+});
+
+test("角色组造型显式选图命中造型目录时保留片段存储键，不被资产主图覆盖", () => {
+    const segment = groupSegment([]);
+    const outfitBinding = characterGroupBindings(segment.h3CharacterGroups["group-1"]).find((ref) => ref.outfitId === "outfit-2");
+    assert.ok(outfitBinding);
+    segment.referenceBindings = [{ ...outfitBinding, id: "explicit-outfit-2" }];
+    const project = {
+        nodes: [...groupProject.nodes],
+        referenceCatalog: [{ id: outfitBinding!.assetId, label: "沈侯主图", mediaType: "image", role: "character_identity", tags: [], storageKey: "image:main" }],
+    };
+    const result = compileReferenceSubmission(project, segment);
+    const ref = result.references.find((item) => item.outfitId === "outfit-2");
+    assert.equal(ref?.storageKey, "image:b");
+    assert.equal(result.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
+});
+
+test("制作稿投影独立绑定的非默认造型标识：look 后缀为唯一权威，默认造型仍跟随资产主图", () => {
+    const project = {
+        referenceCatalog: [{ id: "asset-muli", label: "慕璃主图", mediaType: "image", role: "character_identity", tags: [], storageKey: "image:main" }],
+    };
+    // look 后缀权威：快照 storageKey 与 url 都指向别图（image:look），后缀 image:X 才生效。
+    const explicit = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{
+        id: "explicit-look", assetId: "asset-muli", label: "慕璃造型", role: "character_identity", tags: ["clothing"], enabled: true, usage: "reference",
+        storageKey: "image:look", url: "/media/image%3Alook?token=x", subjectId: "SUB-MULI",
+        pictureBindingId: "picture:SUB-MULI:look:image%3AX", picturePurpose: ["clothing"],
+    }] });
+    assert.equal(explicit.references[0]?.storageKey, "image:X");
+    assert.equal(explicit.references[0]?.url, "/media/image%3AX");
+    assert.equal(explicit.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
+
+    const defaulted = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{
+        id: "default-outfit", assetId: "asset-muli", label: "慕璃默认", role: "character_identity", tags: [], enabled: true, usage: "reference",
+        storageKey: "image:look", url: "/media/image%3Alook?token=x", subjectId: "SUB-MULI",
+        pictureBindingId: "picture:SUB-MULI:outfit:%E9%BB%98%E8%AE%A4",
+    }] });
+    assert.equal(defaulted.references[0]?.storageKey, "image:main");
+    assert.ok(defaulted.issues.some((issue) => issue.code === "binding_storage_key_overridden" && issue.severity === "warning"));
+});
+
+test("单一数据源：look 无 url / url 指别图 / 后缀与快照不一致均以 :look: 后缀为准", () => {
+    const project = {
+        referenceCatalog: [{ id: "asset-muli", label: "慕璃主图", mediaType: "image", role: "character_identity", tags: [], storageKey: "image:4d78fc18-0000-4000-8000-000000000000" }],
+    };
+    const lookKey = "image:ac29d98b-db1b-410b-ba08-d09a590d8f00";
+    const base = {
+        id: "binding-g5pt6k", assetId: "asset-muli", label: "慕璃 · 人首龙身", role: "character_identity", tags: ["clothing"], enabled: true, usage: "reference",
+        subjectId: "SUB-MULI", pictureBindingId: `picture:SUB-MULI:look:${encodeURIComponent(lookKey)}`, picturePurpose: ["clothing"],
+    };
+    // a) look 绑定无 url、快照同指：保留 look 图，url 恒派生。
+    const noUrl = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{ ...base, storageKey: lookKey }] });
+    assert.equal(noUrl.references[0]?.storageKey, lookKey);
+    assert.equal(noUrl.references[0]?.url, `/media/${encodeURIComponent(lookKey)}`);
+    assert.equal(noUrl.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
+    // b) look 绑定 url 指向别的图（旧判定会误选）也不影响：权威后缀胜出。
+    const wrongUrl = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{ ...base, storageKey: lookKey, url: "/media/image%3A4d78fc18-0000-4000-8000-000000000000" }] });
+    assert.equal(wrongUrl.references[0]?.storageKey, lookKey);
+    assert.equal(wrongUrl.references[0]?.url, `/media/${encodeURIComponent(lookKey)}`);
+    // c) 后缀与 storageKey 不一致时以 look 后缀为准（不再回落资产主图）。
+    const diverged = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{ ...base, storageKey: "image:stale-snapshot", url: "/media/image%3Astale-snapshot" }] });
+    assert.equal(diverged.references[0]?.storageKey, lookKey);
+    assert.equal(diverged.issues.some((issue) => issue.code === "binding_storage_key_overridden"), false);
+    // e) 优先保证慕璃真实形态：look=ac29d98b 时解析结果 ac29d98b。
+    assert.ok(noUrl.references[0]?.storageKey.includes("ac29d98b"));
+    // d) 默认绑定跟随资产主图新图：旧 storageKey/url 被忽略，只发 overridden 警告。
+    const defaulted = compileReferenceSubmission(project, { taskMode: "ref2va", prompt: "<Picture 1>", referenceBindings: [{
+        id: "binding-default", assetId: "asset-muli", label: "慕璃默认人形", role: "character_identity", tags: [], enabled: true, usage: "reference",
+        storageKey: "image:old-primary", url: "/media/image%3Aold-primary", subjectId: "SUB-MULI",
+        pictureBindingId: "picture:SUB-MULI:outfit:%E9%BB%98%E8%AE%A4",
+    }] });
+    assert.equal(defaulted.references[0]?.storageKey, "image:4d78fc18-0000-4000-8000-000000000000");
+    assert.ok(defaulted.issues.some((issue) => issue.code === "binding_storage_key_overridden" && issue.severity === "warning"));
+});

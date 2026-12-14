@@ -292,10 +292,22 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         const sourceMedia = sourceMediaOf(project, { ...binding, sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId });
         if (sourceMedia.selectionError) issues.push({ severity: "error", code: "source_result_unavailable", bindingId: binding.id, message: String(sourceMedia.selectionError) });
         const { selectionError: _selectionError, ...resolvedSourceMedia } = sourceMedia;
+        // 选图单一数据源（2026 根治三副本不一致）：同一「选了哪张图」只认一个权威源，
+        // binding.storageKey 快照与 binding.url 一律不参与选图判定。优先级：
+        // 1) look 显式选造型：pictureBindingId 尾部 :look: 解码出的 storageKey（唯一权威）；
+        //    角色组造型绑定（groupId+outfitId）等价于显式选造型，权威为造型目录中该 outfit 的
+        //    storageKey（目录本体即权威，派生绑定快照 url/storageKey 不参与）。
+        // 2) 默认绑定（无 :look:、无造型组）：资产主图权威——即 catalog / 源节点媒体解析出的
+        //    effectiveStorageKey，使资产换主图时默认绑定跟随（overridden 警告保留其正当语义）。
+        // 3) 兜底：两权威源都取不到时才用 binding.storageKey 快照；仍无则沿用下方告警/报错，
+        //    不静默选别的图。输出 url 恒由权威 storageKey 派生 /media/<encodeURIComponent(key)>，
+        //    永不读 binding.url（h3-runner resolveRef 以 storageKey 优先，派生 url 仅作展示/兜底）。
+        const resolved = resolveBindingMedia(binding, segment, resolvedSourceMedia, asset);
         const merged = {
             ...binding,
             ...(asset || {}),
             ...resolvedSourceMedia,
+            ...(resolved.storageKey ? { storageKey: resolved.storageKey, url: `/media/${encodeURIComponent(resolved.storageKey)}` } : {}),
             id: binding.id,
             assetId: binding.assetId,
             enabled: binding.enabled,
@@ -312,6 +324,15 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
             return [];
         }
         if (!asset && binding.assetId) issues.push({ severity: "warning", code: "catalog_asset_missing", bindingId: binding.id, message: `参考“${binding.label}”尚未登记到项目参考库，将使用绑定快照` });
+        // overridden 警告只在默认绑定（权威=资产主图）且快照与生效键不一致时发：此时快照是
+        // 过期副本，资产换主图使默认绑定跟随，正当语义保留。显式 look/造型组权威源命中时
+        // 不警告——快照不一致是副本漂移，以权威后缀/目录为准，不构成覆盖。
+        const bindingStorageKey = String(binding.storageKey || "").trim();
+        const effectiveStorageKey = String(merged.storageKey || "").trim();
+        if (resolved.authority === "asset-primary" && bindingStorageKey && effectiveStorageKey && bindingStorageKey !== effectiveStorageKey) {
+            const overriddenBy = String(recordOf(resolvedSourceMedia).storageKey || "").trim() === effectiveStorageKey ? "源节点媒体" : "项目参考库快照";
+            issues.push({ severity: "warning", code: "binding_storage_key_overridden", bindingId: binding.id, message: `参考“${binding.label}”绑定快照 storageKey=${bindingStorageKey} 提交时被${overriddenBy}覆盖为 ${effectiveStorageKey}（assetId=${binding.assetId}）；片段级选图不会生效，需更新资产主图或修正绑定派生` });
+        }
         if (binding.role === "palette") issues.push({ severity: "warning", code: "palette_as_runtime_reference", bindingId: binding.id, message: `“${binding.label}”是色卡；仅在模型确实需要图像色彩锚点时保留` });
         const ordinal = ++counters[mediaType];
         const token = mediaType === "image" ? `<Picture ${ordinal}>` : mediaType === "video" ? `<Video ${ordinal}>` : `<Audio ${ordinal}>`;
@@ -447,6 +468,51 @@ function promptUsesSubmissionPictureOrder(
     }
 
     return images.length > 0 && images.every((reference) => mapped.has(reference.id));
+}
+
+/**
+ * 单一选图解析器：返回权威 storageKey 与权威源类型。
+ * - `look`：pictureBindingId 尾部 :look: 解码 storageKey（唯一权威，忽略快照/url）。
+ *   角色组造型绑定（groupId+outfitId）同理：权威为造型目录该 outfit 的 storageKey。
+ * - `asset-primary`：默认绑定无 look/造型组权威时，跟随资产主图（catalog 或源节点媒体）。
+ *   注意现行资产解析（catalog.assetId → asset.storageKey、sourceMediaOf 源节点）即主图权威的
+ *   既有实现；此处仅消费已解析的 asset/sourceMedia，不另行按 characterPrimaryIndex 重算，
+ *   避免与现行 catalog 权威双轨。资产换主图即更新 catalog/源节点，默认绑定随之跟随。
+ * - `snapshot-fallback`：两权威源都取不到时才用 binding.storageKey 快照兜底。
+ */
+function resolveBindingMedia(
+    binding: ReferenceBinding,
+    segment: Record<string, unknown>,
+    resolvedSourceMedia: Record<string, unknown>,
+    asset: ProjectReferenceAsset | undefined,
+): { storageKey: string; authority: "look" | "asset-primary" | "snapshot-fallback" | "none" } {
+    // 1) 显式选造型：:look: 后缀是唯一权威（2026 根治：不再要求与快照/url 一致）。
+    const pictureBindingId = String(binding.pictureBindingId || "").trim();
+    if (pictureBindingId.startsWith("picture:")) {
+        const lookMarker = ":look:";
+        const lookIndex = pictureBindingId.lastIndexOf(lookMarker);
+        if (lookIndex >= 0) {
+            let lookStorageKey = "";
+            try { lookStorageKey = decodeURIComponent(pictureBindingId.slice(lookIndex + lookMarker.length)).trim(); } catch { lookStorageKey = ""; }
+            if (lookStorageKey) return { storageKey: lookStorageKey, authority: "look" };
+        }
+    }
+    // 1b) 角色组造型绑定：目录本体为权威（派生绑定快照不参与）。
+    if (binding.groupId && binding.outfitId) {
+        const group = recordOf(recordOf(segment.h3CharacterGroups)[binding.groupId]);
+        const outfit = (Array.isArray(group.outfits) ? group.outfits : []).find((row) => String(recordOf(row).id || "") === String(binding.outfitId));
+        if (outfit) {
+            const outfitKey = String(recordOf(outfit).storageKey || "").trim();
+            if (outfitKey) return { storageKey: outfitKey, authority: "look" };
+        }
+    }
+    // 2) 默认绑定：资产主图权威（源节点媒体优先于 catalog，与既有合并次序一致）。
+    const assetKey = String(recordOf(resolvedSourceMedia).storageKey || asset?.storageKey || "").trim();
+    if (assetKey) return { storageKey: assetKey, authority: "asset-primary" };
+    // 3) 兜底快照；仍无则 none（由调用方按 reference_media_missing 告警/报错，不静默选图）。
+    const snapshot = String(binding.storageKey || "").trim();
+    if (snapshot) return { storageKey: snapshot, authority: "snapshot-fallback" };
+    return { storageKey: "", authority: "none" };
 }
 
 function sourceMediaOf(project: Record<string, unknown>, binding: ReferenceBinding) {

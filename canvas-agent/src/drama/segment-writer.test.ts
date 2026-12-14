@@ -4,7 +4,7 @@
  */
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildSegmentDraft, buildSegmentWriterPrompt, type SegmentWriterShot } from "./segment-writer.js";
+import { buildSegmentDraft, buildSegmentWriterPrompt, validateH3SixSectionPrompt, type SegmentWriterShot } from "./segment-writer.js";
 
 const shot = (overrides: Partial<SegmentWriterShot> = {}): SegmentWriterShot => ({
     startSec: 0,
@@ -74,7 +74,7 @@ test("buildSegmentDraft：多镜各镜台词独立成行，不串台、不截尾
     assert.equal(draft.match(/2\.0–4\.0秒/g)?.length, 1);
 });
 
-test("buildSegmentWriterPrompt：writer 提示词的【本段素材稿】含全部台词行", () => {
+test("buildSegmentWriterPrompt：缺省输出 H3 六段式，素材稿台词仍逐字进来", () => {
     const { system, user } = buildSegmentWriterPrompt({
         index: 0,
         count: 1,
@@ -88,13 +88,92 @@ test("buildSegmentWriterPrompt：writer 提示词的【本段素材稿】含全�
             ],
         })],
     });
-    assert.match(system, /分镜导演兼表演指导/);
-    const draftSection = user.slice(user.indexOf("【本段素材稿】"));
+    assert.match(system, /MiniMax H3 reference-to-video/);
+    for (const section of [
+        "subject_definitions:",
+        "summary:",
+        "retention_analysis:",
+        "detailed_description:",
+        "overall_soundscape:",
+        "non_diegetic_music:",
+    ]) {
+        assert.ok(user.includes(section), `缺省 user 应包含六段名 ${section}`);
+    }
+    assert.ok(!user.includes("【视觉与首帧】"), "缺省不再输出旧素材稿栏目");
+    const draftSection = user.slice(user.indexOf("SOURCE DRAFT"));
     assert.deepEqual(linesOf(draftSection), [
         "台词：甲：“第一句台词”",
         "台词：乙：“第二句台词”",
         "台词：甲：“第三句台词”",
     ], "多句台词全部进入 writer 提示词，一句都不能丢");
+});
+
+test("buildSegmentWriterPrompt：显式 material 才走旧中文素材稿模板（不再是默认）", () => {
+    const { system, user } = buildSegmentWriterPrompt({
+        index: 0,
+        count: 1,
+        title: "第一段",
+        totalSec: 3,
+        outputFormat: "material",
+        shots: [shot({ dialogues: [{ text: "第一句台词", speaker: "甲" }] })],
+    });
+    assert.match(system, /分镜导演兼表演指导/);
+    assert.ok(user.includes("【视觉与首帧】"), "显式 material 保留旧模板");
+    const draftSection = user.slice(user.indexOf("【本段素材稿】"));
+    assert.deepEqual(linesOf(draftSection), ["台词：甲：“第一句台词”"]);
+});
+
+test("validateH3SixSectionPrompt：完整六段（含 non_diegetic_music=N/A 短正文）通过", () => {
+    const ok = [
+        "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>",
+        "summary:\n[Ref2VA] 甲撑伞。",
+        "retention_analysis:\n<Picture 1> (shots): fully_preserved",
+        "detailed_description:\n[Shot 1] 0.0-2.0s 甲撑伞",
+        "overall_soundscape:\n雨声",
+        "non_diegetic_music:\nN/A",
+    ].join("\n\n");
+    assert.deepEqual(validateH3SixSectionPrompt(ok), { ok: true });
+});
+
+test("validateH3SixSectionPrompt：用户实测残稿（尾随 [detailed_description_placeholder]）判失败且点名缺段", () => {
+    // 复刻 2026-12-12 第4集第14/14段模型原文：前三段完整，第四段只剩占位符字面，后三段整段缺失。
+    const bad = [
+        "subject_definitions:\n<Subject 1> is the fallen seated woman",
+        "summary:\n[Ref2VA] patterns dim and withdraw.",
+        "retention_analysis:\nthe woman (Shot 1): partially_preserved, fixed identity",
+        "[detailed_description_placeholder]",
+    ].join("\n\n");
+    const r = validateH3SixSectionPrompt(bad);
+    assert.equal(r.ok, false);
+    if (!r.ok) {
+        assert.deepEqual(r.placeholders, ["[detailed_description_placeholder]"]);
+        assert.deepEqual(r.missing, ["detailed_description", "overall_soundscape", "non_diegetic_music"]);
+        assert.match(r.error, /PROMPT_INCOMPLETE_H3_SIX_SECTION/);
+    }
+});
+
+test("validateH3SixSectionPrompt：六段名齐全但某段正文为空判失败；裸 *_placeholder 字面同样判失败", () => {
+    const emptySection = [
+        "subject_definitions:\nS1",
+        "summary:\n[Ref2VA] x",
+        "retention_analysis:\nR",
+        "detailed_description:\n\noverall_soundscape:\n雨声\nnon_diegetic_music:\nN/A",
+    ].join("\n\n");
+    const r1 = validateH3SixSectionPrompt(emptySection);
+    assert.equal(r1.ok, false);
+    if (!r1.ok) assert.deepEqual(r1.missing, ["detailed_description"]);
+
+    const bare = emptySection.replace("detailed_description:\n", "detailed_description:\ndetailed_description_placeholder\n");
+    const r2 = validateH3SixSectionPrompt(bare);
+    assert.equal(r2.ok, false);
+    if (!r2.ok) assert.ok(r2.placeholders.includes("detailed_description_placeholder"), "裸占位符字面必须被点名");
+});
+
+test("buildSegmentWriterPrompt：六段式模板明文禁止 *_placeholder 并要求一次写完六段", () => {
+    const { user } = buildSegmentWriterPrompt({ index: 13, count: 14, title: "古床内室", totalSec: 5, shots: [shot()] });
+    assert.ok(user.includes("*_placeholder"), "模板须禁止输出任何 *_placeholder 字面");
+    assert.ok(user.includes("[detailed_description_placeholder]"), "模板须点名实测过的占位符字面");
+    assert.ok(/all six sections/i.test(user), "模板须要求一次写完全部六段");
 });
 
 // ==== 分镜可拍性字段必须进素材稿，否则等于白生成 ====

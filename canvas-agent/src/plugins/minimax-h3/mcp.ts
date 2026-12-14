@@ -13,7 +13,7 @@ import { isReferenceNameEcho } from "./prompt-rules.js";
 import { createHash, randomUUID } from "node:crypto";
 import { H3_RUNTIME_SEGMENT_FIELDS } from "../../canvas/runtime-fields.js";
 import { protectedClipFields, withFieldEntry } from "../../drama/field-authority.js";
-import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL } from "./batch-update-tool.js";
+import { H3_LIST_MODELS_TOOL, H3_GET_CLIP_TOOL, H3_GET_CLIP_RUNTIME_TOOL, H3_GET_CLIP_PROMPT_TOOL, H3_GET_CLIP_REFERENCES_TOOL, H3_UPDATE_CLIPS_TOOL, H3_PREPARE_CLIP_UPDATES_TOOL, H3_DISCARD_CLIP_UPDATES_TOOL, H3_PREPARE_CLIP_TOOL } from "./batch-update-tool.js";
 import { buildNarrativeEditPatch, H3_MAX_EDIT_PREVIEWS, projectNarrativeFields, type H3EditSummary } from "./narrative-edits.js";
 import { readPreparedSource, assertPreparedInvariants, selectCompactUpdate, addPreparedPatchPreviews, type PreparedH3Plan } from "./prepared-updates.js";
 import { readClipResult } from "./clip-result.js";
@@ -165,20 +165,8 @@ const TOOLS: PluginMcpToolWire[] = [
         inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string", description: "画布节点 id" } }, required: ["projectId", "nodeId"] },
     },
     H3_GET_CLIP_TOOL,
-    {
-        id: "h3_get_clip_prompt", annotations: { readOnlyHint: true },
-        version: "1.2.0",
-        name: "H3 读取片段提示词",
-        description: "默认只返回 H3 Clip 语义/编译提示词长度与 SHA-256；用 view='semantic' 或 'compiled' 读取指定正文，默认每次 32 KiB，按 cursor 续读并按 sha256 核对。view='storyboard' 读取结构化分镜基线（开场描述、逐镜描述/切换/时长/绑定、声景与配乐），供 h3_write_storyboard_prompt 增量改写前核对；没有基线时 established=false。",
-        inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string" }, view: { type: "string", enum: ["summary", "semantic", "compiled", "storyboard"] }, chunkBytes: { type: "integer", minimum: 1, maximum: 65536, default: 32768 }, cursor: { type: "string" } }, required: ["projectId", "nodeId", "segmentId"] },
-    },
-    {
-        id: "h3_get_clip_references", annotations: { readOnlyHint: true },
-        version: "1.0.0",
-        name: "H3 读取片段参考",
-        description: "按需读取指定 H3 Clip 编译后的参考素材、角色组和引用预检问题。",
-        inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string" } }, required: ["projectId", "nodeId", "segmentId"] },
-    },
+    H3_GET_CLIP_PROMPT_TOOL,
+    H3_GET_CLIP_REFERENCES_TOOL,
     H3_GET_CLIP_RUNTIME_TOOL,
     {
         id: "h3_run_clip",
@@ -572,12 +560,19 @@ function buildH3ClipSnapshot(segment: H3Segment, compilation: ReturnType<typeof 
             enabledCount: Array.isArray(group.outfits) ? group.outfits.filter((outfit) => (outfit as Record<string, unknown>)?.enabled === true).length : 0,
             voiceEnabled: group.voiceEnabled === true,
         }));
+    // 原始绑定全量（含 disabled）经归一化回显，供 get→set 无损往返；compiled 的 references 按 id+assetId 对账回原始下标。
+    const bindings = referenceBindingsOf(segment).bindings;
+    const storedIndexByKey = new Map<string, number>();
+    bindings.forEach((binding, index) => { const key = `${binding.id}\u0000${binding.assetId}`; if (!storedIndexByKey.has(key)) storedIndexByKey.set(key, index); });
     return {
         ...(inheritance || {}),
         segment: { id: String(segment.id || ""), sourceShotId: String(segment.sourceShotId || ""), title: String(segment.title || ""), duration: segment.duration, taskMode: String(segment.taskMode || "") },
         runtime,
         prompt: { semantic: compilation.semanticPrompt, compiled: compilation.compiledPrompt },
-        references: compilation.references.map((reference) => ({ id: reference.id, assetId: reference.assetId, label: reference.label, role: reference.role, mediaType: reference.mediaType, ordinal: reference.ordinal, token: reference.token, subjectId: reference.subjectId, groupId: reference.groupId, outfitId: reference.outfitId, storageKey: reference.storageKey, url: reference.url })),
+        references: compilation.references.map((reference) => ({ id: reference.id, assetId: reference.assetId, label: reference.label, role: reference.role, mediaType: reference.mediaType, ordinal: reference.ordinal, token: reference.token, subjectId: reference.subjectId, groupId: reference.groupId, outfitId: reference.outfitId, storageKey: reference.storageKey, url: reference.url, storedIndex: storedIndexByKey.get(`${reference.id}\u0000${reference.assetId}`) ?? -1 })),
+        bindings,
+        bindingCount: bindings.length,
+        enabledCount: bindings.filter((binding) => binding.enabled).length,
         referenceCount: compilation.references.length,
         ...(compilation.labelMapHash ? { labelMapHash: compilation.labelMapHash } : {}),
         characterGroups: groups,
@@ -585,19 +580,50 @@ function buildH3ClipSnapshot(segment: H3Segment, compilation: ReturnType<typeof 
     };
 }
 
+/** segmentId 兼容两套身份：画布 Clip ID 与制作段 ID（productionClipProjection.targetId）。 */
+function h3TargetIdOf(segment: H3Segment): string {
+    return String(recordOf(recordOf(segment).productionClipProjection).targetId || "");
+}
+
+function h3SegmentMatchesId(segment: H3Segment, segmentId: string): boolean {
+    if (!segmentId) return false;
+    return String(segment.id || "") === segmentId || h3TargetIdOf(segment) === segmentId;
+}
+
+function h3NodeHasSegment(node: AgentCanvasNode | undefined, segmentId: string): boolean {
+    return Boolean(node) && segmentsOf(node as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId));
+}
+
 async function readH3Clip(context: PluginMcpContext, input: Record<string, unknown>, signal?: AbortSignal, compile = true, projectSnapshot?: Record<string, unknown>) {
     const projectId = String(input.projectId || "");
-    const nodeId = String(input.nodeId || "");
     const segmentId = String(input.segmentId || "");
     const readStarted = Date.now();
-    const project = projectSnapshot ?? (context.getCanvasH3Context ? await context.getCanvasH3Context(projectId, nodeId, segmentId, signal, compile ? undefined : { savedOnly: true }) : await context.getCanvasProject(projectId));
+    const scopedRead = (targetNodeId: string) => context.getCanvasH3Context
+        ? context.getCanvasH3Context(projectId, targetNodeId, segmentId, signal, compile ? undefined : { savedOnly: true })
+        : context.getCanvasProject(projectId);
+    let nodeId = String(input.nodeId || "");
+    let project: Record<string, unknown> | null = projectSnapshot ?? (nodeId ? await scopedRead(nodeId) : null);
+    // 反查定位：nodeId 省略、或片段不在所指节点时，按 segmentId（两套身份）搜索画布全部 H3 节点，
+    // 定位后定向读取；返回的 nodeId 是片段实际所在节点。错误回执列出当前时间线供纠错。
+    if (segmentId && !projectSnapshot && !h3NodeHasSegment((Array.isArray(project?.nodes) ? project.nodes : []).find((value) => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined, segmentId)) {
+        const scanSource = project && !context.getCanvasH3Context ? project : await context.getCanvasProject(projectId);
+        const located = (Array.isArray(scanSource.nodes) ? scanSource.nodes : []).find((value) => isH3Node(value as AgentCanvasNode) && segmentsOf(value as AgentCanvasNode).some((item) => h3SegmentMatchesId(item, segmentId))) as AgentCanvasNode | undefined;
+        if (located) {
+            nodeId = String(located.id || "");
+            project = context.getCanvasH3Context ? await scopedRead(nodeId) : scanSource;
+        }
+    }
+    if (!project) throw new Error(`找不到片段:${segmentId}；segmentId 接受画布 Clip ID 或制作段 ID（画布段的 productionClipProjection.targetId，编译时物化）；已按两套身份反查全部 H3 节点均未命中。请先调用 h3_get_node 核对当前时间线；持有制作段 ID 时可用 production_diagnose_clips(projectId) 查制作段与画布 Clip 的映射`);
     const node = (Array.isArray(project.nodes) ? project.nodes : []).find(value => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined;
     if (!node) throw new Error(`找不到画布节点:${nodeId}`);
     const projectReadMs = Date.now() - readStarted;
-    const segment = segmentsOf(node).find((item) => String(item.id || "") === segmentId);
+    const segment = segmentsOf(node).find((item) => h3SegmentMatchesId(item, segmentId));
     if (!segment) {
-        const ids = segmentsOf(node).map((item) => String(item.id || "")).filter(Boolean);
-        throw new Error(`找不到片段:${segmentId}；当前 Clip ID：${ids.slice(0, 50).join("、")}${ids.length > 50 ? `（另有 ${ids.length - 50} 个）` : ""}；请先调用 h3_get_node 核对当前时间线`);
+        const ids = segmentsOf(node).flatMap((item) => {
+            const clipId = String(item.id || ""), targetId = h3TargetIdOf(item);
+            return clipId && targetId && clipId !== targetId ? [clipId, targetId] : [clipId || targetId];
+        }).filter(Boolean);
+        throw new Error(`找不到片段:${segmentId}；当前 Clip ID 与制作段 ID：${ids.slice(0, 50).join("、")}${ids.length > 50 ? `（另有 ${ids.length - 50} 个）` : ""}；请先调用 h3_get_node 核对当前时间线`);
     }
     const revision = Number(project.revision || 0);
     if (input.ifRevision !== undefined && Number(input.ifRevision) === revision
@@ -636,6 +662,91 @@ function summarizeRuntimeTask(task: import("../../runtime/types.js").RuntimeTask
         createdAt: task.createdAt,
         updatedAt: task.updatedAt,
     };
+}
+
+/** waitForCompletion 三参数夹取：与 h3_run_all_clips schema 同款（timeoutMs 1000–1800000 默认 60000；pollMs 250–10000 默认 2000）。 */
+function clampH3WaitMs(value: unknown, fallback: number, min: number, max: number) {
+    const n = typeof value === "number" && Number.isFinite(value) ? Math.trunc(value) : fallback;
+    return Math.min(max, Math.max(min, n));
+}
+
+/**
+ * wait 状态映射（C1，已核对 h3-runner 父任务终态写回后定稿）：
+ * 父任务字段形状：status、result.media（已完成段的 output 数组，item 只有 url/storageKey/mimeType，
+ * 无段身份）、result.confirmation.pending（一采待确认段）、result.clipFailures[]/{nodeId,segmentId,message}、
+ * result.specificationMismatches[]、task.error（父级错误串）。逐段身份只在任务事件
+ * clip_completed/clip_reused 的 payload（nodeId/segmentId/childTaskId/output）里，故优先用事件组装逐段 outputs。
+ * - 父 succeeded → succeeded
+ * - 父 awaiting_confirmation → needs_confirmation（非终败：pending 段待用户决议，父任务可恢复继续；不进终态失败口径）
+ * - 父 failed 且已有 outputs → partial（部分段已落盘，失败段进 blocked）
+ * - 父 failed 且无 outputs → partial（统一口径：wait.status 枚举只有 succeeded|partial|timeout|needs_confirmation，
+ *   没有 failed，故失败不另立状态；失败原因写入 blocked[].error，不静默吞）
+ * - 父 cancelled → partial（同上，blocked 带 cancelled 原因）
+ * - 等待超时 → timeout、pending=[父taskId]；signal 断开 → aborted（status 回最后已观察父状态）、pending=[父taskId]
+ *   ——两者都不取消、不重提，父任务在 backend 继续推进。
+ */
+function buildH3RunAllWait(
+    task: import("../../runtime/types.js").RuntimeTask,
+    events: Array<import("../../runtime/types.js").RuntimeTaskEvent>,
+    pendingReason?: "timeout" | "aborted",
+) {
+    const result = recordOf(task.result);
+    const media = Array.isArray(result.media) ? result.media.map(recordOf) : [];
+    const segmentOutputs = events
+        .filter((event) => event.type === "clip_completed" || event.type === "clip_reused")
+        .map((event) => {
+            const output = recordOf(recordOf(event.payload).output);
+            return {
+                segmentId: String(recordOf(event.payload).segmentId || ""),
+                nodeId: String(recordOf(event.payload).nodeId || ""),
+                storageKey: String(output.storageKey || ""),
+                taskId: String(recordOf(event.payload).childTaskId || task.id),
+                ...(output.url ? { url: String(output.url) } : {}),
+                ...(output.mimeType ? { mimeType: String(output.mimeType) } : {}),
+            };
+        })
+        .filter((item) => item.segmentId && (item.storageKey || item.url));
+    // 逐段明细不可得时回父层 outputs/media 并显式标 detailLevel:"parent"，不把父层 item 猜成某一段（不伪造 segmentId/taskId）。
+    const parentOutputs = (task.outputs && task.outputs.length ? task.outputs : media) as Array<Record<string, unknown>>;
+    const outputs = segmentOutputs.length ? segmentOutputs : parentOutputs;
+    const detailLevel = segmentOutputs.length ? "segment" : "parent";
+    const blocked: Array<Record<string, unknown>> = [];
+    const blockedSegments = new Set<string>();
+    const clipFailures = Array.isArray(result.clipFailures) ? result.clipFailures.map(recordOf) : [];
+    for (const failure of clipFailures) {
+        const segmentId = String(failure.segmentId || "");
+        if (segmentId) blockedSegments.add(segmentId);
+        blocked.push({ segmentId, nodeId: String(failure.nodeId || ""), taskId: task.id, error: String(failure.message || task.error || "clip failed") });
+    }
+    const mismatches = Array.isArray(result.specificationMismatches) ? result.specificationMismatches.map(recordOf) : [];
+    for (const mismatch of mismatches) {
+        const segmentId = String(mismatch.segmentId || "");
+        if (blockedSegments.has(segmentId)) continue;
+        blocked.push({ segmentId, nodeId: String(mismatch.nodeId || ""), taskId: String(mismatch.childTaskId || task.id), code: "specification_mismatch", error: String(mismatch.error || "specification mismatch") });
+    }
+    const confirmation = recordOf(result.confirmation);
+    const confirmationPending = Array.isArray(confirmation.pending) ? confirmation.pending.map(recordOf) : [];
+    let status: string;
+    let pending: string[] = [];
+    if (pendingReason === "timeout") {
+        status = "timeout";
+        pending = [task.id];
+    } else if (pendingReason === "aborted") {
+        status = task.status;
+        pending = [task.id];
+    } else if (task.status === "succeeded") {
+        status = "succeeded";
+    } else if (task.status === "awaiting_confirmation") {
+        status = "needs_confirmation";
+        pending = [task.id];
+        for (const item of confirmationPending) {
+            blocked.push({ segmentId: String(item.segmentId || ""), nodeId: String(item.nodeId || ""), taskId: String(item.firstPassChildTaskId || task.id), code: "needs_confirmation", error: "awaiting_confirmation" });
+        }
+    } else {
+        status = "partial";
+        if (!blocked.length) blocked.push({ taskId: task.id, error: String(task.error || `parent task ${task.status}`) });
+    }
+    return { status, outputs, pending, blocked, detailLevel, progress: task.progress, ...(pendingReason === "aborted" ? { aborted: true } : {}) };
 }
 
 function buildCharacterCandidate(projectNodes: Array<Record<string, unknown>>, segment: H3Segment, rawCharacters: Array<Record<string, unknown>>, rawRemoveGroupIds: string[] = []) {
@@ -1298,11 +1409,12 @@ export const pluginMcp: PluginMcpModule = {
                 if (!batch) return readOne(input);
                 const segmentIds = [...new Set((input.segmentIds as string[]))];
                 const projectId = String(input.projectId || ""), nodeId = String(input.nodeId || "");
+                if (!nodeId) throw Object.assign(new Error("批量读取（segmentIds）必须提供 nodeId；单段读取可省略 nodeId，按 segmentId 自动定位所在节点"), { code: "INVALID_INPUT" });
                 const started = Date.now();
                 const project = context.getCanvasH3Context ? await context.getCanvasH3Context(projectId, nodeId, undefined, undefined, { segmentIds, savedOnly: true }) : await context.getCanvasProject(projectId);
                 const node = (project.nodes as AgentCanvasNode[] || []).find(node => node.id === nodeId);
                 if (!node || !isH3Node(node)) throw new Error(`找不到 H3 画布节点:${nodeId}`);
-                const available = new Set(segmentsOf(node).map(segment => String(segment.id)));
+                const available = new Set(segmentsOf(node).flatMap(segment => [String(segment.id || ""), h3TargetIdOf(segment)].filter(Boolean)));
                 const items = await Promise.all(segmentIds.filter(id => available.has(id)).map(segmentId => readOne({ ...input, segmentId }, project)));
                 return { ok: true, projectId, nodeId, revision: Number(project.revision || 0), requestedCount: segmentIds.length, returnedCount: items.length,
                     items, missingSegmentIds: segmentIds.filter(id => !available.has(id)), timings: { projectReadMs: Date.now() - started } };
@@ -1365,7 +1477,7 @@ export const pluginMcp: PluginMcpModule = {
             },
             h3_get_clip_references: async (input) => {
                 const { projectId, nodeId, segmentId, revision, timings, snapshot } = await readH3Clip(context, input);
-                return { ok: true, projectId, nodeId, segmentId, revision, references: snapshot!.references, referenceCount: snapshot!.referenceCount, ...(snapshot!.labelMapHash ? { labelMapHash: snapshot!.labelMapHash } : {}), characterGroups: snapshot!.characterGroups, issues: snapshot!.issues, timings };
+                return { ok: true, projectId, nodeId, segmentId, revision, references: snapshot!.references, referenceCount: snapshot!.referenceCount, bindings: snapshot!.bindings, bindingCount: snapshot!.bindingCount, enabledCount: snapshot!.enabledCount, ...(snapshot!.labelMapHash ? { labelMapHash: snapshot!.labelMapHash } : {}), characterGroups: snapshot!.characterGroups, issues: snapshot!.issues, timings };
             },
             h3_get_clip_runtime: async (input) => {
                 const { projectId, nodeId, segmentId, segment, revision, timings } = await readH3Clip(context, input, undefined, false);
@@ -1586,7 +1698,7 @@ export const pluginMcp: PluginMcpModule = {
                 const result = await context.backend.applyCanvasOperations(projectId, [{ type: "delete_h3_segment", nodeId, segmentId }], Number(project.revision || 0));
                 return { ok: true, projectId, nodeId, segmentId, revision: result.revision };
             },
-            h3_run_all_clips: async (input) => {
+            h3_run_all_clips: async (input, _context, request) => {
                 const projectId = String(input.projectId || "");
                 const override = (input.params as Record<string, unknown>) || {};
                 const onlyIds = Array.isArray(input.nodeIds) ? (input.nodeIds as string[]).map(String) : null;
@@ -1601,7 +1713,29 @@ export const pluginMcp: PluginMcpModule = {
                 }
                 const result = await context.backend.canvasRunGeneration({ mode: "video", operation: "h3-run", projectId, nodeIds: nodes.map((node) => node.id), ...(startSegmentId ? { segmentId: startSegmentId } : {}), ...(input.endSegmentId ? { endSegmentId: String(input.endSegmentId) } : {}), runFromCurrent, skipCompleted, ...(typeof input.forceRegenerate === "boolean" ? { forceRegenerate: input.forceRegenerate } : {}), params: override, ...(typeof input.expectedPlanHash === "string" ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(typeof input.idempotencyKey === "string" ? { idempotencyKey: input.idempotencyKey } : {}) });
                 if (!result.task) throw new Error("Backend H3 批量运行未返回任务");
-                return summarizeRuntimeTask(result.task);
+                if (input.waitForCompletion !== true) return summarizeRuntimeTask(result.task);
+                // waitForCompletion=true：在 handler 内以 getTask 轮询到终态/待确认或超时后把 wait 合并回摘要（映射见 buildH3RunAllWait 注释）。
+                // 超时不取消、不重提（canvasRunGeneration 只调用 1 次）；signal 断开只停止本轮等待、不取消任务（best-effort：等 poll 间隔结束或下次查任务后察觉）。
+                const timeoutMs = clampH3WaitMs(input.timeoutMs, 60000, 1000, 1800000);
+                const pollMs = clampH3WaitMs(input.pollMs, 2000, 250, 10000);
+                const parentTaskId = result.task.id;
+                // canvasRunGeneration 回的是 CanvasGenerationTask（status 枚举不含 awaiting_confirmation），轮询拿到的才是完整 RuntimeTask，故在此加宽并在合并摘要时转回 summarize 入参。
+                let latest = result.task as unknown as import("../../runtime/types.js").RuntimeTask;
+                let latestEvents: Array<import("../../runtime/types.js").RuntimeTaskEvent> = [];
+                let pendingReason: "timeout" | "aborted" | undefined;
+                const deadline = Date.now() + timeoutMs;
+                for (;;) {
+                    if (request?.signal?.aborted) { pendingReason = "aborted"; break; }
+                    if (["succeeded", "failed", "cancelled", "awaiting_confirmation"].includes(latest.status)) break;
+                    const remain = deadline - Date.now();
+                    if (remain <= 0) { pendingReason = "timeout"; break; }
+                    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, remain)));
+                    if (request?.signal?.aborted) { pendingReason = "aborted"; break; }
+                    const polled = await context.backend.getTask(parentTaskId);
+                    latest = polled.task;
+                    latestEvents = polled.events || [];
+                }
+                return { ...summarizeRuntimeTask(latest), wait: buildH3RunAllWait(latest, latestEvents, pendingReason) };
             },
         };
     },

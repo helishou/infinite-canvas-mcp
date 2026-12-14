@@ -10,11 +10,22 @@ const propRefs = [{ id: "PROP-SWORD", name: "长刀" }, { id: "PROP-LANTERN", na
 test("提示词带上环境清单、JSON 结构与时长上限", () => {
     const { system, user } = buildChapterDemandPrompt({ chapterTitle: "第二章 破庙", chapterBody: "雨夜。", environments });
     assert.ok(system.includes('environmentId: "env-temple"（场景名：破庙）'));
-    assert.ok(system.includes("2–5")); // 影策节奏：单镜上限 5 秒，按剧情给 2–5 秒时长提示（动作短/情绪长）
-    assert.ok(system.includes("情绪与关键场面"));
+    assert.ok(system.includes("2.5–8"), "默认 relaxed 档单镜带 2.5–8 秒（与拆镜端 ShotMs 默认一致）");
+    assert.ok(system.includes("单镜不要超过 5 秒"), "单镜上限仍 5 秒");
     assert.ok(system.includes("【镜头 N】"));
     assert.ok(user.includes("第二章 破庙"));
     assert.ok(user.includes("雨夜。"));
+});
+
+test("pacing：标准档进拆镜提示词的时长带（2–6 秒、平均 3.5），与 ShotMs 硬夹同源", () => {
+    const { system } = buildChapterDemandPrompt({ chapterTitle: "第二章", chapterBody: "雨夜。", environments, pacing: "标准" });
+    assert.ok(system.includes("平均约 3.5 秒/镜"), "标准档平均秒数必须进提示词");
+    assert.ok(system.includes("2–6 秒"), "标准档单镜带 2–6 秒必须进提示词");
+    assert.ok(system.includes("标准节奏：2–5 秒为主"), "pacingRules.label 原文必须进提示词");
+    // 英文枚举与中文档名等价；未传按 relaxed。
+    assert.ok(buildChapterDemandPrompt({ chapterTitle: "t", chapterBody: "x", environments, pacing: "standard" }).system.includes("平均约 3.5 秒/镜"));
+    assert.ok(buildChapterDemandPrompt({ chapterTitle: "t", chapterBody: "x", environments }).system.includes("平均约 4.5 秒/镜"));
+    assert.ok(buildChapterDemandPrompt({ chapterTitle: "t", chapterBody: "x", environments, pacing: "bogus" }).system.includes("平均约 4.5 秒/镜"));
 });
 
 test("拆镜提示词把原文叙述句标为 speaker=旁白（对齐影策 prompts.go）", () => {

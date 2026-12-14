@@ -26,6 +26,14 @@ export const isHermesThread = (id: string) => id.startsWith(HERMES_THREAD_PREFIX
 export type HermesModelRow = { id: string; model: string; displayName: string; isDefault?: boolean; supportedReasoningEfforts: Array<{ reasoningEffort: string }> };
 
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout };
+
+/** JSON-RPC 错误的画布侧载体：message 已含 code/details，code 供回合收尾恢复判据用。 */
+export class AcpRpcError extends Error {
+    constructor(message: string, readonly code?: number, readonly data?: unknown) {
+        super(message);
+        this.name = "AcpRpcError";
+    }
+}
 type SessionUpdate = JsonRecord & { sessionUpdate?: string };
 
 const ACP_PROTOCOL_VERSION = 1;
@@ -199,7 +207,7 @@ class AcpConnection {
             if (!entry) return;
             this.pending.delete(id);
             if (entry.timer) clearTimeout(entry.timer);
-            if (message.error) entry.reject(new Error(String(field(message.error, "message") || "Hermes ACP 请求失败")));
+            if (message.error) entry.reject(acpRpcError(message.error));
             else entry.resolve(message.result as JsonRecord);
             return;
         }
@@ -380,6 +388,18 @@ export class HermesAcpClient {
             this.finishTurn(sessionId, { status: String(field(result, "stopReason") || "end_turn"), usage: field(result, "usage") as JsonRecord | undefined });
         }).catch((error) => {
             const state = this.turns.get(sessionId);
+            // Hermes 收尾段抛成 -32603 时，模型已 stop、最终文本常已流式到达：文本完整且工具
+            // 全部终态就别把整轮标失败（上游 _finish_turn 异常只剩一句 Internal error）。
+            // 判据宁缺毋滥：必须是 -32603、末段正文非空、且没有 pending 的工具调用；
+            // 原始 code/details 仍落日志供追责上游，usage 取不到就不补（绝不编 0）。
+            if (isRecoverableFinishError(error) && state && turnTextRecoverable(state)) {
+                logger.warn("Hermes session/prompt 收尾失败但文本完整，按成功收敛回合", {
+                    sessionId, threadId, turnId, error: errorMessage(error),
+                    textChars: state.messageText.trim().length,
+                });
+                this.finishTurn(sessionId, { status: "end_turn" });
+                return;
+            }
             this.turns.delete(sessionId);
             state?.reject(error instanceof Error ? error : new Error(String(error)));
         });
@@ -546,6 +566,50 @@ export class HermesAcpClient {
         state.reasoningItemId = "";
         state.reasoningText = "";
     }
+}
+
+/**
+ * 把 JSON-RPC error 压成可读原因：Hermes 侧通用异常一律回 -32603 "Internal error"，
+ * 真因只在 error.data.details 里（acp.connection 的 internal_error 路径）。
+ * 只取 message 会把上下文溢出/会话不存在/落盘失败全抹成同一句，面板与日志都无从区分。
+ */
+export function acpRpcErrorMessage(errorValue: unknown): string {
+    const record = errorValue && typeof errorValue === "object" ? errorValue as JsonRecord : {};
+    const message = String(field(record, "message") || "Hermes ACP 请求失败");
+    const code = field(record, "code");
+    const data = field(record, "data");
+    const detail = data && typeof data === "object" && !Array.isArray(data)
+        ? String(field(data as JsonRecord, "details") || field(data as JsonRecord, "message") || field(data as JsonRecord, "error") || "")
+        : (typeof data === "string" ? data : "");
+    const suffix = [code !== undefined && code !== null ? `code=${code}` : "", detail.trim()].filter(Boolean).join(" ");
+    return suffix ? `${message}（${suffix}）` : message;
+}
+
+/** 把 JSON-RPC error 包成带 code/data 的错误，供 prompt 收尾恢复判据与日志追责上游。 */
+function acpRpcError(errorValue: unknown): AcpRpcError {
+    const record = errorValue && typeof errorValue === "object" ? errorValue as JsonRecord : {};
+    const code = field(record, "code");
+    return new AcpRpcError(acpRpcErrorMessage(errorValue), typeof code === "number" ? code : undefined, field(record, "data"));
+}
+
+/** 只有上游收尾段的 -32603 允许走文本完整恢复；超时/断连/参数错都不是「收尾失败」，不恢复。 */
+export function isRecoverableFinishError(error: unknown): boolean {
+    return error instanceof AcpRpcError && error.code === -32603;
+}
+
+/**
+ * 文本完整判据（可判定的最小集）：末段正文非空，且没有停在 pending/in_progress 的工具调用。
+ * 注意 state.messageText 只累当前 messageId 段：最终文本若已在流式里以新 messageId 开段，
+ * 它就在这里；若 -32603 发生在最终文本重发之前，末段即最终文本本身。工具没收尾说明
+ * 模型还没 stop（卡在工具轮），文本完整也可能是中间句，必须不恢复。
+ */
+export function turnTextRecoverable(state: { messageText: string; tools: Map<string, JsonRecord> }): boolean {
+    if (!state.messageText.trim()) return false;
+    for (const tool of state.tools.values()) {
+        const status = String(field(tool, "status") || "");
+        if (status === "pending" || status === "in_progress") return false;
+    }
+    return true;
 }
 
 /** ACP PromptResponse.usage → 画布用量条的字段（缓存是 cached_read_tokens，不是 cached_input_tokens）。 */

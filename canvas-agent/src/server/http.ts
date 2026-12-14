@@ -827,13 +827,12 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
         if (input.includeSourceContract) query.set("includeSourceContract", "true");
         return void res.json({ ok: true, result: await backend.get(`/production/contract?${query}`) });
       }
-      if (["production_compile", "production_get_compilation", "production_apply_compilation", "production_translate_compiled_prompts", "production_diagnose_bindings"].includes(name)) {
+      if (["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"].includes(name)) {
         const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(String(input.id))}/production` : `/drama/episodes/${encodeURIComponent(String(input.id))}/production`;
         const params = new URLSearchParams({ view: String(input.view || "status"), offset: String(input.offset || 0), ...(input.pageSize ? { pageSize: String(input.pageSize) } : {}) });
         const result = name === "production_get_compilation" ? await backend.get(`${base}/compilations/${encodeURIComponent(String(input.operationId))}?${params}`)
           : name === "production_diagnose_bindings" ? await backend.get(`${base}/bindings`)
           : name === "production_apply_compilation" ? await backend.post(`${base}/apply-compilation`, { preparedId: input.preparedId })
-          : name === "production_translate_compiled_prompts" ? await backend.post(`${base}/translate-compiled-prompts`, { expectedRevision: input.expectedRevision, operationId: input.operationId, targetIds: input.targetIds })
           : await backend.post(`${base}/compile`, { operationId: input.operationId, expectedRevision: input.expectedRevision, director: input.director, scope: input.scope, ...(input.apply ? { apply: true } : {}) });
         return void res.json({ ok: true, result });
       }

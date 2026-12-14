@@ -403,7 +403,8 @@ test("分镜帧不污染 Subject 身份，摘要和持续时长从分镜轨道�
     });
 
     assert.match(generated.prompt, /\[keyframe completion \+ reference generation \+ audio reference\]/u);
-    assert.match(generated.prompt, /<Subject 1> is 谢临渊\./u);
+    // 人物定义按当前格式输出角色名 + identity 图职责（identity: <Picture N>）；分镜帧仍不得成为身份来源（见下一条）。
+    assert.match(generated.prompt, /<Subject 1> is 谢临渊; identity: <Picture 3>\./u);
     assert.doesNotMatch(generated.prompt, /<Subject 1> is[\s\S]*visual identity defined by reference\(s\) <Picture 1>/u);
     assert.match(generated.prompt, /Storyboard images establish shot-entry keyframes, not frozen poses/u);
     assert.match(generated.prompt, /can perform naturally while the camera remains stable/u);

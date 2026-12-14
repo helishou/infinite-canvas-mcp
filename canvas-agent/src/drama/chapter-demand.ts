@@ -12,7 +12,7 @@
  */
 
 import type { ChapterBeat, ChapterScenePlan } from "./chapter-storyboard.js";
-import { ShotTarget, LineTarget, PacingRelaxed, DialogueStandard } from "./pacing.js";
+import { ShotTarget, LineTarget, PacingRelaxed, DialogueStandard, pacingRuleFor, pacingRules } from "./pacing.js";
 
 export type ChapterDemandDraft = {
     /** 写进分集 synopsis 的需求正文；必须含【场景：】【时间：】【镜头 N】标记。 */
@@ -27,6 +27,11 @@ export type ChapterDemandRef = { id: string; name: string };
 export type ChapterDemandPromptInput = {
     chapterTitle: string;
     chapterBody: string;
+    /**
+     * 节奏档位（rapid/fast/standard/relaxed/slow，或中文档名）：决定拆镜提示词里的单镜时长带，
+     * 与 planChapterStoryboard 的 ShotMs 硬夹共用同一套 pacingRules。不传按 relaxed（与拆镜默认一致）。
+     */
+    pacing?: string;
     /** 本集已登记的场景环境；模型只能从这里挑 environmentId。 */
     environments: ChapterDemandEnvironment[];
     /** 本集已登记角色（character_registry）；模型的 beat.character_ids 只能逐字复制这里的 id。 */
@@ -63,6 +68,14 @@ const FALLBACK_BEAT_CHARS = 120;
 
 export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
     const maxShotSeconds = Math.max(1, Math.floor(input.maxShotSeconds ?? DEFAULT_MAX_SHOT_SECONDS));
+    // 节奏档位 → 拆镜提示词的单镜时长带，与拆镜端的 ShotMs 硬夹同一张 pacingRules 表：
+    // 调用方传中文档名（制作设置真值）时先归一成枚举；未传/非法值按 relaxed（拆镜默认，两端一致）——
+    // 不能直接喂给 pacingRuleFor，它对非法值归一到 rapid，会与拆镜端 relaxed 默认分叉。
+    const pacingEnum = ({ "极快": "rapid", "快": "fast", "标准": "standard", "舒缓": "relaxed", "慢": "slow" } as Record<string, string>)[String(input.pacing || "").trim()] || String(input.pacing || "").trim();
+    const pacingBand = pacingRules[pacingEnum] ? pacingRuleFor(pacingEnum) : pacingRuleFor(PacingRelaxed);
+    const pacingMinSec = pacingBand.minMs / 1000;
+    const pacingMaxSec = pacingBand.maxMs / 1000;
+    const pacingBandText = `节奏档位「${pacingBand.average}秒/镜」：每镜 seconds 控制在 ${pacingMinSec}–${pacingMaxSec} 秒（台词较长的镜可经拟合略超上限，但普通叙事/动作镜不要给到上限以上），平均约 ${pacingBand.average} 秒/镜，不要全切成同一个秒数。分镜规则（${pacingBand.label}）。`;
     const environments = input.environments.length
         ? input.environments.map(item => `- environmentId: "${item.id}"（场景名：${item.name}）`).join("\n")
         : "（本集还没有登记场景环境，请把 environmentId 留空并在 sceneName 里写场景名）";
@@ -80,7 +93,7 @@ export function buildChapterDemandPrompt(input: ChapterDemandPromptInput) {
         "JSON 结构：",
         '{"demand":"字符串","scenes":[{"sceneKey":"英文短键","sceneName":"场景名","environmentId":"已登记环境 ID","beats":[{"title":"镜头小标题","action":"这一镜看得见的画面与人物动作因果链","shotSize":"特写/近景/中景/全景/远景","camera":"运镜（固定/推/拉/摇/跟/环绕，可空）","imagePrompt":"本镜起幅静止构图","videoPrompt":"本镜按时间顺序的动作与运镜（0-2 秒……，2-5 秒……）","seconds":数字,"dialogue":"台词（可空）","speaker":"说话人（有台词时必填）","sourceQuote":"对应的原文小句","character_ids":["角色ID数组"],"prop_ids":["道具ID数组"],"scene_id":"场景ID或空串"}]}]}',
         "硬性要求：",
-        `1. 每个 beat 的 seconds 是时长提示（2–${maxShotSeconds} 秒，整数或 .5）：普通叙事 3–4 秒，动作/冲突 2–3 秒，情绪与关键场面最多 ${maxShotSeconds} 秒。单镜不要超过 ${maxShotSeconds} 秒：多个镜头合起来才构成一个剧情段，镜头过长会让整段只剩一个镜头。按剧情需要分配，不要所有镜头都用同一个秒数。`,
+        `1. 每个 beat 的 seconds 是时长提示：${pacingBandText}单镜不要超过 ${maxShotSeconds} 秒：多个镜头合起来才构成一个剧情段，镜头过长会让整段只剩一个镜头。按剧情需要分配，不要所有镜头都用同一个秒数。`,
         "3b. 单镜台词超过约 16 字时，必须拆成两个或更多连续 beat，每个 beat 只带其中一段逐字台词并给出 speaker，各自配独立的画面与景别；不要把一个长句塞进一个 beat 并把 seconds 拉到 6 秒以上。",
         "2. environmentId 只能填下面场景清单里 environmentId: 后面引号中的 ID 原值（只填 ID，不要带引号、场景名或「｜」）；清单为空时才允许留空串。",
         "3. 原文里每段引号内的对白都必须逐字提取到某个 beat 的 dialogue，并同时给出 speaker；这是硬要求，不是可选项。宁可把带对白的段落拆成独立镜头，也不要把台词省略或只写进 visual 叙述。",

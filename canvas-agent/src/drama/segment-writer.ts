@@ -60,8 +60,8 @@ export type SegmentWriterInput = {
     /** 本段没有任何真参考图绑定：模板必须禁用“参考图N”编号写法。 */
     noReferenceBindings?: boolean;
     /**
-     * 输出格式：material=中文素材稿结构（默认，旧链路）；h3-six-section=MiniMax H3 原生六段式英文。
-     * 当 prompt 步骤选用 H3 提示词技能时由 pipeline 传入 h3-six-section，让所选技能的格式要求真正生效。
+     * 输出格式：缺省/显式 h3-six-section=MiniMax H3 原生六段式英文（唯一默认交付格式）；
+     * 只有调用方明确传入 "material" 才走旧中文素材稿模板（保留旧链路/测试兼容，不再是默认）。
      */
     outputFormat?: "material" | "h3-six-section";
 };
@@ -106,6 +106,62 @@ export function unknownReferenceTokens(text: string, count: number): string[] {
         out.push(label);
     }
     return out;
+}
+
+export const H3_SIX_SECTION_NAMES = [
+    "subject_definitions",
+    "summary",
+    "retention_analysis",
+    "detailed_description",
+    "overall_soundscape",
+    "non_diegetic_music",
+] as const;
+
+export type H3SixSectionValidation = { ok: true } | { ok: false; error: string; missing: string[]; placeholders: string[] };
+
+/**
+ * 六段完整性权威校验（segment-writer 单点，制作台前端与后端流水线共用同一判据）。
+ * 模型可能提前收尾并吐出字面占位符（如 [detailed_description_placeholder]）后缺失后三段——
+ * 残稿不得被当成功写回。本校验只管六段名齐全/非空/无 *_placeholder /无 [xxx_placeholder] 字面，
+ * 不查台词/镜头细节（那是写作模板与下游编译各自的职责，避免在此复制第二套真值）。
+ * non_diegetic_music 合法正文可为 "N/A"（模板明确允许），故按「段名出现且后文非空到下一段名」判，不要求长文本。
+ */
+export function validateH3SixSectionPrompt(text: string): H3SixSectionValidation {
+    const t = String(text || "");
+    // 占位符扫描：方括号形与裸形会重叠命中（如 [detailed_description_placeholder] 内含裸字面），
+    // 按出现位置去重避免同一字面计两次；以最长匹配（方括号形优先）为准点名。
+    const hits: Array<{ start: number; end: number; text: string }> = [];
+    for (const m of t.matchAll(/\[[A-Za-z0-9_]*_placeholder\]/gi)) hits.push({ start: m.index, end: m.index + m[0].length, text: m[0] });
+    for (const m of t.matchAll(/\b[A-Za-z]+_[A-Za-z0-9_]*_placeholder\b/gi)) hits.push({ start: m.index, end: m.index + m[0].length, text: m[0] });
+    hits.sort((a, b) => a.start - b.start || b.end - a.end);
+    const placeholders: string[] = [];
+    let coveredEnd = -1;
+    for (const hit of hits) {
+        if (hit.start < coveredEnd) continue;
+        placeholders.push(hit.text);
+        coveredEnd = hit.end;
+    }
+    const sections = H3_SIX_SECTION_NAMES.map((name) => {
+        const m = new RegExp(`^${name}:[ \t]*`, "m").exec(t);
+        return { name, start: m ? m.index : -1, bodyStart: m ? m.index + m[0].length : -1 };
+    });
+    const missing = sections
+        .filter((s, i) => {
+            if (s.start < 0) return true;
+            const next = sections[i + 1];
+            const end = next && next.start >= 0 ? next.start : t.length;
+            return !t.slice(s.bodyStart, end).trim();
+        })
+        .map((s) => s.name);
+    if (placeholders.length || missing.length) {
+        return {
+            ok: false,
+            error: `PROMPT_INCOMPLETE_H3_SIX_SECTION: 缺段[${missing.join(",") || "无"}] 占位符[${placeholders.join(",") || "无"}]，拒绝把残稿当成功写回`,
+            missing,
+            placeholders,
+        };
+    }
+    return { ok: true };
 }
 
 /** 去掉模型偶尔包裹的代码块、前后空白与「第一行：」前缀，并归一参考图引用。 */
@@ -246,7 +302,7 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += noRefs
         ? "4. No reference pictures are bound: do NOT write <Picture N> or any picture token; describe looks from the established character design.\n"
         : "4. Every listed reference picture must be defined in subject_definitions and used consistently by its number.\n";
-    b += "5. Output ONLY the six plain-text sections. No markdown, no code block, no Chinese section names, no explanation.\n";
+    b += "5. Output ONLY the six plain-text sections. No markdown, no code block, no Chinese section names, no explanation. Write all six sections to the very end (subject_definitions through non_diegetic_music) in this single reply — never stop early, never emit any placeholder token such as [detailed_description_placeholder] or any *_placeholder literal; a placeholder or a missing section is a failed draft, not a valid ending. If length is tight, shorten each section's wording, but always emit all six section names with real content (non_diegetic_music may be N/A).\n";
     if (input.style || input.cameraMotion) {
         b += `\nPERFORMANCE / CAMERA: ${nonEmpty(input.style, "")} ${nonEmpty(input.cameraMotion, "")}\n`;
     }
@@ -259,9 +315,9 @@ export function buildSegmentWriterPrompt(input: SegmentWriterInput): { system: s
     const noRefs = Boolean(input.noReferenceBindings);
     const draft = buildSegmentDraft(input.shots, noRefs);
     const budget = segmentPromptBudget(input.maxChars, noRefs ? 0 : (input.referenceCount || 0));
-    // H3 六段式：所选 prompt 技能要求 H3 原生 r2v 格式时走这里（与 ep2 已验证格式一致）。
-    // 这样技能里的「输出六段英文」要求真正主导输出，而不是被下方素材稿模板压制。
-    if (input.outputFormat === "h3-six-section") {
+    // 默认输出 H3 六段式（唯一交付格式，见上方 outputFormat 注释）：缺省与显式 h3-six-section 都走这里；
+    // 只有显式 "material" 才落到下方旧中文素材稿模板。所选写作技能仍随 user 一起下发并在六段式里优先。
+    if (input.outputFormat !== "material") {
         return { system: H3_SIX_SECTION_SYSTEM, user: buildH3SixSectionUserPrompt(input, draft, noRefs, budget) };
     }
     let b = "";
@@ -315,7 +371,7 @@ export function buildH3SixSectionCondensePrompt(text: string, maxChars: number):
         "CUT FIRST: repeated style/lighting phrases, redundant adjectives, description overlapping between sections. Do not change the plot or add content.\n\n<prompt>\n" + text.trim() + "\n</prompt>\n";
 }
 
-/** 精简提示词（超上限时用，不截断）。 */
+/** 精简提示词（超上限时用，不截断）。六段式成稿应改用 buildH3SixSectionCondensePrompt 保留六段名与 <d> 对白协议。 */
 export function buildSegmentCondensePrompt(text: string, maxChars: number, noReferenceBindings = false): string {
     const target = Math.max(1, Math.floor(maxChars * 0.9));
     return `下面这段视频提示词共 ${Array.from(text).length} 个字符，超过视频模型上限 ${maxChars} 个字符（含标点、空格与换行）。请精简到 ${target} 个字符左右，绝对不能超过 ${maxChars} 个字符。\n\n` +

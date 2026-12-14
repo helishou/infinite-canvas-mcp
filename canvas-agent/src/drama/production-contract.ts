@@ -128,12 +128,13 @@ export const directorSceneWorkSchema = z.object({
 }).strict();
 export type DirectorSharedReviewWork = Omit<z.infer<typeof directorSceneWorkSchema>, "sceneId" | "stage" | "runIds" | "artifactIds" | "cursor" | "generationAuthorized" | "assetReviews"> & { assetIds?: string[] };
 export const directorSharedReviewWorkSchema: z.ZodType<DirectorSharedReviewWork> = directorSceneWorkSchema.omit({ sceneId: true, stage: true, runIds: true, artifactIds: true, cursor: true, generationAuthorized: true, assetReviews: true }).extend({ assetIds: z.array(id).optional() });
-/** 段级参考图覆写真值，落在 director.source.segments[].referenceOverrides。order/disabled 是人工排序启停，additions 是显式加入的绑定；mode=auto 仅恢复自动排序，不丢弃 additions。 */
+/** 段级参考图覆写真值，落在 director.source.segments[].referenceOverrides。order/disabled 是人工排序启停，additions 是显式加入的绑定，excluded 是画布手工删除后要从投影中排除的派生绑定快照；mode=auto 仅恢复自动排序，不丢弃 additions。 */
 export const segmentReferenceOverridesSchema = z.object({
     mode: z.enum(["auto", "manual"]),
     order: z.array(id).default([]),
     disabled: z.array(id).default([]),
     additions: z.array(z.record(z.unknown())).default([]),
+    excluded: z.array(z.record(z.unknown())).optional(),
 }).strict();
 export type SegmentReferenceOverrides = z.infer<typeof segmentReferenceOverridesSchema>;
 export const directorWorkflowSchema = z.object({
@@ -412,7 +413,13 @@ export function directorSourceV2Diagnostics(source: Record<string, unknown>) {
     const bindingIds = new Set<string>();
     const assetPlanRows = rowsForContract(source.asset_plan);
     const sharedSourceAssetOf = (assetId: string) => {
-        const row = assetPlanRows.find(item => String(item.asset_id || item.id || "") === assetId);
+        // production.ts 给同一共享资产多选造型时会在 assetId 上追加 ":selection:<hash>" 后缀，
+        // 后缀只是展示键、不是另一个资产（与 production.ts baseAssetId / 收敛还原口径一致）。
+        // 必须剥回基础 asset id 再匹配 asset_plan，否则多造型共享绑定会被全等匹配误判为本地绑定，
+        // 错误触发下方「共享来源绑定与本地绑定用途重叠」检查。
+        const cut = assetId.indexOf(":selection:");
+        const baseAssetId = cut < 0 ? assetId : assetId.slice(0, cut);
+        const row = assetPlanRows.find(item => String(item.asset_id || item.id || "") === baseAssetId);
         const shared = row?.sharedSource;
         return shared && typeof shared === "object" ? String((shared as Record<string, unknown>).assetId || "") : "";
     };
@@ -887,7 +894,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("repair_director_subject_bindings") }).strict(),
     z.object({ type: z.literal("delete_director_subject"), id, referenceAction: z.enum(["clear", "replace"]).optional(), replacementSubjectId: id.optional() }).strict(),
     z.object({ type: z.literal("create_manual_director_asset"), assetPlan: z.object({ id, kind: z.enum(["character", "scene", "prop"]), asset_name: z.string().min(1), entity_id: id.optional(), version: id, description: z.string(), purpose: z.string(), depends_on: z.array(id), status: z.literal("planned"), canvas_scope: z.enum(["episode", "shared"]).optional(), sharedSource: sharedAssetSourceSchema.optional() }).strict(), assetCard: z.object({ id, asset_id: id, asset_kind: z.enum(["character", "scene", "prop"]), asset_version: id, prompt: z.string(), references: z.array(z.unknown()) }).passthrough(), registryKind: z.enum(["character", "scene"]).optional(), registryEntity: z.record(z.unknown()).optional(), subject: subjectEntrySchema.optional() }).strict(),
-    z.object({ type: z.literal("delete_director_asset"), id, confirmed: z.literal(true) }).strict(),
+    z.object({ type: z.literal("delete_director_asset"), id, confirmed: z.literal(true), removeEntity: z.boolean().optional().describe("删除素材的同时清掉它登记的角色/场景实体与主体；仅当实体无人引用时允许，默认 false 保留实体") }).strict(),
     z.object({ type: z.literal("remove_shared_director_asset"), id }).strict(),
     z.object({ type: z.literal("set_director_shot_keyframes"), shotId: id, keyframes: z.array(shotKeyframeWriteSchema) }).strict(),
     z.object({
@@ -898,8 +905,8 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
             textMode: z.enum(["whole", "segment", "partition"]).optional(), textCuts: z.array(z.number().int().positive()).optional(),
         }).strict().refine(value => Boolean(value.speakerSubjectId) !== Boolean(value.speakerName), "对白说话人须选择已登记 Subject 或填写本镜称呼")).max(32),
     }).strict(),
-    /** 镜头内联编辑器：只改本镜主/指定 utterance 的台词文本与可选说话人，保留时间窗和跨镜引用；走 sourceHash + projectDirector 真值链。 */
-    z.object({ type: z.literal("update_shot_dialogue"), shotId: id, utteranceId: id.optional(), text: z.string().min(1), speaker: z.string().trim().min(1).optional() }).strict(),
+    /** 镜头内联编辑器：改本镜 Shot.dialogues（台词唯一真值）的文本与可选说话人；dialogueIndex 定位第几句，省略时按 utteranceId 或首句。 */
+    z.object({ type: z.literal("update_shot_dialogue"), shotId: id, utteranceId: id.optional(), dialogueIndex: z.number().int().nonnegative().optional(), text: z.string().min(1), speaker: z.string().trim().min(1).optional() }).strict(),
     z.object({ type: z.literal("edit_director_shot"), action: z.enum(["insert", "duplicate", "delete", "move", "split", "merge"]), shotId: id.optional(), targetShotId: id.optional(), newShotId: id.optional(), anchorShotId: id.optional(), position: z.enum(["before", "after"]).optional(), splitFrame: z.number().int().positive().optional(), textOffsets: z.record(z.number().int().nonnegative()).optional(), reaction: z.boolean().optional(), shot: z.record(z.unknown()).optional(), shots: z.array(z.record(z.unknown())).min(1).optional(), shotInputs: z.record(z.unknown()).optional(), firstShotPatch: z.record(z.unknown()).optional(), segment: z.record(z.unknown()).optional(), cameraShotId: id.optional() }).strict(),
     z.object({ type: z.literal("repartition_director_clips"), shotIds: z.array(id).min(1), segments: z.array(z.record(z.unknown())).min(1) }).strict(),
     z.object({ type: z.literal("reverse_sync_director_prompt"), segmentId: id, artifactId: id, sourceHash: hash, basePromptHash: hash, prompt: z.string(), canvasRevision: z.number().int().nonnegative() }).strict(),
@@ -929,7 +936,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
      * 投影层按该覆写重排并启停 H3 Clip 的 referenceBindings；mode=auto 清除覆写恢复自动派生。
      * order/disabled 都是 H3 Clip 上稳定的 binding ID（见 segment.referenceBindings[].id）。
      */
-    z.object({ type: z.literal("set_segment_reference_policy"), segmentId: id, mode: z.enum(["auto", "manual"]).optional(), order: z.array(id).optional(), disabled: z.array(id).optional(), additions: z.array(z.record(z.unknown())).optional(), additionsMode: z.enum(["append", "replace"]).optional() }).strict(),
+    z.object({ type: z.literal("set_segment_reference_policy"), segmentId: id, mode: z.enum(["auto", "manual"]).optional(), order: z.array(id).optional(), disabled: z.array(id).optional(), additions: z.array(z.record(z.unknown())).optional(), additionsMode: z.enum(["append", "replace"]).optional(), excluded: z.array(z.record(z.unknown())).optional() }).strict(),
     /**
      * 段级换造型：把本段所有镜头对该角色的参考切到指定造型图（storageKey 来自角色节点 characterImages）。
      * 造型用 subject_registry 的 selected_result 服装绑定承载，绑定按 (主体, 图片) 幂等复用；

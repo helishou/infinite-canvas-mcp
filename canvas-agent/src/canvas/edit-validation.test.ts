@@ -20,6 +20,9 @@ test("H3 reference and storyboard editor fields accept real UI patches and rejec
     assert.doesNotThrow(() => validateH3Edit({ h3CharacterGroups: {}, storyboardDurations: { board: 5 }, storyboardModeEnabled: true, storyboardCompositeEnabled: false, storyboardPromptCache: { version: 13 }, subjectDefinitions: [{ subjectId: "hero" }] }));
     for (const patch of [{ h3CharacterGroups: [] }, { storyboardDurations: "five" }, { storyboardPromptCache: null }, { storyboardModeEnabled: "true" }, { storyboardCompositeEnabled: 1 }, { subjectDefinitions: {} }]) assert.throws(() => validateH3Edit(patch), /INVALID_CLIP_FIELD/);
     assert.throws(() => validateH3Edit({ productionClipProjection: {} }), /不属于可编辑/);
+    // basePrompt（影策双轨模型稿）不在 Clip 白名单内：前端误写会整批 400，合法写回只写 prompt/promptCustom/promptSourceHash。
+    assert.throws(() => validateH3Edit({ prompt: "x", basePrompt: "model draft" }), /INVALID_CLIP_FIELD: patch\.basePrompt 不属于可编辑 Clip 配置/);
+    assert.doesNotThrow(() => validateH3Edit({ prompt: "model draft", promptCustom: false, promptSourceHash: "abc123" }));
 });
 
 test("段级音色 Note 是合法的 H3 段字段：合法结构可落盘，非法结构被类型校验挡下", () => {
