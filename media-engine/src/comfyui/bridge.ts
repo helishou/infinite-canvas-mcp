@@ -40,6 +40,21 @@ export type ComfyUiDeps = {
 };
 
 export type ComfyPreset = { id: string; name: string; kind: "image" | "video" | "audio"; inputs: string[]; params: string[] };
+
+/** 与执行引擎 comfyui2api/src/comfyui/progress-watchdog.ts 同步的无进展默认值（镜像常量，改默认时两边一起改）。 */
+export const MEDIA_ENGINE_DEFAULT_STALL_MS = 30 * 60_000;
+export const MEDIA_ENGINE_MIN_STALL_MS = 60_000;
+export const MEDIA_ENGINE_MAX_STALL_MS = 4 * 60 * 60_000;
+
+/** 与引擎 resolveProgressStallMs 同口径：空/未传恢复默认，0 关闭，钳制 1 分钟–4 小时。 */
+export function resolveMediaEngineStallMs(raw: unknown): number {
+    if (raw === undefined || raw === null) return MEDIA_ENGINE_DEFAULT_STALL_MS;
+    if (typeof raw === "string" && raw.trim() === "") return MEDIA_ENGINE_DEFAULT_STALL_MS;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return MEDIA_ENGINE_DEFAULT_STALL_MS;
+    if (value <= 0) return 0;
+    return Math.max(MEDIA_ENGINE_MIN_STALL_MS, Math.min(MEDIA_ENGINE_MAX_STALL_MS, Math.round(value)));
+}
 export type ComfyModelCatalog = { models: string[]; loras: string[]; textEncoders: string[]; videoVaes: string[]; audioVaes: string[]; latentUpscaleModels: string[]; nanfeng?: Record<string, unknown[]>; refreshedAt: string; error?: string };
 
 const NANFENG_H3_CLASS = "NanFengH3MultiReferenceGeneratorV15";
@@ -784,9 +799,14 @@ export class ComfyUiBackend {
             const clock = new ComfyExecutionClock(Date.now(), resolveComfyTimeoutMs(params.maxExecutionMs));
             executionClock = clock;
             let unknownQueuePolls = 0;
+            // 无进展超时（本 bridge 是 media-engine 镜像版，与执行引擎 comfyui2api 同源）：
+            // 与引擎 effectiveProgressStallMs 同口径（默认 30 分钟），单任务
+            // params.stallTimeoutMs 可覆盖，0 = 关闭、空值/NaN 回默认。不要再写
+            // 独立数字：与 comfyui2api/src/comfyui/progress-watchdog.ts 保持一致
+            // （DEFAULT_PROGRESS_STALL_MS=30min，钳制 1min–4h）。
             const stallTimeoutMs = params.stallTimeoutMs === undefined
-                ? 9000 * 1000
-                : Math.max(0, Number(params.stallTimeoutMs) || 0);
+                ? MEDIA_ENGINE_DEFAULT_STALL_MS
+                : resolveMediaEngineStallMs(params.stallTimeoutMs);
             // 排队阶段按提交时刻单独计排队预算，进入 running 后自动切换为本任务的执行预算。
             lastActivityAt = clock.submittedAt;
             let missingHistoryCount = 0;
