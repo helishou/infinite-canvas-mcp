@@ -2,17 +2,14 @@ import type { Request, Response, Router } from "express";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { WorkflowStore } from "./store.js";
-import type { WorkflowExecutor } from "./executor.js";
+import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import type { WorkflowConfig } from "../db.js";
-import type { ComfyUiBackend } from "../comfyui/bridge.js";
-import { convertComfyWorkflowToApi } from "./comfyui-workflow-conversion.js";
-import { findUiWorkflowFile } from "./ui-workflow-file.js";
+import { findUiWorkflowFile } from "../engine-contract/ui-workflow-file.js";
 import {
   loadInstances,
   saveInstances,
   validateInstance,
-} from "../comfyui/instances.js";
+} from "../engine-contract/instances.js";
 
 type LocalComfyWorkflowFile = { id: string; instance: string; relativePath: string; name: string; bytes: number; modifiedAt: string };
 
@@ -95,9 +92,7 @@ async function readLocalComfyWorkflow(instance: string, relativePath: string) {
 
 export function registerWorkflowRoutes(
   router: Router,
-  store: WorkflowStore,
-  executor: WorkflowExecutor,
-  comfy?: ComfyUiBackend,
+  store: WorkflowCatalog,
   onImported?: (name: string) => void | Promise<void>,
   onDeleted?: (name: string) => void | Promise<void>,
 ) {
@@ -136,16 +131,33 @@ export function registerWorkflowRoutes(
       const instance = typeof req.body?.instance === "string" ? req.body.instance : "";
       const relativePath = typeof req.body?.relativePath === "string" ? req.body.relativePath : "";
       const { selected, raw, sha256 } = await readLocalComfyWorkflow(instance, relativePath);
-      const workflow = convertComfyWorkflowToApi(JSON.parse(raw));
-      const existing = new Set((await store.list()).map((item) => item.name.toLocaleLowerCase()));
+      const workflow = JSON.parse(raw) as Record<string, unknown>;
+      const workflows = await store.list();
+      const existing = new Set(workflows.map((item) => item.name.toLocaleLowerCase()));
       const sourceName = path.basename(relativePath);
       const extension = path.extname(sourceName) || ".json";
       const stem = path.basename(sourceName, extension);
-      let name = sourceName;
-      for (let suffix = 2; existing.has(`custom/${name}`.toLocaleLowerCase()) || existing.has(name.toLocaleLowerCase()); suffix += 1) name = `${stem} (${suffix})${extension}`;
+      const customName = `custom/${sourceName}`;
+      const sameName = workflows.find((item) => item.name.toLocaleLowerCase() === customName.toLocaleLowerCase());
+      let sameSource: (typeof workflows)[number] | undefined;
+      if (!sameName) {
+        for (const item of workflows) {
+          const source = await store.getSourceLink(item.name);
+          if (source?.instance === selected.instance && source.relativePath === selected.relativePath) {
+            sameSource = item;
+            break;
+          }
+        }
+      }
+      let name = sameName?.name ?? sameSource?.name ?? sourceName;
+      if (!sameName && !sameSource && existing.has(name.toLocaleLowerCase())) {
+        for (let suffix = 2; existing.has(`custom/${name}`.toLocaleLowerCase()) || existing.has(name.toLocaleLowerCase()); suffix += 1) {
+          name = `${stem} (${suffix})${extension}`;
+        }
+      }
       const result = await store.upload(name, workflow);
       await store.saveSourceLink(result.name, { instance: selected.instance, relativePath: selected.relativePath, syncedSha256: sha256, syncedAt: new Date().toISOString() });
-      await onImported?.(result.name);
+      // Import/sync only changes workflow resources; model creation is explicit.
       res.status(201).json(result);
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
@@ -159,11 +171,11 @@ export function registerWorkflowRoutes(
       const source = detail.source;
       if (!source) return res.status(409).json({ error: "该工作流没有记录 ComfyUI 原流来源" });
       const { raw, sha256 } = await readLocalComfyWorkflow(source.instance, source.relativePath);
-      const workflow = convertComfyWorkflowToApi(JSON.parse(raw));
+      const workflow = JSON.parse(raw) as Record<string, unknown>;
       await store.saveWorkflow(name, workflow);
       const updatedSource = { ...source, syncedSha256: sha256, syncedAt: new Date().toISOString() };
       await store.saveSourceLink(name, updatedSource);
-      await onImported?.(name);
+      // Sync preserves existing model bindings without registering another model.
       res.json({ name, source: updatedSource });
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
@@ -177,7 +189,7 @@ export function registerWorkflowRoutes(
       const input = req.body?.workflow;
       if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("缺少 workflow 对象");
       const uiWorkflow = Array.isArray((input as { nodes?: unknown }).nodes) ? input as Record<string, unknown> : undefined;
-      const workflow = convertComfyWorkflowToApi(input);
+      const workflow = await store.convertGraph(input);
       res.json({ workflow, ...(uiWorkflow ? { uiWorkflow } : {}) });
     } catch (error) {
       res.status(400).json({ error: error instanceof Error ? error.message : String(error) });
@@ -198,7 +210,8 @@ export function registerWorkflowRoutes(
           detail.source.syncState = "missing";
         }
       }
-      res.json(detail);
+      // 参考图槽位由引擎算好后随详情一起返回（与 /v1/models/{id} 同源），画布不再本地重算。
+      res.json({ ...detail, imageInputCounts: detail.imageInputCounts ?? {}, imageInputFieldIds: detail.imageInputFieldIds ?? [] });
     } catch (error) {
       res
         .status(404)
@@ -216,7 +229,7 @@ export function registerWorkflowRoutes(
         workflow: Record<string, unknown>;
       };
       const result = await store.upload(name, workflow);
-      await onImported?.(result.name);
+      // Import/sync only changes workflow resources; model creation is explicit.
       res.status(201).json(result);
     } catch (error) {
       res
@@ -253,7 +266,7 @@ export function registerWorkflowRoutes(
         name || "workflow.json",
         normalizedPackage,
       );
-      if (exposeModel !== false) await onImported?.(result.name);
+      if (exposeModel === true) await onImported?.(result.name);
       res.status(201).json(result);
     } catch (error) {
       res
@@ -273,7 +286,7 @@ export function registerWorkflowRoutes(
         const pkg = await store.exportPackage(name);
         if (pkg?.config) pkg.config = normalizeWorkflowConfig(pkg.config);
         // 附带原始 UI 格式（有的话）：上传到 RunningHub 网页端必须用 UI 格式，API 格式编辑器解析不了。
-        const uiWorkflow = await findUiWorkflowJson(name);
+        const uiWorkflow = Array.isArray(pkg.workflow.nodes) ? pkg.workflow : await findUiWorkflowJson(name);
         res.json(uiWorkflow ? { ...pkg, uiWorkflow } : pkg);
       } catch (error) {
         res
@@ -346,17 +359,9 @@ export function registerWorkflowRoutes(
     async (req: Request, res: Response) => {
       try {
         const name = decodeURIComponent(req.params.name as string);
-        if (!comfy)
-          return res
-            .status(503)
-            .json({ options: {}, error: "ComfyUI backend not available" });
         const controller = new AbortController();
         req.on("close", () => controller.abort());
-        const options = await store.getComboOptions(
-          name,
-          comfy,
-          controller.signal,
-        );
+        const options = await store.getComboOptions(name);
         res.json({ options });
       } catch (error) {
         res
@@ -406,10 +411,12 @@ export function registerWorkflowRoutes(
         let pushed = false;
         let pushError = "";
         try {
+          // 磁盘保留 ComfyUI 原始画布格式；运行中的伴生扩展只接受 API/prompt 格式。
+          const apiGraph = await store.convertGraph(detail.workflow);
           const resp = await fetch(`http://${instance}/infinite-canvas/open-workflow`, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ graph: detail.workflow, title: file }),
+            body: JSON.stringify({ graph: apiGraph, title: file }),
             signal: AbortSignal.timeout(5000),
           });
           const json = await resp.json().catch(() => ({}));
@@ -478,16 +485,11 @@ export function registerWorkflowRoutes(
         const clientId = randomUUID();
         // 后台运行：立即返回 taskId，ComfyUI 执行在后台进行；前端轮询任务状态取结果。
         // 避免同步长连接被中断导致前端 "Failed to fetch" 而后端已提交 ComfyUI（重复点击堆积任务）。
-        const { taskId } = await executor.runBackground(
-          detail.workflow,
-          config,
-          fields,
-          clientId,
-          undefined,
+        // 执行在引擎里：画布只发 HTTP，拿回引擎任务 id 供前端轮询。
+        const { taskId } = await store.run(
           name,
-          typeof body.clientTaskId === "string" && body.clientTaskId
-            ? body.clientTaskId
-            : undefined,
+          fields,
+          typeof body.clientTaskId === "string" && body.clientTaskId ? body.clientTaskId : clientId,
         );
         res.json({ taskId });
       } catch (error) {

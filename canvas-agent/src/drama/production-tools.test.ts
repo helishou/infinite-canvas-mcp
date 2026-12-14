@@ -19,10 +19,18 @@ test("unified run routing preserves canvas defaults and explicit published input
 import assert from "node:assert/strict";
 import { productionToolNames, productionToolRequest, productionToolSchemas, executeProductionTool, isProductionTool } from "./production-tools.js";
 
+test("readiness accepts the shared snapshot name without changing the source contract", () => {
+    const bySnapshot = productionToolRequest("production_get_readiness", { kind: "episode", id: "ep", snapshot: "published" });
+    assert.equal((bySnapshot as { path: string }).path.includes("source=published"), true);
+    const bySource = productionToolRequest("production_get_readiness", { kind: "episode", id: "ep", source: "published" });
+    assert.deepEqual(bySource, bySnapshot);
+    assert.throws(() => productionToolRequest("production_get_readiness", { kind: "episode", id: "ep", source: "draft", snapshot: "published" }), /READINESS_SNAPSHOT_CONFLICT/);
+});
+
 const cases: Record<string, { input?: Record<string, unknown>; method: string; suffix: string }> = {
     production_preflight: { input: { action: "generate", request: { expectedRevision: 2 } }, method: "POST", suffix: "/preflight" },
-    production_get: { method: "GET", suffix: "?view=summary&snapshot=draft" },
-    production_get_source: { input: { sourceSection: "shots" }, method: "GET", suffix: "?view=source&snapshot=draft&sourceSection=shots&pageSize=20" },
+    production_get: { method: "GET", suffix: "?view=summary&snapshot=draft&includeRefreshes=false" },
+    production_get_source: { input: { sourceSection: "shots" }, method: "GET", suffix: "?view=source&snapshot=draft&sourceSection=shots&pageSize=20&includeRefreshes=false" },
     production_get_artifact_index: { method: "GET", suffix: "?view=artifact_index&snapshot=draft&pageSize=20" },
     production_get_artifact: { input: { targetId: "seg/1" }, method: "GET", suffix: "?view=artifacts&snapshot=draft&targetIds=seg%2F1&chunkBytes=32768" },
     production_get_workbench: { input: { targetId: "seg/1", view: "clip_workbench" }, method: "GET", suffix: "?view=clip_workbench&snapshot=draft&targetIds=seg%2F1&chunkBytes=32768&includeContext=false&includeRuntime=false" },
@@ -45,6 +53,12 @@ const cases: Record<string, { input?: Record<string, unknown>; method: string; s
     production_sync_clips: { method: "POST", suffix: "/sync-clips" },
     production_get_run: { input: { version: 2 }, method: "GET", suffix: "/runs/2" },
     production_export_markdown: { input: { stage: "shots", version: 2 }, method: "GET", suffix: "/export?stage=shots&version=2" },
+    // 写镜在本地把 beats 装箱成 ops 后打同一个 /ops 端点，body 是投影结果而不是原始入参（见下方断言分支）。
+    production_write_storyboard: {
+        input: { chapterId: "chapter-1", scene: { environmentId: "env-1", beats: [{ title: "开场", action: "推门进入", shotSize: "近景", seconds: 3 }] }, operationId: "write-storyboard", expectedRevision: 3 },
+        method: "POST",
+        suffix: "/ops",
+    },
 };
 test("25 unified contracts route same IDs by explicit owner and reject mixed identities", () => {
     assert.equal(productionToolNames.length, 25);
@@ -59,6 +73,13 @@ test("25 unified contracts route same IDs by explicit owner and reject mixed ide
                 const { operationId, expectedRevision, ...operation } = c.input!;
                 assert.deepEqual(request.body, { operationId, expectedRevision, ops: [{ type: "split_director_scene", ...operation }] });
             } else if (name === "production_retire_run") assert.deepEqual(request.body, { reason: c.input!.reason });
+            else if (name === "production_write_storyboard") {
+                // 写镜的 body 是 { operationId, expectedRevision, ops }，ops 由 beats 在本地装箱，不是原始入参。
+                const body = request.body as Record<string, any>;
+                assert.equal(body.operationId, c.input!.operationId);
+                assert.equal(body.expectedRevision, c.input!.expectedRevision);
+                assert.ok(Array.isArray(body.ops) && body.ops.length > 0);
+            }
             else assert.deepEqual(request.body, c.input);
         }
     }

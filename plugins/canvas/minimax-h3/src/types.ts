@@ -84,6 +84,7 @@ export type H3Segment = {
     // H3Runner catch 块写 segment.status: "error" 时把 errorDetails 也写到 segment 上，
     // H3ClipCard 用它显示 hover 提示，避免前端"卡片不更新"的视觉假象。
     errorDetails?: string;
+    failureLayer?: string;
     taskMode?: string;
     storyboardCompositeEnabled?: boolean;
     /** 设置中选择的视觉风格模板 id；仅运行时注入提示词，null = 不加模板。 */
@@ -110,15 +111,8 @@ export type H3Segment = {
     t8CacheDevice?: string;
     t8MetricStride?: number;
     t8Verbose?: boolean;
-    sigmaEnabled?: boolean;
     videoSigmaShift?: number;
     audioSigmaShift?: number;
-    sigmaMode?: string;
-    lowSigmaStart?: number;
-    lowSigmaEnd?: number;
-    sigmaRefineSteps?: number;
-    sigmaCurve?: string;
-    manualSigma?: string;
     dualSampling?: boolean;
     dualSamplingRatio?: number;
     dualSampler?: string;
@@ -151,6 +145,7 @@ export type H3Segment = {
     faceRefineBlend?: number;
     /** Two-phase mode uses a durable decoded first-pass video; it does not reuse V15 latent. */
     confirmationMode?: boolean;
+    autoAcceptConfirmation?: boolean;
     firstPassResult?: string;
     firstPassStorageKey?: string;
     firstPassFingerprint?: string;
@@ -164,7 +159,10 @@ export type H3Segment = {
     runtimeReserveEnabled?: boolean;
     uniBlockSwapEnabled?: boolean;
     uniBlockSwapBlocks?: number;
-    /** 连续生成模式：保留跨 Clip 的 H3 模型缓存，减少下一段冷启动。默认关闭。 */
+    /**
+     * 连续生成模式：保留跨 Clip 的 H3 模型缓存，减少下一段冷启动。
+     * 默认关闭；关闭时每个任务成功后由 Backend 调 /free 完整释放模型（H3 全套常驻 host 约 38 GB 提交）。
+     */
     keepModelCache?: boolean;
     latentUpscaleEnabled?: boolean;
     /** Only applies while latent upscaling is enabled; independent of face refinement confirmation. */
@@ -254,14 +252,8 @@ export type H3Segment = {
     erMaxStage?: number;
     erEta?: number;
     erSNoise?: number;
-    audioDriveMarkers?: string;
-    audioDriveSegmentImages?: string;
-    audioDriveSegmentStoryboards?: string;
-    audioDriveCreative?: string;
-    audioDriveExclude?: string;
     audioDriveStart?: number;
     audioDriveEnd?: number;
-    teAccel?: boolean;
     /** 后路开关：改用老的合并流（单个南风 V15 原生节点）。默认关闭 = 走展开流。 */
     mergedWorkflow?: boolean;
     noDub?: boolean;
@@ -299,6 +291,7 @@ export type H3Segment = {
     trimOut?: number;
     // 本段的 outgoing 开关：将本段的 AV latent 传给紧邻下一段；后端负责连续组任务描述符。
     motionContextEnabled?: boolean;
+    videoContinuation?: boolean;
     // 上一段成品视频作为「参考视频」喂进本段：必须显式开启，默认关闭。
     // 只有链式续跑（runFromCurrent）时生效；标在本段上（index > 0 才有意义）。
     // 仅保留历史记录兼容；新配置和执行器不再消费该字段。
@@ -307,6 +300,7 @@ export type H3Segment = {
     // （仅运行时拼接，不写回 prompt 编辑区）。该开关标在本段上，表示「把我的尾帧传给下一段」。
     // 注意：唯一有效键名是 tailFrameContinuation；不要再引入 tailFrameEnabled 之类的别名。
     tailFrameContinuation?: boolean;
+    tailFrameAnchor?: { storageKey: string; sourceSegmentId?: string; capturedAt?: number };
     motionContextNoiseEnabled?: boolean;
     motionContextNoiseAlpha?: number;
     motionContextNoiseAlphaEnd?: number;
@@ -322,7 +316,6 @@ export type H3Segment = {
     precision?: string;
     sageAttention?: string;
     allowCompile?: boolean;
-    sizeMultiple?: number;
     sampler?: string;
     scheduler?: string;
     steps?: number;

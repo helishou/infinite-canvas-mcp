@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { readFile, stat } from "node:fs/promises";
 import fs from "node:fs";
 import { productionWorkspaceRequest } from "../drama/production-workspace-contract.js";
+import { assertProductionSourceFields } from "../drama/production-source-fields.js";
 import { productionToolPreflight } from "../drama/production-tool-preflight.js";
 import path from "node:path";
 import express, {
@@ -17,11 +18,15 @@ import express, {
 } from "express";
 
 import { runClaudeTurn } from "../agent/claude.js";
-import { LlmAgent, isLlmThread, type LlmSettings } from "../agent/llm.js";
+import { refreshDramaStageContext } from "../agent/stage-hint.js";
+import { HermesAgent, isHermesThread, type HermesSettings } from "../agent/hermes-agent.js";
+import { LoopAgent, isLoopThread } from "../agent/loop-agent.js";
+import { resolveHermesFavorites, syncHermesProviders } from "../agent/hermes-favorites.js";
 import {
   archiveCodexThread,
   CodexSkillLookupError,
   configureCodexSkill,
+  generateCodexRulesDraft,
   generateCodexSkillDraft,
   interruptCodexTurn,
   isRecoverableThreadError,
@@ -62,10 +67,14 @@ import {
   type CanvasAgentConfig,
 } from "../config.js";
 import { logger } from "../utils/logger.js";
+import { errorMessage } from "../utils/value.js";
 import { productionWriteReceipt } from "../drama/production-read.js";
 import { checkVersions } from "../version-check.js";
 import { SkillStore, SkillStoreError } from "../skills/store.js";
 import { bundledSkillWarnings } from "../skills/bundled.js";
+import { learnFromTurn, withLearnedRulesContext, type LearnTurnInput } from "../rules/auto-learn.js";
+import { parseRuleDraft, ruleDraftPrompt, ruleDraftToCandidates, RULE_DRAFT_OUTPUT_SCHEMA, type RuleLearnMessage } from "../rules/learn.js";
+import { addRuleCandidates, deleteRule, enabledRulesFor, formatRulesContext, readLearnedRules, reviewRule, selectRuleCategories, setAutoLearn, setRuleEnabled, updateRule } from "../rules/store.js";
 import {
   backendComfyUi,
   createBackendClient,
@@ -84,7 +93,7 @@ export type AgentHttpOptions = {
   backendUrl?: string;
   backendToken?: string;
   /** Backend owns channels and API-backed conversation history. */
-  settings?: LlmSettings;
+  settings?: HermesSettings;
 };
 
 export type AgentHttpRuntime = {
@@ -126,10 +135,22 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     const dramaId = String(result.context?.dramaId || "").trim();
     return { dramaId, source: dramaId ? "browser-focused" as const : "none" as const };
   };
-  const llm = options.settings ? new LlmAgent(options.settings, backend.backendUrl, backend.backendToken) : undefined;
-  const useLlm = () => {
+  const hermes = options.settings ? new HermesAgent(options.settings, backend.backendUrl, backend.backendToken) : undefined;
+  // 预热 ACP 进程（实测 spawn + initialize + 插件发现约 7 秒）：与 Backend 启动并行，
+  // 不能人为再等 2.5 秒——那段等待完全落在用户「画布刚开、第一次对话」的延迟里。
+  if (hermes) setTimeout(() => { void hermes.warm(ensureSiteWorkspace(config).workspacePath).catch((error) => logger.warn("Hermes ACP prewarm failed", { error: errorMessage(error) })); }, 0).unref?.();
+  const loop = options.settings ? new LoopAgent(options.settings, backend.backendUrl, backend.backendToken) : undefined;
+  const useLoop = () => isLoopThread(ensureSiteWorkspace(config).activeThreadId || "");
+  const useHermes = () => {
     const id = ensureSiteWorkspace(config).activeThreadId || "";
-    return Boolean(llm && (isLlmThread(id) || !id && llm.providers().some(provider => provider.kind !== "codex-cli")));
+    return Boolean(hermes && (isHermesThread(id) || !id && hermes.providers().some(provider => provider.kind === "hermes")));
+  };
+  // 按模型/线程选引擎解析渠道：hermes.providers() 已不含 agent-loop，loop 模型必须走 loop.provider()，
+  // 否则 loop 线程会解析不到自己的模型（MODEL_RUNTIME_CHANGED 误判 / 建线走错分支）。
+  const resolveAgentProvider = (model: string | undefined, threadId?: string) => {
+    if (!model) return undefined;
+    if (model.startsWith("loop-") || (threadId !== undefined && isLoopThread(threadId))) return loop?.provider(model);
+    return hermes?.provider(model);
   };
   // Codex 会话与 Agent 共用当前已解析的 Backend 连接，不再从用户全局配置猜测端点或密钥。
   process.env.INFINITE_CANVAS_BACKEND_URL = backend.backendUrl;
@@ -214,21 +235,30 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
   ) => {
     if (draftThreadStart) return draftThreadStart;
     const workspace = ensureSiteWorkspace(config);
-    let prepared!: Promise<Record<string, unknown>>;
-    prepared = (async () => {
+    // loop/hermes 的 startThread 是同步的，整段 body 可能在没有 await 的情况下跑完；
+    // 延后一个微任务启动，draftThreadStart 才先于守卫赋值，同步路径不会被当成「已被取代」而跳过收尾。
+    const prepared: Promise<Record<string, unknown>> = Promise.resolve().then(async () => {
       emit("agent_bootstrap", {
         type: "codex.preparing",
         sourceClientId: clientId,
       });
       try {
-        const selectedModel = model?.includes("::") ? model : llm?.defaultModel();
-        const provider = selectedModel ? llm?.provider(selectedModel) : undefined;
+        const selectedModel = model?.includes("::") ? model : hermes?.defaultModel();
+        const provider = resolveAgentProvider(selectedModel);
         const thread = provider?.kind === "codex-cli"
           ? await startCodexThread(emit, workspace.workspacePath, permission, true, provider.model)
-          : llm && llm.providers().length ? llm.startThread(workspace.workspacePath, selectedModel)
-          : await startCodexThread(emit, workspace.workspacePath, permission, true);
-        if (provider?.kind === "codex-cli") llm!.rememberCodexThread(thread.id, provider.id);
-        if (llm && isLlmThread(thread.id)) await llm.prepare(thread.id, workspace.workspacePath, emit);
+          : provider?.kind === "agent-loop"
+            ? loop!.startThread(workspace.workspacePath, provider.id)
+            : hermes && hermes.providers().length ? hermes.startThread(workspace.workspacePath, selectedModel)
+            : await startCodexThread(emit, workspace.workspacePath, permission, true);
+        if (provider?.kind === "codex-cli") hermes!.rememberCodexThread(thread.id, provider.id);
+        // loop 引擎不走 hermes.prepare，但同样要补一份 MCP 就绪清单，否则 conversationInventoryComplete
+        // 永远为 false、会话卡在 preparing（mutation 锁不释放，后续 reset 全被 CONVERSATION_BUSY 拒）。
+        // loop 直接进程内用 Backend /mcp 工具，没有单独的 MCP 连接要等，直接报就绪即可。
+        if (isLoopThread(thread.id)) {
+          emit("agent_bootstrap", { type: "mcp.complete", phase: "preheat", threadId: thread.id, services: [{ name: "infinite-canvas", authStatus: "session" }] });
+        }
+        if (hermes && isHermesThread(thread.id) && !isLoopThread(thread.id)) await hermes.prepare(thread.id, workspace.workspacePath, emit);
         if (draftThreadStart !== prepared) return thread;
         const threadId = String((thread as Record<string, unknown>).id || "");
         if (threadId && !ensureSiteWorkspace(config).activeThreadId) {
@@ -254,7 +284,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       } finally {
         if (draftThreadStart === prepared) draftThreadStart = null;
       }
-    })();
+    });
     draftThreadStart = prepared;
     return prepared;
   };
@@ -275,9 +305,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       threadId,
       sourceClientId: clientId || undefined,
     });
-    const result = llm && isLlmThread(threadId)
-      ? await llm.prepare(threadId, workspace.workspacePath, emit)
-      : await resumeCodexThread(emit, threadId, workspace.workspacePath, permission, true);
+    const result = isLoopThread(threadId) && loop
+      ? loop.read(threadId, workspace.workspacePath)
+      : hermes && isHermesThread(threadId)
+        ? await hermes.prepare(threadId, workspace.workspacePath, emit)
+        : await resumeCodexThread(emit, threadId, workspace.workspacePath, permission, true);
     session.completeConversationPreparation(threadId);
     return result;
   };
@@ -695,7 +727,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       if (name === "director_subagent") return void res.json({ ok: true, result: await executeDirectorSubagentTool(backend, input) });
       if (isProductionTool(name)) return void res.json({ ok: true, result: await executeProductionTool(backend, name, input) });
       const workspaceRequest = productionWorkspaceRequest(name, input);
-      if (workspaceRequest) return void res.json({ ok: true, result: workspaceRequest.method === "GET" ? await backend.get(workspaceRequest.path) : productionWriteReceipt(await backend.post(workspaceRequest.path, workspaceRequest.body), { tool: name, input }) });
+      if (workspaceRequest) return void res.json({ ok: true, result: workspaceRequest.method === "GET" ? assertProductionSourceFields(await backend.get(workspaceRequest.path), input) : productionWriteReceipt(await backend.post(workspaceRequest.path, workspaceRequest.body), { tool: name, input }) });
       if (isCollaborationTool(name))
         return void res.json({
           ok: true,
@@ -795,14 +827,13 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
         if (input.includeSourceContract) query.set("includeSourceContract", "true");
         return void res.json({ ok: true, result: await backend.get(`/production/contract?${query}`) });
       }
-      if (["production_compile", "production_get_compilation", "production_apply_compilation", "production_translate_compiled_prompts", "production_diagnose_bindings"].includes(name)) {
+      if (["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"].includes(name)) {
         const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(String(input.id))}/production` : `/drama/episodes/${encodeURIComponent(String(input.id))}/production`;
         const params = new URLSearchParams({ view: String(input.view || "status"), offset: String(input.offset || 0), ...(input.pageSize ? { pageSize: String(input.pageSize) } : {}) });
         const result = name === "production_get_compilation" ? await backend.get(`${base}/compilations/${encodeURIComponent(String(input.operationId))}?${params}`)
           : name === "production_diagnose_bindings" ? await backend.get(`${base}/bindings`)
           : name === "production_apply_compilation" ? await backend.post(`${base}/apply-compilation`, { preparedId: input.preparedId })
-          : name === "production_translate_compiled_prompts" ? await backend.post(`${base}/translate-compiled-prompts`, { expectedRevision: input.expectedRevision, operationId: input.operationId, targetIds: input.targetIds })
-          : await backend.post(`${base}/compile`, { operationId: input.operationId, expectedRevision: input.expectedRevision, director: input.director, scope: input.scope });
+          : await backend.post(`${base}/compile`, { operationId: input.operationId, expectedRevision: input.expectedRevision, director: input.director, scope: input.scope, ...(input.apply ? { apply: true } : {}) });
         return void res.json({ ok: true, result });
       }
       return void res.json({
@@ -847,16 +878,76 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
   app.get(
     agentRoute("/codex/models"),
     route(async (req, res) => {
-      const id = ensureSiteWorkspace(config).activeThreadId || "";
-      const configured = llm && req.query.source !== "codex" && (req.query.source === "llm" || llm.providers().length > 0 && (!id || isLlmThread(id) || llm.codexThreadModel(id)));
-      if (!configured) return void res.json({ ok: true, ...(await listCodexModels(emit)) });
-      let native: Awaited<ReturnType<typeof listCodexModels>>["data"] = [];
+      const source = String(req.query.source || "");
+      if (source === "hermes-catalog") {
+        if (!hermes) return void res.status(503).json({ ok: false, error: "Hermes 运行时不可用" });
+        const cwd = ensureSiteWorkspace(config).workspacePath;
+        try {
+          return void res.json({ ok: true, data: await hermes.catalog(cwd) });
+        } catch (error) {
+          // 目录读不出来要说清原因（hermes 未安装 / ACP 起不来 / 会话建不起来），不能只回 Internal error。
+          return void res.status(500).json({ ok: false, error: `Hermes 模型目录读取失败：${error instanceof Error ? error.message : String(error)}` });
+        }
+      }
+      // 列表恒为「本机 Codex 原生模型 + 渠道模型」的并集。
+      // 只按当前对话类型给一侧，另一侧已保存的模型会从下拉里消失，表现就是「引擎被还原」。
       const errors: Array<{ message: string }> = [];
-      if (llm!.providers().some(provider => provider.kind === "codex-cli")) {
+      let native: Awaited<ReturnType<typeof listCodexModels>>["data"] = [];
+      // 只有真正需要 Codex 原生模型时才调用：Hermes 会话的模型下拉不需要它，
+      // 无条件调用会启动本机 Codex app-server，联网不可用时把本接口拖到 5 秒并刷慢操作告警。
+      const needsCodexNative = source === "codex" || !useHermes();
+      if (needsCodexNative) {
         try { native = (await listCodexModels(emit)).data; }
         catch (error) { errors.push({ message: error instanceof Error ? error.message : "无法读取 Codex CLI 模型列表" }); }
       }
-      res.json({ ok: true, ...llm!.models(native), ...(errors.length ? { errors } : {}) });
+      if (source === "codex") return void res.json({ ok: true, data: native, ...(errors.length ? { errors } : {}) });
+      const loopModels = loop ? loop.models().data : [];
+      const loopDefault = loopModels.some(entry => entry.isDefault);
+      // 只留一个 isDefault：任何渠道已认领默认时，原生行与另一渠道的默认标记都要让位，
+      // 否则前端在旧值失效时会退到别的引擎行，看起来像「引擎被还原」。
+      const rawChannels = hermes ? hermes.models(native).data : [];
+      const channels = loopDefault ? rawChannels.map(entry => ({ ...entry, isDefault: false })) : rawChannels;
+      const merged = rawChannels.some(entry => entry.isDefault) || loopDefault
+        ? native.map(entry => ({ ...entry, isDefault: false }))
+        : native;
+      res.json({ ok: true, data: [...merged, ...channels, ...loopModels], ...(errors.length ? { errors } : {}) });
+    }),
+  );
+  app.get(
+    agentRoute("/codex/hermes-favorites"),
+    route(async (_req, res) => {
+      if (!hermes) return void res.status(503).json({ ok: false, error: "Hermes 运行时不可用" });
+      const cwd = ensureSiteWorkspace(config).workspacePath;
+      try {
+        // 目录只用 session/new 的 availableModels：收藏能不能用要按真实目录判断，不能只做字符串拼接。
+        const catalog = await hermes.catalog(cwd);
+        return void res.json({ ok: true, data: await resolveHermesFavorites(catalog) });
+      } catch (error) {
+        return void res.status(500).json({ ok: false, error: `Hermes 收藏读取失败：${error instanceof Error ? error.message : String(error)}` });
+      }
+    }),
+  );
+  app.post(
+    agentRoute("/codex/hermes-favorites/sync"),
+    route(async (req, res) => {
+      if (!hermes) return void res.status(503).json({ ok: false, error: "Hermes 运行时不可用" });
+      const providers = Array.isArray(req.body?.providers) ? (req.body.providers as unknown[]).map((value) => String(value)) : [];
+      if (!providers.length) return void res.status(400).json({ ok: false, error: "请提供要同步的 provider" });
+      try {
+        const result = await syncHermesProviders(providers);
+        // 新 provider 只有新的 ACP 进程才会读进目录；正在跑导演回合时先不重启，等本轮结束。
+        let restarted = true;
+        let restartError = "";
+        try {
+          await hermes.restart();
+        } catch (error) {
+          restarted = false;
+          restartError = error instanceof Error ? error.message : String(error);
+        }
+        return void res.json({ ok: true, data: { ...result, restarted, ...(restartError ? { restartError } : {}) } });
+      } catch (error) {
+        return void res.status(500).json({ ok: false, error: `同步 Hermes 渠道失败：${error instanceof Error ? error.message : String(error)}` });
+      }
     }),
   );
   app.get(
@@ -864,9 +955,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     route(async (req, res) => {
       const forceReload = String(req.query.forceReload || "") === "1" && !session.codexBusy;
       const workspace = ensureSiteWorkspace(config, forceReload);
-      const result = useLlm()
-        ? await llm!.skills(workspace.workspacePath)
-        : await listCodexSkills(emit, workspace.workspacePath, forceReload);
+      const result = useLoop() && loop
+        ? await loop.skills(workspace.workspacePath)
+        : useHermes()
+          ? await hermes!.skills(workspace.workspacePath)
+          : await listCodexSkills(emit, workspace.workspacePath, forceReload);
       res.json({
         ok: true,
         data: result.skills.map((skill) => ({
@@ -890,8 +983,9 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
           .status(409)
           .json({ ok: false, error: "发起提炼的网页已断开，请重新连接后再试" });
       const selectedModel = String(req.body?.model || "") || undefined;
-      const selectedProvider = selectedModel?.includes("::") ? llm?.provider(selectedModel) : undefined;
-      if (selectedProvider && (useLlm() ? selectedProvider.kind === "codex-cli" : selectedProvider.kind !== "codex-cli")) return void res.status(409).json({ ok: false, code: "MODEL_RUNTIME_CHANGED", error: "该模型使用不同的 Agent 运行方式，请先新建对话；原对话已保留" });
+      const selectedProvider = resolveAgentProvider(selectedModel, workspace.activeThreadId || "");
+      const currentEngineKind = isLoopThread(workspace.activeThreadId || "") ? "agent-loop" : useHermes() ? "hermes" : "codex-cli";
+      if (selectedProvider && selectedProvider.kind !== currentEngineKind) return void res.status(409).json({ ok: false, code: "MODEL_RUNTIME_CHANGED", error: "该模型使用不同的 Agent 运行方式，请先新建对话；原对话已保留" });
       const model = selectedProvider?.kind === "codex-cli" ? selectedProvider.model : selectedModel;
       const effort = reasoningEffort(req.body?.effort);
       const previousCodexState = session.codexStateSnapshot;
@@ -910,7 +1004,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
                 ok: false,
                 error: "当前对话已在其他页面切换，请同步后重试",
               });
-          const history = llm && isLlmThread(threadId) ? llm.read(threadId, workspace.workspacePath) : await readCodexThread(emit, threadId, workspace.workspacePath);
+          const history = hermes && isHermesThread(threadId) ? hermes.read(threadId, workspace.workspacePath) : await readCodexThread(emit, threadId, workspace.workspacePath);
           if (
             !history.messages.some(
               (message) => message.role === "user" && message.turnId,
@@ -923,7 +1017,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
             { busy: true, threadId, turnId: "" },
             { preserveReplay: true },
           );
-          const data = llm && isLlmThread(threadId)
+          const data = hermes && isHermesThread(threadId)
             ? await generateLlmSkillDraft(history.messages.filter(message => ["user", "assistant"].includes(message.role)).map(message => ({ role: message.role, text: message.text })), model, effort)
             : await generateCodexSkillDraft(emit, workspace.workspacePath, { source, threadId, model, effort });
           if (!session.hasClient(clientId))
@@ -947,7 +1041,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
           { busy: true, threadId: workspace.activeThreadId || "", turnId: "" },
           { preserveReplay: true },
         );
-        const data = useLlm()
+        const data = useHermes()
           ? await generateLlmSkillDraft(canvasSkillSource(snapshot), model, effort)
           : await generateCodexSkillDraft(emit, workspace.workspacePath, { source, snapshot, model, effort });
         if (!session.hasClient(clientId))
@@ -965,10 +1059,91 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     }),
   );
   async function generateLlmSkillDraft(source: unknown, model?: string, effort?: string) {
-    const result = await llm!.structured({ cwd: ensureSiteWorkspace(config).workspacePath, model, effort, schema: SKILL_DRAFT_OUTPUT_SCHEMA, onThread: () => {},
+    const result = await hermes!.structured({ cwd: ensureSiteWorkspace(config).workspacePath, model, effort, schema: SKILL_DRAFT_OUTPUT_SCHEMA, onThread: () => {},
       prompt: `根据以下已完成内容提炼可编辑的通用 Skill。只保存稳定、可复用的步骤、约束和输出要求，不记录一次性结果或日志。instructions 不含 frontmatter。defaultPrompt 必须引用 $name；shortDescription 为空或 25–64 字符。禁止本地路径、外部 URL、节点身份和任何敏感凭证。\n${JSON.stringify(source)}` });
     return validateAgentSkillDraft(result.output);
   }
+  /** 规则提炼的结构化输出：Hermes 与 Codex 共用同一份 prompt/schema，输出格式一致。 */
+  async function structuredRuleDraft(prompt: string, options: { model?: string; effort?: CodexReasoningEffort; hermesThread: boolean }) {
+    const cwd = ensureSiteWorkspace(config).workspacePath;
+    if (options.hermesThread && hermes) {
+      const result = await hermes.structured({ cwd, model: options.model, effort: options.effort, schema: RULE_DRAFT_OUTPUT_SCHEMA, onThread: () => {}, prompt });
+      return result.output;
+    }
+    return await generateCodexRulesDraft(emit, cwd, { prompt, model: options.model, effort: options.effort });
+  }
+
+  app.get(
+    agentRoute("/rules"),
+    route(async (_req, res) => {
+      res.json({ ok: true, data: await readLearnedRules() });
+    }),
+  );
+  app.post(
+    agentRoute("/rules/settings"),
+    codexMutation(async (req, res) => {
+      if (typeof req.body?.autoLearn !== "boolean") return void res.status(400).json({ ok: false, error: "自动提炼开关无效" });
+      const autoLearn = await setAutoLearn(req.body.autoLearn);
+      session.emitAll("rules_changed", { autoLearn });
+      res.json({ ok: true, data: { autoLearn } });
+    }),
+  );
+  app.post(
+    agentRoute("/rules/learn"),
+    codexMutation(async (req, res) => {
+      const messages = Array.isArray(req.body?.messages)
+        ? (req.body.messages as unknown[]).filter((item): item is RuleLearnMessage => Boolean(item && typeof item === "object" && ["user", "assistant"].includes(String((item as RuleLearnMessage).role)) && typeof (item as RuleLearnMessage).text === "string")).slice(-20)
+        : [];
+      if (!messages.some((message) => message.role === "user")) return void res.status(400).json({ ok: false, error: "请提供至少一条用户消息" });
+      const state = await readLearnedRules();
+      const prompt = ruleDraftPrompt({ messages, existingStatements: state.rules.map((rule) => rule.statement) });
+      const effort = reasoningEffort(req.body?.effort);
+      const raw = await structuredRuleDraft(prompt, { model: String(req.body?.model || "") || undefined, effort, hermesThread: useHermes() });
+      const draft = typeof raw === "string" ? parseRuleDraft(raw) : parseRuleDraft(JSON.stringify(raw));
+      const added = await addRuleCandidates(ruleDraftToCandidates(draft), String(req.body?.threadId || ""));
+      session.emitAll("rules_changed", { added: added.length, summary: draft.summary });
+      res.json({ ok: true, data: { summary: draft.summary, added: added.map((rule) => rule.id) } });
+    }),
+  );
+  app.post(
+    agentRoute("/rules/:id/review"),
+    codexMutation(async (req, res) => {
+      const action = String(req.body?.action || "");
+      if (action !== "accept" && action !== "ignore") return void res.status(400).json({ ok: false, error: "复核动作无效" });
+      const rule = await reviewRule(routeParam(req.params.id), action);
+      if (!rule) return void res.status(404).json({ ok: false, error: "找不到指定规则" });
+      session.emitAll("rules_changed", { id: rule.id, action });
+      res.json({ ok: true, data: rule });
+    }),
+  );
+  app.post(
+    agentRoute("/rules/:id/enabled"),
+    codexMutation(async (req, res) => {
+      if (typeof req.body?.enabled !== "boolean") return void res.status(400).json({ ok: false, error: "规则启用状态无效" });
+      const rule = await setRuleEnabled(routeParam(req.params.id), req.body.enabled);
+      if (!rule) return void res.status(404).json({ ok: false, error: "找不到指定规则" });
+      session.emitAll("rules_changed", { id: rule.id, enabled: rule.enabled });
+      res.json({ ok: true, data: rule });
+    }),
+  );
+  app.post(
+    agentRoute("/rules/:id"),
+    codexMutation(async (req, res) => {
+      const rule = await updateRule(routeParam(req.params.id), req.body || {});
+      if (!rule) return void res.status(404).json({ ok: false, error: "找不到指定规则" });
+      session.emitAll("rules_changed", { id: rule.id, updated: true });
+      res.json({ ok: true, data: rule });
+    }),
+  );
+  app.delete(
+    agentRoute("/rules/:id"),
+    codexMutation(async (req, res) => {
+      const removed = await deleteRule(routeParam(req.params.id));
+      if (!removed) return void res.status(404).json({ ok: false, error: "找不到指定规则" });
+      session.emitAll("rules_changed", { id: routeParam(req.params.id), removed: true });
+      res.json({ ok: true });
+    }),
+  );
   app.get(
     agentRoute("/codex/skills/:name"),
     route(async (req, res) => {
@@ -995,8 +1170,8 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       const selector = skillSelector(req.body);
       if (selector.name !== routeParam(req.params.name))
         return res.status(400).json({ ok: false, error: "Skill 选择无效" });
-      const data = useLlm()
-        ? await llm!.configureSkill(workspace.workspacePath, selector, req.body.enabled)
+      const data = useHermes()
+        ? await hermes!.configureSkill(workspace.workspacePath, selector, req.body.enabled)
         : await configureCodexSkill(emit, workspace.workspacePath, selector, req.body.enabled);
       session.emitAll("skills_changed", { forceReload: true });
       res.json({ ok: true, data });
@@ -1005,6 +1180,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
   app.post(
     agentRoute("/codex/skills/:name/delete"),
     codexMutation(async (req, res) => {
+      if (useHermes()) return void res.status(400).json({ ok: false, error: "Hermes 技能由 Hermes 自己管理（~/.hermes/skills 或工作区 .agents/skills），画布不代删；需要卸载用 hermes skills uninstall。" });
       await skillStore.delete(
         routeParam(req.params.name),
         String(req.body?.expectedRevision || ""),
@@ -1016,6 +1192,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
   app.post(
     agentRoute("/codex/skills/:name"),
     codexMutation(async (req, res) => {
+      if (useHermes()) return void res.status(400).json({ ok: false, error: "Hermes 技能直接改文件（SKILL.md），画布不代编辑；请在 Hermes 里用 skill_manage 或直接编辑。" });
       const data = await skillStore.update(
         routeParam(req.params.name),
         req.body,
@@ -1028,10 +1205,26 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     agentRoute("/codex/threads"),
     route(async (req, res) => {
       const workspace = ensureSiteWorkspace(config);
-      const result = llm && (req.query.source === "llm" || req.query.source !== "codex" && useLlm()) ? llm.list(workspace.workspacePath, String(req.query.searchTerm || "")) : await listCodexThreads(emit, {
-        cwd: workspace.workspacePath,
-        searchTerm: String(req.query.searchTerm || ""),
-      });
+      // 历史面板要看到「所有」对话：Hermes 与 Codex 各存一套索引，按当前引擎二选一会让另一边凭空消失。
+      const searchTerm = String(req.query.searchTerm || "");
+      const source = String(req.query.source || "");
+      // 只请求 Hermes 一侧时不要拉 Codex：无条件 listCodexThreads 会启动本机
+      // Codex app-server，联网不可用时把本接口拖到 5 秒并刷慢操作告警。
+      const codexThreads = source === "hermes" || source === "llm" || source === "loop"
+        ? { data: [] as unknown[], nextCursor: null }
+        : await listCodexThreads(emit, { cwd: workspace.workspacePath, searchTerm }).catch(() => ({ data: [], nextCursor: null }) as { data: unknown[]; nextCursor: null });
+      const hermesThreads = hermes ? hermes.list(workspace.workspacePath, searchTerm) : { data: [] as unknown[], nextCursor: null };
+      const loopThreads = loop ? loop.list(workspace.workspacePath, searchTerm) : { data: [] as unknown[], nextCursor: null };
+      const result = source === "codex"
+        ? codexThreads
+        : source === "llm" || source === "hermes"
+          ? hermesThreads
+          : source === "loop"
+            ? loopThreads
+            : {
+                data: [...(codexThreads.data || []), ...((hermesThreads.data || []) as unknown[]), ...((loopThreads.data || []) as unknown[])].sort((left, right) => Number((right as { updatedAt?: number }).updatedAt || 0) - Number((left as { updatedAt?: number }).updatedAt || 0)),
+                nextCursor: null,
+              };
       res.json({
         ok: true,
         workspace,
@@ -1091,11 +1284,21 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     route(async (req, res) => {
       const workspace = ensureSiteWorkspace(config);
       const threadId = routeParam(req.params.threadId);
+      const result = isLoopThread(threadId) && loop
+        ? loop.read(threadId, workspace.workspacePath)
+        : hermes && isHermesThread(threadId)
+          ? hermes.read(threadId, workspace.workspacePath)
+          : await readCodexThread(emit, threadId, workspace.workspacePath);
+      const selectedModel = !isHermesThread(threadId) && !isLoopThread(threadId) ? hermes?.codexThreadModel(threadId) : undefined;
+      const thread = result.thread && typeof result.thread === "object"
+        ? { ...result.thread, ...(selectedModel ? { model: selectedModel } : {}) }
+        : result.thread;
       res.json({
         ok: true,
         workspace,
         conversation: session.conversationStateSnapshot,
-        ...(llm && isLlmThread(threadId) ? llm.read(threadId, workspace.workspacePath) : await readCodexThread(emit, threadId, workspace.workspacePath)),
+        ...result,
+        ...(thread ? { thread } : {}),
       });
     }),
   );
@@ -1140,7 +1343,8 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     codexMutation(async (req, res) => {
       const workspace = ensureSiteWorkspace(config);
       const threadId = routeParam(req.params.threadId);
-      if (llm && isLlmThread(threadId)) llm.archive(threadId, workspace.workspacePath);
+      if (isLoopThread(threadId) && loop) loop.archive(threadId, workspace.workspacePath);
+      else if (hermes && isHermesThread(threadId)) hermes.archive(threadId, workspace.workspacePath);
       else await archiveCodexThread(emit, threadId, workspace.workspacePath);
       const nextWorkspace = setActiveThread(
         workspace.activeThreadId === threadId
@@ -1158,6 +1362,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
   app.post(
     agentRoute("/codex/turn"),
     codexMutation(async (req, res) => {
+      // 会话初始化（Hermes 侧建 Agent ≈3.8s）还没结束时，先等这一轮建完再继续；
+      // 直接 409 会让用户白点一次，前端也没法在初始化期间发送。
+      if (draftThreadStart && session.conversationStateSnapshot.status === "preparing") {
+        await draftThreadStart.catch(() => undefined);
+      }
       const attachments = Array.isArray(req.body?.attachments)
         ? (req.body.attachments as AgentAttachment[])
         : [];
@@ -1205,8 +1414,9 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
           });
       }
       const selectedModel = String(req.body?.model || "") || undefined;
-      const selectedProvider = selectedModel?.includes("::") ? llm?.provider(selectedModel) : undefined;
-      if (selectedProvider && (useLlm() ? selectedProvider.kind === "codex-cli" : selectedProvider.kind !== "codex-cli")) return void res.status(409).json({ ok: false, code: "MODEL_RUNTIME_CHANGED", error: "该模型使用不同的 Agent 运行方式，请先新建对话；原对话已保留" });
+      const selectedProvider = resolveAgentProvider(selectedModel, workspace.activeThreadId || "");
+      const currentEngineKind = isLoopThread(workspace.activeThreadId || "") ? "agent-loop" : useHermes() ? "hermes" : "codex-cli";
+      if (selectedProvider && selectedProvider.kind !== currentEngineKind) return void res.status(409).json({ ok: false, code: "MODEL_RUNTIME_CHANGED", error: "该模型使用不同的 Agent 运行方式，请先新建对话；原对话已保留" });
       const model = selectedProvider?.kind === "codex-cli" ? selectedProvider.model : selectedModel;
       const effort = reasoningEffort(req.body?.effort);
       // Refresh protected Skill mirrors only at the boundary of an accepted, idle turn.
@@ -1214,8 +1424,8 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       const skill =
         req.body?.skill === undefined
           ? undefined
-          : useLlm()
-            ? await llm!.resolveSkill(workspace.workspacePath, skillSelector(req.body.skill), true)
+          : useHermes()
+            ? await hermes!.resolveSkill(workspace.workspacePath, skillSelector(req.body.skill), true)
             : await resolveCodexSkill(emit, workspace.workspacePath, skillSelector(req.body.skill), true);
       const messageId = String(req.body?.messageId || Date.now());
       const messageText = String(
@@ -1264,6 +1474,21 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
             payload && typeof payload === "object" && !Array.isArray(payload)
               ? (payload as Record<string, unknown>)
               : { value: payload };
+          // 只留本轮用户原话与导演回复，用于轮末自动提炼；流式中重复的文本按最后一条覆盖。
+          if (type === "agent_event") {
+            const item = value.item as { type?: string; text?: unknown } | undefined;
+            if (item && typeof item.text === "string" && /agent_message|assistant/i.test(String(item.type || ""))) {
+              turnMessages.push({ role: "assistant", text: item.text });
+              if (turnMessages.length > 8) turnMessages.splice(1, 1);
+            }
+          }
+          if (type === "chat_message") {
+            const message = value.message as { role?: string; text?: unknown } | undefined;
+            if (message?.role === "assistant" && typeof message.text === "string") {
+              turnMessages.push({ role: "assistant", text: message.text });
+              if (turnMessages.length > 8) turnMessages.splice(1, 1);
+            }
+          }
           const eventThreadId = String(
             value.threadId || value.thread_id || threadId,
           );
@@ -1279,11 +1504,20 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
             ...(sourceClientId ? { sourceClientId } : {}),
           });
         };
-        const runTurn = llm && isLlmThread(threadId)
-          ? (prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[] = [], options: Parameters<typeof runCodexTurn>[3] = {}) => llm.run(prompt, lifecycleEmit, attachments, options, String(session.canvasStateForClient(clientId)?.projectId || "") || undefined)
-          : runCodexTurn;
+        const loopTurn = Boolean(loop && isLoopThread(threadId));
+        const hermesTurn = Boolean(hermes && isHermesThread(threadId) && !loopTurn);
+        const stageContext = await refreshDramaStageContext(String(session.canvasStateForClient(clientId)?.projectId || ""));
+        const rulesState = await readLearnedRules();
+        const rulesContext = formatRulesContext(enabledRulesFor(selectRuleCategories(prompt, stageContext), rulesState.rules));
+        const contextText = rulesContext ? `${stageContext ? `${stageContext}\n\n` : ""}${rulesContext}` : String(stageContext || "");
+        const runTurn = loopTurn
+          ? (prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[] = [], options: Parameters<typeof runCodexTurn>[3] = {}) => loop!.run(prompt, lifecycleEmit, attachments, { ...options, contextText }, String(session.canvasStateForClient(clientId)?.projectId || "") || undefined)
+          : hermesTurn
+            ? (prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[] = [], options: Parameters<typeof runCodexTurn>[3] = {}) => hermes!.run(prompt, lifecycleEmit, attachments, { ...options, contextText }, String(session.canvasStateForClient(clientId)?.projectId || "") || undefined)
+            : runCodexTurn;
+        const turnMessages: RuleLearnMessage[] = [{ role: "user", text: prompt }];
         void runTurn(
-          withAttachmentContext(prompt, attachmentRefs),
+          withLearnedRulesContext(withAttachmentContext(prompt, attachmentRefs), hermesTurn ? "" : contextText),
           lifecycleEmit,
           attachments,
           {
@@ -1297,7 +1531,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
             appEmit: emit,
             onStart: () => session.bindClient(clientId),
             onThread: (actualThreadId) => {
-              if (selectedProvider?.kind === "codex-cli") llm!.rememberCodexThread(actualThreadId, selectedProvider.id);
+              if (selectedProvider?.kind === "codex-cli") hermes!.rememberCodexThread(actualThreadId, selectedProvider.id);
               const threadChanged = actualThreadId !== threadId;
               void messageMetadataStore
                 .bindThread(messageId, actualThreadId)
@@ -1385,6 +1619,23 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
               if (clientId) session.releaseClient(clientId);
               session.setCodexState({ busy: false, threadId, turnId });
               session.finishConversationRun(threadId);
+              // 轮末自动提炼不阻塞对话；写候选失败的日志不影响已完成的制作结果。
+              setTimeout(() => {
+                void (async () => {
+                  const input: LearnTurnInput = {
+                    messages: turnMessages.slice(-8),
+                    threadId,
+                    structured: async (learnPrompt) => await structuredRuleDraft(learnPrompt, {
+                      model,
+                      effort,
+                      hermesThread: isHermesThread(threadId),
+                    }),
+                  };
+                  const result = await learnFromTurn(input);
+                  if (result.added) session.emitAll("rules_changed", { added: result.added, summary: result.summary, threadId });
+                  if (result.added) logger.info("Learned rule candidates", { threadId, added: result.added });
+                })().catch((error) => logger.warn("Automatic rule learning failed", { threadId, error: errorMessage(error) }));
+              }, 800).unref?.();
             },
           },
         );
@@ -1438,10 +1689,10 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
         !["accept", "acceptForSession", "decline", "cancel"].includes(decision)
       )
         return res.status(400).json({ ok: false, error: "无效的审批决定" });
-      const ok = await resolveCodexApproval(
-        String(req.body?.requestId || ""),
-        decision,
-      );
+      const requestId = String(req.body?.requestId || "");
+      const ok = requestId.startsWith("loop-approval-") && loop
+        ? loop.resolveApproval(requestId, decision)
+        : await resolveCodexApproval(requestId, decision);
       res
         .status(ok ? 200 : 409)
         .json({ ok, ...(ok ? {} : { error: "审批请求已失效" }) });
@@ -1451,9 +1702,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     agentRoute("/codex/interrupt"),
     route(async (req, res) => {
       const requestedThreadId = String(req.body?.threadId || "");
-      const ok = useLlm()
-        ? llm!.interrupt(skillDraftRunning ? undefined : requestedThreadId)
-        : await interruptCodexTurn(skillDraftRunning ? undefined : requestedThreadId);
+      const ok = isLoopThread(requestedThreadId) && loop
+        ? loop.interrupt(skillDraftRunning ? undefined : requestedThreadId)
+        : useHermes()
+          ? hermes!.interrupt(skillDraftRunning ? undefined : requestedThreadId)
+          : await interruptCodexTurn(skillDraftRunning ? undefined : requestedThreadId);
       // Skill 草稿的停止不是生产 turn，不打标记；其余手动停止记录当前 turn，历史读取据此区分「已停止」与意外离线。
       if (ok && !skillDraftRunning) {
         const scope = session.codexEventScope;

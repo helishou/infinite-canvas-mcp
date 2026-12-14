@@ -1,0 +1,232 @@
+/**
+ * 成片预览（逐帧拉片式）时间轴：把制作稿的镜头映射到成片/单段视频的真实时间轴。
+ *
+ * 真值口径：
+ * - 镜头顺序、编号、时长来自 draft.director.source.shots（story_order 0 基 +1 显示，duration_frames 按 fps 换算）。
+ * - 段边界优先用画布 H3 段视频的实测 duration（与 index.tsx 合成顺序一致），源稿帧数只用于段内分镜比例。
+ * - 播放器 loadedmetadata 拿到的成片真实时长是最终锚点：整条时间轴按实测时长缩放，避免拼接误差导致高亮漂移。
+ * 没有真值（无 shots / 无 fps / 无时长）时不编造：返回空列表或按可用帧数均分。
+ */
+import { studioRows, utterancesOfShot, type StudioRow, type StudioSource } from "./studio-utterance";
+
+export type PreviewClip = {
+    id?: string;
+    targetId?: string;
+    storageKey?: string;
+    duration?: number;
+    /** 产生当前视频的 generation_log id；比 storageKey 更能区分「同段重生成」。 */
+    generationLogId?: string;
+};
+
+export type FinalPreviewShot = {
+    key: string;
+    id: string;
+    /** 全集真编号：story_order + 1，缺字段回退 source.shots 数组位置 +1。 */
+    no: number;
+    /** 成片时间轴上的起点/终点（秒）。 */
+    start: number;
+    end: number;
+    sec: number;
+    /** 该镜所属剧情段下标与段内起点（#t 缩略图要用段视频自己的时间）。 */
+    segmentIndex: number;
+    clipKey: string;
+    /** 该镜所在段视频的身份（generationLogId 优先，回退 storageKey）：段视频重新生成后此值会变。 */
+    videoKey: string;
+    clipLocalStart: number;
+    framing: string;
+    movement: string;
+    visual: string;
+    /** 影策 ShotEditor 真字段：可拍到的动作 / 起幅画面（兼容老稿的 visual 退回）。 */
+    action: string;
+    imagePrompt: string;
+    description: string;
+    dialogue: string;
+    speaker: string;
+};
+
+const num = (value: unknown): number => {
+    const n = Number(value);
+    return Number.isFinite(n) ? n : 0;
+};
+
+function fpsOf(source: StudioSource): number {
+    const fps = num(source.fps_num || 24) / (num(source.fps_den) || 1);
+    return fps > 0 ? fps : 24;
+}
+
+/** duration_frames 是创作真值；兼容历史 durationMs。f>100 当帧数的旧启发式已废弃。 */
+function shotSec(sh: StudioRow, source: StudioSource): number {
+    const frames = num(sh.duration_frames ?? sh.durationMs);
+    return frames > 0 ? frames / fpsOf(source) : 0;
+}
+
+function segmentSec(seg: StudioRow, source: StudioSource): number {
+    const frames = num(seg.duration_frames ?? seg.durationMs);
+    return frames > 0 ? frames / fpsOf(source) : 0;
+}
+
+const str = (value: unknown): string =>
+    typeof value === "string" || typeof value === "number" ? String(value) : "";
+
+type SegmentGroup = {
+    segmentIndex: number;
+    clip?: PreviewClip;
+    shots: StudioRow[];
+    fallbackSec: number;
+};
+
+function clipForSegment(segments: StudioRow[], clips: PreviewClip[], seg: StudioRow, i: number): PreviewClip | undefined {
+    const id = str(seg.id);
+    return clips.find((c) => (id && (str(c.targetId) === id || str(c.id) === id)))
+        ?? (clips.length === segments.length ? clips[i] : undefined);
+}
+
+function buildGroups(source: StudioSource, clips: PreviewClip[]): SegmentGroup[] {
+    const shots = studioRows(source.shots);
+    const segments = studioRows(source.segments);
+    if (!segments.length) {
+        return [{ segmentIndex: 0, clip: clips[0], shots, fallbackSec: 0 }];
+    }
+    const shotById = new Map<string, StudioRow>();
+    shots.forEach((sh) => { const id = str(sh.id); if (id) shotById.set(id, sh); });
+    const position = new Map<StudioRow, number>();
+    shots.forEach((sh, i) => position.set(sh, i));
+    const groups: SegmentGroup[] = segments.map((seg, i) => ({
+        segmentIndex: i,
+        clip: clipForSegment(segments, clips, seg, i),
+        shots: [],
+        fallbackSec: segmentSec(seg, source),
+    }));
+    const assigned = new Set<StudioRow>();
+    // 1) shot_ids 是编译真值，优先按它归段。
+    groups.forEach((group, i) => {
+        const ids = Array.isArray(segments[i].shot_ids) ? segments[i].shot_ids.map(str).filter(Boolean) : [];
+        for (const id of ids) {
+            const sh = shotById.get(id);
+            if (sh && !assigned.has(sh)) { group.shots.push(sh); assigned.add(sh); }
+        }
+    });
+    // 2) 老稿只有 shot.segment_id 时按它归段。
+    groups.forEach((group, i) => {
+        const id = str(segments[i].id);
+        for (const sh of shots) {
+            if (assigned.has(sh) || !id || str(sh.segment_id) !== id) continue;
+            group.shots.push(sh);
+            assigned.add(sh);
+        }
+    });
+    // 3) 都没有关联字段时，按镜头累计帧窗落段；绝不把未关联镜头静默丢掉。
+    const unassigned = shots.filter((sh) => !assigned.has(sh));
+    if (unassigned.length) {
+        const windows: number[] = [];
+        groups.reduce((cursor, g) => {
+            const planned = g.shots.reduce((s, sh) => s + shotSec(sh, source), 0);
+            const boundary = cursor + (planned > 0 ? planned : g.fallbackSec);
+            windows.push(boundary);
+            return boundary;
+        }, 0);
+        let cursor = 0;
+        for (const sh of unassigned) {
+            const mid = cursor + shotSec(sh, source) / 2;
+            let idx = windows.findIndex((b) => mid < b || b <= 0);
+            if (idx < 0) idx = groups.length - 1;
+            groups[idx].shots.push(sh);
+            assigned.add(sh);
+            cursor += shotSec(sh, source);
+        }
+    }
+    // 归段后按源稿顺序复原（第 2、3 步可能乱序），不做内容过滤。
+    for (const group of groups) group.shots.sort((a, b) => (position.get(a) ?? 0) - (position.get(b) ?? 0));
+    return groups;
+}
+
+/**
+ * 生成预览时间轴。options.segmentIndex 限定单段播放器（无成片时只显示当前段的镜头）；
+ * options.videoDuration 是播放器实测成片时长，参与整体缩放。
+ */
+export function finalPreviewTimeline(
+    source: StudioSource,
+    clipMedia: readonly PreviewClip[] = [],
+    options: { segmentIndex?: number; videoDuration?: number } = {},
+): { shots: FinalPreviewShot[]; totalSec: number } {
+    const shots = studioRows(source.shots);
+    if (!shots.length) return { shots: [], totalSec: 0 };
+    const videos = clipMedia.filter((c) => str(c.storageKey).startsWith("video:"));
+    let groups = buildGroups(source, videos);
+    if (typeof options.segmentIndex === "number") {
+        const picked = groups[options.segmentIndex];
+        // 段关联缺失时单段播放也要有分镜可看，不能空表。
+        if (picked?.shots.length) groups = [picked];
+        else if (groups.length) groups = [{ ...groups[0], clip: picked?.clip || groups[0].clip, shots }];
+    }
+
+    type TimedGroup = SegmentGroup & { start: number; dur: number; localSecs: number[]; scale: number };
+    let cursor = 0;
+    const timed: TimedGroup[] = groups.map((g) => {
+        const localSecs = g.shots.map((sh) => shotSec(sh, source));
+        const planned = localSecs.reduce((s, v) => s + v, 0);
+        const measured = num(g.clip?.duration);
+        const dur = measured > 0 ? measured : (planned > 0 ? planned : g.fallbackSec);
+        const group = { ...g, start: cursor, dur, localSecs, scale: planned > 0 ? dur / planned : 1 };
+        cursor += dur;
+        return group;
+    });
+    const rawTotal = cursor;
+    const globalScale = num(options.videoDuration) > 0 && rawTotal > 0 ? num(options.videoDuration) / rawTotal : 1;
+    const result: FinalPreviewShot[] = [];
+    for (const group of timed) {
+        let t = group.start * globalScale;
+        group.shots.forEach((sh, j) => {
+            const local = group.localSecs[j] > 0
+                ? group.localSecs[j] * group.scale
+                : group.dur / Math.max(1, group.shots.length);
+            const end = t + local * globalScale;
+            const lines = utterancesOfShot(source, sh);
+            const cam = (sh.camera || {}) as StudioRow;
+            const order = num(sh.story_order);
+            result.push({
+                key: `${str(sh.id) || sh.story_order || result.length}:${result.length}`,
+                id: str(sh.id),
+                no: Number.isFinite(order) && order >= 0 ? order + 1 : shots.indexOf(sh) + 1,
+                start: t,
+                end,
+                sec: end - t,
+                segmentIndex: group.segmentIndex,
+                clipKey: str(group.clip?.storageKey),
+                videoKey: str(group.clip?.generationLogId) || str(group.clip?.storageKey),
+                clipLocalStart: group.localSecs.slice(0, j).reduce((s, v) => s + v, 0),
+                framing: str(cam.framing),
+                movement: str(cam.movement) || str(cam.description),
+                visual: str(sh.visual || sh.action || sh.imagePrompt),
+                // 老稿没有 action 时用 visual 退回；imagePrompt 不编造，缺就是空。
+                action: str(sh.action || sh.visual),
+                imagePrompt: str(sh.imagePrompt),
+                description: str(sh.description || sh.state_description || sh.imagePrompt),
+                dialogue: lines.map((l) => l.text).join(" / "),
+                speaker: str(lines[0]?.speaker),
+            });
+            t = end;
+        });
+    }
+    return { shots: result, totalSec: rawTotal * globalScale };
+}
+
+/** 参考视频顶部时间码：mm:ss.mmm。 */
+export function formatPreviewTimecode(sec: number): string {
+    // 先取整到毫秒再拆分：直接 floor((s - floor(s)) * 1000) 会被浮点误差吃掉 1ms（30.249 → 30.248）。
+    const totalMs = Math.round(Math.max(0, num(sec)) * 1000);
+    const mm = Math.floor(totalMs / 60_000);
+    const ss = Math.floor((totalMs % 60_000) / 1000);
+    const ms = totalMs % 1000;
+    return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
+}
+
+/** 当前时间落入哪一镜；落在空隙/末尾时吸附到最近的前一镜。 */
+export function activePreviewShotIndex(shots: readonly FinalPreviewShot[], time: number): number {
+    if (!shots.length) return -1;
+    const t = num(time);
+    for (let i = 0; i < shots.length; i++) {
+        if (t < shots[i].end) return i;
+    }
+    return shots.length - 1;
+}

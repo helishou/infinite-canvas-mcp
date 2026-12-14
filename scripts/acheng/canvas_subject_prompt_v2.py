@@ -187,12 +187,27 @@ def binding_ids(subject, usage, *, allow_missing=False):
     # Visible scene Subjects inherit a purpose-matched environment default only.
     if (subject.get("entityRef") or {}).get("kind") == "scene" and not scene_environment:
         return []
+    entity_ref = subject.get("entityRef") if isinstance(subject.get("entityRef"), dict) else {}
+    is_prop_subject = subject.get("kind") == "prop" or entity_ref.get("kind") == "asset"
+    # Older prop bindings used identity as the picture purpose. Keep them usable
+    # until the Subject has a purpose-specific prop binding, matching the shared
+    # production contract without rewriting the authored Subject.
+    legacy_prop = is_prop_subject and not any("prop" in string_rows(item.get("provides")) for item in bindings)
+    # Older scene assets use the entity-kind label "scene" for their purpose.
+    # Prefer authored environment bindings when present; do not rewrite source or
+    # let compatibility override explicit selection, state guards or ambiguity.
+    legacy_scene = scene_environment and not any("environment" in item.get("provides", []) for item in bindings)
+    def matches_purpose(values, purpose):
+        values = string_rows(values)
+        return purpose in values \
+            or (purpose == "prop" and legacy_prop and "identity" in values) \
+            or (purpose == "environment" and legacy_scene and "scene" in values)
     selected = []
     for purpose in dict.fromkeys(map(str, purposes)):
         eligible = [item for item in bindings
-                    if purpose in [str(value) for value in item.get("provides", [])]
+                    if matches_purpose([str(value) for value in item.get("provides", [])], purpose)
                     and all(requirements.get(str(key)) == str(value) for key, value in (item.get("applicableState") or {}).items())]
-        candidates = [item for item in eligible if purpose in [str(value) for value in item.get("defaultFor", [])]]
+        candidates = [item for item in eligible if matches_purpose([str(value) for value in item.get("defaultFor", [])], purpose)]
         fixed_results = [item for item in eligible if (item.get("selection") or {}).get("mode") == "selected_result"]
         if len(candidates) == 1:
             selected.append(str(candidates[0]["id"]))
@@ -555,6 +570,13 @@ def _infer_segment_mode(source, segment):
     return "T2VA"
 
 
+def effective_non_diegetic_music(production, segment):
+    """Background scoring requires an explicit production-level opt-in."""
+    if production.get("background_music_enabled") is not True:
+        return "N/A"
+    return str(segment.get("non_diegetic_music") or "N/A")
+
+
 def adapt_production(production, *, draft=False):
     """Project authored v2 data to the mature H3 packaging schema without writing it back."""
     if (production.get("prompt_assembly") or {}).get("version") != 2:
@@ -708,14 +730,26 @@ def adapt_production(production, *, draft=False):
                 # registered. Its archived source node (or stable asset ID) is
                 # still sufficient to identify and require this standalone image.
                 asset_id = str(snapshot.get("assetId") or frame.get("assetId") or frame.get("id") or "")
-                ref_subject = next((subject_by_id.get(str(sid)) for sid in frame.get("subjectIds", []) if str(sid) in subject_by_id), None)
-                entity_id = str((ref_subject or {}).get("entityRef", {}).get("id") or _canvas_node_entity_id(frame.get("sourceNode"), asset_id))
+                # A keyframe may compose several registered Subjects in one image.
+                # Keep all of their stable entity IDs on the approved asset; using
+                # only the first subject made the reference look like a different
+                # asset entity and left the other visible entities undeclared.
+                frame_subjects = [subject_by_id[str(sid)] for sid in frame.get("subjectIds", []) if str(sid) in subject_by_id]
+                entity_ids = list(dict.fromkeys(
+                    str((subject.get("entityRef") or {}).get("id") or "")
+                    for subject in frame_subjects
+                    if str((subject.get("entityRef") or {}).get("id") or "")
+                ))
+                if not entity_ids:
+                    fallback_entity = _canvas_node_entity_id(frame.get("sourceNode"), asset_id)
+                    if fallback_entity:
+                        entity_ids.append(fallback_entity)
+                entity_id = entity_ids[0] if entity_ids else ""
                 picture = next((candidate for candidate in selected_pictures
                                 if candidate["sha256"] == digest
                                 and candidate["is_keyframe"]
                                 and candidate["anchor"] == str(snapshot.get("anchor") or "")
-                                and asset_id in candidate["asset_ids"]
-                                and entity_id in candidate["entity_ids"]), None)
+                                and asset_id in candidate["asset_ids"]), None)
                 if not picture:
                     picture = {"number": len(selected_pictures) + 1, "label": "<Picture " + str(len(selected_pictures) + 1) + ">",
                                "sha256": digest, "file": str(snapshot["file"]), "asset_ids": [], "entity_ids": [],
@@ -734,11 +768,15 @@ def adapt_production(production, *, draft=False):
                 picture["roles"].append("keyframe")
                 picture["retain"].extend(str(value) for value in frame.get("retain", []))
                 picture["exclude"].extend(str(value) for value in frame.get("exclude", []))
-                if entity_id:
-                    picture["entity_ids"].append(entity_id)
-                    if ref_subject:
-                        picture["subject_ids"].append(str(ref_subject.get("id")))
-                    reference_requirements[shot_id].append({"asset_id": asset_id, "entity_id": entity_id,
+                for declared_entity in entity_ids:
+                    if declared_entity not in picture["entity_ids"]:
+                        picture["entity_ids"].append(declared_entity)
+                for subject in frame_subjects:
+                    subject_id = str(subject.get("id") or "")
+                    if subject_id and subject_id not in picture["subject_ids"]:
+                        picture["subject_ids"].append(subject_id)
+                for declared_entity in entity_ids:
+                    reference_requirements[shot_id].append({"asset_id": asset_id, "entity_id": declared_entity,
                                                             "asset_version": picture["asset_version"], "purpose": "keyframe"})
 
         # Keep prompt ordinals aligned with H3's actual submission slots:
@@ -966,13 +1004,17 @@ def adapt_production(production, *, draft=False):
         all_transformed_shots.extend(transformed_shots)
 
         first_shot = transformed_shots[0]
-        # Reuse the authored production creative notes when this Clip has no
-        # dedicated summary, so the existing frontend field controls Ref2VA's summary.
-        summary = str(segment.get("summary") or "")
+        # Ref2VA 的 summary 只写本 Clip 这一两句：优先用作者填的 segment.summary，
+        # 没有就用本段镜头标题拼一句（派生、不新写情节），最后才退回通用句。
+        # 绝不能拿 source.brief（整集需求/剧本）兜底——那样每个 Clip 都被塞进一份
+        # 6477 字的「I. Narrative Function … VII. What Not to Do」，H3 会把全篇当段摘要。
+        summary = str(segment.get("summary") or "").strip()
         if not summary:
-            summary = str(source.get("brief") or "").strip()
-        if not summary:
-            summary = "A continuous scene of " + str(len(shot_ids)) + " authored camera Shot(s)."
+            titles = [str(shot.get("title") or "").strip() for shot in transformed_shots]
+            beats = "；".join(title for title in titles[:3] if title)
+            summary = beats if beats else "A continuous scene of " + str(len(shot_ids)) + " authored camera Shot(s)."
+        # 本段摘要上限 600 字：整集 brief/需求绝不进 summary。
+        summary = summary[:600].strip()
         if not summary.startswith("["):
             summary = "[reference generation] " + summary
         mode_reason = str(segment.get("mode_selection_reason") or ("Inferred from visible Subject and keyframe references." if mode == "Ref2VA" else "No image reference intent is present; using text-to-video."))
@@ -981,7 +1023,7 @@ def adapt_production(production, *, draft=False):
                                      "generation_clip_duration": duration, "style": str(segment.get("style") or ""),
                                      "summary": summary, "references": refs, "subjects": subject_entries,
                                      "overall_soundscape": str(segment.get("overall_soundscape") or "Synchronized dialogue, ambience and action sounds follow the authored shots."),
-                                     "non_diegetic_music": str(segment.get("non_diegetic_music") or "N/A")})
+                                     "non_diegetic_music": effective_non_diegetic_music(source, segment)})
         source_maps[segment_id] = _source_map_inputs(source, segment, shot_ids, windows, subject_uses)
 
     transformed_by_id = {str(item.get("id")): item for item in all_transformed_shots}
@@ -1000,7 +1042,7 @@ def _source_map_inputs(source, segment, shot_ids, windows, subject_uses):
     mappings = []
     for shot_id in shot_ids:
         shot = next(item for item in rows(source.get("shots")) if str(item.get("id")) == shot_id)
-        for field in ("visual", "action", "audio"):
+        for field in ("visual", "imagePrompt", "action", "audio"):
             value = shot.get(field)
             if isinstance(value, str) and value:
                 mappings.append({"sourceKind": "shot", "sourceId": shot_id, "field": field, "sourceValue": value, "sourceStart": 0, "sourceEnd": utf16_length(value), "needle": value})
@@ -1076,6 +1118,66 @@ def _performance_text(value):
     return _plain_text(value)
 
 
+_CAMERA_MOVE_CATALOG = None
+
+
+def _camera_move_catalog():
+    """镜头库清单：源稿用「中文名 / English Name」定位镜头，编译产物只写英文名。"""
+    global _CAMERA_MOVE_CATALOG
+    if _CAMERA_MOVE_CATALOG is not None:
+        return _CAMERA_MOVE_CATALOG
+    catalog = {"by_value": {}, "by_zh": {}}
+    script = Path(__file__).resolve()
+    # 开发态用 scripts/acheng 的 overlay，发布态用运行包 scripts/ 里的同一份编译器；
+    # 两者的 skill 清单分别在仓库 .agents/skills 与运行包 data/ 下。
+    roots = [script.parent, Path.cwd(), *list(script.parents)[1:6]]
+    for root in roots:
+        for candidate in (root / "data" / "camera-moves.json",
+                          root / ".agents" / "skills" / "acheng-director" / "data" / "camera-moves.json"):
+            try:
+                if not candidate.is_file():
+                    continue
+                payload = json.loads(candidate.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            moves = payload if isinstance(payload, list) else payload.get("moves") if isinstance(payload, dict) else []
+            for move in moves if isinstance(moves, list) else []:
+                if not isinstance(move, dict):
+                    continue
+                zh = str(move.get("name_zh") or "").strip()
+                en = str(move.get("name_en") or "").strip()
+                if not en:
+                    continue
+                if zh:
+                    catalog["by_zh"].setdefault(zh, en)
+                    catalog["by_value"].setdefault((zh + " / " + en).casefold(), en)
+                catalog["by_value"].setdefault(en.casefold(), en)
+            if catalog["by_value"]:
+                _CAMERA_MOVE_CATALOG = catalog
+                return catalog
+    _CAMERA_MOVE_CATALOG = catalog
+    return catalog
+
+
+def _camera_movement_prompt_value(value):
+    """镜头库镜头只把英文名写进提示词；没有英文名的手写运镜描述原样保留。"""
+    text = _plain_text(value)
+    if not text:
+        return text
+    catalog = _camera_move_catalog()
+    english = catalog["by_value"].get(text.casefold()) or catalog["by_zh"].get(text)
+    if english:
+        return english
+    # 清单不可用或新增镜头时，按「中文名 / English Name」形态剥掉中文名，
+    # 不改写像「一镜到底：单摄影机连续跟拍」这类没有英文名的自定义描述。
+    match = re.match(r"^[^/]*[\u4e00-\u9fff][^/]*\s*/\s*([^/]+)$", text)
+    if match:
+        candidate = match.group(1).strip()
+        if re.search(r"[A-Za-z]", candidate) and not re.search(r"[\u3400-\u9fff]", candidate):
+            return candidate
+    return text
+
+
 def _camera_prompt_lines(camera, suppressed_keys=None):
     fields = (("description", "Camera description"), ("angle", "Angle"), ("movement", "Movement"),
               ("path", "Path"), ("target", "Target"), ("focus", "Focus"))
@@ -1083,7 +1185,8 @@ def _camera_prompt_lines(camera, suppressed_keys=None):
     for key, label in fields:
         if key in (suppressed_keys or set()):
             continue
-        text = _plain_text(camera.get(key))
+        raw = _plain_text(camera.get(key))
+        text = _camera_movement_prompt_value(raw) if key == "movement" else raw
         if text and text.casefold() != "per shot description":
             rendered.append(label + ": " + text + ".")
     if "lens" not in (suppressed_keys or set()):
@@ -1100,33 +1203,8 @@ def _camera_prompt_lines(camera, suppressed_keys=None):
 
 
 def _combat_prompt_lines(shot, production):
-    """Render the authored combat contract into the model-facing Shot body."""
-    combat = shot.get("combat")
-    if not isinstance(combat, dict) or not combat:
-        return []
-    labels = (
-        ("force_source", "Force source"), ("trajectory", "Trajectory"),
-        ("contact", "Contact"), ("resistance", "Resistance"),
-        ("impact_hold", "Impact read"), ("transfer", "Force transfer"),
-        ("recoil", "Recoil"),
-    )
-    lines = []
-    for key, label in labels:
-        text = _plain_text(combat.get(key))
-        if text:
-            lines.append(label + ": " + text)
-    chain = combat.get("chain") if isinstance(combat.get("chain"), dict) else {}
-    for key, label in (("attack", "Attack"), ("response", "Defender response"),
-                       ("result", "Exchange result"), ("continuation", "Continuation")):
-        text = _plain_text(chain.get(key))
-        if text:
-            lines.append(label + ": " + text)
-    timing = combat.get("timing")
-    if isinstance(timing, dict) and timing:
-        timing_renderer = _load_runtime_helper("combat_timing").render_combat_timing
-        factor = Fraction(int(production.get("fps_den", 1)), int(production.get("fps_num", 24)))
-        lines.extend(timing_renderer(timing, factor))
-    return ["Combat choreography:\n" + "\n".join(lines)] if lines else []
+    """跨镜事实归连续性台账，镜头载荷不再复制一份进提示词。"""
+    return []
 
 
 def _audio_prompt_text(value):
@@ -1298,7 +1376,8 @@ def render_shot_text_v2(shot, production, speakers, speech_parts, referenced_sub
     if reason:
         parts.append("Editorial reason: " + reason)
     parts.extend(_camera_prompt_lines(camera))
-    visual = str(shot.get("visual") or "").strip()
+    # 画面主源改为 imagePrompt（影策起幅构图栏）；visual 是遗留兼容位，只在没有 imagePrompt 时用。
+    visual = (str(shot.get("imagePrompt") or "").strip() or str(shot.get("visual") or "").strip())
     if visual:
         parts.append(visual)
     action = str(shot.get("action") or shot.get("action_description") or "").strip()
@@ -1439,7 +1518,8 @@ def _shot_camera_facts(production, segment, shot):
         facts["framing"] = ("Framing", framing, "Framing: " + framing + ".")
     for key, label in (("description", "Camera description"), ("angle", "Angle"), ("movement", "Movement"),
                        ("path", "Path"), ("target", "Target"), ("focus", "Focus")):
-        value = _plain_text(camera.get(key))
+        raw = _plain_text(camera.get(key))
+        value = _camera_movement_prompt_value(raw) if key == "movement" else raw
         if value and value.casefold() != "per shot description":
             facts[key] = (label, value, label + ": " + value + ".")
     lens = camera.get("lens_mm") if "lens_mm" in camera else camera.get("lens")
@@ -1559,7 +1639,8 @@ def _shot_prompt_v2(production, segment, shot, shot_number, speakers, *, state_l
     if editorial_reason:
         parts.append("Editorial reason for this shot and cut: " + editorial_reason)
     parts.extend(_camera_prompt_lines(camera, camera_suppressed))
-    visual = str(shot.get("visual") or "").strip()
+    # 画面主源改为 imagePrompt（影策起幅构图栏）；visual 是遗留兼容位，只在没有 imagePrompt 时用。
+    visual = (str(shot.get("imagePrompt") or "").strip() or str(shot.get("visual") or "").strip())
     if visual:
         parts.append(visual)
     action = str(shot.get("action") or shot.get("action_description") or "").strip()
@@ -1695,7 +1776,7 @@ def compile_prompt_v2(production, segment, *, draft=False):
     scoped_indexes = [line for line in (presence_index, camera_index) if line]
     detail = "\n".join(scoped_indexes + detail_rows)
     soundscape = str(segment.get("overall_soundscape") or "Synchronized dialogue, ambience and action sounds follow the authored shots.")
-    music = str(segment.get("non_diegetic_music") or "N/A")
+    music = effective_non_diegetic_music(production, segment)
     if mode == "Ref2VA":
         picture_definitions = [str(item.get("definition") or "") for item in references if not item.get("source_only", False)]
         definitions = "\n".join([*picture_definitions, *(str(subject.get("definition") or "") for subject in segment.get("subjects", []))])

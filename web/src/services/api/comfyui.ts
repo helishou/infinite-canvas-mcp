@@ -3,9 +3,10 @@ import { backendMediaUrl, getBackendUrl, uploadBackendMedia, request } from "@/s
 import { getBackendTokenShared } from "@/lib/backend-token";
 import { useAgentStore } from "@/stores/use-agent-store";
 
-type ComfyConfig = { localH3Direct: { rootDir: string; inputDir: string; cacheDir: string; mediaDir: string; ready: boolean } };
+type ComfyConfig = { localH3Direct: { rootDir: string; inputDir: string; cacheDir: string; mediaDir: string; ready: boolean }; releaseBeforeRepeat: boolean };
 export const fetchComfyConfig = () => request<ComfyConfig>("GET", "/comfy/config");
 export const saveComfyRoot = (localH3RootDir: string) => request<ComfyConfig>("PUT", "/comfy/config", { localH3RootDir });
+export const saveComfyReleaseBeforeRepeat = (releaseBeforeRepeat: boolean) => request<ComfyConfig>("PUT", "/comfy/config", { releaseBeforeRepeat });
 
 /**
  * 本地 ComfyUI 任务的请求端点解析。
@@ -39,7 +40,7 @@ export function resolveBackendAgentEndpoint(): { endpoint: string; token: string
 export type LocalReference = { name: string; dataUrl?: string; url?: string; storageKey?: string };
 type ComfyMedia = { url: string; mimeType: string; storageKey?: string };
 type ComfyPreview = { promptId: string; dataUrl: string; step?: number; total?: number; mime?: string };
-export type H3ActualSubmission = { promptId: string; seed?: number; seedMode?: "random" | "fixed"; frames?: number; width?: number; height?: number; steps?: number; sampler?: string; scheduler?: string; teAccel?: boolean; loras?: Array<{ name: string; strength: number }>; attention?: string; sigma?: string; mediaInputs?: { images: string[]; videos: string[]; audios: string[] } };
+export type H3ActualSubmission = { promptId: string; seed?: number; seedMode?: "random" | "fixed"; frames?: number; width?: number; height?: number; steps?: number; sampler?: string; scheduler?: string; loras?: Array<{ name: string; strength: number }>; attention?: string; sigma?: string; mediaInputs?: { images: string[]; videos: string[]; audios: string[] } };
 export type LocalH3TaskResult = { url: string; storageKey?: string; mimeType: string; taskId: string; width?: number; height?: number; durationMs?: number; actualSubmission?: H3ActualSubmission; segments?: Array<{ media?: ComfyMedia[] }> };
 type ComfyTask = { id: string; status: "queued" | "running" | "succeeded" | "failed" | "cancelled"; progress: number; preview?: ComfyPreview | null; result?: { media?: ComfyMedia[]; actualSubmission?: H3ActualSubmission; segments?: Array<{ media?: ComfyMedia[] }> } | null; error?: string | null };
 type VideoConcatTask = { id: string; status: ComfyTask["status"]; progress: number; result?: { media?: ComfyMedia; layout?: "sequence" | "hstack" | "vstack" } | null; error?: string | null };
@@ -160,11 +161,13 @@ export async function getLocalH3Task(endpoint: string, token: string, taskId: st
 
 export type VideoConcatLayout = "sequence" | "hstack" | "vstack" | "adaptive";
 
-export async function runVideoConcatTask(endpoint: string, token: string, videos: LocalReference[], signal?: AbortSignal, options: { layout?: VideoConcatLayout; longEdge?: number | "auto" } = {}) {
+export async function runVideoConcatTask(endpoint: string, token: string, videos: LocalReference[], signal?: AbortSignal, options: { layout?: VideoConcatLayout; longEdge?: number | "auto"; durations?: number[] } = {}) {
     const inputs = videos.map((video) => video.storageKey || video.url || "").filter(Boolean);
     if (!inputs.length) throw new Error("视频拼接至少需要两个视频输入");
     if (["hstack", "vstack", "adaptive"].includes(options.layout || "") && inputs.length < 2) throw new Error("并排拼接至少需要两个视频");
     const body: Record<string, unknown> = { videos: inputs };
+    // 逐段声明时长：后端据此把每段裁到计划长度（模型实际出片更长，不裁会越拼越长）。
+    if (options.durations?.length === inputs.length) body.durations = options.durations;
     if (options.layout) body.layout = options.layout;
     // sequence 限制单片长边；横/纵并排分别以每格高/宽作为 longEdge。
     if (options.longEdge !== undefined) body.longEdge = options.longEdge;

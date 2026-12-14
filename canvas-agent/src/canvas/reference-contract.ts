@@ -3,6 +3,7 @@ export { productionImageInput, type ProductionImageInput, type ProductionImageRe
 export { characterImageKey, resolveCharacterImageKeys, characterReferenceUpdates, h3CharacterSourceFromNode, syncH3CharacterGroupSource, type CharacterImageSelection, type H3CharacterSource } from "./character-image-selection.js";
 
 import { applyReferenceOrder, orderReferencesForSubmission, remapPictureTags } from "./storyboard-reference-order.js";
+import { buildLabelMap, labelMapHash, validateReferenceIdentity, type ReferenceLabelMap } from "./reference-identity.js";
 
 export const REFERENCE_ROLES = [
     "character_identity", "character_turnaround", "scene", "blocking", "storyboard",
@@ -70,6 +71,9 @@ export type ReferenceCompilation = {
     references: CompiledReference[];
     issues: ReferenceIssue[];
     migratedLegacyRefs: boolean;
+    /** 逻辑编号 → 稳定身份。可选以保持历史调用方与 fixture 兼容；编译期始终产出。 */
+    labelMap?: ReferenceLabelMap;
+    labelMapHash?: string;
 };
 
 export function normalizeReferenceRole(value: unknown, fallback: ReferenceRole = "other"): ReferenceRole {
@@ -105,6 +109,24 @@ export function inferReferenceMediaType(value: { mediaType?: unknown; type?: unk
     if (/video|\.(mp4|webm|mov)(?:$|\?)/.test(text)) return "video";
     if (/audio|\.(mp3|wav|m4a|flac)(?:$|\?)/.test(text)) return "audio";
     return "image";
+}
+
+/**
+ * 参考槽位身份：只按「媒体身份」认图，不看绑定 id、不看是否来自角色组、不看角色。
+ *
+ * 同一张图可以有两条绑定来源：制作稿投影的独立绑定（id 形如 `binding-xxxxx`）与
+ * 角色组造型派生的绑定（id 形如 `outfit-binding-xxxxx`）。两者 id 天然不同，
+ * 只按 id 判重会让同一张图占两个 Picture 槽位（实测段卡 2 张、实际提交 4 张）。
+ *
+ * 按用户 2026-12-08 的决定：同图多角色也只算一个槽位，因此键里不含 subjectId/role。
+ */
+export function referenceSlotKey(value: {
+    mediaType?: unknown; type?: unknown; kind?: unknown;
+    storageKey?: unknown; url?: unknown; mimeType?: unknown; name?: unknown;
+}): string | undefined {
+    const media = String(value.storageKey || "").trim() || String(value.url || "").trim();
+    if (!media) return undefined;
+    return `${inferReferenceMediaType(value)}\u0000${media}`;
 }
 
 export function stableReferenceId(prefix: "asset" | "binding", value: string, index = 0) {
@@ -184,7 +206,11 @@ export function characterGroupBindings(group: Record<string, unknown>): Referenc
         } as ReferenceBinding;
     }).filter(Boolean) as ReferenceBinding[];
     const voice = recordOf(group.voice);
-    if (group.voiceEnabled === true && String(voice.url || "")) {
+    // 段级音色覆写可能只给 voiceStorageKey（无 url）；storageKey 同样是可用媒体身份，
+    // 不能因为本体没有 url 就把手指派的音色挡在参考绑定之外（resolveRef 以 storageKey 优先）。
+    const voiceUrl = String(voice.url || "");
+    const voiceStorageKey = String(voice.storageKey || "");
+    if (group.voiceEnabled === true && (voiceUrl || voiceStorageKey)) {
         refs.push({
             id: stableReferenceId("binding", `${groupId}:voice`),
             assetId: String(voice.assetId || "") || stableReferenceId("asset", `${characterNodeId}:voice`),
@@ -195,8 +221,8 @@ export function characterGroupBindings(group: Record<string, unknown>): Referenc
             usage: "reference",
             subjectId,
             mediaType: "audio",
-            url: String(voice.url),
-            storageKey: String(voice.storageKey || "") || undefined,
+            url: voiceUrl || voiceStorageKey,
+            storageKey: voiceStorageKey || undefined,
             sourceNodeId: characterNodeId,
             groupId,
         });
@@ -211,11 +237,33 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
     const derivedIds = new Set(derived.map((binding) => binding.id));
     const used = new Set<string>();
     const ordered = bindings.flatMap((binding) => {
-        if (!binding.groupId) return derivedIds.has(binding.id) ? [] : [binding];
+        const mediaType = binding.mediaType || inferReferenceMediaType(binding);
+        if (!binding.groupId) {
+            if (derivedIds.has(binding.id)) return [];
+            // 制作稿投影来的独立绑定天然没有 groupId，而同一张图往往正挂在角色组的造型里
+            // （referenceBindings 与 h3CharacterGroups 是两条互不知情的写入通道）。
+            // 判重统一走 referenceSlotKey：只按媒体身份认，不看绑定 id。
+            const slot = referenceSlotKey(binding);
+            if (slot) {
+                const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot);
+                if (twin) {
+                    used.add(twin.id);
+                    // 身份归角色组，展示字段（label/Picture 编号、pictureBindingId）沿用制作稿给出的那份。
+                    const authored = binding as ReferenceBinding & { order?: number };
+                    return [{
+                        ...twin,
+                        ...(authored.label ? { label: authored.label } : {}),
+                        ...(authored.pictureBindingId ? { pictureBindingId: authored.pictureBindingId } : {}),
+                        ...(authored.order !== undefined ? { order: authored.order } : {}),
+                    } as ReferenceBinding];
+                }
+            }
+            return [binding];
+        }
         // Legacy IDs may differ from today's derived IDs; the group/outfit identifies the slot.
         const current = derived.find((item) => item.groupId === binding.groupId
             && item.outfitId === binding.outfitId
-            && item.mediaType === (binding.mediaType || inferReferenceMediaType(binding)));
+            && item.mediaType === mediaType);
         if (!current || used.has(current.id)) return [];
         used.add(current.id);
         return [current];
@@ -244,10 +292,22 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         const sourceMedia = sourceMediaOf(project, { ...binding, sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId });
         if (sourceMedia.selectionError) issues.push({ severity: "error", code: "source_result_unavailable", bindingId: binding.id, message: String(sourceMedia.selectionError) });
         const { selectionError: _selectionError, ...resolvedSourceMedia } = sourceMedia;
+        // 选图单一数据源（2026 根治三副本不一致）：同一「选了哪张图」只认一个权威源，
+        // binding.storageKey 快照与 binding.url 一律不参与选图判定。优先级：
+        // 1) look 显式选造型：pictureBindingId 尾部 :look: 解码出的 storageKey（唯一权威）；
+        //    角色组造型绑定（groupId+outfitId）等价于显式选造型，权威为造型目录中该 outfit 的
+        //    storageKey（目录本体即权威，派生绑定快照 url/storageKey 不参与）。
+        // 2) 默认绑定（无 :look:、无造型组）：资产主图权威——即 catalog / 源节点媒体解析出的
+        //    effectiveStorageKey，使资产换主图时默认绑定跟随（overridden 警告保留其正当语义）。
+        // 3) 兜底：两权威源都取不到时才用 binding.storageKey 快照；仍无则沿用下方告警/报错，
+        //    不静默选别的图。输出 url 恒由权威 storageKey 派生 /media/<encodeURIComponent(key)>，
+        //    永不读 binding.url（h3-runner resolveRef 以 storageKey 优先，派生 url 仅作展示/兜底）。
+        const resolved = resolveBindingMedia(binding, segment, resolvedSourceMedia, asset);
         const merged = {
             ...binding,
             ...(asset || {}),
             ...resolvedSourceMedia,
+            ...(resolved.storageKey ? { storageKey: resolved.storageKey, url: `/media/${encodeURIComponent(resolved.storageKey)}` } : {}),
             id: binding.id,
             assetId: binding.assetId,
             enabled: binding.enabled,
@@ -264,11 +324,40 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
             return [];
         }
         if (!asset && binding.assetId) issues.push({ severity: "warning", code: "catalog_asset_missing", bindingId: binding.id, message: `参考“${binding.label}”尚未登记到项目参考库，将使用绑定快照` });
+        // overridden 警告只在默认绑定（权威=资产主图）且快照与生效键不一致时发：此时快照是
+        // 过期副本，资产换主图使默认绑定跟随，正当语义保留。显式 look/造型组权威源命中时
+        // 不警告——快照不一致是副本漂移，以权威后缀/目录为准，不构成覆盖。
+        const bindingStorageKey = String(binding.storageKey || "").trim();
+        const effectiveStorageKey = String(merged.storageKey || "").trim();
+        if (resolved.authority === "asset-primary" && bindingStorageKey && effectiveStorageKey && bindingStorageKey !== effectiveStorageKey) {
+            const overriddenBy = String(recordOf(resolvedSourceMedia).storageKey || "").trim() === effectiveStorageKey ? "源节点媒体" : "项目参考库快照";
+            issues.push({ severity: "warning", code: "binding_storage_key_overridden", bindingId: binding.id, message: `参考“${binding.label}”绑定快照 storageKey=${bindingStorageKey} 提交时被${overriddenBy}覆盖为 ${effectiveStorageKey}（assetId=${binding.assetId}）；片段级选图不会生效，需更新资产主图或修正绑定派生` });
+        }
         if (binding.role === "palette") issues.push({ severity: "warning", code: "palette_as_runtime_reference", bindingId: binding.id, message: `“${binding.label}”是色卡；仅在模型确实需要图像色彩锚点时保留` });
         const ordinal = ++counters[mediaType];
         const token = mediaType === "image" ? `<Picture ${ordinal}>` : mediaType === "video" ? `<Video ${ordinal}>` : `<Audio ${ordinal}>`;
         return [{ ...merged, mediaType, ordinal, token }];
     });
+    // 重复图片会占用多个 Picture 槽位，但这是可提交的输入；记录提示供诊断，不能因此阻断生成。
+    const mediaOwners = new Map<string, CompiledReference>();
+    const subjectMedia = new Map<string, CompiledReference>();
+    for (const reference of references) {
+        if (reference.mediaType !== "image" || !reference.storageKey) continue;
+        const subjectKey = String(reference.subjectId || reference.groupId || "");
+        let duplicateForSubject = false;
+        if (subjectKey) {
+            const key = `${reference.storageKey}\0${subjectKey}`;
+            const prior = subjectMedia.get(key);
+            if (prior) {
+                duplicateForSubject = true;
+                issues.push({ severity: "warning", code: "duplicate_reference_media", bindingId: reference.id, message: `参考“${reference.label}”与“${prior.label}”是同一主体的同一张图；仍按两条绑定提交` });
+            } else subjectMedia.set(key, reference);
+        }
+        const priorOwner = mediaOwners.get(reference.storageKey);
+        if (priorOwner && priorOwner.id !== reference.id && !duplicateForSubject) {
+            issues.push({ severity: "warning", code: "shared_reference_media", bindingId: reference.id, message: `参考“${reference.label}”与“${priorOwner.label}”使用同一媒体；确认确实需要共用` });
+        } else if (!priorOwner) mediaOwners.set(reference.storageKey, reference);
+    }
     const semanticPrompt = String(segment.prompt || "");
     const bySubjectId = new Map<string, { reference: CompiledReference; ordinal: number }>();
     let nextSubjectOrdinal = 1;
@@ -309,7 +398,11 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     const promptWithBoundSubjects = bindLiteralSubjectsToPictures(compiledPrompt, references, bySubjectId);
     const promptWithBoundOutfits = bindOutfitReferenceDetails(promptWithBoundSubjects, project, segment, references, bySubjectId);
     validateLimits(segment, semanticPrompt, references, issues);
-    return { semanticPrompt, compiledPrompt: promptWithBoundOutfits, bindings, references, issues, migratedLegacyRefs };
+    // 逻辑编号 ↔ 稳定身份：只读校验，只追加 warning，不改正文、不阻断生成。
+    // assertReferenceCompilation 只过滤 severity==="error"，issues 由 h3_get_clip_references 原样透传。
+    const labelMap = buildLabelMap(references);
+    issues.push(...validateReferenceIdentity(semanticPrompt, labelMap));
+    return { semanticPrompt, compiledPrompt: promptWithBoundOutfits, bindings, references, issues, migratedLegacyRefs, labelMap, labelMapHash: labelMapHash(labelMap) };
 }
 
 function promptUsesSubmissionPictureOrder(
@@ -375,6 +468,51 @@ function promptUsesSubmissionPictureOrder(
     }
 
     return images.length > 0 && images.every((reference) => mapped.has(reference.id));
+}
+
+/**
+ * 单一选图解析器：返回权威 storageKey 与权威源类型。
+ * - `look`：pictureBindingId 尾部 :look: 解码 storageKey（唯一权威，忽略快照/url）。
+ *   角色组造型绑定（groupId+outfitId）同理：权威为造型目录该 outfit 的 storageKey。
+ * - `asset-primary`：默认绑定无 look/造型组权威时，跟随资产主图（catalog 或源节点媒体）。
+ *   注意现行资产解析（catalog.assetId → asset.storageKey、sourceMediaOf 源节点）即主图权威的
+ *   既有实现；此处仅消费已解析的 asset/sourceMedia，不另行按 characterPrimaryIndex 重算，
+ *   避免与现行 catalog 权威双轨。资产换主图即更新 catalog/源节点，默认绑定随之跟随。
+ * - `snapshot-fallback`：两权威源都取不到时才用 binding.storageKey 快照兜底。
+ */
+function resolveBindingMedia(
+    binding: ReferenceBinding,
+    segment: Record<string, unknown>,
+    resolvedSourceMedia: Record<string, unknown>,
+    asset: ProjectReferenceAsset | undefined,
+): { storageKey: string; authority: "look" | "asset-primary" | "snapshot-fallback" | "none" } {
+    // 1) 显式选造型：:look: 后缀是唯一权威（2026 根治：不再要求与快照/url 一致）。
+    const pictureBindingId = String(binding.pictureBindingId || "").trim();
+    if (pictureBindingId.startsWith("picture:")) {
+        const lookMarker = ":look:";
+        const lookIndex = pictureBindingId.lastIndexOf(lookMarker);
+        if (lookIndex >= 0) {
+            let lookStorageKey = "";
+            try { lookStorageKey = decodeURIComponent(pictureBindingId.slice(lookIndex + lookMarker.length)).trim(); } catch { lookStorageKey = ""; }
+            if (lookStorageKey) return { storageKey: lookStorageKey, authority: "look" };
+        }
+    }
+    // 1b) 角色组造型绑定：目录本体为权威（派生绑定快照不参与）。
+    if (binding.groupId && binding.outfitId) {
+        const group = recordOf(recordOf(segment.h3CharacterGroups)[binding.groupId]);
+        const outfit = (Array.isArray(group.outfits) ? group.outfits : []).find((row) => String(recordOf(row).id || "") === String(binding.outfitId));
+        if (outfit) {
+            const outfitKey = String(recordOf(outfit).storageKey || "").trim();
+            if (outfitKey) return { storageKey: outfitKey, authority: "look" };
+        }
+    }
+    // 2) 默认绑定：资产主图权威（源节点媒体优先于 catalog，与既有合并次序一致）。
+    const assetKey = String(recordOf(resolvedSourceMedia).storageKey || asset?.storageKey || "").trim();
+    if (assetKey) return { storageKey: assetKey, authority: "asset-primary" };
+    // 3) 兜底快照；仍无则 none（由调用方按 reference_media_missing 告警/报错，不静默选图）。
+    const snapshot = String(binding.storageKey || "").trim();
+    if (snapshot) return { storageKey: snapshot, authority: "snapshot-fallback" };
+    return { storageKey: "", authority: "none" };
 }
 
 function sourceMediaOf(project: Record<string, unknown>, binding: ReferenceBinding) {

@@ -4,10 +4,10 @@ import { inputHash } from '../drama/canvas-inputs.js';
 import type { CanvasGenerationCommand, CanvasLoopPrepare } from "@basketikun/canvas-agent/generation-contract";
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
-import type { ComfyUiBackend } from "../comfyui/bridge.js";
-import type { RunningHubBackend } from "../runtime/runninghub.js";
-import { CanvasH3Runner } from "./h3-runner.js";
 import { CanvasImageDispatcher, type CanvasImageGenerationInput } from "./image-dispatcher.js";
+import type { BackendDatabase } from "../db.js";
+import { resolveProjectArtProfile } from "../drama/art-style.js";
+import { withArtStyle } from "@basketikun/canvas-agent/drama/art-style";
 import { resolveCanvasExecutor } from "./executor-registry.js";
 import {
     isMaskOverlayNode,
@@ -15,6 +15,7 @@ import {
     resolveCanvasImageReferencesByIds,
     resolveCanvasSceneNodes,
 } from "./image-references.js";
+import { resolveCanvasVideoReferences, resolveCanvasVideoReferencesByIds } from "./video-references.js";
 import { prepareCanvasLoopRun } from "./generation-target.js";
 import { appendScenePalettePrompt, sceneNodesByIds } from "./scene-generation-context.js";
 import { CanvasTextDispatcher, type CanvasTextGenerationInput } from "./text-dispatcher.js";
@@ -32,6 +33,8 @@ import { productionImageInput } from "@basketikun/canvas-agent/reference-contrac
  * 在这里收口。新增能力应注册到 executor-registry 并在本服务增加一次执行器
  * 适配，不再给每个入口各写一套分支。
  */
+import { CanvasH3Runner } from "./h3-runner.js";
+
 export class CanvasGenerationService {
     private productionObserver?: {
         prepare(command: CanvasGenerationCommand): { command: CanvasGenerationCommand; context?: unknown; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown> };
@@ -40,15 +43,16 @@ export class CanvasGenerationService {
     observeProduction(observer: NonNullable<CanvasGenerationService["productionObserver"]>) { this.productionObserver = observer; }
     constructor(
         private readonly image: CanvasImageDispatcher,
-        private readonly h3: CanvasH3Runner,
         private readonly stores: Stores,
         private readonly events: BackendEventBus,
-        private readonly comfy: ComfyUiBackend,
-        private readonly runningHub: RunningHubBackend,
         private readonly text?: CanvasTextDispatcher,
         private readonly video?: CanvasVideoDispatcher,
+        /** H3 节点执行器：只剩「自选视频模型」分支（引擎 H3 展开流）。 */
+        private readonly h3?: CanvasH3Runner,
         private readonly audio?: CanvasAudioDispatcher,
         private readonly browserScript?: CanvasBrowserScriptDispatcher,
+        /** 剧目级设置（画风）解析用；未注入时按无画风处理，行为与旧版一致。 */
+        private readonly db?: BackendDatabase,
     ) {}
 
     async start(command: CanvasGenerationCommand, options?: { productionManaged: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown> }) {
@@ -68,10 +72,10 @@ export class CanvasGenerationService {
             if (active) throw Object.assign(new Error(`图片目标正在由任务 ${active.id} 生成，请使用原任务入口`), { code: "TARGET_OCCUPIED", taskId: active.id });
         }
         const executionProject = options?.executionProject || (prepared as any).executionProject;
-        const result = executionProject && prepared.command.operation === "h3-run"
-            ? { task: this.h3.startFrozen(prepared.command as any, command.idempotencyKey || command.clientTaskId, executionProject, options?.executionDefaults || (prepared as any).executionDefaults || {}), executor: "h3" }
-            : await this.dispatch(prepared.command);
-        const taskId = "taskId" in result ? result.taskId : result.task.id;
+        const result = (await this.dispatch(prepared.command)) as { task?: { id: string }; taskId?: string } | undefined;
+        if (!result) throw new Error("画布生成没有返回任务");
+        const taskId = result.taskId ?? result.task?.id;
+        if (!taskId) throw new Error("画布生成没有返回任务 ID");
         if (prepared.context) this.productionObserver?.submitted(taskId, prepared.context);
         return { ...result, taskId };
     }
@@ -123,14 +127,12 @@ export class CanvasGenerationService {
     }
 
     previewH3(command: CanvasGenerationCommand) {
-        if (command.inputBasis === "published") {
-            const prepared = this.productionObserver?.prepare(command);
-            if (prepared?.executionProject) return this.h3.previewFrozen(prepared.command as any, prepared.executionProject, prepared.executionDefaults || {});
-        }
-        return this.h3.preview(command as Parameters<CanvasH3Runner['preview']>[0]);
+        if (!this.h3) throw new Error("H3 执行器未初始化");
+        return this.h3.preview(command as Parameters<CanvasH3Runner["preview"]>[0]);
     }
 
     private startH3(command: CanvasGenerationCommand) {
+        if (!this.h3) throw new Error("H3 执行器未初始化");
         if (!command.projectId || (!command.nodeId && !command.nodeIds?.length)) throw new Error("H3 生成缺少 projectId 或节点 ID");
         const task = this.h3.start({
             projectId: command.projectId,
@@ -138,6 +140,7 @@ export class CanvasGenerationService {
             ...(command.nodeIds?.length ? { nodeIds: command.nodeIds } : {}),
             ...(command.endSegmentId ? { endSegmentId: command.endSegmentId } : {}),
             ...(command.segmentId ? { segmentId: command.segmentId } : {}),
+            ...(command.segmentIds?.length ? { segmentIds: command.segmentIds } : {}),
             ...(command.segmentIndex !== undefined ? { segmentIndex: command.segmentIndex } : {}),
             ...(command.runFromCurrent !== undefined ? { runFromCurrent: command.runFromCurrent } : {}),
             ...(command.skipCompleted !== undefined ? { skipCompleted: command.skipCompleted } : {}),
@@ -145,12 +148,18 @@ export class CanvasGenerationService {
             ...(command.expectedPlanHash ? { expectedPlanHash: command.expectedPlanHash } : {}),
             ...(command.params ? { params: command.params } : {}),
         }, command.idempotencyKey || command.clientTaskId);
-        return { task, taskId: task.id, executor: "h3" };
+        return { task, taskId: task.id, executor: "h3" as const };
     }
 
     private startImage(command: CanvasGenerationCommand) {
         if (!command.model) throw new Error("画布图片生成缺少 model");
-        const resolved = this.resolveImageReferences(command);
+        const referenced = this.resolveImageReferences(command);
+        // 画风是剧目级的全剧统一约束（选题页 topic.artStyle）：
+        // 所有图片请求在最终提示词上拼一次，资产 / 关键帧 / 分镜图 / 道具图自动沿用。
+        const profile = this.db ? resolveProjectArtProfile(this.db, command.projectId) : { artStyle: "", language: "" };
+        const resolved = profile.artStyle
+            ? { ...referenced, prompt: withArtStyle(String(referenced.prompt || ""), profile.artStyle, profile.language) }
+            : referenced;
         // 图片与 H3/视频统一：调用方重试同一个幂等键时复用原任务，
         // 不允许因为图片执行器内部字段名不同而再次触发模型。
         const input = {
@@ -194,6 +203,30 @@ export class CanvasGenerationService {
             : resolveCanvasSceneNodes(project, sourceNodeId);
         if (!scenes.length) return resolved;
         return { ...resolved, prompt: appendScenePalettePrompt(String(resolved.prompt || ""), scenes) };
+    }
+
+    private resolveVideoReferences(command: CanvasGenerationCommand): CanvasGenerationCommand {
+        // 视频参考只对视频生成有意义；网页端已经整理好 videoReferences 时以它为准。
+        if (command.mode !== "video") return command;
+        if (command.params?.canvasFrozenInput === true) return command;
+        if (!command.projectId) return command;
+        const project = this.stores.projects.get(command.projectId);
+        if (!project) return command;
+        const sourceNodeId = command.sourceNodeId || command.nodeId;
+        if (!sourceNodeId) return command;
+        const explicitReferenceNodeIds = Array.isArray(recordOf(command).referenceNodeIds)
+            ? (recordOf(command).referenceNodeIds as unknown[]).map(String)
+            : [];
+        // 显式参考节点 id 是调用方（MCP / Agent）声明的选择：按 id 解析，图片由
+        // resolveImageReferencesOnly 负责，视频在这里补齐，两边互不覆盖。
+        if (explicitReferenceNodeIds.length) {
+            const videos = resolveCanvasVideoReferencesByIds(project, sourceNodeId, explicitReferenceNodeIds);
+            if (videos.length || !command.videoReferences?.length) return { ...command, videoReferences: videos };
+            return command;
+        }
+        const videos = resolveCanvasVideoReferences(project, sourceNodeId);
+        if (videos.length) return { ...command, videoReferences: videos };
+        return command;
     }
 
     private resolveImageReferencesOnly(command: CanvasGenerationCommand): CanvasGenerationCommand {
@@ -268,7 +301,7 @@ export class CanvasGenerationService {
     private async startVideo(command: CanvasGenerationCommand) {
         if (this.video) {
             if (!command.model) throw new Error("画布视频生成缺少 model");
-            const resolved = this.resolveImageReferences(command);
+            const resolved = this.resolveVideoReferences(this.resolveImageReferences(command));
             const result = this.video.start({ ...resolved, model: command.model, prompt: String(resolved.prompt || ""),
                 ...(resolved.idempotencyKey && !resolved.clientTaskId ? { clientTaskId: resolved.idempotencyKey } : {}) });
             return { ...result, task: this.stores.tasks.get(result.taskId) || undefined };
@@ -289,8 +322,7 @@ export class CanvasGenerationService {
         const onCreated = binding && binding.bindOnStart !== false
             ? (created: RuntimeTask) => bindCanvasTask(this.stores, binding, created.id)
             : undefined;
-        const task = await this.comfy.run(command.preset || "minimax-h3", command.input || {}, params, command.comfyUrl, clientTaskId, onCreated);
-        return { ok: true, task, taskId: task.id, executor };
+        throw new Error("本地 ComfyUI 预设执行已下线：请改用执行引擎提供的模型");
     }
 
     private startAudio(command: CanvasGenerationCommand) {
@@ -307,7 +339,9 @@ export class CanvasGenerationService {
         const audioReference = Array.isArray(command.audioReferences) ? recordOf(command.audioReferences[0]) : {};
         const storageKey = String(audioReference.storageKey || "");
         const referenceAudio = storageKey ? this.stores.media.meta(storageKey)?.filePath : String(audioReference.path || "");
-        if (isComfy && !referenceAudio) throw new Error("IndexTTS 2.5 需要连接一条已保存的参考音频");
+        // Drama3 用已保存的音色 session，不需要参考音频；IndexTTS 走克隆，必须给参考音频
+        const needsReferenceAudio = !/drama3/i.test(String(command.model || ""));
+        if (isComfy && needsReferenceAudio && !referenceAudio) throw new Error("IndexTTS 2.5 需要连接一条已保存的参考音频");
         const result = this.audio.start({
             projectId: command.projectId,
             nodeId: command.nodeId,
@@ -414,7 +448,9 @@ function requiresBrowserProvider(value: unknown, command: CanvasGenerationComman
     if (!channel) return false;
     const kind = String(channel.kind || "api");
     const apiFormat = String(channel.apiFormat || config.apiFormat || "openai");
-    if (command.mode === "image") return kind !== "comfyui" && (apiFormat === "gemini" || !/^gpt-image(?:-|$)/i.test(model));
+    // OpenAI 协议（含本地引擎这种「标准 OpenAI + 额外自定义参数」的变体）走 HTTP 直连，
+    // 只有 gemini 和画布需要驱动网页的模型才交给浏览器执行器。
+    if (command.mode === "image") return kind !== "comfyui" && apiFormat === "gemini";
     if (command.mode === "text") return kind === "comfyui" || !["openai", "openai-chat"].includes(apiFormat);
     if (command.mode === "audio") return kind !== "comfyui" && apiFormat !== "openai";
     if (command.mode === "video") return kind !== "comfyui" && apiFormat !== "openai";

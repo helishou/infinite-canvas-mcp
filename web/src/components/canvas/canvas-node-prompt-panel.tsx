@@ -29,6 +29,8 @@ type CanvasNodePromptPanelProps = {
     onGenerate: (nodeId: string, mode: CanvasNodeGenerationMode, prompt: string) => void;
     onStop: (nodeId: string) => void;
     mentionReferences?: CanvasResourceReference[];
+    /** @ 候选专用并集（配置参考 + 直连参考）；只喂给编辑器候选，不改变生成/音频计数。 */
+    candidateReferences?: CanvasResourceReference[];
     nodes: CanvasNodeData[];
     connectedNodes?: CanvasNodeData[];
     loopInputCount?: number;
@@ -40,7 +42,8 @@ type CanvasNodePromptPanelProps = {
     modeOverride?: CanvasNodeGenerationMode; // Plugin nodes set their generation type through useBuiltinPanel.mode.
 };
 
-export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, onGenerate, onStop, mentionReferences = [], connectedNodes = [], loopInputCount = 0, onDisconnectReference, onReorderReference, reorderableSourceNodeIds, onStartReferenceSelection, onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
+export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, onGenerate, onStop, mentionReferences = [], candidateReferences, connectedNodes = [], loopInputCount = 0, onDisconnectReference, onReorderReference, reorderableSourceNodeIds, onStartReferenceSelection, onImageSettingsOpenChange, modeOverride }: CanvasNodePromptPanelProps) {
+    const editorReferences = candidateReferences ?? mentionReferences;
     const { t } = useTranslation();
     const globalConfig = useEffectiveConfig();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -58,6 +61,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, 
     const prompt = textStatus.text;
     const editorRef = useRef<CanvasTextEditorHandle>(null);
     const [expanded, setExpanded] = useState(false);
+    const [imageCompatible, setImageCompatible] = useState(true);
     const [imagePromptRequired, setImagePromptRequired] = useState(false);
     const promptRequired = mode !== "image" || imagePromptRequired;
     const activeHistoryImage = mode === "image" && node.metadata?.activeImageHistoryExplicit === true && node.metadata?.activeImageHistoryId
@@ -81,13 +85,48 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, 
 
     const submit = () => {
         const text = prompt.trim();
-        if (!textStatus.ready || textStatus.blocked || isRunning || (promptRequired && !text)) return;
+        if (!textStatus.ready || textStatus.blocked || isRunning || (mode === 'image' && !imageCompatible) || (promptRequired && !text)) return;
         onGenerate(node.id, mode, text);
     };
 
     const openExpandedEditor = () => {
         setExpanded(true);
     };
+
+    // 底部「模型/设置 + 发送」条：主面板与放大 Modal 共用同一份 JSX，
+    // 保留 min-w-0 + shrink-0 链，确保放大态下限 560px 时设置项与发送按钮同行不被裁切。
+    const generationControls = (
+        <div className="mt-2 flex min-w-0 items-center gap-1.5">
+            <CanvasGenerationControls
+                node={node}
+                mode={mode}
+                config={config}
+                onConfigChange={onConfigChange}
+                referenceCounts={{ image: referenceCount, audio: audioReferenceCount }}
+                imageReferenceCount={referenceCount}
+                textCount={node.metadata?.textCount || 1}
+                onTextCountChange={(next: number) => onConfigChange(node.id, { textCount: next })}
+                layout="compact"
+                className="grid min-w-0 flex-1 grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] items-center gap-1.5"
+                onImageSettingsOpenChange={onImageSettingsOpenChange}
+                onImageCompatibilityChange={setImageCompatible}
+                onImagePromptRequiredChange={setImagePromptRequired}
+            />
+            <Tooltip title={t(isRunning ? "canvas.promptPanel.stopGeneration" : "canvas.promptPanel.generate")}>
+                <Button
+                    type="primary"
+                    size="small"
+                    className="!grid !h-7 !w-7 !min-w-7 shrink-0 place-items-center !rounded-md !p-0"
+                    danger={isRunning}
+                    disabled={!isRunning && (!textStatus.ready || textStatus.blocked || (mode === 'image' && !imageCompatible) || (promptRequired && !prompt.trim()))}
+                    onClick={() => (isRunning ? onStop(node.id) : submit())}
+                    aria-label={t(isRunning ? "canvas.promptPanel.stopGeneration" : "canvas.promptPanel.generate")}
+                >
+                    {isRunning ? <LoaderCircle className="size-3.5 animate-spin" /> : <ArrowUp className="size-3.5" />}
+                </Button>
+            </Tooltip>
+        </div>
+    );
 
     return (
         <div
@@ -105,7 +144,6 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, 
             </div>
             <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} historyReferences={visibleHistoryReferences} onClearHistoryReferences={clearHistoryReferences} onDisconnect={onDisconnectReference} onReorder={onReorderReference} reorderableSourceNodeIds={reorderableSourceNodeIds} onStartSelection={onStartReferenceSelection} />
             <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium" style={{ color: theme.node.muted }}>{t("canvas.nodeActions.input")}</span>
                 <div className="flex items-center gap-1">
                     <CanvasPromptLibrary onSelect={updatePrompt} />
                     <Tooltip title={t("canvas.promptPanel.expandEditor")}>
@@ -115,12 +153,12 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, 
             </div>
             <CanvasCollaborativeText
                 projectId={projectId} target={target} chips dialogue
-                references={mentionReferences}
+                references={editorReferences}
                 editorRef={editorRef}
                 onSubmit={submit}
-                className="canvas-authored-prompt thin-scrollbar h-20 w-full cursor-text resize-none rounded-lg px-2.5 py-2 text-[13px] leading-5 outline-none"
-                style={{ background: "transparent", color: theme.node.text }}
-                placeholder={t(`canvas.promptPanel.${mode === "image" && hasImageContent ? "editImage" : mode === "text" && hasTextContent ? "editText" : mode}`)}
+                className="canvas-authored-prompt thin-scrollbar h-20 w-full cursor-text resize-none rounded-lg border px-2.5 py-2 text-[13px] leading-5 outline-none"
+                style={{ background: theme.node.fill, borderColor: theme.node.stroke, color: theme.node.text }}
+                placeholder={t("canvas.nodeActions.input")}
             />
 
             {isSmartGenerationNode ? (
@@ -139,45 +177,18 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onConfigChange, 
                     ]}
                 />
             ) : null}
-            <div className="mt-2 flex min-w-0 items-center gap-1.5">
-                <CanvasGenerationControls
-                    node={node}
-                    mode={mode}
-                    config={config}
-                    onConfigChange={onConfigChange}
-                    referenceCounts={{ image: referenceCount, audio: audioReferenceCount }}
-                    imageReferenceCount={referenceCount}
-                    textCount={node.metadata?.textCount || 1}
-                    onTextCountChange={(next: number) => onConfigChange(node.id, { textCount: next })}
-                    layout="compact"
-                    className="grid min-w-0 flex-1 grid-cols-[minmax(0,1.15fr)_minmax(0,0.85fr)] items-center gap-1.5"
-                    onImageSettingsOpenChange={onImageSettingsOpenChange}
-                    onImagePromptRequiredChange={setImagePromptRequired}
-                />
-                <Tooltip title={t(isRunning ? "canvas.promptPanel.stopGeneration" : "canvas.promptPanel.generate")}>
-                    <Button
-                        type="primary"
-                        size="small"
-                        className="!grid !h-7 !w-7 !min-w-7 shrink-0 place-items-center !rounded-md !p-0"
-                        danger={isRunning}
-                        disabled={!isRunning && (!textStatus.ready || textStatus.blocked || (promptRequired && !prompt.trim()))}
-                        onClick={() => (isRunning ? onStop(node.id) : submit())}
-                        aria-label={t(isRunning ? "canvas.promptPanel.stopGeneration" : "canvas.promptPanel.generate")}
-                    >
-                        {isRunning ? <LoaderCircle className="size-3.5 animate-spin" /> : <ArrowUp className="size-3.5" />}
-                    </Button>
-                </Tooltip>
-            </div>
-            <Modal title={`${t("canvas.promptPanel.editorTitle")} · ${node.title || t("canvas.node.untitled")}`} open={expanded} centered width={760} footer={null} onCancel={() => setExpanded(false)} destroyOnHidden>
+            {generationControls}
+            <Modal title={`${t("canvas.promptPanel.editorTitle")} · ${node.title || t("canvas.node.untitled")}`} open={expanded} centered width="clamp(560px, min(92vw, calc(100vw - 64px)), 920px)" style={{ maxWidth: "calc(100vw - 24px)" }} footer={null} onCancel={() => setExpanded(false)} destroyOnHidden>
                 <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
                     <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} historyReferences={visibleHistoryReferences} onClearHistoryReferences={clearHistoryReferences} onDisconnect={onDisconnectReference} onReorder={onReorderReference} reorderableSourceNodeIds={reorderableSourceNodeIds} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} />
                     <CanvasCollaborativeText
                         projectId={projectId} target={target} chips dialogue
-                        references={mentionReferences}
+                        references={editorReferences}
                         className="canvas-authored-prompt thin-scrollbar h-[52dvh] min-h-80 w-full cursor-text overflow-y-auto rounded-xl border p-4 text-[15px] leading-6 outline-none"
                         style={{ background: "transparent", borderColor: theme.toolbar.border, color: theme.node.text }}
                         placeholder={t(`canvas.promptPanel.${mode === "image" && hasImageContent ? "editImage" : mode === "text" && hasTextContent ? "editText" : mode}`)}
                     />
+                    {generationControls}
                 </div>
             </Modal>
         </div>

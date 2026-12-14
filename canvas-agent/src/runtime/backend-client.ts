@@ -38,6 +38,8 @@ export class BackendClientError extends Error {
   readonly snapshotAvailable?: boolean;
   readonly diagnostics?: ProductionDiagnostic[];
   readonly nextActions?: ProductionNextAction[];
+  /** 失败回执的结构化上下文（如未启用字段、可用场次目录）；原样透传给调用方。 */
+  readonly details?: Record<string, unknown>;
 
   constructor(
     message: string,
@@ -56,6 +58,7 @@ export class BackendClientError extends Error {
       snapshotAvailable?: boolean;
       diagnostics?: ProductionDiagnostic[];
       nextActions?: ProductionNextAction[];
+      details?: Record<string, unknown>;
       cause?: unknown;
     },
   ) {
@@ -75,6 +78,7 @@ export class BackendClientError extends Error {
     this.snapshotAvailable = details.snapshotAvailable;
     this.diagnostics = details.diagnostics;
     this.nextActions = details.nextActions;
+    this.details = details.details;
   }
 }
 
@@ -109,6 +113,8 @@ function errorPayload(value: unknown) {
     snapshotAvailable: typeof body.snapshotAvailable === "boolean" ? body.snapshotAvailable : undefined,
     diagnostics: Array.isArray(body.diagnostics) ? body.diagnostics as ProductionDiagnostic[] : undefined,
     nextActions: Array.isArray(body.nextActions) ? body.nextActions as ProductionNextAction[] : undefined,
+    // 未识别的结构化上下文字段（details）只在确实是对象时透传，避免把字符串错误体当成上下文。
+    details: body.details && typeof body.details === "object" && !Array.isArray(body.details) ? body.details as Record<string, unknown> : undefined,
   };
 }
 
@@ -138,6 +144,13 @@ export class BackendClient {
     );
   }
 
+  /** 读请求 15s；写请求按耗时预算放宽，避免把仍在进行的写误报为超时。 */
+  private timeoutFor(method: string, path: string): number {
+    if (method === "GET") return 15_000;
+    if (/\/production\/ops|\/compile|apply-compilation|scene-work/.test(path)) return 90_000;
+    return 30_000;
+  }
+
   private async request<T = unknown>(
     method: string,
     path: string,
@@ -154,7 +167,11 @@ export class BackendClient {
           ...(body ? { "content-type": "application/json" } : {}),
         },
         body: body ? JSON.stringify(body) : undefined,
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+        // 写操作（制作稿 ops / 编译触发）在 3.7MB 源上要跑克隆、投影与哈希，实测 6–20s；
+        // 15s 的读请求超时会把「后端仍在写」误报成失败。按读写分档，写档给足预算。
+        signal: signal
+          ? AbortSignal.any([signal, AbortSignal.timeout(this.timeoutFor(method, path))])
+          : AbortSignal.timeout(this.timeoutFor(method, path)),
       });
     } catch (error) {
       const kind = isTimeoutError(error) ? "timeout" : "network";
@@ -185,6 +202,7 @@ export class BackendClient {
           snapshotAvailable: details.snapshotAvailable,
           diagnostics: details.diagnostics,
           nextActions: details.nextActions,
+          details: details.details,
         },
       );
     }
@@ -239,7 +257,8 @@ export class BackendClient {
   async listCanvasProjects(
     options: { episodeId?: string } = {},
   ): Promise<Record<string, unknown>[]> {
-    const params = new URLSearchParams();
+    // 后端列表默认只回摘要，这里需要 nodes 做定位，显式要全量。
+    const params = new URLSearchParams({ full: "true" });
     if (options.episodeId) params.set("episodeId", options.episodeId);
     const qs = params.toString();
     const data = await this.get<{
@@ -270,8 +289,10 @@ export class BackendClient {
     return data.project;
   }
 
-  async getCanvasH3Context(projectId: string, nodeId: string, segmentId?: string, signal?: AbortSignal, dependencies?: { sourceNodeIds?: string[]; assetIds?: string[] }): Promise<Record<string, unknown>> {
+  async getCanvasH3Context(projectId: string, nodeId: string, segmentId?: string, signal?: AbortSignal, dependencies?: { sourceNodeIds?: string[]; assetIds?: string[]; segmentIds?: string[]; savedOnly?: boolean }): Promise<Record<string, unknown>> {
     const params = new URLSearchParams({ nodeId, ...(segmentId ? { segmentId } : {}), ...(dependencies?.sourceNodeIds?.length ? { sourceNodeIds: JSON.stringify(dependencies.sourceNodeIds) } : {}), ...(dependencies?.assetIds?.length ? { assetIds: JSON.stringify(dependencies.assetIds) } : {}) });
+    if (dependencies?.savedOnly) params.set("savedOnly", "true");
+    if (dependencies?.segmentIds) params.set("segmentIds", JSON.stringify(dependencies.segmentIds));
     const path = `/canvas/projects/${encodeURIComponent(projectId)}/h3-context?${params}`;
     const data = await this.get<{ ok: boolean; project?: Record<string, unknown> }>(path, signal);
     if (!data.project) throw new BackendClientError(`Backend ${path} returned no project`, { kind: "invalid_response", method: "GET", path, code: "BACKEND_INVALID_RESPONSE" });
@@ -318,6 +339,35 @@ export class BackendClient {
       canvas?: Record<string, unknown> | null;
       nextAction?: Record<string, unknown>;
     }>(`/drama/episodes/${encodeURIComponent(episodeId)}${query}`);
+  }
+
+  async getAssetSpec(assetId: string) {
+    return this.get<Record<string, unknown>>(`/assets/${encodeURIComponent(assetId)}/spec`);
+  }
+
+  async updateAssetSpec(assetId: string, patch: Record<string, unknown>) {
+    return this.patch<Record<string, unknown>>(`/assets/${encodeURIComponent(assetId)}/spec`, patch);
+  }
+
+  async listDramaAssetSpecs(dramaId: string) {
+    return this.get<Record<string, unknown>>(`/drama/${encodeURIComponent(dramaId)}/asset-specs`);
+  }
+
+  async getDramaStage(dramaId: string) {
+    return this.get<Record<string, unknown>>(`/drama/${encodeURIComponent(dramaId)}/stage`);
+  }
+
+  async getDramaStageByCanvas(canvasId: string) {
+    return this.get<Record<string, unknown>>(`/drama/by-canvas/${encodeURIComponent(canvasId)}/stage`);
+  }
+
+  async getDramaPlanning(dramaId: string, includeSourceScript = false) {
+    const query = includeSourceScript ? "?include=sourceScript" : "";
+    return this.get<Record<string, unknown>>(`/drama/${encodeURIComponent(dramaId)}/planning${query}`);
+  }
+
+  async updateDramaPlanning(dramaId: string, patch: Record<string, unknown>) {
+    return this.patch<Record<string, unknown>>(`/drama/${encodeURIComponent(dramaId)}/planning`, patch);
   }
 
   async createDramaEpisode(dramaId: string, input: Record<string, unknown>) {
@@ -448,6 +498,11 @@ export class BackendClient {
 
   async replaceAssets(assets: unknown[], folders: unknown[]) {
     return this.put<{ ok: boolean }>("/canvas/assets", { assets, folders });
+  }
+
+  /** 本地图像计算：只传媒体库 storageKey，由 Backend 读字节并计算。 */
+  async imageOps(input: Record<string, unknown>, signal?: AbortSignal) {
+    return this.post<Record<string, unknown>>("/canvas/image-ops", input, signal);
   }
 
   async listPluginDeclarations() {
@@ -729,6 +784,15 @@ export class BackendClient {
     );
     if (!data.task)
       throw new Error(`backend task cancel returned no task: ${id}`);
+    return data.task;
+  }
+
+  async reclaimTask(id: string): Promise<RuntimeTask> {
+    const data = await this.post<{ ok: boolean; task?: RuntimeTask }>(
+      canvasTaskActionPath(id, "reclaim"),
+    );
+    if (!data.task)
+      throw new Error(`backend task reclaim returned no task: ${id}`);
     return data.task;
   }
 

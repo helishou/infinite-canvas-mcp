@@ -177,3 +177,31 @@ export function replaceDirectorSceneStoryboard(director: DirectorProduction, op:
     next.executionAuthorized = false;
     Object.assign(director, directorProductionSchema.parse(next));
 }
+
+/**
+ * 整场重建：先移除该场现有镜头与 Clip，再按新镜头/分段写入。
+ * 制作台的「重新拆镜」等价操作；用于目标分段数与现有 Clip 集合不同的场景，
+ * 免去调用方逐条 delete_director_clip（受画布版本串行约束）。
+ */
+export function rebuildDirectorSceneStoryboard(director: DirectorProduction, op: Replacement) {
+    if (!isSubjectPromptAssembly(director.source)) reject("SUBJECT_SOURCE_VERSION_REQUIRED", "场次分镜登记仅用于 Subject Prompt v2 制作稿");
+    // 直接在原 director 上移除该场旧镜头与 Clip，让紧随的 replace 看到「空场次」：
+    // replace 内部会新建 Clip、并用 canonicalProduction(next.source) 重算 sourceHash 后
+    // Object.assign 回传入对象。因此这里绝不手动碰 sourceHash——手动重算会与 replace 写回值冲突。
+    const source = director.source as Row;
+    const scene = productionSceneEntries(source).find(entry => entry.id === op.sceneId);
+    if (!scene) reject("SCENE_STORYBOARD_SCENE_NOT_FOUND", `剧本场次未登记：${op.sceneId}`);
+    const ownedIds = new Set(scene.shotIds.map(String));
+    if (ownedIds.size) {
+        const droppedSegments = new Set(rows(source.segments)
+            .filter(segment => ids(segment.shot_ids).some(id => ownedIds.has(id)))
+            .map(segment => String(segment.id)));
+        source.segments = rows(source.segments).filter(segment => !droppedSegments.has(String(segment.id)));
+        source.shots = rows(source.shots).filter(shot => !ownedIds.has(String(shot.id)));
+        for (const shotId of ownedIds) {
+            delete (director as Row).keyframes?.[shotId];
+            delete (director as Row).keyframeReviews?.[shotId];
+        }
+    }
+    replaceDirectorSceneStoryboard(director, op);
+}

@@ -1,6 +1,6 @@
 {
     "name": "canvas-plugin-minimax-h3",
-    "version": "1.5.12",
+    "version": "1.5.14",
     "private": true,
     "type": "module",
     "description": "Infinite Canvas MiniMax H3 视频节点插件",

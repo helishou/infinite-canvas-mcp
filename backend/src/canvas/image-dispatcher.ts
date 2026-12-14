@@ -5,12 +5,10 @@ import { imageSlotStatus, imageSourceStatus } from "./image-result-slots.js";
 
 import type { ResolvedConfig } from "../config.js";
 import type { RuntimeTask, WorkflowConfig, WorkflowField } from "../db.js";
-import type { ComfyUiBackend } from "../comfyui/bridge.js";
-import type { RunningHubBackend } from "../runtime/runninghub.js";
 import {
   DirectImageBackend,
   type ChatGptImageReference,
-} from "../runtime/chatgpt-image.js";
+} from "../engine-contract/chatgpt-image.js";
 import {
   builtinWorkflowName,
   decodeChannelModel,
@@ -19,29 +17,25 @@ import {
   usesWorkflowExecutor,
   workflowResolutionMessage,
 } from "./model-workflow.js";
+import { findChannelConfig, findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } from "./engine-channel.js";
+import { channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { GenerationLogStore, Stores, TaskStore } from "../stores/types.js";
-import type { WorkflowExecutor } from "../workflows/executor.js";
-import type { WorkflowStore } from "../workflows/store.js";
+import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import type { BackendEventBus } from "../events.js";
 import {
   resolveCanvasExecutor,
   type CanvasExecutorId,
 } from "./executor-registry.js";
 import { prepareCanvasGenerationTarget } from "./generation-target.js";
+import { StyleTransferRunner, type StyleTransferParams } from "./style-transfer.js";
 import { commandFingerprint } from "./collaboration.js";
-import { generationSettingsSnapshot, workflowGenerationSettingsSnapshot } from "./generation-settings.js";
+import { generationSettingsSnapshot, workflowGenerationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import { bridgeLocalWorkflowValues } from "./workflow-field-bridge.js";
 import type { ProductionImageInput } from "@basketikun/canvas-agent/reference-contract";
+import { CanvasEngineClient, generateImagesOpenAI, importEngineMedia } from "./engine-client.js";
 
-export type CanvasImageReference = {
-  id?: string;
-  name?: string;
-  dataUrl?: string;
-  url?: string;
-  storageKey?: string;
-  mimeType?: string;
-  sha256?: string;
-};
+export type { CanvasImageReference } from "../engine-contract/contracts.js";
+import type { CanvasImageReference } from "../engine-contract/contracts.js";
 
 export type CanvasImageGenerationInput = {
   projectId?: string;
@@ -55,6 +49,8 @@ export type CanvasImageGenerationInput = {
   references?: CanvasImageReference[];
   loopInputImages?: CanvasImageReference[];
   size?: string;
+  /** 影策参考图分辨率档位（1k/2k/4k）；无显式 size 时按 1:1 预设换算成像素。 */
+  imageResolution?: "1k" | "2k" | "4k";
   width?: number;
   height?: number;
   quality?: string;
@@ -67,8 +63,24 @@ export type CanvasImageGenerationInput = {
   resultPolicy?: "replace-active" | "append";
 };
 
+/** 影策参考图分辨率档位 → 像素 size（1:1 预设，与 web/src/lib/media-size.ts 同源）。 */
+export const IMAGE_RESOLUTION_PIXELS: Record<"1k" | "2k" | "4k", string> = {
+  "1k": "1024x1024",
+  "2k": "2048x2048",
+  "4k": "2880x2880",
+};
+
+/** 生图最终像素 size：显式 size > width/height > 档位预设；无任一输入时返回 undefined。 */
+export function resolveImageSize(input: Pick<CanvasImageGenerationInput, "size" | "width" | "height" | "imageResolution">): string | undefined {
+  if (/^\d+\s*x\s*\d+$/i.test(String(input.size || "").trim())) return String(input.size).replace(/\s/g, "");
+  if (input.width && input.height) return `${input.width}x${input.height}`;
+  return input.imageResolution ? IMAGE_RESOLUTION_PIXELS[input.imageResolution] : undefined;
+}
+
 type CanvasImageExecutionPlan = {
   executor: CanvasExecutorId;
+  /** 引擎渠道目标：executor 为 engine-image 时必填。 */
+  engine?: EngineChannelTarget;
   input: CanvasImageGenerationInput;
   workflow?: string;
   preset?: string;
@@ -89,6 +101,8 @@ export type CanvasImageGenerationResult = {
     height?: number | null;
   }>;
   failure?: Error;
+  /** 引擎实际落图 seed（-1 随机哨兵已解开）；写进日志的 params.actualSubmission。 */
+  seed?: number;
 };
 
 type DispatcherHooks = {
@@ -105,16 +119,16 @@ type DispatcherHooks = {
  */
 export class CanvasImageDispatcher {
   private readonly childTasks = new Map<string, Set<string>>();
+  /** 本地子任务 id → 引擎任务 id（配置了执行引擎时才有值）。 */
+  private readonly engineTasks = new Map<string, { taskId: string; target: EngineChannelTarget }>();
+  private readonly styleTransfer = new StyleTransferRunner();
   constructor(
     private readonly config: ResolvedConfig,
     private readonly stores: Stores,
-    private readonly comfy: ComfyUiBackend,
     private readonly directImage: DirectImageBackend,
-    private readonly workflows: WorkflowStore,
-    private readonly workflowExecutor: WorkflowExecutor,
+    private readonly workflows: WorkflowCatalog,
     private readonly events?: BackendEventBus,
     /** 可选注入：未配置 RunningHub 时该能力整体不可用，不影响本地执行器。 */
-    private readonly runningHub?: RunningHubBackend,
   ) {}
 
   private get logs(): GenerationLogStore {
@@ -135,16 +149,8 @@ export class CanvasImageDispatcher {
         logId: undefined,
         executor: active.executor || plan.executor,
       };
-    if (plan.executor === "comfy-workflow" && plan.workflow) {
-      const imageSlotCount = this.workflows.getConfig?.(plan.workflow)?.fields
-        .filter((field) => field.type === "image").length;
-      const requestedImageCount = executionImageInputs(plan.input).length;
-      if (imageSlotCount && requestedImageCount > imageSlotCount) {
-        throw new Error(
-          `工作流「${plan.workflow}」只有 ${imageSlotCount} 个图片输入槽，本轮需要 ${requestedImageCount} 张（${plan.input.loopInputImages?.length || 0} 张循环图 + ${plan.input.references?.length || 0} 张固定参考图）；请减少参考输入后再提交`,
-        );
-      }
-    }
+    // Exact image capacity is derived from the compiled execution graph in dispatchWorkflow,
+    // not raw field.type counts (legacy LoadImage mappings and aliases differ).
     const prepared = prepareCanvasGenerationTarget(this.stores, { ...plan.input, mode: "image" }, taskId);
     plan = { ...plan, input: prepared.command as CanvasImageGenerationInput };
     const normalized = plan.input;
@@ -254,13 +260,13 @@ export class CanvasImageDispatcher {
       (normalized.projectId && normalized.nodeId
         ? this.canvasHooks(normalized)
         : undefined);
-    void this.execute(
+    void withChannelSlot(this.stores, "image", channelIdOfModel(normalized.model), () => this.execute(
       { ...plan, input: { ...normalized, clientTaskId: taskId } },
       task,
       effectiveHooks,
       logId,
       startedAt,
-    ).catch(async (error) => {
+    ), waitReasonHooks(this.stores, task.id, logId)).catch(async (error) => {
       const failure = error instanceof Error ? error : new Error(String(error));
       const current = this.stores.tasks.get(task.id);
       if (current?.status === "cancelled") return;
@@ -422,13 +428,13 @@ export class CanvasImageDispatcher {
       plan.input.projectId && plan.input.nodeId
         ? this.canvasHooks(plan.input)
         : undefined;
-    void this.execute(
+    void withChannelSlot(this.stores, "image", channelIdOfModel(plan.input.model), () => this.execute(
       plan,
       task,
       hooks,
       log?.id || null,
       Date.parse(task.createdAt) || Date.now(),
-    ).catch(async (error) => {
+    ), waitReasonHooks(this.stores, task.id, log?.id || null)).catch(async (error) => {
       const failure = error instanceof Error ? error : new Error(String(error));
       if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
       const current = this.stores.tasks.get(task.id);
@@ -455,6 +461,10 @@ export class CanvasImageDispatcher {
     this.stores.tasks.update(task.id, { status: "running", progress: 0.02 });
     const result = await this.dispatch(plan, task.id);
     if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
+    // 引擎回传的实际 seed 写进任务结果与日志 actualSubmission（沿用 db.writeBackH3Task 的回写范式），
+    // 前端「实际提交配置」据此显示 Seed；seed=0 合法，用 ?? 不用 ||。
+    const actualSubmission = typeof result.seed === "number" && Number.isFinite(result.seed) ? { seed: result.seed } : undefined;
+    const taskResult = { media: result.media, ...(actualSubmission ? { actualSubmission } : {}) };
     // 画幅验收已移除：工作流输出尺寸由工作流自身决定，不再按请求比例判失败，仅回填真实宽高。
     if (plan.executor === "comfy-workflow") {
       for (const media of result.media) {
@@ -468,7 +478,7 @@ export class CanvasImageDispatcher {
         }
       }
     }
-    await hooks?.onCompleted?.(result, { ...task, status: "succeeded", progress: 1, result: { media: result.media } });
+    await hooks?.onCompleted?.(result, { ...task, status: "succeeded", progress: 1, result: taskResult });
     if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
     if (result.failure) {
       this.stores.tasks.update(task.id, { status: "failed", error: result.failure.message });
@@ -483,12 +493,14 @@ export class CanvasImageDispatcher {
     this.stores.tasks.update(task.id, {
       status: "succeeded",
       progress: 1,
-      result: { media: result.media },
+      result: taskResult,
     });
-    this.stores.tasks.addEvent(task.id, "result", { media: result.media });
+    this.stores.tasks.addEvent(task.id, "result", taskResult);
     if (logId) {
+      const currentParams = this.logs.get?.(logId)?.params;
       this.logs.update(logId, {
         status: "success",
+        ...(actualSubmission ? { params: { ...(currentParams && typeof currentParams === "object" ? currentParams : {}), actualSubmission } } : {}),
         outputs: result.media.map((media) => ({
           url: media.url,
           storageKey: media.storageKey,
@@ -506,7 +518,7 @@ export class CanvasImageDispatcher {
     if (!input.nodeId) return null; // 仅带 projectId 的请求仍可用于日志归属，不绑定节点。
     if (!input.projectId) throw new Error("画布图片任务指定 nodeId 时必须提供 projectId");
     const project = this.stores.projects.get(input.projectId);
-    if (!project || !Array.isArray(project.nodes) || !project.nodes.some((node) => (node as Record<string, unknown>).id === input.nodeId)) throw new Error("画布图片生成目标不存在，未启动模型");
+    if (!project || !Array.isArray(project.nodes) || !project.nodes.some((node) => (node as Record<string, unknown>).id === input.nodeId)) throw new Error("画布图片生成目标不存在（画布可能尚未保存到后端），未启动模型；请重试");
     if (input.imageIds) {
       const node = project.nodes.find((node) => (node as Record<string, unknown>).id === input.nodeId) as Record<string, any>;
       const isSmartGenerationNode = node.type === "config" && node.metadata?.smart === true;
@@ -548,11 +560,21 @@ export class CanvasImageDispatcher {
       ...(channelId ? { channelId } : {}),
       ...(input.params || {}),
     };
+    // 分辨率档位（影策 1k/2k/4k）→ 像素 size：优先级 显式 size > width/height > 档位。
+    const resolvedSize = resolveImageSize(input);
     const normalized = {
       ...input,
+      ...(resolvedSize ? { size: resolvedSize } : {}),
       model,
       ...(Object.keys(params).length ? { params } : {}),
     };
+    // 引擎渠道：这个模型是 media-engine 的模型，执行交给引擎的 /v1/images/generations。
+    // 蒙版编辑仍需要画布侧改图，留在本地执行器。
+    // comfyui 渠道的模型也交给引擎：画布不再自己跑工作流执行器。
+    const engineTarget = findEngineChannel(aiConfig, selectedModel) ?? findComfyuiEngineTarget(aiConfig, selectedModel);
+    if (engineTarget && !input.maskEdit) {
+      return { executor: "engine-image", input: normalized, engine: engineTarget };
+    }
     if (usesWorkflowExecutor(aiConfig, selectedModel)) {
       const resolved = resolveWorkflowBindingForModel(
         aiConfig,
@@ -563,17 +585,7 @@ export class CanvasImageDispatcher {
         throw new Error(
           `${workflowResolutionMessage(resolved)}（模型=${input.model}）`,
         );
-      if (resolved.binding.provider === "runninghub") {
-        if (!this.runningHub)
-          throw new Error(
-            `模型「${input.model}」绑定了 RunningHub 工作流，但当前 Backend 未初始化 RunningHub 执行器`,
-          );
-        return {
-          executor: "runninghub-workflow",
-          input: { ...normalized, params: { ...resolved.params, ...params } },
-          runninghubProfileId: resolved.binding.profileId,
-        };
-      }
+      if (resolved.binding.provider === "runninghub") throw new Error("RunningHub 执行已迁移到执行引擎（comfyui2api），画布不再本地跑云端工作流");
       const planInput = {
         ...normalized,
         params: { ...resolved.params, ...this.canvasComfyParams(input), ...params },
@@ -581,7 +593,7 @@ export class CanvasImageDispatcher {
       const workflowConfig = this.workflows.getConfig(resolved.binding.workflow);
       const profileId = workflowConfig?.runningHubProfileId;
       const requestedTarget = input.runTarget ?? workflowConfig?.runTarget ?? "local";
-      const profile = profileId ? this.runningHub?.listWorkflowProfiles().find((item) => item.id === profileId) : undefined;
+      const profile = undefined; // RunningHub 档案与执行都在引擎侧，画布不再本地解析
       if (requestedTarget === "cloud" && !profileId) throw new Error("当前本地工作流没有绑定 RunningHub 工作流");
       if (requestedTarget === "cloud" && !profile) throw new Error("绑定的 RunningHub 工作流档案不存在，请重新绑定");
       const localBusy = requestedTarget === "hybrid" && (
@@ -609,12 +621,10 @@ export class CanvasImageDispatcher {
       this.directImage.supports(model),
     );
     if (executor === "direct-image") return { executor, input: normalized };
-
-    const preset = builtinPreset(model);
-    if (executor === "builtin-comfy" && preset) {
-      if (preset === "flux2-klein" && !executionImageInputs(input).length)
-        throw new Error("Flux2-Klein 至少需要一张参考图");
-      return { executor, input: normalized, preset };
+    if (executor === "local-style-transfer") {
+      if (executionImageInputs(input).length !== 2)
+        throw new Error("风格迁移需要两张图：第一张是要处理的目标图，第二张是风格参考图");
+      return { executor, input: normalized };
     }
 
     const workflow = builtinWorkflowName(model);
@@ -633,19 +643,21 @@ export class CanvasImageDispatcher {
     taskId: string,
   ): Promise<CanvasImageGenerationResult> {
     plan = { ...plan, input: this.prepareFrozenReferences(plan.input) };
+    if (plan.executor === "engine-image" && plan.engine)
+      return this.dispatchEngineImage(plan.input, taskId, plan.engine);
     if (plan.executor === "direct-image")
       return this.dispatchDirect(plan.input, taskId);
+    if (plan.executor === "local-style-transfer")
+      return this.dispatchStyleTransfer(plan.input, taskId);
     const count = Math.max(1, Math.min(4, Math.floor(plan.input.count || 1)));
     // 保持网页原有批量并发语义，但所有子任务归属同一父任务，取消覆盖整批。
     const results = await Promise.allSettled(Array.from({ length: count }, async (_, index) => {
       const suffix = count > 1 ? `-${index}` : "";
-      const result = plan.executor === "builtin-comfy" && plan.preset
-        ? await this.dispatchBuiltin(plan.input, taskId, plan.preset, suffix)
-        : plan.executor === "runninghub-workflow" && plan.runninghubProfileId
+      const result = (plan.executor === "runninghub-workflow" && plan.runninghubProfileId
           ? await this.dispatchRunningHub(plan.input, taskId, plan.runninghubProfileId, suffix, plan.workflow)
           : plan.executor === "comfy-workflow" && plan.workflow
             ? await this.dispatchWorkflow(plan.input, taskId, plan.workflow, suffix)
-            : (() => { throw new Error(`画布图片执行计划不完整：${plan.input.model}`); })();
+            : (() => { throw new Error(`画布图片执行计划不完整：${plan.input.model}`); })());
       return result.media.map((media) => ({ ...media, ...(plan.input.imageIds ? { imageId: plan.input.imageIds[index] } : {}) }));
     }));
     const rejected = results.filter((result) => result.status === "rejected");
@@ -653,7 +665,7 @@ export class CanvasImageDispatcher {
     const media = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
     const failure = rejected.length
       ? new Error(rejected.map((result) => result.status === "rejected" ? String(result.reason) : "").filter(Boolean).join("；"))
-      : media.length === count ? undefined : new Error(`图片批量生成只返回了 ${media.length}/${count} 张结果`);
+      : media.length >= count ? undefined : new Error(`图片批量生成只返回了 ${media.length}/${count} 张结果`);
     return { taskId, media, ...(failure ? { failure } : {}) };
   }
 
@@ -669,10 +681,34 @@ export class CanvasImageDispatcher {
     const childTaskId = `image-child-${taskId}`;
     this.assertNotCancelled(taskId);
     this.trackChild(taskId, childTaskId);
-    const provider = configuredProvider(
-      this.stores.settings.get("ai.config"),
-      input.params?.channelId,
-    );
+    const aiConfig = this.stores.settings.get("ai.config");
+    const provider = configuredProvider(aiConfig, input.params?.channelId);
+    // OpenAI 兼容渠道（含引擎渠道）：走画布自己的 /v1/images/*，不再依赖引擎包的 provider
+    const channel = findChannelConfig(aiConfig, input.model);
+    if (channel && channel.apiFormat === "openai") {
+      const baseUrl = channel.baseUrl || provider?.baseUrl || "";
+      if (!baseUrl) throw new Error(`渠道「${channel.channelId || input.model}」没有配置 baseUrl`);
+      const result = await generateImagesOpenAI({
+        baseUrl,
+        token: channel.apiKey || provider?.apiKey,
+        model: modelOptionName(input.model).trim(),
+        prompt: input.prompt,
+        size: input.size || sizeFromDimensions(input.width, input.height),
+        quality: input.quality,
+        count: input.count,
+        references: references.map((reference) => ({ mimeType: reference.mimeType, data: reference.data })),
+        ...(channel.extraBody ? { extra: channel.extraBody } : {}),
+      });
+      const media: Array<{ url: string; storageKey?: string; mimeType: string; filename?: string; bytes?: number }> = result.blobs.map((blob) => {
+        const file = this.stores.media.store(blob.data, { name: "openai-image.png", mimeType: blob.mimeType, category: "output" });
+        return { url: this.stores.media.url(file), storageKey: file.storageKey, mimeType: blob.mimeType, filename: "openai-image.png", bytes: blob.data.length };
+      });
+      if (result.urls.length) {
+        const imported = await importEngineMedia(this.stores.media, result.urls.map((url) => ({ url })), (target) => fetch(target));
+        media.push(...imported.map((file) => ({ url: file.url, storageKey: file.storageKey, mimeType: file.mimeType, filename: file.filename, bytes: file.bytes })));
+      }
+      return { taskId, media };
+    }
     try {
     const task = this.directImage.run(
       {
@@ -700,29 +736,70 @@ export class CanvasImageDispatcher {
     }
   }
 
+  /** 本地风格迁移：references[0] 是目标图，references[1] 是风格参考图；不依赖 prompt。 */
+  private async dispatchStyleTransfer(
+    input: CanvasImageGenerationInput,
+    taskId: string,
+  ) {
+    const references = executionImageInputs(input);
+    if (references.length !== 2)
+      throw new Error("风格迁移需要两张图：第一张是要处理的目标图，第二张是风格参考图");
+    const [target, style] = await Promise.all(
+      references.map(async (reference) =>
+        this.materializeReference(await this.modelReference(reference, taskId)),
+      ),
+    );
+    const childTaskId = `style-child-${taskId}`;
+    this.assertNotCancelled(taskId);
+    this.trackChild(taskId, childTaskId);
+    try {
+      const params = (input.params || {}) as StyleTransferParams;
+      const output = await this.styleTransfer.run(childTaskId, style.filePath, target.filePath, params);
+      const stored = this.stores.media.store(output.data, {
+        name: "style-transfer.png",
+        mimeType: "image/png",
+        category: "output",
+      });
+      this.stores.tasks.addEvent(taskId, "style_transfer", {
+        kind: params.kind || "auto",
+        strength: Number.isFinite(params.strength) ? params.strength : 1,
+        keepBlack: Boolean(params.keepBlack),
+        bgFollow: Boolean(params.bgFollow),
+        log: output.log.slice(0, 4000),
+      });
+      return {
+        taskId,
+        media: [{
+          url: this.stores.media.url(stored),
+          storageKey: stored.storageKey,
+          mimeType: "image/png",
+          filename: "style-transfer.png",
+          bytes: output.data.length,
+          width: output.width,
+          height: output.height,
+        }],
+      };
+    } finally {
+      this.untrackChild(taskId, childTaskId);
+    }
+  }
+
   cancel(id: string) {
     const childIds = [...(this.childTasks.get(id) || [])];
     for (const childId of childIds) {
+      const engineTask = this.engineTasks.get(childId);
+      if (engineTask) {
+        void new CanvasEngineClient(engineTask.target.baseUrl, engineTask.target.token).cancel(engineTask.taskId);
+      }
       try {
         this.directImage.cancel(childId);
       } catch {
         /* 外层任务仍以取消为准 */
       }
       try {
-        this.workflowExecutor.cancel(childId);
+        this.styleTransfer.cancel(childId);
       } catch {
-        /* 子任务可能尚未创建 */
-      }
-      try {
-        this.comfy.cancel(childId);
-      } catch {
-        /* 子任务可能已经结束 */
-      }
-      try {
-        // RunningHub 子任务是远端任务，必须显式取消，否则云端仍会跑完并计费。
-        this.runningHub?.cancel(childId);
-      } catch {
-        /* 子任务可能已经结束 */
+        /* 进程可能已经结束 */
       }
     }
     const task = this.stores.tasks.get(id);
@@ -740,158 +817,85 @@ export class CanvasImageDispatcher {
     return updated;
   }
 
-  private async dispatchBuiltin(
-    input: CanvasImageGenerationInput,
-    taskId: string,
-    preset: string,
-    suffix = "",
-  ) {
-    const references = await Promise.all(
-      executionImageInputs(input).map(async (reference) =>
-        this.materializeReference(await this.modelReference(reference, taskId)),
-      ),
-    );
-    const childTaskId = `comfy-child-${taskId}${suffix}`;
-    this.assertNotCancelled(taskId);
-    this.trackChild(taskId, childTaskId);
-    try {
-    const task = await this.comfy.run(
-      preset,
-      {
-        prompt: input.prompt,
-        references: references.map((reference) => reference.filePath),
-      },
-      {
-        width: input.width,
-        height: input.height,
-        size: input.size,
-        ...(input.params || {}),
-        parentTaskId: taskId,
-        projectId: input.projectId,
-        nodeId: input.nodeId,
-        model: input.model,
-      },
-      undefined,
-      childTaskId,
-    );
-      const completed = await waitForTask(this.stores.tasks, task.id);
-      return { taskId, media: mediaFromTask(completed) };
-    } finally {
-      this.untrackChild(taskId, childTaskId);
-    }
-  }
-
   private async dispatchWorkflow(
     input: CanvasImageGenerationInput,
     taskId: string,
     workflowName: string,
     suffix = "",
+  ): Promise<{ media: Array<{ url: string; mimeType: string } & Record<string, unknown>> }> {
+    void input; void taskId; void workflowName; void suffix;
+    throw new Error("画布本地工作流模型已下线：请改用执行引擎（engine-local）里的同名模型");
+  }
+
+  private async dispatchEngineImage(
+    input: CanvasImageGenerationInput,
+    taskId: string,
+    target: EngineChannelTarget,
   ) {
-    const detail = await this.workflows.get(workflowName);
-    const fields = detail.config?.fields || [];
-    const { fieldValues, dimensions, expectedRatio } = imageWorkflowFieldValues(input, fields, input.params || {});
-    // Prompt is optional at the workflow level. Only an explicitly mapped prompt
-    // field consumes input.prompt; image/parameter-only flows may carry a leftover prompt.
-    for (const field of fields.filter((field) => ["aspect_ratio", "width", "height"].includes(field.input))) {
-      if (fieldValues[field.id] === undefined) continue;
-      for (const nodeId of field.node.split(",")) {
-        const node = detail.workflow[nodeId.trim()] as { inputs?: Record<string, unknown> } | undefined;
-        if (!node?.inputs || !(field.input in node.inputs)) throw new Error(`工作流尺寸字段「${field.name || field.input}」未连接到真实节点输入 ${nodeId}.${field.input}`);
-      }
-    }
-
-    const imageFields = fields.filter((field) =>
-      isImageField(field, detail.workflow),
-    );
+    const engine = new CanvasEngineClient(target.baseUrl, target.token);
+    const workflowName = target.model;
     const references = executionImageInputs(input);
-    if (references.length > imageFields.length) {
-      throw new Error(`工作流「${workflowName}」只有 ${imageFields.length} 个图片输入槽，本轮需要 ${references.length} 张（${input.loopInputImages?.length || 0} 张循环图 + ${input.references?.length || 0} 张固定参考图）；请配置支持三图的工作流或调整参考输入`);
+    // 预检要走本次「参考图张数 + 提示词」真实路由到的那条流，而不是 /v1/models 的
+    // 0 图默认详情（全能模型那条是文生图流，0 图槽）——否则带参考图会被误拦。
+    const info = await engine.modelInfoForRequest(workflowName, { prompt: input.prompt, referenceCount: references.length });
+    const { fieldValues } = imageWorkflowFieldValues(input, info.fields, input.params || {});
+    const slots = info.imageInput.fieldIds;
+    if (references.length > slots.length) {
+      throw new Error(`工作流「${workflowName}」只有 ${slots.length} 个图片输入槽，本轮需要 ${references.length} 张（${input.loopInputImages?.length || 0} 张循环图 + ${input.references?.length || 0} 张固定参考图）；请减少参考输入或更换工作流`);
     }
-    for (let index = 0; index < imageFields.length; index++) {
-      const field = imageFields[index];
-      const reference = references[index];
-      fieldValues[field.id] = reference
-        ? await this.referenceDataUrl(await this.modelReference(reference, taskId))
-        : null;
+    if (!info.imageInput.counts.includes(references.length)) {
+      throw new Error(`工作流「${workflowName}」不支持 ${references.length} 张参考图；可用输入张数：${info.imageInput.counts.join("、") || "无"}，未提交生成任务`);
+    }
+    const images: string[] = [];
+    for (const reference of references) {
+      images.push(await this.referenceDataUrl(await this.modelReference(reference, taskId)));
     }
 
-    const workflow =
-      input.maskEdit && references.length >= 2
-        ? maskReferenceWorkflow(detail.workflow, imageFields[1]?.node) || detail.workflow
-        : detail.workflow;
-    const executableWorkflow = adaptFlux2KleinWorkflow(workflow, input.model);
-
-    const childTaskId = `workflow-child-${taskId}${suffix}`;
+    const childTaskId = `engine-child-${taskId}`;
     this.assertNotCancelled(taskId);
     this.trackChild(taskId, childTaskId);
     try {
-      const result = await this.workflowExecutor.run(
-        executableWorkflow,
-        detail.config || emptyWorkflowConfig(workflowName),
-        fieldValues,
-        crypto.randomUUID(),
-        undefined,
-        workflowName,
-        childTaskId,
-        input.projectId,
-        input.nodeId,
+      // 尺寸/质量这类标准参数必须一起发：只发 fields 的话，引擎只能套工作流默认值，
+      // 用户在画布上选 16:9 会毫无效果（工作流里 width/height 还是默认的 1280x1920）。
+      const size = /^\d+\s*x\s*\d+$/i.test(String(input.size || "").trim())
+        ? String(input.size).replace(/\s/g, "")
+        : input.width && input.height
+          ? `${input.width}x${input.height}`
+          : undefined;
+      const started = await engine.generateImages({
+        model: workflowName,
+        prompt: input.prompt,
+        fields: fieldValues,
+        images,
+        ...(size ? { size } : {}),
+        ...(input.quality ? { quality: input.quality } : {}),
+        ...(input.count ? { count: input.count } : {}),
+      });
+      if (started.taskId) this.engineTasks.set(childTaskId, { taskId: started.taskId, target });
+      this.assertNotCancelled(taskId);
+      const media = await importEngineMedia(this.stores.media, started.media, (url) => engine.fetchMedia(url));
+      if (!media.length) throw new Error(`执行引擎没有回传任何产物（${workflowName}）`);
+      return {
         taskId,
-      );
-      return { taskId, media: result.media };
+        media,
+        ...(typeof started.seed === "number" && Number.isFinite(started.seed) ? { seed: started.seed } : {}),
+      };
     } finally {
+      this.engineTasks.delete(childTaskId);
       this.untrackChild(taskId, childTaskId);
     }
   }
 
-  /**
-   * RunningHub 图片：档案自带字段映射，这里只把画布输入翻译成平台输入。
-   * 平台调用、任务状态、媒体归档都由 RunningHubBackend 负责，本方法不碰 HTTP。
-   */
+  /** RunningHub 图片执行已迁移到执行引擎；画布只保留编排，不再直连云端。 */
   private async dispatchRunningHub(
     input: CanvasImageGenerationInput,
     taskId: string,
     profileId: string,
     suffix = "",
     workflowName?: string,
-  ) {
-    const runningHub = this.runningHub;
-    if (!runningHub) throw new Error("Backend 未初始化 RunningHub 执行器，无法运行绑定的 RunningHub 工作流");
-    const references = executionImageInputs(input);
-    const localConfig = workflowName ? this.workflows.getConfig(workflowName) : null;
-    const localFields = localConfig?.fields || [];
-    const { fieldValues: localValues } = imageWorkflowFieldValues(input, localFields, input.params || {});
-    const profile = runningHub.listWorkflowProfiles().find((item) => item.id === profileId);
-    if (!profile) throw new Error("绑定的 RunningHub 工作流档案不存在，请重新绑定");
-    const values = workflowName
-      ? bridgeLocalWorkflowValues(profile.fields || [], localFields, localValues)
-      : localValues;
-    const childTaskId = `runninghub-child-${taskId}${suffix}`;
-    this.assertNotCancelled(taskId);
-    this.trackChild(taskId, childTaskId);
-    try {
-      const task = await runningHub.runWorkflow(
-        profileId,
-        {
-          prompt: input.prompt,
-          references: await Promise.all(references.map(async (reference) => this.stores.media.url(await this.materializeReference(await this.modelReference(reference, taskId))))),
-        },
-        values,
-        {
-          parentTaskId: taskId,
-          projectId: input.projectId,
-          nodeId: input.nodeId,
-          model: input.model,
-          ...(input.width && input.height ? { width: input.width, height: input.height } : {}),
-          ...(input.size ? { size: input.size } : {}),
-          ...(input.count ? { count: input.count } : {}),
-        },
-        childTaskId,
-      );
-      const completed = await waitForTask(this.stores.tasks, task.id);
-      return { taskId, media: mediaFromTask(completed) };
-    } finally {
-      this.untrackChild(taskId, childTaskId);
-    }
+  ): Promise<{ media: Array<{ url: string; mimeType: string } & Record<string, unknown>> }> {
+    void input; void taskId; void profileId; void suffix; void workflowName;
+    throw new Error("RunningHub 执行已迁移到执行引擎（comfyui2api），画布不再本地跑云端工作流");
   }
 
   private async referenceDataUrl(reference: CanvasImageReference) {
@@ -1001,7 +1005,7 @@ export class CanvasImageDispatcher {
   private canvasHooks(input: CanvasImageGenerationInput): DispatcherHooks {
     return {
       onCompleted: async (result, task) => {
-        this.stores.projects.writeBackCanvasImageTask(
+        const written = this.stores.projects.writeBackCanvasImageTask(
           task,
           {
             projectId: input.projectId!,
@@ -1018,6 +1022,22 @@ export class CanvasImageDispatcher {
           },
           result.media.map((media) => ({ ...media })),
         );
+        if (!written) return;
+        // 正式制作资产实体节点的生成结果还要写回制作台资产卡与实体节点权威图，
+        // 否则资产卡一直显示未生成、后续取参考图仍读不到这张图。普通生成节点没有
+        // productionEntity 绑定，sync 会明确跳过，不改变既有画布生成行为。
+        const storedKey = String(
+          (((written.project.nodes || []) as Array<Record<string, any>>)
+            .find((node) => node?.id === input.nodeId)?.metadata || {}).storageKey || "",
+        );
+        if (!storedKey) return;
+        try {
+          this.stores.projects.syncProductionAssetImageWriteBack({
+            projectId: input.projectId!, nodeId: input.nodeId!, storageKey: storedKey, taskId: task.id,
+          });
+        } catch {
+          // 制作台回写失败不改变生成任务已完成的事实；后续采用或流水线对账仍可补齐。
+        }
       },
       onFailed: async (error, task) => {
         this.stores.projects.markCanvasImageTaskFailed(
@@ -1052,15 +1072,6 @@ function configuredProvider(
   return baseUrl || apiKey ? { baseUrl, apiKey } : undefined;
 }
 
-function builtinPreset(model: string) {
-  const value = modelOptionName(model)
-    .trim()
-    .toLowerCase()
-    .replace(/\.json$/, "");
-  if (value === "z-image") return "z-image";
-  if (value === "flux2-klein") return "flux2-klein";
-  return "";
-}
 
 /**
  * 蒙版局部修改的工作流改写：只在能确认「蒙版图片接入了活动图像分支」时改写图，
@@ -1137,17 +1148,6 @@ function activeGraphUsesImage(
 function linkedNodeId(value: unknown) {
   if (!Array.isArray(value) || typeof value[0] !== "string") return undefined;
   return value[0];
-}
-
-function isImageField(field: WorkflowField, workflow: Record<string, unknown>) {
-  if (field.type === "image") return true;
-  return field.node
-    .split(",")
-    .some(
-      (id) =>
-        (workflow[id] as { class_type?: string } | undefined)?.class_type ===
-        "LoadImage",
-    );
 }
 
 function sizeFromDimensions(width?: number, height?: number) {

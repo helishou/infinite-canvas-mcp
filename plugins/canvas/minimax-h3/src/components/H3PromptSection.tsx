@@ -22,6 +22,7 @@ import { promptEnhanceImagePayload } from "../services/prompt-enhance-references
 import { captureH3PromptRequest } from "../services/h3-prompt-request";
 import { translateH3Prompt } from "../services/h3-prompt-translation";
 import { bindLiteralSubjectsToReferences, literalPromptSubjects } from "../services/prompt-subject-definitions";
+import { diffPromptLines } from "../services/prompt-diff";
 import type { StoryboardPromptReference } from "../services/storyboard-prompt";
 import { createH3Id } from "../services/h3-id";
 import { assembleH3Prompt, readH3PromptSection } from "../../../../../canvas-agent/src/plugins/minimax-h3/prompt-sections";
@@ -226,7 +227,8 @@ function pictureBindingIdsInDescription(description: string, imageRefs: H3Ref[])
 }
 
 function storyboardGenerationContext(ctx: CanvasNodeContext, segment: H3Segment, fields: { openingDescription: string; summary: string; soundscape: string; music: string }, shots: StoryboardShot[], referenceCatalog: CanvasReferenceAsset[], retentionLevels: Record<string, H3ReferenceRetention> = {}, options: { subjectOverrides?: H3SubjectDefinition[] | null; validateReferences?: boolean } = {}) {
-  const originalRefs = refsForSegment(segment).map((ref) => ref.bindingId && retentionLevels[ref.bindingId] ? { ...ref, retentionLevel: retentionLevels[ref.bindingId] } : ref);
+  // Prompt Picture ordinals must use the exact order H3 submits, including storyboard-first ordering.
+  const originalRefs = refsForSubmission(segment).map((ref) => ref.bindingId && retentionLevels[ref.bindingId] ? { ...ref, retentionLevel: retentionLevels[ref.bindingId] } : ref);
   const composite = storyboardCompositeLayout(segment.storyboardCompositeEnabled === true, shots, originalRefs);
   const compositeSourceIds = new Set(composite?.panels.map((panel) => panel.bindingId) || []);
   const representativeBindingId = composite?.panels[0]?.bindingId;
@@ -639,13 +641,16 @@ function characterEditorReference(ctx: CanvasNodeContext, segment: H3Segment | u
 export function H3PromptSection({
   ctx,
   selected,
-  imageRefs,
+  imageRefs: imageRefsInput,
   videoRefs,
   audioRefs,
   patchSelected,
   onOpenStoryboard,
 }: Props) {
   const locale = useH3Locale();
+  const imageRefs = useMemo(() => selected
+    ? refsForSubmission(selected).filter((ref) => ref.type === "image")
+    : imageRefsInput, [selected, imageRefsInput]);
   const editorRef = useRef<CanvasTextEditorHandle | null>(null);
   const textTarget = useMemo(() => ({ nodeId: ctx.node.id, segmentId: selected?.id, field: "prompt" as const }), [ctx.node.id, selected?.id]);
   // Bind synchronously: after switching Clips, even the first render must read that Clip's document.
@@ -656,6 +661,13 @@ export function H3PromptSection({
  const prompt = textStatus.ready ? textStatus.text : String(selected?.prompt || "");
   const productionProjection = selected?.productionClipProjection as Record<string, unknown> | undefined;
   const hasProductionCompileTarget = typeof productionProjection?.targetId === "string" && Boolean(productionProjection.targetId);
+  // 导演基线的 prompt 是「导演新编译、但画布已人工改过而没自动覆盖」的那一版。
+  const directorNextValues = productionProjection?.nextValues as Record<string, unknown> | undefined;
+  const directorPrompt = typeof directorNextValues?.prompt === "string" ? directorNextValues.prompt : undefined;
+  const directorPromptDiff = useMemo(
+    () => typeof directorPrompt === "string" && directorPrompt.trim() !== prompt.trim() ? diffPromptLines(prompt, directorPrompt) : [],
+    [directorPrompt, prompt],
+  );
   const promptSubjectSection = readPromptSection(prompt, "subject_definitions");
   const literalSubjects = useMemo(() => literalPromptSubjects(`subject_definitions:\n${promptSubjectSection}`), [promptSubjectSection]);
   const TextEditor = ctx.TextEditor;
@@ -687,9 +699,9 @@ export function H3PromptSection({
     promptReverseRequest.current++; setPromptReverseSyncing(false); setPromptReverseSyncError(null);
     promptCompileRequest.current++; setPromptCompileBusy(false); setPromptCompileError(null);
   }, [ctx.projectId, ctx.node.id, selected?.id]);
-  const requestPromptReverseSync = async () => {
-    if (!canReverseSyncPrompt || !selected?.id || promptReverseSyncing) return;
-    const input = { nodeId: ctx.node.id, segmentId: selected.id, prompt,
+  const requestPromptReverseSync = async (promptAtCall = prompt) => {
+    if (!canReverseSyncPrompt || !selected?.id || promptReverseSyncing) return false;
+    const input = { nodeId: ctx.node.id, segmentId: selected.id, prompt: promptAtCall,
       artifactId: String(productionProjection!.artifactId), sourceHash: String(productionProjection!.sourceHash), basePromptHash: String(productionProjection!.promptHash) };
     const request = ++promptReverseRequest.current;
     setPromptReverseSyncing(true); setPromptReverseSyncError(null);
@@ -698,8 +710,26 @@ export function H3PromptSection({
       await textDocument.flush();
       const result = await ctx.production.reverseSyncPrompt(input);
       if (!result.sourceSaved) throw new Error("源稿尚未保存，请在制作工作台核对诊断或恢复原回执。人工 Prompt 已保留。");
-    } catch (error) { if (request === promptReverseRequest.current) setPromptReverseSyncError(error instanceof Error ? error.message : String(error)); }
+      return true;
+    } catch (error) { if (request === promptReverseRequest.current) setPromptReverseSyncError(error instanceof Error ? error.message : String(error)); return false; }
     finally { if (request === promptReverseRequest.current) setPromptReverseSyncing(false); }
+  };
+  // 焦点离开提示词编辑区时自动把已保存的人工改动反向同步：仍走唯一映射 + 6 重基线校验，
+  // 只有具备唯一来源映射且确有人工改动时才触发；刷新、远端事件不产生 blur，不会触发。
+  const autoReverseDoneRef = useRef({ segmentId: "", text: "", error: "" });
+  const handlePromptBlur = (event: { relatedTarget: EventTarget | null; currentTarget: HTMLDivElement }) => {
+    const next = event.relatedTarget as Node | null;
+    if (next && event.currentTarget.contains(next)) return;
+    if (!canReverseSyncPrompt || !selected?.id || textStatus.blocked || promptReverseSyncing) return;
+    const text = textDocument.getSnapshot().text.trim();
+    const marker = autoReverseDoneRef.current;
+    // 同一段同一文本只自动同步一次；失败过一次的文本不再反复重试，保留按钮供用户显式处理。
+    if (marker.segmentId === selected.id && (marker.text === text || marker.error === text)) return;
+    void requestPromptReverseSync(text).then((ok) => {
+      autoReverseDoneRef.current = ok
+        ? { segmentId: selected.id, text, error: "" }
+        : { segmentId: "", text: "", error: text };
+    });
   };
   const compileCurrentPrompt = async () => {
     if (!selected?.id || !textStatus.ready || textStatus.blocked || promptCompileBusy) return;
@@ -725,8 +755,6 @@ export function H3PromptSection({
       if (request === promptCompileRequest.current) setPromptCompileBusy(false);
     }
   };
-  const modeConfig = H3_PROMPT_MODE_CONFIG[promptMode];
-  const toolBlocks = modeConfig.tools as Record<string, string>;
   const storyboardSection = promptMode === "ref2va" ? "detailed_description" : "integrated_multimodal_description";
   const [storyboardMode, setStoryboardMode] = useState(false);
   const [storyboardShots, setStoryboardShots] = useState<StoryboardShot[]>([]);
@@ -763,7 +791,6 @@ export function H3PromptSection({
   const storyboardPromptGenerationRef = useRef(false);
   const subjectDefinitionsRef = useRef<H3SubjectDefinition[]>([]);
   subjectDefinitionsRef.current = subjectDefinitions;
-  const [helpOpen, setHelpOpen] = useState(false);
   const [referenceCatalog, setReferenceCatalog] = useState<CanvasReferenceAsset[]>([]);
   useEffect(() => {
     let cancelled = false;
@@ -783,7 +810,6 @@ export function H3PromptSection({
   type Translation = { segmentId: string; prompt: string; text: string };
   const [translation, setTranslation] = useState<Translation | null>(null);
   const [translating, setTranslating] = useState(false);
-  const [productionPromptTranslating, setProductionPromptTranslating] = useState(false);
   const [isTranslated, setIsTranslated] = useState(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
   type EnglishPromptToggle = { documentId: string; originalPrompt: string; translatedPrompt: string; cached: boolean };
@@ -798,21 +824,6 @@ export function H3PromptSection({
   promptRef.current = { prompt, segmentId: selected?.id, documentId: textDocument.getDocumentId() };
   const englishPromptRequestRef = useRef<{ controller: AbortController; prompt: string; segmentId?: string; documentId: string } | null>(null);
   const translationRequestRef = useRef<{ controller: AbortController; prompt: string; segmentId?: string } | null>(null);
-  useEffect(() => {
-    setProductionPromptTranslating(false);
-    const applyProductionTranslation = (detail?: { projectId?: string; nodeId?: string; segmentId?: string; translating?: boolean }) => {
-      if (detail?.projectId !== ctx.projectId || detail.nodeId !== ctx.node.id || detail.segmentId !== selected?.id) return;
-      setProductionPromptTranslating(detail.translating === true);
-    };
-    const onProductionTranslation = (event: Event) => applyProductionTranslation((event as CustomEvent<{ projectId?: string; nodeId?: string; segmentId?: string; translating?: boolean }>).detail);
-    const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("production-h3-prompt-translation") : null;
-    if (channel) channel.onmessage = event => applyProductionTranslation(event.data);
-    window.addEventListener("production-h3-prompt-translation", onProductionTranslation);
-    return () => {
-      window.removeEventListener("production-h3-prompt-translation", onProductionTranslation);
-      channel?.close();
-    };
-  }, [ctx.projectId, ctx.node.id, selected?.id]);
   useEffect(() => {
     const request = translationRequestRef.current;
     if (request && (request.prompt !== prompt || request.segmentId !== selected?.id)) {
@@ -1621,7 +1632,6 @@ export function H3PromptSection({
     }
   };
 
-  const insertAtCursor = (text: string) => editorRef.current?.insert(text, { prefixNewline: true });
 
   const editorReferences = useMemo(() => {
     if (promptMode === "t2v") return [];
@@ -1821,13 +1831,12 @@ export function H3PromptSection({
             <button
               key="translate-prompt-english"
               type="button"
-              disabled={productionPromptTranslating || englishPromptTranslating || enhancing || !textStatus.ready || textStatus.blocked || !prompt.trim()}
+              disabled={englishPromptTranslating || enhancing || !textStatus.ready || textStatus.blocked || !prompt.trim()}
               onClick={() => void handleEnglishPromptToggle()}
-              aria-label={productionPromptTranslating ? "制作台正在翻译为英文提示词" : undefined}
               aria-pressed={englishPromptApplied}
-              title={productionPromptTranslating ? "制作台正在翻译为英文提示词" : englishPromptApplied ? "切回翻译前的原提示词" : "用设置中的翻译模型翻译为英文；再次点击可切回原提示词"}
+              title={englishPromptApplied ? "切回翻译前的原提示词" : "用设置中的翻译模型翻译为英文；再次点击可切回原提示词"}
             >
-              {productionPromptTranslating ? "制作台翻译中…" : englishPromptTranslating ? "翻译中…" : englishPromptApplied ? "切回原文" : "翻译提示词"}
+              {englishPromptTranslating ? "翻译中…" : englishPromptApplied ? "切回原文" : "翻译提示词"}
             </button>
             {englishPromptApplied && activeEnglishPromptToggle ? <span role="status" aria-live="polite" style={{ fontSize: 12, opacity: 0.75 }}>
               {activeEnglishPromptToggle.cached ? "已复用翻译缓存" : "译文已写回当前 Clip"}
@@ -1867,71 +1876,52 @@ export function H3PromptSection({
         {promptDiffersFromCompiled && canReverseSyncPrompt ? <Button size="small" loading={promptReverseSyncing} disabled={promptReverseSyncing || !textStatus.ready || textStatus.blocked} onClick={() => void requestPromptReverseSync()}>反向同步到分镜源稿</Button> : null}
         {promptDiffersFromCompiled && !canReverseSyncPrompt ? <span>当前编译回执没有可用的唯一来源映射，人工 Prompt 仍保留在此 Clip。</span> : null}
       </div> : null}
+      {selected?.inputOutdated === true ? <div className="minimax-prompt-help-panel minimax-prompt-stale" role="status">
+        输入已修改 · 现有成片基于旧输入，重新生成后更新。
+      </div> : null}
+      {directorPromptDiff.length ? <details key="director-prompt-diff" className="minimax-prompt-help-panel minimax-prompt-director-diff">
+        <summary>导演基线有更新 · 查看提示词差异（− 当前画布 / + 导演基线）</summary>
+        <div className="minimax-prompt-diff-lines" role="group" aria-label="当前提示词与导演基线的行级差异">
+          {directorPromptDiff.map((line, index) => line.kind === "gap"
+            ? <div key={index} className="minimax-prompt-diff-row is-gap">… 省略 {line.count} 行相同内容</div>
+            : <div key={index} className={`minimax-prompt-diff-row is-${line.kind}`}>
+              <span className="minimax-prompt-diff-mark">{line.kind === "added" ? "+" : line.kind === "removed" ? "−" : " "}</span>
+              <span className="minimax-prompt-diff-text">{line.text || " "}</span>
+            </div>)}
+        </div>
+      </details> : null}
       {promptReverseSyncError ? <div className="minimax-prompt-reference-error" role="alert">反向同步未完成：{promptReverseSyncError}</div> : null}
       {promptCompileError ? <div className="minimax-prompt-reference-error" role="alert">编译 Prompt 未完成：{promptCompileError}</div> : null}
-      {!storyboardMode ? <div key="prompt-modes" className="minimax-prompt-modes">
-        <span className="minimax-prompt-mode-tools">
-        {Object.keys(toolBlocks).map((label) => (
-          <button
-            type="button"
-            key={label}
-            onClick={() => insertAtCursor(toolBlocks[label])}
-          >
-            {label}
-          </button>
-        ))}
-        </span>
-        <button
-          type="button"
-          className="minimax-prompt-help"
-          title="提示词结构说明"
-          aria-expanded={helpOpen}
-          onClick={() => setHelpOpen((open) => !open)}
+      {!storyboardMode && enhancement?.error ? (
+        <span
+          key="enhance-error"
+          role="alert"
+          title="点击复制错误信息到剪贴板"
+          onClick={() => {
+            const text = `增强失败：${enhancement.error}`;
+            const fallback = () => {
+              const ta = document.createElement("textarea");
+              ta.value = text;
+              ta.style.position = "fixed";
+              ta.style.opacity = "0";
+              document.body.appendChild(ta);
+              ta.select();
+              try { document.execCommand("copy"); } catch { /* ignore */ }
+              document.body.removeChild(ta);
+            };
+            if (navigator.clipboard?.writeText) {
+              navigator.clipboard.writeText(text).catch(fallback);
+            } else {
+              fallback();
+            }
+            setCopiedError(true);
+            window.setTimeout(() => setCopiedError(false), 1500);
+          }}
+          style={{ cursor: "pointer", userSelect: "none" }}
         >
-          说明
-        </button>
-      </div> : null}
-      {!storyboardMode && helpOpen ? <div key="prompt-help" className="minimax-prompt-help-panel" role="note">
-        <b>{modeConfig.title}</b>
-        <span>字段：{modeConfig.fields}</span>
-        <span>{modeConfig.refs}</span>
-      </div> : null}
-      {!storyboardMode ? <small key="prompt-syntax" className="minimax-prompt-syntax">
-        <code key="subject">&lt;Subject N&gt; 指认主体（独立编号）</code>{" "}
-        <code key="picture">&lt;Picture P&gt; 指认第 P 张参考图</code>{" "}
-        <code key="video">&lt;Video V&gt; 指认第 V 段参考视频</code>{" "}
-        <code key="audio">&lt;Audio A&gt; 指认第 A 段参考音频</code>
-        {enhancement?.error ? (
-          <span
-            key="enhance-error"
-            role="alert"
-            title="点击复制错误信息到剪贴板"
-            onClick={() => {
-              const text = `增强失败：${enhancement.error}`;
-              const fallback = () => {
-                const ta = document.createElement("textarea");
-                ta.value = text;
-                ta.style.position = "fixed";
-                ta.style.opacity = "0";
-                document.body.appendChild(ta);
-                ta.select();
-                try { document.execCommand("copy"); } catch { /* ignore */ }
-                document.body.removeChild(ta);
-              };
-              if (navigator.clipboard?.writeText) {
-                navigator.clipboard.writeText(text).catch(fallback);
-              } else {
-                fallback();
-              }
-              setCopiedError(true);
-              window.setTimeout(() => setCopiedError(false), 1500);
-            }}
-            style={{ cursor: "pointer", userSelect: "none" }}
-          >
-            {copiedError ? "已复制到剪贴板" : `增强失败：${enhancement.error}`}
-          </span>
-        ) : null}
-      </small> : null}
+          {copiedError ? "已复制到剪贴板" : `增强失败：${enhancement.error}`}
+        </span>
+      ) : null}
       {!storyboardMode && (suggestionState.error || suggestionState.pending) ? <div role="status" className="minimax-prompt-help-panel">
         {suggestionState.error || "候选正在保存"}{suggestionState.pending ? "；未确认结果已保留为本地草稿" : ""}
         <button type="button" onClick={() => void suggestions.refresh(true).catch(() => {})}>重新同步候选</button>
@@ -1997,7 +1987,7 @@ export function H3PromptSection({
       {unresolvedReferenceMarkers.length ? <div className="minimax-prompt-reference-error" role="alert">
         发现 {unresolvedReferenceMarkers.length} 处未匹配的主体或素材引用（见红色标记）。点击红色标记可从当前 Clip 引用中重新选择，也可以删除。
       </div> : null}
-      <div key="prompt-textarea-wrap" className={`minimax-prompt-translate-wrap${selected ? " has-line-map" : ""}`}>
+      <div key="prompt-textarea-wrap" className={`minimax-prompt-translate-wrap${selected ? " has-line-map" : ""}`} onBlur={handlePromptBlur}>
         {/* 编译 Prompt 与人工修改共用同一持久文本对象；编译按钮显式重建当前 Clip。 */}
         {selected ? <TextEditor key={selected.id} projectId={ctx.projectId} target={textTarget} editorRef={editorRef} references={editorReferences} chips clipReferenceTags speakers={speakerRoster} dialogue lineMap placeholder="请输入提示词" className="minimax-collaborative-prompt minimax-prompt-line-map-enabled" style={{ minHeight: 160, height: 240, fontSize: 29 }} /> : null}
         {/* 翻译结果：纯只读展示面板，独立存在，不影响上面的原提示词编辑器与文档。 */}

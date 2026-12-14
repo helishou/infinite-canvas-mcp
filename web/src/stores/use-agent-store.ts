@@ -9,6 +9,7 @@ import type { CanvasAgentOp, CanvasAgentSnapshot } from "@/lib/canvas/canvas-age
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { productionObjectForPresentation, type ProductionObject } from "@/lib/production-object";
 import type { AgentPromptQueueItem } from "@/lib/agent/agent-prompt-queue";
+import { rememberedModelForEngine, modelEngine } from "@/lib/agent/agent-engine-memory";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 
 export type AgentChatRole = "user" | "assistant" | "system" | "tool" | "error";
@@ -22,7 +23,7 @@ export type AgentPendingToolCall = { requestId: string; name: string; input?: { 
 export type AgentPermissionMode = "request" | "automatic" | "full";
 export type AgentReasoningEffort = "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra";
 export type AgentModel = {
-    runtime?: "llm" | "codex";
+    runtime?: "llm" | "codex" | "hermes" | "loop";
     id: string;
     model: string;
     displayName: string;
@@ -34,7 +35,7 @@ export type AgentModel = {
 export type AgentApprovalDecision = "accept" | "acceptForSession" | "decline";
 export type AgentPendingApproval = { requestId: string; method: string; threadId?: string; turnId?: string; itemId?: string; reason?: string; command?: unknown; cwd?: string; grantRoot?: string; networkApprovalContext?: unknown; permissions?: unknown; deciding?: AgentApprovalDecision };
 export type AgentCanvasContext = { snapshot: CanvasAgentSnapshot; applyOps: (ops?: CanvasAgentOp[]) => CanvasAgentSnapshot; undoOps: () => CanvasAgentSnapshot | null; canUndo: boolean };
-export type AgentThreadSummary = { id: string; preview: string; name?: string | null; cwd?: string; status?: string; source?: unknown; createdAt?: number; updatedAt?: number };
+export type AgentThreadSummary = { id: string; preview: string; model?: string; name?: string | null; cwd?: string; status?: string; source?: unknown; createdAt?: number; updatedAt?: number };
 export type AgentTokenUsage = { input: number; cached: number; output: number };
 export type AgentBootstrapStatus = { key: string; text: string; detail: string; status: "running" | "ready" | "error" };
 export type AgentConversationState = {
@@ -107,6 +108,9 @@ type AgentStore = {
     models: AgentModel[];
     model: string;
     reasoningEffort: AgentReasoningEffort | "";
+    /** 导演运行时渠道（设置页只管这个）；模型由对话面板决定并记在 modelByEngine。 */
+    agentEngine: "hermes" | "codex" | "loop" | "";
+    modelByEngine: Partial<Record<"hermes" | "codex" | "loop", string>>;
     activity: string;
     conversation: AgentConversationState;
     bootstrapStatus: AgentBootstrapStatus | null;
@@ -133,17 +137,25 @@ type AgentStore = {
 export const CANVAS_AGENT_PANEL_MOTION_MS = 500;
 
 let saveSettingsTimer: ReturnType<typeof setTimeout> | null = null;
+let agentModelSelectionRevision = 0;
+let pendingAgentSettings: Partial<FrontendSettings> = {};
 
 function debouncedSaveAgentSettings(patch: Partial<AgentStore>) {
+    const settingsPatch: Partial<FrontendSettings> = {};
+    if (patch.width !== undefined) settingsPatch.agentPanelWidth = patch.width;
+    if (patch.permissionMode !== undefined) settingsPatch.agentPermissionMode = patch.permissionMode;
+    if (patch.model !== undefined) settingsPatch.agentModel = patch.model;
+    if (patch.reasoningEffort !== undefined) settingsPatch.agentReasoningEffort = patch.reasoningEffort;
+    if (patch.agentEngine === "hermes" || patch.agentEngine === "codex" || patch.agentEngine === "loop") settingsPatch.agentEngine = patch.agentEngine;
+    if (patch.modelByEngine !== undefined) settingsPatch.agentModelByEngine = patch.modelByEngine;
+    if (Object.keys(settingsPatch).length === 0) return;
     if (saveSettingsTimer) clearTimeout(saveSettingsTimer);
+    pendingAgentSettings = { ...pendingAgentSettings, ...settingsPatch };
     saveSettingsTimer = setTimeout(() => {
         saveSettingsTimer = null;
-        const s: Partial<FrontendSettings> = {};
-        if (patch.width !== undefined) s.agentPanelWidth = patch.width;
-        if ((patch as Partial<AgentStore>).permissionMode !== undefined) s.agentPermissionMode = (patch as Partial<AgentStore>).permissionMode;
-        if (patch.model !== undefined) s.agentModel = patch.model;
-        if (patch.reasoningEffort !== undefined) s.agentReasoningEffort = patch.reasoningEffort;
-        if (Object.keys(s).length > 0) void saveSettings(s);
+        const pending = pendingAgentSettings;
+        pendingAgentSettings = {};
+        if (Object.keys(pending).length > 0) void saveSettings(pending);
     }, 500);
 }
 
@@ -187,6 +199,8 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     models: [],
     model: "",
     reasoningEffort: "",
+    agentEngine: "",
+    modelByEngine: {},
     activity: i18n.t("agent.state.ready"),
     conversation: { revision: 0, conversationId: "", threadId: "", status: "idle", mcpStatuses: {} },
     bootstrapStatus: null,
@@ -195,6 +209,7 @@ export const useAgentStore = create<AgentStore>((set, get) => ({
     pendingTool: null,
     pendingApprovals: [],
     setAgentState: (patch) => {
+        if (patch.model !== undefined) agentModelSelectionRevision++;
         const before = get(), after = { ...before, ...patch };
         const draft = after.prompt.trim() || after.attachments.length || after.canvasReferences.length;
         const hadDraft = before.prompt.trim() || before.attachments.length || before.canvasReferences.length;
@@ -325,17 +340,42 @@ export async function flushAgentPromptQueue() {
 
 /** 从 backend settings 同步 agent 相关配置 */
 async function hydrateAgentSettings() {
+    const modelSelectionRevision = agentModelSelectionRevision;
     const settings = await fetchSettings();
     const patch: Partial<AgentStore> = {};
     if (settings.agentPanelWidth) patch.width = settings.agentPanelWidth;
     if (settings.agentPermissionMode) patch.permissionMode = settings.agentPermissionMode as AgentPermissionMode;
-    if (settings.agentModel) patch.model = settings.agentModel;
-    if (settings.agentReasoningEffort) patch.reasoningEffort = settings.agentReasoningEffort as AgentReasoningEffort;
+    if (settings.agentEngine === "hermes" || settings.agentEngine === "codex" || settings.agentEngine === "loop") patch.agentEngine = settings.agentEngine;
+    if (settings.agentModelByEngine) patch.modelByEngine = settings.agentModelByEngine;
+    if (modelSelectionRevision === agentModelSelectionRevision) {
+        const engine = settings.agentEngine === "hermes" || settings.agentEngine === "codex" || settings.agentEngine === "loop" ? settings.agentEngine : "";
+        const models = useAgentStore.getState().models;
+        if (engine && models.length) {
+            // 回退模型必须属于目标引擎：否则（如 loop 引擎没有记住模型时回退到 hermes 模型）
+            // 会造成 engine=loop 但 model=hermes 的错配——对话仍走旧引擎、甚至卡住初始化。
+            const inEngine = models.filter((item) => modelEngine(item) === engine);
+            const remembered = settings.agentModelByEngine?.[engine];
+            const currentBelongs = modelEngine(models.find((item) => item.model === settings.agentModel)) === engine;
+            const target = (remembered && inEngine.some((item) => item.model === remembered) && remembered)
+                || (currentBelongs ? settings.agentModel : "")
+                || inEngine[0]?.model
+                || "";
+            if (target) patch.model = target;
+        } else {
+            const target = rememberedModelForEngine(models, engine, settings.agentModelByEngine, settings.agentModel) || settings.agentModel;
+            if (target) patch.model = target;
+        }
+    }
+    if (settings.agentReasoningEffort && modelSelectionRevision === agentModelSelectionRevision) patch.reasoningEffort = settings.agentReasoningEffort as AgentReasoningEffort;
     if (Object.keys(patch).length > 0) useAgentStore.setState(patch);
 }
 
 if (typeof window !== "undefined") {
     window.addEventListener("backend-connected", () => {
+        void hydrateAgentSettings();
+    });
+    // 设置里改「导演引擎」后同步到输入框：否则面板里的模型仍是旧值，新建对话会继续走旧运行时。
+    window.addEventListener("agent-settings-changed", () => {
         void hydrateAgentSettings();
     });
 }

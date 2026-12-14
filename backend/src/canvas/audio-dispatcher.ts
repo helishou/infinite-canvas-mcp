@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 
 import type { CanvasProject, RuntimeTask } from "../db.js";
-import type { DirectAudioBackend, DirectAudioInput } from "../runtime/direct-audio.js";
-import type { ComfyUiBackend } from "../comfyui/bridge.js";
+import type { DirectAudioBackend, DirectAudioInput } from "../engine-contract/direct-audio.js";
 import type { Stores } from "../stores/types.js";
 import { prepareCanvasGenerationTarget } from "./generation-target.js";
-import { generationSettingsSnapshot } from "./generation-settings.js";
+import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
+import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import type { CanvasOperation } from "./project-ops.js";
 
 export type CanvasAudioGenerationInput = DirectAudioInput & {
@@ -22,12 +22,13 @@ export type CanvasAudioGenerationInput = DirectAudioInput & {
 export class CanvasAudioDispatcher {
     private readonly children = new Map<string, string>();
 
-    constructor(private readonly stores: Stores, private readonly directAudio?: DirectAudioBackend, private readonly comfy?: ComfyUiBackend) {}
+    constructor(private readonly stores: Stores, private readonly directAudio?: DirectAudioBackend) {}
 
     start(raw: CanvasAudioGenerationInput) {
         let input = normalize(raw);
         const executor = input.executor || "direct-audio";
-        if (executor === "comfyui" ? !this.comfy : !this.directAudio) throw new Error(executor === "comfyui" ? "Backend ComfyUI 执行器未初始化" : "Backend 直连音频执行器未初始化");
+        if (executor === "comfyui") throw new Error("本地 ComfyUI 音频执行已下线：请改用执行引擎的音频模型");
+        if (!this.directAudio) throw new Error("Backend 直连音频执行器未初始化");
         const taskId = input.clientTaskId || `canvas-audio-${crypto.randomUUID()}`;
         const existing = this.stores.tasks.get(taskId);
         if (existing) return { taskId: existing.id, executor };
@@ -70,7 +71,7 @@ export class CanvasAudioDispatcher {
                 executor, ...(input.referenceAudio ? { referenceAudio: input.referenceAudio } : {}),
             }) },
         }).id : null;
-        void this.execute(task, input, logId, startedAt).catch((error) => this.fail(task, input, error, logId, startedAt));
+        void withChannelSlot(this.stores, "audio", input.channelId, () => this.execute(task, input, logId, startedAt), waitReasonHooks(this.stores, task.id, logId)).catch((error) => this.fail(task, input, error, logId, startedAt));
         return { taskId: task.id, executor };
     }
 
@@ -90,7 +91,7 @@ export class CanvasAudioDispatcher {
             const node = project && (project.nodes as Array<Record<string, any>>).find((item) => item.id === input.nodeId);
             if (project && node?.metadata?.runtimeTaskId !== task.id) throw new Error("音频任务已失去节点绑定，不恢复旧任务");
             const logId = this.stores.logs.list({ runtimeTaskId: task.id, limit: 1 })[0]?.id || null;
-            void this.execute(task, input, logId, Date.parse(this.stores.logs.get(logId || "")?.startedAt || task.createdAt)).catch((error) => this.fail(task, input, error, logId, Date.parse(task.createdAt)));
+            void withChannelSlot(this.stores, "audio", input.channelId, () => this.execute(task, input, logId, Date.parse(this.stores.logs.get(logId || "")?.startedAt || task.createdAt)), waitReasonHooks(this.stores, task.id, logId)).catch((error) => this.fail(task, input, error, logId, Date.parse(task.createdAt)));
         } catch (error) { this.fail(task, input, error); }
     }
 
@@ -98,7 +99,7 @@ export class CanvasAudioDispatcher {
         const task = this.stores.tasks.get(id);
         if (!task || !["queued", "running"].includes(task.status)) throw new Error(`任务状态 ${task?.status || "unknown"} 不可取消`);
         const child = this.children.get(id);
-        if (child) try { task.executor === "comfyui" ? this.comfy?.cancel(child) : this.directAudio?.cancel(child); } catch {}
+        if (child) try { if (task.executor !== "comfyui") this.directAudio?.cancel(child); } catch {}
         const cancelled = this.stores.tasks.cancel(id);
         const input = task.input as CanvasAudioGenerationInput;
         const log = this.stores.logs.list({ runtimeTaskId: id, limit: 1 })[0];
@@ -112,9 +113,8 @@ export class CanvasAudioDispatcher {
         const childId = `audio-child-${task.id}`;
         this.children.set(task.id, childId);
         try {
-            const child = input.executor === "comfyui"
-                ? await this.comfy!.run("indextts-2.5", { prompt: input.prompt, referenceAudio: input.referenceAudio }, { ...(input.params || {}), speed: input.speed }, undefined, childId)
-                : this.directAudio!.run(input, childId, { parentTaskId: task.id, channelId: input.channelId });
+            if (input.executor === "comfyui") throw new Error("本地 ComfyUI 音频执行已下线：请改用执行引擎的音频模型");
+            const child = this.directAudio!.run(input, childId, { parentTaskId: task.id, channelId: input.channelId });
             for (;;) {
                 const current = this.stores.tasks.get(child.id);
                 if (!current) throw new Error("音频子任务不存在");
@@ -172,3 +172,28 @@ function bindSource(project: CanvasProject, input: CanvasAudioGenerationInput, t
 }
 function firstMedia(task: RuntimeTask) { const values = Array.isArray(task.result?.media) ? task.result!.media : []; const media = values[0]; if (!media || typeof media !== "object") throw new Error("音频任务完成但没有返回媒体"); return media as Record<string, unknown>; }
 function messageOf(error: unknown) { return error instanceof Error ? error.message : String(error); }
+
+/** 画布音频模型 → ComfyUI preset。Drama3 用 T8 session（文本 + direction），其余沿用 IndexTTS 参考音频克隆。 */
+function audioPreset(input: CanvasAudioGenerationInput) {
+    return /drama3/i.test(String(input.model || "")) ? "drama3-tts" : "indextts-2.5";
+}
+
+function comfyAudioRequest(input: CanvasAudioGenerationInput) {
+    const preset = audioPreset(input);
+    if (preset === "drama3-tts") {
+        // 只把真正给了值的键带进 params，免得 undefined 键污染既有断言/日志
+        const params: Record<string, unknown> = { ...(input.params || {}) };
+        // 工作流字段写到 metadata.comfyParams，键名就是 field.id（voice / direction）
+        const voice = input.params?.voice ?? input.voice;
+        const direction = input.params?.direction ?? input.instructions;
+        if (typeof voice === "string" && voice) params.voice = voice;
+        if (typeof direction === "string" && direction) params.direction = direction;
+        // 连了参考音频 = 用这段音频现场克隆自定义音色；没连就用 session 文件
+        return { preset, input: { prompt: input.prompt, ...(input.referenceAudio ? { referenceAudio: input.referenceAudio } : {}) }, params };
+    }
+    return {
+        preset,
+        input: { prompt: input.prompt, referenceAudio: input.referenceAudio },
+        params: { ...(input.params || {}), speed: input.speed },
+    };
+}

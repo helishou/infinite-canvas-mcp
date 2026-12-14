@@ -3,7 +3,7 @@ export type PromptSourceMapEntry = {
     end: number;
     sourceKind: "shot" | "utterance";
     sourceId: string;
-    field: "visual" | "action" | "audio" | "camera.editorial_reason" | "text";
+    field: "visual" | "imagePrompt" | "action" | "audio" | "camera.editorial_reason" | "text";
     sourceText: string;
     sourceValue: string;
     sourceStart: number;
@@ -30,7 +30,7 @@ export function reverseSyncPromptEdit(baseline: string, edited: string, sourceMa
     });
     if (entries.length !== 1) fail("PROMPT_REVERSE_SYNC_AMBIGUOUS", "人工修改无法唯一定位到一个原始 Shot 或对白字段；保留画布 Prompt，未猜测回写。");
     const entry = entries[0];
-    if (entry.sourceKind === "shot" && !["visual", "action", "audio", "camera.editorial_reason"].includes(entry.field)
+    if (entry.sourceKind === "shot" && !["visual", "imagePrompt", "action", "audio", "camera.editorial_reason"].includes(entry.field)
         || entry.sourceKind === "utterance" && entry.field !== "text") {
         fail("PROMPT_REVERSE_SYNC_FIELD_UNSUPPORTED", "SourceMap 指向了不可反向同步的字段；保留人工 Prompt。");
     }

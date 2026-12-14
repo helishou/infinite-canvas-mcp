@@ -28,13 +28,55 @@ function applyCorsHeaders(req, res) {
 }
 
 /** Keep the public development Backend endpoint bound while its watched child restarts. */
-export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAULT_READY_WAIT_MS, listenHost = '127.0.0.1', backendHost = '127.0.0.1' }) {
+export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAULT_READY_WAIT_MS, listenHost = '127.0.0.1', backendHost = '127.0.0.1', log = console }) {
     let backendReady = false;
     let closed = false;
     let currentListenHost = listenHost;
     let listenRetry;
+    let heldRequests = 0, timedOutRequests = 0;
+    // 代理层自有状态容器（任务 A）：child 由 watcher 喂入 spawn/dev:ready/exit 事件，
+    // lock 由 watcher 只读对账后喂入；/status 直接回显，不转发、不产生副作用。
+    const child = { pid: null, expectedPort: targetPort, actualPort: null, ready: false, startedAt: null, lastReadyAt: null, portMismatch: false };
+    let lock = null;
     const waiting = new Set();
     const tunnels = new Set();
+    function derivePortMismatch() {
+        return child.actualPort != null && child.expectedPort != null && child.actualPort !== child.expectedPort;
+    }
+    function addChildSnapshot(patch) {
+        if (patch && typeof patch === 'object') {
+            for (const key of ['pid', 'expectedPort', 'actualPort', 'ready', 'startedAt', 'lastReadyAt']) {
+                if (Object.prototype.hasOwnProperty.call(patch, key)) child[key] = patch[key];
+            }
+        }
+        child.portMismatch = derivePortMismatch();
+        return { ...child };
+    }
+    function getStatus() {
+        child.portMismatch = derivePortMismatch();
+        return {
+            ok: backendReady,
+            ready: backendReady,
+            // reloading = 未就绪（子进程启动/重载/端口对账未通过）。
+            reloading: !backendReady,
+            proxy: {
+                pid: process.pid,
+                publicPort: server.address()?.port ?? port,
+                listenHost: currentListenHost,
+                targetHost: backendHost,
+                targetPort,
+                heldRequests,
+                timedOutRequests,
+                pendingRequests: waiting.size,
+            },
+            child: { ...child },
+            lock: lock ? { ...lock } : null,
+        };
+    }
+    function setLockStatus(nextLock) {
+        lock = nextLock ? { ...nextLock } : null;
+        return lock ? { ...lock } : null;
+    }
     const server = http.createServer((req, res) => {
         let settled = false;
         let timer;
@@ -50,8 +92,28 @@ export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAU
             settled = true;
             clearTimeout(timer);
             waiting.delete(dispatch);
-            sendError(req, res, 503, 'BACKEND_RELOADING', 'Backend 入口正在切换监听地址；稍后重试。');
+            sendError(req, res, 503, 'BACKEND_RELOADING', 'Backend 入口正在切换监听地址；稍后重试。', { child: getStatus().child });
         };
+        // /status 由代理层立即处理（不转发、不挂起）：ready→200，未 ready→503+完整 body。
+        // 必须在 preflight/ready 分发之前：ready 时也回代理自有状态，而非后端可能不存在的 /status 路由。
+        {
+            const pathname = new URL(req.url || '/', 'http://local').pathname;
+            if (pathname === '/status' && (req.method === 'GET' || req.method === 'HEAD' || req.method === 'OPTIONS')) {
+                // 预检（OPTIONS 带 Origin）与 GET 同样立即返回；带 Origin 时 applyCorsHeaders 已附头。
+                if (req.method === 'OPTIONS' && applyCorsHeaders(req, res)) {
+                    res.setHeader('Retry-After', '1');
+                    res.statusCode = 204;
+                    return res.end();
+                }
+                const status = getStatus();
+                applyCorsHeaders(req, res);
+                res.statusCode = backendReady ? 200 : 503;
+                res.setHeader('Content-Type', 'application/json; charset=utf-8');
+                if (!backendReady) res.setHeader('Retry-After', '1');
+                if (req.method === 'HEAD') return res.end();
+                return res.end(JSON.stringify(status));
+            }
+        }
         // 预检请求没有副作用，重载期直接本地应答：挂到 10s 超时只会让浏览器
         // 报「preflight 失败」，前端永远读不到 BACKEND_RELOADING。
         if (!backendReady && req.method === 'OPTIONS' && applyCorsHeaders(req, res)) {
@@ -60,12 +122,22 @@ export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAU
             return res.end();
         }
         if (backendReady) return dispatch();
+        // 探活必须立即得到「重载中」而不是被挂 10 秒后超时：否则前端只能把
+        // 2s 超时的 /health 当成真掉线，进入指数退避，恢复后仍要几十秒才重连。
+        // 业务请求仍按原逻辑挂起等待，避免正常编辑/生成因瞬时重载失败。
+        const probePath = new URL(req.url || '/', 'http://local').pathname;
+        if (req.method === 'GET' && (probePath === '/health' || probePath === '/config')) {
+            sendError(req, res, 503, 'BACKEND_RELOADING', 'Backend 正在开发重载，探活请稍后重试。');
+            return;
+        }
         waiting.add(dispatch);
+        heldRequests++;
         timer = setTimeout(() => {
             if (settled || res.destroyed) return;
             settled = true;
             waiting.delete(dispatch);
-            sendError(req, res, 503, 'BACKEND_RELOADING', `Backend 正在开发重载，等待 ${readyWaitMs}ms 后仍未就绪；稍后可沿原 operationId/taskId 恢复。`);
+            timedOutRequests++;
+            sendError(req, res, 503, 'BACKEND_RELOADING', `Backend 正在开发重载，等待 ${readyWaitMs}ms 后仍未就绪；稍后可沿原 operationId/taskId 恢复。`, { child: getStatus().child });
         }, readyWaitMs);
         timer.unref?.();
         res.once('close', () => {
@@ -93,19 +165,29 @@ export function createStableBackendProxy({ port, targetPort, readyWaitMs = DEFAU
     server.listen(port, currentListenHost);
     return {
         server,
+        setChildStatus(patch) { return addChildSnapshot(patch); },
+        setLockStatus,
+        getStatus,
         setBackendReady(value) {
             backendReady = Boolean(value);
+            child.ready = backendReady;
+            if (backendReady) child.lastReadyAt = new Date().toISOString();
+            child.portMismatch = derivePortMismatch();
             if (!backendReady) {
-                for (const dispatch of [...waiting]) dispatch.reject();
+                // Reload status can arrive repeatedly (accepted, exit, start).
+                // Keep unforwarded requests within their original readiness window.
                 for (const socket of [...tunnels]) socket.destroy();
                 return;
             }
+            if (heldRequests) log.log(`[backend-proxy] readiness ${JSON.stringify({ heldRequests, timedOutRequests, pendingRequests: waiting.size })}`);
+            heldRequests = 0; timedOutRequests = 0;
             for (const dispatch of [...waiting]) dispatch();
         },
         setListenHost(nextHost) {
             const requestedHost = nextHost === '0.0.0.0' ? '0.0.0.0' : '127.0.0.1';
             if (requestedHost === currentListenHost && server.listening) return Promise.resolve();
             backendReady = false;
+            child.ready = false;
             for (const dispatch of [...waiting]) dispatch.reject();
             for (const socket of [...tunnels]) socket.destroy();
             return new Promise((resolve, reject) => {
@@ -186,11 +268,12 @@ function forwardUpgrade(req, socket, head, targetPort, backendHost, tunnels) {
     upstream.once('close', () => socket.destroy());
 }
 
-function sendError(req, res, status, code, error, outcomeUnknown = false) {
+function sendError(req, res, status, code, error, extra = false) {
     if (res.destroyed || res.writableEnded) return;
     applyCorsHeaders(req, res);
     res.statusCode = status;
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     if (status === 503 && !res.hasHeader('Retry-After')) res.setHeader('Retry-After', '1');
-    res.end(JSON.stringify({ ok: false, code, ...(outcomeUnknown ? { outcomeUnknown: true } : {}), error }));
+    const extraFields = extra && typeof extra === 'object' ? extra : (extra ? { outcomeUnknown: true } : {});
+    res.end(JSON.stringify({ ok: false, code, ...extraFields, error }));
 }

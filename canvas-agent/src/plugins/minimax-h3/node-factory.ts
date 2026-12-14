@@ -1,5 +1,5 @@
 const defaultPrompt = "保持原视频的动作、镜头和环境，替换主体角色，动作连贯，人物外观稳定。";
-export { H3_VIDEO_MEGAPIXELS, H3_VIDEO_RATIOS, h3VideoDimensions, h3OriginalVideoDimensions } from "./video-settings.js";
+export { H3_VIDEO_MEGAPIXELS, H3_VIDEO_RATIOS, h3VideoDimensions, h3OriginalVideoDimensions, h3AspectRatioOption } from "./video-settings.js";
 const defaultH3Model = "H3\\DasiwaMinimaxH3_dasiwaREF2VAHybridV1.safetensors";
 
 /** H3 节点的单一基础默认值来源；前端节点定义与 MCP 创建节点共用。 */
@@ -12,7 +12,7 @@ export const BASE_H3_NODE_METADATA: Record<string, unknown> = {
     videoVae: "H3\\minimax_h3_video_vae_fp16.safetensors",
     audioVae: "H3\\minimax_h3_audio_vae_fp32.safetensors",
     textEncoderType: "minimax", textEncoderDevice: "default", precision: "default",
-    sageAttention: "H3专用Sage加速", megapixels: 0.4, sizeMultiple: 32, refImageSize: "match", referenceLongEdge: 1920,
+    sageAttention: "H3专用Sage加速", megapixels: 0.4, refImageSize: "match", referenceLongEdge: 1920,
     sampler: "res_multistep", scheduler: "simple", allowCompile: false,
     slaBlockSize: "64", slaBackend: "comfy_kitchen", slaSparsity: 0.9, slaMinSequence: 4096, slaDenseLastSteps: 1,
     slaProtectAudio: true, slaDisableFp16Accum: true, slaStabilizeMotion: true,
@@ -24,9 +24,11 @@ export const BASE_H3_NODE_METADATA: Record<string, unknown> = {
     latentUpscalePrecision: "bf16", seed: undefined, noiseSeed: undefined, noiseSeedMode: "random", constantTriggerWord: "",
     noDub: true, noCaption: true, audioMode: "native", audioDenoiseStrength: 1, addSourceAsReference: false,
     strictPromptTags: true, referenceVideoPolicy: "official_2_to_15s", latentUpscaleEnabled: false,
-    slaEnabled: false, uniBlockSwapEnabled: false, rtxEnabled: false, teAccel: false, mergedWorkflow: false, lockAudio: false, audioDrive: false,
+    slaEnabled: false, uniBlockSwapEnabled: false, rtxEnabled: false, mergedWorkflow: false, lockAudio: false, audioDrive: false,
     combatLoraWeight: 0, cinematicLoraWeight: 0, runtimeReserveEnabled: false, reservedVramGb: 0.6, faceRefineEnabled: false,
-    loraSlots: [{ name: "", strength: 1, enabled: false }], keepModelCache: true,
+    // 默认不保留跨任务模型缓存：H3 全套权重常驻 host 时约占 38 GB 提交（pinned 池 ram*0.4），
+    // 空转期间代价高于下一段的冷启动。连续多段作业由用户在面板显式开启。
+    loraSlots: [{ name: "", strength: 1, enabled: false }], keepModelCache: false,
 };
 
 const NODE_LEVEL_KEYS = [
@@ -98,6 +100,13 @@ export function createH3NodeMetadata(stored: Record<string, unknown> = {}, metad
         ...nodePanes,
         ...storedParams,
         ...metadata,
+        // `minimaxBaseModel` is the legacy fallback the runner reads when a Clip has no
+        // model of its own. BASE ships one hard-coded checkpoint, so a saved default that
+        // changes only `modelName` used to leave the node pointing at a model that may not
+        // exist on this machine. Keep the pair consistent unless both were given.
+        ...(("minimaxBaseModel" in metadata || "minimaxBaseModel" in storedParams) ? {} : {
+            minimaxBaseModel: (metadata.modelName ?? storedParams.modelName ?? BASE_H3_NODE_METADATA.modelName),
+        }),
         segments: [initialSegment],
     };
 }

@@ -101,6 +101,8 @@ export type CanvasNodeMetadata = {
     productionEntity?: ProductionEntityBinding;
     productionLayoutUnitId?: string;
     productionSceneId?: string;
+    productionOwnerKind?: "episode" | "canvas";
+    productionOwnerId?: string;
     /** Formal screenplay block and scene identities projected by Backend. */
     productionScriptId?: string;
     productionScriptSceneId?: string;
@@ -158,6 +160,8 @@ export type CanvasNodeMetadata = {
     naturalWidth?: number;
     naturalHeight?: number;
     freeResize?: boolean;
+    /** 用户手动拖拽过尺寸；换图自动适配只沿用当前面积，不再回到默认体量。 */
+    userSized?: boolean;
     images?: CanvasNodeImage[];
     primaryImageId?: string;
     /** Reference selection is independent of browsing and generation settings. */
@@ -191,8 +195,12 @@ export type CanvasNodeMetadata = {
     characterName?: string;
     characterEnglishName?: string;
     characterDescription?: string;
-    characterImages?: Array<{ url: string; storageKey?: string; name: string; outfit: string; outfitDescription: string; role?: string; width: number; height: number; bytes: number; mimeType: string; sourceNodeId?: string }>;
+    characterImages?: Array<{ url: string; storageKey?: string; name: string; outfit: string; outfitDescription: string; role?: string; width: number; height: number; bytes: number; mimeType: string; sourceNodeId?: string; id?: string; fromChapter?: number; toChapter?: number; locked?: boolean; imageStyleId?: string; imageStyleName?: string; imageStylePrompt?: string; imagePrompt?: string }>;
     characterPrimaryIndex?: number;
+    /** 角色节点「生成替换目标」造型下标：点缩略图选定，生成完成后结果写回该造型槽。 */
+    characterGenerationTargetIndex?: number;
+    characterAliases?: string[];
+    characterRole?: string;
     // 拖入角色节点的声线（音频）：从音频节点/音频资产/音频文件拖入后记录，存入资产库映射到 CharacterAsset.voice*。
     characterVoiceName?: string;
     characterVoiceDescription?: string;
@@ -323,6 +331,8 @@ export type ContextMenuState =
           x: number;
           y: number;
           nodeId: string;
+          /** Image card actually hit by the contextmenu event; never changes primary selection. */
+          imageId?: string;
       }
 
     | {

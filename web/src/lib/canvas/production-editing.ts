@@ -1,15 +1,15 @@
 import type { CanvasNodeData } from "@/types/canvas";
-import type { CanvasProductionEditing, CanvasProductionStoryboardEditor } from "@/types/canvas-plugin";
-import { productionSceneEntries, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
+import { productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { nanoid } from "nanoid";
-import { applyProductionCompilation, BackendApiError, compileProduction, editEpisodeProduction, fetchBackendProject, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionCompilation, fetchProductionWorkbench, type ProductionCompilationStatus, type ProductionTarget } from "@/services/backend-api";
+import { applyProductionCompilation, BackendApiError, compileProduction, editEpisodeProduction, fetchBackendProject, fetchCanvasStoryboardTracks, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionCompilation, fetchProductionWorkbench, prepareProductionTargets, type ProductionCompilationStatus, type ProductionTarget } from "@/services/backend-api";
 
 type Input = Parameters<CanvasProductionEditing["reverseSyncPrompt"]>[0];
 type Handler = CanvasProductionEditing["reverseSyncPrompt"];
 type StoryboardHandler = (input: CanvasProductionStoryboardEditor, previousSegment?: Record<string, unknown>) => Promise<{ sourceSaved: boolean }>;
 type ContinuationBoundaryInput = Parameters<CanvasProductionEditing["setContinuationBoundary"]>[0];
 type ContinuationBoundariesInput = Parameters<CanvasProductionEditing["setContinuationBoundaries"]>[0];
-type ContinuationBoundaryHandler = (input: { boundaries: Array<{ targetId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean }>; requireNext?: boolean }) => Promise<{ sourceSaved: boolean }>;
+type ContinuationBoundaryHandler = (input: { boundaries: Array<{ targetId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>; requireNext?: boolean }) => Promise<{ sourceSaved: boolean }>;
 type CompilePromptInput = Parameters<CanvasProductionEditing["compilePrompt"]>[0];
 // Capability routing only: edits still use the production editor's existing persistent command journal.
 const editors = new Map<string, { token: symbol; handler: Handler }>();
@@ -112,24 +112,38 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
     const storyboard = Array.isArray(h3Segment.storyboardShots) ? h3Segment.storyboardShots as Array<Record<string, any>> : [];
     const previousRefs = rows(previousSegment?.referenceBindings);
     if (!storyboard.length) throw new Error("SHOT_LAST_IN_CLIP: Clip 至少保留一个镜头；删除整个 Clip 才能移除最后一镜");
+    const originalById = new Map(oldShots.map(shot => [String(shot.id), shot]));
     const v2 = (source.prompt_assembly as Record<string, unknown> | undefined)?.version === 2;
+    const preserveShotDurations = input.preserveShotDurations === true;
+    if (preserveShotDurations && storyboard.length !== oldShots.length) {
+        throw new Error("STORYBOARD_TIMING_PRESERVATION_MISMATCH: 分镜格数量与当前制作 Shot 数量不一致");
+    }
     const fpsNum = Number(source.fps_num || 24), fpsDen = Number(source.fps_den || 1), fps = fpsNum / fpsDen;
     const startFrame = v2 ? 0 : Number(planned.start_frame), endFrame = v2 ? 0 : Number(planned.end_frame);
     const totalFrames = v2 ? oldShots.reduce((sum, shot) => sum + Number(shot.duration_frames || 0), 0) : endFrame - startFrame;
     if (!Number.isFinite(fps) || fps <= 0 || totalFrames <= 0 || !v2 && (!Number.isInteger(startFrame) || !Number.isInteger(endFrame))) throw new Error("CLIP_FRAME_WINDOW: Clip 缺少可验证的帧范围或帧率");
-    const durations = storyboard.map(shot => Number(shot.duration));
-    if (durations.some(duration => !Number.isFinite(duration) || duration <= 0)) throw new Error("STORYBOARD_DURATION_INVALID: 每格都必须有正时长");
+    const durations = storyboard.map((slot, index) => {
+        if (preserveShotDurations) {
+            const existing = oldShots[index];
+            return v2
+                ? Number(existing.duration_frames || 0) / fps
+                : (Number(existing.end_frame) - Number(existing.start_frame)) / fps;
+        }
+        return Number(slot.duration);
+    });
+    if (!preserveShotDurations && durations.some(duration => !Number.isFinite(duration) || duration <= 0)) throw new Error("STORYBOARD_DURATION_INVALID: 每格都必须有正时长");
     const frameCounts = durations.map(duration => Math.round(duration * fps));
-    const frameDelta = totalFrames - frameCounts.reduce((sum, value) => sum + value, 0);
-    if (Math.abs(frameDelta) > storyboard.length) throw new Error("STORYBOARD_DURATION_TOTAL_MISMATCH: 分镜总时长必须覆盖当前 Clip");
-    frameCounts[frameCounts.length - 1] += frameDelta;
-    if (frameCounts.some(value => value <= 0)) throw new Error("STORYBOARD_DURATION_INVALID: 分镜时长小于一帧");
+    if (!preserveShotDurations) {
+        const frameDelta = totalFrames - frameCounts.reduce((sum, value) => sum + value, 0);
+        if (Math.abs(frameDelta) > storyboard.length) throw new Error("STORYBOARD_DURATION_TOTAL_MISMATCH: 分镜总时长必须覆盖当前 Clip");
+        frameCounts[frameCounts.length - 1] += frameDelta;
+        if (frameCounts.some(value => value <= 0)) throw new Error("STORYBOARD_DURATION_INVALID: 分镜时长小于一帧");
+    }
     const refs = Array.isArray(h3Segment.referenceBindings) ? h3Segment.referenceBindings as Array<Record<string, any>> : [];
     const shots: Record<string, any>[] = [];
     const shotInputs: Record<string, unknown> = {};
     const keyframeBindings: Array<{ shotId: string; assetId: string; bindingId: string; nodeId?: string; containerNodeId?: string; storageKey?: string; label?: string }> = [];
     const removedKeyframesByShot = new Map<string, Array<Record<string, any>>>();
-    const originalById = new Map(oldShots.map(shot => [String(shot.id), shot]));
     const firstOrder = Number(oldShots[0].story_order || 0);
     const mappedSceneIds = [...new Set(productionSceneEntries(source).filter(scene => oldShots.some(shot => scene.shotIds.includes(String(shot.id)))).map(scene => scene.id))];
     const explicitSceneId = String(oldShots[0].source_scene_id || "");
@@ -138,14 +152,20 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
     if (v2 && Array.isArray(source.script_scenes) && source.script_scenes.length && !sceneId) throw new Error("SCENE_ARCHIVE_OCCURRENCE_AMBIGUOUS: 无法唯一确认该 Clip 的场次");
     let cursor = startFrame;
     for (const [index, slot] of storyboard.entries()) {
-        const existing = originalById.get(String(slot.id));
+        const existing = preserveShotDurations ? oldShots[index] : originalById.get(String(slot.id));
+        const shotId = preserveShotDurations ? String(existing!.id) : String(slot.id);
         let next: Record<string, any>;
         if (v2) {
             next = existing ? structuredClone(existing) : {
                 id: String(slot.id), timeline_id: oldShots[0].timeline_id, story_order: firstOrder + index,
                 ...(sceneId ? { source_scene_id: sceneId } : {}), subject_usages: [], keyframes: [], utterance_refs: [],
             };
-            next.id = String(slot.id); next.timeline_id = oldShots[0].timeline_id; next.story_order = firstOrder + index; next.duration_frames = frameCounts[index];
+            next.id = shotId;
+            if (!preserveShotDurations) {
+                next.timeline_id = oldShots[0].timeline_id;
+                next.story_order = firstOrder + index;
+                next.duration_frames = frameCounts[index];
+            }
             delete next.start_frame; delete next.end_frame;
             // 重建改变了镜头时长时，按比例缩放 Subject 出现范围；否则克隆来的 localEndFrame 会超出
             // 新时长，触发「Subject 出现范围必须位于 Shot 时长内且起止递增」校验，整个 Clip 的
@@ -182,13 +202,16 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
             }
         } else {
             const template = existing || oldShots[0];
-            next = { ...structuredClone(template), id: String(slot.id), start_frame: cursor, end_frame: cursor + frameCounts[index],
-                ...(Number.isInteger(template.story_order) ? { story_order: firstOrder + index } : {}) };
+            next = preserveShotDurations && existing
+                ? structuredClone(existing)
+                : { ...structuredClone(template), id: shotId, start_frame: cursor, end_frame: cursor + frameCounts[index],
+                    ...(Number.isInteger(template.story_order) ? { story_order: firstOrder + index } : {}) };
         }
         const bindingId = String(slot.referenceBindingId || "");
         let keyframeAssetId: string | undefined;
         const slotFrames = oldShots.flatMap(ownerShot => rows(ownerShot.keyframes)
-            .filter(frame => storyboardKeyframeForSlot(frame, String(slot.id)))
+            .filter(frame => (String(ownerShot.id) === shotId && frame === shotStoryboardKeyframe(rows(ownerShot.keyframes)))
+                || storyboardKeyframeForSlot(frame, String(slot.id)) || storyboardKeyframeForSlot(frame, shotId))
             .map(frame => ({ ownerShot, frame })));
         if (bindingId) {
             const binding = refs.find(ref => String(ref.id || ref.bindingId || "") === bindingId);
@@ -199,7 +222,7 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
                     && ["keyframe", "storyboard", "frame"].includes(String(assetPlan?.kind || assetPlan?.asset_type || "").toLowerCase());
             });
             keyframeAssetId = match?.[0] || `storyboard:${encodeURIComponent(bindingId)}`;
-            keyframeBindings.push({ shotId: String(slot.id), assetId: keyframeAssetId, bindingId,
+            keyframeBindings.push({ shotId, assetId: keyframeAssetId, bindingId,
                 ...(binding.sourceNodeId ? { nodeId: String(binding.sourceNodeId) } : { clearNodeId: true }),
                 ...((binding.containerNodeId || input.nodeId) ? { containerNodeId: String(binding.containerNodeId || input.nodeId) } : {}),
                 ...(binding.storageKey ? { storageKey: String(binding.storageKey) } : {}),
@@ -212,8 +235,8 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
                 // archived result bound by storageKey instead of fabricating the
                 // H3 container as the image's source node.
                 const nodeId = String(binding.sourceNodeId || "");
-                const frameId = slotFrames[0]?.frame.id || `KF:${slot.id}:storyboard`;
-                const previousFrame = slotFrames[0]?.frame || {};
+                const previousFrame = slotFrames.find(item => String(item.ownerShot.id) === shotId)?.frame || slotFrames[0]?.frame || {};
+                const frameId = previousFrame.id || `KF:${shotId}:storyboard`;
                 // slotFrames 来自重建前的原镜头；时长已变时必须继承克隆帧上已缩放好的
                 // localFrame，否则回写的关键帧停在旧时点（例如 96→72 帧后仍指 48）。
                 const rescaledFrame = rows(next.keyframes).find(frame => String(frame.id || "") === String(frameId));
@@ -230,9 +253,11 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
                     // the selected storageKey directly instead of requiring a fake node.
                     requiredForSubmission: Boolean(binding.storageKey) };
                 const keptFrames = rows(next.keyframes);
+                const replacedIds = new Set(slotFrames.filter(item => item.frame.anchor === "opening" && item.frame.requiredForSubmission === true).map(item => String(item.frame.id)));
                 next.keyframes = keptFrames.some(frame => String(frame.id || "") === String(frameId))
-                    ? keptFrames.map(frame => String(frame.id || "") === String(frameId) ? keyframe : frame)
-                    : [...keptFrames.filter(frame => !storyboardKeyframeForSlot(frame, String(slot.id))), keyframe];
+                    ? keptFrames.filter(frame => !replacedIds.has(String(frame.id)) || String(frame.id) === String(frameId))
+                        .map(frame => String(frame.id || "") === String(frameId) ? keyframe : frame)
+                    : [...keptFrames.filter(frame => !storyboardKeyframeForSlot(frame, String(slot.id)) && !storyboardKeyframeForSlot(frame, shotId)), keyframe];
             }
         } else if (v2 && slotFrames.length) {
             for (const { ownerShot, frame } of slotFrames) {
@@ -246,14 +271,14 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
             next.keyframes = rows(next.keyframes).filter(frame => !removedFrameIds.has(String(frame.id)));
         }
         shots.push(next);
-        const previousInput = director.shotInputs[String(slot.id)];
+        const previousInput = director.shotInputs[shotId];
         const previousKeyframeAssetId = previousInput?.keyframeAssetId;
         const retainedAssetIds = (previousInput?.assetIds || []).filter(assetId => assetId !== previousKeyframeAssetId);
         const boundReference = bindingId ? refs.find(ref => String(ref.id || ref.bindingId || "") === bindingId) : undefined;
-        shotInputs[String(slot.id)] = keyframeAssetId
+        shotInputs[shotId] = keyframeAssetId
             ? { ...previousInput, keyframePolicy: boundReference?.storageKey ? "reuse" : "new", assetIds: [...new Set([...retainedAssetIds, keyframeAssetId])], keyframeAssetId }
             : { ...previousInput, keyframePolicy: "none", assetIds: retainedAssetIds };
-        if (!keyframeAssetId) delete (shotInputs[String(slot.id)] as Record<string, unknown>).keyframeAssetId;
+        if (!keyframeAssetId) delete (shotInputs[shotId] as Record<string, unknown>).keyframeAssetId;
         cursor += frameCounts[index];
     }
     const removedKeyframeIds = new Set([...removedKeyframesByShot.values()].flat().map(frame => String(frame.id)));
@@ -262,7 +287,7 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
         const removed = removedKeyframesByShot.get(String(shot.id));
         if (removed?.length) removeKeyframeSubjectReferences(shot, removed, source);
     }
-    if (!v2 && cursor !== endFrame) throw new Error("STORYBOARD_COVERAGE: 分镜格未覆盖整个 Clip");
+    if (!preserveShotDurations && !v2 && cursor !== endFrame) throw new Error("STORYBOARD_COVERAGE: 分镜格未覆盖整个 Clip");
     const segment = { ...structuredClone(planned), shot_ids: shots.map(shot => shot.id) };
     const currentBindingIds = new Set(refs.map(ref => String(ref.id || ref.bindingId || "")));
     const previousTrackBindingIds = new Set(rows(previousSegment?.storyboardShots).map(shot => String(shot.referenceBindingId || "")).filter(Boolean));
@@ -378,6 +403,67 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             throw new Error(status.blockingDiagnostic?.message || `PROMPT_COMPILE_${status.status.toUpperCase()}: 编译未能生成可应用 Prompt`);
         }
         throw new Error("PROMPT_COMPILE_STILL_RUNNING: 编译仍在运行；再次点击会继续查询同一编译任务");
+    }, getStoryboardTrack: async (input: { nodeId?: string }): Promise<CanvasStoryboardTracks> => {
+        await flush();
+        const response = await fetchCanvasStoryboardTracks(projectId, input?.nodeId);
+        return { revision: Number(response.revision || 0), tracks: response.tracks as CanvasStoryboardTracks["tracks"] };
+    }, setSegmentReferencePolicy: async (input: { nodeId: string; segmentId: string; targetId: string; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => {
+        await flush();
+        const node = getNode(input.nodeId);
+        const clip = (Array.isArray(node?.metadata?.segments) ? node!.metadata!.segments as Array<Record<string, any>> : [])
+            .find(item => String(item.id || "") === input.segmentId);
+        if (!clip || String((clip.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "") !== input.targetId) {
+            throw new Error("STORYBOARD_PROJECTION_MISMATCH");
+        }
+        const context = (await fetchProductionCanvasContext(projectId)).context;
+        const owner: ProductionTarget | undefined = context.owner?.kind === "episode" ? context.owner.id
+            : context.owner?.kind === "scene" ? { sceneId: context.owner.id }
+                : context.owner?.kind === "canvas" ? { projectId: context.owner.id } : undefined;
+        if (!owner) throw new Error("PRODUCTION_EDITOR_NOT_READY");
+        const { production } = await fetchEpisodeProduction(owner);
+        const segments = ((production?.draft?.director?.source as Record<string, unknown> | undefined)?.segments || []) as Array<Record<string, unknown>>;
+        const override = segments.find(s => String(s.id || "") === input.targetId)?.referenceOverrides as Record<string, unknown> | undefined;
+        // 画布手工编辑是全量清单：replace 才会移除被删的绑定；保留制作台已有排序/启停，不强制改回 auto。
+        // excluded 把本次删掉的派生绑定整行带进源稿，prepare 投影时排除它们，否则删场景图会被派生复活。
+        await editEpisodeProduction(owner, Number(production?.revision || 0), [{
+            type: "set_segment_reference_policy", segmentId: input.targetId,
+            ...(override?.mode === "manual" ? { mode: "manual" as const, order: (override.order as string[]) || [], disabled: (override.disabled as string[]) || [] } : {}),
+            additions: input.additions, additionsMode: "replace",
+            ...(input.excluded?.length ? { excluded: input.excluded } : {}),
+        }]);
+        // 单一真值：写完源稿立刻 prepare，把参考直接投影进画布 Clip，不靠读时派生。
+        const fresh = await fetchEpisodeProduction(owner);
+        await prepareProductionTargets(owner, Number(fresh.production?.revision || 0), [`segment:${input.targetId}`], `studio-canvas-ref-${nanoid()}`);
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
+        return { sourceSaved: true };
+    }, setSegmentSubjectLook: async (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => {
+        // 正式制作段双击人物造型：真值走 set_segment_subject_look（源稿 shot.subject_usages 显式选造型），
+        // 不能在插件本地物化 h3CharacterGroups——那个字段不在 productionStoryboardFields，画布直写会被权威保留旧组。
+        await flush();
+        const node = getNode(input.nodeId);
+        const clip = (Array.isArray(node?.metadata?.segments) ? node!.metadata!.segments as Array<Record<string, any>> : [])
+            .find(item => String(item.id || "") === input.segmentId);
+        if (!clip || String((clip.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "") !== input.targetId) {
+            throw new Error("STORYBOARD_PROJECTION_MISMATCH");
+        }
+        const context = (await fetchProductionCanvasContext(projectId)).context;
+        const owner: ProductionTarget | undefined = context.owner?.kind === "episode" ? context.owner.id
+            : context.owner?.kind === "scene" ? { sceneId: context.owner.id }
+                : context.owner?.kind === "canvas" ? { projectId: context.owner.id } : undefined;
+        if (!owner) throw new Error("PRODUCTION_EDITOR_NOT_READY");
+        const { production } = await fetchEpisodeProduction(owner);
+        await editEpisodeProduction(owner, Number(production?.revision || 0), [{
+            type: "set_segment_subject_look",
+            segmentId: input.targetId,
+            subjectId: input.subjectId,
+            storageKey: input.storageKey,
+            ...(input.fromStorageKey ? { fromStorageKey: input.fromStorageKey } : {}),
+        }]);
+        // 写完源稿立刻 prepare，把新造型绑定投影回画布 Clip 的 referenceBindings，单一真值。
+        const fresh = await fetchEpisodeProduction(owner);
+        await prepareProductionTargets(owner, Number(fresh.production?.revision || 0), [`segment:${input.targetId}`], `studio-canvas-look-${nanoid()}`);
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
+        return { sourceSaved: true };
     }, replaceStoryboardTrack: async (input: CanvasProductionStoryboardEditor) => {
         await flush();
         let node = getNode(input.nodeId);
@@ -397,6 +483,9 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         if (!editor) throw new Error("PRODUCTION_EDITOR_NOT_READY");
         const result = await editor.handler({ ...input, segment: { ...input.segment, productionClipProjection: projection } }, clip);
         if (!result.sourceSaved) return result;
+        // 分镜轨写回改了 owner：已打开的 H3 面板需要按 owner 重算派生轨。
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
+        if (input.readBackSegment === false) return result;
         // The production edit reprojects its authoritative Shot data to the H3 canvas.
         // Return that committed Clip so the caller can merge local-only Quick Storyboard
         // fields without replaying an older H3 projection over the new track.
@@ -425,7 +514,7 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         if (!editor) throw new Error("PRODUCTION_EDITOR_NOT_READY: 制作台未连接，无法在 H3 端删除 Clip");
         return editor.handler({ nodeId: input.nodeId, segmentId: input.segmentId, action: "delete" });
     }, setContinuationBoundary: async (input: ContinuationBoundaryInput) => {
-        return setContinuationBoundaries({ nodeId: input.nodeId, boundaries: [{ segmentId: input.segmentId, tailFrameContinuation: input.tailFrameContinuation, motionContextEnabled: input.motionContextEnabled }] }, true);
+        return setContinuationBoundaries({ nodeId: input.nodeId, boundaries: [{ segmentId: input.segmentId, tailFrameContinuation: input.tailFrameContinuation, motionContextEnabled: input.motionContextEnabled, videoContinuation: input.videoContinuation }] }, true);
     }, setContinuationBoundaries: async (input: ContinuationBoundariesInput) => setContinuationBoundaries(input, false) };
 
     async function setContinuationBoundaries(input: ContinuationBoundariesInput, requireNext: boolean) {
@@ -437,7 +526,7 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             const projection = clip?.productionClipProjection as Record<string, unknown> | undefined;
             const targetId = typeof projection?.targetId === "string" ? projection.targetId : "";
             if (!clip || !targetId || typeof boundary.tailFrameContinuation !== "boolean" || typeof boundary.motionContextEnabled !== "boolean") throw new Error("CONTINUATION_BOUNDARY_PROJECTION_MISMATCH");
-            return { targetId, tailFrameContinuation: boundary.tailFrameContinuation, motionContextEnabled: boundary.motionContextEnabled };
+            return { targetId, tailFrameContinuation: boundary.tailFrameContinuation, motionContextEnabled: boundary.motionContextEnabled, videoContinuation: boundary.videoContinuation === true };
         });
         const editor = boundaryEditors.get(projectId);
         if (editor) return editor.handler({ boundaries, ...(requireNext ? { requireNext: true } : {}) });
@@ -466,15 +555,18 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             const to = String(next.id || "");
             if (!to) throw new Error("下一段缺少正式 Clip 标识，无法保存续段衔接");
             const previous = director.boundaries.find(edge => edge.from === boundary.targetId && edge.to === to);
+            const boundaryVideoContinuation = boundary.videoContinuation === true;
             const canvasSegment = (Array.isArray(node?.metadata?.segments) ? node.metadata.segments : [])
                 .find(segment => String((segment.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "") === boundary.targetId);
             const projectionOutOfSync = canvasSegment && (
                 canvasSegment.tailFrameContinuation !== boundary.tailFrameContinuation
                 || canvasSegment.motionContextEnabled !== boundary.motionContextEnabled
+                || (canvasSegment.videoContinuation === true) !== boundaryVideoContinuation
             );
-            if (previous?.tailFrame === boundary.tailFrameContinuation && previous?.motionContext === boundary.motionContextEnabled && previous.reason?.trim() && !projectionOutOfSync) continue;
+            if (previous?.tailFrame === boundary.tailFrameContinuation && previous?.motionContext === boundary.motionContextEnabled && (previous?.videoContinuation === true) === boundaryVideoContinuation && previous.reason?.trim() && !projectionOutOfSync) continue;
             operations.push({ type: "set_director_boundary", boundary: {
                 from: boundary.targetId, to, tailFrame: boundary.tailFrameContinuation, motionContext: boundary.motionContextEnabled,
+                videoContinuation: boundaryVideoContinuation,
                 reason: "由 H3 Clip 设置保存续段衔接",
             } });
         }

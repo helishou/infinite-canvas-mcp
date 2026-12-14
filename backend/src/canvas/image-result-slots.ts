@@ -27,6 +27,65 @@ export function linkedCharacterImageUpdates(project: CanvasProject, sourceNodeId
     });
 }
 
+/**
+ * 实体节点（角色/场景/道具）原地生成的结果写回权威图字段：
+ * 场景/道具直接替换 sceneImage/propImage；角色写入被选中的造型槽（characterGenerationTargetIndex，
+ * 缺省用 characterPrimaryIndex），并把旧图推进 generatedImageHistory 作为版本记录。
+ * 只认真实归档媒体（有 storageKey），不伪造。
+ */
+export function entityNodeImageUpdates(project: CanvasProject, nodeId: string, outputs: Record<string, unknown>[]) {
+    const media = outputs.filter(output => output.storageKey || output.url).at(-1);
+    if (!media) return [] as CanvasOperation[];
+    const node = (project.nodes as Array<Record<string, any>>).find(item => String(item.id || "") === nodeId);
+    if (!node) return [] as CanvasOperation[];
+    const type = String(node.type || "");
+    if (!["character", "scene", "prop"].includes(type)) return [] as CanvasOperation[];
+    const metadata = (node.metadata && typeof node.metadata === "object" ? node.metadata : {}) as Record<string, any>;
+    const image = { url: String(media.url || ""), storageKey: String(media.storageKey || ""),
+        mimeType: String(media.mimeType || "image/png"), bytes: Number(media.bytes || 0),
+        width: Number(media.width || 0), height: Number(media.height || 0) };
+    if (type === "character") {
+        const images = Array.isArray(metadata.characterImages) ? [...metadata.characterImages] : [];
+        const requested = Number(metadata.characterGenerationTargetIndex ?? metadata.characterPrimaryIndex ?? 0);
+        // 空槽位 = 「新增一套造型」：前端点「+」会先追加一个只有占位 id 的空槽并把生成目标指向它，
+        // 结果回来时若该槽还没有媒体，就原地填充而不是覆盖上一套造型。
+        const isEmptySlot = (slot: Record<string, any> | undefined) => !slot?.storageKey && !slot?.url;
+        const rawIndex = Number.isFinite(requested) ? Math.trunc(requested) : 0;
+        const atEnd = rawIndex >= images.length;
+        const index = atEnd ? images.length : Math.min(Math.max(rawIndex, 0), Math.max(images.length - 1, 0));
+        const prior = atEnd ? undefined : images[index];
+        const outfitName = String(metadata.characterPendingOutfitName || "").trim();
+        if (atEnd || isEmptySlot(prior)) {
+            images[index] = { ...(prior || {}), ...image,
+                name: prior?.name || outfitName || metadata.characterName || node.title || "",
+                ...(prior?.outfit ? { outfit: prior.outfit } : outfitName ? { outfit: outfitName } : {}) };
+        } else {
+            // 覆盖前把旧图推进该造型的 history，便于制作台按造型切回历史版本。
+            const history = Array.isArray(prior?.history) ? [...prior.history] : [];
+            if (prior && (prior.storageKey || prior.url) && prior.storageKey !== image.storageKey) {
+                history.push({
+                    storageKey: prior.storageKey, url: prior.url, mimeType: prior.mimeType,
+                    width: prior.width, height: prior.height, bytes: prior.bytes,
+                    outfit: prior.outfit, name: prior.name,
+                    replacedAt: new Date().toISOString(),
+                });
+            }
+            images[index] = { ...(prior || {}), ...image, name: prior?.name || metadata.characterName || node.title || "",
+                history };
+        }
+        return [{ type: "update_node", id: nodeId, metadata: { characterImages: images,
+            characterGenerationTargetIndex: index,
+            ...(metadata.characterPrimaryIndex === undefined ? { characterPrimaryIndex: index } : {}) },
+            ...(outfitName ? { metadataDelete: ["characterPendingOutfitName"] } : {}) } as CanvasOperation];
+    }
+    const field = type === "scene" ? "sceneImage" : "propImage";
+    const nameField = type === "scene" ? "sceneName" : "propName";
+    return [{ type: "update_node", id: nodeId, metadata: {
+        [field]: { ...image, name: metadata[nameField] || node.title || "" },
+        storageKey: image.storageKey, content: image.url,
+    } } as CanvasOperation];
+}
+
 /** 仅修改本次绑定的现有槽位；远端删除的槽位不能被迟到结果重建。 */
 export function imageSlotStatus(project: CanvasProject, nodeId: string, ids: string[] | undefined, status: string, errorDetails?: string) {
     if (!ids) return {};
@@ -85,23 +144,28 @@ export function completedImageSlots(metadata: Record<string, any>, ids: string[]
     const completedIds = new Set<string>();
     const keptImages: Array<Record<string, unknown>> = [];
     const oldImages: Array<Record<string, unknown>> = Array.isArray(metadata.images) ? metadata.images : [];
+    const hasImageIds = media.some((item) => item.imageId);
     for (const image of oldImages) {
         const index = ids.indexOf(String(image.id));
         if (index < 0) {
-            keptImages.push(image);
+            // Extra outputs have deterministic IDs; rebuild them on replay instead of duplicating.
+            const replayedExtra = generationTaskId && ids.some(id => String(image.id).startsWith(`${id}:output:${generationTaskId}:`));
+            if (!replayedExtra) keptImages.push(image);
             continue;
         }
-        const output = media.some((item) => item.imageId) ? media.find((item) => item.imageId === image.id) : media[index];
-        if (!output?.url) {
-            // 槽位失败直接清出，不在历史里留下占位卡片。
-            continue;
-        }
-        completedIds.add(String(image.id));
-        const generationOutputIndex = media.indexOf(output);
-        keptImages.push({ ...image, status: "success", errorDetails: undefined, content: output.url,
-            storageKey: output.storageKey, naturalWidth: output.width, naturalHeight: output.height,
-            bytes: output.bytes, mimeType: output.mimeType || "image/png", ...(generationTaskId ? { generationTaskId } : {}),
-            ...(generationTaskSequence !== undefined ? { generationTaskSequence } : {}), ...(generationOutputIndex >= 0 ? { generationOutputIndex } : {}) });
+        // One invocation / reserved slot can yield several output nodes or batch images.
+        // Only expand an existing slot: a remotely deleted slot must stay deleted.
+        const outputs = hasImageIds ? media.filter(item => item.imageId === image.id) : ids.length === 1 ? media : media.slice(index, index + 1);
+        outputs.forEach((output, outputIndex) => {
+            if (!output.url) return;
+            const id = outputIndex === 0 ? String(image.id) : `${image.id}:output:${generationTaskId || "result"}:${outputIndex}`;
+            completedIds.add(id);
+            const generationOutputIndex = media.indexOf(output);
+            keptImages.push({ ...image, id, status: "success", errorDetails: undefined, content: output.url,
+                storageKey: output.storageKey, naturalWidth: output.width, naturalHeight: output.height,
+                bytes: output.bytes, mimeType: output.mimeType || "image/png", ...(generationTaskId ? { generationTaskId } : {}),
+                ...(generationTaskSequence !== undefined ? { generationTaskSequence } : {}), ...(generationOutputIndex >= 0 ? { generationOutputIndex } : {}) });
+        });
     }
     // 批量结果保持折叠；单张自动展示。运行中选择了另一张主图时不抢回选择。
     const primaryId = metadata.primaryImageId || (keptImages.length === 1 ? keptImages[0].id : undefined);

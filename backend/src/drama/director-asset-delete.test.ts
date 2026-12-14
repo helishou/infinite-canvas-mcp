@@ -142,6 +142,64 @@ test("character and scene asset deletion preserves scene/character structure whi
     assert.equal(scene.source.scene_registry[0].id, "SCENE_1");
 });
 
+test("removeEntity clears the orphan character entity and Subject alongside the asset card", () => {
+    const director = makeDirector({
+        asset_plan: [{ id: "DRAGONFORM", kind: "character", created_by: "manual", entity_id: "DRAGONFORM", status: "planned", depends_on: [] }],
+        asset_cards: [{ id: "DRAGONFORM", asset_id: "DRAGONFORM", prompt: "unused form" }],
+        character_registry: [
+            { id: "MULI", name: "慕璃" },
+            { id: "DRAGONFORM", name: "慕璃·人首龙身" },
+        ],
+        subject_registry: [
+            { id: "SUB_MULI", kind: "character", entityRef: { kind: "character", id: "MULI" }, pictureBindings: [] },
+            { id: "SUB_DRAGON", kind: "character", entityRef: { kind: "character", id: "DRAGONFORM" },
+                pictureBindings: [{ id: "PB_DRAGON", assetId: "DRAGONFORM", sourceNode: { projectId: "P", nodeId: "N" } }] },
+        ],
+        shots: [],
+    });
+    deleteDirectorAsset(director, "DRAGONFORM", { removeEntity: true });
+    assert.deepEqual(director.source.character_registry.map((row: any) => row.id), ["MULI"]);
+    assert.deepEqual(director.source.subject_registry.map((row: any) => row.id), ["SUB_MULI"]);
+    assert.deepEqual(director.source.asset_plan, []);
+    assert.deepEqual(director.source.asset_cards, []);
+    assert.equal(director.sourceHash, directorHash(director.source));
+});
+
+test("removeEntity refuses when the entity is still referenced by a Shot, utterance, fact or scene", () => {
+    const base = {
+        asset_plan: [{ id: "DRAGONFORM", kind: "character", created_by: "manual", entity_id: "DRAGONFORM", status: "planned", depends_on: [] }],
+        asset_cards: [{ id: "DRAGONFORM", asset_id: "DRAGONFORM", prompt: "form" }],
+        character_registry: [{ id: "DRAGONFORM", name: "慕璃·人首龙身" }],
+        subject_registry: [{ id: "SUB_DRAGON", kind: "character", entityRef: { kind: "character", id: "DRAGONFORM" }, pictureBindings: [] }],
+    };
+    const referenced = [
+        { ...base, shots: [{ id: "S", subject_usages: [{ subjectId: "SUB_DRAGON" }] }] },
+        { ...base, shots: [{ id: "S", characters: ["DRAGONFORM"] }] },
+        { ...base, utterances: [{ id: "U", speakerSubjectId: "SUB_DRAGON", text: "x" }] },
+        { ...base, ledger: { facts: [{ id: "F", object_kind: "character", object_id: "DRAGONFORM" }] } },
+    ];
+    for (const source of referenced) {
+        const director = makeDirector(source);
+        assert.throws(() => deleteDirectorAsset(director, "DRAGONFORM", { removeEntity: true }), /ASSET_ENTITY_STILL_REFERENCED/);
+        assert.equal(director.source.asset_plan.length, 1, "被引用时整笔拒绝，不留下半删除状态");
+    }
+    const clean = makeDirector(base);
+    deleteDirectorAsset(clean, "DRAGONFORM", { removeEntity: true });
+    assert.equal(clean.source.character_registry.length, 0);
+});
+
+test("removeEntity is opt-in: default deletion keeps the character entity and Subject", () => {
+    const director = makeDirector({
+        asset_plan: [{ id: "ASSET_CHAR", kind: "character", created_by: "manual", entity_id: "CHAR_1", status: "planned", depends_on: [] }],
+        asset_cards: [{ id: "ASSET_CHAR", asset_id: "ASSET_CHAR", prompt: "character" }],
+        character_registry: [{ id: "CHAR_1", name: "A" }],
+        subject_registry: [{ id: "SUB_CHAR", kind: "character", entityRef: { kind: "character", id: "CHAR_1" }, pictureBindings: [] }],
+    });
+    deleteDirectorAsset(director, "ASSET_CHAR");
+    assert.equal(director.source.character_registry.length, 1);
+    assert.equal(director.source.subject_registry.length, 1);
+});
+
 test("character asset deletion clears the picture bindings that Shots and keyframes selected", () => {
     // A retained character Subject whose only binding pointed at the removed asset used to keep a
     // dangling id in `subject_usages.pictureBindingIds`, which made the whole production contract

@@ -13,6 +13,15 @@ import type { DirectorProduction } from "@basketikun/canvas-agent/drama/producti
 import { compilationScopeInput, currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 
 const externalBlock = { code: "PROMPT_EXTERNAL_CONTEXT", path: "director.source.shots.SH1.visual", targetId: "SEG1", shotId: "SH1", origin: "source" as const, matchedText: "preceding segment", blocksCompilation: true, message: "Prompt depends on external prose: preceding segment", severity: "error" as const };
+test("a separate compiler-origin no-output error is not hidden by a located source blocker", async t => {
+    const { root, service } = fixture(t);
+    let calls = 0;
+    const compiler = (input: DirectorProduction) => { calls++; return { director: input, exitCode: 2, diagnostics: [externalBlock, { code: "COMPILER_EXITED_WITHOUT_OUTPUT", path: "compile.output", origin: "compiler" as const, severity: "error" as const, blocksCompilation: true, message: "Independent compiler failure" }], audit: {}, sourceAdjustments: [], acceptance: {} }; };
+    const jobs = new ProductionCompilationService(service, root, compiler);
+    jobs.enqueue("episode", "episode", "mixed-one", 1); await done(jobs, "mixed-one");
+    jobs.enqueue("episode", "episode", "mixed-two", 1); await done(jobs, "mixed-two");
+    assert.equal(calls, 2);
+});
 async function done(compilations: ProductionCompilationService, operationId: string) {
     for (let attempt = 0; attempt < 300; attempt++) {
         await new Promise<void>(resolve => setTimeout(resolve, 1));
@@ -52,6 +61,8 @@ test("located hard blockers reuse across IDs and restart without recompiling or 
     assert.equal(page.items[0].code, externalBlock.code);
     const staleBase = restored.enqueue("episode", "episode", "stale", 0);
     assert.equal(staleBase.expectedRevision, service.get("episode").revision, "a stale global cursor compiles the current saved input");
+    assert.equal((await done(restored, "stale")).status, "blocked");
+    assert.equal(calls, 1, "a reused blocked input does not re-run the compiler");
     assert.throws(() => restored.enqueue("episode", "episode", "blocked-alias", 1, director), /IDEMPOTENCY_CONFLICT/);
     assert.throws(() => restored.getCompilation("another", "episode", "blocked-alias"), /不属于/);
     assert.equal(JSON.stringify(service.get("episode")), before);
@@ -71,7 +82,7 @@ test("a compile blocker without targetId is retained as a diagnostic, not promot
     const compilations = new ProductionCompilationService(service, path.join(root, "unscoped-diagnostic"), compiler);
     const started = compilations.enqueue("episode", "episode", "unscoped-diagnostic", 1);
     const job = await done(compilations, started.operationId);
-    assert.equal(job.status, "succeeded");
+    assert.equal(job.status, "succeeded", JSON.stringify(compilations.getCompilation("episode", "episode", started.operationId, "diagnostics", 0, 10)));
     assert.equal(job.verdict, "passed_with_warnings");
     assert.equal(job.blockingDiagnostic?.code, unscopedBlocker.code, "the diagnostic stays visible without making the job globally blocked");
     const diagnostics = compilations.getCompilation("episode", "episode", started.operationId, "diagnostics", 0, 10);
@@ -277,7 +288,7 @@ function fixture(t: test.TestContext) {
     return { root, db, service, compilations, director };
 }
 
-test("unchanged full compilation reuses artifacts and a scoped edit compiles only its invalid target", async t => {
+for (const scoped of [true, false]) test(`unchanged full compilation reuses artifacts and a ${scoped ? "scoped" : "full"} edit compiles only its invalid target`, async t => {
     const { root, service, director, db } = fixture(t);
     director.source.asset_plan = ["A", "B"].map(id => ({ id, kind: "prop", depends_on: [] }));
     director.source.asset_cards = ["A", "B"].map(id => ({ id, prompt: `authored ${id}` }));
@@ -300,12 +311,12 @@ test("unchanged full compilation reuses artifacts and a scoped edit compiles onl
         await jobs.apply("episode", "episode", job.preparedId!);
         return job;
     };
-    await run("initial", { targetIds: ["A", "B"] });
+    await run("initial", scoped ? { targetIds: ["A", "B"] } : undefined);
     await run("unchanged-full");
     assert.deepEqual(calls, [["A", "B"]], "an unscoped unchanged request must not invoke the compiler again");
     const current = service.get("episode"), originalA = structuredClone(current.draft.director!.artifacts.find(item => item.targetId === "A"));
     await service.edit("episode", { operationId: "change-B", expectedRevision: current.revision, ops: [{ type: "patch_director_source", entity: "asset_card", id: "B", patch: { prompt: "revised B" } }] });
-    await run("partial", { targetIds: ["A", "B"] });
+    await run("partial", scoped ? { targetIds: ["A", "B"] } : undefined);
     assert.deepEqual(calls, [["A", "B"], ["B"]]);
     const after = service.get("episode").draft.director!;
     assert.deepEqual(after.artifacts.find(item => item.targetId === "A"), originalA, "reuse retains the actual original receipt and bytes");
@@ -314,6 +325,49 @@ test("unchanged full compilation reuses artifacts and a scoped edit compiles onl
     const prepared = await jobs.prepare("episode", "episode", service.get("episode").revision);
     assert.equal(prepared.audit.status, "REUSED");
     assert.equal(calls.length, 2, "synchronous preparation uses the same reuse rules");
+});
+
+test("a camera edit in a full Clip compile preserves the other Clip and owner source", async t => {
+    const { root, service, director } = fixture(t);
+    director.source.asset_cards = [];
+    director.source.scene_registry = [{ id: "ROOM", name: "Room" }];
+    director.source.script_scenes = [{ id: "SCENE", scene_id: "ROOM", text: "Doorway", beat_ids: ["BEAT"] }];
+    director.source.shots = ["A", "B"].map(id => ({ id: `SHOT-${id}`, duration_frames: 96,
+        scene_id: "ROOM", story_beat_ids: ["BEAT"], timeline_id: "main", story_order: id === "A" ? 0 : 1, subject_usages: [],
+        camera: { framing: "MS", movement: "locked" }, visual: `Doorway ${id}` }));
+    director.source.segments = ["A", "B"].map(id => ({ id, shot_ids: [`SHOT-${id}`], mode: "T2VA" }));
+    director.sourceHash = directorHash(director.source);
+    service.edit("episode", { operationId: "seed-clips", expectedRevision: 1, ops: [{ type: "set_director_production", director }] });
+    const calls: string[][] = [];
+    const jobs = new ProductionCompilationService(service, root, input => {
+        const segments = input.source.segments as Array<{ id: string }>;
+        calls.push(segments.map(item => item.id));
+        return { director: { ...input, artifacts: segments.map(({ id }) => {
+            const prompt = JSON.stringify((input.source.shots as any[]).find(shot => shot.id === `SHOT-${id}`).camera);
+            return { id: `h3-${id}`, targetId: id, kind: "h3" as const, prompt, sha256: promptHash(prompt), sourceHash: input.sourceHash,
+                status: "ready" as const, references: [], receipt: { sourceHash: input.sourceHash, promptHash: promptHash(prompt), engineRuntimeId: input.engine.runtimeId, validator: "fixture" } };
+        }) }, exitCode: 0, diagnostics: [], audit: {}, sourceAdjustments: [], acceptance: {} };
+    });
+    const run = async (operationId: string) => {
+        jobs.enqueue("episode", "episode", operationId, service.get("episode").revision);
+        const job = await done(jobs, operationId);
+        assert.equal(job.status, "succeeded", JSON.stringify(job));
+        await jobs.apply("episode", "episode", job.preparedId!);
+    };
+    await run("clips-initial");
+    const before = service.get("episode");
+    service.edit("episode", { operationId: "camera-B", expectedRevision: before.revision,
+        ops: [{ type: "patch_director_source", entity: "shot", id: "SHOT-B", patch: { camera: { framing: "CU", movement: "locked" } } }] });
+    const originalA = service.get("episode").draft.director!.artifacts.find(item => item.targetId === "A");
+    await run("clips-camera-edit");
+    assert.deepEqual(calls, [["A", "B"], ["B"]]);
+    const after = service.get("episode").draft.director!;
+    assert.deepEqual(after.artifacts.find(item => item.targetId === "A"), originalA);
+    assert.equal((after.source.shots as any[]).length, 2);
+    assert.equal((after.source.segments as any[]).length, 2);
+    assert.ok(after.artifacts.every(item => currentCompilationArtifact(after, item)));
+    await run("clips-unchanged");
+    assert.equal(calls.length, 2);
 });
 
 test("prompt bytes and receipt hashes must match before a ready artifact is reused", async t => {
@@ -358,13 +412,14 @@ test("repeated media bindings read bytes once per verification and still reject 
     assert.throws(() => service.verifyCompilationBindings("episode", director), /reference bytes changed|内容已发生变化/);
     director.assets.B.sha256 = promptHash(bytes);
     director.assets.B.nodeId = "missing-node";
-    assert.doesNotThrow(() => service.verifyCompilationBindings("episode", director), "unreferenced cached asset metadata must not block a current compile after its source binding moves");
+    assert.throws(() => service.verifyCompilationBindings("episode", director), /不在制作画布/);
+    assert.doesNotThrow(() => service.verifyCompilationBindings("episode", director, { allowUnreferencedAssetNodes: true }), "unreferenced cached asset metadata must not block a current compile after its source binding moves");
     const prompt = "A current compiled prompt";
     const digest = promptHash(prompt);
     director.artifacts = [{ id: "h3-A", kind: "h3", targetId: "A", prompt, sha256: digest, sourceHash: director.sourceHash, status: "ready",
         references: [{ label: "<Picture 1>", nodeId: "missing-node", storageKey, sha256: promptHash(bytes), role: "environment" }],
         receipt: { sourceHash: director.sourceHash, promptHash: digest, engineRuntimeId: director.engine.runtimeId, validator: "fixture" } }];
-    assert.throws(() => service.verifyCompilationBindings("episode", director), /not bound|不在制作画布/,
+    assert.throws(() => service.verifyCompilationBindings("episode", director, { allowUnreferencedAssetNodes: true }), /not bound|不在制作画布/,
         "a current compiled reference must still belong to its recorded canvas node");
 });
 
@@ -652,4 +707,35 @@ test("a failed auto continuity check falls back to the warning-only gate instead
     assert.equal(job.continuityReceipt?.autoChecked, undefined);
     const diagnostics: any[] = compilations.getCompilation("episode", "episode", started.operationId, "diagnostics", 0, 50).items;
     assert.ok(diagnostics.some(item => item.code === "CONTINUITY_REPORT_REQUIRED" && item.severity === "warning"));
+});
+
+test("绑定诊断能发现共享资产副本、同主体重复绑定和片段重复参考", t => {
+    const { service } = fixture(t);
+    const sharedNode = { id: "entity-muli", type: "character", title: "慕璃", metadata: { sharedAssetReference: { assetId: "AST-CHAR-MULI", sourceNodeId: "library-muli" }, characterImages: [{ storageKey: "image:muli" }] } };
+    // 1) 共享资产被复制成本地图片节点
+    const copied = service.bindingIntegrityIssues({ source: { asset_plan: [], subject_registry: [] }, assets: {} } as any,
+        [sharedNode, { id: "image-copy", type: "image", title: "慕璃 · 副本", metadata: { storageKey: "image:muli" } }]);
+    assert.equal(copied.filter(item => item.code === "SHARED_ASSET_COPIED_LOCALLY").length, 1, JSON.stringify(copied));
+    // 2) 同一 Subject 两条绑定指向同一张图且用途重叠（服装变体不算）
+    const draft = { source: { asset_plan: [], subject_registry: [{ id: "SUBJ-MULI", kind: "character", pictureBindings: [
+        { id: "PB-A", storageKey: "image:muli", provides: ["identity"], selection: { mode: "latest_success" } },
+        { id: "PB-B", storageKey: "image:muli", provides: ["identity"], selection: { mode: "node_selection" } },
+        { id: "PB-COSTUME", storageKey: "image:muli", provides: ["identity"], selection: { mode: "selected_result", resultId: "r1" } },
+    ] }] }, assets: {} } as any;
+    const duplicated = service.bindingIntegrityIssues(draft, [sharedNode]).filter(item => item.code === "SUBJECT_PICTURE_DUPLICATED");
+    assert.equal(duplicated.length, 1, JSON.stringify(duplicated));
+    assert.deepEqual(duplicated[0].bindingIds, ["PB-A", "PB-B"]);
+    // 3) 同一段 Clip 里同一张图占两个 Picture 槽位
+    const segmentNode = { id: "h3-1", type: "minimax-h3", metadata: { segments: [
+        { id: "clip-same", referenceBindings: [{ id: "b1", subjectId: "S1", storageKey: "image:x" }, { id: "b2", subjectId: "S1", storageKey: "image:x" }] },
+        { id: "clip-cross", referenceBindings: [{ id: "b3", subjectId: "S1", storageKey: "image:y" }, { id: "b4", subjectId: "S2", storageKey: "image:y" }] },
+    ] } };
+    const reference = service.bindingIntegrityIssues({ source: { asset_plan: [], subject_registry: [] }, assets: {} } as any, [segmentNode]);
+    assert.ok(reference.some(item => item.code === "DUPLICATE_REFERENCE_MEDIA" && item.segmentId === "clip-same" && item.severity === "error"));
+    assert.ok(reference.some(item => item.code === "DUPLICATE_REFERENCE_MEDIA" && item.segmentId === "clip-cross" && item.severity === "warning"));
+    // 资产源头（本集生成共享资产的 config 节点）不算副本
+    assert.deepEqual(service.bindingIntegrityIssues({ source: { asset_plan: [], subject_registry: [] }, assets: {} } as any,
+        [sharedNode, { id: "config-gen", type: "config", title: "生成共享资产", metadata: { productionAssetId: "AST-CHAR-MULI", storageKey: "image:muli" } }]), []);
+    // 干净数据不报
+    assert.deepEqual(service.bindingIntegrityIssues({ source: { asset_plan: [], subject_registry: [] }, assets: {} } as any, [sharedNode]), []);
 });

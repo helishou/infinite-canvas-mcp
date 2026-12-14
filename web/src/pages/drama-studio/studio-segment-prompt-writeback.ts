@@ -1,0 +1,58 @@
+import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+
+/**
+ * 段提示词写回画布的 patch 构造与阶段错误（手动保存与 LLM 撰写共用同一条链）。
+ *
+ * 合法字段以 canvas-agent edit-validation 的 Clip 白名单为准：只有 prompt/promptCustom/promptSourceHash。
+ * 影策双轨的「模型稿」不落画布段字段——它没有合法落点，硬写 basePrompt 会被后端 400 整批拒绝
+ * （2026-12-11 第4集 1-4 段实测：模型已 succeeded，写回被 INVALID_CLIP_FIELD 拒，前端误报撰写失败）。
+ * 模型稿的唯一恢复手段是重新撰写（custom=false 时 prompt 即模型稿）；promptCustom=true 即手写改写标记。
+ */
+export function buildSegmentPromptPatch(promptText: string, custom: boolean, promptSourceHash?: string): Record<string, unknown> {
+    const patch: Record<string, unknown> = { prompt: promptText, promptCustom: custom };
+    const hash = String(promptSourceHash || "").trim();
+    if (hash) patch.promptSourceHash = hash;
+    return patch;
+}
+
+/** LLM 撰写成稿的六段完整性闸：缺段或含 *_placeholder 字面即抛错，禁止把残稿当成功写回（手动保存不限此闸）。 */
+export function assertCompleteH3SixSectionPrompt(promptText: string): string {
+    const result = validateH3SixSectionPrompt(promptText);
+    if (!result.ok) throw new Error(`${result.error}；已保留当前段落原提示词，请重新撰写`);
+    return promptText;
+}
+
+/** 写回失败的阶段标记：模型已成功、正文已拿到，仅画布 ops 被拒。错误文案点明阶段，正文可直接重试写回。 */
+export class SegmentPromptWritebackError extends Error {
+    readonly stage = "writeback" as const;
+    /** 已撰写成功的正文：写回失败时不丢弃，调用方可据此重试写回而不必重调模型。 */
+    readonly promptText: string;
+    constructor(cause: unknown, promptText = "") {
+        super(`提示词已撰写成功，但写回画布失败：${cause instanceof Error ? cause.message : String(cause || "")}（正文未丢失，可直接重试写回，无需重新调用模型）`);
+        this.name = "SegmentPromptWritebackError";
+        this.promptText = promptText;
+    }
+}
+
+export function isSegmentPromptWritebackError(error: unknown): error is SegmentPromptWritebackError {
+    return error instanceof SegmentPromptWritebackError
+        || Boolean(error && typeof error === "object" && (error as { stage?: unknown }).stage === "writeback" && (error as { name?: unknown }).name === "SegmentPromptWritebackError");
+}
+
+/** 失败阶段文案：写回失败与模型失败分开点名，段卡 detail 与 toast 共用。 */
+export function segmentPromptFailureLabel(error: unknown): string {
+    const text = error instanceof Error ? error.message : String(error || "");
+    if (!text) return "撰写失败";
+    return isSegmentPromptWritebackError(error) ? `写回失败：${text}` : text.startsWith("提示词已撰写成功") ? text : `撰写失败：${text}`;
+}
+
+/**
+ * 写回失败时正文的留存策略：能拿到正文就返回 {segmentId, promptText} 供「重试写回」，
+ * 拿不到（手动保存失败由编辑框保留原文）返回 null。重试写回不重新调用模型。
+ */
+export function segmentPromptWritebackRetry<T extends { segmentId: string; promptText: string }>(error: unknown, fallback?: T): T | null {
+    if (isSegmentPromptWritebackError(error) && error.promptText.trim()) {
+        return { ...fallback, segmentId: fallback?.segmentId || "", promptText: error.promptText } as T;
+    }
+    return null;
+}

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applyDirectorSourcePatch, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
 import { productionEntities } from "./production-entities.js";
-import { diagnosticBlocksAction, dramaProductionPlanSchema, productionCompileSchema, productionCompileSubmissionSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, productionCompileSchema, productionCompileSubmissionSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 import { toolInputSchemas } from "../canvas/schemas.js";
 
 test("all published operation examples use the actual edit contract", () => {
@@ -57,20 +57,50 @@ test("patch_director_source exposes only registered fields and validates fields 
     assert.equal(JSON.stringify(patchContract.jsonSchema).includes("additionalProperties"), true);
 });
 
-test("shot camera and performance patches preserve nested fields that were not submitted", () => {
+test("旧制作台字段族 performance/combat 明确拒绝，snapshot 里的旧数据保持不动", () => {
     const director = productionOperationContract("set_director_production").operations[0].example.director as DirectorProduction;
-    const priorHash = director.sourceHash;
     director.source.shots = [{ id: "SHOT1", camera: { framing: "MS", movement: "pan", attention_subject_ids: ["SUB1"], lens: "50mm" },
-        performance: { tracks: { shenyan: { start: 0, end: 24, cue: "停步", visibility: "visible" }, hongxiao: { start: 0, end: 24, cue: "倒地", visibility: "visible" } } } }];
-    applyDirectorSourcePatch(director, "shot", "SHOT1", {
-        camera: { movement: "push-in" },
-        performance: { tracks: { shenyan: { cue: "起跑" } } },
-    });
+        performance: { tracks: { shenyan: { start: 0, end: 24, cue: "停步", visibility: "visible" } } } }];
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SHOT1", { performance: { tracks: {} } }), /已下线/);
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SHOT1", { combat: {} }), /已下线/);
+    // 新字段仍可写入，且未提交的嵌套 camera 字段保持原值
+    applyDirectorSourcePatch(director, "shot", "SHOT1", { camera: { movement: "push-in" }, action: "他从雾里走出来。" });
     const shot = (director.source.shots as Array<Record<string, any>>)[0];
     assert.deepEqual(shot.camera, { framing: "MS", movement: "push-in", attention_subject_ids: ["SUB1"], lens: "50mm" });
-    assert.deepEqual(shot.performance.tracks.shenyan, { start: 0, end: 24, cue: "起跑", visibility: "visible" });
-    assert.deepEqual(shot.performance.tracks.hongxiao, { start: 0, end: 24, cue: "倒地", visibility: "visible" });
-    assert.notEqual(director.sourceHash, priorHash, "source hash is refreshed from the patched source");
+    assert.equal(shot.action, "他从雾里走出来。");
+    assert.deepEqual(shot.performance.tracks.shenyan, { start: 0, end: 24, cue: "停步", visibility: "visible" }, "旧数据不被清掉，只是不再由新流程写入");
+});
+
+test("ShotEditor 标注字段 action/imagePrompt/transition 可经 patch_director_source 写入 Shot 真值", () => {
+    for (const field of ["action", "imagePrompt", "transition"] as const) {
+        assert.equal((directorPatchFields.shot as readonly string[]).includes(field), true, `${field} 必须在 shot patch 白名单`);
+    }
+    const edit = (patch: Record<string, unknown>) => productionEditSchema.safeParse({
+        operationId: "shot-editor-fields", expectedRevision: 0,
+        ops: [{ type: "patch_director_source", entity: "shot", id: "SHOT1", patch }],
+    });
+    assert.equal(edit({ action: "甲推门进入", imagePrompt: "清晨门口的近景", transition: "fade" }).success, true);
+    assert.equal(edit({ inventedShotField: "x" }).success, false, "未登记字段仍被拒绝");
+
+    const director = productionOperationContract("set_director_production").operations[0].example.director as DirectorProduction;
+    director.source.shots = [{ id: "SHOT1", duration_frames: 96, visual: "甲站在门口", camera: { framing: "MS" } }];
+    const priorHash = director.sourceHash;
+    applyDirectorSourcePatch(director, "shot", "SHOT1", { action: "甲推门进入", imagePrompt: "清晨门口的近景", transition: "fade" });
+    const shot = (director.source.shots as Array<Record<string, any>>)[0];
+    assert.equal(shot.action, "甲推门进入");
+    assert.equal(shot.imagePrompt, "清晨门口的近景");
+    assert.equal(shot.transition, "fade");
+    assert.equal(shot.visual, "甲站在门口", "同批未提交的字段保留");
+    assert.notEqual(director.sourceHash, priorHash, "标注字段进入 sourceHash");
+    // 只改其中一个字段，其余保留（首帧反复编辑）
+    applyDirectorSourcePatch(director, "shot", "SHOT1", { action: "甲转身离开" });
+    assert.equal(shot.action, "甲转身离开");
+    assert.equal(shot.imagePrompt, "清晨门口的近景");
+    assert.equal(shot.transition, "fade");
+    // 空串可清空字段
+    applyDirectorSourcePatch(director, "shot", "SHOT1", { transition: "" });
+    assert.equal(shot.transition, "");
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SHOT1", { inventedShotField: "x" }), /不允许直接修改字段/);
 });
 
 test("asset canvas scope is a formal, validated source field that invalidates old compile receipts", () => {
@@ -139,7 +169,9 @@ test("environment and asset-card patches update compiler source without changing
     assert.deepEqual(director.source.script_scenes, [{ id: "SC1", text: "The boy stands in the yard" }]);
     assert.deepEqual(director.source.asset_plan, [{ asset_id: "YARD", version: "v1" }]);
     assert.notEqual(director.sourceHash, beforeHash);
-    assert.throws(() => applyDirectorSourcePatch(director, "environment", "missing", { description: "Missing" }), /不存在/);
+    assert.throws(() => applyDirectorSourcePatch(director, "environment", "missing", { description: "Missing" }, { allowCreate: false }), /已删除/);
+    applyDirectorSourcePatch(director, "environment", "new-environment", { description: "New environment" });
+    assert.ok((director.source.scene_registry as any[]).some(item => item.id === "new-environment"));
     applyDirectorSourcePatch(director, "asset_card", "YARD", { references: [] });
     assert.deepEqual((director.source.asset_cards as any[])[0].references, []);
 });
@@ -163,6 +195,26 @@ test("storyboard image mode is an explicit production and drama-plan setting", (
     assert.equal(productionSettingsSchema.safeParse({ mode: "manual", imageModel: "", h3Model: "", storyboardImageMode: "sometimes" }).success, false);
     assert.equal(dramaProductionPlanSchema.parse({ storyboardImageMode: "skip" }).storyboardImageMode, "skip");
     assert.equal(productionEditSchema.safeParse({ operationId: "storyboard-mode", expectedRevision: 0, ops: [{ type: "set_settings", patch: { storyboardImageMode: "generate" } }] }).success, true);
+    // 制作阶段游标：合法阶段写入放行，未知阶段被拒，缺省表示未初始化（老项目不受影响）。
+    assert.equal(productionEditSchema.safeParse({ operationId: "stage-set", expectedRevision: 0, ops: [{ type: "set_settings", patch: { productionStage: { current: "shots", done: ["script", "assets"], note: "复用已有场景图" } } }] }).success, true);
+    assert.equal(productionEditSchema.safeParse({ operationId: "stage-bad", expectedRevision: 0, ops: [{ type: "set_settings", patch: { productionStage: { current: "editing", done: [] } } }] }).success, false);
+    assert.equal(productionEditSchema.safeParse({ operationId: "stage-none", expectedRevision: 0, ops: [{ type: "set_settings", patch: { parallelScenes: true } }] }).success, true);
+});
+
+test("drama plan carries source split and media rhythm without breaking old plans", () => {
+    // 老规划没有这两个字段：解析后拿到默认值（全部章节、一章一集、逐项确认）。
+    const legacy = dramaProductionPlanSchema.parse({ sourceScript: "第一章 一" });
+    assert.deepEqual(legacy.sourceSplit, { excluded: [], perEpisode: 1, maxChars: 0 });
+    assert.equal(legacy.mediaProductionMode, "per_item");
+    // 用户选择：预留章、每 N 章一集、只跑文本。
+    const chosen = dramaProductionPlanSchema.parse({ sourceSplit: { excluded: [2, 5], perEpisode: 3, maxChars: 3000 }, mediaProductionMode: "prompt_only" });
+    assert.deepEqual(chosen.sourceSplit.excluded, [2, 5]);
+    assert.equal(chosen.sourceSplit.perEpisode, 3);
+    assert.equal(chosen.mediaProductionMode, "prompt_only");
+    // 边界：每集章数有上限 12，未知节奏被拒。
+    assert.equal(dramaProductionPlanSchema.safeParse({ sourceSplit: { perEpisode: 13 } }).success, false);
+    assert.equal(dramaProductionPlanSchema.safeParse({ sourceSplit: { excluded: [0] } }).success, false);
+    assert.equal(dramaProductionPlanSchema.safeParse({ mediaProductionMode: "auto" }).success, false);
 });
 
 test("new word policy accepts 2901 and 6500 words without truncation, while the historical policy retains its ceiling", () => {
@@ -291,15 +343,13 @@ test("shot features, combat, performance, segment motion, summary, audio and ani
     applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: true, colossal: false } });
     assert.deepEqual((director.source.shots as Array<Record<string, any>>)[0].features, { combat: true, colossal: false });
     const combat = { force_source: "foot plants", timing: { axis_lock: "north-south", spatial_direction: "left-to-right", speed_curve: "accelerate", camera_sync: "track impact", phases: [], direction_facts: {}, speed_profile: {}, slow_motion: { enabled: false } } };
-    applyDirectorSourcePatch(director, "shot", "SH1", { combat });
-    assert.deepEqual((director.source.shots as Array<Record<string, any>>)[0].combat, combat);
+    const legacyCombat = combat;
+    void legacyCombat;
     const performance = { beat_id: "B1", dominant_track: "gaze", tracks: { gaze: { start: 0, end: 12, cue: "shifts gaze", visibility: "close-up" } }, acting_design: { objective: "decide" } };
-    applyDirectorSourcePatch(director, "shot", "SH1", { performance });
-    assert.deepEqual((director.source.shots as Array<Record<string, any>>)[0].performance, performance);
-    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { performance: { tracks: { gaze: { start: 12, end: 0, cue: "bad", visibility: "close" } } } }), /帧无效/);
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { performance }), /已下线/);
     assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: "yes" } }), /true 或 false/);
     applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: false } });
-    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: false }, combat: {} }), /关闭/);
+    assert.throws(() => applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: false }, combat: {} }), /已下线|关闭/);
     applyDirectorSourcePatch(director, "shot", "SH1", { features: { combat: true } });
     applyDirectorSourcePatch(director, "segment", "SEG1", { motion_profile: { medium: "live_action", cut_style: "硬切" } });
     assert.equal((director.source.segments as Array<Record<string, any>>)[0].motion_profile.cut_style, "硬切");

@@ -1,4 +1,7 @@
+import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase, CanvasProject } from "../db.js";
+import { derivedStoryboardTracks, productionDraftForCanvas } from "../drama/storyboard-track.js";
+import { syncGeneratedProductionAssetImage } from "../drama/pipeline-asset-image.js";
 import { createHash } from 'node:crypto';
 import { h3PromptContent, h3ExpectedDialogues } from '@basketikun/canvas-agent/plugins/minimax-h3/runtime-params';
 import type { CanvasProjectFilter, CanvasProjectStore, H3NodeMaterial, H3ProductionRequirements } from "./types.js";
@@ -27,10 +30,12 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
             FROM canvas_productions WHERE project_id=?`).get(projectId, projectId) as { ownerId: string; revision: number; version: number; snapshot: string | null } | undefined;
         if (!row?.snapshot) return null;
         const snapshot = JSON.parse(row.snapshot);
+        const numbering = productionNumbering(snapshot.director?.source || {});
         const declaredGroups = Array.isArray(snapshot.clipGroups) ? snapshot.clipGroups : [];
         const groups = declaredGroups.length ? declaredGroups : draftGroups(snapshot, projectId);
         return { ownerId: row.ownerId, revision: row.revision, version: row.version, videoAspectRatio: snapshot.settings?.videoAspectRatio,
             clips: groups.filter((group: any) => group.nodeId && group.segmentId).map((group: any) => ({ nodeId: group.nodeId, segmentId: group.segmentId, targetId: String(group.id || ""),
+                numbering: numbering.clips.find(clip => clip.segmentId === group.id),
                 storyboardRequired: group.shotIds.length > 0 && group.shotIds.every((id: string) => {
                     const input = snapshot.director?.shotInputs?.[id];
                     return input?.keyframeAssetId && input.keyframePolicy !== "none";
@@ -47,11 +52,23 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
         get: (id) => db.getCanvasProject(id),
         getH3ProductionRequirements: (projectId) => requirementsFrom(projectId, "published_json"),
         getH3DraftRequirements: (projectId) => requirementsFrom(projectId, "draft_json"),
+        // 分镜格 = 制作稿 shot.keyframes 的派生视图：每次读取时现算，画布上的副本不作为权威。
+        getStoryboardTracks: (projectId) => {
+            const snapshot = productionDraftForCanvas(db, projectId);
+            if (!snapshot) return undefined;
+            const project = db.getCanvasProject(projectId);
+            const segments = ((project?.nodes || []) as any[]).flatMap(node => (Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Array<Record<string, any>>);
+            if (!segments.length) return undefined;
+            let data: Record<string, any>;
+            try { data = JSON.parse(String(snapshot.snapshot)) as Record<string, any>; } catch { return undefined; }
+            return derivedStoryboardTracks(data as any, segments);
+        },
         create: (project) => db.createCanvasProject(project),
         delete: (id) => db.deleteCanvasProject(id),
         applyOperations: (id, expectedRevision, operations, context) => db.applyCanvasProjectOperations(id, expectedRevision, operations, context),
         writeBackH3Task: (task, binding, output, completion) => db.writeBackH3Task(task, binding, output, completion),
         writeBackCanvasImageTask: (task, input, media) => db.writeBackCanvasImageTask(task, input, media),
+        syncProductionAssetImageWriteBack: (writeBack) => syncGeneratedProductionAssetImage(db, writeBack),
         markCanvasImageTaskFailed: (task, input, error) => db.markCanvasImageTaskFailed(task, input, error),
         writeBackCanvasVideoTask: (task, input, media) => db.writeBackCanvasVideoTask(task, input, media),
         markCanvasVideoTaskFailed: (task, input, error) => db.markCanvasVideoTaskFailed(task, input, error),

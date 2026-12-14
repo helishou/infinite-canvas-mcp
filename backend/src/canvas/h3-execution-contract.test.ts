@@ -4,9 +4,26 @@ import { BackendDatabase } from '../db.js';
 import { createStores } from '../stores/index.js';
 import { BackendEventBus } from '../events.js';
 import { CanvasH3Runner } from './h3-runner.js';
-import { resolveH3Runtime, estimateH3Dimensions, h3StoryboardIssues } from './h3-params.js';
-import { assertH3WorkflowContract, compareH3MediaSpecification } from './h3-execution-contract.js';
-import { resolveNanFengWorkflowParams } from '../comfyui/bridge.js';
+import { resolveH3Runtime, estimateH3Dimensions, h3StoryboardIssues } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import { assertH3WorkflowContract, compareH3MediaSpecification } from '@basketikun/media-engine/canvas/h3-execution-contract';
+import { resolveNanFengWorkflowParams } from '@basketikun/media-engine/comfyui/bridge';
+
+/** H3 只走「自选视频模型」：测试用假视频调度器代替真实的引擎渠道客户端。 */
+function fakeVideoDispatcher(stores: ReturnType<typeof createStores>, behavior: (request: any, bind: any) => any = () => undefined) {
+    return {
+        start(request: any, bind?: (task: any) => void) {
+            const id = String(request?.clientTaskId || `video-${Math.random().toString(16).slice(2, 8)}`);
+            const existing = stores.tasks.get(id);
+            const task = existing || stores.tasks.create(id, "canvas-video", { model: request?.model }, {});
+            bind?.(task);
+            void behavior(request, task);
+            return { taskId: task.id };
+        },
+        generationSettings() { return {}; },
+        resume() { /* 无需恢复 */ },
+        cancel() { /* 无需取消 */ },
+    };
+}
 
 function fixture(t: test.TestContext, manualClip: Record<string, unknown> = {}) {
     const db = new BackendDatabase(':memory:');
@@ -14,7 +31,7 @@ function fixture(t: test.TestContext, manualClip: Record<string, unknown> = {}) 
     const stores = createStores(db);
     stores.projects.create({ id: 'p', nodes: [{ id: 'n', type: 'minimax-h3', metadata: { sampler: 'res_multistep', segments: [{ id: 'a', mode: 't2v', prompt: '完整对白和动作', aspectRatio: '9:16', h3ParameterPolicy: 'defaults', ...manualClip }, { id: 'b', mode: 't2v', prompt: '下一段', aspectRatio: '9:16', h3ParameterPolicy: 'defaults' }] } }], connections: [] });
     stores.settings.set('plugin:minimax-h3:defaults:v1', { sampler: 'er_sde', megapixels: 0.6, loraSlots: [{ name: 'turbo', strength: 0.75, enabled: true }] });
-    return { db, stores, runner: new CanvasH3Runner(stores, new BackendEventBus(), {} as never, {} as never) };
+    return { db, stores, runner: new CanvasH3Runner(stores, new BackendEventBus(), fakeVideoDispatcher(stores) as never) };
 }
 
 test('defaults policy ignores stale generation overrides but preserves planned aspect, duration and boundaries', () => {
@@ -50,10 +67,15 @@ test('preview is read-only; draft revision and defaults changes invalidate its s
     assert.equal(stores.tasks.list().length, 0);
 });
 
-test('direct canvas preview permits a valid manual aspect differing from episode defaults', t => {
+test('a hidden aspect override is rejected instead of being written back over the Clip', t => {
     const { stores, runner } = fixture(t);
     stores.projects.getH3ProductionRequirements = () => ({ ownerId: 'ep', revision: 1, version: 1, videoAspectRatio: '9:16', clips: [] });
-    assert.equal(runner.preview({ projectId: 'p', nodeId: 'n', segmentId: 'a', params: { aspectRatio: '16:9' } }).ready, true);
+    const input = { projectId: 'p', nodeId: 'n', segmentId: 'a', params: { aspectRatio: '16:9' } };
+    const preview = runner.preview(input);
+    assert.equal(preview.ready, false);
+    assert.ok(preview.diagnostics.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH' && /aspectRatio/.test(issue.message)));
+    assert.throws(() => runner.start(input), /必须与 Clip 保存值一致/);
+    assert.equal(((stores.projects.get('p')!.nodes as any[])[0].metadata.segments[0]).aspectRatio, '9:16');
     assert.equal(stores.tasks.list().length, 0);
 });
 
@@ -93,32 +115,37 @@ test('manual storyboard edits still reject dangling current reference bindings',
     assert.equal(stores.tasks.list().length, 0);
 });
 
-test('director submission rejects hidden parameter overrides and accepts saved UI edits', t => {
-    const { stores, runner } = fixture(t, { directorEngine: 'acheng' });
-    const input = { projectId: 'p', nodeId: 'n', segmentId: 'a', skipCompleted: false };
-    for (const params of [{ megapixels: 0.8 }, { steps: 12 }, { sampler: 'euler' },
-        { loraSlots: [{ name: 'other', strength: 0.5, enabled: true }] }, { latentUpscaleEnabled: true }]) {
-        const preview = runner.preview({ ...input, params });
-        assert.equal(preview.ready, false);
-        assert.ok(preview.diagnostics.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH'));
-        assert.throws(() => runner.start({ ...input, params }), /必须与前端 Clip 设置一致/);
+test('every canvas submission rejects hidden parameter overrides and accepts saved UI edits', t => {
+    for (const manualClip of [{}, { directorEngine: 'acheng' }]) {
+        const { stores, runner } = fixture(t, manualClip);
+        const input = { projectId: 'p', nodeId: 'n', segmentId: 'a', skipCompleted: false };
+        // 自选模型执行链下，采样器/LoRA/潜空间放大这些 H3 原生参数不再参与执行，
+        // 真正还会改变画面的参数（时长/模式/自选模型）仍要与 Clip 保存值一致。
+        for (const params of [{ duration: 3 }, { mode: 'i2v' }, { selectedVideoModel: 'engine-local::别的模型' }]) {
+            const preview = runner.preview({ ...input, params });
+            assert.equal(preview.ready, false, JSON.stringify(params));
+            assert.ok(preview.diagnostics.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH'), JSON.stringify(params));
+            assert.throws(() => runner.start({ ...input, params }), /必须与 Clip 保存值一致/);
+        }
+        assert.equal(stores.tasks.list().length, 0);
+        assert.throws(() => runner.start({ projectId: 'p', nodeId: 'n', runFromCurrent: true, skipCompleted: false, params: { duration: 3 } }), /必须与 Clip 保存值一致/);
+        assert.throws(() => runner.startFrozen({ projectId: 'p', nodeId: 'n', runFromCurrent: true, skipCompleted: false, params: { duration: 3 } }, 'frozen-hidden-override', stores.projects.get('p')!, stores.settings.get('plugin:minimax-h3:defaults:v1') as Record<string, unknown>), /必须与 Clip 保存值一致/);
+        // The rejected submissions must not have written the override back onto the Clip.
+        assert.equal(((stores.projects.get('p')!.nodes as any[])[0].metadata.segments[0]).megapixels, undefined);
+        stores.projects.applyOperations('p', undefined, [{ type: 'update_h3_segment', nodeId: 'n', segmentId: 'a', patch: { megapixels: 0.8, videoSteps: 12, sampler: 'euler' } }]);
+        const saved = runner.preview(input);
+        assert.equal(saved.ready, true);
+        assert.equal(saved.clips[0].effectiveRuntime.megapixels, 0.8);
+        assert.equal(saved.clips[0].effectiveRuntime.steps, 12);
+        assert.equal(saved.clips[0].effectiveRuntime.sampler, 'euler');
+        assert.equal(runner.preview({ ...input, params: { megapixels: 0.8, steps: 12, sampler: 'euler' } }).ready, true);
+        t.mock.method(runner as any, 'execute', async () => {});
+        const task = runner.start(input, 'saved-ui-run');
+        const frozen = (task.input.runPlan as any).project.nodes[0].metadata.segments[0];
+        assert.equal(frozen.megapixels, 0.8);
+        assert.equal(frozen.videoSteps, 12);
+        assert.equal(frozen.sampler, 'euler');
     }
-    assert.equal(stores.tasks.list().length, 0);
-    assert.throws(() => runner.start({ projectId: 'p', nodeId: 'n', runFromCurrent: true, skipCompleted: false, params: { megapixels: 0.8 } }), /必须与前端 Clip 设置一致/);
-    assert.throws(() => runner.startFrozen({ projectId: 'p', nodeId: 'n', runFromCurrent: true, skipCompleted: false, params: { megapixels: 0.8 } }, 'frozen-hidden-override', stores.projects.get('p')!, stores.settings.get('plugin:minimax-h3:defaults:v1') as Record<string, unknown>), /必须与前端 Clip 设置一致/);
-    stores.projects.applyOperations('p', undefined, [{ type: 'update_h3_segment', nodeId: 'n', segmentId: 'a', patch: { megapixels: 0.8, videoSteps: 12, sampler: 'euler' } }]);
-    const saved = runner.preview(input);
-    assert.equal(saved.ready, true);
-    assert.equal(saved.clips[0].effectiveRuntime.megapixels, 0.8);
-    assert.equal(saved.clips[0].effectiveRuntime.steps, 12);
-    assert.equal(saved.clips[0].effectiveRuntime.sampler, 'euler');
-    assert.equal(runner.preview({ ...input, params: { megapixels: 0.8, steps: 12, sampler: 'euler' } }).ready, true);
-    t.mock.method(runner as any, 'execute', async () => {});
-    const task = runner.start(input, 'saved-ui-director');
-    const frozen = (task.input.runPlan as any).project.nodes[0].metadata.segments[0];
-    assert.equal(frozen.megapixels, 0.8);
-    assert.equal(frozen.videoSteps, 12);
-    assert.equal(frozen.sampler, 'euler');
 });
 
 test('distinct shot IDs may reuse one frame; dangling, reordered and shortened tracks fail', () => {
@@ -148,8 +175,21 @@ test('first-pass and second-pass measured dimensions are checked separately; lan
     assert.equal(compareH3MediaSpecification({ width: 864, height: 480 }, params).status, 'mismatch');
 });
 
+test('one grid step of deviation is a specification mismatch, not a rounding tolerance', () => {
+    // 9:16 的 0.98MP 与 1MP 只差一个 32px 网格步长（768×1344 / 768×1376），
+    // 少算一档高曾是「> grid」容差吞掉的真实分歧。
+    const params = { aspectRatio: '9:16', megapixels: 0.98, latentUpscaleAlign: 2 };
+    assert.equal(compareH3MediaSpecification({ width: 768, height: 1344 }, params).status, 'passed');
+    assert.equal(compareH3MediaSpecification({ width: 768, height: 1376 }, params).status, 'mismatch');
+    assert.equal(compareH3MediaSpecification({ width: 768, height: 1360 }, params).status, 'mismatch');
+    assert.equal(compareH3MediaSpecification({ width: 768, height: 1376 }, { ...params, megapixels: 1 }).status, 'passed');
+    // 像素域后处理合法改变尺寸时不判定尺寸不符。
+    assert.equal(compareH3MediaSpecification({ width: 1152, height: 2016 }, { ...params, rtxEnabled: true }).status, 'passed');
+    assert.equal(compareH3MediaSpecification({ width: 1152, height: 2016 }, { ...params, dlssUpscaleMode: '视频超分' }).status, 'passed');
+});
+
 test('展开流合同沿释放屏障核对名字，并且仍然能抓到真实偏差', async () => {
-    const { buildExpandedNanFengV10Workflow } = await import('../comfyui/bridge.js');
+    const { buildExpandedNanFengV10Workflow } = await import('@basketikun/media-engine/comfyui/bridge');
     const expected = {
         modelName: 'H3/model.safetensors', textEncoder: 'te.safetensors', videoVae: 'H3/video.safetensors', audioVae: 'audio.safetensors',
         aspectRatio: '16:9', megapixels: 0.4, sampler: 'er_sde', scheduler: 'simple', latentUpscaleEnabled: false,
@@ -217,17 +257,17 @@ test('a frozen batch keeps its default snapshot after a settings update; a speci
     const submitted: Record<string, unknown>[] = [];
     let release!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
-    const comfy = { async run(_preset: string, input: any, params: any, _url: any, id: string, created: any) {
-        const child = stores.tasks.create(id, 'comfyui:minimax-h3', input, params);
-        submitted.push(params); created(child);
+    const dispatcher = fakeVideoDispatcher(stores, async (request: any, child: any) => {
+        submitted.push((request?.params ?? {}) as Record<string, unknown>);
         await gate;
-        return stores.tasks.update(id, { status: 'failed', error: 'wrong orientation', result: { media: [{ url: '/media/wrong', storageKey: 'wrong', mimeType: 'video/mp4' }], specification: { status: 'mismatch' } } });
-    } };
-    const runner = new CanvasH3Runner(stores, new BackendEventBus(), comfy as never, { ready: () => false, queue: { select: () => 'local', unreserve() {} } } as never);
+        stores.tasks.update(child.id, { status: 'failed', error: 'wrong orientation', result: { media: [{ url: '/media/wrong', storageKey: 'wrong', mimeType: 'video/mp4' }], specification: { status: 'mismatch' } } });
+    });
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), dispatcher as never);
     const parent = runner.start({ projectId: 'p', nodeId: 'n', runFromCurrent: true, skipCompleted: false });
     for (let i = 0; i < 50 && submitted.length === 0; i++) await new Promise(resolve => setTimeout(resolve, 5));
     stores.settings.set('plugin:minimax-h3:defaults:v1', { sampler: 'euler' });
-    assert.equal(submitted[0].sampler, 'er_sde');
+    // 原生采样器不再进入执行请求；冻结快照仍要保留当时的默认值
+    assert.equal(((stores.tasks.get(parent.id)!.input.runPlan as any).defaults.sampler), 'er_sde');
     assert.equal((stores.tasks.get(parent.id)!.input.runPlan as any).defaults.sampler, 'er_sde');
     release();
     for (let i = 0; i < 50 && stores.tasks.get(parent.id)!.status !== 'failed'; i++) await new Promise(resolve => setTimeout(resolve, 5));
@@ -241,20 +281,8 @@ test('a frozen batch keeps its default snapshot after a settings update; a speci
     assert.equal(projectSegments[1].status, 'error');
 });
 
-test("outgoing motion flags form a complete latent chain including the closing Clip without creating tasks", t => {
-    const { stores, runner } = fixture(t);
-    stores.projects.applyOperations("p", undefined, [
-        { type: "update_h3_segment", nodeId: "n", segmentId: "a", patch: { motionContextEnabled: true } },
-        { type: "update_h3_segment", nodeId: "n", segmentId: "b", patch: { motionContextEnabled: true } },
-        { type: "add_h3_segment", nodeId: "n", segment: { id: "c", prompt: "The bell stops.", motionContextEnabled: false } },
-    ]);
-    const input = { projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: false };
-    const before = JSON.stringify(stores.projects.get("p"));
-    const plans = (runner as any).plansFor(input);
-    assert.deepEqual(plans.map((plan: any) => plan.continuation?.index), [1, 2, 3]);
-    assert.equal(new Set(plans.map((plan: any) => plan.continuation?.group)).size, 1);
-    assert.equal(stores.tasks.list().length, 0); assert.equal(JSON.stringify(stores.projects.get("p")), before);
-});
+// 原生 H3 的潜空间续写链已移除（H3 只走自选视频模型，Clip 之间不再继承潜变量），
+// 相关断言随能力一起删除。
 
 test("自选视频模型忽略保存的 H3 续写与二采开关，也不进入潜空间连续组", t => {
     const { stores, runner } = fixture(t);
@@ -278,7 +306,7 @@ test("自选视频模型忽略保存的 H3 续写与二采开关，也不进入�
 });
 
 test('确认阶段的展开流合同：快照承载的字段不再误报，sigma 真偏差依旧拦得住', async () => {
-    const { buildExpandedNanFengV10Workflow, splitH3Confirmation } = await import('../comfyui/bridge.js');
+    const { buildExpandedNanFengV10Workflow, splitH3Confirmation } = await import('@basketikun/media-engine/comfyui/bridge');
     const sigma = '0.9, 0.85, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1, 0';
     const expected = {
         modelName: 'H3/model.safetensors', textEncoder: 'te.safetensors', videoVae: 'H3/video.safetensors', audioVae: 'audio.safetensors',
@@ -292,8 +320,8 @@ test('确认阶段的展开流合同：快照承载的字段不再误报，sigma
         { mode: 'ref2va', seed: 1, ...expected, latentUpscaleAlign: 2 },
         async (file: string) => file, 'http://comfy.test', new AbortController().signal,
     );
-    const first = splitH3Confirmation(await build(), 'first', checkpoint, false);
-    const second = splitH3Confirmation(await build(), 'second', checkpoint, false);
+    const first = splitH3Confirmation(await build(), 'first', checkpoint);
+    const second = splitH3Confirmation(await build(), 'second', checkpoint);
     // 一采：编码器与帧尺寸节点都还在，sigma 边界钉在 SplitSigmas.step = h3FirstSteps。
     assert.doesNotThrow(() => assertH3WorkflowContract(first, { ...expected, latentConfirmationPhase: 'first' }));
     // 二采：条件张量/编码器/帧尺寸来自快照，图里没有它们属正常，不能判成偏离。
@@ -304,4 +332,34 @@ test('确认阶段的展开流合同：快照承载的字段不再误报，sigma
     assert.throws(() => assertH3WorkflowContract(second, { ...expected, latentConfirmationPhase: 'second', modelName: 'H3/other.safetensors' }), /modelName/);
     assert.throws(() => assertH3WorkflowContract(second, { ...expected, latentConfirmationPhase: 'second', latentUpscaleModel: 'other.safetensors' }), /latentUpscale/);
     assert.throws(() => assertH3WorkflowContract(second, { ...expected, latentConfirmationPhase: 'second', sampler: 'euler' }), /sampler/);
+});
+
+test('媒体核验拿不到 ffprobe 时记为 unverified，不能把已产出的成片判成失败', async () => {
+    const { inspectH3Result } = await import('@basketikun/media-engine/canvas/h3-execution-contract');
+    // 文件不存在 / 探测工具缺失，都属于「无法核验」而不是「规格不符」。
+    const media = { meta: () => ({ filePath: '/nonexistent/does-not-exist.mp4' }) } as never;
+    const result = await inspectH3Result({ media: [{ storageKey: 'video:x', mimeType: 'video/mp4' }] }, { h3ExecutionContract: {} }, media);
+    const specification = (result as { specification?: { status?: string; issues?: string[] } }).specification;
+    assert.equal(specification?.status, 'unverified');
+    assert.ok(specification?.issues?.length, '必须保留原因，便于排查是工具缺失还是文件不可读');
+    // 产物本身不能被丢掉：这是「已生成但未核验」，下游仍要能拿到视频。
+    assert.deepEqual((result as { media?: unknown[] }).media, [{ storageKey: 'video:x', mimeType: 'video/mp4' }]);
+});
+
+test('预检与提交必须用同一份选择：forceRegenerate 的 planHash 现在可以直接提交', t => {
+    const { stores, runner } = fixture(t);
+    const input = { projectId: 'p', nodeId: 'n', segmentId: 'a' };
+    const plain = runner.preview(input);
+    const forced = runner.preview({ ...input, forceRegenerate: true });
+    // 计划身份要区分「强制重跑」和「可复用缓存」，否则强制请求会被静默降级成缓存复用。
+    assert.notEqual(forced.planHash, plain.planHash);
+    // 目标集仍参与哈希：换一个 Clip 预检必须换一个身份。
+    assert.notEqual(runner.preview({ ...input, segmentId: 'b' }).planHash, plain.planHash);
+    // 选择不一致仍然必须被拦下——这才是预检真正要保护的语义。
+    assert.throws(() => runner.start({ ...input, expectedPlanHash: forced.planHash }), /预检已过期/);
+    t.mock.method(runner as any, 'execute', async () => {});
+    // h3_run_clip 现在会把 runFromCurrent / skipCompleted / forceRegenerate 一起转发；
+    // 旧版工具没有这些入参，forceRegenerate 的预检哈希永远提交不上（STALE_H3_PREVIEW）。
+    const task = runner.start({ ...input, forceRegenerate: true, expectedPlanHash: forced.planHash }, 'force-preview-run');
+    assert.equal(stores.tasks.get(task.id)!.status, 'queued');
 });

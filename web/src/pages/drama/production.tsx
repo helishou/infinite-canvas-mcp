@@ -4,21 +4,28 @@ import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h
 import { useQuery } from "@tanstack/react-query";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, App, Button, Input, Select, Tag } from "antd";
-import { ArrowLeft, ExternalLink } from "lucide-react";
+import { ArrowLeft } from "lucide-react";
+import { WorkspaceViewSwitcher } from "@/components/production/workspace-view-switcher";
 import localforage from "localforage";
 import { nanoid } from "nanoid";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams, useSearchParams, createSearchParams } from "react-router-dom";
+import { useShallow } from "zustand/react/shallow";
 import { diagnosticBlocksAction, isSubjectPromptAssembly, productionSceneEntries, type ProductionBlockingAction, type ProductionDiagnostic, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { backendConnection } from "@/lib/backend-connection";
 import { ensureCanvasDraftLease, getCanvasDraftSessionId } from "@/lib/canvas/canvas-draft-session";
 import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
+import { DirectorPackBar } from "@/pages/drama/director-pack-bar";
+import { productionSubtitleTracks } from "@/lib/production-subtitles";
+import { buildCalibrationBindings, calibrateSubtitleTracks, clearSubtitleCalibration, readSubtitleCalibration, writeSubtitleCalibration, type SubtitleCalibration } from "@/lib/subtitle-calibration";
+import { runSubtitleTranscribe } from "@/services/api/subtitle-transcribe";
 import { useAgentStore } from "@/stores/use-agent-store";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { useWorkbenchCanvas, useCanvasHost } from "@/lib/canvas/canvas-host";
 import { WorkbenchCanvas } from "./workbench-canvas";
+import { ProductionProgressBar } from "./production-progress-bar";
 import { productionCanvasNodes, type ProductionCanvasSnapshot } from "./production-canvas-nodes";
 import { readShotFormDraft, shotFormChanges, shotDraftSourceChanged } from "./subject-shot-draft";
 import { startSingleFlightPoller } from "@/lib/single-flight-poll";
@@ -43,7 +50,7 @@ import {
 } from "@/services/backend-api";
 import { DirectorPanel, type DirectorWorkspace } from "./director-panel";
 import { type CanvasAssetEditPayload } from "./canvas-asset-edit-modal";
-import { DramaManagePanel } from "./manage-panel";
+import { SeriesWorkspaceBody } from "./series-workspace-body";
 import "./production.css";
 import { registerProductionPromptEditor, registerProductionStoryboardEditor, registerProductionBoundaryEditor, registerProductionClipMembershipEditor, sourceSegmentForCanvasClip, buildDirectorClipStoryboardOperation } from "@/lib/canvas/production-editing";
 import { dramaWorkbenchEpisode, dramaWorkbenchPath } from "./workbench-entry";
@@ -52,6 +59,7 @@ import { productionNavigationGroups, productionTargetTitle, productionWorkspaceQ
 import { ProductionWorkspaceBreadcrumb, ProductionWorkspaceNavigation } from "./production-workspace-navigation";
 import { continuityDiagnosticLocations, frameTimecode } from "./continuity-diagnostic-context";
 import { createManualDirectorAsset } from "./manual-director-assets";
+import { assetCanvasScope } from "./asset-scope";
 
 type PendingCommand = { operationId: string; expectedRevision: number; status: "unknown" | "rejected"; error?: string; errorSummary?: string; httpStatus?: number; errorCode?: string; workspace?: DirectorWorkspace } & (
   { kind: "scene"; command: ProductionSceneAction } | { kind: "edit"; ops: ProductionOperation[] } | { kind: "publish"; stage: "director" } | { kind: "restore"; version: number }
@@ -169,7 +177,7 @@ export default function ProductionRoute({ dramaId }: { dramaId?: string } = {}) 
 }
 
 
-type ProductionEditorProps = { owner?: ProductionCanvasContext["owner"]; embedded?: boolean; dialog?: boolean; series?: { id: string; episodes: DramaEpisode[] }; episodesUnavailable?: boolean; onSeriesEpisodesChanged?: () => void; notice?: ReactNode };
+type ProductionEditorProps = { owner?: ProductionCanvasContext["owner"]; embedded?: boolean; dialog?: boolean; hideWorkspaceNavigation?: boolean; series?: { id: string; episodes: DramaEpisode[] }; episodesUnavailable?: boolean; onSeriesEpisodesChanged?: () => void; notice?: ReactNode };
 export function ProductionEditor(props: ProductionEditorProps) {
   const params = useParams();
   if (props.embedded) return <ProductionEditorContent {...props} />;
@@ -192,11 +200,12 @@ function useOpenCanvasFromQuery(canvasHost: ReturnType<typeof useWorkbenchCanvas
   return projectId;
 }
 
-function ProductionEditorContent({ owner, embedded = false, dialog = false, series, episodesUnavailable = false, onSeriesEpisodesChanged, notice }: ProductionEditorProps) {
+function ProductionEditorContent({ owner, embedded = false, dialog = false, hideWorkspaceNavigation = false, series, episodesUnavailable = false, onSeriesEpisodesChanged, notice }: ProductionEditorProps) {
   const canvasHost = useWorkbenchCanvas();
   const surfaceHost = useCanvasHost();
   const params = useParams();
   const folders = useCanvasStore(state => state.folders);
+  const workspaceCanvasContext = useProductionWorkspaceStore(state => state.context);
   const episodeId = owner?.kind === "episode" ? owner.id : owner ? "" : params.episodeId || "";
   const projectId = owner?.kind === "canvas" ? owner.id : owner ? "" : params.projectId || "";
   const contextProjectId = projectId;
@@ -226,7 +235,11 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   const [productionContext, setProductionContext] = useState<ProductionCanvasContext | null>(null);
   const [episode, setEpisode] = useState<DramaEpisode | null>(null);
   const [canvasRead, setCanvasRead] = useState<ProductionCanvasSnapshot>();
-  const liveCanvas = useCanvasStore(state => state.projects.find(project => project.id === canvasId));
+  // 视口保存会替换 project 对象但保留 nodes/summary 引用；只订阅画布快照字段，避免每次拖拽或缩放都重渲染整个制作页。
+  const liveCanvas = useCanvasStore(useShallow(state => {
+    const project = state.projects.find(project => project.id === canvasId);
+    return project ? { id: project.id, revision: project.revision, summary: project.summary, nodes: project.nodes } : undefined;
+  }));
   const canvasNodes = productionCanvasNodes(canvasId, liveCanvas, canvasRead);
   // 风格锚点等选择器需要同一剧目的共享资产画布节点；分集页本身只持有分集画布。
   const [sharedCanvasNodes, setSharedCanvasNodes] = useState<ProductionCanvasSnapshot>();
@@ -294,6 +307,10 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   }), [sourceDrafts, production?.draft.director]);
   const [busy, setBusy] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const [calibration, setCalibration] = useState<SubtitleCalibration | null>(null);
+  const [calibrating, setCalibrating] = useState(false);
+  const [calibrationProgress, setCalibrationProgress] = useState(0);
+  const calibrationAbortRef = useRef<AbortController | null>(null);
   const [loadError, setLoadError] = useState("");
   const backendReadFailed = useRef(false);
   const [agentError, setAgentError] = useState("");
@@ -316,8 +333,9 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   const [compileNotice, setCompileNotice] = useState("");
   const [compileDiagnostics, setCompileDiagnostics] = useState<ProductionCompilationDiagnostic[]>([]);
   const [compileTargets, setCompileTargets] = useState<{ sourceHash: string; engineRuntimeId?: string; compilerHash?: string; items: Array<{ targetId: string; status: string }>; notReadyTargetIds?: string[] }>();
-  const [autoTranslateCompilation, setAutoTranslateCompilation] = useState<{ id: string; targetIds: string[] } | null>(null);
   const startingRunRef = useRef(false);
+  const preparingClipRef = useRef(false);
+  const [preparingClip, setPreparingClip] = useState(false);
   const handledAgentResultRef = useRef("");
   const setAgentState = useAgentStore(state => state.setAgentState);
   const agentTaskResult = useAgentStore(state => state.scopedTaskResult);
@@ -328,7 +346,11 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   const editorRootRef = useRef<HTMLElement>(null);
   const routeWorkspace = searchParams.get("workspace") as DirectorWorkspace | null;
   const seriesView = seriesWorkspaceView(searchParams.get("seriesView"));
-  const seriesTab = searchParams.get("seriesTab") === "settings" ? "settings" : undefined;
+  // 旧链接 ?seriesView=adapt：小说改编已并入原剧本页签，落到那里。
+  const rawSeriesTab = searchParams.get("seriesTab");
+  const seriesTab: "settings" | "source" | undefined = searchParams.get("seriesView") === "adapt" && !rawSeriesTab
+    ? "source"
+    : rawSeriesTab === "settings" || rawSeriesTab === "source" ? rawSeriesTab : undefined;
   const routeTarget = searchParams.get("target") || "";
   const routeNodeId = searchParams.get("nodeId") || "";
   const routeSegmentId = searchParams.get("segmentId") || "";
@@ -362,7 +384,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
     setCanvasId(resolvedCanvasId);
     setCanvasRead(context.canvas && Array.isArray(context.canvas.nodes) ? { id: resolvedCanvasId, revision: Number(context.canvas.revision || 0), nodes: context.canvas.nodes as ProductionCanvasSnapshot["nodes"] } : undefined);
     setSharedCanvasNodes(undefined);
-    setProduction(prod.production);
+    // 同版本重读保持对象身份：下游按导演快照身份缓存编译新鲜度，重复 load 不应让整批 Clip 重新投影哈希。
+    setProduction(previous => !previous || previous.episodeId !== prod.production.episodeId || prod.production.revision > previous.revision ? prod.production : previous);
     setReadiness(null);
     setVersions([]);
     setBatches([]);
@@ -458,8 +481,10 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   }, [seriesOnly, workspace, productionContext, canvasId, productionOwner.kind, productionOwner.id, continuityOwnerKey]);
 
   useEffect(() => {
-    if (embedded && production) useProductionWorkspaceStore.getState().setSnapshot(productionOwner.id, production, readiness);
-  }, [embedded, productionOwner.id, production, readiness]);
+    const canvasOwner = workspaceCanvasContext?.owner;
+    const ownerMatchesCanvas = Boolean(canvasOwner && canvasOwner.kind === productionOwner.kind && canvasOwner.id === productionOwner.id);
+    if ((embedded || ownerMatchesCanvas) && production) useProductionWorkspaceStore.getState().setSnapshot(productionOwner.id, production, readiness);
+  }, [embedded, productionOwner.id, productionOwner.kind, production, readiness, workspaceCanvasContext?.owner?.kind, workspaceCanvasContext?.owner?.id]);
   useEffect(() => {
     if (!production) return;
     const remote = String(production.draft.director?.source.brief || "");
@@ -473,6 +498,11 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   useEffect(() => {
     if (embedded && owner) useProductionWorkspaceStore.getState().setRecoveryPending(productionOwner.id, Boolean(pendingCommand || pendingRunStart || remoteRevision !== null));
   }, [embedded, owner, productionOwner.id, pendingCommand, pendingRunStart, remoteRevision]);
+  // A calibration is only valid for the exact sourceHash it was produced from; recompiling drops it.
+  useEffect(() => {
+    const hash = String(production?.draft.director?.sourceHash || "");
+    setCalibration(hash && canvasId ? readSubtitleCalibration(canvasId, hash) : null);
+  }, [canvasId, production?.draft.director?.sourceHash]);
 
   useEffect(() => {
     if (seriesOnly) return;
@@ -651,11 +681,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
           setCompileError(pendingCommandMessage(pendingCommandRef.current));
           return;
         }
-        if (dirtySourceDraftKeys.length || briefDraft !== String(production.draft.director.source.brief || "")) {
-          // 编译使用 Backend 已保存源稿；未保存的前端编辑在编译时直接丢弃（无本机草稿兜底）。
-          setBriefDraft(String(production.draft.director.source.brief || ""));
-          setSourceDrafts({});
-        }
+        // Compilation consumes the saved Backend source. Keep local edits intact,
+        // including drafts for other Clips while updating the selected Clip.
         // Compile the canvas state the user just saved through this page, not a stale
         // Backend projection. Recovery keeps the original frozen operation unchanged.
         if (canvasId) await flushCanvasProjectBeforeGeneration(canvasId);
@@ -708,11 +735,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
         ? await fetchProductionCompilation(target, pending.operationId, "targets", { pageSize: 100 }) : undefined;
       const compilationTargets = (targetResponse?.compilation.items || []) as Array<ProductionCompilationDiagnostic & { status?: string }>;
       const targetItems = compilationTargets.filter((item): item is ProductionCompilationDiagnostic & { targetId: string; status: string } => Boolean(item.targetId && item.status));
-      const queueCompiledPromptTranslation = () => {
-        const clipIds = new Set(productionSegments(compileSource).map(segment => String(segment.id || "")));
-        const targetIds = targetItems.filter(item => item.status === "ready" && clipIds.has(String(item.targetId))).map(item => String(item.targetId));
-        if (targetIds.length) setAutoTranslateCompilation({ id: nanoid(), targetIds });
-      };
       const notReadyTargetIds = targetItems.filter(item => item.status !== "ready").map(item => item.targetId);
       const touchedCompileScopeIds = new Set([...(pending.scope?.targetIds || []).map(String), ...targetItems.map(item => String(item.targetId))]);
       const engineRuntimeId = status.engineRuntimeId ?? compileSource.draft.director?.engine.runtimeId;
@@ -852,7 +874,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
         skipProductionRefreshRevision.current = status.application.revision;
         setCompileNotice(completionNotice());
         await refreshCompilationProjection();
-        queueCompiledPromptTranslation();
         return;
       }
       if (status.status === "succeeded" && status.verdict !== "blocked" && status.preparedId) {
@@ -863,7 +884,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
         await persistPendingCompilation(null);
         setCompileNotice(completionNotice());
         await refreshCompilationProjection();
-        queueCompiledPromptTranslation();
         return;
       }
       if (["succeeded", "blocked", "interrupted", "failed"].includes(status.status)) await persistPendingCompilation(null);
@@ -993,17 +1013,19 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   }, [hasActiveProductionWork, hasActiveSceneWork, target, canvasId, continuityOwnerKey, pollingTaskNodesKey]);
 
   const fail = (error: unknown) => {
-    // 同一失败已经进入顶部回执卡（当前工作区可见）时不再重复弹 toast。
     const recorded = commandNoticeRef.current;
-    if ((error as { commandRecorded?: boolean })?.commandRecorded && recorded && (recorded.workspace === workspace || !recorded.workspace)) return;
     if (error instanceof BackendApiError && error.status === 409) {
       const current = error.details.current as EpisodeProduction | undefined;
       setRemoteRevision(current?.revision ?? null);
       message.warning(t("drama.production.conflict"));
     } else if (error instanceof BackendApiError) {
       const summary = commandErrorSummary({ error: error.message, errorSummary: typeof error.details.error === "string" ? error.details.error : undefined });
-      message.error(summary || t("apiErrors.requestFailed"));
-    } else message.error(error instanceof Error ? error.message : String(error));
+      const commandRecorded = Boolean((error as { commandRecorded?: boolean }).commandRecorded && recorded && (recorded.workspace === workspace || !recorded.workspace));
+      if (!commandRecorded || recorded?.status === "rejected") message.error(summary || t("apiErrors.requestFailed"));
+    } else {
+      const commandRecorded = Boolean((error as { commandRecorded?: boolean }).commandRecorded && recorded && (recorded.workspace === workspace || !recorded.workspace));
+      if (!commandRecorded || recorded?.status === "rejected") message.error(error instanceof Error ? error.message : String(error));
+    }
   };
 
   const setSourceDraft = (key: string, value: string | undefined) => {
@@ -1086,6 +1108,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       if (!result.production || !Number.isInteger(result.production.revision)) throw new Error(t("drama.production.receiptMalformed"));
       pendingCommandRef.current = null;
       pending(null); setProduction(previous => !previous || previous.episodeId !== result.production.episodeId || result.production.revision > previous.revision ? result.production : previous); setRemoteRevision(null);
+      // 分镜格 owner（shot.keyframes）可能已变：让已打开的 H3 节点面板重算派生轨。
+      if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track"));
       return result.production;
     } catch (error) {
       const saved = commandFailureRecord(command, {
@@ -1109,7 +1133,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   };
 
   const edit = async (ops: ProductionOperation[], revisionOverride?: number): Promise<boolean> => {
-    if (!production || busy) return false;
+    if (busy) { message.warning(t("drama.production.commandInProgress")); return false; }
+    if (!production) { message.warning(t("drama.production.draftNotReady")); return false; }
     if (pendingCommandRef.current) { warnPendingCommand(); return false; }
     setBusy(true);
     try {
@@ -1138,7 +1163,16 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       })();
     };
     window.addEventListener("production-workspace-command", receive);
-    return () => window.removeEventListener("production-workspace-command", receive);
+    // 同一套能力注册给 store：画布页的「准备节点」目录按钮通过它执行，避免两处各写一套。
+    useProductionWorkspaceStore.getState().setCommandRunner(async (command) => {
+      // command 是 sendCommand 命令的子集（prepare / arrange / edit），原样透传即可。
+      await sendCommand({ ...command, operationId: nanoid(), expectedRevision: production.revision, status: "unknown" });
+      await refreshRemote();
+    });
+    return () => {
+      window.removeEventListener("production-workspace-command", receive);
+      useProductionWorkspaceStore.getState().setCommandRunner(null);
+    };
   }, [embedded, workspace, owner?.kind, owner?.id, production, draftKey, busy, refreshRemote, message, t]);
 
   useEffect(() => {
@@ -1180,7 +1214,9 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       return [[entity.entityId, pictureBound, media]];
     });
     targets.push(...entities.filter(entity => !canvasNodes.some(node => matchesProductionAssetNode(node, entity.kind, owner, entity.entityId))).map(entity => `entity:${entity.kind}:${entity.entityId}`), ...pictureProjectionTargets);
-    const key = `${owner.kind}:${owner.id}:${production.revision}:${director.sourceHash}:${JSON.stringify(sharedPictureState)}:${[...new Set(targets)].sort().join(",")}`;
+    // 去重键只描述"需要准备什么"，不含 revision：准备本身会推进 revision，若把 revision
+    // 放进键里，一次没有实质变化的准备就会让 effect 立刻重发自己，形成永不收敛的写循环。
+    const key = `${owner.kind}:${owner.id}:${director.sourceHash}:${JSON.stringify(sharedPictureState)}:${[...new Set(targets)].sort().join(",")}`;
     if (preparedProjectionSource.current === key) return;
     preparedProjectionSource.current = key;
     if (targets.length) window.dispatchEvent(new CustomEvent("production-workspace-command", { detail: { owner, command: { kind: "prepare", targets: [...new Set(targets)] } } }));
@@ -1366,13 +1402,13 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       "$acheng-director",
       scope.autoSend
         ? `请直接修复“${scope.workspace}${targetId ? ` · ${targetObject?.kind || scope.targetKind || "目标"} ${targetId}` : ""}”的当前问题，并用中文报告结果。`
-        : `请用中文围绕“${scope.workspace}${targetId ? ` · ${targetObject?.kind || scope.targetKind || "目标"} ${targetId}` : ""}”与用户讨论。`,
-      `先调用 ${readInstruction} 读取当前正式内容，只看与本次${scope.autoSend ? "修复" : "讨论"}有关的信息。`,
+        : `请用中文处理用户在“${scope.workspace}${targetId ? ` · ${targetObject?.kind || scope.targetKind || "目标"} ${targetId}` : ""}”范围内的请求，包括直接执行修改。`,
+      `先调用 ${readInstruction} 读取当前正式内容，只看与本次请求有关的信息。`,
       requestedBrief !== undefined ? `用户需求：${requestedBrief}` : "",
       scope.instruction ? `${scope.autoSend ? "修复任务" : "补充要求"}：${scope.instruction}` : "",
       scope.autoSend
         ? "这是用户明确发起的修复任务。直接按上述诊断修复当前问题的正式源字段，保存后复核；不要只给建议或再次询问确认。未能确认修复的项目保留为 partial；不生成媒体或发布。"
-        : "这是讨论草稿。发送后先围绕当前范围讨论；只有用户明确要求修改时，才读取对应生产合同并按合同局部编辑。不要生成媒体或发布。",
+        : "用户本轮提出修改（包括回答上一轮追问）时，直接读取对应生产合同并按合同局部编辑、保存，完成后简要报告改动；不要再次询问确认，也不要用“仍在讨论”“尚未修改”代替执行。只有缺少会改变创作方向的关键信息时才简短追问。不生成媒体或发布。",
       contractModule ? `需要修改时调用 mcp__infinite_canvas__production_get_contract({moduleId:"${contractModule}"})。` : "",
     ].filter(Boolean).join("\n");
     handledAgentResultRef.current = "";
@@ -1383,6 +1419,11 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       panelOpen: true, panelMounted: true, activeTab: "chat", scopedTaskResult: null,
       scopedTask: { id, text, newThread: true, draftOnly: !scope.autoSend, productionId: key, revision: currentProduction.revision },
     });
+  };
+
+  const askDirectorWithFeedback = (scope: Parameters<typeof askDirector>[0]) => {
+    const hideLoading = message.loading(t("common.loading"), 0);
+    void askDirector(scope).catch(fail).finally(hideLoading);
   };
 
   const acceptRunStart = async (run: ProductionBatch) => {
@@ -1406,7 +1447,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
     setReadiness(previous => previous && previous.revision > ready.readiness.revision ? previous : ready.readiness);
   };
 
-  const startRun = async (targets: string[], scope: "selected" | "all_ready" = "selected") => {
+  const startRun = async (targets: string[], scope: "selected" | "all_ready" = "selected", productionSnapshot = production) => {
+    const production = productionSnapshot;
     if (!production || !targets.length) return;
     if (startingRunRef.current) return;
     if (pendingRunStartRef.current) return void message.warning(t("director.workspace.runReceiptUnknown"));
@@ -1469,7 +1511,30 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
     finally { startingRunRef.current = false; }
   };
 
-  const generateClip = (clipId: string) => { void startRun([`segment:${clipId}`]); };
+  const generateClip = async (clipId: string) => {
+    if (!canvasId || preparingClipRef.current || startingRunRef.current || pendingRunStartRef.current) return;
+    preparingClipRef.current = true;
+    setPreparingClip(true);
+    try {
+      await flushCanvasProjectBeforeGeneration(canvasId);
+      const [saved, canvas] = await Promise.all([fetchEpisodeProduction(target), fetchBackendProject(canvasId)]);
+      const director = saved.production.draft.director;
+      if (!director) throw new Error(t("director.workspace.engineUnavailable"));
+      const clip = productionSegments(saved.production).find(item => String(item.id) === clipId);
+      if (!clip) throw new Error(t("director.atomic.clipNodeUnboundReason"));
+      if (clip.locked === true) throw new Error(t("director.atomic.clipLocked"));
+      const scopeIds = new Set([clipId, ...segmentShotIds(clip)]);
+      if (briefDraft !== String(director.source.brief || "") || dirtySourceDraftKeys.some(key => key.split(":").slice(1).some(part => scopeIds.has(part)))) throw new Error(t("productionHub.follow.saveEditsFirst"));
+      const matches = productionSegmentRuntimeMatches(canvas.project.nodes as any, clipId, productionContext?.owner);
+      if (matches.length !== 1) throw new Error(t("director.atomic.clipNodeUnboundReason"));
+      const match = matches[0];
+      if (["queued", "running", "awaiting_confirmation"].includes(String(match.segment.status))) throw new Error(t("director.atomic.editClipRunning"));
+      const latest = (await fetchEpisodeProduction(target)).production;
+      if (latest.draft.director?.sourceHash !== director.sourceHash) throw new Error(t("director.atomic.editClipSourceChanged"));
+      await startRun([`segment:${clipId}`], "selected", latest);
+    } catch (error) { fail(error); }
+    finally { preparingClipRef.current = false; setPreparingClip(false); }
+  };
 
   const recoverRunStart = async () => {
     const request = pendingRunStartRef.current;
@@ -1679,15 +1744,19 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   };
   const saveV2Shot = async (shotId: string, patch: Record<string, unknown>, keyframes?: Extract<ProductionOperation, { type: "set_director_shot_keyframes" }>["keyframes"], utterances?: Extract<ProductionOperation, { type: "set_director_shot_utterances" }>["utterances"]) => {
     const ops: ProductionOperation[] = [];
-    if (Object.hasOwn(patch, "performance") && patch.performance !== null) {
-      // The structured JSON editor submits the complete performance object. The shared
-      // source patch contract merges nested objects, so first clear the old object in
-      // the same transaction; the following patch then stores this exact authored value.
-      const { performance, ...otherFields } = patch;
-      if (Object.keys(otherFields).length) ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch: otherFields });
-      ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch: { performance: null } });
-      ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch: { performance } });
-    } else if (Object.keys(patch).length) ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch });
+    const { performance, combat, ...rest } = patch;
+    if (Object.keys(rest).length) ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch: rest });
+    // The structured editors submit complete objects. The shared source patch contract merges
+    // nested objects, so clearing in the same transaction keeps the authored value exact —
+    // otherwise removed phases / cleared fields would survive the merge.
+    for (const [key, value] of [["performance", performance], ["combat", combat]] as const) {
+      if (value && typeof value === "object") {
+        ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch: { [key]: null } });
+        ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch: { [key]: value } });
+      } else if (Object.hasOwn(patch, key)) {
+        ops.push({ type: "patch_director_source", entity: "shot", id: shotId, patch: { [key]: value } });
+      }
+    }
     if (keyframes !== undefined) ops.push({ type: "set_director_shot_keyframes", shotId, keyframes });
     if (utterances !== undefined) ops.push({ type: "set_director_shot_utterances", shotId, utterances });
     if (!ops.length) return true;
@@ -1698,8 +1767,23 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
     const lockOnly = entity === "segment" && Object.keys(patch).length > 0 && Object.keys(patch).every(key => key === "locked" || key === "preLockNoiseSeedMode");
     const expectedRefreshRevision = production ? production.revision + 1 : null;
     if (lockOnly && expectedRefreshRevision !== null) skipProductionRefreshRevision.current = expectedRefreshRevision;
-    const saved = await edit([{ type: "patch_director_source", entity, ...(id ? { id } : {}), patch }]);
+    const ops: ProductionOperation[] = [{ type: "patch_director_source", entity, ...(id ? { id } : {}), patch }];
+    if (entity === "segment" && id && !lockOnly) ops.push(...clipRefreshOps([id]));
+    const saved = await edit(ops);
     if (!saved && lockOnly && skipProductionRefreshRevision.current === expectedRefreshRevision) skipProductionRefreshRevision.current = null;
+    return saved;
+  };
+  /** 批量 Clip 锁定专用：所有补丁都是 lockOnly，一次 edit 提交，避免逐段提交撞 expectedRevision。 */
+  const patchSources = async (patches: Array<{ entity: "segment"; id: string; patch: Record<string, unknown> }>) => {
+    if (!patches.length) return true;
+    const lockOnly = patches.every(({ patch }) => Object.keys(patch).length > 0 && Object.keys(patch).every(key => key === "locked" || key === "preLockNoiseSeedMode"));
+    // 内部调用方恒为锁定补丁；一旦混入其它字段，宁可拒绝也不静默跳过 clipRefreshOps。
+    if (!lockOnly) return false;
+    const expectedRefreshRevision = production ? production.revision + 1 : null;
+    if (expectedRefreshRevision !== null) skipProductionRefreshRevision.current = expectedRefreshRevision;
+    const ops: ProductionOperation[] = patches.map(({ entity, id, patch }) => ({ type: "patch_director_source", entity, id, patch }));
+    const saved = await edit(ops);
+    if (!saved && skipProductionRefreshRevision.current === expectedRefreshRevision) skipProductionRefreshRevision.current = null;
     return saved;
   };
   const editCanvasClip = async (nodeId: string, segmentId: string, patch: Record<string, unknown>, refreshProduction = true) => {
@@ -1716,27 +1800,33 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       if (refreshProduction) await refreshRemote(); return true;
     } catch (error) { fail(error); return false; }
   };
-  const applyTranslatedCompiledPrompts = async (items: Array<{ targetId: string; nodeId: string; segmentId: string; sourcePrompt: string; expectedCanvasPrompt: string; translatedPrompt: string }>) => {
-    if (!canvasId || !items.length || busy || pendingCommandRef.current) throw new Error("当前制作画布正在处理其他操作，无法写入译文");
-    const targets = new Set<string>();
-    for (const item of items) {
-      const identity = `${item.nodeId}\u0000${item.segmentId}`;
-      if (!item.targetId || !item.nodeId || !item.segmentId || !item.sourcePrompt.trim() || !item.translatedPrompt.trim() || targets.has(identity)) throw new Error("翻译结果的 Clip 目标无效或重复");
-      targets.add(identity);
-    }
-    // 译文生成期间可能发生过远端编辑；先收敛已有草稿，再从 Backend 读回并逐项核对原文。
-    await flushCanvasProjectBeforeGeneration(canvasId);
-    const latest = (await fetchBackendProject(canvasId)).project as unknown as CanvasProject;
-    const operations = items.map(item => {
-      const matches = productionSegmentRuntimeMatches(latest.nodes as any, item.targetId, productionContext?.owner);
-      if (matches.length !== 1 || matches[0].node.id !== item.nodeId || String(matches[0].segment.id) !== item.segmentId || !/^minimax|^smart-minimax/i.test(String(matches[0].node.type || ""))) {
-        throw new Error(`Clip ${item.targetId} 的 H3 目标已变化，译文没有写入`);
+  /** 批量画布 H3 参数写入：一次 updateProject + 一次 flush，避免逐段保存产生 N 次往返。 */
+  const editCanvasClips = async (edits: Array<{ nodeId: string; segmentId: string; patch: Record<string, unknown> }>, refreshProduction = false) => {
+    if (!canvasId) return false;
+    if (!edits.length) return true;
+    try {
+      const project = await ensureCanvasProjectLoaded(canvasId);
+      const byNode = new Map<string, Map<string, Record<string, unknown>>>();
+      for (const edit of edits) {
+        const key = String(edit.nodeId);
+        const segments = byNode.get(key) || new Map<string, Record<string, unknown>>();
+        segments.set(String(edit.segmentId), edit.patch);
+        byNode.set(key, segments);
       }
-      if (String(matches[0].segment.prompt || "") !== item.expectedCanvasPrompt) throw new Error(`Clip ${item.targetId} 的 H3 提示词在翻译期间发生变化，译文没有写入`);
-      return { type: "update_h3_segment", nodeId: item.nodeId, segmentId: item.segmentId, patch: { prompt: item.translatedPrompt } };
-    });
-    const committed = await applyBackendCanvasOperations(canvasId, operations, Number(latest.revision), nanoid());
-    applyBackendCanvasEvent({ type: "canvas.updated", entityId: canvasId, revision: committed.revision, payload: committed.project }, true);
+      useCanvasStore.getState().updateProject(canvasId, { nodes: project.nodes.map(node => {
+        const patches = byNode.get(String(node.id));
+        if (!patches) return node;
+        const metadata = node.metadata as Record<string, unknown>;
+        const segments = (metadata.segments as Record<string, unknown>[] || []).map(segment => {
+          const patch = patches.get(String(segment.id));
+          return patch ? { ...segment, ...withH3ParameterEdits(segment, patch) } : segment;
+        });
+        return { ...node, metadata: { ...metadata, segments } as typeof node.metadata };
+      }) });
+      await flushCanvasProjectBeforeGeneration(canvasId);
+      if (refreshProduction) await refreshRemote();
+      return true;
+    } catch (error) { fail(error); return false; }
   };
   const adoptDirectorFields = async (targetId: string, nodeId: string, segmentId: string | undefined, fields: string[]) => {
     if (!canvasId) return false;
@@ -1855,7 +1945,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       if (!await edit([{ type: "set_director_workflow", patch: { pendingDecisions: updated } }])) return false;
     }
     const workspace: DirectorWorkspace = decision.module === "story" ? "story" : decision.module === "assets" ? "assets" : ["shots", "performance", "effects"].includes(decision.module) ? "shots" : "production";
-    void askDirector({ workspace, targetId: decision.targetId, workId: decision.workId, instruction: `制作对象的待决定事项 ${decision.id} 已由用户明确答复：${answer.trim()}。请只在 ${decision.sourceHash} 所属的当前源稿版本上处理此决定，保留其他冻结事实与未编辑字段。` });
+    askDirectorWithFeedback({ workspace, targetId: decision.targetId, workId: decision.workId, autoSend: true, instruction: `制作对象的待决定事项 ${decision.id} 已由用户明确答复：${answer.trim()}。请只在 ${decision.sourceHash} 所属的当前源稿版本上处理此决定，保留其他冻结事实与未编辑字段。` });
     return true;
   };
   const replaceDirector = async (director: NonNullable<EpisodeProduction["draft"]["director"]>) => edit([{ type: "set_director_production", director }]);
@@ -1892,7 +1982,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
           voice: { url: String(metadata.characterVoiceUrl || ""), name: String(metadata.characterVoiceName || ""), storageKey: String(metadata.characterVoiceStorageKey || ""), assetId: String(metadata.characterVoiceAssetId || "") },
         } : {}),
         prompt: String(metadata.sceneColorCardPrompt || description || name), purpose: description || name,
-        canvasScope: "episode", registerSubject: isSubjectPromptAssembly(source), ownerKind: "episode", ownerId: productionOwner.id,
+        canvasScope: assetCanvasScope(productionContext), registerSubject: isSubjectPromptAssembly(source), ownerKind: "episode", ownerId: productionOwner.id,
       });
       const operations: ProductionOperation[] = [{
         type: "create_manual_director_asset",
@@ -1939,9 +2029,12 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
     return edit([{ type: "archive_director_scene", sceneId, expectedCanvasRevision: Number(project.revision), confirmed: true }]);
   };
   const deleteClip = async (clipId: string) => {
-    if (!production || busy || !clipId || !canvasId) return false;
-    const { project } = await fetchBackendProject(canvasId);
-    return edit([{ type: "delete_director_clip", segmentId: clipId, expectedCanvasRevision: Number(project.revision), confirmed: true }]);
+    if (busy) { message.warning(t("drama.production.commandInProgress")); return false; }
+    if (!production || !clipId || !canvasId) { message.warning(t("drama.production.draftNotReady")); return false; }
+    try {
+      const { project } = await fetchBackendProject(canvasId);
+      return await edit([{ type: "delete_director_clip", segmentId: clipId, expectedCanvasRevision: Number(project.revision), confirmed: true }]);
+    } catch (error) { fail(error); return false; }
   };
   const deleteAsset = async (assetId: string) => {
     if (!production || busy || !assetId) return false;
@@ -2012,16 +2105,19 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
           characterVoiceDescription: payload.characterVoiceDescription,
           characterVoiceStorageKey: payload.characterVoiceStorageKey,
           characterVoiceAssetId: payload.characterVoiceAssetId,
+          ...(payload.assetSpec ? { assetSpec: payload.assetSpec } : {}),
         }
         : authoritative.type === "scene" ? {
           sceneName: payload.sceneName ?? "",
           sceneDescription: payload.sceneDescription ?? "",
           sceneImage: payload.sceneImage,
+          ...(payload.assetSpec ? { assetSpec: payload.assetSpec } : {}),
         }
         : {
           propName: payload.propName ?? "",
           propDescription: payload.propDescription ?? "",
           propImage: payload.propImage,
+          ...(payload.assetSpec ? { assetSpec: payload.assetSpec } : {}),
         };
       useCanvasStore.getState().updateProject(canvasId, { nodes: project.nodes.map(node => node.id === target.id ? {
         ...node, title: payload.title.trim(), metadata: { ...node.metadata, ...metadataPatch },
@@ -2039,12 +2135,50 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
     } catch (error) { fail(error); return false; }
     finally { setBusy(false); }
   };
+  /** Calibrate subtitle timing against the real generated video audio; never writes director.source. */
+  const calibrateSubtitles = async (clips: Array<{ segmentId: string; storageKey: string }>) => {
+    const director = production?.draft.director;
+    if (!director || !clips.length || calibrating) return;
+    const sourceHash = String(director.sourceHash || "");
+    if (!sourceHash) { message.warning(t("director.workspace.calibrationMissingSource")); return; }
+    const controller = new AbortController();
+    calibrationAbortRef.current = controller;
+    setCalibrating(true);
+    setCalibrationProgress(0);
+    try {
+      const result = await runSubtitleTranscribe({
+        storageKeys: clips.map(clip => clip.storageKey),
+        clientTaskId: `subtitle-calibration-${canvasId}-${sourceHash}-${Date.now()}`,
+      }, controller.signal, setCalibrationProgress);
+      const bindings = buildCalibrationBindings(director.source, clips);
+      const { tracks, report } = calibrateSubtitleTracks(productionSubtitleTracks(director.source), result.transcripts, bindings);
+      const next: SubtitleCalibration = {
+        version: 1, sourceHash, createdAt: new Date().toISOString(),
+        model: result.model, language: result.language, tracks, report,
+      };
+      setCalibration(next);
+      writeSubtitleCalibration(canvasId, sourceHash, next);
+      if (!report.calibrated) message.warning(t("director.workspace.calibrationNoMatch"));
+      else message.success(t("director.workspace.calibrationDone", { calibrated: report.calibrated, total: report.totalCues }));
+    } catch (error) {
+      if (!controller.signal.aborted) fail(error);
+    } finally {
+      calibrationAbortRef.current = null;
+      setCalibrating(false);
+    }
+  };
+  const cancelCalibration = () => calibrationAbortRef.current?.abort();
+  const dropCalibration = () => {
+    setCalibration(null);
+    clearSubtitleCalibration(canvasId);
+  };
+
   const exportBundle = async (includeGeneratedMedia: boolean) => {
     if (!production || !readiness) return;
     setExporting(true);
     try {
       const owner = productionOwner;
-      const bundle = await exportAchengDeliveryBundle({ owner, title, projectId: canvasId, production, readiness, canvasNodes, includeGeneratedMedia });
+      const bundle = await exportAchengDeliveryBundle({ owner, title, projectId: canvasId, production, readiness, canvasNodes: canvasNodes as never, includeGeneratedMedia, calibration });
       const url = URL.createObjectURL(bundle);
       const anchor = document.createElement("a");
       anchor.href = url;
@@ -2117,15 +2251,18 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
         const to = String(next.id || "");
         if (!to) throw new Error("下一段缺少正式 Clip 标识，无法保存续段衔接");
         const previous = director.boundaries.find(edge => edge.from === boundary.targetId && edge.to === to);
+        const boundaryVideoContinuation = boundary.videoContinuation === true;
         const canvasSegment = canvasNodes.flatMap(node => Array.isArray(node.metadata?.segments) ? node.metadata.segments : [])
           .find(segment => String((segment.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "") === boundary.targetId);
         const projectionOutOfSync = canvasSegment && (
           canvasSegment.tailFrameContinuation !== boundary.tailFrameContinuation
           || canvasSegment.motionContextEnabled !== boundary.motionContextEnabled
+          || (canvasSegment.videoContinuation === true) !== boundaryVideoContinuation
         );
-        if (previous?.tailFrame === boundary.tailFrameContinuation && previous?.motionContext === boundary.motionContextEnabled && previous.reason?.trim() && !projectionOutOfSync) continue;
+        if (previous?.tailFrame === boundary.tailFrameContinuation && previous?.motionContext === boundary.motionContextEnabled && (previous?.videoContinuation === true) === boundaryVideoContinuation && previous.reason?.trim() && !projectionOutOfSync) continue;
         ops.push({ type: "set_director_boundary", boundary: {
           from: boundary.targetId, to, tailFrame: boundary.tailFrameContinuation, motionContext: boundary.motionContextEnabled,
+          videoContinuation: boundaryVideoContinuation,
           reason: "由场次 H3 节点续段衔接设置",
         } });
       }
@@ -2197,9 +2334,11 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
         <div className="mx-auto max-w-[1440px]">
           <ProductionWorkspaceBreadcrumb items={[{ id: "projects", label: t("director.workspaceHierarchy.projects"), onSelect: () => navigate("/projects") }, { id: `drama:${series.id}`, label: seriesTitle }]} />
           <div className="mb-7 flex flex-wrap items-center gap-3"><Button type="text" icon={<ArrowLeft className="size-4" />} onClick={() => navigate(backPath)}>{t("director.back")}</Button><div><h1 className="text-xl font-medium tracking-tight sm:text-[26px]">{seriesTitle}</h1><p className="mt-2 text-xs text-muted-foreground">{t(episodesUnavailable ? "director.atomic.episodesUnavailable" : "director.atomic.emptyDrama")}</p></div></div>
-          {!episodesUnavailable && <div className="grid min-w-0 items-start gap-5 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-8">
+          {!episodesUnavailable && <div className="min-w-0">
+            {/* 这一屏的导航是横向 Tab（horizontal），不能再塞进 220px 左栏：四个入口放不下会溢出成
+                一条横向滚动条，右半边还空着，看着像坏了。横排占满整行、正文放下面才是对的。 */}
             <ProductionWorkspaceNavigation groups={seriesNav} selectedId={`series:${currentView}`} horizontal onSelect={item => navigateWorkspace(item.workspace, undefined, item.seriesView)} />
-            <section className="min-w-0"><DramaManagePanel navigationTitleVisible dramaId={series.id} view={currentView} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /></section>
+            <section className="mt-5 min-w-0"><SeriesWorkspaceBody navigationTitleVisible dramaId={series.id} view={currentView} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /></section>
           </div>}
         </div>
       </main>;
@@ -2269,8 +2408,20 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
   return <main ref={editorRootRef} data-production-inspector={embedded && !dialog || undefined} data-production-dialog={dialog || undefined} data-director-workspace data-production-workspace-shell={!embedded || undefined} data-shot-workspace-shell={!embedded && workspace === "shots" || undefined} className={embedded ? "min-h-full bg-background p-3 text-foreground" : "min-h-full bg-background px-4 py-5 text-foreground sm:px-6 lg:px-10 lg:py-7"}>
       {loadError && <div className="mx-auto w-full max-w-[1440px]"><Alert className="mb-5" type="warning" showIcon message={t("director.loadFailed")} description={loadError} /></div>}
       {notice && <div className="mx-auto w-full max-w-[1440px]">{notice}</div>}
+      <WorkspaceViewSwitcher mode={canvasHost?.visible ? "canvas" : "production"} onSelect={next => {
+        if (next === "canvas") void openWorkspaceCanvas();
+        else {
+          canvasHost?.collapse?.();
+          const query = new URLSearchParams({ dramaId: dramaId || series?.id || "" });
+          if (episodeId) query.set("episodeId", episodeId);
+          navigate(`/drama-studio?${query}`);
+        }
+      }} />
     <div className="mx-auto max-w-[1440px]">
       <ProductionWorkspaceBreadcrumb items={breadcrumbs} />
+      {episode && production && workspace !== "series" && (
+        <DirectorPackBar episode={episode} production={production as unknown as { revision: number; draft?: { director?: { source?: Record<string, unknown> } } }} onImported={() => void load(() => true, true).catch(fail)} />
+      )}
       {!embedded && <div data-production-workspace-heading className="mb-7 flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
         <div className="flex min-w-0 flex-wrap items-center gap-3"><Button type="text" icon={<ArrowLeft className="size-4" />} onClick={() => navigate(backPath)}>{t("director.back")}</Button><div><h1 className="text-xl font-medium tracking-tight sm:text-[26px]">{series ? seriesName || t("director.atomic.seriesWorkbench") : title || t("director.title")}</h1><p className="mt-2 text-xs text-muted-foreground">{episode ? `${t("director.episodeContext", { number: episode.episodeNumber })} · ${title}` : t("director.canvasContext")}</p></div>{series && <Select aria-label={t("director.atomic.chooseEpisode")} value={workspace === "series" ? ((seriesView || "planning") === "episodes" ? undefined : seriesPlanningOption) : episodeId} className="w-full min-w-44 sm:w-56" showSearch optionFilterProp="label" options={[{ value: seriesPlanningOption, label: t("director.workspaceHierarchy.planningAssets") }, ...[...series.episodes].sort((a, b) => a.episodeNumber - b.episodeNumber).map(item => ({ value: item.id, label: `${t("drama.episodeLabel", { number: item.episodeNumber })} · ${item.title}` }))]} onChange={async id => {
           try {
@@ -2295,7 +2446,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
             navigate(`${next.pathname}${next.search}`);
           } catch (error) { message.error(error instanceof Error ? error.message : String(error)); }
         }} />}</div>
-        <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto"><Tag data-production-save-state={saveState} color={saveState === "saved" ? undefined : saveState === "dirty" ? "orange" : "red"} title={saveStateDetail}>{t(`drama.production.saveState.${saveState}`)}</Tag>{production.publishedVersion > 0 && <Tag>{t("director.studio.published", { number: production.publishedVersion })}</Tag>}{canvasId && <Button icon={<ExternalLink className="size-4" />} onClick={() => void openWorkspaceCanvas()}>{t(canvasHost?.hasCanvas ? "director.canvasOverlay.expand" : "drama.production.openCanvas")}</Button>}</div>
+        <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto"><Tag data-production-save-state={saveState} color={saveState === "saved" ? undefined : saveState === "dirty" ? "orange" : "red"} title={saveStateDetail}>{t(`drama.production.saveState.${saveState}`)}</Tag>{production.publishedVersion > 0 && <Tag>{t("director.studio.published", { number: production.publishedVersion })}</Tag>}</div>
       </div>}
       {agentError && <Alert className="mb-4" type="warning" showIcon message={agentError} closable onClose={() => setAgentError("")} />}
       {production.storageFormat === "v2-projection-migration-required" && <Alert className="mb-4" type="warning" showIcon message={t("director.generation.sourceStorageMigration")} />}
@@ -2304,9 +2455,9 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
       {(remoteRevision !== null || showCommandNotice) && <div data-production-recovery-notice className="mb-4 text-sm">{remoteRevision !== null && <p>{t("drama.production.conflictDetail", { number: remoteRevision })}</p>}{pendingNotice}</div>}
       {pendingRunNotice}
       <div data-production-workspace-layout className={embedded ? "min-w-0" : "grid min-w-0 items-start gap-5 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-8"}>
-        <ProductionWorkspaceNavigation groups={navigationGroupsWithSeriesSubtabs} selectedId={selectedNavigationId} compact={embedded} horizontal={!embedded} onSelect={item => navigateWorkspace(item.workspace, undefined, item.seriesView)} />
+        {!hideWorkspaceNavigation && <ProductionWorkspaceNavigation groups={navigationGroupsWithSeriesSubtabs} selectedId={selectedNavigationId} compact={embedded} horizontal={!embedded} onSelect={item => navigateWorkspace(item.workspace, undefined, item.seriesView)} />}
         <section data-production-workspace-content={!embedded || undefined} aria-label={workspaceLabel} className="min-w-0">
-          {workspace === "series" && series ? <DramaManagePanel navigationTitleVisible={!embedded} dramaId={series.id} view={seriesView || "planning"} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /> : <>
+          {workspace === "series" && series ? <SeriesWorkspaceBody navigationTitleVisible={!embedded} dramaId={series.id} view={seriesView || "planning"} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /> : <>
             {embedded && workspace === "assets" && <p className="mb-5 text-xs leading-5 text-muted-foreground" data-production-asset-scope={scope}>{t(`director.workspaceHierarchy.${scope === "episode" ? "episodeAssetsHint" : scope === "shared-assets" ? "sharedAssetsHint" : "projectAssetsHint"}`)}</p>}
             {embedded && workspace === "assets" && (!/^(asset|frame):/.test(routeTarget) || productionContext?.role === "shared-assets") && <SharedAssetsPicker />}
             <DirectorPanel
@@ -2316,7 +2467,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
               canvasNodes={canvasNodes} sharedCanvasNodes={sharedCanvasNodes?.nodes} sharedCanvasId={sharedCanvasNodes?.id} versions={versions} busy={busy || readOnly} readOnly={readOnly} onArchive={productionOwner.kind === "episode" ? archiveProduction : undefined} canvasId={canvasId} canvasRole={productionContext?.role || (projectId ? "ordinary" : "episode")} focusTarget={routeTarget}
               sourceDrafts={sourceDrafts} onSourceDraftChange={setSourceDraft}
               briefDraft={briefDraft} onBriefDraftChange={setBriefDraft}
-              onBrief={saveBrief} onEditCanvasClip={editCanvasClip} onAdoptDirectorFields={adoptDirectorFields} onPatch={patchSource} onAdoptClipStyle={adoptClipStyle} onRegroup={regroupSegment} onWorkflow={setWorkflow} onSettings={patch => void edit([{ type: 'set_settings', patch }])} onBindAsset={bindAsset}
+              onBrief={saveBrief} onEditCanvasClip={editCanvasClip} onEditCanvasClips={editCanvasClips} onPatch={patchSource} onPatchMany={patchSources} onAdoptDirectorFields={adoptDirectorFields} onAdoptClipStyle={adoptClipStyle} onRegroup={regroupSegment} onWorkflow={setWorkflow} onSettings={patch => void edit([{ type: 'set_settings', patch }])} onBindAsset={bindAsset}
               onSplitScene={productionOwner.kind === "episode" ? operation => edit([operation]) : undefined}
               onPrepareEntities={async () => {
                 if (!production.draft.director || busy || pendingCommandRef.current) return;
@@ -2351,7 +2502,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
                 const description = String(node.metadata?.[`${kind}Description`] || "");
                 const source = createManualDirectorAsset(production.draft.director.source as Record<string, any>, {
                   id: assetId, ...(entityId ? { entityId } : {}), subjectId: `SUBJECT_${sharedIdentity}`, kind, name, description, prompt: "", purpose: "剧目共享资产",
-                  canvasScope: "episode", registerSubject: true, ownerKind: "episode", ownerId: episode.id,
+                  canvasScope: assetCanvasScope(productionContext), registerSubject: true, ownerKind: "episode", ownerId: episode.id,
                   sharedSource: { dramaId: String(episode.dramaId), assetId, sourceProjectId: sharedCanvasNodes.id, sourceNodeId: node.id },
                 });
                 const includeOperation = { type: "create_manual_director_asset" as const, assetPlan: source.assetPlan, assetCard: source.assetCard,
@@ -2369,7 +2520,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
                 const description = String(node.metadata?.[`${kind}Description`] || "");
                 const source = createManualDirectorAsset(production.draft.director.source as Record<string, any>, {
                   id: assetId, ...(entityId ? { entityId } : {}), subjectId: `SUBJECT_${sharedIdentity}`, kind, name, description, prompt: "", purpose: "剧目共享资产",
-                  canvasScope: "episode", registerSubject: true, ownerKind: "episode", ownerId: episode.id,
+                  canvasScope: assetCanvasScope(productionContext), registerSubject: true, ownerKind: "episode", ownerId: episode.id,
                   sharedSource: { dramaId: String(episode.dramaId), assetId, sourceProjectId: sharedCanvasNodes.id, sourceNodeId: node.id },
                 });
                 const operation = { type: "create_manual_director_asset" as const, assetPlan: source.assetPlan, assetCard: source.assetCard,
@@ -2380,8 +2531,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
               onSaveV2Shot={saveV2Shot} onRepartitionClips={repartitionV2} onEditShot={editV2Shot}
               onOpenSharedAsset={(assetId, title) => void openSharedAsset(assetId, title).catch(fail)} onPromoteExistingSharedAsset={(assetId, title) => void promoteExistingSharedAsset(assetId, title).catch(fail)}
               onBoundary={setBoundary} onH3Boundary={setH3Boundary} onPublish={() => void publish()} onSaveContinuity={saveContinuity} onCheckContinuity={checkContinuity} onContinuitySnapshot={changeContinuitySnapshot}
-              onReplace={value => void replaceDirector(value)} onAskDirector={scope => void askDirector(scope)} onNavigate={navigateWorkspace}
-              onCompile={(sceneId, targetId, targetIds) => void runProductionCompile(sceneId, targetId, targetIds)} onApplyTranslatedPrompts={applyTranslatedCompiledPrompts} autoTranslateCompilation={autoTranslateCompilation} compileBusy={compiling} compilePending={Boolean(pendingCompilation)} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets}
+              onReplace={value => void replaceDirector(value)} onAskDirector={askDirectorWithFeedback} onNavigate={navigateWorkspace}
+              onCompile={(sceneId, targetId, targetIds) => void runProductionCompile(sceneId, targetId, targetIds)} compileBusy={compiling} compilePending={Boolean(pendingCompilation)} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets}
               onLocateTarget={(kind, id) => {
                 if (kind === "shot") { navigateWorkspace("shots", { kind, id }); return; }
                  const runtime = kind === "segment" ? clipRuntime(id) : undefined;
@@ -2397,13 +2548,16 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, seri
               }}
               onAnswerDecision={answerDecision}
               onExport={exportBundle} exporting={exporting}
+              calibration={calibration} calibrating={calibrating} calibrationProgress={calibrationProgress}
+              onCalibrateSubtitles={clips => void calibrateSubtitles(clips)} onCancelCalibration={cancelCalibration} onClearCalibration={dropCalibration}
               onStart={(targets, scope) => void startRun(targets, scope)} onGenerateClip={productionOwner.kind === "scene" ? undefined : generateClip} onDeleteClip={deleteClip} onPause={runId => void pauseRun(runId)} onResume={runId => void resumeRun(runId)} onRetire={retireRun}
-              runStartPending={Boolean(pendingRunStart)} activeTargetIds={activeTargetIds}
+              runStartPending={Boolean(pendingRunStart) || preparingClip} activeTargetIds={activeTargetIds}
               onRestore={restoreVersion} onSceneCommand={sendSceneCommand} sceneCommandPending={Boolean(pendingCommand || pendingRunStart)} onRefresh={() => void load(() => true, true).catch(fail)}
             />
             </>}
         </section>
       </div>
+      <ProductionProgressBar stage={production.draft.settings.productionStage ?? null} targets={readiness?.targets} busy={busy} />
     </div>
   </main>;
 }

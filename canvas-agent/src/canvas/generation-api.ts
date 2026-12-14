@@ -1,9 +1,11 @@
 export const CANVAS_GENERATION_PATH = "/canvas/generation" as const;
+/** 一次请求提交多个 Clip 的 H3 任务：避免 N 段各发一次请求、各自解析整张画布。 */
+export const CANVAS_GENERATION_BATCH_PATH = "/canvas/generation/batch" as const;
 export const H3_EXECUTION_PREVIEW_PATH = "/canvas/generation/h3-preview" as const;
 export const CANVAS_LOOP_PREPARE_PATH = "/canvas/generation/prepare-loop" as const;
 export const CANVAS_TASKS_PATH = "/tasks" as const;
 export const CANVAS_TASK_ROUTE = `${CANVAS_TASKS_PATH}/:id` as const;
-export const CANVAS_TASK_ACTIONS = ["cancel", "retry"] as const;
+export const CANVAS_TASK_ACTIONS = ["cancel", "reclaim", "retry"] as const;
 
 export type CanvasTaskAction = (typeof CANVAS_TASK_ACTIONS)[number];
 

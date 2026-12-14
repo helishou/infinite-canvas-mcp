@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { resizeShotAnchors } from "./subject-assembly.js";
 import { isH3StyleTemplateId } from "../plugins/minimax-h3/style-templates.js";
 import { currentCompilationArtifact } from "./compilation-scope.js";
+import { normalizeAssetCard } from "./asset-card-contract.js";
 import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { z } from "zod";
 import { directorPatchFields, productionContractVersion, productionOperationSchema, productionEditSchema, productionPublishSchema, productionCompileSchema, productionCompileSubmissionSchema, directorRunStartSchema, canonicalProduction, isSubjectPromptAssembly, scriptBlockSchema, shotAudioBindingSchema, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
@@ -9,6 +10,7 @@ import { directorPatchFields, productionContractVersion, productionOperationSche
 const scene = { id: "scene-1", heading: "Interior", location: "Room", timeOfDay: "Day", blocks: [] };
 const block = { id: "block-1", kind: "action", text: "The door opens." };
 const examples: Record<string, unknown> = {
+    request_director_shot_refresh: { shotIds: ["SHOT1"] },
     set_director_production: { director: { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "example", runtimeId: "a".repeat(40) + "-" + "b".repeat(16), version: "example" }, source: { version: 2, prompt_assembly: { version: 2 }, subject_registry: [], shots: [], segments: [], utterances: [], asset_plan: [], character_registry: [], scene_registry: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } }, sourceHash: "0".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], unresolved: [] } },
     delete_director_subject: { id: "SUBJECT1" },
     create_manual_director_asset: { assetPlan: { id: "PROP1", kind: "prop", asset_name: "Prop", version: "v1", description: "", purpose: "", depends_on: [], status: "planned" }, assetCard: { id: "PROP1", asset_id: "PROP1", asset_kind: "prop", asset_version: "v1", prompt: "", references: [] } },
@@ -28,6 +30,7 @@ const examples: Record<string, unknown> = {
     replace_director_clip_storyboard: { segmentId: "CLIP1", segment: { id: "CLIP1", shot_ids: ["SHOT1"] }, shots: [{ id: "SHOT1", start_frame: 0, end_frame: 48 }], shotInputs: { SHOT1: { keyframePolicy: "none", assetIds: [] } } },
     request_director_clip_refresh: { segmentId: "CLIP1" },
     set_director_brief: { brief: "A traveller returns home." },
+    set_director_story_beats: { hook: "劈头黑斧压来，青锋一横，红莲在笑！", cliffhanger: "刀锋停在咽喉，门却自己开了。" },
     patch_director_source: { entity: "asset", id: "character-1", patch: { description: "Authored character appearance." } },
     replace_director_scene_storyboard: { sceneId: "SC1", shots: [{ id: "SH1", source_scene_id: "SC1", duration_frames: 120, timeline_id: "main", story_order: 0 }], segments: [{ id: "SEG1", shot_ids: ["SH1"] }], shotInputs: { SH1: { keyframePolicy: "none", assetIds: [] } } },
     archive_director_scene: { sceneId: "SC1", expectedCanvasRevision: 1, confirmed: true },
@@ -47,7 +50,7 @@ const examples: Record<string, unknown> = {
     upsert_scene: { scene }, delete_scene: { id: scene.id }, reorder_scenes: { ids: [scene.id] },
     upsert_script_block: { sceneId: scene.id, block }, delete_script_block: { sceneId: scene.id, id: block.id }, reorder_script_blocks: { sceneId: scene.id, ids: [block.id] },
     upsert_shot: { shot: { id: "shot-1", sceneId: scene.id, title: "Arrival", duration: 5, visual: "The traveller enters.", camera: "Static", openingState: "Door closed", endingState: "Door open", sound: "Door creaks", assetNodeIds: [], keyframePolicy: "none" } },
-    delete_shot: { id: "shot-1" }, reorder_shots: { sceneId: scene.id, ids: ["shot-1"] }, set_keyframe: { shotId: "shot-1", nodeId: "image-1" },
+    delete_shot: { id: "shot-1" }, insert_shot: { id: "shot-1", position: "after" }, reorder_shots: { sceneId: scene.id, ids: ["shot-1"] }, set_keyframe: { shotId: "shot-1", nodeId: "image-1" },
     set_clip_group: { group: { id: "SEG001", shotIds: ["shot-1"], nodeId: null, segmentId: null, sourceVersion: 0 } }, delete_clip_group: { id: "SEG001" },
     set_settings: { patch: { mode: "manual" } },
     set_archived: { archived: true },
@@ -79,8 +82,8 @@ export function productionOperationContract(operationType?: string, includeDetai
                 : type === "set_archived" ? ["Episode only. Archived episodes are read-only: every other edit, publish, restore, generation run and shared-asset adoption is rejected, and shared-canvas updates stop syncing into the episode. The archive flag is record-level state, not part of the draft; send only this operation, without adoptions, and pass archived=false to unarchive."]
                 : type === "select_director_result" ? ["Successful archived output must belong to the original formal task and exact node/Clip; pass generationLogId or its exact taskId; both revisions must match; active generation and shared reference replacement are rejected. Images require review after selection. No media generation or prompt/timeline replacement occurs."]
                 : type === "restore_archived_scene_results" ? ["Episode draft only. Verifies the archive node, exact Clip identity, succeeded task, generation log and media bytes before restoring outputs to matching scene H3 nodes. Preserves the original archive and provenance; creates no task and does not modify the published version."]
-                : type === "edit_director_shot" ? ["Prompt v2 only. Insert/duplicate/delete/move maintain stable Shot and Clip identities. Split/merge rebase local ledger events, timed performance, keyframes and utterance coverage without changing dialogue text or duration. Crossing dialogue text is allocated from the existing audio window by default; textOffsets is an optional override. Merge automatically combines complementary camera fields and unions/deduplicates attention_subject_ids; when the same camera field conflicts, cameraShotId selects which Shot's value takes precedence. Camera and performance fields in firstShotPatch are nested patches: omitted fields are preserved, while arrays, nulls and scalars replace only their field. Delete removes the Shot and its exclusive dialogue/events, retaining other Shots and remaining cross-Shot dialogue slices; dependent ledger references are cleaned atomically. Shot duration edits synchronize inherited appearances, keyframe anchors, timed actions/sounds and ledger anchors while leaving dialogue speed unchanged. Deleting the last Shot removes its Clip atomically; no separate command is required. Move stays within a Clip; Clip partition changes use repartition_director_clips."]
-                : type === "upsert_director_subject" || type === "set_director_shot_keyframes" ? ["Use selection.mode=node_selection to follow the smart node's independent reference choice. latest_success and selected_result are explicit binding overrides. Browsing history does not restore generation settings."]
+                : type === "edit_director_shot" ? ["Prompt v2 only. For action=insert, set shotId to add the new Shot after an existing Shot inside that Clip. Omit shotId to create a standalone Clip: pass `shot` for one Shot, or `shots` for the whole authored Shot list (the Clip duration is validated on the total). Use anchorShotId to place it after an existing Shot, or omit it to append; segment.id is optional and Backend generates it when absent. `shotInputs` may override the default {assetIds: [], keyframePolicy: 'none'} per new Shot. Execution settings inherit from the anchor Clip (or the last Clip when appending) and can be overridden in segment. Inserting a standalone Clip after a Shot inside a multi-Shot Clip automatically splits that Clip into continuous groups; every resulting Clip must pass the 4–15 second and dialogue/continuity checks atomically. Insert/duplicate/delete/move maintain stable Shot and Clip identities. Split/merge rebase local ledger events, timed performance, keyframes and utterance coverage without changing dialogue text or duration. Crossing dialogue text is allocated from the existing audio window by default; textOffsets is an optional override. Merge automatically combines complementary camera fields and unions/deduplicates attention_subject_ids; when the same camera field conflicts, cameraShotId selects which Shot's value takes precedence. Camera and performance fields in firstShotPatch are nested patches: omitted fields are preserved, while arrays, nulls and scalars replace only their field. Delete removes the Shot and its exclusive dialogue/events, retaining other Shots and remaining cross-Shot dialogue slices; dependent ledger references are cleaned atomically. Shot duration edits synchronize inherited appearances, keyframe anchors, timed actions/sounds and ledger anchors while leaving dialogue speed unchanged. Deleting the last Shot removes its Clip atomically; no separate command is required. Move stays within a Clip; Clip partition changes use repartition_director_clips."]
+                : type === "upsert_director_subject" || type === "set_director_shot_keyframes" ? ["Use selection.mode=node_selection to follow the smart node's independent reference choice. For a required keyframe (requiredForSubmission defaults to true), provide sourceNode with the actual image canvas projectId and nodeId. Other selection modes follow their source binding rules; latest_success and selected_result are explicit binding overrides. Browsing history does not restore generation settings."]
                 : type === "set_director_production" ? ["Example is schema-valid only; replace hashes and engine with actual validated receipts."]
                 : ["Target IDs, ownership, revision and production stage are checked against the current production."] };
         }),
@@ -342,7 +345,8 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
             }
             const resolvedTarget = items.find(item => fieldId(item) === id)!;
             const forbidden = Object.keys(patch).filter(key => !(directorPatchFields[entity] as readonly string[]).includes(key));
-            if (forbidden.length) throw new Error(`不允许直接修改字段：${forbidden.join(", ")}`);
+            if (forbidden.some(key => key === "performance" || key === "combat")) throw new Error(`字段 ${forbidden.filter(key => key === "performance" || key === "combat").join(", ")} 已下线（旧制作台字段族）：新版制作台不写它，请改用 action / imagePrompt / videoPrompt / state_description 描述表演与打戏`);
+        if (forbidden.length) throw new Error(`不允许直接修改字段：${forbidden.join(", ")}`);
             if (entity === "shot") for (const field of ["camera", "performance"] as const) {
                 if (patch[field] && typeof patch[field] === "object" && !Array.isArray(patch[field])) patch[field] = mergeSourcePatchObject(resolvedTarget[field], patch[field]);
             }
@@ -355,6 +359,12 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
             }
             if (entity === "segment" && Object.hasOwn(patch, "styleTemplateId") && patch.styleTemplateId !== null && !(isH3StyleTemplateId(patch.styleTemplateId) || typeof patch.styleTemplateId === "string" && /^[a-z0-9][a-z0-9-]{0,47}$/i.test(patch.styleTemplateId))) throw new Error("无效 H3 风格模板 ID");
             if (entity === "asset" && patch.canvas_scope !== undefined && !["shared", "episode"].includes(String(patch.canvas_scope))) throw new Error("资产画布归属只能是 shared 或 episode");
+            if (entity === "asset" && patch.sharedSource !== undefined) {
+                const shared = record(patch.sharedSource);
+                for (const field of ["dramaId", "assetId", "sourceProjectId", "sourceNodeId"]) {
+                    if (!String(shared[field] || "").trim()) throw new Error(`共享来源缺少 ${field}`);
+                }
+            }
             if (entity === "asset" && patch.canvas_scope === "episode" && resolvedTarget.sharedSource) throw new Error("剧目共享源节点必须保留 shared 归属；需要本集专用版本时请新建分集资产");
             if (entity === "asset" && patch.status !== undefined && !["planned", "approved"].includes(String(patch.status))) throw new Error("资产计划状态只能是 planned 或 approved");
             if (entity === "asset" && patch.status !== undefined && id && Object.hasOwn(director.source, "style_lock")) {
@@ -375,21 +385,11 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
                 if (!features || typeof features !== "object" || Array.isArray(features)) throw new Error("镜头特性必须是布尔标记对象");
                 for (const [key, value] of Object.entries(features)) if (typeof value !== "boolean") throw new Error(`镜头特性 ${key} 只能是 true 或 false`);
             }
-            if (entity === "shot" && Object.hasOwn(patch, "combat") && patch.combat !== null) {
-                if (!patch.combat || typeof patch.combat !== "object" || Array.isArray(patch.combat)) throw new Error("打戏数据必须是对象，或用 null 清除");
-                if (record(patch.features).combat === false) throw new Error("features.combat 关闭时不能保存打戏数据");
-            }
-            if (entity === "shot" && Object.hasOwn(patch, "performance") && patch.performance !== null) {
-                const performance = patch.performance;
-                if (!performance || typeof performance !== "object" || Array.isArray(performance)) throw new Error("表演设计必须是对象，或用 null 清除");
-                const data = record(performance);
-                const tracks = data.tracks;
-                if (tracks !== undefined && (!tracks || typeof tracks !== "object" || Array.isArray(tracks))) throw new Error("表演轨道必须是对象");
-                if (tracks && typeof tracks === "object" && !Array.isArray(tracks)) for (const [name, raw] of Object.entries(tracks)) {
-                    const track = record(raw);
-                    if (!Number.isInteger(track.start) || !Number.isInteger(track.end) || Number(track.start) < 0 || Number(track.end) < Number(track.start)) throw new Error(`表演轨道 ${name} 的 start/end 帧无效`);
-                    if (typeof track.cue !== "string" || typeof track.visibility !== "string") throw new Error(`表演轨道 ${name} 需要 cue 与 visibility 文本`);
-                }
+            // performance / combat 已退出写入白名单（旧制作台字段族），这里不再校验；
+            // 新流程的表演意图写在 action / imagePrompt 里，最终由 segment.prompt 承载。
+            // performance / combat 属旧制作台字段族，新版不再写入；白名单已移除，这里只留可执行的提示。
+            for (const legacy of ["performance", "combat"] as const) {
+                if (Object.hasOwn(patch, legacy)) throw new Error(`字段 ${legacy} 已下线（旧制作台字段族）：新版制作台不写它，请改用 action / imagePrompt / videoPrompt / state_description 描述表演与打戏`);
             }
             if (entity === "shot" && Object.hasOwn(patch, "camera")) requireShotFraming(patch.camera, id);
             if (entity === "segment" && Object.hasOwn(patch, "animation_term_ids")) {
@@ -419,6 +419,9 @@ export function applyDirectorSourcePatch(director: DirectorProduction, entity: k
             }
             const previousDuration = Number(resolvedTarget.duration_frames);
             Object.assign(resolvedTarget, patch);
+            // 资产卡的图片路由/配方/模式/生成状态一律由卡片自身推导：旧卡缺少这些字段时，
+            // 编译器只会抛 "IM2 alias routing missing"，所以任何一次写入都顺手补齐。
+            if (entity === "asset_card" && collection === "asset_cards") Object.assign(resolvedTarget, normalizeAssetCard(resolvedTarget).card);
             // A production asset can point at a character/scene registry row. Keep
             // those display fields together at the source boundary so the normal
             // production projection updates the corresponding canvas entity node.
@@ -493,5 +496,6 @@ export function outgoingDirectorBoundary(director: DirectorProduction, segmentId
     const matches = director.boundaries.filter(edge => edge.from === segmentId);
     if (matches.length !== 1 || matches[0].to !== to || typeof matches[0].tailFrame !== "boolean" || typeof matches[0].motionContext !== "boolean" || typeof matches[0].reason !== "string" || !matches[0].reason.trim()) return undefined;
     if (matches[0].tailFrame && matches[0].motionContext) throw new Error(`CONTINUITY_MODES_CONFLICT: ${segmentId} → ${to} 尾帧参考与 Motion Context 不能同时开启`);
+    if (matches[0].videoContinuation && (matches[0].tailFrame || matches[0].motionContext)) throw new Error(`CONTINUITY_MODES_CONFLICT: ${segmentId} → ${to} 视频续写不能与尾帧参考或 Motion Context 同时开启`);
     return matches[0];
 }

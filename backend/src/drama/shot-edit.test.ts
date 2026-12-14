@@ -257,3 +257,49 @@ test("production transaction replays structural edits once, keeps other episodes
     assert.deepEqual(service.get("ep").draft.director!.source.utterances, []);
     assert.deepEqual(service.get("other"), other);
 });
+
+test("insert 不传 shotId 时可用 shots[] 一次建多镜段落，并按合计校验时长", () => {
+    const d = fixture();
+    const shot = (id: string, frames: number) => ({ id, timeline_id: "T", scene_id: "SC", duration_frames: frames, title: id,
+        visual: "动作。", camera: { framing: "WS", attention_subject_ids: ["SUB"], editorial_reason: "验证" }, subject_usages: [] });
+    editDirectorShot(d, { type: "edit_director_shot", action: "insert", anchorShotId: "S2", segment: { id: "NEW", summary: "新段" },
+        shotInputs: { S9: { keyframePolicy: "reuse", assetIds: ["K"] } },
+        shots: [shot("S8", 48), shot("S9", 72)] } as any);
+    const source = d.source as any;
+    assert.deepEqual(source.segments.map((segment: any) => segment.id), ["C", "NEW"]);
+    assert.deepEqual(source.segments[1].shot_ids, ["S8", "S9"]);
+    assert.equal(source.segments[1].mode, "T2VA");
+    // 克隆模板没有该主体用法时按 attention_subject_ids 补齐
+    assert.deepEqual(source.shots.find((row: any) => row.id === "S8").subject_usages.map((usage: any) => usage.subjectId), ["SUB"]);
+    assert.equal(d.shotInputs.S9.keyframePolicy, "reuse");
+    assert.equal(d.shotInputs.S8.keyframePolicy, "none");
+
+    const tooLong = fixture();
+    assert.throws(() => editDirectorShot(tooLong, { type: "edit_director_shot", action: "insert", anchorShotId: "S2",
+        shots: [shot("S8", 240), shot("S9", 240)] } as any), /4–15 秒/);
+    const tooShort = fixture();
+    assert.throws(() => editDirectorShot(tooShort, { type: "edit_director_shot", action: "insert", anchorShotId: "S2",
+        shots: [shot("S8", 24), shot("S9", 12)] } as any), /4–15 秒/);
+});
+
+test("split 把镜头台词整段留在前半镜、后半镜清空，merge 再原样合回（不再按 utterance_refs 切字）", () => {
+    const d = fixture(), source = d.source as any;
+    source.shots[0].dialogues = [{ speaker: "栓子", text: "回来先问蛋" }];
+    editDirectorShot(d, { type: "edit_director_shot", action: "split", shotId: "S1", newShotId: "N", splitFrame: 24, textOffsets: { U: 2 } });
+    const [first, second] = (d.source as any).shots;
+    assert.deepEqual(first.dialogues, [{ speaker: "栓子", text: "回来先问蛋" }]);
+    assert.deepEqual(second.dialogues, []);
+    editDirectorShot(d, { type: "edit_director_shot", action: "merge", shotId: "S1", targetShotId: "N" });
+    assert.deepEqual((d.source as any).shots[0].dialogues, [{ speaker: "栓子", text: "回来先问蛋" }]);
+});
+
+test("merge 合并两镜各自的台词，一句不丢", () => {
+    const d = fixture(), source = d.source as any;
+    source.shots[0].dialogues = [{ speaker: "栓子", text: "回来先问蛋" }];
+    source.shots[1].dialogues = [{ speaker: "旁白", text: "屋外有人应了一声。" }];
+    editDirectorShot(d, { type: "edit_director_shot", action: "merge", shotId: "S1", targetShotId: "S2" });
+    assert.deepEqual((d.source as any).shots[0].dialogues, [
+        { speaker: "栓子", text: "回来先问蛋" },
+        { speaker: "旁白", text: "屋外有人应了一声。" },
+    ]);
+});

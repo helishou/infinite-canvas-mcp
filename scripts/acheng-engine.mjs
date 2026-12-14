@@ -3,7 +3,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { runAchengPython } from '@basketikun/canvas-agent/skills/acheng';
+import { defaultAchengHome, runAchengPython } from '@basketikun/canvas-agent/skills/acheng';
 
 export const UPSTREAM = 'https://github.com/helishou/acheng-director-skill.git';
 const scripts = path.dirname(fileURLToPath(import.meta.url));
@@ -87,7 +87,7 @@ export function runtimePatchVersion(upstream) {
 export class AchengEngine {
   constructor(home, upstream = UPSTREAM, repository = projectRoot, sourceDirectory = process.env.ACHENG_SOURCE) {
     this.repository = path.resolve(repository);
-    this.home = path.resolve(home || process.env.INFINITE_CANVAS_ACHENG_HOME || path.join(this.repository, '.canvas-runtime')); this.upstream = upstream;
+    this.home = path.resolve(home || defaultAchengHome(this.repository)); this.upstream = upstream;
     this.projectSkill = path.join(this.repository, '.agents', 'skills', 'acheng-director');
     this.base = path.join(this.home, 'skill-runtimes', 'acheng-director');
     this.source = sourceDirectory ? path.resolve(sourceDirectory) : this.projectSkill;
@@ -180,7 +180,7 @@ export class AchengEngine {
       // by the upstream code-contract byte hashes.
       const changedCodeContracts = changedContracts.filter(file => file !== 'SKILL.md' && file !== 'data/module-registry.json');
       if (changedCodeContracts.length) {
-        const fixes = ['SKILL.md', 'references/90-production-contract.md', 'scripts/reference_bindings.py', 'scripts/h3_contract.py', 'scripts/h3_final_format.py', 'scripts/style_anchor.py', 'scripts/asset_plan.py', 'scripts/compile_h3.py', 'scripts/compile_assets.py', 'scripts/post_hooks.py', 'scripts/orchestrator_plan.py'];
+        const fixes = ['SKILL.md', 'references/90-production-contract.md', 'scripts/reference_bindings.py', 'scripts/h3_contract.py', 'scripts/h3_final_format.py', 'scripts/style_anchor.py', 'scripts/asset_plan.py', 'scripts/compile_h3.py', 'scripts/compile_assets.py', 'scripts/post_hooks.py', 'scripts/orchestrator_plan.py', 'scripts/orchestrator_commit.py'];
         if (changedCodeContracts.some(file => !fixes.includes(file))) throw new Error(`Upstream contract changed: ${changedContracts.join(', ')}. Review compatibility before activation. Candidate retained: ${candidate}`);
         // The Canvas contract probe imports the compatibility source schema, so
         // it cannot run against the raw archive. Apply the reviewed overlay and
@@ -194,6 +194,8 @@ export class AchengEngine {
       if (!upstreamFixed) runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'compat.py'), directory], directory);
       runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'verify.py'), directory], directory);
       runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'model-contract.test.py'), directory], directory);
+      runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'framing-balance.test.py'), directory], directory);
+      runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'spatial-lint.test.py'), directory], directory);
       runPython(['-B', '-X', 'utf8', 'scripts/validate_director_contract.py'], directory);
       applyRuntimeSkillOverlay(directory);
       const version = fs.readFileSync(path.join(directory, 'SKILL.md'), 'utf8').match(/version:\s*"([^"]+)"/)?.[1] || 'unknown';

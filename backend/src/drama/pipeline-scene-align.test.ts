@@ -1,0 +1,47 @@
+/**
+ * 拆镜回写前的环境/场次对齐：生成时用具体场景实体，回写 op 只认剧本场次 occurrence。
+ * 这里覆盖实体 id 无法映射成 sceneId 导致 SCENE_STORYBOARD_SCENE_NOT_FOUND 的真实形状。
+ */
+import assert from "node:assert/strict";
+type TestFn = (name: string, fn: () => void | Promise<void>) => void;
+let test: TestFn;
+if ((process.env as Record<string, string | undefined>).VITEST) {
+    // @ts-ignore vitest 由 npx 临时提供，项目自身不需要该依赖
+    test = (await import("vitest")).test as unknown as TestFn;
+} else {
+    test = (await import("node:test")).default as unknown as TestFn;
+}
+import { alignPlannedShotScenes } from "./pipeline.js";
+
+const scenes = [
+    { id: "script-74105f080811", environmentId: "第一章 二害与初遇", title: "第一章 二害与初遇" },
+];
+const environments = [
+    { id: "entity-scene-vv474z", name: "南漳七绝山官道" },
+    { id: "entity-scene-14t1stg", name: "荒野古道" },
+];
+
+test("实体环境映射到唯一剧本场次，实体 id 留在 sceneEnvironmentId 供图片绑定", () => {
+    const shots = [
+        { id: "SH1", scene_id: "entity-scene-vv474z" },
+        { id: "SH2", scene_id: "entity-scene-14t1stg", sceneEnvironmentId: "entity-scene-14t1stg" },
+    ];
+    const aligned = alignPlannedShotScenes(shots, scenes, environments);
+    assert.deepEqual(aligned.map(shot => shot.scene_id), ["第一章 二害与初遇", "第一章 二害与初遇"]);
+    assert.deepEqual(aligned.map(shot => shot.sceneEnvironmentId), ["entity-scene-vv474z", "entity-scene-14t1stg"]);
+    assert.deepEqual(aligned.map(shot => shot.id), ["SH1", "SH2"], "不改镜头身份与顺序");
+    assert.notEqual(aligned[0], shots[0], "返回新对象，不就地改 planner 产物");
+});
+
+test("已是剧本场次环境的镜头保持原样，不覆盖显式 sceneEnvironmentId", () => {
+    const shot = { id: "SH1", scene_id: "第一章 二害与初遇", sceneEnvironmentId: "entity-scene-vv474z" };
+    const [aligned] = alignPlannedShotScenes([shot], scenes, environments);
+    assert.equal(aligned, shot);
+});
+
+test("多个剧本场次且无匹配时保持原值，交给后端校验明确拒绝而不瞎猜", () => {
+    const many = [...scenes, { id: "script-2", environmentId: "第二章", title: "第二章" }];
+    const shot = { id: "SH1", scene_id: "entity-scene-vv474z" };
+    const [aligned] = alignPlannedShotScenes([shot], many, environments);
+    assert.equal(aligned, shot);
+});

@@ -38,6 +38,10 @@ test("one case-insensitive, whitespace-tolerant search matches canvas and drama 
     assert.equal(matchesProjectQuery("春日剧目", "春日"), true);
     assert.equal(matchesProjectQuery("Canvas", ""), true);
     assert.equal(matchesProjectQuery("Canvas", "Drama"), false);
+    // 旧缓存/缺 title 的项目不能让目录页渲染崩溃。
+    assert.equal(matchesProjectQuery(undefined, "anything"), false);
+    assert.equal(matchesProjectQuery(null, ""), true);
+    assert.equal(matchesProjectQuery(123, "123"), true);
 });
 
 test("the free directory excludes actual shared and episode bindings, not legacy drama folder membership", () => {
@@ -90,7 +94,7 @@ test("the unified directory is additive and preserves all established routes", (
     const router = readFileSync(new URL("../../router.tsx", import.meta.url), "utf8");
     const paths = [...router.matchAll(/path:\s*"([^"]+)"/g)].map(match => match[1]);
     assert.deepEqual(new Set(paths), new Set([
-        "/", "/projects", "/production", "/director", "/director/:projectId", "/image", "/video", "/assets", "/prompts", "/canvas", "/canvas/performance", "/canvas/:id", "/drama", "/drama/episodes/:episodeId/production", "/drama/scenes/:sceneId/production", "/workflows", "/config", "/diagnostics/mcp", "/analytics/local", "/pelican-bike", "*",
+        "/", "/projects", "/drama-studio", "/drama-studio/new", "/production", "/director", "/director/:projectId", "/image", "/video", "/assets", "/prompts", "/skills", "/rules", "/canvas", "/canvas/performance", "/canvas/:id", "/drama", "/drama/episodes/:episodeId/production", "/drama/scenes/:sceneId/production", "/workflows", "/config", "/diagnostics/mcp", "/analytics/local", "/pelican-bike", "*",
     ]));
     assert.match(router, /const CanvasProjectPage = lazy\(loadCanvasProjectPage\)/, "the existing draft-safe lazy project loader must stay in use");
 });

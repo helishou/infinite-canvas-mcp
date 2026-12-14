@@ -52,7 +52,8 @@ test("存量角色 binding 快照缺 url 时由角色组本体补齐，不再阻
     }]));
     assert.equal(result.issues.some((issue) => issue.code === "character_group_preview_url_missing"), false);
     assert.doesNotThrow(() => assertReferenceCompilation(result));
-    assert.equal(result.references[0].url, "https://media.test/a.png");
+    // 单一数据源：输出 url 恒由权威 storageKey 派生，不再透传造型目录的外部 url。
+    assert.equal(result.references[0].url, "/media/image%3Aa");
 });
 
 test("角色组本体缺少媒体时预检仍阻断", () => {

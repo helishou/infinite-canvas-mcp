@@ -2,16 +2,18 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, typ
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { App, Button, Tooltip } from "antd";
 import dayjs from "dayjs";
-import { Bot, History, LocateFixed, MessageSquare, PlugZap, Plus, Sparkles, Terminal } from "lucide-react";
+import { Bot, History, LocateFixed, MessageSquare, PlugZap, Plus, Sparkles, Terminal, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import i18n from "@/i18n";
 import { readAgentUrlBootstrap } from "@/lib/agent/agent-url-bootstrap";
 import { ACHENG_DIRECTOR_SKILL_NAME, findProjectAchengDirectorSkill, creativeLaunchPrompt } from "@/lib/agent/creative-launch";
 import { selectAvailableAgentModel } from "@/lib/agent/agent-model-selection";
+import { engineMismatch, modelEngine, rememberModelByEngine, rememberedModelForEngine, type AgentEngine } from "@/lib/agent/agent-engine-memory";
+import { subscribeUseMarketSkill } from "@/lib/market-skill-bus";
 import { enqueueAgentPrompt } from "@/lib/agent/agent-prompt-queue";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { upscaleDataUrl } from "@/lib/canvas/canvas-image-data";
+import { resizeDataUrl } from "@/lib/canvas/canvas-image-data";
 import { imageMetadata } from "@/lib/canvas/canvas-node-factory";
 import { fitNodeSize } from "@/lib/canvas/canvas-node-size";
 import { resolveCanvasReferenceImages } from "@/lib/canvas/canvas-resource-references";
@@ -32,7 +34,7 @@ import { productionObjectForPresentation, productionObjectPath, productionObject
 import { type CanvasAgentOp, type CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
 import { isSiteTool, runSiteTool } from "@/lib/agent/agent-site-tools";
 import { acknowledgeCodexHistory, activateAgentClient, AgentApiError, fetchAgentJson, interruptCodexTurn, postCodexApproval, postState, postToolResult } from "@/services/api/canvas-agent";
-import { AgentChatTimeline, AgentTaskProgress, AgentUsageBar } from "./agent-chat";
+import { AgentChatTimeline, AgentUsageBar } from "./agent-chat";
 import { AgentChatComposer } from "./agent-chat-composer";
 import { AgentChatQueue } from "./agent-chat-queue";
 import { useAgentPromptQueue, type AgentPromptSubmissionResult } from "./use-agent-prompt-queue";
@@ -46,7 +48,6 @@ import {
     agentErrorView,
     attachmentPayloadBytes,
     compactText,
-    eventUsage,
     formatAgentActivity,
     formatAgentEvent,
     formatAgentEventLog,
@@ -59,6 +60,7 @@ import {
     isReasoningSummary,
     mergeAgentMessages,
     mergeStreamText,
+    mergeUsage,
     normalizeHistoryMessages,
     normalizeText,
     parseEventData,
@@ -87,6 +89,8 @@ const AGENT_PROTOCOL_VERSION = 6;
 const HISTORY_RETRY_DELAYS_MS = [0, 150, 350, 700, 1200];
 /** Backend 开发重载期间等它回来再判定连接结果的最长时间。 */
 const BACKEND_RELOAD_WAIT_MS = 20_000;
+// 连接成功不再弹全局提示：面板内的状态文案已足够，SSE 每次握手都会收到新的 hello，
+// 弹提示只会变成噪音。断线与重连仍由 onerror 的告警提示负责。
 const rt = (key: string, options?: Record<string, unknown>) => i18n.t(`agent.runtime.${key}`, options);
 
 type AgentWorkspace = { workspacePath: string; activeThreadId?: string };
@@ -111,8 +115,13 @@ function agentErrorState(error: unknown) {
     return error instanceof AgentApiError ? (error.response as { state?: AgentConversationState }).state : undefined;
 }
 
+/** 线程 id 前缀就是这个对话的运行方式：`hermes-` 走 ACP，`loop-` 走自托管循环，其余是原生 Codex。 */
+function threadRuntime(threadId: string) {
+    return threadId.startsWith("hermes-") ? "hermes" : threadId.startsWith("loop-") ? "loop" : "codex";
+}
+
 function modelNeedsNewConversation(model: AgentModel | undefined, threadId: string) {
-    return Boolean(model?.runtime && threadId && model.runtime !== (threadId.startsWith("llm-") ? "llm" : "codex"));
+    return Boolean(model?.runtime && threadId && model.runtime !== threadRuntime(threadId));
 }
 
 function conversationBootstrapView(conversation: AgentConversationState) {
@@ -154,7 +163,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     // canvasContext is intentionally excluded because project updates it every frame during dragging and resizing.
     // The panel uses it only for ref synchronization and debounced postState calls, never during rendering.
     // Subscribing here would rerender the panel every frame and amplify the #185 crash, so it is observed imperatively below.
-    const { width, url, token, connected, enabled, prompt, attachments, sending, waiting, tokenUsage, eventLogs, threads, activeThreadId, workspacePath, loadingThreads, activeTab, confirmTools, permissionMode, models, model, reasoningEffort, activity, conversation, connectError, pendingTool, pendingApprovals, creativeLaunch, scopedTask, queuedPrompts, pausedPromptQueueScopes, codexRuntime } = useAgentStore(
+    const { width, url, token, connected, enabled, prompt, attachments, sending, waiting, tokenUsage, eventLogs, threads, activeThreadId, workspacePath, loadingThreads, activeTab, confirmTools, permissionMode, models, model, reasoningEffort, activity, conversation, connectError, pendingTool, pendingApprovals, creativeLaunch, scopedTask, queuedPrompts, pausedPromptQueueScopes, codexRuntime, agentEngine } = useAgentStore(
         useShallow((state) => ({
             width: state.width,
             url: state.url,
@@ -187,6 +196,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             queuedPrompts: state.queuedPrompts,
             pausedPromptQueueScopes: state.pausedPromptQueueScopes,
             codexRuntime: state.codexRuntime,
+            agentEngine: state.agentEngine,
         })),
     );
     const setAgentState = useAgentStore((state) => state.setAgentState);
@@ -205,7 +215,8 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     const conversationReady = conversation.status === "ready" || conversation.status === "warning";
     const queueBusy = codexRuntime.busy || waiting || conversation.status === "running";
     const queueWaiting = waiting || (codexRuntime.busy && codexRuntime.threadId === activeThreadId);
-    const conversationCanAcceptInput = conversationReady || conversation.status === "running";
+    // 初始化期间也允许输入：后端 /codex/turn 会先等这一轮建完再跑，避免用户干等 4 秒点不动。
+    const conversationCanAcceptInput = conversationReady || conversation.status === "running" || conversation.status === "preparing";
     const conversationBusy = conversation.status === "preparing" || conversation.status === "running";
     const closePanel = useAgentStore((state) => state.closePanel);
     const pushMessage = useAgentStore((state) => state.addMessage);
@@ -224,12 +235,15 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     const connectionPendingRef = useRef(false);
     const connectedRef = useRef(false);
     const errorLoggedRef = useRef(false);
+    /** 掉线自动重连的退避计数：连上 hello 后清零，用户显式断开时随 effect 清理停下。 */
+    const retryAttemptsRef = useRef(0);
     const attachmentUrlsRef = useRef(new Set<string>());
     const clientIdRef = useRef("");
     const [clientReady, setClientReady] = useState(false);
     const [reconnectEpoch, setReconnectEpoch] = useState(0);
     const loadThreadsSequenceRef = useRef(0);
     const threadMessagesRef = useRef(new Map<string, AgentChatItem[]>());
+    const pendingHistoryModelRef = useRef<{ threadId: string; model: string } | null>(null);
     const authoritativeHistoryTurnsRef = useRef(new Set<string>());
     const liveTurnKeysRef = useRef(new Set<string>());
     const runtimeCursorRef = useRef<{ instanceId: string; revision: number } | null>(null);
@@ -273,6 +287,16 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             const history = normalizeHistoryMessages(thread.messages || []);
             const latest = useAgentStore.getState();
             if (sequence !== loadThreadsSequenceRef.current || latest.activeThreadId !== threadId) return false;
+            const historyModel = String(thread.thread?.model || "").trim();
+            if (historyModel) {
+                const selected = selectAvailableAgentModel(latest.models, historyModel, latest.reasoningEffort);
+                if (selected.model === historyModel) {
+                    pendingHistoryModelRef.current = null;
+                    setAgentState({ model: selected.model, reasoningEffort: selected.reasoningEffort });
+                } else {
+                    pendingHistoryModelRef.current = { threadId, model: historyModel };
+                }
+            }
             const historyTurns = authoritativeHistoryTurnKeys(threadId, thread.settledTurnIds || []);
             const hasExpectedTurn = !expectedTurnId || historyTurns.has(`${threadId}\0${expectedTurnId}`);
             const activeTurnSettled = Boolean(latest.activeTurnId && historyTurns.has(`${threadId}\0${latest.activeTurnId}`));
@@ -311,6 +335,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             loadThreadsSequenceRef.current += 1;
             authoritativeHistoryTurnsRef.current.clear();
             liveTurnKeysRef.current.clear();
+            pendingHistoryModelRef.current = null;
         }
         const messages = keepPendingMessage
             ? [scopeChatItem(pendingMessage!, nextThreadId, "")]
@@ -348,7 +373,11 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         let sequence = ++loadThreadsSequenceRef.current;
         setAgentState({ loadingThreads: true });
         try {
-            const data = await fetchAgentJson<AgentThreadsResponse>(endpoint, token, `/codex/threads?source=${legacyHistoryRef.current ? "codex" : "llm"}`);
+            // 历史来源只由设置里的导演渠道决定：未选 Codex 时一律读 Hermes，
+            // 不从会话 id 推断，避免遗留会话把请求带进 Codex 分支并拉起本机 Codex。
+            const engine = useAgentStore.getState().agentEngine;
+            const source = engine === "codex" ? "codex" : engine === "loop" ? "loop" : "hermes";
+            const data = await fetchAgentJson<AgentThreadsResponse>(endpoint, token, `/codex/threads?source=${source}`);
             if (sequence !== loadThreadsSequenceRef.current) return;
             if (data.conversation) {
                 applyConversationState(data.conversation);
@@ -374,9 +403,6 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
 
     useEffect(() => {
         if (!activeThreadId) return;
-        const legacy = !activeThreadId.startsWith("llm-");
-        legacyHistoryRef.current = legacy;
-        setLegacyHistory(legacy);
         void loadThreads(true);
     }, [activeThreadId, loadThreads]);
 
@@ -459,6 +485,25 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         setAgentState({ connected: false });
         let protocolRejected = false;
         let eventQueue = Promise.resolve();
+        let retryTimer: ReturnType<typeof setTimeout> | null = null;
+        /**
+         * 掉线后按退避自动重连，而不是停在「连接本地 Agent」等用户手动点。
+         * Backend 热重载／Agent 进程重启会把 SSE 打断，重连几次通常就回来了；
+         * 用户显式断开时 enabled 变 false，effect 重跑会清掉这里的定时器并停下。
+         */
+        const scheduleReconnect = () => {
+            if (disposed || protocolRejected || retryTimer) return;
+            const state = useAgentStore.getState();
+            if (!state.enabled || !String(state.token || "").trim()) return;
+            // 不设总次数上限：开发重载可能持续几分钟，连不上就一直按 30s 重试；
+            // 用户显式断开会让 enabled 变 false，effect 重跑后这里不再排期。
+            retryAttemptsRef.current += 1;
+            const delay = Math.min(30000, 2000 * 2 ** (retryAttemptsRef.current - 1));
+            retryTimer = setTimeout(() => {
+                retryTimer = null;
+                if (!disposed) setReconnectEpoch(value => value + 1);
+            }, delay);
+        };
         runtimeCursorRef.current = null;
         setRuntimeHeartbeatMs(0);
         runtimeRequestSequenceRef.current++;
@@ -517,6 +562,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                 ? bindPendingTurnMessages(current.messages.filter((item) => !isConnectionErrorMessage(item)), nextThreadId, activeTurnId)
                 : current.messages.filter((item) => !isConnectionErrorMessage(item));
             errorLoggedRef.current = false;
+            retryAttemptsRef.current = 0;
             connectedRef.current = true;
             setAgentState({
                 connected: true,
@@ -531,7 +577,6 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                 messages,
                 pendingApprovals,
             });
-            if (!headless) message.success(rt("localAgentConnected"));
             if (hello?.runtime) applyRuntimeState(hello.runtime, true);
             if (!busy && previousRuntime.activeThreadId === nextThreadId && previousRuntime.activeTurnId) void loadThreads(false, previousRuntime.activeTurnId);
             void postState(endpoint, token, clientId, canvasContextRef.current?.snapshot || null);
@@ -720,9 +765,12 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             // Keep EventSource open after the first failed handshake too. The browser
             // retries the SSE connection; closing it here turned transient startup or
             // reconnect failures into a permanent disconnect that needed user action.
+            // 浏览器放弃重试或后端还在重启时，这里自己按退避再连，不让面板停在连接页。
+            scheduleReconnect();
         };
         return () => {
             disposed = true;
+            if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
             runtimeRequestSequenceRef.current++;
             source.close();
             connectedRef.current = false;
@@ -740,6 +788,35 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         if (connected) void loadSkills(endpoint, token);
     }, [connected, endpoint, loadSkills, token]);
 
+    // 技能广场「用此技能对话」：强制刷新技能列表后选中对应技能、填入提示并打开面板。
+    // 只选中不发送，用户可继续补充要求；不会改动任何生成 prompt。
+    useEffect(() => subscribeUseMarketSkill(async (detail) => {
+        const store = useAgentStore.getState();
+        store.setAgentState({ panelOpen: true, panelMounted: true, activeTab: "chat" });
+        if (!store.enabled || !store.connected) {
+            message.warning(i18n.t("skillMarket.useSkill.disconnected"));
+            return;
+        }
+        let skills = useAgentSkillStore.getState().skills;
+        try {
+            await loadSkills(endpoint, token, true);
+            skills = useAgentSkillStore.getState().skills;
+        } catch { /* 沿用已有列表再尝试匹配 */ }
+        const names = [detail.name, detail.slug].filter(Boolean) as string[];
+        const matched = skills.find(skill => skill.enabled && (detail.path
+            ? names.includes(skill.name) && skill.path === detail.path
+            : names.includes(skill.name)))
+            || skills.find(skill => skill.enabled && names.includes(skill.name))
+            || null;
+        if (!matched) {
+            message.warning(i18n.t("skillMarket.useSkill.notFound", { name: detail.name }));
+            return;
+        }
+        useAgentSkillStore.getState().selectSkill(matched, detail.prompt || "");
+        useAgentStore.getState().setAgentState({ prompt: detail.prompt || "" });
+        message.success(i18n.t("skillMarket.useSkill.ready", { name: matched.interface?.displayName || matched.name }));
+    }), [endpoint, token, loadSkills, message]);
+
     useEffect(() => {
         if (!connected) return;
         let disposed = false;
@@ -747,11 +824,23 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             .then((response) => {
                 if (disposed) return;
                 const state = useAgentStore.getState();
-                setAgentState(selectAvailableAgentModel(response.data || [], state.model, state.reasoningEffort));
+                const pendingHistoryModel = pendingHistoryModelRef.current;
+                const restoreHistoryModel = pendingHistoryModel?.threadId === state.activeThreadId ? pendingHistoryModel.model : "";
+                // 无历史模型要恢复时，按设置里的渠道取该渠道记住的模型作为初始选择。
+                const engineInitial = !restoreHistoryModel && state.agentEngine
+                    ? rememberedModelForEngine(response.data || [], state.agentEngine, state.modelByEngine, state.model)
+                    : "";
+                const selected = selectAvailableAgentModel(response.data || [], restoreHistoryModel || engineInitial || state.model, state.reasoningEffort);
+                if (restoreHistoryModel && selected.model === restoreHistoryModel) {
+                    pendingHistoryModelRef.current = null;
+                    setAgentState(selected);
+                } else {
+                    useAgentStore.setState(selected);
+                }
             })
             .catch((error) => {
                 if (disposed) return;
-                setAgentState({ models: [], model: "", reasoningEffort: "" });
+                useAgentStore.setState({ models: [] });
                 addEventLog(rt("modelListFailed"), error);
             });
         return () => { disposed = true; };
@@ -1021,13 +1110,13 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
 
     const addAttachments = async (files: FileList | File[] | null) => {
         if (!files) return;
-        const images = Array.from(files).filter((file) => file.type.startsWith("image/"));
+        const mediaFiles = Array.from(files).filter((file) => /^(image|video)\//.test(file.type));
         const prev = useAgentStore.getState().attachments;
         try {
             const next = await Promise.all(
-                images.slice(0, Math.max(0, MAX_ATTACHMENTS - prev.length)).map(async (file) => {
+                mediaFiles.slice(0, Math.max(0, MAX_ATTACHMENTS - prev.length)).map(async (file) => {
                     const dataUrl = await readDataUrl(file);
-                    const meta = await readImageMeta(dataUrl);
+                    const meta = file.type.startsWith("video/") ? { width: 0, height: 0 } : await readImageMeta(dataUrl);
                     const url = URL.createObjectURL(file);
                     attachmentUrlsRef.current.add(url);
                     return { id: createId(), name: file.name, type: file.type, size: file.size, width: meta.width, height: meta.height, url, dataUrl };
@@ -1178,14 +1267,15 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             return;
         }
         try {
-            const input: { ops?: CanvasAgentOp[]; path?: string; production?: { kind?: "canvas" | "episode" | "scene"; id?: string; workId?: string; runId?: string } } = payload.input || {};
+            const input: { ops?: CanvasAgentOp[]; path?: string; production?: { kind?: "canvas" | "episode" | "scene"; id?: string; workId?: string; runId?: string; view?: "director" | "studio" } } = payload.input || {};
             addEventLog(toolName(payload.name), payload, payload);
             let result: unknown;
             let appliedOps = input.ops || [];
             if (payload.name === "site_navigate") {
                 if (input.production) {
-                    const { kind, id, workId, runId } = input.production;
+                    const { kind, id, workId, runId, view } = input.production;
                     if (!kind || !id || !workId) throw new Error("制作导航需要真实对象 ID 和当前 workId");
+                    if (view === "studio" && kind !== "episode") throw new Error("剧目制作台只支持分集对象");
                     const owner = { kind, id } as const;
                     const productionOwner = productionTarget(owner);
                     const [{ readiness }, { production }] = await Promise.all([fetchProductionReadiness(productionOwner, { runId }), fetchEpisodeProduction(productionOwner)]);
@@ -1201,7 +1291,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     }
                     follow.setTarget({ ...owner, workId, runId: presentation.runId || runId, threadId: activeThreadId });
                     follow.setPresentation(presentation);
-                    const path = productionPresentationPath(presentation);
+                    const path = productionPresentationPath(presentation, undefined, { view });
                     if (path.startsWith("/director/")) markProductionEntry();
                     if (follow.guardReason) follow.setPendingPresentation(presentation);
                     else {
@@ -1403,6 +1493,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     function clearAgentSession(patch: Parameters<typeof setAgentState>[0] = {}) {
         loadThreadsSequenceRef.current += 1;
         threadMessagesRef.current.clear();
+        pendingHistoryModelRef.current = null;
         authoritativeHistoryTurnsRef.current.clear();
         liveTurnKeysRef.current.clear();
         threadOperationRef.current = 0;
@@ -1491,8 +1582,12 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             message.info(rt("modelSwitchWhenIdle"));
             return;
         }
+        pendingHistoryModelRef.current = null;
         const effort = selected.defaultReasoningEffort || selected.supportedReasoningEfforts[0]?.reasoningEffort;
-        setAgentState({ model, reasoningEffort: effort || "" });
+        // 按该模型所属渠道记住选择，作为该渠道下次新对话的初始模型。
+        const modelByEngine = rememberModelByEngine(current.modelByEngine, selected);
+        const engine = modelEngine(selected);
+        setAgentState({ model, reasoningEffort: effort || "", modelByEngine, ...(engine ? { agentEngine: engine } : {}) });
         if (needsConversation && await startNewThread({ preserveSkill: true })) message.info(rt("modelConversationCreated"));
     };
 
@@ -1559,6 +1654,42 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         })().catch(error => reject(error instanceof Error ? error.message : rt("sendFailed")));
     }, [scopedTask, enabled, connected, clientReady, skillsLoaded, skillCount, sending, waiting, loadingThreads, conversation.status]);
 
+    // 设置里切换「导演渠道」后自动联动：把选中模型换到该引擎、并起新对话。
+    // 旧线程绑死旧引擎（hermes-/loop-/codex 前缀），不新建对话就会一直走旧引擎——
+    // 这正是「切了引擎却还走 Hermes」的根因。面板忙时不强行新建，提示用户稍后。
+    useEffect(() => {
+        if (!enabled || !connected) return;
+        const onEngineChanged = (event: Event) => {
+            const engine = (event as CustomEvent<{ engine?: AgentEngine }>).detail?.engine;
+            if (!engine) return;
+            const current = useAgentStore.getState();
+            // 回退模型必须属于目标引擎：否则（如 loop 引擎没有记住模型时回退到当前 hermes 模型）
+            // 会造成 engine=loop 但 model=hermes 的错配——对话仍走旧引擎、甚至卡住初始化。
+            const inEngine = current.models.filter((item) => modelEngine(item) === engine);
+            const remembered = current.modelByEngine[engine];
+            const nextModel = (remembered && inEngine.some((item) => item.model === remembered) && remembered)
+                || (modelEngine(current.models.find((item) => item.model === current.model)) === engine ? current.model : "")
+                || inEngine[0]?.model
+                || "";
+            const selected = current.models.find((item) => item.model === nextModel);
+            if (selected) {
+                const effort = selected.defaultReasoningEffort || selected.supportedReasoningEfforts[0]?.reasoningEffort;
+                setAgentState({ model: selected.model, reasoningEffort: effort || "", agentEngine: engine });
+            }
+            // 当前线程引擎与新引擎不一致才需要新建；一致（如本就在新引擎线程里）不打扰。
+            if (!engineMismatch(current.activeThreadId, engine)) return;
+            if (current.sending || current.waiting || current.loadingThreads || current.codexRuntime.busy || ["preparing", "running"].includes(current.conversation.status)) {
+                message.info(rt("agentEngineSwitchBusy"));
+                return;
+            }
+            void startNewThread({ preserveSkill: true }).then((created) => {
+                if (created) message.success(rt("agentEngineSwitched"));
+            });
+        };
+        window.addEventListener("agent-engine-changed", onEngineChanged);
+        return () => window.removeEventListener("agent-engine-changed", onEngineChanged);
+    }, [enabled, connected]);
+
     const deleteThreads = async (threadIds: string[]) => {
         if (!connected || !threadIds.length || sending || waiting || loadingThreads) return;
         const operation = beginThreadOperation();
@@ -1619,7 +1750,8 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         const isDelta = Boolean(stringText(item.delta));
         if (!text) return;
         if (item.type === "reasoning") {
-            const scoped = scopeEventChatItem(event, activityDeltaFallback(item, text), "synthetic:reasoning");
+            // 每段思考按 item.id 各成一张卡片，才能和工具卡片按到达顺序交错。
+            const scoped = scopeEventChatItem(event, activityDeltaFallback(item, text), `synthetic:reasoning:${item.id}`);
             const current = useAgentStore.getState().messages.find((message) => message.id === scoped.id);
             const activityItems = { ...(current?.activityItems || {}) };
             const previous = activityItems[item.id] || "";
@@ -1705,7 +1837,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     };
 
     const handleAgentEvent = async (event: AgentEventPayload) => {
-        if (event.type === "usage.updated") setAgentState({ tokenUsage: eventUsage(event) });
+        if (event.type === "usage.updated") setAgentState({ tokenUsage: mergeUsage(useAgentStore.getState().tokenUsage, event) });
         const log = event.replayed ? null : formatAgentEventLog(event);
         const activity = formatAgentActivity(event);
         if (log) addEventLog(log.title, log.text);
@@ -1735,7 +1867,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             return;
         }
         if (event.type === "item.completed" && event.item?.type === "agent_message" && event.item.id) {
-            const scoped = scopeEventChatItem(event, { id: event.item.id, role: "assistant", title: event.agent === "llm" ? event.item.model || "Agent" : "Codex", text: stringText(event.item.text) }, event.item.id);
+            const scoped = scopeEventChatItem(event, { id: event.item.id, role: "assistant", title: event.agent === "hermes" || event.agent === "llm" || event.agent === "loop" ? event.item.model || "Hermes" : "Codex", text: stringText(event.item.text) }, event.item.id);
             const currentMessages = useAgentStore.getState().messages;
             const index = currentMessages.findIndex((message) => message.id === scoped.id);
             if (index >= 0) {
@@ -1804,7 +1936,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         if (!text) return;
         const itemId = event.item?.id;
         if (!itemId) return;
-        const scoped = scopeEventChatItem(event, { id: itemId, role: "assistant", title: event.agent === "llm" ? event.item?.model || "Agent" : "Codex", text, streamId: itemId }, itemId);
+        const scoped = scopeEventChatItem(event, { id: itemId, role: "assistant", title: event.agent === "hermes" || event.agent === "llm" || event.agent === "loop" ? event.item?.model || "Hermes" : "Codex", text, streamId: itemId }, itemId);
         const currentMessages = useAgentStore.getState().messages;
         const index = currentMessages.findIndex((message) => message.id === scoped.id);
         if (index < 0) {
@@ -1826,9 +1958,11 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                 value={activeTab}
                 theme={theme}
                 leading={
-                    <div className="flex min-w-0 items-center gap-1">
-                        {headerAction || <span className="grid size-8 place-items-center">
-                            <Bot className="size-4" />
+                    <div className="flex min-w-0 items-center gap-2">
+                        {headerAction || <span className="inline-flex items-center gap-1.5 pl-1">
+                            <Bot className="size-4 shrink-0" />
+                            <span className="size-1.5 shrink-0 rounded-full" style={{ background: connectionStatusColor }} aria-label={connectionStatus} />
+                            <span className="hidden text-xs font-medium @min-[520px]:inline" style={{ color: theme.node.text }}>{t("productionCanvas.director")}</span>
                         </span>}
                         <Tooltip title={t("agent.panel.connectionSettings", { status: connectionStatus })} placement="bottom">
                             <Button size="small" type="text" className="!h-8 !w-8 !min-w-8 !px-0" aria-label={t("agent.panel.connectionSettingsLabel", { status: connectionStatus })} icon={<PlugZap className="size-3.5" style={{ color: connectionStatusColor }} />} onClick={() => setAgentState({ activeTab: "setup" })} />
@@ -1849,6 +1983,9 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     <>
                         <Tooltip title={t("agent.history.newThread")} placement="bottom">
                             <Button size="small" type="text" className="!h-8 !w-8 !min-w-8 !px-0" aria-label={t("agent.history.newThread")} disabled={!connected || loadingThreads || sending || waiting || conversationBusy || Boolean(creativeLaunch)} icon={<Plus className="size-3.5" />} onClick={() => void startNewThread()} />
+                        </Tooltip>
+                        <Tooltip title={t("agent.panel.collapseLabel")} placement="bottom">
+                            <Button size="small" type="text" className="!h-8 !w-8 !min-w-8 !px-0" aria-label={t("agent.panel.collapseLabel")} icon={<X className="size-3.5" />} onClick={closePanel} />
                         </Tooltip>
                     </>
                 }
@@ -1886,7 +2023,7 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     busy={sending || waiting || conversationBusy}
                     connected={connected}
                     legacyHistory={legacyHistory}
-                    onLegacyHistoryChange={value => { legacyHistoryRef.current = value; setLegacyHistory(value); void loadThreads(true); }}
+                    onLegacyHistoryChange={agentEngine === "codex" ? value => { legacyHistoryRef.current = value; setLegacyHistory(value); void loadThreads(true); } : undefined}
                     onRefresh={() => void loadThreads()}
                     onNewThread={() => void startNewThread()}
                     onResumeThread={(threadId) => void resumeThread(threadId)}
@@ -1904,11 +2041,10 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             ) : (
                 <>
                     <AgentChatTimeline theme={theme} pendingTool={pendingTool} pendingApprovals={pendingApprovals} sending={sending} waiting={waiting} onRejectTool={rejectPendingTool} onApproveTool={approvePendingTool} onApprovalDecision={decideApproval} />
-                    <AgentTaskProgress theme={theme} busy={sending || waiting} />
                     {tokenUsage ? <AgentUsageBar usage={tokenUsage} theme={theme} /> : null}
                     <AgentChatQueue items={promptQueue.items} paused={promptQueue.paused} canInsert={promptQueue.canInsert} theme={theme} onRemove={promptQueue.remove} onInsert={(id) => void promptQueue.insert(id)} onRetry={promptQueue.retry} onEdit={editQueuedPrompt} onResume={promptQueue.resume} />
                     <AgentChatComposer
-                        className="mr-20 shrink-0"
+                        className="shrink-0"
                         prompt={prompt}
                         attachments={attachments.map((attachment) => agentAttachmentToChatAttachment(attachment, endpoint, token))}
                         disabled={!connected || !conversationCanAcceptInput || loadingThreads || Boolean(creativeLaunch)}
@@ -2024,9 +2160,13 @@ function createId() {
 }
 
 async function createMessageAttachmentMetadata(item: AgentAttachment) {
-    const url = Math.max(item.width, item.height) > MESSAGE_PREVIEW_LONG_EDGE || item.dataUrl.length > MESSAGE_PREVIEW_MAX_LENGTH
-        ? await upscaleDataUrl(item.dataUrl, { targetLongEdge: MESSAGE_PREVIEW_LONG_EDGE, algorithm: "high" })
-        : item.dataUrl;
+    // 视频 dataUrl 不能被 new Image() 解码，resizeDataUrl 的 loadImage 没有 onerror，
+    // 会永久 pending 卡死发送；视频直接保留原 dataUrl，不缩放。
+    const url = item.type.startsWith("video/")
+        ? item.dataUrl
+        : Math.max(item.width, item.height) > MESSAGE_PREVIEW_LONG_EDGE || item.dataUrl.length > MESSAGE_PREVIEW_MAX_LENGTH
+            ? await resizeDataUrl(item.dataUrl, { targetLongEdge: MESSAGE_PREVIEW_LONG_EDGE, algorithm: "high" })
+            : item.dataUrl;
     return { id: item.id, name: item.name, type: item.type, size: item.size, width: item.width, height: item.height, url };
 }
 

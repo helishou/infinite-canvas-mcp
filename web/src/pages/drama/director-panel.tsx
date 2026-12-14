@@ -4,6 +4,7 @@ import type { SeriesWorkspaceView } from "./production-workspace";
 import { productionEntities, productionEntityBinding, productionSceneEntries } from "@basketikun/canvas-agent/drama/production-contract";
 import { productionSegmentRuntimeMatches } from "@/lib/production-source";
 import { ProductionInputDiff } from "./production-input-diff";
+import { readinessKindCounts } from "./production-progress";
 import { matchesProductionAssetNode, subjectProductionKind } from "./production-asset-identity";
 import { currentClipRefreshes, groupedRefreshIssues } from "./production-refresh-display";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -11,7 +12,7 @@ import { Alert, App, Button, Input, InputNumber, Modal, Radio, Select, Switch, T
 import { ArrowRight, ArrowLeft, ArrowUp, ArrowDown, ArrowDownToLine, Check, Pause, Play, RotateCcw, WandSparkles, Users, MapPin, Image as ImageIcon, Film, Pencil, BookOpen, Search, ChevronDown, Plus, Trash2, TriangleAlert, Volume2, Share2, Split } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { directorModules, resolveSubjectPictureBindingIds, directorProductionSchema, isSubjectPromptAssembly, canonicalProduction, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
-import { backendMediaUrl, fetchBackendGenerationLogs, fetchProductionWorkbench, type BackendGenerationLog, type ProductionCompilationDiagnostic, type ProductionTarget, type ProductionSceneAction, type BackendRuntimeTask, type EpisodeProduction, type ProductionBatch, type ProductionReadiness } from "@/services/backend-api";
+import { backendMediaUrl, fetchBackendGenerationLogs, fetchBackendH3Defaults, fetchProductionWorkbench, type BackendGenerationLog, type ProductionCompilationDiagnostic, type ProductionTarget, type ProductionSceneAction, type BackendRuntimeTask, type EpisodeProduction, type ProductionBatch, type ProductionReadiness } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { MediaImage } from "@/components/media/media-image";
 import { canvasNodeImage } from "@/lib/canvas/canvas-image-renderability";
@@ -20,18 +21,18 @@ import { groupScriptScenes, dialogueBody, dialogueSpeakerLabel, readableText, hu
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useMediaPreviewStore } from "@/stores/use-media-preview-store";
 import { saveAs } from "file-saver";
+import type { SubtitleCalibration } from "@/lib/subtitle-calibration";
 import { ContinuityPanel } from "./continuity-panel";
 import { SceneProductionPanel } from "./scene-production-panel";
-import { H3_STYLE_TEMPLATES } from "../../../../canvas-agent/src/plugins/minimax-h3/style-templates";
+import { clipStyleCatalog } from "./clip-style-options";
 import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assembly";
 import { SubjectShotEditor } from "./subject-shot-editor";
 import { keyframeBindingState } from "./keyframe-binding-state";
 import { SubjectStoryboardWorkbench, type StoryboardViewMemory } from "./subject-storyboard-workbench";
 import { productionWorkbenchValue, subjectDisplayName, subjectDescriptionField } from "./subject-shot-draft";
+import { speakerRegistryOf, utterancesOfShot } from "@/pages/drama-studio/studio-utterance";
 import { AudioDesignEditor, SevenStepsReferencesEditor, SegmentAudioBindingEditor, type AudioSourceEntry } from "./audio-design-editor";
 import { ReferenceNodeLink } from "./reference-node-link";
-import { SourceJsonEditor } from "./source-json-editor";
-import { PerformanceDesignEditor } from "./performance-design-editor";
 import { matchesProductionEntityTarget, subjectPictureNavigation } from "./subject-picture-navigation";
 import { PictureBindingEditor } from "./picture-binding-editor";
 import { SmartImageNodePicker } from "./smart-image-node-picker";
@@ -39,6 +40,8 @@ import type { ImageNodeChoice } from "./smart-image-node-options";
 import { createManualDirectorAsset, manualAssetsForSubject, type ManualAssetKind } from "./manual-director-assets";
 import { createManualScriptScene } from "./manual-director-scenes";
 import { readClipPartitionDraft } from "./subject-clip-draft";
+import { buildClipLockPlan, type CanvasLockEdit, type ClipLockInput, type SourceLockPatch } from "./clip-lock-plan";
+import { ClipSourceFields } from "./clip-source-fields";
 import { storyboardDurationFrames } from "./storyboard-display";
 import { productionOverviewMedia } from "./production-overview-media";
 import { useReferenceResultVersion } from "./use-reference-result-version";
@@ -62,17 +65,6 @@ const objectWorkspaces: Array<{ key: Exclude<DirectorWorkspace, "overview" | "ad
   { key: "continuity", modules: ["continuity"], targetKinds: ["segment"] },
   { key: "production", modules: ["model"], targetKinds: ["segment"] },
 ];
-const COMBAT_JSON_FIELD_ORDER = ["force_source", "trajectory", "contact", "resistance", "impact_hold", "transfer", "recoil", "chain", "timing"];
-const COMBAT_JSON_NESTED_FIELD_ORDER: Record<string, string[]> = {
-  chain: ["attack", "response", "result", "continuation"],
-  timing: ["axis_lock", "spatial_direction", "speed_curve", "camera_sync", "direction_facts", "speed_profile", "phases", "slow_motion"],
-  direction_facts: ["origin", "target", "screen_direction", "body_orientation", "weapon_direction", "support_point", "result_direction"],
-  speed_profile: ["support", "acceleration", "contact_read", "recovery"],
-  phases: ["name", "start", "end", "playback", "purpose", "motion", "positions", "orientation", "action", "combat_logic", "camera", "dof", "composition", "dynamics", "tail_frame"],
-  combat_logic: ["attacker", "target", "target_point", "intent", "defender_state", "response", "result", "next_authority"],
-  camera: ["framing", "movement", "motion_vector", "action_anchor"],
-  slow_motion: ["enabled", "start", "end", "rate", "trigger", "reason", "exit"],
-};
 function Image({ src, alt, className }: { src: string; alt: string; className?: string }) {
   if (alt.startsWith("<Video")) return <video className="max-h-24 max-w-48 rounded object-contain" controls preload="metadata" src={src} aria-label={alt} />;
   if (alt.startsWith("<Audio")) return <audio className="max-w-64" controls preload="metadata" src={src} aria-label={alt} />;
@@ -114,6 +106,11 @@ function SubjectPictureBindings({ subject, canvasNodes, canvasId, owner, assets,
   const referenceVersion = useReferenceResultVersion(bindings.map(binding => binding.sourceNode || {}));
   const ownerKey = JSON.stringify(owner);
   const sources = canvasNodes.filter(node => ["image", "character", "scene", "prop"].includes(String(node.type)) || node.type === "config" && node.metadata?.smart === true && (node.metadata?.generationMode || "image") === "image");
+  // 场景/道具/角色在画布上只有一个权威节点：主体图片只在这一个节点上选，制作台不提供其它图片来源。
+  const entitySourceNode = subject.entityRef
+    ? canvasNodes.find(node => matchesProductionAssetNode(node, subject.kind === "asset" ? "prop" : subject.kind, { kind: String(subject.entityRef?.ownerKind || ""), id: String(subject.entityRef?.ownerId || "") }, String(subject.entityRef?.id || "")))
+    : undefined;
+  const pickerNodes = entitySourceNode ? canvasNodes.filter(node => node.id === entitySourceNode.id) : canvasNodes;
   const nodeChoiceValid = canBindSubjectImage(nodeChoice, canvasId, canvasNodes, bindings);
   const selectedSourceNode = nodeChoice?.projectId === canvasId ? sources.find(node => node.id === nodeChoice.nodeId) : undefined;
   const characterSourceImages = selectedSourceNode?.type === "character" ? records(selectedSourceNode.metadata?.characterImages).flatMap((image, index) => {
@@ -199,7 +196,7 @@ function SubjectPictureBindings({ subject, canvasNodes, canvasId, owner, assets,
         <div className="min-w-0 space-y-2">
           <div className="flex flex-wrap items-center gap-2"><strong className="text-sm">{node?.title || t("director.crud.boundImage")}</strong><Tag>{selection.mode === "node_selection" ? t("director.atomic.followNodeReference") : selection.mode === "selected_result" ? t("director.workspace.selectedHistory") : t("director.workspace.followLatest")}</Tag></div>
           <div className="flex flex-wrap items-center gap-2" data-picture-source-actions><span className="mr-auto">{sourceAction && <ReferenceNodeLink sourceNode={sourceAction.sourceNode} label={t(sourceAction.isEntity ? "director.subjectImages.openPictureAndSubject" : "director.subjectImages.openPictureSource")} />}</span><Button size="small" type="text" disabled={busy || inUse} title={inUse ? t("director.subjectImages.unbindInUse") : undefined} onClick={() => void remove(binding)}>{t("director.workspace.removePictureBinding")}</Button>{selection.mode !== "node_selection" && <Button size="small" type="text" disabled={busy} onClick={() => void onSave({ ...subject, pictureBindings: bindings.map(item => item.id === binding.id ? { ...item, selection: { mode: "node_selection" } } : item) })}>{t("director.atomic.followNodeReference")}</Button>}</div>
-          <label className="grid gap-1 text-xs"><span>{t("director.subjectImages.replaceReference")}</span><SmartImageNodePicker canvasId={canvasId} canvasNodes={canvasNodes} assets={assets} assetPlan={assetPlan} value={binding.sourceNode} disabled={busy} onChange={choice => void onSave({ ...subject, pictureBindings: bindings.map(item => item.id === binding.id ? { ...item, assetId: choice.assetId || binding.id, sourceNode: { projectId: choice.projectId, nodeId: choice.nodeId }, selection: { mode: "node_selection" } } : item) })} /></label>
+          <label className="grid gap-1 text-xs"><span>{t("director.subjectImages.replaceReference")}</span><SmartImageNodePicker canvasId={canvasId} canvasNodes={pickerNodes} assets={assets} assetPlan={assetPlan} value={binding.sourceNode} disabled={busy} onChange={choice => void onSave({ ...subject, pictureBindings: bindings.map(item => item.id === binding.id ? { ...item, assetId: choice.assetId || binding.id, sourceNode: { projectId: choice.projectId, nodeId: choice.nodeId }, selection: { mode: "node_selection" } } : item) })} /></label>
           {characterImages.length > 0 && <label className="grid gap-1 text-xs"><span>{t("director.subjectImages.pinCharacterImage")}</span><Select className="w-full" value={selectedCharacterImage?.storageKey} disabled={busy} options={characterImages.map(item => ({ value: item.storageKey, label: String(item.image.outfit || item.image.name || t("director.crud.frameNumber", { number: item.imageIndex + 1 })) }))} onChange={storageKey => { const chosen = characterImages.find(item => item.storageKey === storageKey); if (chosen && characterNode) void onSave({ ...subject, pictureBindings: bindings.map(item => item.id === binding.id ? { ...item, sourceNode: { projectId: canvasId, nodeId: characterNode.id }, selection: { mode: "selected_result", resultId: chosen.referenceId } } : item) }); }} /></label>}
           <PictureBindingEditor binding={binding} busy={busy} draftValue={sourceDrafts[`picture:${subject.id}:${binding.id}`]} onDraftChange={value => onSourceDraftChange(`picture:${subject.id}:${binding.id}`, value)} onSave={patch => onSave({ ...subject, pictureBindings: bindings.map(item => item.id === binding.id ? { ...item, ...patch } : item) })} />
           <p className="text-xs text-muted-foreground">{t("director.workspace.pictureUsage", { retain: (binding.retain || []).join(", "), exclude: (binding.exclude || []).join(", ") })}</p>
@@ -212,7 +209,7 @@ function SubjectPictureBindings({ subject, canvasNodes, canvasId, owner, assets,
       <h4 className="text-sm font-medium">{t(bindings.length ? "director.subjectImages.addAnotherReference" : "director.subjectImages.addFirstReference")}</h4>
       <p className="text-xs text-muted-foreground">{t("director.subjectImages.addReferenceHint")}</p>
     <div className="flex flex-wrap gap-2">
-      <SmartImageNodePicker canvasId={canvasId} canvasNodes={canvasNodes} assets={assets} assetPlan={assetPlan} value={nodeChoice} disabled={busy} placeholder={t("director.workspace.chooseSmartImageNode")} exclude={bindings.filter(binding => {
+      <SmartImageNodePicker canvasId={canvasId} canvasNodes={pickerNodes} assets={assets} assetPlan={assetPlan} value={nodeChoice} disabled={busy} placeholder={t("director.workspace.chooseSmartImageNode")} exclude={bindings.filter(binding => {
         const node = binding.sourceNode?.projectId === canvasId ? canvasNodes.find(item => item.id === binding.sourceNode?.nodeId) : undefined;
         return node?.type !== "character" || !canBindSubjectImage({ projectId: String(binding.sourceNode?.projectId || ""), nodeId: String(binding.sourceNode?.nodeId || "") }, canvasId, canvasNodes, bindings);
       }).map(binding => binding.sourceNode || {})} onUnavailable={() => setNodeChoice(undefined)} onChange={setNodeChoice} />
@@ -392,13 +389,12 @@ function ShotSourceFields({ shot, busy, names, characters, fps, onSave, keyframe
   const [keyframeNodeDraft, setKeyframeNodeDraft] = useState<string>();
   const [keyframeUnbound, setKeyframeUnbound] = useState(false);
   const [secondsDraft, setSecondsDraft] = useState("");
-  const [performanceDraft, setPerformanceDraft] = useState<Record<string, any>>({});
   const [saving, setSaving] = useState(false);
   const originalCharacters = Array.isArray(shot.characters) ? shot.characters : [];
   const visibleCharacterIds = originalCharacters.map(character => String(typeof character === "string" ? character : character?.id || character?.character_id || "")).filter(Boolean);
   const characterOptions = characters.map(character => ({ value: String(character.id), label: String(character.name || character.display_name || character.id) }));
   const characterValues = editing || saving ? characterDraft : visibleCharacterIds;
-  useEffect(() => { setEditing(false); setDraft({}); setCharacterDraft([]); setSecondsDraft(""); setPerformanceDraft({}); }, [id]);
+  useEffect(() => { setEditing(false); setDraft({}); setCharacterDraft([]); setSecondsDraft(""); }, [id]);
   const save = async () => {
     const patch: Record<string, unknown> = {};
     SHOT_SOURCE_FIELDS.forEach(field => { if ((draft[field] ?? "") !== values[field]) patch[field] = patchProse(shot[field], draft[field] ?? ""); });
@@ -410,7 +406,6 @@ function ShotSourceFields({ shot, busy, names, characters, fps, onSave, keyframe
     }
     if (JSON.stringify(characterDraft) !== JSON.stringify(visibleCharacterIds)) patch.characters = characterDraft.map(characterId => originalCharacters.find(character => String(typeof character === "string" ? character : character?.id || character?.character_id || "") === characterId)
       ?? { id: characterId, name: characters.find(character => String(character.id) === characterId)?.name || characterId });
-    if (JSON.stringify(performanceDraft) !== JSON.stringify(shot.performance ?? {})) patch.performance = Object.keys(performanceDraft).length ? performanceDraft : null;
     const keyframeChange = keyframeUnbound
       ? { type: "unbind" as const, shotId: id }
       : keyframeNodeDraft && keyframeAssetId ? { type: "bind" as const, assetId: keyframeAssetId, nodeId: keyframeNodeDraft } : undefined;
@@ -418,15 +413,15 @@ function ShotSourceFields({ shot, busy, names, characters, fps, onSave, keyframe
     setSaving(true);
     const saved = await onSave(patch, keyframeChange);
     setSaving(false);
-    if (saved !== false) { setEditing(false); setDraft({}); setCharacterDraft([]); setSecondsDraft(""); setPerformanceDraft({}); setKeyframeNodeDraft(undefined); setKeyframeUnbound(false); }
+    if (saved !== false) { setEditing(false); setDraft({}); setCharacterDraft([]); setSecondsDraft(""); setKeyframeNodeDraft(undefined); setKeyframeUnbound(false); }
   };
   return <section className="space-y-4" data-shot-source-fields={id}>
     <div className="flex flex-wrap items-center justify-between gap-2">
       <h3 className="text-sm font-medium">{t("director.studio.shotSource")}</h3>
       {editing ? <div className="flex items-center gap-2" data-shot-source-actions>
         <Button size="small" type="primary" icon={<Check className="size-3.5" />} loading={saving} disabled={busy || saving} onClick={() => void save()}>{t("common.save")}</Button>
-        <Button size="small" disabled={saving} onClick={() => { setDraft({}); setCharacterDraft([]); setSecondsDraft(""); setPerformanceDraft({}); setKeyframeNodeDraft(undefined); setKeyframeUnbound(false); setEditing(false); }}>{t("common.cancel")}</Button>
-      </div> : <Button size="small" type="text" data-shot-source-edit icon={<Pencil className="size-3.5" />} disabled={busy} onClick={() => { setDraft({ ...values }); setCharacterDraft((Array.isArray(shot.characters) ? shot.characters : []).map((character: any) => String(typeof character === "string" ? character : character?.id || character?.character_id || "")).filter(Boolean)); setSecondsDraft(String(Number(seconds.toFixed(3)))); setPerformanceDraft(shot.performance && typeof shot.performance === "object" && !Array.isArray(shot.performance) ? structuredClone(shot.performance) : {}); setKeyframeNodeDraft(undefined); setKeyframeUnbound(false); setEditing(true); }}>{t("director.studio.editShotFields")}</Button>}
+        <Button size="small" disabled={saving} onClick={() => { setDraft({}); setCharacterDraft([]); setSecondsDraft(""); setKeyframeNodeDraft(undefined); setKeyframeUnbound(false); setEditing(false); }}>{t("common.cancel")}</Button>
+      </div> : <Button size="small" type="text" data-shot-source-edit icon={<Pencil className="size-3.5" />} disabled={busy} onClick={() => { setDraft({ ...values }); setCharacterDraft((Array.isArray(shot.characters) ? shot.characters : []).map((character: any) => String(typeof character === "string" ? character : character?.id || character?.character_id || "")).filter(Boolean)); setSecondsDraft(String(Number(seconds.toFixed(3)))); setKeyframeNodeDraft(undefined); setKeyframeUnbound(false); setEditing(true); }}>{t("director.studio.editShotFields")}</Button>}
     </div>
     <div className="space-y-4">
       {keyframeEditor?.({ editing, nodeId: keyframeNodeDraft, onNodeChange: nodeId => { setKeyframeNodeDraft(nodeId); setKeyframeUnbound(false); }, onUnbind: () => { setKeyframeNodeDraft(undefined); setKeyframeUnbound(true); } })}
@@ -446,11 +441,10 @@ function ShotSourceFields({ shot, busy, names, characters, fps, onSave, keyframe
         : <p className="text-sm tabular-nums">{formatSeconds(seconds)}s · {t("director.studio.frameRange", { start: formatSeconds(startFrame / fps), end: formatSeconds((startFrame + frameCount) / fps) })}</p>}
     </div>
     {/* A 类补齐：源稿结构化声音（foley / low_frequency_hz）原先完全不可见，这里就地编辑，走 shot patch 链路。 */}
-    <details className="rounded-lg border border-border" data-shot-audio-design open={Boolean((shot.audio as Record<string, any> | undefined)?.foley?.length)}><summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-muted-foreground"><span className="flex items-center gap-1.5"><Volume2 className="size-3.5" />{t("director.atomic.soundDesign")}</span></summary>{shot.audio && typeof shot.audio === "object" && !Array.isArray(shot.audio) ? <div className="p-3 pt-2"><AudioDesignEditor value={shot.audio} disabled={busy || saving} onPersist={async nextAudio => { if (saving) return false; setSaving(true); const saved = await onSave({ audio: nextAudio }); setSaving(false); return saved !== false; }} /></div> : <p className="px-3 pb-3 text-xs text-muted-foreground">{t("director.atomic.noStructuredAudio")}</p>}</details>
+    <details className="rounded-lg border border-border" data-shot-audio-design open={Boolean((shot.audio as Record<string, any> | undefined)?.foley?.length || (shot.audio as Record<string, any> | undefined)?.ambience || (shot.audio as Record<string, any> | undefined)?.low_frequency_hz != null)}><summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-muted-foreground"><span className="flex items-center gap-1.5"><Volume2 className="size-3.5" />{t("director.atomic.soundDesign")}</span></summary>{shot.audio && typeof shot.audio === "object" && !Array.isArray(shot.audio) ? <div className="p-3 pt-2"><AudioDesignEditor value={shot.audio} disabled={busy || saving} onPersist={async nextAudio => { if (saving) return false; setSaving(true); const saved = await onSave({ audio: nextAudio }); setSaving(false); return saved !== false; }} /></div> : <p className="px-3 pb-3 text-xs text-muted-foreground">{t("director.atomic.noStructuredAudio")}</p>}</details>
  {/* B 类补齐：镜头特性即时保存，兼容尚未初始化 features 的旧源稿。 */}
- {(() => { const current = shot.features && typeof shot.features === "object" && !Array.isArray(shot.features) ? shot.features as Record<string, unknown> : {}; const features = { core_emotion: false, combat: false, supernatural_vfx: false, colossal: false, ...current }; return <><div className="flex flex-wrap gap-x-4 gap-y-2 rounded-lg border border-border px-3 py-2" data-shot-features aria-label={t("director.studio.shotFeatures")}>{Object.entries(features).map(([key, value]) => <label key={key} className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"><Switch size="small" checked={Boolean(value)} disabled={busy || saving} onChange={next => { const updated = { ...features, [key]: next }; void onSave({ features: updated, ...(key === "combat" ? next ? (!shot.combat ? { combat: {} } : {}) : { combat: null } : {}) }); }} />{t(`director.studio.shotFeature.${key}`, key)}</label>)}</div>
- <PerformanceDesignEditor value={editing ? performanceDraft : shot.performance} disabled={!editing || busy || saving} durationFrames={frameCount} fps={fps} onChange={setPerformanceDraft} />
- {Boolean(features.combat || shot.combat) && <details className="rounded-lg border border-border p-3" data-shot-combat-editor><summary className="cursor-pointer text-xs font-medium">{t("director.studio.combatPayload")}</summary><div className="mt-2"><SourceJsonEditor title={t("director.studio.combatPayload")} hint={t("director.studio.combatPayloadHint")} value={shot.combat} fieldOrder={COMBAT_JSON_FIELD_ORDER} nestedFieldOrder={COMBAT_JSON_NESTED_FIELD_ORDER} disabled={busy || saving} onSave={next => onSave({ combat: next })} /></div></details>}</>; })()}
+ {(() => { const current = shot.features && typeof shot.features === "object" && !Array.isArray(shot.features) ? shot.features as Record<string, unknown> : {}; const features = { core_emotion: false, combat: false, supernatural_vfx: false, colossal: false, ...current }; return <><div className="flex flex-wrap gap-x-4 gap-y-2 rounded-lg border border-border px-3 py-2" data-shot-features aria-label={t("director.studio.shotFeatures")}>{Object.entries(features).map(([key, value]) => <label key={key} className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground"><Switch size="small" checked={Boolean(value)} disabled={busy || saving} onChange={next => { const updated = { ...features, [key]: next }; void onSave({ features: updated }); }} />{t(`director.studio.shotFeature.${key}`, key)}</label>)}</div>
+</>; })()}
     {includeCompleteSource && <details className="text-xs text-muted-foreground" data-shot-complete-source-details><summary className="cursor-pointer">{t("director.studio.shotCompleteSource")}</summary><div className="mt-3" data-shot-complete-source><SourceData value={shot} names={names} /></div></details>}
   </section>;
 }
@@ -586,6 +580,7 @@ function SubjectClipPartitionEditor({ shots, segments, fps, busy, shotTitle, onS
 }) {
   const { t } = useTranslation();
   const { message } = App.useApp();
+
   const [saving, setSaving] = useState(false);
   const adjacency = (left: Record<string, any>, right: Record<string, any>) => `${left.id}\0${right.id}`;
   const initialCuts = () => {
@@ -646,14 +641,59 @@ function SubjectClipPartitionEditor({ shots, segments, fps, busy, shotTitle, onS
   </section>;
 }
 
+/** Delivery-layer subtitle calibration: real audio word timestamps, no change to the authored source. */
+function SubtitleCalibrationPanel({ calibration, calibrating, progress, clips, busy, onCalibrate, onCancel, onClear }: {
+  calibration?: SubtitleCalibration | null;
+  calibrating: boolean;
+  progress: number;
+  clips: Array<{ segmentId: string; storageKey: string }>;
+  busy: boolean;
+  onCalibrate: (clips: Array<{ segmentId: string; storageKey: string }>) => void;
+  onCancel?: () => void;
+  onClear?: () => void;
+}) {
+  const { t } = useTranslation();
+  const rows = calibration ? calibration.tracks.flatMap(track => track.cues).slice(0, 8) : [];
+  const report = calibration?.report;
+  return <section className="space-y-3 rounded-lg border border-border bg-card p-3" data-subtitle-calibration>
+    <div className="flex flex-wrap items-start justify-between gap-3">
+      <div><h4 className="text-sm font-medium">{t("director.workspace.calibrateSubtitles")}</h4>
+        <p className="mt-1 text-xs text-muted-foreground">{t("director.workspace.calibrateSubtitlesHint")}</p></div>
+      <div className="flex flex-wrap gap-2">
+        <Button size="small" loading={calibrating} disabled={busy || calibrating || !clips.length} onClick={() => onCalibrate(clips)}>{t("director.workspace.calibrateSubtitles")}</Button>
+        {calibrating && onCancel && <Button size="small" onClick={onCancel}>{t("director.workspace.cancelCalibration")}</Button>}
+        {calibration && !calibrating && onClear && <Button size="small" onClick={onClear}>{t("director.workspace.clearCalibration")}</Button>}
+      </div>
+    </div>
+    {calibrating && <div className="h-1.5 w-full overflow-hidden rounded bg-muted"><div className="h-full bg-emerald-500 transition-all" style={{ width: `${Math.round(Math.max(0, Math.min(1, progress)) * 100)}%` }} /></div>}
+    {calibration && !calibrating && <>
+      <Alert type={report?.calibrated ? "success" : "warning"} showIcon
+        message={t("director.workspace.calibrationSummary", { calibrated: report?.calibrated ?? 0, total: report?.totalCues ?? 0, shift: (report?.averageShiftSeconds ?? 0).toFixed(2), model: calibration.model })}
+        description={report?.warnings.length ? <ul className="list-disc space-y-1 pl-5">{report.warnings.map((warning, index) => <li key={index}>{warning}</li>)}</ul> : t("director.workspace.calibrationApplied")} />
+      {rows.length > 0 && <div className="overflow-x-auto"><table className="w-full text-xs"><thead><tr className="border-b border-border text-left text-muted-foreground">
+        <th className="py-1 pr-2 font-medium">{t("director.workspace.calibrationCue")}</th>
+        <th className="py-1 pr-2 font-medium">{t("director.workspace.calibrationOriginal")}</th>
+        <th className="py-1 pr-2 font-medium">{t("director.workspace.calibrationActual")}</th>
+        <th className="py-1 font-medium">{t("director.workspace.calibrationStatus")}</th>
+      </tr></thead><tbody>{rows.map((cue, index) => <tr key={`${cue.utteranceId}:${index}`} className="border-b border-border/60">
+        <td className="max-w-64 truncate py-1 pr-2">{cue.text}</td>
+        <td className="py-1 pr-2 tabular-nums">{formatSeconds(cue.originalStartSeconds)}s</td>
+        <td className="py-1 pr-2 tabular-nums">{formatSeconds(cue.startSeconds)}s</td>
+        <td className="py-1"><Tag color={cue.calibrated ? "green" : "default"}>{t(cue.calibrated ? "director.workspace.calibrationMoved" : "director.workspace.calibrationKept")}</Tag></td>
+      </tr>)}</tbody></table></div>}
+    </>}
+  </section>;
+}
+
 export function DirectorPanel({
   workspace, director, production, readiness, run, batches, runtimeTasks = [], canvasNodes, sharedCanvasNodes, sharedCanvasId, versions, busy, canvasId, canvasRole, focusTarget, embedded = false, continuityReport, continuitySnapshotLoading = false,
   briefDraft, onBriefDraftChange, onOpenSharedAsset, onPromoteExistingSharedAsset,
   onPrepareEntities, onUpsertSubject, onSwitchToSharedNode, onDeleteSubject, onDeleteScene, onDeleteAsset, onRemoveCanvasAsset, onPatchCanvasAsset, onCreateManualAsset, onIncludeSharedNode, onRemoveSharedAsset, onSaveV2Shot, onRepartitionClips, onEditShot,
   compact = false, navigationTitleVisible = false, onSaveScript, generationSupported = true, assetScopeHint,
-  onBrief, onPatch, onEditCanvasClip, onAdoptDirectorFields, onAdoptClipStyle, onRegroup, onWorkflow, onSettings, onSourceDraftChange, sourceDrafts, onBindAsset, onBoundary, onH3Boundary, onPublish, onReplace, onAskDirector, onAnswerDecision, onNavigate, onLocateTarget, onStart, onPause, onResume, onRetire, onRestore, onRefresh, onSceneCommand, sceneCommandPending, onExport, exporting, runStartPending, activeTargetIds, onSaveContinuity, onCheckContinuity, onContinuitySnapshot,
+  onBrief, onPatch, onPatchMany, onEditCanvasClip, onEditCanvasClips, onAdoptDirectorFields, onAdoptClipStyle, onRegroup, onWorkflow, onSettings, onSourceDraftChange, sourceDrafts, onBindAsset, onBoundary, onH3Boundary, onPublish, onReplace, onAskDirector, onAnswerDecision, onNavigate, onLocateTarget, onStart, onPause, onResume, onRetire, onRestore, onRefresh, onSceneCommand, sceneCommandPending, onExport, exporting, runStartPending, activeTargetIds, onSaveContinuity, onCheckContinuity, onContinuitySnapshot,
   onCompile, onGenerateClip, onDeleteClip, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onSplitScene,
-  onApplyTranslatedPrompts, autoTranslateCompilation, readOnly = false, onArchive,
+  readOnly = false, onArchive,
+  calibration, calibrating = false, calibrationProgress = 0, onCalibrateSubtitles, onCancelCalibration, onClearCalibration,
 }: {
   workspace: DirectorWorkspace; director?: DirectorProduction; production: EpisodeProduction; readiness?: ProductionReadiness; run?: ProductionBatch | null;
   continuityReport?: import("@/services/backend-api").ProductionContinuity;
@@ -694,6 +734,9 @@ export function DirectorPanel({
   onEditShot?: (operation: Extract<ProductionOperation, { type: "edit_director_shot" }>) => Promise<boolean>;
 
   onEditCanvasClip?: (nodeId: string, segmentId: string, patch: Record<string, unknown>, refreshProduction?: boolean) => Promise<boolean>;
+  /** 批量 Clip 锁定：一次提交多个源稿补丁 / 一次更新多个画布 H3 节点，避免逐段提交撞 revision。 */
+  onPatchMany?: (patches: SourceLockPatch[]) => Promise<boolean>;
+  onEditCanvasClips?: (edits: CanvasLockEdit[], refreshProduction?: boolean) => Promise<boolean>;
   onAdoptDirectorFields?: (targetId: string, nodeId: string, segmentId: string | undefined, fields: string[]) => Promise<boolean>;
   onAdoptClipStyle?: (targetId: string, styleTemplateId: string | null) => Promise<boolean>;
   onRegroup: (segmentId: string, shotIds: string[], removeSegmentIds: string[]) => Promise<boolean> | void;
@@ -723,12 +766,16 @@ export function DirectorPanel({
   onSceneCommand: (action: ProductionSceneAction, revision: number) => Promise<unknown>;
   onExport: (includeGeneratedMedia: boolean) => Promise<void>;
   exporting: boolean;
+  calibration?: SubtitleCalibration | null;
+  calibrating?: boolean;
+  calibrationProgress?: number;
+  onCalibrateSubtitles?: (clips: Array<{ segmentId: string; storageKey: string }>) => void;
+  onCancelCalibration?: () => void;
+  onClearCalibration?: () => void;
   onCompile?: (sceneId?: string, targetId?: string, targetIds?: string[]) => void;
   /** 编译就绪的 Clip 直接提交生成，复用生成页同一条 startRun。 */
   onGenerateClip?: (clipId: string) => void;
   onDeleteClip?: (clipId: string) => Promise<boolean | void>;
-  onApplyTranslatedPrompts?: (items: Array<{ targetId: string; nodeId: string; segmentId: string; sourcePrompt: string; expectedCanvasPrompt: string; translatedPrompt: string }>) => Promise<void>;
-  autoTranslateCompilation?: { id: string; targetIds: string[] } | null;
   /** Archived episodes are read-only: refuse to submit any edit and free the archive toggle to un-archive. */
   readOnly?: boolean;
   onArchive?: (archived: boolean) => Promise<boolean>;
@@ -743,6 +790,29 @@ export function DirectorPanel({
 }) {
   const { t } = useTranslation();
   const { message } = App.useApp();
+  const [h3StyleDefaults, setH3StyleDefaults] = useState<Record<string, unknown>>({});
+  const styleCatalog = useMemo(() => clipStyleCatalog(h3StyleDefaults, (key, options) => t(key, options)), [h3StyleDefaults, t]);
+  useEffect(() => {
+    let active = true, version = 0;
+    const read = async () => {
+      const requestVersion = ++version;
+      try { const settings = await fetchBackendH3Defaults(); if (active && version === requestVersion) setH3StyleDefaults(settings); }
+      catch { /* Preserve the last confirmed names until Backend reconnects. */ }
+    };
+    const updated = (event: Event) => {
+      const settings = (event as CustomEvent<Record<string, unknown>>).detail;
+      if (settings && typeof settings === "object" && !Array.isArray(settings)) { version++; setH3StyleDefaults(settings); }
+    };
+    const backendUpdated = (event: Event) => {
+      const detail = (event as CustomEvent<{ type?: string; entityId?: string }>).detail;
+      if (detail?.type === "settings.updated" && detail.entityId === "plugin:minimax-h3:defaults:v1") void read();
+    };
+    void read();
+    window.addEventListener("minimax-h3-defaults-updated", updated);
+    window.addEventListener("backend-connected", read);
+    window.addEventListener("backend-event", backendUpdated);
+    return () => { active = false; window.removeEventListener("minimax-h3-defaults-updated", updated); window.removeEventListener("backend-connected", read); window.removeEventListener("backend-event", backendUpdated); };
+  }, []);
   const [activeSceneKey, setActiveSceneKey] = useState('');
   const [sceneSplitDraft, setSceneSplitDraft] = useState<DirectorSceneSplitDraft | null>(null);
   const [sceneSplitPending, setSceneSplitPending] = useState(false);
@@ -1099,16 +1169,29 @@ export function DirectorPanel({
 
   const readinessCounts = useMemo(() => {
     const items = readiness?.targets || [];
+    const byKind = readinessKindCounts(items);
     return {
       ready: items.filter(item => item.status === "ready").length,
       blocked: items.filter(item => item.status === "blocked").length,
       review: items.filter(item => item.status === "needs_review").length,
       done: items.filter(item => item.status === "complete").length,
-      readyAssets: items.filter(item => item.kind === "asset" && item.status === "ready").length,
-      readyKeyframes: items.filter(item => item.kind === "keyframe" && item.status === "ready").length,
-      readySegments: items.filter(item => item.kind === "segment" && item.status === "ready").length,
+      readyAssets: byKind.asset,
+      readyKeyframes: byKind.keyframe,
+      readySegments: byKind.segment,
     };
   }, [readiness?.targets]);
+  const sceneCapacity = useMemo(() => {
+    const entries = productionSceneEntries(source);
+    if (entries.length < 2) return [];
+    const readyIds = new Set((readiness?.targets || []).filter(item => item.kind === "segment" && (item.status === "ready" || item.status === "complete")).map(item => item.targetId));
+    return entries.map(entry => {
+      const shotSet = new Set(entry.shotIds);
+      const sceneSegs = segments.filter(seg => Array.isArray(seg.shot_ids) && seg.shot_ids.some((id: string) => shotSet.has(String(id))));
+      const compiled = sceneSegs.filter(seg => readyIds.has(String(seg.id || ""))).length;
+      const generated = sceneSegs.filter(seg => { const match = productionSegmentRuntimeMatches(canvasNodes as any, String(seg.id || "")); return match.length > 0 && Boolean(match[0].segment.resultStorageKey); }).length;
+      return { id: entry.id, title: entry.title, total: sceneSegs.length, compiled, generated };
+    }).filter(row => row.total > 0);
+  }, [source, segments, readiness?.targets, canvasNodes]);
   const presentation = readiness?.presentation;
   const presentationTarget = presentation?.targetId ? readiness?.targets.find(item => item.targetId === presentation.targetId && (!presentation.targetKind || item.kind === (presentation.targetKind === "frame" ? "keyframe" : presentation.targetKind))) : undefined;
   const presentationWorkspace = (presentation?.workspace || "overview") as DirectorWorkspace;
@@ -1442,6 +1525,7 @@ export function DirectorPanel({
         <div className="flex flex-wrap gap-2"><Tag>{t("director.workspace.targetKind.asset")} · {t("director.workspace.targetStatus.ready")}: {readinessCounts.readyAssets}</Tag><Tag>{t("director.workspace.targetKind.keyframe")} · {t("director.workspace.targetStatus.ready")}: {readinessCounts.readyKeyframes}</Tag><Tag>{t("director.workspace.targetKind.segment")} · {t("director.workspace.targetStatus.ready")}: {readinessCounts.readySegments}</Tag></div>
         <span className="text-muted-foreground">{t("director.atomic.counts", { shots: sourceShots.length, clips: segments.length, seconds: formatSeconds(sourceShots.reduce((sum, shot) => sum + storyboardDurationFrames(shot) / fps, 0)) })}</span>
       </section>
+      {sceneCapacity.length > 0 && <section className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground" data-overview-scene-capacity>{sceneCapacity.map(row => <span key={row.id} title={t("director.workspace.sceneCapacityHint", { total: row.total, compiled: row.compiled, generated: row.generated })}><strong className="font-medium text-foreground">{row.title}</strong> {t("director.workspace.sceneCapacity", { total: row.total, compiled: row.compiled, generated: row.generated })}</span>)}</section>}
       <div className="grid min-w-0 items-start gap-4 lg:grid-cols-2" data-overview-workspaces>
         <section className="min-w-0" aria-label={t("director.workspace.overview.objectStatus")}>
           {objectRows.map(row => <button key={row.key} type="button" aria-current={row.current ? "page" : undefined} onClick={() => row.firstBlockedTarget ? openManualTarget(row.firstBlockedTarget) : onNavigate(row.key)} title={humanMessage(row.summary)} className={`flex w-full items-center gap-3 border-b border-border px-2 py-2.5 text-left transition-colors last:border-b-0 ${row.current ? "bg-muted/40" : "hover:bg-muted/30"}`}>
@@ -1775,17 +1859,22 @@ export function DirectorPanel({
         return <button type="button" key={subject.id} aria-current={activeSubject?.id === subject.id ? "true" : undefined} onClick={() => setSelectedSubjectId(subject.id)} className={`block w-full border-b border-border px-3 py-3 text-left last:border-0 ${activeSubject?.id === subject.id ? "bg-muted" : "hover:bg-muted/40"}`}><span className="flex items-center gap-1"><span className="truncate text-sm font-medium">{subjectDisplayName(source, String(subject.id))}</span>{sharedOrigin && <span title={t("director.crud.sharedCanvasOrigin")} aria-hidden><Share2 className="size-3.5 shrink-0 text-muted-foreground/70" /></span>}</span><span className="mt-1 block text-xs text-muted-foreground">{t(`director.workspace.subjectKind.${subjectProductionKind(subject) || "other"}`)} · {t("director.studio.boundPictures", { count: records(subject.pictureBindings).length })}</span></button>; })}</nav><div className="min-w-0">{(activeSubject ? [activeSubject] : []).map(subject => {
         const entity = subject.entityRef || {}, entityId = String(entity.id || ""), character = records(source.character_registry).find(row => row.id === entityId), scene = records(source.scene_registry).find(row => row.id === entityId), asset = assetPlan.find(row => assetIdOf(row) === entityId);
         const title = String(character?.name || scene?.name || asset?.asset_name || asset?.name || entityId || subject.id);
-        const subjectUtterances = records(source.utterances).filter(line => line.speakerSubjectId === subject.id);
-        const usedUtteranceIds = new Set(subjectUtterances.map(line => String(line.id || "")));
+        // 台词唯一真值是镜头自带的 shot.dialogues（老稿回退 utterances，见 studio-utterance）。
+        // 说话人是自由文本名字，按主体显示名匹配即可；不再按 utterance_refs 的 utteranceId 关联——
+        // 新数据不产生 refs，按 id 统计会恒为 0。
+        const dialogueRegistry = speakerRegistryOf(source);
+        const subjectDialogueLines = records(source.shots).flatMap(shot => utterancesOfShot(source, shot, dialogueRegistry)
+          .filter(line => line.speaker === title).map(line => ({ shot, line })));
+        const subjectDialogueShotIds = new Set(subjectDialogueLines.map(item => String(item.shot.id || "")));
         const referencingShots = records(source.shots).filter(shot => records(shot.subject_usages).some(usage => usage.subjectId === subject.id)
           || (Array.isArray(shot.camera?.attention_subject_ids) && shot.camera.attention_subject_ids.some((id: unknown) => String(id) === subject.id))
           || records(shot.keyframes).some(frame => Array.isArray(frame.subjectIds) && frame.subjectIds.some((id: unknown) => String(id) === subject.id))
           || records(shot.reference_requirements).some(reference => Array.isArray(reference.subjectIds) && reference.subjectIds.some((id: unknown) => String(id) === subject.id))
-          || records(shot.utterance_refs).some(reference => usedUtteranceIds.has(String(reference.utteranceId || ""))));
+          || subjectDialogueShotIds.has(String(shot.id || "")));
         const subjectEntityRef = subject.entityRef || {};
         const subjectEntityKinds = subjectEntityRef.kind === "asset" ? ["asset", "prop"] : [String(subjectEntityRef.kind || "")];
         const subjectLedgerFacts = records((source.ledger as Record<string, any> | undefined)?.facts).filter(fact => subjectEntityKinds.includes(String(fact.object_kind || "")) && String(fact.object_id || "") === String(subjectEntityRef.id || ""));
-        const usageCount = referencingShots.length + subjectUtterances.length + subjectLedgerFacts.length;
+        const usageCount = referencingShots.length + subjectDialogueLines.length + subjectLedgerFacts.length;
         const manualAssets = manualAssetsForSubject(source, subject, { kind: typeof subjectOwner === "string" ? "episode" : "canvas", id: typeof subjectOwner === "string" ? subjectOwner : canvasId });
         const entityNode = canvasNodes.find(node => matchesProductionEntityTarget(productionEntityBinding(node.metadata?.productionEntity), { entityId, kind: entity.kind === "asset" ? "prop" : entity.kind, ownerId: entity.ownerId, ownerKind: entity.ownerKind }));
         const entitySource = entityNode ? { projectId: canvasId, nodeId: entityNode.id } : undefined;
@@ -1874,12 +1963,12 @@ export function DirectorPanel({
           }}>
             <div className="space-y-3">
               {deleteSubjectError && <Alert type="error" showIcon message={deleteSubjectError} />}
-              <p className="text-sm text-muted-foreground">{t("director.workspaceHierarchy.subjectDeleteUsageCount", { shots: Math.max(0, referencingShots.length), dialogues: subjectUtterances.length, facts: subjectLedgerFacts.length })}</p>
+              <p className="text-sm text-muted-foreground">{t("director.workspaceHierarchy.subjectDeleteUsageCount", { shots: Math.max(0, referencingShots.length), dialogues: subjectDialogueLines.length, facts: subjectLedgerFacts.length })}</p>
               <Radio.Group value={deleteSubjectAction} onChange={event => { setDeleteSubjectError(""); setDeleteSubjectAction(event.target.value); }} className="grid gap-2">
                 <Radio value="clear">{t("director.workspaceHierarchy.subjectDeleteClearReferences")}</Radio>
                 <Radio value="replace" disabled={!allSubjects.some(item => item.id !== subject.id && item.kind === subject.kind)}>{t("director.workspaceHierarchy.subjectDeleteReplaceReferences")}</Radio>
               </Radio.Group>
-              {deleteSubjectAction === "clear" && subjectUtterances.length > 0 && <Alert type="warning" showIcon message={t("director.workspaceHierarchy.subjectDeleteDialogueWarning", { count: subjectUtterances.length })} />}
+              {deleteSubjectAction === "clear" && subjectDialogueLines.length > 0 && <Alert type="warning" showIcon message={t("director.workspaceHierarchy.subjectDeleteDialogueWarning", { count: subjectDialogueLines.length })} />}
               {deleteSubjectAction === "clear" && subjectLedgerFacts.length > 0 && <Alert type="warning" showIcon message={t("director.workspaceHierarchy.subjectDeleteFactsWarning", { count: subjectLedgerFacts.length })} />}
               {deleteSubjectAction === "replace" && <Alert type="info" showIcon message={t("director.workspaceHierarchy.subjectDeleteReplaceHint")} />}
               {deleteSubjectAction === "replace" && <Select className="w-full" value={replacementSubjectId} placeholder={t("director.workspaceHierarchy.subjectDeleteChooseReplacement")} options={allSubjects.filter(item => item.id !== subject.id && item.kind === subject.kind).map(item => ({ value: String(item.id), label: subjectDisplayName(source, String(item.id)) }))} onChange={value => { setReplacementSubjectId(value); setDeleteSubjectError(""); }} />}
@@ -1961,12 +2050,12 @@ export function DirectorPanel({
     </section>;
   };
 
-  const renderShotDetails = (shot: Record<string, any>, includeCompleteSource = false, workbench?: Record<string, any>) => {
+  const renderShotDetails = (shot: Record<string, any>, includeCompleteSource = false, workbench?: Record<string, any>, footerActions?: ReactNode) => {
     const id = String(shot.id || "");
     if (d && isSubjectPromptAssembly(d.source)) return <div className="space-y-5" data-shot-details-editor>
       {/* v2 关键帧页签的每个镜头卡片自带缩略图、定位链接、解除绑定与更换节点选择器；
           再传 renderShotKeyframe 预览会把同一份绑定信息在顶部重复渲染一遍。 */}
-      <SubjectShotEditor preview={undefined} key={id} shot={shot} source={d.source} canvasNodes={canvasNodes} canvasId={canvasId} busy={busy} workbench={workbench} assets={d.assets}
+      <SubjectShotEditor preview={undefined} footerActions={footerActions} key={id} shot={shot} source={d.source} canvasNodes={canvasNodes} canvasId={canvasId} busy={busy} workbench={workbench} assets={d.assets}
         draftValue={sourceDrafts[`v2shot:${id}`]} onDraftChange={value => onSourceDraftChange(`v2shot:${id}`, value)} onSave={onSaveV2Shot || (async () => false)} />
     </div>;
     return <div className="space-y-5" data-shot-reading={id}>
@@ -1997,6 +2086,8 @@ export function DirectorPanel({
   // 由 renderShotDetails 统一渲染，workbench 不再单独注入一份，避免同一批字段在页面上出现两遍。
   const renderShotFields = (shot: Record<string, any>, includeCompleteSource = false, keyframeEditor?: KeyframeEditor) => {
     const id = String(shot.id || "");
+    const shotList = records(source.shots);
+    const shotIndex = shotList.findIndex(item => String(item.id) === id);
     return <ShotSourceFields key={id} shot={shot} busy={busy} names={nameMap} characters={characters} fps={fps}
       keyframeAssetId={d?.shotInputs[id]?.keyframeAssetId} keyframeEditor={keyframeEditor}
       includeCompleteSource={includeCompleteSource}
@@ -2029,46 +2120,65 @@ export function DirectorPanel({
     // 没有相邻段就没有边界可设：返回 null，避免在「连续性状态」里留一条空分隔线。
     if (!boundaryDraft) return null;
     return <div className="flex flex-wrap items-center gap-x-5 gap-y-2" data-shot-continuity>
-      {([["tailFrame", "director.studio.tailFrameLabel"], ["motionContext", "director.studio.motionContextLabel"]] as const).map(([key, label]) => <label key={key} className="flex cursor-pointer items-center gap-2">
+      {([["tailFrame", "director.studio.tailFrameLabel"], ["motionContext", "director.studio.motionContextLabel"], ["videoContinuation", "director.studio.videoContinuationLabel"]] as const).map(([key, label]) => <label key={key} className="flex cursor-pointer items-center gap-2">
         <span>{t(label)}</span>
         {/* 两个边界互斥：打开一个自动关掉另一个（同一次提交里把另一个置 false）。开态用手工绿色，默认主题的 primary 在暗色下是近白色，开关几乎看不出差别。 */}
         <Switch size="small" checked={Boolean(boundaryDraft[key])} disabled={busy} aria-label={t(label)}
           style={boundaryDraft[key] ? { backgroundColor: "#10b981" } : undefined}
-          onChange={checked => void onBoundary({ ...boundaryDraft, tailFrame: key === "tailFrame" && checked, motionContext: key === "motionContext" && checked })} />
+          onChange={checked => void onBoundary({ ...boundaryDraft, tailFrame: key === "tailFrame" && checked, motionContext: key === "motionContext" && checked, videoContinuation: key === "videoContinuation" && checked })} />
       </label>)}
     </div>;
   };
 
-  const toggleClipLock = async (clipId: string, locked: boolean) => {
-    const sourceSegment = segments.find(item => String(item.id) === clipId);
-    if (!sourceSegment || !onPatch) return false;
+  /** 单段与批量锁定共用同一份计划：源稿补丁 + 画布噪声种子写入 + 失败回滚。 */
+  const clipLockInputs = (clipIds: string[]): ClipLockInput[] => clipIds.flatMap(clipId => {
+    const source = segments.find(item => String(item.id) === clipId);
+    if (!source) return [];
     const runtime = clipRuntime(clipId);
-    const runtimeSegment = runtime?.segment;
-    const seedValue = Number(runtimeSegment?.seed ?? runtimeSegment?.noiseSeed);
-    const hasSeed = Number.isFinite(seedValue) && seedValue >= 0;
-    const currentMode = runtimeSegment?.noiseSeedMode === "fixed" ? "fixed" : "random";
-    const restoreMode = sourceSegment.preLockNoiseSeedMode === "fixed" ? "fixed" : sourceSegment.preLockNoiseSeedMode === "random" ? "random" : currentMode;
-    const seed = hasSeed ? seedValue : Math.max(1, Math.floor(Math.random() * Number.MAX_SAFE_INTEGER));
-    if (runtime && onEditCanvasClip) {
-      const changed = await onEditCanvasClip(runtime.node.id, String(runtime.segment.id), locked
-        ? { noiseSeedMode: "fixed", seed, noiseSeed: seed }
-        : { noiseSeedMode: restoreMode }, false);
-      if (!changed) return false;
-    }
-    const saved = await onPatch("segment", clipId, locked
-      ? { locked: true, preLockNoiseSeedMode: currentMode }
-      : { locked: false, preLockNoiseSeedMode: null });
-    if (saved === false && runtime && onEditCanvasClip) {
-      await onEditCanvasClip(runtime.node.id, String(runtime.segment.id), locked
-        ? { noiseSeedMode: currentMode }
-        : { noiseSeedMode: "fixed" }, false);
-    }
+    return [{
+      source: { id: clipId, locked: source.locked, preLockNoiseSeedMode: source.preLockNoiseSeedMode },
+      ...(runtime ? { runtime: {
+        nodeId: String(runtime.node.id),
+        segmentId: String(runtime.segment.id),
+        seed: runtime.segment.seed,
+        noiseSeed: runtime.segment.noiseSeed,
+        noiseSeedMode: runtime.segment.noiseSeedMode,
+      } } : {}),
+    }];
+  });
+  const applyCanvasLockEdits = async (edits: CanvasLockEdit[]) => {
+    if (!edits.length) return true;
+    if (onEditCanvasClips) return onEditCanvasClips(edits, false);
+    if (!onEditCanvasClip) return false;
+    for (const edit of edits) if (!(await onEditCanvasClip(edit.nodeId, edit.segmentId, edit.patch, false))) return false;
+    return true;
+  };
+
+  const toggleClipLock = async (clipId: string, locked: boolean) => {
+    if (!onPatch) return false;
+    const plan = buildClipLockPlan(clipLockInputs([clipId]), locked);
+    if (!plan.ids.length) return true;
+    if (!(await applyCanvasLockEdits(plan.canvasEdits))) return false;
+    const saved = await onPatch("segment", clipId, plan.patches[0].patch);
+    if (saved === false) await applyCanvasLockEdits(plan.rollbackCanvasEdits);
+    return saved !== false;
+  };
+
+  /** 全部锁定 / 全部解锁：所有段落在一次 ops 提交里写入，画布节点也只保存一次。 */
+  const toggleAllClipLocks = async (clipIds: string[], locked: boolean) => {
+    if (!onPatchMany || !clipIds.length) return false;
+    const plan = buildClipLockPlan(clipLockInputs(clipIds), locked);
+    if (!plan.ids.length) return true;
+    if (!(await applyCanvasLockEdits(plan.canvasEdits))) return false;
+    const saved = await onPatchMany(plan.patches);
+    if (saved === false) await applyCanvasLockEdits(plan.rollbackCanvasEdits);
     return saved !== false;
   };
 
   const renderShots = (activeView: "shots" | "clips" = "shots") => {
     if (d) return <SubjectStoryboardWorkbench key={JSON.stringify(subjectOwner)} viewMemory={storyboardViews.current[JSON.stringify(subjectOwner)] ||= {}} activeView={activeView} director={d} production={production} owner={subjectOwner} canvasNodes={canvasNodes} canvasId={canvasId} onLocateClip={id => onLocateTarget?.("segment", id)}
-      initialShotId={focusTarget?.startsWith("shot:") ? focusedId : undefined} renderEditor={(shot, workbench) => renderShotDetails(shot, false, workbench)} onRepartitionClips={subjectAssembly ? onRepartitionClips : undefined} onH3Boundary={subjectAssembly ? onH3Boundary : undefined} onEditShot={subjectAssembly ? onEditShot : undefined} onSaveShotPatch={subjectAssembly && onSaveV2Shot ? (shotId, patch) => onSaveV2Shot(shotId, patch) : undefined} onToggleClipLock={toggleClipLock} shotDrafts={sourceDrafts}
+      initialShotId={focusTarget?.startsWith("shot:") ? focusedId : undefined} renderEditor={(shot, workbench, actions) => renderShotDetails(shot, false, workbench, actions)} onRepartitionClips={subjectAssembly ? onRepartitionClips : undefined} onH3Boundary={subjectAssembly ? onH3Boundary : undefined} onEditShot={subjectAssembly ? onEditShot : undefined} onSaveShotPatch={subjectAssembly && onSaveV2Shot ? (shotId, patch) => onSaveV2Shot(shotId, patch) : undefined} onToggleClipLock={toggleClipLock} onToggleAllClipLocks={onPatchMany ? toggleAllClipLocks : undefined} shotDrafts={sourceDrafts}
+      renderClipFields={segment => <ClipSourceFields key={String(segment.id)} segment={segment} musicEnabled={production.draft.settings.backgroundMusicEnabled === true} busy={busy || readOnly} names={nameMap} sourceDrafts={sourceDrafts} onDraftChange={onSourceDraftChange} onSave={async patch => onPatch("segment", String(segment.id), patch)} settings={renderSegmentStyle(segment, true)} />}
       shotKeyframe={frameForShot}
       renderContinuity={isSubjectPromptAssembly(d.source) ? undefined : shot => renderShotContinuity(shot)}
       renderShotState={shot => renderShotState(shot)}
@@ -2081,8 +2191,6 @@ export function DirectorPanel({
         if (subjectAssembly) return null;
         return <div className="space-y-4">{scopedSegments.map(segment => <section key={segment.id} className="border-b border-border pb-4"><h3 className="text-sm font-medium">{segmentTitle(String(segment.id))}</h3><SegmentGroupEditor segment={segment} shots={scopedShots} segments={scopedSegments} fps={fps} draftValue={sourceDrafts[`segment:${segment.id}:shot_ids`]} onDraftChange={value => onSourceDraftChange(`segment:${segment.id}:shot_ids`, value)} disabled={busy || !scope.editable} onSave={onRegroup} /></section>)}</div>;
       }}
-      onApplyTranslatedPrompts={onApplyTranslatedPrompts}
-      autoTranslateCompilation={autoTranslateCompilation}
       onClip={id => onNavigate("production", { kind: "segment", id })}
       busy={busy} lockReadOnly={readOnly} compileBusy={compileBusy} compilePending={compilePending} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets} onCompile={onCompile}
       onGenerateClip={subjectAssembly ? onGenerateClip : undefined} onDeleteClip={subjectAssembly ? onDeleteClip : undefined} runStartPending={runStartPending}
@@ -2120,6 +2228,25 @@ export function DirectorPanel({
     {(["preparing", "ready", "running", "results"] as const).map(stage => { const count = readiness.targets.filter(target => productionTargetStage(target) === stage).length; return count > 0 ? <Tag key={stage}>{`${t(`director.canvasOverlay.stage.${stage}`)} · ${count}`}</Tag> : null; })}
     {attentionTargets.length > 0 && <Tag color="orange">{t("director.workspace.productionSummaryAttention", { count: attentionTargets.length })}</Tag>}
   </section> : null;
+  /** 制作设置只影响下次任务，属于「设置与历史」工作区；生成页保留编译/发布动作与一个入口。 */
+  const renderRunSettings = () => <div className="space-y-3">
+    <section className="rounded-lg border border-border bg-card p-4">
+      <label className="mb-2 block text-sm font-medium">{t('director.workspace.videoAspectRatio')}</label>
+      <Select className="min-w-48" disabled={busy} value={production.draft.settings.videoAspectRatio || ''} onChange={value => onSettings({ videoAspectRatio: value || null, videoAspectRatioConfirmed: true })} options={['', '9:16', '16:9', '1:1', '4:3', '3:4', '2:3', '3:2', '21:9'].map(value => ({ value, label: value || t('director.workspace.inheritVideoAspectRatio') }))} />
+      <p className="mt-2 text-xs text-muted-foreground">{t('director.workspace.videoAspectRatioHint')}</p>
+      <div className="mt-4 border-t border-border pt-4"><label className="flex items-center justify-between gap-3 text-sm"><span>{t("director.studio.backgroundMusic")}</span><Switch aria-label={t("director.studio.backgroundMusic")} checked={production.draft.settings.backgroundMusicEnabled === true} disabled={busy || readOnly} onChange={backgroundMusicEnabled => onSettings({ backgroundMusicEnabled })} /></label><p className="mt-2 text-xs text-muted-foreground">{t("director.studio.backgroundMusicHint")}</p></div>
+    </section>
+    {d && <section className="grid gap-3 rounded-lg border border-border bg-card p-4 md:grid-cols-2" data-production-spec-settings aria-label={t("director.workspace.productionSpec")}>
+      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.fps")}</span><div className="flex items-center gap-2"><InputNumber className="w-24" min={1} precision={0} disabled={busy || !onPatch} value={Number(source.fps_num ?? 24)} onChange={value => { if (Number.isInteger(value)) void onPatch("spec", undefined, { fps_num: value }); }} /><span className="text-xs text-muted-foreground">/</span><InputNumber className="w-24" min={1} precision={0} disabled={busy || !onPatch} value={Number(source.fps_den ?? 1)} onChange={value => { if (Number.isInteger(value)) void onPatch("spec", undefined, { fps_den: value }); }} /></div></label>
+      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.totalDuration")}</span><Input key={`spec-duration:${String(source.production_total_duration ?? "")}`} defaultValue={String(source.production_total_duration ?? "")} placeholder="90 · 2160/24" disabled={busy || !onPatch} onBlur={event => { const value = event.target.value.trim(); if (!value || /^\d+(\.\d+)?$/.test(value) || /^\d+\/\d+$/.test(value)) void onPatch("spec", undefined, { production_total_duration: value }); else event.target.value = String(source.production_total_duration ?? ""); }} /></label>
+      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.clipLimit")}</span><InputNumber className="w-28" min={1} precision={0} disabled={busy || !onPatch} value={Number(source.generation_clip_limit ?? 0) || null} placeholder="12" onChange={value => { if (Number.isInteger(value)) void onPatch("spec", undefined, { generation_clip_limit: value }); }} /></label>
+      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.deliveryScope")}</span><Select className="min-w-40" disabled={busy || !onPatch} value={String(source.delivery_scope ?? "prompt_only")} options={[{ value: "prompt_only", label: t("director.workspace.promptOnly") }, { value: "full_production", label: t("director.workspace.fullProduction") }]} onChange={value => void onPatch("spec", undefined, { delivery_scope: value })} /></label>
+      <label className="grid gap-1 text-sm md:col-span-2"><span className="font-medium">{t("director.workspace.detailPolicy")}</span><Input key={`spec-policy:${String((source.prompt_detail_policy as Record<string, unknown> | undefined)?.profile ?? "")}`} defaultValue={String((source.prompt_detail_policy as Record<string, unknown> | undefined)?.profile ?? "")} placeholder="ref2va_v2" disabled={busy || !onPatch} onBlur={event => { const profile = event.target.value.trim(); if (profile) void onPatch("spec", undefined, { prompt_detail_policy: { ...((source.prompt_detail_policy && typeof source.prompt_detail_policy === "object" && !Array.isArray(source.prompt_detail_policy) ? source.prompt_detail_policy : {}) as Record<string, unknown>), profile } }); }} /></label>
+      <p className="text-xs text-muted-foreground md:col-span-2">{t("director.workspace.specHint")}</p>
+    </section>}
+    {d && <section className="grid gap-3 rounded-lg border border-border bg-card p-4 md:grid-cols-2"><label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.contentDelivery")}</span><Select value={delivery} disabled={busy} options={[{ value: "auto_file_batch", label: t("director.workspace.autoFileBatch") }, { value: "interactive_segment", label: t("director.workspace.interactiveSegment") }]} onChange={value => onWorkflow({ contentDeliveryMode: value })} /></label><label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.mediaProduction")}</span><Select value={mode} disabled={busy} options={[{ value: "prompt_only", label: t("director.workspace.promptOnly") }, { value: "per_item", label: t("director.workspace.perItem") }, { value: "automatic", label: t("director.workspace.automatic") }]} onChange={value => onWorkflow({ mediaProductionMode: value })} /></label><p className="text-xs text-muted-foreground md:col-span-2">{t("director.workspace.settingsNextRun")}</p></section>}
+  </div>;
+
   const renderProduction = () => <div className="space-y-4" data-production-section-root>
     <ProductionPageHeading titleAlreadyVisible={navigationTitleVisible} title={t("director.workspace.tab.production")} help={<p>{t("director.generation.flowHint")}</p>} actions={<Button size="small" onClick={onRefresh}>{t("director.workspace.refresh")}</Button>} toolbar={<ProductionSectionNavigation items={[
       { id: "checks", label: t("director.generation.prepareInputs") },
@@ -2139,24 +2266,15 @@ export function DirectorPanel({
     {compileNotice && <Alert type="success" showIcon message={compileNotice} style={{ whiteSpace: "pre-line" }} />}
     <section className="space-y-3" data-production-section="checks" tabIndex={-1}>
       <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">{t("director.generation.prepareInputs")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.generation.prepareHint")}</p></div><div className="flex flex-wrap gap-2"><Button size="small" loading={compileBusy} disabled={busy || compileBusy || !d || !onCompile} onClick={() => onCompile?.()}>{compilePending ? t("drama.production.recoverReceipt") : t("director.workspace.validateCompile")}</Button><Button disabled={busy || !d} onClick={onPublish}>{t("drama.production.directorPublish")}</Button></div></div>
-    <details className="rounded-lg border border-border p-3"><summary className="cursor-pointer text-sm font-medium">{t("director.micro.runParameters")}</summary><div className="mt-3 space-y-3">    <section className="rounded-lg border border-border bg-card p-4">
-      <label className="mb-2 block text-sm font-medium">{t('director.workspace.videoAspectRatio')}</label>
-      <Select className="min-w-48" disabled={busy} value={production.draft.settings.videoAspectRatio || ''} onChange={value => onSettings({ videoAspectRatio: value || null, videoAspectRatioConfirmed: true })} options={['', '9:16', '16:9', '1:1', '4:3', '3:4', '2:3', '3:2', '21:9'].map(value => ({ value, label: value || t('director.workspace.inheritVideoAspectRatio') }))} />
-      <p className="mt-2 text-xs text-muted-foreground">{t('director.workspace.videoAspectRatioHint')}</p>
-    </section>
-    {d && <section className="grid gap-3 rounded-lg border border-border bg-card p-4 md:grid-cols-2" data-production-spec-settings aria-label={t("director.workspace.productionSpec")}>
-      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.fps")}</span><div className="flex items-center gap-2"><InputNumber className="w-24" min={1} precision={0} disabled={busy || !onPatch} value={Number(source.fps_num ?? 24)} onChange={value => { if (Number.isInteger(value)) void onPatch("spec", undefined, { fps_num: value }); }} /><span className="text-xs text-muted-foreground">/</span><InputNumber className="w-24" min={1} precision={0} disabled={busy || !onPatch} value={Number(source.fps_den ?? 1)} onChange={value => { if (Number.isInteger(value)) void onPatch("spec", undefined, { fps_den: value }); }} /></div></label>
-      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.totalDuration")}</span><Input key={`spec-duration:${String(source.production_total_duration ?? "")}`} defaultValue={String(source.production_total_duration ?? "")} placeholder="90 · 2160/24" disabled={busy || !onPatch} onBlur={event => { const value = event.target.value.trim(); if (!value || /^\d+(\.\d+)?$/.test(value) || /^\d+\/\d+$/.test(value)) void onPatch("spec", undefined, { production_total_duration: value }); else event.target.value = String(source.production_total_duration ?? ""); }} /></label>
-      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.clipLimit")}</span><InputNumber className="w-28" min={1} precision={0} disabled={busy || !onPatch} value={Number(source.generation_clip_limit ?? 0) || null} placeholder="12" onChange={value => { if (Number.isInteger(value)) void onPatch("spec", undefined, { generation_clip_limit: value }); }} /></label>
-      <label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.deliveryScope")}</span><Select className="min-w-40" disabled={busy || !onPatch} value={String(source.delivery_scope ?? "prompt_only")} options={[{ value: "prompt_only", label: t("director.workspace.promptOnly") }, { value: "full_production", label: t("director.workspace.fullProduction") }]} onChange={value => void onPatch("spec", undefined, { delivery_scope: value })} /></label>
-      <label className="grid gap-1 text-sm md:col-span-2"><span className="font-medium">{t("director.workspace.detailPolicy")}</span><Input key={`spec-policy:${String((source.prompt_detail_policy as Record<string, unknown> | undefined)?.profile ?? "")}`} defaultValue={String((source.prompt_detail_policy as Record<string, unknown> | undefined)?.profile ?? "")} placeholder="ref2va_v2" disabled={busy || !onPatch} onBlur={event => { const profile = event.target.value.trim(); if (profile) void onPatch("spec", undefined, { prompt_detail_policy: { ...((source.prompt_detail_policy && typeof source.prompt_detail_policy === "object" && !Array.isArray(source.prompt_detail_policy) ? source.prompt_detail_policy : {}) as Record<string, unknown>), profile } }); }} /></label>
-      <p className="text-xs text-muted-foreground md:col-span-2">{t("director.workspace.specHint")}</p>
-    </section>}
-    {d && <section className="grid gap-3 rounded-lg border border-border bg-card p-4 md:grid-cols-2"><label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.contentDelivery")}</span><Select value={delivery} disabled={busy} options={[{ value: "auto_file_batch", label: t("director.workspace.autoFileBatch") }, { value: "interactive_segment", label: t("director.workspace.interactiveSegment") }]} onChange={value => onWorkflow({ contentDeliveryMode: value })} /></label><label className="grid gap-1 text-sm"><span className="font-medium">{t("director.workspace.mediaProduction")}</span><Select value={mode} disabled={busy} options={[{ value: "prompt_only", label: t("director.workspace.promptOnly") }, { value: "per_item", label: t("director.workspace.perItem") }, { value: "automatic", label: t("director.workspace.automatic") }]} onChange={value => onWorkflow({ mediaProductionMode: value })} /></label><p className="text-xs text-muted-foreground md:col-span-2">{t("director.workspace.settingsNextRun")}</p></section>}
-</div></details>
+    {!compact && <div className="flex flex-wrap items-center gap-2"><Button size="small" type="text" icon={<ArrowRight className="size-3" />} onClick={() => onNavigate("advanced")}>{t("director.workspace.openProductionSettings")}</Button><span className="text-xs text-muted-foreground">{t("director.workspace.settingsMovedHint")}</span></div>}
     </section>
     <section className="space-y-4 border-t border-border pt-5" data-production-section="delivery" tabIndex={-1}>
-      <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">{t("director.micro.resultsDelivery")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.micro.resultsDeliveryHint")}</p></div><div className="flex flex-wrap items-center gap-2"><label className="flex items-center gap-2 text-xs text-muted-foreground"><Switch checked={includeGeneratedMedia} disabled={exporting} onChange={setIncludeGeneratedMedia} />{t("director.workspace.includeGeneratedMedia")}</label><Button size="small" loading={exporting} disabled={!d || exporting} onClick={() => void onExport(includeGeneratedMedia)}>{t("director.workspace.exportBundle")}</Button></div></div>
+      <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">{t("director.micro.resultsDelivery")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.micro.resultsDeliveryHint")}</p></div><div className="flex flex-wrap items-center gap-2"><label className="flex items-center gap-2 text-xs text-muted-foreground"><Switch checked={includeGeneratedMedia} disabled={exporting} onChange={setIncludeGeneratedMedia} />{t("director.workspace.includeGeneratedMedia")}</label><span className="text-xs text-muted-foreground">{t("director.workspace.subtitlesIncluded")}</span><Button size="small" loading={exporting} disabled={!d || exporting} onClick={() => void onExport(includeGeneratedMedia)}>{t("director.workspace.exportBundle")}</Button></div></div>
+    {onCalibrateSubtitles && <SubtitleCalibrationPanel
+      calibration={calibration} calibrating={calibrating} progress={calibrationProgress} busy={busy}
+      clips={deliveredClips.map(({ group, storageKey }) => ({ segmentId: String(group.id), storageKey }))}
+      onCalibrate={onCalibrateSubtitles} onCancel={onCancelCalibration} onClear={onClearCalibration}
+    />}
     {deliveredClips.length > 0 && <section className="space-y-3" data-locked-clip-results><div className="flex flex-wrap items-center justify-between gap-2"><div><h3 className="font-semibold">{t("director.workspace.deliveredVideos")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.workspace.technicalCloseout")}</p></div><Button size="small" icon={<ArrowDownToLine className="size-3" />} loading={downloadingAllClips} onClick={() => void downloadAllDeliveredClips()}>{t("director.workspace.downloadAllClips")}</Button></div><div className="grid grid-cols-1 items-start gap-3 lg:grid-cols-2 2xl:grid-cols-3">{deliveredClips.map(({ group, storageKey }, index) => <article key={group.id} className="min-w-0 space-y-3 rounded-xl border border-border bg-card p-3"><div className="flex flex-wrap items-center justify-between gap-2"><p className="min-w-0 flex-1 truncate text-sm font-medium">{segmentTitle(group.id)}</p><div className="flex flex-wrap gap-1"><Button size="small" onClick={() => onNavigate("shots", segments.find(segment => segment.id === group.id)?.shot_ids?.[0] ? { kind: "shot", id: String(segments.find(segment => segment.id === group.id)?.shot_ids?.[0]) } : undefined)}>{t("director.workspace.tab.shots")}</Button><Button size="small" onClick={() => onLocateTarget?.("segment", group.id)}>{t("productionCanvas.locateResult")}</Button><Button size="small" icon={<ArrowDownToLine className="size-3" />} onClick={() => void downloadDeliveredClip(storageKey, clipFileName(index, segmentTitle(group.id), null)).catch(cause => message.error(String(cause)))}>{t("common.download")}</Button></div></div><div className="flex justify-center"><video key={`${group.id}:${storageKey}`} className="max-h-[38dvh] w-full max-w-2xl rounded-lg object-contain" controls preload="metadata" src={backendMediaUrl(storageKey)} onError={() => setVideoPreviewErrors(current => current[group.id] === storageKey ? current : { ...current, [group.id]: storageKey })} onLoadedData={() => setVideoPreviewErrors(current => { if (current[group.id] !== storageKey) return current; const next = { ...current }; delete next[group.id]; return next; })} /></div>{videoPreviewErrors[group.id] === storageKey && <p className="text-xs text-muted-foreground">{t("director.workspace.targetStatus.complete")} · {t("composer.mentions.previewUnavailable")}</p>}</article>)}</div></section>}
 
     {!deliveredClips.length && <div className="flex min-h-36 flex-col items-center justify-center rounded-xl border border-dashed border-border bg-muted/20 p-6 text-center"><Film className="mb-3 size-7 text-muted-foreground" /><h3 className="font-medium">{t("director.studio.noResults")}</h3><p className="mt-2 text-sm text-muted-foreground">{t("director.studio.noResultsHint")}</p></div>}
@@ -2183,11 +2301,16 @@ export function DirectorPanel({
 
   const renderAdvanced = () => <div className="space-y-3" data-production-section-root>
     <ProductionPageHeading titleAlreadyVisible={navigationTitleVisible} title={t("director.workspace.advancedTitle")} help={<p>{t("director.workspace.advancedHint")}</p>} toolbar={<ProductionSectionNavigation items={[
+      { id: "settings", label: t("director.workspace.productionSettingsTitle") },
       { id: "history", label: t("director.micro.versionsHistory") },
       { id: "technical", label: t("director.micro.technicalSources") },
       { id: "management", label: t("director.micro.advancedManagement") },
     ]} />} />
     {compact && <details className="border-b border-border pb-4"><summary className="cursor-pointer font-medium">{t("productionCanvas.productionSettings")}</summary><div className="mt-4">{renderProduction()}</div></details>}
+    <section className="space-y-3" data-production-section="settings" tabIndex={-1}>
+      <div><h3 className="font-semibold">{t("director.workspace.productionSettingsTitle")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.workspace.settingsMovedHint")}</p></div>
+      {renderRunSettings()}
+    </section>
     <section className="space-y-5" data-production-section="history" tabIndex={-1}>
       <div><h3 className="font-semibold">{t("director.micro.versionsHistory")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.micro.versionsHistoryHint")}</p></div>
     <section className="space-y-2"><h3 className="font-semibold">{t("director.workspace.history")}</h3>{versions.length ? versions.map(item => <article key={item.version} className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-card p-3"><span>v{item.version} · {item.stage} · {new Date(item.createdAt).toLocaleString()}</span><Button size="small" icon={<RotateCcw className="size-3" />} disabled={busy} onClick={() => onRestore(item.version)}>{t("director.workspace.restore")}</Button></article>) : <p className="text-sm text-muted-foreground">{t("director.workspace.noHistory")}</p>}</section>
@@ -2227,15 +2350,17 @@ export function DirectorPanel({
     </>}
   </div>;
 
-  const renderSegmentStyle = (segment: Record<string, any>) => {
+  const renderSegmentStyle = (segment: Record<string, any>, compact = false) => {
     const runtime = clipRuntime(String(segment.id));
     const clip = runtime?.segment;
     const styleDeclared = clip ? clip.productionClipProjection?.styleTemplateDeclared === true || clip.h3ParameterOverrides?.includes("styleTemplateId") : Object.hasOwn(segment, "styleTemplateId");
     const sourceStyle = segment.styleTemplateId ?? null;
     const liveStyle = clip?.styleTemplateId ?? null;
-    const disabled = busy;
-    const styleName = (value: string | null) => value ? t(`director.workspace.clipStyleNames.${value}`) : t("director.workspace.clipStyleNone");
-    return <div className="mt-3 space-y-2" data-production-clip-style={segment.id}><label className="flex flex-wrap items-center gap-3 text-sm"><span>{t("director.workspace.clipStyle")}</span><Select className="w-56 max-w-full" aria-label={t("director.workspace.clipStyle")} value={styleDeclared ? (clip ? liveStyle : sourceStyle) || "" : "__inherit__"} disabled={disabled} options={[...(!styleDeclared ? [{ value: "__inherit__", label: t("director.workspace.clipStyleInherit"), disabled: true }] : []), { value: "", label: styleName(null) }, ...H3_STYLE_TEMPLATES.map(template => ({ value: template.id, label: styleName(template.id) }))]} onChange={value => { if (value !== "__inherit__") { if (onEditCanvasClip && runtime?.node.id && runtime.segment.id) void onEditCanvasClip(runtime.node.id, String(runtime.segment.id), { styleTemplateId: value || null }); else void onPatch("segment", segment.id, { styleTemplateId: value || null }); } }} /></label><p className="text-xs text-muted-foreground">{t("director.workspace.clipStyleHint")}</p>{clip && liveStyle !== sourceStyle && onAdoptClipStyle && <Button size="small" disabled={disabled} onClick={() => { void onAdoptClipStyle(segment.id, liveStyle); }}>{t("director.workspace.adoptClipStyle", { style: styleName(liveStyle) })}</Button>}</div>;
+    const disabled = busy || readOnly;
+    const styleName = styleCatalog.name;
+    const currentStyle = clip ? liveStyle : sourceStyle;
+    const styleOptions = [...styleCatalog.options, ...(currentStyle && !styleCatalog.options.some(item => item.value === currentStyle) ? [{ value: currentStyle, label: styleName(currentStyle), disabled: true }] : [])];
+    return <div className="mt-3 space-y-2" data-production-clip-style={segment.id}><label className="flex flex-wrap items-center gap-3 text-sm"><span>{t("director.workspace.clipStyle")}</span><Select className="w-56 max-w-full" aria-label={t("director.workspace.clipStyle")} value={styleDeclared ? (clip ? liveStyle : sourceStyle) || "" : "__inherit__"} disabled={disabled} options={[...(!styleDeclared ? [{ value: "__inherit__", label: t("director.workspace.clipStyleInherit"), disabled: true }] : []), { value: "", label: styleName(null) }, ...styleOptions]} onChange={value => { if (value !== "__inherit__") { if (onEditCanvasClip && runtime?.node.id && runtime.segment.id) void onEditCanvasClip(runtime.node.id, String(runtime.segment.id), { styleTemplateId: value || null }); else void onPatch("segment", segment.id, { styleTemplateId: value || null }); } }} /></label>{!compact && <p className="text-xs text-muted-foreground">{t("director.workspace.clipStyleHint")}</p>}{clip && liveStyle !== sourceStyle && onAdoptClipStyle && <Button size="small" disabled={disabled} onClick={() => { void onAdoptClipStyle(segment.id, liveStyle); }}>{t("director.workspace.adoptClipStyle", { style: styleName(liveStyle) })}</Button>}</div>;
   };
   const inputDiff = (target: { id: string; targetId: string; kind: string }) => {
     const runtime = target.kind === "segment" ? clipRuntime(target.targetId) : undefined;
@@ -2309,6 +2434,7 @@ export function DirectorPanel({
           return <BoundaryCard key={draftKey} from={from} to={to} fromLabel={segmentTitle(from)} toLabel={segmentTitle(to)} boundary={d?.boundaries.find(item => item.from === from && item.to === to)} draftValue={sourceDrafts[draftKey]} onDraftChange={value => onSourceDraftChange(draftKey, value)} disabled={busy} onSave={onBoundary} />;
         })}<Button type="text" size="small" onClick={() => onNavigate("continuity")}>{t("director.studio.viewContinuity")}</Button></div>
       </details>}
+      <ClipSourceFields key={focusedId} segment={focusedSegment} musicEnabled={production.draft.settings.backgroundMusicEnabled === true} busy={busy || readOnly} names={nameMap} sourceDrafts={sourceDrafts} onDraftChange={onSourceDraftChange} onSave={async patch => onPatch("segment", focusedId, patch)} />
       <details className="border-t border-border pt-4" data-clip-complete-source>
         <summary className="cursor-pointer text-sm text-muted-foreground">{t("director.studio.clipSourceDetails")}</summary>
         <div className="mt-4 space-y-4"><p className="text-xs text-muted-foreground">{t("director.studio.clipSourceHint")}</p><SourceData value={focusedSegment} names={nameMap} />{Boolean(ledger) && <details><summary className="cursor-pointer text-sm text-muted-foreground">{t("director.studio.continuityLedger")}</summary><div className="mt-3"><SourceData value={ledger} names={nameMap} /></div></details>}</div>

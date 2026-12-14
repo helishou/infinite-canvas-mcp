@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ComfyUiBackend, buildNativeNanFengV15Workflow, type ComfyUiDeps } from "./bridge.js";
+import { ComfyUiBackend, buildNativeNanFengV15Workflow, type ComfyUiDeps } from "@basketikun/media-engine/comfyui/bridge";
 import type { RuntimeTask } from "../db.js";
 
 for (const scenario of [
-    { name: "默认连续任务成功保留执行缓存，不发 /free", params: {}, fail: false, frees: 0 },
+    { name: "未开启连续生成时默认彻底释放执行缓存", params: {}, fail: false, frees: 1 },
     { name: "明确保留模型缓存时成功不发 /free", params: { keepModelCache: true }, fail: false, frees: 0 },
-    { name: "明确关闭缓存时成功完整释放一次", params: { keepModelCache: false }, fail: false, frees: 1 },
+    { name: "明确关闭缓存时成功彻底释放一次", params: { keepModelCache: false }, fail: false, frees: 1 },
     { name: "采样失败时即使保留缓存也执行清理", params: { keepModelCache: true }, fail: true, frees: 1 },
 ]) {
     test(scenario.name, async (t) => {
@@ -15,7 +15,7 @@ for (const scenario of [
         const terminal = new Promise<void>((resolve) => { complete = resolve; });
         const deps = {
             settings: { get: () => "" }, media: {},
-            tasks: { get: () => task, create: () => task, update: (_id: string, patch: object) => Object.assign(task, patch), addEvent: () => {} },
+            tasks: { get: () => task, create: () => task, update: (_id: string, patch: object) => Object.assign(task, patch), addEvent: () => {}, events: () => [] },
             onTaskTerminal: () => complete(),
         } as unknown as ComfyUiDeps;
         const bridge = new ComfyUiBackend(deps, "http://comfy.test");

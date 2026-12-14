@@ -1,10 +1,11 @@
 import type { ReactNode } from "react";
-import { Brush, Camera, Columns2, Copy, FileText, Grid2x2, Lock, LockOpen, Maximize2, Scissors, SlidersHorizontal, Sparkles, Upload, ZoomIn } from "lucide-react";
+import { Brush, Camera, Columns2, Copy, FileText, Grid2x2, Lock, LockOpen, Maximize2, Palette, Scaling, Scissors, SlidersHorizontal, Sparkles, Upload } from "lucide-react";
 
 import type { CanvasNodeData } from "@/types/canvas";
 import i18n from "@/i18n";
 
-export type ImageNodeActionToolId = "copyPrompt" | "reversePrompt" | "replace" | "resize" | "maskEdit" | "crop" | "split" | "stitch" | "upscale" | "superResolve" | "autoLevels" | "angle" | "view";
+// "upscale" 是快捷工具栏配置里已持久化的稳定 id；功能已扩展为可放大也可缩小，改名会丢失用户保存的工具栏配置。
+export type ImageNodeActionToolId = "copyPrompt" | "reversePrompt" | "replace" | "resize" | "maskEdit" | "crop" | "split" | "stitch" | "styleTransfer" | "upscale" | "superResolve" | "autoLevels" | "angle" | "view";
 export type ImageQuickToolId = "info" | "delete" | "saveAsset" | "download" | "convertToCharacter" | "convertToScene" | "convertToProp" | ImageNodeActionToolId;
 
 export type ImageToolHandlers = {
@@ -14,7 +15,8 @@ export type ImageToolHandlers = {
     onCrop: (node: CanvasNodeData) => void;
     onSplit: (node: CanvasNodeData) => void;
     onStitch: (node: CanvasNodeData) => void;
-    onUpscale: (node: CanvasNodeData) => void;
+    onStyleTransfer: (node: CanvasNodeData) => void;
+    onResizeImage: (node: CanvasNodeData) => void;
     onSuperResolve: (node: CanvasNodeData) => void;
     onAutoLevels: (node: CanvasNodeData) => void;
     onAngle: (node: CanvasNodeData) => void;
@@ -109,12 +111,20 @@ export const imageToolDefinitions: ImageToolDefinition[] = [
         run: (node, handlers) => handlers.onStitch(node),
     },
     {
+        id: "styleTransfer",
+        defaultVisible: true,
+        label: () => i18n.t("canvas.imageTools.styleTransfer"),
+        title: () => i18n.t("canvas.imageTools.styleTransferTitle"),
+        icon: () => <Palette className="size-4" />,
+        run: (node, handlers) => handlers.onStyleTransfer(node),
+    },
+    {
         id: "upscale",
         defaultVisible: true,
-        label: () => i18n.t("canvas.imageTools.upscale"),
-        title: () => i18n.t("canvas.imageTools.upscaleTitle"),
-        icon: () => <ZoomIn className="size-4" />,
-        run: (node, handlers) => handlers.onUpscale(node),
+        label: () => i18n.t("canvas.imageTools.resizeImage"),
+        title: () => i18n.t("canvas.imageTools.resizeImageTitle"),
+        icon: () => <Scaling className="size-4" />,
+        run: (node, handlers) => handlers.onResizeImage(node),
     },
     {
         id: "superResolve",

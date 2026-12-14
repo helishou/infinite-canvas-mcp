@@ -1,13 +1,23 @@
+import { runAsAgentWrite } from "./drama/agent-write-scope.js";
 import { executeDirectorSubagentTool } from "@basketikun/canvas-agent/agent/delegation";
 import { productionToolNames, executeProductionTool } from "@basketikun/canvas-agent/drama/production-tools";
+import { studioToolNames, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
+import { deriveLegacyClipHistory } from "@basketikun/canvas-agent/drama/legacy-history";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
+import { isMcpProfile, isToolInProfile, MCP_PROFILES, type McpProfile } from "@basketikun/canvas-agent/tool-profiles";
+import { compactProductionEditSchema, COMPACT_EDIT_DESCRIPTION, compactEditOperationForIssue, isMcpSchemaMode, MCP_SCHEMA_MODES, DEFAULT_MCP_SCHEMA_MODE, type McpSchemaMode } from "@basketikun/canvas-agent/drama/production-edit-disclosure";
+import { repairMcpToolArguments } from "@basketikun/canvas-agent/server/mcp-arg-integrity";
+import { isTurnaroundAsset, turnaroundAspectIssue, turnaroundLayoutIssues } from "@basketikun/canvas-agent/canvas/turnaround-layout";
 import { z } from "zod";
 import { productionToolPreflight } from "@basketikun/canvas-agent/drama/production-contract";
-import { productionWriteReceipt, productionWorkspaceRequest, productionWorkspaceToolNames, validateProductionContractQuery } from "@basketikun/canvas-agent/drama/production-contract";
+import { productionWriteReceipt, productionWorkspaceRequest, productionWorkspaceToolNames, validateProductionContractQuery, assertProductionSourceFields, canonicalProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import crypto from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { probeMedia } from "./engine-contract/media-tools.js";
 import {
   executeCollaborationTool,
   isCollaborationTool,
@@ -17,14 +27,14 @@ import { nanoid } from "nanoid";
 import type { Express, Request, Response } from "express";
 
 import { loadConfig, type ResolvedConfig } from "./config.js";
-import { redactInlineMedia } from "./runtime/redact-inline-media.js";
+import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import {
   PluginMcpRegistry,
   buildPluginMcpContext,
   loadPluginMcpDeclarationsFromBackend,
   type PluginMcpBackend,
 } from "@basketikun/canvas-agent/plugin-mcp";
-import type { CanvasProject, McpObservabilityEventInput } from "./db.js";
+import type { CanvasProject, McpObservabilityEventInput, WorkflowField } from "./db.js";
 import {
   toolDescriptions,
   toolInputSchemas,
@@ -37,6 +47,7 @@ import {
 } from "@basketikun/canvas-agent/operations";
 import { createH3NodeMetadata, isH3NodeType, readH3Layout } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
+import { resolveWorkflowForModel } from "@basketikun/canvas-agent/model-workflow";
 import type { CanvasImageGenerationInput } from "./canvas/image-dispatcher.js";
 import type { CanvasTextGenerationInput } from "./canvas/text-dispatcher.js";
 import { splitImageBuffer } from "./canvas/image-split.js";
@@ -58,12 +69,17 @@ import {
   createBackendClient,
 } from "@basketikun/canvas-agent/runtime/comfy-client";
 import { createLogger } from "./logger.js";
+import { classifyErrorDisposition, taskFailureDisposition } from "./error-taxonomy.js";
 import type { McpObservabilityStore } from "./stores/types.js";
 import { PreparedH3UpdateFiles } from "./canvas/prepared-h3-update-files.js";
+import { observeReadRequest, observeReadResult, observeTaskReadResult, isStaticRead } from "./mcp-read-observation.js";
+import { recordStageActivity } from "./drama/stage-activity.js";
 
 type McpProjectSource = "browser" | "session" | "automatic";
 type BrowserActiveProjectResolver = () => string | null;
 type McpSessionState = {
+  profile: McpProfile;
+  schemaMode: McpSchemaMode;
   activeProjectId: string | null;
   activeProjectSource: McpProjectSource;
   activeDramaId: string | null;
@@ -71,7 +87,7 @@ type McpSessionState = {
   clientId: string;
   runtimeInfo?: () => Record<string, unknown>;
 };
-type BackendMcpInstance = { server: McpServer; registry: PluginMcpRegistry };
+type BackendMcpInstance = { server: McpServer; registry: PluginMcpRegistry; profile: McpProfile; schemaMode: McpSchemaMode };
 type McpEventRecorder = (event: McpObservabilityEventInput) => void | Promise<void>;
 const logger = createLogger("mcp-http");
 const MCP_CONTRACT_VERSION = 3;
@@ -96,8 +112,13 @@ async function createBackendMcpInstance(
   recordEvent: McpEventRecorder = (event) => postMcpObservabilityEvent(config, event),
   getBrowserActiveProjectId?: BrowserActiveProjectResolver,
   preparedH3Updates: NonNullable<PluginMcpBackend["preparedH3Updates"]> = new PreparedH3UpdateFiles(),
+  profile: McpProfile = "full",
+  schemaMode: McpSchemaMode = DEFAULT_MCP_SCHEMA_MODE,
+  reader?: PluginDeclarationReader,
 ): Promise<BackendMcpInstance> {
   const state: McpSessionState = {
+    profile,
+    schemaMode,
     activeProjectId: null,
     activeProjectSource: "browser",
     activeDramaId: null,
@@ -111,6 +132,8 @@ async function createBackendMcpInstance(
   const directBackend: PluginMcpBackend = {
     backendUrl: config.url,
     preparedH3Updates,
+    get: (path, signal) => backendApi.get(path, signal),
+    post: (path, body, signal) => backendApi.post(path, body, signal),
     prepareMcpCommand: (input, signal) => backendApi.prepareMcpCommand(input, signal),
     getMcpCommandReceipt: (operationId, signal) => backendApi.getMcpCommandReceipt(operationId, signal),
     checkMcpCommandReceipt: (operationId, identity, signal) => backendApi.checkMcpCommandReceipt(operationId, identity, signal),
@@ -136,6 +159,7 @@ async function createBackendMcpInstance(
     previewH3Generation: (input) => backendApi.previewH3Generation(input),
     getTask: (id) => backendApi.getTask(id),
     cancelTask: (id) => backendApi.cancelTask(id),
+    reclaimTask: (id) => backendApi.reclaimTask(id),
     getH3Defaults: () => backendApi.getH3Defaults(),
     setH3Defaults: (settings) => backendApi.setH3Defaults(settings),
     resetH3Defaults: () => backendApi.resetH3Defaults(),
@@ -143,24 +167,31 @@ async function createBackendMcpInstance(
   const server = new McpServer({
     name: "infinite-canvas-backend",
     version: "0.1.0+mcp3",
-  });
+  }, { instructions: `此会话工具集为 ${profile}，schema=${schemaMode}。未列出或禁用的工具不在此会话提供；需要完整工具集时使用新的 /mcp?profile=full 连接，需要完整参数声明时传 schema=full。工具集不代替用户授权。${schemaMode === "compact" ? "production_edit 使用精简声明，嵌套参数详情通过 production_get_contract 按需读取，提交仍严格校验；已读同版本合同可复用。" : ""}` });
+  const visible = (name: string) => isToolInProfile(profile, name);
+  installMcpToolProfile(server, profile);
+  installMcpStageActivity(server);
   const context = buildPluginMcpContext(directBackend, backendComfy);
-  const registry = new PluginMcpRegistry(server, context);
+  const registry = new PluginMcpRegistry(server, context, visible);
+  const schemas = toolNames.filter(visible).map(name => ({ name, description: schemaMode === "compact" && name === "production_edit" ? COMPACT_EDIT_DESCRIPTION : toolDescriptions[name], schema: zodToolContract(schemaMode === "compact" && name === "production_edit" ? compactProductionEditSchema : toolInputSchemas[name]) }));
+  let runtimeRevision = -1;
+  let runtime: Record<string, unknown> | undefined;
   state.runtimeInfo = () => {
-    const pluginTools = registry.contractSnapshot();
-    const schemas = toolNames.map(name => ({ name, description: toolDescriptions[name], schema: zodToolContract(toolInputSchemas[name]) }));
+    if (runtime && runtimeRevision === registry.contractRevision) return runtime;
+    const pluginTools = registry.contractSnapshot().map(plugin => ({ ...plugin, tools: plugin.tools.filter(tool => visible(tool.id)) }));
     const h3 = pluginTools.find(plugin => plugin.id === "minimax-h3");
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify({ schemas, plugins: pluginTools })).digest("hex");
-    return { serverInstanceId: `${process.pid}:${state.clientId}`, mcpContractVersion: MCP_CONTRACT_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
+    runtimeRevision = registry.contractRevision;
+    return runtime = { serverInstanceId: `${process.pid}:${state.clientId}`, profile, schemaMode, mcpContractVersion: MCP_CONTRACT_VERSION, h3PluginVersion: h3?.version || null, toolSchemaHash: fingerprint };
   };
-  installMcpToolObservability(server, state, recordEvent);
+  installMcpToolObservability(server, state, recordEvent, backendApi);
   registerBackendCanvasTools(server, config, backendApi, state, recordEvent, getBrowserActiveProjectId);
   registerDirectComfyTools(server, backendApi);
   registerAgentSessionCompatibilityTools(server, config);
-  const declarations = await loadPluginMcpDeclarationsFromBackend(backendApi);
+  const declarations = await loadPluginDeclarations(config, reader);
   await registry.apply(declarations);
   pluginDeclarationFingerprints.set(registry, crypto.createHash("sha256").update(JSON.stringify(declarations)).digest("hex"));
-  return { server, registry };
+  return { server, registry, profile, schemaMode };
 }
 
 function zodToolContract(value: unknown, seen = new Set<object>()): unknown {
@@ -189,12 +220,12 @@ function zodToolContract(value: unknown, seen = new Set<object>()): unknown {
 async function refreshPluginDeclarations(
   config: ResolvedConfig,
   registries: PluginMcpRegistry[],
+  reader?: PluginDeclarationReader,
 ) {
   if (!registries.length) return;
   if (pluginDeclarationRefresh) return pluginDeclarationRefresh;
   pluginDeclarationRefresh = (async () => {
-    const backend = createBackendClient(config.url);
-    const declarations = await loadPluginMcpDeclarationsFromBackend(backend);
+    const declarations = await loadPluginDeclarations(config, reader);
     const fingerprint = crypto.createHash("sha256").update(JSON.stringify(declarations)).digest("hex");
     const stale = registries.filter(registry => pluginDeclarationFingerprints.get(registry) !== fingerprint);
     await Promise.all(stale.map((registry) => registry.apply(declarations)));
@@ -207,13 +238,31 @@ async function refreshPluginDeclarations(
 let pluginDeclarationRefresh: Promise<void> | null = null;
 const pluginDeclarationFingerprints = new WeakMap<PluginMcpRegistry, string>();
 
+/** Backend 进程内可直接读权威声明；进程外 stdio 仍走 HTTP。 */
+type PluginDeclarationReader = () => unknown[] | Promise<unknown[]>;
+
+async function loadPluginDeclarations(config: ResolvedConfig, reader?: PluginDeclarationReader) {
+  if (reader) return loadPluginMcpDeclarationsFromBackend({ listPluginDeclarations: async () => await reader() });
+  return loadPluginMcpDeclarationsFromBackend(createBackendClient(config.url));
+}
+
 type HttpMcpSession = {
   instance: BackendMcpInstance;
   transport: StreamableHTTPServerTransport;
   clientInfo: { name: string; version: string } | null;
   userAgent: string;
-  closeReason: "client_delete" | "backend_shutdown" | "transport_closed";
+  closeReason: "client_delete" | "backend_shutdown" | "transport_closed" | "idle_timeout" | "session_limit";
+  lastSeenAt: number;
 };
+
+/** 会话空闲回收阈值：客户端不主动 DELETE 又不再来请求时，超过该时长关闭，避免会话与其 MCP 实例常驻。 */
+const MCP_SESSION_IDLE_MS = Math.max(60_000, Number(process.env.MCP_SESSION_IDLE_MS) || 30 * 60_000);
+/** 会话上限：超出后关闭最久未使用的会话，把泄漏压回上限内，避免被撑爆内存。 */
+const MCP_SESSION_MAX = Math.max(2, Number(process.env.MCP_SESSION_MAX) || 32);
+/** 空闲会话清扫间隔，与空闲阈值解耦，保证泄漏能被及时发现而不是等阈值时长才扫一次。 */
+const MCP_SESSION_SWEEP_MS = Math.max(1_000, Number(process.env.MCP_SESSION_SWEEP_MS) || 60_000);
+/** 插件声明同步间隔：声明变化是低频事件（装卸插件），不必每 3 秒回源一次。 */
+const MCP_DECLARATION_SYNC_MS = Math.max(1_000, Number(process.env.MCP_DECLARATION_SYNC_MS) || 10_000);
 
 /**
  * 在常驻 Backend 进程内提供共享 Streamable HTTP MCP。
@@ -226,6 +275,7 @@ export function registerBackendMcpHttpRoutes(
   observability?: McpObservabilityStore,
   getBrowserActiveProjectId?: BrowserActiveProjectResolver,
   preparedH3Updates: NonNullable<PluginMcpBackend["preparedH3Updates"]> = new PreparedH3UpdateFiles(),
+  reader?: PluginDeclarationReader,
 ) {
   const sessions = new Map<string, HttpMcpSession>();
   let declarationSync: ReturnType<typeof setInterval> | null = null;
@@ -241,17 +291,56 @@ export function registerBackendMcpHttpRoutes(
       const registries = [...sessions.values()].map(
         ({ instance }) => instance.registry,
       );
-      void refreshPluginDeclarations(config, registries).catch((error) =>
+      void refreshPluginDeclarations(config, registries, reader).catch((error) =>
         logger.error("插件 MCP 声明同步失败", {
           error: error instanceof Error ? error.message : String(error),
         }),
       );
-    }, 3000);
+    }, MCP_DECLARATION_SYNC_MS);
     declarationSync.unref();
   };
   const sessionIdOf = (req: Request) => {
     const value = req.headers["mcp-session-id"];
     return typeof value === "string" ? value : "";
+  };
+  /** 关闭会话不在此处移除，交给 transport.onclose 统一清理并记录关闭原因。 */
+  const closeSession = (sessionId: string, reason: HttpMcpSession["closeReason"]) => {
+    const session = sessions.get(sessionId);
+    if (!session) return false;
+    session.closeReason = reason;
+    void session.transport.close().catch(() => undefined);
+    return true;
+  };
+  /**
+   * 回收空闲会话与超额会话。客户端不主动 DELETE 时靠这里兜底：
+   * 否则每个废弃会话都会常驻一个 MCP 实例，并持续参与插件声明同步。
+   * 返回本次关闭的会话数。`limit` 仅用于验收与测试覆盖上限路径，产品路径始终用会话上限常量。
+   */
+  const sweepSessions = (now = Date.now(), limit = MCP_SESSION_MAX) => {
+    if (!sessions.size) return 0;
+    const closedIds = new Set<string>();
+    const ordered = [...sessions.entries()].sort((a, b) => a[1].lastSeenAt - b[1].lastSeenAt);
+    for (const [sessionId, session] of ordered) {
+      if (now - session.lastSeenAt < MCP_SESSION_IDLE_MS) continue;
+      if (closeSession(sessionId, "idle_timeout")) closedIds.add(sessionId);
+    }
+    let remaining = sessions.size - closedIds.size;
+    for (const [sessionId] of ordered) {
+      if (remaining <= limit) break;
+      if (closedIds.has(sessionId)) continue;
+      if (closeSession(sessionId, "session_limit")) { closedIds.add(sessionId); remaining--; }
+    }
+    return closedIds.size;
+  };
+  const sessionSweeper = setInterval(() => {
+    const closed = sweepSessions();
+    if (closed) logger.info("MCP 回收空闲会话", { closed, sessionCount: sessions.size, max: MCP_SESSION_MAX, idleMs: MCP_SESSION_IDLE_MS });
+  }, MCP_SESSION_SWEEP_MS);
+  sessionSweeper.unref();
+  const checkProfile = (req: Request, res: Response, instance: BackendMcpInstance) => {
+    if ((req.query.profile === undefined || req.query.profile === instance.profile) && (req.query.schema === undefined || req.query.schema === instance.schemaMode)) return true;
+    res.status(400).json({ jsonrpc: "2.0", id: req.body?.id ?? null, error: { code: -32602, message: `MCP 会话固定为 profile=${instance.profile},schema=${instance.schemaMode}；更换需要新建连接。` } });
+    return false;
   };
   const invalidSession = (res: Response, sessionId: string) =>
     res.status(sessionId ? 404 : 400).json({
@@ -279,11 +368,15 @@ export function registerBackendMcpHttpRoutes(
   };
 
   app.post("/mcp", async (req, res) => {
+    if (req.query.profile !== undefined && !isMcpProfile(req.query.profile)) return void res.status(400).json({ jsonrpc: "2.0", id: req.body?.id ?? null, error: { code: -32602, message: `profile 必须为 ${MCP_PROFILES.join("/")}` } });
+    if (req.query.schema !== undefined && !isMcpSchemaMode(req.query.schema)) return void res.status(400).json({ jsonrpc: "2.0", id: req.body?.id ?? null, error: { code: -32602, message: `schema 必须为 ${MCP_SCHEMA_MODES.join("/")}` } });
     const sessionId = sessionIdOf(req);
     const existing = sessionId ? sessions.get(sessionId) : undefined;
     if (existing) {
+      if (!checkProfile(req, res, existing.instance)) return;
+      existing.lastSeenAt = Date.now();
       try {
-        await existing.transport.handleRequest(req, res, req.body);
+        await runAsAgentWrite(() => existing.transport.handleRequest(req, res, req.body));
       } catch (error) {
         fail(res, error);
       }
@@ -305,6 +398,9 @@ export function registerBackendMcpHttpRoutes(
           : undefined,
         getBrowserActiveProjectId,
         preparedH3Updates,
+        (req.query.profile as McpProfile | undefined) ?? "full",
+        (req.query.schema as McpSchemaMode | undefined) ?? DEFAULT_MCP_SCHEMA_MODE,
+        reader,
       );
       const transport = new StreamableHTTPServerTransport({
         sessionIdGenerator: () => crypto.randomUUID(),
@@ -319,6 +415,7 @@ export function registerBackendMcpHttpRoutes(
               : null,
             userAgent: String(req.get("user-agent") || ""),
             closeReason: "transport_closed",
+            lastSeenAt: Date.now(),
           });
           ensureDeclarationSync();
           logger.info("MCP HTTP 会话已连接", {
@@ -346,7 +443,7 @@ export function registerBackendMcpHttpRoutes(
       transport.onerror = (error) =>
         logger.warn("MCP HTTP 传输异常", { error: error.message });
       await instance.server.connect(transport);
-      await transport.handleRequest(req, res, req.body);
+      await runAsAgentWrite(() => transport.handleRequest(req, res, req.body));
     } catch (error) {
       if (instance) await instance.server.close().catch(() => undefined);
       fail(res, error);
@@ -360,9 +457,11 @@ export function registerBackendMcpHttpRoutes(
       invalidSession(res, sessionId);
       return;
     }
+    session.lastSeenAt = Date.now();
+    if (!checkProfile(req, res, session.instance)) return;
     try {
       if (req.method === "DELETE") session.closeReason = "client_delete";
-      await session.transport.handleRequest(req, res);
+      await runAsAgentWrite(() => session.transport.handleRequest(req, res));
       if (req.method === "DELETE" && sessions.get(sessionId) === session)
         session.closeReason = "transport_closed";
     } catch (error) {
@@ -376,7 +475,9 @@ export function registerBackendMcpHttpRoutes(
 
   return {
     sessionCount: () => sessions.size,
+    sweepSessions,
     closeAll: async () => {
+      clearInterval(sessionSweeper);
       if (declarationSync) clearInterval(declarationSync);
       declarationSync = null;
       const active = [...sessions.values()];
@@ -417,10 +518,12 @@ const BACKEND_CANVAS_TOOLS = [
   "canvas_set_generation_references",
   "canvas_select_nodes",
   "canvas_image_input_manifest",
+  "canvas_image_ops",
   "canvas_run_generation",
   "canvas_task_status",
   "canvas_task_cancel",
   "canvas_wait_tasks",
+  "canvas_next",
   "canvas_h3_confirmation",
   "generation_get_status",
   "mcp_observability_report",
@@ -429,6 +532,7 @@ const BACKEND_CANVAS_TOOLS = [
 ] as ToolName[];
 const BACKEND_OWNED_TOOL_NAMES = new Set<string>([
   ...BACKEND_CANVAS_TOOLS,
+  ...studioToolNames,
   "assets_list",
   "assets_get",
   "assets_add",
@@ -446,10 +550,14 @@ const BACKEND_OWNED_TOOL_NAMES = new Set<string>([
   "drama_create_episode",
   "drama_update_episode",
   "drama_delete_episode",
+  "drama_get_planning",
+  "drama_stage_status",
+  "asset_spec_get",
+  "asset_spec_update",
+  "drama_update_planning",
   "production_compile",
   "production_get_compilation",
   "production_apply_compilation",
-  "production_translate_compiled_prompts",
   "production_diagnose_bindings",
   "production_diagnose_clips",
   "drama_delete_project",
@@ -559,6 +667,10 @@ async function executeDirectCanvasTool(
   getBrowserActiveProjectId?: BrowserActiveProjectResolver,
   signal?: AbortSignal,
 ) {
+  if (name === "canvas_image_ops") {
+    // 纯本地图像计算：不需要 projectId，也不需要网页会话。
+    return backendApi.imageOps(input, signal);
+  }
   if (name === "canvas_list_projects") {
     // v7: 画布不再直接归属剧目；按分集过滤用 episodeId。
     const episodeId =
@@ -596,10 +708,14 @@ async function executeDirectCanvasTool(
   }
   if (name === "generation_get_status" || name === "canvas_task_status") {
     const taskId = String(input.taskId || "");
+    const taskIds = Array.isArray(input.taskIds)
+      ? input.taskIds.map(String).filter(Boolean).slice(0, 32)
+      : [];
     const target = await resolveMcpProjectIdWithUniqueFallback(config, state, input.projectId, getBrowserActiveProjectId);
     const query = {
       ...input,
-      ...(!taskId && !input.projectId && target.projectId
+      ...(taskIds.length ? { taskIds } : {}),
+      ...(!taskId && !taskIds.length && !input.projectId && target.projectId
         ? { projectId: target.projectId }
         : {}),
       ...(name === "canvas_task_status" && input.nodeId
@@ -607,8 +723,8 @@ async function executeDirectCanvasTool(
         : {}),
       ...(name === "canvas_task_status" ? { scope: "canvas" } : {}),
     };
-    if (name === "canvas_task_status" && !taskId && !query.projectId)
-      throw new Error("缺少 projectId；请先选择活动画布");
+    if (name === "canvas_task_status" && !taskId && !taskIds.length && !query.projectId)
+      throw new Error("缺少 projectId；请先选择活动画布，或用 taskId / taskIds 精确指定任务");
     const result = await listTasksFromBackend(backendApi, query);
     if (name === "generation_get_status") return result;
     if (taskId && !result.tasks.length) throw new Error(`生成任务不存在：${taskId}`);
@@ -641,23 +757,10 @@ async function executeDirectCanvasTool(
     const command = recordOf(result.command);
     if (!result.command) return { found: false, status: "not_found" };
     const receipt = recordOf(command.receipt);
-    const translationStatus = receipt.translationStatus;
-    const status = command.status === "rejected"
-      ? typeof translationStatus === "string" && translationStatus.startsWith("rejected_") ? translationStatus : "rejected"
-      : typeof translationStatus === "string" ? translationStatus : String(command.status || "unknown");
-    const translation = command.tool === "production_translate_compiled_prompts";
-    const targetIds = Array.isArray(receipt.targetIds) ? receipt.targetIds.map(String) : [];
+    const status = String(command.status || "unknown");
     return {
       found: true,
       status,
-      ...(translation ? { targetCount: targetIds.length, ...(targetIds.length ? { targetIds } : {}),
-        ...(typeof receipt.translatedCount === "number" ? { translatedCount: receipt.translatedCount } : {}),
-        ...(typeof receipt.cachedCount === "number" ? { cachedCount: receipt.cachedCount } : {}),
-        nextAction: status === "committed" ? { action: "done" }
-          : status === "rejected_stale" ? { action: "recompile" }
-          : command.status === "rejected" ? { action: "review_failure" }
-          : status === "retry_required" ? { action: "retry_same_operation", operationId: String(command.operationId || "") }
-          : { action: "wait", operationId: String(command.operationId || "") } } : {}),
       ...(command.status === "rejected" && typeof recordOf(command.error).code === "string"
         ? { errorCode: recordOf(command.error).code }
         : {}),
@@ -691,9 +794,85 @@ async function executeDirectCanvasTool(
           capability: String(model.capability || "text"),
         }));
     });
+    const wanted = String(input.model || "").trim();
+    if (wanted && !models.some((model) => model.id === wanted || model.name === wanted))
+      throw Object.assign(new Error(`找不到模型：${wanted}`), { code: "MODEL_NOT_FOUND", nextAction: { action: "list_models" } });
+    const matched = wanted
+      ? models.filter((model) => model.id === wanted || model.name === wanted)
+      : models;
     const page = Math.max(1, Math.floor(Number(input.page || 1)));
     const pageSize = Math.max(1, Math.min(100, Math.floor(Number(input.pageSize || 20))));
-    return { total: models.length, page, pageSize, models: models.slice((page - 1) * pageSize, page * pageSize) };
+    const pageModels = wanted
+      ? matched.slice(0, 1)
+      : matched.slice((page - 1) * pageSize, page * pageSize);
+    const withParams = String(input.detail || "compact") === "params";
+    // 一次列表请求拿到 name → 字段数，避免按模型逐个回源判断工作流是否存在。
+    let fieldCounts: Map<string, number> | null = null;
+    if (withParams || pageModels.length) {
+      try {
+        const listing = await backendApi.get<{ workflows?: { name?: unknown; fieldCount?: unknown }[] }>("/api/workflows");
+        fieldCounts = new Map(
+          (Array.isArray(listing?.workflows) ? listing.workflows : []).map((item) => [
+            String(item?.name || ""),
+            Math.max(0, Number(item?.fieldCount) || 0),
+          ]),
+        );
+      } catch { fieldCounts = null; }
+    }
+    const fieldCache = new Map<string, ModelParamDefinition[] | null>();
+    const loadParams = async (workflow: string): Promise<ModelParamDefinition[] | null> => {
+      if (fieldCache.has(workflow)) return fieldCache.get(workflow) ?? null;
+      let params: ModelParamDefinition[] | null = null;
+      try {
+        const detail = await backendApi.get<{ config?: { fields?: WorkflowField[] } }>(
+          `/api/workflows/${encodeURIComponent(workflow)}`,
+        );
+        const fields = Array.isArray(detail?.config?.fields) ? detail.config.fields : [];
+        params = summarizeWorkflowFields(fields.filter((field) => field && typeof field.id === "string" && field.id));
+      } catch { params = null; }
+      fieldCache.set(workflow, params);
+      return params;
+    };
+    const described: Record<string, unknown>[] = [];
+    for (const model of pageModels) {
+      // 同一模型在不同输入场景下可能绑定不同工作流；按 text/单图/多图 依次解析并去重。
+      const bindings: { scenario: string; workflow: string }[] = [];
+      for (const [referenceCount, scenario] of [[0, "text"], [1, "single image"], [2, "multi image"]] as const) {
+        const resolved = resolveWorkflowForModel(config, model.id, referenceCount);
+        if (!resolved.ok || !resolved.workflow) continue;
+        if (bindings.some((binding) => binding.workflow === resolved.workflow)) continue;
+        bindings.push({ scenario, workflow: resolved.workflow });
+      }
+      const primary = bindings[0];
+      const paramCount = primary
+        ? (fieldCounts?.get(primary.workflow) ?? (withParams ? (await loadParams(primary.workflow))?.length : 0) ?? 0)
+        : 0;
+      const params = withParams
+        ? primary
+          ? await loadParams(primary.workflow)
+          : null
+        : undefined;
+      described.push({
+        ...model,
+        ...(primary?.workflow ? { workflow: primary.workflow, inputScenario: primary.scenario } : {}),
+        paramCount,
+        ...(bindings.length > 1
+          ? { otherWorkflows: bindings.slice(1).map((binding) => ({ scenario: binding.scenario, workflow: binding.workflow })) }
+          : {}),
+        ...(withParams
+          ? params
+            ? { params }
+            : { params: [], paramsNote: "该模型没有可读的本地工作流参数；直接传通用参数（如 aspectRatio/size/seconds）即可" }
+          : {}),
+      });
+    }
+    return {
+      total: matched.length,
+      page,
+      pageSize,
+      ...(withParams ? { detail: "params" } : {}),
+      models: described,
+    };
   }
   if (name === "canvas_generate_image_batch") {
     const projectId = (await resolveMcpProjectIdWithUniqueFallback(config, state, input.projectId, getBrowserActiveProjectId)).projectId;
@@ -779,10 +958,8 @@ async function executeDirectCanvasTool(
       }
     }
     const uniqueTaskIds = [...new Set(taskIds)];
-    const wait =
-      input.waitForCompletion === true
-        ? await waitForCanvasTasks(backendApi, uniqueTaskIds, input, signal)
-        : undefined;
+    // 等待统一在 MCP 出口折叠（applyWaitFold）：这里不再自带一份轮询实现，
+    // 否则同一批任务会被等两次、回执出现两种形状。
     return {
       ok: true,
       requestId: crypto.randomUUID(),
@@ -793,7 +970,6 @@ async function executeDirectCanvasTool(
       directTasks: results.flatMap((result) =>
         Array.isArray(result.directTasks) ? result.directTasks : [],
       ),
-      ...(wait ? { wait } : {}),
       ...(uniqueTaskIds.length ? { next: waitTasksAction(uniqueTaskIds) } : {}),
     };
   }
@@ -812,6 +988,12 @@ async function executeDirectCanvasTool(
       ...(input.postpassParams ? { postpassParams: input.postpassParams as Record<string, unknown> } : {}),
     });
     return { ok: true, task: toCanvasTask(task) };
+  }
+  if (name === "canvas_next") {
+    const target = await resolveMcpProjectIdWithUniqueFallback(config, state, input.projectId, getBrowserActiveProjectId);
+    if (!target.projectId) throw Object.assign(new Error("当前会话没有活动画布；请先选择目标画布，或在 canvas_next 传 projectId"), { code: "PROJECT_SELECTION_REQUIRED" });
+    const project = await fetchCurrentCanvasProject(config, target.projectId);
+    return buildCanvasNext(project as Record<string, unknown>, input, backendApi);
   }
   if (name === "canvas_inspect")
     return inspectCanvasContext(config, backendApi, state, input, getBrowserActiveProjectId);
@@ -842,9 +1024,11 @@ async function executeDirectCanvasTool(
     validateCanvasStateInput(input);
     const nodeIds = Array.isArray(input.nodeIds) ? input.nodeIds.map(String) : undefined;
     const project = nodeIds || input.view === "graph"
-      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds) : await fetchCurrentCanvasProject(config, projectId)
+      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds, input) : await fetchCurrentCanvasProject(config, projectId)
       : await fetchCanvasProjectIndex(config, projectId, input.ifRevision as number | undefined);
-    return compactProjectSummary(project as Record<string, unknown>, input);
+    // Older remote Backends may ignore additive query parameters. Never expose their full snapshot as a lightweight view.
+    return (input.projection !== undefined || input.includeConnections !== undefined) && (project as Record<string, unknown>).projection === (input.projection || "full")
+      ? project : compactProjectSummary(project as Record<string, unknown>, input);
   }
   if (name === "canvas_get_selection") {
     const project = await fetchCanvasProjectSelection(config, projectId);
@@ -880,6 +1064,16 @@ async function executeDirectCanvasTool(
       if (manifest.issues.length) throw new Error(`图片参考预检失败：${manifest.issues.join("；")}`);
       const expectedHash = String(toolInput.expectedReferenceManifestHash || "");
       if (expectedHash && expectedHash !== manifest.manifestHash) throw new Error("图片参考输入已变化；请重新读取 canvas_image_input_manifest");
+      // 角色设定图按导演大师的资产卡排版硬性检查：正脸近景＋正面／侧面／背面全身，横版。
+      const nodeMeta = recordOf(node?.metadata);
+      const promptText = String(toolInput.prompt ?? nodeMeta.prompt ?? "");
+      if (isTurnaroundAsset(`${String(node?.title || "")} ${String(nodeMeta.role || "")} ${promptText}`)) {
+        const missing = turnaroundLayoutIssues(promptText || String(node?.title || ""));
+        if (missing.length) throw new Error(`角色四视图不合技能规范：缺 ${missing.join("、")}。按 .agents/skills/acheng-director/references/60-assets-and-keyframes.md，四视图要 2×2、等宽双列、顶行占 1/3 高：「正面脸及肩部」「右侧脸及肩部」；底行占 2/3：「无头正面全身」「完整背面全身」；双手空手下垂，先补提示词再提交。`);
+        const params = recordOf(toolInput.params);
+        const aspectIssue = turnaroundAspectIssue(Number(params.width || 0), Number(params.height || 0));
+        if (aspectIssue) throw new Error(aspectIssue);
+      }
     }
   }
   const request = buildCanvasToolRequest(name, toolInput, {
@@ -896,6 +1090,9 @@ async function executeDirectCanvasTool(
         : op,
     ),
   );
+  // 本次运行的参数就是前端设置面板应该显示的值：同步进节点 metadata.comfyParams，
+  // 否则面板读不到 MCP 传的覆盖值，会一直显示工作流默认值（如 denoise 0.8）。
+  ops = attachGenerationParamsToNodes(ops, nodesOf(projectState));
   if (mcpCommandIdentity) {
     ops = ops.map((op, index) => op.type === "run_generation" && !op.idempotencyKey
       ? { ...op, idempotencyKey: `${mcpOperationId}:${index}` }
@@ -1172,19 +1369,22 @@ function registerBackendCanvasTools(
       async (rawInput: Record<string, unknown>, extra: { signal: AbortSignal }) => {
         const traceId = crypto.randomUUID();
         const startedAt = Date.now();
-        const inputSummary = summarizeMcpToolInput(rawInput);
+        // 宿主把模型输出流拼装成参数时偶发复制整个 ops 数组或吞掉 type；先修再校验。
+        const repaired = repairMcpToolArguments(rawInput);
+        if (repaired.changed) logger.warn("MCP 工具参数在传输层损坏，已按最小规则修复", { tool: name, ...repaired.repairs });
+        const inputSummary = { ...summarizeMcpToolInput(repaired.input, name, optionalText(mcpInputProjectId(repaired.input, state)), state.profile), schemaHash: state.runtimeInfo?.().toolSchemaHash, schemaMode: state.schemaMode, ...(repaired.changed ? { transportRepairs: repaired.repairs } : {}) };
         await recordMcpObservabilityEvent(recordEvent, {
           sessionId: state.clientId,
           traceId,
           event: "tool.started",
           tool: name,
-          projectId: optionalText(mcpInputProjectId(rawInput, state)),
-          nodeId: optionalText(mcpInputNodeId(rawInput)),
+          projectId: optionalText(mcpInputProjectId(repaired.input, state)),
+          nodeId: optionalText(mcpInputNodeId(repaired.input)),
           inputSummary,
         });
         try {
-          const input = schema.parse(rawInput) as Record<string, unknown>;
-          const value = await executeDirectCanvasTool(
+          const input = schema.parse(repaired.input) as Record<string, unknown>;
+          const raw = await executeDirectCanvasTool(
             config,
             backendApi,
             state,
@@ -1193,6 +1393,7 @@ function registerBackendCanvasTools(
             getBrowserActiveProjectId,
             extra.signal,
           );
+          const value = applyReadShortCircuit(name, input, await applyWaitFold(backendApi, name, input, raw, extra.signal)).value;
           const context = mcpToolResultContext(value, input, state, name);
           // 画布类工具绕过上面的通用包装，因此在这里施加同一道输出上限。
           enforceToolOutputLimit(name, value);
@@ -1233,12 +1434,12 @@ function registerBackendCanvasTools(
       },
     );
   }
-  // 导入真实图片媒体节点：默认解析本 MCP session 当前活动画布，不要求调用方手填 projectId。
+  // 导入本机图片到智能图片节点：普通 image 节点只保留为旧数据，不再由 MCP 创建。
   server.registerTool(
     "canvas_import_local_images",
     {
       description:
-        "把本机图片文件导入当前活动画布，创建带真实 storageKey 的 image 媒体节点，可作为人物/场景/分镜参考。省略 projectId 时使用本 MCP 会话当前画布（或唯一画布）；不会仅写入素材库。附件已在本机时直接传它的绝对路径，不必再次转存。",
+        "把本机图片文件导入当前活动画布，创建 config 类型的智能图片节点（smart=true、generationMode=image），图片保存在智能节点的成功结果槽中，可继续作为参考或进行图生图。不会创建普通 image 节点。省略 projectId 时使用本 MCP 会话当前画布（或唯一画布）；附件已在本机时直接传它的绝对路径，不必再次转存。",
       inputSchema: z.object({
         projectId: z.string().optional().describe("可选：明确指定目标画布；省略时使用当前活动画布"),
         items: z.array(z.union([
@@ -1288,23 +1489,34 @@ function registerBackendCanvasTools(
           const height = Math.max(1, Math.round(width * (size.width > 0 && size.height > 0 ? size.height / size.width : 0.5625)));
           const column = index % columns;
           const row = Math.floor(index / columns);
-          const id = `image-${crypto.randomUUID()}`;
+          const id = "config-image-" + crypto.randomUUID();
+          const imageId = "imported-" + crypto.randomUUID();
           const title = source.title || (titlePrefix ? `${titlePrefix} · ${prepared.name}` : prepared.name);
           const position = { x: baseX + column * (width + gap), y: baseY + row * (height + gap) };
           const metadata: Record<string, unknown> = {
-            content: media.url,
-            storageKey: media.storageKey,
+            smart: true,
+            generationMode: "image",
+            prompt: "",
+            images: [{
+              id: imageId,
+              status: "success",
+              content: media.url,
+              storageKey: media.storageKey,
+              naturalWidth: size.width || null,
+              naturalHeight: size.height || null,
+              bytes: media.bytes,
+              mimeType: prepared.mimeType,
+            }],
+            primaryImageId: imageId,
+            activeImageHistoryId: imageId,
+            activeImageHistoryExplicit: false,
             status: "success",
-            naturalWidth: size.width || null,
-            naturalHeight: size.height || null,
-            bytes: media.bytes,
-            mimeType: prepared.mimeType,
             importSource: { kind: "local-file", fileName: prepared.name, importedAt: new Date().toISOString() },
             ...(docType ? { docType } : {}),
             ...(role ? { role } : {}),
           };
-          operations.push({ type: "add_node", nodeType: "image", id, title, position, width, height, metadata });
-          created.push({ id, title, storageKey: media.storageKey, url: media.url, bytes: media.bytes, mimeType: prepared.mimeType, width: size.width, height: size.height, position });
+          operations.push({ type: "add_node", nodeType: "config", id, title, position, width, height, metadata });
+          created.push({ id, title, nodeType: "config", smart: true, generationMode: "image", imageId, storageKey: media.storageKey, url: media.url, bytes: media.bytes, mimeType: prepared.mimeType, width: size.width, height: size.height, position });
         } catch (error) {
           failed.push({ fileName: source.filePath.split(/[\\/]/).pop(), error: error instanceof Error ? error.message : String(error) });
         }
@@ -1313,6 +1525,97 @@ function registerBackendCanvasTools(
       const applied = await applyBackendCanvasOperations(config, project.id, Number(project.revision || 0), operations, state.clientId);
       const result = { ok: true, projectId: project.id, projectTitle: project.title, requested: sources.length, count: created.length, created, ...(failed.length ? { failed } : {}), revision: applied.revision };
       enforceToolOutputLimit("canvas_import_local_images", result);
+      return textResult(result);
+    },
+  );
+
+  // 导入本机视频到智能视频节点：普通 video 节点只保留为旧数据，不再由 MCP 创建。
+  server.registerTool(
+    "canvas_import_local_videos",
+    {
+      description:
+        "把本机视频文件导入当前活动画布，创建 config 类型的智能视频节点（smart=true、generationMode=video），视频保存在节点 metadata 顶层结果槽（content/storageKey/mimeType/bytes/naturalWidth/naturalHeight/durationMs），可继续作为视频编辑的源视频参考。不会创建普通 video 节点。省略 projectId 时使用本 MCP 会话当前画布（或唯一画布）；附件已在本机时直接传它的绝对路径，不必再次转存。",
+      inputSchema: z.object({
+        projectId: z.string().optional().describe("可选：明确指定目标画布；省略时使用当前活动画布"),
+        items: z.array(z.union([
+          z.string().min(1).describe("本地视频绝对路径"),
+          z.object({ filePath: z.string().min(1), title: z.string().optional() }),
+        ])).min(1).max(64).describe("按顺序导入的本地视频，支持 mp4/mov/webm/mkv/avi 等"),
+        x: z.number().optional().describe("首个节点的画布 X；省略时自动放置"),
+        y: z.number().optional().describe("首个节点的画布 Y；省略时自动放置"),
+        width: z.number().positive().optional().describe("显示宽度；省略时使用默认宽度 400"),
+        gap: z.number().min(0).optional().describe("节点间距，默认 48"),
+        columns: z.number().int().min(1).max(12).optional().describe("排列列数，默认 2"),
+        titlePrefix: z.string().optional().describe("标题前缀"),
+        docType: z.string().optional().describe("写入 metadata.docType"),
+      }),
+    },
+    async (rawInput: Record<string, unknown>) => {
+      const target = await resolveMcpProjectIdWithUniqueFallback(config, state, rawInput.projectId, getBrowserActiveProjectId);
+      if (!target.projectId) throw new Error("当前会话没有活动画布；请先在 Canvas 选择目标画布，再重试");
+      const project = await fetchCurrentCanvasProject(config, target.projectId);
+      const sources = normalizeVideoImportSources(rawInput.items);
+      const gap = Math.max(0, Number(rawInput.gap ?? 48));
+      const columns = Math.max(1, Math.min(12, Number(rawInput.columns ?? 2)));
+      const requestedWidth = Number(rawInput.width) > 0 ? Number(rawInput.width) : 0;
+      const titlePrefix = String(rawInput.titlePrefix || "").trim();
+      const docType = String(rawInput.docType || "").trim();
+      const firstPosition = recordOf(nodesOf(project)[0]?.position);
+      const baseX = rawInput.x === undefined ? (nodesOf(project)[0] ? Number(firstPosition.x || 0) + 560 : 120) : Number(rawInput.x);
+      const baseY = rawInput.y === undefined ? (nodesOf(project)[0] ? Number(firstPosition.y || 0) : 120) : Number(rawInput.y);
+      const operations: Array<Record<string, unknown>> = [];
+      const created: Array<Record<string, unknown>> = [];
+      const failed: Array<Record<string, unknown>> = [];
+
+      for (const [index, source] of sources.entries()) {
+        try {
+          const prepared = await readImportableVideo(source);
+          // ffprobe 不可用或探测失败时返回 null，媒体仍照常落库，不强依赖。
+          const probe = await probeMedia(prepared.filePath);
+          const naturalWidth = Number(probe?.width) > 0 ? Number(probe?.width) : null;
+          const naturalHeight = Number(probe?.height) > 0 ? Number(probe?.height) : null;
+          const durationMs = Number(probe?.durationMs) > 0 ? Number(probe?.durationMs) : null;
+          const media = await uploadMediaBinary(config, prepared.data, {
+            name: prepared.name,
+            mimeType: prepared.mimeType,
+            category: "library",
+            width: naturalWidth,
+            height: naturalHeight,
+          });
+          const width = requestedWidth || 400;
+          const height = naturalWidth && naturalHeight
+            ? Math.max(1, Math.round(width * naturalHeight / naturalWidth))
+            : Math.round(width * 9 / 16);
+          const column = index % columns;
+          const row = Math.floor(index / columns);
+          const id = "config-video-" + crypto.randomUUID();
+          const title = source.title || (titlePrefix ? `${titlePrefix} · ${prepared.name}` : prepared.name);
+          const position = { x: baseX + column * (width + gap), y: baseY + row * (height + gap) };
+          const metadata: Record<string, unknown> = {
+            smart: true,
+            generationMode: "video",
+            prompt: "",
+            status: "success",
+            content: media.url,
+            storageKey: media.storageKey,
+            mimeType: prepared.mimeType,
+            bytes: media.bytes,
+            naturalWidth,
+            naturalHeight,
+            ...(durationMs ? { durationMs } : {}),
+            importSource: { kind: "local-file", fileName: prepared.name, importedAt: new Date().toISOString() },
+            ...(docType ? { docType } : {}),
+          };
+          operations.push({ type: "add_node", nodeType: "config", id, title, position, width, height, metadata });
+          created.push({ id, title, nodeType: "config", smart: true, generationMode: "video", storageKey: media.storageKey, url: media.url, bytes: media.bytes, mimeType: prepared.mimeType, naturalWidth, naturalHeight, ...(durationMs ? { durationMs } : {}), position });
+        } catch (error) {
+          failed.push({ fileName: source.filePath.split(/[\\/]/).pop(), error: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      if (!operations.length) throw new Error(`没有可导入的视频：${failed.map(item => `${item.fileName}（${item.error}）`).join("；")}`);
+      const applied = await applyBackendCanvasOperations(config, project.id, Number(project.revision || 0), operations, state.clientId);
+      const result = { ok: true, projectId: project.id, projectTitle: project.title, requested: sources.length, count: created.length, created, ...(failed.length ? { failed } : {}), revision: applied.revision };
+      enforceToolOutputLimit("canvas_import_local_videos", result);
       return textResult(result);
     },
   );
@@ -1361,7 +1664,9 @@ function registerBackendCanvasTools(
       name,
       { description: toolDescriptions[name], inputSchema: schema },
       async (rawInput: Record<string, unknown>) => {
-        const input = schema.parse(rawInput) as Record<string, unknown>;
+        const repaired = repairMcpToolArguments(rawInput);
+        if (repaired.changed) logger.warn("素材工具参数在传输层损坏，已按最小规则修复", { tool: name, ...repaired.repairs });
+        const input = schema.parse(repaired.input) as Record<string, unknown>;
         if (name === "assets_list") {
           const query = new URLSearchParams({ view: "summary", page: String(Math.max(1, Number(input.page || 1))), pageSize: String(Math.max(1, Number(input.pageSize || 20))) });
           if (typeof input.kind === "string") query.set("kind", input.kind);
@@ -1610,6 +1915,64 @@ function registerBackendCanvasTools(
       });
     },
   );
+  server.registerTool("asset_spec_get", {
+    description: toolDescriptions.asset_spec_get,
+    inputSchema: toolInputSchemas.asset_spec_get,
+  }, async (rawInput) => {
+    const input = toolInputSchemas.asset_spec_get.parse(rawInput);
+    if (input.assetId) return textResult(await backendApi.getAssetSpec(input.assetId.trim()));
+    const active = input.dramaId ? undefined : await resolveMcpDramaId(state, backendApi, getBrowserActiveProjectId);
+    const dramaId = String(input.dramaId || active?.dramaId || "").trim();
+    if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");
+    return textResult(await backendApi.listDramaAssetSpecs(dramaId));
+  });
+  server.registerTool("asset_spec_update", {
+    description: toolDescriptions.asset_spec_update,
+    inputSchema: toolInputSchemas.asset_spec_update,
+  }, async (rawInput) => {
+    const input = toolInputSchemas.asset_spec_update.parse(rawInput);
+    const result = await backendApi.updateAssetSpec(input.assetId.trim(), {
+      kind: input.kind,
+      spec: input.spec,
+      ...(input.wantPrompt ? { wantPrompt: true } : {}),
+    });
+    return textResult(result);
+  });
+  server.registerTool("drama_stage_status", {
+    description: toolDescriptions.drama_stage_status,
+    inputSchema: toolInputSchemas.drama_stage_status,
+  }, async (rawInput) => {
+    const input = toolInputSchemas.drama_stage_status.parse(rawInput);
+    const active = input.dramaId ? undefined : await resolveMcpDramaId(state, backendApi, getBrowserActiveProjectId);
+    const dramaId = String(input.dramaId || active?.dramaId || "").trim();
+    if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");
+    const stage = await backendApi.getDramaStage(dramaId);
+    return textResult({ ...stage, activeDramaId: dramaId });
+  });
+  server.registerTool("drama_get_planning", {
+    description: toolDescriptions.drama_get_planning,
+    inputSchema: toolInputSchemas.drama_get_planning,
+  }, async (rawInput) => {
+    const input = toolInputSchemas.drama_get_planning.parse(rawInput);
+    const active = input.dramaId ? undefined : await resolveMcpDramaId(state, backendApi, getBrowserActiveProjectId);
+    const dramaId = String(input.dramaId || active?.dramaId || "").trim();
+    if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");
+    const planning = await backendApi.getDramaPlanning(dramaId, input.includeSourceScript);
+    return textResult({ ...planning, activeDramaId: dramaId, nextRead: { tool: "drama_update_planning", input: { dramaId, expectedUpdatedAt: planning.updatedAt } } });
+  });
+  server.registerTool("drama_update_planning", {
+    description: toolDescriptions.drama_update_planning,
+    inputSchema: toolInputSchemas.drama_update_planning,
+  }, async (rawInput) => {
+    const input = toolInputSchemas.drama_update_planning.parse(rawInput);
+    const active = input.dramaId ? undefined : await resolveMcpDramaId(state, backendApi, getBrowserActiveProjectId);
+    const dramaId = String(input.dramaId || active?.dramaId || "").trim();
+    if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");
+    const { dramaId: _ignored, ...patch } = input;
+    if (!Object.keys(patch).length) throw new Error("没有要写的字段；至少传 sourceScript / outline / topic / outlineDetail / outlineModel 之一");
+    const result = await backendApi.updateDramaPlanning(dramaId, patch);
+    return textResult({ ...result, activeDramaId: dramaId, nextRead: { tool: "drama_get_planning", input: { dramaId } } });
+  });
   server.registerTool("production_initialize_from_current_demand", {
     description: "从已保存的分集 synopsis/fullPlot 原样初始化 Subject Prompt Assembly v2 正式剧本。明确的【镜头...】标记会拆成可编辑剧本段落，但不会被冒充为已定时的正式 Shot；readiness 会显示镜头、资产卡与 Clip 的后续缺口。仅允许无稿或无正文/镜头/Clip/资产/产物/活动工作游标的空壳；已有实际制作内容时拒绝覆盖。",
     inputSchema: z.object({ episodeId: z.string().trim().min(1).describe("分集 ID"), operationId: z.string().trim().min(1).describe("稳定操作 ID；重试同一请求时复用") }).strict(),
@@ -1628,13 +1991,13 @@ function registerBackendCanvasTools(
   for (const name of productionWorkspaceToolNames) {
     server.registerTool(name, { description: toolDescriptions[name], inputSchema: toolInputSchemas[name] }, async (raw: Record<string, unknown>) => {
       const request = productionWorkspaceRequest(name, raw)!;
-      const result = request.method === "GET" ? await backendApi.get(request.path) : await backendApi.post(request.path, request.body);
+      const result = request.method === "GET" ? assertProductionSourceFields(await backendApi.get(request.path), raw) : await backendApi.post(request.path, request.body);
       if (name === "production_check_continuity") return textResult(continuityCheckReceipt(result, raw));
       if (name === "production_get_continuity") return textResult(continuityReadProjection(result, raw));
       return textResult(request.method === "GET" ? result : productionWriteReceipt(result, { tool: name, input: raw }));
     });
   }
-  for (const name of ["production_compile", "production_get_compilation", "production_apply_compilation", "production_translate_compiled_prompts", "production_diagnose_bindings"] as const) {
+  for (const name of ["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"] as const) {
     server.registerTool(name, { description: toolDescriptions[name], inputSchema: toolInputSchemas[name] }, async (rawInput: Record<string, unknown>) => {
       const input = toolInputSchemas[name].parse(rawInput);
       const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production`
@@ -1653,10 +2016,6 @@ function registerBackendCanvasTools(
       if (name === "production_apply_compilation") {
         const apply = toolInputSchemas.production_apply_compilation.parse(rawInput);
         return textResult(await backendApi.post(`${base}/apply-compilation`, { preparedId: apply.preparedId }));
-      }
-      if (name === "production_translate_compiled_prompts") {
-        const translate = toolInputSchemas.production_translate_compiled_prompts.parse(rawInput);
-        return textResult(await backendApi.post(`${base}/translate-compiled-prompts`, { expectedRevision: translate.expectedRevision, operationId: translate.operationId, targetIds: translate.targetIds }));
       }
       if (name === "production_compile") {
         const compile = toolInputSchemas.production_compile.parse(rawInput);
@@ -1691,24 +2050,102 @@ function registerBackendCanvasTools(
   });
   server.registerTool("director_subagent", { description: toolDescriptions.director_subagent, inputSchema: toolInputSchemas.director_subagent }, async raw => { const value = await executeDirectorSubagentTool(backendApi, raw); enforceToolOutputLimit("director_subagent", value); return textResult(value); });
   for (const name of productionToolNames) {
-    server.registerTool(name, { description: toolDescriptions[name], inputSchema: toolInputSchemas[name] }, async (raw: Record<string, unknown>) => {
-      const input = toolInputSchemas[name].parse(raw) as Record<string, any>;
+    const compact = state.schemaMode === "compact" && name === "production_edit";
+    server.registerTool(name, { description: compact ? COMPACT_EDIT_DESCRIPTION : toolDescriptions[name], inputSchema: compact ? compactProductionEditSchema : toolInputSchemas[name] }, async (raw: Record<string, unknown>) => {
+      const repaired = repairMcpToolArguments(raw);
+      if (repaired.changed) logger.warn("制作工具参数在传输层损坏，已按最小规则修复", { tool: name, ...repaired.repairs });
+      const input = toolInputSchemas[name].parse(repaired.input) as Record<string, any>;
       const blocked = await productionToolPreflight(backendApi, name, input);
       return textResult(blocked || await executeProductionTool(backendApi, name, input));
+    });
+  }
+  /** 改编前历史只读投影：画布 H3 段 + generation_logs，与制作台使用同一共享派生口径。 */
+  async function readLegacyHistory(input: Record<string, any>) {
+    const episodeId = String(input.episodeId);
+    const envelope = await backendApi.get(`/drama/episodes/${encodeURIComponent(episodeId)}`) as Record<string, any>;
+    const projectId = String(envelope?.episode?.canvasId || "");
+    const nodes = Array.isArray(envelope?.canvas?.nodes) ? envelope.canvas.nodes as Array<Record<string, any>> : [];
+    const h3Segments: Array<{ nodeId: string; segment: Record<string, unknown> }> = [];
+    for (const node of nodes) {
+      const type = String(node.type || "");
+      if (!type.includes("h3") || type.includes("image")) continue;
+      const segments = node.metadata?.segments;
+      if (Array.isArray(segments)) for (const segment of segments) h3Segments.push({ nodeId: String(node.id || ""), segment });
+    }
+    const currentIds = new Set<string>();
+    let binding: Record<string, unknown> = {};
+    let cursor: string | undefined;
+    do {
+      const query = new URLSearchParams({ view: "source", sourceSection: "segments", snapshot: "draft", pageSize: "50", fields: JSON.stringify({ id: true }) });
+      if (cursor) query.set("cursor", cursor);
+      const read = await backendApi.get(`/drama/episodes/${encodeURIComponent(episodeId)}/production?${query.toString()}`) as Record<string, any>;
+      if (!Object.keys(binding).length) binding = { revision: read.revision, sourceHash: read.sourceHash };
+      const source = read.source;
+      const items = Array.isArray(source?.items) ? source.items : Array.isArray(source) ? source : [];
+      for (const item of items) if (item?.id) currentIds.add(String(item.id));
+      cursor = typeof source?.nextCursor === "string" && source.nextCursor ? source.nextCursor : undefined;
+    } while (cursor);
+    const logs = projectId ? await backendApi.get(`/generation-logs?${new URLSearchParams({ projectId, limit: "500" })}`) as Record<string, any> : {};
+    const history = deriveLegacyClipHistory(h3Segments, currentIds, Array.isArray(logs?.logs) ? logs.logs : []);
+    return { history, binding: { ...binding, episodeId } };
+  }
+  // 工具表按名字容错取值：共享层的工具集合会随弃用名单收缩，这里不能把推导类型当作固定形状。
+  const descriptionOf = (name: string) => (toolDescriptions as Record<string, string | undefined>)[name];
+  const schemaOf = (name: string) => (toolInputSchemas as Record<string, { parse: (value: unknown) => unknown }>)[name];
+  /**
+   * MCP SDK 调用 handler 时会把 RequestHandlerExtra（signal / sessionId / _meta / authInfo…）一起带进来，
+   * 而共享层这些工具用 zod `.strict()` 校验业务入参——于是每条调用都会先被判成
+   * `INVALID_INPUT: Unrecognized key(s) in object: 'signal', 'sessionId', '_meta'…`。
+   * 这里在业务校验前剔除纯传输层字段；业务字段的严格校验保持不变（多余业务键仍会报错）。
+   */
+  /** MCP SDK 附加在入参对象上的传输层字段（RequestHandlerExtra 的键），不属于业务入参。 */
+  const MCP_TRANSPORT_ARG_KEYS = new Set([
+    "signal", "sessionId", "sendNotification", "sendRequest", "authInfo", "requestId", "requestInfo",
+    "taskId", "taskStore", "taskRequestedTtl", "closeSSEStream", "closeStandaloneSSEStream", "_meta",
+  ]);
+  const stripTransportArgs = (raw: unknown): Record<string, unknown> => {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+    const source = raw as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    let stripped = false;
+    for (const [key, value] of Object.entries(source)) {
+      if (MCP_TRANSPORT_ARG_KEYS.has(key)) { stripped = true; continue; }
+      out[key] = value;
+    }
+    return stripped ? out : source;
+  };
+  for (const name of studioToolNames) {
+    server.registerTool(name, { description: descriptionOf(name), inputSchema: schemaOf(name) as any }, async (rawInput: Record<string, unknown>) => {
+      const raw = stripTransportArgs(rawInput);
+      let value: unknown;
+      if (name === "drama_get_legacy_clips") {
+        const input = schemaOf(name).parse(raw) as Record<string, any>;
+        const { history, binding } = await readLegacyHistory(input);
+        value = projectLegacyHistory(input, history, binding);
+      } else {
+        const request = studioToolRequest(name, raw);
+        const result = request.method === "GET" ? await backendApi.get(request.path) : await backendApi.post(request.path, request.body);
+        value = name === "drama_restyle_impact" ? projectStudioImpact(raw, result)
+          : name === "drama_pipeline_status" ? projectStudioStatus(raw, result)
+            : request.method === "GET" ? result
+              : studioWriteReceipt(name, raw, result);
+      }
+      enforceToolOutputLimit(name, value);
+      return textResult(value);
     });
   }
   server.registerTool(
     "drama_delete_project",
     {
       description:
-        "删除短剧制作台中的剧目及其分集、共享资产和场景画布；如剧目下还有自由画布，请将其 ID 一并传入。",
-      inputSchema: z.object({ id: z.string().trim().min(1), freeCanvasIds: z.array(z.string().trim().min(1)).optional() }).shape,
+        "删除短剧制作台中的剧目及其分集、共享资产和场景画布；如剧目下还有自由画布，请将其 ID 一并传入。deleteAssets=true 时连同该剧目的资产库条目一起删除，默认保留（归属回落「未归属」）。",
+      inputSchema: z.object({ id: z.string().trim().min(1), freeCanvasIds: z.array(z.string().trim().min(1)).optional(), deleteAssets: z.boolean().optional() }).shape,
     },
     async (rawInput: Record<string, unknown>) => {
-      const input = z.object({ id: z.string().trim().min(1), freeCanvasIds: z.array(z.string().trim().min(1)).optional() }).parse(rawInput);
-      const result = await backendApi.delete<{ ok: boolean; deleted?: number }>(
+      const input = z.object({ id: z.string().trim().min(1), freeCanvasIds: z.array(z.string().trim().min(1)).optional(), deleteAssets: z.boolean().optional() }).parse(rawInput);
+      const result = await backendApi.delete<{ ok: boolean; deleted?: number; deletedAssets?: number }>(
         `/drama/projects/${encodeURIComponent(input.id)}`,
-        { freeCanvasIds: input.freeCanvasIds || [] },
+        { freeCanvasIds: input.freeCanvasIds || [], ...(input.deleteAssets ? { deleteAssets: true } : {}) },
       );
       if (Number(result.deleted || 0) > 0 && state.activeDramaId === input.id) {
         state.activeDramaId = null;
@@ -1718,6 +2155,7 @@ function registerBackendCanvasTools(
         ok: true,
         id: input.id,
         deleted: Number(result.deleted || 0) > 0,
+        deletedAssets: Number(result.deletedAssets || 0),
       });
     },
   );
@@ -2072,7 +2510,7 @@ export function buildCanvasImageRequest(
     referencedIds.add(match[1]);
   for (const connection of incomingConnections) {
     const node = nodeById.get(String(connection.fromNodeId));
-    if (node && ["image", "character", "scene"].includes(effectiveCanvasNodeType(node)))
+    if (node && ["image", "character", "scene", "prop"].includes(effectiveCanvasNodeType(node)))
       referencedIds.add(String(node.id));
   }
   if (
@@ -2101,7 +2539,7 @@ export function buildCanvasImageRequest(
     ...recordOf(metadata.params || metadata.customFieldValues),
     ...recordOf(op.params),
   };
-  const size = normalizeGptImageSize(metadata.size);
+  const size = normalizeGptImageSize(metadata.size, model);
   const [width, height] = size.split("x").map(Number);
   return {
     projectId: String(project.id || "") || undefined,
@@ -2154,13 +2592,32 @@ function buildCanvasTextRequest(
   };
 }
 
-function normalizeGptImageSize(value: unknown) {
+/**
+ * 画布尺寸归一：gpt-image 只认它自己的三个档位（1024x1024 / 1536x1024 / 1024x1536），
+ * 而 1536x1024 实际是 3:2——本地引擎/ComfyUI 模型若照搬会把「16:9」画成 3:2，
+ * 所以只有 gpt-image 走档位换算，其它模型按真实比例算像素。
+ */
+function normalizeGptImageSize(value: unknown, model?: unknown) {
   const size = String(value || "1024x1024")
     .trim()
     .toLowerCase();
   if (/^\d+x\d+$/.test(size)) return size;
-  if (size === "16:9") return "1536x1024";
-  if (size === "9:16") return "1024x1536";
+  const gptImage = /^gpt-image/i.test(String(model || "").trim()) || /(^|[^a-z])gpt-image/i.test(String(model || ""));
+  const ratio = /^(\d+(?:\.\d+)?):(\d+(?:\.\d+)?)$/.exec(size);
+  if (ratio) {
+    if (gptImage) {
+      if (size === "16:9") return "1536x1024";
+      if (size === "9:16") return "1024x1536";
+      return "1024x1024";
+    }
+    const w = Number(ratio[1]);
+    const h = Number(ratio[2]);
+    if (w > 0 && h > 0) {
+      const shortSide = 1024;
+      const longSide = Math.round((shortSide * Math.max(w, h) / Math.min(w, h)) / 16) * 16;
+      return w >= h ? `${longSide}x${shortSide}` : `${shortSide}x${longSide}`;
+    }
+  }
   return "1024x1024";
 }
 
@@ -2169,6 +2626,122 @@ function recordOf(value: unknown): Record<string, unknown> {
     ? (value as Record<string, unknown>)
     : {};
 }
+
+/** 一个工作流可调参数的对外描述：只保留调用方真正需要用来传参的字段。 */
+type ModelParamDefinition = {
+  id: string;
+  label: string;
+  type?: string;
+  input?: string;
+  node?: string;
+  prompt?: true;
+  required?: true;
+  default?: unknown;
+  defaultValueLength?: number;
+  min?: number;
+  max?: number;
+  step?: number;
+  options?: string[];
+};
+
+const MEDIA_FIELD_TYPES = new Set(["image", "audio", "video"]);
+/** 长文本字段（提示词类）的默认值只回一段预览，否则一个模型的参数清单就能塞满上下文。 */
+const FIELD_DEFAULT_PREVIEW = 160;
+
+/**
+ * 把工作流字段整理成参数清单。
+ * 同名输入（多个节点的 Text1）按前端面板同一规则补「节点.输入」后缀，保证两边看到的是同一个名字。
+ */
+function summarizeWorkflowFields(fields: WorkflowField[]): ModelParamDefinition[] {
+  const counts = new Map<string, number>();
+  for (const field of fields) {
+    const name = String(field.name || field.input || field.id).trim();
+    counts.set(name, (counts.get(name) || 0) + 1);
+  }
+  return fields.map((field) => {
+    const base = String(field.name || field.input || field.id).trim();
+    const duplicated = (counts.get(base) || 0) > 1;
+    const label = duplicated && field.node && field.input ? `${base} · ${field.node}.${field.input}` : base;
+    const isPrompt = Boolean(field.isPrompt) || String(field.id).toLowerCase() === "prompt";
+    const raw = field.default;
+    const preview = typeof raw === "string" && raw.length > FIELD_DEFAULT_PREVIEW
+      ? { default: `${raw.slice(0, FIELD_DEFAULT_PREVIEW)}…`, defaultValueLength: raw.length }
+      : { default: cleanFieldNumber(raw) };
+    return {
+      id: field.id,
+      label,
+      ...(field.type ? { type: String(field.type) } : {}),
+      ...(field.input ? { input: String(field.input) } : {}),
+      ...(field.node ? { node: String(field.node) } : {}),
+      ...(isPrompt ? { prompt: true as const } : {}),
+      ...(field.required ? { required: true as const } : {}),
+      // 媒体槽位的 default 常常是残留文件名，传回去会被当成已提供的素材，因此一律不返回。
+      ...(raw !== undefined && raw !== null && !MEDIA_FIELD_TYPES.has(String(field.type || "")) ? preview : {}),
+      ...(typeof field.min === "number" ? { min: cleanFieldNumber(field.min) as number } : {}),
+      ...(typeof field.max === "number" ? { max: cleanFieldNumber(field.max) as number } : {}),
+      ...(typeof field.step === "number" ? { step: cleanFieldNumber(field.step) as number } : {}),
+      ...(Array.isArray(field.options) && field.options.length
+        ? { options: field.options.map(String) }
+        : {}),
+    };
+  });
+}
+
+/** 0.5000000000000001 这类浮点噪声照原样回给调用方会被当成「要传这个数」，先收敛到有效位。 */
+function cleanFieldNumber(value: unknown): unknown {
+  if (typeof value !== "number" || !Number.isFinite(value) || Number.isInteger(value)) return value;
+  return Number(value.toPrecision(6));
+}
+
+/**
+ * 把一次运行实际生效的参数写进节点 metadata.comfyParams。
+ *
+ * 前端设置面板读的是 comfyParams，而 MCP 的 run_generation 参数只挂在 op.params 上，
+ * 于是面板永远显示工作流默认值（例如 denoise 0.8，实际跑的是 0.4）。这里把两者对齐：
+ * 同批新建的节点补进 add_node 的 metadata；对已有节点的运行则前置一条 update_node 做浅合并。
+ */
+export function attachGenerationParamsToNodes(
+  ops: Array<Record<string, unknown>>,
+  nodes: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+  const mergeParams = (metadata: Record<string, unknown>, params: Record<string, unknown>) => ({
+    ...metadata,
+    comfyParams: { ...recordOf(metadata.comfyParams), ...params },
+  });
+  const createdParams = new Map<string, Record<string, unknown>>();
+  for (const op of ops) {
+    if (op.type !== "add_node") continue;
+    const params = recordOf(recordOf(op.metadata).params);
+    if (Object.keys(params).length) createdParams.set(String(op.id || ""), params);
+  }
+  const patched = ops.map((op) => {
+    if (op.type !== "add_node") return op;
+    const params = createdParams.get(String(op.id || ""));
+    return params ? { ...op, metadata: mergeParams(recordOf(op.metadata), params) } : op;
+  });
+  const alreadyWritten = new Set(
+    patched
+      .filter((op) => op.type === "update_node" && Object.hasOwn(recordOf(op.metadata), "comfyParams"))
+      .map((op) => String(op.id || "")),
+  );
+  const prepended: Array<Record<string, unknown>> = [];
+  for (const op of patched) {
+    if (op.type !== "run_generation") continue;
+    const nodeId = String(op.nodeId || "");
+    const params = recordOf(op.params);
+    if (!nodeId || !Object.keys(params).length) continue;
+    if (createdParams.has(nodeId) || alreadyWritten.has(nodeId)) continue;
+    const node = nodes.find((item) => String(item.id || "") === nodeId);
+    if (!node) continue;
+    prepended.push({ type: "update_node", id: nodeId, metadata: mergeParams(recordOf(node.metadata), params) });
+    alreadyWritten.add(nodeId);
+  }
+  return prepended.length ? [...prepended, ...patched] : patched;
+}
+
+/** 单次等待的默认时长。实测 agent 一直在手传 60 秒，说明这才是真实节奏；
+ *  统一到一处，避免 schema 描述、实现和 SOP 各写一个值。 */
+const DEFAULT_WAIT_TIMEOUT_MS = 60_000;
 
 async function waitForCanvasTasks(
   backend: ReturnType<typeof createBackendClient>,
@@ -2179,7 +2752,7 @@ async function waitForCanvasTasks(
   if (!taskIds.length) return { timedOut: false, pendingTaskIds: [], elapsedMs: 0, pollCount: 0, eventCount: 0, waitMode: "none", summary: { total: 0, complete: 0, needsAction: 0, workflowComplete: 0, byStatus: {} }, tasks: [] };
   const timeoutMs = Math.max(
     1000,
-    Math.min(1_800_000, Number(input.timeoutMs || 900_000)),
+    Math.min(1_800_000, Number(input.timeoutMs || DEFAULT_WAIT_TIMEOUT_MS)),
   );
   const pollMs = Math.max(250, Math.min(10_000, Number(input.pollMs || 2_000)));
   const startedAt = Date.now();
@@ -2192,23 +2765,29 @@ async function waitForCanvasTasks(
   let eventCount = 0;
   let waitMode = "poll";
   let tasks: Array<Record<string, unknown>> = [];
+  // 首次快照命中数：区分「任务未创建」与「部分缺失导致退化」的依据，供 7 天复测归因。
+  let firstSnapshotObserved = 0;
   try {
     throwIfMcpCancelled(signal);
     const initial = (await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }, waitSignal)).tasks;
+    firstSnapshotObserved = initial.length;
     const initialById = new Map(initial.map((task) => [String(task.taskId || ""), task]));
     tasks = taskIds.map((taskId) => initialById.get(taskId) || { taskId, status: "missing", progress: 0, outputs: [], error: "任务不存在或已被清理" });
-    if (initial.length === taskIds.length && initial.length > 0) {
-      const eventResult = await waitForH3TaskEvents(backend, taskIds, initial, deadlineAt, waitSignal);
+    if (initial.length > 0) {
+      // 单条 taskId 不在快照里（刚提交、刚被清理）时，过去会整批放弃 SSE 退化成轮询。
+      // 现在只把缺失的那几条标成 missing，其余任务继续走事件流。
+      const missing = taskIds.filter(taskId => !initialById.has(taskId)).map(taskId => ({ taskId, status: "missing", progress: 0, outputs: [], error: "任务不存在或已被清理" }));
+      const eventResult = await waitForH3TaskEvents(backend, taskIds, [...initial, ...missing], deadlineAt, waitSignal, signal);
       if (eventResult.connected) {
         tasks = eventResult.tasks;
         eventCount = eventResult.eventCount;
-        waitMode = eventResult.usedStream ? "sse" : "snapshot";
+        waitMode = eventResult.usedStream ? (missing.length ? "sse-partial" : "sse") : "snapshot";
       } else waitMode = "poll-fallback";
     }
   } catch (error) {
     if (signal?.aborted) throw error;
     if (!deadlineController.signal.aborted) throw error;
-    tasks = taskIds.map(taskId => ({ taskId, status: "running", progress: 0, outputs: [] }));
+    if (!tasks.length) tasks = taskIds.map(taskId => ({ taskId, status: "running", progress: 0, outputs: [] }));
   }
   try {
   for (;;) {
@@ -2231,16 +2810,27 @@ async function waitForCanvasTasks(
         .filter((task) => !terminal.has(String(task.status)))
         .map((task) => String(task.taskId || ""))
         .filter(Boolean);
-      return {
+      const completeCount = tasks.filter((task) => terminal.has(String(task.status))).length;
+      // 进度比例让「还要不要再等一次」可判定，不必 wait → get_batch → wait 来回问。
+      const progress = {
+        complete: completeCount,
+        total: tasks.length,
+        ratio: tasks.length ? Number((completeCount / tasks.length).toFixed(3)) : 0,
+        pending: pendingTaskIds.length,
+      };
+      const receipt = {
         timedOut: !complete,
         pendingTaskIds,
+        progress,
+        canKeepWaiting: pendingTaskIds.length > 0,
         elapsedMs,
         pollCount,
         eventCount,
         waitMode,
+        firstSnapshotObserved,
         summary: {
           total: tasks.length,
-          complete: tasks.filter((task) => terminal.has(String(task.status))).length,
+          complete: completeCount,
           needsAction: tasks.filter((task) => task.status === "awaiting_confirmation").length,
           workflowComplete: tasks.filter((task) => ["succeeded", "failed", "cancelled", "completed", "missing"].includes(String(task.status))).length,
           byStatus: tasks.reduce<Record<string, number>>((counts, task) => {
@@ -2254,6 +2844,8 @@ async function waitForCanvasTasks(
           : pendingTaskIds.length ? { next: waitTasksAction(pendingTaskIds) } : {}),
         tasks,
       };
+      // P7b：同一次等待顺带给出折叠视图，提交工具与 canvas_wait_tasks 共用同一份计算。
+      return { ...receipt, ...foldWaitFields(receipt) };
     }
     if (waitMode === "sse") waitMode = "poll-fallback";
     await delayWithMcpSignal(Math.min(pollMs, Math.max(1, timeoutMs - elapsedMs)), waitSignal).catch(error => {
@@ -2264,8 +2856,102 @@ async function waitForCanvasTasks(
   } finally { clearTimeout(deadlineTimer); }
 }
 
+const WAIT_TERMINAL_STATUSES = new Set(["succeeded", "failed", "cancelled", "completed", "missing", "awaiting_confirmation"]);
+
+/**
+ * 等待折叠视图（P7b）：把一批任务收敛成「成了什么、卡了什么、还差什么」。
+ *
+ * 目的：让「提交 → 逐个查 → 再核验」变成一次调用一轮推理。产物规格直接取
+ * 任务已有的 outputs（归档时已写入宽高时长），不额外 probe。
+ */
+function foldWaitFields(wait: Record<string, unknown>) {
+  const tasks = Array.isArray(wait.tasks) ? wait.tasks.map(recordOf) : [];
+  // 规格来自任务自身已经算好的 specification（实测宽高由归档时的 probe 写入），
+  // 这里只做透传与压缩，不再额外 probe 一次。
+  const compactSpecification = (task: Record<string, unknown>) => {
+    const spec = recordOf(task.specification);
+    if (!spec.status) return undefined;
+    const measured = recordOf(spec.measured);
+    return {
+      status: spec.status,
+      ...(typeof measured.width === "number" ? { width: measured.width } : {}),
+      ...(typeof measured.height === "number" ? { height: measured.height } : {}),
+      ...(Array.isArray(spec.issues) && spec.issues.length ? { issueCount: spec.issues.length } : {}),
+    };
+  };
+  const outputs = tasks.flatMap((task) => {
+    const specification = compactSpecification(task);
+    return (Array.isArray(task.outputs) ? task.outputs.map(recordOf) : []).map((item) => {
+      const width = typeof item.width === "number" ? item.width : specification?.width;
+      const height = typeof item.height === "number" ? item.height : specification?.height;
+      return {
+        taskId: String(task.taskId || ""),
+        ...(typeof item.storageKey === "string" ? { storageKey: item.storageKey } : {}),
+        ...(typeof width === "number" ? { width } : {}),
+        ...(typeof height === "number" ? { height } : {}),
+        ...(typeof item.durationMs === "number" ? { durationMs: item.durationMs } : {}),
+        ...(specification ? { specification } : {}),
+      };
+    });
+  });
+  const blocked = tasks
+    .filter((task) => ["failed", "cancelled", "missing"].includes(String(task.status)))
+    .map((task) => {
+      const failure = recordOf(task.failure);
+      return {
+        taskId: String(task.taskId || ""),
+        status: String(task.status || ""),
+        // 分级来自 P7a：调用方据此判断该修环境、改输入，还是干脆别重提。
+        code: String(failure.code || "TASK_FAILED"),
+        ...(typeof failure.scope === "string" ? { scope: failure.scope } : {}),
+        ...(typeof failure.doNotRetry === "boolean" ? { doNotRetry: failure.doNotRetry } : {}),
+        ...(task.error ? { error: String(task.error).slice(0, 400) } : {}),
+      };
+    });
+  const pending = tasks.filter((task) => !WAIT_TERMINAL_STATUSES.has(String(task.status))).map((task) => String(task.taskId || "")).filter(Boolean);
+  const needsConfirmation = tasks.filter((task) => task.status === "awaiting_confirmation").map((task) => String(task.taskId || "")).filter(Boolean);
+  const status = pending.length
+    ? wait.timedOut ? "timeout" : "pending"
+    : blocked.length ? "partial"
+      : needsConfirmation.length ? "needs_confirmation"
+        : "succeeded";
+  return { status, outputs, pending, blocked, ...(needsConfirmation.length ? { needsConfirmation } : {}) };
+}
+
+/** 提交类工具回执里属于「本次提交的任务」。插件 H3 批量运行返回的是单个父任务摘要（id/kind/status）。 */
+function taskIdsOfSubmission(value: Record<string, unknown>) {
+  const ids = new Set<string>();
+  const push = (id: unknown) => { const text = String(id || "").trim(); if (text) ids.add(text); };
+  if (Array.isArray(value.taskIds)) value.taskIds.forEach(push);
+  push(value.taskId);
+  if (Array.isArray(value.directTasks)) value.directTasks.forEach((task) => push(recordOf(task).taskId));
+  if (typeof value.kind === "string" && typeof value.status === "string") push(value.id);
+  return [...ids];
+}
+
+/** 提交类工具：waitForCompletion=true 时内部等到终态，一次返回折叠回执（提交 + 等 + 核验一步到位）。
+ *  只收录声明了该参数的工具，避免参数被 schema 静默丢弃后「看起来支持、其实没等」。 */
+const WAIT_FOLD_TOOLS = new Set([
+  "canvas_generate_image", "canvas_generate_image_batch", "h3_run_all_clips",
+]);
+
+async function applyWaitFold(
+  backend: ReturnType<typeof createBackendClient>,
+  name: string,
+  input: Record<string, unknown>,
+  value: unknown,
+  signal?: AbortSignal,
+) {
+  if (input.waitForCompletion !== true || !WAIT_FOLD_TOOLS.has(name)) return value;
+  if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+  const taskIds = taskIdsOfSubmission(value as Record<string, unknown>);
+  if (!taskIds.length) return value;
+  const wait = await waitForCanvasTasks(backend, taskIds, input, signal);
+  return { ...(value as Record<string, unknown>), taskIds, wait };
+}
+
 async function waitForH3TaskEvents(
-  backend: ReturnType<typeof createBackendClient>, taskIds: string[], initial: Array<Record<string, unknown>>, deadlineAt: number, externalSignal?: AbortSignal,
+  backend: ReturnType<typeof createBackendClient>, taskIds: string[], initial: Array<Record<string, unknown>>, deadlineAt: number, externalSignal?: AbortSignal, callerSignal?: AbortSignal,
 ) {
   const terminal = new Set(["succeeded", "failed", "cancelled", "completed", "missing", "awaiting_confirmation"]);
   const tasks = new Map(initial.map((task) => [String(task.taskId || ""), task]));
@@ -2285,8 +2971,16 @@ async function waitForH3TaskEvents(
     for (const task of fresh) tasks.set(String(task.taskId || ""), task);
     while (![...tasks.values()].every((task) => terminal.has(String(task.status))) && Date.now() < deadlineAt) {
       throwIfMcpCancelled(externalSignal);
-      const next = await withMcpTimeout(stream.next().catch(() => ({ done: true as const, value: {} as Record<string, unknown> })), Math.max(1, deadlineAt - Date.now()));
-      if (next === null) break;
+      const next = await withMcpTimeout(stream.next().catch(() => ({ done: true as const, value: {} as Record<string, unknown> })), Math.min(5_000, Math.max(1, deadlineAt - Date.now())));
+      if (next === null) {
+        if (Date.now() >= deadlineAt) break;
+        // 不在事件流覆盖范围内的任务（画布图片/视频子任务）不会推 `task.*` 事件。
+        // 此处若不主动回查，会一直挂到 deadline，表现为「任务早已完成但等待等满窗口」。
+        const snapshots = (await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }, signal).catch(() => null))?.tasks;
+        if (snapshots) for (const task of snapshots) tasks.set(String(task.taskId || ""), task);
+        if ([...tasks.values()].every((task) => terminal.has(String(task.status)))) break;
+        continue;
+      }
       if (next.done) {
         if (reconnects++ > 0 || !cursor) throw new Error("SSE disconnected");
         stream = backend.streamEvents(signal, cursor);
@@ -2304,6 +2998,13 @@ async function waitForH3TaskEvents(
       eventCount++;
       if (!taskIds.includes(String(event.entityId || ""))) continue;
       const payload = recordOf(event.payload);
+      const current = tasks.get(String(event.entityId || ""));
+      const incomingAt = Date.parse(String(payload.updatedAt || ""));
+      const currentAt = Date.parse(String(current?.updatedAt || ""));
+      if (current && ["queued", "running"].includes(String(payload.status || "")) && typeof payload.progress === "number" && Number.isFinite(payload.progress)
+          && Number.isFinite(incomingAt) && (!Number.isFinite(currentAt) || incomingAt > currentAt)) {
+        tasks.set(String(event.entityId), { ...current, status: payload.status, progress: payload.progress, updatedAt: payload.updatedAt });
+      }
       if (!terminal.has(String(payload.status || "")) && !["task.completed", "task.failed"].includes(String(event.type))) continue;
       const snapshots = (await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }, signal)).tasks;
       for (const task of snapshots) tasks.set(String(task.taskId || ""), task);
@@ -2312,7 +3013,8 @@ async function waitForH3TaskEvents(
     return { tasks: taskIds.map((id) => tasks.get(id) || { taskId: id, status: "missing", progress: 0, outputs: [], error: "任务不存在或已被清理" }), connected: true, eventCount, usedStream: true };
   } catch (error) {
     controller.abort();
-    if (externalSignal?.aborted) throw externalSignal.reason || error;
+    if (callerSignal?.aborted) throw callerSignal.reason || error;
+    if (externalSignal?.aborted && Date.now() >= deadlineAt) return { tasks: taskIds.map(id => tasks.get(id)!), connected: true, eventCount, usedStream: true };
     return { tasks: [], connected: false, eventCount };
   }
 }
@@ -2534,9 +3236,20 @@ function toCanvasTask(task: {
           ? result.images
           : [],
     error: task.error || undefined,
+    // 规格核对结果（archive 时 probe 得出）随任务回执透传，模型不必再单独核验一次。
+    ...(result.specification && typeof result.specification === "object" ? { specification: result.specification } : {}),
+    // P7a：失败任务带上结构化分级。调用方读到 status=failed 时先看 scope，
+    // 别再把「ffprobe 缺失」当成「内容不合规」去改提示词重提。
+    ...(task.status === "failed" ? failureOfTask(task.error) : {}),
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   };
+}
+
+/** 任务失败的分级回执。识别不出原因时给 TASK_FAILED/transient，不臆断为内容问题。 */
+function failureOfTask(error: string | null | undefined) {
+  const failure = taskFailureDisposition(error);
+  return failure ? { failure } : {};
 }
 
 async function inspectCanvasContext(
@@ -2589,15 +3302,21 @@ async function inspectCanvasContext(
             tool: "canvas_set_active_project",
             reason: "存在多个画布，需要明确选择操作目标",
           }
-        : {
+        : isToolInProfile(state.profile, "canvas_create_project") ? {
             tool: "canvas_create_project",
             reason: "当前还没有画布",
-          },
+          } : { action: `当前没有画布；需要创建时使用新的 /mcp?profile=canvas 或 full 连接。当前工具集为 ${state.profile}。` },
     };
   }
   if (!state.activeProjectId && projects.length === 1 && !String(getBrowserActiveProjectId?.() || "").trim()) {
     state.activeProjectId = project.id;
     state.activeProjectSource = "automatic";
+  }
+  if (input.view === "context") {
+    const selection = await fetchCanvasProjectSelection(config, project.id, false);
+    return { ok: true, ready: true, view: "context", revision: selection.revision,
+      currentState: { activeProjectId: state.activeProjectId, targetProjectId: project.id, source: requestedId ? "explicit-input" : target.source, project: projectSummary(project) },
+      selection: nodesOf(selection as Record<string, unknown>).map(node => ({ id: String(node.id || ""), type: String(node.type || ""), title: String(node.title || "").slice(0, 240) })) };
   }
   project = await fetchCurrentCanvasProject(config, project.id);
   const projectState = project as Record<string, unknown>;
@@ -2620,7 +3339,7 @@ async function inspectCanvasContext(
       source: requestedId ? "explicit-input" : target.source,
       project: projectSummary(project),
     },
-    selection: summaries.filter((node) => selectedIds.has(node.id)),
+    selection: nodes.filter(node => selectedIds.has(String(node.id))).map(nodeSummary),
     nodes: summaries,
     truncated: nodes.length > summaries.length,
     referenceCandidates: summaries.filter((node) => node.type !== "config").map((node) => ({
@@ -2717,6 +3436,7 @@ function summarizeCanvasTasks(
     ok: true,
     query: {
       taskId: query.taskId || undefined,
+      taskIds: Array.isArray(query.taskIds) && query.taskIds.length ? query.taskIds : undefined,
       projectId: query.projectId || undefined,
       nodeId: query.nodeId || undefined,
     },
@@ -2732,6 +3452,244 @@ function summarizeCanvasTasks(
             ? { tool: "canvas_inspect", input: { projectId: task.projectId } }
             : { action: "检查任务 error 和产物；当前不自动重新提交相同生成请求" },
     })),
+  };
+}
+
+/** 节点当前生效的媒体键：人物取已选中的那张，场景取场景图。没有可用媒体返回 undefined。 */
+function activeMediaKeyOf(node: Record<string, unknown>): string | undefined {
+  const metadata = recordOf(node.metadata);
+  const images = Array.isArray(metadata.characterImages) ? metadata.characterImages.map(recordOf) : [];
+  const primary = Number(metadata.characterPrimaryIndex);
+  const chosen = images[Number.isInteger(primary) && primary >= 0 ? primary : 0];
+  const sceneImage = recordOf(metadata.sceneImage);
+  const key = String(sceneImage.storageKey || (chosen ? chosen.storageKey : "") || metadata.storageKey || "");
+  return key || undefined;
+}
+
+const CLIP_RUNNING_STATUSES = new Set(["queued", "running"]);
+const CLIP_FAILED_STATUSES = new Set(["failed", "cancelled"]);
+
+type CanvasNextClip = {
+  nodeId: string;
+  segmentId: string;
+  title: string;
+  status: string;
+  taskId: string;
+  taskStatus?: string;
+  promptChars: number;
+  referenceCount: number;
+  characterGroups: number;
+  hasResult: boolean;
+  firstResultKey?: string;
+  outdated: boolean;
+  failure?: Record<string, unknown>;
+};
+
+/**
+ * P7d：阶段级唯一裁决。
+ *
+ * 一次项目快照 + 至多一次批量任务读取，派生「现在处于哪个阶段、卡在哪、下一步只做什么」。
+ * 只给建议，不执行、不提交、不加锁；写入仍走各工具自己的 revision 校验。
+ * settled 按当前内容与 revision 派生，不做跨调用持久化 —— 方案 §11 明确不新增状态机，
+ * 而同一 revision 下重复调用本来就会得到同一结论，服务端记忆只省算力不换正确性。
+ */
+async function buildCanvasNext(
+  project: Record<string, unknown>,
+  input: Record<string, unknown>,
+  backend: ReturnType<typeof createBackendClient>,
+) {
+  const projectId = String(project.id || "");
+  const revision = Number(project.revision || 0);
+  const view = input.view === "full" ? "full" : "compact";
+  const onlyNodeId = String(input.nodeId || "");
+  const nodes = nodesOf(project);
+  const h3Nodes = nodes.filter((node) =>
+    isH3NodeType(effectiveCanvasNodeType(node as never))
+    && (!onlyNodeId || String(node.id || "") === onlyNodeId));
+  const characterNodes = nodes.filter((node) => String(node.type || "") === "character");
+  const sceneNodes = nodes.filter((node) => String(node.type || "") === "scene");
+
+  const clips: CanvasNextClip[] = h3Nodes.flatMap((node) => {
+    const metadata = recordOf(node.metadata);
+    const segments = Array.isArray(metadata.segments) ? metadata.segments.map(recordOf) : [];
+    return segments.map((segment) => {
+      const bindings = Array.isArray(segment.referenceBindings) ? segment.referenceBindings.map(recordOf) : [];
+      const results = Array.isArray(segment.results) ? segment.results.map(recordOf) : [];
+      return {
+        nodeId: String(node.id || ""),
+        segmentId: String(segment.id || ""),
+        title: String(segment.title || ""),
+        status: String(segment.status || "idle"),
+        taskId: String(segment.runtimeTaskId || ""),
+        promptChars: String(segment.prompt || "").trim().length,
+        referenceCount: bindings.filter((binding) => binding.enabled !== false).length,
+        characterGroups: Object.keys(recordOf(segment.h3CharacterGroups)).length,
+        hasResult: results.length > 0,
+        firstResultKey: String(recordOf(results[0]).storageKey || "") || undefined,
+        outdated: segment.inputOutdated === true,
+      } satisfies CanvasNextClip;
+    });
+  });
+
+  // 有任务号才查一次任务表；结果用于纠正节点里可能过期的段状态。
+  const taskIds = [...new Set(clips.map((clip) => clip.taskId).filter(Boolean))];
+  let taskReads = 0;
+  if (taskIds.length) {
+    taskReads = 1;
+    const tasks = (await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }).catch(() => ({ tasks: [] }))).tasks;
+    const byId = new Map(tasks.map((task) => [String(task.taskId || ""), task]));
+    for (const clip of clips) {
+      const task = byId.get(clip.taskId);
+      if (!task) continue;
+      clip.taskStatus = String(task.status || "");
+      if (recordOf(task.failure).code) clip.failure = recordOf(task.failure);
+      if (CLIP_FAILED_STATUSES.has(clip.taskStatus)) clip.status = clip.taskStatus;
+      else if (clip.taskStatus === "awaiting_confirmation") clip.status = "awaiting_confirmation";
+      else if (CLIP_RUNNING_STATUSES.has(clip.taskStatus)) clip.status = clip.taskStatus;
+      else if (clip.taskStatus === "succeeded") clip.hasResult = true;
+    }
+  }
+
+  const missingIdentity = characterNodes.filter((node) => !activeMediaKeyOf(node)).map((node) => String(node.id || ""));
+  const missingScene = sceneNodes.filter((node) => !activeMediaKeyOf(node)).map((node) => String(node.id || ""));
+  const noPrompt = clips.filter((clip) => clip.promptChars === 0);
+  const noReference = clips.filter((clip) => clip.referenceCount === 0 && clip.characterGroups === 0);
+  const running = clips.filter((clip) => CLIP_RUNNING_STATUSES.has(clip.status));
+  const waitingConfirmation = clips.filter((clip) => clip.status === "awaiting_confirmation");
+  const failed = clips.filter((clip) => CLIP_FAILED_STATUSES.has(clip.status));
+  const outdated = clips.filter((clip) => clip.outdated);
+
+  const stage = !h3Nodes.length
+    ? "clip-plan"
+    : clips.length && clips.every((clip) => clip.hasResult)
+      ? "deliver"
+      : missingIdentity.length ? "identity"
+        : missingScene.length ? "scene"
+          : !clips.length || noPrompt.length || noReference.length ? "clip-plan"
+            : "clip-run";
+
+  const blockers: Array<Record<string, unknown>> = [];
+  for (const nodeId of missingIdentity) {
+    blockers.push({
+      code: "IDENTITY_MEDIA_MISSING", scope: "input", target: nodeId, doNotRetry: false,
+      fix: { summary: "该人物节点没有活动图片；先导入或选定角色图，再看分镜", tool: "canvas_get_state", args: { projectId, nodeIds: [nodeId], projection: "media" } },
+    });
+  }
+  for (const nodeId of missingScene) {
+    blockers.push({
+      code: "SCENE_MEDIA_MISSING", scope: "input", target: nodeId, doNotRetry: false,
+      fix: { summary: "该场景节点没有场景图；先补场景母图", tool: "canvas_get_state", args: { projectId, nodeIds: [nodeId], projection: "media" } },
+    });
+  }
+  if (!h3Nodes.length) {
+    blockers.push({
+      code: "H3_NODE_MISSING", scope: "input", target: projectId, doNotRetry: true,
+      fix: { summary: "画布上还没有 H3 视频节点；先建节点再规划分镜", tool: "canvas_create_node", args: { projectId, nodeType: "minimax-h3:video" } },
+    });
+  } else if (!clips.length) {
+    blockers.push({
+      code: "CLIP_NOT_PLANNED", scope: "content", target: String(h3Nodes[0].id || ""), doNotRetry: true,
+      fix: { summary: "H3 节点还没有分镜；先用 h3_apply_video_plan 或 h3_prepare_clip 建 Clip", tool: "h3_get_node", args: { projectId, nodeId: String(h3Nodes[0].id || "") } },
+    });
+  }
+  for (const clip of noPrompt) {
+    blockers.push({
+      code: "PROMPT_MISSING", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
+      fix: { summary: "该段没有提示词；先读保存字段再写", tool: "h3_get_clip", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId } },
+    });
+  }
+  for (const clip of noReference) {
+    blockers.push({
+      code: "REFERENCE_UNBOUND", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
+      fix: { summary: "该段既无角色组也无参考；先绑定参考再跑", tool: "h3_get_clip_references", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId } },
+    });
+  }
+  for (const clip of waitingConfirmation) {
+    blockers.push({
+      code: "AWAITING_CONFIRMATION", scope: "conflict", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: false,
+      fix: { summary: "该段等待人工确认；先看一采再由用户决定", tool: "canvas_task_status", args: { taskId: clip.taskId } },
+    });
+  }
+  for (const clip of failed) {
+    const failure = clip.failure || {};
+    blockers.push({
+      code: String(failure.code || "CLIP_TASK_FAILED"), scope: String(failure.scope || "transient"), target: `${clip.nodeId}/${clip.segmentId}`,
+      doNotRetry: failure.doNotRetry === true, ...(failure.fix ? { fix: failure.fix } : {}),
+      ...(clip.taskId ? { taskId: clip.taskId } : {}),
+    });
+  }
+  for (const clip of outdated) {
+    blockers.push({
+      code: "CLIP_INPUT_OUTDATED", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
+      fix: { summary: "该段已跑的输入与当前保存值不一致；按当前值重跑才算数", tool: "h3_preview_run", args: { projectId, nodeId: clip.nodeId } },
+    });
+  }
+
+  // 唯一裁决：优先级从「有人在等」到「该动手做」，只有一个，其余都进 blockers。
+  // 任何候选都要能真正执行：拿不到 taskId 的失败段退回去读 Clip，绝不发空参数动作。
+  const actionableFailure = failed.find((clip) => clip.taskId);
+  const nextAction = stage === "deliver"
+    // 已经出片：不再给读取动作，剩下的只有人眼确认与交付。
+    ? null
+    : waitingConfirmation.length
+      ? { tool: "canvas_task_status", args: { taskId: waitingConfirmation[0].taskId }, why: "该段等待人工确认，先看一采与确认项" }
+      : actionableFailure
+        ? { tool: "canvas_task_status", args: { taskId: actionableFailure.taskId }, why: `该段失败（${String(recordOf(actionableFailure.failure).code || "CLIP_TASK_FAILED")}），先看 error 与规格再决定改什么` }
+        : running.length
+          ? { tool: "canvas_wait_tasks", args: { taskIds: running.map((clip) => clip.taskId).filter(Boolean) }, why: "有任务在跑，按原 taskId 收敛，不要重提" }
+          : failed.length
+            ? { tool: "h3_get_clip", args: { projectId, nodeId: failed[0].nodeId, segmentId: failed[0].segmentId }, why: "该段标记失败但没有任务号，先读该段当前状态" }
+            : noPrompt.length
+              ? { tool: "h3_get_clip", args: { projectId, nodeId: noPrompt[0].nodeId, segmentId: noPrompt[0].segmentId }, why: "该段缺提示词，先读保存字段" }
+              : noReference.length
+                ? { tool: "h3_get_clip_references", args: { projectId, nodeId: noReference[0].nodeId, segmentId: noReference[0].segmentId }, why: "该段缺参考绑定，先看现有参考再用 h3_set_reference_bindings 补" }
+                : stage === "identity" || stage === "scene"
+                  ? { tool: "canvas_get_state", args: { projectId, nodeIds: [...missingIdentity, ...missingScene], projection: "media" }, why: "人物/场景锚点缺媒体，先确认要用的那张图" }
+                  : stage === "clip-plan"
+                    ? { tool: "h3_get_node", args: { projectId, nodeId: String((h3Nodes[0] || {}).id || "") }, why: "分镜还没成型，先看节点现有 Clip 规划" }
+                    : stage === "clip-run"
+                      ? { tool: "h3_preview_run", args: { projectId, nodeId: String((h3Nodes[0] || {}).id || "") }, why: "全部就绪，先预检拿 planHash，再用原 idempotencyKey 提交" }
+                      : null;
+
+  const humanReview = [
+    ...characterNodes.map((node) => ({ nodeId: String(node.id || ""), storageKey: activeMediaKeyOf(node), reason: "角色身份锚点，必须目视" })),
+    ...sceneNodes.map((node) => ({ nodeId: String(node.id || ""), storageKey: activeMediaKeyOf(node), reason: "场景母图，必须目视" })),
+    // 出片后最该人眼确认的是成片本身：给一条抽帧锚点，避免「都绿了但没人看过」。
+    ...(stage === "deliver" ? clips.slice(0, 1).map((clip) => ({ nodeId: clip.nodeId, storageKey: clip.firstResultKey, reason: "成片抽帧核对" })) : []),
+  ].filter((item) => Boolean(item.storageKey)).slice(0, 4);
+
+  return {
+    ok: true,
+    projectId,
+    revision,
+    stage,
+    settled: {
+      identity: characterNodes.length ? missingIdentity.length === 0 : null,
+      scene: sceneNodes.length ? missingScene.length === 0 : null,
+      clipRefs: clips.length ? noReference.length === 0 : null,
+      clipPlan: clips.length ? noPrompt.length === 0 : false,
+      clipRun: clips.length ? clips.every((clip) => clip.hasResult) : false,
+    },
+    counts: {
+      h3Nodes: h3Nodes.length, clips: clips.length, running: running.length, failed: failed.length,
+      awaitingConfirmation: waitingConfirmation.length, missingPrompt: noPrompt.length,
+      missingReference: noReference.length, done: clips.filter((clip) => clip.hasResult).length,
+    },
+    blockers: blockers.slice(0, 12),
+    blockerCount: blockers.length,
+    nextAction,
+    humanReview,
+    budget: { reads: 1 + taskReads, writes: 0, limit: { reads: 3 } },
+    ...(view === "full" ? {
+      clips: clips.slice(0, 50).map((clip) => ({
+        nodeId: clip.nodeId, segmentId: clip.segmentId, ...(clip.title ? { title: clip.title } : {}),
+        status: clip.status, ...(clip.taskStatus ? { taskStatus: clip.taskStatus } : {}),
+        promptChars: clip.promptChars, referenceCount: clip.referenceCount, characterGroups: clip.characterGroups,
+        hasResult: clip.hasResult, ...(clip.outdated ? { outdated: true } : {}),
+        ...(clip.failure ? { failure: clip.failure } : {}),
+      })),
+      ...(clips.length > 50 ? { clipsTruncated: true } : {}),
+    } : {}),
   };
 }
 
@@ -2783,12 +3741,15 @@ async function fetchCanvasProjectIndex(config: ReturnType<typeof loadConfig>, pr
   return fetchCanvasProjectById(config, id, `&view=index${ifRevision === undefined ? "" : `&ifRevision=${ifRevision}`}`);
 }
 
-async function fetchCanvasProjectNodes(config: ReturnType<typeof loadConfig>, projectId: string, nodeIds: string[]) {
-  return fetchCanvasProjectById(config, projectId, `&view=nodes&nodeIds=${encodeURIComponent(JSON.stringify(nodeIds))}`);
+async function fetchCanvasProjectNodes(config: ReturnType<typeof loadConfig>, projectId: string, nodeIds: string[], input: Record<string, unknown> = {}) {
+  const query = new URLSearchParams({ view: "nodes", nodeIds: JSON.stringify(nodeIds) });
+  if (input.projection !== undefined) query.set("projection", String(input.projection));
+  if (input.includeConnections !== undefined) query.set("includeConnections", String(input.includeConnections));
+  return fetchCanvasProjectById(config, projectId, `&${query}`);
 }
 
-async function fetchCanvasProjectSelection(config: ReturnType<typeof loadConfig>, projectId: string) {
-  return fetchCanvasProjectById(config, projectId, "&view=selection");
+async function fetchCanvasProjectSelection(config: ReturnType<typeof loadConfig>, projectId: string, full = true) {
+  return fetchCanvasProjectById(config, projectId, full ? "&view=selection" : "&view=selection&projection=summary&includeConnections=false");
 }
 
 /**
@@ -3084,6 +4045,66 @@ function enforceToolOutputLimit(tool: string, payload: unknown) {
   if (bytes > MAX_TOOL_OUTPUT_BYTES) throw new McpPayloadOverflowError(bytes, chars, MAX_TOOL_OUTPUT_BYTES, tool);
 }
 
+/** 指纹计算时忽略的字段：它们只描述「这次调用」，不描述「读到的内容」。 */
+const FINGERPRINT_OMIT_KEYS = new Set(["traceId", "contentFingerprint", "unchanged", "bytes"]);
+
+/**
+ * 读取内容的稳定指纹（P7c）。
+ *
+ * 用键序无关的规范化 JSON，保证同一投影/字段范围的相同内容得到同一哈希；
+ * 与内容无关的调用元信息（traceId 等）先剔除，否则每次调用都会变。
+ */
+function readContentFingerprint(value: unknown): string | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  try {
+    const body = Object.fromEntries(
+      Object.entries(value as Record<string, unknown>).filter(([key]) => !FINGERPRINT_OMIT_KEYS.has(key)),
+    );
+    return crypto.createHash("sha256").update(canonicalProduction(body)).digest("hex");
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * 重复读取短路（P7c）。
+ *
+ * 行为：静态读取一律在回执里附带 `contentFingerprint`；调用方下次把该值放进
+ * `ifChanged`，内容没变就只回 `{unchanged:true, contentFingerprint, revision, bytes:0}`，
+ * 不再重复返回正文。
+ *
+ * 不做的事：不缓存正文（只比较哈希）、不自动短路（必须显式传 `ifChanged`）、
+ * 不作用于任务状态/结果这类动态查询 —— 旧结果比多读一次更危险。
+ */
+function applyReadShortCircuit(tool: string, input: Record<string, unknown>, value: unknown) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return { value, shortCircuited: false };
+  if (!isStaticRead(tool, input)) return { value, shortCircuited: false };
+  const fingerprint = readContentFingerprint(value);
+  if (!fingerprint) return { value, shortCircuited: false };
+  const requested = typeof input.ifChanged === "string" ? input.ifChanged.trim().toLowerCase() : "";
+  if (/^[a-f0-9]{64}$/.test(requested) && requested === fingerprint) {
+    const revision = (value as Record<string, unknown>).revision;
+    return {
+      value: {
+        unchanged: true,
+        contentFingerprint: fingerprint,
+        tool,
+        ...(typeof revision === "number" ? { revision } : {}),
+        bytes: 0,
+      },
+      shortCircuited: true,
+    };
+  }
+  return { value: { ...(value as Record<string, unknown>), contentFingerprint: fingerprint }, shortCircuited: false };
+}
+
+/** 把改写后的值塞回工具原始返回体（插件工具返回 MCP content 数组，不能只换 value）。 */
+function withReplacedToolValue(result: unknown, value: unknown) {
+  const source = recordOf(result);
+  if (!Array.isArray(source.content)) return result;
+  return { ...source, content: [{ type: "text" as const, text: JSON.stringify(value) }] };
+}
+
 /** 超限时把「实际多大 / 上限多少」写进 outputSummary，让诊断能显示超了多少。
  *  注意 outputChars 与既有指标口径一致（字符数），字节数另开 outputBytes 字段。 */
 function payloadOverflowSummary(error: unknown) {
@@ -3115,6 +4136,9 @@ function toolErrorResult(
             traceId,
             error: {
               code, message, recoverable: classified.recoverable,
+              scope: classified.scope,
+              doNotRetry: classified.doNotRetry,
+              ...(classified.fix ? { fix: classified.fix } : {}),
               ...(classified.retryPolicy ? { retryPolicy: classified.retryPolicy } : {}),
               ...(classified.handlerInvoked !== undefined ? { handlerInvoked: classified.handlerInvoked } : {}),
               ...(classified.issues.length ? { issues: classified.issues } : {}),
@@ -3155,7 +4179,26 @@ function structuredErrorMetadata(error: unknown) {
   }
   if (Array.isArray(value.conflictTargets)) result.conflictTargets = value.conflictTargets.map(String);
   if (typeof value.taskId === "string") result.taskId = value.taskId;
+  // 领域错误自带的结构化上下文（启用开关、可用场次目录、范围缺口）原样保留，
+  // 让调用方一次就能纠正，不必靠试错。
+  if (value.details && typeof value.details === "object" && !Array.isArray(value.details)) result.details = value.details;
   return result;
+}
+
+/** 场次不存在时给出可用的场次实例 id，替代“检查 errorContext”这类空泛提示。 */
+function sceneNotFoundSuggestion(error: unknown) {
+  const details = recordOf(recordOf(error).details);
+  const available = Array.isArray(details.availableScenes) ? details.availableScenes.map(recordOf).map(item => String(item.sceneId || "")).filter(Boolean) : [];
+  const detectedKind = typeof details.detectedKind === "string" ? details.detectedKind : "";
+  const misuse = detectedKind === "segment" ? "传的是 Segment（Clip）ID，不是场次实例 ID。"
+    : detectedKind === "environment" ? "传的是环境（scene_registry）ID，不是场次实例 ID。"
+    : "";
+  return {
+    action: `${misuse}${available.length
+      ? `改用 details.availableScenes 中的场次实例 id（${available.slice(0, 8).join("、")}${available.length > 8 ? " 等" : ""}）重提；不需要重读整份源稿。`
+      : "当前制作稿没有场次目录；先同步场次或建立正式剧本段落后再启动。"}`,
+    ...(available.length ? { retryInput: { sceneIds: available.slice(0, 8) } } : {}),
+  };
 }
 
 function inputTaskIds(input: Record<string, unknown>) {
@@ -3332,9 +4375,15 @@ function classifyToolError(
     /"(expected|received)"\s*:/.test(message);
   const invalidInput = error instanceof z.ZodError || backendError.code === "INVALID_INPUT" || embeddedValidationIssues;
   const productionDiagnostics = Array.isArray(recordOf(error).diagnostics) ? recordOf(error).diagnostics as Array<Record<string, unknown>> : [];
+  // 写操作的失败提示只保留可执行短句：过去是多条「长路径: 长消息」拼成一句，
+  // 出口按 240 字符截断后只剩半截路径，调用方无法定位。issues[] 仍保留完整定位。
+  const editFailure = productionDiagnostics.find(item => item.code === "INVALID_OPERATION" && typeof item.message === "string");
+  const editFailureMessage = editFailure
+    ? `${productionDiagnostics.length > 1 ? `共 ${productionDiagnostics.length} 处问题；` : ""}${String(editFailure.message)}`
+    : undefined;
   const productionNextActions = Array.isArray(recordOf(error).nextActions) ? recordOf(error).nextActions as Array<Record<string, unknown>> : [];
-  const domainCode = productionDiagnostics.length || ["REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW"].includes(backendError.code || "") ? backendError.code : undefined;
-  const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH"].includes(backendError.code || "") ? backendError.code : undefined;
+  const domainCode = productionDiagnostics.length || ["SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW"].includes(backendError.code || "") ? backendError.code : undefined;
+  const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "OPERATION_RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH"].includes(backendError.code || "") ? backendError.code : undefined;
   const authFailure = backendError.status === 401 || backendError.status === 403;
   const timeout = backendError.kind === "timeout";
   const cancelled = backendError.code === "MCP_CALL_CANCELLED" || backendError.kind === "cancelled" || (error instanceof Error && error.name === "AbortError");
@@ -3396,7 +4445,11 @@ function classifyToolError(
                               : "CANVAS_TOOL_FAILED";
   const taskIds = inputTaskIds(input);
   const projectId = String(mcpInputProjectId(input, state) || "");
-  const suggestedAction = productionNextActions.length ? productionNextActions[0] : commandCode === "OPERATION_ID_REUSED" || commandCode === "MCP_COMMAND_MISMATCH" || commandCode === "RECEIPT_UNAVAILABLE"
+  const compactOperation = state.schemaMode === "compact" && toolName === "production_edit" && error instanceof z.ZodError
+    ? error.issues.map(issue => compactEditOperationForIssue(input, issue.path)).find(Boolean) : undefined;
+  const suggestedAction = compactOperation
+    ? { tool: "production_get_contract", input: { operationType: compactOperation, ...(compactOperation === "patch_director_source" ? { includePatchFields: true } : {}) }, action: "本次未提交，只有 issues 里列出的这几处字段不合格；按 issues 的 path/unexpectedKeys 改完可直接用原 operationId 与同一 expectedRevision 重提，不需要重读合同或整份源稿。" }
+    : productionNextActions.length ? productionNextActions[0] : commandCode === "OPERATION_ID_REUSED" || commandCode === "MCP_COMMAND_MISMATCH" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE"
     ? { tool: "mcp_get_command_receipt", input: { operationId: String(input.operationId || "") } }
     : cancelled
     ? { action: "本次等待已停止，后台任务不会被取消；可用原 taskId/taskIds 继续查询。" }
@@ -3412,6 +4465,8 @@ function classifyToolError(
       ? { tool: "production_get_batch", input: { kind: String(input.kind || "episode"), id: String(input.id || ""), runId: String(input.runId || "") }, action: "先核对原批次状态；已结束或不存在的 runId 不能暂停/继续，也不要创建替代 runId。" }
     : domainCode === "REFERENCE_INVALID"
     ? { tool: "h3_get_clip_references", input: { projectId: String(mcpInputProjectId(input, state) || ""), nodeId: String(input.nodeId || ""), segmentId: String(input.segmentId || "") } }
+    : domainCode === "SOURCE_FIELDS_UNSUPPORTED"
+      ? { action: "Backend 未确认 fields 投影；更新 Backend 后使用原范围重读，或明确省略 fields 读取原内容，不原样重复此请求。" }
     : domainCode === "MEDIA_IDENTITY_MISMATCH"
       ? { action: "按精确 Clip 和原 taskId 核对归档媒体；不要使用目录最新文件，也不要重提生成" }
     : domainCode === "IDEMPOTENCY_CONFLICT"
@@ -3428,7 +4483,11 @@ function classifyToolError(
           ? "传精确 operationType 获取单操作合同；省略不需要的 moduleId 和完整合同附加项。"
           : error instanceof McpPayloadOverflowError && ["production_get", "production_get_version"].includes(error.tool)
           ? "不要重读完整制作稿；改用摘要工具、指定 sourceSection 的源稿工具、分页产物索引或指定 targetId 的提示词分块工具。"
-          : "缩小返回体后重试：为查询类工具传更小的 limit / nodeIds，或用 canvas_inspect 代替整图快照工具。",
+          : error instanceof McpPayloadOverflowError && error.tool === "canvas_get_state"
+          ? "使用 nodeIds 配合 projection:summary/media/generation，或用 nodeLimit/nodeOffset 分页；完整正文使用专用分块读取或 canvas_export_snapshot。"
+          : error instanceof McpPayloadOverflowError && error.tool === "h3_get_clip"
+          ? "减少 segmentIds，或只读取本次需要的 fields；编译正文用 h3_get_clip_prompt(view:compiled,chunkBytes/cursor)。"
+          : "按该工具 schema 使用摘要或定向分页读取；不要原样重复超限请求。",
       }
     : selectionRequired
     ? { tool: "canvas_list_projects", input: {} }
@@ -3442,7 +4501,7 @@ function classifyToolError(
         : { tool: "production_get", input: { kind: String(input.kind || "episode"), id: String(input.id || "") }, action: "回读当前制作稿 revision 和目标状态后再准备或提交。" }
     : missingNode || conflict
       ? {
-          tool: "canvas_inspect",
+          tool: "canvas_get_state",
           input: {
             projectId: String(mcpInputProjectId(input, state) || "") || undefined,
           },
@@ -3451,8 +4510,12 @@ function classifyToolError(
         ? { tool: "h3_get_node", input: { projectId: String(mcpInputProjectId(input, state)) || "", nodeId: String(input.nodeId || "") } }
         : missingEpisode
           ? { tool: "drama_list_episodes", input: {}, action: "先用分集列表核对有效的 episodeId，再用真实存在的 ID 读取制作稿。" }
-          : artifactTargetMissing
-            ? { tool: "production_get_artifact_index", input: { projectId: String(mcpInputProjectId(input, state)) || undefined }, action: "先用产物索引核对可定向的 targetId，再按合法产物 ID 分块/分页读取。" }
+          : missingScene
+            ? sceneNotFoundSuggestion(error)
+            : artifactTargetMissing
+            ? (input.kind === "episode" || input.kind === "canvas") && input.id
+              ? { tool: "production_get_artifact_index", input: { kind: input.kind, id: String(input.id), ...(input.snapshot ? { snapshot: input.snapshot } : {}) }, action: "核对原制作对象的 targetId 后定向读取。" }
+              : { action: "缺少产物所属 kind/id；取得原制作对象身份后调用 production_get_artifact_index。" }
             : missingModel
         ? { tool: "models_list", input: {} }
         : timeout && taskIds.length
@@ -3460,22 +4523,33 @@ function classifyToolError(
           : authFailure
             ? { action: "检查 Backend 地址、Token 和权限后再重试" }
             : { action: "检查 errorContext 后修正输入或连接；不要重复提交完全相同的失败请求" };
-  const recoverable = productionDiagnostics.length > 0 || staleH3Preview || browserDisconnected || assetMissing || taskNotCancellable || productionRunNotFound || productionRunEnded || productionRunNotResumable || h3ClipOccupied || selectionRequired || missingProject || missingTask || missingNode || missingSegment || missingEpisode || missingScene || artifactTargetMissing || missingModel || conflict || timeout || payloadOverflow || cancelled;
+  const recoverable = backendError.code === "SOURCE_FIELDS_UNSUPPORTED" || Boolean(compactOperation) || productionDiagnostics.length > 0 || staleH3Preview || browserDisconnected || assetMissing || taskNotCancellable || productionRunNotFound || productionRunEnded || productionRunNotResumable || h3ClipOccupied || selectionRequired || missingProject || missingTask || missingNode || missingSegment || missingEpisode || missingScene || artifactTargetMissing || missingModel || conflict || timeout || payloadOverflow || cancelled;
   const issueSource = error && typeof error === "object" ? (error as Record<string, unknown>).issues || productionDiagnostics : undefined;
   const issues = Array.isArray(issueSource) ? issueSource.map((issue) => {
     const item = recordOf(issue);
-    return { code: String(item.code || "validation_error"), message: safeErrorMessage(new Error(String(item.message || ""))), ...(Array.isArray(item.path) ? { path: item.path } : typeof item.path === "string" ? { path: item.path } : {}), ...(typeof recordOf(item.blockingRun).runId === "string" ? { blockingRun: item.blockingRun } : {}), ...(typeof item.bindingId === "string" ? { bindingId: item.bindingId } : {}), ...(Array.isArray(item.allowedFields) ? { allowedFields: item.allowedFields.filter((field) => typeof field === "string") } : {}) };
+    return { code: String(item.code || "validation_error"), message: safeErrorMessage(new Error(String(item.message || ""))), ...(Array.isArray(item.path) ? { path: item.path } : typeof item.path === "string" ? { path: item.path } : {}), ...(typeof recordOf(item.blockingRun).runId === "string" ? { blockingRun: item.blockingRun } : {}), ...(typeof item.bindingId === "string" ? { bindingId: item.bindingId } : {}), ...(Array.isArray(item.allowedFields) ? { allowedFields: item.allowedFields.filter((field) => typeof field === "string") } : {}),
+      // 写操作定位信息：第几个操作、哪个字段、多了哪些键。调用方据此一次改对。
+      ...(typeof item.opIndex === "number" ? { opIndex: item.opIndex } : {}), ...(typeof item.opType === "string" ? { opType: item.opType } : {}), ...(typeof item.fieldPath === "string" ? { fieldPath: item.fieldPath } : {}), ...(Array.isArray(item.unexpectedKeys) ? { unexpectedKeys: item.unexpectedKeys.filter((key) => typeof key === "string") } : {}) };
   }) : [];
-  const retryPolicy = commandCode === "OPERATION_ID_REUSED" || commandCode === "RECEIPT_UNAVAILABLE" ? "never_with_same_id" : staleH3Preview || domainCode || invalidInput ? "after_input_change" : undefined;
+  const retryPolicy = commandCode === "OPERATION_ID_REUSED" || commandCode === "RECEIPT_UNAVAILABLE" || commandCode === "OPERATION_RECEIPT_UNAVAILABLE" ? "never_with_same_id" : staleH3Preview || domainCode || invalidInput ? "after_input_change" : undefined;
+  const availableAction = "tool" in suggestedAction && typeof suggestedAction.tool === "string" && !isToolInProfile(state.profile, suggestedAction.tool)
+    ? { action: `恢复入口 ${suggestedAction.tool} 不在当前 ${state.profile} 工具集；需要该操作时新建 /mcp?profile=full 连接并沿原身份恢复。` } : suggestedAction;
+  // P7a：统一分级。scope/doNotRetry/fix 由 error-taxonomy 单点判定，
+  // 不在各 dispatcher 里手写「这是环境问题」这类字符串。
+  const disposition = classifyErrorDisposition({ code, message, tool: toolName });
   return {
-    code,
-    message,
+    code: disposition.code,
+    message: editFailureMessage || message,
     recoverable,
+    scope: disposition.scope,
+    doNotRetry: disposition.doNotRetry,
+    ...(disposition.retryClass ? { retryClass: disposition.retryClass } : {}),
+    ...(disposition.fix ? { fix: disposition.fix } : {}),
     retryPolicy,
     issues,
     handlerInvoked: typeof recordOf(error).handlerInvoked === "boolean" ? recordOf(error).handlerInvoked as boolean : undefined,
-    suggestedAction,
-    suggestedTool: "tool" in suggestedAction && typeof suggestedAction.tool === "string" ? suggestedAction.tool : undefined,
+    suggestedAction: availableAction,
+    suggestedTool: "tool" in availableAction && typeof availableAction.tool === "string" ? availableAction.tool : undefined,
   };
 }
 
@@ -3489,7 +4563,35 @@ type McpToolRegistration = (
   name: string,
   options: unknown,
   handler: (input: Record<string, unknown>, extra: { signal: AbortSignal }) => unknown | Promise<unknown>,
-) => unknown;
+) => ReturnType<McpServer["registerTool"]>;
+
+/**
+ * 记录「agent 正在跑哪一段」：任何工具调用落到阶段上就记一笔，
+ * 页面据此显示实时提示，不依赖模型自报。
+ */
+function installMcpStageActivity(server: McpServer) {
+  const target = server as unknown as { registerTool: McpToolRegistration };
+  const register = target.registerTool.bind(server);
+  target.registerTool = (name, options, handler) => register(name, options, async (rawInput, extra) => {
+    const result = await handler(rawInput, extra);
+    try {
+      const input = rawInput as Record<string, unknown>;
+      const key = String(input?.dramaId || input?.episodeId || input?.id || "").trim();
+      if (key) recordStageActivity(key, name, input);
+    } catch { /* 活动记录失败不影响工具结果 */ }
+    return result;
+  });
+}
+
+function installMcpToolProfile(server: McpServer, profile: McpProfile) {
+  const target = server as unknown as { registerTool: McpToolRegistration };
+  const register = target.registerTool.bind(server);
+  target.registerTool = (name, options, handler) => {
+    const tool = register(name, options, handler);
+    if (!isToolInProfile(profile, name)) tool.disable();
+    return tool;
+  };
+}
 
 /**
  * Wrap the common MCP registration point so collaboration, compatibility and
@@ -3500,6 +4602,7 @@ function installMcpToolObservability(
   server: McpServer,
   state: McpSessionState,
   recordEvent: McpEventRecorder,
+  backend: ReturnType<typeof createBackendClient>,
 ) {
   const target = server as unknown as { registerTool: McpToolRegistration };
   const registerTool = target.registerTool.bind(server);
@@ -3510,7 +4613,7 @@ function installMcpToolObservability(
       const input = recordOf(rawInput);
       const traceId = crypto.randomUUID();
       const startedAt = Date.now();
-      const inputSummary = summarizeMcpToolInput(input);
+      const inputSummary = { ...summarizeMcpToolInput(input, name, optionalText(mcpInputProjectId(input, state)), state.profile), schemaHash: state.runtimeInfo?.().toolSchemaHash, schemaMode: state.schemaMode };
       await recordMcpObservabilityEvent(recordEvent, {
         sessionId: state.clientId,
         traceId,
@@ -3521,7 +4624,7 @@ function installMcpToolObservability(
         inputSummary,
       });
       try {
-        const result = await handler(input, extra);
+        let result = await handler(input, extra);
         const value = mcpToolResultValue(result);
         const resultRecord = recordOf(result);
         const valueRecord = recordOf(value);
@@ -3569,6 +4672,10 @@ function installMcpToolObservability(
             },
           });
         } else {
+          const folded = await applyWaitFold(backend, name, input, value, extra.signal);
+          if (folded !== value) result = withReplacedToolValue(result, folded);
+          const short = applyReadShortCircuit(name, input, folded);
+          if (short.value !== folded) result = withReplacedToolValue(result, short.value);
           // 成功返回体也受硬上限约束：超限直接抛错，由下面 catch 记为 tool.failed/OUTPUT_TOO_LARGE。
           enforceToolOutputLimit(name, result);
           await recordMcpObservabilityEvent(recordEvent, {
@@ -3578,7 +4685,7 @@ function installMcpToolObservability(
             tool: name,
             durationMs: Date.now() - startedAt,
             inputSummary,
-            ...mcpToolResultContext(value, input, state, name),
+            ...mcpToolResultContext(short.value, input, state, name),
           });
         }
         return withTraceIdInToolResult(result, traceId);
@@ -3654,7 +4761,8 @@ function withTraceIdInToolResult(result: unknown, traceId: string) {
   return attached ? { ...source, content, _meta: metadata } : { ...source, _meta: metadata };
 }
 
-function summarizeMcpToolInput(input: Record<string, unknown>) {
+function summarizeMcpToolInput(input: Record<string, unknown>, tool = "", projectId?: string, profile: McpProfile = "full") {
+  const size = serializedSize(input);
   const ops = Array.isArray(input.ops)
     ? input.ops.filter(
         (item): item is Record<string, unknown> =>
@@ -3668,8 +4776,11 @@ function summarizeMcpToolInput(input: Record<string, unknown>) {
     (value) => typeof value === "string",
   );
   return {
+    profile,
+    ...observeReadRequest(tool, input, projectId),
     parameterKeys: Object.keys(input).sort(),
-    inputChars: serializedChars(input),
+    inputChars: size.chars,
+    inputBytes: size.bytes,
     hasProjectId: Boolean(input.projectId || input.kind === "canvas" && input.id),
     hasNodeId: Boolean(mcpInputNodeId(input)),
     hasTaskId: Boolean(input.taskId),
@@ -3692,6 +4803,7 @@ function mcpToolResultContext(
   tool?: string,
 ): Partial<McpObservabilityEventInput> {
   const result = recordOf(value);
+  const size = serializedSize(value);
   const tasks = Array.isArray(result.directTasks)
     ? result.directTasks.filter(
         (item): item is Record<string, unknown> =>
@@ -3716,8 +4828,12 @@ function mcpToolResultContext(
     operationId: optionalText(result.operationId),
     taskId: optionalText(firstTask.taskId || result.taskId),
     outputSummary: {
+      profile: state.profile,
+      ...observeReadResult(String(tool || ""), input, value, String(result.projectId || mcpInputProjectId(input, state) || "") || undefined),
+      ...observeTaskReadResult(String(tool || ""), input, value),
       ok: result.ok !== false,
-      outputChars: serializedChars(value),
+      outputChars: size.chars,
+      outputBytes: size.bytes,
       taskCount: createdTaskIds.length,
       createdTaskIds,
       waitsForTasks: tool === "canvas_wait_tasks" || Boolean(result.wait) || input.waitForCompletion === true,
@@ -3725,6 +4841,7 @@ function mcpToolResultContext(
       returnedNodeCount: Array.isArray(result.nodes) ? result.nodes.length : undefined,
       ...(tool === "canvas_get_state" ? {
         readView: Array.isArray(input.nodeIds) ? "nodes" : input.view === "graph" ? "graph" : "index",
+        projection: typeof input.projection === "string" ? input.projection : undefined,
         requestedNodeCount: Array.isArray(input.nodeIds) ? input.nodeIds.length : 0,
         returnedConnectionCount: Array.isArray(result.connections) ? result.connections.length : 0,
         unchanged: result.unchanged === true,
@@ -3735,15 +4852,19 @@ function mcpToolResultContext(
       ...(typeof result.pollCount === "number" ? { pollCount: result.pollCount } : {}),
       ...(typeof result.eventCount === "number" ? { eventCount: result.eventCount } : {}),
       ...(typeof result.waitMode === "string" ? { waitMode: result.waitMode } : {}),
+      // 归因用：首次快照命中数与完成比例，用来区分「任务未创建」「部分缺失」和「真的等待不够久」。
+      ...(typeof result.firstSnapshotObserved === "number" ? { firstSnapshotObserved: result.firstSnapshotObserved } : {}),
+      ...(typeof recordOf(result.progress).ratio === "number" ? { waitRatio: recordOf(result.progress).ratio } : {}),
     },
   };
 }
 
-function serializedChars(value: unknown) {
+function serializedSize(value: unknown) {
   try {
-    return JSON.stringify(value).length;
+    const text = JSON.stringify(value) ?? "";
+    return { chars: text.length, bytes: Buffer.byteLength(text, "utf8") };
   } catch {
-    return 0;
+    return { chars: 0, bytes: 0 };
   }
 }
 
@@ -3910,6 +5031,70 @@ async function fetchMediaBuffer(
   if (!response.ok)
     throw new Error(`读取媒体失败（HTTP ${response.status}）：${storageKey}`);
   return Buffer.from(await response.arrayBuffer());
+}
+
+/** 本机视频导入：扩展名 → MIME。只接受视频，未知格式不猜。 */
+const VIDEO_MIME_BY_EXT: Record<string, string> = {
+  ".mp4": "video/mp4",
+  ".m4v": "video/x-m4v",
+  ".mov": "video/quicktime",
+  ".webm": "video/webm",
+  ".mkv": "video/x-matroska",
+  ".avi": "video/x-msvideo",
+  ".wmv": "video/x-ms-wmv",
+  ".flv": "video/x-flv",
+  ".mpg": "video/mpeg",
+  ".mpeg": "video/mpeg",
+  ".ts": "video/mp2t",
+  ".3gp": "video/3gpp",
+  ".ogv": "video/ogg",
+};
+
+/** 视频体积上限，与 Backend /media/upload-binary 的 100mb 请求体上限一致。 */
+const MAX_IMPORT_VIDEO_BYTES = 100 * 1024 * 1024;
+
+type VideoImportSource = { filePath: string; title?: string };
+type PreparedVideoImport = { filePath: string; name: string; mimeType: string; data: Buffer; bytes: number };
+
+/** 规范化批量视频输入：接受字符串路径或 {filePath,title} 对象，去重并保序。 */
+function normalizeVideoImportSources(input: unknown): VideoImportSource[] {
+  if (!Array.isArray(input) || input.length === 0) throw new Error("items 至少传一个本地视频路径");
+  if (input.length > 64) throw new Error(`一次最多导入 64 个视频，收到 ${input.length}`);
+  const seen = new Set<string>();
+  const out: VideoImportSource[] = [];
+  for (const [index, entry] of input.entries()) {
+    const source: VideoImportSource = typeof entry === "string"
+      ? { filePath: entry }
+      : { filePath: String((entry as Record<string, unknown>)?.filePath || ""), title: String((entry as Record<string, unknown>)?.title || "") || undefined };
+    if (!source.filePath) throw new Error(`items[${index}] 缺少 filePath`);
+    const resolved = path.resolve(source.filePath);
+    const key = process.platform === "win32" ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(source);
+  }
+  return out;
+}
+
+/** 校验并读取一个本地视频文件；不做解码，只做扩展名/体积校验。 */
+async function readImportableVideo(source: VideoImportSource): Promise<PreparedVideoImport> {
+  const filePath = path.resolve(source.filePath);
+  const ext = path.extname(filePath).toLowerCase();
+  const mimeType = VIDEO_MIME_BY_EXT[ext];
+  if (!mimeType) throw new Error(`不支持的视频格式：${ext || "(无扩展名)"}；支持 ${Object.keys(VIDEO_MIME_BY_EXT).join(", ")}`);
+  let stat: Awaited<ReturnType<typeof fs.stat>>;
+  try {
+    stat = await fs.stat(filePath);
+  } catch {
+    throw new Error(`找不到文件：${filePath}`);
+  }
+  if (!stat.isFile()) throw new Error(`不是普通文件：${filePath}`);
+  if (stat.size === 0) throw new Error(`文件为空：${filePath}`);
+  if (stat.size > MAX_IMPORT_VIDEO_BYTES) {
+    throw new Error(`视频超过上限：${filePath}（${(stat.size / 1024 / 1024).toFixed(1)} MiB > ${MAX_IMPORT_VIDEO_BYTES / 1024 / 1024} MiB）`);
+  }
+  const data = await fs.readFile(filePath);
+  return { filePath, name: path.basename(filePath), mimeType, data, bytes: data.length };
 }
 
 /** 上传二进制媒体到 Backend，返回 storageKey / url / bytes。 */

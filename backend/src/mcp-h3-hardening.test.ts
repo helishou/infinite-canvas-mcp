@@ -41,7 +41,7 @@ async function fixture(t: TestContext) {
     const api = express(); api.use(express.json());
     const stores = createStores(db), eventBus = new BackendEventBus();
     const runner = new CanvasH3Runner(stores, eventBus, {} as never, {} as never);
-    registerCanvasGenerationRoutes(api, new CanvasGenerationService({} as never, runner, stores, eventBus, {} as never, {} as never));
+    registerCanvasGenerationRoutes(api, new CanvasGenerationService({} as never, stores, eventBus, {} as never, {} as never, runner));
     api.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [{ id: "minimax-h3", enabled: true, version: KNOWN_FIRST_PARTY["minimax-h3"].version, tools: [] }] }));
     api.post("/mcp/observability/events", (req, res) => { events.push(req.body); res.json({ ok: true }); });
     api.get("/canvas/projects/:id", (req, res) => res.json({ ok: true, project: db.getCanvasProject(req.params.id) }));
@@ -67,7 +67,7 @@ async function fixture(t: TestContext) {
     const taskEvents = new Map<string, any[]>();
     api.post("/canvas/projects/:id/ops", (req, res) => {
         writes.push(req.body);
-        if (race) { race = false; db.applyCanvasProjectOperations("hardening", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "A", patch: { prompt: "Peer edit" } }]); }
+        if (race) { race = false; db.applyCanvasProjectOperations("hardening", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "A", patch: { prompt: "Peer edit", referenceBindings: [{ id: "peer-race-binding", assetId: "peer-asset", role: "character_identity", enabled: true, usage: "reference", label: "Peer" }] } }]); }
         try { res.json({ ok: true, ...db.applyCanvasProjectOperations(req.params.id, req.body.expectedRevision, req.body.operations, { baseRevision: req.body.baseRevision, operationId: req.body.operationId }) }); }
         catch (error) {
             const detail = error as Error & { code?: string; revision?: number; expectedRevision?: number; conflictTargets?: string[] };

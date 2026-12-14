@@ -6,8 +6,6 @@ import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { BackendDatabase, type Asset } from "./db.js";
 import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
-import { DATABASE_SCHEMA_VERSION } from "./database-upgrade.js";
-import { historicalDatabase } from "./test-helpers/historical-database.js";
 
 function asset(id: string, title: string, folderId: string | null = null): Asset {
   const now = "2026-01-01T00:00:00.000Z";
@@ -75,52 +73,20 @@ test("prepared and committed MCP receipt survives Backend database reopen", () =
   }
 });
 
-test("prepared translation commands retain restart state and can be selected without scanning committed receipts", () => {
+test("prepared commands retain restart state and can be selected without scanning committed receipts", () => {
   const db = new BackendDatabase(":memory:");
   try {
-    db.createCanvasProject({ id: "canvas-1", title: "Translation fixture", nodes: [], connections: [], revision: 0, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" });
+    db.createCanvasProject({ id: "canvas-1", title: "Pending fixture", nodes: [], connections: [], revision: 0, createdAt: "2026-01-01T00:00:00.000Z", updatedAt: "2026-01-01T00:00:00.000Z" });
     const request = { kind: "episode", id: "episode-1", expectedRevision: 4, targetIds: ["SEG1"] };
-    db.prepareMcpCommand({ operationId: "translation-pending", tool: "production_translate_compiled_prompts", targetId: "episode-1", projectId: "canvas-1",
-      request, payload: { stage: "translate", resumeRequest: request }, receipt: { translationStatus: "translating" } });
+    db.prepareMcpCommand({ operationId: "pending-1", tool: "assets_upsert_batch", targetId: "episode-1", projectId: "canvas-1",
+      request, payload: { stage: "apply", resumeRequest: request }, receipt: { status: "running" } });
     db.prepareMcpCommand({ operationId: "other-pending", tool: "assets_upsert_batch", targetId: "asset-library", request: {}, payload: {}, receipt: {} });
-    assert.deepEqual(db.listPreparedMcpCommands("production_translate_compiled_prompts").map(command => command.operationId), ["translation-pending"]);
-    assert.equal(db.listPreparedMcpCommands("production_translate_compiled_prompts")[0].projectId, "canvas-1");
-    db.updatePreparedMcpCommandReceipt("translation-pending", { translationStatus: "retry_required", lastError: "resume after restart" });
-    assert.deepEqual(db.getMcpCommandReceipt("translation-pending")?.receipt, { translationStatus: "retry_required", lastError: "resume after restart" });
-    assert.deepEqual(db.getMcpCommandReceipt("translation-pending")?.payload?.resumeRequest, request);
+    assert.deepEqual(db.listPreparedMcpCommands("assets_upsert_batch").map(command => command.operationId).sort(), ["other-pending", "pending-1"]);
+    assert.equal(db.listPreparedMcpCommands("assets_upsert_batch").find(c => c.operationId === "pending-1")?.projectId, "canvas-1");
+    db.updatePreparedMcpCommandReceipt("pending-1", { status: "retry_required", lastError: "resume after restart" });
+    assert.deepEqual(db.getMcpCommandReceipt("pending-1")?.receipt, { status: "retry_required", lastError: "resume after restart" });
+    assert.deepEqual(db.getMcpCommandReceipt("pending-1")?.payload?.resumeRequest, request);
   } finally { db.close(); }
-});
-
-test("v20 database applies MCP receipts and subsequent migrations with one verified backup", t => {
-  const directory = fs.mkdtempSync(path.join(os.tmpdir(), "mcp-command-migration-"));
-  const file = path.join(directory, "runtime.sqlite");
-  const seed = historicalDatabase(t, file, 20);
-  seed.prepare("INSERT INTO canvas_projects (id, data_json, updated_at) VALUES (?, ?, ?)")
-    .run("preserved", JSON.stringify({ id: "preserved", title: "Before receipts", nodes: [], connections: [] }), "2026-01-01");
-  seed.close();
-  let db: BackendDatabase | undefined;
-  try {
-    db = new BackendDatabase(file);
-    assert.equal((db.db.prepare("SELECT MAX(version) AS version FROM schema_migrations").get() as { version: number }).version, DATABASE_SCHEMA_VERSION);
-    assert.equal(db.getCanvasProject("preserved")?.title, "Before receipts");
-    assert.ok(db.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mcp_command_receipts'").get());
-    assert.ok(db.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='episode_production_batches'").get());
-    const backups = fs.readdirSync(directory).filter(name => name.includes(`pre-schema-v20-to-v${DATABASE_SCHEMA_VERSION}`));
-    assert.equal(backups.length, 1);
-    for (const backup of backups) {
-      const copy = new DatabaseSync(path.join(directory, backup), { readOnly: true });
-      try {
-        assert.equal((copy.prepare("PRAGMA integrity_check").get() as { integrity_check: string }).integrity_check, "ok");
-        assert.equal(copy.prepare("SELECT MAX(version) version FROM schema_migrations").get()?.version, 20);
-        assert.equal(copy.prepare("SELECT 1 FROM sqlite_master WHERE name='mcp_command_receipts'").get(), undefined);
-        assert.equal(copy.prepare("SELECT 1 FROM canvas_projects WHERE id='preserved'").get()?.["1"], 1);
-      }
-      finally { copy.close(); }
-    }
-  } finally {
-    db?.close();
-    fs.rmSync(directory, { recursive: true, force: true });
-  }
 });
 
 test("asset pagination filters before paging, uses stable order, and treats LIKE metacharacters literally", () => {

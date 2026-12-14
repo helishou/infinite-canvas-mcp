@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import fs from "node:fs";
+import { archivedMediaDigest } from "./archived-media-digest.js";
 import type { Asset, BackendDatabase, CanvasProject } from "../db.js";
 import type { CanvasCommandContext, CanvasCommit } from "./collaboration.js";
 import { commandFingerprint, collaborationError } from "./collaboration.js";
@@ -9,6 +9,7 @@ import { directorHash, withoutDirectorProjection } from "../drama/director.js";
 import { sharedSubjectPictureMedia } from "../drama/shared-subject-picture.js";
 import { sharedAssetClipInputOperations } from "../drama/clip-inputs.js";
 import { decodeStoredJson } from "../json-storage.js";
+import { iterateRawProjects, readRawProject } from "../stores/canvas-project-storage.js";
 import type { EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import { productionNodePosition } from "../drama/production-layout-geometry.js";
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
@@ -30,8 +31,7 @@ const nodes = (project: CanvasProject | null) => (project?.nodes || []) as Asset
 const sharedProductionNodeKinds = new Set(["character", "scene", "prop"]);
 const sharedNodeAssetId = (dramaId: string, nodeId: string) => `shared-${crypto.createHash("sha256").update(`${dramaId}\0${nodeId}`).digest("hex").slice(0, 24)}`;
 export function rawProject(db: BackendDatabase, id: string): CanvasProject | null {
-    const row = db.db.prepare("SELECT data_json FROM canvas_projects WHERE id=?").get(id) as { data_json: string } | undefined;
-    return row ? JSON.parse(row.data_json) : null;
+    return readRawProject(db.db, id) as CanvasProject | null;
 }
 export function rawAsset(db: BackendDatabase, id: string): Asset | null {
     return db.getAssetRecord(id);
@@ -69,6 +69,53 @@ export function syncSharedCanvasAssetRecords(db: BackendDatabase, projectId: str
         addedOrUpdated++;
     }
     return addedOrUpdated;
+}
+
+/**
+ * 为缺失规范 ID 的共享生产节点回填 sharedLibraryAssetId（幂等，可重复执行）。
+ *
+ * 经“图片生成→提为道具/角色”进入共享库的节点不走 writeDramaAsset 的存入回写（见 580-581
+ * 的 else 分支），syncSharedCanvasAssetRecords 也只建资产记录、不回写节点，于是节点缺
+ * sharedLibraryAssetId。前端 sharedIdentity 只能回退裸节点 ID，与分集 asset_plan 引用的
+ * 库 ID 对不上，同一资产在资产库裂成两张卡（场景有跨源去重兜底，道具/角色没有）。
+ *
+ * 回写规则：仅当派生规范 ID sharedNodeAssetId(dramaId, nodeId) 确有指向该节点的资产记录时
+ * 才补写，保证不产生孤儿引用；记录用旧 SHARED_… ID（与派生 ID 不一致）的节点跳过、留待
+ * 人工判定。已带任一显式身份字段的节点跳过。
+ */
+export function backfillCanonicalSharedLibraryAssetIds(db: BackendDatabase): number {
+    const explicitIdentity = (md: Record<string, unknown> | undefined): string => {
+        const meta = md || {};
+        for (const field of ["productionAssetId", "characterAssetId", "sceneAssetId", "assetId", "sharedLibraryAssetId"]) {
+            const value = String(meta[field] || "").trim();
+            if (value) return value;
+        }
+        const entity = meta.productionEntity as Record<string, unknown> | undefined;
+        return String(entity?.entityId || "").trim();
+    };
+    const dramas = db.db.prepare("SELECT folder_id, shared_asset_canvas_id AS canvasId FROM drama_projects WHERE shared_asset_canvas_id IS NOT NULL AND shared_asset_canvas_id <> ''").all() as Array<{ folder_id: string; canvasId: string }>;
+    let written = 0;
+    for (const drama of dramas) {
+        const project = rawProject(db, drama.canvasId);
+        if (!project) continue;
+        const operations: CanvasOperation[] = [];
+        for (const node of nodes(project)) {
+            if (!sharedProductionNodeKinds.has(node.type)) continue;
+            const metadata = (node.metadata || {}) as Record<string, unknown>;
+            if (metadata.sharedAssetReference || explicitIdentity(metadata)) continue;
+            const nodeId = String(node.id);
+            const canonicalId = sharedNodeAssetId(drama.folder_id, nodeId);
+            const record = rawAsset(db, canonicalId);
+            const source = sourceOf(record);
+            if (!record || source?.sourceProjectId !== drama.canvasId || source?.sourceNodeId !== nodeId) continue;
+            operations.push({ type: "update_node", id: nodeId, metadata: { sharedLibraryAssetId: canonicalId } });
+            written++;
+        }
+        if (operations.length) {
+            db.applyCanvasProjectOperations(drama.canvasId, undefined, operations, { runtimeWrite: true, source: { clientId: "system:shared-library-backfill", kind: "system", label: "回填共享资产规范 ID" } });
+        }
+    }
+    return written;
 }
 
 /**
@@ -143,7 +190,7 @@ export function projectAsset(db: BackendDatabase, asset: Asset): Asset {
     if (!node) return missingSharedSourceAsset(asset, "source_node_missing");
     const m = effectiveSourceNode(node, asset.kind).metadata || {};
     let data: Record<string, any> = {};
-    if (asset.kind === "character") data = { name: m.characterName || node.title, englishName: m.characterEnglishName || "", description: m.characterDescription || "", images: m.characterImages || [], primaryIndex: m.characterPrimaryIndex || 0, voice: m.characterVoiceUrl || "", voiceName: m.characterVoiceName || "", voiceDescription: m.characterVoiceDescription || "", voiceStorageKey: m.characterVoiceStorageKey, voiceAssetId: m.characterVoiceAssetId || "" };
+    if (asset.kind === "character") data = { name: m.characterName || node.title, englishName: m.characterEnglishName || "", description: m.characterDescription || "", images: m.characterImages || [], primaryIndex: m.characterPrimaryIndex || 0, aliases: Array.isArray(m.characterAliases) ? m.characterAliases : [], role: String(m.characterRole || ""), voice: m.characterVoiceUrl || "", voiceName: m.characterVoiceName || "", voiceDescription: m.characterVoiceDescription || "", voiceStorageKey: m.characterVoiceStorageKey, voiceAssetId: m.characterVoiceAssetId || "" };
     else if (asset.kind === "scene") data = { name: m.sceneName || node.title, description: m.sceneDescription || "", image: m.sceneImage || { url: "", storageKey: "", name: node.title || "", width: 0, height: 0, bytes: 0, mimeType: "" }, colorCard: m.sceneColorCard, colorPalette: m.sceneColorPalette, colorCardPrompt: m.sceneColorCardPrompt || "" };
     else if (asset.kind === "prop") data = { name: m.propName || node.title, description: m.propDescription || "", image: m.propImage || { url: "", storageKey: "", name: node.title || "", width: 0, height: 0, bytes: 0, mimeType: "" } };
     else if (asset.kind === "text") data = { content: m.content || "" };
@@ -163,11 +210,22 @@ export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject
 }
 export function stripProjectAssets(project: CanvasProject): CanvasProject { return { ...project, nodes: nodes(project).map(stripSharedAssetContent) }; }
 export function assetConsumers(db: BackendDatabase, source: SharedAssetSource) {
-    return db.db.prepare(`SELECT p.id AS projectId, COALESCE(json_extract(p.data_json,'$.title'),p.id) AS title, json_extract(n.value,'$.id') AS nodeId
-        FROM canvas_projects p, json_each(p.data_json,'$.nodes') n
-        WHERE (json_extract(n.value,'$.metadata.sharedAssetReference.assetId')=? AND json_extract(n.value,'$.metadata.sharedAssetReference.dramaId')=?)
-           OR (json_extract(n.value,'$.metadata.sharedAssetOrigin.sourceProjectId')=? AND json_extract(n.value,'$.metadata.sharedAssetOrigin.sourceNodeId')=?)`)
+    const hasNodeRows = Boolean(db.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='canvas_nodes'").get());
+    if (hasNodeRows) return db.db.prepare(`SELECT p.id AS projectId, COALESCE(json_extract(p.data_json,'$.title'),p.id) AS title, n.node_id AS nodeId
+        FROM canvas_projects p JOIN canvas_nodes n ON n.project_id=p.id
+        WHERE (json_extract(n.node_json,'$.metadata.sharedAssetReference.assetId')=? AND json_extract(n.node_json,'$.metadata.sharedAssetReference.dramaId')=?)
+           OR (json_extract(n.node_json,'$.metadata.sharedAssetOrigin.sourceProjectId')=? AND json_extract(n.node_json,'$.metadata.sharedAssetOrigin.sourceNodeId')=?)`)
         .all(source.assetId, source.dramaId, source.sourceProjectId, source.sourceNodeId) as { projectId: string; title: string; nodeId: string }[];
+    const consumers: { projectId: string; title: string; nodeId: string }[] = [];
+    for (const project of iterateRawProjects(db.db) as Iterable<CanvasProject>) for (const node of nodes(project)) {
+        const reference = node.metadata?.sharedAssetReference as SharedAssetReference | undefined;
+        const origin = node.metadata?.sharedAssetOrigin as { sourceProjectId?: string; sourceNodeId?: string } | undefined;
+        if (reference?.assetId === source.assetId && reference.dramaId === source.dramaId
+            || origin?.sourceProjectId === source.sourceProjectId && origin.sourceNodeId === source.sourceNodeId) {
+            consumers.push({ projectId: project.id, title: String(project.title || project.id), nodeId: node.id });
+        }
+    }
+    return consumers;
 }
 function assertUnused(db: BackendDatabase, source: SharedAssetSource) {
     const consumers = assetConsumers(db, source);
@@ -181,9 +239,7 @@ function containsExactValue(value: unknown, expected: string): boolean {
 }
 /** Current source references, excluding append-only receipts/history that intentionally retain old asset IDs. */
 function hasCurrentAssetIdReference(db: BackendDatabase, assetId: string): boolean {
-    for (const row of db.db.prepare("SELECT data_json FROM canvas_projects").all() as Array<{ data_json: unknown }>) {
-        try { if (containsExactValue(decodeStoredJson(row.data_json), assetId)) return true; } catch { return true; }
-    }
+    for (const project of iterateRawProjects(db.db) as Iterable<CanvasProject>) try { if (containsExactValue(project, assetId)) return true; } catch { return true; }
     for (const row of db.db.prepare("SELECT draft_json,published_json FROM episode_productions").all() as Array<{ draft_json: unknown; published_json: unknown }>) {
         for (const data of [row.draft_json, row.published_json]) {
             if (data == null) continue;
@@ -318,8 +374,9 @@ function syncSharedProductionOwners(db: BackendDatabase, source: SharedAssetSour
     const updates: Array<{ entityId: string; revision: number; reason?: "shared_asset_sync" }> = [];
     const clipOperations = new Map<string, CanvasOperation[]>();
     const version = `shared:${crypto.createHash("sha256").update(JSON.stringify(sharedAssetFields(node.type).map(field => [field, assetField(node, field)]))).digest("hex")}`;
+    const hasArchivedAt = (db.db.prepare("PRAGMA table_info(episode_productions)").all() as Array<{ name: string }>).some(column => column.name === "archived_at");
     for (const episode of db.listDramaEpisodes(source.dramaId)) {
-        const row = db.db.prepare("SELECT revision,draft_json,archived_at FROM episode_productions WHERE episode_id=?").get(episode.id) as { revision: number; draft_json: string; archived_at: string | null } | undefined;
+        const row = db.db.prepare(`SELECT revision,draft_json,${hasArchivedAt ? "archived_at" : "NULL AS archived_at"} FROM episode_productions WHERE episode_id=?`).get(episode.id) as { revision: number; draft_json: string; archived_at: string | null } | undefined;
         if (!row || row.archived_at) continue; // Archived episodes are frozen: shared-library updates no longer flow into them.
         const draft = JSON.parse(row.draft_json) as EpisodeProductionData, director = draft.director;
         if (!director) continue;
@@ -347,10 +404,17 @@ function syncSharedProductionOwners(db: BackendDatabase, source: SharedAssetSour
         }
         const episodeCanvasRaw = episode.canvasId ? db.getCanvasProject(episode.canvasId) : null;
         const episodeCanvas = episodeCanvasRaw ? { ...episodeCanvasRaw, nodes: nodes(episodeCanvasRaw).map(episodeNode => {
+            const reference = episodeNode.metadata?.sharedAssetReference;
             const origin = episodeNode.metadata?.sharedAssetOrigin;
-            if (episodeNode.metadata?.sharedAssetReference || origin?.sourceProjectId !== source.sourceProjectId || origin?.sourceNodeId !== source.sourceNodeId) return episodeNode;
-            const reference = { dramaId: source.dramaId, assetId: source.assetId, sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId, writeThrough: true };
-            return resolveSharedAssetNode({ ...episodeNode, metadata: { ...episodeNode.metadata, sharedAssetReference: reference } }, node);
+            const refMatches = !!reference && reference.sourceProjectId === source.sourceProjectId && reference.sourceNodeId === source.sourceNodeId;
+            const originMatches = !!origin && origin.sourceProjectId === source.sourceProjectId && origin.sourceNodeId === source.sourceNodeId;
+            // 临时投影视图必须把匹配本 source 的引用节点（sharedAssetReference，如分集 episode-ref）也用 canonical 新节点重基，
+            // 不能只重基 sharedAssetOrigin 节点：否则 sharedSubjectPictureMedia 在采用/生成落地前读到分集节点旧投影，
+            // 把旧图写回 director.assets，造成「画布节点已是新图、制作稿 assets 仍是旧图」的割裂。
+            if (!refMatches && !originMatches) return episodeNode;
+            const ref = refMatches ? reference
+                : { dramaId: source.dramaId, assetId: source.assetId, sourceProjectId: source.sourceProjectId, sourceNodeId: source.sourceNodeId, writeThrough: true };
+            return resolveSharedAssetNode({ ...episodeNode, metadata: { ...episodeNode.metadata, sharedAssetReference: ref } }, node);
         }) } : null;
         for (const linkedPlan of plans.filter(item => item.sharedSource?.sourceProjectId === source.sourceProjectId && item.sharedSource?.sourceNodeId === source.sourceNodeId)) {
             if (String(linkedPlan.version || "") !== version) { linkedPlan.version = version; changed = true; }
@@ -367,14 +431,13 @@ function syncSharedProductionOwners(db: BackendDatabase, source: SharedAssetSour
                 if (JSON.stringify(priorAsset) !== JSON.stringify(nextAsset)) { assets[picture.assetId] = nextAsset; changed = true; }
                 continue;
             }
-            const file = db.getMediaFile(picture.storageKey);
-            if (!file || !fs.existsSync(file.filePath)) {
+            const sha256 = archivedMediaDigest(db.getMediaFile(picture.storageKey));
+            if (!sha256) {
                 const nextAsset = { ...singleSourceAsset, version, nodeId: picture.nodeId, storageKey: picture.storageKey, status: "planned" };
                 delete nextAsset.sha256; delete nextAsset.generationTaskId; delete nextAsset.selectedResult;
                 if (JSON.stringify(priorAsset) !== JSON.stringify(nextAsset)) { assets[picture.assetId] = nextAsset; changed = true; }
                 continue;
             }
-            const sha256 = crypto.createHash("sha256").update(fs.readFileSync(file.filePath)).digest("hex");
             const nextAsset = { ...singleSourceAsset, version, nodeId: picture.nodeId, storageKey: picture.storageKey, sha256, status: "generated",
                 selectedResult: { imageId: picture.resultId, storageKey: picture.storageKey, sha256, projectId: String(episode.canvasId), nodeId: picture.nodeId } };
             delete nextAsset.generationTaskId;
@@ -569,14 +632,9 @@ export function writeDramaAsset(db: BackendDatabase, asset: Asset, command: Asse
         if (local && command.canvasSource && local.type === asset.kind && command.canvasSource.projectId !== source.sourceProjectId) {
             const sourceNode = effectiveSourceNode(nodes(rawProject(db, source.sourceProjectId)).find(n => n.id === source!.sourceNodeId)!, asset.kind);
             const reference: SharedAssetReference = { ...source };
-            if (!local.metadata?.sharedAssetReference && !command.discardLocal) {
-                const edits: NonNullable<SharedAssetReference["edits"]> = {};
-                for (const f of sharedAssetFields(local.type)) {
-                    const value = assetField(local, f), shared = assetField(sourceNode, f);
-                    if (value !== undefined && !sameAssetValue(value, shared) && !(f === "metadata.content" && local.metadata?.storageKey && local.metadata.storageKey === sourceNode.metadata?.storageKey)) edits[f] = { base: shared, value };
-                }
-                if (Object.keys(edits).length) reference.edits = edits;
-            }
+            // 首次存入资产库时，本地内容已写进 canonical 共享节点；不再把整份共享字段留存为分集 edits。
+            // 否则 resolveSharedAssetNode 会优先用 edits 里的旧快照，共享节点后续改图/改造型永远传不到分集。
+            // 分集自己的独立造型走 characterLookOf 形态卡，不靠 edits 覆盖共享内容。
             const resolved = resolveSharedAssetNode({ ...local, metadata: { ...local.metadata, sharedAssetReference: reference } }, sourceNode);
             const patch = nodePatch(resolved);
             patch.metadata = { ...patch.metadata as Record<string, unknown>, sharedAssetReference: reference, ...(asset.kind === "character" ? { characterAssetId: asset.id } : {}) };
@@ -607,36 +665,4 @@ export function deleteDramaAsset(db: BackendDatabase, id: string): number {
     } catch (error) { db.db.exec("ROLLBACK"); throw error; }
     for (const commit of commits) db.notifyCanvasCommit(commit);
     return 1;
-}
-export function migrateDramaAssets(db: BackendDatabase) {
-    const commits: CanvasCommit[] = [];
-    for (const asset of db.listAssetRecords()) {
-        if (!asset.dramaId || !db.isDramaProject(asset.dramaId) || !kinds.has(asset.kind) || sourceOf(asset)) continue;
-        const legacyVersionId = String(asset.metadata?.versionId || asset.metadata?.approvedId || "");
-        if (asset.source === "production-shared" && legacyVersionId) {
-            const approved = db.db.prepare("SELECT source_project_id, source_node_id FROM drama_asset_versions WHERE id=? AND drama_id=?").get(legacyVersionId, asset.dramaId) as { source_project_id: string; source_node_id: string } | undefined;
-            if (!approved || approved.source_project_id !== asset.metadata.sourceProjectId || approved.source_node_id !== asset.metadata.sourceNodeId) throw new Error("存量共享批准资产来源无法核验，迁移已回滚");
-            const node = nodes(rawProject(db, approved.source_project_id)).find(n => n.id === approved.source_node_id);
-            if (!node) throw new Error("存量共享批准资产节点不存在，迁移已回滚");
-            db.upsertAssetRecord({ ...asset, kind: ["character", "scene"].includes(node.type) ? node.type : "image", data: {}, coverUrl: "", metadata: { ...asset.metadata, sharedAssetSource: { dramaId: asset.dramaId, assetId: asset.id, sourceProjectId: approved.source_project_id, sourceNodeId: approved.source_node_id } } });
-            continue;
-        }
-        const projects = db.listCanvasProjects();
-        const originMatches = projects.flatMap(p => nodes(p).filter(n => n.id === asset.metadata?.nodeId && (!asset.metadata?.projectId || asset.metadata.projectId === p.id)).map(n => ({ projectId: p.id, node: n })));
-        const candidates = projects.flatMap(p => nodes(p).filter(n => {
-            if (n.type !== asset.kind || n.metadata?.sharedAssetOrigin || n.metadata?.productionAssetId) return false;
-            return n.metadata?.characterAssetId === asset.id || originMatches.length === 1 && originMatches[0].projectId === p.id && originMatches[0].node.id === n.id;
-        }).map(n => ({ projectId: p.id, node: n })));
-        const sharedId = db.listCanvasFolders().find(f => f.id === asset.dramaId)?.sharedAssetCanvasId;
-        const canonical = candidates.find(c => c.projectId === sharedId);
-        writeDramaAsset(db, asset, { withinTransaction: true, deferredCommits: commits, ...(canonical ? { canvasSource: { projectId: canonical.projectId, nodeId: canonical.node.id } } : {}) });
-        const source = sourceOf(db.getAssetRecord(asset.id))!;
-        const canonicalNode = nodes(rawProject(db, source.sourceProjectId)).find(n => n.id === source.sourceNodeId)!;
-        for (const c of candidates) {
-            if (db.getDramaEpisodeByCanvasId(c.projectId)?.dramaId !== asset.dramaId || c.projectId === source.sourceProjectId) continue;
-            const edits: SharedAssetReference["edits"] = {};
-            for (const f of sharedAssetFields(c.node.type)) if (!sameAssetValue(assetField(c.node, f), assetField(canonicalNode, f))) { const v = assetField(c.node, f); edits[f] = { base: assetField(canonicalNode, f), ...(v === undefined ? { deleted: true } : { value: v }) }; }
-            db.applyCanvasProjectOperations(c.projectId, undefined, [{ type: "update_node", id: c.node.id, metadata: { sharedAssetReference: { ...source, ...(Object.keys(edits).length ? { edits } : {}) } } }], { runtimeWrite: true, withinTransaction: true, deferredCommits: commits });
-        }
-    }
 }

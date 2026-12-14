@@ -10,7 +10,7 @@ test("series navigation separates real shared canvas management from current-epi
     // 下拉里剧目规划与共享资产画布合并为一项，导航只剩两项。
     assert.deepEqual(groups[0].items.map(item => item.seriesView), ["planning", "episodes"]);
     assert.equal(groups[0].items[0].labelKey, "director.workspaceHierarchy.planningAssets");
-    // 子 Tab 栏展开共享资产画布，规划项回到「剧目规划」。
+    // 子 Tab 栏展开共享资产画布；小说改编已并入剧目规划的「原剧本」页签。
     const subtabs = productionNavigationGroups({ hasSeries: true, scope: "episode", seriesSubviews: true });
     assert.deepEqual(subtabs[0].items.map(item => item.seriesView), ["planning", "shared", "episodes"]);
     assert.equal(subtabs[0].items[0].labelKey, "director.workspaceHierarchy.planning");
@@ -73,6 +73,9 @@ test("production and canvas selectors share targets while preserving the switche
     assert.match(canvasHost, /switchProductionCanvas: \(target: ProductionCanvasTarget\) => void/);
     const overlay = readFileSync(new URL("./workbench-canvas.tsx", import.meta.url), "utf8");
     assert.match(overlay, /visible: destination\.keepCanvasOpen/);
+    // 分集切换必须就地更新画布目标；drama-studio 的 storageKey 固定，不能只在键恰好匹配时才 setTarget。
+    assert.doesNotMatch(overlay, /if \(storageKey === nextStorageKey\)/);
+    assert.match(overlay, /setTarget\(\{ projectId: destination\.projectId \}\);[\s\S]{0,120}setRequestId/);
 });
 
 test("object breadcrumb uses current production source names and retains IDs only when no name is known", () => {

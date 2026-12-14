@@ -1,10 +1,12 @@
 export type CanvasExecutorId =
   | "direct-text"
   | "direct-image"
-  | "builtin-comfy"
+  | "engine-image"
+  | "engine-video"
   | "comfy-workflow"
   | "runninghub-workflow"
   | "h3"
+  | "local-style-transfer"
   | "plugin";
 
 export type CanvasModelDeclaration = {
@@ -30,47 +32,11 @@ const modelRegistry: CanvasModelDeclaration[] = [
     matches: (model) => /^gpt-image(?:-|$)/i.test(model),
   },
   {
-    id: "z-image",
-    modes: ["image"],
-    inputRoles: ["prompt", "image"],
-    executor: "builtin-comfy",
-    matches: (model) => /^z-image$/i.test(model),
-  },
-  {
-    id: "flux2-klein",
-    modes: ["image"],
-    inputRoles: ["prompt", "image"],
-    executor: "builtin-comfy",
-    matches: (model) => /^flux2-klein$/i.test(model),
-  },
-  {
-    id: "moyou-自动色阶",
+    id: "local-style-transfer",
     modes: ["image"],
     inputRoles: ["image"],
-    executor: "comfy-workflow",
-    matches: (model) => /^moyou-自动色阶$/i.test(model),
-  },
-  {
-    id: "minimax-h3:video",
-    modes: ["video"],
-    inputRoles: [
-      "prompt",
-      "character_identity",
-      "character_turnaround",
-      "scene",
-      "blocking",
-      "storyboard",
-      "keyframe",
-      "motion_reference",
-      "audio_reference",
-      "character_voice",
-      "style",
-      "palette",
-      "prop",
-    ],
-    executor: "h3",
-    matches: (model, preset) =>
-      /^minimax-h3(?::|$)/i.test(model) || preset === "minimax-h3",
+    executor: "local-style-transfer",
+    matches: (model) => /^local-style-transfer$/i.test(model),
   },
 ];
 
@@ -78,12 +44,6 @@ export function registerCanvasModel(declaration: CanvasModelDeclaration) {
   const index = modelRegistry.findIndex((item) => item.id === declaration.id);
   if (index >= 0) modelRegistry[index] = declaration;
   else modelRegistry.push(declaration);
-}
-
-export function listCanvasModels(): CanvasModelDeclaration[] {
-  return modelRegistry.map(({ matches: _matches, ...declaration }) => ({
-    ...declaration,
-  }));
 }
 
 /** 统一模型到执行器的唯一分发规则；新增模型只需注册匹配项，不新增 MCP 工具。 */

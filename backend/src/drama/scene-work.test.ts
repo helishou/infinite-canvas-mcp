@@ -94,6 +94,19 @@ test("shared asset source identity accepts a node owned by its shared-assets can
     assert.equal(node.id, "K1");
 });
 
+test("shared asset source identity accepts a config node carrying the asset id and archived image", t => {
+    const { db } = fixture(t), shared = ensureProductionCanvas(db, "shared-assets", "drama");
+    db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "add_node", id: "shared-image-asset-character-526xuk", nodeType: "config",
+        metadata: { productionAssetId: "asset-character-526xuk", storageKey: "image:shared-chongliang" } }], { runtimeWrite: true });
+    const node = validateSharedAssetSourceIdentity(db, shared.project.id, {
+        dramaId: "drama", assetId: "asset-character-526xuk", sourceProjectId: shared.project.id, sourceNodeId: "shared-image-asset-character-526xuk",
+    });
+    assert.equal(node.id, "shared-image-asset-character-526xuk");
+    assert.throws(() => validateSharedAssetSourceIdentity(db, shared.project.id, {
+        dramaId: "drama", assetId: "asset-character-other", sourceProjectId: shared.project.id, sourceNodeId: "shared-image-asset-character-526xuk",
+    }), /来源节点类型不支持/);
+});
+
 function sharedReviewFixture(t: test.TestContext, partial = false, verdict: "approved" | "needs_human" = "approved", readyK1 = true) {
     const base = fixture(t), { db, root } = base;
     const id = ensureProductionCanvas(db, "shared-assets", "drama").project.id;
@@ -539,4 +552,32 @@ test("scene coordinator progresses independent source, scoped compilation and H3
     await new Promise(resolve => setImmediate(resolve));
     assert.equal(coordinator.inspect("ep").works.length, works.length);
     assert.equal(generated, 2, "completed work must not generate again");
+});
+
+test("scene start failures name the setting and the usable scene directory", t => {
+    const { service, coordinator } = fixture(t);
+    service.edit("ep", { operationId: "disable-parallel", expectedRevision: service.get("ep").revision, ops: [{ type: "set_settings", patch: { parallelScenes: false } }] });
+    assert.throws(() => coordinator.start("ep", { operationId: "start-disabled", expectedRevision: service.get("ep").revision, sceneIds: ["A"], generateMedia: false }), (error: any) => {
+        assert.equal(error.code, "SCENE_SETTINGS_REQUIRED");
+        assert.equal(error.details.setting, "parallelScenes");
+        assert.equal(error.details.current, false);
+        assert.equal(error.nextActions[0].tool, "production_edit");
+        assert.deepEqual(error.nextActions[0].input.ops, [{ type: "set_settings", patch: { parallelScenes: true } }]);
+        assert.equal(error.nextActions[0].input.expectedRevision, service.get("ep").revision);
+        return true;
+    });
+    service.edit("ep", { operationId: "enable-parallel", expectedRevision: service.get("ep").revision, ops: [{ type: "set_settings", patch: { parallelScenes: true } }] });
+    assert.throws(() => coordinator.start("ep", { operationId: "start-segment-id", expectedRevision: service.get("ep").revision, sceneIds: ["SEG-A"], generateMedia: false }), (error: any) => {
+        assert.equal(error.code, "SCENE_NOT_FOUND");
+        assert.equal(error.details.detectedKind, "segment");
+        assert.deepEqual(error.details.availableScenes.map((item: any) => item.sceneId), ["A", "B"]);
+        assert.equal(error.details.availableSceneCount, 2);
+        assert.match(error.message, /SEG-A/);
+        return true;
+    });
+    assert.throws(() => coordinator.start("ep", { operationId: "start-env-id", expectedRevision: service.get("ep").revision, sceneIds: ["ENV-ROOM"], generateMedia: false }), (error: any) => {
+        assert.equal(error.details.detectedKind, "environment");
+        assert.deepEqual(error.nextActions, [{ action: "correct_source", message: "改用 details.availableScenes 中的场次实例 id（如 A）重提；不要重读整份源稿。" }]);
+        return true;
+    });
 });

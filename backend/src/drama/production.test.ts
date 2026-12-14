@@ -29,6 +29,91 @@ function fixture(t: test.TestContext) {
     return { db, dir, file, service };
 }
 
+test("省略 expectedRevision：不做基线比较、事务内以当前版本提交；更新基线仍拒绝", async (t) => {
+    const { service } = fixture(t);
+    await service.edit("episode", { operationId: "rev-free-seed", ops: [{ type: "set_director_brief", brief: "A quiet scene." }] });
+    const rev1 = service.get("episode").revision;
+    await service.edit("episode", { operationId: "rev-free-second", ops: [{ type: "set_director_brief", brief: "Another quiet scene." }] });
+    assert.equal(service.get("episode").revision, rev1 + 1);
+    await assert.rejects(async () => await service.edit("episode", { operationId: "rev-too-new", expectedRevision: 99, ops: [{ type: "set_director_brief", brief: "x" }] }));
+});
+
+test("background music defaults off and the saved setting owns the compiler source flag", async (t) => {
+    const { service } = fixture(t);
+    assert.equal(service.get("episode").draft.settings.backgroundMusicEnabled, false);
+    await service.edit("episode", { operationId: "music-seed", expectedRevision: 0, ops: [{ type: "set_director_brief", brief: "A quiet scene with dialogue and footsteps." }] });
+    const before = service.get("episode");
+    assert.notEqual(before.draft.director?.source.background_music_enabled, true);
+    const originalScenes = structuredClone(before.draft.director?.source.script_scenes);
+    await service.edit("episode", { operationId: "music-on", expectedRevision: before.revision, ops: [{ type: "set_settings", patch: { backgroundMusicEnabled: true } }] });
+    const enabled = service.get("episode");
+    assert.equal(enabled.draft.settings.backgroundMusicEnabled, true);
+    assert.equal(enabled.draft.director?.source.background_music_enabled, true);
+    const incoming = structuredClone(enabled.draft.director!);
+    incoming.source.background_music_enabled = false;
+    await service.edit("episode", { operationId: "music-source", expectedRevision: enabled.revision, ops: [{ type: "set_director_production", director: incoming }] });
+    assert.equal(service.get("episode").draft.director?.source.background_music_enabled, true);
+    const current = service.get("episode");
+    const request = { operationId: "music-off", expectedRevision: current.revision, ops: [{ type: "set_settings" as const, patch: { backgroundMusicEnabled: false } }] };
+    await service.edit("episode", request);
+    const disabled = service.get("episode");
+    assert.equal(disabled.draft.settings.backgroundMusicEnabled, false);
+    assert.equal(disabled.draft.director?.source.background_music_enabled, false);
+    assert.deepEqual(disabled.draft.director?.source.script_scenes, originalScenes);
+    await service.edit("episode", request);
+    assert.equal(service.get("episode").revision, disabled.revision);
+});
+
+test("new episodes inherit only the explicitly confirmed drama background music choice", (t) => {
+    const { db, service } = fixture(t);
+    const folder = db.listCanvasFolders().find(item => item.id === "drama")!;
+    db.upsertCanvasFolder({ ...folder, outline: "Confirmed outline", expectedPlanningUpdatedAt: folder.updatedAt || folder.createdAt,
+        productionPlan: { requirements: "", imageModel: "", imageModelsByKind: {}, h3Model: "", backgroundMusicEnabled: true, confirmedOutline: "Confirmed outline", confirmedAt: new Date().toISOString() } });
+    assert.equal(service.get("episode").draft.settings.backgroundMusicEnabled, true);
+});
+
+test("a new director draft inherits the confirmed drama media rhythm", async (t) => {
+    const { db, service } = fixture(t);
+    const folder = db.listCanvasFolders().find(item => item.id === "drama")!;
+    db.upsertCanvasFolder({ ...folder, outline: "Confirmed outline", expectedPlanningUpdatedAt: folder.updatedAt || folder.createdAt,
+        productionPlan: { requirements: "", imageModel: "", imageModelsByKind: {}, h3Model: "", mediaProductionMode: "prompt_only", sourceSplit: { excluded: [3], perEpisode: 2 }, confirmedOutline: "Confirmed outline", confirmedAt: new Date().toISOString() } });
+    // 分集口径随规划一起落库，读回来仍是同一份（改编面板据此判断预留章节）。
+    const stored = db.listCanvasFolders().find(item => item.id === "drama")!.productionPlan!;
+    assert.deepEqual(stored.sourceSplit, { excluded: [3], perEpisode: 2, maxChars: 0 });
+    assert.equal(stored.mediaProductionMode, "prompt_only");
+    const saved = await service.edit("episode", { operationId: "init-rhythm", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
+    assert.equal(saved.draft.director?.workflow.mediaProductionMode, "prompt_only");
+});
+
+test("an unconfirmed drama plan leaves the director media rhythm at its default", async (t) => {
+    const { db, service } = fixture(t);
+    const folder = db.listCanvasFolders().find(item => item.id === "drama")!;
+    db.upsertCanvasFolder({ ...folder, outline: "Draft outline", expectedPlanningUpdatedAt: folder.updatedAt || folder.createdAt,
+        productionPlan: { requirements: "", imageModel: "", imageModelsByKind: {}, h3Model: "", mediaProductionMode: "automatic" } });
+    const saved = await service.edit("episode", { operationId: "init-default-rhythm", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
+    assert.equal(saved.draft.director?.workflow.mediaProductionMode, "per_item");
+});
+
+test("选题没填时不排场次与分镜，补齐后直接放行", async (t) => {
+    const { db, service } = fixture(t);
+    const folder = db.listCanvasFolders().find(item => item.id === "drama")!;
+    db.upsertCanvasFolder({ ...folder, expectedPlanningUpdatedAt: folder.updatedAt || folder.createdAt,
+        productionPlan: { requirements: "", imageModel: "", imageModelsByKind: {}, h3Model: "", topic: { themes: [], logline: "  " } } });
+    let gateMessage = "";
+    try {
+        await service.edit("episode", { operationId: "gate-scene", expectedRevision: 0, ops: [{ type: "upsert_scene", scene }] });
+    } catch (error) { gateMessage = (error as Error).message; }
+    assert.match(gateMessage, /PLANNING_TOPIC_REQUIRED/);
+    assert.match(gateMessage, /题材/);
+    assert.match(gateMessage, /一句话故事/);
+    // 补齐选题后同一条操作直接通过，不需要另开流程。
+    const filled = db.listCanvasFolders().find(item => item.id === "drama")!;
+    db.upsertCanvasFolder({ ...filled, expectedPlanningUpdatedAt: filled.updatedAt || filled.createdAt,
+        productionPlan: { ...filled.productionPlan!, topic: { themes: ["古装"], logline: "持铁鞭的后生上山除蟒，娶了蟒妻。" } } });
+    const saved = await service.edit("episode", { operationId: "gate-scene", expectedRevision: 0, ops: [{ type: "upsert_scene", scene }] });
+    assert.equal(saved.draft.scenes.length, 1);
+});
+
 test("current v2 draft remains usable with an older published snapshot, while restoring that snapshot is rejected without mutation", async (t) => {
     const { db, service } = fixture(t);
     await service.edit("episode", { operationId: "seed", expectedRevision: 0, ops: [{ type: "upsert_scene", scene }] });
@@ -85,6 +170,21 @@ test("initializes the first v2 Director draft from the saved demand and projects
     assert.equal(director.sourceHash, directorHash(source));
     assert.equal((await service.edit("episode", { operationId: "init-from-demand", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] })).replayed, true);
     await assert.rejects(async () => await service.edit("episode", { operationId: "init-again", expectedRevision: 1, ops: [{ type: "initialize_director_from_demand" }] }), /DIRECTOR_ALREADY_INITIALIZED/);
+});
+
+test("initialize_director_from_demand never registers an episode/chapter title as a scene when the demand has no 场景 marker", async (t) => {
+    // 集名回退组：需求无「场景：」标记，标题是纯编号「第 4 集」。复用 fixture 内置 episode（重绑回它自己的 canvas）。
+    const { db, service } = fixture(t);
+    db.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "第 4 集", synopsis: "少年剑客雨夜遇少女，反派追至。", fullPlot: "fallback", canvasId: "canvas" });
+    const saved = await service.edit("episode", { operationId: "init-no-scene-marker", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
+    const source = saved.draft.director!.source as Record<string, any>;
+    assert.deepEqual(source.scene_registry, [], "纯集名标题不得被写进 scene_registry 当场景");
+    // 对照组：地点式标题仍按回退写入场景登记。用第二个独立 fixture（各自内置 episode/canvas）。
+    const { db: db2, service: service2 } = fixture(t);
+    db2.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "澜河河底", synopsis: "没有场景标记的正文。", fullPlot: "fallback", canvasId: "canvas" });
+    const saved2 = await service2.edit("episode", { operationId: "init-location-title", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
+    const source2 = saved2.draft.director!.source as Record<string, any>;
+    assert.equal(source2.scene_registry[0].id, "澜河河底", "地点式标题回退仍应登记为场景");
 });
 
 test("initializes explicit shot-marked demand as editable script blocks without inventing production Shots", async (t) => {
@@ -279,90 +379,91 @@ test("saving a shot's dialogue edits its shared text slice and keeps the other s
     assert.equal(temporaryLine.speakerSubjectId, undefined, "a temporary speaker does not create or reference a registered Subject");
 });
 
-test("one production edit can register precise refreshes for multiple changed Clips", async (t) => {
+const governEngine = { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" };
+
+function governSource() {
+    return {
+        version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
+        character_registry: [], asset_plan: [], utterances: [],
+        scene_registry: [{ id: "ENV_A", name: "屋前" }, { id: "ENV_B", name: "蟒腹内" }],
+        subject_registry: [{ id: "SUB_ENV_A", kind: "scene", entityRef: { ownerKind: "episode", ownerId: "episode", kind: "scene", id: "ENV_A" }, pictureBindings: [] }],
+        script_scenes: [
+            { id: "scene-1", scene_id: "ENV_A", scene_name: "场1", blocks: [{ id: "s1-b1", kind: "action", text: "甲" }] },
+            { id: "scene-2", scene_id: "ENV_A", scene_name: "场2", blocks: [{ id: "s2-b1", kind: "action", text: "乙" }, { id: "s2-b2", kind: "dialogue", text: "丙" }] },
+            { id: "scene-3", scene_id: "ENV_B", scene_name: "场3", blocks: [{ id: "s3-b1", kind: "action", text: "丁" }] },
+            { id: "scene-4", scene_name: "场4", blocks: [{ id: "s4-b1", kind: "action", text: "戊" }] },
+        ],
+        shots: [{ id: "SH_A", scene_id: "ENV_A", source_scene_id: "scene-2", timeline_id: "main", story_order: 0, duration_frames: 96,
+            visual: "她抬头。", camera: { description: "static" }, subject_usages: [], keyframes: [], utterance_refs: [] }],
+        segments: [{ id: "CLIP_1", shot_ids: ["SH_A"], mode: "T2VA" }],
+        ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] },
+    };
+}
+
+async function governDirector(service: EpisodeProductionService) {
+    const source = governSource();
+    const director = { schemaVersion: 1, engine: governEngine, source, sourceHash: directorHash(source), modules: {}, artifacts: [],
+        assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
+    await service.edit("episode", { operationId: "govern-director", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    return () => structuredClone(service.get("episode").draft.director!.source as Record<string, any>);
+}
+
+test("merging director scenes keeps every block in order and rewrites shot scene refs", async (t) => {
+    const { service } = fixture(t);
+    const source = await governDirector(service);
+    const revision = service.get("episode").revision;
+    await service.edit("episode", { operationId: "merge-same-env", expectedRevision: revision, ops: [
+        { type: "merge_director_scenes", sceneIds: ["scene-1", "scene-2"], targetSceneId: "scene-2", title: "场1 合并" },
+    ] });
+    const merged = source();
+    assert.deepEqual(merged.script_scenes.map((row: any) => row.id), ["scene-2", "scene-3", "scene-4"], "merged row keeps the target position and the others survive");
+    assert.deepEqual(merged.script_scenes[0].blocks.map((block: any) => block.id), ["s1-b1", "s2-b1", "s2-b2"], "blocks follow the requested order without loss");
+    assert.equal(merged.script_scenes[0].scene_name, "场1 合并");
+    assert.equal(merged.script_scenes[0].scene_id, "ENV_A", "merged scene keeps its environment");
+    assert.equal(merged.shots[0].source_scene_id, "scene-2", "shot pointing at the target keeps its ref");
+});
+
+test("merging scenes that point at different environments is rejected", async (t) => {
+    const { service } = fixture(t);
+    await governDirector(service);
+    const revision = service.get("episode").revision;
+    await assert.rejects(async () => await service.edit("episode", { operationId: "merge-cross-env", expectedRevision: revision, ops: [
+        { type: "merge_director_scenes", sceneIds: ["scene-1", "scene-3"], targetSceneId: "scene-1" },
+    ] }), /只能合并同一环境的场次/);
+    assert.equal(service.get("episode").revision, revision, "a rejected merge leaves the revision untouched");
+});
+
+test("scene reorder requires the full list and reorders the script rows", async (t) => {
+    const { service } = fixture(t);
+    const source = await governDirector(service);
+    const revision = service.get("episode").revision;
+    await assert.rejects(async () => await service.edit("episode", { operationId: "reorder-partial", expectedRevision: revision, ops: [
+        { type: "reorder_director_scenes", ids: ["scene-1", "scene-2"] },
+    ] }), /必须一次包含全部场次/);
+    await service.edit("episode", { operationId: "reorder-full", expectedRevision: revision, ops: [
+        { type: "reorder_director_scenes", ids: ["scene-2", "scene-1", "scene-4", "scene-3"] },
+    ] });
+    assert.deepEqual(source().script_scenes.map((row: any) => row.id), ["scene-2", "scene-1", "scene-4", "scene-3"]);
+});
+
+test("?????????????????????????", async (t) => {
     const { service } = fixture(t);
     const camera = { framing: "MS", movement: "static", attention_subject_ids: ["SUB_P"] };
     const usages = [{ subjectId: "SUB_P", presentation: "visible", referencePurpose: ["identity"] }];
-    const source: any = { version: 2, prompt_assembly: { version: 2 }, brief: "双 Clip 刷新范围测试", fps_num: 24, fps_den: 1,
+    const source: any = { version: 2, prompt_assembly: { version: 2 }, brief: "???????", fps_num: 24, fps_den: 1,
         subject_registry: [{ id: "SUB_P", kind: "character", entityRef: { ownerKind: "episode", ownerId: "episode", kind: "character", id: "P" }, pictureBindings: [] }],
-        character_registry: [{ id: "P", name: "角色" }], scene_registry: [{ id: "SC1", name: "场景" }], script_scenes: [{ id: "SCENE1", scene_id: "SC1", text: "测试。" }],
-        shots: ["SH1", "SH2", "SH3", "SH4"].map((id, index) => ({ id, scene_id: "SC1", timeline_id: "main", story_order: index, duration_frames: 96, visual: "初始画面。", camera, subject_usages: usages, keyframes: [], utterance_refs: [] })),
-        segments: [{ id: "CLIP_A", shot_ids: ["SH1"], mode: "T2VA" }, { id: "CLIP_B", shot_ids: ["SH2"], mode: "T2VA" },
-            { id: "CLIP_C", shot_ids: ["SH3"], mode: "T2VA" }, { id: "CLIP_D", shot_ids: ["SH4"], mode: "T2VA" }], utterances: [], asset_plan: [], asset_cards: [],
+        character_registry: [{ id: "P", name: "??" }], scene_registry: [{ id: "SC1", name: "??" }], script_scenes: [{ id: "SCENE1", scene_id: "SC1", text: "???" }],
+        shots: ["SH1", "SH2"].map((id, index) => ({ id, scene_id: "SC1", timeline_id: "main", story_order: index, duration_frames: 96, visual: "?????", camera, subject_usages: usages, keyframes: [], utterance_refs: [] })),
+        segments: [{ id: "CLIP_A", shot_ids: ["SH1"], mode: "T2VA" }, { id: "CLIP_B", shot_ids: ["SH2"], mode: "T2VA" }], utterances: [], asset_plan: [], asset_cards: [],
         ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] } };
     const director = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" }, source,
-        sourceHash: directorHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: Object.fromEntries(["SH1", "SH2", "SH3", "SH4"].map(id => [id, { keyframePolicy: "none", assetIds: [] }])), boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
-    const seeded = await service.edit("episode", { operationId: "seed-multi-clip-refresh", expectedRevision: service.get("episode").revision, ops: [{ type: "set_director_production", director }] });
-    const edited = await service.edit("episode", { operationId: "edit-two-clips", expectedRevision: seeded.revision, ops: [
-        { type: "patch_director_source", entity: "shot", id: "SH1", patch: { visual: "第一镜更新。", camera: { movement: "push-in" } } },
-        { type: "patch_director_source", entity: "shot", id: "SH2", patch: { visual: "第二镜更新。" } },
-        { type: "patch_director_source", entity: "shot", id: "SH3", patch: { visual: "第三镜更新。" } },
-        { type: "patch_director_source", entity: "shot", id: "SH4", patch: { visual: "第四镜更新。" } },
-        { type: "request_director_clip_refresh", segmentId: "CLIP_A" },
-        { type: "request_director_clip_refresh", segmentId: "CLIP_B" },
-        { type: "request_director_clip_refresh", segmentId: "CLIP_C" },
-        { type: "request_director_clip_refresh", segmentId: "CLIP_D" },
+        sourceHash: directorHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: Object.fromEntries(["SH1", "SH2"].map(id => [id, { keyframePolicy: "none", assetIds: [] }])), boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
+    const seeded = await service.edit("episode", { operationId: "seed-no-auto-refresh", expectedRevision: service.get("episode").revision, ops: [{ type: "set_director_production", director }] });
+    const edited = await service.edit("episode", { operationId: "edit-shots-only", expectedRevision: seeded.revision, ops: [
+        { type: "patch_director_source", entity: "shot", id: "SH1", patch: { visual: "??????" } },
+        { type: "patch_director_source", entity: "shot", id: "SH2", patch: { visual: "??????" } },
     ] });
-    assert.deepEqual((edited as any).clipRefreshes.map((item: any) => item.selectedTargets), [["CLIP_A"], ["CLIP_B"], ["CLIP_C"], ["CLIP_D"]]);
-    assert.deepEqual((edited as any).clipRefreshes.map((item: any) => item.sourceSaved), [true, true, true, true]);
-    assert.deepEqual((edited as any).referenceSync.map((item: any) => item.targetId), ["CLIP_A", "CLIP_B", "CLIP_C", "CLIP_D"], "source projection and compile refresh share the explicit four-target scope");
-    assert.deepEqual((edited.draft.director!.source.shots as any[])[0].camera, { framing: "MS", movement: "push-in", attention_subject_ids: ["SUB_P"] });
-    const current = service.get("episode");
-    const scopedApply = await service.edit("episode", { operationId: "apply-scoped-compiled-fields", expectedRevision: current.revision,
-        ops: [{ type: "set_director_production", director: structuredClone(current.draft.director!) }] }, undefined, false, undefined, undefined, new Set(["CLIP_A"]));
-    assert.deepEqual((scopedApply as any).referenceSync.map((item: any) => item.targetId), ["CLIP_A"], "applying one scoped compilation does not reproject unrelated Clips");
-});
-
-test("shot-scoped refresh resolves the post-edit Clip mapping and does not trust stale Segment IDs", async (t) => {
-    const { service } = fixture(t);
-    const camera = { framing: "MS", movement: "static", attention_subject_ids: ["SUB_P"] };
-    const usages = [{ subjectId: "SUB_P", presentation: "visible", referencePurpose: ["identity"] }];
-    const source: any = { version: 2, prompt_assembly: { version: 2 }, brief: "Shot 身份刷新测试", fps_num: 24, fps_den: 1,
-        subject_registry: [{ id: "SUB_P", kind: "character", entityRef: { ownerKind: "episode", ownerId: "episode", kind: "character", id: "P" }, pictureBindings: [] }],
-        character_registry: [{ id: "P", name: "角色" }], scene_registry: [{ id: "SC1", name: "场景" }], script_scenes: [{ id: "SCENE1", scene_id: "SC1", text: "测试。" }],
-        shots: ["SH1", "SH2", "SH3"].map((id, index) => ({ id, scene_id: "SC1", timeline_id: "main", story_order: index, duration_frames: 96, visual: "初始画面。", camera, subject_usages: usages, keyframes: [], utterance_refs: [] })),
-        segments: [{ id: "OLD_A", shot_ids: ["SH1"], mode: "T2VA" }, { id: "OLD_B", shot_ids: ["SH2"], mode: "T2VA" }, { id: "CLIP_C", shot_ids: ["SH3"], mode: "T2VA" }],
-        utterances: [], asset_plan: [], asset_cards: [], ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] } };
-    const director = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" }, source,
-        sourceHash: directorHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: Object.fromEntries(["SH1", "SH2", "SH3"].map(id => [id, { keyframePolicy: "none", assetIds: [] }])), boundaries: [], executionAuthorized: false, unresolved: [], workflow: {} };
-    const seeded = await service.edit("episode", { operationId: "seed-shot-refresh", expectedRevision: service.get("episode").revision, ops: [{ type: "set_director_production", director }] });
-
-    const edited = await service.edit("episode", { operationId: "regroup-and-refresh-by-shot", expectedRevision: seeded.revision, ops: [
-        { type: "repartition_director_clips", shotIds: ["SH1", "SH2"], segments: [{ id: "NEW_AB", shot_ids: ["SH1", "SH2"], mode: "T2VA" }] },
-        { type: "patch_director_source", entity: "shot", id: "SH1", patch: { visual: "重分组后更新的画面。" } },
-        { type: "request_director_shot_refresh", shotIds: ["SH1", "SH2"] },
-    ] });
-
-    assert.deepEqual(edited.draft.director!.source.segments.map((segment: any) => segment.id), ["NEW_AB", "CLIP_C"]);
-    assert.deepEqual((edited as any).clipRefreshes.map((job: any) => job.segmentId), ["NEW_AB"], "the Backend resolves the current target mapping and refreshes a regrouped Clip exactly once");
-    const current = service.get("episode");
-    await assert.rejects(() => service.edit("episode", { operationId: "unknown-shot-refresh", expectedRevision: current.revision, ops: [
-        { type: "patch_director_source", entity: "shot", id: "SH1", patch: { visual: "不得部分写入。" } },
-        { type: "request_director_shot_refresh", shotIds: ["NO_SUCH_SHOT"] },
-    ] }), error => {
-        assert.ok(error instanceof ProductionValidationError);
-        assert.ok(error.diagnostics.some(item => item.code === "SHOT_REFRESH_TARGET_UNKNOWN"));
-        return true;
-    });
-    assert.equal(service.get("episode").revision, current.revision, "an invalid stable Shot target rolls back the whole edit");
-    assert.equal((service.get("episode").draft.director!.source.shots as any[]).find(shot => shot.id === "SH1")!.visual, "重分组后更新的画面。");
-});
-
-test("Backend recovery resumes prepared translations by their persisted operation identity", (t) => {
-    const { db, service } = fixture(t);
-    const request = { kind: "episode", id: "episode", expectedRevision: 3, targetIds: ["SEG1", "SEG2"] };
-    db.prepareMcpCommand({ operationId: "recover-translation", tool: "production_translate_compiled_prompts", targetId: "episode", projectId: "canvas",
-        request, payload: { stage: "translate", resumeRequest: request }, receipt: { translationStatus: "applying" } });
-    db.prepareMcpCommand({ operationId: "legacy-translation", tool: "production_translate_compiled_prompts", targetId: "episode", projectId: "canvas",
-        request: { ...request, expectedRevision: 2 }, payload: { stage: "translate" }, receipt: { translationStatus: "translating" } });
-    let scheduled: any;
-    (service as any).scheduleCompiledPromptTranslation = (...args: unknown[]) => { scheduled = args; };
-
-    assert.equal(service.recoverCompiledPromptTranslations(), 1);
-    assert.equal(scheduled[0], "episode");
-    assert.equal(scheduled[1], "canvas");
-    assert.deepEqual(scheduled[2], { expectedRevision: 3, operationId: "recover-translation", targetIds: ["SEG1", "SEG2"] });
-    assert.deepEqual(scheduled[3].request, request);
-    assert.equal(db.getMcpCommandReceipt("legacy-translation")?.receipt?.translationStatus, "retry_required");
-    assert.equal(db.getMcpCommandReceipt("legacy-translation")?.status, "prepared", "recoverable request remains on the original receipt");
+    assert.equal(((edited as any).clipRefreshes ?? []).length, 0, "??????????????");
+    assert.equal(service.clipRefreshStore("episode").byEditAll("edit-shots-only").length, 0, "??????????????????");
+    assert.equal((edited.draft.director!.source.shots as any[])[0].visual, "??????", "???????????");
 });

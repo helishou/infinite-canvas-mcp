@@ -5,6 +5,16 @@ export const canvasTextKey = (target: CanvasTextTarget) => JSON.stringify([targe
 export const encodeTextUpdate = (bytes: Uint8Array) => btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
 export const decodeTextUpdate = (value: string) => Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
 export type TextState = { state: string; documentId: string };
+/** /ops 回执里只取本目标的权威 Yjs 增量；旧后端不带回执时返回空数组，调用方再回读。 */
+export function textReceiptsForTarget(operations: Array<Record<string, any>> | undefined, target: CanvasTextTarget): TextState[] {
+    const receipts = (operations || []).flatMap((operation) => [
+        ...(operation?.textUpdate ? [operation.textUpdate] : []),
+        ...((operation?.textUpdates || []) as Array<Record<string, any>>),
+    ]);
+    return receipts
+        .filter((update) => update?.documentId && typeof update?.update === "string" && update.target && canvasTextKey(update.target as CanvasTextTarget) === canvasTextKey(target))
+        .map((update) => ({ state: update.update as string, documentId: update.documentId as string }));
+}
 export type TextDraft = TextState & { operationId: string; update: string; order: number };
 type SessionStatus = { ready: boolean; pending: number; error: string; blocked: boolean; text: string };
 type Transport = {

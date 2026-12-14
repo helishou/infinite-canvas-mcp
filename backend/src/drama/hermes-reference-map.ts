@@ -1,0 +1,163 @@
+/**
+ * 把 Hermes/Acheng 技能输出的结构化引用（名字）映射成正式制作稿的资产 ID。
+ *
+ * drama-05-board 技能给的是 characterNames / propNames / sceneName（显示名），
+ * 而 chapter-storyboard 的 beats 需要 characterIds / propIds / sceneId（已登记 ID），
+ * 参考图绑定、subject_usages、Picture N 全靠这些 ID。名字必须按白名单转 ID，
+ * 不能把名字当 ID 传（下游按 entityRef/registry id 精确匹配，名字永远撞不上）。
+ */
+import type { ChapterBeat } from "@basketikun/canvas-agent/drama/chapter-storyboard";
+
+const rows = (value: unknown): Array<Record<string, unknown>> =>
+    Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) as Array<Record<string, unknown>> : [];
+const text = (value: unknown): string => String(value ?? "").trim();
+
+/** drama-05-board 的英文运镜枚举 → 制作台中文运镜词表（studio-detail-panel.tsx CAMERAS）。
+ *  两边词表不一致：技能第 61 行要求「运镜词表原样字符串」，而面板是中文词表，
+ *  不映射就会出现英文 Static Shot 塞进运镜字段、和下拉选项对不上。 */
+const CAMERA_ZH: Record<string, string> = {
+    "static shot": "固定",
+    "push in": "推", "zoom in": "推", "truck right": "推",
+    "pull out": "拉", "zoom out": "拉", "truck left": "拉",
+    "pan left": "摇", "pan right": "摇", "tilt up": "摇", "tilt down": "摇",
+    "tracking shot": "跟", "arc shot": "环绕",
+    "pedestal up": "升降", "pedestal down": "升降",
+    "shake slightly": "手持", "shake strongly": "手持", "pov": "手持",
+};
+/** 运镜词归一到制作台中文词表；已是中文或未知词原样保留（不臆造）。 */
+export function normalizeHermesCamera(value: unknown): string {
+    const raw = text(value);
+    if (!raw) return "";
+    return CAMERA_ZH[raw.toLowerCase()] || raw;
+}
+
+export type ReferenceIndex = {
+    characters: Map<string, string>;
+    props: Map<string, string>;
+    scenes: Map<string, string>;
+};
+
+/** 从正式稿 source 建名字→ID 索引，别名也算；只认已登记资产。 */
+export function buildReferenceIndex(source: Record<string, unknown>): ReferenceIndex {
+    const characters = new Map<string, string>();
+    const props = new Map<string, string>();
+    const scenes = new Map<string, string>();
+    const put = (map: Map<string, string>, name: unknown, id: unknown) => {
+        const n = text(name), key = text(id);
+        if (n && key && !map.has(n)) map.set(n, key);
+    };
+    for (const row of rows(source.character_registry)) {
+        const id = text(row.id);
+        put(characters, row.name ?? row.characterName, id);
+        for (const alias of Array.isArray(row.aliases) ? row.aliases : Array.isArray(row.alias) ? row.alias : []) {
+            put(characters, typeof alias === "object" ? (alias as Record<string, unknown>).name : alias, id);
+        }
+    }
+    for (const card of rows(source.asset_cards)) {
+        const kind = text(card.asset_kind ?? card.kind).toLowerCase();
+        const id = text(card.id ?? card.asset_id);
+        if (kind === "character") put(characters, card.asset_name ?? card.name ?? card.character_name, id);
+        else if (kind === "scene") put(scenes, card.asset_name ?? card.name, id);
+        else if (kind === "prop" || kind === "asset") put(props, card.asset_name ?? card.name, id);
+    }
+    for (const plan of rows(source.asset_plan)) {
+        const kind = text(plan.kind ?? plan.asset_kind).toLowerCase();
+        const id = text(plan.asset_id ?? plan.id ?? plan.entity_id);
+        if (kind === "character") put(characters, plan.asset_name ?? plan.name, id);
+        else if (kind === "prop" || kind === "asset") put(props, plan.asset_name ?? plan.name, id);
+        else if (kind === "scene") put(scenes, plan.asset_name ?? plan.name, id);
+    }
+    for (const scene of rows(source.scene_registry)) put(scenes, scene.name ?? scene.scene_name, scene.id);
+    // script_scenes 只兜底：它的 id 是剧本场次 ID，不是绑定参考图用的场景资产 ID。
+    for (const epScene of rows(source.script_scenes)) {
+        const id = text(epScene.id);
+        put(scenes, epScene.scene_name ?? epScene.title ?? epScene.name, id);
+        put(scenes, epScene.scene_id, id);
+    }
+    return { characters, props, scenes };
+}
+
+const names = (value: unknown): string[] =>
+    (Array.isArray(value) ? value : []).map(item => text(typeof item === "object" ? (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label : item)).filter(Boolean);
+
+/** 名字数组按白名单转 ID（保序去重，非法名字丢弃）；已是 ID 的原样保留（仍须在白名单值里）。 */
+function toIds(values: unknown, index: Map<string, string>): string[] {
+    const out: string[] = [];
+    const knownIds = new Set(index.values());
+    for (const name of names(values)) {
+        const id = index.get(name) || (knownIds.has(name) ? name : "");
+        if (id && !out.includes(id)) out.push(id);
+    }
+    return out;
+}
+
+/**
+ * Hermes 镜头 → chapter-storyboard beat，补齐结构化引用。
+ * nameFields 取技能常用字段名（characterNames/propNames/sceneName），也可用 *_ids 直传。
+ */
+/**
+ * Hermes 原始名字留痕：即便当下 asset_plan 尚未登记、名字映射不到 ID，也把名字写进 shot。
+ * 分镜 stage 早于 assets stage，写回那一刻索引可能为空；留痕让后续 prompts 阶段在资产齐全后
+ * 用 parseHermesRefNames + buildReferenceIndex 兜底映射，避免引用被静默丢弃。
+ */
+export function hermesRefNameTraces(shot: Record<string, unknown>): Record<string, unknown> {
+    const traces: Record<string, unknown> = {};
+    const characters = names(shot.characterNames ?? shot.character_ids ?? shot.characters);
+    const props = names(shot.propNames ?? shot.prop_ids ?? shot.props);
+    const scene = text(shot.sceneName ?? shot.scene_name);
+    if (characters.length) traces.hermesCharacterNames = characters;
+    if (props.length) traces.hermesPropNames = props;
+    if (scene) traces.hermesSceneName = scene;
+    return traces;
+}
+
+/** 从 shot 的名字留痕按当前索引解析 ID（资产晚登记时的兜底）。 */
+export function resolveHermesRefNames(shot: Record<string, unknown>, index: ReferenceIndex): { characterIds: string[]; propIds: string[]; sceneId: string } {
+    return {
+        characterIds: toIds(shot.hermesCharacterNames ?? [], index.characters),
+        propIds: toIds(shot.hermesPropNames ?? [], index.props),
+        sceneId: toIds([text(shot.hermesSceneName)], index.scenes)[0] || "",
+    };
+}
+
+export function hermesShotToBeat(shot: Record<string, unknown>, index: ReferenceIndex, fallbackSeconds = 4): ChapterBeat {
+    const characterIds = toIds(
+        shot.characterIds ?? shot.character_ids ?? shot.characterNames ?? shot.characters,
+        index.characters,
+    );
+    const propIds = toIds(
+        shot.propIds ?? shot.prop_ids ?? shot.propNames ?? shot.props,
+        index.props,
+    );
+    const sceneRef = text(shot.sceneId ?? shot.scene_id ?? shot.sceneName ?? shot.scene_name);
+    const sceneId = index.scenes.get(sceneRef) || (index.scenes.has(sceneRef) ? sceneRef : "");
+    // Hermes(Acheng) 对白格式是「角色名：“对白正文”」，说话人嵌在文本里并另给 voiceNames；
+    // chapter-storyboard 要求 speaker && text 才落 shot.dialogues，不拆开就整条对白被丢弃。
+    const rawDialogue = text(shot.dialogue);
+    const voiceNames = names(shot.voiceNames);
+    // 「角色名：'对白'」→ 拆出说话人；引号可能是中文弯引号、英文直引号或直角引号。
+    const quoted = rawDialogue.match(/^([^：:]{1,20})[：:]\s*(.+)$/);
+    // \u201C\u201D 是中英弯引号 “ ”，\uFF02 是全角引号 ＂
+    const stripQuotes = (value: string) => value.trim().replace(/^[「『\u201C\u201D\uFF02'"]+|[」』\u201C\u201D\uFF02'"]+$/g, "").trim();
+    const speaker = text(shot.speaker) || (quoted ? quoted[1].trim() : voiceNames[0]) || "";
+    const dialogue = quoted ? stripQuotes(quoted[2]) : rawDialogue;
+    const beat: ChapterBeat = {
+        title: text(shot.title) || "镜头",
+        visual: text(shot.visual || shot.framePrompt),
+        seconds: Number(shot.durationSec) > 0 ? Number(shot.durationSec) : fallbackSeconds,
+        // 运镜词透传并归一到制作台中文词表：否则 buildShotCamera 用画面描述首句兜底，
+        // 且英文 Static Shot 会塞进运镜字段、和面板下拉选项对不上。
+        ...(normalizeHermesCamera(shot.camera) ? { camera: normalizeHermesCamera(shot.camera) } : {}),
+        ...(dialogue ? { dialogue } : {}),
+        ...(speaker ? { speaker } : {}),
+        ...(characterIds.length ? { characterIds } : {}),
+        ...(propIds.length ? { propIds } : {}),
+        ...(sceneId ? { sceneId } : {}),
+        ...(text(shot.size) ? { shotSize: text(shot.size) } : {}),
+        ...(text(shot.action) ? { action: text(shot.action) } : {}),
+        ...(text(shot.framePrompt) ? { imagePrompt: text(shot.framePrompt) } : {}),
+        ...(text(shot.videoPrompt) ? { videoPrompt: text(shot.videoPrompt) } : {}),
+        ...(text(shot.sourceQuote) ? { sourceQuote: text(shot.sourceQuote) } : {}),
+    };
+    return beat;
+}

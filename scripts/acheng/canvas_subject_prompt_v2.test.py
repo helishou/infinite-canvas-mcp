@@ -9,7 +9,7 @@ import unittest
 from copy import deepcopy
 from pathlib import Path
 
-from canvas_subject_prompt_v2 import adapt_production, binding_ids, build_source_map, compile_prompt_v2, entity_text, project_continuity_source, write_prompt_text, _state_start_descriptions, _render_state_end, _plain_text, _infer_segment_mode, _subject_retention_attributes, _h3_picture_submission_order, neutralize_spoken_repetition, repeated_spoken_dialogue
+from canvas_subject_prompt_v2 import adapt_production, binding_ids, build_source_map, compile_prompt_v2, entity_text, project_continuity_source, write_prompt_text, _state_start_descriptions, _render_state_end, _plain_text, _infer_segment_mode, _subject_retention_attributes, _h3_picture_submission_order, neutralize_spoken_repetition, repeated_spoken_dialogue, _camera_movement_prompt_value, _camera_prompt_lines, _shot_camera_facts, _shot_prompt_v2
 
 source_contract_spec = importlib.util.spec_from_file_location("canvas_source_contract", Path(__file__).with_name("source-contract.py"))
 source_contract = importlib.util.module_from_spec(source_contract_spec)
@@ -17,6 +17,27 @@ source_contract_spec.loader.exec_module(source_contract)
 
 
 class SubjectPromptV2ProjectionTest(unittest.TestCase):
+    def test_background_music_is_opt_in_and_cannot_leak_from_old_segment_text(self):
+        from canvas_subject_prompt_v2 import effective_non_diegetic_music
+        score = "Low taiko pulses and guqin tremolo."
+        segment = {"id": "C1", "mode": "T2VA", "shot_ids": ["S1"], "start_frame": 0, "end_frame": 24, "generation_clip_duration": 1, "references": [],
+                   "overall_soundscape": "Wind and footsteps.", "non_diegetic_music": score}
+        source = {"fps_num": 24, "fps_den": 1, "shots": [{"id": "S1", "start_frame": 0, "end_frame": 24,
+                  "duration_frames": 24, "visual": "A woman walks forward.", "camera": {"framing": "MS"},
+                  "subject_usages": [], "dialogues": []}], "subject_registry": []}
+        original = deepcopy(segment)
+        for enabled in [None, False, "true", 1]:
+            with self.subTest(enabled=enabled):
+                production = {**source, **({"background_music_enabled": enabled} if enabled is not None else {})}
+                self.assertEqual(effective_non_diegetic_music(production, segment), "N/A")
+                prompt = compile_prompt_v2(production, segment, draft=True)
+                self.assertIn("non_diegetic_music:\nN/A", prompt)
+                self.assertNotIn(score, prompt)
+                self.assertIn("Wind and footsteps.", prompt)
+        enabled = {**source, "background_music_enabled": True}
+        self.assertIn("non_diegetic_music:\n" + score, compile_prompt_v2(enabled, segment, draft=True))
+        self.assertEqual(segment, original)
+
     def test_retention_excludes_voice_only_shots_without_renumbering_visual_scope(self):
         from canvas_subject_prompt_v2 import _subject_retention_scope
         shots = [{"id": sid, "subject_usages": [{"subjectId": "P", "presentation": presentation}]}
@@ -60,7 +81,82 @@ class SubjectPromptV2ProjectionTest(unittest.TestCase):
         self.assertEqual(binding_ids(character, {"subjectId": "SUB_CHAR", "presentation": "state_context", "referencePurpose": ["identity"]}), [])
         self.assertEqual(binding_ids(character, {"subjectId": "SUB_CHAR", "presentation": "visible", "referencePurpose": ["identity"]}), ["CHAR_IMG"])
 
+    def test_legacy_scene_binding_serves_environment_without_changing_source(self):
+        subject = {"id": "YARD", "entityRef": {"kind": "scene"}, "pictureBindings": [
+            {"id": "PB", "provides": ["scene"], "defaultFor": [], "applicableState": {}}]}
+        usage = {"presentation": "visible", "referencePurpose": ["environment"], "pictureBindingIds": [], "pictureBindingMode": "default"}
+        original = deepcopy(subject)
+        self.assertEqual(binding_ids(subject, usage), ["PB"])
+        self.assertEqual(binding_ids(subject, {**usage, "presentation": "state_context"}), ["PB"])
+        self.assertEqual(binding_ids(subject, {**usage, "pictureBindingMode": "explicit"}), [])
+        self.assertEqual(subject, original)
+        subject["pictureBindings"][0]["applicableState"] = {"weather": "dry"}
+        self.assertEqual(binding_ids(subject, usage, allow_missing=True), [])
+        subject["pictureBindings"][0]["applicableState"] = {}
+        subject["pictureBindings"].append({"id": "NEW", "provides": ["environment"], "defaultFor": []})
+        self.assertEqual(binding_ids(subject, usage), ["NEW"])
+
+    def test_legacy_prop_binding_serves_prop_purpose_and_prefers_new_prop_binding(self):
+        subject = {"id": "MAID", "kind": "other", "entityRef": {"kind": "asset", "id": "MAID_ASSET"}, "pictureBindings": [
+            {"id": "MAID_IMAGE", "provides": ["identity", "outfit"], "defaultFor": ["identity"], "applicableState": {}}]}
+        usage = {"subjectId": "MAID", "presentation": "visible", "pictureBindingIds": [],
+                 "pictureBindingMode": "default", "referencePurpose": ["prop"], "stateRequirements": []}
+        original = deepcopy(subject)
+        self.assertEqual(binding_ids(subject, usage), ["MAID_IMAGE"])
+        self.assertEqual(binding_ids(subject, {**usage, "pictureBindingMode": "explicit"}), [])
+        self.assertEqual(subject, original)
+        subject["pictureBindings"].append({"id": "MAID_PROP_IMAGE", "provides": ["prop"], "defaultFor": ["prop"], "applicableState": {}})
+        self.assertEqual(binding_ids(subject, usage), ["MAID_PROP_IMAGE"])
+
+    def test_legacy_prop_default_image_compiles_into_ref2va_without_source_mutation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            image = Path(directory) / "maid.png"
+            image_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII=")
+            image.write_bytes(image_bytes)
+            digest = hashlib.sha256(image_bytes).hexdigest()
+            source = {
+                "prompt_assembly": {"version": 2}, "fps_num": 24, "fps_den": 1,
+                "asset_plan": [{"id": "MAID_ASSET", "kind": "prop", "name": "Maid ensemble", "description": "Ceremonial maid clothing."}],
+                "asset_cards": [],
+                "subject_registry": [{
+                    "id": "MAID", "kind": "other", "entityRef": {"kind": "asset", "id": "MAID_ASSET", "ownerKind": "episode", "ownerId": "EP"},
+                    "pictureBindings": [{"id": "MAID_IMAGE", "assetId": "MAID_ASSET", "provides": ["identity", "outfit"],
+                                         "retain": ["ceremonial maid clothing"], "exclude": ["original composition"],
+                                         "defaultFor": ["identity"], "applicableState": {}}],
+                }],
+                "shots": [{
+                    "id": "SHOT_1", "timeline_id": "main", "story_order": 0, "duration_frames": 96,
+                    "visual": "The maid ensemble stands behind the table.",
+                    "subject_usages": [{"subjectId": "MAID", "presentation": "visible", "pictureBindingIds": [],
+                                        "pictureBindingMode": "default", "referencePurpose": ["prop"],
+                                        "continuityFactIds": [], "stateRequirements": []}],
+                    "keyframes": [], "utterance_refs": [],
+                }],
+                "segments": [{"id": "CLIP_1", "shot_ids": ["SHOT_1"], "mode": "Ref2VA", "mode_lock": "Ref2VA"}],
+                "ledger": {"contract_version": 2, "facts": [], "timelines": [{"id": "main", "start_frame": 0}],
+                           "initial": [], "events": [], "requirements": [], "coverage": []},
+                "_canvas_subject_picture_sources": {
+                    "MAID_IMAGE": {"assetId": "MAID_ASSET", "subjectId": "MAID", "kind": "subject", "role": "prop",
+                                   "file": str(image), "sha256": digest, "storageKey": "image:maid", "nodeId": "MAID_NODE",
+                                   "retain": ["ceremonial maid clothing"], "exclude": ["original composition"], "defaultFor": ["identity"]},
+                },
+            }
+            original = deepcopy(source)
+            self.assertEqual(_infer_segment_mode(source, source["segments"][0]), "Ref2VA")
+            projected = adapt_production(source)
+            self.assertEqual(source, original)
+            segment = projected["segments"][0]
+            self.assertEqual([reference["asset_id"] for reference in segment["references"]], ["MAID_ASSET"])
+            prompt = compile_prompt_v2(projected, segment)
+            self.assertIn("<Picture 1>", prompt)
+
+    def test_legacy_scene_default_image_compiles_into_ref2va_without_source_mutation(self):
+        self._assert_scene_default_image_compiles("scene")
+
     def test_state_context_scene_default_image_compiles_into_the_clip(self):
+        self._assert_scene_default_image_compiles("environment")
+
+    def _assert_scene_default_image_compiles(self, purpose):
         with tempfile.TemporaryDirectory() as directory:
             image = Path(directory) / "scene.png"
             image_bytes = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l1sAAAAASUVORK5CYII=")
@@ -71,8 +167,8 @@ class SubjectPromptV2ProjectionTest(unittest.TestCase):
                 "scene_registry": [{"id": "PALACE", "name": "Palace", "prompt_description": "A dim palace hall."}],
                 "subject_registry": [{
                     "id": "SUB_SCENE", "kind": "scene", "entityRef": {"kind": "scene", "id": "PALACE", "ownerKind": "episode", "ownerId": "EP"},
-                    "pictureBindings": [{"id": "SCENE_IMG", "assetId": "SCENE_ASSET", "provides": ["environment"],
-                                         "retain": ["palace layout"], "exclude": ["people"], "defaultFor": ["environment"]}],
+                    "pictureBindings": [{"id": "SCENE_IMG", "assetId": "SCENE_ASSET", "provides": [purpose],
+                                         "retain": ["palace layout"], "exclude": ["people"], "defaultFor": []}],
                 }],
                 "asset_plan": [], "asset_cards": [],
                 "shots": [{
@@ -81,7 +177,7 @@ class SubjectPromptV2ProjectionTest(unittest.TestCase):
                                         "referencePurpose": ["environment"], "continuityFactIds": [], "stateRequirements": []}],
                     "keyframes": [], "utterance_refs": [],
                 }],
-                "segments": [{"id": "CLIP_1", "shot_ids": ["SHOT_1"]}],
+                "segments": [{"id": "CLIP_1", "shot_ids": ["SHOT_1"], "mode": "Ref2VA", "mode_lock": "Ref2VA"}],
                 "ledger": {"contract_version": 2, "facts": [], "timelines": [{"id": "main", "start_frame": 0}],
                            "initial": [], "events": [], "requirements": [], "coverage": []},
                 "_canvas_subject_picture_sources": {
@@ -90,9 +186,12 @@ class SubjectPromptV2ProjectionTest(unittest.TestCase):
                                   "retain": ["palace layout"], "exclude": ["people"], "defaultFor": ["environment"]},
                 },
             }
+            original = deepcopy(source)
             self.assertEqual(_infer_segment_mode(source, source["segments"][0]), "Ref2VA")
             projected = adapt_production(source)
+            self.assertEqual(source, original)
             segment = projected["segments"][0]
+            self.assertEqual(segment["mode"], "Ref2VA")
             self.assertEqual([reference["asset_id"] for reference in segment["references"]], ["SCENE_ASSET"])
             self.assertEqual(segment["subjects"][0]["retention"],
                              "<Subject 1> (appears in [Shot 1]): partially_preserved - retain palace layout; exclude people.")
@@ -603,6 +702,66 @@ class SpokenDialogueRepetitionTest(unittest.TestCase):
             with self.assertRaises(ValueError) as error:
                 self._compile("白貉临终泣言：“" + self.line + "”")
         self.assertIn("台词重复", str(error.exception))
+
+
+class CameraMovementPromptTest(unittest.TestCase):
+    def test_library_move_writes_only_the_english_name(self):
+        self.assertEqual(_camera_movement_prompt_value("竖摇 / Tilt"), "Tilt")
+        self.assertEqual(_camera_movement_prompt_value("推进上摇 / Dolly In + Tilt"), "Dolly In + Tilt")
+        self.assertEqual(_camera_movement_prompt_value("竖摇"), "Tilt")
+        self.assertEqual(_camera_movement_prompt_value("Tilt"), "Tilt")
+
+    def test_shot_prompt_and_camera_facts_use_the_english_move(self):
+        camera = {"angle": "正面平视", "movement": "竖摇 / Tilt", "lens": 65, "previs_id": "004"}
+        lines = _camera_prompt_lines(camera)
+        self.assertIn("Movement: Tilt.", lines)
+        self.assertFalse(any("竖摇" in line for line in lines))
+        facts = _shot_camera_facts({}, {}, {"camera": camera})
+        self.assertEqual(facts["movement"], ("Movement", "Tilt", "Movement: Tilt."))
+
+    def test_shot_header_writes_only_the_english_move(self):
+        shot = {"id": "S1", "start_frame": 0, "end_frame": 96, "visual": "他起身穿过人群。",
+                "camera": {"framing": "MS", "movement": "竖摇 / Tilt", "lens": 65,
+                           "angle": "正面平视", "editorial_reason": "保留升镜跟步的连续运动"}}
+        prompt = _shot_prompt_v2({"fps_num": 24, "fps_den": 1, "subject_registry": []},
+                                 {"start_frame": 0, "subjects": []}, shot, 1, [])
+        self.assertIn("Movement: Tilt.", prompt)
+        self.assertNotIn("竖摇", prompt)
+
+    def test_handwritten_movement_without_english_name_is_preserved(self):
+        text = "一镜到底：单摄影机连续跟拍，低机位快速推移"
+        self.assertEqual(_camera_movement_prompt_value(text), text)
+        self.assertIn("Movement: " + text + ".", _camera_prompt_lines({"movement": text}))
+
+    def test_catalog_outage_falls_back_to_stripping_the_chinese_name(self):
+        from unittest.mock import patch
+        with patch("canvas_subject_prompt_v2._camera_move_catalog", return_value={"by_value": {}, "by_zh": {}}):
+            self.assertEqual(_camera_movement_prompt_value("新镜头 / New Move"), "New Move")
+            self.assertEqual(_camera_movement_prompt_value("一镜到底：连续跟拍"), "一镜到底：连续跟拍")
+
+
+
+class ShotVisualSourceTest(unittest.TestCase):
+    """画面主源 = imagePrompt（影策起幅构图栏）；visual 只在没有 imagePrompt 时兜底。"""
+
+    def test_image_prompt_beats_legacy_visual(self):
+        shot = {"id": "S1", "start_frame": 0, "end_frame": 96,
+                "imagePrompt": "起幅：雨中官道，马车侧翻，车夫跪在货箱旁。",
+                "visual": "旧画面描述。",
+                "action": "车夫撑起上身，扑向货箱。",
+                "camera": {"framing": "MS"}}
+        prompt = _shot_prompt_v2({"fps_num": 24, "fps_den": 1, "subject_registry": []},
+                                 {"start_frame": 0, "subjects": []}, shot, 1, [])
+        self.assertIn("起幅：雨中官道，马车侧翻，车夫跪在货箱旁。", prompt)
+        self.assertNotIn("旧画面描述。", prompt)
+        self.assertIn("Action: 车夫撑起上身，扑向货箱。", prompt)
+
+    def test_legacy_visual_still_used_when_image_prompt_absent(self):
+        shot = {"id": "S1", "start_frame": 0, "end_frame": 96,
+                "visual": "旧画面描述。", "camera": {"framing": "MS"}}
+        prompt = _shot_prompt_v2({"fps_num": 24, "fps_den": 1, "subject_registry": []},
+                                 {"start_frame": 0, "subjects": []}, shot, 1, [])
+        self.assertIn("旧画面描述。", prompt)
 
 
 if __name__ == "__main__":

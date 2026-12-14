@@ -28,6 +28,8 @@ web/public/plugins
 **/venv/
 **/.venv/
 backend/venv
+# 风格迁移 worker 的运行时 scratch（每次任务后清理）
+backend/workers/.style-transfer-tmp/
 
 # python 字节码缓存（import 自动生成，不入库）
 **/__pycache__/
@@ -40,6 +42,14 @@ tmp
 .agent-artifacts
 .local-backups
 .tmp
+# 构建与调试产生的临时目录变体（.tmp-build/.tmp-esbuild/.tmp-vite-esbuild 等）
+.tmp*/
+# 会话产生的一次性临时文件（回执、脚本、预览图），磁盘保留但不入库
+/.tmp-*
+# 无点前缀的同类调试产物（tmp-cover-* / tmp-media-* 等探针、基线 JSON、.err、截图、临时目录），仅匹配仓库根
+/tmp-*
+# 本地产物区：构建源码快照、预览图、一次性脚本与日志，不入库
+/work/
 .learnings
 
 # 第三方输入法缓存（非项目产物，曾被误提交）
@@ -53,4 +63,9 @@ node-compile-cache/
 
 # 一次性交付/实验产物，不入库（磁盘保留）
 deliveries/
+deliverables/
 .codex-remote-attachments/
+
+# 本地安装的第三方技能包，不入库
+/.agents/skills/drama-topic/
+

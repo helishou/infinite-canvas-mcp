@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import crypto from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
@@ -34,8 +35,20 @@ export function compilationInputsUnchanged(
 }
 type Compiler = typeof compileAchengDirector;
 type MaterialItem = { digest: string; file: string };
-type CompilationJob = { operationId: string; owner: string; id: string; expectedRevision: number; requestHash: string; requestFingerprint?: string; baselineHash: string; preparedId: string; director: DirectorProduction; references: Record<string, string>; referenceDigests?: Record<string, string>; scope?: CompilationScope; scopeHash?: string; compilerInputFingerprint?: string; reusedFromOperationId?: string; status: "queued" | "running" | "succeeded" | "blocked" | "failed" | "interrupted"; diagnostics: any[]; result?: any; continuityReceipt?: any; application?: any; timingsMs?: Record<string, number>; createdAt: string };
-const compilerPool = new WorkPool(3);
+type CompilationJob = { operationId: string; owner: string; id: string; expectedRevision: number; requestHash: string; requestFingerprint?: string; baselineHash: string; preparedId: string; director: DirectorProduction; references: Record<string, string>; referenceDigests?: Record<string, string>; scope?: CompilationScope; scopeHash?: string; compilerInputFingerprint?: string; reusedFromOperationId?: string; status: "queued" | "running" | "succeeded" | "blocked" | "failed" | "interrupted"; diagnostics: any[]; result?: any; continuityReceipt?: any; application?: any; applyOnSuccess?: boolean; applyStatus?: "pending" | "applied" | "failed"; timingsMs?: Record<string, number>; createdAt: string };
+/**
+ * 编译并发：一次编辑会为每个受影响 Clip 排一个编译任务，串行 3 路时 18 段要排 6 轮。
+ * 编译跑在独立 worker 线程里（CPU 密集，主线程不受影响），按核数放开到 6 路；
+ * 每个 worker 会加载一次编译器并持有整份源稿快照，所以上限压在 6，避免内存尖峰。
+ * 可用 PRODUCTION_COMPILE_CONCURRENCY 覆盖（1–12）。
+ */
+const compilerConcurrency = (() => {
+    const override = Number(process.env.PRODUCTION_COMPILE_CONCURRENCY);
+    if (Number.isInteger(override) && override >= 1 && override <= 12) return override;
+    const cores = os.availableParallelism?.() ?? os.cpus().length;
+    return Math.max(3, Math.min(6, cores - 2));
+})();
+const compilerPool = new WorkPool(compilerConcurrency);
 type DiagnosticLike = Partial<ProductionDiagnostic> & { severity?: string; blockingActions?: string[] };
 // Only these known source/engine failures invalidate the whole compilation request.
 // A missing targetId is not evidence that an otherwise valid diagnostic is global.
@@ -141,6 +154,38 @@ function sha256File(file: string): Promise<string> {
         stream.once("end", () => resolve(digest.digest("hex")));
     });
 }
+
+/**
+ * 素材摘要在同一次编译里会被算两遍（collectMaterial + 编译后的输入清单校验），
+ * 多个片段又会重复算同一批参考图。归档媒体写入后内容不变，按「路径 + 大小 + mtime」
+ * 缓存结果即可，文件一旦改动大小或 mtime 就会失效重算。
+ */
+const MEDIA_DIGEST_CACHE_MAX = 8192;
+const mediaDigestCache = new Map<string, { size: number; mtimeMs: number; digest: string }>();
+/**
+ * 同一批片段并发编译时，多个任务会同时发现缓存未命中、同时开始算同一份文件（缓存击穿）。
+ * 按路径合并成同一个 Promise，让并发的首个任务之外的人直接等结果。
+ */
+const mediaDigestInflight = new Map<string, { size: number; mtimeMs: number; task: Promise<string> }>();
+
+async function sha256FileCached(file: string): Promise<string> {
+    const key = path.resolve(file);
+    const stat = await fs.promises.stat(key);
+    const hit = mediaDigestCache.get(key);
+    if (hit && hit.size === stat.size && hit.mtimeMs === stat.mtimeMs) return hit.digest;
+    const inflight = mediaDigestInflight.get(key);
+    if (inflight && inflight.size === stat.size && inflight.mtimeMs === stat.mtimeMs) return inflight.task;
+    const task = sha256File(key).then(digest => {
+        if (mediaDigestCache.size >= MEDIA_DIGEST_CACHE_MAX) mediaDigestCache.clear();
+        mediaDigestCache.set(key, { size: stat.size, mtimeMs: stat.mtimeMs, digest });
+        return digest;
+    }).finally(() => {
+        if (mediaDigestInflight.get(key)?.task === task) mediaDigestInflight.delete(key);
+    });
+    mediaDigestInflight.set(key, { size: stat.size, mtimeMs: stat.mtimeMs, task });
+    return task;
+}
+
 const MANIFEST_WORKER_SOURCE = `const { parentPort, workerData } = require("node:worker_threads");
 const crypto = require("node:crypto");
 const path = require("node:path");
@@ -398,8 +443,16 @@ export class ProductionCompilationService {
     }
     private reusableBlock(job: CompilationJob) {
         const errors = job.diagnostics.filter((item: DiagnosticLike) => diagnosticForAction(item, "compile"));
-        return job.status === "blocked" && Boolean(job.compilerInputFingerprint) && errors.length > 0
-            && errors.every(item => item.code === "PROMPT_EXTERNAL_CONTEXT" && item.origin === "source" && item.blocksCompilation === true && item.targetId && item.path && item.matchedText);
+        // A nonzero compiler exit with no artifacts also adds a generic no-output
+        // diagnostic. Keep it in the receipt, but do not let that consequence
+        // obscure otherwise fully located, deterministic source blockers.
+        const noOutput = errors.filter(item => item.code === "COMPILER_EXITED_WITHOUT_OUTPUT");
+        const generatedNoOutput = noOutput.length === 1 && noOutput[0].path === "compile.output" && !noOutput[0].origin
+            && String(noOutput[0].message || "").startsWith("编译器以退出码 ")
+            && Array.isArray(job.result?.targets) && job.result.targets.length === 0;
+        const located = generatedNoOutput ? errors.filter(item => item !== noOutput[0]) : errors;
+        return job.status === "blocked" && Boolean(job.compilerInputFingerprint) && located.length > 0
+            && located.every(item => item.code === "PROMPT_EXTERNAL_CONTEXT" && item.origin === "source" && item.blocksCompilation === true && item.targetId && item.path && item.matchedText);
     }
     private blockedInput(id: string, owner: string, fingerprint: string) {
         const db = this.database();
@@ -423,9 +476,12 @@ export class ProductionCompilationService {
         const targetIds = projection?.targetIds || this.compilationTargets(director);
         const reusable = this.reusableArtifacts(id, director, targetIds);
         const pending = targetIds.filter(id => !reusable.some(artifact => artifact.targetId === id));
-        const compileScope = scope && pending.length && reusable.length ? { ...scope, targetIds: pending } : scope;
+        // A full request still publishes all targets, but only stale outputs need
+        // compiler work. Keep the request scope separate from this input projection.
+        const incremental = pending.length > 0 && reusable.length > 0;
+        const compileScope = incremental ? { ...scope, targetIds: pending, output: "selected" as const } : scope;
         const compileProjection = compileScope === scope ? projection : compileScope ? compilationScopeInput(director, compileScope) : undefined;
-        return { targetIds, reusable, input: compileProjection && compileScope ? scopedCompilerInput(compileProjection.director, compileScope) : director };
+        return { targetIds, reusable, incremental, input: compileProjection && compileScope ? scopedCompilerInput(compileProjection.director, compileScope) : director };
     }
     private async manifestFingerprint(id: string, owner: string, director: DirectorProduction, scope: CompilationScope | undefined,
         effective: ReturnType<ProductionCompilationService["effectiveInput"]>, boundFiles: Record<string, string | undefined>, material: Map<string, MaterialItem>, workerKey?: string, includeResolvedSources = true) {
@@ -483,6 +539,8 @@ export class ProductionCompilationService {
         } : undefined;
         const nextAction = job.status === "queued" || job.status === "running"
             ? { action: "wait", tool: "production_get_compilation", input: { kind, id, operationId }, message: "沿原 operationId 查询；不要换 ID 重提。" }
+            : job.applyOnSuccess && job.applyStatus === "pending" ? { action: "wait", tool: "production_get_compilation", input: { kind, id, operationId }, message: "编译成功，Backend 正在自动应用；继续沿原 operationId 查 applyStatus，不要自行调用 apply。" }
+            : job.applyOnSuccess && job.applyStatus === "failed" ? { action: "correct_source", tool: "production_compile", input: { kind, id }, message: "编译成功但自动应用失败；按 application 诊断修依赖后重新编译，不要对同一 preparedId 重试。" }
             : job.status === "succeeded" ? { action: application ? "read_run" : "review", tool: application ? "production_get_compilation" : "production_apply_compilation", input: { kind, id, ...(application ? { operationId } : { preparedId: job.preparedId }) }, message: application ? "编译已应用，读取原应用回执。" : "编译成功，应用 preparedId。" }
             : blocking?.nextAction || { action: "correct_source", message: "读取本次诊断并定位原因；确认输入或故障条件改变后再提交。" };
         const hasCompileNotice = job.diagnostics.length > 0;
@@ -491,7 +549,8 @@ export class ProductionCompilationService {
             ...(job.compilerInputFingerprint ? { compilerInputFingerprint: job.compilerInputFingerprint } : {}),
             ...(job.reusedFromOperationId ? { reused: true, reusedFromOperationId: job.reusedFromOperationId } : {}),
             ...((blockingDiagnostic || statusDiagnostic) ? { blockingDiagnostic: blockingDiagnostic || statusDiagnostic } : {}), nextAction,
-            ...(job.status === "succeeded" ? { preparedId: job.preparedId } : {}), ...(job.continuityReceipt ? { continuityReceipt: job.continuityReceipt } : {}), application, mediaSubmitted: false };
+            ...(job.status === "succeeded" ? { preparedId: job.preparedId } : {}), ...(job.continuityReceipt ? { continuityReceipt: job.continuityReceipt } : {}),
+            ...(job.applyStatus ? { applyStatus: job.applyStatus } : {}), application, mediaSubmitted: false };
         if (view === "status") return { ...base, diagnosticCount: diagnostics.length, targetCount: job.result?.targets?.length || 0 };
         const items = view === "diagnostics" ? diagnostics : job.result?.targets || [];
         if (!count) throw new Error("查询编译列表必须指定 pageSize");
@@ -527,7 +586,7 @@ export class ProductionCompilationService {
         }));
     }
 
-    enqueue(id: string, owner: string, operationId: string, expectedRevision: number, candidate?: DirectorProduction, scope?: CompilationScope) {
+    enqueue(id: string, owner: string, operationId: string, expectedRevision: number, candidate?: DirectorProduction, scope?: CompilationScope, applyOnSuccess = false) {
         const started = performance.now();
         const requestFingerprint = hash({ id, owner, expectedRevision, candidate: candidate ?? null, scope: scope ?? null });
         const prior = this.loadJob(operationId, owner);
@@ -557,7 +616,9 @@ export class ProductionCompilationService {
         const preparedId = crypto.randomUUID();
         const job: CompilationJob = { operationId, owner, id, expectedRevision: snapshotRevision, requestHash, requestFingerprint,
             baselineHash: hash(current.draft.director), preparedId, director: structuredClone(director), references: {}, referenceDigests, scope,
-            status: "queued", diagnostics: compileInputDiagnostics, timingsMs: { enqueuePrepareMs: performance.now() - started }, createdAt: new Date().toISOString() };
+            status: "queued", diagnostics: compileInputDiagnostics,
+            ...(applyOnSuccess ? { applyOnSuccess: true } : {}),
+            timingsMs: { enqueuePrepareMs: performance.now() - started }, createdAt: new Date().toISOString() };
         this.saveJob(job); this.scheduleJob(job);
         return this.getCompilation(id, owner, operationId);
     }
@@ -795,19 +856,24 @@ export class ProductionCompilationService {
                 });
                 job.timingsMs = { ...job.timingsMs, workerCompileMs: performance.now() - workerStarted };
                 if (this.cancelledJobs.has(key)) throw Object.assign(new Error("编译已被较新的目标输入替代"), { code: "COMPILATION_SUPERSEDED" });
-                if (projection && job.scope) {
+                {
                     // Reused targets may be absent from the narrowed compiler output.
                     compiled.director.artifacts = [...compiled.director.artifacts.filter(artifact => !reusable.some(prior => prior.targetId === artifact.targetId)), ...structuredClone(reusable)];
                     const projectedSourceHash = compiled.director.sourceHash;
-                    const artifacts = compiled.director.artifacts.filter(artifact => projection.targetIds.includes(artifact.targetId)).map(artifact => {
+                    const outputTargetIds = projection?.targetIds || targetIds;
+                    const artifacts = compiled.director.artifacts.filter(artifact => outputTargetIds.includes(artifact.targetId)).map(artifact => {
                         const prior = reusable.find(item => item.kind === artifact.kind && item.targetId === artifact.targetId && item.sha256 === artifact.sha256);
                         if (prior) return prior;
-                        const targetScope = { targetIds: [artifact.targetId], ...(job.scope?.output ? { output: job.scope.output } : {}) };
-                        return { ...artifact, sourceHash: job.director.sourceHash, receipt: { ...artifact.receipt, sourceHash: job.director.sourceHash,
-                            ...(artifact.receipt.sourceMap ? { sourceMap: { ...artifact.receipt.sourceMap, sourceHash: job.director.sourceHash } } : {}),
-                            compilationScope: { scope: targetScope, inputHash: compilationScopeInput(job.director, targetScope).inputHash, engine: artifact.receipt.engine || job.director.engine, projectedSourceHash } } };
+                        const targetScope = { targetIds: [artifact.targetId], output: "selected" as const };
+                        const ownerSourceHash = projection || effective.incremental ? job.director.sourceHash : compiled.director.sourceHash;
+                        return { ...artifact, sourceHash: ownerSourceHash, receipt: { ...artifact.receipt, sourceHash: ownerSourceHash,
+                            engine: artifact.receipt.engine || job.director.engine,
+                            ...(artifact.receipt.sourceMap ? { sourceMap: { ...artifact.receipt.sourceMap, sourceHash: ownerSourceHash } } : {}),
+                            compilationScope: { scope: targetScope, inputHash: compilationScopeInput(projection || effective.incremental ? job.director : compiled.director, targetScope).inputHash, engine: artifact.receipt.engine || job.director.engine, projectedSourceHash } } };
                     });
-                    compiled.director = { ...structuredClone(job.director), artifacts: [...job.director.artifacts.filter(item => !projection.targetIds.includes(item.targetId)), ...artifacts] };
+                    compiled.director = projection || effective.incremental
+                        ? { ...structuredClone(job.director), artifacts: [...job.director.artifacts.filter(item => !outputTargetIds.includes(item.targetId)), ...artifacts] }
+                        : { ...compiled.director, artifacts };
                 }
                 if (compiled.director.workflow.currentWork) compiled.director.workflow.currentWork = { ...compiled.director.workflow.currentWork, inputRevision: job.expectedRevision, sourceHash: compiled.director.sourceHash };
                 compiled.diagnostics = [...job.diagnostics, ...compiled.diagnostics];
@@ -848,6 +914,12 @@ export class ProductionCompilationService {
                 const unusable = unusableCompilerResultDiagnostic(compiled.exitCode, compiled.director?.artifacts, job.scope, compiled.diagnostics);
                 if (unusable) job.diagnostics.push(unusable);
                 job.status = hasFatalCompilationError(job.diagnostics) || Boolean(unusable) ? "blocked" : "succeeded";
+                // 编译成功后由本作业直接应用，调用方不必再拿 preparedId 调 apply：
+                // 少一次往返就少一个被并发写入挤掉 expectedRevision 的窗口。
+                if (job.status === "succeeded" && job.applyOnSuccess) {
+                    job.applyStatus = "pending";
+                    await this.applyAfterCompile(job);
+                }
             } catch (error) {
                 const superseded = this.cancelledJobs.has(key) || (error as any)?.code === "COMPILATION_SUPERSEDED";
                 const errorCode = String((error as any)?.code || "");
@@ -923,7 +995,7 @@ export class ProductionCompilationService {
             const canonicalFile = path.resolve(file);
             let digest = digests.get(canonicalFile);
             if (!digest) {
-                try { digest = await sha256File(file); }
+                try { digest = await sha256FileCached(file); }
                 catch (error) {
                     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
                         if (expected) throw Object.assign(new Error(`Backend MediaStore 文件在编译提交后丢失：${identity}`), { code: "COMPILATION_MEDIA_INTEGRITY_FAILED" });
@@ -986,6 +1058,32 @@ export class ProductionCompilationService {
             mediaSubmitted: false };
     }
 
+    /**
+     * 编译成功后的自动应用。失败只改 applyStatus，不回退 status：
+     * 编译成功是既成事实，把 status 改掉会让画布上已成立的可应用结论消失。
+     */
+    private async applyAfterCompile(job: CompilationJob) {
+        try {
+            // 至少一个目标 ready 才应用；不能用首条代表全部（部分成功是合法状态）。
+            // 直接读内存 job：此刻 DB 里的回执还没带 result，绕一圈 getCompilation 会读到空 targets。
+            const items = (job.result?.targets || []) as Array<{ targetId?: string; status?: string }>;
+            if (!items.some(item => item.status === "ready")) {
+                job.applyStatus = "failed";
+                job.application = { status: "failed", code: "CLIP_COMPILATION_NOT_READY",
+                    targetId: items[0]?.targetId, message: "编译成功但没有可应用的 ready 目标；按该目标诊断补齐后重新编译。" };
+                return;
+            }
+            job.application = await this.apply(job.id, job.owner, job.preparedId);
+            job.applyStatus = "applied";
+        } catch (error) {
+            job.applyStatus = "failed";
+            job.application = { status: "failed",
+                code: String((error as any)?.code || "COMPILATION_APPLY_FAILED"),
+                message: error instanceof Error ? error.message : String(error),
+                ...(Array.isArray((error as any)?.diagnostics) ? { diagnostics: (error as any).diagnostics } : {}) };
+        }
+    }
+
     async apply(id: string, owner: string, preparedId: string) {
         const savedJob = this.packetJob(preparedId);
         if (savedJob?.application) {
@@ -1006,6 +1104,9 @@ export class ProductionCompilationService {
             return receipt;
         }
         this.assertUnlockedTargets(current.draft.director || packet.director, packet.scope);
+        // 果实无关的产物抖动不该作废一次已完成的编译：artifacts 是派生物，
+        // 而 compile→apply 之间后台刷新几乎必然改写它。比较一律先剥掉 artifacts。
+        const derivedStable = (director: any) => hash({ ...director, artifacts: [] });
         if (packet.inputManifestHash && current.draft.director) {
             const validationStarted = performance.now();
             const workerKey = this.jobKey(owner, packet.operationId);
@@ -1014,32 +1115,51 @@ export class ProductionCompilationService {
                 this.compilationDirector(current.draft.director), packet.scope?.targetIds, true, undefined, diagnostics));
             activeApplyValidations++;
             try {
-                if (await this.inputManifestFingerprint(id, owner, currentInput, packet.scope, workerKey) !== packet.inputManifestHash) throw new ProductionConflictError(current);
+                const manifestMatches = await this.inputManifestFingerprint(id, owner, currentInput, packet.scope, workerKey) === packet.inputManifestHash;
+                if (!manifestMatches
+                    && derivedStable(this.compilationDirector(current.draft.director)) !== derivedStable(this.compilationDirector(packet.director))) throw new ProductionConflictError(current);
             } finally {
                 activeApplyValidations--;
                 console.info("PRODUCTION_COMPILATION_TIMINGS", JSON.stringify({ operationId: packet.operationId, timingsMs: { applyValidationMs: performance.now() - validationStarted } }));
             }
         }
+        // apply 与 commit 之间只要有一次后台派生写入（刷新/发布），revision 就会前进；
+        // 这不是源稿冲突，重读最新 revision 再提交即可。真冲突（scope 输入变了）仍抛错。
+        const applyWithRebase = async (buildMerged: (fresh: any) => any) => {
+            let lastError: unknown;
+            for (let attempt = 0; attempt < 3; attempt += 1) {
+                const fresh = this.service.get(id);
+                if (!fresh.draft.director) throw new ProductionConflictError(fresh);
+                const merged = buildMerged(fresh);
+                this.service.verifyCompilationBindings(id, merged, { allowUnreferencedAssetNodes: true });
+                try {
+                    return await this.service.edit(id, { operationId: packet.operationId, expectedRevision: fresh.revision, ops: [{ type: "set_director_production", director: merged }] }, undefined, false, undefined, undefined, overwriteCompiledPromptTargets);
+                } catch (error) {
+                    if (!(error instanceof ProductionConflictError) || attempt === 2) throw error;
+                    lastError = error;
+                }
+            }
+            throw lastError;
+        };
         if (packet.scope) {
-            const director = current.draft.director;
-            if (!director) throw new ProductionConflictError(current);
-            const applyDiagnostics: ProductionDiagnostic[] = [];
-            const latest = this.service.resolveSubjectPictureInputs(id, { ...director, engine: packet.director.engine }, packet.scope?.targetIds, true, undefined, applyDiagnostics);
-            const input = compilationScopeInput(latest, packet.scope);
-            if (input.inputHash !== packet.scopeHash && input.legacyInputHash !== packet.scopeHash) throw new ProductionConflictError(current);
             const targets = new Set<string>(packet.targetIds);
-            const preserved = structuredClone(latest); preserveCompilationProvenance(preserved);
-            for (const assetId of packet.assetIds || []) if (packet.director.assets[assetId]) preserved.assets[assetId] = structuredClone(packet.director.assets[assetId]);
-            const merged = { ...preserved, engine: packet.director.engine, artifacts: [...preserved.artifacts.filter(item => !targets.has(item.targetId)), ...packet.director.artifacts.filter((item: any) => targets.has(item.targetId))] };
-            this.service.verifyCompilationBindings(id, merged, { allowUnreferencedAssetNodes: true });
-            const result = await this.service.edit(id, { operationId: packet.operationId, expectedRevision: current.revision, ops: [{ type: "set_director_production", director: merged }] }, undefined, false, undefined, undefined, overwriteCompiledPromptTargets);
+            const result = await applyWithRebase(fresh => {
+                const applyDiagnostics: ProductionDiagnostic[] = [];
+                const latest = this.service.resolveSubjectPictureInputs(id, { ...fresh.draft.director, engine: packet.director.engine }, packet.scope?.targetIds, true, undefined, applyDiagnostics);
+                const input = compilationScopeInput(latest, packet.scope);
+                if (input.inputHash !== packet.scopeHash && input.legacyInputHash !== packet.scopeHash) throw new ProductionConflictError(fresh);
+                const preserved = structuredClone(latest); preserveCompilationProvenance(preserved);
+                for (const assetId of packet.assetIds || []) if (packet.director.assets[assetId]) preserved.assets[assetId] = structuredClone(packet.director.assets[assetId]);
+                return { ...preserved, engine: packet.director.engine, artifacts: [...preserved.artifacts.filter(item => !targets.has(item.targetId)), ...packet.director.artifacts.filter((item: any) => targets.has(item.targetId))] };
+            });
             const receipt = { referenceSync: result.referenceSync, revision: result.revision, sourceHash: result.draft.director?.sourceHash, replayed: result.replayed === true, operationId: packet.operationId, mediaSubmitted: false };
             this.markApplied(this.packetJob(preparedId), receipt);
             return receipt;
         }
 
         const currentDirector = current.draft.director;
-        if (!currentDirector || !packet.scope && hash(currentDirector) !== packet.baselineHash
+        if (!currentDirector
+            || !packet.scope && derivedStable(currentDirector) !== derivedStable(packet.director)
             || packet.scope && compilationScopeInput(currentDirector, packet.scope).inputHash !== packet.scopeHash) throw new ProductionConflictError(current);
         this.service.verifyCompilationBindings(id, packet.director, { allowUnreferencedAssetNodes: true });
         const result = await this.service.edit(id, { operationId: packet.operationId, expectedRevision: packet.expectedRevision, ops: [{ type: "set_director_production", director: packet.director }] }, undefined, false, undefined, undefined, overwriteCompiledPromptTargets);

@@ -1,9 +1,17 @@
+import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import type { H3CharacterGroup, H3CharacterGroupEditPatch, H3CharacterOutfit, H3CharacterVoice, H3Ref, H3ReferenceBinding, H3ReferenceRole, H3Segment } from "../types";
 import { sameRef } from "./h3-compatibility";
+import { H3_RUNTIME_REF_LIMITS } from "./h3-refs";
 import { characterGroupBindings, resolveCharacterGroupBindings, syncH3CharacterGroupSource } from "../../../../../canvas-agent/src/canvas/reference-contract";
 import { applyReferenceOrder, orderReferencesForSubmission } from "../../../../../canvas-agent/src/canvas/storyboard-reference-order";
 
-export function h3OutputName(node: { id?: string }, clipNumber: number, version?: number) {
+/** Bound Clips always use the authored ordinal. Missing mappings must not become node indices. */
+export function h3ClipNumber(ctx: Pick<CanvasNodeContext, "production">, segment: H3Segment | undefined, index: number): number | string {
+    const targetId = String(segment?.productionClipProjection?.targetId || "");
+    return targetId ? ctx.production?.clipNumbers?.[targetId] ?? "?" : index + 1;
+}
+
+export function h3OutputName(node: { id?: string }, clipNumber: number | string, version?: number) {
     const source = String(node.id || "").trim().slice(-6);
     return `H3 Clip ${clipNumber}${source ? ` · ${source}` : ""}${version ? ` · v${version}` : ""}`;
 }
@@ -21,8 +29,12 @@ export function displayReferenceName(ref: H3Ref, ordinal: number, fallback: stri
 }
 
 function storedRefsForSegment(segment: H3Segment): H3Ref[] {
-    if (segment.referenceBindings?.length) {
-        return segment.referenceBindings.filter((binding) => (binding.url || binding.storageKey)).map((binding) => ({
+    // A production projection is authoritative even when it intentionally has
+    // no references. Falling through to legacy refs/refItems here can resurrect
+    // stale per-Clip images and exceed H3's reference limit in the UI.
+    if (segment.productionClipProjection || segment.referenceBindings?.length) {
+        const bindings = Array.isArray(segment.referenceBindings) ? segment.referenceBindings : [];
+        return bindings.filter((binding) => (binding.url || binding.storageKey)).map((binding) => ({
             url: binding.url || "", type: inferH3ReferenceMediaType(binding), name: binding.label,
             storageKey: binding.storageKey, mimeType: binding.mimeType, nodeId: binding.sourceNodeId, role: binding.role,
             subjectId: binding.subjectId, storyboardSubjectIds: binding.storyboardSubjectIds, bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, picturePurpose: binding.picturePurpose, description: binding.description, enabled: binding.enabled, usage: binding.usage, retentionLevel: binding.retentionLevel,
@@ -60,7 +72,7 @@ export function refsForSegment(segment: H3Segment): H3Ref[] {
 
 /** Prompt Picture ordinals follow the same storyboard-first order used by H3 submission. */
 export function refsForSubmission(segment: H3Segment): H3Ref[] {
-    return orderReferencesForSubmission(
+    const ordered = orderReferencesForSubmission(
         refsForSegment(segment),
         (segment.storyboardShots || []).map((shot) => String(shot.referenceBindingId || "")).filter(Boolean),
         (ref) => ref.bindingId,
@@ -68,6 +80,7 @@ export function refsForSubmission(segment: H3Segment): H3Ref[] {
         (ref) => ref.enabled !== false && ref.type === "image" && inferReferenceRole(ref) !== "storyboard" && Boolean(ref.subjectId || ref.groupId),
         segment.referenceOrder,
     );
+    return ordered;
 }
 
 export function segmentRefsPatch(refs: H3Ref[], previous?: H3Segment): Pick<H3Segment, "referenceBindings" | "refItems" | "refs"> {
@@ -258,10 +271,10 @@ export function findCharacterGroupBySource(segment: H3Segment, source: { charact
 function characterGroupCapacity(segment: H3Segment, groupId?: string) {
     const rawMode = String(segment.taskMode || segment.mode || "ref2va");
     const mode = rawMode === "t2v" || rawMode === "i2v" || rawMode === "fl2v" ? rawMode : "ref2va";
-    // ref2va 的参考图槽位不限数量（与画布 ref 槽位一致）：角色 outfit 不再按 9 张裁剪；
-    // i2v / fl2v 的图片是固定语义（首帧 / 首尾帧）才需要限制。
-    const imageLimit = mode === "t2v" ? 0 : mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Number.POSITIVE_INFINITY;
-    const audioLimit = mode === "ref2va" ? 3 : 0;
+    // 图片上限取 H3 真实运行上限（9/3/3，与共享提交契约和 h3-runner 的硬闸门同口径）。
+    // 画布槽位可以随便拖，但超出 9 张会在预检/执行期被拒；角色 outfit 必须按剩余容量裁剪，不能给"不限"的假承诺。
+    const imageLimit = mode === "t2v" ? 0 : mode === "i2v" ? 1 : mode === "fl2v" ? 2 : H3_RUNTIME_REF_LIMITS.image;
+    const audioLimit = mode === "ref2va" ? H3_RUNTIME_REF_LIMITS.audio : 0;
     // 把"其他角色组"也算上：用 h3CharacterGroups 直接汇总每个组的 enabled outfit / audio，避免
     // segment.refItems 在用户清空 / 替换时不一致而把当前 group 误判为超限。
     const groups = segment.h3CharacterGroups || {};
@@ -507,6 +520,71 @@ export function applyCharacterGroupEdits(segment: H3Segment, groupId: string, pa
     });
     // Disabled groups retain their catalog so both switches can be re-enabled.
     return setSegmentCharacterGroups(segment, { ...(segment.h3CharacterGroups || {}), [groupId]: nextGroup });
+}
+
+type ProductionLookSource = {
+    characterName: string;
+    characterAssetId?: string;
+    characterNodeId: string;
+    outfits: Array<{ url: string; name: string; storageKey?: string; mimeType?: string; role?: H3ReferenceRole }>;
+};
+
+/**
+ * 正式制作段的人物 ref 没有 groupId（后端投影是独立绑定，h3CharacterGroups 也可能为空）。
+ * 双击造型时从角色节点 characterImages 现场派生一个「仅用于弹窗展示」的组：不写 segment、
+ * 不进持久状态、不带声线（声线走 autoVoice/voiceOverrides，不进本弹窗）。勾选状态按当前 Clip
+ * 实际存在且启用的同 storageKey/url 图片绑定派生。造型真值回写走 set_segment_subject_look op。
+ */
+export function deriveProductionLookGroup(source: ProductionLookSource, segment: H3Segment | undefined, currentRef: H3Ref): H3CharacterGroup {
+    const presentKeys = new Set(
+        (segment ? refsForSegment(segment) : [])
+            .filter((ref) => ref.type === "image" && ref.enabled !== false)
+            .map((ref) => ref.storageKey || ref.url)
+            .filter((key): key is string => Boolean(key)),
+    );
+    const currentKey = currentRef.storageKey || currentRef.url;
+    const outfits: H3CharacterOutfit[] = source.outfits.map((outfit, index) => {
+        const key = outfit.storageKey || outfit.url;
+        return {
+            id: outfit.storageKey || key || `look-${index}`,
+            url: outfit.url,
+            name: outfit.name,
+            ...(outfit.storageKey ? { storageKey: outfit.storageKey } : {}),
+            ...(outfit.mimeType ? { mimeType: outfit.mimeType } : {}),
+            ...(outfit.role ? { role: outfit.role } : {}),
+            enabled: Boolean(key && (presentKeys.has(key) || key === currentKey)),
+        };
+    });
+    return {
+        id: `derived:${source.characterNodeId}`,
+        characterName: source.characterName,
+        ...(source.characterAssetId ? { characterAssetId: source.characterAssetId } : {}),
+        characterNodeId: source.characterNodeId,
+        subjectId: currentRef.subjectId || source.characterNodeId,
+        outfits,
+        outfitEnabled: outfits.some((outfit) => outfit.enabled),
+        voiceEnabled: false,
+    };
+}
+
+/**
+ * 正式制作段派生造型弹窗的应用语义。后端 set_segment_subject_look 把本段该角色显式切到
+ * 「某一套」造型（单 look 覆写 shot.subject_usages），而弹窗是多选 Checkbox：从勾选集合里取
+ * 相对当前 ref 新选中的那一套。全部取消不支持（后端没有清除显式选择的 op，恢复自动要去制作台）。
+ * 返回 null 表示没有相对当前套的变化（不回写）。
+ */
+export function resolveProductionLookChange(
+    patch: H3CharacterGroupEditPatch | undefined,
+    currentStorageKey: string,
+): { storageKey: string; fromStorageKey: string } | { cleared: true } | null {
+    if (!patch?.outfitEnabledById) return null;
+    const enabledKeys = Object.entries(patch.outfitEnabledById)
+        .filter(([, checked]) => checked)
+        .map(([id]) => id);
+    if (!enabledKeys.length) return { cleared: true };
+    const target = enabledKeys.find((key) => key !== currentStorageKey);
+    if (!target) return null;
+    return { storageKey: target, fromStorageKey: currentStorageKey };
 }
 
 /** 通过 ref 在 ref 槽里的 groupId/outfitId 找到所属角色组。 */

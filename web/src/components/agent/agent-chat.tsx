@@ -6,8 +6,8 @@ import { useTranslation } from "react-i18next";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { summarizeCanvasAgentOps } from "@/lib/canvas/canvas-agent-ops";
 import { useAgentStore, type AgentChatItem, type AgentPendingApproval, type AgentPendingToolCall, type AgentTokenUsage } from "@/stores/use-agent-store";
-import { AgentApprovalCard, AgentChatMessage, AgentCommandGroup, AgentPendingToolCard, AgentToolCard, AgentWorkingMessage } from "./agent-chat-message";
-import { agentMessageToChatMessage, currentPlanMessage, isPlanMessage, latestPlanMessage, toolCallDetail, toolName, workingActivity } from "./agent-event-formatters";
+import { AgentApprovalCard, AgentChatMessage, AgentCommandGroup, AgentErrorGroup, AgentPendingToolCard, AgentToolRunGroup, AgentWorkingMessage } from "./agent-chat-message";
+import { agentMessageToChatMessage, isPlanMessage, toolCallDetail, toolName, workingActivity } from "./agent-event-formatters";
 import { AgentScrollToBottom } from "./agent-scroll-to-bottom";
 
 const SCROLL_BOTTOM_THRESHOLD = 48;
@@ -80,10 +80,14 @@ export function AgentChatTimeline({
     return (
         <div className="relative min-h-0 flex-1">
             <div ref={listRef} className="thin-scrollbar h-full select-text overflow-y-auto" onScroll={updateScrollState}>
-                <div ref={contentRef} className="space-y-4 px-4 pt-4">
+                <div ref={contentRef} className="space-y-3 px-4 pb-2 pt-3">
                     {timeline.map((entry) => entry.type === "commands"
                         ? <AgentCommandGroupRow key={entry.id} items={entry.items} theme={theme} />
-                        : <AgentChatMessageRow key={entry.item.id} item={entry.item} theme={theme} />)}
+                        : entry.type === "errors"
+                            ? <AgentErrorGroup key={entry.id} items={entry.items} theme={theme} />
+                            : entry.type === "tools"
+                                ? <AgentToolRunGroup key={entry.id} items={entry.items} theme={theme} />
+                                : <AgentChatMessageRow key={entry.item.id} item={entry.item} theme={theme} />)}
                     <AgentSubagents theme={theme} />
                     {pendingTool ? (
                         <AgentPendingToolCard
@@ -101,17 +105,6 @@ export function AgentChatTimeline({
             {showScrollToBottom ? (
                 <AgentScrollToBottom theme={theme} title={t("agent.chat.latestMessages")} onClick={() => scrollToBottom()} />
             ) : null}
-        </div>
-    );
-}
-
-export function AgentTaskProgress({ theme, busy }: { theme: (typeof canvasThemes)[keyof typeof canvasThemes]; busy: boolean }) {
-    const { t } = useTranslation();
-    const plan = useAgentStore((state) => busy ? currentPlanMessage(state.messages) : latestPlanMessage(state.messages));
-    if (!plan) return null;
-    return (
-        <div className="shrink-0 px-4 pt-2">
-            <AgentToolCard key={plan.id} title={plan.title || t("agent.events.progress")} text={plan.text} detail={plan.detail} theme={theme} />
         </div>
     );
 }
@@ -134,11 +127,13 @@ const AgentCommandGroupRow = memo(function AgentCommandGroupRow({ items, theme }
     );
 });
 
-type AgentTimelineEntry = { type: "message"; item: AgentChatItem } | { type: "commands"; id: string; items: AgentChatItem[] };
+type AgentTimelineEntry = { type: "message"; item: AgentChatItem } | { type: "commands"; id: string; items: AgentChatItem[] } | { type: "tools"; id: string; items: AgentChatItem[] } | { type: "errors"; id: string; items: AgentChatItem[] };
 
 function groupTimelineMessages(messages: AgentChatItem[]) {
     const timeline: AgentTimelineEntry[] = [];
     let commands: AgentChatItem[] = [];
+    let tools: AgentChatItem[] = [];
+    let errors: AgentChatItem[] = [];
     let commandScope = "";
     const flushCommands = () => {
         if (!commands.length) return;
@@ -146,19 +141,41 @@ function groupTimelineMessages(messages: AgentChatItem[]) {
         commands = [];
         commandScope = "";
     };
+    const flushTools = () => {
+        if (tools.length < 2) tools.forEach((item) => timeline.push({ type: "message", item }));
+        else timeline.push({ type: "tools", id: `tools:${tools[0].id}`, items: tools });
+        tools = [];
+    };
+    const flushErrors = () => {
+        if (errors.length < 2) errors.forEach((item) => timeline.push({ type: "message", item }));
+        else timeline.push({ type: "errors", id: `errors:${errors[0].id}`, items: errors });
+        errors = [];
+    };
+    const flushAll = () => { flushCommands(); flushTools(); flushErrors(); };
     messages.forEach((item) => {
         if (isPlanMessage(item)) return;
         if (isCommandMessage(item)) {
+            flushTools(); flushErrors();
             const scope = item.threadId && item.turnId ? `${item.threadId}\0${item.turnId}` : item.id;
             if (commands.length && scope !== commandScope) flushCommands();
             commands.push(item);
             commandScope = scope;
             return;
         }
-        flushCommands();
+        if (item.role === "tool" && !item.streamId) {
+            flushCommands(); flushErrors();
+            tools.push(item);
+            return;
+        }
+        if (item.role === "error") {
+            flushCommands(); flushTools();
+            errors.push(item);
+            return;
+        }
+        flushAll();
         timeline.push({ type: "message", item });
     });
-    flushCommands();
+    flushAll();
     return timeline;
 }
 

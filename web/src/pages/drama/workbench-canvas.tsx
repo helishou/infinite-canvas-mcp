@@ -1,7 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Button, ConfigProvider } from "antd";
-import { PanelBottomClose } from "lucide-react";
+import { ConfigProvider } from "antd";
 import { useNavigate, useSearchParams, type NavigateFunction, type NavigateOptions, type To } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 import { CanvasHostContext, WorkbenchCanvasContext, setWorkbenchCanvasOverlayTarget, type CanvasTarget, type ProductionCanvasTarget } from "@/lib/canvas/canvas-host";
@@ -63,13 +62,13 @@ export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode;
         if (destination.episodeId) {
             const nextStorageKey = `episode:${destination.episodeId}`;
             try { sessionStorage.setItem(CANVAS_STATE_PREFIX + nextStorageKey, JSON.stringify({ target: { projectId: destination.projectId }, visible: destination.keepCanvasOpen, loadId: PAGE_LOAD_ID })); } catch { /* The route still switches if session storage is unavailable. */ }
-            if (storageKey === nextStorageKey) {
-                returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-                setTarget({ projectId: destination.projectId });
-                setCanvasSearch(new URLSearchParams());
-                setVisible(destination.keepCanvasOpen);
-                setRequestId(value => value + 1);
-            }
+            // 画布必须就地跟着切换：drama-studio 的 storageKey 固定、路由参数变化不会重挂载本组件，
+            // 只写 episode: 会话并导航会让覆盖层继续显示旧集画布（顶部仍是旧集、节点也是旧集）。
+            returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+            setTarget({ projectId: destination.projectId });
+            setCanvasSearch(new URLSearchParams());
+            setVisible(destination.keepCanvasOpen);
+            setRequestId(value => value + 1);
             const currentWorkspace = parentSearch.get("workspace");
             const workspace = currentWorkspace && currentWorkspace !== "series" ? currentWorkspace : undefined;
             navigate(dramaWorkbenchPath(destination.dramaId, destination.episodeId, workspace));
@@ -107,23 +106,24 @@ export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode;
                 const first = items[0], last = items.at(-1);
                 if (event.shiftKey && (document.activeElement === first || document.activeElement === panel.current)) { event.preventDefault(); last?.focus(); }
                 else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
-                return;
             }
-            if (event.key !== "Escape" || event.defaultPrevented) return;
-            if (document.querySelector("#canvas-director-dialog[aria-hidden='false']")) return;
-            if (document.querySelector(".ant-modal-wrap:not([style*='display: none']), .ant-dropdown:not(.ant-dropdown-hidden), .ant-drawer-open, [data-canvas-transient-tool]")) return;
-            queueMicrotask(() => { if (!event.defaultPrevented) collapse(); });
         };
         window.addEventListener("keydown", keydown);
         return () => { document.body.style.overflow = previousOverflow; window.removeEventListener("keydown", keydown); };
-    }, [visible, collapse]);
+    }, [visible]);
     useEffect(() => { if (workbench.current) workbench.current.inert = visible; }, [visible]);
     useEffect(() => {
         setWorkbenchCanvasOverlayTarget(visible ? overlay.current : null);
         return () => { if (visible) setWorkbenchCanvasOverlayTarget(null); };
     }, [target, visible]);
     const host = useMemo(() => target ? { projectId: target.projectId, active: visible, search, requestId, navigate: canvasNavigate, collapse, popupContainer, switchProductionCanvas } : null, [target, visible, search, requestId, canvasNavigate, collapse, popupContainer, switchProductionCanvas]);
-    return <WorkbenchCanvasContext.Provider value={{ openCanvas, restoreCanvas, switchProductionCanvas, visible, hasCanvas: Boolean(target) }}>
+    // context value 必须稳定：跟随目标变化时只更新 host，不让所有 useWorkbenchCanvas 消费方（制作台整页）重渲染。
+    const hasCanvas = Boolean(target);
+    const canvasContextValue = useMemo(
+        () => ({ openCanvas, restoreCanvas, switchProductionCanvas, visible, hasCanvas, collapse }),
+        [openCanvas, restoreCanvas, switchProductionCanvas, visible, hasCanvas, collapse],
+    );
+    return <WorkbenchCanvasContext.Provider value={canvasContextValue}>
         <div ref={workbench} className="h-full" data-workbench-underlay>{children}</div>
         {host && createPortal(<CanvasHostContext.Provider value={host}>
             <div ref={overlay} hidden={!visible} className="fixed inset-0 z-[900] bg-background/60 p-0 sm:p-3" data-workbench-canvas>
@@ -133,7 +133,6 @@ export function WorkbenchCanvas({ children, storageKey }: { children: ReactNode;
                     const href = link.getAttribute("href");
                     if (href?.startsWith("/")) { event.preventDefault(); event.stopPropagation(); canvasNavigate(href); }
                 }} className="relative flex h-full min-h-0 flex-col overflow-hidden bg-background outline-none sm:rounded-xl sm:border sm:border-border">
-                    <header className="absolute right-2 top-2 z-[100] flex h-10 items-center"><span className="sr-only">{t("director.canvasOverlay.title")}</span><Button type="text" icon={<PanelBottomClose className="size-4" />} onClick={collapse}>{t("director.canvasOverlay.collapse")}</Button></header>
                     <ConfigProvider getPopupContainer={() => panel.current || document.body}><div className="min-h-0 flex-1"><Suspense fallback={<p className="p-6 text-sm text-muted-foreground">{t("director.atomic.loading")}</p>}><CanvasSurface key={host.projectId} projectId={host.projectId} /></Suspense></div></ConfigProvider>
                 </div>
             </div>

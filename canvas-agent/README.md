@@ -2,7 +2,7 @@
 
 本地 Canvas Agent 用来连接画布网页和用户电脑上的 Codex / Claude Code。本地开发网页地址为 `http://localhost:3001`；Backend 已集成 `/agent` 与 `/mcp`，独立 17371 服务用于旧客户端兼容。
 
-Codex CLI 是可选依赖。画布、Backend MCP 与 ComfyUI 不依赖它；使用 Codex 对话前安装并登录 `npm install -g @openai/codex@0.146.0`。运行时优先使用项目中显式安装的 `@openai/codex`，再从 PATH 查找全局安装或独立可执行文件。未安装时仅对话入口提示安装，不阻止 HTTP 服务启动。
+Codex CLI 是可选依赖。画布、Backend MCP 与 ComfyUI 不依赖它；使用 Codex 对话前安装并登录 `npm install -g @openai/codex@0.160.0`。运行时优先使用项目中显式安装的 `@openai/codex`，再从 PATH 查找全局安装或独立可执行文件。未安装时仅对话入口提示安装，不阻止 HTTP 服务启动。
 
 ## 启动
 
@@ -72,10 +72,19 @@ codex mcp remove infinite-canvas
 
 仓库内提供了 Codex app 插件：`plugins/infinite-canvas`。在 Codex app 中添加本仓库的 marketplace 后，可以安装 `Infinite Canvas` 插件；插件会注册同一个 `infinite-canvas` MCP，并带上画布操作说明。
 
-添加本地 marketplace 时建议使用仓库绝对路径，避免 Codex 从其他工作目录解析失败：
+从 GitHub 一行安装，无需手动 clone 整个仓库：
 
 ```bash
-cd /path/to/infinite-canvas
+codex plugin marketplace add helishou/infinite-canvas-mcp \
+  --sparse .agents/plugins \
+  --sparse plugins/infinite-canvas
+codex plugin add infinite-canvas@infinite-canvas-local
+```
+
+更新用 `codex plugin marketplace upgrade infinite-canvas-local`。已 clone 仓库时也可指向本地路径：
+
+```bash
+cd /path/to/infinite-canvas-mcp
 codex plugin marketplace add "$(pwd)"
 codex plugin add infinite-canvas@infinite-canvas-local
 ```

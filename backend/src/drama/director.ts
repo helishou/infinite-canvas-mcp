@@ -156,11 +156,26 @@ export function publicProductionRecord<T extends { draft: EpisodeProductionData;
         ...(legacyPublished ? { publishedFormatStatus: "legacy-maintenance-required" } : {}) };
 }
 
+/** Share disk verification only within one synchronous readiness evaluation. */
+export function directorMediaReadContext(db: BackendDatabase, project: NonNullable<ReturnType<BackendDatabase["getCanvasProject"]>>) {
+    const digests = new Map<string, string | null>();
+    return { project, digest(storageKey: string): string | null {
+        if (digests.has(storageKey)) return digests.get(storageKey)!;
+        const media = db.getMediaFile(storageKey);
+        const digest = media && fs.existsSync(media.filePath)
+            ? crypto.createHash("sha256").update(fs.readFileSync(media.filePath)).digest("hex") : null;
+        digests.set(storageKey, digest);
+        return digest;
+    } };
+}
+
 /** Verify actual media bytes and project ownership, never a supplied PASS string. */
-export function validateDirectorMedia(db: BackendDatabase, projectId: string, d: DirectorProduction, targetIds?: string[]) {
-    const nodes = db.getCanvasProject(projectId)?.nodes as Array<Record<string, any>> | undefined;
+export function validateDirectorMedia(db: BackendDatabase, projectId: string, d: DirectorProduction, targetIds?: string[], context?: ReturnType<typeof directorMediaReadContext>) {
+    const project = context?.project ?? db.getCanvasProject(projectId);
+    const nodes = project?.nodes as Array<Record<string, any>> | undefined;
     if (!nodes) throw new Error("画布不存在");
-    const canvasRole = productionCanvasContext(db, projectId).role;
+    const mediaRead = context ?? directorMediaReadContext(db, project!);
+    const canvasRole = productionCanvasContext(db, projectId, project).role;
     const plan = new Map(list(d.source.asset_plan).map(a => [String(a.asset_id || a.id), a]));
     const visiting = new Set<string>(), visited = new Set<string>();
     const visit = (id: string) => {
@@ -203,7 +218,11 @@ export function validateDirectorMedia(db: BackendDatabase, projectId: string, d:
         if (artifact.kind === "image" && styleRequired && !isStyleAsset && !styleAnchorNodeId && artifact.targetId !== obj(d.source.style_lock).anchor_asset_id) {
             const styleId = String(obj(d.source.style_lock).anchor_asset_id || "");
             const style = d.assets[styleId];
-            if (!style || !style.storageKey || !style.sha256 || artifact.references.at(-1)?.storageKey !== style.storageKey || !dependencies.includes(styleId)) throw new Error("缺少有效的末槽 STYLE_MOTHER 引用");
+            if (!style) throw new Error(`STYLE_ANCHOR_ASSET_MISSING: 找不到风格锚点资产:${styleId}`);
+            if (!style.storageKey) throw new Error(`STYLE_ANCHOR_STORAGE_KEY_MISSING: 风格锚点资产缺少 storageKey:${styleId}`);
+            if (!style.sha256) throw new Error(`STYLE_ANCHOR_HASH_MISSING: 风格锚点资产缺少 sha256:${styleId}`);
+            if (artifact.references.at(-1)?.storageKey !== style.storageKey) throw new Error(`STYLE_ANCHOR_REFERENCE_MISMATCH: 产物末槽引用未绑定风格锚点:${styleId}`);
+            if (!dependencies.includes(styleId)) throw new Error(`STYLE_ANCHOR_DEPENDENCY_MISSING: 产物未声明风格锚点依赖:${styleId}`);
         }
         for (const ref of artifact.references) {
             const node = nodes.find(n => n.id === ref.nodeId);
@@ -216,8 +235,7 @@ export function validateDirectorMedia(db: BackendDatabase, projectId: string, d:
             const keys = node ? [...(node.type === "character" ? resolveCanvasCharacterImageReferences(node) : resolveCanvasImageReferenceNode(node)).map(r => r.storageKey), node.storageKey, meta.storageKey, meta.resultStorageKey,
                 ...(boundStoryboardMedia ? [ref.storageKey] : [])] : [];
             if ((!node || !keys.includes(ref.storageKey)) && !archivedStoryboardBinding) throw new Error(`参考不属于目标画布节点或正式分镜轨：${ref.label}`);
-            const media = db.getMediaFile(ref.storageKey);
-            if (!media || !fs.existsSync(media.filePath) || crypto.createHash("sha256").update(fs.readFileSync(media.filePath)).digest("hex") !== ref.sha256) throw new Error(`参考媒体字节或版本不一致：${ref.label}`);
+            if (mediaRead.digest(ref.storageKey) !== ref.sha256) throw new Error(`参考媒体字节或版本不一致：${ref.label}`);
             const selectedCanvasStyleAnchor = ref.role === "style" && ref.nodeId === styleAnchorNodeId;
             const registeredAssetBinding = ref.assetId
                 ? d.assets[ref.assetId]?.storageKey === ref.storageKey && d.assets[ref.assetId]?.sha256 === ref.sha256

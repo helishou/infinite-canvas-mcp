@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { resetStaleSharedIdentityPictureSelections, sharedSubjectPictureMedia } from "./shared-subject-picture.js";
+import { productionLayoutStableId } from "./production-layout-geometry.js";
+import { resetStaleSharedIdentityPictureSelections, sharedSubjectOutfitPictureBindings, sharedSubjectPictureMedia } from "./shared-subject-picture.js";
 import { sharedAssetClipInputOperations } from "./clip-inputs.js";
 
 test("shared character updates release only stale default identity image pins", () => {
@@ -146,5 +147,24 @@ test("shared H3 character references keep each labeled outfit mapped to its own 
     const groupOnly = (operations.find(operation => (operation as any).patch.id === "clip-with-group-only") as any).patch;
     assert.deepEqual(groupOnly.h3CharacterGroups.red.outfits.map((outfit: any) => [outfit.name, outfit.storageKey]), [
         ["白衣四试图", "image:white"], ["裸四视图", "image:snake"],
+    ]);
+});
+
+test("shared character outfits expand into selectable picture bindings", () => {
+    const subject = { id: "SUB", kind: "character", entityRef: { ownerKind: "episode", ownerId: "EP", kind: "character", id: "CHAR" }, pictureBindings: [] };
+    const assetPlan = { kind: "character", id: "AST", entity_id: "CHAR" };
+    const sourceNode = { id: "shared-character", type: "character", metadata: {
+        characterPrimaryIndex: 0,
+        characterImages: [
+            { outfit: "默认", storageKey: "image:default" },
+            { outfit: "人首龙身", storageKey: "image:dragon" },
+        ],
+    } };
+    const bindings = sharedSubjectOutfitPictureBindings(subject, assetPlan, "EP", "CANVAS", sourceNode);
+    assert.equal(bindings.length, 2, "共享节点每套 characterImages 都有一条服装绑定，数量与节点目录一致");
+    const localNodeId = productionLayoutStableId("production-entity", "episode", "EP", "character", "CHAR");
+    assert.deepEqual(bindings.map(binding => [binding.provides, binding.defaultFor, binding.selection]), [
+        [["clothing"], [], { mode: "selected_result", resultId: `${localNodeId}:character-image:image:default` }],
+        [["clothing"], [], { mode: "selected_result", resultId: `${localNodeId}:character-image:image:dragon` }],
     ]);
 });

@@ -9,6 +9,7 @@
 | Backend dev / dev:watch | 带空闲保护的开发重载器，监听 Backend src 和共享 Agent dist | 核对 pending / ready 日志与新 PID；运行任务、待确认、Agent 回合或写请求会延后重载 |
 | Backend dev:once | `tsx src/index.ts`，单次启动 | 核对实际进程是否加载源码，需要时再处理必要重载 |
 | Backend start 或明确的 dist 消费方 | `backend/dist` | 根目录 `corepack pnpm --filter @helishou/infinite-canvas-backend run build` |
+| 根目录 start:backend | 构建共享包与 Backend 后，由常驻代理加载 Backend dist，关闭源码监听 | 空闲后停止原 Backend，再启动；源码和构建变化需下次启动应用 |
 | Backend 导入 canvas-agent | 包 exports 指向 `canvas-agent/dist` | 根目录 `corepack pnpm --filter @basketikun/canvas-agent run build`，确认消费进程加载 |
 | 普通画布插件 | `web/public/plugins` 的 bundle | 根目录 `corepack pnpm run build:plugins`，核对实际加载 URL |
 | H3 内置 UI，Vite dev | HOST_SYSTEM_PLUGINS 引用源码 | HMR 后验证页面 |
@@ -25,7 +26,9 @@ H3 版本来源与 SDK 构建规则见[插件约定](../../../../plugins/canvas/
 - 生产代理池启用时，重载前除普通会话 `codexBusy` 和媒体任务外，还要读取 Backend `/production/worker-status`，确认生产／审核代理池 `busy=false`；旧进程未提供此接口时，核对持久工作记录与该进程已加载能力，不能把普通会话空闲当成生产代理空闲。
 - 开发重载同时等待已排队或正在执行的正式编译完成；编译请求返回后后台工作仍算忙碌，不能只用 HTTP 写请求结束判断可重载。
 - 核对端点、完整命令行、PID、创建时间及相关日志；LISTENING、lock 文件或同名进程不能单独证明正确版本。
+- 已授权的存储维护窗口可由现有 `backend.lock` 登记实际维护进程；持有者仍存活且命令行确属该数据目录的维护写入时，不因它不是 Backend 进程就删锁或自动拉起服务。维护结束后释放自己的登记并恢复原启动入口，不能按经过多久推断维护失效。
 - `dev:local` 会清理旧服务，不作探活；不启动第二套服务或按进程名/端口批量停止。
+- `scripts/dev-engine.mjs` 监听 `comfyui2api/src` 与 `comfyui2api/web/src`：源码变化后等引擎任务表空闲再重建 dist 并重启子进程（debounce 500ms、空闲重试 2s，`--no-watch` / `COMFYUI2API_NO_WATCH` 关闭）。工作流图 JSON 即时生效，字段配置仍须走 `PUT /api/workflows/{name}/config`；改脚本自身需重启 dev 栈。
 - 已授权重载只操作未加载变更的相关服务；已有 watch 更新不要再重启。Vite 与 ComfyUI 不因 Backend 变更一起重启。
 - 默认 MCP 使用常驻 Backend `/mcp`。Backend 重载使内存 session 失效，客户端重新初始化；先分清实际聊天客户端与 gateway。
 - 旧 schema、旧 bundle、旧进程和业务异常是四类问题，分别取证。修改文件 mtime 强制重载也属于服务动作，不能作为绕过授权的技巧。

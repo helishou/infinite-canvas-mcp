@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import { once } from 'node:events';
 import test from 'node:test';
 import { createStableBackendProxy } from './dev-backend-proxy.mjs';
+import { readLockStatus } from './dev-backend-watch.mjs';
 
 const WebSocket = createRequire(import.meta.url)('ws');
 
@@ -43,6 +47,54 @@ test('returns structured 503 after the readiness wait expires', async t => {
     assert.equal(response.status, 503);
     assert.equal(response.headers.get('retry-after'), '1');
     assert.equal((await response.json()).code, 'BACKEND_RELOADING');
+});
+
+test('preserves waiting requests across repeated not-ready notifications', async t => {
+    let requests = 0;
+    const backend = http.createServer((req, res) => { requests++; res.end('ready'); });
+    const targetPort = await listen(backend);
+    const proxy = createStableBackendProxy({ port: 0, targetPort, readyWaitMs: 500 });
+    await once(proxy.server, 'listening');
+    t.after(async () => { proxy.close(); await close(backend); });
+    const received = once(proxy.server, 'request');
+    const pending = fetch(`http://127.0.0.1:${proxy.server.address().port}/canvas/projects/P/collaboration`);
+    await received;
+    proxy.setBackendReady(false);
+    proxy.setBackendReady(false);
+    assert.equal(requests, 0);
+    proxy.setBackendReady(true);
+    const response = await pending;
+    assert.equal(response.status, 200);
+    assert.equal(await response.text(), 'ready');
+    assert.equal(requests, 1);
+});
+
+test('not-ready notifications preserve the original readiness deadline', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 1, readyWaitMs: 30 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    const received = once(proxy.server, 'request');
+    const pending = fetch(`http://127.0.0.1:${proxy.server.address().port}/canvas/projects`);
+    await received;
+    proxy.setBackendReady(false);
+    const response = await pending;
+    assert.equal(response.status, 503);
+    const data = await response.json();
+    assert.equal(data.code, 'BACKEND_RELOADING');
+    assert.match(data.error, /30ms/);
+});
+
+test('answers health probes immediately with BACKEND_RELOADING instead of holding them', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 1, readyWaitMs: 3000 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    const started = Date.now();
+    const response = await fetch(`http://127.0.0.1:${proxy.server.address().port}/health`);
+    assert.equal(response.status, 503);
+    assert.equal(response.headers.get('retry-after'), '1');
+    const data = await response.json();
+    assert.equal(data.code, 'BACKEND_RELOADING');
+    assert.ok(Date.now() - started < 1000, '探活不能等 readiness 超时');
 });
 
 test('waits for a competing watcher to release the public port before binding', async t => {
@@ -186,4 +238,114 @@ test('overwrites a client-supplied forwarded address with the actual peer addres
     });
     assert.equal(response.status, 200);
     assert.equal(forwardedAddress, '127.0.0.1');
+});
+
+// --- 任务 A：GET /status 与端口对账 ---
+
+test('answers /status immediately with 503 and full body while not ready', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 17372, readyWaitMs: 3000 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    proxy.setChildStatus({ pid: 41172, expectedPort: 17372, actualPort: null, ready: false, startedAt: '2026-12-13T11:22:34.858Z' });
+    const started = Date.now();
+    const response = await fetch(`http://127.0.0.1:${proxy.server.address().port}/status`);
+    assert.equal(response.status, 503);
+    assert.ok(Date.now() - started < 1000, '/status must not wait for the readiness window');
+    const body = await response.json();
+    assert.equal(body.ready, false);
+    assert.equal(body.reloading, true);
+    assert.equal(body.child.pid, 41172);
+    assert.equal(body.child.expectedPort, 17372);
+    assert.equal(body.proxy.targetPort, 17372);
+    assert.equal(body.proxy.publicPort, proxy.server.address().port);
+    assert.ok('lock' in body, 'full body must carry lock even when not ready');
+});
+
+test('answers /status with 200 and child pid once ready', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 17372, readyWaitMs: 100 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    proxy.setChildStatus({ pid: 41172, expectedPort: 17372, actualPort: 17372 });
+    proxy.setBackendReady(true);
+    const response = await fetch(`http://127.0.0.1:${proxy.server.address().port}/status`);
+    assert.equal(response.status, 200);
+    const body = await response.json();
+    assert.equal(body.ready, true);
+    assert.equal(body.reloading, false);
+    assert.equal(body.child.pid, 41172);
+    assert.equal(body.child.actualPort, 17372);
+    assert.equal(body.child.ready, true);
+    assert.equal(body.child.portMismatch, false);
+});
+
+test('reports portMismatch when actualPort differs from expectedPort', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 17372, readyWaitMs: 100 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    proxy.setChildStatus({ pid: 41172, expectedPort: 17372, actualPort: 17371 });
+    const body = await (await fetch(`http://127.0.0.1:${proxy.server.address().port}/status`)).json();
+    assert.equal(body.child.portMismatch, true);
+    assert.equal(body.child.actualPort, 17371);
+    assert.equal(body.child.expectedPort, 17372);
+});
+
+test('treats a missing listenPort (old child) as actualPort=null without mismatch', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 17372, readyWaitMs: 100 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    proxy.setChildStatus({ pid: 41172, expectedPort: 17372, actualPort: null });
+    const body = await (await fetch(`http://127.0.0.1:${proxy.server.address().port}/status`)).json();
+    assert.equal(body.child.actualPort, null);
+    assert.equal(body.child.portMismatch, false);
+});
+
+test('answers /status OPTIONS preflight locally with CORS while not ready', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 17372, readyWaitMs: 3000 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    const origin = 'http://127.0.0.1:3001';
+    const started = Date.now();
+    const response = await fetch(`http://127.0.0.1:${proxy.server.address().port}/status`, {
+        method: 'OPTIONS',
+        headers: { origin, 'access-control-request-method': 'GET' },
+    });
+    assert.equal(response.status, 204);
+    assert.equal(response.headers.get('access-control-allow-origin'), origin);
+    assert.ok(Date.now() - started < 1000);
+});
+
+test('timeout 503 still carries the child summary without changing the error code', async t => {
+    const proxy = createStableBackendProxy({ port: 0, targetPort: 17372, readyWaitMs: 20 });
+    await once(proxy.server, 'listening');
+    t.after(() => proxy.close());
+    proxy.setChildStatus({ pid: 41172, expectedPort: 17372, actualPort: 17372 });
+    const response = await fetch(`http://127.0.0.1:${proxy.server.address().port}/mcp`);
+    assert.equal(response.status, 503);
+    const body = await response.json();
+    assert.equal(body.code, 'BACKEND_RELOADING');
+    assert.equal(body.child.pid, 41172);
+    assert.equal(body.child.expectedPort, 17372);
+});
+
+test('readLockStatus is read-only and only marks stale once the child is ready', t => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'backend-lock-'));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const lockPath = path.join(dir, 'backend.lock');
+    fs.writeFileSync(lockPath, JSON.stringify({ pid: 999, startedAt: '2026-12-13T00:00:00.000Z', watchInstance: true }));
+    const before = fs.readFileSync(lockPath, 'utf8');
+
+    const notReady = readLockStatus(lockPath, 41172, false);
+    assert.equal(notReady.pid, 999);
+    assert.equal(notReady.matchesChild, false);
+    assert.equal(notReady.stale, false, 'must not mark stale before the child is ready');
+
+    const readyStale = readLockStatus(lockPath, 41172, true);
+    assert.equal(readyStale.stale, true);
+
+    const readyMatch = readLockStatus(lockPath, 999, true);
+    assert.equal(readyMatch.matchesChild, true);
+    assert.equal(readyMatch.stale, false);
+
+    assert.equal(fs.readFileSync(lockPath, 'utf8'), before, 'readLockStatus must not write or delete the lock');
+    assert.equal(fs.existsSync(lockPath), true);
 });

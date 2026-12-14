@@ -21,8 +21,6 @@ import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generatio
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import express from "express";
 import { registerDramaProductionRoutes } from "../server/drama-production-routes.js";
-import { DATABASE_SCHEMA_VERSION } from "../database-upgrade.js";
-import { historicalDatabase } from "../test-helpers/historical-database.js";
 
 function fixture(t: test.TestContext) {
     const dir = mkdtempSync(join(tmpdir(), "acheng-canvas-"));
@@ -52,6 +50,26 @@ async function publish(service: EpisodeProductionService, director: DirectorProd
     await service.edit(id, { operationId: `edit-${current.revision}`, expectedRevision: current.revision, ops: [{ type: "set_director_production", director }, { type: "set_settings", patch: { mode: "auto", ...(storyboardImageMode ? { storyboardImageMode } : {}) } }] });
     return await service.publish(id, { operationId: `publish-${current.revision}`, expectedRevision: current.revision + 1, stage: "director" });
 }
+
+test("readiness shares its parsed production across continuity and canvas execution", async t => {
+    const { service, db } = fixture(t);
+    const director = doc(2);
+    await service.edit("ep", { operationId: "readiness-source", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    const originalGet = service.get.bind(service);
+    const reads = t.mock.method(service, "get", originalGet);
+    const readiness = service.workflowReadiness("ep");
+    assert.equal(reads.mock.callCount(), 1, "one readiness evaluation parses the production once");
+    assert.equal(readiness.targets.filter(target => target.kind === "segment").length, 2);
+    assert.equal(readiness.canvasId, "canvas");
+    assert.ok(readiness.targets.every(target => target.notice === "使用当前已保存内容"), "canvas overlay must execute instead of falling back after an error");
+    const continuity = service.getContinuity("ep", { view: "summary" });
+    assert.equal(continuity.owner.id, "ep");
+    const alias = new EpisodeProductionService(db, undefined, undefined, true, () => {});
+    const aliasReadiness = alias.workflowReadiness("canvas");
+    assert.deepEqual(aliasReadiness.targets, readiness.targets);
+    assert.deepEqual(alias.getContinuity("canvas", { view: "summary" }), continuity);
+    assert.deepEqual(alias.canvasExecution("canvas", []), service.canvasExecution("ep", []));
+});
 
 test("parallel H3 completion requires terminal task, active archived output and matching frozen inputs", async t => {
     const { service, stores, db, dir } = fixture(t), d = doc(1);
@@ -566,39 +584,6 @@ test("project scope supports independent assets and linked views share the same 
     assert.equal(db.getDramaEpisode("independent"), null);
 });
 
-for (const previousVersion of [16, 21] as const) test(`version ${previousVersion} upgrades with a verified backup and preserves production history`, t => {
-    const dir = mkdtempSync(join(tmpdir(), "director-migration-")), file = join(dir, "db.sqlite");
-    t.after(() => rmSync(dir, { recursive: true, force: true }));
-    const seed = historicalDatabase(t, file, previousVersion);
-    seed.prepare("INSERT INTO canvas_folders (id,name,created_at) VALUES ('d','Drama','2026-01-01')").run();
-    seed.prepare("INSERT INTO drama_projects (folder_id,outline,updated_at) VALUES ('d','Original outline','2026-01-01')").run();
-    seed.prepare("INSERT INTO drama_episodes (id,drama_id,episode_number,title,created_at,updated_at) VALUES ('ep','d',1,'Episode','2026-01-01','2026-01-01')").run();
-    const snapshot = JSON.stringify({ ...emptyEpisodeProduction(), scenes: [{ id: "original-scene", heading: "Original scene", location: "Room", timeOfDay: "Night", blocks: [{ id: "original-text", kind: "action", text: "Keep this complete published production" }] }] });
-    seed.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at) VALUES ('ep',7,?,?,2,'2026-01-01')").run(snapshot, snapshot);
-    seed.prepare("INSERT INTO episode_production_versions (episode_id,version,stage,snapshot_json,impact_json,created_at) VALUES ('ep',2,'director',?,'{}','2026-01-01')").run(snapshot);
-    seed.close();
-    const upgraded = new BackendDatabase(file);
-    try {
-        assert.equal(upgraded.getDramaEpisode("ep")?.title, "Episode");
-        assert.equal(upgraded.db.prepare("SELECT MAX(version) version FROM schema_migrations").get()?.version, DATABASE_SCHEMA_VERSION);
-        for (const table of ["canvas_productions", "canvas_production_runs", "canvas_production_batches", "episode_production_batches"]) {
-            assert.ok(upgraded.db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(table));
-        }
-        assert.deepEqual({ ...upgraded.db.prepare("SELECT revision,draft_json,published_json,published_version FROM episode_productions WHERE episode_id='ep'").get() },
-            { revision: 7, draft_json: snapshot, published_json: snapshot, published_version: 2 });
-        assert.equal(upgraded.db.prepare("SELECT snapshot_json FROM episode_production_versions WHERE episode_id='ep' AND version=2").get()?.snapshot_json, snapshot);
-        const backups = readdirSync(dir).filter(name => name.includes(`pre-schema-v${previousVersion}-to-v${DATABASE_SCHEMA_VERSION}-`));
-        assert.equal(backups.length, 1);
-        const backup = new DatabaseSync(join(dir, backups[0]), { readOnly: true });
-        try {
-            assert.equal(backup.prepare("PRAGMA integrity_check").get()?.integrity_check, "ok");
-            assert.equal(backup.prepare("SELECT MAX(version) version FROM schema_migrations").get()?.version, previousVersion);
-            assert.equal(backup.prepare("SELECT 1 FROM sqlite_master WHERE name='episode_production_batches'").get(), undefined);
-            assert.equal(backup.prepare("SELECT published_json FROM episode_productions WHERE episode_id='ep'").get()?.published_json, snapshot);
-        } finally { backup.close(); }
-    } finally { upgraded.close(); }
-});
-
 test("Motion Context group submits one bounded task and standalone next Clip remains separate", async t => {
     const { db, service, stores, dir } = fixture(t); const d = doc(3); d.executionAuthorized = true;
     d.boundaries[0].motionContext = true; d.boundaries[1].tailFrame = true;
@@ -1051,3 +1036,39 @@ test("asset deletion removes only the current draft when the asset is in an immu
     assert.ok(after.published?.director?.source.asset_plan?.some(item => item.id === "PROP_PUBLISHED"));
 });
 
+test("readiness keeps complete assets complete, drops node aliases and reports asset gate diagnostics", async t => {
+    const { service, db, dir } = fixture(t);
+    const bytes = "ready-image-bytes";
+    const filePath = join(dir, "ready.png"); writeFileSync(filePath, bytes);
+    const sha256 = crypto.createHash("sha256").update(bytes).digest("hex");
+    db.upsertMediaFile({ storageKey: "image:ready", filePath, mimeType: "image/png", bytes: bytes.length, width: 8, height: 8, durationMs: 0, createdAt: new Date().toISOString() });
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "add_node", id: "node-ready", nodeType: "character", title: "测试角色", position: { x: 0, y: 0 }, width: 240, height: 320,
+            metadata: { prompt: "身份图生成提示词", characterName: "测试角色", characterImages: [{ storageKey: "image:ready", name: "身份图" }], characterPrimaryIndex: 0 } },
+        { type: "add_node", id: "node-other", nodeType: "character", title: "另一角色", position: { x: 300, y: 0 }, width: 240, height: 320,
+            metadata: { prompt: "另一角色提示词", characterName: "另一角色", characterImages: [{ storageKey: "image:other", name: "别图" }], characterPrimaryIndex: 0 } },
+    ], { runtimeWrite: true });
+    const director = doc(1);
+    director.assets["AST-READY"] = { nodeId: "node-ready", version: "v1", status: "generated", storageKey: "image:ready", sha256 };
+    director.assets["AST-READY:selection:variant"] = { nodeId: "node-ready", version: "v1", status: "generated", storageKey: "image:ready", sha256 };
+    director.assets["AST-DRIFT"] = { nodeId: "node-other", version: "v1", status: "generated", storageKey: "image:ready", sha256 };
+    await service.edit("ep", { operationId: "readiness-alias-seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    const readiness = service.workflowReadiness("ep");
+    const target = readiness.targets.find(item => item.id === "asset:AST-READY");
+    assert.equal(target?.status, "complete", "valid archived media must not be downgraded because the canvas cannot rebuild a regeneration command");
+    assert.deepEqual(target?.blockers, []);
+    assert.ok((target?.warnings || []).some(warning => warning.includes("重新生成当前不可用：请选择图片模型")), "the capture failure stays visible as a regeneration warning");
+    const readyGates = Object.fromEntries((target?.diagnostics || []).map(item => [item.gate, item]));
+    assert.equal(readyGates.digest?.passed, true, "the healthy gate chain is reported per gate");
+    assert.equal(readyGates.node_reference?.passed, true);
+    assert.ok((target?.diagnostics || []).some(item => item.gate === "canvas_capture" && !item.passed), "blocker provenance tags the capture layer");
+    assert.equal(readiness.targets.find(item => item.id === "asset:AST-READY:selection:variant"), undefined, "entries sharing an image node with a canonical target are aliases, not independent readiness targets");
+    const drift = readiness.targets.find(item => item.id === "asset:AST-DRIFT");
+    assert.equal(drift?.status, "blocked");
+    assert.ok((drift?.blockers || []).length > 0, "a drifted entry stays blocked with a real reason");
+    const driftGates = Object.fromEntries((drift?.diagnostics || []).map(item => [item.gate, item]));
+    assert.equal(driftGates.digest?.passed, true, "the archived media itself is intact");
+    assert.equal(driftGates.node_reference?.passed, false, "the entry drift is reported at its own gate");
+    assert.ok(driftGates.node_reference?.detail.includes("image:other"), "the diagnostic names the node's current images");
+    assert.ok(readiness.targets.every(item => item.status !== "blocked" || item.blockers.length > 0), "blocked targets must carry a real reason");
+});

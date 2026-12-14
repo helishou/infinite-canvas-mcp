@@ -1,6 +1,6 @@
 import { appendScenePalettePrompt, sceneNodesByIds } from "../canvas/scene-generation-context.js";
 import crypto from 'node:crypto';
-import fs from 'node:fs';
+import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
 import { canonicalProduction, productionImageModel, productionSceneEntries, type EpisodeProductionData } from '@basketikun/canvas-agent/drama/production-contract';
 import { compileReferenceSubmission, assertReferenceCompilation, productionImageInput } from '@basketikun/canvas-agent/reference-contract';
 import { resolveH3Runtime, h3StoryboardIssues } from '@basketikun/canvas-agent/plugins/minimax-h3/runtime-params';
@@ -53,7 +53,7 @@ export function effectiveTargetInput(project: CanvasProject, nodeId: string, seg
         .sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER));
     const referenceNodes = incoming.filter(edge => ![nodeId, source.id].includes(edge.fromNodeId)).map(edge => edge.fromNodeId).filter(id => {
         const ref = rows(project.nodes).find(node => node.id === id);
-        return !ref || ["image", "character", "scene"].includes(ref.type) || ref.type === "config" && ref.metadata?.generationMode === "image";
+        return !ref || ["image", "character", "scene", "prop"].includes(ref.type) || ref.type === "config" && ref.metadata?.generationMode === "image";
     });
     const baselineReferences = productionImageInput(source)?.references || formal?.references || [];
     const references = referenceNodes.flatMap(id => resolveCanvasImageReferencesByIds(project, source.id, [id]).map(ref => {
@@ -81,6 +81,15 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
         if (asset && asset.nodeId) nodeByTarget.set(`frame:${shotId}`, asset.nodeId);
     }
     for (const group of data.clipGroups) if (group.nodeId) nodeByTarget.set(`segment:${group.id}`, group.nodeId);
+    // Quick-storyboard keyframes are archived production inputs without an image-node owner
+    // (Subject Prompt v2 resolves them by storageKey); they carry no canvas generation target.
+    targetIds = targetIds.filter(id => {
+        if (!id.startsWith('frame:') || nodeByTarget.has(id)) return true;
+        const keyframeAssetId = data.director?.shotInputs[id.slice('frame:'.length)]?.keyframeAssetId;
+        const asset = keyframeAssetId ? data.director?.assets[keyframeAssetId] : undefined;
+        if (!asset?.canvasReferenceBindingId || !asset.storageKey) return true;
+        return !media(asset.storageKey)?.filePath;
+    });
     const canonicalImages = new Map<string, string>(), aliases: Array<{ targetId: string; canonicalId: string }> = [];
     targetIds = targetIds.filter(id => {
         const nodeId = nodeByTarget.get(id);
@@ -144,9 +153,8 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
             }
             const keys = segmentId ? compiledKeys || rows((effective as any).references).map(ref => ref.storageKey || rows(frozen.referenceCatalog).find(asset => asset.id === ref.assetId)?.storageKey).filter(Boolean) : rows(command.references).map(ref => ref.storageKey).filter(Boolean);
             for (const key of keys) {
-                const info = media(String(key));
-                if (!info?.filePath || !fs.existsSync(info.filePath)) throw new Error(`参考文件不存在：${key}`);
-                const sha256 = crypto.createHash('sha256').update(fs.readFileSync(info.filePath)).digest('hex');
+                const sha256 = archivedMediaDigest(media(String(key)));
+                if (!sha256) throw new Error(`参考文件不存在：${key}`);
                 (frozen as any).canvasReferenceDigests[key] = sha256;
                 if (segmentId) {
                     const asset = rows(frozen.referenceCatalog).find(asset => asset.storageKey === key);

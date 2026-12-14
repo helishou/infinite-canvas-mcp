@@ -59,6 +59,25 @@ test("standalone production routes remain on their existing page", () => {
     assert.doesNotMatch(path, /edit=1/);
 });
 
+test("studio navigation targets the episode workbench instead of the director page", () => {
+    const presentation = {
+        key: "work:episode:episode-1", workId: "work-1",
+        owner: { kind: "episode" as const, id: "episode-1" },
+        canvasId: "canvas-1", workspace: "shots" as const,
+        action: "produce" as const, status: "ready" as const,
+        targetKind: "segment", targetId: "segment-1", runId: "run-1",
+    };
+    const path = productionPresentationPath(presentation, { id: "canvas-1", path: "/canvas/canvas-1?edit=1" }, { view: "studio" });
+    const url = new URL(path, "http://localhost");
+    assert.equal(url.pathname, "/drama-studio");
+    assert.equal(url.searchParams.get("episodeId"), "episode-1");
+    assert.equal(url.searchParams.get("workspace"), "shots");
+    assert.equal(url.searchParams.get("target"), "segment:segment-1");
+    assert.equal(url.searchParams.get("runId"), "run-1");
+    assert.throws(() => productionPresentationPath({ ...presentation, owner: { kind: "canvas", id: "canvas-1" } }, undefined, { view: "studio" }), /只支持分集/);
+    assert.match(productionPresentationPath(presentation, { id: "canvas-1", path: "/canvas/canvas-1?edit=1" }, { view: "director" }), /^\/canvas\/canvas-1\?/);
+});
+
 test("in-app navigation marks are consumed exactly once so unreachable destinations return to the caller", () => {
     const store = new Map<string, string>();
     const previousStorage = (globalThis as Record<string, unknown>).sessionStorage;

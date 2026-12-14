@@ -1,8 +1,60 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { clipInputOperations, reconcileCharacterGroupOutfitSelection, remapPromptPicturesByBinding } from "./clip-inputs.js";
+import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapPromptPicturesByBinding, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
+import { refsForSegment } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
+
+// 造型章节范围：段要用的角色图从章节真值派生；无章/无命中时返回空表，调用方保持主图。
+test("chapter look overrides the compiler's character image only when the chapter range matches", () => {
+    const characterNode = { id: "CHAR", type: "character", metadata: { characterPrimaryIndex: 0, characterImages: [
+        { storageKey: "image:base", url: "/base.png", outfit: "本体" },
+        { storageKey: "image:early", url: "/early.png", outfit: "前期", fromChapter: 1, toChapter: 10 },
+        { storageKey: "image:late", url: "/late.png", outfit: "后期", fromChapter: 11, toChapter: 0 },
+    ] } };
+    const ref = (storageKey: string) => ({ label: "<Picture 1> 角色", nodeId: "CHAR", storageKey, mediaType: "image" });
+    const refs = [ref("image:base")];
+    const pick = (chapters: number[]) => resolveChapterLookMedia(refs, [characterNode], chapters).get("CHAR")?.storageKey;
+    assert.equal(pick([5]), "image:early");
+    assert.equal(pick([12, 30]), "image:late");
+    assert.equal(pick([]), undefined, "no chapter list -> keep the compiled primary");
+    assert.equal(pick([40, 5]), "image:early", "smallest chapter decides");
+    assert.equal(resolveChapterLookMedia(refs, [characterNode], [12]).get("CHAR")?.url, "/late.png");
+    // 多张身份图引用不做替换；角色本体只有一套图也不做替换。
+    assert.equal(resolveChapterLookMedia([ref("image:base"), ref("image:extra")], [characterNode], [12]).size, 0);
+    assert.equal(resolveChapterLookMedia(refs, [{ ...characterNode, metadata: { ...characterNode.metadata, characterImages: [characterNode.metadata.characterImages[0]] } }], [12]).size, 0);
+});
+
+test("chapter look respects narrower ranges and never invents media for an unmatched chapter", () => {
+    const node = (images: Array<Record<string, unknown>>) => ({ id: "CHAR", type: "character", metadata: { characterPrimaryIndex: 1, characterImages: images } });
+    const ref = [{ label: "<Picture 1> 角色", nodeId: "CHAR", storageKey: "image:base", mediaType: "image" }];
+    const narrow = resolveChapterLookMedia(ref, [node([
+        { storageKey: "image:base" }, { storageKey: "image:narrow", fromChapter: 1, toChapter: 5 }, { storageKey: "image:wide", fromChapter: 1, toChapter: 50 },
+    ])], [3]).get("CHAR")?.storageKey;
+    assert.equal(narrow, "image:narrow");
+    assert.equal(resolveChapterLookMedia(ref, [node([
+        { storageKey: "image:base" }, { storageKey: "image:far", fromChapter: 20, toChapter: 30 },
+    ])], [5]).size, 0, "unmatched chapter -> no override, primary wins");
+});
+
+test("workbench keyframe edits refresh the existing storyboard slot instead of retaining old media", () => {
+    const data = { director: { source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+        fps_num: 24, fps_den: 1, shots: [{ id: "S", duration_frames: 24,
+            keyframes: [{ id: "KF-S-WORKBENCH", assetId: "FRAME", requiredForSubmission: true, anchor: "opening", sourceNode: { nodeId: "NEW" } }] }] },
+        assets: { FRAME: { storageKey: "image:new", nodeId: "NEW" } } }, shots: [] } as any;
+    const existing = { storyboardShots: [{ id: "S", duration: 1, referenceBindingId: "slot" }],
+        referenceBindings: [{ id: "slot", assetId: "FRAME", role: "storyboard", mediaType: "image", storageKey: "image:old", sourceNodeId: "OLD" }] };
+    const track = formalStoryboardTrack(data, { shotIds: ["S"] } as any, existing)!;
+    assert.equal(track.storyboardShots[0].referenceBindingId, "slot");
+    assert.equal(track.referenceBindings?.length, 1);
+    assert.equal(track.referenceBindings?.[0].storageKey, "image:new");
+    assert.equal(track.referenceBindings?.[0].sourceNodeId, "NEW");
+    assert.equal(existing.referenceBindings[0].storageKey, "image:old");
+    data.director.source.shots[0].keyframes = [];
+    const cleared = formalStoryboardTrack(data, { shotIds: ["S"] } as any, existing)!;
+    assert.equal(cleared.storyboardShots[0].referenceBindingId, undefined);
+    assert.deepEqual(cleared.referenceBindings, []);
+});
 
 function layoutFor(...groups: Array<{ id: string; nodeId: string; sceneId: string }>) {
     return {
@@ -107,6 +159,149 @@ test("a full projection inserts every current Clip, including rows lost earlier"
     assert.deepEqual(deletes(clipInputOperations(drifted, twoSceneProduction, layout, {}, new Set()).operations), ["clip-gone"]);
 });
 
+test("a Clip inserted mid-timeline inherits scene bindings, character groups, and mode from sibling rows", () => {
+    const sibling = {
+        ...projectedClip("clip-a", "CLIP_A"), taskMode: "ref2va",
+        referenceBindings: [
+            { id: "scene-binding", role: "scene", usage: "reference", picturePurpose: ["scene"], sourceNodeId: "scene-node", storageKey: "image:room", mediaType: "image", enabled: true },
+            { id: "shot-binding", role: "storyboard", usage: "first_last", sourceNodeId: "frame-node", storageKey: "image:frame", mediaType: "image", enabled: true },
+        ],
+        h3CharacterGroups: { "group-muli": { id: "group-muli", characterNodeId: "entity-muli", subjectId: "SUBJ-MULI", outfitEnabled: true, outfits: [{ id: "o1", name: "ritual", storageKey: "image:ritual", enabled: true }] } },
+    };
+    const sameNodeLayout = layoutFor({ id: "CLIP_A", nodeId: "H3-A", sceneId: "SC-A" }, { id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" });
+    const inserted = structuredClone(twoSceneProduction);
+    inserted.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    const canvas = project(h3Node("H3-A", "SC-A", [structuredClone(sibling)]), h3Node("H3-B", "SC-B", [projectedClip("clip-b", "CLIP_B")]));
+    const added = clipInputOperations(canvas, inserted, sameNodeLayout, {}, new Set(["CLIP_B"])).operations
+        .find(operation => operation.type === "add_h3_segment" && operation.nodeId === "H3-A");
+    assert.ok(added, "the inserted Clip must materialize on the shared scene node");
+    const segment = (added as any).segment;
+    assert.equal(segment.taskMode, "ref2va", "sibling mode is inherited when the source carries no derived mode");
+    assert.deepEqual(segment.referenceBindings.map(binding => binding.id), ["scene-binding"], "only role/usage scene bindings are inherited");
+    assert.deepEqual(Object.keys(segment.h3CharacterGroups), ["group-muli"], "character groups are inherited from the sibling row");
+
+    // A formal-source derived mode still wins over the inherited sibling mode.
+    const derived = structuredClone(inserted);
+    derived.director.source.segments[1].mode = "T2VA";
+    const derivedAdded = clipInputOperations(project(h3Node("H3-A", "SC-A", [structuredClone(sibling)]), h3Node("H3-B", "SC-B", [projectedClip("clip-b", "CLIP_B")])),
+        derived, sameNodeLayout, {}, new Set(["CLIP_B"])).operations.find(operation => operation.type === "add_h3_segment" && operation.nodeId === "H3-A");
+    assert.equal((derivedAdded as any).segment.taskMode, "t2v", "derived source mode overrides the sibling-inherited mode");
+});
+
+test("a new Clip inherits one scene image even when every sibling holds the same media", () => {
+    const siblings = [1, 2, 3].map(i => ({
+        ...projectedClip(`clip-a${i}`, `CLIP_A${i}`), taskMode: "ref2va",
+        referenceBindings: [
+            { id: `scene-binding-${i}`, role: "scene", usage: "reference", assetId: "scene", storageKey: "image:same-scene", mediaType: "image", enabled: true, order: 0 },
+            { id: `shot-binding-${i}`, role: "storyboard", usage: "first_last", storageKey: `image:frame-${i}`, mediaType: "image", enabled: true, order: 1 },
+        ],
+    }));
+    const inserted = structuredClone(twoSceneProduction);
+    inserted.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    const sameNodeLayout = layoutFor({ id: "CLIP_A", nodeId: "H3-A", sceneId: "SC-A" }, { id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" });
+    const added = clipInputOperations(project(h3Node("H3-A", "SC-A", siblings)), inserted, sameNodeLayout, {}, new Set(["CLIP_B"])).operations
+        .find(operation => operation.type === "add_h3_segment" && operation.nodeId === "H3-A") as any;
+    assert.ok(added);
+    assert.deepEqual(added.segment.referenceBindings.map((binding: any) => binding.id), ["scene-binding-1"],
+        "the same scene image owned by many sibling Clips occupies one Picture slot");
+    assert.equal(added.segment.referenceBindings[0].order, 0);
+});
+
+test("a pending T2V Clip inherits no image references from sibling rows", () => {
+    const sibling = {
+        ...projectedClip("clip-a", "CLIP_A"), taskMode: "ref2va",
+        referenceBindings: [{ id: "scene-binding", role: "scene", usage: "reference", assetId: "scene", storageKey: "image:room", mediaType: "image", enabled: true, order: 0 }],
+    };
+    const inserted = structuredClone(twoSceneProduction);
+    inserted.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    inserted.director.source.segments[1].mode = "T2VA";
+    const sameNodeLayout = layoutFor({ id: "CLIP_A", nodeId: "H3-A", sceneId: "SC-A" }, { id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" });
+    const added = clipInputOperations(project(h3Node("H3-A", "SC-A", [sibling])), inserted, sameNodeLayout, {}, new Set(["CLIP_B"])).operations
+        .find(operation => operation.type === "add_h3_segment" && operation.nodeId === "H3-A") as any;
+    assert.ok(added);
+    assert.equal(added.segment.taskMode, "t2v");
+    assert.deepEqual(added.segment.referenceBindings, [], "T2V ignores references, so none may be inherited");
+});
+
+test("a formal character group inherited from a sibling is scoped by the new Clip's Shot subjects", () => {
+    const sibling = {
+        ...projectedClip("clip-a", "CLIP_A"), taskMode: "ref2va",
+        h3CharacterGroups: { "group-muli": { id: "group-muli", characterNodeId: "entity-muli", subjectId: "Mu Li", outfitEnabled: true, outfits: [{ id: "o1", name: "ritual", storageKey: "image:ritual", enabled: true }] } },
+    };
+    const sameNodeLayout = layoutFor({ id: "CLIP_A", nodeId: "H3-A", sceneId: "SC-A" }, { id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" });
+    const production: any = structuredClone(twoSceneProduction);
+    production.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    production.director.source.subject_registry = [{ id: "EP2-SUBJ-MULI", pictureBindings: [{ id: "EP2-PB-MULI", sourceNode: { nodeId: "entity-muli" } }] }];
+    const canvas = project(h3Node("H3-A", "SC-A", [sibling]), h3Node("H3-B", "SC-B", [projectedClip("clip-b", "CLIP_B")]));
+    const addFor = (data: typeof production) => clipInputOperations(canvas, data, sameNodeLayout, {}, new Set(["CLIP_B"]))
+        .operations.find(operation => operation.type === "add_h3_segment" && operation.nodeId === "H3-A") as any;
+
+    const unused = addFor(production);
+    assert.deepEqual(unused.segment.h3CharacterGroups, {}, "a display-name subjectId is resolved through the exact character node and omitted when the new Shots do not use it");
+
+    const visible = structuredClone(production);
+    visible.director.source.shots.find((shot: any) => shot.id === "SH-B").subject_usages = [{ subjectId: "EP2-SUBJ-MULI", presentation: "visible" }];
+    const included = addFor(visible).segment.h3CharacterGroups["group-muli"];
+    assert.equal(included.subjectId, "EP2-SUBJ-MULI", "inherited formal groups use the stable Subject ID");
+    assert.equal(included.outfitEnabled, true);
+});
+
+test("new Subject Clips do not inherit a sibling's unrelated asset-library character images", () => {
+    const production = structuredClone(twoSceneProduction);
+    Object.assign(production.director.source, { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 }, subject_registry: [] });
+    production.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    const sibling = { ...projectedClip("clip-a", "CLIP_A"), taskMode: "ref2va",
+        referenceBindings: [{ id: "scene", assetId: "scene", role: "scene", storageKey: "image:room", mediaType: "image", enabled: true }],
+        h3CharacterGroups: Object.fromEntries(Array.from({ length: 17 }, (_, index) => [`library-${index}`, {
+            id: `library-${index}`, characterNodeId: `library-node-${index}`, subjectId: `old-subject-${index}`,
+            outfitEnabled: true, outfits: [{ id: `outfit-${index}`, storageKey: `image:library-${index}`, enabled: true }],
+        }])),
+    };
+    assert.equal(refsForSegment(sibling as any).length, 18, "the H3 reference-list resolver expands the contaminated sibling to 18 images");
+    const before = structuredClone(sibling);
+    const operations = clipInputOperations(project(h3Node("H3-A", "SC-A", [sibling])), production,
+        layoutFor({ id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" }), {}, new Set(["CLIP_B"]), new Set(["CLIP_B"]), undefined, undefined, new Set(["CLIP_B"])).operations;
+    const added = operations.find(operation => operation.type === "add_h3_segment") as any;
+    assert.ok(added);
+    assert.deepEqual(added.segment.h3CharacterGroups, {}, "a new Shot without Subject usages must not acquire the sibling's entire library");
+    assert.deepEqual(added.segment.referenceBindings.map((binding: any) => binding.id), ["scene"]);
+    assert.equal(refsForSegment(added.segment).length, 1, "the rendered Clip inputs stay at the single inherited scene image");
+    assert.deepEqual(sibling, before, "planning must not mutate sibling inputs");
+});
+
+test("new Subject Clips inherit only outfits selected by the new Shot, including default and explicit-empty selection", () => {
+    const production = structuredClone(twoSceneProduction);
+    const picture = (id: string) => ({ id, assetId: id, provides: ["identity"], defaultFor: id === "selected" ? ["identity"] : [], sourceNode: { nodeId: "actor" } });
+    Object.assign(production.director.source, { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+        subject_registry: [{ id: "SUB-ACTOR", pictureBindings: [picture("selected"), picture("other")] }] });
+    production.clipGroups[1] = { id: "CLIP_B", shotIds: ["SH-B"], nodeId: "H3-A", segmentId: "clip-b-new" };
+    const sibling = { ...projectedClip("clip-a", "CLIP_A"), h3CharacterGroups: { actor: {
+        id: "actor-group", subjectId: "SUB-ACTOR", characterNodeId: "actor", outfitEnabled: true,
+        voiceEnabled: true, voice: { url: "/voice.wav" },
+        outfits: ["selected", "other"].map(id => ({ id: `outfit-${id}`, pictureBindingId: id, storageKey: `image:${id}`, enabled: true })),
+    } } };
+    const before = structuredClone(sibling);
+    const addFor = (presentation: string, mode: string, ids: string[]) => {
+        production.director.source.shots[1].subject_usages = [{ subjectId: "SUB-ACTOR", presentation, pictureBindingMode: mode, pictureBindingIds: ids }];
+        return (clipInputOperations(project(h3Node("H3-A", "SC-A", [sibling])), production,
+            layoutFor({ id: "CLIP_B", nodeId: "H3-A", sceneId: "SC-A" }), {}, new Set(["CLIP_B"]), new Set(["CLIP_B"]), undefined, undefined, new Set(["CLIP_B"]))
+            .operations.find(operation => operation.type === "add_h3_segment") as any).segment.h3CharacterGroups.actor;
+    };
+    assert.deepEqual(addFor("visible", "default", []).outfits.map((outfit: any) => [outfit.pictureBindingId, outfit.enabled]), [["selected", true], ["other", false]]);
+    assert.equal(addFor("visible", "explicit", []).outfitEnabled, false);
+    assert.deepEqual(addFor("visible", "explicit", ["other"]).outfits.map((outfit: any) => [outfit.pictureBindingId, outfit.enabled]), [["selected", false], ["other", true]]);
+    const offscreen = addFor("offscreen_voice", "default", []);
+    assert.equal(offscreen.outfitEnabled, false);
+    assert.equal(offscreen.voiceEnabled, true);
+    assert.deepEqual(sibling, before);
+
+    // Older groups lack pictureBindingId on outfit rows, but their saved
+    // reference snapshots still link the exact selected binding to its slot.
+    (sibling as any).referenceBindings = [{ id: "snapshot", pictureBindingId: "selected", sourceNodeId: "actor", outfitId: "outfit-selected", storageKey: "image:selected" }];
+    for (const outfit of sibling.h3CharacterGroups.actor.outfits) delete (outfit as any).pictureBindingId;
+    assert.deepEqual(addFor("visible", "default", []).outfits.map((outfit: any) => [outfit.id, outfit.enabled]), [["outfit-selected", true], ["outfit-other", false]]);
+});
+
 test("a Shot-local projection neither adds outside its targets nor sweeps other nodes", () => {
     const missing = project(h3Node("H3-A", "SC-A", []), h3Node("H3-B", "SC-B", []));
     const scoped = clipInputOperations(missing, twoSceneProduction, layout, {}, new Set(), new Set(["CLIP_B"]));
@@ -168,4 +363,144 @@ test("regenerated character-group identity does not freeze an obsolete Clip as m
     assert.deepEqual(deletes(clipInputOperations(clip(), onlyClipA, layout, {}, new Set()).operations), ["clip-stale"]);
     assert.deepEqual(deletes(clipInputOperations(clip({ title: "人工改过的标题" }), onlyClipA, layout, {}, new Set()).operations), [], "a real edit must keep the Clip");
     assert.deepEqual(deletes(clipInputOperations(clip({ h3CharacterGroups: { "character-group-asset-1": { ...characterGroup("outfit-binding-regenerated")["character-group-asset-1"], outfitEnabled: false } } }), onlyClipA, layout, {}, new Set()).operations), [], "disabling outfits is an authored edit");
+});
+
+test("编译砍掉后源稿直投：无编译回执时从 source.segments 投影 prompt/参考图/尾帧开关", () => {
+    // 源稿段带可执行提示词与参考绑定，incoming boundary 开启尾帧；无 H3 编译产物。
+    const data = structuredClone(twoSceneProduction);
+    data.director.source.segments[0] = {
+        id: "CLIP_A", mode: "Ref2VA", prompt: "<Picture 1> 场景图", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "scene-1", role: "scene", mediaType: "image", storageKey: "image:scene", enabled: true, order: 0 }],
+    };
+    data.director.boundaries = [{ from: "CLIP_PREV", to: "CLIP_A", tailFrame: true, motionContext: false, videoContinuation: false, reason: "test" }];
+    // 画布上还没有 CLIP_A 行，materializeTargets 强制新建。
+    const current = project(h3Node("H3-A", "SC-A", []));
+    const result = clipInputOperations(current, data, layout, {}, new Set(["CLIP_A"]));
+    const added = kinds(result.operations, "add_h3_segment").find(op => op.segment?.productionClipProjection?.targetId === "CLIP_A");
+    assert.ok(added, "无编译回执也应产出画布段，而非 blocked");
+    assert.equal(added.segment.prompt, "<Picture 1> 场景图", "提示词从源稿直投");
+    assert.equal(added.segment.referenceBindings[0].storageKey, "image:scene", "参考图从源稿直投");
+    assert.equal(added.segment.tailFrameContinuation, true, "尾帧开关从 incoming boundary 直投");
+    assert.equal(result.referenceSync.find(s => s.targetId === "CLIP_A")?.status, "ready");
+});
+
+test("段级换造型的 lookOverrides 覆盖画布已有绑定，而不是只补缺", () => {
+    const data = structuredClone(twoSceneProduction);
+    data.director.source.subject_registry = [{
+        id: "SUB-1", kind: "character", entityRef: { ownerKind: "episode", ownerId: "EP", kind: "character", id: "SUB-1" },
+        pictureBindings: [
+            { id: "PB-OLD", assetId: "char-1", sourceNode: { nodeId: "CHAR" }, selection: { mode: "node_selection" }, provides: ["identity"] },
+            { id: "PB-NEW", assetId: "char-1", sourceNode: { nodeId: "CHAR" }, selection: { mode: "selected_result", resultId: "CHAR:character-image:image:new" }, provides: ["clothing"] },
+        ],
+    }];
+    data.director.source.segments[0] = {
+        id: "CLIP_A", mode: "Ref2VA", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "char-1", role: "character", mediaType: "image", storageKey: "image:old", enabled: true, order: 0 }],
+        referenceOverrides: { mode: "auto", order: [], disabled: [], lookOverrides: [{ subjectId: "SUB-1", fromStorageKey: "image:old", toStorageKey: "image:new" }] },
+    } as any;
+    const existing = {
+        id: "clip-a", prompt: "",
+        referenceBindings: [{ id: "rb-1", assetId: "char-1", role: "character", mediaType: "image", storageKey: "image:old", enabled: true, order: 0 }],
+        referenceOrder: ["rb-1"],
+    } as any;
+    const segment = sourceDirectSegment(project(h3Node("H3-A", "SC-A", [])), data as any,
+        { id: "CLIP_A", nodeId: "H3-A", shotIds: [] } as any, "clip-a", existing, {}, false);
+    assert.ok(segment, "应产出段");
+    assert.equal(segment!.referenceBindings[0].storageKey, "image:new", "显式换造型必须压过画布已有绑定");
+    assert.equal(segment!.referenceBindings[0].subjectId, "SUB-1", "同时补齐主体身份");
+    assert.equal(segment!.referenceBindings[0].pictureBindingId, "PB-NEW", "投影要落到被选中的服装绑定，而不是停在默认身份绑定");
+    assert.deepEqual(segment!.referenceBindings[0].picturePurpose, ["clothing"], "参考绑定应带服装用途");
+});
+
+test("重拆镜后新段即使源稿不存绑定，也按镜头结构化引用现算真实参考图", () => {
+    const data = structuredClone(twoSceneProduction);
+    const shots = (data.director.source.shots || []) as Array<Record<string, any>>;
+    const first = shots[0];
+    data.director.source.asset_plan = [
+        { id: "AC-SCENE", kind: "scene", entity_id: "SC-1", asset_name: "场景" },
+        { id: "AC-CHAR", kind: "character", entity_id: "CH-1", asset_name: "角色" },
+    ];
+    data.director.source.character_registry = [{ id: "CH-1", name: "角色" }];
+    first.scene_id = "SC-1";
+    first.characters = [{ id: "CH-1" }];
+    data.director.source.segments[0] = { id: "CLIP_A", shot_ids: [String(first.id)], mode: "ref2va", referenceBindings: [] };
+    data.director.assets = {
+        "AC-SCENE": { storageKey: "image:scene-key", status: "generated" },
+        "AC-CHAR": { storageKey: "image:char-key", status: "generated" },
+    };
+    const segment = sourceDirectSegment(project(h3Node("H3-A", "SC-A", [])), data as any,
+        { id: "CLIP_A", nodeId: "H3-A", shotIds: [String(first.id)] } as any, "clip-new", undefined, {}, true);
+    assert.ok(segment, "应产出段");
+    const keys = (segment!.referenceBindings || []).map((binding: any) => binding.storageKey).sort();
+    assert.deepEqual(keys, ["image:char-key", "image:scene-key"], "场景与角色都进段，不再只剩一张或零张");
+    assert.equal(segment!.prompt, "", "仍不伪造提示词");
+});
+
+test("源稿为空时不覆盖画布段：保护未经改编的剧集（ep3 安全）", () => {
+    // source.segments 的 CLIP_A 段 prompt/bindings 全空；编译产物也空。
+    const data = structuredClone(twoSceneProduction);
+    data.director.source.segments[0] = { id: "CLIP_A", mode: "Ref2VA", prompt: "", referenceBindings: [] };
+    data.director.boundaries = [];
+    // 画布上保留一条字段齐全的旧段（模拟 ep3 编译时代数据）。
+    const rich = { ...projectedClip("clip-a", "CLIP_A"), prompt: "compiled prompt", tailFrameContinuation: true,
+        referenceBindings: [{ id: "rb-old", storageKey: "image:old" }] };
+    const current = project(h3Node("H3-A", "SC-A", [rich]));
+    const result = clipInputOperations(current, data, layout, {}, new Set(["CLIP_A"]));
+    assert.equal(result.referenceSync.find(s => s.targetId === "CLIP_A")?.status, "blocked", "源稿空应保持 blocked");
+    const overwrites = kinds(result.operations, "update_h3_segment").filter(op =>
+        Object.hasOwn(op.patch || {}, "prompt") || Object.hasOwn(op.patch || {}, "tailFrameContinuation") || Object.hasOwn(op.patch || {}, "referenceBindings"));
+    assert.equal(overwrites.length, 0, "不得用空壳覆盖画布段的 prompt/尾帧/参考图现状");
+});
+
+test("投影不刷新提示词出处：镜头改过之后，画布段的 promptSourceHash 仍是写稿时的源哈希", () => {
+    const data = structuredClone(twoSceneProduction);
+    // 镜头被改：当前源稿哈希已经和写提示词时不同。
+    data.director.sourceHash = "hash-after-shot-edit";
+    data.director.source.segments[0] = { id: "CLIP_A", mode: "Ref2VA", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "scene-1", mediaType: "image", storageKey: "image:scene", enabled: true, order: 0 }] };
+    const authored = { ...projectedClip("clip-a", "CLIP_A"), prompt: "写这段提示词时的旧稿", promptSourceHash: "hash-when-authored" };
+    const result = clipInputOperations(project(h3Node("H3-A", "SC-A", [authored])), data, layout, {}, new Set(["CLIP_A"]));
+    const patch = kinds(result.operations, "update_h3_segment").find(op => op.segmentId === "clip-a");
+    assert.ok(patch, "应产出画布段更新");
+    assert.equal(patch.patch.promptSourceHash, "hash-when-authored", "出处不能被 live 源哈希刷成最新，否则旧稿永远显示正常");
+});
+
+test("老数据没有提示词出处时补一次基线，不制造假过期", () => {
+    const data = structuredClone(twoSceneProduction);
+    data.director.sourceHash = "hash-now";
+    data.director.source.segments[0] = { id: "CLIP_A", mode: "Ref2VA", duration: 4,
+        referenceBindings: [{ id: "rb-1", assetId: "scene-1", mediaType: "image", storageKey: "image:scene", enabled: true, order: 0 }] };
+    const legacy = { ...projectedClip("clip-a", "CLIP_A"), prompt: "编译时代留下的提示词" };
+    const result = clipInputOperations(project(h3Node("H3-A", "SC-A", [legacy])), data, layout, {}, new Set(["CLIP_A"]));
+    const patch = kinds(result.operations, "update_h3_segment").find(op => op.segmentId === "clip-a");
+    assert.ok(patch, "应产出画布段更新");
+    assert.equal(patch.patch.promptSourceHash, "hash-now", "缺出处时以本次投影为基线；之后镜头再改才会过期");
+});
+
+test("a Clip row carried by a node copied from another episode still binds and re-claims its owner", () => {
+    const foreign = { id: "H3-OLD", type: "minimax-h3:video", metadata: {
+        productionOwnerKind: "episode", productionOwnerId: "EP-OTHER", productionSceneId: "SC-A",
+        segments: [projectedClip("clip-a", "CLIP_A")],
+    } };
+    const result = clipInputOperations(project(foreign), onlyClipA, layout);
+    assert.deepEqual(kinds(result.operations, "update_node").map(operation => [operation.id, operation.metadata.productionOwnerId]), [["H3-OLD", OWNER.id]],
+        "a node carrying only this production's Clips is re-claimed for its real owner");
+    assert.equal(result.referenceSync.length, 1, "the Clip must be evaluated instead of being silently skipped");
+    assert.equal(result.referenceSync[0].targetId, "CLIP_A");
+});
+
+test("claimable Clip nodes resolve a migration copy through the layout assignment", () => {
+    const row = (id: string, targetId: string) => ({ id, productionClipProjection: { targetId } });
+    const stale = { id: "H3-OLD", type: "minimax-h3:video", metadata: {
+        productionOwnerKind: "episode", productionOwnerId: OWNER.id, productionSceneId: "SC-STALE", segments: [row("clip-old", "CLIP_A")],
+    } };
+    const live = { id: "H3-A", type: "minimax-h3:video", metadata: {
+        productionOwnerKind: "episode", productionOwnerId: OWNER.id, productionSceneId: "SC-A", segments: [row("clip-a", "CLIP_A")],
+    } };
+    const data = { ...onlyClipA, clipGroups: [{ id: "CLIP_A", shotIds: ["SH-A"] }] };
+    const claim = claimableProductionClipNodes({ nodes: [stale, live] } as any, data as any, OWNER, new Set(["H3-A"]));
+    assert.equal(claim.nodeByTarget.get("CLIP_A"), "H3-A", "the node the layout assigns wins over the migration copy");
+    assert.deepEqual(claim.ownershipOperations, [], "an already-owned node must not be rewritten");
+    const unassigned = claimableProductionClipNodes({ nodes: [stale, live] } as any, data as any, OWNER);
+    assert.equal(unassigned.nodeByTarget.has("CLIP_A"), false, "without a layout assignment the duplicate stays unresolved instead of guessing");
 });

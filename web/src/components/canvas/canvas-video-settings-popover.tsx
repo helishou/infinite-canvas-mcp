@@ -11,6 +11,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { reconcileWorkflowParams } from "@/lib/canvas/canvas-workflow-params";
 import { resolveModelChannel, resolveModelWorkflow, resolveModelWorkflowParams, type AiConfig } from "@/stores/use-config-store";
+import { useChannelModelFields } from "./use-channel-model-fields";
 
 type CanvasVideoSettingsPopoverProps = {
     config: AiConfig;
@@ -78,12 +79,21 @@ export function CanvasVideoSettingsPopover({ config, targetLabel, onConfigChange
     }, [workflowName]);
 
     const activeWorkflowDetail = workflowDetail?.name === workflowName ? workflowDetail : null;
-    const customFields = (activeWorkflowDetail?.config?.fields || []).filter((field) =>
+    // 引擎（OpenAI 兼容渠道）模型没有画布工作流，字段从 /v1/models/{id} 取，默认值一并铺进去
+    const { fields: channelFields, presetFieldIds } = useChannelModelFields({
+        config,
+        open,
+        comfyParams,
+        onParamsChange: onComfyParamsChange,
+        excludeTypes: ["image", "video", "audio"],
+    });
+    const workflowFields = (activeWorkflowDetail?.config?.fields || []).filter((field) =>
         !isWorkflowImageField(field, activeWorkflowDetail?.workflow)
         && !isWorkflowVideoField(field, activeWorkflowDetail?.workflow)
         && !isWorkflowAudioField(field, activeWorkflowDetail?.workflow)
         && !field.isPrompt,
     );
+    const customFields = workflowFields.length ? workflowFields : channelFields;
     const hasRunningHubBinding = Boolean(activeWorkflowDetail?.config?.runningHubProfileId);
     const runTarget = runTargetOverride || activeWorkflowDetail?.config?.runTarget || "local";
 
@@ -104,6 +114,7 @@ export function CanvasVideoSettingsPopover({ config, targetLabel, onConfigChange
     const panel = open && buttonRect ? <VideoSettingsPortal
         buttonRect={buttonRect} panelRef={panelRef} placement={placement} theme={theme} targetLabel={targetLabel}
         config={config} onConfigChange={onConfigChange} customFields={customFields} customFieldValues={comfyParams}
+        presetFieldIds={presetFieldIds}
         showRunTarget={hasRunningHubBinding} runTarget={runTarget} onRunTargetChange={onRunTargetChange}
         onCustomFieldChange={onComfyParamsChange ? (id, value) => {
             const next = { ...(comfyParamsRef.current || {}), [id]: value };
@@ -136,6 +147,7 @@ function VideoSettingsPortal({
     onConfigChange,
     customFields,
     customFieldValues,
+    presetFieldIds,
     onCustomFieldChange,
     showRunTarget,
     runTarget,
@@ -150,6 +162,7 @@ function VideoSettingsPortal({
     onConfigChange: (key: keyof AiConfig, value: string) => void;
     customFields: NonNullable<Parameters<typeof VideoSettingsPanel>[0]["customFields"]>;
     customFieldValues?: Record<string, unknown>;
+    presetFieldIds?: Parameters<typeof VideoSettingsPanel>[0]["presetFieldIds"];
     onCustomFieldChange?: (id: string, value: unknown) => void;
     showRunTarget: boolean;
     runTarget: "local" | "cloud" | "hybrid";
@@ -180,6 +193,6 @@ function VideoSettingsPortal({
             onClick={(event) => event.stopPropagation()}
         >
             <CanvasSettingsContext targetLabel={targetLabel} />
-            <VideoSettingsPanel config={config} onConfigChange={(key, value) => onConfigChange(key, value)} theme={theme} className="space-y-4" customFields={customFields} customFieldValues={customFieldValues} onCustomFieldChange={onCustomFieldChange} showRunTarget={showRunTarget} runTarget={runTarget} onRunTargetChange={onRunTargetChange} />
+            <VideoSettingsPanel config={config} onConfigChange={(key, value) => onConfigChange(key, value)} theme={theme} className="space-y-4" customFields={customFields} customFieldValues={customFieldValues} presetFieldIds={presetFieldIds} onCustomFieldChange={onCustomFieldChange} showRunTarget={showRunTarget} runTarget={runTarget} onRunTargetChange={onRunTargetChange} />
         </div></CanvasPortal>;
 }

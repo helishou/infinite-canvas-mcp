@@ -1,0 +1,291 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { BackendDatabase } from "../db.js";
+import { EpisodeProductionService, ProductionConflictError } from "./production.js";
+import { applySegmentReferenceOverrides } from "./clip-inputs.js";
+import { sourceDirectSegment } from "./clip-inputs.js";
+import { compilationScopeInput } from "@basketikun/canvas-agent/drama/compilation-scope";
+import { productionEditSchema } from "@basketikun/canvas-agent/drama/production-contract";
+import { clipRefreshScope } from "./clip-refresh.js";
+import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
+
+const compilerScopeHash = (director: DirectorProduction, segmentId: string) =>
+    compilationScopeInput(director, clipRefreshScope(segmentId)).inputHash;
+
+const HASH = "b".repeat(64);
+const engine = { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" };
+
+function seededDirector(): DirectorProduction {
+    return {
+        schemaVersion: 1,
+        engine,
+        source: {
+            version: 2,
+            prompt_assembly: { version: 2 },
+            subject_registry: [],
+            shots: [{ id: "S1", scene_id: "SC_A", timeline_id: "main", story_order: 0, duration_frames: 96, subject_usages: [], keyframes: [], utterance_refs: [] }],
+            segments: [{ id: "seg-1", shot_ids: ["S1"], mode: "Ref2VA" }],
+            script_scenes: [{ id: "SC_A", scene_id: "SC_A", scene_name: "房间", blocks: [{ id: "B1", kind: "action", text: "她拿起信封。" }] }],
+            utterances: [],
+            asset_plan: [],
+            character_registry: [],
+            scene_registry: [],
+            ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] },
+        },
+        sourceHash: HASH,
+        modules: {},
+        artifacts: [],
+        assets: {},
+        shotInputs: {},
+        boundaries: [],
+        executionAuthorized: false,
+        unresolved: [],
+        workflow: {},
+    };
+}
+
+function fixture(t: test.TestContext) {
+    const dir = mkdtempSync(join(tmpdir(), "segment-reference-policy-"));
+    const db = new BackendDatabase(join(dir, "production.sqlite"));
+    db.upsertCanvasFolder({ id: "drama", name: "测试剧目", createdAt: new Date().toISOString(), isDrama: true });
+    db.createCanvasProject({ id: "canvas", title: "第一集", revision: 0, nodes: [], connections: [] });
+    db.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "首集", synopsis: "梗概", fullPlot: "剧情", canvasId: "canvas" });
+    const service = new EpisodeProductionService(db, undefined, dir);
+    t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+    return { db, service };
+}
+
+async function seed(t: test.TestContext) {
+    const f = fixture(t);
+    await f.service.edit("episode", {
+        operationId: "seed", expectedRevision: 0,
+        ops: [{ type: "set_director_production", director: seededDirector() }],
+    });
+    return f;
+}
+
+const seg = (id: string) => ({ id, storageKey: `media-${id}`, label: `<Picture ${id}>`, role: "character", enabled: true, usage: "reference" });
+
+test("projection reorders and disables references strictly by the source-truth override", () => {
+    const sourceSegments = [{ id: "seg-1", referenceOverrides: { mode: "manual", order: ["b", "a", "c"], disabled: ["b"] } }];
+    const base = { referenceBindings: [seg("a"), seg("b"), seg("c")] };
+    const out = applySegmentReferenceOverrides({ ...base, referenceBindings: [...base.referenceBindings] }, sourceSegments, "seg-1");
+    assert.deepEqual(out.referenceOrder, ["b", "a", "c"]);
+    assert.deepEqual(out.referenceBindings.map((b: any) => [b.id, b.enabled]), [["b", false], ["a", true], ["c", true]]);
+    // 未列入 order 的绑定保持相对顺序追加到末尾，不丢失引用
+    const partial = applySegmentReferenceOverrides({ referenceBindings: [seg("a"), seg("b"), seg("c")] },
+        [{ id: "seg-1", referenceOverrides: { mode: "manual", order: ["c"], disabled: [] } }], "seg-1");
+    assert.deepEqual(partial.referenceOrder, ["c", "a", "b"]);
+});
+
+test("projection leaves auto/unknown/unlisted overrides untouched and is idempotent", () => {
+    const base = () => ({ referenceBindings: [seg("a"), seg("b")], referenceOrder: ["a", "b"] });
+    const auto = applySegmentReferenceOverrides(base(), [{ id: "seg-1", referenceOverrides: { mode: "auto", order: ["b"], disabled: ["a"] } }], "seg-1");
+    assert.deepEqual(auto.referenceOrder, ["a", "b"]);
+    assert.deepEqual(auto.referenceBindings.map((b: any) => b.enabled), [true, true]);
+    const unknown = applySegmentReferenceOverrides(base(), [], "missing");
+    assert.deepEqual(unknown.referenceOrder, ["a", "b"]);
+    const once = applySegmentReferenceOverrides(base(), [{ id: "seg-1", referenceOverrides: { mode: "manual", order: ["b", "a"], disabled: ["a"] } }], "seg-1");
+    const twice = applySegmentReferenceOverrides(structuredClone(once), [{ id: "seg-1", referenceOverrides: { mode: "manual", order: ["b", "a"], disabled: ["a"] } }], "seg-1");
+    assert.deepEqual(twice, once);
+});
+
+test("set_segment_reference_policy writes source truth, restores auto, and is idempotent by operationId", async (t) => {
+    const { service } = await seed(t);
+    let current = service.get("episode");
+    const request = {
+        operationId: "policy-manual", expectedRevision: current.revision,
+        ops: [{ type: "set_segment_reference_policy" as const, segmentId: "seg-1", mode: "manual" as const, order: ["b", "a"], disabled: ["b"] }],
+    };
+    const saved = await service.edit("episode", request);
+    assert.deepEqual((saved.draft.director!.source.segments as any[])[0].referenceOverrides, { mode: "manual", order: ["b", "a"], disabled: ["b"] });
+    current = service.get("episode");
+    const replay = await service.edit("episode", request);
+    assert.equal(replay.revision, current.revision, "replay must not advance revision");
+
+    // partial update merges into existing override
+    const merged = await service.edit("episode", {
+        operationId: "policy-partial", expectedRevision: replay.revision,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", disabled: ["a"] }],
+    });
+    assert.deepEqual((merged.draft.director!.source.segments as any[])[0].referenceOverrides, { mode: "manual", order: ["b", "a"], disabled: ["a"] });
+
+    // auto mode clears the override entirely -> derived again
+    const auto = await service.edit("episode", {
+        operationId: "policy-auto", expectedRevision: merged.revision,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "auto" }],
+    });
+    assert.equal(Object.hasOwn((auto.draft.director!.source.segments as any[])[0], "referenceOverrides"), false);
+});
+
+test("additions append from studio and replace from canvas keep sorting policy", async (t) => {
+    const { service } = await seed(t);
+    const refA = { id: "a-ref", assetId: "a-asset", label: "A", role: "other", storageKey: "image:a", mediaType: "image", enabled: true, usage: "reference" };
+    const refB = { id: "b-ref", assetId: "b-asset", label: "B", role: "other", storageKey: "image:b", mediaType: "image", enabled: true, usage: "reference" };
+    // 制作台追加 + 人工排序启停
+    let current = service.get("episode");
+    let saved = await service.edit("episode", {
+        operationId: "studio-add", expectedRevision: current.revision,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "manual", order: ["a-ref", "b-ref"], disabled: ["b-ref"], additions: [refA, refB] }],
+    });
+    let policy = (saved.draft.director!.source.segments as any[])[0].referenceOverrides;
+    assert.deepEqual(policy.additions.map((r: any) => r.id), ["a-ref", "b-ref"]);
+    assert.deepEqual(policy.disabled, ["b-ref"]);
+    // 画布手工删除 b、保留 a：replace 才真的移除，且保留人工排序/启停策略。
+    current = service.get("episode");
+    saved = await service.edit("episode", {
+        operationId: "canvas-replace", expectedRevision: current.revision,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "manual", order: ["a-ref"], disabled: [], additions: [refA], additionsMode: "replace" }],
+    });
+    policy = (saved.draft.director!.source.segments as any[])[0].referenceOverrides;
+    assert.deepEqual(policy.additions.map((r: any) => r.id), ["a-ref"]);
+    assert.equal(policy.mode, "manual");
+    assert.deepEqual(policy.order, ["a-ref"]);
+    assert.deepEqual(policy.disabled, []);
+    // 投影结果只剩 a，且不会再冒出被删的 b
+    const projected = applySegmentReferenceOverrides({ referenceBindings: [] },
+        [{ id: "seg-1", referenceOverrides: policy }], "seg-1");
+    assert.deepEqual(projected.referenceBindings.map((r: any) => r.id), ["a-ref"]);
+});
+
+test("set_segment_reference_policy rejects unknown segment and stale revision", async (t) => {
+    const { service } = await seed(t);
+    const current = service.get("episode");
+    let unknownMessage = "";
+    try {
+        await service.edit("episode", { operationId: "unknown-target", expectedRevision: current.revision,
+            ops: [{ type: "set_segment_reference_policy", segmentId: "missing", mode: "manual", order: [] }] });
+    } catch (error) { unknownMessage = String((error as Error)?.message || error); }
+    assert.match(unknownMessage, /SEGMENT_REFERENCE_TARGET_UNKNOWN/);
+
+    let staleMessage = "";
+    try {
+        await service.edit("episode", { operationId: "stale", expectedRevision: current.revision + 1,
+            ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "manual", order: [] }] });
+    } catch (error) { staleMessage = String((error as Error)?.message || error); }
+    assert.match(staleMessage, /revision|REVISION_CONFLICT|版本已变化/i);
+});
+
+test("policy edit changes the segment compilation-scope hash so H3 clip recompilation is triggered", async (t) => {
+    const { service } = await seed(t);
+    const before = structuredClone(service.get("episode").draft.director!);
+    const beforeHash = compilerScopeHash(before, "seg-1");
+    const current = service.get("episode");
+    const saved = await service.edit("episode", {
+        operationId: "policy-recompile", expectedRevision: current.revision,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "manual", order: ["b", "a"], disabled: ["b"] }],
+    });
+    const afterHash = compilerScopeHash(saved.draft.director!, "seg-1");
+    assert.notEqual(afterHash, beforeHash, "source override must alter compilationScope inputHash");
+});
+
+test("POST /production/episodes/:id/ops body is accepted by the shared edit contract", () => {
+    const body = {
+        operationId: "ui-reference-policy-1",
+        expectedRevision: 12,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "manual", order: ["b", "a"], disabled: ["b"] }],
+    };
+    assert.equal(productionEditSchema.safeParse(body).success, true);
+    const restore = { ...body, operationId: "ui-reference-policy-2", ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "auto" }] };
+    assert.equal(productionEditSchema.safeParse(restore).success, true);
+});
+
+test("投影按 excluded 排除已被画布删除的自动派生绑定，不复活场景图", () => {
+    const segScene = { id: "scene-binding", assetId: "scene-asset", storageKey: "image:scene", label: "<Picture 1>", role: "scene", mediaType: "image", enabled: true, usage: "reference" };
+    const segChar = { id: "char-binding", assetId: "char-asset", storageKey: "image:char", label: "<Picture 2>", role: "character_identity", mediaType: "image", enabled: true, usage: "reference" };
+    const derived = () => ({ referenceBindings: [structuredClone(segScene), structuredClone(segChar)], referenceOrder: ["scene-binding", "char-binding"] });
+    // 画布删除场景图后全量清单只剩角色图；源稿 excluded 记录被删的场景绑定快照。
+    const policy = [{ id: "seg-1", referenceOverrides: { mode: "manual" as const, order: ["char-binding"], disabled: [], excluded: [segScene] } }];
+    const out = applySegmentReferenceOverrides(derived(), policy, "seg-1");
+    assert.deepEqual(out.referenceBindings.map((b: any) => b.id), ["char-binding"], "被删场景图不应在投影时复活");
+    assert.deepEqual(out.referenceOrder, ["char-binding"]);
+    // 幂等：重复投影不继续变化。
+    const twice = applySegmentReferenceOverrides(structuredClone(out), policy, "seg-1");
+    assert.deepEqual(twice.referenceBindings.map((b: any) => b.id), ["char-binding"]);
+});
+
+test("画布替换场景图：旧图被 exclusion 排除，新图经 additions 进入投影", () => {
+    const oldScene = { id: "scene-binding", assetId: "scene-asset", storageKey: "image:scene-old", label: "<Picture 1>", role: "scene", mediaType: "image", enabled: true, usage: "reference" };
+    const newScene = { id: "scene-binding", assetId: "new-asset", storageKey: "image:scene-new", label: "<Picture 1>", role: "scene", mediaType: "image", enabled: true, usage: "reference" };
+    const derived = { referenceBindings: [structuredClone(oldScene)], referenceOrder: ["scene-binding"] };
+    const policy = [{ id: "seg-1", referenceOverrides: { mode: "manual" as const, order: ["scene-binding"], disabled: [], additions: [newScene], excluded: [oldScene] } }];
+    const out = applySegmentReferenceOverrides(derived, policy, "seg-1");
+    assert.deepEqual(out.referenceBindings.map((b: any) => b.storageKey), ["image:scene-new"], "替换后应只剩新场景图，旧图不复活");
+});
+
+test("set_segment_reference_policy replace 模式按 excluded 持久化删除并投影生效", async (t) => {
+    const { service } = await seed(t);
+    const sceneRef = { id: "scene-1", assetId: "scene-asset", label: "<Picture 1>", role: "scene", storageKey: "image:scene", mediaType: "image", enabled: true, usage: "reference" };
+    const charRef = { id: "char-1", assetId: "char-asset", label: "<Picture 2>", role: "character_identity", storageKey: "image:char", mediaType: "image", enabled: true, usage: "reference" };
+    let current = service.get("episode");
+    await service.edit("episode", {
+        operationId: "canvas-delete-scene", expectedRevision: current.revision,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "manual" as const, order: ["char-1"], disabled: [], additions: [charRef], additionsMode: "replace" as const, excluded: [sceneRef] }],
+    });
+    const policy = (service.get("episode").draft.director!.source.segments as any[])[0].referenceOverrides;
+    assert.deepEqual(policy.excluded?.map((r: any) => r.id), ["scene-1"], "删除应持久化为 excluded");
+    // 投影：派生重新产出场景+角色（像 prepare 重投影），场景图必须被排除。
+    const projected = applySegmentReferenceOverrides({ referenceBindings: [structuredClone(sceneRef), structuredClone(charRef)] },
+        [{ id: "seg-1", referenceOverrides: policy }], "seg-1");
+    assert.deepEqual(projected.referenceBindings.map((r: any) => r.id), ["char-1"]);
+    // 恢复自动应清除 excluded，场景图回来。
+    current = service.get("episode");
+    await service.edit("episode", {
+        operationId: "canvas-restore-auto", expectedRevision: current.revision,
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "auto" as const }],
+    });
+    const restored = (service.get("episode").draft.director!.source.segments as any[])[0].referenceOverrides;
+    assert.equal(restored?.excluded, undefined, "auto 应清除 excluded");
+});
+
+test("同 assetId 换图：excluded 只认旧 storageKey，新图不被误杀", () => {
+    // 替换图与被删图同 assetId、不同 storageKey：旧口径按 assetId 排除会把新图误杀。
+    const oldScene = { id: "scene-binding", assetId: "scene-asset", storageKey: "image:scene-old", label: "<Picture 1>", role: "scene", mediaType: "image", enabled: true };
+    const newScene = { id: "scene-binding-2", assetId: "scene-asset", storageKey: "image:scene-new", label: "<Picture 1>", role: "scene", mediaType: "image", enabled: true };
+    const derived = { referenceBindings: [structuredClone(oldScene), structuredClone(newScene)] };
+    const policy = [{ id: "seg-1", referenceOverrides: { mode: "manual" as const, order: [], disabled: [], excluded: [oldScene] } }];
+    const out = applySegmentReferenceOverrides(derived, policy, "seg-1");
+    assert.deepEqual(out.referenceBindings.map((b: any) => b.storageKey), ["image:scene-new"], "同资产新图不应被旧排除误杀");
+});
+
+test("源稿直投也过覆写投影：已删场景图不借直投路径复活", () => {
+    const scene = { id: "rb-scene", assetId: "scene-1", role: "scene", mediaType: "image", storageKey: "image:scene-del", enabled: true };
+    const char = { id: "rb-char", assetId: "char-1", role: "character", mediaType: "image", storageKey: "image:char", enabled: true };
+    const data: any = {
+        director: {
+            assets: {}, shotInputs: {}, artifacts: [], boundaries: [],
+            source: {
+                fps_num: 24, fps_den: 1,
+                shots: [{ id: "SH-1", scene_id: "ROOM-A", duration_frames: 96 }],
+                segments: [{
+                    id: "CLIP_A", shot_ids: ["SH-1"], mode: "Ref2VA",
+                    referenceOverrides: { mode: "manual", order: ["rb-char"], disabled: [], excluded: [{ ...scene }] },
+                }],
+                subject_registry: [], asset_plan: [],
+            },
+            sourceHash: "h",
+        },
+        clipGroups: [{ id: "CLIP_A", shotIds: ["SH-1"], nodeId: "H3-A", segmentId: "clip-a" }],
+        settings: {},
+    };
+    const project: any = { id: "CANVAS", revision: 1, nodes: [{ id: "H3-A", type: "minimax-h3", metadata: { segments: [] } }], connections: [] };
+    const existing: any = { id: "clip-a", prompt: "<Picture 1> 提示词", referenceBindings: [{ ...char }], referenceOrder: ["rb-char"] };
+    const seg = sourceDirectSegment(project, data, data.clipGroups[0], "clip-a", existing, {}, false);
+    assert.ok(seg, "直投应产出段");
+    const projected = applySegmentReferenceOverrides(seg!, data.director.source.segments, "CLIP_A");
+    assert.deepEqual(projected.referenceBindings.map((b: any) => b.storageKey), ["image:char"], "直投路径同样不得复活已删场景图");
+});
+
+test("auto 模式：无覆写时派生原样通过，手动删除后切回 auto 恢复派生", () => {
+    const scene = { id: "s1", assetId: "a1", storageKey: "image:scene", label: "<Picture 1>", role: "scene", mediaType: "image", enabled: true };
+    const derived = () => ({ referenceBindings: [structuredClone(scene)] });
+    const autoPolicy = [{ id: "seg-1", referenceOverrides: { mode: "auto" as const, order: [], disabled: [] } }];
+    assert.deepEqual(applySegmentReferenceOverrides(derived(), autoPolicy, "seg-1").referenceBindings.map((b: any) => b.id), ["s1"]);
+    const manualPolicy = [{ id: "seg-1", referenceOverrides: { mode: "manual" as const, order: [], disabled: [], excluded: [scene] } }];
+    assert.deepEqual(applySegmentReferenceOverrides(derived(), manualPolicy, "seg-1").referenceBindings, [], "manual+excluded 应排除");
+    assert.deepEqual(applySegmentReferenceOverrides(derived(), autoPolicy, "seg-1").referenceBindings.map((b: any) => b.id), ["s1"], "切回 auto 后派生恢复");
+});

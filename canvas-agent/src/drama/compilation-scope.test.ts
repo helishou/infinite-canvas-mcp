@@ -10,6 +10,19 @@ export function scopedDirector(): DirectorProduction {
     const source = { brief: "confirmed", script_scenes: [{ id: "A", scene_id: "ROOM", beat_ids: ["a"] }, { id: "B", scene_id: "ROOM", beat_ids: ["b"] }], shots: [{ id: "SA", source_scene_id: "A", scene_id: "ROOM", visual: "A", required_assets: ["ROLE"] }, { id: "SB", source_scene_id: "B", scene_id: "ROOM", visual: "B", required_assets: ["ROLE"] }], segments: [{ id: "GA", shot_ids: ["SA"] }, { id: "GB", shot_ids: ["SB"] }], asset_plan: [{ id: "ROLE", canvas_scope: "shared" }, { id: "KA", canvas_scope: "episode", shot_ids: ["SA"], depends_on: ["ROLE"] }, { id: "KB", canvas_scope: "episode", shot_ids: ["SB"], depends_on: ["ROLE"] }], asset_cards: [{ id: "KA", references: [{ asset_id: "ROLE" }] }, { id: "KB", references: [{ asset_id: "ROLE" }] }] };
     return { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" }, source, sourceHash: compilationHash(source), modules: {}, artifacts: [], assets: { ROLE: { version: "v1", status: "approved", storageKey: "role", sha256: "a".repeat(64) }, KA: { version: "v1", status: "planned" }, KB: { version: "v1", status: "planned" } }, shotInputs: { SA: { assetIds: ["ROLE"], keyframeAssetId: "KA" }, SB: { assetIds: ["ROLE"], keyframeAssetId: "KB" } }, boundaries: [], workflow: {}, unresolved: [], executionAuthorized: false };
 }
+
+test("music policy invalidates H3 inputs without invalidating image inputs or disabled scoring text", () => {
+    const director = scopedDirector();
+    const clipScope = { targetIds: ["GA"] }, imageScope = { targetIds: ["KA"] };
+    const clipOff = compilationScopeInput(director, clipScope).inputHash;
+    const imageOff = compilationScopeInput(director, imageScope).inputHash;
+    director.source.background_music_enabled = true;
+    assert.notEqual(compilationScopeInput(director, clipScope).inputHash, clipOff);
+    assert.equal(compilationScopeInput(director, imageScope).inputHash, imageOff);
+    director.source.background_music_enabled = false;
+    (director.source.segments as any[])[0].non_diegetic_music = "Legacy drums must be ignored.";
+    assert.equal(compilationScopeInput(director, clipScope).inputHash, clipOff);
+});
 test("same-environment scene occurrences have isolated compiler inputs and real dependency closures", () => {
     const d = scopedDirector(), a = compilationScopeInput(d, { sceneId: "A" });
     assert.deepEqual((a.director.source.shots as any[]).map(item => item.id), ["SA"]);
@@ -18,6 +31,39 @@ test("same-environment scene occurrences have isolated compiler inputs and real 
     assert.equal(compilationScopeInput(b, { sceneId: "A" }).inputHash, a.inputHash);
     b.assets.ROLE.sha256 = "b".repeat(64);
     assert.notEqual(compilationScopeInput(b, { sceneId: "A" }).inputHash, a.inputHash);
+});
+
+test("replay photography does not invalidate later Clips while timing and target photography do", () => {
+    const d = scopedDirector();
+    d.source.version = 2;
+    d.source.prompt_assembly = { version: 2 };
+    d.source.subject_registry = [];
+    d.source.ledger = { contract_version: 2, facts: [], timelines: [{ id: "T" }], initial: [], events: [], requirements: [], coverage: [] };
+    d.source.shots = (d.source.shots as any[]).map((shot, order) => ({ ...shot,
+        timeline_id: "T", story_order: order, duration_frames: 96, subject_usages: [], keyframes: [], utterance_refs: [] }));
+    const scope = { targetIds: ["GB"], output: "selected" as const };
+    const original = compilationScopeInput(d, scope);
+    assert.deepEqual((original.director.source.shots as any[]).map(shot => shot.id), ["SA", "SB"]);
+    const prompt = "compiled later Clip", promptHash = crypto.createHash("sha256").update(prompt).digest("hex");
+    const artifact: DirectorProduction["artifacts"][number] = { id: "h3-GB", kind: "h3", targetId: "GB", prompt, sha256: promptHash,
+        sourceHash: d.sourceHash, status: "ready", references: [], receipt: { sourceHash: d.sourceHash, promptHash,
+            compilationScope: { scope, inputHash: original.inputHash } } };
+    const legacyArtifact = structuredClone(artifact);
+    (legacyArtifact.receipt.compilationScope as any).inputHash = original.contextInputHash;
+    assert.equal(currentCompilationArtifact(d, legacyArtifact), true, "unchanged older receipt remains valid");
+    (d.source.shots as any[])[0].visual = "Different earlier framing";
+    (d.source.shots as any[])[0].camera = { framing: "CU" };
+    const changed = compilationScopeInput(d, scope);
+    assert.equal(changed.inputHash, original.inputHash);
+    assert.notEqual(changed.contextInputHash, original.contextInputHash);
+    assert.equal(currentCompilationArtifact(d, artifact), true, "current receipt survives unrelated replay photography");
+    assert.equal((changed.director.source.shots as any[])[0].visual, "Different earlier framing", "validation retains authored context");
+    (d.source.shots as any[])[0].duration_frames = 120;
+    assert.notEqual(compilationScopeInput(d, scope).inputHash, original.inputHash);
+    assert.equal(currentCompilationArtifact(d, artifact), false, "replay timing still invalidates the receipt");
+    (d.source.shots as any[])[0].duration_frames = 96;
+    (d.source.shots as any[])[1].visual = "Target framing changed";
+    assert.notEqual(compilationScopeInput(d, scope).inputHash, original.inputHash);
 });
 
 test("scene compiler scope identifies output Shots separately from retained continuity context", () => {

@@ -1,16 +1,15 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Alert, App, Button, Dropdown, Input, Modal, Progress, Radio, Select, Tag } from "antd";
-import { ArrowLeft, ArrowRight, ArrowUpRight, CheckCircle2, ChevronDown, Circle, CircleAlert, Database, Eye, GripHorizontal, Image as ImageIcon, LoaderCircle, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
+import { Alert, App, Button, Dropdown, Input, Modal, Radio, Select, Tag } from "antd";
+import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronDown, Eye, GripHorizontal, Image as ImageIcon, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
-import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
+import { productionNumbering, isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
+import { compilationArtifactFreshness, type CompilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import { backendMediaUrl, fetchProductionWorkbench, type EpisodeProduction, type ProductionCompilationDiagnostic, type ProductionTarget } from "@/services/backend-api";
 import { records, formatSeconds, readableText } from "./director-display";
 import { productionWorkbenchValue, subjectDisplayName } from "./subject-shot-draft";
 import { productionSegmentRuntimeMatches } from "@/lib/production-source";
-import { translateCompiledH3Prompts, type H3PromptBatchProgress } from "@/services/api/translation";
 import { continuityPresentation } from "./continuity-presentation";
 import { currentClipRefreshes } from "./production-refresh-display";
 import { compileElapsedSeconds, isCompileActive, useCompileClock } from "./compile-progress";
@@ -32,6 +31,23 @@ function CompileElapsed({ updatedAt, status }: { updatedAt?: string; status?: st
 /** 工作包读取缓存（LRU）：同一镜头、同一源稿版本、同一参考结果版本直接命中，避免反复「正在读取镜头工作包」。 */
 const workbenchCache = new Map<string, Record<string, any>>();
 
+/**
+ * 编译新鲜度缓存：每次判定都会重新投影并哈希整份导演输入，而镜头/分镜列表在
+ * 同一次渲染里会按 Clip 反复查询同一批产物（状态行与过期原因各查一次）。导演对象
+ * 按不可变快照更新，因此按对象身份缓存完整判定结果即可，产物换新时自动失效。
+ */
+const artifactFreshnessCache = new WeakMap<DirectorProduction, WeakMap<DirectorProduction["artifacts"][number], CompilationArtifactFreshness>>();
+function cachedCompilationArtifactFreshness(director: DirectorProduction, artifact: DirectorProduction["artifacts"][number]) {
+    let byArtifact = artifactFreshnessCache.get(director);
+    if (!byArtifact) { byArtifact = new WeakMap(); artifactFreshnessCache.set(director, byArtifact); }
+    let freshness = byArtifact.get(artifact);
+    if (!freshness) { freshness = compilationArtifactFreshness(director, artifact); byArtifact.set(artifact, freshness); }
+    return freshness;
+}
+function isCurrentCompilationArtifact(director: DirectorProduction, artifact: DirectorProduction["artifacts"][number]) {
+    return cachedCompilationArtifactFreshness(director, artifact).current;
+}
+
 export type StoryboardViewMemory = { current?: { selectedId: string; sceneFilter: string; search: string; view: "shots" | "clips"; mobileEditing: boolean; detailView: "editing" | "context"; shotSection?: "direction" | "sound" | "subjects" | "anchors"; scrollTop: number } };
 
 function readSavedStoryboardSelection(storageKey: string) {
@@ -45,7 +61,8 @@ type Props = {
     viewMemory?: StoryboardViewMemory;
     canvasId: string; onLocateClip?: (id: string) => void;
     canvasNodes: Array<{ id: string; title?: string; type?: string; metadata?: Record<string, unknown> }>;
-    renderEditor: (shot: Record<string, any>, workbench?: Record<string, any>) => ReactNode; clipEditor: (scope: { sceneId?: string; shotIds: string[]; editable: boolean }) => ReactNode;
+    renderEditor: (shot: Record<string, any>, workbench?: Record<string, any>, footerActions?: ReactNode) => ReactNode; clipEditor: (scope: { sceneId?: string; shotIds: string[]; editable: boolean }) => ReactNode;
+    renderClipFields?: (segment: Record<string, any>) => ReactNode;
     /** 该镜头的起止状态（镜头开始时 / 镜头结束时），由 DirectorPanel 注入到左栏「连续性状态」，原在「画面与摄影」里。 */
     renderShotState?: (shot: Record<string, any>) => ReactNode;
     /** 该镜头的连续性动作（与下一段的边界开关），由 DirectorPanel 注入到左栏编辑区下方的「连续性状态」。 */
@@ -67,10 +84,10 @@ type Props = {
     /** Clip 组合使用与交付页相同的 Backend 编译提交与恢复流程。 */
     busy?: boolean; compileBusy?: boolean; compilePending?: boolean; compileError?: string; compileNotice?: string; compileDiagnostics?: ProductionCompilationDiagnostic[];
     compileTargets?: { sourceHash: string; engineRuntimeId?: string; compilerHash?: string; items: Array<{ targetId: string; status: string }>; notReadyTargetIds?: string[] }; onCompile?: (sceneId?: string, targetId?: string, targetIds?: string[]) => void;
-    onApplyTranslatedPrompts?: (items: Array<{ targetId: string; nodeId: string; segmentId: string; sourcePrompt: string; expectedCanvasPrompt: string; translatedPrompt: string }>) => Promise<void>;
     onToggleClipLock?: (clipId: string, locked: boolean) => Promise<boolean>;
+    /** 一次提交所有 Clip 的锁定/解锁，避免逐段提交撞 expectedRevision。 */
+    onToggleAllClipLocks?: (clipIds: string[], locked: boolean) => Promise<boolean>;
     lockReadOnly?: boolean;
-    autoTranslateCompilation?: { id: string; targetIds: string[] } | null;
     onClip: (id: string) => void;
     onDeleteClip?: (clipId: string) => Promise<boolean | void>;
     /** 编译就绪后直接提交该 Clip 的生成，不再要求切到「生成」工作区。 */
@@ -80,8 +97,6 @@ type Props = {
     /** 跳转到指定工作区（参考素材点开进素材库）。 */
     onNavigate: (workspace: DirectorWorkspace, target?: { kind: string; id: string }) => void;
 };
-
-type TranslationProgressDetail = H3PromptBatchProgress & { phase: "preparing" | "translating" | "writing" | "complete" | "failed"; targetIds: string[]; writingIds: string[]; writtenIds: string[] };
 
 function compileDiagnosticTaskContext(diagnostics: ProductionCompilationDiagnostic[]) {
     type Group = { severity: string; code: string; path: string; message: string; blocksCompilation?: boolean; blockingActions: string[]; count: number; targetIds: Set<string>; shotIds: Set<string> };
@@ -122,7 +137,7 @@ function compileDiagnosticTaskContext(diagnostics: ProductionCompilationDiagnost
 }
 
 /** The v2 authoring surface: stable Shots, derived Clip packaging, and compiler evidence. */
-export function SubjectStoryboardWorkbench({ director, production, owner, initialShotId, activeView, viewMemory, canvasNodes, canvasId, onLocateClip, renderEditor, renderShotState, renderContinuity, renderShotActions, clipEditor, onRepartitionClips, onH3Boundary, onEditShot, onSaveShotPatch, onUpdateLegacyShotReferences, shotKeyframe, shotDrafts = {}, busy, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onCompile, onApplyTranslatedPrompts, onToggleClipLock, lockReadOnly = false, autoTranslateCompilation, onClip, onDeleteClip, onGenerateClip, runStartPending = false, onDiscuss, onNavigate }: Props) {
+export function SubjectStoryboardWorkbench({ director, production, owner, initialShotId, activeView, viewMemory, canvasNodes, canvasId, onLocateClip, renderEditor, renderClipFields, renderShotState, renderContinuity, renderShotActions, clipEditor, onRepartitionClips, onH3Boundary, onEditShot, onSaveShotPatch, onUpdateLegacyShotReferences, shotKeyframe, shotDrafts = {}, busy, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onCompile, onToggleClipLock, onToggleAllClipLocks, lockReadOnly = false, onClip, onDeleteClip, onGenerateClip, runStartPending = false, onDiscuss, onNavigate }: Props) {
     const { t } = useTranslation();
     const { message, modal } = App.useApp();
     const source = director.source as Record<string, any>;
@@ -132,6 +147,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     const shots = records(source.shots).sort((a, b) => Number(a.story_order) - Number(b.story_order)), clips = records(source.segments), subjects = records(source.subject_registry);
     const [clipLockOverrides, setClipLockOverrides] = useState<Record<string, boolean>>({});
     const [clipLockPending, setClipLockPending] = useState<Record<string, boolean>>({});
+    const [allLockIntent, setAllLockIntent] = useState<"lock" | "unlock" | null>(null);
     const clipLockQueueRef = useRef<Promise<void>>(Promise.resolve());
     const onToggleClipLockRef = useRef(onToggleClipLock);
     const lockBusyRef = useRef(Boolean(busy));
@@ -165,14 +181,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     const scrollSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const storyboardScrollStorageKey = `director-storyboard-scroll-v1:${ownerKey}`;
     const [draggingShotId, setDraggingShotId] = useState("");
-    const [translationProgress, setTranslationProgress] = useState<TranslationProgressDetail | null>(null);
-    const [writtenTranslationStatuses, setWrittenTranslationStatuses] = useState<Record<string, { sourceHash: string; status: "complete" | "cached" }>>({});
-    const [translationError, setTranslationError] = useState("");
-    const [translatingPrompts, setTranslatingPrompts] = useState(false);
     const [promptPreviewClipId, setPromptPreviewClipId] = useState("");
-    const translatingPromptsRef = useRef(false);
-    const autoTranslateHandledRef = useRef("");
-    const activeTranslationRef = useRef<{ controller: AbortController; sourceHash: string } | null>(null);
     const [search, setSearch] = useState(viewMemory?.current?.search || "");
     const [sceneFilter, setSceneFilter] = useState(() => {
         if (initialShotId) return "";
@@ -410,17 +419,26 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         : t(currentCompiled ? "director.atomic.stateReady" : "director.atomic.statePending");
     const compiledArtifactMatchesCanvas = (clipId: string, artifact: DirectorProduction["artifacts"][number] | undefined) => {
         if (!artifact || artifact.kind !== "h3" || artifact.status !== "ready"
-            || !currentCompilationArtifact(director, artifact)) return false;
+            || !isCurrentCompilationArtifact(director, artifact)) return false;
+        // A row that merely carries the Clip identity proves nothing: the projection
+        // stamps the compiled promptHash onto the row it actually wrote. Without that
+        // stamp the compiled prompt never reached the canvas (unbound node, deleted
+        // scene node, node copied from another episode), so "ready" would be a lie.
         const matches = productionSegmentRuntimeMatches(canvasNodes as any, clipId);
-        return matches.length === 1 && /^minimax|^smart-minimax/i.test(String(matches[0].node.type || ""));
+        return matches.some(match => /^minimax|^smart-minimax/i.test(String(match.node.type || ""))
+            && String((match.segment as Record<string, any> | undefined)?.productionClipProjection?.promptHash || "") === String(artifact.sha256 || ""));
     };
+    const clipCanvasBinding = (clipId: string) => productionSegmentRuntimeMatches(canvasNodes as any, clipId)
+        .some(match => /^minimax|^smart-minimax/i.test(String(match.node.type || "")));
     const compileStaleReason = (artifact: DirectorProduction["artifacts"][number] | undefined, projection?: Record<string, unknown>) => {
         if (!artifact) return t("compileStaleReason.generic");
-        const receipt = artifact.receipt as Record<string, any> | undefined;
-        const compiledEngine = receipt?.engine as Record<string, unknown> | undefined;
-        if (String(compiledEngine?.compilerHash || "") !== String(director.engine.compilerHash || "")) return t("compileStaleReason.compilerChanged");
-        if (!receipt?.compilationScope && (artifact.sourceHash !== director.sourceHash || receipt?.sourceHash !== director.sourceHash)) return t("compileStaleReason.sourceChanged");
-        if (projection?.current === false || receipt?.compilationScope) return t("compileStaleReason.inputChanged");
+        const freshness = cachedCompilationArtifactFreshness(director, artifact);
+        if (!freshness.current) {
+            if (freshness.staleReason === "compiler_changed") return t("compileStaleReason.compilerChanged");
+            if (freshness.staleReason === "source_changed") return t("compileStaleReason.sourceChanged");
+            if (freshness.staleReason === "scope_input_changed") return t("compileStaleReason.inputChanged");
+        }
+        if (projection?.current === false) return t("compileStaleReason.inputChanged");
         return t("compileStaleReason.generic");
     };
     const staleReceiptTargets = compileBasisMatches
@@ -438,24 +456,58 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         const readyByPromptMatch = compiledArtifactMatchesCanvas(clipId, artifact);
         const artifactDiagnostics = artifact?.receipt?.diagnostics as Record<string, unknown> | undefined;
         const hasPersistedBlockers = Array.isArray(artifactDiagnostics?.blockers) && artifactDiagnostics.blockers.length > 0;
-        if (job && !(readyByLatestReceipt || status === "ready" || readyByPromptMatch) ) {
+        // Current authoritative success wins over historical refresh failures
+        // and an unloaded workbench projection (which reports "recorded").
+        // "Ready" now requires the compiled promptHash to be stamped on the canvas row.
+        if (readyByPromptMatch) return {
+            label: t("director.atomic.stateReady"), color: "green", tone: "ready" as const,
+        };
+        if (job && (isCompileActive(job.status) || ["blocked", "failed"].includes(job.status))) {
             const active = isCompileActive(job.status);
-            return { label: t(active ? "director.atomic.stateCompiling" : "director.atomic.stateBlocked"), color: active ? "processing" : "red",
+            return { label: t(active ? "director.atomic.stateCompiling" : "director.atomic.clipRefreshPhase." + job.status), color: active ? "processing" : "red",
                 tone: active ? "live" as const : "blocked" as const, reason: t("director.atomic.clipRefreshPhase." + job.status) };
+        }
+        // The compiler succeeded but the canvas never received the prompt. Reporting
+        // "ready" here is what let an unbound Clip sit green while its node stayed empty.
+        if (readyByLatestReceipt || status === "ready") {
+            const bound = clipCanvasBinding(clipId);
+            return bound
+                ? { label: t("director.atomic.clipPromptNotSynced"), color: "red", tone: "blocked" as const, reason: t("director.atomic.clipPromptNotSyncedReason") }
+                : { label: t("director.atomic.clipNodeUnbound"), color: "red", tone: "blocked" as const, reason: t("director.atomic.clipNodeUnboundReason") };
         }
         if ((notReadyByLatestReceipt || hasPersistedBlockers) && !readyByPromptMatch) return { label: t("director.atomic.stateBlocked"), color: "red", tone: "blocked" as const, reason: compileStaleReason(artifact, projection) };
         if (status === "pending") return { label: t("director.atomic.statePending"), color: undefined, tone: "pending" as const };
-        if (status === "recorded" && !readyByPromptMatch) return { label: t("director.atomic.stateBlocked"), color: undefined, tone: "recorded" as const };
-        return status === "ready" || readyByLatestReceipt || readyByPromptMatch
-            ? { label: t("director.atomic.stateReady"), color: "green", tone: "ready" as const }
-            : { label: t("director.atomic.stateBlocked"), color: "orange", tone: "stale" as const, reason: compileStaleReason(artifact, projection) };
+        if (status === "recorded" && !readyByPromptMatch) return { label: t("director.atomic.compileStale"), color: undefined, tone: "recorded" as const, reason: compileStaleReason(artifact, projection) };
+        return { label: t("director.atomic.compileStale"), color: "orange", tone: "stale" as const, reason: compileStaleReason(artifact, projection) };
     };
     const clipStates = clips.map(clip => ({ id: String(clip.id), ...clipCompileState(String(clip.id)) }));
     const lockedClipIds = new Set(clips.filter(item => clipLockOverrides[String(item.id)] ?? item.locked === true).map(item => String(item.id)));
+    // 「全部」指制作稿里的全部 Clip，不受场次筛选影响；锁定是全局状态，筛选只改变当前视图。
+    const allClipIds = clips.map(item => String(item.id || "")).filter(Boolean);
+    const lockableIds = allClipIds.filter(id => !lockedClipIds.has(id));
+    const unlockableIds = allClipIds.filter(id => lockedClipIds.has(id));
+    const lockControlsDisabled = Boolean(busy || compileBusy || compilePending || lockReadOnly || allLockIntent || Object.keys(clipLockPending).length);
+    const runAllClipLocks = async (locked: boolean, ids: string[]) => {
+        if (!onToggleAllClipLocks || !ids.length || allLockIntent) return;
+        setAllLockIntent(locked ? "lock" : "unlock");
+        setClipLockOverrides(current => ({ ...current, ...Object.fromEntries(ids.map(id => [id, locked])) }));
+        const rollback = () => setClipLockOverrides(current => {
+            const value = { ...current };
+            for (const id of ids) delete value[id];
+            return value;
+        });
+        try {
+            const saved = await onToggleAllClipLocks(ids, locked);
+            // 成功时保留乐观覆盖：后端权威稿会让 director.sourceHash 变化，下面的 useEffect 自动收敛；
+            // 不复用单段的 render waiter，批量没有逐个回调可依赖，等待可能在无重渲染时卡住。
+            if (!saved) rollback();
+        } catch { rollback(); }
+        finally { setAllLockIntent(null); }
+    };
     const visibleClipStates = !sceneFilter ? clipStates : clipStates.filter(item => clips.find(clip => String(clip.id) === item.id)?.shot_ids?.some((id: string) => directSceneShotIds.has(String(id))));
     const viewableCompiledPrompts = visibleClipStates.flatMap(item => {
         const artifact = director.artifacts.find(candidate => candidate.kind === "h3" && candidate.targetId === item.id);
-        return item.tone === "ready" && artifact?.status === "ready" && currentCompilationArtifact(director, artifact)
+        return item.tone === "ready" && artifact?.status === "ready" && isCurrentCompilationArtifact(director, artifact)
             ? [{ targetId: item.id, prompt: artifact.prompt }]
             : [];
     });
@@ -464,156 +516,6 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     const clipsNeedingCompile = activeVisibleClipStates.filter(item => item.tone !== "ready");
     const sceneCompileAvailable = !sceneFilter || sceneDirectory.scenes.some(scene => scene.id === sceneFilter);
     const compileCounts = { ready: activeVisibleClipStates.filter(item => item.tone === "ready").length, pending: activeVisibleClipStates.filter(item => item.tone === "pending").length, stale: activeVisibleClipStates.filter(item => item.tone === "stale").length, running: activeVisibleClipStates.filter(item => item.tone === "live").length, recorded: activeVisibleClipStates.filter(item => item.tone === "recorded").length, blocked: activeVisibleClipStates.filter(item => item.tone === "blocked").length };
-    const canTranslateCompiledPrompts = Boolean(onApplyTranslatedPrompts && activeVisibleClipStates.length && activeVisibleClipStates.every(item => item.tone === "ready") && !busy && !compileBusy && !compilePending && !translatingPrompts);
-    const translateCompiledPrompts = async (requestedTargetIds?: string[], supersedeActive = false) => {
-        const translationClipStates = (requestedTargetIds
-            ? clipStates.filter(item => requestedTargetIds.includes(item.id))
-            : visibleClipStates).filter(item => !lockedClipIds.has(item.id));
-        if (!onApplyTranslatedPrompts || !translationClipStates.length
-            || requestedTargetIds && translationClipStates.length !== new Set(requestedTargetIds).size
-            || translationClipStates.some(item => item.tone !== "ready")
-            || busy || compileBusy || compilePending) return;
-        if (translatingPromptsRef.current && !supersedeActive) return;
-        if (supersedeActive) activeTranslationRef.current?.controller.abort();
-        const controller = new AbortController();
-        const sourceHash = director.sourceHash;
-        activeTranslationRef.current = { controller, sourceHash };
-        const isCurrent = () => activeTranslationRef.current?.controller === controller && !controller.signal.aborted;
-        translatingPromptsRef.current = true;
-        setTranslatingPrompts(true);
-        setTranslationError("");
-        const targetIds = translationClipStates.map(item => item.id);
-        setTranslationProgress({ phase: "preparing", completed: 0, total: translationClipStates.length, targetIds, completedIds: [], cachedIds: [], inProgressIds: [], failedIds: [], writingIds: [], writtenIds: [] });
-        const publishNodeTranslationState = (sources: Array<{ nodeId: string; segmentId: string }>, translating: boolean) => {
-            if (typeof window === "undefined") return;
-            const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("production-h3-prompt-translation") : null;
-            for (const source of sources) {
-                const detail = { projectId: canvasId, nodeId: source.nodeId, segmentId: source.segmentId, translating };
-                window.dispatchEvent(new CustomEvent("production-h3-prompt-translation", { detail }));
-                channel?.postMessage(detail);
-            }
-            channel?.close();
-        };
-        let translationSources: Array<{ nodeId: string; segmentId: string }> = [];
-        try {
-            const sources = translationClipStates.map(item => {
-                const matches = productionSegmentRuntimeMatches(canvasNodes as any, item.id);
-                if (matches.length !== 1) throw new Error(`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })}：无法唯一定位已编译的 H3 Clip`);
-                const match = matches[0];
-                if (!/^minimax|^smart-minimax/i.test(String(match.node.type || ""))) throw new Error(`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })}：目标不是 H3 Clip`);
-                const artifact = director.artifacts.find(artifact => artifact.kind === "h3" && String(artifact.targetId) === item.id);
-                const sourcePrompt = String(artifact?.prompt || "");
-                if (!sourcePrompt.trim()) throw new Error(`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })}：没有可翻译的编译提示词`);
-                return { targetId: item.id, nodeId: match.node.id, segmentId: String(match.segment.id), sourcePrompt, expectedCanvasPrompt: String(match.segment.prompt || "") };
-            });
-            translationSources = sources;
-            publishNodeTranslationState(sources, true);
-            const writtenIds: string[] = [];
-            const writeFailures: string[] = [];
-            let writeQueue = Promise.resolve();
-            const results = await translateCompiledH3Prompts(
-                sources.map((source, index) => ({ id: translationClipStates[index].id, text: source.sourcePrompt })),
-                progress => { if (isCurrent()) setTranslationProgress(current => ({ ...progress, completed: writtenIds.length, targetIds, phase: writeFailures.length ? "failed" : current?.phase === "writing" ? "writing" : "translating", writingIds: current?.writingIds || [], writtenIds: [...writtenIds] })); },
-                { signal: controller.signal },
-                results => {
-                    const write = writeQueue.then(async () => {
-                        if (!isCurrent()) return;
-                        const translated = results.map(result => {
-                            const source = sources.find(item => item.targetId === result.id);
-                            if (!source) throw new Error(`Clip ${result.id} 缺少写入目标`);
-                            return { ...source, translatedPrompt: result.translatedText };
-                        });
-                        const targetIds = translated.map(item => item.targetId);
-                        if (isCurrent()) setTranslationProgress(current => current ? { ...current, phase: "writing", writingIds: [...new Set([...current.writingIds, ...targetIds])] } : current);
-                        try {
-                            if (!isCurrent()) return;
-                            await onApplyTranslatedPrompts(translated);
-                            publishNodeTranslationState(translated, false);
-                            writtenIds.push(...targetIds);
-                            setWrittenTranslationStatuses(current => {
-                                const next = { ...current };
-                                for (const result of results) if (targetIds.includes(result.id)) next[result.id] = { sourceHash, status: result.cached ? "cached" : "complete" };
-                                return next;
-                            });
-                            if (isCurrent()) setTranslationProgress(current => current ? {
-                                ...current,
-                                phase: writeFailures.length ? "failed" : "translating",
-                                completed: writtenIds.length,
-                                writingIds: current.writingIds.filter(id => !targetIds.includes(id)),
-                                writtenIds: [...writtenIds],
-                            } : current);
-                        } catch (error) {
-                            if (!isCurrent()) return;
-                            publishNodeTranslationState(translated, false);
-                            const detail = error instanceof Error ? error.message : String(error);
-                            writeFailures.push(...targetIds);
-                            setTranslationProgress(current => current ? {
-                                ...current,
-                                phase: "failed",
-                                writingIds: current.writingIds.filter(id => !targetIds.includes(id)),
-                            } : current);
-                            setTranslationError(detail);
-                        }
-                    });
-                    writeQueue = write.catch(() => undefined);
-                    return write;
-                },
-            );
-            if (!isCurrent()) return;
-            const cachedCount = results.filter(result => result.cached).length;
-            if (writeFailures.length) throw new Error(`${writeFailures.length} 个 Clip 的译文未能写入画布`);
-            message.success(t("director.atomic.translationDone", { count: writtenIds.length, cached: cachedCount }));
-            setTranslationError("");
-            setTranslationProgress({
-                phase: "complete",
-                completed: writtenIds.length,
-                total: translationClipStates.length,
-                targetIds,
-                completedIds: writtenIds,
-                cachedIds: results.filter(result => result.cached).map(result => result.id),
-                inProgressIds: [],
-                failedIds: [],
-                writingIds: [],
-                writtenIds,
-            });
-        } catch (error) {
-            if (!isCurrent()) return;
-            const detail = clips.reduce((message, clip, index) => message.replaceAll(
-                `Clip ${clip.id}`,
-                t("director.atomic.clipHeading", { number: index + 1 }),
-            ), error instanceof Error ? error.message : String(error));
-            setTranslationError(detail || t("director.atomic.translationFailed"));
-            setTranslationProgress(current => current ? { ...current, phase: "failed" } : current);
-            message.error(t("director.atomic.translationFailed"));
-        } finally {
-            publishNodeTranslationState(translationSources, false);
-            if (activeTranslationRef.current?.controller === controller) {
-                activeTranslationRef.current = null;
-                translatingPromptsRef.current = false;
-                setTranslatingPrompts(false);
-            }
-        }
-    };
-    useEffect(() => {
-        const active = activeTranslationRef.current;
-        if (!active || (active.sourceHash === director.sourceHash && !compileBusy && !compilePending && !busy)) return;
-        active.controller.abort();
-        activeTranslationRef.current = null;
-        translatingPromptsRef.current = false;
-        setTranslatingPrompts(false);
-        setTranslationProgress(null);
-    }, [director.sourceHash, compileBusy, compilePending, busy]);
-    useEffect(() => {
-        setTranslationProgress(null);
-        setWrittenTranslationStatuses({});
-        setTranslationError("");
-    }, [director.sourceHash]);
-    useEffect(() => {
-        const request = autoTranslateCompilation;
-        if (!request?.id || autoTranslateHandledRef.current === request.id || compileBusy || compilePending || busy) return;
-        autoTranslateHandledRef.current = request.id;
-        void translateCompiledPrompts(request.targetIds, true);
-    }, [autoTranslateCompilation, compileBusy, compilePending, busy, clipStates, onApplyTranslatedPrompts]);
     const failedCompileTargetIds = new Set<string>();
     if (compileBasisMatches) for (const targetId of staleReceiptTargets) {
         failedCompileTargetIds.add(String(targetId));
@@ -705,7 +607,8 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         });
         scrollToRow();
     };
-    const clipLabel = (index: number) => t("director.atomic.clipHeading", { number: index + 1 });
+    const numbering = productionNumbering(source);
+    const clipLabel = (index: number) => t("director.atomic.clipHeading", { number: numbering.clips[index]?.clipNumber ?? index + 1 });
     const saveClipPartition = async (shotIds: string[], groups: Array<Record<string, unknown>>) => {
         if (!onRepartitionClips) return false;
         const invalid = groups.map((group, index) => {
@@ -775,28 +678,56 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         if (shotIds && !shotIds.includes(activeId) && shotIds[0]) setSelectedId(shotIds[0]);
     };
     const sceneMenuItems = sceneOptions.map(option => ({ key: option.key || "__all__", label: <span className="flex items-center gap-3"><span>{option.label}</span><span className="text-xs tabular-nums text-muted-foreground">{option.count}</span></span> }));
-    const translationPercent = translationProgress?.total ? Math.round(translationProgress.completed / translationProgress.total * 100) : 0;
-    const translationInFlightCount = (translationProgress?.inProgressIds.length || 0) + (translationProgress?.writingIds.length || 0);
-    const translationFailedCount = translationProgress?.failedIds.length || 0;
-    const translationWaitingCount = Math.max(0, (translationProgress?.total || 0) - (translationProgress?.completed || 0) - translationInFlightCount - translationFailedCount);
-    const translationStatusFor = (id: string) => {
-        if (!translationProgress?.targetIds.includes(id)) {
-            const written = writtenTranslationStatuses[id];
-            return written?.sourceHash === director.sourceHash ? written.status : "waiting";
-        }
-        if (translationProgress?.failedIds.includes(id)) return "failed";
-        if (translationProgress?.writtenIds.includes(id)) return "complete";
-        if (translationProgress?.writingIds.includes(id)) return "writing";
-        if (translationProgress?.phase === "failed" && translationProgress.completedIds.includes(id)) return "writeFailed";
-        if (translationProgress?.phase === "failed") return "failed";
-        if (translationProgress?.phase === "complete" && translationProgress.completedIds.includes(id)) return "complete";
-        if (translationProgress?.inProgressIds.includes(id)) return "translating";
-        if (translationProgress?.completedIds.includes(id)) return translationProgress.cachedIds.includes(id) ? "cached" : "translated";
-        return "waiting";
-    };
     const discussClip = (entry: (typeof clipEntries)[number]) => {
         const clipId = String(entry.group.id);
         onDiscuss(clipId, `${t("director.atomic.discussClipInstruction")} ${clipLabel(entry.index)} (${clipId}).`, "shots", true);
+    };
+    const renderClipStatus = (item: (typeof visibleClipStates)[number], showNumber = false) => {
+                    const clipNumber = t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 });
+                    const refreshJob = activeRefreshJob(item.id);
+                    const locked = lockedClipIds.has(item.id);
+                    const compiledPrompt = viewableCompiledPrompts.find(candidate => candidate.targetId === item.id);
+                    return <div className="clip-sheet-actions">
+                    {showNumber && <button type="button" onClick={() => onClip(item.id)} className="text-muted-foreground hover:text-foreground">{clipNumber}</button>}
+                    <Tag className="!mr-0 !text-[11px] !leading-4" color={locked ? "default" : item.color} title={locked ? t("director.atomic.clipLocked") : item.reason || t("director.atomic.savedSourceStatus")}><span className="grid"><span className={`col-start-1 row-start-1 ${locked ? "invisible" : ""}`} aria-hidden={locked}>{item.label}</span><span className={`col-start-1 row-start-1 ${locked ? "" : "invisible"}`} aria-hidden={!locked}>{t("director.atomic.clipLocked")}</span></span><CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag>
+                    {compiledPrompt && <Button type="text" size="small" className="!px-1.5" icon={<Eye className="size-3" />} aria-label={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} title={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} onClick={() => setPromptPreviewClipId(item.id)} />}
+                    {onToggleClipLock && <Button type="text" size="small" className="!px-1.5" icon={locked ? <Lock className="size-3" /> : <LockOpen className="size-3" />} aria-pressed={locked} aria-label={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} title={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} disabled={lockReadOnly || compileBusy || compilePending || clipLockPending[item.id] === true} onClick={() => { const next = !locked; setClipLockOverrides(current => ({ ...current, [item.id]: next })); setClipLockPending(current => ({ ...current, [item.id]: true })); const action = clipLockQueueRef.current.then(async () => {
+                        while (lockBusyRef.current) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
+                        const callback = onToggleClipLockRef.current;
+                        const saved = await callback?.(item.id, next);
+                        if (!saved) setClipLockOverrides(current => { const value = { ...current }; delete value[item.id]; return value; });
+                        else {
+                            if (onToggleClipLockRef.current === callback) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
+                            while (lockBusyRef.current) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
+                        }
+                    }).catch(() => { setClipLockOverrides(current => { const value = { ...current }; delete value[item.id]; return value; }); }).finally(() => setClipLockPending(current => { const value = { ...current }; delete value[item.id]; return value; })); clipLockQueueRef.current = action; }} />}
+                    {!locked && onGenerateClip && item.tone === "ready" && <Button type="text" size="small" className="!px-1.5" icon={<Play className="size-3" />} loading={runStartPending} disabled={busy || compileBusy || compilePending || runStartPending} aria-label={t("director.atomic.generateOneClip", { clip: clipNumber })} title={t("director.atomic.generateOneClip", { clip: clipNumber })} onClick={() => onGenerateClip?.(item.id)} />}
+                    {!locked && <Button type="text" size="small" className="!px-1.5" icon={<WandSparkles className="size-3" />} aria-label={t("director.atomic.compileOneClip", { clip: clipNumber })} title={t("director.atomic.compileOneClip", { clip: clipNumber })} disabled={busy || compileBusy || compilePending || !onCompile} onClick={() => onCompile?.(undefined, item.id)} />}
+                </div>;
+    };
+    const renderSelectedClipActions = () => {
+        if (!subjectAssembly || !clip || !onGenerateClip) return undefined;
+        const clipId = String(clip.id), state = clipCompileState(clipId);
+        const label = clipLabel(clipIndex);
+        const unsaved = clipShotIds(clip).some(id => unsavedIds.has(String(id)));
+        const locked = lockedClipIds.has(clipId);
+        const job = activeRefreshJob(clipId);
+        const matches = productionSegmentRuntimeMatches(canvasNodes as any, clipId);
+        const running = matches.some(match => ["queued", "running", "awaiting_confirmation"].includes(String(match.segment.status)));
+        const disabled = busy || compileBusy || compilePending || runStartPending || Boolean(job) || locked || running || unsaved;
+        const hint = unsaved ? t("director.atomic.editClipSaveFirst") : locked ? t("director.atomic.clipLocked")
+            : running ? t("director.atomic.editClipRunning") : runStartPending ? t("director.atomic.editClipPreparing") : state.reason || state.label;
+        return <div className="space-y-2" data-shot-clip-actions={clipId}>
+            <p className="text-xs text-muted-foreground">{t("director.atomic.editClipLanguageHint")}</p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-muted-foreground" role="status">{label} · {hint}</span>
+                <div className="flex flex-wrap gap-2">
+                    {state.tone !== "ready" && onCompile && <Button size="small" icon={<WandSparkles className="size-3.5" />} loading={Boolean(job) || compileBusy} disabled={disabled} onClick={() => onCompile(undefined, clipId)}>{t("director.atomic.editClipUpdatePrompt")}</Button>}
+                    <Button size="small" icon={<Play className="size-3.5" />} loading={runStartPending || running} disabled={disabled || state.tone !== "ready"} onClick={() => onGenerateClip(clipId)}>{t("director.atomic.editClipGenerate", { clip: label })}</Button>
+                </div>
+            </div>
+            {!unsaved && state.tone === "blocked" && refreshCandidate?.blockingDiagnostic?.message && <p className="whitespace-pre-wrap text-xs text-destructive">{refreshCandidate.blockingDiagnostic.message}</p>}
+        </div>;
     };
     return <div className="space-y-6" data-subject-storyboard-workbench data-storyboard-view={view} data-canvas-id={canvasId} data-mobile-editing={mobileEditing && Boolean(selected) && view === "shots"} data-production-section-root>
         {/* 紧凑头部：标题 + 统计 + 视图页签合一行；「主体与图片 / 连续性台账」与顶部工作区页签重复，已去掉（连续性入口就是顶部工作区页签）。 */}
@@ -821,103 +752,40 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
             {/* 编译状态与编译入口：Clip 组合是「保存 → 校验 → 编译 → 同步」的落点，状态与按钮放同一行，逐 Clip 显示。 */}
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm text-muted-foreground">{t(subjectAssembly ? "director.atomic.packagingHint" : "director.atomic.legacyPackagingHint")}</p>
-                <div className="flex shrink-0 items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3">
                     {visibleClipStates.length > 0 && <span className="text-xs text-muted-foreground">{compileBusy ? t("director.atomic.compileInFlight") : t("director.atomic.compileSummary", compileCounts) + (compileCounts.blocked ? " · " + t("director.atomic.blockedCompileCount", { count: compileCounts.blocked }) : "") + (compileCounts.recorded ? " · " + t("director.atomic.recordedCompileCount", { count: compileCounts.recorded }) : "") + (compileCounts.running > 0 ? " · " + t("director.atomic.compileRunning", { running: compileCounts.running }) : "")}</span>}
-                    <Button size="small" type="primary" icon={<WandSparkles className="size-3.5" />} loading={compileBusy} disabled={busy || compileBusy || translatingPrompts || !clipsNeedingCompile.length || !onCompile || sceneFilter === "__unassigned__" || !sceneCompileAvailable} title={sceneFilter === "__unassigned__" ? t("director.atomic.compileUnassignedHint") : undefined} onClick={() => onCompile?.(undefined, undefined, clipsNeedingCompile.map(item => item.id))}>{compilePending ? t("drama.production.recoverReceipt") : t("director.atomic.compileAction")}</Button>
+                    {onToggleAllClipLocks && allClipIds.length > 0 && <>
+                        <Button size="small" type="text" icon={<Lock className="size-3.5" />} loading={allLockIntent === "lock"} disabled={lockControlsDisabled || !lockableIds.length} aria-label={t("director.atomic.lockAllClips")} title={`${t("director.atomic.lockAllClips")} · ${t("director.atomic.lockAllClipsHint", { count: lockableIds.length })}`} data-production-lock-all onClick={() => void runAllClipLocks(true, lockableIds)}>{t("director.atomic.lockAllClips")}</Button>
+                        <Button size="small" type="text" icon={<LockOpen className="size-3.5" />} loading={allLockIntent === "unlock"} disabled={lockControlsDisabled || !unlockableIds.length} aria-label={t("director.atomic.unlockAllClips")} title={`${t("director.atomic.unlockAllClips")} · ${t("director.atomic.unlockAllClipsHint", { count: unlockableIds.length })}`} data-production-unlock-all onClick={() => void runAllClipLocks(false, unlockableIds)}>{t("director.atomic.unlockAllClips")}</Button>
+                    </>}
+                    <Button size="small" type="primary" icon={<WandSparkles className="size-3.5" />} loading={compileBusy} disabled={busy || compileBusy || !clipsNeedingCompile.length || !onCompile || sceneFilter === "__unassigned__" || !sceneCompileAvailable} title={sceneFilter === "__unassigned__" ? t("director.atomic.compileUnassignedHint") : undefined} onClick={() => onCompile?.(undefined, undefined, clipsNeedingCompile.map(item => item.id))}>{compilePending ? t("drama.production.recoverReceipt") : t("director.atomic.compileAction")}</Button>
                 </div>
             </div>
             {compileError && <Alert type="error" showIcon message={t("director.atomic.compileFailed")} description={compileError} style={{ whiteSpace: "pre-line" }} />}
             {compileNotice && <Alert type="success" showIcon message={<div className="flex flex-wrap items-center justify-between gap-2"><span>{compileNotice}</span>{orderedCompileDiagnostics.length > 0 && <Button type="link" size="small" className="px-0" icon={<WandSparkles className="size-3.5" />} disabled={busy || compileBusy} onClick={() => { const task = compileDiagnosticTaskContext(orderedCompileDiagnostics); onDiscuss(task.targetId, task.instruction); }}>{t("director.atomic.compileAskDirector")}</Button>}</div>} description={orderedCompileDiagnostics.length > 0 ? <details className="text-sm"><summary className="cursor-pointer underline underline-offset-2">{t("director.atomic.compileViewDiagnostics", { count: orderedCompileDiagnostics.length })}</summary><ul className="mt-2 max-h-72 list-disc space-y-2 overflow-auto pl-5">{orderedCompileDiagnostics.map((item, index) => <li key={`${item.code || "diagnostic"}:${item.path || ""}:${item.targetId || ""}:${index}`}><p>{item.message || item.code || t("director.atomic.compileHintOther")}</p><p className="mt-0.5 text-xs text-muted-foreground">{[item.code, item.path, item.targetId, item.shotId].filter(Boolean).join(" · ")}</p></li>)}</ul></details> : undefined} style={{ whiteSpace: "pre-line" }} />}
-            {visibleClipStates.length > 0 && <div className="flex flex-wrap items-center gap-1.5" aria-label={t("director.atomic.compileStatus")}>
+            {!renderClipFields && visibleClipStates.length > 0 && <div className="flex flex-wrap items-center gap-1.5" aria-label={t("director.atomic.compileStatus")}>
                 <span className="mr-1 text-xs text-muted-foreground">{t("director.atomic.compileStatus")}</span>
-                {visibleClipStates.map(item => {
-                    const clipNumber = t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 });
-                    const refreshJob = activeRefreshJob(item.id);
-                    const locked = lockedClipIds.has(item.id);
-                    const compiledPrompt = viewableCompiledPrompts.find(candidate => candidate.targetId === item.id);
-                    const translationStatus = translationStatusFor(item.id);
-                    const translationColor = translationStatus === "failed" || translationStatus === "writeFailed" ? "red"
-                        : translationStatus === "complete" || translationStatus === "cached" ? "green"
-                            : translationStatus === "translating" || translationStatus === "writing" ? "blue"
-                                : translationStatus === "translated" ? "cyan" : undefined;
-                    return <span key={item.id} className="flex items-center gap-1.5 rounded-md border border-border px-2 py-0.5 text-xs">
-                    <button type="button" onClick={() => onClip(item.id)} className="text-muted-foreground hover:text-foreground">{clipNumber}</button>
-                    <Tag className="!mr-0 !text-[11px] !leading-4" color={locked ? "default" : item.color} title={locked ? t("director.atomic.clipLocked") : item.reason || t("director.atomic.savedSourceStatus")}><span className="grid"><span className={`col-start-1 row-start-1 ${locked ? "invisible" : ""}`} aria-hidden={locked}>{item.label}</span><span className={`col-start-1 row-start-1 ${locked ? "" : "invisible"}`} aria-hidden={!locked}>{t("director.atomic.clipLocked")}</span></span><CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag>
-                    {translationStatus && <Tag className="!mr-0 !text-[11px] !leading-4" color={translationColor} data-clip-translation-status={translationStatus}>{t(`director.atomic.translationClipStatus.${translationStatus}`)}</Tag>}
-                    {compiledPrompt && <Button type="text" size="small" className="!h-5 !px-1" icon={<Eye className="size-3" />} aria-label={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} title={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} onClick={() => setPromptPreviewClipId(item.id)} />}
-                    {onToggleClipLock && <Button type="text" size="small" className="!h-5 !px-1" icon={locked ? <Lock className="size-3" /> : <LockOpen className="size-3" />} aria-pressed={locked} aria-label={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} title={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} disabled={lockReadOnly || compileBusy || compilePending || clipLockPending[item.id] === true} onClick={() => { const next = !locked; setClipLockOverrides(current => ({ ...current, [item.id]: next })); setClipLockPending(current => ({ ...current, [item.id]: true })); const action = clipLockQueueRef.current.then(async () => {
-                        while (lockBusyRef.current) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
-                        const callback = onToggleClipLockRef.current;
-                        const saved = await callback?.(item.id, next);
-                        if (!saved) setClipLockOverrides(current => { const value = { ...current }; delete value[item.id]; return value; });
-                        else {
-                            if (onToggleClipLockRef.current === callback) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
-                            while (lockBusyRef.current) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
-                        }
-                    }).catch(() => { setClipLockOverrides(current => { const value = { ...current }; delete value[item.id]; return value; }); }).finally(() => setClipLockPending(current => { const value = { ...current }; delete value[item.id]; return value; })); clipLockQueueRef.current = action; }} />}
-                    {!locked && onGenerateClip && item.tone === "ready" && <Button type="text" size="small" className="!h-5 !px-1" icon={<Play className="size-3" />} loading={runStartPending} disabled={busy || compileBusy || compilePending || runStartPending} aria-label={t("director.atomic.generateOneClip", { clip: clipNumber })} title={t("director.atomic.generateOneClip", { clip: clipNumber })} onClick={() => onGenerateClip?.(item.id)} />}
-                    {!locked && <Button type="text" size="small" className="!h-5 !px-1" icon={<WandSparkles className="size-3" />} aria-label={t("director.atomic.compileOneClip", { clip: clipNumber })} title={t("director.atomic.compileOneClip", { clip: clipNumber })} disabled={busy || compileBusy || compilePending || translatingPrompts || !onCompile} onClick={() => onCompile?.(undefined, item.id)} />}
-                </span>;
-                })}
+                {visibleClipStates.map(item => <Fragment key={item.id}>{renderClipStatus(item, true)}</Fragment>)}
             </div>}
-            {activeVisibleClipStates.length > 0 && <div className="flex flex-wrap items-center justify-end gap-3">
-                <Button size="small" icon={<WandSparkles className="size-3.5" />} loading={translatingPrompts} disabled={!canTranslateCompiledPrompts} title={!visibleClipStates.every(item => item.tone === "ready") ? t("director.atomic.translationRequiresCompile") : undefined} onClick={() => void translateCompiledPrompts()}>
-                    {translatingPrompts ? t("director.atomic.translationRunning") : t("director.atomic.translateCompiledPrompts")}
-                </Button>
-            </div>}
-            <Modal open={Boolean(promptPreviewClipId && selectedPromptPreview)} onCancel={() => setPromptPreviewClipId("")} footer={null} title={t("director.atomic.viewCompiledPrompt")} width={900} destroyOnHidden>
+                        <Modal open={Boolean(promptPreviewClipId && selectedPromptPreview)} onCancel={() => setPromptPreviewClipId("")} footer={null} title={t("director.atomic.viewCompiledPrompt")} width={900} destroyOnHidden>
                 <Input.TextArea value={selectedPromptPreview?.prompt || ""} readOnly autoSize={{ minRows: 18, maxRows: 30 }} className="font-mono text-xs" />
             </Modal>
-            {visibleClipStates.length > 0 && <section className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-sm" aria-live={translationProgress ? "polite" : undefined} data-translation-progress>
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-start gap-3">
-                        <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><WandSparkles className="size-4" aria-hidden="true" /></span>
-                        <div className="min-w-0">
-                            <h3 className="m-0 text-sm font-semibold">{translationProgress ? t(`director.atomic.translationPhase.${translationProgress.phase}`) : t("director.atomic.translationClipList")}</h3>
-                            {translationProgress && <p className="mt-1 mb-0 text-xs text-muted-foreground">{t("director.atomic.translationProgressSummary", { completed: translationProgress.completed, total: translationProgress.total })}</p>}
-                        </div>
-                    </div>
-                    {translationProgress && <span className="shrink-0 font-mono text-lg font-semibold tabular-nums">{translationPercent}%</span>}
-                </div>
-                {translationProgress && <Progress percent={translationPercent} showInfo={false} status={translationProgress.phase === "failed" ? "exception" : translationProgress.phase === "complete" ? "success" : "active"} strokeColor={translationProgress.phase === "failed" ? "#ef4444" : undefined} />}
-                {translationProgress && <div className="flex flex-wrap gap-2 text-xs">
-                    <span className="rounded-full border border-border px-2.5 py-1">{t("director.atomic.translationMetricCompleted", { count: translationProgress.completed })}</span>
-                    {translationInFlightCount > 0 && <span className="rounded-full border border-blue-500/30 bg-blue-500/5 px-2.5 py-1 text-blue-700 dark:text-blue-300">{t("director.atomic.translationMetricActive", { count: translationInFlightCount })}</span>}
-                    {translationWaitingCount > 0 && <span className="rounded-full border border-border px-2.5 py-1 text-muted-foreground">{t("director.atomic.translationMetricWaiting", { count: translationWaitingCount })}</span>}
-                    {translationProgress.cachedIds.length > 0 && <span className="rounded-full border border-border px-2.5 py-1"><Database className="mr-1 inline size-3" aria-hidden="true" />{t("director.atomic.translationMetricCached", { count: translationProgress.cachedIds.length })}</span>}
-                    {translationFailedCount > 0 && <span className="rounded-full border border-red-500/30 bg-red-500/5 px-2.5 py-1 text-red-700 dark:text-red-300">{t("director.atomic.translationMetricFailed", { count: translationFailedCount })}</span>}
-                </div>}
-                <div className="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 xl:grid-cols-3" aria-label={t("director.atomic.translationClipList")}>
-                    {visibleClipStates.map(item => {
-                        const status = translationStatusFor(item.id);
-                        const clip = clips.find(candidate => String(candidate.id) === item.id);
-                        const artifact = director.artifacts.find(candidate => candidate.kind === "h3" && String(candidate.targetId) === item.id);
-                        const promptLength = Array.from(String(artifact?.prompt || "")).length;
-                        const shotCount = clip ? clipShotIds(clip).length : 0;
-                        const statusLabel = t(`director.atomic.translationClipStatus.${status}`);
-                        return <button key={item.id} type="button" onClick={() => onClip(item.id)} className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-border bg-background/70 px-3 py-2.5 text-left transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50">
-                            <span className="flex min-w-0 items-center gap-2.5">
-                                {status === "complete" || status === "cached" ? <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                                    : status === "failed" ? <CircleAlert className="size-4 shrink-0 text-red-600 dark:text-red-400" aria-hidden="true" />
-                                    : status === "writeFailed" ? <CircleAlert className="size-4 shrink-0 text-red-600 dark:text-red-400" aria-hidden="true" />
-                                    : status === "translating" || status === "writing" ? <LoaderCircle className="size-4 shrink-0 animate-spin text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                                    : status === "translated" ? <CheckCircle2 className="size-4 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
-                                    : <Circle className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
-                                <span className="min-w-0">
-                                    <span className="block truncate text-sm font-medium">{clipLabel(clips.findIndex(candidate => String(candidate.id) === item.id))}</span>
-                                    <span className="mt-0.5 block truncate text-xs text-muted-foreground">{t("director.atomic.translationClipDetail", { shots: shotCount, chars: promptLength })}</span>
-                                </span>
-                            </span>
-                            <span className={`shrink-0 text-xs ${status === "failed" || status === "writeFailed" ? "text-red-600 dark:text-red-400" : status === "complete" || status === "cached" ? "text-emerald-700 dark:text-emerald-300" : status === "translating" || status === "writing" ? "text-blue-700 dark:text-blue-300" : "text-muted-foreground"}`}>{statusLabel}</span>
-                        </button>;
-                    })}
-                </div>
-            </section>}
-            {translationError && <Alert type="error" showIcon closable onClose={() => setTranslationError("")} message={t("director.atomic.translationFailed")} description={<pre className="m-0 whitespace-pre-wrap break-words font-sans text-sm">{translationError}</pre>} />}
             {clipsWithCompileErrors.filter(item => !lockedClipIds.has(item.id)).length > 0 && <div className="mt-2 w-full space-y-2" data-previous-clip-compile-errors>
                 {clipsWithCompileErrors.filter(item => !lockedClipIds.has(item.id)).map(item => <Alert key={item.id} type="error" showIcon message={`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })} · ${t("director.atomic.compileTargetError")}`} description={<div className="space-y-2"><ul className="list-disc space-y-1 pl-5">{(item.messages.length ? item.messages : [t("director.atomic.compileTargetNoReason", { status: item.label })]).map((value, index) => <li key={`${item.id}:${index}`}>{value}</li>)}</ul><Button size="small" type="primary" icon={<WandSparkles className="size-3" />} disabled={busy || compileBusy || compilePending || !onCompile} onClick={() => onCompile?.(undefined, item.id)}>{t("director.atomic.compileOneClip", { clip: t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 }) })}</Button></div>} />)}
             </div>}
             {sceneFilter && !clipEditorScope.editable && <Alert type="info" showIcon message={t("director.atomic.clipPartitionScopeHint")} />}
+            {renderClipFields && <div className="space-y-4" data-clip-source-list>{clipEditorSegments.map(segment => {
+                const clipId = String(segment.id), index = clips.findIndex(item => String(item.id) === clipId);
+                const members = shots.filter(shot => clipShotIds(segment).includes(String(shot.id)));
+                const state = visibleClipStates.find(item => item.id === clipId);
+                return <section key={clipId} data-production-clip-id={clipId} className="storyboard-clip-group" ref={element => { if (element) clipCardRefs.current.set(clipId, element); else clipCardRefs.current.delete(clipId); }}>
+                    <header className="storyboard-clip-heading flex flex-wrap items-center justify-between gap-3">
+                        <div className="clip-sheet-title"><button type="button" onClick={() => onClip(clipId)}>{clipLabel(index)}</button><div className="clip-sheet-meta"><span>{t("director.atomic.clipSummary", { count: members.length, seconds: formatSeconds(members.reduce((sum, shot) => sum + duration(shot), 0)) })}</span><span>{String(segment.mode || "")}</span></div></div>
+                        <div className="clip-sheet-actions">{state && renderClipStatus(state)}{onLocateClip && productionSegmentRuntimeMatches(canvasNodes as any, clipId).length === 1 && <Button size="small" type="text" icon={<ArrowUpRight className="size-3.5" />} title={t("director.atomic.locateClip")} onClick={() => onLocateClip(clipId)}>H3</Button>}</div>
+                    </header>
+                    {renderClipFields(segment)}
+                </section>;
+            })}</div>}
             {clipEditor(clipEditorScope)}
         </div> : !shots.length ? <div className="space-y-3"><p className="text-sm text-muted-foreground">{t("director.workspace.noShots")}</p>{subjectAssembly && onEditShot && <ShotOperations source={source} busy={busy} onEdit={onEditShot} onSelect={selectShot} />}</div> : <>
             <div className="storyboard-columns">
@@ -932,15 +800,11 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
             {search.trim() && <div className="storyboard-search-status"><span>{t("director.atomic.searchCount", { count: visible.length })}</span><button type="button" onClick={() => setSearch("")}>{t("director.atomic.clearSearch")}</button>{selected && !visible.some(shot => shot.id === selected.id) && <><span>{t("director.atomic.currentOutsideFilter")}</span><button type="button" onClick={() => revealShot(activeId)}>{t("director.atomic.revealCurrent")}</button></>}</div>}
             <div ref={trackRef} onScroll={event => recordStoryboardScroll(event.currentTarget.scrollTop)} data-clip-track className="storyboard-shot-list relative" aria-label={t("director.atomic.timeline")}>
                 {clipEntries.map((entry, position) => { const next = clipEntries[position + 1]; const boundary = next && next.index === entry.index + 1 ? next : undefined;
-                                        const clipId = String(entry.group.id), compileState = clipCompileState(clipId), refreshJob = activeRefreshJob(clipId), translationStatus = translationStatusFor(clipId);
-                                        const translationColor = translationStatus === "failed" || translationStatus === "writeFailed" ? "red"
-                                            : translationStatus === "complete" || translationStatus === "cached" ? "green"
-                                                : translationStatus === "translating" || translationStatus === "writing" ? "blue"
-                                                    : translationStatus === "translated" ? "cyan" : undefined;
+                                        const clipId = String(entry.group.id), compileState = clipCompileState(clipId), refreshJob = activeRefreshJob(clipId);
                                         return <Fragment key={clipId}>
                     <section ref={element => { if (element) clipCardRefs.current.set(clipId, element); else clipCardRefs.current.delete(clipId); }} data-production-clip-id={clipId} className={`storyboard-clip-group ${entry.group.id === clip?.id ? "is-selected" : ""}`}>
                         <div className="storyboard-clip-heading flex items-center justify-between gap-3">
-                            <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><strong className="text-sm">{clipLabel(entry.index)}</strong><Tag className="!m-0" title={compileState.reason || t("director.atomic.savedSourceStatus")} color={compileState.color}>{compileState.label}<CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag>{translationStatus && <Tag className="!m-0" color={translationColor} data-clip-translation-status={translationStatus}>{t(`director.atomic.translationClipStatus.${translationStatus}`)}</Tag>}</div><p className="mt-1 text-xs text-muted-foreground">{t("director.atomic.clipSummary", { count: entry.members.length, seconds: formatSeconds(entry.members.reduce((sum, shot) => sum + duration(shot), 0)) })} · {String(entry.group.mode || "")}{entry.shown.length !== entry.members.length && <span className="ml-2">{t("director.atomic.filteredMembers", { shown: entry.shown.length, total: entry.members.length })}</span>}</p></div>
+                            <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><strong className="text-sm">{clipLabel(entry.index)}</strong><Tag className="!m-0" title={compileState.reason || t("director.atomic.savedSourceStatus")} color={compileState.color}>{compileState.label}<CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag></div><p className="mt-1 text-xs text-muted-foreground">{t("director.atomic.clipSummary", { count: entry.members.length, seconds: formatSeconds(entry.members.reduce((sum, shot) => sum + duration(shot), 0)) })} · {String(entry.group.mode || "")}{entry.shown.length !== entry.members.length && <span className="ml-2">{t("director.atomic.filteredMembers", { shown: entry.shown.length, total: entry.members.length })}</span>}</p></div>
                             <div className="flex shrink-0 items-center gap-1"><Button type="text" size="small" icon={<WandSparkles className="size-3.5" />} disabled={busy} onClick={() => discussClip(entry)}>{t("productionCanvas.discussObject")}</Button>{onGenerateClip && compileState.tone === "ready" && <Button type="text" size="small" icon={<Play className="size-3.5" />} loading={runStartPending} disabled={busy || compileBusy || compilePending || runStartPending} title={t("director.atomic.generateOneClip", { clip: clipLabel(entry.index) })} onClick={() => onGenerateClip?.(clipId)}>{t("director.workspace.generateClip")}</Button>}{productionSegmentRuntimeMatches(canvasNodes as any, clipId).length === 1 && <Button type="text" size="small" icon={<ArrowUpRight className="size-3.5" />} title={t("director.atomic.locateClip")} onClick={() => onLocateClip?.(clipId)}>H3</Button>}{onDeleteClip && <Button type="text" size="small" danger icon={<Trash2 className="size-3.5" />} disabled={busy || compileBusy || compilePending || runStartPending} title={t("productionCanvas.deleteClip") + " · " + clipLabel(entry.index)} onClick={() => confirmDeleteClip(clipId, clipLabel(entry.index))}>{t("productionCanvas.deleteClip")}</Button>}</div>
                         </div>
                         <div className="storyboard-clip-shots">
@@ -967,9 +831,9 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                         const runtimeMatches = productionSegmentRuntimeMatches(canvasNodes as any, from);
                         const runtimeBoundary = runtimeMatches.length === 1 ? runtimeMatches[0].segment : undefined;
                         const transitionMode = runtimeBoundary
-                            ? runtimeBoundary.tailFrameContinuation ? "tailFrame" : runtimeBoundary.motionContextEnabled ? "motionContext" : "none"
-                            : savedBoundary?.tailFrame ? "tailFrame" : savedBoundary?.motionContext ? "motionContext" : "none";
-                        return <ClipBoundaryHandle vertical pairIndex={entry.index} leftClipId={from} rightClipId={to} leftIds={clipShotIds(entry.group)} rightIds={clipShotIds(boundary.group)} profileConflict={clipProfileKey(entry.group) !== clipProfileKey(boundary.group)} shots={shots} fps={fps} chips={chipRefs} track={trackRef} disabled={!partitionEnabled} transitionMode={transitionMode} transitionDisabled={busy || compileBusy || compilePending || !onH3Boundary} onTransitionChange={mode => onH3Boundary?.({ from, to, tailFrame: mode === "tailFrame", motionContext: mode === "motionContext", reason: savedBoundary?.reason || "" })} onCommit={count => commitBoundary(entry.index, count)} onMerge={profileSourceId => mergeBoundaryClips(entry.index, profileSourceId)} addClip={onEditShot && partitionEnabled && subjectAssembly ? (() => {
+                            ? runtimeBoundary.tailFrameContinuation ? "tailFrame" : runtimeBoundary.motionContextEnabled ? "motionContext" : runtimeBoundary.videoContinuation ? "videoContinuation" : "none"
+                                : savedBoundary?.tailFrame ? "tailFrame" : savedBoundary?.motionContext ? "motionContext" : savedBoundary?.videoContinuation ? "videoContinuation" : "none";
+                        return <ClipBoundaryHandle vertical pairIndex={entry.index} leftClipId={from} rightClipId={to} leftIds={clipShotIds(entry.group)} rightIds={clipShotIds(boundary.group)} profileConflict={clipProfileKey(entry.group) !== clipProfileKey(boundary.group)} shots={shots} fps={fps} chips={chipRefs} track={trackRef} disabled={!partitionEnabled} transitionMode={transitionMode} transitionDisabled={busy || compileBusy || compilePending || !onH3Boundary} onTransitionChange={mode => onH3Boundary?.({ from, to, tailFrame: mode === "tailFrame", motionContext: mode === "motionContext", videoContinuation: mode === "videoContinuation", reason: savedBoundary?.reason || "" })} onCommit={count => commitBoundary(entry.index, count)} onMerge={profileSourceId => mergeBoundaryClips(entry.index, profileSourceId)} addClip={onEditShot && partitionEnabled && subjectAssembly ? (() => {
                     const anchorShot = shots.find(item => String(item.id) === String(clipShotIds(entry.group)[clipShotIds(entry.group).length - 1]));
                     if (!anchorShot) return undefined;
                     const segmentBase = { ...(entry.group.mode ? { mode: entry.group.mode } : {}), ...(entry.group.mode_lock !== undefined ? { mode_lock: entry.group.mode_lock } : {}), ...(entry.group.styleTemplateId !== undefined ? { styleTemplateId: entry.group.styleTemplateId } : {}) };
@@ -989,7 +853,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                 <section className="storyboard-editing" data-production-target={`shot:${activeId}`} data-production-section="shot-editing" tabIndex={-1}>
                     {(referenceDiagnostics.length > 0 || (!compiled && refresh?.blockingDiagnostic)) && <details className="mb-4 text-sm" hidden={detailView !== "editing"}><summary className="cursor-pointer text-muted-foreground">{t("director.workspace.shotIssueDetails")}</summary><div className="mt-2 space-y-2">{[...new Set([...(referenceDiagnostics.map(diagnostic => String(diagnostic.message || diagnostic.code))), ...(!compiled && refresh?.blockingDiagnostic ? [refresh.blockingDiagnostic.message] : [])])].map(message => <p key={message} className="whitespace-pre-wrap text-muted-foreground">{message}</p>)}</div></details>}
                     {/* 「连续性」收编为编辑器页签：detailView 开关经 __contextControl 传给 SubjectShotEditor，选中时它隐藏表单体与保存栏。 */}
-                    <div className="storyboard-editor-content" data-subject-editor={subjectAssembly || undefined}>{renderEditor(selected, { ...(workbench || {}), __contextControl: { active: detailView === "context", enter: () => setDetailView("context"), exit: () => setDetailView("editing") }, __sectionControl: { current: shotSection, select: setShotSection } })}</div>
+                    <div className="storyboard-editor-content" data-subject-editor={subjectAssembly || undefined}>{renderEditor(selected, { ...(workbench || {}), __contextControl: { active: detailView === "context", enter: () => setDetailView("context"), exit: () => setDetailView("editing") }, __sectionControl: { current: shotSection, select: setShotSection } }, renderSelectedClipActions())}</div>
                     {/* 镜头操作行（和导演讨论 / 跳到所在片段）：整个左栏的最后一块，不再夹在对白与连续性状态之间。 */}
                     <div hidden={detailView !== "editing"}>{renderShotActions?.(selected)}</div>
                 </section>
@@ -1063,7 +927,7 @@ function ShotClipSplitHandle({ disabled, onSplit, vertical = false }: { disabled
 function ClipBoundaryHandle({ pairIndex, leftClipId, rightClipId, leftIds, rightIds, profileConflict, shots, fps, chips, track, disabled, transitionMode = "none", transitionDisabled = true, onTransitionChange, onCommit, onMerge, addClip, vertical = false }: {
     vertical?: boolean; pairIndex: number; leftClipId: string; rightClipId: string; leftIds: string[]; rightIds: string[]; profileConflict: boolean; shots: Array<Record<string, any>>; fps: number;
     chips: { current: Map<string, HTMLElement> }; track: { current: HTMLDivElement | null }; disabled: boolean;
-    transitionMode?: "tailFrame" | "motionContext" | "none"; transitionDisabled?: boolean; onTransitionChange?: (mode: "tailFrame" | "motionContext" | "none") => void;
+    transitionMode?: "tailFrame" | "motionContext" | "videoContinuation" | "none"; transitionDisabled?: boolean; onTransitionChange?: (mode: "tailFrame" | "motionContext" | "videoContinuation" | "none") => void;
     onCommit: (count: number) => Promise<unknown> | unknown; onMerge: (profileSourceId?: string) => Promise<unknown> | unknown;
     addClip?: { source: Record<string, any>; anchorShot: Record<string, any>; segmentBase: Record<string, any>; onEdit: (operation: ShotOperation) => Promise<boolean>; onSelect: (id: string) => void };
 }) {
@@ -1182,6 +1046,7 @@ function ClipBoundaryHandle({ pairIndex, leftClipId, rightClipId, leftIds, right
     const transitionItems = [
         { key: "tailFrame", label: t("director.atomic.clipTransitionTailFrame") },
         { key: "motionContext", label: t("director.atomic.clipTransitionMotionContext") },
+        { key: "videoContinuation", label: t("director.atomic.clipTransitionVideoContinuation") },
         { key: "none", label: t("director.atomic.clipTransitionNone") },
     ];
     const mergedDuration = clipDurationSeconds(allIds, shots, fps);
@@ -1204,7 +1069,7 @@ function ClipBoundaryHandle({ pairIndex, leftClipId, rightClipId, leftIds, right
         </div>, track.current) : null;
     return <>{guide}
     {vertical ? <div className="storyboard-boundary group" data-clip-boundary={`${pairIndex + 1}-${pairIndex + 2}`}>
-        {onTransitionChange ? <Dropdown trigger={["click"]} disabled={transitionDisabled} menu={{ items: transitionItems, selectedKeys: [transitionMode], onClick: ({ key }) => onTransitionChange(key as "tailFrame" | "motionContext" | "none") }}>
+        {onTransitionChange ? <Dropdown trigger={["click"]} disabled={transitionDisabled} menu={{ items: transitionItems, selectedKeys: [transitionMode], onClick: ({ key }) => onTransitionChange(key as "tailFrame" | "motionContext" | "videoContinuation" | "none") }}>
             <button type="button" disabled={transitionDisabled} aria-label={t("director.atomic.clipTransitionLabel")} title={t("director.atomic.clipTransitionLabel")} aria-haspopup="menu" className="storyboard-boundary-menu storyboard-boundary-transition">
                 {transitionItems.find(item => item.key === transitionMode)?.label} <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
             </button>

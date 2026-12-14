@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
 import { canonicalProduction, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { normalizeAssetCard } from "@basketikun/canvas-agent/drama/asset-card-contract";
+import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 
 type Row = Record<string, any>;
 const rows = (value: unknown): Row[] => Array.isArray(value) ? value.filter((item): item is Row => Boolean(item) && typeof item === "object" && !Array.isArray(item)) : [];
@@ -102,7 +104,11 @@ function stripRemovedPictureBindingIds(source: Record<string, any>, removed: Set
 export function createManualDirectorAsset(director: DirectorProduction, operation: Extract<ProductionOperation, { type: "create_manual_director_asset" }>, owner: { kind: "episode" | "canvas"; id: string }): void {
     const source = director.source as Record<string, any>;
     const plan = { ...structuredClone(operation.assetPlan), created_by: "manual" } as Row;
-    const card = structuredClone({ ...operation.assetCard }) as Row;
+    // 图片路由、配方、模式和生成状态由卡片自身推导，调用方不需要（也不能）手填；
+    // 内容字段（seven_steps/transaction）缺了会在编译预检里按卡报出，而不是等到编译器抛出
+    // "IM2 alias routing missing" 这种无法归因的错误。
+    const normalized = normalizeAssetCard(structuredClone({ ...operation.assetCard }) as Row);
+    const card = normalized.card;
     const id = String(plan.id || "").trim();
     const kind = String(plan.kind || "");
     if (!id || !["character", "scene", "prop"].includes(kind) || plan.status !== "planned") throw new Error("MANUAL_ASSET_INVALID: assetPlan must be a planned character, scene or prop with a stable ID");
@@ -147,26 +153,66 @@ export function createManualDirectorAsset(director: DirectorProduction, operatio
     if (subject) nextSource.subject_registry = [...rows(source.subject_registry), subject];
     director.source = nextSource as DirectorProduction["source"];
     director.sourceHash = crypto.createHash("sha256").update(canonicalProduction(director.source)).digest("hex");
-    director.artifacts = director.artifacts.map(artifact => ({ ...artifact, status: "stale" as const }));
+    // 按 scoped inputHash 判新旧，而不是一刀切：增删某个资产不该废掉无关 Clip 的产物。
+    director.artifacts = director.artifacts.map(artifact => currentCompilationArtifact(director, artifact) ? artifact : { ...artifact, status: "stale" as const });
     director.executionAuthorized = false;
     if (director.workflow.currentWork) director.workflow.currentWork = { ...director.workflow.currentWork, sourceHash: director.sourceHash };
 }
 
 /** Removes an asset definition and its asset-ID links while preserving its registered scene/character entity. */
-export function deleteDirectorAsset(director: DirectorProduction, assetId: string): void {
+export function deleteDirectorAsset(director: DirectorProduction, assetId: string, options: { removeEntity?: boolean } = {}): void {
     const id = assetId.trim();
     if (!id) throw new Error("ASSET_ID_REQUIRED: 资产 ID 不能为空");
     const source = director.source as Record<string, any>;
     const plans = rows(source.asset_plan), plan = plans.find(row => valueOf(row) === id);
-    if (!plan) throw new Error(`ASSET_NOT_FOUND: ${id}`);
+    // 绑定型资产没有 asset_plan 条目：它只以 binding key 存在于 director.assets（多为跨集残留的
+    // keyframe/storyboard 绑定）。这类条目没有任何 plan 可删，但仍然阻塞 readiness，必须能清掉。
+    const bindingOnly = !plan && Object.entries(director.assets || {}).some(([key, value]) =>
+        key === id || String((value as Row)?.canvasReferenceBindingId || "") === id);
+    if (!plan && !bindingOnly) throw new Error(`ASSET_NOT_FOUND: ${id}`);
 
-    const kind = String(plan.kind || plan.asset_type || plan.role || "").toLowerCase();
+    const kind = String(plan?.kind || plan?.asset_type || plan?.role || "").toLowerCase();
     const entityKind = kind === "character" || kind === "person" || kind === "role" ? "character"
         : kind === "scene" || kind === "environment" || kind === "location" ? "scene" : "asset";
     const allSubjects = rows(source.subject_registry);
-    const relatedSubjects = entityKind === "asset"
+    let relatedSubjects = entityKind === "asset"
         ? allSubjects.filter(subject => subject.entityRef?.kind === "asset" && String(subject.entityRef?.id || "") === id)
         : [];
+
+    // 显式 removeEntity：删除素材的同时清掉它登记的角色/场景实体与关联主体。默认关闭，
+    // 保留现有「删素材只删定义、实体与场次结构不动」的语义。仅在实体确实无人引用时允许，
+    // 否则会留下指向已删实体的镜头/台词/连续性悬空引用，制作稿合同反而不可读。
+    let entityRegistryKey: "character_registry" | "scene_registry" | undefined;
+    let entityIdToRemove: string | undefined;
+    if (options.removeEntity === true) {
+        if (!plan) throw new Error(`ASSET_REMOVE_ENTITY_NO_PLAN: ${id}`);
+        entityIdToRemove = String(plan.entity_id || "").trim();
+        if (!entityIdToRemove) throw new Error(`ASSET_ENTITY_ID_REQUIRED: ${id}`);
+        entityRegistryKey = entityKind === "character" ? "character_registry" : entityKind === "scene" ? "scene_registry" : undefined;
+        if (!entityRegistryKey) throw new Error(`ASSET_REMOVE_ENTITY_UNSUPPORTED: ${entityKind}`);
+        // 关联主体：按实体身份或指向本素材的图片绑定命中；与原有 asset 型主体合并去重。
+        const extraSubjects = allSubjects.filter(subject => {
+            const ref = subject.entityRef && typeof subject.entityRef === "object" ? subject.entityRef as Row : {};
+            const byEntity = String(ref.kind || "") === entityKind && String(ref.id || "") === entityIdToRemove;
+            const byBinding = rows(subject.pictureBindings).some(binding => String(binding.assetId || binding.asset_id || "") === id);
+            return byEntity || byBinding;
+        });
+        relatedSubjects = [...new Set([...relatedSubjects, ...extraSubjects])];
+        const removingSubjectIds = new Set(relatedSubjects.map(subject => String(subject.id || "")));
+        const hasSubjectRef = (ids: unknown): boolean => Array.isArray(ids) && ids.some(item => removingSubjectIds.has(String(item)));
+        const ledger = source.ledger && typeof source.ledger === "object" ? source.ledger as Row : undefined;
+        const stillReferenced = rows(source.shots).some(shot =>
+            rows(shot.subject_usages).some(usage => removingSubjectIds.has(String(usage.subjectId ?? usage.subject_id ?? "")))
+            || hasSubjectRef(shot.camera?.attention_subject_ids)
+            || rows(shot.keyframes).some(frame => hasSubjectRef(frame.subjectIds ?? frame.subject_ids))
+            || rows(shot.reference_requirements).some(ref => hasSubjectRef(ref.subjectIds ?? ref.subject_ids))
+            || (entityKind === "character" && Array.isArray(shot.characters) && shot.characters.some(row => String(((row && typeof row === "object") ? (row.id ?? row.character_id) : row) || "") === entityIdToRemove))
+            || (entityKind === "scene" && String(shot.scene_id || "") === entityIdToRemove))
+            || rows(source.utterances).some(line => removingSubjectIds.has(String(line.speakerSubjectId || "")))
+            || rows(ledger?.facts).some(fact => String(fact.object_id || "") === entityIdToRemove)
+            || (entityKind === "scene" && rows(source.script_scenes).some(scene => String(scene.scene_id || scene.id || "") === entityIdToRemove));
+        if (stillReferenced) throw new Error(`ASSET_ENTITY_STILL_REFERENCED: ${entityIdToRemove} 仍被镜头/台词/连续性/场次引用，不能连同实体删除`);
+    }
     const subjectIds = new Set(relatedSubjects.map(subject => String(subject.id || "")));
     // Character and scene subjects stay registered on purpose, but the picture bindings that point
     // at this asset must disappear from the Subject *and* from every Shot/keyframe that selected
@@ -191,6 +237,10 @@ export function deleteDirectorAsset(director: DirectorProduction, assetId: strin
         asset_cards: cards.filter(row => valueOf(row) !== id),
     };
     if (relatedSubjects.length) sourceWithoutAsset.subject_registry = allSubjects.filter(subject => !relatedSubjects.includes(subject));
+    if (entityRegistryKey && entityIdToRemove) {
+        sourceWithoutAsset[entityRegistryKey] = rows(source[entityRegistryKey])
+            .filter(row => String(row.id || "") !== entityIdToRemove);
+    }
     if (ledger) {
         const nextLedger = { ...ledger };
         if (Array.isArray(ledger.facts)) nextLedger.facts = ledger.facts.filter((fact: Row) => !removedFacts.has(String(fact?.id || "")));
@@ -218,7 +268,48 @@ export function deleteDirectorAsset(director: DirectorProduction, assetId: strin
     director.assets = nextAssets;
     director.shotInputs = detachReferences(director.shotInputs || {}, assetIds, subjectAndBindingIds, noEntityIds, removedFacts) as DirectorProduction["shotInputs"];
     director.sourceHash = crypto.createHash("sha256").update(canonicalProduction(director.source)).digest("hex");
-    director.artifacts = director.artifacts.map(artifact => ({ ...artifact, status: "stale" as const }));
+    // 按 scoped inputHash 判新旧，而不是一刀切：增删某个资产不该废掉无关 Clip 的产物。
+    director.artifacts = director.artifacts.map(artifact => currentCompilationArtifact(director, artifact) ? artifact : { ...artifact, status: "stale" as const });
     director.executionAuthorized = false;
     if (director.workflow.currentWork) director.workflow.currentWork = { ...director.workflow.currentWork, sourceHash: director.sourceHash };
+}
+
+export type DirectorAssetPromptIssue = {
+    code: "prompt_reference_dangling";
+    severity: "warning";
+    assetId: string;
+    targetId: string;
+    tokens: string[];
+    message: string;
+};
+
+/**
+ * 删除资产前的只读预检：找出「正式产物正文仍带 <Picture N> 等逻辑编号，且该产物引用了这份资产」的段。
+ * 只报告、不阻断、不改任何数据；deleteDirectorAsset 的签名与行为保持不变。
+ * 阶段一切换阻断前，由上层在删除前调用本函数把 issues 带进回执 / 诊断。
+ */
+export function scanDirectorAssetPromptReferences(director: DirectorProduction, assetId: string): DirectorAssetPromptIssue[] {
+    const id = String(assetId || "").trim();
+    if (!id) return [];
+    const issues: DirectorAssetPromptIssue[] = [];
+    for (const artifact of director.artifacts || []) {
+        const item = artifact as Row;
+        const references = rows(item.references);
+        const matched = references.some((reference) =>
+            [reference.assetId, reference.asset_id, reference.bindingId, reference.binding_id, reference.nodeId, reference.node_id, reference.storageKey, reference.storage_key]
+                .some((value) => typeof value === "string" && value === id));
+        if (!matched) continue;
+        const tokens = [...new Set([...String(item.prompt || "").matchAll(/<(?:Picture|Video|Audio)\s+\d+>/giu)].map((match) => match[0]))];
+        if (!tokens.length) continue;
+        const targetId = String(item.targetId || item.target_id || "");
+        issues.push({
+            code: "prompt_reference_dangling",
+            severity: "warning",
+            assetId: id,
+            targetId,
+            tokens,
+            message: `删除资产 ${id} 前请核对 ${targetId || "该产物"} 的提示词：正文仍引用 ${tokens.join("、")}，且该产物引用了此资产；只读提示，不阻断删除`,
+        });
+    }
+    return issues;
 }

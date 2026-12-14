@@ -1,6 +1,9 @@
 export type VideoFramePosition = "first" | "last" | "current";
 
 const MAX_VIDEO_PREVIEWS = 128;
+// preload="metadata" 下浏览器只取文件头部区间；首帧必须显式 seek 到接近 0 的时间点
+// 才会触发数据读取与解码，否则 drawImage 得到空白帧。
+const FIRST_FRAME_SEEK_SECONDS = 0.001;
 const previewUrls = new Map<string, string>();
 const previewRevisions = new Map<string, number>();
 const previewListeners = new Map<string, Set<() => void>>();
@@ -58,7 +61,8 @@ export async function captureVideoFrame(source: string, position: VideoFramePosi
     video.crossOrigin = "anonymous";
     video.muted = true;
     video.playsInline = true;
-    video.preload = "auto";
+    // metadata 只让浏览器取文件头部区间；封面场景不再整段下载视频。
+    video.preload = "metadata";
     try {
         const metadataLoaded = waitForVideo(video, "loadedmetadata");
         video.src = source;
@@ -66,11 +70,18 @@ export async function captureVideoFrame(source: string, position: VideoFramePosi
 
         await metadataLoaded;
         const endTime = Math.max(0, video.duration - 0.001);
-        const time = position === "first" ? 0 : position === "last" ? endTime : Math.min(currentTime, endTime);
-        if (time) {
+        // 首帧同样要 seek：preload="metadata" 下不 seek 时 loadeddata 可能提前触发
+        // 但尚未解码出画面，drawImage 会得到全黑帧。
+        const time = position === "first"
+            ? (endTime > 0 ? Math.min(FIRST_FRAME_SEEK_SECONDS, endTime) : 0)
+            : position === "last" ? endTime : Math.min(currentTime, endTime);
+        if (time > 0) {
             const seeked = waitForVideo(video, "seeked");
             video.currentTime = time;
             await seeked;
+            if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
+                await waitForVideo(video, "loadeddata");
+            }
         } else if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) {
             await waitForVideo(video, "loadeddata");
         }

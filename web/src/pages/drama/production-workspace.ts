@@ -13,6 +13,8 @@ export type ProductionNavigationGroup = { id: string; labelKey: string; items: P
 export const productionWorkspaces: readonly DirectorWorkspace[] = ["series", "overview", "story", "assets", "shots", "continuity", "clips", "production", "advanced"];
 
 export function seriesWorkspaceView(value: string | null): SeriesWorkspaceView | undefined {
+    // 旧链接 ?seriesView=adapt：小说改编已并入剧目规划的原剧本页签，落到规划页。
+    if (value === "adapt") return "planning";
     return value === "planning" || value === "episodes" || value === "shared" ? value : undefined;
 }
 
@@ -36,7 +38,7 @@ export function productionNavigationGroups({ hasSeries, scope, setup = false, se
 }
 
 /** Preserve owner and unrelated URL state; only the previous object's focus is cleared. */
-export function productionWorkspaceQuery(search: URLSearchParams, workspace: DirectorWorkspace, options: { embedded?: boolean; target?: { kind: string; id: string }; seriesView?: SeriesWorkspaceView; seriesTab?: "settings" } = {}) {
+export function productionWorkspaceQuery(search: URLSearchParams, workspace: DirectorWorkspace, options: { embedded?: boolean; target?: { kind: string; id: string }; seriesView?: SeriesWorkspaceView; seriesTab?: "settings" | "source" } = {}) {
     const next = new URLSearchParams(search);
     next.set("workspace", workspace);
     next.delete("target"); next.delete("nodeId"); next.delete("segmentId");

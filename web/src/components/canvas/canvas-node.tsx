@@ -3,17 +3,18 @@ import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
-import { ChevronRight, X, Copy, Download, FileText, Image as ImageIcon, ListRestart, MapPinned, Move, Music2, Package, Puzzle, RefreshCw, Settings2, Star, Trash2, User, Video } from "lucide-react";
+import { ChevronRight, X, Copy, Download, FileText, Image as ImageIcon, ListRestart, MapPinned, Move, Music2, Package, Plus, Puzzle, RefreshCw, Settings2, Star, Trash2, User, Video, CircleAlert, Check } from "lucide-react";
 
+import { isH3NodeType } from "@/lib/canvas/canvas-delta";
 import { canvasThemes, type CanvasTheme } from "@/lib/canvas-theme";
 import { formatBytes } from "@/lib/image-utils";
 import { pickImageSource } from "@/lib/image-thumbnail";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
+import { NODE_DEFAULT_SIZE } from "@/constant/canvas";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { CanvasCollaborativeText } from "./canvas-collaborative-text";
-import { useParams } from "react-router-dom";
 import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type CanvasNodeText, type Position } from "@/types/canvas";
 import type { CanvasNodeContext, CanvasPluginHost } from "@/types/canvas-plugin";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
@@ -25,14 +26,24 @@ import { getPluginNodeView } from "@/stores/canvas/plugin-node-view";
 import { orderedGroupColumnCount, orderedGroupDisplaySlots, orderedGroupLayout } from "@/lib/canvas/ordered-group";
 import { canvasNodeImage, hasRenderableCanvasImage } from "@/lib/canvas/canvas-image-renderability";
 import { SmartImageHistoryActions } from "./smart-image-history-actions";
+import { fitImageNodeSize, IMAGE_NODE_MIN_SIDE, isAspectLockedImageNode } from "@/lib/canvas/canvas-node-size";
 import { shouldStartCanvasNodeDrag } from "./canvas-node-drag";
 import { CanvasNodePanelFrame } from "./canvas-node-panel-frame";
+import { useCanvasNodeLivePreview, type CanvasNodeLivePreview } from "@/services/canvas-node-live-preview";
+import { productionReadinessStore } from "@/stores/canvas/production-readiness";
+import { GenRing } from "./canvas-gen-indicator";
+import { nodeActiveCreatedAt, useCanvasTaskTiming, useElapsedSeconds } from "@/hooks/use-running-task-count";
 
 type ResizeCorner = "top-left" | "top-right" | "bottom-left" | "bottom-right";
-const selectionBlue = "#2f80ff";
+// 选中态取画布主题：浅色 #2f80ff / 深色 #60a5fa。写死亮蓝会让暗色主题下的
+// canvasThemes.canvas.selectionStroke 形同虚设，缩略壳与主卡片也会用不同的蓝。
+const selectionStroke = (theme: CanvasTheme) => theme.canvas.selectionStroke;
 // 只有节点确实缩到难以承载编辑内容时才切换概览，避免常用缩放区间过早换壳。
 const NODE_DETAIL_MODE_ENTER_SCREEN_SIZE = 180;
 const NODE_OVERVIEW_MODE_ENTER_SCREEN_SIZE = 100;
+// 角色节点折叠时底部缩略条只展示前几张；只为这几张生成画布预览，
+// 避免多套 outfit 的角色节点把整套原图都下载并解码进内存。
+const CHARACTER_VISIBLE_THUMB_COUNT = 5;
 const emptyPluginView: Record<string, unknown> = {};
 const subscribeNoPluginView = () => () => undefined;
 
@@ -85,6 +96,11 @@ export type CanvasNodeProps = {
     onTitleChange: (nodeId: string, title: string) => void;
     onToggleBatch?: (nodeId: string) => void;
     onSetBatchPrimary?: (nodeId: string, itemId: string) => void;
+    /** 角色节点：选中某个造型作为「生成替换目标」，选择持久化到 metadata.characterGenerationTargetIndex。 */
+    onSetCharacterGenerationTarget?: (nodeId: string, index: number) => void;
+    /** 角色节点：追加一个空的造型槽并把生成目标指向它，随后用新提示词生成即得到新造型。 */
+    onAddCharacterOutfitSlot?: (nodeId: string, outfitName: string) => void;
+    onSwitchCharacterVersion?: (nodeId: string, outfitIndex: number, versionIndex: number) => void;
     onDuplicateBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onDownloadBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onRetryBatchImage?: (node: CanvasNodeData, imageId: string) => void;
@@ -136,10 +152,60 @@ function isNodeGenerating(node: CanvasNodeData) {
     return Array.isArray(metadata.segments) && metadata.segments.some((segment) => pending(segment.status));
 }
 
+/**
+ * 生成完成揭幕（对齐影策 useGenerationReveal）：节点从 loading/queued 变为 success 时，
+ * 一次性返回 true（约 2.4s），用于播放「已完成」徽章的弹出→淡出动画。
+ */
+function useGenerationDoneReveal(generating: boolean, status: unknown) {
+    const prev = useRef<{ generating: boolean; status: unknown }>({ generating, status });
+    const [revealing, setRevealing] = useState(false);
+    const effectiveStatus = status === "success" || status === "error" ? status : undefined;
+    if (prev.current.generating && !generating && effectiveStatus === "success" && !revealing) {
+        setRevealing(true);
+    }
+    prev.current = { generating, status };
+    useEffect(() => {
+        if (!revealing) return;
+        const timer = window.setTimeout(() => setRevealing(false), 2400);
+        return () => window.clearTimeout(timer);
+    }, [revealing]);
+    return revealing;
+}
+
 /** 后端回写的运行进度（0–1）；生成中但进度未知时返回 undefined，角标只显示转圈。 */
 function nodeRunProgress(node: CanvasNodeData) {
     const progress = node.metadata?.runProgress;
     return typeof progress === "number" && progress > 0.01 && progress < 1 ? Math.round(progress * 100) : undefined;
+}
+
+/**
+ * 生成态的实时预览帧覆盖层。帧来自工作流里用户选中的预览桥节点，
+ * 只在任务运行期间出现；不写节点 metadata，正式产物仍由原有回写链路落库。
+ * 画布节点处在父级 scale 变换层内，角标字号要按 scale 反向补偿。
+ */
+function NodeLivePreviewLayer({ frame, theme, scale }: { frame: CanvasNodeLivePreview; theme: CanvasTheme; scale: number }) {
+    const stepLabel = Number.isFinite(frame.step) && Number.isFinite(frame.total) ? ` ${frame.step}/${frame.total}` : "";
+    const label = frame.source === "step" ? `实时预览${stepLabel}` : "节点完成帧";
+    const fontSize = Math.max(9, Math.min(11 / Math.max(scale, 0.01), 18));
+    return (
+        <div
+            className="pointer-events-none absolute inset-0 z-40 overflow-hidden rounded-[inherit]"
+            style={{ background: "rgba(0,0,0,0.72)" }}
+            data-canvas-live-preview={frame.nodeId || "unknown"}
+        >
+            {frame.mime?.startsWith("video/") || frame.dataUrl.startsWith("data:video/")
+                ? <video src={frame.dataUrl} autoPlay loop muted playsInline className="h-full w-full select-none object-contain" />
+                : <img src={frame.dataUrl} alt="" draggable={false} className="h-full w-full select-none object-contain" />}
+            <div
+                className="absolute left-1 top-1 flex items-center gap-1 rounded-full px-1.5 py-0.5 font-medium text-white"
+                style={{ background: "rgba(0,0,0,0.62)", fontSize, lineHeight: 1.2 }}
+            >
+                <span className="inline-block shrink-0 rounded-full" style={{ width: fontSize * 0.55, height: fontSize * 0.55, background: theme.node.generating }} />
+                <span className="whitespace-nowrap">{label}</span>
+                {frame.nodeId ? <span className="whitespace-nowrap opacity-70">#{frame.nodeId}</span> : null}
+            </div>
+        </div>
+    );
 }
 
 type OverviewImage = Pick<CanvasNodeImage, "content" | "storageKey" | "naturalWidth" | "naturalHeight">;
@@ -203,7 +269,7 @@ function overviewVideoSource(node: CanvasNodeData, selectedSegmentId?: string) {
     return videoSourceFromSegment(segment);
 }
 
-function OverviewImagePreview({ image, label, theme }: { image: OverviewImage; label: string; theme: CanvasTheme }) {
+function OverviewImagePreview({ image, label, theme, generating }: { image: OverviewImage; label: string; theme: CanvasTheme; generating?: boolean }) {
     const backendConnected = useBackendStore((state) => state.connected);
     const backendToken = useBackendStore((state) => state.token);
     const subscribe = useCallback((listener: () => void) => subscribeImagePreview(image.storageKey, listener), [image.storageKey]);
@@ -235,6 +301,10 @@ function OverviewImagePreview({ image, label, theme }: { image: OverviewImage; l
     const src = image.storageKey ? previewUrlFor(image.storageKey) : source;
     return src ? (
         <img src={src} alt={label} draggable={false} loading="lazy" decoding="async" fetchPriority="low" className="pointer-events-none h-full w-full select-none object-cover" />
+    ) : generating ? (
+        <div className="flex h-full w-full items-center justify-center" style={{ background: theme.toolbar.activeBg }}>
+            <GenRing theme={theme} size={28} compact />
+        </div>
     ) : (
         <div className="flex h-full w-full items-center justify-center" style={{ background: theme.toolbar.activeBg }}>
             <ImageIcon className="size-5 opacity-35" />
@@ -303,11 +373,15 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
     const height = previewBounds?.height || data.height;
     const active = isSelected || isConnectionTarget || isFocusRelated;
     const image = overviewImageForNode(data);
-    const isH3 = !image && data.type.includes("minimax-h3");
+    const isH3 = !image && isH3NodeType(data.type);
     const videoSource = !image && !isH3 ? overviewVideoSource(data) : undefined;
     const isGroup = data.type === CanvasNodeType.Group;
     const isCharacter = data.type === CanvasNodeType.Character;
     const isScene = data.type === CanvasNodeType.Scene;
+    const isProp = data.type === CanvasNodeType.Prop;
+    // 实体节点（角色/场景/道具）缩小后统一用左下大名牌：原先只有角色有大名牌，
+    // 场景与道具共用小字底条，缩小时分不出来。名牌尺寸沿用角色角标的屏幕恒定算法。
+    const isEntityBadge = isCharacter || isScene || isProp;
     const isSmartGenerationNode = data.type === CanvasNodeType.Config && data.metadata?.smart === true;
     const isTextOverview = data.type === CanvasNodeType.Text || (isSmartGenerationNode && data.metadata?.generationMode === "text");
     const textOverviewTitle = data.title || "文本";
@@ -320,6 +394,8 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
     const characterBadgePaddingY = Math.min(4 / Math.max(scale, 0.01), height * 0.04);
     const hasMediaPreview = Boolean(image || videoSource || isH3);
     const generating = isNodeGenerating(data);
+    // H3 节点走插件自己的 /comfy/tasks/:id 预览通道，别让这里多起一个轮询。
+    const livePreview = useCanvasNodeLivePreview(String(data.metadata?.runtimeTaskId || ""), generating && !isH3);
     const generatingPercent = generating ? nodeRunProgress(data) : undefined;
     // 概览壳处在父级 scale 变换层内，边框会细到看不见，标记只能靠「够大的色块 + 屏幕恒定尺寸的角标」表达。
     const generatingAccent = theme.node.generating;
@@ -331,13 +407,18 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
     const generatingTint = `color-mix(in srgb, ${generatingAccent} 16%, transparent)`;
     // 生成中的节点用活动色铺底/着色，缩小后和一个橙块一样好认，不依赖被 scale 压扁的边框。
     const generatingBaseFill = `color-mix(in srgb, ${generatingAccent} 16%, ${theme.node.fill})`;
-    const borderColor = active ? selectionBlue : generating ? generatingAccent : isRelated ? theme.node.muted : nodeAccentColor(data, theme);
+    const borderColor = active ? selectionStroke(theme) : generating ? generatingAccent : isRelated ? theme.node.muted : nodeAccentColor(data, theme);
     const summary = overviewSummary(data);
+    const readinessRollups = useSyncExternalStore(productionReadinessStore.subscribe, productionReadinessStore.getNodeRollupMap);
+    const readiness = !generating && isH3 ? readinessRollups[data.id] : undefined;
+    const readinessColor = readiness === "ready" ? "#22c55e" : readiness === "attention" ? "#f59e0b" : undefined;
+    const nodeStatus = (data.metadata as { status?: string } | undefined)?.status;
+    const doneReveal = useGenerationDoneReveal(generating, nodeStatus);
 
     return (
         <div
             data-node-id={data.id}
-            className={`node-element group/node absolute flex select-none overflow-hidden rounded-3xl cursor-grab active:cursor-grabbing ${isH3 ? "border" : "border-2"} ${isGroup ? "z-[5]" : isSelected ? "z-50" : "z-10"} ${generating && !active ? "canvas-node-generating" : ""}`}
+            className={`node-element group/node absolute flex select-none overflow-hidden rounded-[var(--ui-radius-overlay)] cursor-grab active:cursor-grabbing ${isH3 ? "border" : "border-2"} ${isGroup ? "z-[5]" : isSelected ? "z-50" : "z-10"} ${generating && !active ? "canvas-node-generating" : ""}`}
             style={{
                 transform: `translate(${position.x}px, ${position.y}px)`,
                 width,
@@ -347,7 +428,9 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
                 borderColor,
                 borderWidth: isGroup ? 3 : undefined,
                 borderStyle: isGroup ? "dashed" : "solid",
-                boxShadow: active ? `0 0 0 1px ${selectionBlue}55` : isRelated ? `0 0 0 1px ${theme.node.muted}55, 0 18px 48px rgba(0,0,0,.14)` : undefined,
+                // 选中只换 borderColor，不再叠一圈 1px ring：边框处于 scale 变换层内，
+                // 两道描边叠在一起就是肉眼看到的「双边框」。
+                boxShadow: isRelated ? "var(--canvas-node-shadow)" : undefined,
                 ...(generating ? ({ "--canvas-generating": generatingAccent, "--canvas-generating-ring": `${Math.max(3, 6 / Math.max(scale, 0.01))}px` } as React.CSSProperties) : null),
                 // 画布节点处于父级 scale 变换层内；content-visibility:auto 在缩放到 24% 以下时
                 // 会被部分浏览器误判为视口外，从而把概览节点整块跳过绘制。轻量壳本身已足够省开销，
@@ -367,8 +450,9 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
             }}
             onContextMenu={(event) => onContextMenu(event, data.id)}
         >
+            {livePreview ? <NodeLivePreviewLayer frame={livePreview} theme={theme} scale={scale} /> : null}
             {image ? (
-                <OverviewImagePreview image={image} label={data.title || data.type} theme={theme} />
+                <OverviewImagePreview image={image} label={data.title || data.type} theme={theme} generating={generating} />
             ) : isH3 ? (
                 <OverviewH3Preview data={data} projectId={projectId} label={data.title || data.type} theme={theme} iconSize={overviewIconSize} />
             ) : videoSource ? (
@@ -399,30 +483,90 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
             {generating && (hasMediaPreview || isTextOverview) ? <div className="pointer-events-none absolute inset-0" style={{ background: generatingTint }} /> : null}
             {image || videoSource || isH3 ? (
                 <div
-                    className={`pointer-events-none absolute bottom-0 flex min-w-0 items-center text-white ${isCharacter ? "left-0 max-w-full rounded-tr-lg bg-black/70 font-semibold" : "inset-x-0 gap-1 bg-black/45 px-2 py-1 text-[10px]"}`}
-                    style={isCharacter ? { gap: Math.min(5 / Math.max(scale, 0.01), width * 0.03), padding: `${characterBadgePaddingY}px ${characterBadgePaddingX}px`, fontSize: characterBadgeFontSize, lineHeight: 1.15 } : undefined}
+                    className={`pointer-events-none absolute bottom-0 flex min-w-0 items-center text-white ${isEntityBadge ? "left-0 max-w-full rounded-tr-lg bg-[var(--canvas-media-scrim)] font-semibold" : "inset-x-0 gap-1 bg-[var(--canvas-media-scrim-soft)] px-2 py-1 text-[10px]"}`}
+                    style={isEntityBadge ? { gap: Math.min(5 / Math.max(scale, 0.01), width * 0.03), padding: `${characterBadgePaddingY}px ${characterBadgePaddingX}px`, fontSize: characterBadgeFontSize, lineHeight: 1.15 } : undefined}
                 >
-                    <Icon className={isCharacter ? "shrink-0" : "size-3 shrink-0"} style={isCharacter ? { width: characterBadgeIconSize, height: characterBadgeIconSize } : undefined} />
-                    <span className="min-w-0 truncate">{isCharacter ? data.metadata?.characterName || data.title || summary : data.title || summary}</span>
+                    <Icon className={isEntityBadge ? "shrink-0" : "size-3 shrink-0"} style={isEntityBadge ? { width: characterBadgeIconSize, height: characterBadgeIconSize } : undefined} />
+                    <span className="min-w-0 truncate">{isEntityBadge ? (isCharacter ? data.metadata?.characterName || data.title || summary : isScene ? data.metadata?.sceneName || data.title || summary : data.metadata?.propName || data.title || summary) : data.title || summary}</span>
                 </div>
             ) : null}
+            {/* 场景/道具补一道类型色内描边：边框在 scale 变换层里会被压细，内描边贴边显示，
+                缩小时靠颜色块即可区分三类实体；角色已有大名牌承载类型色，不再重复加描边。 */}
+            {!active && !generating && (isScene || isProp) ? (
+                <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 rounded-[inherit]"
+                    style={{ boxShadow: `inset 0 0 0 ${Math.max(2, Math.min(4 / Math.max(scale, 0.01), Math.min(width, height) * 0.05))}px ${nodeAccentColor(data, theme)}` }}
+                />
+            ) : null}
+            {/* 本卡计时：生成卡左上角 chip，与右上角状态点/百分比 chip 并存，按 nodeId 关联活跃任务。 */}
+            {generating ? <NodeElapsedChip projectId={projectId} nodeId={data.id} theme={theme} pad={generatingBadgePad} fontSize={generatingBadgeFontSize} /> : null}
             {generating ? (
                 <div
-                    className="pointer-events-none absolute right-1 top-1 z-20 flex items-center gap-1 rounded-full font-medium text-white"
-                    style={{ background: "rgba(28,25,23,.68)", padding: `${generatingBadgePad}px ${generatingBadgePad * 1.7}px` }}
+                    className="pointer-events-none absolute right-1 top-1 z-20 flex items-center gap-1 rounded-full font-medium"
+                    style={{ background: theme.toolbar.panel, color: theme.node.text, padding: `${generatingBadgePad}px ${generatingBadgePad * 1.7}px` }}
                 >
-                    {/* 缩略壳的存在意义就是省开销，角标只做静态色点，不加旋转/呼吸动画。 */}
+                    {/* 生成中角标：状态点脉冲（对齐影策 canvas-node-status-chip-dot，1.4s 呼吸）。 */}
                     <span
                         aria-hidden="true"
-                        className="block shrink-0 rounded-full"
+                        className="canvas-node-status-chip-dot block shrink-0 rounded-full"
                         style={{ width: generatingBadgeSize, height: generatingBadgeSize, background: generatingAccent }}
                     />
                     {showGeneratingPercent ? <span style={{ fontSize: generatingBadgeFontSize, lineHeight: 1 }}>{generatingPercent}%</span> : null}
                 </div>
             ) : null}
+            {/* 生成失败徽章：对齐影策 NodeStatusBadge[data-tone=error]，红色常驻角标。 */}
+            {!generating && nodeStatus === "error" ? (
+                <div
+                    className="canvas-node-status-chip pointer-events-none absolute right-1 top-1 z-20 flex items-center gap-1 rounded-full bg-rose-500/90 font-medium text-white"
+                    style={{ padding: `${generatingBadgePad}px ${generatingBadgePad * 1.7}px` }}
+                >
+                    <CircleAlert aria-hidden="true" style={{ width: generatingBadgeSize, height: generatingBadgeSize }} />
+                    {width * scale >= 96 ? <span style={{ fontSize: generatingBadgeFontSize, lineHeight: 1 }}>生成失败</span> : null}
+                </div>
+            ) : null}
+            {/* 生成完成徽章：对齐影策 NodeStatusBadge[data-tone=success]，弹出→停留→淡出一次性动画。 */}
+            {!generating && doneReveal ? (
+                <div
+                    className="canvas-node-done-chip pointer-events-none absolute right-1 top-1 z-20 flex items-center gap-1 rounded-full bg-emerald-500/90 font-medium text-white"
+                    style={{ padding: `${generatingBadgePad}px ${generatingBadgePad * 1.7}px` }}
+                    role="status"
+                >
+                    <Check aria-hidden="true" style={{ width: generatingBadgeSize, height: generatingBadgeSize }} strokeWidth={2.5} />
+                    {width * scale >= 96 ? <span style={{ fontSize: generatingBadgeFontSize, lineHeight: 1 }}>已完成</span> : null}
+                </div>
+            ) : null}
+            {readinessColor ? (
+                <div
+                    className="pointer-events-none absolute right-1 top-1 z-20 flex items-center gap-1 rounded-full font-medium"
+                    style={{ background: theme.toolbar.panel, color: theme.node.text, padding: `${generatingBadgePad}px ${generatingBadgePad * 1.7}px` }}
+                >
+                    <span aria-hidden="true" className="block shrink-0 rounded-full" style={{ width: generatingBadgeSize, height: generatingBadgeSize, background: readinessColor }} />
+                    {width * scale >= 96 ? <span style={{ fontSize: generatingBadgeFontSize, lineHeight: 1 }}>{readiness === "ready" ? "就绪" : "待编译"}</span> : null}
+                </div>
+            ) : null}
         </div>
     );
 });
+
+/** 本卡计时 chip：只在有匹配 nodeId 的活跃任务时渲染，随其 createdAt 每整秒跳动，终态由父级 generating 移除。 */
+function NodeElapsedChip({ projectId, nodeId, theme, pad, fontSize }: { projectId: string; nodeId: string; theme: CanvasTheme; pad: number; fontSize: number }) {
+    const { t } = useTranslation();
+    const { active } = useCanvasTaskTiming(projectId);
+    const anchor = useMemo(() => nodeActiveCreatedAt(active, nodeId), [active, nodeId]);
+    const seconds = useElapsedSeconds(anchor, Boolean(anchor));
+    if (!anchor) return null;
+    return (
+        <span
+            data-canvas-card-timer={nodeId}
+            className="pointer-events-none absolute left-1 top-1 z-20 flex items-center rounded-full font-medium"
+            style={{ background: theme.toolbar.panel, color: theme.node.text, padding: `${pad}px ${pad * 1.7}px`, fontSize, lineHeight: 1 }}
+            title={t("canvas.task.cardElapsed")}
+        >
+            {t("canvas.task.cardElapsed")} {seconds}s
+        </span>
+    );
+}
 
 export const CanvasNodeViewportItem = React.memo(function CanvasNodeViewportItem(props: CanvasNodeProps) {
     const { dragPreviewPosition, resizePreviewBounds } = useCanvasNodePreview(props.projectId, props.data.id);
@@ -431,7 +575,8 @@ export const CanvasNodeViewportItem = React.memo(function CanvasNodeViewportItem
     if (dragPreviewPosition && props.previewPosition !== dragPreviewPosition) resolvedProps = { ...resolvedProps, previewPosition: dragPreviewPosition };
     if (resizePreviewBounds && resolvedProps.previewBounds !== resizePreviewBounds) resolvedProps = { ...resolvedProps, previewBounds: resizePreviewBounds };
     const isSmartImageNode = props.data.type === CanvasNodeType.Config && props.data.metadata?.smart === true && (props.data.metadata?.generationMode || "image") === "image";
-    const isAspectLockedImage = isSmartImageNode || (props.data.type === CanvasNodeType.Image && !props.data.metadata?.freeResize);
+    const isAspectLockedImage = isAspectLockedImageNode(props.data);
+    const defaultNodeSize = isSmartImageNode ? NODE_DEFAULT_SIZE[CanvasNodeType.Config] : NODE_DEFAULT_SIZE[CanvasNodeType.Image];
     const adaptiveImageSize = isAspectLockedImage ? imageNaturalSize(props.data) : null;
     const adaptiveImageWidth = adaptiveImageSize?.width;
     const adaptiveImageHeight = adaptiveImageSize?.height;
@@ -446,9 +591,17 @@ export const CanvasNodeViewportItem = React.memo(function CanvasNodeViewportItem
         if (autoFitImageRef.current === key) return;
         autoFitImageRef.current = key;
 
-        const scale = Math.min(props.data.width / adaptiveImageWidth, props.data.height / adaptiveImageHeight);
-        const width = adaptiveImageWidth * scale;
-        const height = adaptiveImageHeight * scale;
+        const size = fitImageNodeSize({
+            width: props.data.width,
+            height: props.data.height,
+            mediaWidth: adaptiveImageWidth,
+            mediaHeight: adaptiveImageHeight,
+            defaultWidth: defaultNodeSize.width,
+            defaultHeight: defaultNodeSize.height,
+            userSized: props.data.metadata?.userSized === true,
+        });
+        if (!size) return;
+        const { width, height } = size;
         if (Math.abs(width - props.data.width) < 0.5 && Math.abs(height - props.data.height) < 0.5) return;
         props.onResizeEnd(props.data.id, {
             width,
@@ -458,13 +611,14 @@ export const CanvasNodeViewportItem = React.memo(function CanvasNodeViewportItem
                 y: props.data.position.y + (props.data.height - height) / 2,
             },
         });
-    }, [adaptiveImageHeight, adaptiveImageWidth, productionLayoutManaged, props.data.height, props.data.id, props.data.position.x, props.data.position.y, props.data.width, props.onResizeEnd]);
+    }, [adaptiveImageHeight, adaptiveImageWidth, defaultNodeSize.height, defaultNodeSize.width, productionLayoutManaged, props.data.height, props.data.id, props.data.metadata?.userSized, props.data.position.x, props.data.position.y, props.data.width, props.onResizeEnd]);
     const screenShortSide = Math.min(resolvedProps.data.width, resolvedProps.data.height) * resolvedProps.scale;
     const detailModeRef = useRef(screenShortSide > NODE_OVERVIEW_MODE_ENTER_SCREEN_SIZE);
     if (screenShortSide >= NODE_DETAIL_MODE_ENTER_SCREEN_SIZE) detailModeRef.current = true;
     else if (screenShortSide <= NODE_OVERVIEW_MODE_ENTER_SCREEN_SIZE) detailModeRef.current = false;
+    const isH3Node = isH3NodeType(resolvedProps.data.type);
     const overview =
-        (resolvedProps.overviewMode || !detailModeRef.current) &&
+        (isH3Node ? resolvedProps.scale < 0.1 : resolvedProps.overviewMode || !detailModeRef.current) &&
         !resolvedProps.isSelected &&
         !resolvedProps.isConnectionSource &&
         !resolvedProps.isGroupDropTarget &&
@@ -481,6 +635,7 @@ export const CanvasNodeViewportItem = React.memo(function CanvasNodeViewportItem
 });
 
 type NodeContentRendererProps = {
+    projectId: string;
     node: CanvasNodeData;
     theme: (typeof canvasThemes)[keyof typeof canvasThemes];
     scale: number;
@@ -497,6 +652,9 @@ type NodeContentRendererProps = {
     onRetry?: (node: CanvasNodeData) => void;
     onToggleBatch?: () => void;
     onSetBatchPrimary?: (itemId: string) => void;
+    onSetCharacterGenerationTarget?: (index: number) => void;
+    onAddCharacterOutfitSlot?: (outfitName: string) => void;
+    onSwitchCharacterVersion?: (outfitIndex: number, versionIndex: number) => void;
     onDuplicateBatchImage?: (imageId: string) => void;
     onDownloadBatchImage?: (imageId: string) => void;
     onRetryBatchImage?: (imageId: string) => void;
@@ -520,6 +678,7 @@ function imageAspectRatio(node: CanvasNodeData) {
 }
 
 export const CanvasNode = React.memo(function CanvasNode({
+    projectId,
     data,
     theme,
     previewPosition,
@@ -554,6 +713,9 @@ export const CanvasNode = React.memo(function CanvasNode({
     onTitleChange,
     onToggleBatch,
     onSetBatchPrimary,
+    onSetCharacterGenerationTarget,
+    onAddCharacterOutfitSlot,
+    onSwitchCharacterVersion,
     onDuplicateBatchImage,
     onDownloadBatchImage,
     onRetryBatchImage,
@@ -580,7 +742,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     const isSmartGenerationNode = data.type === CanvasNodeType.Config && data.metadata?.smart === true;
     const smartMode = isSmartGenerationNode ? data.metadata?.generationMode || "image" : undefined;
     const isSmartImageNode = isSmartGenerationNode && smartMode === "image";
-    const isAspectLockedImage = isSmartImageNode || (data.type === CanvasNodeType.Image && !data.metadata?.freeResize);
+    const isAspectLockedImage = isAspectLockedImageNode(data);
     const hasTextContent = (data.type === CanvasNodeType.Text || (isSmartGenerationNode && smartMode === "text")) && Boolean(data.metadata?.content?.trim());
     const hasImageContent = (data.type === CanvasNodeType.Image || (isSmartGenerationNode && smartMode === "image")) && Boolean(data.metadata?.content || data.metadata?.images?.length);
     const hasVideoContent = (data.type === CanvasNodeType.Video || (isSmartGenerationNode && smartMode === "video")) && Boolean(data.metadata?.content);
@@ -598,6 +760,8 @@ export const CanvasNode = React.memo(function CanvasNode({
     const hasPropContent = isProp && Boolean(data.metadata?.propImage?.url || data.metadata?.propImage?.storageKey);
     const isGroup = data.type === CanvasNodeType.Group;
     const generating = isNodeGenerating(data);
+    // H3 节点走插件自己的 /comfy/tasks/:id 预览通道，别让这里多起一个轮询。
+    const livePreview = useCanvasNodeLivePreview(String(data.metadata?.runtimeTaskId || ""), generating && !isH3NodeType(data.type));
     const batchCount =
         data.type === CanvasNodeType.Image || (isSmartGenerationNode && smartMode === "image")
             ? data.metadata?.images?.length || 0
@@ -618,12 +782,12 @@ export const CanvasNode = React.memo(function CanvasNode({
     const transparentBg = Boolean(definition?.transparentBackground);
     const isActive = isConnectionTarget || isSelected || isFocusRelated;
     // 概览和完整媒体节点共用同一条默认边框，缩放跨过详情阈值时不再像换了一套卡片皮肤。
-    const imageBorderColor = isActive ? selectionBlue : isRelated ? theme.node.muted : theme.node.stroke;
-    const smartBorderColor = isActive ? selectionBlue : isRelated ? theme.node.muted : theme.node.stroke;
-    const characterBorderColor = isActive ? selectionBlue : isRelated ? theme.node.muted : theme.node.typeStroke.character;
-    const sceneBorderColor = isActive ? selectionBlue : isRelated ? theme.node.muted : theme.node.typeStroke.scene;
-    const propBorderColor = isActive ? selectionBlue : isRelated ? theme.node.muted : theme.node.typeStroke.prop;
-    const groupBorderColor = isGroupDropTarget || isActive ? selectionBlue : theme.node.typeStroke.group;
+    const imageBorderColor = isActive ? selectionStroke(theme) : isRelated ? theme.node.muted : theme.node.stroke;
+    const smartBorderColor = isActive ? selectionStroke(theme) : isRelated ? theme.node.muted : theme.node.stroke;
+    const characterBorderColor = isActive ? selectionStroke(theme) : isRelated ? theme.node.muted : theme.node.typeStroke.character;
+    const sceneBorderColor = isActive ? selectionStroke(theme) : isRelated ? theme.node.muted : theme.node.typeStroke.scene;
+    const propBorderColor = isActive ? selectionStroke(theme) : isRelated ? theme.node.muted : theme.node.typeStroke.prop;
+    const groupBorderColor = isGroupDropTarget || isActive ? selectionStroke(theme) : theme.node.typeStroke.group;
     const nodeBorderColor = isGroup
         ? groupBorderColor
         : // 正在跑任务的节点统一用活动色描边，和选中蓝、关联灰拉开区分；选中态仍以蓝为优先。
@@ -640,7 +804,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 : hasImageContent || hasCharacterContent || hasSceneContent || hasPropContent
                   ? imageBorderColor
                   : isActive
-                    ? selectionBlue
+                    ? selectionStroke(theme)
                     : isRelated
                       ? theme.node.muted
                       : transparentBg
@@ -718,10 +882,10 @@ export const CanvasNode = React.memo(function CanvasNode({
 
             const dx = (event.clientX - resizeRef.current.startX) / scale;
             const dy = (event.clientY - resizeRef.current.startY) / scale;
-            // 竖向裁剪图经常接近尺寸下限，图片节点和智能图片节点都允许缩到 120px；其他节点保留原有可读性下限。
+            // 竖向裁剪图经常接近尺寸下限，图片节点和智能图片节点都允许缩到 IMAGE_NODE_MIN_SIDE；其他节点保留原有可读性下限。
             const isImageResize = data.type === CanvasNodeType.Image || isSmartImageNode;
-            const minWidth = isImageResize ? 120 : 220;
-            const minHeight = isImageResize ? 120 : 160;
+            const minWidth = isImageResize ? IMAGE_NODE_MIN_SIDE : 220;
+            const minHeight = isImageResize ? IMAGE_NODE_MIN_SIDE : 160;
             const startRight = resizeRef.current.startLeft + resizeRef.current.startWidth;
             const startBottom = resizeRef.current.startTop + resizeRef.current.startHeight;
             const fromLeft = resizeRef.current.corner.includes("left");
@@ -756,9 +920,13 @@ export const CanvasNode = React.memo(function CanvasNode({
     );
 
     const handleResizeUp = useCallback(() => {
+        if (!resizeRef.current.isResizing) return;
         resizeRef.current.isResizing = false;
         window.removeEventListener("mousemove", handleResizeMove);
         window.removeEventListener("mouseup", handleResizeUp);
+        window.removeEventListener("pointerup", handleResizeUp);
+        window.removeEventListener("pointercancel", handleResizeUp);
+        window.removeEventListener("blur", handleResizeUp);
         onResizeEnd(data.id);
     }, [data.id, handleResizeMove, onResizeEnd]);
 
@@ -780,22 +948,29 @@ export const CanvasNode = React.memo(function CanvasNode({
         };
         window.addEventListener("mousemove", handleResizeMove);
         window.addEventListener("mouseup", handleResizeUp);
+        window.addEventListener("pointerup", handleResizeUp);
+        window.addEventListener("pointercancel", handleResizeUp);
+        window.addEventListener("blur", handleResizeUp);
     };
 
     useEffect(() => {
         return () => {
             window.removeEventListener("mousemove", handleResizeMove);
             window.removeEventListener("mouseup", handleResizeUp);
+            window.removeEventListener("pointerup", handleResizeUp);
+            window.removeEventListener("pointercancel", handleResizeUp);
+            window.removeEventListener("blur", handleResizeUp);
         };
     }, [handleResizeMove, handleResizeUp]);
 
     const panelContent = showPanel && !isGroup && renderPanel ? renderPanel(data) : null;
     useCanvasTransientEscape(Boolean(panelContent && panelContainer), () => onClosePanel?.(), true);
-    const compact = scale < 0.24 && !isSelected && !hovered && !showPanel && !referenceSelectionState;
+    const compact = scale < (isH3NodeType(data.type) ? 0.1 : 0.24) && !isSelected && !hovered && !showPanel && !referenceSelectionState;
     // Drag/resize previews update the shell every frame. Reuse unchanged content so
     // Markdown and plugin editors do not rerender just because the shell moved.
     const nodeContent = useMemo(() => (
         <NodeContent
+            projectId={projectId}
             node={data}
             theme={theme}
             scale={scale}
@@ -812,6 +987,9 @@ export const CanvasNode = React.memo(function CanvasNode({
             onRetry={onRetry}
             onToggleBatch={() => onToggleBatch?.(data.id)}
             onSetBatchPrimary={(itemId) => onSetBatchPrimary?.(data.id, itemId)}
+            onSetCharacterGenerationTarget={(index) => onSetCharacterGenerationTarget?.(data.id, index)}
+            onAddCharacterOutfitSlot={(outfitName) => onAddCharacterOutfitSlot?.(data.id, outfitName)}
+            onSwitchCharacterVersion={(outfitIndex, versionIndex) => onSwitchCharacterVersion?.(data.id, outfitIndex, versionIndex)}
             onDuplicateBatchImage={(imageId) => onDuplicateBatchImage?.(data, imageId)}
             onDownloadBatchImage={(imageId) => onDownloadBatchImage?.(data, imageId)}
             onRetryBatchImage={(imageId) => onRetryBatchImage?.(data, imageId)}
@@ -820,7 +998,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             groupChildCount={groupChildCount}
             compact={compact}
         />
-    ), [data, theme, scale, onEditCharacter, onEditScene, onEditProp, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
+    ), [projectId, data, theme, scale, onEditCharacter, onEditScene, onEditProp, isEditingContent, isBatchRoot, batchCount, batchExpanded, renderNodeContent, pluginContext, mentionReferences, onRetry, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onAddCharacterOutfitSlot, onSwitchCharacterVersion, onDuplicateBatchImage, onDownloadBatchImage, onRetryBatchImage, onDeleteBatchImage, onViewImage, groupChildCount, compact]);
 
     return (
         <div
@@ -904,6 +1082,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 else onContextMenu(event, data.id);
             }}
         >
+            {livePreview ? <NodeLivePreviewLayer frame={livePreview} theme={theme} scale={scale} /> : null}
             {!referenceSelectionState && (isSelected || hovered || isEditingTitle) && (
                 <div
                     data-canvas-node-drag-handle={!isEditingTitle ? "true" : undefined}
@@ -957,13 +1136,14 @@ export const CanvasNode = React.memo(function CanvasNode({
             <div
                 data-character-drop={data.type === CanvasNodeType.Character ? "true" : undefined}
                 data-prop-drop={data.type === CanvasNodeType.Prop ? "true" : undefined}
-                className={`relative h-full w-full overflow-visible rounded-3xl ${data.type === "minimax-h3:video" ? "border" : "border-2"} ${generating && !isActive ? "canvas-node-generating" : ""}`}
+                className={`relative h-full w-full overflow-visible rounded-[var(--ui-radius-overlay)] ${data.type === "minimax-h3:video" ? "border" : "border-2"} ${generating && !isActive ? "canvas-node-generating" : ""}`}
                 style={{
                     background: isGroup || data.type === "minimax-h3:video" ? "transparent" : hasImageContent || hasVideoContent || hasCharacterContent || hasSceneContent || hasPropContent || transparentBg ? "transparent" : theme.node.fill,
                     borderColor: nodeBorderColor,
                     borderStyle: isGroup ? "dashed" : "solid",
                     borderWidth: isGroup ? 3 : undefined,
-                    boxShadow: isGroupDropTarget ? `0 0 0 2px ${selectionBlue}66, inset 0 0 0 999px ${selectionBlue}10` : isActive ? `0 0 0 1px ${selectionBlue}55` : isRelated ? `0 0 0 1px ${theme.node.muted}55, 0 18px 48px rgba(0,0,0,.14)` : undefined,
+                    // 拖放落点仍用临时高亮环；常驻选中态只靠单道边框表达。
+                    boxShadow: isGroupDropTarget ? `0 0 0 2px ${selectionStroke(theme)}66, inset 0 0 0 999px ${selectionStroke(theme)}10` : isRelated ? "var(--canvas-node-shadow)" : undefined,
                 }}
                 onMouseDown={(event) => {
                     const target = event.target as HTMLElement;
@@ -1066,7 +1246,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                         className="pointer-events-none absolute inset-0 z-[60] grid place-items-center rounded-[inherit]"
                         style={{
                             background: `color-mix(in srgb, ${theme.canvas.background} ${referenceSelectionState === "target" ? 78 : referenceSelectionState === "disabled" ? 60 : 34}%, transparent)`,
-                            boxShadow: referenceSelectionState === "available" ? `inset 0 0 0 2px ${selectionBlue}` : undefined,
+                            boxShadow: referenceSelectionState === "available" ? `inset 0 0 0 2px ${selectionStroke(theme)}` : undefined,
                         }}
                     >
                         {referenceSelectionState !== "disabled" ? (
@@ -1217,10 +1397,8 @@ function GroupNodeContent({ node, theme, groupChildCount }: NodeContentRendererP
     const progress = nodeRunProgress(node);
     if (extracting) {
         return (
-            <div className="flex h-full w-full flex-col items-center justify-center gap-2" style={{ color: theme.node.activeStroke }}>
-                <div className="size-8 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
-                <span className="text-[10px] tracking-[0.2em]">{t("canvas.videoFrames.extracting")}</span>
-                {progress === undefined ? null : <span className="text-[10px] tabular-nums opacity-70">{progress}%</span>}
+            <div className="flex h-full w-full flex-col items-center justify-center gap-2">
+                <GenRing theme={theme} size={32} progress={progress} label={t("canvas.videoFrames.extracting")} />
             </div>
         );
     }
@@ -1254,9 +1432,8 @@ function GroupNodeContent({ node, theme, groupChildCount }: NodeContentRendererP
 function LoadingContent({ theme }: Pick<NodeContentRendererProps, "theme">) {
     const { t } = useTranslation();
     return (
-        <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.activeStroke }}>
-            <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
-            <span className="text-[10px] tracking-[0.2em]">{t("canvas.node.generating")}</span>
+        <div className="flex h-full w-full flex-col items-center justify-center gap-3">
+            <GenRing theme={theme} size={40} label={t("canvas.node.generating")} />
         </div>
     );
 }
@@ -1294,8 +1471,7 @@ function MissingPluginContent({ theme, type }: Pick<NodeContentRendererProps, "t
     );
 }
 
-function TextContent({ node, theme, isEditingContent, textareaRef, mentionReferences, batchExpanded, onStopEditing, onToggleBatch, onSetBatchPrimary }: NodeContentRendererProps) {
-    const { id: projectId = "" } = useParams();
+function TextContent({ projectId, node, theme, isEditingContent, textareaRef, mentionReferences, batchExpanded, onStopEditing, onToggleBatch, onSetBatchPrimary }: NodeContentRendererProps) {
     const { t } = useTranslation();
     const fontSize = node.metadata?.fontSize || 14;
     const textStyle = { fontSize: `${fontSize}px`, lineHeight: `${Math.round(fontSize * 1.65)}px`, color: theme.node.text, boxSizing: "border-box" } as React.CSSProperties;
@@ -1310,7 +1486,7 @@ function TextContent({ node, theme, isEditingContent, textareaRef, mentionRefere
     return (
         <BatchFrame batchCount={batchCount} batchExpanded={batchExpanded}>
             {batchExpanded ? texts.filter((text) => text.id !== primaryTextId).map((text, index) => <ExpandedTextCard key={text.id} node={node} text={text} index={index} onSetPrimary={() => onSetBatchPrimary?.(text.id)} />) : null}
-            <div className="flex h-full w-full flex-col overflow-hidden rounded-3xl">
+            <div className="flex h-full w-full flex-col overflow-hidden rounded-[var(--ui-radius-overlay)]">
                 {isEditingContent ? (
                     <div ref={textareaRef} className="h-full w-full" data-canvas-no-zoom>
                         <CanvasCollaborativeText
@@ -1370,7 +1546,7 @@ function ExpandedTextCard({ node, text, index, onSetPrimary }: { node: CanvasNod
 
     return (
         <div
-            className="absolute z-20 overflow-hidden rounded-3xl border shadow-[0_18px_50px_rgba(28,25,23,.14)]"
+            className="absolute z-20 overflow-hidden rounded-[var(--ui-radius-overlay)] border shadow-[var(--canvas-node-shadow)]"
             style={
                 {
                     left: x,
@@ -1399,7 +1575,7 @@ function ExpandedTextCard({ node, text, index, onSetPrimary }: { node: CanvasNod
                         style={{ color: theme.node.text }}
                         onClick={(event) => (event.stopPropagation(), onSetPrimary())}
                     >
-                        <Star className="size-3.5" style={{ color: selectionBlue }} />
+                        <Star className="size-3.5" style={{ color: selectionStroke(theme) }} />
                         {t("canvas.node.setPrimaryText")}
                     </button>
                 </>
@@ -1420,7 +1596,7 @@ function TextSlotStatus({ text }: { text: CanvasNodeText }) {
             {failed ? (
                 <span className="text-xs leading-5">{text.errorDetails || t("canvas.node.failed")}</span>
             ) : loading ? (
-                <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
+                <GenRing theme={theme} size={40} />
             ) : (
                 <span className="text-xs">{t("apiErrors.noContent")}</span>
             )}
@@ -1597,11 +1773,19 @@ function PropNodeContent({ node, theme, scale, onEditEntity }: NodeContentRender
 /** 角色节点：主图（大）+ 底部 outfit 缩略图条；多图时像多图片输出节点一样可横向展开，点缩略图或“设为主图”切换主图。
  *  角色封面始终由 metadata.characterPrimaryIndex 决定；引用它的生成节点选了哪张参考图，只在生成节点自己的参考卡上体现。 */
 function CharacterNodeContent(props: NodeContentRendererProps) {
-    const { node, theme, scale, batchExpanded, onToggleBatch, onSetBatchPrimary, onDeleteBatchImage, onViewBatchImage } = props;
+    const { node, theme, scale, batchExpanded, onToggleBatch, onSetBatchPrimary, onSetCharacterGenerationTarget, onAddCharacterOutfitSlot, onSwitchCharacterVersion, onDeleteBatchImage, onViewBatchImage } = props;
     const { t } = useTranslation();
     const images = useMemo(() => node.metadata?.characterImages || [], [node.metadata?.characterImages]);
     const primaryIndex = Math.min(Math.max(node.metadata?.characterPrimaryIndex || 0, 0), Math.max(images.length - 1, 0));
+    const [versionOpen, setVersionOpen] = useState(false);
+    const historyVersions = ((images[primaryIndex] as any)?.history as any[]) || [];
     const primary = images[primaryIndex];
+    // 「生成替换目标」造型：在下方缩略条点选，持久化到 metadata.characterGenerationTargetIndex；
+    // 未选过时回退主图，避免旧数据出现「无目标」。
+    const generationTargetIndex = Math.min(
+        Math.max(Number(node.metadata?.characterGenerationTargetIndex ?? primaryIndex) || 0, 0),
+        Math.max(images.length - 1, 0),
+    );
     const voiceUrl = node.metadata?.characterVoiceUrl || "";
     const voiceName = node.metadata?.characterVoiceName || "";
     const voiceDescription = node.metadata?.characterVoiceDescription || "";
@@ -1643,13 +1827,14 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
         };
     }, [backendConnected, backendToken, primary?.url, primary?.storageKey]);
 
-    // 解析所有缩略图 URL
+    // 折叠时只有底部缩略条会显示前几张图；展开态由各卡片自己按需生成预览。
+    // 这里不再给整套 outfit 预生成，避免多图角色节点把原图全部下载解码进内存。
     useEffect(() => {
         let cancelled = false;
         const next: Record<number, string> = {};
         Promise.all(
             images.map(async (image, idx) => {
-                void ensureImagePreview(image.storageKey);
+                if (batchExpanded || idx < CHARACTER_VISIBLE_THUMB_COUNT) void ensureImagePreview(image.storageKey);
                 const key = image.storageKey || image.url;
                 if (!key) return null;
                 if (urlCache.current[key]) {
@@ -1669,7 +1854,7 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
         return () => {
             cancelled = true;
         };
-    }, [backendConnected, backendToken, images]);
+    }, [backendConnected, backendToken, images, batchExpanded]);
 
     useEffect(
         () => () => {
@@ -1690,7 +1875,7 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
         );
     }
 
-    const visibleThumbs = images.slice(0, 5);
+    const visibleThumbs = images.slice(0, CHARACTER_VISIBLE_THUMB_COUNT);
     const overflow = images.length - visibleThumbs.length;
     const isBatchRoot = images.length > 1;
 
@@ -1726,21 +1911,51 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
                         </div>
                     )}
                     {primary?.outfit ? <div className="absolute left-2 top-2 max-w-[calc(100%-16px)] truncate rounded-md bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white">{primary.outfit}</div> : null}
+                    {historyVersions.length > 0 ? (
+                        <div className="absolute right-2 top-2 z-20">
+                            <button
+                                type="button"
+                                className="rounded-md bg-black/55 px-2 py-0.5 text-[11px] font-medium text-white backdrop-blur hover:bg-black/70"
+                                onClick={(e) => { e.stopPropagation(); setVersionOpen((v) => !v); }}
+                            >
+                                历史 {historyVersions.length}
+                            </button>
+                            {versionOpen ? (
+                                <div className="mt-1 flex flex-wrap gap-1 rounded-md bg-black/70 p-1.5 backdrop-blur">
+                                    {historyVersions.map((v, vi) => (
+                                        <button
+                                            key={vi}
+                                            type="button"
+                                            className="size-10 overflow-hidden rounded border border-white/30"
+                                            onClick={(e) => { e.stopPropagation(); onSwitchCharacterVersion?.(primaryIndex, vi); setVersionOpen(false); }}
+                                        >
+                                            <img src={previewUrlFor(v.storageKey) || v.url} alt="" className="size-full object-cover" />
+                                        </button>
+                                    ))}
+                                </div>
+                            ) : null}
+                        </div>
+                    ) : null}
                 </div>
                 <div className="flex shrink-0 items-center gap-1.5 border-t px-2 py-1.5" style={{ borderColor: theme.node.stroke, background: theme.node.fill }}>
                     {visibleThumbs.map((image, idx) => {
                         const url = previewUrlFor(image.storageKey) || thumbUrls[idx];
-                        const active = idx === primaryIndex;
+                        const isTarget = idx === generationTargetIndex;
+                        const isPrimary = idx === primaryIndex;
                         return (
                             <button
                                 key={idx}
                                 type="button"
-                                className="size-7 shrink-0 overflow-hidden rounded-md border p-0 transition hover:opacity-100"
-                                style={{ borderColor: active ? selectionBlue : theme.node.stroke, opacity: active ? 1 : 0.7 }}
-                                title={image.outfit || image.name}
+                                className="relative size-7 shrink-0 overflow-hidden rounded-md border p-0 transition hover:opacity-100"
+                                style={{ borderColor: isTarget ? selectionStroke(theme) : isPrimary ? theme.toolbar.activeText : theme.node.stroke, opacity: isTarget || isPrimary ? 1 : 0.7,
+                                    boxShadow: isTarget ? `0 0 0 2px ${selectionStroke(theme)}55` : undefined }}
+                                title={`${image.outfit || image.name || ""}${isTarget ? "（点生成按钮将替换这张）" : " · 点击设为生成替换目标"}`}
+                                aria-pressed={isTarget}
+                                data-character-generation-target={isTarget ? "true" : "false"}
                                 onClick={(event) => {
                                     event.stopPropagation();
-                                    onSetBatchPrimary?.(String(idx));
+                                    // 点缩略图 = 选定这次生成要替换的造型，并同步主图便于核对。
+                                    onSetCharacterGenerationTarget?.(idx);
                                 }}
                                 onMouseDown={(event) => event.stopPropagation()}
                                 onPointerDown={(event) => event.stopPropagation()}
@@ -1753,6 +1968,26 @@ function CharacterNodeContent(props: NodeContentRendererProps) {
                         <div className="grid size-7 shrink-0 place-items-center rounded-md border text-[10px] font-semibold" style={{ borderColor: theme.node.stroke, color: theme.node.muted }}>
                             +{overflow}
                         </div>
+                    ) : null}
+                    {/* 新增造型：追加一个空槽并把生成目标指向它，接着在下方输入框写新提示词生成，
+                        结果回来后端按空槽追加，不会覆盖已有造型（见 image-result-slots 的 entityNodeImageUpdates）。 */}
+                    {onAddCharacterOutfitSlot ? (
+                        <button
+                            type="button"
+                            className="grid size-7 shrink-0 place-items-center rounded-md border border-dashed transition hover:opacity-100"
+                            style={{ borderColor: theme.node.stroke, color: theme.node.muted, background: theme.toolbar.panel }}
+                            title="新增一套造型：点这里后，用下方提示词生成即为新造型，不覆盖已有造型"
+                            aria-label="新增造型槽位"
+                            data-character-add-outfit-slot="true"
+                            onClick={(event) => {
+                                event.stopPropagation();
+                                onAddCharacterOutfitSlot("");
+                            }}
+                            onMouseDown={(event) => event.stopPropagation()}
+                            onPointerDown={(event) => event.stopPropagation()}
+                        >
+                            <Plus className="size-3.5" />
+                        </button>
                     ) : null}
                     {voiceUrl ? (
                         <span className="flex items-center gap-1 text-[10px] tabular-nums" style={{ color: theme.node.muted }} title={[voiceName || t("canvas.character.voice"), voiceDescription].filter(Boolean).join("\n")}>
@@ -1832,8 +2067,8 @@ function ExpandedCharacterImageCard({
 
     return (
         <div
-            className="absolute z-20 overflow-hidden rounded-3xl border shadow-[0_18px_50px_rgba(28,25,23,.14)]"
-            style={{ left: x, top: y, width: node.width, height: node.height, background: "transparent", borderColor: primary ? selectionBlue : theme.node.stroke, animation: `canvas-batch-child-in 320ms ${index * 35}ms cubic-bezier(.2,.85,.18,1) both` }}
+            className="absolute z-20 overflow-hidden rounded-[var(--ui-radius-overlay)] border shadow-[var(--canvas-node-shadow)]"
+            style={{ left: x, top: y, width: node.width, height: node.height, background: "transparent", borderColor: primary ? selectionStroke(theme) : theme.node.stroke, animation: `canvas-batch-child-in 320ms ${index * 35}ms cubic-bezier(.2,.85,.18,1) both` }}
             onMouseDown={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
             onDoubleClick={(event) => {
@@ -1864,7 +2099,7 @@ function ExpandedCharacterImageCard({
                         title={t("canvas.character.setMain")}
                         onClick={(event) => (event.stopPropagation(), onSetPrimary())}
                     >
-                        <Star className="size-3 shrink-0" style={{ color: primary ? selectionBlue : theme.node.muted }} />
+                        <Star className="size-3 shrink-0" style={{ color: primary ? selectionStroke(theme) : theme.node.muted }} />
                         <span className="truncate">{t("canvas.character.setMain")}</span>
                     </button>
                     <button
@@ -1913,7 +2148,7 @@ function VideoNodeContent({ node, theme, scale }: NodeContentRendererProps) {
                 role="button"
                 aria-label={t("canvas.node.dragVideo")}
                 title={t("canvas.node.dragVideo")}
-                className="pointer-events-none absolute left-2 top-2 z-10 grid size-7 cursor-grab place-items-center rounded-md bg-black/45 text-white opacity-0 transition-opacity group-hover/node:pointer-events-auto group-hover/node:opacity-100 active:cursor-grabbing"
+                className="pointer-events-none absolute left-2 top-2 z-10 grid size-7 cursor-grab place-items-center rounded-md bg-[var(--canvas-media-scrim-soft)] text-white opacity-0 transition-opacity group-hover/node:pointer-events-auto group-hover/node:opacity-100 active:cursor-grabbing"
             >
                 <Move className="size-4" />
             </div>
@@ -2043,7 +2278,7 @@ function ImageContent({
                           />
                       ))
                 : null}
-            <div className="h-full w-full overflow-hidden rounded-3xl">
+            <div className="h-full w-full overflow-hidden rounded-[var(--ui-radius-overlay)]" data-canvas-image-id={primaryImage?.id}>
                 {primarySource ? (
                     <img
                         src={primarySource}
@@ -2171,7 +2406,8 @@ function ExpandedImageCard({
 
     return (
         <div
-            className={`absolute z-20 overflow-hidden rounded-3xl ${image.content ? "" : "border shadow-[0_18px_50px_rgba(28,25,23,.18)]"}`}
+            data-canvas-image-id={image.id}
+            className={`absolute z-20 overflow-hidden rounded-[var(--ui-radius-overlay)] ${image.content ? "" : "border shadow-[var(--canvas-node-shadow)]"}`}
             style={
                 {
                     left: x,
@@ -2227,7 +2463,7 @@ function ExpandedImageCard({
                         title={t("canvas.node.setPrimary")}
                         onClick={(event) => (event.stopPropagation(), onSetPrimary())}
                     >
-                        <Star className="size-3 shrink-0" style={{ color: selectionBlue }} />
+                        <Star className="size-3 shrink-0" style={{ color: selectionStroke(theme) }} />
                         {node.width >= 200 ? <span className="truncate">{t("canvas.node.setPrimary")}</span> : null}
                     </button>
                 </div>
@@ -2274,7 +2510,7 @@ function ImageSlotStatus({ image }: { image?: CanvasNodeImage }) {
             {failed ? (
                 <span className="text-xs leading-5">{image.errorDetails || t("canvas.node.failed")}</span>
             ) : (
-                <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
+                <GenRing theme={theme} size={40} />
             )}
             {!failed ? <span className="text-[10px] tracking-[0.2em]">{t("canvas.node.generating")}</span> : null}
         </div>

@@ -4,7 +4,7 @@ const id = z.string().trim().min(1);
 const owner = z.object({ kind: z.enum(["canvas", "episode", "scene"]), id }).strict();
 const workOwner = z.object({ kind: z.enum(["canvas", "episode"]), id }).strict();
 const episodeOwner = z.object({ kind: z.literal("episode"), id }).strict();
-export const productionWorkspaceSchemas = {
+const productionWorkspaceSchemasAll = {
     production_hash_source: z.object({ source: z.record(z.unknown()) }).strict(),
     production_get_scene_work: workOwner.extend({ view: z.enum(["summary", "full"]).default("summary") }),
     production_start_shared_review: workOwner.extend({ operationId: id, expectedRevision: z.number().int().nonnegative(), model: id.optional(), effort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).optional() }),
@@ -15,6 +15,7 @@ export const productionWorkspaceSchemas = {
     production_ensure_canvas: z.object({ kind: z.enum(["episode", "shared-assets", "scene"]), id }),
     production_get_canvas_context: z.object({ projectId: id }),
     production_list_scenes: z.object({ dramaId: id, episodeId: id.optional(), includeOrphaned: z.boolean().default(false), page: z.number().int().positive().default(1), pageSize: z.number().int().positive().max(100).default(20) }),
+    production_sync_scenes: z.object({ kind: z.enum(["canvas", "episode"]), id, expectedRevision: z.number().int().nonnegative(), operationId: id }).strict(),
     production_get_scene: z.object({ sceneId: id }),
     production_get_scene_production: productionReadSchema.extend({ sceneId: id }),
     production_edit_scene_production: z.object({ sceneId: id, operationId: id, expectedRevision: z.number().int().nonnegative(), ops: z.array(z.record(z.unknown())).min(1) }),
@@ -29,8 +30,19 @@ export const productionWorkspaceSchemas = {
     production_get_shared_assets: owner,
     production_arrange_scene: owner.extend({ sceneId: id, expectedRevision: z.number().int().nonnegative(), operationId: id }),
 };
+/** 已下线：新制作台按分集操作，场次制作族不再有调用方；continuity / shared_assets 等仍在用，所以按名字过滤而不是摘模块。 */
+export const DEPRECATED_WORKSPACE_TOOLS = new Set<string>([
+    "production_list_scenes", "production_get_scene", "production_get_scene_production",
+    "production_edit_scene_production", "production_publish_scene_production", "production_get_scene_readiness",
+    "production_list_scene_versions", "production_get_scene_version", "production_restore_scene_production",
+    "production_get_scene_work", "production_start_scene_work", "production_pause_scene_work",
+    "production_resume_scene_work", "production_review_scene_work", "production_arrange_scene",
+]);
+export const productionWorkspaceSchemas = Object.fromEntries(
+    Object.entries(productionWorkspaceSchemasAll).filter(([name]) => !DEPRECATED_WORKSPACE_TOOLS.has(name)),
+) as typeof productionWorkspaceSchemasAll;
 export const productionWorkspaceToolNames = Object.keys(productionWorkspaceSchemas) as Array<keyof typeof productionWorkspaceSchemas>;
-export const productionWorkspaceDescriptions = {
+const productionWorkspaceDescriptionsAll = {
     production_hash_source: "仅在首次或明确整稿替换、准备提交新的完整 source 对象时计算 canonical sourceHash；同一候选对象复用已算哈希。读取已保存源稿使用返回的 sourceHash；局部修改用 production_edit 的源字段与对应版本台账条目操作，新合同用 edit_director_continuity，由 Backend 重算，不回读整稿逐次哈希。只读，不保存、发布或生成。",
     production_start_shared_review: "启动当前就绪共同资产或完整共同基础的自动审核；沿用生产代理池，不提交图片或视频，不自动重生成。",
     production_get_scene_work: "默认读取场次工作状态、审核输入哈希和媒体计数摘要；传 view='full' 才内联场次源稿与媒体清单。只读，不启动代理、编译或生成。",
@@ -41,13 +53,14 @@ export const productionWorkspaceDescriptions = {
     production_ensure_canvas: "幂等准备分集固定画布、剧目共享资产画布或制作场次固定画布；不改绑、不提交媒体生成。",
     production_get_canvas_context: "读取画布制作角色、所属剧目/分集/场次与正式 production owner。",
     production_list_scenes: "分页列出剧目的制作场次目录，含环境引用、顺序、制作状态与已绑定画布；默认每页 20 条、最多 100 条。默认只列出已归属分集的场次，includeOrphaned=true 可包含未归属场次；不创建场次或画布。",
+    production_sync_scenes: "从指定分集或其固定画布的当前已保存导演源稿，将 script_scenes 场次幂等登记/更新到剧目制作场次目录，并返回稳定 sceneId。先读取当前 revision；不会删除已存在场次、修改剧本文本、准备画布节点、编译或生成媒体。",
     production_get_scene: "读取单个制作场次的身份、环境引用、内容哈希与已绑定画布上下文。",
-    production_get_scene_production: "默认读取单场次制作摘要；通过 view、sourceSection 和 targetIds 定向读取源对象或产物。不会读取或修改所属分集制作稿。",
+    production_get_scene_production: "默认读取单场次制作摘要；通过 view、sourceSection 和 targetIds 定向读取源对象或产物；fields 仅用于 source 视图，选择顶层字段并返回部分读取标记。不会读取或修改所属分集制作稿。",
     production_edit_scene_production: "按 expectedRevision 与 operationId 编辑单场次独立制作草稿；编辑仅落到场次制作记录与其固定画布。",
     production_publish_scene_production: "发布单场次的导演制作稿新版本；不提交媒体生成。",
     production_get_scene_readiness: "读取单场次导演工作流就绪状态和当前制作焦点。",
     production_list_scene_versions: "列出单场次历史发布版本。",
-    production_get_scene_version: "默认读取场次发布版本摘要；用 view、sourceSection、targetIds、pageSize/cursor、chunkBytes 读取详情。",
+    production_get_scene_version: "默认读取场次发布版本摘要；用 view、sourceSection、targetIds、pageSize/cursor、chunkBytes 读取详情。fields 仅在 source 视图配合 sourceSection 定向选择顶层字段。",
     production_restore_scene_production: "将单场次历史版本恢复到草稿；不删除历史或媒体。",
     production_prepare_targets: "先用 production_get / production_get_readiness 读取当前 revision 与可准备目标，再提交该 revision、稳定 operationId 和准确目标 ID（entity:character:<id>、entity:scene:<id>、entity:prop:<id>、scene:<id>、asset:<id>、frame:<id>、segment:<id>）。只准备正式节点并返回布局摘要，不发布或生成；校验失败时按返回的目标级 diagnostics 修正后再提交。",
     production_get_continuity: "只读读取正式连续性检查状态、问题、对象轨迹或单镜状态；列表默认每页 20 条、最多 100 条，用 cursor 续读；不会触发检查或修改制作稿。",
@@ -62,6 +75,10 @@ export function productionWorkspaceRequest(name: string, raw: unknown) {
     if (name === "production_get_canvas_context") return { method: "GET" as const, path: `/canvas/projects/${encodeURIComponent(input.projectId)}/production-context` };
     if (name === "production_list_scenes") return { method: "GET" as const, path: `/dramas/${encodeURIComponent(input.dramaId)}/scenes?${new URLSearchParams({ ...(input.episodeId ? { episodeId: input.episodeId } : {}), ...(input.includeOrphaned ? { includeOrphaned: "true" } : {}), page: String(input.page), pageSize: String(input.pageSize) })}` };
     if (name === "production_get_scene") return { method: "GET" as const, path: `/drama/scenes/${encodeURIComponent(input.sceneId)}` };
+    if (name === "production_sync_scenes") {
+        const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production` : `/drama/episodes/${encodeURIComponent(input.id)}/production`;
+        return { method: "POST" as const, path: `${base}/sync-scenes`, body: { expectedRevision: input.expectedRevision, operationId: input.operationId } };
+    }
     if (["production_get_continuity", "production_check_continuity"].includes(name)) {
         const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production` : input.kind === "scene" ? `/drama/scenes/${encodeURIComponent(input.id)}/production` : `/drama/episodes/${encodeURIComponent(input.id)}/production`;
         if (name === "production_get_continuity") {
@@ -98,3 +115,7 @@ export function productionWorkspaceRequest(name: string, raw: unknown) {
     const suffix = name === "production_arrange_scene" ? "arrange-scene" : "prepare-targets";
     return { method: "POST" as const, path: `${base}/${suffix}`, body };
 }
+
+export const productionWorkspaceDescriptions = Object.fromEntries(
+    Object.entries(productionWorkspaceDescriptionsAll).filter(([name]) => !DEPRECATED_WORKSPACE_TOOLS.has(name)),
+) as typeof productionWorkspaceDescriptionsAll;

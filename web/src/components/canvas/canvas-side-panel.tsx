@@ -1,6 +1,6 @@
 import type { SharedAssetSource } from "@basketikun/canvas-agent/shared-asset-reference";
-import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { App, Drawer, Empty, Input, Popconfirm, Select, Spin, Tag, type InputRef } from "antd";
+import { memo, useEffect, useMemo, useRef, useState, useSyncExternalStore, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { App, Drawer, Empty, Input, Popconfirm, Select, Spin, type InputRef } from "antd";
 import { useQuery } from "@tanstack/react-query";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { BookOpen, Check, ChevronRight, Clapperboard, Download, Eye, FileText, Image as ImageIcon, LayoutGrid, Rows3, ListChecks, ListRestart, MapPinned, Music2, Package, Plus, Search, Settings2, Sparkles, Square, Trash2, Type, User, Video, type LucideIcon } from "lucide-react";
@@ -15,7 +15,7 @@ import { getNodeDefinition, useNodeRegistryVersion } from "@/lib/canvas/node-reg
 import { cn } from "@/lib/utils";
 import { PromptDetailDialog } from "@/pages/prompts/components/prompt-detail-dialog";
 import { CustomPromptDialog } from "@/components/prompts/custom-prompt-dialog";
-import { fetchBackendCanvasDrama } from "@/services/backend-api";
+import { fetchBackendCanvasDrama, type BackendGenerationLog, type BackendRuntimeTask } from "@/services/backend-api";
 import { fetchSourcePrompts, isCustomPrompt, withCustomPromptMeta, type Prompt } from "@/services/api/prompts";
 import { uploadMediaFile } from "@/services/file-storage";
 import { ensureImagePreview, getImagePreviewRevision, isImageFile, previewUrlFor, resolveImageUrl, subscribeImagePreviews, uploadImage } from "@/services/image-storage";
@@ -29,6 +29,9 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 import type { InsertAssetPayload } from "./asset-picker-modal";
+import { ONLINE_CATALOG_KINDS } from "@/lib/canvas/online-catalog";
+import { OnlineCostumes } from "./online-costumes";
+import { formatDurationMs, nodeActiveCreatedAt, nodeLastLogDurationMs, useCanvasTaskTiming, useElapsedSeconds } from "@/hooks/use-running-task-count";
 
 const subscribeCompactCanvas = (notify: () => void) => {
     const query = window.matchMedia("(max-width: 767px)");
@@ -48,6 +51,7 @@ type Props = {
     selectedNodeIds: Set<string>;
     onFocusNode: (nodeId: string) => void;
     onPreviewNode: (nodeId: string) => void;
+    onNodeContextMenu: (event: ReactMouseEvent, nodeId: string) => void;
     onInsertAsset: (payload: InsertAssetPayload) => void;
 };
 
@@ -71,7 +75,7 @@ const STATUS_COLOR: Record<string, string> = {
     idle: "transparent",
 };
 
-export const CanvasSidePanel = memo(function CanvasSidePanel({ projectId, nodes, selectedNodeIds, onFocusNode, onPreviewNode, onInsertAsset, onSelectionChange }: Props) {
+export const CanvasSidePanel = memo(function CanvasSidePanel({ projectId, nodes, selectedNodeIds, onFocusNode, onPreviewNode, onNodeContextMenu, onInsertAsset, onSelectionChange }: Props) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const [tab, setTab] = useState<PanelTab>("canvas");
@@ -128,7 +132,7 @@ export const CanvasSidePanel = memo(function CanvasSidePanel({ projectId, nodes,
                 </div>
                 <div className="mt-2 min-h-0 flex-1 overflow-hidden">
                     {tab === "canvas" ? (
-                        <CanvasNodesTab nodes={nodes} selectedNodeIds={selectedNodeIds} onSelectionChange={onSelectionChange} onFocusNode={focusFromDirectory} onPreviewNode={onPreviewNode} theme={theme} focusSearchRequest={nodeSearchFocusRequest} />
+                        <CanvasNodesTab projectId={projectId} nodes={nodes} selectedNodeIds={selectedNodeIds} onSelectionChange={onSelectionChange} onFocusNode={focusFromDirectory} onPreviewNode={onPreviewNode} onNodeContextMenu={onNodeContextMenu} theme={theme} focusSearchRequest={nodeSearchFocusRequest} />
                     ) : tab === "assets" ? (
                         <CanvasAssetsTab projectId={projectId} onInsert={insertFromDirectory} theme={theme} />
                     ) : (
@@ -195,9 +199,10 @@ function imageCoverForNode(node: CanvasNodeData) {
     return undefined;
 }
 
-const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, onSelectionChange, onFocusNode, onPreviewNode, theme, focusSearchRequest }: { nodes: CanvasNodeData[]; selectedNodeIds: Set<string>; onSelectionChange: (ids: Set<string>) => void; onFocusNode: (nodeId: string) => void; onPreviewNode: (nodeId: string) => void; theme: CanvasTheme; focusSearchRequest: number }) {
+const CanvasNodesTab = memo(function CanvasNodesTab({ projectId, nodes, selectedNodeIds, onSelectionChange, onFocusNode, onPreviewNode, onNodeContextMenu, theme, focusSearchRequest }: { projectId: string; nodes: CanvasNodeData[]; selectedNodeIds: Set<string>; onSelectionChange: (ids: Set<string>) => void; onFocusNode: (nodeId: string) => void; onPreviewNode: (nodeId: string) => void; onNodeContextMenu: Props["onNodeContextMenu"]; theme: CanvasTheme; focusSearchRequest: number }) {
     const { message } = App.useApp();
     const { t } = useTranslation();
+    const { active: activeTasks, logs } = useCanvasTaskTiming(projectId);
     const registryVersion = useNodeRegistryVersion((state) => state.version);
     const [keyword, setKeyword] = useState("");
     const [typeFilter, setTypeFilter] = useState<string>("all");
@@ -328,7 +333,7 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
                             const isChecked = checked.has(node.id);
                             const active = selectMode ? isChecked : selectedNodeIds.has(node.id);
                             if (nodeViewMode === "grid") return (
-                                <button key={node.id} type="button" data-canvas-node-row={node.id} aria-pressed={isChecked} onClick={(event) => selectMode || event.ctrlKey || event.metaKey ? toggleChecked(node.id) : onFocusNode(node.id)} onDoubleClick={() => onPreviewNode(node.id)} className="absolute top-0 flex flex-col gap-1 rounded-lg p-1.5 text-left hover:bg-black/5 dark:hover:bg-white/5" style={{ left: `${virtualRow.lane * 100 / gridColumns}%`, width: `${100 / gridColumns}%`, height: virtualRow.size, transform: `translateY(${virtualRow.start}px)`, ...(active ? { background: theme.toolbar.activeBg } : {}) }}>
+                                <button key={node.id} type="button" data-canvas-node-row={node.id} onContextMenu={(event) => onNodeContextMenu(event, node.id)} aria-pressed={isChecked} onClick={(event) => selectMode || event.ctrlKey || event.metaKey ? toggleChecked(node.id) : onFocusNode(node.id)} onDoubleClick={() => onPreviewNode(node.id)} className="absolute top-0 flex flex-col gap-1 rounded-lg p-1.5 text-left hover:bg-black/5 dark:hover:bg-white/5" style={{ left: `${virtualRow.lane * 100 / gridColumns}%`, width: `${100 / gridColumns}%`, height: virtualRow.size, transform: `translateY(${virtualRow.start}px)`, ...(active ? { background: theme.toolbar.activeBg } : {}) }}>
                                     <span className="relative grid h-[96px] w-full place-items-center overflow-hidden rounded-md">
                                         {hasImageCover || isCharacter || isScene || isProp ? <CanvasNodeCover node={node} /> : <Icon className="size-6 opacity-60" />}
                                         {selectMode ? <span className="absolute left-1 top-1"><CheckMark checked={isChecked} theme={theme} /></span> : null}
@@ -345,7 +350,7 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
                                             <ChevronRight className={cn("size-3.5 transition-transform", !collapsedGroups.has(node.id) && "rotate-90")} />
                                         </button>
                                     ) : null}
-                                    <button type="button" data-canvas-node-row={node.id} aria-pressed={isChecked} onClick={(event) => (selectMode || event.ctrlKey || event.metaKey ? toggleChecked(node.id) : onFocusNode(node.id))} className={cn("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", node.type === CanvasNodeType.Group && hasChildren ? "pl-0" : "pl-2")} title={selectMode ? undefined : t("canvas.navigation.rowHint")}>
+                                    <button type="button" data-canvas-node-row={node.id} onContextMenu={(event) => onNodeContextMenu(event, node.id)} aria-pressed={isChecked} onClick={(event) => (selectMode || event.ctrlKey || event.metaKey ? toggleChecked(node.id) : onFocusNode(node.id))} className={cn("flex min-w-0 flex-1 items-center gap-3 py-2 pr-2 text-left", node.type === CanvasNodeType.Group && hasChildren ? "pl-0" : "pl-2")} title={selectMode ? undefined : t("canvas.navigation.rowHint")}>
                                         {selectMode ? <CheckMark checked={isChecked} theme={theme} /> : null}
                                         <span className="grid size-10 shrink-0 place-items-center overflow-hidden rounded-md">
                                             {hasImageCover || isCharacter || isScene || isProp ? <CanvasNodeCover node={node} /> : <Icon className="size-5 opacity-60" />}
@@ -355,6 +360,7 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
                                             <span className="block truncate text-xs leading-snug opacity-50">{nodePreviewText(node)}</span>
                                         </span>
                                         {node.metadata?.status && node.metadata.status !== "idle" ? <span className="size-1.5 shrink-0 rounded-full" style={{ background: STATUS_COLOR[node.metadata.status] || "transparent" }} /> : null}
+                                        <NodeDurationText nodeId={node.id} activeTasks={activeTasks} logs={logs} />
                                     </button>
                                     {selectMode || !isImage ? null : (
                                         <div className="flex shrink-0 flex-col items-center gap-0.5 pr-1.5">
@@ -392,6 +398,21 @@ const CanvasNodesTab = memo(function CanvasNodesTab({ nodes, selectedNodeIds, on
         </div>
     );
 });
+
+/** 本次耗时：活跃任务按 createdAt 秒级跳动；终态直接读最近生成日志的 duration_ms，格式对齐生成日志弹窗。 */
+function NodeDurationText({ nodeId, activeTasks, logs }: { nodeId: string; activeTasks: Map<string, BackendRuntimeTask>; logs: BackendGenerationLog[] }) {
+    const { t } = useTranslation();
+    const anchor = useMemo(() => nodeActiveCreatedAt(activeTasks, nodeId), [activeTasks, nodeId]);
+    const seconds = useElapsedSeconds(anchor, Boolean(anchor));
+    const terminalMs = useMemo(() => nodeLastLogDurationMs(logs, nodeId), [logs, nodeId]);
+    const text = anchor ? `${seconds}s` : terminalMs === undefined ? null : formatDurationMs(terminalMs);
+    if (!text) return null;
+    return (
+        <span data-canvas-row-duration={nodeId} className="shrink-0 whitespace-nowrap text-[11px] tabular-nums opacity-55" title={t("canvas.task.elapsed")}>
+            {t("canvas.task.elapsed")} {text}
+        </span>
+    );
+}
 
 function CanvasNodeCover({ node }: { node: CanvasNodeData }) {
     const [url, setUrl] = useState("");
@@ -495,7 +516,7 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ projectId, onInsert, the
     const addAsset = useAssetStore((state) => state.addAsset);
     const removeAsset = useAssetStore((state) => state.removeAsset);
     const [keyword, setKeyword] = useState("");
-    const [tagFilter, setTagFilter] = useState<string>("all");
+    const [assetSection, setAssetSection] = useState<"mine" | "online">("mine");
     const [dramaFilter, setDramaFilter] = useState(ALL_ASSET_DRAMAS);
     // 默认全折叠，避免打开侧栏时被一堆自动展开的内容刷屏；用户手动展开过的会写入 setCollapsed 记录下来
     const [collapsed, setCollapsed] = useState<Record<string, boolean>>(() => Object.fromEntries(ASSET_GROUPS.map((group) => [group.kind, true])));
@@ -520,12 +541,10 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ projectId, onInsert, the
 
     useEffect(() => {
         setDramaFilter(ALL_ASSET_DRAMAS);
-        setTagFilter("all");
     }, [projectId]);
     useEffect(() => {
         if (dramaQuery.isSuccess) {
             setDramaFilter(dramaQuery.data.episode?.dramaId || dramaQuery.data.drama?.id || ALL_ASSET_DRAMAS);
-            setTagFilter("all");
         }
     }, [dramaQuery.data?.drama?.id, dramaQuery.data?.episode?.dramaId, dramaQuery.isSuccess]);
 
@@ -535,12 +554,10 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ projectId, onInsert, the
         return asset.dramaId === dramaFilter;
     })), [assets, dramaFilter, dramaIds]);
 
-    const allTags = useMemo(() => Array.from(new Set(scopedAssets.flatMap((asset) => asset.kind === "character" || asset.kind === "scene" || asset.kind === "prop" ? [] : asset.tags || []))).slice(0, 20), [scopedAssets]);
-
     const filtered = useMemo(() => {
         const query = keyword.trim().toLowerCase();
-        return scopedAssets.filter((asset) => (tagFilter === "all" || (asset.kind !== "character" && asset.kind !== "scene" && asset.kind !== "prop" && (asset.tags || []).includes(tagFilter))) && (!query || [asset.title, ...(asset.kind === "character" || asset.kind === "scene" || asset.kind === "prop" ? [] : asset.tags || [])].join(" ").toLowerCase().includes(query)));
-    }, [keyword, scopedAssets, tagFilter]);
+        return query ? scopedAssets.filter((asset) => asset.title.toLowerCase().includes(query)) : scopedAssets;
+    }, [keyword, scopedAssets]);
 
     const groups = useMemo(() => ASSET_GROUPS.map((group) => ({ ...group, items: filtered.filter((asset) => asset.kind === group.kind) })).filter((group) => group.items.length > 0), [filtered]);
 
@@ -577,74 +594,75 @@ const CanvasAssetsTab = memo(function CanvasAssetsTab({ projectId, onInsert, the
 
     return (
         <div className="flex h-full flex-col">
-            <div className="flex items-center gap-2 px-3 pb-2 pt-1">
+            <div className="flex items-center gap-4 px-3 pb-2 pt-1">
+                {(["mine", "online"] as const).map((section) => (
+                    <button key={section} type="button" aria-pressed={assetSection === section} onClick={() => setAssetSection(section)}
+                        className="border-b-2 px-1 pb-1 text-xs font-semibold transition-opacity" style={{ color: theme.node.text, borderColor: assetSection === section ? theme.toolbar.activeText : "transparent", opacity: assetSection === section ? 1 : 0.55 }}>
+                        {t(section === "mine" ? "canvas.sidePanel.myAssets" : "canvas.sidePanel.onlineAssets")}
+                    </button>
+                ))}
+            </div>
+            <div className="px-3 pb-2">
                 <Input size="small" allowClear prefix={<Search className="size-3.5 text-muted-foreground" />} placeholder={t("canvas.sidePanel.searchAssets")} value={keyword} onChange={(e) => setKeyword(e.target.value)} />
-                <button
-                    type="button"
-                    disabled={uploading}
-                    onClick={() => fileInputRef.current?.click()}
-                    className="flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold transition hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-white/10"
-                    style={{ color: theme.node.text }}
-                >
-                    <Plus className="size-3.5" />
-                    {t("canvas.sidePanel.add")}
-                </button>
-                <input ref={fileInputRef} type="file" accept="image/*,.svg,video/*" multiple className="hidden" onChange={(e) => void handleFiles(e.target.files)} />
             </div>
-            <div className="flex items-center gap-2 px-3 pb-2">
-                <Clapperboard className="size-3.5 shrink-0 opacity-45" />
-                <Select
-                    size="small"
-                    className="min-w-0 flex-1"
-                    value={dramaFilter}
-                    options={dramaOptions}
-                    loading={dramaQuery.isLoading}
-                    onChange={(value) => { setDramaFilter(value); setTagFilter("all"); }}
-                />
-            </div>
-            {allTags.length ? (
-                <div className="flex flex-wrap gap-1.5 px-3 pb-2">
-                    <Tag.CheckableTag checked={tagFilter === "all"} className={cn("prompt-filter-tag", tagFilter === "all" && "is-active")} onChange={() => setTagFilter("all")}>
-                        {t("common.all")}
-                    </Tag.CheckableTag>
-                    {allTags.map((tag) => (
-                        <Tag.CheckableTag key={tag} checked={tagFilter === tag} className={cn("prompt-filter-tag", tagFilter === tag && "is-active")} onChange={() => setTagFilter((prev) => (prev === tag ? "all" : tag))}>
-                            {tag}
-                        </Tag.CheckableTag>
-                    ))}
-                </div>
-            ) : null}
             <div className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-                {groups.length ? (
-                    <div className="space-y-1">
-                        {groups.map((group) => {
-                            const isCollapsed = collapsed[group.kind];
-                            return (
-                                <div key={group.kind}>
-                                    <button
-                                        type="button"
-                                        onClick={() => setCollapsed((prev) => ({ ...prev, [group.kind]: !prev[group.kind] }))}
-                                        className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left text-xs font-semibold opacity-75 transition hover:opacity-100"
-                                    >
-                                        <ChevronRight className={cn("size-3.5 transition-transform", !isCollapsed && "rotate-90")} />
-                                        <group.icon className="size-3.5" />
-                                        <span>{t(`assets.kinds.${group.kind}`)}</span>
-                                        <span className="opacity-50">{group.items.length}</span>
-                                    </button>
-                                    {isCollapsed ? null : (
-                                        <div className="grid grid-cols-2 gap-2 px-1 pb-2 pt-1">
-                                            {group.items.map((asset) => (
-                                                <AssetCard key={asset.id} asset={asset} theme={theme} onInsert={() => onInsert({ ...buildInsertPayload(asset), sharedAssetSource: asset.metadata?.sharedAssetSource as SharedAssetSource | undefined })} onRemove={() => void removeAsset(asset.id).then(() => message.success(t("canvas.sidePanel.assetRemoved"))).catch(error => message.error(libraryErrorText(error)))} />
-                                            ))}
-                                        </div>
-                                    )}
-                                </div>
-                            );
-                        })}
+                <div style={{ display: assetSection === "online" ? undefined : "none" }}>
+                    {ONLINE_CATALOG_KINDS.map(kind => <OnlineCostumes key={kind} kind={kind} keyword={keyword} onInsert={onInsert} theme={theme} />)}
+                </div>
+                <div style={{ display: assetSection === "mine" ? undefined : "none" }}>
+                    <div className="flex items-center justify-end px-1.5 pb-2">
+                        <button
+                            type="button"
+                            disabled={uploading}
+                            onClick={() => fileInputRef.current?.click()}
+                            className="flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-semibold transition hover:bg-black/5 disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-white/10"
+                            style={{ color: theme.node.text }}
+                        >
+                            <Plus className="size-3.5" />
+                            {t("canvas.sidePanel.add")}
+                        </button>
+                        <input ref={fileInputRef} type="file" accept="image/*,.svg,video/*" multiple className="hidden" onChange={(e) => void handleFiles(e.target.files)} />
                     </div>
-                ) : (
-                    <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("canvas.sidePanel.noAssets")} className="pt-16" />
-                )}
+                    <div className="flex items-center gap-2 px-3 pb-2">
+                        <Clapperboard className="size-3.5 shrink-0 opacity-45" />
+                        <Select
+                            size="small"
+                            className="min-w-0 flex-1"
+                            value={dramaFilter}
+                            options={dramaOptions}
+                            loading={dramaQuery.isLoading}
+                            onChange={(value) => setDramaFilter(value)}
+                        />
+                    </div>
+                    {groups.length ? (
+                        <div className="space-y-1">
+                            {groups.map((group) => {
+                                const isCollapsed = collapsed[group.kind];
+                                return (
+                                    <div key={group.kind}>
+                                        <button
+                                            type="button"
+                                            onClick={() => setCollapsed((prev) => ({ ...prev, [group.kind]: !prev[group.kind] }))}
+                                            className="flex w-full items-center gap-1.5 rounded-md px-1.5 py-1.5 text-left text-xs font-semibold opacity-75 transition hover:opacity-100"
+                                        >
+                                            <ChevronRight className={cn("size-3.5 transition-transform", !isCollapsed && "rotate-90")} />
+                                            <group.icon className="size-3.5" />
+                                            <span>{t(`assets.kinds.${group.kind}`)}</span>
+                                            <span className="opacity-50">{group.items.length}</span>
+                                        </button>
+                                        {isCollapsed ? null : (
+                                            <div className="grid grid-cols-2 gap-2 px-1 pb-2 pt-1">
+                                                {group.items.map((asset) => (
+                                                    <AssetCard key={asset.id} asset={asset} theme={theme} onInsert={() => onInsert({ ...buildInsertPayload(asset), sharedAssetSource: asset.metadata?.sharedAssetSource as SharedAssetSource | undefined })} onRemove={() => void removeAsset(asset.id).then(() => message.success(t("canvas.sidePanel.assetRemoved"))).catch(error => message.error(libraryErrorText(error)))} />
+                                                ))}
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    ) : <div className="px-2 py-3 text-xs opacity-50">{t("canvas.sidePanel.noAssets")}</div>}
+                </div>
             </div>
         </div>
     );

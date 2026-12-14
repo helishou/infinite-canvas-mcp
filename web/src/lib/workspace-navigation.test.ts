@@ -16,34 +16,39 @@ for (const [pathname, area] of [
     ["/drama", "projects"],
     ["/drama/episodes/episode-a/production", "projects"],
     ["/drama/scenes/scene-a/production", "projects"],
-    ["/image", "generate"],
-    ["/video", "generate"],
+    ["/image", "workbench"],
+    ["/video", "workbench"],
     ["/assets", "resources"],
     ["/prompts", "resources"],
     ["/workflows", "workflows"],
+    ["/skills", "skills"],
+    ["/rules", "rules"],
+    ["/drama-studio", "dramaStudio"],
 ] as const) {
     test(`${pathname} stays in the ${area} workspace`, () => {
         assert.equal(resolveWorkspaceNavigation(pathname).area, area);
     });
 }
 
-test("primary navigation includes six areas regardless of optional provider settings", () => {
+test("primary navigation has no workbench tab — the logo is the home entry", () => {
+    // 首页导航项已移除：左上角 logo 即回主页入口，顶栏不再重复放一个「工作台」tab。
+    // workbench 仍是合法 area（见路由解析 / 上方 URL 用例），只是不作为可见导航项渲染。
     assert.deepEqual(
         navigationTools.map((item) => item.slug),
-        ["workbench", "projects", "freeCanvas", "generate", "resources", "workflows"],
+        ["projects", "dramaStudio", "freeCanvas", "resources", "workflows", "skills", "rules"],
     );
     assert.deepEqual(
         navigationTools.map((item) => item.href),
-        ["/", "/projects", "/projects?type=canvas", "/image", "/assets", "/workflows"],
+        ["/projects", "/drama-studio", "/projects?type=canvas", "/assets", "/workflows", "/skills", "/rules"],
     );
+    // slug 类型里仍保留 workbench（路由 area 用），但不可作为可见 tab：转成字符串再断言，避免无意义的字面量比较。
+    assert.ok(!navigationTools.some((item) => (item.slug as string) === "workbench"), "no visible workbench tab");
 });
 
-test("image and video remain separately reachable full pages", () => {
-    assert.deepEqual(
-        workspaceSecondaryNavigation.generate.map((item) => item.href),
-        ["/image", "/video"],
-    );
-    assert.equal(resolveWorkspaceNavigation("/video").activeSecondary, "video");
+test("retired quick generate URLs classify as the home workbench and keep no secondary tab", () => {
+    assert.equal("generate" in workspaceSecondaryNavigation, false);
+    assert.deepEqual(resolveWorkspaceNavigation("/image"), { area: "workbench", compact: false });
+    assert.deepEqual(resolveWorkspaceNavigation("/video", "?prompt=kept"), { area: "workbench", compact: false });
 });
 
 test("assets and prompts remain separately reachable full pages", () => {

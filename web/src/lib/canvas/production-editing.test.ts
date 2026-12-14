@@ -30,6 +30,32 @@ const formalV2Director = (): DirectorProduction => ({
     }, assets: {}, shotInputs: { v2a: { keyframePolicy: "none", assetIds: [] }, v2b: { keyframePolicy: "none", assetIds: [] } },
 } as unknown as DirectorProduction);
 
+test("storyboard replacement and clearing edit the workbench opening keyframe regardless of its ID", () => {
+    const director = formalV2Director();
+    const source = director.source as Record<string, any>;
+    const authored = { id: "KF-v2a-WORKBENCH", assetId: "old", anchor: "opening", requiredForSubmission: true,
+        subjectIds: [], retain: ["构图"], exclude: [], sourceNode: { projectId: "canvas", nodeId: "OLD" } };
+    source.shots[0].keyframes = [authored, { id: "composition", anchor: "composition", requiredForSubmission: false }];
+    const request = { nodeId: "H3", segmentId: "canvas-clip", segment: {
+        id: "canvas-clip", productionClipProjection: { targetId: "SOURCE_V2" },
+        storyboardShots: [{ id: "v2a", duration: 1, referenceBindingId: "slot" }, { id: "v2b", duration: 1 }],
+        referenceBindings: [{ id: "slot", role: "storyboard", mediaType: "image", sourceNodeId: "NEW", storageKey: "image:new" }],
+    } };
+    const replace = buildDirectorClipStoryboardOperation(director, "SOURCE_V2", request, undefined, "canvas");
+    if (replace.type !== "replace_director_clip_storyboard") throw new Error("wrong operation");
+    const frames = (replace.shots[0] as any).keyframes;
+    assert.equal(frames.length, 2);
+    assert.equal(frames[0].id, authored.id);
+    assert.equal(frames[0].sourceNode.nodeId, "NEW");
+    assert.deepEqual(frames[0].retain, ["构图"]);
+    const clear = buildDirectorClipStoryboardOperation(director, "SOURCE_V2", { ...request, segment: {
+        ...request.segment, storyboardShots: [{ id: "v2a", duration: 1 }, { id: "v2b", duration: 1 }],
+    } }, request.segment, "canvas");
+    if (clear.type !== "replace_director_clip_storyboard") throw new Error("wrong operation");
+    assert.deepEqual((clear.shots[0] as any).keyframes.map((frame: any) => frame.id), ["composition"]);
+    assert.equal((source.shots[0].keyframes[0]).sourceNode.nodeId, "OLD");
+});
+
 test("compilation apply retries only a pre-forward BACKEND_RELOADING response with the same preparedId", async t => {
     const originalFetch = globalThis.fetch;
     t.after(() => { globalThis.fetch = originalFetch; });
@@ -131,12 +157,19 @@ test("production storyboard writeback routes only a verified formal Clip and wai
 });
 
 test("H3 continuation settings reverse-sync through the production boundary editor", async () => {
-    const order: string[] = [], request = { boundaries: [{ targetId: "SOURCE_C4", tailFrameContinuation: true, motionContextEnabled: false }], requireNext: true };
+    const order: string[] = [], request = { boundaries: [{ targetId: "SOURCE_C4", tailFrameContinuation: true, motionContextEnabled: false, videoContinuation: false }], requireNext: true };
     const remove = registerProductionBoundaryEditor("canvas", async input => { order.push("edit"); assert.deepEqual(input, request); return { sourceSaved: true }; });
     try {
         const service = createProductionEditing("canvas", () => node(), async () => { order.push("flush"); });
         assert.deepEqual(await service.setContinuationBoundary({ nodeId: "H3", segmentId: "canvas-clip", tailFrameContinuation: true, motionContextEnabled: false }), { sourceSaved: true });
         assert.deepEqual(order, ["flush", "edit"]);
+        // videoContinuation 必须穿透到编辑器（2026-11-08 修复：此前漏传导致开关永远弹回关闭）。
+        const captured: Array<Record<string, unknown>> = [];
+        const removeCapture = registerProductionBoundaryEditor("canvas", async input => { captured.push(...input.boundaries as Array<Record<string, unknown>>); return { sourceSaved: true }; });
+        try {
+            await service.setContinuationBoundary({ nodeId: "H3", segmentId: "canvas-clip", tailFrameContinuation: false, motionContextEnabled: false, videoContinuation: true });
+            assert.equal(captured[0].videoContinuation, true);
+        } finally { removeCapture(); }
         await assert.rejects(service.setContinuationBoundary({ nodeId: "H3", segmentId: "missing", tailFrameContinuation: true, motionContextEnabled: false }), /CONTINUATION_BOUNDARY_PROJECTION_MISMATCH/);
     } finally { remove(); }
 });
@@ -145,8 +178,8 @@ test("global H3 continuation settings resolve every formal Clip and submit one b
     const order: string[] = [], current = node();
     current.metadata!.segments!.push({ id: "canvas-clip-next", productionClipProjection: { targetId: "SOURCE_C5" } });
     const request = { boundaries: [
-        { targetId: "SOURCE_C4", tailFrameContinuation: true, motionContextEnabled: false },
-        { targetId: "SOURCE_C5", tailFrameContinuation: false, motionContextEnabled: false },
+        { targetId: "SOURCE_C4", tailFrameContinuation: true, motionContextEnabled: false, videoContinuation: false },
+        { targetId: "SOURCE_C5", tailFrameContinuation: false, motionContextEnabled: false, videoContinuation: false },
     ] };
     const remove = registerProductionBoundaryEditor("canvas", async input => { order.push("edit"); assert.deepEqual(input, request); return { sourceSaved: true }; });
     try {
@@ -170,12 +203,12 @@ test("H3 storyboard reordering, timing, new slots, and adopted images compile in
             referenceBindings: [{ id: "frame-binding", mediaType: "image", role: "storyboard", storageKey: "frame.png", sourceNodeId: "FRAME_NODE" }],
         },
     });
-    assert.equal(operation.type, "replace_director_clip_storyboard");
-    if (operation.type !== "replace_director_clip_storyboard") return;
+    if (operation.type !== "replace_director_clip_storyboard") throw new Error("wrong operation");
+    assert.ok(operation.segment, "segment 真值必须存在");
     assert.deepEqual(operation.segment.shot_ids, ["s2", "s3"]);
     assert.deepEqual(operation.shots.map(shot => [shot.id, shot.start_frame, shot.end_frame, shot.story_order]), [["s2", 0, 12, 0], ["s3", 12, 24, 1]]);
-    assert.equal((operation.shotInputs.s2 as any).keyframeAssetId, "FRAME");
-    assert.deepEqual(operation.shotInputs.s3, { keyframePolicy: "none", assetIds: [] });
+    assert.equal((operation.shotInputs?.s2 as any)?.keyframeAssetId, "FRAME");
+    assert.deepEqual(operation.shotInputs?.s3, { keyframePolicy: "none", assetIds: [] });
 });
 
 test("H3 storyboard writeback preserves Prompt v2 duration_frames without inventing legacy frame windows", () => {
@@ -187,7 +220,8 @@ test("H3 storyboard writeback preserves Prompt v2 duration_frames without invent
     });
     if (operation.type !== "replace_director_clip_storyboard") throw new Error("wrong operation");
     assert.deepEqual(operation.shots.map(shot => [shot.id, shot.duration_frames, shot.story_order, shot.start_frame, shot.end_frame]), [["v2b", 12, 0, undefined, undefined], ["v2c", 36, 1, undefined, undefined]]);
-    assert.deepEqual(operation.segment.shot_ids, ["v2b", "v2c"]);
+    assert.ok(operation.segment, "segment 真值必须存在");
+    assert.deepEqual(operation.segment!.shot_ids, ["v2b", "v2c"]);
 });
 
 test("H3 storyboard writeback rescales Subject appearance ranges when a rebuilt Shot changes duration", () => {
@@ -249,8 +283,8 @@ test("a production Clip keeps its final Shot and accepts any image bound to its 
     } });
     assert.equal(operation.type, "replace_director_clip_storyboard");
     if (operation.type !== "replace_director_clip_storyboard") return;
-    assert.equal((operation.shotInputs.s1 as any)?.keyframePolicy, "reuse");
-    assert.equal((operation.shotInputs.s1 as any)?.keyframeAssetId, "storyboard:unadopted");
+    assert.equal((operation.shotInputs?.s1 as any)?.keyframePolicy, "reuse");
+    assert.equal((operation.shotInputs?.s1 as any)?.keyframeAssetId, "storyboard:unadopted");
     assert.deepEqual(operation.keyframeBindings, [{ shotId: "s1", assetId: "storyboard:unadopted", bindingId: "unadopted", nodeId: "IMAGE_NODE", containerNodeId: "H3", storageKey: "image:unknown" }]);
 });
 

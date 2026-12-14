@@ -31,6 +31,7 @@ test("H3 宿主清单版本一致且完整暴露参考素材 MCP 工具", () => 
         "h3_move_clip",
         "h3_delete_clip",
         "h3_bind_existing_character_groups",
+        "h3_set_character_look",
         "h3_write_storyboard_prompt",
         "h3_run_all_clips",
         "canvas_list_reference_assets",

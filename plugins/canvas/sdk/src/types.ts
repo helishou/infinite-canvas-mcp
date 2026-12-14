@@ -201,7 +201,7 @@ export type CanvasVideoModelField = {
     id: string; name: string; type: "text" | "number" | "slider" | "boolean" | "dropdown" | "image" | "audio" | "video";
     required?: boolean; default?: unknown; min?: number; max?: number; step?: number; options?: string[]; randomEnabled?: boolean; isPrompt?: boolean;
 };
-export type CanvasVideoModelSchema = { model: string; kind: "workflow" | "direct" | "unsupported"; workflow?: string; supported: boolean; fields: CanvasVideoModelField[]; defaultValues?: Record<string, unknown>; error?: string };
+export type CanvasVideoModelSchema = { model: string; kind: "workflow" | "direct" | "unsupported"; workflow?: string; supported: boolean; fields: CanvasVideoModelField[]; defaultValues?: Record<string, unknown>; presetFieldIds?: { width?: string; height?: string; seconds?: string }; error?: string };
 
 // 宿主注入的 AI 生成能力,挂在 ctx.ai 下。任何插件均可调用。
 export type CanvasPluginAi = {
@@ -342,10 +342,35 @@ export type CanvasTextEditorProps = {
     lineMap?: boolean;
 };
 
-export type CanvasProductionStoryboardEditor = { nodeId: string; segmentId: string; segment: Record<string, unknown> };
-export type CanvasProductionContinuationBoundary = { nodeId: string; segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean };
-export type CanvasProductionContinuationBoundaries = { nodeId: string; boundaries: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean }> };
+export type CanvasProductionStoryboardEditor = {
+  nodeId: string;
+  segmentId: string;
+  segment: Record<string, unknown>;
+  /** Preserve the authoritative Shot timing when this edit only changes frame bindings. */
+  preserveShotDurations?: boolean;
+  /** Skip the full canvas readback when the caller only needs the save receipt. */
+  readBackSegment?: boolean;
+};
+export type CanvasProductionContinuationBoundary = { nodeId: string; segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean };
+export type CanvasProductionContinuationBoundaries = { nodeId: string; boundaries: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }> };
+export type CanvasStoryboardTracks = {
+    revision: number;
+    tracks: Record<string, { storyboardShots: Array<Record<string, unknown>>; referenceBindings: Array<Record<string, unknown>>; duration: number }>;
+};
 export type CanvasProductionEditing = {
+    /** Current authored Clip ordinals keyed by stable source Segment ID. */
+    clipNumbers?: Readonly<Record<string, number>>;
+    /** Per-target compilation readiness keyed by production target ID (segment). */
+    clipReadiness?: Readonly<Record<string, "ready" | "blocked" | "needs_review" | "complete">>;
+    /**
+     * 分镜格派生轨：owner 是制作稿 `shot.keyframes`，服务端读取时现算。
+     * H3 面板用它覆盖画布 segment 上的副本，避免「制作台改了、节点没跟」。
+     */
+    getStoryboardTrack?: (input: { nodeId?: string }) => Promise<CanvasStoryboardTracks>;
+    /** 段级参考清单回写制作稿：正式 Clip 的手工参考编辑经此入口收敛到 source.segments[].referenceOverrides。excluded 是本次全量清单中已删除的派生绑定，投影时据此排除，防 prepare 复活。 */
+    setSegmentReferencePolicy?: (input: { nodeId: string; segmentId: string; targetId: string; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => Promise<{ sourceSaved: boolean }>;
+    /** 段级换造型：把本段该角色显式切到指定造型图，真值写制作稿 shot.subject_usages 并重新 prepare 投影。 */
+    setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => Promise<{ sourceSaved: boolean }>;
     reverseSyncPrompt: (input: { nodeId: string; segmentId: string; prompt: string; artifactId: string; sourceHash: string; basePromptHash: string }) => Promise<{ sourceSaved: boolean }>;
     compilePrompt: (input: { nodeId: string; segmentId: string }) => Promise<{ prompt: string }>;
     replaceStoryboardTrack: (input: CanvasProductionStoryboardEditor) => Promise<{ sourceSaved: boolean; segment?: Record<string, unknown> }>;

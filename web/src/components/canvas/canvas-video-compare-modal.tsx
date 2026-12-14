@@ -175,7 +175,7 @@ export function CanvasVideoCompareModal({ comparison, onClose }: { comparison: C
         footer={null}
         onCancel={onClose}
         destroyOnHidden
-        styles={{ body: { height: expanded ? "calc(100vh - 64px)" : undefined, maxHeight: expanded ? "none" : "82vh", overflowY: "auto" }, content: expanded ? { height: "100vh", display: "flex", flexDirection: "column", borderRadius: 0 } : undefined }}
+        styles={{ body: { height: expanded ? "calc(100vh - 64px)" : undefined, maxHeight: expanded ? "none" : "82vh", overflowY: "auto" } }}
     >
         <div className="flex flex-col gap-4" data-canvas-shortcuts-ignore>
             <label className="flex flex-col gap-2 text-sm">

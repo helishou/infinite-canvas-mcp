@@ -1,3 +1,4 @@
+import { h3ClipNumber } from "../services/h3-data";
 import { useRef, useState } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { Button, Input, message, Modal, Radio, Select, Switch } from "antd";
@@ -13,7 +14,6 @@ import { ClipSettings } from "./ClipSettings";
 import { H3Icon } from "./H3Icon";
 import { requestH3Run, resolveH3PaneSizes } from "./H3WorkbenchPrimitives";
 import { h3Label, useH3Locale } from "../h3-locale";
-import { refsForSegment } from "../services/h3-data";
 import { formalContinuationBoundaryUpdates } from "../services/h3-global-settings";
 import { H3_STYLE_TEMPLATES, type H3StyleTemplate } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import { resolveAvailableH3StyleTemplates } from "../services/h3-style-templates";
@@ -53,7 +53,7 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
     const patchSettings = globalScope ? patchAllSettings : patchSelected;
     const continuationSaveInFlight = useRef(false);
     const patchClipSettings = (patch: Partial<H3Segment>) => {
-        const editsContinuation = Object.hasOwn(patch, "tailFrameContinuation") || Object.hasOwn(patch, "motionContextEnabled");
+        const editsContinuation = Object.hasOwn(patch, "tailFrameContinuation") || Object.hasOwn(patch, "motionContextEnabled") || Object.hasOwn(patch, "videoContinuation");
         if (globalScope && editsContinuation) {
             if (continuationSaveInFlight.current) return;
             const clips = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
@@ -82,7 +82,13 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
             if (!setBoundary) { message.error("正式制作 Clip 的续段衔接需要制作台连接，未修改参数。"); return; }
             const tailFrameContinuation = Object.hasOwn(patch, "tailFrameContinuation") ? patch.tailFrameContinuation === true : selected?.tailFrameContinuation === true;
             const motionContextEnabled = Object.hasOwn(patch, "motionContextEnabled") ? patch.motionContextEnabled === true : selected?.motionContextEnabled === true;
-            void setBoundary({ nodeId: ctx.node.id, segmentId: String(selected?.id || ""), tailFrameContinuation, motionContextEnabled })
+            // videoContinuation 必须显式传给制作台：漏传会被后端按缺省写成 false，
+            // 表现为开关点击后永远弹回关闭（2026-11-08 修复）。
+            const videoContinuation = Object.hasOwn(patch, "videoContinuation") ? patch.videoContinuation === true : selected?.videoContinuation === true;
+            // 画布侧先落（放开后正式 Clip 也接受续接编辑），再写回制作稿边界：
+            // 两侧保存同一组三选一开关，任一侧修改后另一侧刷新即读到同值。
+            patchSettings(patch);
+            void setBoundary({ nodeId: ctx.node.id, segmentId: String(selected?.id || ""), tailFrameContinuation, motionContextEnabled, videoContinuation })
                 .then(result => { if (!result.sourceSaved) message.error("制作台未保存续段衔接设置。"); })
                 .catch(error => message.error(error instanceof Error ? error.message : String(error)));
             return;
@@ -220,7 +226,7 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
         }
     };
     return <div className="minimax-clip-parameters">
-        <div key="settings-header" className="minimax-section-label"><H3Icon name="sliders" /> <span>{h3Label(locale, "settings")}</span><span title={h3Label(locale, "selectedVideoModelHint")} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 16, fontWeight: 600, whiteSpace: "nowrap" }}><Switch size="small" checked={selectedVideoModelEnabled} disabled={!videoModels.length && !selectedVideoModelEnabled} onChange={(checked) => patchVideoModelSettings({ selectedVideoModelEnabled: checked })} /><span>{h3Label(locale, "selectedVideoModel")}</span></span>{selectedVideoModelEnabled ? <Select size="small" value={selectedVideoModel || undefined} options={videoModels} allowClear placeholder={h3Label(locale, videoModels.length ? "chooseVideoModel" : "noVideoModels")} onChange={(value) => patchVideoModelSettings({ selectedVideoModel: String(value || "") })} style={{ width: 220, flexShrink: 0 }} /> : null}<span className="nfh3-settings-transfer"><button type="button" title="导入参数设置" onClick={() => fileRef.current?.click()}><H3Icon name="restore" /></button><button type="button" title="导出参数设置" onClick={downloadSettings}><H3Icon name="download" /></button><button type="button" title="设为默认参数（新建 H3 节点将自动携带当前参数）" onClick={saveAsDefault}><H3Icon name="database" /></button><input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void readSettings(file); event.currentTarget.value = ""; }} /></span><small className="nfh3-transfer-message">{transferMessage}</small><small className="nfh3-panel-status">{status === "awaiting_confirmation" ? "待确认" : busy ? "运行中" : "就绪"}</small></div>
+        <div key="settings-header" className="minimax-section-label"><H3Icon name="sliders" /> <span>{h3Label(locale, "settings")}</span><span title={h3Label(locale, "selectedVideoModelHint")} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 16, fontWeight: 600, whiteSpace: "nowrap" }}><Switch size="small" checked disabled title="H3 只通过自选视频模型执行（默认 H3 展开流）" /><span>{h3Label(locale, "selectedVideoModel")}</span></span>{selectedVideoModelEnabled ? <Select size="small" value={selectedVideoModel || undefined} options={videoModels} allowClear placeholder={h3Label(locale, videoModels.length ? "chooseVideoModel" : "noVideoModels")} onChange={(value) => patchVideoModelSettings({ selectedVideoModel: String(value || "") })} style={{ width: 220, flexShrink: 0 }} /> : null}<span className="nfh3-settings-transfer"><button type="button" title="导入参数设置" onClick={() => fileRef.current?.click()}><H3Icon name="restore" /></button><button type="button" title="导出参数设置" onClick={downloadSettings}><H3Icon name="download" /></button><button type="button" title="设为默认参数（新建 H3 节点将自动携带当前参数）" onClick={saveAsDefault}><H3Icon name="database" /></button><input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void readSettings(file); event.currentTarget.value = ""; }} /></span><small className="nfh3-transfer-message">{transferMessage}</small><small className="nfh3-panel-status">{status === "awaiting_confirmation" ? "待确认" : busy ? "运行中" : "就绪"}</small></div>
         <div className="nfh3-execution-mode" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
             <strong>{h3Label(locale, "executionMode")}</strong>
             {selectedVideoModelEnabled ? <Radio.Group size="small" optionType="button" value={executionMode}
@@ -238,8 +244,8 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
             <p role="status">{h3Label(locale, globalScope ? "globalScopeNotice" : "clipScopeNotice")}</p>
         </div>
         <p className="nfh3-hint">{h3Label(locale, "parameterPolicy")}：{h3Label(locale, resolved?.policy === "defaults" ? "inheritDefaults" : "explicitOverrides")} · {h3Label(locale, "effectiveParameters")}</p>
-        {motionGroup ? <p className="nfh3-hint" role="status">{locale === "en-US" ? `Motion group: Clip ${motionGroup.head + 1}–${motionGroup.tail + 1}. Generate current Clip from the group head to run the entire group in order.` : `接续组：Clip ${motionGroup.head + 1}–${motionGroup.tail + 1}。从组首点击「生成当前 Clip」会依次运行全组。`}</p> : null}
-        <ClipSettings key="clip-settings" ctx={ctx} metadata={metadata} segment={selected} audioRefs={effectiveSegment ? refsForSegment(effectiveSegment).filter((ref) => ref.type === "audio") : []} patch={patchClipSettings} onManageStyleTemplates={() => setStylesOpen(true)} />
+        {motionGroup ? <p className="nfh3-hint" role="status">{locale === "en-US" ? `Motion group: Clip ${h3ClipNumber(ctx, clips[motionGroup.head], motionGroup.head)}–${h3ClipNumber(ctx, clips[motionGroup.tail], motionGroup.tail)}. Generate current Clip from the group head to run the entire group in order.` : `接续组：Clip ${h3ClipNumber(ctx, clips[motionGroup.head], motionGroup.head)}–${h3ClipNumber(ctx, clips[motionGroup.tail], motionGroup.tail)}。从组首点击「生成当前 Clip」会依次运行全组。`}</p> : null}
+        <ClipSettings key="clip-settings" ctx={ctx} metadata={metadata} segment={selected} patch={patchClipSettings} onManageStyleTemplates={() => setStylesOpen(true)} />
         <Modal title="管理视觉风格模板" open={stylesOpen} onCancel={() => { setStylesOpen(false); setStyleDraft(null); }} footer={null} width={720}>
             <div style={{ display: "grid", gap: 10, maxHeight: "55vh", overflow: "auto", marginBottom: 16 }}>
                 {styleTemplates.map(template => <div key={template.id} style={{ display: "flex", alignItems: "center", gap: 10 }}><strong style={{ flex: 1 }}>{template.label}</strong><Button size="small" onClick={() => editStyle(template)}>编辑</Button><Button size="small" danger onClick={() => void removeStyle(template.id)}>删除</Button></div>)}

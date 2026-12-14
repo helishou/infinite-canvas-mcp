@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { WorkflowExecutor } from "./executor.js";
+import { WorkflowExecutor } from "@basketikun/media-engine/workflows/executor";
 
 type LogRow = { id?: string; platform: string; status: string; workflow?: string; runtimeTaskId?: string; params?: Record<string, unknown> };
 
@@ -11,11 +11,14 @@ async function withStubbedComfy<T>(fn: () => Promise<T>): Promise<T> {
     const originalWs = (globalThis as any).WebSocket;
     (globalThis as any).WebSocket = undefined;
     globalThis.fetch = (async (url: string) => {
+        // 第二个用例与前一个工作流不同，切流时 ComfyWorkflowSwitch 会先请求 /free。
+        if (String(url).endsWith("/free")) return new Response(null, { status: 200 });
         if (String(url).endsWith("/prompt")) {
             return new Response(JSON.stringify({ prompt_id: "prompt-1" }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (String(url).includes("/history")) {
-            return new Response(JSON.stringify({ "prompt-1": { outputs: { "1": { images: [{ filename: "out.png", subfolder: "", type: "output" }] } } } }), { status: 200, headers: { "content-type": "application/json" } });
+            // 执行器只在 history 带 success/completed 时才认定结束，光有 outputs 会一直轮询到 30 分钟超时。
+            return new Response(JSON.stringify({ "prompt-1": { outputs: { "1": { images: [{ filename: "out.png", subfolder: "", type: "output" }] } }, status: { status_str: "success", completed: true } } }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (String(url).includes("/view")) {
             return new Response(new Uint8Array([137, 80, 78, 71]), { status: 200, headers: { "content-type": "image/png" } });
@@ -34,7 +37,12 @@ function harness(logs: LogRow[], parentLog?: LogRow, historicalFields: Array<{ w
     const tasks = new Map<string, Record<string, unknown>>();
     const db = {
         createGenerationLog: (row: LogRow) => { logs.push(row); return { id: `log-${logs.length}` }; },
-        listGenerationLogs: (filter?: { runtimeTaskId?: string; platform?: string }) => parentLog && parentLog.runtimeTaskId === filter?.runtimeTaskId && parentLog.platform === filter?.platform ? [parentLog] : [],
+        listGenerationLogs: (filter?: { runtimeTaskId?: string; platform?: string }) => {
+            if (!parentLog) return [];
+            if (filter?.runtimeTaskId !== undefined && parentLog.runtimeTaskId !== filter.runtimeTaskId) return [];
+            if (filter?.platform !== undefined && parentLog.platform !== filter.platform) return [];
+            return [parentLog];
+        },
         getWorkflowFieldDefinitionsByIds: (ids: string[]) => historicalFields.filter(({ field }) => ids.includes(String(field.id))),
         updateGenerationLog: (id: string, patch: Partial<LogRow>) => {
             if (!parentLog || parentLog.id !== id) throw new Error(`unexpected log update: ${id}`);
@@ -53,7 +61,11 @@ function harness(logs: LogRow[], parentLog?: LogRow, historicalFields: Array<{ w
         url: (item: { storageKey: string }) => `/media/${encodeURIComponent(item.storageKey)}`,
     };
     const executor = new WorkflowExecutor(
-        { getUrl: () => "http://127.0.0.1:8188", uploadImage: async () => "x.png", cancelPromptExecution: async () => undefined } as never,
+        {
+            getUrl: () => "http://127.0.0.1:8188", uploadImage: async () => "x.png", cancelPromptExecution: async () => undefined,
+            localH3DirectConfig: () => ({ rootDir: "", inputDir: "", cacheDir: "", mediaDir: "", ready: false }),
+            isLocalUrl: () => false, releaseBeforeRepeat: () => false,
+        } as never,
         {
             create: (id: string, _kind: string, input: Record<string, unknown>, params: Record<string, unknown>) => {
                 const task = { id, kind: "workflow", status: "queued", progress: 0, input, params, result: null, error: null, createdAt: "", updatedAt: "", executor: "comfy-workflow", outputs: [] };
@@ -131,4 +143,21 @@ test("画布父任务已写日志时，内层不再重复写（修掉每次生�
         await executor.run(WORKFLOW, CONFIG, {}, "client", undefined, "wf", "task-b", "project-1", "node-1", "canvas-task-b");
         assert.equal(logs.length, 0, "同一次生图不应产生第二条 workflow 日志");
     });
+});
+
+test("视频续写事实按 runtimeTaskId 命中 H3 自选模型日志（平台非 canvas-image），保留原有参数", () => {
+    const parentLog: LogRow = {
+        id: "h3-log",
+        platform: "selected-video-model",
+        status: "running",
+        workflow: "local-comfyui::武戏",
+        runtimeTaskId: "h3-parent",
+        params: { submission: { compiledPrompt: "x" }, generationSettings: { resume_prev: true, prev_video: "/media/video%3Aabc" } },
+    };
+    const executor = harness([], parentLog);
+    const summary = { prevVideoFile: "prev.mp4", addedNodes: 9, loopId: "14", startSegmentNode: "11", endSegmentNode: "10", continuationRewires: 10, overlapRewires: 2 };
+    (executor as unknown as { recordContinuationLogParam: (id: string, key: "videoContinuation" | "latentContinuation", s: typeof summary) => void }).recordContinuationLogParam("h3-parent", "videoContinuation", summary);
+    assert.deepEqual(parentLog.params?.videoContinuation, summary, "续写事实必须写进用户实际查看的 selected-video-model 日志");
+    assert.deepEqual(parentLog.params?.generationSettings, { resume_prev: true, prev_video: "/media/video%3Aabc" }, "不得覆盖已有 generationSettings");
+    assert.deepEqual(parentLog.params?.submission, { compiledPrompt: "x" }, "不得覆盖已有 submission");
 });

@@ -20,8 +20,9 @@ test("H3 consumers share fresh, target-scoped continuity readiness", () => {
         { code: "CONTINUITY_BLOCKED", message: "ISSUE_TWO: unscoped issue" },
     ]);
     assert.equal(continuityTargetBlockers(result, ["SEG03"])[0].code, "CONTINUITY_SCOPE_INCOMPLETE");
-    assert.equal(continuityTargetBlockers({ ...result, status: "stale" }, ["SEG01"])[0].code, "CONTINUITY_REPORT_REQUIRED");
-    assert.equal(continuityTargetBlockers({ ...result, sourceHash: "b".repeat(64) }, ["SEG01"])[0].code, "CONTINUITY_REPORT_REQUIRED");
+    // 口径1：无有效报告（status stale / sourceHash 不匹配）不再产出回执信号，直接返回空。
+    assert.deepEqual(continuityTargetBlockers({ ...result, status: "stale" }, ["SEG01"]), []);
+    assert.deepEqual(continuityTargetBlockers({ ...result, sourceHash: "b".repeat(64) }, ["SEG01"]), []);
 });
 
 test("continuity reports are source/runtime scoped and old reports remain diagnostic history", t => {

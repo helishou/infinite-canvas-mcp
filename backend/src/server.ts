@@ -5,11 +5,18 @@ import express, {
   type Express,
 } from "express";
 import crypto from "node:crypto";
+import { gzip } from "node:zlib";
+import { summarizeCanvasState, validateCanvasStateInput, type StateInput } from "@basketikun/canvas-agent/state-summary";
+import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import fs from "node:fs";
 import path from "node:path";
+import sharp from "sharp";
 import { assetConsumers, sourceOf, type AssetWriteCommand } from "./canvas/drama-asset-library.js";
 import { ensureProductionCanvas, productionCanvasContext } from "./drama/production-canvas.js";
+import { sharedAssetVersionsForAsset } from "./drama/shared-assets.js";
 import { episodeCanvasRead } from "./drama/episode-read.js";
+import { withDerivedStoryboardTracks } from "./drama/storyboard-track.js";
+import { publicRecoverySummary } from "./drama/media-recovery.js";
 
 import {
   type ResolvedConfig,
@@ -30,8 +37,8 @@ import type {
   RuntimeTask,
   RuntimeTaskStatus,
 } from "./db.js";
-import type { ComfyUiBackend } from "./comfyui/bridge.js";
 import { createLogger } from "./logger.js";
+import { wouldWipeAiChannels } from "./ai-config-guard.js";
 import { createStores } from "./stores/index.js";
 import type {
   GenerationLogInput,
@@ -40,6 +47,7 @@ import type {
 } from "./stores/types.js";
 import { BackendEventBus, type CanvasEventSource } from "./events.js";
 import type { CanvasOperation } from "./canvas/project-ops.js";
+import type { CanvasRealtimeHub } from "./canvas/realtime-hub.js";
 import { diagnoseCanvasProject } from "./canvas/project-diagnostics.js";
 import { diagnoseH3Clips } from "./canvas/h3-diagnose.js";
 import { syncCharacterAssetsForProject } from "./canvas/character-asset-on-open.js";
@@ -47,6 +55,7 @@ import {
   detectLineInset,
   type DetectLineInsetParams,
 } from "./canvas/image-split-detect.js";
+import { runImageOps } from "./canvas/image-ops-run.js";
 import {
   CANVAS_TASKS_PATH,
   CANVAS_TASK_ROUTE,
@@ -63,9 +72,16 @@ import { CanvasDraftSessionLeases } from "./canvas/draft-session-leases.js";
 import { registerMcpObservabilityRoutes } from "./server/mcp-observability-routes.js";
 import { registerMcpExportRoutes, type McpSnapshotExports } from "./server/mcp-export-routes.js";
 import { CHARACTER_VOICE_COMPRESSION_THRESHOLD_BYTES, prepareCharacterVoiceUpload } from "./server/character-voice-compression.js";
-import { redactInlineMedia } from "./runtime/redact-inline-media.js";
+import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import { CANVAS_TRANSLATION_TARGETS, translateCanvasText, translateH3PromptBatch, type CanvasTranslationTarget } from "./canvas/translation.js";
-import { safeOperationPath, watchHttpOperation } from "./slow-operation.js";
+import { safeOperationPath, watchHttpOperation } from "./engine-contract/slow-operation.js";
+import { recentSlowOperations, withSlowDiagnostics } from "./engine-contract/slow-operation-diagnostics.js";
+import { registerVideoShotDetectionRoute } from "./server/video-shot-detection.js";
+import { registerCameraLibraryRoutes } from "./server/camera-library.js";
+import { registerAchengSkillsRoutes } from "./server/acheng-skills-routes.js";
+import { registerSkillMarketRoutes } from "./server/skill-market-routes.js";
+import { registerStyleProfileRoutes } from "./server/style-profile-routes.js";
+import { resolveTaskLivePreview } from "./canvas/engine-preview.js";
 
 const logger = createLogger("backend");
 
@@ -73,14 +89,27 @@ const logger = createLogger("backend");
 export type ServerDeps = {
   devReloadMiddleware?: import("express").RequestHandler;
   snapshotExports?: McpSnapshotExports;
-  comfy?: ComfyUiBackend;
+  /** 可选的 ComfyUI 状态提供者：画布不再直连 8188，健康检查里只做透传展示。 */
+  comfy?: { status: () => Promise<unknown> };
   events?: BackendEventBus;
   stores?: Stores;
   cancelTask?: (task: RuntimeTask) => RuntimeTask;
+  reclaimTask?: (task: RuntimeTask) => RuntimeTask | Promise<RuntimeTask>;
   retryTask?: (task: RuntimeTask) => RuntimeTask | Promise<RuntimeTask>;
   resolveH3Confirmation?: (id: string, action: H3ConfirmationAction) => RuntimeTask;
   prepareAiConfig?: (config: unknown) => unknown | Promise<unknown>;
+  /** 分集改名后同步制作稿场次名与画布 H3 节点标题；由 index.ts 注入 EpisodeProductionService。 */
+  renameEpisodeTitle?: (episodeId: string, oldTitle: string, newTitle: string) => Promise<void>;
 };
+
+/**
+ * 网页实时选区（presence）来源，由 index.ts 在 CanvasRealtimeHub 创建后注入。
+ * view=selection 读取时合并它，使网页上直接点选的节点也能被工具读到。
+ */
+let selectionRealtime: Pick<CanvasRealtimeHub, "participants"> | undefined;
+export function setSelectionRealtime(realtime: Pick<CanvasRealtimeHub, "participants"> | undefined) {
+  selectionRealtime = realtime;
+}
 
 /** 启动总后台 HTTP 服务，返回 Express app（listen 由 index.ts 负责）。 */
 export function startServer(
@@ -108,6 +137,39 @@ export function startServer(
     for (const update of commit.productionUpdates || []) events.publish({ type: "drama-production.updated", entityId: update.entityId, payload: { revision: update.revision, ...(update.reason ? { reason: update.reason } : {}) } });
   });
   const app = express();
+  /**
+   * JSON 响应 gzip：画布列表接口会带全部节点（实测 107 个项目 ≈ 22 MB），
+   * 不压缩时浏览器解析 + 传输都是秒级。这里只压 >=1KB 的 JSON，
+   * gzip 走 zlib 线程池，不阻塞事件循环。
+   */
+  app.use((req, res, next) => {
+    if (!String(req.headers["accept-encoding"] || "").includes("gzip")) return next();
+    const sendJson = res.json.bind(res);
+    res.json = ((body: unknown) => {
+      let text: string;
+      try {
+        text = JSON.stringify(body);
+      } catch {
+        return sendJson(body);
+      }
+      if (!text || text.length < 1024) return sendJson(body);
+      gzip(Buffer.from(text, "utf8"), (error, buffer) => {
+        if (error) {
+          sendJson(body);
+          return;
+        }
+        res.setHeader("content-type", "application/json; charset=utf-8");
+        res.setHeader("content-encoding", "gzip");
+        res.setHeader("content-length", String(buffer.length));
+        res.setHeader("vary", "Accept-Encoding");
+        res.end(buffer);
+      });
+      return res;
+    }) as typeof res.json;
+    return next();
+  });
+  const eventStreams = new Set<Response>();
+  let drainingConnections = false;
   if (deps.devReloadMiddleware) app.use(deps.devReloadMiddleware);
   const draftSessionLeases = new CanvasDraftSessionLeases();
   const FRONTEND_SETTINGS_KEY = "frontend.settings";
@@ -183,6 +245,7 @@ export function startServer(
       (req.method === "GET" || req.method === "HEAD") &&
       (url === "/media" ||
         url.startsWith("/media/") ||
+        url.startsWith("/camera-library/media/") ||
         url.startsWith("/runtime/media-file"))
     )
       return next();
@@ -200,16 +263,23 @@ export function startServer(
   // 否则一条挂着的长连接会长期占满统计，把真实慢请求挤出去。
   app.use((req: Request, res: Response, next: NextFunction) => {
     if (req.method === "OPTIONS") return next();
-    const watch = watchHttpOperation(logger, `${req.method} ${safeOperationPath(req.path)}`, {}, () => String(res.getHeader("content-type") ?? ""));
+    const watch = watchHttpOperation(withSlowDiagnostics(logger), `${req.method} ${safeOperationPath(req.path)}`, {}, () => String(res.getHeader("content-type") ?? ""));
     const originalWriteHead = res.writeHead;
     res.writeHead = function writeHead(this: Response, ...args: unknown[]) {
       const result = (originalWriteHead as (...rest: unknown[]) => Response).apply(this, args);
-      watch.markFirstByte(String(this.getHeader("content-type") ?? ""));
+      const contentType = String(this.getHeader("content-type") ?? "");
+      if (contentType.toLowerCase().startsWith("text/event-stream")) eventStreams.add(this);
+      watch.markFirstByte(contentType);
       return result;
     } as Response["writeHead"];
-    const finish = (outcome: string) =>
+    const finish = (outcome: string) => {
+      eventStreams.delete(res);
       watch.finish(outcome, String(res.getHeader("content-type") ?? ""));
-    res.once("finish", () => finish(`http-${res.statusCode}`));
+    };
+    res.once("finish", () => {
+      if (drainingConnections) req.socket.end();
+      finish(`http-${res.statusCode}`);
+    });
     res.once("close", () => finish("connection-closed"));
     next();
   });
@@ -254,6 +324,10 @@ export function startServer(
   });
   registerConnectionRoutes(app, config, stores.settings);
   registerLocalModelProxyRoutes(app);
+  registerCameraLibraryRoutes(app);
+  registerAchengSkillsRoutes(app);
+  registerSkillMarketRoutes(app);
+  registerStyleProfileRoutes(app);
   app.post("/canvas/draft-sessions/:owner/acquire", (req, res) => {
     const owner = String(req.params.owner || "").trim();
     const holderId =
@@ -384,6 +458,18 @@ export function startServer(
       return void res
         .status(400)
         .json({ ok: false, error: "AI 配置必须是对象" });
+    // 常驻 bug 闸门：一次带空 channels 的保存会把用户全部渠道抹掉，且下次加载空配置会自我维持。
+    // 归一前用原始 incoming 判定，避免 normalizeConfig 把「缺 channels」也变成 [] 后无法区分。
+    if (req.body?.allowEmptyChannels !== true && wouldWipeAiChannels(stores.settings.get(AI_CONFIG_KEY), config)) {
+      const currentChannels = Array.isArray((stores.settings.get(AI_CONFIG_KEY) as Record<string, unknown> | undefined)?.channels)
+        ? ((stores.settings.get(AI_CONFIG_KEY) as Record<string, unknown>).channels as unknown[]).length
+        : 0;
+      return void res.status(409).json({
+        ok: false,
+        code: "AI_CONFIG_CHANNEL_WIPE_BLOCKED",
+        error: `拒绝保存：新配置没有任何渠道，将清空当前 ${currentChannels} 个渠道。若确实要清空，请显式传 allowEmptyChannels:true。`,
+      });
+    }
     if (deps.prepareAiConfig) config = await deps.prepareAiConfig(config);
     stores.settings.set(AI_CONFIG_KEY, config);
     events.publish({
@@ -474,6 +560,7 @@ export function startServer(
     const extra: Record<string, unknown> = {
       sqlite: true,
       node: process.version,
+      slowOperations: recentSlowOperations(),
     };
     if (deps.comfy) extra.comfyui = await deps.comfy.status();
     res.json({ ok: true, ...extra });
@@ -529,6 +616,7 @@ export function startServer(
   });
 
   // ── Canvas projects ──────────────────────────────────────────────────
+  registerVideoShotDetectionRoute(app, stores);
   app.get("/canvas/projects", (req, res) => {
     // v7: 画布表无 folder_id 列，过滤改用 ?episodeId=xxx；不传 = 返回全部。
     // 旧的 ?folderId=xxx 参数已废弃，前端通过 /drama 页面用 episodeId 过滤即可。
@@ -539,7 +627,9 @@ export function startServer(
     } else if (typeof req.query.id === "string" && req.query.id) {
       filter = { id: req.query.id };
     }
-    const useSummary = req.query.summary === "true";
+    // 默认摘要：全量列表实测 22 MB（107 个画布、2882 个节点），摘要只要 10 KB。
+    // 需要节点的调用方显式传 ?full=true 或 ?summary=false。
+    const useSummary = req.query.full !== "true" && req.query.summary !== "false";
     const projects = useSummary
       ? filter
         ? db.listCanvasProjectSummaries(filter)
@@ -550,21 +640,45 @@ export function startServer(
     res.json({ ok: true, projects });
   });
   app.get("/canvas/projects/:id", (req, res) => {
-    if (req.query.view === "nodes") {
+    if ((req.query.projection !== undefined || req.query.includeConnections !== undefined) && req.query.view !== "nodes" && req.query.view !== "selection") return void res.status(400).json({ ok: false, error: "projection/includeConnections 仅支持 view=nodes/selection" });
+    if (req.query.view === "nodes" || req.query.view === "selection") {
       let nodeIds: string[] = [];
       try {
         const parsed = JSON.parse(String(req.query.nodeIds || "[]"));
         if (!Array.isArray(parsed) || parsed.some(value => typeof value !== "string")) return void res.status(400).json({ ok: false, error: "nodeIds 必须是字符串数组" });
         nodeIds = parsed;
       } catch { return void res.status(400).json({ ok: false, error: "nodeIds JSON 无效" }); }
-      const project = db.getCanvasProjectNodeSnapshot(req.params.id, nodeIds);
+      const projection = req.query.projection;
+      const connections = req.query.includeConnections;
+      if (projection !== undefined && (typeof projection !== "string" || !["summary", "media", "generation", "full", "trim"].includes(projection))) return void res.status(400).json({ ok: false, error: "projection 必须为 summary/media/generation/full/trim" });
+      if (connections !== undefined && connections !== "true" && connections !== "false") return void res.status(400).json({ ok: false, error: "includeConnections 必须为 true/false" });
+      const input: StateInput = { nodeIds, ...(projection !== undefined ? { projection: projection as StateInput["projection"] } : {}), ...(connections !== undefined ? { includeConnections: connections === "true" } : {}) };
+      validateCanvasStateInput(input);
+      const includeConnections = input.includeConnections ?? projection === undefined;
+      let project: Record<string, unknown> | null;
+      if (req.query.view === "selection") {
+        // 合并持久化选区（select_nodes 协作操作写入）与网页实时选区（presence）。
+        // 否则用户在网页上直接点选的节点只存在于实时协作状态，工具读取不到。
+        const persisted = db.getCanvasProjectNodeSnapshot(req.params.id, [], true, { includeConnections });
+        if (!persisted) return void res.status(404).json({ ok: false, error: "画布不存在" });
+        const persistedIds = (persisted.nodes as Array<{ id: string }>).map(node => String(node.id));
+        const realtimeIds = selectionRealtime
+          ? [...new Set((selectionRealtime.participants(req.params.id) as Array<{ selectedNodeIds?: unknown }>).flatMap(peer => Array.isArray(peer.selectedNodeIds) ? (peer.selectedNodeIds as unknown[]).map(String) : []))]
+          : [];
+        const effectiveIds = [...new Set([...persistedIds, ...realtimeIds])];
+        project = effectiveIds.length
+          ? db.getCanvasProjectNodeSnapshot(req.params.id, effectiveIds, false, { includeConnections })
+          : persisted;
+      } else {
+        project = db.getCanvasProjectNodeSnapshot(req.params.id, nodeIds, false, { includeConnections });
+      }
       if (!project) return void res.status(404).json({ ok: false, error: "画布不存在" });
-      return void res.json({ ok: true, project });
-    }
-    if (req.query.view === "selection") {
-      const project = db.getCanvasProjectNodeSnapshot(req.params.id, undefined, true);
-      if (!project) return void res.status(404).json({ ok: false, error: "画布不存在" });
-      return void res.json({ ok: true, project });
+      // nodeIds 保持请求的原样：summarizeCanvasState 用 wanted−found 计算 missingNodeIds，
+      // 不能覆盖成实际取到的节点，否则不存在的 id 被静默抹掉（selection 视图则用合并后的有效选区）。
+      input.nodeIds = req.query.view === "selection"
+        ? (project.nodes as Array<{ id: string }>).map(node => String(node.id))
+        : nodeIds;
+      return void res.json({ ok: true, project: projection !== undefined || connections !== undefined ? summarizeCanvasState(project, input) : project });
     }
     if (req.query.view === "index") {
       const rawRevision = req.query.ifRevision;
@@ -586,7 +700,7 @@ export function startServer(
   app.get("/canvas/projects/:id/h3-context", (req, res) => {
     const nodeId = String(req.query.nodeId || "");
     if (!nodeId) return void res.status(400).json({ ok: false, error: "nodeId 必填" });
-    let sourceNodeIds: string[] = [], assetIds: string[] = [];
+    let sourceNodeIds: string[] = [], assetIds: string[] = [], segmentIds: string[] | undefined;
     try {
       const parseIds = (value: unknown) => {
         const parsed = JSON.parse(typeof value === "string" ? value : "[]");
@@ -595,10 +709,29 @@ export function startServer(
       };
       sourceNodeIds = parseIds(req.query.sourceNodeIds);
       assetIds = parseIds(req.query.assetIds);
+      if (req.query.segmentIds !== undefined) segmentIds = parseIds(req.query.segmentIds);
     } catch { return void res.status(400).json({ ok: false, code: "INVALID_INPUT", error: "sourceNodeIds 和 assetIds 必须是字符串数组 JSON" }); }
-    const project = db.getCanvasProjectH3Context(req.params.id, nodeId, typeof req.query.segmentId === "string" ? req.query.segmentId : undefined, { sourceNodeIds, assetIds });
+    if (req.query.savedOnly !== undefined && req.query.savedOnly !== "true" && req.query.savedOnly !== "false") return void res.status(400).json({ ok: false, error: "savedOnly 必须为 true/false" });
+    const project = db.getCanvasProjectH3Context(req.params.id, nodeId, typeof req.query.segmentId === "string" ? req.query.segmentId : undefined, { sourceNodeIds, assetIds, segmentIds, savedOnly: req.query.savedOnly === "true" });
     if (!project || !Array.isArray(project.nodes) || !project.nodes.length) return void res.status(404).json({ ok: false, error: "H3 节点不存在" });
-    res.json({ ok: true, project });
+    // 分镜格是制作稿 shot.keyframes 的派生视图：读取时现算，画布上存的那份不作为权威。
+    const derived = withDerivedStoryboardTracks(db, req.params.id, project);
+    res.json({ ok: true, ...(derived.changed.length ? { derivedStoryboardSegments: derived.changed } : {}), project: derived.project });
+  });
+  app.get("/canvas/projects/:id/storyboard-track", (req, res) => {
+    const nodeId = typeof req.query.nodeId === "string" && req.query.nodeId ? req.query.nodeId : undefined;
+    const project = db.getCanvasProject(req.params.id);
+    if (!project) return void res.status(404).json({ ok: false, error: "画布不存在" });
+    const scoped = { ...project, nodes: (project.nodes as Array<Record<string, any>> || []).filter(node => !nodeId || String(node.id) === nodeId) };
+    const derived = withDerivedStoryboardTracks(db, req.params.id, scoped);
+    const tracks: Record<string, unknown> = {};
+    for (const node of (derived.project?.nodes as Array<Record<string, any>> || [])) {
+      for (const segment of (node.metadata?.segments as Array<Record<string, any>> || [])) {
+        if (!derived.changed.includes(String(segment.id || ""))) continue;
+        tracks[String(segment.id)] = { storyboardShots: segment.storyboardShots, referenceBindings: segment.referenceBindings, duration: segment.duration };
+      }
+    }
+    res.json({ ok: true, projectId: req.params.id, revision: Number(project.revision || 0), tracks });
   });
   app.get("/canvas/projects/:id/h3-diagnose", (req, res) => {
     const nodeId = typeof req.query.nodeId === "string" && req.query.nodeId ? req.query.nodeId : undefined;
@@ -837,6 +970,10 @@ export function startServer(
         conflictTargets?: string[];
         committed?: boolean;
         snapshotAvailable?: boolean;
+        field?: string;
+        nodeId?: string;
+        segmentId?: string;
+        currentValue?: unknown;
       };
       if (req.body?.mcpCommand && typeof req.body.mcpCommand === "object") db.rejectMcpCommand(operationId, value.code || "MCP_COMMAND_REJECTED", value.message);
       if (
@@ -891,9 +1028,15 @@ export function startServer(
           targetNodeIdForText: operation?.target ? { nodeId: String((operation.target as { nodeId?: unknown }).nodeId || ""), segmentId: String((operation.target as { segmentId?: unknown }).segmentId || ""), field: String((operation.target as { field?: unknown }).field || "") } : undefined,
         })),
       });
+      // 确定性失败也要可判定：给出稳定 code，字段 CAS 附当前值，调用方一次就能修正或明确放弃。
       res
         .status(400)
-        .json({ ok: false, error: value.message || String(error) });
+        .json({
+          ok: false,
+          code: value.code || "CANVAS_OPS_REJECTED",
+          error: value.message || String(error),
+          ...(value.code === "STALE_EXPECTED_FIELD" ? { conflict: { field: value.field, nodeId: value.nodeId, segmentId: value.segmentId, currentValue: value.currentValue } } : {}),
+        });
     }
   });
   app.delete("/canvas/projects/:id", (req, res) => {
@@ -954,8 +1097,12 @@ export function startServer(
     const freeCanvasIds: string[] = Array.isArray(req.body?.freeCanvasIds)
       ? [...new Set<string>((req.body.freeCanvasIds as unknown[]).filter((id): id is string => typeof id === "string" && id.length > 0))]
       : [];
+    const deleteAssets = req.body?.deleteAssets === true;
     const deletedCanvasIds: string[] = [...new Set([...db.listDramaCanvasIds(dramaId), ...freeCanvasIds])];
     const dramaFiles = stores.assets.list({ kind: "drama-file", dramaId });
+    // 必须在删剧目之前取快照：drama_projects 行一删，assets.drama_id 就会被外键置空，
+    // 之后再按剧目查资产已经查不到了。
+    const dramaAssets = deleteAssets ? stores.assets.list({ dramaId }) : [];
     let deleted: number;
     try {
       deleted = db.deleteDramaProject(dramaId, freeCanvasIds);
@@ -967,9 +1114,16 @@ export function startServer(
       stores.assets.delete(asset.id);
       if (storageKey) stores.media.delete(storageKey);
     }
+    // 资产库条目只在用户明确选择时随剧目清掉；默认保留（失去剧目后归属回落「未归属」）。
+    let deletedAssets = 0;
+    for (const asset of dramaAssets) {
+      if (db.deleteAssetRecord(asset.id) <= 0) continue;
+      deletedAssets++;
+      events.publish({ type: "asset.updated", entityId: asset.id, payload: { deleted: 1 } });
+    }
     for (const canvasId of deletedCanvasIds) events.publishCanvasSnapshot({ entityId: canvasId, payload: { deleted: 1 } });
     events.publishCanvasFolder({ entityId: dramaId, payload: { deleted } });
-    res.json({ ok: true, deleted });
+    res.json({ ok: true, deleted, deletedAssets });
   });
   // ── Drama episodes：剧目 → 分集 → 画布 ───────────────────────────────
   app.get("/drama/projects/:dramaId", (req, res) => {
@@ -986,6 +1140,15 @@ export function startServer(
     }
     res.json({ ok: true, drama });
   });
+  // 单资产版本记录（只读真值 drama_asset_versions）：按 asset_id 拉历史版本，含 storage_key/来源/快照。
+  app.get("/drama/projects/:dramaId/asset-versions", (req, res) => {
+    const dramaId = String(req.params.dramaId || "");
+    const assetId = typeof req.query.assetId === "string" ? req.query.assetId.trim() : "";
+    const drama = db.listCanvasFolders(dramaId)[0];
+    if (!drama?.isDrama) return void res.status(404).json({ ok: false, code: "DRAMA_NOT_FOUND", error: "剧目不存在" });
+    if (!assetId) return void res.status(400).json({ ok: false, code: "ASSET_ID_REQUIRED", error: "缺少 assetId" });
+    res.json({ ok: true, assetId, versions: sharedAssetVersionsForAsset(db, dramaId, assetId) });
+  });
   app.get("/drama/projects/:dramaId/episodes", (req, res) => {
     const dramaId = String(req.params.dramaId || "");
     const drama = stores.canvasFolders
@@ -999,7 +1162,9 @@ export function startServer(
       return void res.json({ ok: true, dramaId, ...db.listDramaEpisodeSummaries(dramaId, page, pageSize) });
     }
     const episodes = db.listDramaEpisodes(dramaId);
-    res.json({ ok: true, dramaId, episodes });
+    // 制作稿摘要随分集一起给：全剧自动编排据此跳过已有制作稿的老集（迁移剧目没有作业历史）。
+    const productions = db.listEpisodeProductionSummaries(dramaId);
+    res.json({ ok: true, dramaId, episodes, productions });
   });
   app.get("/dramas/:dramaId/scenes", (req, res) => {
     const dramaId = String(req.params.dramaId || "");
@@ -1039,69 +1204,6 @@ export function startServer(
       canvasId: row.canvas_id ?? null, createdAt: row.created_at, updatedAt: row.updated_at,
     } });
   });
-  // 剧目级自定义资产：LUT、字体、参考文档、压缩包等任意二进制文件。
-  app.get("/drama/projects/:dramaId/assets", (req, res) => {
-    const dramaId = String(req.params.dramaId || "");
-    const drama = stores.canvasFolders.list().find((item) => item.id === dramaId);
-    if (!drama)
-      return void res.status(404).json({ ok: false, error: "剧目不存在" });
-    const assets = stores.assets.list({ kind: "drama-file", dramaId });
-    res.json({ ok: true, dramaId, assets });
-  });
-  app.post(
-    "/drama/projects/:dramaId/assets",
-    express.raw({ type: "*/*", limit: "100mb" }),
-    (req, res) => {
-      const dramaId = String(req.params.dramaId || "");
-      const drama = stores.canvasFolders.list().find((item) => item.id === dramaId);
-      if (!drama)
-        return void res.status(404).json({ ok: false, error: "剧目不存在" });
-      const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-      if (!body.length)
-        return void res.status(400).json({ ok: false, error: "资产文件为空" });
-      const encodedName = String(req.headers["x-asset-name"] || "asset.bin");
-      let fileName = "asset.bin";
-      try { fileName = path.basename(decodeURIComponent(encodedName)) || "asset.bin"; }
-      catch { return void res.status(400).json({ ok: false, error: "资产文件名无效" }); }
-      const mimeType = String(req.headers["content-type"] || "application/octet-stream").split(";", 1)[0];
-      let media: ReturnType<Stores["media"]["store"]> | null = null;
-      try {
-        media = stores.media.store(body, { name: fileName, mimeType, category: "library" });
-        const now = new Date().toISOString();
-        const asset = stores.assets.upsert({
-          id: `drama-file-${crypto.randomUUID()}`,
-          kind: "drama-file",
-          title: fileName,
-          coverUrl: "",
-          tags: [],
-          folderId: null,
-          dramaId,
-          data: { dramaId, storageKey: media.storageKey, fileName, mimeType: media.mimeType, bytes: media.bytes },
-          note: null,
-          source: "drama-upload",
-          metadata: { extension: path.extname(fileName).toLowerCase() },
-          createdAt: now,
-          updatedAt: now,
-        });
-        events.publish({ type: "asset.updated", entityId: asset.id, payload: asset });
-        res.status(201).json({ ok: true, asset });
-      } catch (error) {
-        if (media) stores.media.delete(media.storageKey);
-        res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
-      }
-    },
-  );
-  app.delete("/drama/projects/:dramaId/assets/:assetId", (req, res) => {
-    const dramaId = String(req.params.dramaId || "");
-    const asset = stores.assets.get(String(req.params.assetId || ""));
-    if (!asset || asset.kind !== "drama-file" || asset.dramaId !== dramaId)
-      return void res.status(404).json({ ok: false, error: "剧目资产不存在" });
-    const storageKey = typeof asset.data.storageKey === "string" ? asset.data.storageKey : "";
-    const deleted = stores.assets.delete(asset.id);
-    if (storageKey) stores.media.delete(storageKey);
-    events.publish({ type: "asset.updated", entityId: asset.id, payload: { deleted } });
-    res.json({ ok: true, deleted });
-  });
   app.post("/drama/projects/:dramaId/episodes", (req, res) => {
     const dramaId = String(req.params.dramaId || "");
     const drama = stores.canvasFolders
@@ -1115,6 +1217,8 @@ export function startServer(
       title?: unknown;
       synopsis?: unknown;
       fullPlot?: unknown;
+      sourceFormat?: unknown;
+      sourceText?: unknown;
       canvasId?: unknown;
     };
     const episodeNumber = Number(body.episodeNumber);
@@ -1123,8 +1227,18 @@ export function startServer(
         .status(400)
         .json({ ok: false, error: "episodeNumber 必须是大于等于 1 的整数" });
     const title = String(body.title ?? `第 ${episodeNumber} 集`).trim();
+    if ([...title].length > 60)
+      return void res.status(400).json({ ok: false, error: "集标题不能超过 60 字" });
     const synopsis = String(body.synopsis ?? "");
-    const fullPlot = String(body.fullPlot ?? "");
+    // 影策 AddEpisodeModal 的三种素材类型；未知/空值按 novel 归一（对齐影策 NormalizeSourceFormat）。
+    const requestedFormat = String(body.sourceFormat ?? "").trim();
+    const sourceFormat = ["novel", "script", "storyboard"].includes(requestedFormat) ? requestedFormat : "novel";
+    const sourceText = String(body.sourceText ?? "").replace(/\r\n/g, "\n").trim();
+    const sourceChars = [...sourceText.replace(/\s/g, "")].length;
+    if (sourceChars > EPISODE_SOURCE_CHARS)
+      return void res.status(400).json({ ok: false, error: `本集原文 ${sourceChars} 字，单集不超过 ${EPISODE_SOURCE_CHARS} 字，请拆成多集分别添加` });
+    // 原文是本集素材真值；未显式给剧情正文时用原文初始化 fullPlot，让下游拆解直接用得上。
+    const fullPlot = body.fullPlot === undefined ? sourceText : String(body.fullPlot);
     const canvasId =
       body.canvasId === undefined ||
       body.canvasId === null ||
@@ -1150,6 +1264,22 @@ export function startServer(
           error: `分集编号已存在: ${dramaId}/${episodeNumber}`,
         });
     try {
+      // 手工加集不受分集规划门禁：制作台顶部「+ 添加第 N 集」随时可加（影策
+      // episode-rail.tsx:123-124），只有底部整行入口在 planning 时禁用。
+      // 规划中的章节由 commitGrouping 的游标 CAS 保护，重复集号仍由上面的校验拦住。
+      // 批量建集（原剧本页逐集调本路由）会绕过 commitGrouping，导致 source_chapters
+      // 从未同步；后续 script 阶段拿不到章节原文。建集时若章节为空，先按真值同步一次。
+      if (!db.listSourceChapters(dramaId).length) {
+        const plan = (drama as unknown as { productionPlan?: Record<string, unknown> }).productionPlan;
+        const sourceScript = String(plan?.sourceScript || "");
+        if (sourceScript.trim()) {
+          const split = (plan?.sourceSplit && typeof plan.sourceSplit === "object" ? plan.sourceSplit : {}) as Record<string, unknown>;
+          db.syncSourceChapters(dramaId, sourceScript, {
+            excluded: Array.isArray(split.excluded) ? split.excluded.map(Number) : [],
+            maxChars: Number(split.maxChars) || 3000,
+          }, String(plan?.episodeMode || "") === "auto" ? "auto" : "chapter");
+        }
+      }
       const episode = db.upsertDramaEpisode({
         id: typeof body.id === "string" ? body.id : undefined,
         dramaId,
@@ -1157,6 +1287,8 @@ export function startServer(
         title,
         synopsis,
         fullPlot,
+        sourceFormat,
+        sourceText,
         canvasId,
       });
       events.publish({
@@ -1185,8 +1317,13 @@ export function startServer(
     const episode = db.getDramaEpisode(req.params.episodeId);
     if (!episode)
       return void res.status(404).json({ ok: false, error: "分集不存在" });
+    // 制作台段卡与画布面板/生成准备读同一份派生视图：分镜关键帧 + 人工排序/启停即时生效，
+    // 不再把画布上那份可能停在旧编译的副本当真值。ref 视图没有节点正文，无需派生。
+    const readCanvas = episode.canvasId && canvasView === "full"
+      ? withDerivedStoryboardTracks(db, episode.canvasId, db.getCanvasProject(episode.canvasId)).project ?? null
+      : (episode.canvasId ? db.getCanvasProject(episode.canvasId) : null);
     if (view === "summary") {
-      const { fullPlot: _fullPlot, ...summary } = episode;
+      const { fullPlot: _fullPlot, sourceText: _sourceText, ...summary } = episode;
       return void res.json({ ok: true, episode: summary });
     }
     if (req.query.plotChunkBytes !== undefined) {
@@ -1214,20 +1351,22 @@ export function startServer(
       return void res.json({ ok: true, episode: episodeSummary, fullPlotChunk: {
         sha256, bytes: bytes.length, offset,
         text: new TextDecoder("utf-8", { fatal: true }).decode(bytes.slice(offset, end)), nextCursor,
-      }, ...episodeCanvasRead(episode.canvasId ? db.getCanvasProject(episode.canvasId) : null, canvasView) });
+      }, ...episodeCanvasRead(readCanvas, canvasView) });
     }
     res.json({
       ok: true,
       episode,
-      ...episodeCanvasRead(episode.canvasId ? db.getCanvasProject(episode.canvasId) : null, canvasView),
+      ...episodeCanvasRead(readCanvas, canvasView),
     });
   });
-  app.patch("/drama/episodes/:episodeId", (req, res) => {
+  app.patch("/drama/episodes/:episodeId", async (req, res) => {
     const body = req.body as {
       episodeNumber?: unknown;
       title?: unknown;
       synopsis?: unknown;
       fullPlot?: unknown;
+      sourceFormat?: unknown;
+      sourceText?: unknown;
       canvasId?: unknown;
     };
     const patch: {
@@ -1235,6 +1374,8 @@ export function startServer(
       title?: string;
       synopsis?: string;
       fullPlot?: string;
+      sourceFormat?: string;
+      sourceText?: string;
       canvasId?: string | null;
     } = {};
     if (body.episodeNumber !== undefined) {
@@ -1245,9 +1386,21 @@ export function startServer(
           .json({ ok: false, error: "episodeNumber 必须是大于等于 1 的整数" });
       patch.episodeNumber = value;
     }
+    const oldTitle = db.getDramaEpisode(req.params.episodeId)?.title || "";
     if (body.title !== undefined) patch.title = String(body.title).trim();
     if (body.synopsis !== undefined) patch.synopsis = String(body.synopsis);
     if (body.fullPlot !== undefined) patch.fullPlot = String(body.fullPlot);
+    if (body.sourceFormat !== undefined) {
+      const requested = String(body.sourceFormat).trim();
+      patch.sourceFormat = ["novel", "script", "storyboard"].includes(requested) ? requested : "novel";
+    }
+    if (body.sourceText !== undefined) {
+      const text = String(body.sourceText).replace(/\r\n/g, "\n").trim();
+      const chars = [...text.replace(/\s/g, "")].length;
+      if (chars > EPISODE_SOURCE_CHARS)
+        return void res.status(400).json({ ok: false, error: `本集原文 ${chars} 字，单集不超过 ${EPISODE_SOURCE_CHARS} 字` });
+      patch.sourceText = text;
+    }
     if (body.canvasId !== undefined)
       patch.canvasId =
         body.canvasId === null || body.canvasId === ""
@@ -1261,6 +1414,8 @@ export function startServer(
       const episode = db.updateDramaEpisode(req.params.episodeId, patch);
       if (!episode)
         return void res.status(404).json({ ok: false, error: "分集不存在" });
+      if (deps.renameEpisodeTitle && patch.title && patch.title !== oldTitle)
+        await deps.renameEpisodeTitle(episode.id, oldTitle, patch.title);
       events.publish({
         type: "drama-episode.updated",
         entityId: episode.id,
@@ -1280,12 +1435,52 @@ export function startServer(
         });
     }
   });
+  // 成片真列写入：与制作稿 director.workflow.finalResource 双写（pipeline render / stale / 字幕）。
+  app.post("/drama/episodes/:episodeId/final-resource", (req, res) => {
+    const body = req.body as { storageKey?: unknown; stale?: unknown; subtitleSrt?: unknown };
+    const patch: { storageKey?: string; stale?: boolean; subtitleSrt?: string } = {};
+    if (body.storageKey !== undefined) patch.storageKey = String(body.storageKey);
+    if (body.stale !== undefined) patch.stale = Boolean(body.stale);
+    if (body.subtitleSrt !== undefined) patch.subtitleSrt = String(body.subtitleSrt);
+    if (!db.getDramaEpisode(req.params.episodeId))
+      return void res.status(404).json({ ok: false, error: "分集不存在" });
+    try {
+      db.setEpisodeFinalResource(req.params.episodeId, patch);
+      res.json({ ok: true });
+    } catch (error) {
+      res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) });
+    }
+  });
   app.delete("/drama/episodes/:episodeId", (req, res) => {
-    const deleted = db.deleteDramaEpisode(req.params.episodeId);
+    const episode = db.getDramaEpisode(req.params.episodeId);
+    // 兼容旧行为：不存在的集仍回 deleted=0，不引入新的 404 分支。
+    if (!episode) return void res.json({ ok: true, deleted: 0 });
+    const guard = db.dramaEpisodeDeleteGuard(episode);
+    const compact = (value: unknown) => String(value ?? "").replace(/\s+/g, "");
+    const supplied = req.body?.confirmText ?? req.query?.confirmText;
+    if (guard.required && compact(supplied) !== compact(guard.confirmText)) {
+      return void res.status(409).json({
+        ok: false,
+        code: "EPISODE_CONFIRM_REQUIRED",
+        reason: "episodeConfirmRequired",
+        error: `第 ${episode.episodeNumber} 集${guard.reasons.join("、")}，删除后视频、成片与历史版本无法恢复；请输入“${guard.confirmText}”确认删除`,
+        confirmText: guard.confirmText,
+        episodeId: episode.id,
+        episodeNumber: episode.episodeNumber,
+        details: {
+          confirmText: guard.confirmText,
+          reasons: guard.reasons,
+          stats: guard.stats,
+          episodeId: episode.id,
+          episodeNumber: episode.episodeNumber,
+        },
+      });
+    }
+    const deleted = db.deleteDramaEpisode(episode.id);
     if (deleted)
       events.publish({
         type: "drama-episode.updated",
-        entityId: req.params.episodeId,
+        entityId: episode.id,
         payload: { deleted },
       });
     res.json({ ok: true, deleted });
@@ -1617,13 +1812,62 @@ export function startServer(
     },
   );
 
+  /** 本地图像计算：只读媒体库图片，返回差异/主色，或把裁剪结果写回媒体库。 */
+  app.post("/canvas/image-ops", async (req, res) => {
+    try {
+      res.json(await runImageOps(stores.media, req.body || {}));
+    } catch (error) {
+      res.status(400).json({
+        ok: false,
+        code: (error as { code?: string }).code || "IMAGE_OP_FAILED",
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  });
+
   /** 代理读取媒体文件。视频必须支持 Range，浏览器才能按需缓冲和 seek，避免整段读入内存后播放卡顿。 */
+  /** 缩略图缓存：资产库卡片只需要几百像素，不能把 2~3 MB 原图当缩略图拉。有界内存缓存，进程重启后按需重建。 */
+  const mediaThumbCache = new Map<string, Buffer>();
+  const MEDIA_THUMB_CACHE_LIMIT = 256;
+  const mediaThumb = async (filePath: string, storageKey: string, width: number): Promise<Buffer> => {
+    const cacheKey = `${storageKey}:${width}`;
+    const cached = mediaThumbCache.get(cacheKey);
+    if (cached) return cached;
+    const data = await sharp(filePath, { failOn: "none" })
+      .rotate()
+      .resize({ width, withoutEnlargement: true })
+      .webp({ quality: 78 })
+      .toBuffer();
+    if (mediaThumbCache.size >= MEDIA_THUMB_CACHE_LIMIT) {
+      const oldest = mediaThumbCache.keys().next().value;
+      if (oldest) mediaThumbCache.delete(oldest);
+    }
+    mediaThumbCache.set(cacheKey, data);
+    return data;
+  };
+
   app.get("/media/:storageKey", async (req, res) => {
     const storageKey = decodeURIComponent(req.params.storageKey);
     const media = stores.media.meta(storageKey);
     if (!media)
       return void res.status(404).json({ ok: false, error: "media not found" });
     try {
+      const thumbWidth = Number(req.query.w);
+      if (
+        media.mimeType.startsWith("image/") && media.mimeType !== "image/svg+xml"
+        && Number.isFinite(thumbWidth) && thumbWidth >= 16 && thumbWidth <= 1024
+      ) {
+        try {
+          const thumb = await mediaThumb(media.filePath, storageKey, Math.round(thumbWidth));
+          res.setHeader("Cache-Control", "private, max-age=86400");
+          res.setHeader("Content-Type", "image/webp");
+          res.setHeader("Content-Length", String(thumb.length));
+          res.end(thumb);
+          return;
+        } catch {
+          // 缩略图失败就回退原图，不能让卡片彻底打不开。
+        }
+      }
       res.setHeader("Cache-Control", "private, max-age=3600");
       res.setHeader("Content-Type", media.mimeType);
       if (media.mimeType === "image/svg+xml") {
@@ -1820,6 +2064,23 @@ export function startServer(
     res.json({ ok: true });
   });
 
+  /**
+   * 批量只返回提示词缓存的元字段（不含 items）。调度器只需这些字段判断哪些源到期，
+   * 避免为每个源各发一次 GET /prompts/cache 把整份提示词正文拉回来（实测一次 9 条 ~1.2MB，全部超过 1s）。
+   */
+  app.get("/prompts/cache/summary", (req, res) => {
+    const ids = String(req.query.sourceIds || "").split(",").map((id) => id.trim()).filter(Boolean).slice(0, 100);
+    const entries: Record<string, Record<string, unknown>> = {};
+    for (const id of ids) {
+      const cache = db.getSetting(`prompt.cache.${id}`);
+      if (!cache || typeof cache !== "object" || Array.isArray(cache)) continue;
+      const { items, ...meta } = cache as Record<string, unknown>;
+      void items;
+      entries[id] = meta;
+    }
+    res.json({ ok: true, entries });
+  });
+
   app.get("/prompts/cache", (req, res) => {
     const sourceId = String(req.query.sourceId || "").trim();
     if (!sourceId)
@@ -1847,6 +2108,11 @@ export function startServer(
 
   app.get("/generation-logs", (req, res) => {
     const projectId = req.query.projectId as string | undefined;
+    // dramaId：按剧目过滤。生成日志只带画布 project_id，所以先把该剧分集画布解析成 projectIds，在存储层做 IN 过滤（不先截断再内存过滤）。
+    const dramaId = typeof req.query.dramaId === "string" && req.query.dramaId ? req.query.dramaId : undefined;
+    const projectIds = dramaId
+      ? db.listDramaEpisodes(dramaId).map((episode) => episode.canvasId).filter((id): id is string => Boolean(id))
+      : undefined;
     const nodeId = req.query.nodeId as string | undefined;
     const status = [
       "queued",
@@ -1860,10 +2126,14 @@ export function startServer(
     const limit = Number(req.query.limit || 500);
     const logs = stores.logs.list({
         projectId,
+        projectIds: projectIds && projectIds.length ? projectIds : undefined,
         nodeId,
         status,
         limit,
         offset: Number(req.query.offset || 0),
+        // summary=true 时下游会丢弃 references/inputCounts/params，让存储层直接跳过这三列的解码
+        // （params 是 Brotli 压缩，逐行解压是列表轮询的主要开销）。响应形状不变。
+        summary: req.query.summary === "true",
         segmentId:
           typeof req.query.segmentId === "string"
             ? req.query.segmentId
@@ -1883,9 +2153,29 @@ export function startServer(
       });
     // summary=true：纯展示场景裁掉 params/references/inputCounts 三大列（占响应体约八成，首页网格不读）；
     // prompt/outputs 保留（缩略图与预览需要）。详情弹窗、导出等按 projectId 取列表的路径仍走全量。
-    const responseLogs = req.query.summary === "true"
-      ? logs.map((log) => ({ ...log, references: [], inputCounts: {}, params: {} }))
-      : logs;
+    // mediaDuration=true：给每个视频产物 output 补 media_files.duration_ms（成片时长真值）。
+    // 只补 output 自身没有 durationMs 的项，且仅在该选项显式开启时查库，避免影响其它调用方。
+    const enrichMediaDuration = req.query.mediaDuration === "true";
+    const withMediaDuration = (log: GenerationLog): GenerationLog => enrichMediaDuration
+        ? { ...log, outputs: Array.isArray(log.outputs) ? log.outputs.map((output) => {
+            const storageKey = String(output.storageKey || "");
+            if (!storageKey || typeof output.durationMs === "number") return output;
+            const media = storageKey ? db.getMediaFile(storageKey) : null;
+            return typeof media?.durationMs === "number" ? { ...output, durationMs: media.durationMs } : output;
+        }) : log.outputs }
+        : log;
+    // waitReason：真实排队原因写在 params.waitReason（不新增列）；顶层补一份给队列行直接读，没有就不带字段。
+    // 必须在 summary 裁 params 之前提取，否则 summary=true 的列表调用拿不到等待原因。
+    const withWaitReason = (log: GenerationLog): GenerationLog => {
+      const reason = typeof log.params?.waitReason === "string" ? log.params.waitReason.trim() : "";
+      return reason ? { ...log, waitReason: reason } : log;
+    };
+    const responseLogs = logs
+      .map(withWaitReason)
+      .map((log) => req.query.summary === "true"
+        ? { ...log, references: [], inputCounts: {}, params: {} }
+        : log)
+      .map(withMediaDuration);
     res.json({ ok: true, logs: responseLogs });
   });
   app.post("/generation-logs", (req, res) => {
@@ -2006,13 +2296,20 @@ export function startServer(
       return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
     res.json({ ok: true, task: { id: task.id, status: task.status } });
   });
-  app.get(CANVAS_TASK_ROUTE, (req, res) => {
+  app.get(CANVAS_TASK_ROUTE, async (req, res) => {
     const task = stores.tasks.get(req.params.id);
     if (!task)
       return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+    // 影策媒体恢复检查点 json:"-"：对外只透 canRecoverMedia 摘要，不暴露私有 params.mediaRecovery。
+    const recovery = publicRecoverySummary(task.params, task.status);
+    const publicTask = recovery
+      ? { ...task, params: { ...task.params, mediaRecovery: undefined }, canRecoverMedia: recovery.canRecoverMedia, recoveryStage: recovery.stage }
+      : task;
     res.json({
       ok: true,
-      task,
+      task: publicTask,
+      // 生成态预览帧现取自执行引擎（engine_submitted → /api/tasks/:id），只随任务详情下发。
+      preview: await resolveTaskLivePreview(stores, req.params.id),
       events: stores.tasks.events(req.params.id, Number(req.query.after || 0)),
     });
   });
@@ -2076,9 +2373,10 @@ export function startServer(
     }
   });
   app.post(canvasTaskActionRoute("cancel"), (req, res) => {
+    let current: ReturnType<typeof stores.tasks.get> | undefined;
     try {
       const taskId = String(req.params.id);
-      const current = stores.tasks.get(taskId);
+      current = stores.tasks.get(taskId);
       if (!current)
         return void res
           .status(404)
@@ -2101,6 +2399,26 @@ export function startServer(
         payload: h3TaskSummary || task,
       });
       res.json({ ok: true, task: h3TaskSummary || task });
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      // 终态任务（succeeded/failed/cancelled）不可取消：409 附带 code+task，
+      // 前端据此重新对账并退出生成中，而不是只弹 toast 后原地卡住。
+      const terminal = current && ["succeeded", "failed", "cancelled"].includes(String(current.status));
+      if (terminal) {
+        return void res.status(409).json({ ok: false, error: message, code: "TASK_TERMINAL", task: current });
+      }
+      res.status(409).json({ ok: false, error: message });
+    }
+  });
+  app.post(canvasTaskActionRoute("reclaim"), async (req, res) => {
+    try {
+      const taskId = String(req.params.id);
+      const current = stores.tasks.get(taskId);
+      if (!current) return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
+      if (!deps.reclaimTask) return void res.status(409).json({ ok: false, error: "回捞执行器未注册", code: "RECLAIM_UNAVAILABLE" });
+      const task = await deps.reclaimTask(current);
+      events.publish({ type: "task.updated", entityId: task.id, payload: task });
+      res.json({ ok: true, task });
     } catch (error) {
       res.status(409).json({ ok: false, error: (error as Error).message });
     }
@@ -2140,7 +2458,15 @@ export function startServer(
   registerMcpExportRoutes(app, stores.projects, deps.snapshotExports);
   registerBackendErrorHandler(app);
 
-  return { app: app as Express, stores, events };
+  return {
+    app: app as Express, stores, events,
+    drainHttpConnections() {
+      // Responses completing after server.close() also need to release keep-alive.
+      drainingConnections = true;
+      for (const response of eventStreams) response.end();
+      eventStreams.clear();
+    },
+  };
 }
 
 function canvasEventSource(value: unknown): CanvasEventSource {

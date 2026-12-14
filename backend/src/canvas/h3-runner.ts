@@ -1,4 +1,5 @@
 import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
+import { applyStoryboardTracks, splitStoryboardTracks } from "../drama/storyboard-track.js";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { Readable } from "node:stream";
@@ -10,13 +11,14 @@ import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runti
 
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
-import type { ComfyUiBackend } from "../comfyui/bridge.js";
-import type { RunningHubBackend } from "../runtime/runninghub.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
-import { h3ExecutionMode, h3CanResumeQueued, h3LocalOnlyReason } from "../runtime/h3-queue.js";
+import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
+import { capAudioReferences, effectiveAudioLimit, resolveModelMaxAudios } from "./model-audio-capability.js";
+import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
+import { assertVideoPromptWithinLimit } from "./model-video-capability.js";
+import { voiceSkipNotesFromRefs, mergeVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToRefs } from "../drama/auto-voice.js";
 import type { Stores } from "../stores/types.js";
 import { writeBackH3Task } from "./h3-task-writeback.js";
-import { generationSettingsSnapshot } from "./generation-settings.js";
 import { createLogger } from "../logger.js";
 import { h3ClipCacheFingerprint, h3ClipCacheFingerprintV1, h3ConfirmationKind, h3ConfirmationFingerprintParams, h3ConfirmationPhaseParams, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
 import { appendScenePalettePrompt, sceneNodesByIds } from "./scene-generation-context.js";
@@ -24,12 +26,18 @@ import { cleanupStoryboardCompositeDirectory, createStoryboardComposite, remapCo
 import { H3_PARAM_KEYS, resolveH3Runtime, normalizeH3Params, randomH3Seed, estimateH3Dimensions, canonicalH3AspectRatio, h3StoryboardIssues } from "./h3-params.js";
 import { diagnoseH3Clips } from "./h3-diagnose.js";
 import type { CanvasOperation } from "./project-ops.js";
+import { mediaToolPath } from "../engine-contract/media-tools.js";
+import { archivedMediaDigest } from "./archived-media-digest.js";
+import { buildMediaCheckpoint, readCheckpoint, canAutoRecover, markAutoAttempt, nextRecoveryDelay } from "../drama/media-recovery.js";
+import { dramaVideoPixels, dramaVideoResolutionToH3 } from "@basketikun/canvas-agent/drama/video-resolution";
 
 type H3RunInput = {
     projectId: string;
     nodeId?: string;
     nodeIds?: string[];
     segmentId?: string;
+    /** 显式多段（同一节点的多个 Clip）：一个任务覆盖多段，避免逐段各写一次整张画布。 */
+    segmentIds?: string[];
     endSegmentId?: string;
     segmentIndex?: number;
     runFromCurrent?: boolean;
@@ -41,8 +49,11 @@ type H3RunInput = {
 };
 
 type H3Ref = Record<string, unknown> & { url?: string; storageKey?: string; name?: string; label?: string; type?: string; mediaType?: string; role?: string; order?: number };
-type H3Segment = Record<string, unknown> & { id?: string; prompt?: string; result?: string; resultStorageKey?: string; refItems?: H3Ref[]; refs?: Record<string, H3Ref | H3Ref[]>; referenceBindings?: Record<string, unknown>[]; continuationGroupId?: string; motionContextEnabled?: boolean; storyboardCompositeEnabled?: boolean };
-type H3Plan = { nodeId: string; segmentId: string; segmentIndex: number; continuation?: { group: string; index: number } };
+type H3Segment = Record<string, unknown> & { id?: string; prompt?: string; result?: string; resultStorageKey?: string; refItems?: H3Ref[]; refs?: Record<string, H3Ref | H3Ref[]>; referenceBindings?: Record<string, unknown>[]; continuationGroupId?: string; motionContextEnabled?: boolean; storyboardCompositeEnabled?: boolean; tailFrameAnchor?: { storageKey?: string; sourceSegmentId?: string; capturedAt?: number } };
+/** 最后兜底：全局配置与段/节点都没有默认视频模型时才用，正常路径由全局 config.videoModel 决定。 */
+const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
+
+type H3Plan = { nodeId: string; segmentId: string; segmentIndex: number; numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number] | null; continuation?: { group: string; index: number } };
 type H3ResumeSeed = { nodeId: string; sourceNodeId: string; group: string; previousIndex: number; sourceParentTaskId: string; sourceChildTaskId: string; sourceSegmentId: string; sourceStorageKey: string; contextParams: Record<string, unknown> };
 type H3RunPlan = { referenceDigests?: Record<string, string>; version: 1; plans: H3Plan[]; project: { nodes: Array<Record<string, unknown>>; referenceCatalog: Array<Record<string, unknown>> }; defaults: Record<string, unknown>; requirements?: import('../stores/types.js').H3ProductionRequirements | null; resumeSeed?: H3ResumeSeed };
 type PendingH3 = { nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string; firstPassStorageKey?: string; firstPassChildTaskId: string; previousOutput: { result?: string; resultStorageKey?: string; cacheFingerprint?: string } };
@@ -51,6 +62,98 @@ export type H3ConfirmationAction = { action: "confirm" | "keep_first_pass" | "di
 
 const H3_DEFAULTS_KEY = "plugin:minimax-h3:defaults:v1";
 const logger = createLogger("h3-runner");
+
+/**
+ * 无进展判定权威在引擎侧（comfyui2api/src/comfyui/progress-watchdog.ts）：
+ * 默认 30 分钟（DEFAULT_PROGRESS_STALL_MS），设置页 comfy.stallTimeoutMs 或
+ * 环境变量 COMFY_STALL_TIMEOUT_MS 可调（1 分钟–4 小时，0 = 关闭），引擎只在
+ * running 阶段判 watchdog_stalled 并停掉本次执行、写任务终态。画布 Backend
+ * 不许用更短的墙钟先判死——否则引擎还认为「没超时、还在跑」，Backend 已把
+ * 父任务收成失败，同一段会被误判失败/重复提交。
+ *
+ * Backend 只保留兜底收敛（见 waitForTerminal）：
+ * - 引擎 effective 阈值 > 0：兜底 = effective + 宽限（引擎没在阈值+宽限内给终态
+ *   时才收敛，防引擎进程死了永远没人收口）。
+ * - 引擎 effective = 0（关闭）：Backend 也不许据「无进展」先判死，只留孤儿兜底
+ *   （子任务行不存在 / 父任务脱离执行循环等与引擎执行无关的情形，见
+ *   reconcileOrphanedRunning / reconcileNoChildStale，口径不变）。
+ * Backend 读不到引擎设置的存储（引擎 runtime_settings 在 comfyui2api 进程内，
+ * Backend 只有 HTTP 客户端且 /api/settings 不在该客户端上；子任务 params 也不
+ * 透传有效阈值），故默认从引擎 effective 推导、拿不到时回退到与引擎一致的
+ * 默认 30 分钟 + 宽限——不要再引入第三个独立数字。effective 的来源见
+ * resolveEngineStallMs（子任务 params.stallTimeoutMs → 引擎侧常量镜像）。
+ */
+export const H3_PARENT_NO_CHILD_STALE_MS = 5 * 60_000;
+/** 与引擎 comfyui2api/src/comfyui/progress-watchdog.ts 的 DEFAULT_PROGRESS_STALL_MS 同步。 */
+export const ENGINE_DEFAULT_PROGRESS_STALL_MS = 30 * 60_000;
+export const ENGINE_MIN_PROGRESS_STALL_MS = 60_000;
+export const ENGINE_MAX_PROGRESS_STALL_MS = 4 * 60 * 60_000;
+/** 引擎在阈值内没给终态时，Backend 兜底收敛前额外等待的宽限（覆盖轮询/回写延迟量级）。 */
+export const H3_CHILD_NO_PROGRESS_GRACE_MS = 60_000;
+
+/**
+ * 从子任务 params 解析引擎 effective 无进展阈值（与引擎 resolveProgressStallMs 同口径）：
+ * 未传/空串/null → 引擎默认；0/负数 → 0（引擎关闭）；其余钳制 1 分钟–4 小时。
+ * Backend 目前拿不到引擎设置存储里的实时值（见上方常量块说明），子任务 params
+ * 里若带显式 stallTimeoutMs 就是权威单任务覆盖；没带则按引擎默认值推导兜底。
+ * 引擎侧将来若把 effective 透传进任务查询回执，优先读那个字段（见任务透传）。
+ */
+export function resolveEngineStallMs(raw: unknown): number {
+    if (raw === undefined || raw === null) return ENGINE_DEFAULT_PROGRESS_STALL_MS;
+    if (typeof raw === "string" && raw.trim() === "") return ENGINE_DEFAULT_PROGRESS_STALL_MS;
+    const value = Number(raw);
+    if (!Number.isFinite(value)) return ENGINE_DEFAULT_PROGRESS_STALL_MS;
+    if (value <= 0) return 0;
+    return Math.max(ENGINE_MIN_PROGRESS_STALL_MS, Math.min(ENGINE_MAX_PROGRESS_STALL_MS, Math.round(value)));
+}
+
+/**
+ * Backend 无进展兜底收敛阈值：由引擎 effective 推导（effective + 宽限）。
+ * effective = 0 表示引擎关了 → 返回 0 = Backend 不据无进展判死（只留孤儿收敛）。
+ * 不要再硬编码独立数字：阈值变化只改引擎側 effective / 上面的镜像常量。
+ */
+export function h3ChildNoProgressFallbackMs(engineStallMs: number): number {
+    if (!(engineStallMs > 0)) return 0;
+    return engineStallMs + H3_CHILD_NO_PROGRESS_GRACE_MS;
+}
+
+/**
+ * waitForTerminal 无进展兜底判定（纯函数，便于单测）：
+ * - engineStallMs = 0（引擎关闭）→ 永不据无进展判死；
+ * - 否则静止时长超过「effective + 宽限」才判死（引擎本应在 effective 内
+ *   给 watchdog_stalled + 终态，Backend 只是引擎进程死亡时的最后收口）。
+ */
+export function isH3ChildNoProgressFallbackExceeded(
+    now: number, lastProgressAt: number, lastUpdatedAt: number, engineStallMs: number,
+): boolean {
+    const fallbackMs = h3ChildNoProgressFallbackMs(engineStallMs);
+    if (!(fallbackMs > 0)) return false;
+    if (now - lastProgressAt > fallbackMs) return true;
+    return Number.isFinite(lastUpdatedAt) && now - lastUpdatedAt > fallbackMs;
+}
+
+/** 旧导出别名（兼容既有引用）：值已改为引擎默认 + 宽限，不再是独立 10 分钟。 */
+export const H3_CHILD_NO_PROGRESS_STALE_MS = h3ChildNoProgressFallbackMs(ENGINE_DEFAULT_PROGRESS_STALL_MS);
+
+/**
+ * 「这一段可以跳过吗」的唯一判定：有归档成片，且输入没有过期。
+ *
+ * 只看 `result/resultStorageKey` 会把制作台标着「需重新生成」（inputOutdated）的段当成已完成，
+ * 批量生成就变成「都已有最新成片」的空跑，用户以为在重拍、实际拍的是旧参数。
+ *
+ * `inputChanged` 是权威输入指纹现算结果（有归档指纹且与当前输入不一致 → true）：手工保存提示词的
+ * 编辑路径（applyCanvasProjectOperations 的 editorialBefore 对账）可能漏标 `inputOutdated`，
+ * 只看标志位会把已改提示词的段误判成已完成而跳过。算不出指纹时回落标志位，不反转现有口径。
+ */
+export function h3SegmentCompleted(
+    segment: Record<string, unknown> | undefined | null,
+    inputChanged?: boolean,
+): boolean {
+    if (!segment) return false;
+    if (!segment.result && !segment.resultStorageKey) return false;
+    if (segment.inputOutdated === true) return false;
+    return inputChanged !== true;
+}
 
 /** 只重放仍被画布节点或 Clip 绑定的父任务；已收口的历史任务不会再改变画布。 */
 export function boundH3ParentTaskIds(projects: CanvasProject[]): Set<string> {
@@ -119,24 +222,43 @@ export class CanvasH3Runner {
     private readonly currentChildren = new Map<string, string>();
     private readonly cancelled = new Set<string>();
     private readonly executing = new Set<string>();
+    /** 自动恢复调度去重：同一 task 在窗口内只挂一个定时器。 */
+    private readonly recoveryTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
     constructor(
         private readonly stores: Stores,
         private readonly events: BackendEventBus,
-        private readonly comfy: ComfyUiBackend,
-        private readonly runningHub: RunningHubBackend,
+        // 原生 H3 本地链路已下线：H3 一律走「自选视频模型」，这两个依赖保留成可选只为兼容旧构造点。
         private readonly videoDispatcher?: CanvasVideoDispatcher,
     ) {}
+
+    /**
+     * H3 运行默认值：把全局默认视频模型放进 defaults 这一最低优先级层。
+     * resolveH3Runtime 的层级为 request > clip > node > nodeParams > defaults > builtIn，
+     * 段/节点/请求显式选过模型时不受影响；「跟随默认」才落到全局配置上。
+     */
+    private h3Defaults(fromPlan?: Record<string, unknown>): Record<string, unknown> {
+        const base = recordOf(fromPlan || this.stores.settings.get(H3_DEFAULTS_KEY));
+        if (String(base.selectedVideoModel || "").trim()) return base;
+        const globalModel = String(recordOf(this.stores.settings.get("ai.config")).videoModel || "").trim();
+        if (!globalModel) return base;
+        return { ...base, selectedVideoModel: globalModel, selectedVideoModelEnabled: true };
+    }
 
     /** Pure preview: no canonical ops, seed generation, task creation or media writes. */
     preview(input: H3RunInput, inspectedReferenceDigests?: Map<string, string>) {
         const normalized = normalizeInput(input);
-        const project = this.stores.projects.get(normalized.projectId);
+        const { project, stale: staleStoryboard } = this.projectWithDerivedStoryboard(normalized.projectId);
         if (!project) throw new Error(`画布不存在: ${normalized.projectId}`);
-        const defaults = recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+        const defaults = this.h3Defaults();
         const requirements = this.stores.projects.getH3ProductionRequirements?.(normalized.projectId) || null;
         const diagnostics: Array<{ code: string; nodeId: string; segmentId: string; message: string }> = [];
         const plans = this.plansFor(normalized);
+        for (const plan of plans) {
+            if (!staleStoryboard.includes(plan.segmentId)) continue;
+            diagnostics.push({ code: 'STORYBOARD_TRACK_STALE', nodeId: plan.nodeId, segmentId: plan.segmentId,
+                message: '该 Clip 的分镜已按新镜头变化（新增/删除镜头格），Picture 编号会重排；新版制作台不再编译，请重写本段提示词后再生成' });
+        }
         const firstPlan = plans[0];
         if (firstPlan?.continuation && firstPlan.continuation.index > 1) {
             try { this.resolveResumeSeed(normalized, firstPlan, project, defaults); }
@@ -147,15 +269,18 @@ export class CanvasH3Runner {
             const node = (project.nodes as Array<Record<string, unknown>>).find(item => item.id === plan.nodeId)!;
             const metadata = recordOf(node.metadata);
             const segment = (metadata.segments as H3Segment[]).find(item => item.id === plan.segmentId)!;
-            const effective = effectiveH3Runtime(segment, normalized.params || {}, metadata, defaults);
+            const effective = effectiveH3Runtime(segment, normalized.params || {}, metadata, defaults, true);
             const issue = (code: string, message: string) => diagnostics.push({ code, nodeId: plan.nodeId, segmentId: plan.segmentId, message });
-            // Director submissions must use the same saved values the Clip UI resolves.
-            // Execution controls may travel in params, but cannot silently replace settings.
-            if (segment.directorEngine || segment.productionClipProjection) {
-                const saved = effectiveH3Runtime(segment, {}, metadata, defaults).params;
+            // Every run must use the same saved values the Clip UI resolves. Execution
+            // controls may travel in params, but settings cannot silently replace them:
+            // a divergent params value used to be written back over the Clip, which let
+            // an MCP call quietly change the panel and the produced footage.
+            {
+                // 老 Clip 没有自选模型时，基线也要按同一套默认值解析：否则「默认展开流」会被当成用户改了参数。
+                const saved = effectiveH3Runtime(segment, {}, metadata, defaults, true).params;
                 const changed = Object.keys(effective.params).filter(key => (H3_PARAM_KEYS as readonly string[]).includes(key)
                     && stableH3Fingerprint(effective.params[key]) !== stableH3Fingerprint(saved[key]));
-                if (changed.length) issue('H3_UI_PARAMETER_MISMATCH', `导演 H3 参数必须与前端 Clip 设置一致：${changed.join('、')}；请先保存 Clip 参数，再重新预检提交`);
+                if (changed.length) issue('H3_UI_PARAMETER_MISMATCH', `H3 参数必须与 Clip 保存值一致：${changed.join('、')}；请先保存 Clip 参数，再重新预检提交`);
             }
             for (const message of effective.parameterIssues) issue('INVALID_H3_PARAMETERS', message);
             if (effective.params.selectedVideoModelEnabled === true && !String(effective.params.selectedVideoModel || "").trim()) issue("SELECTED_VIDEO_MODEL_REQUIRED", "已启用自选视频模型，请先选择一个已配置的视频模型");
@@ -188,8 +313,7 @@ export class CanvasH3Runner {
                         const key = String(reference.storageKey || "");
                         if (!key) return { ...reference, sha256: null };
                         if (!hashedReferences.has(key)) {
-                            const media = this.stores.media.meta(key);
-                            const digest = media && fs.existsSync(media.filePath) ? createHash('sha256').update(fs.readFileSync(media.filePath)).digest('hex') : null;
+                            const digest = archivedMediaDigest(this.stores.media.meta(key));
                             hashedReferences.set(key, digest);
                             if (digest) inspectedReferenceDigests?.set(key, digest);
                         }
@@ -209,7 +333,7 @@ export class CanvasH3Runner {
     previewFrozen(input: H3RunInput, project: CanvasProject, defaults: Record<string, unknown>) {
         const stores = { ...this.stores, settings: { ...this.stores.settings, get: (key: string) => key === H3_DEFAULTS_KEY ? defaults : this.stores.settings.get(key) },
             projects: { ...this.stores.projects, get: (id: string) => id === project.id ? project : this.stores.projects.get(id) } } as Stores;
-        return new CanvasH3Runner(stores, this.events, this.comfy, this.runningHub, this.videoDispatcher).preview(input);
+        return new CanvasH3Runner(stores, this.events, this.videoDispatcher).preview(input);
     }
 
     /** Backend-only frozen planning: canonicalization is confined to a private copy. */
@@ -225,7 +349,7 @@ export class CanvasH3Runner {
                     }
                     return {} as never;
                 } } } as Stores;
-        const planner = new CanvasH3Runner(stores, this.events, this.comfy, this.runningHub, this.videoDispatcher);
+        const planner = new CanvasH3Runner(stores, this.events, this.videoDispatcher);
         const normalized = normalizeInput(input);
         const inspectedReferenceDigests = new Map<string, string>();
         const checked = planner.preview(normalized, inspectedReferenceDigests);
@@ -249,16 +373,8 @@ export class CanvasH3Runner {
         if (normalized.params?.confirmSecondPass === true) throw new Error("请通过 H3 确认接口继续原任务，不能另建二采任务");
         const project = this.stores.projects.get(normalized.projectId);
         if (!project) throw new Error(`画布不存在: ${normalized.projectId}`);
-        const preview = preparedPlan ? { diagnostics: [], planHash: "" } : this.preview(normalized);
-        if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error('生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
-        const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
-        if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !("readyTargets" in preview && preview.readyTargets.length))) throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
-        // 单个 Clip 的参考素材不完整只跳过它自己；其余 Clip 必须照常入队，不能整批卡死。
-        const blockedPlans = preparedPlan ? [] : this.validatePlannedReferences(project, normalized);
-        for (const issue of blocking) if (!blockedPlans.some(plan => plan.nodeId === issue.nodeId && plan.segmentId === issue.segmentId)) blockedPlans.push({ nodeId: issue.nodeId, segmentId: issue.segmentId, clipNumber: 0, reason: issue.message });
-        const allPlans = preparedPlan ? [] : this.plansFor(normalized);
-        const failedGroups = new Set(allPlans.filter(plan => plan.continuation && blockedPlans.some(block => block.nodeId === plan.nodeId && block.segmentId === plan.segmentId)).map(plan => plan.continuation!.group));
-        for (const plan of allPlans) if (plan.continuation && failedGroups.has(plan.continuation.group) && !blockedPlans.some(block => block.nodeId === plan.nodeId && block.segmentId === plan.segmentId)) blockedPlans.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, clipNumber: plan.segmentIndex + 1, reason: "前置连续组不可执行" });
+        // 同一请求的重放必须在参数校验之前认出原任务：随机种子模式会把解析后的种子
+        // 写回 Clip，重放请求里记的还是提交时的种子，按当前保存值比较会误判成参数偏差。
         const duplicate = this.findActiveDuplicate(normalized);
         if (duplicate) {
             // 旧投影可能因同节点另一 Clip 占据顶层 taskId 而丢失；即使拒绝新提交，
@@ -277,16 +393,36 @@ export class CanvasH3Runner {
             }
             return duplicate;
         }
+        const stages: Record<string, number> = {};
+        let stageAt = performance.now();
+        const mark = (name: string) => { const now = performance.now(); stages[name] = Math.round(now - stageAt); stageAt = now; };
+        const preview = preparedPlan ? { diagnostics: [], planHash: "" } : this.preview(normalized);
+        mark("preview");
+        if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error('生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
+        const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
+        if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !("readyTargets" in preview && preview.readyTargets.length))) throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
+        // 单个 Clip 的参考素材不完整只跳过它自己；其余 Clip 必须照常入队，不能整批卡死。
+        const blockedPlans = preparedPlan ? [] : this.validatePlannedReferences(project, normalized);
+        mark("validate");
+        for (const issue of blocking) if (!blockedPlans.some(plan => plan.nodeId === issue.nodeId && plan.segmentId === issue.segmentId)) blockedPlans.push({ nodeId: issue.nodeId, segmentId: issue.segmentId, clipNumber: 0, reason: issue.message });
+        const allPlans = preparedPlan ? [] : this.plansFor(normalized);
+        mark("plansFor");
+        const failedGroups = new Set(allPlans.filter(plan => plan.continuation && blockedPlans.some(block => block.nodeId === plan.nodeId && block.segmentId === plan.segmentId)).map(plan => plan.continuation!.group));
+        for (const plan of allPlans) if (plan.continuation && failedGroups.has(plan.continuation.group) && !blockedPlans.some(block => block.nodeId === plan.nodeId && block.segmentId === plan.segmentId)) blockedPlans.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, clipNumber: plan.segmentIndex + 1, reason: "前置连续组不可执行" });
         const runPlan = preparedPlan || this.buildRunPlan(normalized, blockedPlans);
+        mark("buildRunPlan");
         if (blockedPlans.length) logger.warn("H3 批量运行跳过参考素材不完整的 Clip", { projectId: normalized.projectId, blocked: blockedPlans.map((item) => `${item.segmentId}: ${item.reason}`) });
         const frozenInput = { ...normalized, runPlan };
         const created = clientTaskId
             ? this.stores.tasks.create(clientTaskId, "canvas-h3-run", frozenInput, {})
             : this.stores.tasks.create("canvas-h3-run", frozenInput, {});
+        mark("taskCreate");
         const task = this.stores.tasks.update(created.id, { result: { plans: runPlan.plans } });
         this.publish(task, "task.created");
+        mark("taskUpdatePublish");
+        if (Object.values(stages).reduce((sum, ms) => sum + ms, 0) >= 200) logger.warn("h3-start-stages", { ...stages, plans: runPlan.plans.length });
         this.bindParent(task);
-        void this.execute(task).catch((error) => this.fail(task.id, error));
+        void this.runWithSlot(task).catch((error) => this.fail(task.id, error));
         return task;
     }
 
@@ -330,11 +466,27 @@ export class CanvasH3Runner {
                 if (page.length < 500) break;
             }
         }
+        const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
         return active.find((task) => {
                 const targets = task.result?.plans;
                 const original = normalizeInput(task.input as H3RunInput);
                 const keys = Array.isArray(targets) ? targets.map((plan) => `${String(recordOf(plan).nodeId || "")}:${String(recordOf(plan).segmentId || "")}`) : this.targetKeys(project, { ...original, skipCompleted: false });
-                return keys.some((key) => requested.has(key));
+                // 方案二：尾帧链一次规划整条链，但段是逐段绑定/释放的。已终态释放的段
+                // （error/cancelled/success 且无 parentTaskId 与 runtimeTaskId）不再被该任务
+                // 占用，允许单独重提；仍活动绑定的段继续拒绝，保障同段不被两个任务同时生成。
+                // 段不存在或无法判定时保守算占用，保留刚创建未绑定段的并发保护。
+                const occupied = keys.filter((key) => {
+                    const split = key.indexOf(":");
+                    const nodeId = key.slice(0, split), segmentId = key.slice(split + 1);
+                    const node = nodes.find((item) => String(item.id || "") === nodeId);
+                    const segments = Array.isArray(recordOf(node?.metadata).segments) ? recordOf(node?.metadata).segments as H3Segment[] : [];
+                    const segment = segments.find((item) => String(item.id || "") === segmentId);
+                    if (!segment) return true;
+                    const released = ["error", "cancelled", "success", "succeeded", "ready"].includes(String(segment.status || "").toLowerCase())
+                        && !String(segment.parentTaskId || "") && !String(segment.runtimeTaskId || "");
+                    return !released;
+                });
+                return occupied.some((key) => requested.has(key));
             }) || null;
     }
 
@@ -348,12 +500,11 @@ export class CanvasH3Runner {
 
     resume(task: RuntimeTask) {
         if (task.kind === "canvas-h3-run" && task.status === "awaiting_confirmation") {
-            this.runningHub.queue.holdForConfirmation?.(task.id);
             this.projectAwaiting(task);
             return task;
         }
         if (task.kind !== "canvas-h3-run" || !["queued", "running"].includes(task.status)) return task;
-        void this.execute(task).catch((error) => this.fail(task.id, error));
+        void this.runWithSlot(task).catch((error) => this.fail(task.id, error));
         return task;
     }
 
@@ -388,7 +539,7 @@ export class CanvasH3Runner {
         if (!frozenSegment) throw new Error("H3 运行快照缺少目标 Clip");
         let inFlight: H3Confirmation["inFlight"];
         if (request.action === "confirm") {
-            const defaults = input.runPlan?.defaults || recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+            const defaults = this.h3Defaults(input.runPlan?.defaults);
             const frozenOverride = this.withPlannedSeed(input, plan, input.params || {});
             const frozenParams = extractParams(frozenSegment, frozenOverride, frozenMetadata, defaults);
             const kind = h3ConfirmationKind(frozenSegment, frozenParams);
@@ -410,12 +561,10 @@ export class CanvasH3Runner {
         if (!updated) throw new Error("H3 决议已被其他请求处理，请刷新任务");
         this.publish(updated, "task.updated");
         if (request.action === "discard") {
-            this.runningHub.queue.releaseConfirmationHold?.(id);
             this.restorePrevious(input.projectId, pending, true);
             this.finishParentNode(updated, "cancelled");
         } else {
-            if (request.action === "keep_first_pass") this.runningHub.queue.releaseConfirmationHold?.(id);
-            void this.execute(updated).catch((error) => this.fail(id, error));
+            void this.runWithSlot(updated).catch((error) => this.fail(id, error));
         }
         return this.stores.tasks.get(id)!;
     }
@@ -433,7 +582,33 @@ export class CanvasH3Runner {
         if (!project) throw new Error("H3 画布不存在");
         const nodes = project.nodes as Array<Record<string, unknown>>;
         const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
-        return nodes.filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || "")))).flatMap((node) => this.planNode(node, input));
+        const requirements = this.stores.projects.getH3DraftRequirements?.(input.projectId);
+        const decorate = (node: Record<string, unknown>, plans: H3Plan[]) => {
+            const segments = recordOf(node.metadata).segments as H3Segment[];
+            return plans.map(plan => {
+                const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
+                const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
+                return { ...plan, ...(targetId ? { numbering: numbering || null } : {}) };
+            });
+        };
+        return nodes.filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || "")))).flatMap((node) => {
+            // 显式多段：只取被点选的这些 Clip，每段各算一份计划（不按区间展开，也不连带未点选的段）。
+            if (input.segmentIds?.length) {
+                const nodeSegmentIds = new Set((recordOf(node.metadata).segments as H3Segment[] || []).map(segment => String(segment.id || "")));
+                const requested = new Set(input.segmentIds.map(String));
+                const collected = new Map<string, H3Plan>();
+                // 跨节点的段列表：只处理确实属于这个节点的段，别把别的节点的段当成「找不到所选 Clip」。
+                for (const requestId of requested) {
+                    if (!nodeSegmentIds.has(requestId)) continue;
+                    for (const plan of decorate(node, this.planNode(node, { ...input, segmentId: requestId, segmentIds: undefined, endSegmentId: undefined }))) {
+                        if (!requested.has(String(plan.segmentId)) || collected.has(String(plan.segmentId))) continue;
+                        collected.set(String(plan.segmentId), plan);
+                    }
+                }
+                return [...collected.values()].sort((a, b) => a.segmentIndex - b.segmentIndex);
+            }
+            return decorate(node, this.planNode(node, input));
+        });
     }
 
     /** Resolve only the task that produced the predecessor currently bound to this canvas Clip. */
@@ -446,7 +621,9 @@ export class CanvasH3Runner {
         const previous = segments[plan.segmentIndex - 1];
         const selected = segments[plan.segmentIndex];
         const storageKey = String(previous?.resultStorageKey || "");
-        if (!previous?.id || !selected || !storageKey) throw new Error(`Clip ${plan.segmentIndex + 1} 缺少上一段已绑定的生成结果，需从组首运行`);
+        if (!previous?.id) throw new Error(`H3_RESUME_PREVIOUS_CLIP_MISSING: Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 找不到上一段 Clip 身份`);
+        if (!selected) throw new Error(`H3_RESUME_TARGET_CLIP_MISSING: Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 不在当前运行快照中`);
+        if (!storageKey) throw new Error(`H3_RESUME_PREVIOUS_RESULT_MISSING: 上一段 Clip ${previous.id} 缺少已归档结果 storageKey；需从组首运行`);
         const selectedParams = extractParams(selected, input.params || {}, metadata, defaults);
         for (const status of ["succeeded", "cancelled"] as const) {
             for (let offset = 0; ; offset += 500) {
@@ -467,9 +644,9 @@ export class CanvasH3Runner {
                     try { descriptor = JSON.parse(String(child.params.continuationTask || "")) as Record<string, unknown>; } catch { continue; }
                     if (descriptor.workflow !== input.projectId || descriptor.node !== "nf_v15" || descriptor.group !== continuation.group
                         || descriptor.run !== parent.id || descriptor.index !== continuation.index - 1) continue;
-                    for (const key of ["aspectRatio", "megapixels", "sizeMultiple", "latentUpscaleAlign", "modelName", "videoVae", "audioVae"] as const) {
+                    for (const key of ["aspectRatio", "megapixels", "latentUpscaleAlign", "modelName", "videoVae", "audioVae"] as const) {
                         if (JSON.stringify(child.params[key]) !== JSON.stringify(selectedParams[key])) {
-                            throw new Error(`Clip ${plan.segmentIndex + 1} 的 ${key} 与上一段潜变量不匹配，请恢复参数或从组首运行`);
+                            throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 的 ${key} 与上一段潜变量不匹配，请恢复参数或从组首运行`);
                         }
                     }
                     return {
@@ -481,18 +658,68 @@ export class CanvasH3Runner {
                 if (parents.length < 500) break;
             }
         }
-        throw new Error(`Clip ${plan.segmentIndex + 1} 找不到与上一段当前成片匹配的潜空间续写任务，请从组首运行`);
+        throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 找不到与上一段当前成片匹配的潜空间续写任务，请从组首运行`);
+    }
+
+    /**
+     * skipCompleted=true 且目标段的成片都已存在时，这是一次「全部已完成」的成功空跑：
+     * 返回合法的空计划，让 start() 照常建任务并由 execute() 收口为 succeeded。
+     * 只有目标确实存在（wanted 节点齐全且有段）、没有显式 segmentId 找不到、且没有
+     * blockedPlans 时才成立；其余情况返回 null，交还原路径按原逻辑报错。
+     */
+    private completedSkipRunPlan(input: H3RunInput, blockedPlans: Array<{ nodeId: string; segmentId: string; clipNumber: number; reason: string }>): H3RunPlan | null {
+        if (!input.skipCompleted || blockedPlans.length) return null;
+        const project = this.stores.projects.get(input.projectId);
+        const nodes = Array.isArray(project?.nodes) ? project!.nodes as Array<Record<string, unknown>> : [];
+        const wanted = input.nodeIds?.length ? new Set(input.nodeIds.map(String)) : input.nodeId ? new Set([String(input.nodeId)]) : null;
+        if (wanted?.size) {
+            const matched = nodes.filter((node) => String(node.type || "").includes("minimax") && wanted.has(String(node.id || "")));
+            if (matched.length !== wanted.size) return null;
+            if (matched.some((node) => !(recordOf(node.metadata).segments as unknown[] | undefined)?.length)) return null;
+        }
+        let targets: H3Plan[];
+        try {
+            // 去掉 skipCompleted 重算目标：段已被过滤掉不等于「没有目标」。
+            // 显式 segmentId 找不到等契约错误会在这里按原逻辑抛出，交回调用方继续抛出。
+            targets = this.plansFor({ ...input, skipCompleted: false });
+        } catch {
+            return null;
+        }
+        if (!targets.length) return null;
+        for (const plan of targets) {
+            const node = nodes.find((item) => String(item.id || "") === plan.nodeId);
+            const segments = Array.isArray(recordOf(node?.metadata).segments) ? recordOf(node!.metadata).segments as H3Segment[] : [];
+            const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
+            // 过期段（inputOutdated）不算「全完成」：它必须真重拍，不能收口成空跑。
+            if (!h3SegmentCompleted(segment)) return null;
+        }
+        const noOpPlan: H3RunPlan = {
+            version: 1,
+            plans: [],
+            referenceDigests: {},
+            project: { nodes: [], referenceCatalog: [] },
+            defaults: this.h3Defaults(),
+            requirements: this.stores.projects.getH3ProductionRequirements?.(input.projectId) || null,
+        };
+        return structuredClone(noOpPlan);
     }
 
     private buildRunPlan(input: H3RunInput, blockedPlans: Array<{ nodeId: string; segmentId: string; clipNumber: number; reason: string }> = [], inspectedReferenceDigests?: Map<string, string>): H3RunPlan {
         const blockedKeys = new Set(blockedPlans.map((item) => `${item.nodeId}:${item.segmentId}`));
         const allPlans = this.plansFor(input);
         const plans = allPlans.filter((plan) => !blockedKeys.has(`${plan.nodeId}:${plan.segmentId}`));
-        if (!plans.length) throw new Error(blockedPlans.length
-            ? `没有可运行的 H3 Clip：${blockedPlans.slice(0, 3).map((item) => `Clip ${item.clipNumber}：${item.reason}`).join("；")}`
-            : "没有符合条件的 H3 Clip");
-        const before = this.stores.projects.get(input.projectId)!;
-        const defaults = recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+        if (!plans.length) {
+            const completedNoOp = this.completedSkipRunPlan(input, blockedPlans);
+            if (completedNoOp) return completedNoOp;
+            throw new Error(blockedPlans.length
+                ? `没有可运行的 H3 Clip：${blockedPlans.slice(0, 3).map((item) => `Clip ${item.clipNumber}：${item.reason}`).join("；")}`
+                : "没有符合条件的 H3 Clip");
+        }
+        const derivedProject = this.projectWithDerivedStoryboard(input.projectId);
+        const before = derivedProject.project!;
+        const stalePlan = plans.find(plan => derivedProject.stale.includes(plan.segmentId));
+        if (stalePlan) throw new Error(`Clip ${stalePlan.numbering?.clipNumber ?? stalePlan.segmentIndex + 1} 的分镜已按新镜头变化（新增/删除镜头格），Picture 编号会重排；新版制作台不再编译，请重写本段提示词后再生成`);
+        const defaults = this.h3Defaults();
         if (plans[0].continuation?.index && plans[0].continuation.index > 1 && new Set(plans.map((plan) => plan.nodeId)).size !== 1) {
             throw new Error("从组中间接入潜变量时只能选择一个 H3 节点");
         }
@@ -519,16 +746,15 @@ export class CanvasH3Runner {
                 const headParams = extractParams(head, input.params || {}, metadata, defaults);
                 const aspectRatio = String(headParams.aspectRatio || "");
                 const megapixels = Number(headParams.megapixels);
-                const sizeMultiple = Number(headParams.sizeMultiple || 32);
                 const latentUpscaleAlign = Number(headParams.latentUpscaleAlign || 2);
-                if (!aspectRatio || aspectRatio === "原图比例" || !Number.isFinite(megapixels) || megapixels <= 0 || !Number.isFinite(sizeMultiple) || sizeMultiple <= 0 || !Number.isFinite(latentUpscaleAlign) || latentUpscaleAlign <= 0) {
+                if (!aspectRatio || aspectRatio === "原图比例" || !Number.isFinite(megapixels) || megapixels <= 0 || !Number.isFinite(latentUpscaleAlign) || latentUpscaleAlign <= 0) {
                     throw new Error("潜空间续写需要组首 Clip 使用固定画幅和有效分辨率，才能让后续 Clip 继承同一潜变量尺寸");
                 }
                 if (nodePlans.some((plan) => {
                     const segment = segments.find((item) => item.id === plan.segmentId);
                     return segment && extractParams(segment, input.params || {}, metadata, defaults).latentUpscaleEnabled === true;
                 })) throw new Error("潜空间续写当前不能与 H3 潜空间放大二采混用；二采会改变保存的潜变量尺寸");
-                const inherited = { aspectRatio, megapixels, sizeMultiple, latentUpscaleAlign };
+                const inherited = { aspectRatio, megapixels, latentUpscaleAlign };
                 return nodePlans.slice(1).flatMap((plan) => {
                     const segment = segments.find((item) => item.id === plan.segmentId);
                     if (!segment) throw new Error(`潜空间续写 Clip ${plan.segmentId} 已不存在`);
@@ -542,7 +768,7 @@ export class CanvasH3Runner {
             return Object.keys(patch).length ? [{ type: "update_h3_segment", nodeId: plan.nodeId, segmentId: plan.segmentId, patch }] : [];
         });
         if (canonicalOps.length || sizeOps.length) this.stores.projects.applyOperations(input.projectId, Number(before.revision || 0), [...canonicalOps, ...sizeOps], { runtimeWrite: true, source: { clientId: "task:h3", kind: "task", label: "H3 参数规范化" } });
-        const project = this.stores.projects.get(input.projectId)!;
+        const project = this.projectWithDerivedStoryboard(input.projectId).project!;
         const nodes = project.nodes as Array<Record<string, unknown>>;
         const selectedNodeIds = new Set(plans.map((plan) => plan.nodeId));
         const sourceNodeIds = new Set<string>();
@@ -567,8 +793,8 @@ export class CanvasH3Runner {
         const referenceDigests = Object.fromEntries(referenceKeys.flatMap(key => {
             const inspected = inspectedReferenceDigests?.get(key);
             if (inspected) return [[key, inspected]];
-            const media = this.stores.media.meta(key);
-            return media && fs.existsSync(media.filePath) ? [[key, createHash("sha256").update(fs.readFileSync(media.filePath)).digest("hex")]] : [];
+            const digest = archivedMediaDigest(this.stores.media.meta(key));
+            return digest ? [[key, digest]] : [];
         }));
         Object.assign(referenceDigests, recordOf((before as any).canvasReferenceDigests));
         return structuredClone({
@@ -588,12 +814,102 @@ export class CanvasH3Runner {
         return input.runPlan?.version === 1 ? input.runPlan.project : this.stores.projects.get(input.projectId)!;
     }
 
+    /**
+     * 分镜格是制作稿 `shot.keyframes` 的派生视图：生成准备（预检 / 计划 / 快照）按 owner 现算。
+     * 只吸收「同槽位换图」——槽位或绑定身份变了会重排 `<Picture N>`，必须重新编译后才行；
+     * 这类 Clip 进 `stale`，由调用方给诊断而不是拿旧提示词配新参考出片。
+     */
+    private projectWithDerivedStoryboard(projectId: string): { project: CanvasProject | undefined; stale: string[] } {
+        const project = this.stores.projects.get(projectId);
+        if (!project) return { project: undefined, stale: [] as string[] };
+        const tracks = this.stores.projects.getStoryboardTracks?.(projectId);
+        if (!tracks || !Object.keys(tracks).length) return { project, stale: [] as string[] };
+        const segments = (project.nodes as Array<Record<string, any>>).flatMap(node => Array.isArray(recordOf(node.metadata).segments) ? recordOf(node.metadata).segments as Array<Record<string, any>> : []);
+        const { applicable, stale } = splitStoryboardTracks(segments, tracks);
+        if (!Object.keys(applicable).length) return { project, stale };
+        const copy = structuredClone(project) as Record<string, any>;
+        applyStoryboardTracks(copy, applicable);
+        return { project: copy as typeof project, stale };
+    }
+
     private restorePrevious(projectId: string, pending: PendingH3, discard: boolean) {
         const previous = pending.previousOutput;
         this.patchSegment(projectId, pending.nodeId, pending.segmentId, {
             result: previous.result || "", resultStorageKey: previous.resultStorageKey || "", cacheFingerprint: previous.cacheFingerprint || "",
             firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "", runtimeTaskId: "", parentTaskId: "", status: discard ? "cancelled" : "awaiting_confirmation",
         });
+    }
+
+    /**
+     * 启动恢复：后端在写回窗口内重启会杀掉父任务的执行循环，遗留 status=running
+     * 的父任务和 loading 段，而其当前子任务可能已终态（如查询 ComfyUI 失败）。
+     * 这类僵尸父任务不会再有人收敛，画布段永远 loading、界面永远「生成中」。
+     * 仅当父任务仍 running 且其当前子任务已 failed/cancelled 时收敛；
+     * 子任务仍在跑/排队时不得触碰，避免误杀真在执行的任务。
+     */
+    reconcileOrphanedRunning(task: RuntimeTask) {
+        if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
+        const childId = String(task.result?.currentChildTaskId || "");
+        if (!childId) return false;
+        const child = this.stores.tasks.get(childId);
+        if (!child || !["failed", "cancelled"].includes(child.status)) return false;
+        // 子任务已终态失败而父任务仍 running —— 执行循环已随进程重启消失，收敛它。
+        this.fail(task.id, child.error || "H3 子任务已失败，但父任务执行循环因后端重启丢失，收敛僵尸父任务");
+        return true;
+    }
+
+    /**
+     * 启动时收敛「running 但没有当前子任务」的父任务：执行循环只存在于内存，进程重启后这类任务
+     * 不可能再被推进；旧实现只在子任务已终态时收敛，于是 currentChildTaskId 为空（从未派发或已清空）
+     * 的僵尸任务会永远 running —— 画布段永远 loading，且开发热重载会一直判定「有任务在跑」而拒绝重载。
+     * 只在启动阶段调用；运行期巡检不能据此误杀两帧之间尚未派发子任务的正常任务。
+     */
+    reconcileOrphanedOnStartup(task: RuntimeTask) {
+        if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
+        if (String(task.result?.currentChildTaskId || "")) return false;
+        this.fail(task.id, "后端重启后该生成任务已没有执行循环，也没有在跑的子任务；已收敛为失败，可重新生成这一段");
+        return true;
+    }
+
+    /**
+     * 运行期收敛「父 running + currentChildTaskId 为空 + updated_at 长期不动」的僵尸父任务。
+     * 根因：execute 的内存 executing 互斥在 startChild 之前断掉（热重载关停等）时，父任务
+     * 永久 running 且从未派发子任务；reconcileOrphanedRunning 要求 childId 非空、
+     * reconcileOrphanedOnStartup 只在启动阶段调用（运行期刚创建正派发的任务会被误杀）。
+     * 正常派发在秒级内写 currentChildTaskId，阈值（见 H3_PARENT_NO_CHILD_STALE_MS）只针对
+     * 「长时间完全不动」，故运行期调用不会误杀正在派发的任务；executing 中的活任务也不收；
+     * 确认僵尸后走既有 fail 路径，经 finishParentNode 写回画布段 errorDetails。
+     */
+    reconcileNoChildStale(task: RuntimeTask, now = Date.now()) {
+        if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
+        if (String(task.result?.currentChildTaskId || "")) return false;
+        if (this.executing.has(task.id)) return false;
+        const updatedAt = Date.parse(task.updatedAt || "");
+        if (!Number.isFinite(updatedAt) || now - updatedAt <= H3_PARENT_NO_CHILD_STALE_MS) return false;
+        this.fail(task.id, "父任务长时间无子任务派发，已收敛为失败，可重新生成");
+        return true;
+    }
+
+    /**
+     * 运行期僵尸父任务巡检。启动时的 reconcileOrphanedRunning 只跑一次：若子任务在
+     * 巡检之后才超时失败（如本进程重启时子任务还在跑，1 小时后 waitVideo 超时），
+     * 父任务与画布段会永远停在 running/loading。定时扫描补上这个窗口，只收敛
+     * 「父 running + 当前子任务已 failed/cancelled」的僵尸，不碰仍在执行的任务。
+     * 同时收敛「父 running + 无当前子任务 + updated_at 长期不动」的僵尸（见 reconcileNoChildStale）。
+     */
+    startOrphanSweep(intervalMs = 30_000): () => void {
+        const timer = setInterval(() => {
+            try {
+                for (const task of this.stores.tasks.list({ kind: "canvas-h3-run", limit: 200 })) {
+                    if (task.status === "running") {
+                        this.reconcileOrphanedRunning(task);
+                        this.reconcileNoChildStale(task);
+                    }
+                }
+            } catch { /* 巡检失败不影响下一次 */ }
+        }, intervalMs);
+        timer.unref?.();
+        return () => clearInterval(timer);
     }
 
     /**
@@ -644,6 +960,16 @@ export class CanvasH3Runner {
         return task;
     }
 
+    /**
+     * H3 父任务的统一执行入口：和图片/文字/音频一样经过渠道并发闸门。
+     * 未配置全局渠道并发上限（0）时完全沿用原路径；超限时任务保持 queued，
+     * 拿到槽位才真正执行，父任务进入等待确认或终态后 execute 返回并释放槽位。
+     * start/resume/确认决议/竞态重跑全部走这里，避免某条入口绕过配额。
+     */
+    private runWithSlot(task: RuntimeTask): Promise<void> {
+        return withChannelSlot(this.stores, "video", undefined, () => this.execute(task), waitReasonHooks(this.stores, task.id, null));
+    }
+
     private async execute(initial: RuntimeTask) {
         if (this.executing.has(initial.id)) return;
         this.executing.add(initial.id);
@@ -653,7 +979,10 @@ export class CanvasH3Runner {
             if (!task || !["queued", "running"].includes(task.status)) return;
             if (task.status === "queued") task = this.update(task.id, { status: "running" });
             const plans = this.plansForTask(task);
-            if (!plans.length) throw new Error("没有符合条件的 H3 Clip");
+            // skipCompleted 全部完成时计划为空：这是成功空跑，交给下方终态收口
+            // （task.completed + finishParentNode success），不生成任何 Clip。
+            // 非 skipCompleted 的空计划仍是契约错误，保持原报错。
+            if (!plans.length && input.skipCompleted !== true) throw new Error("没有符合条件的 H3 Clip");
             const effectiveFingerprints = new Map<string, string>();
             const parentEvents = this.stores.tasks.events(task.id);
             const completedByKey = new Map(parentEvents
@@ -678,16 +1007,12 @@ export class CanvasH3Runner {
                 if (predecessor?.id !== resumeSeed.sourceSegmentId || predecessor.resultStorageKey !== resumeSeed.sourceStorageKey) {
                     throw new Error("Clip 续跑前上一段活动成片已改变，请重新提交本次任务");
                 }
-                await this.comfy.prepareH3ContinuationSeed(
-                    { workflow: input.projectId, group: resumeSeed.group, run: resumeSeed.sourceParentTaskId },
-                    { workflow: input.projectId, group: resumeSeed.group, run: task.id }, resumeSeed.previousIndex,
-                );
-                this.stores.tasks.addEvent(task.id, "continuation_seed_ready", {
-                    sourceTaskId: resumeSeed.sourceParentTaskId, sourceChildTaskId: resumeSeed.sourceChildTaskId, sourceNodeId: resumeSeed.sourceNodeId,
-                    sourceSegmentId: resumeSeed.sourceSegmentId, targetSegmentId: first.segmentId,
-                });
             }
+            const clipFailures: Array<{ nodeId: string; segmentId: string; message: string }> = [];
             for (let planIndex = 0; planIndex < plans.length; planIndex++) {
+                // 每段之间让出事件循环：Clip 投影是整画布同步写入（实测单次 ops 约 430ms），
+                // 连续多段不让出会把 Backend 单线程占满，健康检查与其他接口一起卡住。
+                if (planIndex > 0) await new Promise<void>((resolve) => setImmediate(resolve));
                 this.assertActive(task.id);
                 const plan = plans[planIndex];
                 const key = `${plan.nodeId}:${plan.segmentId}`;
@@ -708,7 +1033,7 @@ export class CanvasH3Runner {
                     const output = { url: pending.firstPassResult, storageKey: pending.firstPassStorageKey, mimeType: "video/mp4" };
                     task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, cursor: planIndex + 1, pending: [], revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: pending.firstPassChildTaskId, output, fingerprint: pending.firstPassFingerprint } })!;
                     if (!task) throw new Error("H3 保留一采决议冲突");
-                    completedByKey.set(key, { output, fingerprint: pending.firstPassFingerprint });
+                    completedByKey.set(key, { output, fingerprint: pending.firstPassFingerprint, childTaskId: pending.firstPassChildTaskId });
                     this.publish(task, "task.updated");
                     continue;
                 }
@@ -743,9 +1068,10 @@ export class CanvasH3Runner {
                     });
                     child = await this.startChild(task, plan, override, childId, completedByKey);
                 } else if (["queued", "running"].includes(child.status)) {
-                    const submitted = this.stores.tasks.events(child.id).some((event) => event.type === "submitted");
-                    if (!submitted && !h3CanResumeQueued(this.stores.tasks, child.id)) child = this.stores.tasks.update(child.id, { status: "failed", error: "子任务创建后未记录远端提交，拒绝重复提交" });
-                    else this.comfy.resume(child.id);
+                    const decision = submissionDecision(child, this.stores.tasks.events(child.id));
+                    if (decision === "fail") child = this.stores.tasks.update(child.id, { status: "failed", error: "子任务既无远端提交回执，也无可安全重放的排队意图，拒绝重复提交" });
+                    else if (decision === "reconcile") holdUnknownSubmission(this.stores.tasks, child.id, "子任务提交状态未确认，请核对远端任务后按原身份恢复");
+                    else this.videoDispatcher?.resume(child);
                 }
                 this.currentChildren.set(task.id, child.id);
                 task = this.update(task.id, { result: { ...recordOf(task.result), currentChildTaskId: child.id, currentChildKind: child.kind } });
@@ -765,7 +1091,6 @@ export class CanvasH3Runner {
                 if (secondPass && child.status !== "succeeded") {
                     const restored = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "awaiting_confirmation", error: child.error || "二采失败，可以重试或保留一采", result: { ...recordOf(task.result), phase: "awaiting_confirmation", confirmation: { ...confirmation, inFlight: undefined, revision: confirmation.revision + 1 } } }, { type: "h3_second_pass_failed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, error: child.error || "" } });
                     if (!restored) throw new Error("H3 二采失败状态冲突");
-                    this.runningHub.queue.holdForConfirmation?.(task.id);
                     this.projectAwaiting(restored);
                     this.publish(restored, "task.updated");
                     return;
@@ -793,10 +1118,18 @@ export class CanvasH3Runner {
                     });
                     continue;
                 }
-                if (child.status !== "succeeded" || !output) throw new Error(child.error || `Clip ${plan.segmentIndex + 1} 生成失败或缺少视频`);
+                if (child.status !== "succeeded" || !output) {
+                    const message = String(child.error || `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 生成失败或缺少视频`);
+                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
+                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "failed", errorDetails: message, runtimeTaskId: "", parentTaskId: "" });
+                    continue;
+                }
                 const segment = this.segmentFor(input.projectId, plan);
                 const alreadyWritten = String(segment.resultStorageKey || "") === String(output.storageKey || "") && segment.status === "success";
-                if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: cache.fingerprint, firstPassReady: false })) throw new Error(`Clip ${plan.segmentIndex + 1} 终态回写失败`);
+                if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: cache.fingerprint, firstPassReady: false })) {
+                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message: `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 终态回写失败` });
+                    continue;
+                }
                 if (alreadyWritten && (segment.cacheFingerprint !== cache.fingerprint || segment.firstPassReady !== false)) {
                     this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { cacheFingerprint: cache.fingerprint, firstPassReady: false });
                 }
@@ -804,21 +1137,47 @@ export class CanvasH3Runner {
                 if (h3ConfirmationKind(cache.segment, cache.params) && !secondPass) {
                     const snapshot = confirmation.prepared || {};
                     const waiting: PendingH3 = { nodeId: plan.nodeId, segmentId: plan.segmentId, firstPassFingerprint: cache.fingerprint, firstPassResult: String(output.url || ""), firstPassStorageKey: String(output.storageKey || ""), firstPassChildTaskId: child.id, previousOutput: snapshot };
+                    if (cache.params.autoAcceptConfirmation === true) {
+                        const autoInFlight: NonNullable<H3Confirmation["inFlight"]> = { nodeId: plan.nodeId, segmentId: plan.segmentId, action: "confirm", attempt: 1, childTaskId: h3ChildId(task.id, plan.nodeId, plan.segmentId, "second_pass", 1), postpassParams: { ...cache.params, confirmSecondPass: true } };
+                        task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 0.5) / plans.length), result: { ...recordOf(task.result), phase: "second_pass", confirmation: { ...confirmation, pending: [waiting], inFlight: autoInFlight, cursor: planIndex, prepared: undefined, revision: confirmation.revision + 1 }, media: completedOutput() } }, { type: "h3_auto_accepted", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: autoInFlight.childTaskId, fingerprint: cache.fingerprint } })!;
+                        if (!task) throw new Error("H3 自动验收状态冲突");
+                        planIndex--;
+                        continue;
+                    }
                     task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "awaiting_confirmation", progress: Math.min(0.99, (planIndex + 0.5) / plans.length), result: { ...recordOf(task.result), phase: "awaiting_confirmation", confirmation: { ...confirmation, pending: [waiting], cursor: planIndex, prepared: undefined, revision: confirmation.revision + 1 }, media: completedOutput() } }, { type: "first_pass_ready", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, fingerprint: cache.fingerprint, output } })!;
                     if (!task) throw new Error("H3 一采暂停状态冲突");
-                    this.runningHub.queue.holdForConfirmation?.(task.id);
                     this.projectAwaiting(task);
                     this.publish(task, "task.updated");
                     return;
                 }
                 task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, pending: [], inFlight: undefined, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media, ...output } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output, fingerprint: cache.fingerprint } })!;
                 if (!task) throw new Error("H3 Clip 收口状态冲突");
-                completedByKey.set(key, { output, fingerprint: cache.fingerprint });
+                completedByKey.set(key, { output, fingerprint: cache.fingerprint, childTaskId: child.id });
             }
             const finished = this.stores.tasks.get(initial.id)!;
             if (finished.status !== "running" || confirmationOf(finished).pending.length) return;
             const result = recordOf(finished.result);
-            if (specificationMismatches.size) {
+            // 一次任务覆盖多段时，单段失败不能让后面的段不再执行：失败逐段记录，跑完再统一收口。
+            if (clipFailures.length) {
+                const failureSummary = clipFailures.map((item, index) => `Clip ${index + 1} ${item.message}`).join('；');
+                const completedCount = Math.max(0, plans.length - clipFailures.length - specificationMismatches.size);
+                const error = completedCount
+                    ? `${failureSummary}；其余 ${completedCount} 个 Clip 已继续完成。`
+                    : `${failureSummary}。`;
+                task = this.stores.tasks.transitionH3(finished.id, "running", confirmationOf(finished).revision, {
+                    status: "failed",
+                    progress: 1,
+                    error,
+                    result: { ...result, phase: "complete_with_clip_failures", clipFailures, media: completedOutput() },
+                }, { type: "h3_completed_with_clip_failures", payload: { taskId: finished.id, clipFailures } })!;
+                if (!task) throw new Error("H3 分段失败收口状态冲突");
+                this.publish(task, "task.failed");
+                this.finishParentNode(task, "error", error, "clip");
+                this.cancelled.delete(task.id);
+                return;
+            }
+            // 空计划的成功空跑没有本轮 Clip，历史事件里的规格不符不能把它误判成失败。
+            if (specificationMismatches.size && plans.length) {
                 const mismatches = [...specificationMismatches.values()];
                 const mismatchSummary = mismatches.map((item) => `Clip ${Number(item.segmentIndex || 0) + 1} ${String(item.error || '媒体规格不符')}`).join('；');
                 const completedCount = Math.max(0, plans.length - mismatches.length);
@@ -833,7 +1192,7 @@ export class CanvasH3Runner {
                 }, { type: "h3_completed_with_specification_mismatches", payload: { taskId: finished.id, specificationMismatches: mismatches.map(({ output: _output, ...item }) => item) } })!;
                 if (!task) throw new Error("H3 规格不符收口状态冲突");
                 this.publish(task, "task.failed");
-                this.finishParentNode(task, "error", error);
+                this.finishParentNode(task, "error", error, "specification");
                 this.cancelled.delete(task.id);
                 return;
             }
@@ -846,10 +1205,9 @@ export class CanvasH3Runner {
             this.currentChildren.delete(initial.id);
             this.executing.delete(initial.id);
             const latest = this.stores.tasks.get(initial.id);
-            if (latest?.status !== "awaiting_confirmation") this.runningHub.queue.releaseConfirmationHold?.(initial.id);
             if (latest?.status === "running" && ["second_pass", "remaining"].includes(String(latest.result?.phase || "")) && latest.updatedAt !== initial.updatedAt && confirmationOf(latest).pending.length) {
                 // 决议与上一轮执行退出竞态：上一轮释放互斥后再次唤醒。
-                queueMicrotask(() => void this.execute(latest).catch((error) => this.fail(latest.id, error)));
+                queueMicrotask(() => void this.runWithSlot(latest).catch((error) => this.fail(latest.id, error)));
             }
         }
     }
@@ -868,7 +1226,7 @@ export class CanvasH3Runner {
         const metadata = recordOf(node.metadata);
         const segments = metadata.segments as H3Segment[];
         const segment = segments.find((item) => String(item.id || "") === plan.segmentId)!;
-        const defaults = input.runPlan?.defaults || recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+        const defaults = this.h3Defaults(input.runPlan?.defaults);
         const params = extractParams(segment, override, metadata, defaults);
         // A Clip's authored taskMode is its execution contract. Node-level mode
         // is only a default and can differ when one H3 node contains mixed modes.
@@ -894,7 +1252,7 @@ export class CanvasH3Runner {
             : null;
         const useFirstPassReferences = firstPassReferences
             && stableH3Fingerprint(stableReferenceInputs(firstPassReferences)) === stableH3Fingerprint(stableReferenceInputs(compilation.references));
-        const segmentFingerprintInput = { ...segment, previousTailFrameContinuation: previous?.tailFrameContinuation === true };
+        const segmentFingerprintInput = { ...segment, previousTailFrameContinuation: previous?.tailFrameContinuation === true, previousVideoContinuation: previous?.videoContinuation === true };
         const fingerprintInput = { segment: segmentFingerprintInput, params: h3ConfirmationFingerprintParams(segment, params), compiledPrompt: scenePrompt, previousFingerprint };
         const fingerprint = h3ClipCacheFingerprint({ ...fingerprintInput, styleTemplates: defaults.styleTemplates, references: referenceFingerprintInputs(compilation.references) });
         // v1 first-pass caches were fingerprinted from the raw params and complete
@@ -923,10 +1281,10 @@ export class CanvasH3Runner {
         const metadata = recordOf(node?.metadata);
         const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
         const source = segments[plan.segmentIndex - 1];
-        if (!source) throw new Error(`Clip ${plan.segmentIndex + 1} 缺少上一段的潜空间续写开关`);
-        const defaults = input.runPlan?.defaults || recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+        if (!source) throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 缺少上一段的潜空间续写开关`);
+        const defaults = this.h3Defaults(input.runPlan?.defaults);
         const sourceParams = extractParams(source, override, metadata, defaults);
-        if (sourceParams.motionContextEnabled !== true) throw new Error(`Clip ${plan.segmentIndex + 1} 缺少上一段的潜空间续写开关`);
+        if (sourceParams.motionContextEnabled !== true) throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 缺少上一段的潜空间续写开关`);
         return { ...override, ...Object.fromEntries(H3_OUTGOING_CONTEXT_KEYS.filter((key) => sourceParams[key] !== undefined).map((key) => [key, sourceParams[key]])) };
     }
 
@@ -958,7 +1316,7 @@ export class CanvasH3Runner {
         if (selected < 0) throw new Error("找不到所选 Clip，请刷新画布后重试");
         let end = input.endSegmentId ? segments.findIndex(segment => segment.id === input.endSegmentId) : segments.length - 1;
         if (end < selected) throw new Error("连续组结束 Clip 不存在或早于起点");
-        const defaults = input.runPlan?.defaults || recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+        const defaults = this.h3Defaults(input.runPlan?.defaults);
         // Group boundaries must match the effective settings shown by the UI,
         // including inherited defaults. Never conceal conflicting saved switches.
         const isSelectedVideoClip = (index: number) => Boolean(segments[index])
@@ -989,7 +1347,30 @@ export class CanvasH3Runner {
             while (groupHead > 0 && motionContext(groupHead - 1)) groupHead--;
             continuationIndex = selected - groupHead;
         }
-        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !segments[index].result).map((segmentIndex) => {
+        // 成片身份以 resultStorageKey 为准（result 只是旧读路径的媒体 URL）；
+        // v4/v5 迁移后可能只剩 storageKey，不能因此把已成功的段再次提交。
+        // 但「有结果」不等于「最新」：输入改过（inputOutdated）或权威输入指纹已变
+        // （手工保存提示词漏标 inputOutdated 时以指纹现算为准）的段在制作台显示「需重新生成」，
+        // 批量生成若照样按已完成跳过，用户会收到「都已有最新成片」而实际拍的是旧参数。
+        // 指纹与生成时冻结的 cacheFingerprint 对比（回写时写入段上，与 cache.output 的复用判定同源）：
+        // 手工保存提示词漏标 inputOutdated 时，现算指纹与归档指纹不一致即「输入已变」，必须重拍；
+        // 无归档指纹（老段）回落标志位，不反转口径。
+        const inputChangedBySegment = new Map<string, boolean>();
+        if (input.skipCompleted) {
+            for (const index of indices) {
+                const segment = segments[index];
+                if (!segment?.id || !segment.resultStorageKey) continue;
+                const stored = String(segment.cacheFingerprint || "");
+                if (!stored) continue;
+                try {
+                    const plan = { nodeId: String(node.id || ""), segmentId: String(segment.id), segmentIndex: index } as H3Plan;
+                    const { fingerprint } = this.clipCacheState(input, plan, input.params || {}, new Map());
+                    inputChangedBySegment.set(String(segment.id), fingerprint !== stored);
+                } catch { /* 算不出指纹回落标志位 */ }
+            }
+        }
+        const inputChangedOf = (segment: H3Segment) => inputChangedBySegment.get(String(segment.id || ""));
+        return indices.filter((index) => segments[index]).filter((index) => !input.skipCompleted || !h3SegmentCompleted(segments[index], inputChangedOf(segments[index]))).map((segmentIndex) => {
             const segment = segments[segmentIndex];
             if (!segment.id) throw new Error(`H3 Clip ${segmentIndex + 1} 缺少身份标识`);
             const incoming = (segmentIndex === selected && resumesGroup) || (runSequence && segmentIndex > selected && motionContext(segmentIndex - 1));
@@ -1028,7 +1409,7 @@ export class CanvasH3Runner {
         const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
         const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
         if (!segment) return {};
-        const defaults = recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+        const defaults = this.h3Defaults();
         const normalized = normalizeH3Params(extractParams(segment, override, metadata, defaults), true);
         if (newRun && normalized.noiseSeedMode === "random") {
             normalized.seed = randomH3Seed();
@@ -1050,7 +1431,7 @@ export class CanvasH3Runner {
         const metadata = recordOf(node.metadata);
         const segments = metadata.segments as H3Segment[];
         const segment = segments.find((item) => String(item.id || "") === plan.segmentId)!;
-        const defaults = input.runPlan?.defaults || recordOf(this.stores.settings.get(H3_DEFAULTS_KEY));
+        const defaults = this.h3Defaults(input.runPlan?.defaults);
         let params = extractParams(segment, override, metadata, defaults);
         const confirmingSecondPass = override.confirmSecondPass === true;
         let cachedFirstPassPath = "";
@@ -1064,11 +1445,26 @@ export class CanvasH3Runner {
             params.latentCheckpointId = createHash("sha256").update(JSON.stringify([parent.id, plan.nodeId, plan.segmentId])).digest("hex");
         }
         const taskMode = normalizeTaskMode(params.taskMode || params.mode || segment.taskMode || segment.mode);
+        // 影策 profile.MaxAudios 真值链：按本段实际选用的视频模型读 maxAudios，
+        // 节点 selectedVideoModel 已由 extractParams 解析（含制作设置/默认值回落）；
+        // 非 reference_to_video 模式上限 0。整个执行链不再写死 3/0。
+        const aiConfigForAudioLimit = this.stores.settings.get("ai.config");
+        const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
+            || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
+            || H3_DEFAULT_SELECTED_VIDEO_MODEL;
+        const audioLimit = effectiveAudioLimit(
+            (model) => resolveModelMaxAudios(aiConfigForAudioLimit, model),
+            selectedVideoModelForLimit,
+            taskMode,
+        );
         const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode);
         assertReferenceCompilation(compilation);
         const submittedCompilationReferences = compilation.references;
         const scenePromptBase = segment.directorEngine ? compilation.compiledPrompt : appendScenePalettePrompt(compilation.compiledPrompt, sceneNodesByIds(project as { nodes?: unknown }, compilation.references.map((reference) => String(reference.sourceNodeId || ""))));
         const scenePrompt = scenePromptBase;
+        // 模型 promptMaxChars 真值：登记了上限才按码点硬拦（超限抛 PROMPT_TOO_LONG），
+        // 缺省/非法上限保持原行为。对齐影策 RuneCount 口径，不静默截断（截断会毁台词/时间码）。
+        assertVideoPromptWithinLimit(aiConfigForAudioLimit, selectedVideoModelForLimit, scenePrompt);
         const styleTemplates = defaults.styleTemplates;
         const styleTemplateId = params.styleTemplateId === undefined ? styleTemplateFromPrompt(scenePrompt, taskMode, styleTemplates) : params.styleTemplateId;
         if (styleTemplateId && !isH3StyleTemplateId(styleTemplateId, styleTemplates)) throw new Error(`无效的 H3 视觉风格模板：${styleTemplateId}`);
@@ -1079,7 +1475,10 @@ export class CanvasH3Runner {
         const refs = submittedCompilationReferences.map((reference) => ({ ...reference, type: reference.mediaType, name: reference.label } as H3Ref));
         // The segment switch controls its outgoing edge. A group head saves latent at index 1;
         // only index > 1 consumes the previous clip's latent. Standalone runs have no cross-task context.
-        const useSelectedVideoModel = params.selectedVideoModelEnabled === true;
+        // 画布不再认识 ComfyUI / RunningHub：H3 一律走「自选视频模型」，
+        // 具体跑本地引擎还是云端由引擎侧工作流的「运行位置」决定。
+        const useSelectedVideoModel = true;
+        params.selectedVideoModelEnabled = true;
         params.motionContextEnabled = !useSelectedVideoModel && Boolean(plan.continuation);
         if (plan.continuation?.index === 1) params.continuationAudioRefineEnabled = false;
         if (plan.continuation && !useSelectedVideoModel) {
@@ -1090,18 +1489,62 @@ export class CanvasH3Runner {
         const isI2v = taskMode === "i2v";
         const isFl2v = taskMode === "fl2v";
         const imageRefs = isT2v ? [] : refs.filter((ref) => ref.type === "image");
-        const audioRefs = isT2v || isI2v || isFl2v ? [] : refs.filter((ref) => ref.type === "audio");
+        // 「按对白自动音色」真消费点：auto 只发送编译期从台词派生的 autoVoiceGroupIds，
+        // custom 只发送用户逐组打开的 voiceEnabled 组。无法归组的历史/独立音频引用原样保留。
+        const voiceMode = String((segment as any).audioReferenceMode || "auto");
+        const autoVoiceGroupIds = new Set((Array.isArray((segment as any).autoVoiceGroupIds) ? (segment as any).autoVoiceGroupIds : []).map(String));
+        const characterGroups = recordOf((segment as any).h3CharacterGroups);
+        const customVoiceGroupIds = new Set(Object.values(characterGroups)
+            .map(recordOf)
+            .filter(group => group.voiceEnabled === true)
+            .map(group => String(group.id || "")));
+        const allowedVoiceGroupIds = voiceMode === "custom" ? customVoiceGroupIds : autoVoiceGroupIds;
+        // 段级音色覆写（用户真值）：指定音色的角色即使自动派生未命中（未重编译的历史 Clip /
+        // 本体无声线但手指派了样本）也纳入候选，仍受下方 profile.MaxAudios 上限截断。
+        const voiceOverrides = normalizeVoiceOverrides((segment as any).voiceOverrides);
+        for (const groupId of Object.keys(voiceOverrides)) allowedVoiceGroupIds.add(groupId);
+        let audioRefs = isT2v || isI2v || isFl2v ? [] : refs.filter((ref) => {
+            if (ref.type !== "audio") return false;
+            const groupId = String(ref.groupId || "");
+            return !groupId || allowedVoiceGroupIds.has(groupId);
+        });
+        // 真消费点：有覆写用指定 voiceStorageKey，无覆写沿用编译期本体音色（自动）。
+        audioRefs = applyVoiceOverridesToRefs(audioRefs, voiceOverrides);
+        // 影策 dramaSegmentAudioReferences 的做法：超出 profile.MaxAudios 的参考音频
+        // 写 Note 后跳过，不发送也不抛错。按当前模型上限截断，保留开口顺序在前的引用。
+        let audioLimitNote = "";
+        const capped = capAudioReferences(audioRefs, audioLimit);
+        if (capped.skipped.length) {
+            const skipped = capped.skipped.map(ref => String(ref.label || ref.name || ref.id || "参考音频"));
+            audioRefs = capped.kept;
+            audioLimitNote = `所选视频模型「${selectedVideoModelForLimit}」每段最多 ${audioLimit} 段参考音频，已跳过 ${skipped.length} 条超出上限的音色（${skipped.join("、")}），未随请求发送`;
+            logger.warn(`[h3-runner] ${audioLimitNote}`);
+        }
+        // 影策式段级持久 Note：本次运行实际跳过的音色写进 metadata.segments[].voiceReferenceNotes，
+        // 随段详情可查；生成日志 warnings（上方 audioLimitNote）照旧保留，两者互补而非替代。
+        // runtimeWrite 与结果回写同一通道；合并保留编译期写入的无样本/模式不支持原因，
+        // 只以本次实际超限覆盖旧的 audio_reference_limit，避免"旧数据/派生变化"留下过期 Note。
+        const runtimeVoiceNotes = voiceSkipNotesFromRefs({ skipped: capped.skipped, characterGroups, maxAudios: audioLimit });
+        const previousVoiceNotes = (segment as any).voiceReferenceNotes;
+        const persistedVoiceNotes = mergeVoiceReferenceNotes(previousVoiceNotes, runtimeVoiceNotes);
+        if (JSON.stringify(persistedVoiceNotes) !== JSON.stringify(previousVoiceNotes ?? [])) {
+            this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { voiceReferenceNotes: persistedVoiceNotes });
+        }
         const videoRefs = isT2v || isI2v || isFl2v ? [] : refs.filter((ref) => ref.type === "video");
         if (params.audioDrive === true) {
             const driverIndex = audioRefs.findIndex((ref) => String(ref.id || ref.bindingId || "") === String(params.audioDriveFile || ""));
-            if (driverIndex < 0) throw new Error("音频驱动文件必须从当前 Clip 的参考音频中选择");
-            params.audioDriveFile = await this.resolveRef(audioRefs[driverIndex]);
+            if (driverIndex < 0) {
+                // 被上限截断的驱动参考同样按 Note 跳过；本来就没选中的才视为错误。
+                if (audioLimitNote) {
+                    params.audioDrive = false;
+                    audioLimitNote += "；音频驱动参考一并跳过";
+                } else throw new Error("音频驱动文件必须从当前 Clip 的参考音频中选择");
+            } else params.audioDriveFile = await this.resolveRef(audioRefs[driverIndex]);
         }
         if (isI2v && imageRefs.length !== 1) throw new Error("I2V 必须且只能使用 1 张图片作为首帧");
         if (isFl2v && imageRefs.length !== 2) throw new Error("FL2V 必须使用 2 张图片作为首尾帧");
         if (imageRefs.length > 9) throw new Error("MiniMax H3 最多支持 9 张参考图片");
         if (videoRefs.length > 3) throw new Error("MiniMax H3 最多支持 3 段参考视频");
-        if (audioRefs.length > 3) throw new Error("MiniMax H3 最多支持 3 段参考音频");
         let compositeImagePath = "";
         if (composite) {
             const originalCompilation = compileReferenceSubmission(project, { ...segment, taskMode });
@@ -1133,12 +1576,43 @@ export class CanvasH3Runner {
             : previousCurrent;
         // Previous output is read only for tail extraction or post-processing; AV latent carries Motion Context.
         const chained = parent.input.runFromCurrent === true && plan.segmentIndex > 0;
-        const { usePreviousAsReference, useTailFrame, needsPreviousVideo } = resolveClipContinuation(segment, previous, chained, params);
+        const { usePreviousAsReference, useTailFrame, useVideoContinuation, needsPreviousVideo } = resolveClipContinuation(segment, previous, chained, params);
         const seamNeedsPrevious = params.faceRefineEnabled === true && (Number(params.seamFaceFadeFrames || 0) > 0 || Number(params.seamColourMatch || 0) > 0 || Number(params.seamAudioCrossfadeMs || 0) > 0);
         if (useTailFrame && !previous?.result) throw new Error(`Clip ${plan.segmentIndex} 已开启尾帧参考，但上一段没有可用成品视频`);
+        if (useVideoContinuation && !previous?.result) throw new Error(`上一段（Clip ${plan.segmentIndex - 1}）已开启视频续写、对本段生效，但上一段没有可用成品视频，请先生成上一段`);
         const previousPath = (needsPreviousVideo || seamNeedsPrevious) && previous?.result
             ? await this.resolveRef({ url: previous.result, storageKey: previous.resultStorageKey, name: `clip-${plan.segmentIndex}.mp4`, type: "video" })
             : "";
+        // 视频续写：把上一段成片当作工作流的“上一段视频”输入，并让工作流按续段分支执行。
+        // 逻辑完全走工作流原生路径（像素尾帧 → AddGuide → 裁头），这里只补输入与段号。
+        // 潜空间续写同边界语义：本段开关 → 本次运行导出 latent（latent_save）；上一段开关 →
+        // 本次运行携带上一段运行 ID（latent_prev_task），执行器探测到 H3 AV 结构时优先无损续写，
+        // 探测不到或种子缺失才回落到这里的 mp4 输入。批内来源取 completedByKey 的 childTaskId
+        // （runPlan 冻结快照看不到本批回写），跨批/缓存复用取 results 末条的 taskId。
+        const latentSave = segment.videoContinuation === true;
+        const previousResults = Array.isArray(recordOf(previousSnapshot).results) ? recordOf(previousSnapshot).results as Array<Record<string, unknown>> : [];
+        const latentPrevTask = String(completedByKey.get(`${plan.nodeId}:${String(previousSnapshot?.id || "")}`)?.childTaskId || previousResults.at(-1)?.taskId || "");
+        if (useSelectedVideoModel && ((useVideoContinuation && previous?.result) || latentSave)) {
+            const clipNumber = plan.numbering?.clipNumber ?? plan.segmentIndex + 1;
+            const configured = recordOf(params.selectedVideoModelFieldValues);
+            const keys = Object.keys(configured).length ? Object.keys(configured) : [String(params.selectedVideoModel || "")];
+            const nextValues: Record<string, unknown> = {};
+            for (const key of keys) {
+                if (!key) continue;
+                nextValues[key] = {
+                    ...recordOf(configured[key]),
+                    ...(latentSave ? { latent_save: true } : {}),
+                    ...(useVideoContinuation && previous?.result ? {
+                        prev_video: String(previous.result),
+                        resume_prev: true,
+                        start_segment: clipNumber,
+                        end_segment: clipNumber,
+                        ...(latentPrevTask ? { latent_prev_task: latentPrevTask } : {}),
+                    } : {}),
+                };
+            }
+            if (Object.keys(nextValues).length) params.selectedVideoModelFieldValues = nextValues;
+        }
         let prompt = scenePrompt;
         const submittedImageReferences = imageRefs.map((ref) => isCompositeRef(ref) && compositeMedia
             ? { ...ref, url: this.stores.media.url(compositeMedia), storageKey: compositeMedia.storageKey }
@@ -1148,17 +1622,59 @@ export class CanvasH3Runner {
             ...videoRefs,
             ...audioRefs,
         ];
+        // 制作设置「每段最多参考图」：在尾帧路由之前按人物优先收窄图片参考，
+        // 超出的设定仍留在 compiledPrompt 文字描述里（不丢信息）。0 或不传=按模型上限。
+        // 尾帧续写场景（previousPath）依赖参考图编号对齐潜变量，跳过截断避免破坏一致性。
+        const referenceLimit = Number(params.referenceLimit || 0);
+        if (referenceLimit > 0 && !previousPath) {
+            const roleRank = (ref: Record<string, unknown>) => {
+                const role = String(ref.role || "");
+                if (/identity|character|人物|角色/.test(role)) return 0;
+                if (/prop|道具/.test(role)) return 1;
+                if (/scene|environment|场景|环境/.test(role)) return 2;
+                return 3;
+            };
+            const imageRefsAll = actualReferences.filter(ref => String(ref.type || "image") === "image");
+            if (imageRefsAll.length > referenceLimit) {
+                const kept = new Set([...imageRefsAll].sort((a, b) => roleRank(a) - roleRank(b)).slice(0, referenceLimit));
+                actualReferences = actualReferences.filter(ref => kept.has(ref) || String(ref.type || "image") !== "image");
+            }
+        }
         let runtimeTaskMode = taskMode;
-        if (previousPath && useTailFrame) {
-            const tail = await this.captureTailFrame(previousPath, `h3-tail-${parent.id}-${plan.segmentIndex}.png`);
-            const routed = routeTailFrameInput(taskMode, images, actualReferences, {
-                id: `runtime-tail-${plan.segmentId}`, name: `Clip ${plan.segmentIndex} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
-                runtime: true, sourceSegmentId: previous?.id, resolved: tail.filePath, url: this.stores.media.url(tail), storageKey: tail.storageKey,
-            });
-            images.splice(0, images.length, ...routed.images);
-            actualReferences = routed.actualReferences;
-            runtimeTaskMode = routed.taskMode;
-            prompt = appendTailFramePrompt(prompt, `Clip ${plan.segmentIndex}`, routed.tailImageOrdinal);
+        // 尾帧锚点写在「上一段」（previous），不是当前段：影策 TailFrameResourceID 口径——
+        // 视频就绪时尾帧已抽出并持久化，下一段直接消费；没有才现场从成片截帧（兼容存量画布）。
+        // CAS 保护：锚点必须绑定上一段「当前」视频（sourceStorageKey），视频换过则旧尾帧作废重抽，
+        // 对齐影策 WHERE video_resource_id=? AND tail_frame_resource_id='' 的迟到旧尾帧防护。
+        const anchor = previous?.tailFrameAnchor as { storageKey?: string; sourceStorageKey?: string } | undefined;
+        const anchorMatchesVideo = Boolean(anchor?.sourceStorageKey)
+            && String(anchor?.sourceStorageKey || "") === String(previous?.resultStorageKey || "");
+        const persistedTailKey = anchorMatchesVideo ? String(anchor?.storageKey || "") : "";
+        if (useTailFrame && (persistedTailKey || previousPath)) {
+            let tailStorageKey = persistedTailKey;
+            let tailUrl = persistedTailKey ? `/media/${encodeURIComponent(persistedTailKey)}` : "";
+            let tailResolved = "";
+            if (persistedTailKey) {
+                tailResolved = await this.resolveRef({ url: tailUrl, storageKey: persistedTailKey, name: `clip-${plan.segmentIndex - 1}-tail.png`, type: "image" });
+            } else {
+                // 存量兼容：上一段还没抽出尾帧，现场截帧并写回持久槽。
+                const tail = await this.captureTailFrame(previousPath, `h3-tail-${parent.id}-${plan.segmentIndex}.png`);
+                if (previous?.id) this.patchSegment(input.projectId, plan.nodeId, String(previous.id), {
+                    tailFrameAnchor: { storageKey: tail.storageKey, sourceStorageKey: String(previous.resultStorageKey || ""), capturedAt: Date.now() },
+                });
+                tailStorageKey = tail.storageKey;
+                tailUrl = this.stores.media.url(tail);
+                tailResolved = tail.filePath;
+            }
+            if (tailResolved) {
+                const routed = routeTailFrameInput(taskMode, images, actualReferences, {
+                    id: `runtime-tail-${plan.segmentId}`, name: `Clip ${plan.segmentIndex} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
+                    runtime: true, sourceSegmentId: previous?.id, resolved: tailResolved, url: tailUrl, storageKey: tailStorageKey,
+                });
+                images.splice(0, images.length, ...routed.images);
+                actualReferences = routed.actualReferences;
+                runtimeTaskMode = routed.taskMode;
+                prompt = appendTailFramePrompt(prompt, `Clip ${plan.segmentIndex}`, routed.tailImageOrdinal);
+            }
         }
         prompt = applyH3StyleTemplate(prompt, taskMode, styleTemplateId as string | null, styleTemplates);
         // Only explicitly bound video references enter model conditioning.
@@ -1168,11 +1684,36 @@ export class CanvasH3Runner {
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
         }
-        const selectedVideoDuration = Number(params.duration || segment.duration || 5);
-        const requestedEngine = h3ExecutionMode(params.minimaxEngine || params.engine || metadata.minimaxEngine);
+        // 段时长优先级：显式 params > segment.duration > storyboardShots 求和 > 兜底 5。
+        // v2 段本身常不带 duration（画布段 duration=0），但 storyboardShots[].duration 是
+        // 由 shot.duration_frames/fps 派生的权威值；不从这里取就会一律落 5 秒。
+        const storyboardSeconds = Array.isArray(segment.storyboardShots)
+            ? (segment.storyboardShots as Array<Record<string, unknown>>)
+                .reduce((sum: number, shot) => sum + Number(shot?.duration || 0), 0) : 0;
+        const selectedVideoDuration = Number(params.duration)
+            || Number(segment.duration)
+            || (storyboardSeconds > 0 ? Number(storyboardSeconds.toFixed(3)) : 5);
+        const requestedEngine = String(params.minimaxEngine || params.engine || metadata.minimaxEngine || "auto");
+        // 本次运行的分辨率档位（标准 resolution）优先于 Clip 保存值：
+        // 只往顶层发 size 会被引擎 fields 里的显式 width/height 覆盖（custom 通道最后写），
+        // 所以在这里按共享换算得到 H3 对齐尺寸，直接决定真正写入工作流字段的 width/height。
+        const requestedResolution = String(params.resolution ?? "").trim();
+        const resolutionTier = requestedResolution ? dramaVideoResolutionToH3(requestedResolution, params.aspectRatio) : null;
+        const resolutionDims = resolutionTier ? dramaVideoPixels(resolutionTier.aspectRatio, resolutionTier.megapixels) : null;
+        const sizeDims = resolutionDims || estimateH3Dimensions(params);
         const selectedVideoParams = {
             mode: runtimeTaskMode, taskMode: runtimeTaskMode, duration: selectedVideoDuration,
             selectedVideoModelFieldValues: params.selectedVideoModelFieldValues,
+            // 自选视频模型工作流只认 width/height（不认 aspectRatio/megapixels），缺了就
+            // 回落引擎默认 9:16，段上写 16:9 也不生效。
+            ...(sizeDims ? { width: sizeDims.width, height: sizeDims.height } : {}),
+            // size/resolution 非 H3_PARAM_KEYS，随请求下发到自选模型工作流
+            // （video-dispatcher 的 workflowValues → engine.createVideo）供日志与标准字段映射使用。
+            ...(resolutionTier ? { size: resolutionTier.size, resolution: requestedResolution }
+                : {
+                    ...(params.size !== undefined ? { size: String(params.size) } : {}),
+                    ...(params.resolution !== undefined ? { resolution: String(params.resolution) } : {}),
+                }),
         };
         const selectedVideoRunTarget = requestedEngine === "auto" ? "hybrid" : requestedEngine === "runninghub" ? "cloud" : "local";
         Object.assign(params, {
@@ -1190,21 +1731,16 @@ export class CanvasH3Runner {
             runninghubWorkflowJson: metadata.minimaxRunningHubWorkflowJson,
             useWallet: metadata.minimaxRunningHubUseWallet,
         });
-        const localOnlyReason = h3LocalOnlyReason(params);
-        const runningHubReady = requestedEngine !== "local" && !useSelectedVideoModel && this.runningHub.ready(params);
-        const localReady = useSelectedVideoModel || requestedEngine !== "auto" || localOnlyReason || !runningHubReady
-            ? true
-            : (await this.comfy.status()).connected;
-        const engine = useSelectedVideoModel ? "selected-video-model" : requestedEngine === "local" ? "local" : this.runningHub.queue.select(requestedEngine, runningHubReady, localOnlyReason, childId, localReady);
+        // 具体跑 ComfyUI 还是 RunningHub 由引擎侧的工作流「运行位置」决定，画布只负责发起。
         params.requestedEngine = requestedEngine;
-        params.resolvedEngine = engine;
-        if (localOnlyReason && requestedEngine === "auto") params.routingReason = localOnlyReason;
+        params.resolvedEngine = "selected-video-model";
         for (const reference of submittedCompilationReferences) {
             const key = String(reference.storageKey || ""), digest = input.runPlan?.referenceDigests?.[key];
             const media = key && this.stores.media.meta(key);
             if (digest && (!media || !fs.existsSync(media.filePath) || await sha256File(media.filePath) !== digest)) throw new Error(`参考文件在提交前已变化：${key}`);
         }
         const submission = {
+            ...(plan.numbering ? { numbering: plan.numbering } : {}),
             authoredPrompt: String(segment.prompt || ""),
             editableReferences,
             semanticPrompt: compilation.semanticPrompt,
@@ -1213,18 +1749,17 @@ export class CanvasH3Runner {
             actualReferences,
             ...(composite ? { storyboardComposite: { rows: composite.rows, columns: composite.columns, sourceBindingIds: composite.sourceBindingIds, panels: composite.panels } } : {}),
             sourceHash: String(segment.directorSourceHash || ""), authoredPromptHash: stableH3Fingerprint(segment.prompt || ""), compiledPromptHash: stableH3Fingerprint(prompt),
-            warnings: compilation.issues.filter((issue) => issue.severity === "warning"),
+            warnings: [
+                ...compilation.issues.filter((issue) => issue.severity === "warning"),
+                ...(audioLimitNote ? [{ severity: "warning" as const, code: "audio_reference_limit", message: audioLimitNote }] : []),
+            ],
             continuation: { tailFrame: useTailFrame, previousVideo: usePreviousAsReference, motionContext: Boolean(plan.continuation), requestedMode: taskMode, runtimeMode: runtimeTaskMode },
         };
-        const generationSettings = useSelectedVideoModel
-            ? this.videoDispatcher!.generationSettings({ model: selectedVideoModel, prompt, seconds: String(selectedVideoDuration), workflowReferenceCount: actualReferences.length, params: selectedVideoParams })
-            : generationSettingsSnapshot(params, {
-                engine, workflow: "MiniMax H3", taskMode: String(params.taskMode || segment.taskMode || "r2v"),
-            });
-        const loggedParams = useSelectedVideoModel ? { submission, generationSettings } : { ...params, submission, generationSettings };
+        const generationSettings = this.videoDispatcher!.generationSettings({ model: selectedVideoModel, prompt, seconds: String(selectedVideoDuration), workflowReferenceCount: actualReferences.length, params: selectedVideoParams });
+        const loggedParams = { submission, generationSettings };
         const log = this.stores.logs.create({
             projectId: String(parent.input.projectId), nodeId: plan.nodeId, segmentId: plan.segmentId,
-            status: "queued", platform: engine || "comfyui", workflow: useSelectedVideoModel ? selectedVideoModel : "MiniMax H3", model: useSelectedVideoModel ? selectedVideoModel : String(params.modelName || ""), taskMode: String(params.taskMode || segment.taskMode || "r2v"),
+            status: "queued", platform: "selected-video-model", source: "pipeline", workflow: selectedVideoModel, model: selectedVideoModel, taskMode: String(params.taskMode || segment.taskMode || "r2v"),
             prompt, references: actualReferences, inputCounts: { image: images.length, video: referenceVideos.length, audio: audios.length }, startedAt: new Date().toISOString(), durationMs: 0, outputs: [],
             params: loggedParams,
         });
@@ -1243,32 +1778,25 @@ export class CanvasH3Runner {
             ...(previousPath && (usePreviousAsReference || seamNeedsPrevious) ? { previousVideo: previousPath } : {}),
         };
         const bind = (created: RuntimeTask) => this.bindChild(parent.id, plan, created.id, log.id);
-        let child: RuntimeTask;
-        try {
-            if (useSelectedVideoModel) {
-                const started = this.videoDispatcher!.start({
-                    model: selectedVideoModel,
-                    prompt,
-                    references: actualReferences.filter((reference) => String(reference.mediaType || reference.type || "image").startsWith("image")).map(videoModelReference),
-                    videoReferences: actualReferences.filter((reference) => String(reference.mediaType || reference.type || "").startsWith("video")).map(videoModelReference),
-                    audioReferences: actualReferences.filter((reference) => String(reference.mediaType || reference.type || "").startsWith("audio")).map(videoModelReference),
-                    workflowReferenceCount: actualReferences.length,
-                    seconds: String(selectedVideoDuration),
-                    runTarget: selectedVideoRunTarget,
-                    params: {
-                        ...selectedVideoParams,
-                        parentTaskId: parent.id,
-                        canvasBinding: { projectId: parent.input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId, generationLogId: log.id },
-                    },
-                    clientTaskId: childId,
-                }, bind);
-                const created = this.stores.tasks.get(started.taskId);
-                if (!created) throw new Error("自选视频模型执行器创建任务后未返回任务记录");
-                child = created;
-            } else {
-                child = await this.comfy.run("minimax-h3", childInput, childParams, undefined, childId, bind);
-            }
-        } finally { this.runningHub.queue?.unreserve(childId); }
+        const started = this.videoDispatcher!.start({
+            model: selectedVideoModel,
+            prompt,
+            references: actualReferences.filter((reference) => String(reference.mediaType || reference.type || "image").startsWith("image")).map(videoModelReference),
+            videoReferences: actualReferences.filter((reference) => String(reference.mediaType || reference.type || "").startsWith("video")).map(videoModelReference),
+            audioReferences: actualReferences.filter((reference) => String(reference.mediaType || reference.type || "").startsWith("audio")).map(videoModelReference),
+            workflowReferenceCount: actualReferences.length,
+            seconds: String(selectedVideoDuration),
+            runTarget: selectedVideoRunTarget,
+            params: {
+                ...selectedVideoParams,
+                parentTaskId: parent.id,
+                canvasBinding: { projectId: parent.input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId, generationLogId: log.id },
+            },
+            clientTaskId: childId,
+        }, bind);
+        const created = this.stores.tasks.get(started.taskId);
+        if (!created) throw new Error("自选视频模型执行器创建任务后未返回任务记录");
+        const child: RuntimeTask = created;
         if (compositeTempDir) {
             void this.cleanupStoryboardCompositeWhenTerminal(child.id, compositeTempDir);
             compositeTempDir = undefined;
@@ -1322,7 +1850,7 @@ export class CanvasH3Runner {
         const node = project && (project.nodes as Array<Record<string, unknown>>).find((item) => String(item.id || "") === plan.nodeId);
         const segment = Array.isArray(recordOf(node?.metadata).segments)
             ? (recordOf(node?.metadata).segments as H3Segment[]).find((item) => item.id === plan.segmentId) : undefined;
-        if (!segment) throw new Error(`Clip ${plan.segmentIndex + 1} 已不存在，请刷新画布后重试`);
+        if (!segment) throw new Error(`Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 已不存在，请刷新画布后重试`);
         return segment;
     }
 
@@ -1367,7 +1895,7 @@ export class CanvasH3Runner {
         });
     }
 
-    private finishParentNode(task: RuntimeTask, status: string, error = "") {
+    private finishParentNode(task: RuntimeTask, status: string, error = "", failureLayer = "") {
         const input = normalizeInput(task.input as H3RunInput);
         const project = this.stores.projects.get(input.projectId);
         if (!project) return;
@@ -1384,7 +1912,7 @@ export class CanvasH3Runner {
                 && (segment.parentTaskId || segment.status === "awaiting_confirmation" && segment.runtimeTaskId));
             const operations: CanvasOperation[] = owned.map((segment) => ({
                 type: "update_h3_segment", nodeId: String(node.id), segmentId: String(segment.id),
-                patch: { status, progress: task.progress, runtimeTaskId: "", parentTaskId: "", ...(status === "error" ? { errorDetails: error } : {}) },
+                patch: { status, progress: task.progress, runtimeTaskId: "", parentTaskId: "", ...(status === "error" ? { errorDetails: error, failureLayer } : {}) },
                 ...(status === "cancelled" ? { patchDelete: ["errorDetails"] } : {}),
                 expectedFields: { parentTaskId: task.id },
             }));
@@ -1408,6 +1936,18 @@ export class CanvasH3Runner {
     }
 
     private async waitForTerminal(parentId: string, childId: string, base: number, weight: number) {
+        // 无进展兜底（权威在引擎，见常量块）：引擎在 effective 阈值内判
+        // watchdog_stalled 并写终态，Backend 本轮只在「远超 effective + 宽限
+        // 仍无终态」或子任务行不存在（孤儿）时收敛；引擎关闭（effective=0）
+        // 时永不据无进展判死。子任务行不存在仍立即抛错（孤儿情形，与
+        // 引擎执行无关，保留原口径）。
+        let lastProgress = Number.NaN;
+        let lastUpdatedAt = Number.NaN;
+        let lastProgressAt = Date.now();
+        // 引擎 effective 阈值：子任务 params 的单任务覆盖优先，未带时按
+        // 引擎默认值推导（Backend 读不到引擎设置存储，见常量块说明）。
+        // 每轮重读：params 若被后续写回修正，兜底口径随之更新。
+        let engineStallMs = ENGINE_DEFAULT_PROGRESS_STALL_MS;
         while (true) {
             this.assertActive(parentId);
             const child = this.stores.tasks.get(childId);
@@ -1422,6 +1962,22 @@ export class CanvasH3Runner {
                 if (progress > parent.progress) this.update(parentId, { progress });
             }
             if (["succeeded", "failed", "cancelled"].includes(child.status)) return child;
+            if (child.params && "stallTimeoutMs" in child.params) engineStallMs = resolveEngineStallMs(child.params.stallTimeoutMs);
+            const childProgress = Number(child.progress);
+            const childUpdatedAt = Date.parse(child.updatedAt || "");
+            // updated_at 解析失败时用墙钟兜底：仍按「本轮进度基线时刻」判断无进展时长。
+            // 若 DB 里的 updated_at 自本轮首读起就从未变化（基线未刷新），
+            // 已静止的时长比「本轮已等待时长」更长，直接据此判超时——这样能立即收口
+            // 已在等待前冻住的子任务，而不是再等一个完整的阈值窗口。
+            const effectiveUpdatedAt = Number.isFinite(childUpdatedAt) ? childUpdatedAt : lastProgressAt;
+            if (childProgress !== lastProgress || effectiveUpdatedAt !== lastUpdatedAt) {
+                lastProgress = childProgress;
+                lastUpdatedAt = effectiveUpdatedAt;
+                lastProgressAt = Date.now();
+            }
+            if (isH3ChildNoProgressFallbackExceeded(Date.now(), lastProgressAt, lastUpdatedAt, engineStallMs)) {
+                throw new Error(`H3 子任务长时间无进展且引擎侧已超过无进展阈值仍无终态（${childId}），已停止等待并收敛为失败，不重复提交生成`);
+            }
             await new Promise((resolve) => setTimeout(resolve, 500));
         }
     }
@@ -1434,7 +1990,6 @@ export class CanvasH3Runner {
         const child = this.stores.tasks.get(id);
         if (!child || ["succeeded", "failed", "cancelled"].includes(child.status)) return;
         if (child.kind === "canvas-video") this.videoDispatcher?.cancel(id);
-        else this.comfy.cancel(id);
     }
 
     private update(id: string, patch: Parameters<Stores["tasks"]["update"]>[1]) {
@@ -1445,12 +2000,89 @@ export class CanvasH3Runner {
 
     private publish(task: RuntimeTask, type: string) { this.events.publish({ type, entityId: task.id, payload: task }); }
 
+    /**
+     * 影策自动 requeue：结果已落凭证但回写失败的 task，按 4 档退避延时自动重放保存（不新建/不调模型/不扣费）。
+     * 递增 attempts 写回 checkpoint（防无限循环），超预算/超窗则停止、留给用户手动「重试保存」。
+     */
+    private scheduleAutoRecovery(id: string): void {
+        if (this.recoveryTimers.has(id)) return;
+        const current = this.stores.tasks.get(id);
+        if (!current || current.status !== "failed") return;
+        const cp = readCheckpoint(current.params);
+        if (!canAutoRecover(cp, current.status)) return;
+        const attempts = cp!.attempts;
+        // 先把本次尝试计数写回，进程重启后启动时扫描据此判断剩余预算。
+        this.stores.tasks.update(id, { params: { mediaRecovery: markAutoAttempt(cp!) } });
+        const delay = nextRecoveryDelay(attempts);
+        const timer = setTimeout(() => {
+            this.recoveryTimers.delete(id);
+            void this.recoverTaskMedia(id).then((ok) => {
+                if (!ok) return; // 恢复失败（如绑定已变），不再自动重试，交由用户判断
+                const done = this.stores.tasks.get(id);
+                if (done?.status === "failed") this.scheduleAutoRecovery(id);
+            }).catch(() => undefined);
+        }, delay);
+        // 定时器不阻塞进程退出（dev 热重载/关停）。
+        if (typeof timer.unref === "function") timer.unref();
+        this.recoveryTimers.set(id, timer);
+    }
+
+    /** 启动扫描：进程重启后内存定时器丢失，对仍 failed 且可恢复的 task 重新挂调度。 */
+    reconcileRecovery(): number {
+        let scheduled = 0;
+        for (const task of this.stores.tasks.list({ status: "failed" })) {
+            if (!readCheckpoint(task.params)) continue;
+            const before = this.recoveryTimers.size;
+            this.scheduleAutoRecovery(task.id);
+            if (this.recoveryTimers.size > before) scheduled += 1;
+        }
+        return scheduled;
+    }
+
+    /**
+     * 影策媒体恢复的本地等价：结果凭证已在 params.mediaRecovery，只重放「保存/回写」这一动作。
+     * 不新建 task、不重新调用模型、不重复扣费——同一 task 从 failed 直接收敛。
+     * 返回是否确已恢复；无凭证/无画布绑定时返回 false（交给调用方走常规重试）。
+     */
+    async recoverTaskMedia(id: string): Promise<boolean> {
+        const current = this.stores.tasks.get(id);
+        if (!current || current.status !== "failed") return false;
+        const cp = readCheckpoint(current.params);
+        if (!cp) return false;
+        // 用 checkpoint 里已落盘的本地凭证重建 result.media（结果身份不变），再走统一写回。
+        const media = cp.items.map(item => ({
+            storageKey: item.storageKey, mimeType: item.mimeType, name: item.name,
+            bytes: item.size, url: `/media/${encodeURIComponent(item.storageKey)}`, status: "success",
+        }));
+        const restored: RuntimeTask = { ...current, status: "succeeded", result: { ...recordOf(current.result), media }, error: null };
+        const written = await writeBackH3Task(this.stores, this.events, restored, { firstPassReady: false });
+        if (!written) return false;
+        const succeeded = this.update(id, { status: "succeeded", error: null,
+            result: { ...recordOf(restored.result), failureLayer: "", recoveredFromCheckpoint: cp.fingerprint },
+            params: { mediaRecovery: { ...cp, stage: "completed" } } });
+        this.finishParentNode(succeeded, "success");
+        return true;
+    }
+
     private fail(id: string, error: unknown) {
         if (this.stores.tasks.get(id)?.status === "cancelled") return;
-        const message = error instanceof Error ? error.message : String(error);
-        const task = this.update(id, { status: "failed", error: message });
-        this.finishParentNode(task, "error", message);
+        const message = describeFailure(error);
+        const failureLayer = classifyH3Failure(message);
+        const current = this.stores.tasks.get(id);
+        // 影策媒体恢复：结果已拿到但保存/回写失败（archive 层）时，先把结果凭证落 checkpoint，
+        // 使后续「重试保存」能只重放回写、不重新生成/扣费。checkpoint 只存本地 storageKey（脱敏）。
+        let recoveryParams: Record<string, unknown> | undefined;
+        if (failureLayer === "archive") {
+            const existing = readCheckpoint(current?.params);
+            const cp = existing || buildMediaCheckpoint(current?.result, "archive");
+            if (cp) recoveryParams = { mediaRecovery: cp };
+        }
+        const task = this.update(id, { status: "failed", error: message, result: { ...recordOf(current?.result), failureLayer },
+            ...(recoveryParams ? { params: recoveryParams } : {}) });
+        this.finishParentNode(task, "error", message, failureLayer);
         this.currentChildren.delete(id);
+        // 影策自动 requeue：可恢复的归档失败按退避延时自动重放保存。
+        if (recoveryParams) this.scheduleAutoRecovery(id);
     }
 
     private async resolveRef(ref: H3Ref) {
@@ -1504,7 +2136,7 @@ export class CanvasH3Runner {
         return new Promise<ReturnType<Stores["media"]["store"]>>((resolve, reject) => {
             const chunks: Buffer[] = [];
             const errors: Buffer[] = [];
-            const child = spawn(process.env.FFMPEG_PATH || "ffmpeg", ["-hide_banner", "-loglevel", "error", "-sseof", "-0.05", "-i", videoPath, "-frames:v", "1", "-vf", "scale='if(gt(iw,ih),min(768,iw),-2)':'if(gt(iw,ih),-2,min(768,ih))'", "-f", "image2pipe", "-vcodec", "png", "pipe:1"], { stdio: ["ignore", "pipe", "pipe"] });
+            const child = spawn(mediaToolPath("ffmpeg"), ["-hide_banner", "-loglevel", "error", "-sseof", "-0.05", "-i", videoPath, "-frames:v", "1", "-vf", "scale='if(gt(iw,ih),min(768,iw),-2)':'if(gt(iw,ih),-2,min(768,ih))'", "-f", "image2pipe", "-vcodec", "png", "pipe:1"], { stdio: ["ignore", "pipe", "pipe"] });
             child.stdout.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
             child.stderr.on("data", (chunk) => errors.push(Buffer.from(chunk)));
             child.once("error", reject);
@@ -1551,10 +2183,15 @@ export function resolveClipContinuation(
     const usePreviousAsReference = false; // Legacy flags are preserved in history but never consumed.
     // 尾帧是上一段到下一段的首状态锚点，单独运行当前 Clip 时仍可生效。
     const useTailFrame = previous?.tailFrameContinuation === true;
+    // 视频续写走工作流原生续段分支：上一段成片作为“上一段视频”输入，像素帧 + 音频都做引导。
+    // 与尾帧参考同为边界语义：开关挂在源段上，由下一段运行时消费（2026-11-08 修复，
+    // 此前误读当前段自己的开关，导致第一段挂开关后运行报“上一段没有可用成品视频”）。
+    const useVideoContinuation = previous?.videoContinuation === true;
     return {
         usePreviousAsReference,
         useTailFrame,
-        needsPreviousVideo: (usePreviousAsReference || useTailFrame) && Boolean(previous?.result),
+        useVideoContinuation,
+        needsPreviousVideo: (usePreviousAsReference || useTailFrame || useVideoContinuation) && Boolean(previous?.result),
     };
 }
 
@@ -1581,12 +2218,57 @@ function normalizeInput(input: H3RunInput): H3RunInput {
     const rawParams = recordOf(input.params);
     // Normalize after merging each Clip's settings. Resolving defaults here
     // would give the whole batch one seed and override unrelated fixed seeds.
-    return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined,
+    return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
         endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: input.skipCompleted === true, forceRegenerate: input.forceRegenerate === true,
         ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
 }
 
 function recordOf(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
+
+/**
+ * 失败原因转可诊断文本。
+ * 引擎/工作流的 error 常是 {code, message, ...} 或 {error: {...}} 对象；直接 String() 会写成
+ * "[object Object]"，任务历史里只剩这一串，无法定位（真实发生过：整段生成失败只留一行 [object Object]）。
+ * 顺序：Error.message > message > error 字段 > code > JSON 序列化 > 兜底文案。
+ */
+export function describeFailure(error: unknown, depth = 0): string {
+    if (error instanceof Error) return error.message || error.name || "未知错误";
+    if (typeof error === "string") {
+        const s = error.trim();
+        if (s === "[object Object]") return "引擎错误对象未能解析（[object Object]）；请查引擎 :8300 / ComfyUI :8188 日志确认真实失败原因";
+        return s || "未知错误";
+    }
+    if (error && typeof error === "object") {
+        // 嵌套过深直接收口：自引用/环形结构不能让失败路径自己栈溢出。
+        if (depth >= 3) {
+            try {
+                const shallow = JSON.stringify(error);
+                return shallow && shallow !== "{}" ? shallow : "未知错误";
+            } catch { return "未知错误"; }
+        }
+        const item = error as { message?: unknown; error?: unknown; code?: unknown; detail?: unknown; reason?: unknown };
+        for (const key of ["message", "error", "detail", "reason"] as const) {
+            const value = item[key];
+            if (typeof value === "string" && value.trim()) return value;
+            if (value && typeof value === "object") {
+                const nested = describeFailure(value, depth + 1);
+                if (nested !== "未知错误" && nested !== "[object Object]") return nested;
+            }
+        }
+        if (typeof item.code === "string" && item.code.trim()) return item.code;
+        try {
+            const json = JSON.stringify(error, (key, value) => (value && typeof value === "object" && Object.keys(value).includes("self") ? undefined : value));
+            if (json && json !== "{}") return json;
+        } catch { /* 循环引用等：落到兜底 */ }
+    }
+    if (error === null || error === undefined) return "未知错误";
+    if (typeof error === "object") {
+        // 走到这里说明前面所有取值都落空：给可读类型名，绝不返回 "[object Object]"。
+        const name = (error as { constructor?: { name?: string } }).constructor?.name;
+        return name && name !== "Object" ? `未知错误（${name}）` : "未知错误";
+    }
+    return String(error);
+}
 
 function videoModelReference(reference: Record<string, unknown>) {
     const stringValue = (key: string) => typeof reference[key] === "string" && reference[key] ? String(reference[key]) : undefined;
@@ -1602,6 +2284,15 @@ function videoModelReference(reference: Record<string, unknown>) {
 function confirmationOf(task: RuntimeTask): H3Confirmation {
     const value = recordOf(task.result?.confirmation);
     return { cursor: Number(value.cursor || 0), revision: Number(value.revision || 0), pending: Array.isArray(value.pending) ? value.pending as PendingH3[] : [], ...(value.inFlight ? { inFlight: value.inFlight as H3Confirmation["inFlight"] } : {}), ...(value.prepared ? { prepared: value.prepared as H3Confirmation["prepared"] } : {}) };
+}
+
+function classifyH3Failure(message: string): string {
+    if (/ECONNREFUSED|ECONNRESET|ETIMEDOUT|fetch failed|socket hang up|连接.*失败|ComfyUI.*不可达|网络/i.test(message)) return "connection";
+    if (/媒体不存在|回写失败|归档|storage|storeStream|filePath/i.test(message)) return "archive";
+    if (/规格不符|specification|分辨率.*不匹配|尺寸.*不符/i.test(message)) return "specification";
+    if (/验证|validation|参考.*缺少|编译|参数.*不匹配|不匹配.*模式|prompt_outputs|invalid/i.test(message)) return "validation";
+    if (/生成失败|execution|采样|sampling|OOM|CUDA|out of memory/i.test(message)) return "generation";
+    return "unknown";
 }
 
 function h3ChildId(parentId: string, nodeId: string, segmentId: string, phase: string, attempt: number): string {
@@ -1625,16 +2316,21 @@ function normalizeTaskMode(value: unknown) {
     return "ref2va";
 }
 
-function extractParams(segment: H3Segment, override: Record<string, unknown>, metadata: Record<string, unknown>, defaults: Record<string, unknown>): Record<string, unknown> {
-    return effectiveH3Runtime(segment, override, metadata, defaults).params;
+function extractParams(segment: H3Segment, override: Record<string, unknown>, metadata: Record<string, unknown>, defaults: Record<string, unknown>, selectedModelOnly = true): Record<string, unknown> {
+    return effectiveH3Runtime(segment, override, metadata, defaults, selectedModelOnly).params;
 }
 
 /**
  * 自选视频模型执行的是它自己的工作流，H3 原生的潜空间续写与分阶段二采在上面不会执行。
  * 这里只关闭本次运行的有效参数，不写回 Clip；切回原生 H3 时仍按原保存值运行。
  */
-function effectiveH3Runtime(segment: H3Segment, override: Record<string, unknown>, metadata: Record<string, unknown>, defaults: Record<string, unknown>) {
+function effectiveH3Runtime(segment: H3Segment, override: Record<string, unknown>, metadata: Record<string, unknown>, defaults: Record<string, unknown>, selectedModelOnly = false) {
     const runtime = resolveH3Runtime(segment, override, metadata, defaults);
+    // 只剩自选模型时：段/节点/请求都没选模型时 defaults 已注入全局默认；这里只兜底全局也为空的情况。
+    if (selectedModelOnly && !String(runtime.params.selectedVideoModel || "").trim()) {
+        runtime.params.selectedVideoModelEnabled = true;
+        runtime.params.selectedVideoModel = H3_DEFAULT_SELECTED_VIDEO_MODEL;
+    }
     if (runtime.params.selectedVideoModelEnabled !== true) return runtime;
     const params: Record<string, unknown> = {
         ...runtime.params,

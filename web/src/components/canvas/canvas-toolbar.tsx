@@ -1,5 +1,5 @@
 import { Button, Dropdown, Tooltip, type MenuProps } from "antd";
-import { Plus, Upload, MousePointer2, Hand, Undo2, Redo2, Ellipsis, Focus, PencilLine, Grid2x2, Trash2, Group } from "lucide-react";
+import { Plus, Upload, MousePointer2, Hand, Undo2, Redo2, Ellipsis, Focus, PencilLine, Grid2x2, Trash2, Group, Scaling, Download } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { getNodePluginId, listNodeDefinitions, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
 import { getNodeSpec } from "@/constant/canvas";
@@ -9,6 +9,9 @@ import { useThemeStore } from "@/stores/use-theme-store";
 export function CanvasToolbar({
     onFocusSelection,
     onBatchRename,
+    onUnifySize,
+    onBatchDownload,
+    downloading = false,
     selectedCount,
     deleteDisabled = false,
     showSelectionActions,
@@ -38,6 +41,11 @@ export function CanvasToolbar({
 }: {
     onFocusSelection: () => void;
     onBatchRename: () => void;
+    onUnifySize: () => void;
+    /** 批量下载选中节点：由页面接线（过滤 selectedNodeIds 后调 exportCanvasNodes）。 */
+    onBatchDownload?: () => void;
+    /** 下载进行中：按钮显示 loading 并阻止重复点击。 */
+    downloading?: boolean;
     selectedCount: number;
     deleteDisabled?: boolean;
     showSelectionActions: boolean;
@@ -78,7 +86,7 @@ export function CanvasToolbar({
         ...(extensionDefs.length ? [{ type: "group" as const, label: t("canvas.toolbar.extensions"), children: extensionDefs.map(def => ({ key: `extension:${def.type}`, label: getNodeSpec(def.type).title, icon: <span>{def.icon}</span>, onClick: () => onAddExtensionNode(def.type) })) }] : []),
     ];
     return <>
-        <div data-canvas-create-tools className="canvas-create-dock" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }} onPointerDown={event => event.stopPropagation()}>
+        <div data-canvas-create-tools className="canvas-create-dock" style={{ color: theme.toolbar.item }} onPointerDown={event => event.stopPropagation()}>
             <Tooltip title={t(canvasTool === "select" ? "canvas.toolbar.select" : "canvas.toolbar.pan")}><Button type="text" aria-label={t(canvasTool === "select" ? "canvas.toolbar.select" : "canvas.toolbar.pan")} onClick={() => onCanvasToolChange(canvasTool === "select" ? "pan" : "select")} icon={canvasTool === "select" ? <MousePointer2 className="size-4" /> : <Hand className="size-4" />} /></Tooltip>
             <Tooltip title={t("canvas.undo")}><Button type="text" aria-label={t("canvas.undo")} disabled={!canUndo} onClick={onUndo} icon={<Undo2 className="size-4" />} /></Tooltip>
             <Tooltip title={t("canvas.redo")}><Button type="text" aria-label={t("canvas.redo")} disabled={!canRedo} onClick={onRedo} icon={<Redo2 className="size-4" />} /></Tooltip>
@@ -87,12 +95,14 @@ export function CanvasToolbar({
             <Tooltip title={t("canvas.toolbar.upload")}><Button type="text" aria-label={t("canvas.toolbar.upload")} onClick={onUpload} icon={<Upload className="size-4" />} /></Tooltip>
             <Dropdown destroyOnHidden trigger={["click"]} placement="topRight" menu={{ items: [{ type: "group", label: t("canvasChrome.danger"), children: [{ key: "clear", danger: true, label: t("canvas.toolbar.clear"), onClick: onClear }] }] }}><Button type="text" aria-label={t("canvasChrome.canvasActions")} icon={<Ellipsis className="size-4" />} /></Dropdown>
         </div>
-        {showSelectionActions && selectedCount > 0 && <div className="canvas-selection-actions" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.item }} onPointerDown={event => event.stopPropagation()}>
+        {showSelectionActions && selectedCount > 0 && <div className="canvas-selection-actions" style={{ color: theme.toolbar.item }} onPointerDown={event => event.stopPropagation()}>
             <Tooltip title={t("canvasChrome.selected", { count: selectedCount })}><span className="canvas-selection-count" aria-label={t("canvasChrome.selected", { count: selectedCount })}>{selectedCount}</span></Tooltip>
             <Tooltip title={t("canvas.navigation.focusSelection")}><Button type="text" aria-label={t("canvas.navigation.focusSelection")} onClick={onFocusSelection} icon={<Focus className="size-4" />} /></Tooltip>
             {selectedCount > 1 && <Tooltip title={t("canvas.navigation.rename")}><Button type="text" aria-label={t("canvas.navigation.rename")} onClick={onBatchRename} icon={<PencilLine className="size-4" />} /></Tooltip>}
+            {selectedCount > 1 && <Tooltip title={t("canvas.navigation.unifySize")}><Button type="text" aria-label={t("canvas.navigation.unifySize")} onClick={onUnifySize} icon={<Scaling className="size-4" />} /></Tooltip>}
             {groupSelection && <Tooltip title={t("canvas.controls.group")}><Button type="text" aria-label={t("canvas.controls.group")} onClick={onAddGroup} icon={<Group className="size-4" />} /></Tooltip>}
             <Tooltip title={t("canvas.toolbar.arrange")}><Button type="text" aria-label={t("canvas.toolbar.arrange")} onClick={onArrange} icon={<Grid2x2 className="size-4" />} /></Tooltip>
+            <Tooltip title={t(downloading ? "canvas.toolbar.batchDownloading" : "canvas.toolbar.batchDownload")}><Button type="text" aria-label={t("canvas.toolbar.batchDownload")} loading={downloading} disabled={!onBatchDownload} onClick={onBatchDownload} icon={<Download className="size-4" />} /></Tooltip>
             <Tooltip title={t("canvas.deleteSelected")}><Button type="text" aria-label={t("canvas.deleteSelected")} danger disabled={deleteDisabled} onClick={onDelete} icon={<Trash2 className="size-4" />} /></Tooltip>
         </div>}
     </>;

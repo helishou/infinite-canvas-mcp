@@ -5,9 +5,9 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Button, Empty, Modal, Progress, Segmented, Select, Tag, Tooltip, message } from "antd";
 import { ChevronDown, ChevronRight, FileText, ListChecks, RefreshCw, Square } from "lucide-react";
 import { backendMediaUrl, cancelBackendTask, fetchBackendCanvasFolders, fetchBackendDramaEpisodes, fetchBackendProject, fetchBackendTasks, resolveBackendH3Confirmation, retryBackendTask, type BackendRuntimeTask } from "@/services/backend-api";
-import { useRunningTaskCount } from "@/hooks/use-running-task-count";
+import { useElapsedSeconds, useRunningTaskCount } from "@/hooks/use-running-task-count";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { taskProgress } from "@/lib/canvas/task-progress";
+import { frameInterpolationTiming, isFrameInterpolationTask, taskProgress } from "@/lib/canvas/task-progress";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasGenerationLogDialog } from "./canvas-generation-log-dialog";
 
@@ -116,6 +116,18 @@ function modelShortName(model?: string | null): string | undefined {
 type CanvasChoice = { id: string; label: string };
 const ALL_CANVASES = "__all_drama_canvases__";
 
+/** 任务信息行的已用时间：活跃任务按 createdAt 秒级跳动，终态按 createdAt→updatedAt 结算。 */
+function TaskElapsedText({ task }: { task: BackendRuntimeTask }) {
+    const { t } = useTranslation();
+    const active = task.status === "running" || task.status === "queued" || task.status === "awaiting_confirmation";
+    const seconds = useElapsedSeconds(task.createdAt, active && Boolean(task.createdAt));
+    if (!task.createdAt) return null;
+    const finishedMs = task.updatedAt ? Date.parse(task.updatedAt) - Date.parse(task.createdAt) : NaN;
+    const text = active ? `${seconds}s` : Number.isFinite(finishedMs) && finishedMs >= 0 ? `${Math.round(finishedMs / 1000)}s` : null;
+    if (!text) return null;
+    return <span>{t("canvas.task.elapsed")} {text}</span>;
+}
+
 export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: boolean; projectId: string; dramaId?: string | null; onClose: () => void }) {
     const { t } = useTranslation();
     const [locallyPaused, setLocallyPaused] = useState(new Set<string>());
@@ -168,7 +180,7 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                 ]);
                 return { id, tasks: taskResult.tasks || [], project: projectResult?.project };
             }));
-            setTasks(results.flatMap(result => result.tasks).sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)));
+            setTasks(results.flatMap(result => result.tasks).sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || "")));
             const nodeTitles = new Map<string, string>(), clipIndexes = new Map<string, number>();
             for (const result of results) {
                 if (!result.project) continue;
@@ -198,6 +210,19 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
     }, [open, selectedProjectIds, status]);
 
     const groups = useMemo(() => groupTasks(tasks), [tasks]);
+
+    // 插帧任务后端进度会长时间停滞；用最早一个运行中插帧任务的 createdAt 作锚，
+    // 复用 useElapsedSeconds 的 1s tick 给弹窗进度条补一条随时间前进的下限。
+    const interpolationAnchor = useMemo(() => {
+        let earliest: string | undefined;
+        for (const group of groups) {
+            const createdAt = group.parent.createdAt;
+            if (group.parent.status !== "running" || !createdAt || !isFrameInterpolationTask(group.parent)) continue;
+            if (!earliest || Date.parse(createdAt) < Date.parse(earliest)) earliest = createdAt;
+        }
+        return earliest;
+    }, [groups]);
+    const interpolationElapsedSeconds = useElapsedSeconds(interpolationAnchor, Boolean(interpolationAnchor));
 
     useEffect(() => {
         setProgressHistory((current) => {
@@ -278,7 +303,8 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
             {groups.map((group) => {
                 const { parent, children } = group;
                 const hasChildren = children.length > 0;
-                const progress = taskProgress(parent, children, progressHistory[parent.id]);
+                const timing = frameInterpolationTiming(parent, interpolationElapsedSeconds);
+                const progress = taskProgress(parent, children, progressHistory[parent.id], timing);
                 const isExpanded = expanded.has(parent.id);
                 const terminal = TERMINAL_STATUSES.has(parent.status);
                 return <div key={parent.id} className="rounded-lg border border-border">
@@ -297,7 +323,7 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                                 <span className="truncate text-xs text-muted-foreground">{parent.id}</span>
                             </div>
                             <div className="flex shrink-0 gap-1">
-                                {recoveryAction(parent) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(parent) ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(parent) === "check" ? resumeLocal(parent.id) : void retry(parent.id)}>{t(`browserRecovery.${recoveryAction(parent)}`)}</Button> : terminal && parent.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => void retry(parent.id)}>重试</Button> : null}
+                                {recoveryAction(parent) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(parent) ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(parent) === "check" ? resumeLocal(parent.id) : void retry(parent.id)}>{t(`browserRecovery.${recoveryAction(parent)}`)}</Button> : terminal && parent.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} title={parent.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(parent.id)}>{parent.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
                                 {parent.status === "awaiting_confirmation" && parent.kind === "canvas-h3-run" ? <><Button type="text" size="small" onClick={() => void resolve(parent, "confirm")}>确认二采</Button><Button type="text" size="small" onClick={() => void resolve(parent, "keep_first_pass")}>保留一采</Button><Button danger type="text" size="small" onClick={() => void resolve(parent, "discard")}>放弃</Button></> : null}
                                 {!terminal && parent.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(parent.id)}>取消</Button> : null}
                             </div>
@@ -307,6 +333,7 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                             <span>节点：<span title={parent.nodeId || ""}>{nodeLabel(parent, labels)}</span></span>
                             <span>Clip：<span title={parent.segmentId || ""}>{clipLabel(parent, labels)}</span></span>
                             <span>执行器：{parent.executor || "-"}</span>
+                            <TaskElapsedText task={parent} />
                             {hasChildren ? <span className="font-medium text-muted-foreground">{summarizeChildren(children)}</span> : null}
                         </div>
                         {parent.status === "awaiting_confirmation" && parent.result?.confirmation?.pending?.[0] ? <div className="mt-2 text-xs">
@@ -329,11 +356,11 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                                         <span className="truncate text-xs text-muted-foreground">{child.id}</span>
                                     </div>
                                     <div className="flex shrink-0 gap-1">
-                                        {recoveryAction(child) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(child) ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(child) === "check" ? resumeLocal(child.id) : void retry(child.id)}>{t(`browserRecovery.${recoveryAction(child)}`)}</Button> : childTerminal && child.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => void retry(child.id)}>重试</Button> : null}
+                                        {recoveryAction(child) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(child) ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(child) === "check" ? resumeLocal(child.id) : void retry(child.id)}>{t(`browserRecovery.${recoveryAction(child)}`)}</Button> : childTerminal && child.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} title={child.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(child.id)}>{child.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
                                         {!childTerminal && child.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(child.id)}>取消</Button> : null}
                                     </div>
                                 </div>
-                                <Progress percent={Math.round((child.progress || 0) * 100)} size="small" status={progressStatus(child.status)} />
+                                <Progress percent={Math.round(taskProgress(child, [], progressHistory[child.id], timing) * 100)} size="small" status={progressStatus(child.status)} />
                                 <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
                                     <span>节点：<span title={child.nodeId || ""}>{nodeLabel(child, labels)}</span></span>
                                     <span>Clip：<span title={child.segmentId || ""}>{clipLabel(child, labels)}</span></span>
@@ -368,8 +395,8 @@ export function CanvasTaskCenterButton({ projectId, dramaId }: { projectId: stri
         <Tooltip title={tip}>
             <button type="button" aria-label={tip} className="relative grid size-8 place-items-center rounded-lg transition hover:bg-black/5 dark:hover:bg-white/10" style={{ color: theme.node.text }} onClick={() => setOpen(true)}>
                 <ListChecks className="size-4" />
-                {active ? <span className="absolute right-0 top-0.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[11px] font-semibold leading-none text-white" style={{ background: "#ff4d4f" }}>{active > 99 ? "99+" : active}</span> : null}
-                {awaiting ? <span className="absolute -right-1 bottom-0 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[11px] font-semibold leading-none text-white" style={{ background: "#fa8c16" }}>{awaiting > 99 ? "99+" : awaiting}</span> : null}
+                {active ? <span className="absolute right-0 top-0.5 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[11px] font-semibold leading-none text-white" style={{ background: "var(--canvas-badge-active)" }}>{active > 99 ? "99+" : active}</span> : null}
+                {awaiting ? <span className="absolute -right-1 bottom-0 grid h-4 min-w-4 place-items-center rounded-full px-1 text-[11px] font-semibold leading-none text-white" style={{ background: "var(--canvas-badge-awaiting)" }}>{awaiting > 99 ? "99+" : awaiting}</span> : null}
                 {runningProgresses.length ? <span className="absolute bottom-0 left-1/2 h-0.5 w-5 -translate-x-1/2 overflow-hidden rounded-full" style={{ background: theme.node.stroke }} aria-hidden="true">
                     <span className="block h-full rounded-full transition-[width] duration-300" style={{ width: `${Math.round(overallRunningProgress * 100)}%`, background: theme.node.linkActive }} />
                 </span> : null}
