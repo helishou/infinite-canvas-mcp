@@ -42,3 +42,5 @@
 当前 main 与此分支指向同一个 Acheng 子模块提交 `fbd3709189b13c999361317d174cd4a666e51676`。从该提交创建干净 Git archive，直接运行 `scripts/acheng/restore-source-bytes.py`，可重现 `references/sources/camera/SHOT-LIST.md` 的哈希错误。声明值开头为 `879edcc9`，与上一次改动该文档前的 `287b5ac` 对应；当前文件为 `7dd0e2da`。仅转换换行无法恢复声明值。新增的合成回归用例确认正常 CRLF 恢复通过、实际措辞变更被拒绝且测试文件原样保留。此 PR 不调整上游内容或签入绕过校验的替代文件。
 
 部署测试是另一条独立链路。失败发生在初始匿名配置请求，Compose 重建与持久化回归随后被跳过。参见 [Deployment smoke](https://github.com/helishou/infinite-canvas-mcp/actions/runs/49296461222/job/151677065541)。
+
+后续：用户允许从 Acheng fork 修正源头。在 `codex/dialogue-storyboard` 的 `f07d914` 中只同步文档的字节数和 SHA-256；文档内容本身未改。主仓固定版本更新到该提交，并将 Canvas 自己的构图平衡、空间连续性检查脚本打包进候选运行时。干净候选通过 175 项 Python 测试与导演契约校验，运行时管理器另有 16 项通过。未启用或部署候选。部署冒烟 401/200 是独立问题。
