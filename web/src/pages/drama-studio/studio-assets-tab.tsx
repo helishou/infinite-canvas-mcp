@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { App, Modal, Input } from "antd";
 import { Package, History, CheckCircle2, CircleAlert, RotateCcw, ArrowLeftRight, ClipboardList, AlertCircle, Check, ArrowUpRight, ZoomIn, Clapperboard, ChevronDown, UsersRound, MapPin, Image as ImageIcon, Search, LoaderCircle } from "lucide-react";
@@ -134,13 +135,13 @@ function AuditAssetRowView({ asset, onOpenCast, onPreview }: {
                     </>
                 ) : <Icon className="size-6 opacity-40" aria-hidden />}
             </button>
-            <div className="flex flex-col gap-2 px-2 pb-2 pt-3">
+            <div className="flex flex-col gap-1 px-1 pb-1 pt-2 md:gap-2 md:px-2">
                 <div className="flex min-w-0 items-center justify-between gap-1">
-                    <span title={asset.name} className="line-clamp-2 min-w-0 flex-1 text-[13px] font-semibold leading-snug text-foreground">{asset.name}</span>
+                    <span title={asset.name} className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">{asset.name}</span>
                     <button type="button" data-audit-open-cast aria-label={`打开${asset.name}的资产设定`}
                         title="打开资产设定"
                         onClick={() => onOpenCast({ assetId: asset.castId || asset.assetId, name: asset.name, kind: asset.kind })}
-                        className="shrink-0 rounded p-0.5 text-muted-foreground transition hover:bg-muted hover:text-foreground">
+                        className="grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-7">
                         <ArrowUpRight className="size-3.5" />
                     </button>
                 </div>
@@ -168,14 +169,14 @@ function AuditShotsView({ shots, onOpenCast }: {
     return (
         <div data-audit-shots className="mt-2 flex flex-col gap-2">
             {shots.map((shot) => (
-                <div key={shot.id} data-audit-shot className="grid grid-cols-[64px_minmax(0,1fr)_minmax(160px,1fr)] items-start gap-3 rounded-lg bg-muted/40 p-3">
+                <div key={shot.id} data-audit-shot className="grid min-w-0 grid-cols-1 items-start gap-2 md:grid-cols-[64px_minmax(0,1fr)_minmax(160px,1fr)] md:gap-3 rounded-lg bg-muted/40 p-3">
                     <span data-audit-shot-number className="text-[11px] tabular-nums text-muted-foreground">镜头 {shot.position + 1}</span>
                     <div data-audit-shot-description className="min-w-0">
                         <p className="line-clamp-2 text-[13px] leading-relaxed text-foreground">{shot.description || "尚未填写镜头内容"}</p>
                         {/* 景别/机位在本地 AuditShotRow 中没有真值字段，留空不编造；时长是真字段。 */}
                         {shot.durationLabel ? <span className="mt-1 block text-[11px] text-muted-foreground">{shot.durationLabel}</span> : null}
                     </div>
-                    <div data-audit-shot-assets className="flex flex-wrap gap-1">
+                    <div data-audit-shot-assets className="flex min-w-0 flex-wrap gap-1">
                         {shot.chips.map((chip) => {
                             const Icon = AUDIT_KIND_ICON[chip.kind];
                             return (
@@ -184,9 +185,9 @@ function AuditShotsView({ shots, onOpenCast }: {
                                     title={chip.issue ? `${chip.name} · ${AUDIT_ISSUE_LABEL[chip.issue]}` : chip.name}
                                     onClick={() => onOpenCast({ assetId: chip.assetId, name: chip.name, kind: chip.kind })}
                                     data-asset-kind={auditKindAttr(chip.kind)}
-                                    className="studio-asset-badge inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium">
-                                    <Icon className="size-3" />
-                                    {chip.name}
+                                    className="studio-asset-badge inline-flex min-h-10 max-w-full items-center gap-1 rounded px-2 py-1 text-xs font-medium md:min-h-7">
+                                    <Icon className="size-3 shrink-0" />
+                                    <span className="truncate">{chip.name}</span>
                                     {chip.issue ? <AlertCircle className="size-3" aria-label={AUDIT_ISSUE_LABEL[chip.issue]} /> : null}
                                 </button>
                             );
@@ -212,6 +213,7 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
     onOpenSegment: (episodeId: string, segmentId: string) => void;
     onOpenCast: (asset: { assetId: string; name: string; kind: AuditKind }) => void;
 }) {
+    const { t } = useTranslation();
     const [query, setQuery] = useState("");
     const [kindFilter, setKindFilter] = useState<"all" | AuditKind>("all");
     const [onlyPending, setOnlyPending] = useState(false);
@@ -245,31 +247,32 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
     );
 
     return (
-        <div data-audit-root className="flex min-h-0 flex-1 flex-col gap-4 px-6 py-5" aria-busy={loading}>
-            {/* 影策 .drama-audit-intro：标题 + 说明在左，集数说明右对齐同一行。 */}
-            <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                <div className="min-w-0">
-                    <h2 className="text-base leading-tight text-foreground"><span className="font-semibold">分集资产配置</span></h2>
-                    <p className="mt-2 text-[13px] leading-relaxed text-muted-foreground">逐段核对人物、环境与道具，查看镜头配置和当前请求使用的参考图。</p>
-                </div>
-                <span data-audit-intro-note className="text-[11px] text-muted-foreground">选择一集读取配置 · 共 {episodes.length} 集</span>
+        <div data-audit-root className="thin-scrollbar flex min-h-0 flex-1 flex-col gap-3 px-3 py-3 max-md:overflow-y-auto md:px-5" aria-busy={loading}>
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+                <h2 className="text-sm font-semibold">分集资产配置</h2>
+                <span data-audit-intro-note className="text-xs text-muted-foreground">共 {episodes.length} 集</span>
             </div>
 
             {episodes.length > 0 && (
-                <nav aria-label="选择核查的集" className="thin-scrollbar -m-1 flex shrink-0 gap-2 overflow-x-auto p-1">
-                    {episodes.map((ep) => {
-                        const active = ep.id === auditEp;
-                        return (
-                            <button key={ep.id} type="button" data-audit-episode aria-pressed={active} onClick={() => { setAuditEp(ep.id); setPreview(null); }}
-                                className={cn("flex w-[180px] shrink-0 flex-col gap-1 rounded-[12px] bg-muted/50 p-3 text-left transition-colors hover:bg-muted/70",
-                                    active && "ring-1 ring-inset ring-foreground/20")}>
-                                <span className="text-[11px] leading-relaxed text-muted-foreground">第 {ep.no} 集</span>
-                                <span className="truncate text-[13px] font-semibold text-foreground">{ep.title || "未命名"}</span>
-                                <span className="text-[11px] leading-relaxed text-muted-foreground">{ep.shotCount} 个镜头{active ? " · 当前核查" : " · 点击查看"}</span>
-                            </button>
-                        );
-                    })}
-                </nav>
+                <>
+                    <select aria-label={t("studioLayout.episode")} value={auditEp} onChange={e => { setAuditEp(e.target.value); setPreview(null); }}
+                        className="h-10 w-full min-w-0 shrink-0 truncate rounded-lg border border-border bg-card px-2 text-sm md:hidden">
+                        {episodes.map(ep => <option key={ep.id} value={ep.id}>第 {ep.no} 集 · {ep.title} · {ep.shotCount} 个镜头</option>)}
+                    </select>
+                    <nav aria-label={t("studioLayout.episode")} className="thin-scrollbar -m-1 hidden shrink-0 gap-2 overflow-x-auto p-1 md:flex">
+                        {episodes.map((ep) => {
+                            const active = ep.id === auditEp;
+                            return (
+                                <button key={ep.id} type="button" data-audit-episode aria-pressed={active} onClick={() => { setAuditEp(ep.id); setPreview(null); }}
+                                    className={cn("flex w-[170px] shrink-0 flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors",
+                                        active ? "border-primary/50 bg-accent text-accent-foreground" : "border-border bg-card hover:bg-muted")}>
+                                    <span className="flex items-center justify-between text-xs text-muted-foreground">第 {ep.no} 集<span>{ep.shotCount} 个镜头</span></span>
+                                    <span className="truncate text-[13px] font-semibold" title={ep.title}>{ep.title || "未命名"}</span>
+                                </button>
+                            );
+                        })}
+                    </nav>
+                </>
             )}
 
             {!episodes.length ? (
@@ -280,34 +283,34 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                 <AuditStateView icon={LoaderCircle} title={`正在读取第 ${selected?.no ?? "—"} 集的资产配置`} description="尚未读取的集不会记为零资产。" loading />
             ) : (
                 <>
-                    <div className="flex shrink-0 flex-wrap items-center gap-3">
-                        <div className="w-[220px] max-w-full shrink-0 [&_.ant-input-affix-wrapper]:h-[34px]">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex-1 md:max-w-[220px] md:min-w-[180px] [&_.ant-input-affix-wrapper]:h-10 md:[&_.ant-input-affix-wrapper]:h-[34px]">
                             <Input value={query} onChange={(e) => setQuery(e.target.value)} aria-label="搜索本集资产" placeholder="搜索本集资产"
                                 prefix={<Search className="size-4 text-muted-foreground" />} allowClear />
                         </div>
                         {/* 影策 .drama-audit-filters：分类分片组包在浅底圆角容器里，选中项用更亮的 surface。 */}
-                        <div className="flex flex-wrap items-center gap-1 rounded-md bg-muted/60 p-1" role="group" aria-label="资产类型">
+                        <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-muted/60 p-1 max-md:order-last max-md:w-full" role="group" aria-label="资产类型">
                             {filters.map((f) => (
                                 <button key={f.key} type="button" aria-pressed={kindFilter === f.key} onClick={() => setKindFilter(f.key)}
-                                    className={cn("inline-flex h-[26px] items-center gap-2 rounded px-2 font-medium transition-colors",
+                                    className={cn("inline-flex h-10 flex-auto items-center justify-center gap-1 rounded-md px-1 font-medium transition-colors md:h-[26px] md:px-2",
                                         kindFilter === f.key ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground")}>
                                     <span className="text-[11px]">{f.label}</span>
-                                    <span className="text-[11px] tabular-nums text-muted-foreground/70">{f.count}</span>
+                                    <span className="text-[11px] tabular-nums text-muted-foreground">{f.count}</span>
                                 </button>
                             ))}
                         </div>
                         <button type="button" data-audit-issues-only aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)}
-                            className={cn("flex h-[34px] items-center gap-1.5 rounded-md border px-3 transition-colors",
+                            className={cn("flex h-10 items-center gap-1 rounded-lg border px-2 transition-colors md:h-[34px]",
                                 onlyPending ? "border-amber-500/50 bg-amber-500/10 text-amber-600" : "border-border text-muted-foreground hover:bg-muted/60")}>
                             <AlertCircle className="size-4" /> <span className="text-[13px] font-medium">只看待核查</span>
                         </button>
                         <button type="button" data-audit-refresh onClick={onRefresh} disabled={loading}
-                            className="ml-auto flex h-[34px] items-center gap-1.5 rounded-md border border-border px-2.5 text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50">
-                            <RotateCcw className="size-3.5" /> <span className="text-[11px]">刷新</span>
+                            className="ml-auto flex h-10 min-w-10 items-center justify-center gap-1.5 rounded-lg border border-border px-2 md:h-[34px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50">
+                            <RotateCcw className="size-4" /> <span className="text-xs max-md:sr-only">刷新</span>
                         </button>
                     </div>
 
-                    <div data-audit-content className="thin-scrollbar -m-1 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-1 [scrollbar-gutter:stable]" aria-busy={loading}>
+                    <div data-audit-content className="thin-scrollbar -m-1 flex flex-col gap-4 p-1 md:min-h-0 md:flex-1 md:overflow-y-auto md:[scrollbar-gutter:stable]" aria-busy={loading}>
                         {notice ? (
                             <div data-audit-notice role="alert" className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-600">
                                 <AlertCircle className="size-4 shrink-0" />
@@ -337,12 +340,12 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                                     </div>
                                     <button type="button" data-audit-open-segment
                                         onClick={() => onOpenSegment(auditEp, seg.id)}
-                                        className="flex h-[34px] shrink-0 items-center gap-1.5 rounded-md border border-border px-3 text-foreground transition hover:bg-muted/60">
+                                        className="flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 md:h-[34px] md:px-3 text-foreground transition hover:bg-muted/60">
                                         <ArrowUpRight className="size-4" /> <span className="text-[13px] font-medium">进入剧情段</span>
                                     </button>
                                 </header>
                                 {seg.visibleAssets.length ? (
-                                    <div data-audit-assets className="grid grid-cols-[repeat(auto-fill,minmax(min(156px,100%),1fr))] gap-3">
+                                    <div data-audit-assets className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(166px,1fr))] sm:gap-3">
                                         {seg.visibleAssets.map((a) => <AuditAssetRowView key={`${seg.id}:${a.assetId}`} asset={a} onOpenCast={onOpenCast} onPreview={setPreview} />)}
                                     </div>
                                 ) : (
@@ -372,7 +375,7 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                                         <span className="block text-[11px] leading-relaxed text-muted-foreground">已建档并登记在本集资产计划中，但当前镜头还没有引用它们；状态按参考图真值显示。</span>
                                     </div>
                                 </header>
-                                <div data-audit-assets className="grid grid-cols-[repeat(auto-fill,minmax(min(156px,100%),1fr))] gap-3">
+                                <div data-audit-assets className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(166px,1fr))] sm:gap-3">
                                     {visibleUnassigned.map((a) => <AuditAssetRowView key={`unassigned:${a.assetId}`} asset={a} onOpenCast={onOpenCast} onPreview={setPreview} />)}
                                 </div>
                             </section>
@@ -656,6 +659,8 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     focusAsset?: AssetsFocus | null;
 }) {
     const { message, modal } = App.useApp();
+    const { t } = useTranslation();
+    const [toolsOpen, setToolsOpen] = useState(false);
     const [sub, setSub] = useState<SubView>(initialSub || "library");
     useEffect(() => { if (initialSub) setSub(initialSub); }, [initialSub]);
     const [extractEp, setExtractEp] = useState("");
@@ -750,7 +755,6 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
         finally { setExtracting(false); }
     };
 
-    // 影策实测：子 tab 纯文字、28px 高、8px 圆角、13px/500、12px 左右内边距、8px 间距。
     const tabs: Array<{ key: SubView; label: string }> = [
         { key: "library", label: "资产库" },
         { key: "audit", label: "按集核查" },
@@ -758,24 +762,28 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     ];
 
     return (
-        <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center gap-2 border-b border-border px-5 py-3.5">
-                {tabs.map((tab) => (
-                    <button key={tab.key} type="button" onClick={() => setSub(tab.key)}
-                        className={cn("flex h-7 items-center gap-2 rounded-lg px-3 text-[13px] font-medium leading-5 transition",
-                            sub === tab.key ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-muted/60")}
-                        // 影策子 tab 实测 13px/21px、8px 圆角；全局 button 重置会压掉工具类，这里内联固定。
-                        style={{ fontSize: 13, lineHeight: "21px", borderRadius: 8 }}>
-                        {tab.label}
+        <div className="group/assets relative flex min-h-0 flex-1 flex-col max-md:has-[[data-mobile-editor]]:invisible" data-studio-assets data-tools={toolsOpen}>
+            <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-3 md:px-5 max-md:group-data-[tools=true]/assets:pb-2">
+                <div className="flex w-full items-center justify-between gap-1 md:w-auto md:gap-4">
+                    {tabs.map(tab => (
+                        <button key={tab.key} type="button" aria-pressed={sub === tab.key} onClick={() => { setSub(tab.key); setToolsOpen(false); }}
+                            className={cn("flex h-11 items-center whitespace-nowrap border-b-2 px-1 text-xs font-medium transition-colors md:h-12 md:text-sm",
+                                sub === tab.key ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground")}>
+                            {tab.label}
+                        </button>
+                    ))}
+                    <button type="button" data-asset-tools-toggle aria-expanded={toolsOpen} onClick={() => setToolsOpen(open => !open)}
+                        className="flex h-10 min-w-10 items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
+                        {t("studioLayout.assetTools")} <ChevronDown className={cn("size-3.5", toolsOpen && "rotate-180")} />
                     </button>
-                ))}
+                </div>
                 {onExtractAssets ? (
-                    <span className="ml-auto flex items-center gap-1.5" data-studio-asset-extract>
+                    <span className="ml-auto flex min-w-0 flex-1 items-center gap-1.5 md:max-w-[320px] max-md:group-data-[tools=false]/assets:hidden" data-studio-asset-extract>
                         <select
                             aria-label="提取设定的剧集"
                             value={extractEp}
                             onChange={(e) => setExtractEp(e.target.value)}
-                            className="h-7 rounded border border-border bg-transparent px-1.5 text-[11px] text-muted-foreground"
+                            className="h-10 min-w-0 flex-1 truncate rounded-lg border border-border bg-card px-1.5 text-xs text-muted-foreground md:h-8"
                         >
                             <option value="">选择剧集</option>
                             {episodes.map((ep) => <option key={ep.id} value={ep.id}>第 {ep.no} 集 · {ep.title}</option>)}
@@ -785,17 +793,16 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                             onClick={() => void handleExtract()}
                             disabled={extracting}
                             title="从本集分场剧本提取角色/场景/道具并建档（影策资产段）"
-                            className="flex h-7 cursor-pointer items-center gap-1 rounded border border-primary/40 bg-primary/5 px-2 text-[11px] text-primary transition hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-50"
+                            className="flex h-10 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-card px-2 text-xs text-primary md:h-8 transition hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             {extracting ? "提取中…" : "从剧本提取设定"}
                         </button>
                     </span>
                 ) : null}
-                {/* 影策同名入口「在画布中精修」是 34px 高、8px 圆角、0 12px 内距、13px 字的按钮；本行原来是无内距的
-                    纯文本链接（101×22，看着点不到），这里只对齐高度/内距/圆角/字号，保留本页 muted 文字色与 hover 底色。
-                    字号走 inline：未分层的 button 前置重置（shadcn preflight）压过 Tailwind 的 text-[13px]。 */}
-                <button type="button" onClick={() => onOpenCanvas(sharedAssetCanvasId ? { projectId: sharedAssetCanvasId } : undefined)} data-studio-open-canvas style={{ fontSize: 13 }}
-                    className={cn("flex h-[34px] shrink-0 cursor-pointer items-center rounded-[8px] px-3 font-medium text-muted-foreground transition hover:bg-muted/60 hover:text-foreground", onExtractAssets ? "" : "ml-auto")}>在画布中精修 →</button>
+                <button type="button" onClick={() => onOpenCanvas(sharedAssetCanvasId ? { projectId: sharedAssetCanvasId } : undefined)} data-studio-open-canvas
+                    className={cn("flex h-10 min-w-10 shrink-0 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium max-md:group-data-[tools=false]/assets:hidden text-muted-foreground transition hover:bg-muted hover:text-foreground md:h-8", !onExtractAssets && "ml-auto")}>
+                    <span className="max-[374px]:sr-only">在画布中精修</span><ArrowUpRight className="size-4" />
+                </button>
             </div>
 
             {sub === "library" ? (
@@ -811,17 +818,17 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                     notice={auditQuery.data ? auditError : null}
                     onRefresh={() => { void auditQuery.refetch(); }}
                     onOpenSegment={(episodeId, segmentId) => onOpenSegment?.(episodeId, segmentId)}
-                    onOpenCast={(asset) => onOpenCast?.(asset)}
+                    onOpenCast={(asset) => { setSub("library"); onOpenCast?.(asset); }}
                 />
             ) : (
-                <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-                    <div className="mb-3 flex items-center gap-2 text-xs">
+                <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-5">
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
                         <span className="text-muted-foreground">剧集</span>
-                        <select value={verEp} onChange={(e) => setVerEp(e.target.value)}
-                            className="h-8 rounded-md border border-border bg-background px-2 text-xs outline-none">
+                        <select aria-label={t("studioLayout.versionEpisode")} value={verEp} onChange={(e) => setVerEp(e.target.value)}
+                            className="h-10 min-w-0 flex-1 truncate rounded-lg border border-border bg-card px-2 text-xs md:h-8 md:max-w-[320px]">
                             {episodes.map((ep) => <option key={ep.id} value={ep.id}>第 {ep.no} 集 · {ep.title}</option>)}
                         </select>
-                        <span className="ml-auto text-[11px] text-muted-foreground">发布/回滚会写制作稿 revision</span>
+                        <span className="ml-auto text-[11px] text-muted-foreground max-md:w-full">发布/回滚会写制作稿 revision</span>
                     </div>
                     {versionQuery.isFetching ? (
                         <AuditStateView icon={LoaderCircle} title="读取版本记录…" description="正在读取本集制作稿版本与单资产版本。" loading />
@@ -829,26 +836,26 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                         <>
                             {versions.length ? (
                                 <>
-                                    <div className="mb-3 flex items-center gap-2 rounded-lg border border-border bg-card/40 p-3 text-xs">
-                                        <ArrowLeftRight className="size-4 text-muted-foreground" />
-                                        <span className="text-muted-foreground">对比</span>
-                                        <select value={verLeft ?? ""} onChange={(e) => setVerLeft(Number(e.target.value))} className="h-7 rounded border border-border bg-background px-2 text-xs">
+                                    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-3 text-xs">
+                                        <ArrowLeftRight className="hidden size-4 text-muted-foreground md:block" />
+                                        <span className="text-muted-foreground max-md:sr-only">对比</span>
+                                        <select aria-label={t("studioLayout.versionLeft")} value={verLeft ?? ""} onChange={(e) => setVerLeft(Number(e.target.value))} className="h-10 min-w-0 max-w-full max-md:flex-1 truncate rounded-md border border-border bg-background px-2 text-xs md:h-8">
                                             {versions.map((v) => <option key={v.version} value={v.version}>v{v.version} · {v.stage}</option>)}
                                         </select>
                                         <span className="text-muted-foreground">vs</span>
-                                        <select value={verRight ?? ""} onChange={(e) => setVerRight(Number(e.target.value))} className="h-7 rounded border border-border bg-background px-2 text-xs">
+                                        <select aria-label={t("studioLayout.versionRight")} value={verRight ?? ""} onChange={(e) => setVerRight(Number(e.target.value))} className="h-10 min-w-0 max-w-full max-md:flex-1 truncate rounded-md border border-border bg-background px-2 text-xs md:h-8">
                                             {versions.map((v) => <option key={v.version} value={v.version}>v{v.version} · {v.stage}</option>)}
                                         </select>
                                     </div>
-                                    <div className="grid grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                         {[verLeft, verRight].map((ver, idx) => {
                                             const v = versions.find((x) => x.version === ver);
                                             return (
-                                                <div key={idx} className="rounded-lg border border-border bg-card/40 p-3">
+                                                <div key={idx} className="min-w-0 rounded-lg border border-border bg-card p-3 [overflow-wrap:anywhere]">
                                                     <div className="mb-2 flex items-center justify-between">
                                                         <span className="text-sm font-semibold">v{v?.version ?? "—"} · {v?.stage || "—"}</span>
                                                         {v ? <button type="button" disabled={restoring} onClick={() => confirmRestore(v.version)}
-                                                            className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50">
+                                                            className="flex h-10 shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 md:h-7">
                                                             <RotateCcw className="size-3" /> 回滚
                                                         </button> : null}
                                                     </div>

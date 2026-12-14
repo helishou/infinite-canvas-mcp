@@ -10,8 +10,10 @@ const server = await createServer({
     server: { port: 0, host: "127.0.0.1", hmr: false },
     optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html"] },
 });
+const layout = process.argv.includes("--layout") && await import("./studio-layout.mjs");
+const theme = process.argv.includes("--dark") ? "dark" : "light";
 const episodes = Array.from({ length: 24 }, (_, i) => ({
-    id: "ep" + i, canvasId: "canvas" + i, episodeNumber: i + 1, title: "Episode " + i, fullPlot: "A scene",
+    id: "ep" + i, canvasId: "canvas" + i, episodeNumber: i + 1, title: layout ? layout.episodeTitle(i) : "Episode " + i, fullPlot: "A scene",
 }));
 const errors = [], writes = [], reads = [];
 const production = id => "/drama/episodes/" + id + "/production";
@@ -21,18 +23,25 @@ try {
     await server.listen();
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
-    const page = await browser.newPage({ viewport: { width: 2400, height: 960 } });
+    const page = await browser.newPage({ viewport: { width: 2400, height: 960 }, hasTouch: !!layout });
     page.on("pageerror", error => errors.push(error.message));
-    await page.clock.install();
+    if (!layout) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
+        if (layout && request.resourceType() === "image") return route.fulfill({
+            contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="225"><rect width="100%" height="100%" fill="#567782"/><circle cx="200" cy="110" r="55" fill="#dfe8ed"/></svg>',
+        });
         const json = {
             ok: true, projects: [], assets: [], tasks: [], versions: [],
-            folders: [{ id: "demo", name: "Studio Demo", isDrama: true, createdAt: "2026-01-01" }],
+            folders: [{ id: "demo", name: layout ? layout.project : "Studio Demo", isDrama: true, createdAt: "2026-01-01" }],
             lease: { active: true, owned: true, expiresAt: Date.now() + 60_000 },
         };
+        if (layout && url.pathname.endsWith("/impact")) Object.assign(json, { episodes: 0, segments: 0, targets: [] });
+        if (layout && url.pathname.endsWith("/production/versions")) json.versions = [2, 1].map(version => ({
+            version, stage: "director", impact: { shots: ["S1"] }, createdAt: "2026-01-01",
+        }));
         if (url.pathname === "/drama/projects/demo/episodes") json.episodes = episodes;
         if (!["GET", "HEAD", "OPTIONS"].includes(request.method()) && !url.pathname.startsWith("/canvas/draft-sessions/")) {
             writes.push(url.pathname);
@@ -42,7 +51,7 @@ try {
         if (ep) {
             reads.push(url.pathname);
             const id = ep[1], name = id === "ep0" && saved || actor(id);
-            const source = {
+            const source = layout ? layout.productionSource(id) : {
                 asset_plan: [{ id, kind: "character", asset_name: name }],
                 character_registry: [{ id, name, description: "Studio fixture" }], shots: [], segments: [],
             };
@@ -51,15 +60,32 @@ try {
                 if (id === hold?.id) await hold.promise;
                 const assets = id === busy ? { [id]: { status: "running" } } : {};
                 json.production = { episodeId: id, revision: saved ? 2 : 1, draft: { director: { source, assets } } };
-            } else json.canvas = { nodes: [] };
+            } else json.canvas = { nodes: layout ? layout.nodes(id) : [] };
         }
         return route.fulfill({ json });
     });
-    await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0");
+    await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0&theme=" + theme);
     await page.getByLabel("切换剧目").waitFor();
     const button = name => page.getByRole("button", { name, exact: true });
     await page.getByText("项目资产", { exact: true }).first().press("Enter");
     const cast = page.locator("[data-studio-cast]");
+    if (layout) {
+        try {
+            await layout.checkLayout(page, theme);
+        } catch (error) {
+            if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/failed.png" });
+            console.error(errors, (await page.locator("body").innerText()).slice(0, 650));
+            throw error;
+        }
+        assert.deepEqual(writes, []);
+        assert.deepEqual(errors, []);
+    } else await checkRefresh(page, cast, button);
+} finally {
+    await browser?.close();
+    await server.close();
+}
+
+async function checkRefresh(page, cast, button) {
     await cast.getByText(actor("ep0"), { exact: true }).first().waitFor();
     const audit = page.locator('[data-audit-root][aria-busy="false"] [data-audit-content]');
     const refresh = page.locator("[data-audit-refresh]");
@@ -137,7 +163,4 @@ try {
     assert.equal(reads.filter(p => p === production("ep0")).length, 1);
     assert.deepEqual(errors, []);
     console.log("passed: seed 0x5a71, switch, late response, retry, view-specific polling and post-edit reload");
-} finally {
-    await browser?.close();
-    await server.close();
 }

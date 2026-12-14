@@ -2,7 +2,7 @@ import { useMemo, useRef, useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { App, Modal, Input, Checkbox, Switch, Select } from "antd";
 import {
-    Users, Shirt, Package, MapPin, Sparkles, Plus, Lock, LockOpen, Image as ImageIcon,
+    ArrowLeft, Users, Shirt, Package, MapPin, Sparkles, Plus, Lock, LockOpen, Image as ImageIcon,
     Save, Wand2, RefreshCw, Upload, Mic, Maximize2, Play, Volume2, History,
     MicOff, AlertCircle, Pause, Link2, RotateCcw, AlertTriangle,
 } from "lucide-react";
@@ -892,8 +892,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
 
     // 按集核查「打开资产设定」：从该资产行的真值 ID/名称/分类定位资产库条目并选中。
     // 依赖 entries：制作稿异步就绪后仍能选中；找不到就不伪造选中项（落到原逻辑）。
+    const appliedFocus = useRef<AssetsFocus | null>(null);
     useEffect(() => {
-        if (!focusAsset) return;
+        if (!focusAsset || appliedFocus.current === focusAsset) return;
         const wantedKind: CastKind | null = focusAsset.kind === "scene" ? "场景"
             : focusAsset.kind === "prop" ? "道具"
             : focusAsset.kind === "character" ? "角色" : null;
@@ -902,6 +903,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             || e.id === focusAsset.assetId || (focusAsset.name && e.name === focusAsset.name));
         const entry = (wantedKind ? matches.find((e) => e.kind === wantedKind) : undefined) || matches[0];
         if (entry) {
+            appliedFocus.current = focusAsset;
             setKind(entry.kind);
             setFilter("all");
             setSelectedKey(entry.key);
@@ -936,13 +938,22 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
      */
     const hasPendingRefs = !sourcesPending && entries.some(e => e.genStatus === "idle");
     const current = visible.find(e => e.key === selectedKey) || visible[0] || null;
+    // 桌面默认展示首项；手机只有明确选中才进入全宽详情。
+    const detailOpen = !sourcesPending && current?.key === selectedKey;
     const librarySavedKind = (e: Entry) => e.entity === "character" ? "character" : e.entity === "environment" ? "scene" : "prop";
     const isLibrarySaved = Boolean(current && (current.scope === "shared" || allAssets.some(a => a.id === current.libraryAssetId && a.kind === librarySavedKind(current))));
 
     // 切换选中项时载入受控草稿（草稿带 key，切项自动回落到该条目的真实值）。
     // 不重置 restyle：影策 panels.tsx 的 restyle 是设定面板级开关（默认 true），切角色不自动关；
     // 换音色后的标脏依赖它保持用户选择。
-    const selectEntry = (e: Entry) => { setSelectedKey(e.key); setDraft(draftOf(e)); setAliasInput(""); };
+    const selectEntry = (e: Entry) => {
+        setSelectedKey(e.key);
+        setCastLookFocus(null);
+        if (draft?.key !== e.key) {
+            setDraft(draftOf(e));
+            setAliasInput("");
+        }
+    };
     /**
      * 角色卡造型缩略图点击：切到「造型」tab，并把该造型设为当前（右栏表单/预览跟着换）。
      * 定位只用真值身份（lookId=characterImages[].id，storageKey=媒体键）；造型页按它精确匹配，
@@ -1758,17 +1769,16 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     // 缺图横幅与 tab 解耦：影策 CastPanel 的 banner 在所有设定 tab 上方；本地曾只放在非造型分支里，
     // 切到「造型」tab 时即使仍缺角色/道具参考图也看不到入口。这里统一在头栏下方渲染一次。
     const pendingBanner = hasPendingRefs ? (
-        <div className="mx-5 mt-3 flex flex-wrap items-center gap-3 rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-[11px]" data-studio-cast-banner>
-            <Sparkles className="size-5 shrink-0 text-primary" />
+        <div className="mx-3 mt-1.5 flex shrink-0 flex-wrap md:mt-3 items-center gap-2 rounded-lg border border-primary/15 bg-accent/40 px-2 py-1 text-xs md:mx-5 md:gap-3 md:px-3 md:py-2" data-studio-cast-banner>
             <div className="min-w-0 flex-1 leading-relaxed">
-                <strong className="block font-semibold text-foreground">参考图还没有生成</strong>
-                <span className="text-muted-foreground">先核对角色、道具、场景与造型的名称和外观描述，满意后再生成参考图；也可以在右侧单独点「生成造型图」。出图后会真实写回并锁定，参考图会随剧情段视频请求一起发送，保持人物和道具一致。</span>
+                <strong className="font-semibold text-foreground">{t("studioLayout.pending")}</strong>
+                <span className="ml-3 text-muted-foreground max-md:sr-only">{t("studioLayout.review")}</span>
             </div>
             {batchGenerating ? (
                 <span className="shrink-0 font-medium text-primary" data-studio-batch-generate-progress>生成中…</span>
             ) : (
                 <button type="button" disabled={Boolean(generating)} onClick={() => void handleGenerateAll()}
-                    className="flex h-8 shrink-0 items-center gap-1 rounded-md bg-primary px-3 text-[11px] font-medium text-background! transition hover:opacity-90 disabled:opacity-50"
+                    className="flex h-10 shrink-0 items-center gap-1 rounded-lg bg-primary px-2 text-xs font-medium text-primary-foreground transition md:h-8 md:px-3 hover:opacity-90 disabled:opacity-50"
                     data-studio-batch-generate>
                     <Sparkles className="size-3" /> 生成全部参考图
                 </button>
@@ -1777,15 +1787,15 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     ) : null;
 
     return (
-        <div className="flex min-h-0 flex-1 flex-col" data-studio-cast>
+        <div className="thin-scrollbar min-h-0 flex-1 max-md:overflow-y-auto md:flex md:flex-col" data-studio-cast>
             {/* 顶栏：分类 tab / 状态筛选 / 操作合成一条 flex-wrap 头栏（对齐影策 drama-view-head） */}
-            <div className="flex min-h-14 shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-5 py-2">
+            <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-3 py-1.5 md:px-5 md:py-2">
                 {/* 分类 tab：4px 内边距 + 下沉底 + 1px 描边 + 圆角分组（影策 drama-tabs） */}
-                <div className="inline-flex items-center gap-0.5 rounded-lg border border-border bg-muted/60 p-1" role="tablist" aria-label="设定类型">
+                <div className="flex w-full items-center gap-0.5 rounded-lg bg-muted p-0.5 md:w-auto" role="tablist" aria-label="设定类型">
                     {KIND_TABS.map(({ key }) => (
                         <button key={key} type="button" role="tab" aria-selected={kind === key}
-                            onClick={() => { setKind(key); setSelectedKey(null); setDraft(null); }}
-                            className={cn("inline-flex h-[30px] items-center gap-2 rounded-md px-4 text-[11px] transition",
+                            onClick={() => { setKind(key); setSelectedKey(null); clearCastLookFocus(); setDraft(null); }}
+                            className={cn("inline-flex h-10 flex-auto items-center justify-center gap-1.5 whitespace-nowrap rounded-md px-1 text-xs transition md:h-8 md:px-3",
                                 kind === key ? "bg-card font-medium text-foreground shadow-xs" : "text-muted-foreground hover:bg-card/60 hover:text-foreground")}>
                             {key} <span className="tabular-nums font-medium opacity-60"
                                 title={key === "造型" ? "角色本体之外的造型图数量，与造型页卡片数一致" : undefined}>{key === "造型" ? lookCount : counts[key]}</span>
@@ -1793,7 +1803,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     ))}
                 </div>
                 {/* 状态筛选：胶囊按钮 + 独立 <b> 计数（tabular-nums），失败项计数用 destructive 色 */}
-                <div className="flex items-center gap-1 overflow-x-auto thin-scrollbar" role="group" aria-label="筛选">
+                <div className="flex flex-wrap items-center gap-1 max-md:w-full" role="group" aria-label="筛选">
                     {([
                         { key: "all", label: "全部", n: entries.length },
                         { key: "failed", label: "失败", n: failedCount },
@@ -1802,14 +1812,14 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     ] as const).map(f => (
                         <button key={f.key} type="button" aria-pressed={filter === f.key} onClick={() => setFilter(f.key)}
                             title={f.key === "all" ? "角色/道具/场景设定数；造型是角色子项，单独统计，不计入这里" : undefined}
-                            className={cn("inline-flex h-[26px] shrink-0 items-center whitespace-nowrap rounded-full border px-2 text-[11px] transition",
-                                filter === f.key ? "border-border bg-card text-foreground" : "border-transparent text-muted-foreground hover:bg-muted/60")}>
-                            {f.label}<b className={cn("ml-1 font-semibold tabular-nums", f.key === "failed" && f.n > 0 ? "text-destructive" : "text-muted-foreground/70")}>{f.n}</b>
+                            className={cn("inline-flex h-10 items-center justify-center whitespace-nowrap rounded-lg border px-1.5 text-xs transition max-md:flex-auto md:h-8 md:px-2",
+                                filter === f.key ? "border-primary/25 bg-accent/60 text-primary" : "border-transparent text-muted-foreground hover:bg-muted/60")}>
+                            {f.label}<b className={cn("ml-1 font-semibold tabular-nums", f.key === "failed" && f.n > 0 ? "text-destructive" : "text-muted-foreground")}>{f.n}</b>
                         </button>
                     ))}
                 </div>
                 {/* 影策 drama-cast-toolbar：失败单独重试（不混进「还没有生成」横幅），再加导入与新增 */}
-                <div className="ml-auto flex flex-wrap items-center gap-2" data-asset-toolbar>
+                <div className="ml-auto flex flex-wrap items-center gap-1.5 max-md:group-data-[tools=false]/assets:hidden max-md:w-full max-md:[&>button]:h-10 max-md:[&>button]:flex-auto max-md:[&>button]:justify-center max-md:[&>button]:px-1.5 max-[360px]:[&>button>svg]:hidden" data-asset-toolbar>
                     {failedCount ? (
                         <button type="button" disabled={Boolean(generating) || batchGenerating} onClick={() => void handleGenerateAll(true)}
                             className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-[12px] font-medium text-destructive transition hover:bg-muted disabled:opacity-50"
@@ -1831,7 +1841,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                         <Link2 className="size-3.5" /> 关联已有作品素材
                     </button>
                     <button type="button" aria-label="新增设定" onClick={() => setAdding(true)}
-                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-border bg-card px-3 text-[12px] font-medium text-foreground transition hover:bg-muted"
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-primary/30 bg-card px-3 text-[12px] font-medium text-primary transition hover:bg-accent"
                         data-asset-toolbar-create>
                         <Plus className="size-3.5" /> 新增设定
                     </button>
@@ -1848,6 +1858,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     dramaId={dramaId}
                     sharedAssetCanvasId={sharedAssetCanvasId}
                     episodeIds={looksEpisodeIds}
+                    active={kind === "造型"}
                     focusLook={focusLook}
                     onOpenCanvas={onOpenCanvas}
                     onCountChange={setLookCount}
@@ -1866,13 +1877,11 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     <button type="button" onClick={() => setAdding(true)} className="mt-1 underline-offset-2 hover:underline">新增设定</button>
                 </div>
             ) : (
-                /* 影策 drama.css:1883-1915：>1024px 右栏 380px，窄屏回落 320px。 */
-                <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_320px] lg:grid-cols-[minmax(0,1fr)_380px]">
+                <div className="min-h-0 flex-1 md:grid md:grid-cols-[minmax(0,1fr)_320px] lg:grid-cols-[minmax(0,1fr)_360px] xl:grid-cols-[minmax(0,1fr)_380px]">
                     {/* 卡片网格 */}
-                    <div className="min-h-0 overflow-y-auto px-5 pb-7 pt-4 thin-scrollbar">
+                    <div className="min-h-0 px-3 pb-7 pt-1.5 thin-scrollbar md:overflow-y-auto md:px-5 md:pt-4">
                         {/* 参考图横幅统一在头栏下方渲染（含造型 tab），见 pendingBanner。 */}
-                        {/* 影策 is-wide：按 220px 自适应列宽，卡片接近方形、主图 16:9 横幅；卡片间距按影策 12px */}
-                        <div className="grid gap-3" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(220px, 1fr))" }}>
+                        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 md:grid-cols-[repeat(auto-fill,minmax(190px,1fr))] md:gap-3 xl:grid-cols-[repeat(auto-fill,minmax(220px,1fr))]">
                             {sourcesPending ? (
                                 <div className="col-span-full grid justify-items-center gap-2 py-16 text-center text-xs text-muted-foreground" data-studio-cast-sources-loading aria-busy="true">
                                     <RefreshCw className="size-5 animate-spin opacity-50" />
@@ -1896,19 +1905,19 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                 const cardSubtitle = e.kind === "角色" ? roleLabel : descriptionLineOf(e.description, e.appearance, e.name);
                                 const subtitleTitle = cardSubtitle !== "—" && e.kind !== "角色" ? (e.description || e.appearance || cardSubtitle) : (cardSubtitle === "—" ? undefined : cardSubtitle);
                                 return (
-                                <div key={e.key} onClick={() => selectEntry(e)} className={cn("group relative cursor-pointer overflow-hidden rounded-[8px] border text-left transition-colors duration-150",
-                                    current?.key === e.key ? "border-foreground/40 bg-accent/40 ring-[3px] ring-foreground/5" : "border-border bg-card/40 hover:border-foreground/30 hover:bg-muted/50")}>
+                                <div key={e.key} data-studio-cast-card onClick={() => selectEntry(e)} className={cn("group relative cursor-pointer overflow-hidden rounded-xl border text-left transition-colors duration-150",
+                                    current?.key === e.key ? "border-border bg-card md:border-primary md:bg-accent/40 md:ring-2 md:ring-primary/15" : "border-border bg-card hover:border-primary/50 hover:bg-accent/20")}>
                                     <button type="button" onClick={(ev) => { ev.stopPropagation(); selectEntry(e); }} className="block w-full text-left">
                                         <div className="relative overflow-hidden text-muted-foreground" style={imgLoadingStyle}>
-                                            <div className="relative isolate flex aspect-video w-full overflow-hidden bg-[#111114]" data-asset-cover data-asset-image-count={coverImages.length}>
+                                            <div className="relative isolate flex aspect-video w-full overflow-hidden bg-muted" data-asset-cover data-asset-image-count={coverImages.length}>
                                                 {coverImages.length ? (
                                                     <CastCoverImg url={coverImages[0]} alt={`${e.name}设定图`} />
                                                 ) : (
-                                                    <span className="absolute inset-0 grid place-items-center bg-[radial-gradient(circle_at_50%_40%,rgba(255,255,255,.1),transparent_62%)]">
-                                                        <span className="grid size-14 place-items-center rounded-full border border-white/15 text-2xl font-normal text-white/75">{Array.from(e.name.trim())[0] || "角"}</span>
+                                                    <span className="absolute inset-0 grid place-items-center bg-gradient-to-br from-accent/60 to-muted">
+                                                        <span className="grid size-11 place-items-center rounded-full border border-primary/10 bg-card/75 text-xl font-medium text-primary/80 md:size-14 md:text-2xl">{Array.from(e.name.trim())[0] || "角"}</span>
                                                     </span>
                                                 )}
-                                                <span className="pointer-events-none absolute inset-x-0 bottom-0 h-1/3 bg-gradient-to-t from-black/55 to-transparent" />
+                                                {coverImages.length ? <span className="pointer-events-none absolute inset-x-0 bottom-0 h-1/3 bg-gradient-to-t from-black/30 to-transparent" /> : null}
                                             </div>
                                             {/* 媒体框状态覆盖层：busy/failed 由 deriveGenStatus 从真实状态字段派生；无图由占位格表达 */}
                                             {e.genStatus === "busy" ? (
@@ -1924,12 +1933,13 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             ) : null}
                                             {e.locked ? <span className="absolute right-1.5 top-1.5 z-10 grid size-5 place-items-center rounded-lg bg-background/80 text-amber-500 backdrop-blur"><Lock className="size-3.5" /></span> : null}
                                         </div>
-                                        {/* 影策卡片信息层级：封面 → 名称（11/600）→ 副标题（11 muted，单行截断）；造型横条与音频行在其下。
-                                            角色副标题=角色定位（主角/反派/配角，缺真值 —）；道具/场景=描述首行，空描述才 —。 */}
-                                        <div className="px-2 pb-2 pt-2">
-                                            <div className="truncate text-[11px] font-semibold" title={e.canonicalName && e.canonicalName !== e.name ? `${e.name}（归一为${e.canonicalName}）` : undefined}>{e.name || e.canonicalName}</div>
-                                            <div className="mt-px truncate text-[11px] text-muted-foreground" data-studio-cast-card-role title={subtitleTitle}>
-                                                {cardSubtitle}
+                                        <div className="p-2 md:p-2.5">
+                                            <div className="truncate text-sm font-semibold" title={e.canonicalName && e.canonicalName !== e.name ? `${e.name}（归一为${e.canonicalName}）` : undefined}>{e.name || e.canonicalName}</div>
+                                            <div className="mt-0.5 flex items-center gap-1 text-xs text-muted-foreground" data-studio-cast-card-role title={subtitleTitle}>
+                                                <span className="min-w-0 flex-1 truncate">{cardSubtitle}</span>
+                                                {e.kind === "角色" && !hasVoice ? <span className="flex shrink-0 items-center gap-1" data-studio-cast-card-voice-none>
+                                                    <MicOff className="size-3.5" /><span className="max-sm:sr-only">无音频</span>
+                                                </span> : null}
                                             </div>
                                         </div>
                                     </button>
@@ -1963,28 +1973,18 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             ))}
                                         </div>
                                     ) : null}
-                                    {/* 影策声音行：有真实音频（character.voice 的 storageKey/url）才出现播放键 + 波形占位条；
-                                        没有可播放真值就保留「无音频」+ 喇叭图标。占位条只是条高固定的视觉占位，不代表真实采样。 */}
-                                    {e.kind === "角色" ? (
-                                        <div className="px-2 pb-2" data-studio-cast-card-audio>
-                                            {hasVoice ? (
-                                                <div className="flex items-center gap-2">
-                                                    <button type="button" data-studio-cast-card-voice-preview
-                                                        aria-label={`${voicePlaying ? "暂停" : "试听"}${e.name}的声音样本`}
-                                                        onClick={(ev) => { ev.stopPropagation(); playVoiceSample(e); }}
-                                                        className="grid size-6 shrink-0 place-items-center rounded-full border border-border bg-background text-foreground transition hover:bg-muted">
-                                                        {voicePlaying ? <Pause className="size-3" /> : <Play className="size-3" />}
-                                                    </button>
-                                                    {/* 真实音频真值只有 URL，没有采样数据，不画假波形；只给可点击的试听入口与文字。 */}
-                                                    <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground" data-studio-cast-card-voice-preview-label>{voicePlaying ? "暂停试听" : "有音频 · 试听"}</span>
-                                                </div>
-                                            ) : (
-                                                <button type="button" data-studio-cast-card-voice-none disabled
-                                                    aria-label={`${e.name}无音频`}
-                                                    className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
-                                                    <MicOff className="size-3.5" /> 无音频
+                                    {e.kind === "角色" && hasVoice ? (
+                                        <div className="px-2.5 pb-2.5" data-studio-cast-card-audio>
+                                            <div className="flex items-center gap-2">
+                                                <button type="button" data-studio-cast-card-voice-preview
+                                                    aria-label={`${voicePlaying ? "暂停" : "试听"}${e.name}的声音样本`}
+                                                    onClick={(ev) => { ev.stopPropagation(); playVoiceSample(e); }}
+                                                    className="grid size-10 shrink-0 place-items-center rounded-full border border-border bg-background text-foreground transition hover:bg-muted md:size-6">
+                                                    {voicePlaying ? <Pause className="size-3" /> : <Play className="size-3" />}
                                                 </button>
-                                            )}
+                                                {/* 真实音频真值只有 URL，没有采样数据，不画假波形；只给可点击的试听入口与文字。 */}
+                                                <span className="min-w-0 flex-1 truncate text-[11px] text-muted-foreground" data-studio-cast-card-voice-preview-label>{voicePlaying ? "暂停试听" : "有音频 · 试听"}</span>
+                                            </div>
                                         </div>
                                     ) : null}
                                 </div>
@@ -1994,7 +1994,17 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     </div>
 
                     {/* 右侧设定面板（受控可编辑） */}
-                    <aside className="min-h-0 overflow-y-auto border-l border-border bg-card/30 p-4 thin-scrollbar" data-studio-cast-detail>
+                    <aside key={current?.key} data-studio-cast-detail data-mobile-editor={detailOpen || undefined} className={cn(
+                        "thin-scrollbar min-h-0 overflow-y-auto bg-card px-4 pb-6 md:mt-4 md:border-l md:border-border md:pt-4",
+                        detailOpen ? "max-md:absolute max-md:inset-0 max-md:z-10 max-md:visible" : "max-md:hidden",
+                    )}>
+                        <div className="sticky top-0 z-10 mb-3 flex items-center gap-3 border-b border-border bg-card py-1 md:hidden">
+                            <button type="button" data-studio-cast-back onClick={() => { setSelectedKey(null); clearCastLookFocus(); }}
+                                className="flex h-11 shrink-0 items-center gap-1 rounded-md text-sm text-primary">
+                                <ArrowLeft className="size-4" /> {t("studioLayout.backToList")}
+                            </button>
+                            <strong className="truncate text-sm">{current?.name}</strong>
+                        </div>
                         {castLookFocus ? (
                             <StudioLooksPanel
                                 dramaId={dramaId}
@@ -2021,19 +2031,19 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                     </button>
                                 ) : (
                                     /* 状态（影策 hero 占位同款文案）：未生成 / 生成中 / 生成失败 */
-                                    <div className="grid aspect-video place-items-center rounded-[12px] border border-border bg-background p-3 text-center text-[11px] leading-5 text-muted-foreground" style={imgLoadingStyle}>
-                                        {current.genStatus === "failed" ? "参考图生成失败" : current.genStatus === "busy" ? "参考图生成中…" : "尚未生成参考图：确认描述后点下方生成，或上传已有的形象图"}
+                                    <div className="rounded-lg border border-dashed border-border bg-muted/40 p-3 text-xs leading-5 text-muted-foreground">
+                                        {current.genStatus === "failed" ? "参考图生成失败" : current.genStatus === "busy" ? "参考图生成中…" : "确认描述后，可生成参考图或上传已有的形象图。"}
                                     </div>
                                 )}
                                 {/* 影策对齐：标题行只留「角色设定 + 锁定形象」；作用域信息改 title 提示，不占可见文案。
                                     mt-4 承担主图（按钮）/占位图（div）之后的行距：按钮上的 margin 工具类被全局
                                     `button { margin: 0 }` 重置压掉，主图改由这里给 16px，两种 hero 分支才能同距。 */}
-                                <div className="mb-4 mt-4 flex items-center gap-2 text-[11px] font-semibold tracking-[0.06em] text-foreground/40" data-studio-cast-detail-head
+                                <div className="my-4 flex flex-wrap items-center gap-2 text-sm font-semibold text-foreground" data-studio-cast-detail-head
                                     title={current.scope === "shared" ? "跨集共用的共享资产设定" : undefined}>
                                     {kind}设定
-                                    {current.scope === "episode" ? <span className="text-[11px] font-normal tracking-normal text-foreground/40">第 {sources.find(s => s.episodeId === current.episodeId)?.episodeNo} 集</span> : null}
+                                    {current.scope === "episode" ? <span className="text-xs font-normal text-muted-foreground">第 {sources.find(s => s.episodeId === current.episodeId)?.episodeNo} 集</span> : null}
                                     {/* 锁定形象：影策同款 label + Switch；角色/场景的锁定在画布侧，点击给出真实引导（不伪造状态）。 */}
-                                    <label className="ml-auto flex items-center gap-2 text-[11px] font-normal tracking-normal text-foreground/60">
+                                    <label className="ml-auto flex min-h-10 items-center gap-2 text-xs font-normal text-muted-foreground md:min-h-6">
                                         {current.locked ? <Lock className="size-3.5" /> : <LockOpen className="size-3.5" />}
                                         锁定形象
                                         <Switch size="small" checked={current.locked} disabled={saving}
@@ -2041,24 +2051,24 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                             aria-label="锁定形象" onChange={() => void handleToggleLock()} />
                                     </label>
                                 </div>
-                                <div className="space-y-4 text-[13px]">
+                                <div className="flex flex-col gap-4 text-sm [&_input]:focus-visible:ring-1 [&_input]:focus-visible:ring-ring [&_textarea]:focus-visible:ring-1 [&_textarea]:focus-visible:ring-ring max-md:[&_button]:min-h-10 max-md:[&_input]:min-h-10 max-md:[&_select]:min-h-10">
                                     <label className="block">
-                                        <span className="mb-2 block text-[11px] font-semibold text-foreground/60">{nameLabel}</span>
+                                        <span className="mb-2 block text-xs font-semibold text-foreground">{nameLabel}</span>
                                         <input value={shownDraft.name} maxLength={60} disabled={formBusy} aria-label={nameLabel}
                                             onChange={(e) => patchDraft({ name: e.target.value })}
-                                            className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 outline-none disabled:opacity-60" />
+                                            className="min-h-9 w-full rounded-lg border border-border bg-background px-3 outline-none disabled:opacity-60" />
                                     </label>
 
                                     {/* 别名与称呼：存 character.identity（白名单字段）里的 aliasNames */}
                                     {current.entity === "character" ? (
                                         <div data-studio-cast-aliases>
                                             <div className="mb-2 flex items-baseline justify-between gap-2">
-                                                <span className="shrink-0 text-[11px] font-semibold text-foreground/60">别名与称呼</span>
-                                                <span className="min-w-0 truncate text-[11px] text-foreground/40">剧本里这些称呼都会归到此角色</span>
+                                                <span className="shrink-0 text-xs font-semibold text-foreground">别名与称呼</span>
+                                                <span className="min-w-0 truncate text-[11px] text-muted-foreground">剧本里这些称呼都会归到此角色</span>
                                             </div>
-                                            <div className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-border bg-background p-1">
+                                            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-border bg-background p-1">
                                                 {shownDraft.aliasNames.map((a, i) => (
-                                                    <span key={`${a}:${i}`} className="flex items-center gap-1 rounded-full bg-muted px-2 py-1 text-[11px]">
+                                                    <span key={`${a}:${i}`} className="flex max-w-full items-center gap-1 rounded-xl bg-muted px-2 py-1 text-xs [overflow-wrap:anywhere]">
                                                         {a}
                                                         <button type="button" aria-label={`移除别名 ${a}`} onClick={() => patchDraft({ aliasNames: shownDraft.aliasNames.filter((_, j) => j !== i) })} className="text-muted-foreground hover:text-foreground">×</button>
                                                     </span>
@@ -2084,17 +2094,17 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
 
                                     <label className="block">
                                         <div className="mb-2 flex items-baseline justify-between gap-2">
-                                            <span className="shrink-0 text-[11px] font-semibold text-foreground/60">{appearanceLabel}</span>
-                                            <span className="min-w-0 truncate text-[11px] text-foreground/40">用于参考图与剧情段视频提示词</span>
+                                            <span className="shrink-0 text-xs font-semibold text-foreground">{appearanceLabel}</span>
+                                            <span className="min-w-0 truncate text-[11px] text-muted-foreground">用于参考图与剧情段视频提示词</span>
                                         </div>
                                         <textarea value={shownDraft.description} maxLength={1000} disabled={formBusy} rows={4} aria-label={appearanceLabel}
                                             onChange={(e) => patchDraft({ description: e.target.value })}
-                                            className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 leading-[21px] outline-none disabled:opacity-60" />
+                                            className="w-full resize-none rounded-lg border border-border bg-background px-3 py-1.5 leading-[21px] outline-none disabled:opacity-60" />
                                     </label>
 
                                     {/* 单独风格开关 + 风格选择器：沿用本地选题 artStyleOptions */}
                                     {current.entity === "character" ? (
-                                        <div className="space-y-2 rounded-[12px] border border-border bg-background/50 p-3" data-studio-cast-style>
+                                        <div className="space-y-2 rounded-lg border border-border bg-background/50 p-3" data-studio-cast-style>
                                             <button type="button" onClick={() => patchDraft({ hasOwnStyle: !shownDraft.hasOwnStyle })} className="flex w-full items-center gap-2 text-left text-[11px]">
                                                 <span className={cn("flex size-3.5 items-center justify-center rounded border", shownDraft.hasOwnStyle ? "border-primary bg-primary text-primary-foreground" : "border-border")}>
                                                     {shownDraft.hasOwnStyle ? "✓" : ""}
@@ -2109,7 +2119,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                                             const name = e.target.value;
                                                             patchDraft({ imageStyleName: name, imageStyleId: styleSlug(name), imageStylePrompt: withArtStyle("", name) });
                                                         }}
-                                                        className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 outline-none"
+                                                        className="min-h-9 w-full rounded-lg border border-border bg-background px-3 outline-none"
                                                         data-studio-cast-style-select
                                                     >
                                                         {artStyleOptions(shownDraft.imageStyleName).map((s) => <option key={s} value={s}>{s}</option>)}
@@ -2119,29 +2129,29 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                                         onChange={(e) => patchDraft({ imageStylePrompt: e.target.value })}
                                                         rows={2}
                                                         placeholder="单独风格的画风约束语句（留空则沿用所选风格名）"
-                                                        className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 leading-[21px] outline-none"
+                                                        className="w-full resize-none rounded-lg border border-border bg-background px-3 py-1.5 leading-[21px] outline-none"
                                                     />
                                                 </>
                                             ) : (
-                                                <span className="block text-[11px] text-foreground/40">沿用作品风格；穿越、幼年或不同世界的造型可在此单独选择。</span>
+                                                <span className="block text-[11px] text-muted-foreground">沿用作品风格；穿越、幼年或不同世界的造型可在此单独选择。</span>
                                             )}
                                         </div>
                                     ) : null}
 
                                     {/* 参考图方案：影策内置方案选择器，选中真实决定 pipeline 出图模板（横版16:9）。 */}
                                     <div data-studio-cast-scheme>
-                                        <span className="mb-2 block text-[11px] font-semibold text-foreground/60">参考图方案（内置技能模板 · 横版16:9）</span>
+                                        <span className="mb-2 block text-xs font-semibold text-foreground">参考图方案（内置技能模板 · 横版16:9）</span>
                                         <select
                                             value={shownDraft.scheme}
                                             disabled={saving}
                                             onChange={(e) => patchDraft({ scheme: e.target.value as AssetSchemeId })}
-                                            className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 outline-none"
+                                            className="min-h-9 w-full rounded-lg border border-border bg-background px-3 outline-none"
                                         >
                                             {ASSET_SCHEMES.filter((s) => (s.kinds as readonly string[]).includes(
                                                 current.entity === "character" ? "character" : current.entity === "environment" ? "scene" : "prop"
                                             )).map((s) => <option key={s.id} value={s.id}>{s.name} · {s.description}</option>)}
                                         </select>
-                                        <span className="mt-1 block text-[11px] leading-[1.6] text-foreground/40">
+                                        <span className="mt-1 block text-[11px] leading-[1.6] text-muted-foreground">
                                             {ASSET_SCHEMES.find((s) => s.id === shownDraft.scheme)?.frameHint || "按资产类型自动匹配"}
                                             ；保存后由流水线按此方案拼装提示词出图。
                                         </span>
@@ -2151,9 +2161,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                     {current.entity === "character" ? (
                                         <div data-studio-cast-image-prompt>
                                             <div className="mb-2 flex items-center justify-between">
-                                                <span className="shrink-0 text-[11px] font-semibold text-foreground/60">参考图生成提示词</span>
+                                                <span className="shrink-0 text-xs font-semibold text-foreground">参考图生成提示词</span>
                                                 <button type="button" onClick={rebuildPrompt} disabled={!shownDraft.description.trim()}
-                                                    className="flex items-center gap-1 text-[11px] text-foreground/60 hover:text-foreground disabled:opacity-50">
+                                                    className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50">
                                                     <RefreshCw className="size-3" /> 重新编排提示词
                                                 </button>
                                             </div>
@@ -2165,9 +2175,9 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                                 disabled={formBusy}
                                                 aria-label="参考图生成提示词"
                                                 placeholder="留空按外观、风格和参考图方案自动编排；也可填写自己的生图要求"
-                                                className="w-full resize-none rounded-[12px] border border-border bg-background px-3 py-1.5 leading-[21px] outline-none disabled:opacity-60"
+                                                className="w-full resize-none rounded-lg border border-border bg-background px-3 py-1.5 leading-[21px] outline-none disabled:opacity-60"
                                             />
-                                            <span className="mt-1 block text-[11px] leading-[1.6] text-foreground/40">切换风格后可重新编排提示词。编排不调用模型；保存设定后，点击生成才开始生图。</span>
+                                            <span className="mt-1 block text-[11px] leading-[1.6] text-muted-foreground">切换风格后可重新编排提示词。编排不调用模型；保存设定后，点击生成才开始生图。</span>
                                         </div>
                                     ) : null}
 
@@ -2175,44 +2185,44 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                         <>
                                             <label className="block">
                                                 <div className="mb-2 flex items-baseline justify-between gap-2">
-                                                    <span className="shrink-0 text-[11px] font-semibold text-foreground/60">声线</span>
-                                                    <span className="min-w-0 truncate text-[11px] text-foreground/40">写进视频提示词，由视频模型生成对白</span>
+                                                    <span className="shrink-0 text-xs font-semibold text-foreground">声线</span>
+                                                    <span className="min-w-0 truncate text-[11px] text-muted-foreground">写进视频提示词，由视频模型生成对白</span>
                                                 </div>
                                                 <input value={shownDraft.voice} disabled={formBusy} aria-label="声线"
                                                     onChange={(e) => patchDraft({ voice: e.target.value })}
                                                     placeholder="少年音，坚毅，语速偏快"
-                                                    className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 outline-none disabled:opacity-60" />
+                                                    className="min-h-9 w-full rounded-lg border border-border bg-background px-3 outline-none disabled:opacity-60" />
                                             </label>
                                             <label className="block">
                                                 <div className="mb-2 flex items-baseline justify-between gap-2">
-                                                    <span className="shrink-0 text-[11px] font-semibold text-foreground/60">声音样本</span>
-                                                    <span className="min-w-0 truncate text-[11px] text-foreground/40">支持参考音频的视频模型会在该角色开口的剧情段带上这段声音</span>
+                                                    <span className="shrink-0 text-xs font-semibold text-foreground">声音样本</span>
+                                                    <span className="min-w-0 truncate text-[11px] text-muted-foreground">支持参考音频的视频模型会在该角色开口的剧情段带上这段声音</span>
                                                 </div>
                                                 <select
                                                     value={current.voiceAssetId || current.voiceStorageKey || ""}
                                                     disabled={saving || voiceBusy}
                                                     onChange={(e) => void handleVoiceChange(e.target.value)}
                                                     data-studio-cast-voice-select
-                                                    className="h-[34px] w-full rounded-[12px] border border-border bg-background px-3 outline-none"
+                                                    className="min-h-9 w-full rounded-lg border border-border bg-background px-3 outline-none"
                                                 >
                                                     <option value="">不绑定样本</option>
                                                     {profileAudioOptions.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
                                                     {audioAssets.map((a) => <option key={a.id} value={a.id}>{a.title}</option>)}
                                                 </select>
-                                                {!audioAssets.length ? <span className="mt-1 block text-[11px] text-foreground/40">素材库还没有音频资产；可在下方上传，或到「资源库」添加。</span> : null}
+                                                {!audioAssets.length ? <span className="mt-1 block text-[11px] text-muted-foreground">素材库还没有音频资产；可在下方上传，或到「资源库」添加。</span> : null}
                                                 <button type="button" onClick={previewVoice} disabled={!current.voiceStorageKey && !current.voiceUrl}
-                                                    className="mt-1.5 flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-foreground/60 transition hover:bg-muted disabled:opacity-40" data-studio-cast-voice-preview>
+                                                    className="mt-1.5 flex h-7 items-center gap-1 rounded-md border border-border bg-background px-2 text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-cast-voice-preview>
                                                     {voicePlaying ? <Volume2 className="size-3" /> : <Play className="size-3" />} {voicePlaying ? "播放中…" : "试听样本"}
                                                 </button>
                                             </label>
                                             <div className="flex flex-col gap-1.5" data-studio-cast-voice-actions>
                                                 <div className="flex gap-1.5">
                                                     <button type="button" disabled={saving || voiceBusy || recording} onClick={() => audioFileRef.current?.click()}
-                                                        className="flex h-[34px] flex-1 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
+                                                        className="flex min-h-9 flex-1 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
                                                         <Upload className="size-3" /> {voiceBusy ? "处理中…" : "上传"}
                                                     </button>
                                                     <button type="button" disabled={saving || voiceBusy || recording} onClick={() => void toggleRecord()} data-studio-cast-voice-record
-                                                        className="flex h-[34px] flex-1 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
+                                                        className="flex min-h-9 flex-1 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
                                                         <Mic className="size-3" /> {recording ? "录音中…" : "录制"}
                                                     </button>
                                                 </div>
@@ -2239,26 +2249,23 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                     ) : null}
 
                                     {/* 影策 panels.tsx:497-505 设定级 restyle：勾选后显示真实影响集，保存时真标脏引用段。 */}
-                                    <div className="flex items-center gap-2 rounded-[8px] border border-border bg-muted/30 px-3 py-2" data-studio-cast-restyle>
+                                    <div className="flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/30 px-3 py-2" data-studio-cast-restyle>
                                         <Checkbox checked={restyle} disabled={saving || restyleSubmitting}
                                             onChange={(e) => setRestyle(e.target.checked)}>
                                             让引用它的剧情段视频重新生成
                                         </Checkbox>
-                                        {castImpactLoading || castImpactPending ? <span className="text-[11px] text-foreground/40">影响查询中…</span> : castImpact ? (
-                                            <span className="text-[11px] text-foreground/40">{castImpact.episodes} 集 · {castImpact.segments} 段</span>
+                                        {castImpactLoading || castImpactPending ? <span className="text-[11px] text-muted-foreground">影响查询中…</span> : castImpact ? (
+                                            <span className="text-[11px] text-muted-foreground">{castImpact.episodes} 集 · {castImpact.segments} 段</span>
                                         ) : null}
                                     </div>
                                     {/* 保存按钮校验对齐影策：无改动、名称或描述为空时禁用 */}
                                     <button type="button" onClick={() => void handleSave()} disabled={!dirty || formBusy || !shownDraft.name.trim() || !shownDraft.description.trim()}
-                                        className="flex h-[34px] w-full items-center justify-center gap-1.5 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground transition hover:bg-muted disabled:opacity-60">
+                                        className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground transition hover:bg-muted disabled:opacity-60">
                                         <Save className="size-3.5" /> {saving ? "保存中…" : "保存设定"}
                                     </button>
-                                    {/* 存入资产库 = 写共享画布 canonical；已存在的显示"更新资产库"。
-                                        与「保存设定」同属按钮栈：按钮 margin 工具类被全局 button 重置压掉（实测 0），
-                                        这里用内联 margin 给 8px 行距、并补 16px 到尾随的 adopt 块。 */}
+                                    {/* 存入资产库写共享画布；与保存当前设定是两个目标。 */}
                                     <button type="button" onClick={() => void handleSaveToLibrary()} disabled={librarySaving || saving}
-                                        style={{ marginTop: 8, marginBottom: 16 }}
-                                        className="flex h-[34px] w-full items-center justify-center gap-1.5 rounded-[8px] border border-primary/40 bg-primary/10 text-[13px] font-medium text-primary transition hover:bg-primary/20 disabled:opacity-50"
+                                        className="flex min-h-9 w-full items-center justify-center gap-1.5 rounded-[8px] border border-primary/40 bg-primary/10 text-xs font-medium text-primary transition hover:bg-primary/20 disabled:opacity-50"
                                         data-studio-cast-save-library aria-label={isLibrarySaved ? t("canvas.sharedLibrary.update") : t("canvas.nodeToolbar.saveAsset")}>
                                         {isLibrarySaved ? <RefreshCw className="size-3.5" /> : <Upload className="size-3.5" />}
                                         {librarySaving ? t("canvas.sharedLibrary.saving") : isLibrarySaved ? t("canvas.sharedLibrary.update") : t("canvas.nodeToolbar.saveAsset")}
@@ -2267,11 +2274,11 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                         选图写 storageKey + 实体节点，剧情段视频按此图生成且不被流水线重生成覆盖。 */}
                                     <div className="grid grid-cols-2 gap-1.5" data-studio-cast-adopt>
                                         <button type="button" disabled={imageAdopting || saving || generating === current.key} onClick={() => imageFileRef.current?.click()}
-                                            className="flex h-[34px] items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
+                                            className="flex min-h-9 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
                                             <Upload className="size-3" /> {imageAdopting ? "处理中…" : "上传形象图"}
                                         </button>
                                         <button type="button" disabled={imageAdopting || saving} onClick={() => setAdoptOpen(true)}
-                                            className="flex h-[34px] items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
+                                            className="flex min-h-9 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground transition hover:bg-muted disabled:opacity-50">
                                             <ImageIcon className="size-3" /> 从素材库选择
                                         </button>
                                         <input ref={imageFileRef} type="file" accept="image/png,image/jpeg,image/webp" hidden data-studio-cast-image-upload
@@ -2280,16 +2287,16 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                                     <div className="grid grid-cols-2 gap-1.5">
                                         <button type="button" onClick={() => void handleGenerate()} disabled={generating === current.key || batchGenerating || saving || current.genStatus === "busy" || !shownDraft.name.trim() || !shownDraft.description.trim()}
                                             title={!shownDraft.name.trim() || !shownDraft.description.trim() ? "请先填写名称与描述" : undefined}
-                                            className="flex h-[34px] items-center justify-center gap-1 rounded-[8px] border border-transparent bg-foreground text-[13px] font-medium text-background transition hover:opacity-90 disabled:opacity-50">
+                                            className="flex min-h-9 items-center justify-center gap-1 rounded-[8px] border border-transparent bg-foreground text-xs font-medium text-background transition hover:opacity-90 disabled:opacity-50">
                                             <Wand2 className={cn("size-3", generating === current.key && "animate-spin")} /> {generating === current.key ? "提交中…" : current.genStatus === "ready" ? (dirty ? "保存并重新生成" : "重新生成") : (dirty ? "保存并生成参考图" : "生成参考图")}
                                         </button>
                                         <button type="button" data-studio-cast-to-canvas onClick={() => {
                                             const projectId = current.canvasId || (current.scope === "shared" ? sharedAssetCanvasId || "" : "");
                                             onOpenCanvas(projectId ? { projectId, ...(current.nodeId ? { nodeId: current.nodeId } : {}) } : undefined);
-                                        }} className="flex h-[34px] items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-[13px] font-medium text-foreground hover:bg-muted"><ImageIcon className="size-3" /> 在画布中精修</button>
+                                        }} className="flex min-h-9 items-center justify-center gap-1 rounded-[8px] border border-border bg-background text-xs font-medium text-foreground hover:bg-muted"><ImageIcon className="size-3" /> 在画布中精修</button>
                                     </div>
-                                    <p className="text-[11px] leading-[1.6] text-foreground/40">设定本体不可删除（与影策一致）；造型可在「造型」页删除，声音可在上方清除。共享资产请在共享画布中处理。</p>
-                                    <p className="text-[11px] leading-[1.6] text-foreground/40">上传或从素材库采用的形象图会自动锁定，之后的剧情段视频按这张图生成，并要求外貌、发型与服装以它为准；流水线不会自动重生成覆盖。</p>
+                                    <p className="text-[11px] leading-[1.6] text-muted-foreground">设定本体不可删除（与影策一致）；造型可在「造型」页删除，声音可在上方清除。共享资产请在共享画布中处理。</p>
+                                    <p className="text-[11px] leading-[1.6] text-muted-foreground">上传或从素材库采用的形象图会自动锁定，之后的剧情段视频按这张图生成，并要求外貌、发型与服装以它为准；流水线不会自动重生成覆盖。</p>
                                 </div>
                                 {/* 版本记录：影策右栏不显示该卡片；本地保留只读真值视图，收进右栏最底部折叠区（默认收起），不再挤占名称/外貌描述。
                                     真值仍来自 drama_asset_versions（按 dramaId + assetId 查询），与改前同源；「设为当前」仍不提供（无真实写链）。 */}

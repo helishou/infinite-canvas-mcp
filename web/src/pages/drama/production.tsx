@@ -2,7 +2,7 @@ import { diagnosticTouches, mergeScopedCompilationDiagnostics, orderedCompilatio
 import { matchesProductionAssetNode } from "./production-asset-identity";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, App, Button, Input, Select, Tag } from "antd";
 import { ArrowLeft } from "lucide-react";
 import { WorkspaceViewSwitcher } from "@/components/production/workspace-view-switcher";
@@ -321,6 +321,12 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   const pending = (value: PendingCommand | null) => { value = value ? normalizeCommandRecovery(value) : null; commandNoticeRef.current = value; pendingCommandRef.current = commandNeedsRecovery(value) ? value : null; setPendingCommand(value); };
   const setPendingRun = (value: PendingRunStart | null) => { pendingRunStartRef.current = value; setPendingRunStart(value); };
   const editorRootRef = useRef<HTMLElement>(null);
+  const workspaceContentRef = useRef<HTMLElement>(null);
+  // The content slot is shared. Do not inherit a previous workspace's scroll offset.
+  // Explicit deep links are positioned by the target effect after the workspace renders.
+  useLayoutEffect(() => {
+    if (!embedded && workspaceContentRef.current) workspaceContentRef.current.scrollTop = 0;
+  }, [embedded, workspace]);
   const routeWorkspace = searchParams.get("workspace") as DirectorWorkspace | null;
   const seriesView = seriesWorkspaceView(searchParams.get("seriesView"));
   // 旧链接 ?seriesView=adapt：小说改编已并入原剧本页签，落到那里。
@@ -2376,18 +2382,19 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     ...(objectTitle ? [{ id: "object", label: objectTitle }] : []),
   ];
 
+  const viewSwitcher = <WorkspaceViewSwitcher inline={!embedded && !canvasHost?.visible} mode={canvasHost?.visible ? "canvas" : "production"} onSelect={next => {
+    if (next === "canvas") void openWorkspaceCanvas();
+    else {
+      canvasHost?.collapse?.();
+      const query = new URLSearchParams({ dramaId: dramaId || series?.id || "" });
+      if (episodeId) query.set("episodeId", episodeId);
+      navigate(`/drama-studio?${query}`);
+    }
+  }} />;
   return <main ref={editorRootRef} data-production-inspector={embedded && !dialog || undefined} data-production-dialog={dialog || undefined} data-director-workspace data-production-workspace-shell={!embedded || undefined} data-shot-workspace-shell={!embedded && workspace === "shots" || undefined} className={embedded ? "min-h-full bg-background p-3 text-foreground" : "min-h-full bg-background px-4 py-5 text-foreground sm:px-6 lg:px-10 lg:py-7"}>
       {loadError && <div className="mx-auto w-full max-w-[1440px]"><Alert className="mb-5" type="warning" showIcon message={t("director.loadFailed")} description={loadError} /></div>}
       {notice && <div className="mx-auto w-full max-w-[1440px]">{notice}</div>}
-      <WorkspaceViewSwitcher mode={canvasHost?.visible ? "canvas" : "production"} onSelect={next => {
-        if (next === "canvas") void openWorkspaceCanvas();
-        else {
-          canvasHost?.collapse?.();
-          const query = new URLSearchParams({ dramaId: dramaId || series?.id || "" });
-          if (episodeId) query.set("episodeId", episodeId);
-          navigate(`/drama-studio?${query}`);
-        }
-      }} />
+      {embedded && viewSwitcher}
     <div className="mx-auto max-w-[1440px]">
       <ProductionWorkspaceBreadcrumb items={breadcrumbs} />
       {episode && production && workspace !== "series" && (
@@ -2417,7 +2424,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
             navigate(`${next.pathname}${next.search}`);
           } catch (error) { message.error(error instanceof Error ? error.message : String(error)); }
         }} />}</div>
-        <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto"><Tag data-production-save-state={saveState} color={saveState === "saved" ? undefined : saveState === "dirty" ? "orange" : "red"} title={saveStateDetail}>{t(`drama.production.saveState.${saveState}`)}</Tag>{production.publishedVersion > 0 && <Tag>{t("director.studio.published", { number: production.publishedVersion })}</Tag>}</div>
+        <div className="flex shrink-0 flex-wrap items-center gap-3"><Tag data-production-save-state={saveState} color={saveState === "saved" ? undefined : saveState === "dirty" ? "orange" : "red"} title={saveStateDetail}>{t(`drama.production.saveState.${saveState}`)}</Tag>{production.publishedVersion > 0 && <Tag>{t("director.studio.published", { number: production.publishedVersion })}</Tag>}{viewSwitcher}</div>
       </div>}
       {agentError && <Alert className="mb-4" type="warning" showIcon message={agentError} closable onClose={() => setAgentError("")} />}
       {production.storageFormat === "v2-projection-migration-required" && <Alert className="mb-4" type="warning" showIcon message={t("director.generation.sourceStorageMigration")} />}
@@ -2427,7 +2434,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       {pendingRunNotice}
       <div data-production-workspace-layout className={embedded ? "min-w-0" : "grid min-w-0 items-start gap-5 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-8"}>
         {!hideWorkspaceNavigation && <ProductionWorkspaceNavigation groups={navigationGroupsWithSeriesSubtabs} selectedId={selectedNavigationId} compact={embedded} horizontal={!embedded} onSelect={item => navigateWorkspace(item.workspace, undefined, item.seriesView)} />}
-        <section data-production-workspace-content={!embedded || undefined} aria-label={workspaceLabel} className="min-w-0">
+        <section ref={workspaceContentRef} data-production-workspace-content={!embedded || undefined} aria-label={workspaceLabel} className="min-w-0">
           {workspace === "series" && series ? <SeriesWorkspaceBody navigationTitleVisible={!embedded} dramaId={series.id} view={seriesView || "planning"} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /> : <>
             {embedded && workspace === "assets" && <p className="mb-5 text-xs leading-5 text-muted-foreground" data-production-asset-scope={scope}>{t(`director.workspaceHierarchy.${scope === "episode" ? "episodeAssetsHint" : scope === "shared-assets" ? "sharedAssetsHint" : "projectAssetsHint"}`)}</p>}
             {embedded && workspace === "assets" && (!/^(asset|frame):/.test(routeTarget) || productionContext?.role === "shared-assets") && <SharedAssetsPicker />}

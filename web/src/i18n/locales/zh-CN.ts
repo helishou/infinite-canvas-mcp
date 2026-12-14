@@ -1254,6 +1254,12 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
             click: "点击",
         },
     },
+    studioLayout: {
+        versionEpisode: "选择对比的集", versionLeft: "对比版本一", versionRight: "对比版本二",
+        assetTools: "工具",
+        controls: "操作", backToList: "返回列表", episode: "选择核查的集",
+        pending: "还有设定缺少参考图", review: "请先核对名称和外观描述。生成后会自动锁定，供剧情段视频使用。",
+    },
     workspaceViewSwitcher: {
         group: "制作台与画布视图切换",
         canvas: "画布视图",

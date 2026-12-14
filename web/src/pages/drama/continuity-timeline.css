@@ -104,3 +104,19 @@
 .continuity-add-value-option{display:flex;align-items:center;gap:6px;width:100%;padding:8px 12px;text-align:left;font-size:13px;color:var(--primary)}
 .continuity-add-value-option:hover,.continuity-add-value-option:focus-visible{background:color-mix(in srgb,var(--primary) 12%,transparent)}
 .continuity-add-value-option:disabled{color:var(--muted-foreground);cursor:not-allowed}
+
+/* Stack filters in the narrow timeline; only the track itself scrolls sideways. */
+@media (max-width: 720px) {
+  .continuity-workspace-main { display: grid; grid-template-columns: minmax(0,1fr); gap: 12px; }
+  .continuity-view-tools { padding-bottom: 8px; }
+  .continuity-view-actions { margin-left: 0; }
+  .continuity-live-toolbar > div:first-child { width: 100%; display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); }
+  .continuity-live-toolbar .ant-select { min-width: 0 !important; max-width: none !important; width: 100%; }
+  .continuity-live-toolbar .ant-select:last-child { grid-column: 1 / -1; }
+  .continuity-view-tools .ant-btn, .continuity-live-toolbar .ant-btn { min-height: 36px; }
+  .continuity-legend { gap: 4px 12px; }
+  .continuity-row-add, .continuity-track-add { width: 32px; height: 32px; }
+  .continuity-track-cell:has(.continuity-track-add) .continuity-event-label { padding-right: 34px; }
+  .continuity-live-inspector { height: auto; }
+  .continuity-inspector-body { flex: none; overflow: visible; }
+}

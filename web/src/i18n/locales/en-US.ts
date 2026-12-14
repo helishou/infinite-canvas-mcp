@@ -1251,6 +1251,12 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
             click: "Click",
         },
     },
+    studioLayout: {
+        versionEpisode: "Choose an episode to compare", versionLeft: "First version", versionRight: "Second version",
+        assetTools: "Assets",
+        controls: "Tools", backToList: "Back to list", episode: "Choose an episode to review",
+        pending: "Missing references", review: "Check names and descriptions first. Generated references are locked for use in video segments.",
+    },
     workspaceViewSwitcher: {
         group: "Switch between production desk and canvas",
         canvas: "Canvas view",

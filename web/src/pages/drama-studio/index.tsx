@@ -1,4 +1,5 @@
 import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { App, Checkbox, Input } from "antd";
 import {
@@ -659,6 +660,8 @@ function DramaStudioInner() {
         return () => { cancelled = true; };
     }, [dramaId, episodes.length]);
 
+    const { t } = useTranslation();
+    const [controlsOpen, setControlsOpen] = useState(false);
     const [topTab, setTopTab] = useState<TopTab>("制作");
     const [assetsInitialSub, setAssetsInitialSub] = useState<"library" | "audit" | "versions" | undefined>(undefined);
     const [assetsInitialKind, setAssetsInitialKind] = useState<"角色" | "道具" | "场景" | undefined>(undefined);
@@ -2698,55 +2701,61 @@ function DramaStudioInner() {
             data-drama-studio="shell"
             className="flex h-full min-h-0 flex-col overflow-hidden bg-background text-foreground [&_button:not(:disabled)]:cursor-pointer [&_button:disabled]:cursor-not-allowed [&_summary]:cursor-pointer"
         >
-            {/* 制作台 ↔ 画布 切换器（复用老版制作台同款，两态同一工作台） */}
-            <WorkspaceViewSwitcher
-                mode={canvasHost?.visible ? "canvas" : "production"}
-                onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
-            />
-            {/* 标题区 */}
-            <div className="shrink-0 border-b border-border">
-                {/* 影策 .drama-topbar：padding 0 16 0 8 / 高 56 / gap 12；返回键与左栏内边距成同一条竖线（8px）。 */}
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-2 py-2 pl-2 pr-4">
-                    <button
-                        type="button"
-                        aria-label="返回"
-                        onClick={() => navigate(-1)}
-                        className="flex size-8 items-center justify-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                    >
-                        <ArrowLeft className="size-4" />
-                    </button>
-                    {currentFolder ? (
-                        <div className="relative">
-                            <select
-                                value={dramaId || ""}
-                                onChange={(e) => {
-                                    const next = new URLSearchParams(query);
-                                    next.set("dramaId", e.target.value);
-                                    next.delete("episodeId");
-                                    setQuery(next);
-                                }}
-                                className="h-8 max-w-[220px] cursor-pointer appearance-none truncate rounded-md border border-transparent bg-transparent pl-0 pr-5 text-base font-semibold outline-none transition hover:border-border hover:pl-2"
-                                aria-label="切换剧目"
-                                title={currentFolder.name}
-                            >
-                                {dramaFolders.map((folder) => (
-                                    <option key={folder.id} value={folder.id}>{folder.name}</option>
-                                ))}
-                            </select>
-                            <ChevronDown className="pointer-events-none absolute right-0 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
-                        </div>
-                    ) : (
-                        <h1 className="max-w-[220px] truncate text-base font-semibold" title={urlDramaId && !currentFolder ? "加载中…" : hydrated ? "暂无剧目" : "加载中…"}>{urlDramaId && !currentFolder ? "加载中…" : hydrated ? "暂无剧目" : "加载中…"}</h1>
-                    )}
-                    <button
-                        type="button"
-                        aria-label="新建短剧"
-                        title="新建短剧：从小说原文/剧本/分镜开始"
-                        onClick={() => navigate("/drama-studio/new")}
-                        className="flex h-8 items-center gap-1 rounded-md border border-border px-3 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
-                    >
-                        <Plus className="size-3.5" /> 新建短剧
-                    </button>
+            {/* 画布隐藏时，视图切换器参与标题栏排版，避免遮住导航或进度。 */}
+            <div className="shrink-0 border-b border-border bg-card" data-studio-header>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 px-2 py-1.5 md:gap-y-2 md:px-4 md:py-2">
+                    <div className="flex min-w-0 flex-1 items-center gap-1 md:min-w-[240px] md:gap-2">
+                        <button
+                            type="button"
+                            aria-label="返回"
+                            onClick={() => navigate(-1)}
+                            className="grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8"
+                        >
+                            <ArrowLeft className="size-4" />
+                        </button>
+                        {currentFolder ? (
+                            <div className="relative min-w-0 flex-1 md:max-w-[220px]">
+                                <select
+                                    value={dramaId || ""}
+                                    onChange={(e) => {
+                                        const next = new URLSearchParams(query);
+                                        next.set("dramaId", e.target.value);
+                                        next.delete("episodeId");
+                                        setQuery(next);
+                                    }}
+                                    className="h-10 w-full cursor-pointer appearance-none truncate rounded-md border border-transparent bg-transparent pr-5 text-base font-semibold transition-colors hover:bg-muted md:h-8"
+                                    aria-label="切换剧目"
+                                    title={currentFolder.name}
+                                >
+                                    {dramaFolders.map((folder) => (
+                                        <option key={folder.id} value={folder.id}>{folder.name}</option>
+                                    ))}
+                                </select>
+                                <ChevronDown className="pointer-events-none absolute right-0 top-1/2 size-3.5 -translate-y-1/2 text-muted-foreground" />
+                            </div>
+                        ) : (
+                            <h1 className="min-w-0 max-w-[220px] flex-1 truncate text-base font-semibold" title={urlDramaId && !currentFolder ? "加载中…" : hydrated ? "暂无剧目" : "加载中…"}>{urlDramaId && !currentFolder ? "加载中…" : hydrated ? "暂无剧目" : "加载中…"}</h1>
+                        )}
+                        <button
+                            type="button"
+                            aria-label="新建短剧"
+                            title="新建短剧：从小说原文/剧本/分镜开始"
+                            onClick={() => navigate("/drama-studio/new")}
+                            className="flex size-10 shrink-0 items-center justify-center gap-1 rounded-md border border-border text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-8 2xl:w-auto 2xl:px-2"
+                        >
+                            <Plus className="size-4" /><span className="hidden 2xl:inline">新建短剧</span>
+                        </button>
+                        <WorkspaceViewSwitcher
+                            inline={!canvasHost?.visible}
+                            mode={canvasHost?.visible ? "canvas" : "production"}
+                            onSelect={(next) => { if (next === "canvas") openInCanvas(); else canvasHost?.collapse?.(); }}
+                        />
+                        <button type="button" aria-controls="studio-controls" aria-expanded={controlsOpen}
+                            onClick={() => setControlsOpen(open => !open)}
+                            className="flex h-10 shrink-0 items-center gap-1 rounded-md px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
+                            {t("studioLayout.controls")} <ChevronDown className={cn("size-3.5", controlsOpen && "rotate-180")} />
+                        </button>
+                    </div>
                     {/* 影策制作台没有这个入口：拆镜是本地补充能力（草案只在本弹窗内，写稿后即并入制作稿）。
                         标题写明来源，避免被当成影策主路径「重新改编」。 */}
                     <Modal
@@ -2768,88 +2777,84 @@ function DramaStudioInner() {
                             onWritten={() => { void refreshAll(); }}
                         /></Suspense> : null}
                     </Modal>
-                    {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
-                    {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
-                    {urlDramaId && !currentFolder ? (
-                        <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" /> 加载中…</span>
-                    ) : (
-                    <>
-                    <span
-                        data-studio-capsule={capsuleAwaitingMedia ? "ready" : paused ? "paused" : showProductionControls ? "producing" : "done"}
-                        className={cn(
-                            "inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px]",
-                            paused || productionState.status === "paused"
-                                ? "bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400"
-                                : capsuleAwaitingMedia
-                                    ? "bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-400"
-                                    : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400",
-                        )}
-                        title={`制作阶段：${productionState.stage}${capsuleAwaitingMedia ? " · 剧本已就绪待生成视频" : ""}`}
-                    >
-                        <span className={cn(
-                            "size-2 rounded-full",
-                            paused || productionState.status === "paused"
-                                ? "bg-amber-500"
-                                : capsuleAwaitingMedia ? "bg-sky-500" : "bg-emerald-500",
-                            !paused && productionState.status !== "paused" && !capsuleAwaitingMedia && showProductionControls ? "animate-pulse" : "",
-                        )} />
-                        {paused || productionState.status === "paused"
-                            ? "已暂停"
-                            : capsuleAwaitingMedia
-                                ? "剧本就绪 · 待生成视频"
-                                : showProductionControls ? "制作中" : "已完成"}
-                    </span>
-                    <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                        <span className="h-[5px] w-[120px] overflow-hidden rounded-full bg-muted">
-                            <span className="block h-full rounded-full bg-gradient-to-r from-emerald-500/70 to-emerald-400 transition-all" style={{ width: `${progressPct}%` }} />
-                        </span>
-                        <span className="whitespace-nowrap tabular-nums">{completed}/{total} 集成片 · {total} 集</span>
-                        {productionState.chapterCount > total ? <span>· 原著 {productionState.chapterCount} 章 · 已选 {total} 集</span> : null}
-                        {!connected ? <span className="text-amber-500">· 后台未连接</span> : null}
-                    </div>
-                    </>
-                    )}
+                    <nav className="flex w-full items-center justify-between gap-0.5 md:w-auto xl:order-2" aria-label="制作台视图">
+                        {TOP_TABS.map((tab) => {
+                            const Icon = TOP_TAB_ICONS[tab];
+                            const active = topTab === tab;
+                            return (
+                                <button
+                                    key={tab}
+                                    type="button"
+                                    aria-current={active ? "page" : undefined}
+                                    title={tab}
+                                    onClick={() => { setTopTab(tab); setControlsOpen(false); }}
+                                    className={cn(
+                                        "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs transition-colors md:h-9 md:px-2.5",
+                                        active
+                                            ? "bg-accent font-semibold text-accent-foreground"
+                                            : "text-muted-foreground hover:bg-muted hover:text-foreground",
+                                    )}
+                                >
+                                    <Icon className="hidden size-4 shrink-0 min-[375px]:block" aria-hidden />
+                                    {tab}
+                                    {tab === "待处理" && inbox.length ? (
+                                        <span className="ml-0.5 min-w-[18px] rounded-full bg-rose-500 px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums">{inbox.length}</span>
+                                    ) : null}
+                                </button>
+                            );
+                        })}
+                    </nav>
 
-                    {/* 右侧操作区整组：宽屏与左侧同一行（ml-auto 顶到最右），窄屏整组换行，不会只掉一个按钮到第二行。 */}
-                    {/* 顶层 Tab：影策 .drama-nav 是进度条之后的独立子项（margin-left 12），不并进右侧动作组；位置与影策一致。 */}
-                    <nav className="ml-3 flex shrink-0 items-center gap-0.5 rounded-lg border border-border bg-muted/50 p-1 shadow-inner" aria-label="制作台视图">
-                            {TOP_TABS.map((tab) => {
-                                const Icon = TOP_TAB_ICONS[tab];
-                                const active = topTab === tab;
-                                return (
-                                    <button
-                                        key={tab}
-                                        type="button"
-                                        aria-current={active ? "page" : undefined}
-                                        title={tab}
-                                        onClick={() => setTopTab(tab)}
+                    <div id="studio-controls" className={cn("md:contents", controlsOpen ? "contents" : "hidden")}>
+                        <div className="flex min-w-0 flex-wrap items-center gap-2 md:order-1 md:max-w-[34%] xl:max-w-[19%]">
+                            {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
+                            {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
+                            {urlDramaId && !currentFolder ? (
+                                <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" /> 加载中…</span>
+                            ) : (
+                                <>
+                                    <span
+                                        data-studio-capsule={capsuleAwaitingMedia ? "ready" : paused ? "paused" : showProductionControls ? "producing" : "done"}
                                         className={cn(
-                                            "inline-flex h-[30px] shrink-0 items-center gap-2 whitespace-nowrap rounded-lg px-3 text-[11px] font-normal transition",
-                                            active
-                                                ? "bg-background text-foreground shadow-sm"
-                                                : "text-muted-foreground hover:text-foreground",
+                                            "inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px]",
+                                            paused || productionState.status === "paused"
+                                                ? "bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400"
+                                                : capsuleAwaitingMedia
+                                                    ? "bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-400"
+                                                    : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400",
                                         )}
-                                        // 影策顶层 tab 实测 11px/17.77、8px 圆角；全局 button 重置会压掉工具类，这里内联固定。
-                                        style={{ fontSize: 11, lineHeight: "17.77px", borderRadius: 8 }}
+                                        title={`制作阶段：${productionState.stage}${capsuleAwaitingMedia ? " · 剧本已就绪待生成视频" : ""}`}
                                     >
-                                        <Icon className="size-4 shrink-0" aria-hidden />
-                                        {tab}
-                                        {tab === "待处理" && inbox.length ? (
-                                            <span className="ml-0.5 min-w-[18px] rounded-full bg-rose-500 px-1 text-[10px] font-semibold leading-[18px] text-white tabular-nums">{inbox.length}</span>
-                                        ) : null}
-                                    </button>
-                                );
-                            })}
-                        </nav>
-
-                    {/* 右侧动作组：影策 .drama-topbar-actions（gap 8、margin-left auto 贴右缘、按钮 padding 12）。 */}
-                    <div className="ml-auto flex flex-wrap items-center justify-end gap-x-2 gap-y-2">
-                        <div className="flex flex-wrap items-center gap-2">
+                                        <span className={cn(
+                                            "size-2 rounded-full",
+                                            paused || productionState.status === "paused"
+                                                ? "bg-amber-500"
+                                                : capsuleAwaitingMedia ? "bg-sky-500" : "bg-emerald-500",
+                                            !paused && productionState.status !== "paused" && !capsuleAwaitingMedia && showProductionControls ? "animate-pulse" : "",
+                                        )} />
+                                        {paused || productionState.status === "paused"
+                                            ? "已暂停"
+                                            : capsuleAwaitingMedia
+                                                ? "剧本就绪 · 待生成视频"
+                                                : showProductionControls ? "制作中" : "已完成"}
+                                    </span>
+                                    <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
+                                        <span className="hidden h-1.5 w-16 min-[1700px]:block overflow-hidden rounded-full bg-muted">
+                                            <span className="block h-full rounded-full bg-gradient-to-r from-emerald-500/70 to-emerald-400 transition-all" style={{ width: `${progressPct}%` }} />
+                                        </span>
+                                        <span className="whitespace-nowrap tabular-nums">{completed}/{total} 集成片</span>
+                                        {productionState.chapterCount > total ? <span>· 原著 {productionState.chapterCount} 章 · 已选 {total} 集</span> : null}
+                                        {!connected ? <span className="text-amber-500">· 后台未连接</span> : null}
+                                    </div>
+                                </>
+                            )}
+                        </div>
+                        <div className="flex w-full flex-wrap items-center gap-1.5 [&>button]:min-h-10 md:order-3 md:ml-auto md:w-auto md:[&>button]:min-h-8">
                             {/* 影策同款四个动作，顺序与影策一致；本地特有入口全部收进右侧「…」菜单，不再占主行。 */}
                             <Dropdown menu={assetPackMenu} trigger={["click"]} placement="bottomRight">
                                 <button
                                     type="button"
-                                    className="flex h-8 items-center gap-1.5 rounded-md border border-border px-3 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                    className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
                                 >
                                     <Package className="size-3.5" /> 资产包
                                 </button>
@@ -2865,7 +2870,7 @@ function DramaStudioInner() {
                             <button
                                 type="button"
                                 onClick={() => openInCanvas()}
-                                className="flex h-8 items-center gap-1.5 rounded-md border border-border px-3 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground"
                             >
                                 <Palette className="size-3.5" /> 精修画布
                             </button>
@@ -2876,7 +2881,7 @@ function DramaStudioInner() {
                                     aria-label={`全部生成视频 · ${awaitingCount} 集`}
                                     title={paused ? "会先自动继续制作，再开始生成" : `全部生成视频 · ${awaitingCount} 集`}
                                     onClick={confirmReleaseAll}
-                                    className="flex h-8 items-center gap-1.5 rounded-md border border-border px-3 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
+                                    className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
                                 >
                                     <Play className="size-3.5" /> 全部生成视频 · {awaitingCount} 集
                                 </button>
@@ -2888,7 +2893,7 @@ function DramaStudioInner() {
                                     disabled={busy === "pause"}
                                     aria-label={runLabel}
                                     title={runLabel}
-                                    className="flex h-8 items-center gap-1.5 rounded-md border border-border px-3 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
+                                    className="flex h-8 items-center gap-1 rounded-md border border-border px-2 text-xs text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-60"
                                 >
                                     {paused ? <Play className="size-3.5" /> : <Pause className="size-3.5" />}
                                     {runLabel}
@@ -2902,7 +2907,7 @@ function DramaStudioInner() {
                                     aria-label={moreActionsLabel}
                                     aria-haspopup="menu"
                                     title={moreActionsLabel}
-                                    className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                    className="relative flex size-10 md:size-8 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground transition hover:bg-muted hover:text-foreground"
                                 >
                                     <MoreHorizontal className="size-4" aria-hidden />
                                     {pipelineFailedCount > 0 ? (
@@ -3531,11 +3536,11 @@ function DramaStudioInner() {
                 {/* 展开区在底部汇总条上方 in-flow 占位（影策 queue-bar 同款）：不再用 absolute 浮层盖住画布内容。 */}
                 {queueOpen ? (
                     <div className="border-b border-border px-2 pb-2 pt-2" data-studio-queue-panel id="studio-queue-panel">
-                        <div className="mb-1.5 flex h-[26px] items-center gap-1.5" role="tablist" aria-label="队列筛选">
+                        <div className="mb-1.5 flex items-center gap-1.5" role="tablist" aria-label="队列筛选">
                             {(["all", "active", "failed"] as const).map((key) => (
                                 <button key={key} type="button" role="tab" aria-selected={queueFilter === key}
                                     onClick={() => setQueueFilter(key)}
-                                    className={cn("h-[26px] rounded-full px-3 !text-[11px] leading-none transition",
+                                    className={cn("h-10 rounded-full px-3 text-xs leading-none transition md:h-7",
                                         queueFilter === key ? "bg-foreground/[0.08] font-medium text-foreground" : "text-muted-foreground hover:bg-foreground/[0.04] hover:text-foreground")}>
                                     {key === "all" ? "全部" : key === "active" ? "进行中" : "失败"}
                                 </button>
@@ -3543,7 +3548,7 @@ function DramaStudioInner() {
                             <span className="ml-auto truncate text-[11px] text-muted-foreground">点击任一行查看请求详情</span>
                         </div>
                         {/* 影策：7 列 grid + 34px 行高 + 11px 字号 + 圆角 8 / hover 底色；列表 max-h 280（约 8 行）。 */}
-                        <div className="max-h-[280px] overflow-y-auto overflow-x-hidden thin-scrollbar" role="list" data-studio-queue-list>
+                        <div className="max-h-[min(30dvh,280px)] overflow-y-auto overflow-x-hidden thin-scrollbar" role="list" data-studio-queue-list>
                             {filteredQueue.map((job) => {
                                 const rowTone = ["succeeded", "success", "done", "completed"].includes(job.status)
                                     ? "text-emerald-500"
@@ -3579,7 +3584,7 @@ function DramaStudioInner() {
                                             inputCounts: job.inputCounts ?? null, generationLogId: job.generationLogId ?? null,
                                             ...(job.waitReason ? { waitReason: job.waitReason } : {}),
                                         })}
-                                        className="grid h-[34px] w-full grid-cols-[16px_72px_1.1fr_2fr_64px_14px] items-center gap-2 rounded-[8px] px-2 text-left !text-[11px] leading-none text-muted-foreground transition hover:bg-foreground/[0.04]"
+                                        className="grid h-11 w-full grid-cols-[16px_56px_minmax(0,1.1fr)_minmax(0,2fr)_50px_14px] md:h-[34px] md:grid-cols-[16px_72px_1.1fr_2fr_64px_14px] items-center gap-2 rounded-[8px] px-2 text-left !text-[11px] leading-none text-muted-foreground transition hover:bg-foreground/[0.04]"
                                         title={job.title}
                                         data-studio-queue-row={job.id}
                                         data-studio-queue-episode={job.episodeId || ""}
@@ -3606,7 +3611,7 @@ function DramaStudioInner() {
                 ) : null}
                 {/* 影策 .drama-queue-bar：padding 0 8 0 16 / 高 42 / gap 16；统计靠左、预算与展开按钮靠右。
                     pr-28 给右侧固定「导演」浮钮留位：浮钮 86×40 在视口右下，之前正好压住队列开关导致点不开。 */}
-                <div className="flex h-[42px] items-center gap-4 overflow-x-auto pl-4 pr-28 text-[11px] tabular-nums thin-scrollbar">
+                <div className="flex min-h-[56px] flex-wrap items-center gap-x-1 gap-y-1 py-1 pl-2 pr-28 text-xs tabular-nums md:gap-x-4 md:pl-4">
                     {(() => {
                         // 底部计数：pipeline jobCounts 为主源（drama_pipeline_jobs），canvas 活动子任务补差
                         //（父任务 canvas-h3-run 不在 pipeline jobs 里，running 时漏计会显示 0）。
@@ -3628,8 +3633,8 @@ function DramaStudioInner() {
                         const queued = bottom.queued;
                         const done = bottom.succeeded;
                         return (
-                            <div className="flex shrink-0 items-center gap-4">
-                                <span className="flex items-center gap-2 text-muted-foreground">{running > 0 ? <LoaderCircle className="size-3.5 animate-spin" /> : <span className="size-3.5 rounded-full bg-muted-foreground/40" />} 运行中 <b className="font-semibold text-foreground">{running}</b></span>
+                            <div className="flex items-center gap-3 max-md:[&>span]:flex-col max-md:[&>span]:gap-0 md:gap-4">
+                                <span className="flex items-center gap-2 text-muted-foreground max-md:[&>svg]:hidden max-md:[&>span]:hidden">{running > 0 ? <LoaderCircle className="size-3.5 animate-spin" /> : <span className="size-3.5 rounded-full bg-muted-foreground/40" />} 运行中 <b className="font-semibold text-foreground">{running}</b></span>
                                 <span className="flex items-center gap-2 text-muted-foreground"> 排队 <b className="font-semibold text-foreground">{queued}</b></span>
                                 <span className="flex items-center gap-2 text-muted-foreground"> 已完成 <b className="font-semibold text-foreground">{done}</b></span>
                             </div>
@@ -3652,7 +3657,7 @@ function DramaStudioInner() {
                             </button>
                         </>
                     ) : null}
-                    <div className="ml-auto flex shrink-0 items-center gap-4 text-muted-foreground">
+                    <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1 text-muted-foreground md:gap-4">
                         {(() => {
                             const b = pipeline?.budget;
                             if (!b) return null;
@@ -3662,7 +3667,7 @@ function DramaStudioInner() {
                             const held = Number(b.heldMicrocredits || 0);
                             const usage = limit > 0 ? Math.min(1, (spent + held) / limit) : 0;
                             return (
-                                <span className="flex items-center gap-2 text-muted-foreground" title="运行期预算（后端 status.budget 真值；冻结=已派发预留）">
+                                <span className="flex flex-wrap items-center gap-1 text-muted-foreground" title="运行期预算（后端 status.budget 真值；冻结=已派发预留）">
                                     {limit > 0 ? <span className="inline-block h-1.5 w-12 overflow-hidden rounded-full bg-muted"><span className={cn("block h-full rounded-full", usage >= 0.9 ? "bg-rose-500" : "bg-emerald-500")} style={{ width: `${Math.max(usage * 100, spent + held ? 3 : 0)}%` }} /></span> : null}
                                     已用 <b className="font-semibold text-foreground">{spent}</b> 积分
                                     {limit > 0 ? <> / {limit} 积分</> : <> · 不限预算</>}
@@ -3672,7 +3677,7 @@ function DramaStudioInner() {
                         })()}
                         <button type="button" onClick={() => setQueueOpen((o) => !o)} data-studio-queue-toggle
                             aria-expanded={queueOpen} aria-controls="studio-queue-panel"
-                            className="flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 hover:bg-foreground/5 hover:text-foreground">
+                            className="flex h-10 shrink-0 items-center gap-1 rounded-lg px-1 hover:bg-foreground/5 hover:text-foreground md:px-2">
                             {queueOpen ? "收起队列" : "展开队列"}
                             <ChevronDown className={cn("size-3.5 transition", queueOpen && "rotate-180")} />
                         </button>
