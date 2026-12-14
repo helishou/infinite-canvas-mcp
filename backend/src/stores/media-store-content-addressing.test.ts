@@ -4,7 +4,18 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
-import test from "node:test";
+import test, { after } from "node:test";
+
+// config.ts resolves MEDIA_DIR once. Override it at file scope, before the
+// first dynamic import, rather than sharing the CI runner’s media folder.
+const mediaDir = await fs.mkdtemp(path.join(os.tmpdir(), "media-dedupe-files-"));
+const previousMediaDir = process.env.INFINITE_CANVAS_MEDIA_DIR;
+process.env.INFINITE_CANVAS_MEDIA_DIR = mediaDir;
+after(async () => {
+    if (previousMediaDir === undefined) delete process.env.INFINITE_CANVAS_MEDIA_DIR;
+    else process.env.INFINITE_CANVAS_MEDIA_DIR = previousMediaDir;
+    await fs.rm(mediaDir, { recursive: true, force: true });
+});
 
 /** 建一个独立数据目录的临时 MediaStore（数据目录必须在 import 前设定）。 */
 async function fixture(t: import("node:test").TestContext) {
@@ -20,7 +31,7 @@ async function fixture(t: import("node:test").TestContext) {
     });
     const [{ BackendDatabase }, { createMediaStore }] = await Promise.all([import("../db.js"), import("./media-store.js")]);
     db = new BackendDatabase(path.join(root, "runtime.sqlite"));
-    return { db, media: createMediaStore(db), mediaDir: path.join(root, "runtime-media") };
+    return { db, media: createMediaStore(db) };
 }
 
 test("同内容二次入库复用同一份物理文件，只登记新的 storageKey", async (t) => {
@@ -54,7 +65,7 @@ test("流式入库同样复用同内容文件，且不会误删共享文件", as
 });
 
 test("不同内容不共享文件，缺失的旧文件不会被当成可复用目标", async (t) => {
-    const { db, media, mediaDir } = await fixture(t);
+    const { db, media } = await fixture(t);
     const first = media.store(Buffer.from("content one"), { name: "a.png", mimeType: "image/png" });
     const other = media.store(Buffer.from("content two"), { name: "b.png", mimeType: "image/png" });
     assert.notEqual(other.filePath, first.filePath);
@@ -66,7 +77,6 @@ test("不同内容不共享文件，缺失的旧文件不会被当成可复用�
     assert.deepEqual(await media.read(again.storageKey), Buffer.from("content one"));
     assert.equal(db.getMediaFile(again.storageKey)?.filePath, again.filePath);
     assert.equal(db.countMediaFileSharers(again.filePath, again.storageKey), 0);
-    void mediaDir;
 });
 
 const PNG_BYTES = Buffer.from("89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489", "hex");
