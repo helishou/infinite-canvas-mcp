@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import { canvasNodeImage, canvasNodePrimaryImage, hasRenderableCanvasImage } from "./canvas-image-renderability";
+import { canvasNodeImage, canvasNodePrimaryImage, canvasEntityNodeImage, hasRenderableCanvasImage } from "./canvas-image-renderability";
 
 const imageNode = (metadata: CanvasNodeData["metadata"]): CanvasNodeData => ({
     id: "image",
@@ -116,4 +116,21 @@ test("智能节点显式钉选历史结果时锁定那张，失效选择回落�
     assert.equal(canvasNodeImage(node({ ...base, smartImageReferenceSelection: { mode: "selected_result", resultId: "missing" } }))?.storageKey, "image:latest");
     // 只写了顶层字段、没有归档历史的旧画布继续走顶层兜底。
     assert.equal(canvasNodeImage(node({ smart: true, generationMode: "image", content: "legacy.png", storageKey: "image:legacy" }))?.storageKey, "image:legacy");
+});
+
+test("实体节点主图：场景读 sceneImage、道具读 propImage、角色读主图位，缺嵌套时回落顶层", () => {
+    const entity = (type: CanvasNodeData["type"], metadata: CanvasNodeData["metadata"]): CanvasNodeData => ({ ...imageNode(metadata), type });
+    const sceneImg = { url: "/media/scene.png", storageKey: "image:scene", name: "scene", width: 640, height: 360, bytes: 1, mimeType: "image/png" };
+    assert.equal(canvasNodeImage(entity(CanvasNodeType.Scene, { content: "", storageKey: "image:scene-top", sceneImage: sceneImg })), null);
+    assert.equal(canvasEntityNodeImage(entity(CanvasNodeType.Scene, { content: "", storageKey: "image:scene-top", sceneImage: sceneImg }))?.storageKey, "image:scene");
+    assert.equal(canvasEntityNodeImage(entity(CanvasNodeType.Scene, { content: "/media/legacy-scene.png", storageKey: "image:legacy-scene" }))?.storageKey, "image:legacy-scene");
+    assert.equal(canvasEntityNodeImage(entity(CanvasNodeType.Prop, { propImage: { url: "/media/prop.png", storageKey: "image:prop", name: "prop", width: 100, height: 100, bytes: 1, mimeType: "image/png" } }))?.storageKey, "image:prop");
+    const charImg = (url: string, storageKey: string) => ({ url, storageKey, name: "角色图", outfit: "默认", outfitDescription: "", width: 100, height: 100, bytes: 1, mimeType: "image/png" });
+    assert.equal(canvasEntityNodeImage(entity(CanvasNodeType.Character, {
+        characterPrimaryIndex: 1,
+        characterImages: [charImg("/media/first.png", "image:first"), charImg("/media/primary.png", "image:primary")],
+    }))?.storageKey, "image:primary");
+    assert.equal(canvasEntityNodeImage(entity(CanvasNodeType.Character, { characterImages: [charImg("/media/only.png", "image:only")] }))?.storageKey, "image:only");
+    assert.equal(canvasEntityNodeImage(entity(CanvasNodeType.Scene, {})), null);
+    assert.equal(canvasEntityNodeImage(imageNode({ storageKey: "image:plain" })), null);
 });

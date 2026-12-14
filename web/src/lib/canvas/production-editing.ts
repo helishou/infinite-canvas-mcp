@@ -407,7 +407,7 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         await flush();
         const response = await fetchCanvasStoryboardTracks(projectId, input?.nodeId);
         return { revision: Number(response.revision || 0), tracks: response.tracks as CanvasStoryboardTracks["tracks"] };
-    }, setSegmentReferencePolicy: async (input: { nodeId: string; segmentId: string; targetId: string; additions: Array<Record<string, unknown>> }) => {
+    }, setSegmentReferencePolicy: async (input: { nodeId: string; segmentId: string; targetId: string; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => {
         await flush();
         const node = getNode(input.nodeId);
         const clip = (Array.isArray(node?.metadata?.segments) ? node!.metadata!.segments as Array<Record<string, any>> : [])
@@ -424,14 +424,44 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const segments = ((production?.draft?.director?.source as Record<string, unknown> | undefined)?.segments || []) as Array<Record<string, unknown>>;
         const override = segments.find(s => String(s.id || "") === input.targetId)?.referenceOverrides as Record<string, unknown> | undefined;
         // 画布手工编辑是全量清单：replace 才会移除被删的绑定；保留制作台已有排序/启停，不强制改回 auto。
+        // excluded 把本次删掉的派生绑定整行带进源稿，prepare 投影时排除它们，否则删场景图会被派生复活。
         await editEpisodeProduction(owner, Number(production?.revision || 0), [{
             type: "set_segment_reference_policy", segmentId: input.targetId,
             ...(override?.mode === "manual" ? { mode: "manual" as const, order: (override.order as string[]) || [], disabled: (override.disabled as string[]) || [] } : {}),
             additions: input.additions, additionsMode: "replace",
+            ...(input.excluded?.length ? { excluded: input.excluded } : {}),
         }]);
         // 单一真值：写完源稿立刻 prepare，把参考直接投影进画布 Clip，不靠读时派生。
         const fresh = await fetchEpisodeProduction(owner);
         await prepareProductionTargets(owner, Number(fresh.production?.revision || 0), [`segment:${input.targetId}`], `studio-canvas-ref-${nanoid()}`);
+        if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
+        return { sourceSaved: true };
+    }, setSegmentSubjectLook: async (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => {
+        // 正式制作段双击人物造型：真值走 set_segment_subject_look（源稿 shot.subject_usages 显式选造型），
+        // 不能在插件本地物化 h3CharacterGroups——那个字段不在 productionStoryboardFields，画布直写会被权威保留旧组。
+        await flush();
+        const node = getNode(input.nodeId);
+        const clip = (Array.isArray(node?.metadata?.segments) ? node!.metadata!.segments as Array<Record<string, any>> : [])
+            .find(item => String(item.id || "") === input.segmentId);
+        if (!clip || String((clip.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "") !== input.targetId) {
+            throw new Error("STORYBOARD_PROJECTION_MISMATCH");
+        }
+        const context = (await fetchProductionCanvasContext(projectId)).context;
+        const owner: ProductionTarget | undefined = context.owner?.kind === "episode" ? context.owner.id
+            : context.owner?.kind === "scene" ? { sceneId: context.owner.id }
+                : context.owner?.kind === "canvas" ? { projectId: context.owner.id } : undefined;
+        if (!owner) throw new Error("PRODUCTION_EDITOR_NOT_READY");
+        const { production } = await fetchEpisodeProduction(owner);
+        await editEpisodeProduction(owner, Number(production?.revision || 0), [{
+            type: "set_segment_subject_look",
+            segmentId: input.targetId,
+            subjectId: input.subjectId,
+            storageKey: input.storageKey,
+            ...(input.fromStorageKey ? { fromStorageKey: input.fromStorageKey } : {}),
+        }]);
+        // 写完源稿立刻 prepare，把新造型绑定投影回画布 Clip 的 referenceBindings，单一真值。
+        const fresh = await fetchEpisodeProduction(owner);
+        await prepareProductionTargets(owner, Number(fresh.production?.revision || 0), [`segment:${input.targetId}`], `studio-canvas-look-${nanoid()}`);
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
         return { sourceSaved: true };
     }, replaceStoryboardTrack: async (input: CanvasProductionStoryboardEditor) => {

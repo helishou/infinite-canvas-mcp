@@ -52,17 +52,26 @@ test("段状态接入后端 segment.state：提示词失败/等待/过期按影�
     assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "running", waitReason: "账号配额耗尽（稍后重试）" }), {
         tone: "blocked", label: "账号配额耗尽", detail: "账号配额耗尽（稍后重试）",
     });
-    // queued/running 无等待真值 → 撰写中；有上游阶段真值则展示阶段。
-    assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "queued" }), { tone: "busy", label: "撰写提示词中" });
+    // queued 无等待真值 → 「排队撰写中」而非冒充已开跑（刷新后撰写还没拿到槽位时段卡须说清排队）；
+    // running 无等待真值 → 撰写中；有上游阶段真值则展示阶段。
+    assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "queued" }), { tone: "blocked", label: "排队撰写中" });
     assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "running", upstreamStage: "上游排队" }), {
         tone: "busy", label: "上游排队", detail: "上游进度：上游排队",
     });
     // 待撰写 / 提示词已过期（先于视频 ready 分支）。
     assert.deepEqual(segmentCardState({ prompt: "", promptStatus: "none" }), { tone: "idle", label: "待撰写提示词" });
     assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "stale", hasVideo: true }), { tone: "stale", label: "提示词已过期" });
+    // custom 手写段在 stale 时不显示过期，但必须有提示词正文；只有标记、正文为空时不能误判已就绪。
+    assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "stale", custom: true, hasVideo: true }), { tone: "ready", label: "视频已生成" });
+    assert.deepEqual(segmentCardState({ prompt: "", promptStatus: "stale", custom: true }), { tone: "stale", label: "提示词已过期" });
     // 视频真在跑时 prompt stale 不能抢在前：否则徽标「提示词已过期」会与按钮/遮罩「生成中」并存，
     // 占位处还会透出叠加文案「提示生成中过期」。视频态优先，过期提示等任务结束后再出现。
     assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "stale", videoStatus: "loading" }), { tone: "busy", label: "生成视频中" });
+    // 撰写中同时视频在跑（本地重写与视频生成交叠）：以撰写态为准（影策 segment-parts.tsx:29-30 先于视频分支），
+    // 不能让视频忙碌分支冒充「生成视频中」盖住撰写进度；queued 无等待原因时说清排队撰写中。
+    assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "running", videoStatus: "loading" }), { tone: "busy", label: "撰写提示词中" });
+    assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "queued", videoStatus: "loading" }), { tone: "blocked", label: "排队撰写中" });
+    assert.deepEqual(segmentCardState({ prompt: "p", promptStatus: "running", videoStatus: "queued", waitReason: "并发已满：同时生成数达上限" }), { tone: "blocked", label: "并发已满", detail: "并发已满：同时生成数达上限" });
     assert.equal(segmentCardState({ prompt: "p", promptStatus: "stale", videoStatus: "error" }).tone, "failed");
     // 视频等待原因真值也走 blocked，不冒充「排队提交中」。
     assert.deepEqual(segmentCardState({ prompt: "p", videoStatus: "queued", waitReason: "排队中：上游队列较长" }), {
@@ -397,7 +406,7 @@ test("场名剥掉画布资产节点前缀，剧本场次名优先", () => {
     assert.equal(boardData(production).cards[0].title, "南漳城中告示处 / 撕黄榜", "无剧本场次名时回退剥前缀后的环境名");
 });
 
-test("画布已有提示词时不被后端 none/stale 快照误报为待撰写", () => {
+test("画布已有提示词时：none 快照被画布真值顶掉，但 stale 真过期必须透传", () => {
     const production = {
         draft: {
             director: {
@@ -412,7 +421,9 @@ test("画布已有提示词时不被后端 none/stale 快照误报为待撰写",
     const clip = [{ id: "c1", targetId: "seg1", storageKey: "image:ref", status: "idle", prompt: "已写好的提示词" }] as any;
     assert.equal(boardData(production, clip).cards[0].state.label, "待生成视频");
     production.draft.director.source.segments[0].state.promptStatus = "stale";
-    assert.equal(boardData(production, clip).cards[0].state.label, "待生成视频", "stale 快照也不覆盖画布真值");
+    // stale 是后端按 promptSourceHash≠当前源稿判的真过期（改镜后提示词还是旧稿），
+    // 画布上有正文也不能顶掉——否则改完镜头段卡永远显示「待生成视频」。
+    assert.equal(boardData(production, clip).cards[0].state.label, "提示词已过期", "真过期必须透传到段卡");
     production.draft.director.source.segments[0].state.promptStatus = "running";
     assert.equal(boardData(production, clip).cards[0].state.label, "撰写提示词中", "真在写仍显示进行中");
     production.draft.director.source.segments[0].state.promptStatus = "failed";
@@ -440,4 +451,21 @@ test("本地逐段撰写进度进段卡：排队/进行中实时显示，不占�
         tone: "blocked", label: "排队撰写中", detail: "排队撰写中：等待前一段提示词撰写完成",
     });
     assert.equal(videoWaitLabel(PROMPT_WRITE_WAIT), "排队撰写中");
+    // 本地撰写失败（canvas-text failed 后回写失败）：段卡落 failed 并带真实错误，不能退回旧 stale/待撰写。
+    assert.deepEqual(boardData(production, [], {}, {}, {}, { seg1: "local is not ready (target qwen4-35b-a3b-nvfp4, resident none); switch or start it from the tray" }).cards[0].state, {
+        tone: "failed", label: "提示词撰写失败", detail: "local is not ready (target qwen4-35b-a3b-nvfp4, resident none); switch or start it from the tray",
+    });
+    // 撰写中时旧的失败原因不再冒充当前状态（重试发起即清失败，见 markWriting）。
+    assert.deepEqual(boardData(production, [], {}, {}, { seg1: "running" }, { seg1: "旧失败" }).cards[0].state, { tone: "busy", label: "撰写提示词中" });
+    // 刷新后对账：本地态已空（promptWritingById/promptWriteErrorsById 均空）、后端 state.promptStatus=failed
+    // 必须由后端真值接管，段卡仍显示失败与真实错误，不能回落成 stale 的「提示词已过期」。
+    const refreshed = structuredClone(production);
+    refreshed.draft.director.source.segments[0].state = { promptStatus: "failed", promptError: "后端落库的撰写失败原因" };
+    assert.deepEqual(boardData(refreshed).cards[0].state, { tone: "failed", label: "提示词撰写失败", detail: "后端落库的撰写失败原因" },
+        "刷新后本地空态时后端 failed 必须接管段卡");
+    // 刷新后若后端仍 running（撰写未结束就刷新）：段卡继续忙碌，不冒充已完成/stale。
+    refreshed.draft.director.source.segments[0].state = { promptStatus: "running" };
+    assert.equal(boardData(refreshed).cards[0].state.label, "撰写提示词中", "刷新后撰写进行中段卡仍忙碌");
+    refreshed.draft.director.source.segments[0].state = { promptStatus: "queued" };
+    assert.equal(boardData(refreshed).cards[0].state.label, "排队撰写中", "刷新后撰写排队中段卡显示排队");
 });

@@ -741,6 +741,10 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
                     outfitDescription: im.outfitDescription || entry.outfitDescription,
                     name: im.name || im.outfit || entry.name,
                     locked: true,
+                    // 把这次实际用的提示词留在造型条目上：事后打开这套造型能看到「当时是怎么出的」，
+                    // 不再只有画布上那个临时生成节点知道。改画风/外貌后可点「重新编排提示词」覆盖。
+                    imagePrompt: prompt,
+                    generationModel: model,
                 }
                 : entry);
             await applyBackendCanvasOperations(srcCanvasId, [

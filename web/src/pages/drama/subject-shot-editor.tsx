@@ -131,29 +131,6 @@ export function SubjectShotEditor({ shot, source, canvasNodes, canvasId, busy, d
     const framePatch = (index: number, patch: Record<string, unknown>) => update({ keyframes: value.keyframes.map((item, n) => n === index ? { ...item, ...patch } : item) });
     const referencePatch = (index: number, patch: Record<string, unknown>) => update({ reference_requirements: value.reference_requirements.map((item, n) => n === index ? { ...item, ...patch } : item) });
     const utteranceRows = value.utterances || [];
-    const sharedUtteranceOwners = new Map<string, string[]>();
-    const sharedUtteranceRefs = new Map<string, Array<{ shotId: string; textStart: number; textEnd: number }>>();
-    for (const ownerShot of records(source.shots)) {
-        const compactReferences: Array<Record<string, any>> = [];
-        for (const ref of records(ownerShot.utterance_refs).sort((a, b) => Number(a.localStartFrame) - Number(b.localStartFrame))) {
-            const previous = compactReferences.at(-1);
-            if (previous && previous.utteranceId === ref.utteranceId && previous.role === ref.role
-                && previous.localEndFrame === ref.localStartFrame && previous.textEnd === ref.textStart) {
-                previous.localEndFrame = ref.localEndFrame;
-                previous.textEnd = ref.textEnd;
-            } else compactReferences.push({ ...ref });
-        }
-        for (const ref of compactReferences) {
-            const utteranceId = String(ref.utteranceId || "");
-            if (!utteranceId) continue;
-            const owners = sharedUtteranceOwners.get(utteranceId) || [];
-            if (!owners.includes(String(ownerShot.id))) owners.push(String(ownerShot.id));
-            sharedUtteranceOwners.set(utteranceId, owners);
-            const references = sharedUtteranceRefs.get(utteranceId) || [];
-            references.push({ shotId: String(ownerShot.id), textStart: Number(ref.textStart), textEnd: Number(ref.textEnd) });
-            sharedUtteranceRefs.set(utteranceId, references);
-        }
-    }
     // 画外与否从出场方式推导（显示实时跟随主体页签的修改）；未登记主体用法的旧稿尊重存量标志。
     const usageTracked = value.subject_usages.length > 0;
     const voiceoverOf = (item: ShotUtteranceValue) => usageTracked ? !speakerOnCamera(value.subject_usages, item.speakerSubjectId) : item.voiceover;
@@ -321,39 +298,7 @@ export function SubjectShotEditor({ shot, source, canvasNodes, canvasId, busy, d
                         <label className="flex shrink-0 cursor-help items-center gap-1 text-xs text-muted-foreground" title={t("director.atomic.offscreenDerived")}><Switch size="small" checked={voiceoverOf(item)} disabled />{t("director.atomic.offscreen")}</label>
                         <Button size="small" type="text" disabled={disabled} onClick={() => update({ utterances: utteranceRows.filter((_, n) => n !== index) })}>{t("common.remove")}</Button>
                     </div>
-                    {(sharedUtteranceOwners.get(item.utteranceId)?.length || 0) > 1 && <p className="text-xs text-muted-foreground">{t("director.atomic.dialogueSharedNotice", { shots: sharedUtteranceOwners.get(item.utteranceId)!.filter(ownerId => ownerId !== id).join("、") })}</p>}
-                    <Input.TextArea value={item.text} autoSize={{ minRows: 2, maxRows: 5 }} disabled={disabled} placeholder={t("director.atomic.dialogueText")} onChange={event => {
-                        const text = event.target.value, references = sharedUtteranceRefs.get(item.utteranceId) || [];
-                        if (draft.version !== 1 || references.length < 2) return utterancePatch(index, { text });
-                        const cuts = [...(item.textCuts || [])];
-                        const maxLength = Array.from(text).length;
-                        let previous = 0;
-                        for (let cutIndex = 0; cutIndex < cuts.length; cutIndex++) {
-                            const remainingCuts = cuts.length - cutIndex - 1;
-                            const nextCut = Math.min(maxLength - remainingCuts, Math.max(previous + 1, cuts[cutIndex]));
-                            cuts[cutIndex] = nextCut;
-                            previous = nextCut;
-                        }
-                        utterancePatch(index, { text, textCuts: cuts });
-                    }} />
-                    {(sharedUtteranceOwners.get(item.utteranceId)?.length || 0) > 1 && <div className="grid gap-2 rounded-md bg-muted/40 p-2">
-                        <span className="text-xs font-medium">{t("director.atomic.dialogueSplitPoint")}</span>
-                        {sharedUtteranceRefs.get(item.utteranceId)!.slice(0, -1).map((reference, cutIndex) => <label key={`${item.utteranceId}:${reference.shotId}`} className="grid gap-1 text-xs text-muted-foreground">
-                            <span>{reference.shotId} → {sharedUtteranceRefs.get(item.utteranceId)![cutIndex + 1]?.shotId}</span>
-                            <Select value={item.textCuts?.[cutIndex]} disabled={disabled || (draft.version === 2 && item.text !== draft.base.utterances?.find(row => row.utteranceId === item.utteranceId)?.text)} options={(() => {
-                                const characters = Array.from(draft.version === 1 ? item.text : item.utteranceText || item.text), cuts = item.textCuts || [];
-                                const min = cutIndex === 0 ? 1 : cuts[cutIndex - 1] + 1;
-                                const max = cutIndex === cuts.length - 1 ? characters.length - 1 : cuts[cutIndex + 1] - 1;
-                                return Array.from({ length: Math.max(0, max - min + 1) }, (_, offset) => {
-                                const boundary = min + offset;
-                                return { value: boundary, label: `${characters.slice(0, boundary).join("")} ｜ ${characters.slice(boundary).join("")}` };
-                                });
-                            })()} onChange={boundary => {
-                                const cuts = [...(item.textCuts || [])]; cuts[cutIndex] = boundary;
-                                utterancePatch(index, { textCuts: cuts });
-                            }} />
-                        </label>)}
-                    </div>}
+                    <Input.TextArea value={item.text} autoSize={{ minRows: 2, maxRows: 5 }} disabled={disabled} placeholder={t("director.atomic.dialogueText")} onChange={event => utterancePatch(index, { text: event.target.value })} />
                     <div className="shot-editor-pair grid grid-cols-3 gap-2">
                         <Input value={item.delivery} disabled={disabled} placeholder={t("director.atomic.dialogueDelivery")} onChange={event => utterancePatch(index, { delivery: event.target.value })} />
                         <InputNumber className="w-full" min={0} max={(value.duration_frames - 1) / fps} step={1 / fps} precision={3} value={(item.localStartFrame ?? 0) / fps} disabled={disabled} placeholder={t("director.atomic.dialogueStart")} onChange={seconds => utterancePatch(index, { localStartFrame: Math.round(Number(seconds || 0) * fps) })} />

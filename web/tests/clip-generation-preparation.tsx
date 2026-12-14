@@ -18,7 +18,7 @@ const director: any = { schemaVersion: 1, source, sourceHash: hash, engine, asse
     artifacts: [{ id: "A1", kind: "h3", targetId: "C1", prompt, sha256: hash, sourceHash: hash, status: "ready", receipt: { sourceHash: hash, promptHash: hash, engine } }] };
 const production: any = { episodeId: id, revision: 1, publishedVersion: 0, published: null, updatedAt: "", draft: { director, scenes: [], shots: [], keyframes: {}, keyframeReviews: {}, clipGroups: [], legacyImports: [], settings: { mode: "manual", reviewPolicy: { mode: "manual", shared: "manual", scene: "manual" }, imageModels: {}, imageModelsByKind: {}, h3Models: {} } } };
 const segment: any = { id: "RUNTIME", prompt: scenario === "manual" ? "My hand-edited prompt" : prompt, status: "idle", duration: 4, productionClipProjection: { targetId: "C1", promptHash: hash } };
-const project: any = { id, title: "中文制作与自动英文准备", revision: 1, nodes: [{ id: "H3", title: "室内", type: "minimax-h3", position: { x: 0, y: 0 }, width: 500, height: 500, metadata: { productionOwnerKind: "canvas", productionOwnerId: id, segments: [segment] } }], connections: [], viewport: { x: 0, y: 0, k: 1 }, createdAt: "", updatedAt: "", chatSessions: [] };
+const project: any = { id, title: "编译产物直接生成", revision: 1, nodes: [{ id: "H3", title: "室内", type: "minimax-h3", position: { x: 0, y: 0 }, width: 500, height: 500, metadata: { productionOwnerKind: "canvas", productionOwnerId: id, segments: [segment] } }], connections: [], viewport: { x: 0, y: 0, k: 1 }, createdAt: "", updatedAt: "", chatSessions: [] };
 const events: unknown[] = [];
 const record = (event: unknown) => { events.push(event); (window as any).__preparationEvents = events; };
 const response = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -29,10 +29,7 @@ window.fetch = async (input, init) => {
     if (path.endsWith("/camera-library/moves")) return response({ ok: true, available: false, moves: [], categories: [] });
     if (path.endsWith("/translation/text")) {
         const request = JSON.parse(String(init?.body)); record({ translation: request });
-        if (scenario === "failed") return response({ error: "模拟翻译失败" }, 422);
-        if (scenario === "changed") director.sourceHash = "changed";
-        if (scenario === "prompt-changed") segment.prompt = "A newer manual prompt";
-        return response({ ok: true, translations: request.items.map((item: any) => ({ id: item.id, sourceHash: item.id, translatedText: "summary:\nA child watches from the window.\nnon_diegetic_music:\nN/A", cached: false })) });
+        return response({ ok: true, translations: request.items.map((item: any) => ({ id: item.id, sourceHash: item.id, translatedText: item.text, cached: false })) });
     }
     if (path.endsWith("/ops")) {
         const request = JSON.parse(String(init?.body)); record({ ops: request });

@@ -20,7 +20,9 @@ test("classifyFailureKind：真实 platform + segment_id 区分参考图/段视�
     assert.equal(classifyFailureKind(log({ platform: "comfyui", segmentId: "" })), "episode_error");
     // 图片平台的 i2v taskMode 不改变分类（taskMode 只是出图模式，不是失败分类）
     assert.equal(classifyFailureKind(log({ platform: "canvas-image", segmentId: "" })), "cast_failed");
-    assert.equal(classifyFailureKind(log({ platform: "canvas-text", segmentId: "seg" })), "episode_error");
+    // 段提示词撰写（canvas-text + 段归属）失败按段定位 segment_failed；无段归属的文本失败仍是整集错误。
+    assert.equal(classifyFailureKind(log({ platform: "canvas-text", segmentId: "seg" })), "segment_failed");
+    assert.equal(classifyFailureKind(log({ platform: "canvas-text", segmentId: "" })), "episode_error");
     assert.equal(classifyFailureKind(log({ platform: "workflow" })), "episode_error");
 });
 
@@ -119,6 +121,18 @@ test("无法归类的失败（文本/未知平台）保持 episode_error，不�
     assert.match(items[0].detail, /分镜脚本解析失败/);
 });
 
+test("段提示词撰写失败（canvas-text + 段归属）进待处理页并按段定位，与段卡同源", () => {
+    const logs: InboxLog[] = [
+        log({ id: "pw-fail", platform: "canvas-text", segmentId: "E01-SEG01", error: "local is not ready; switch or start it", finishedAt: "2026-11-19T10:00:00Z" }),
+    ];
+    const items = deriveInboxFailureItems([episode()], logs);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].kind, "segment_failed");
+    assert.equal(items[0].segmentId, "E01-SEG01");
+    assert.match(items[0].title, /提示词撰写失败/);
+    assert.match(items[0].detail, /local is not ready/);
+});
+
 test("真实库样本形态（取自 ~/.infinite-canvas/runtime.sqlite）落入正确分类", () => {
     const logs: InboxLog[] = [
         // canvas-image failed，node_id=image-…，segment_id 为空，错误 GPT Image
@@ -197,4 +211,24 @@ test("段视频失败态无需 generation_logs 也进待处理，且不带原因
     assert.deepEqual(items.map((item) => item.segmentId), ["clip-11", "clip-12"]);
     assert.equal(items[0].kind, "segment_failed");
     assert.match(items[0].detail, /映射全部图片参考/);
+});
+
+test("日志派生失败与真作业失败分开计数：5 条预设下线日志单列不可重试组，不冒充改编拆镜失败", () => {
+    // 复刻第4集实证：5 条 canvas-video、无段归属、错误同为「预设已下线」的日志 → episode_error×5（logOnly）。
+    const presetLogs: InboxLog[] = [1, 2, 3, 4, 5].map((n) => log({
+        id: `preset-${n}`, platform: "canvas-video", nodeId: `video-ep4clip${n}-fix`, segmentId: "",
+        error: "本地 ComfyUI 预设执行已下线：请改用执行引擎提供的模型", finishedAt: `2026-12-12T02:2${n}:00Z`,
+    }));
+    const logItems = deriveInboxFailureItems([episode({ no: 4 })], presetLogs);
+    assert.equal(logItems.length, 5);
+    assert.ok(logItems.every((i) => i.logOnly && i.kind === "episode_error" && !i.jobId), "日志项无 jobId 且标 logOnly");
+    // 同因真作业失败（job_failed）必须与日志组分卡，计数集合不混算。
+    const jobItem = failureItem({ id: "job-x", kind: "job_failed", jobId: "job-1", detail: "本地 ComfyUI 预设执行已下线：请改用执行引擎提供的模型" });
+    const groups = groupInboxFailures([...logItems, jobItem]);
+    const logGroup = groups.find((g) => g.items[0]?.logOnly)!;
+    const jobGroup = groups.find((g) => !g.items[0]?.logOnly)!;
+    assert.equal(logGroup.items.length, 5);
+    assert.match(logGroup.title, /5 项历史生成日志失败（不可重试）/);
+    assert.equal(jobGroup.items.length, 1);
+    assert.doesNotMatch(jobGroup.title, /历史生成日志/);
 });

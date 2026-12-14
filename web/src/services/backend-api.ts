@@ -228,9 +228,9 @@ export function fetchBackendAiConfig(signal?: AbortSignal) {
 
 
 /** 连接探测必须有上限：不可达端口在某些网络下会一直挂着不返回，30s 级等待全落在首屏体感上。 */
-const HEALTH_TIMEOUT_MS = 2000;
-const CONFIG_TIMEOUT_MS = 2500;
-const BUSINESS_PROBE_TIMEOUT_MS = 2500;
+const HEALTH_TIMEOUT_MS = 8000;
+const CONFIG_TIMEOUT_MS = 8000;
+const BUSINESS_PROBE_TIMEOUT_MS = 8000;
 
 export async function backendHealth(): Promise<{ ok: boolean; reloading?: boolean; protocolVersion?: number; node?: string; pid?: number }> {
     try {
@@ -698,7 +698,6 @@ export type ProductionClipRefreshReceipt = {
     sourceSaved: true; operationId: string; status: "queued" | "checking" | "compiling" | "applying" | "succeeded" | "blocked" | "failed" | "superseded" | "interrupted";
     segmentId: string; savedRevision: number; compilationOperationId: string; selectedTargets: string[]; affectedTargets: string[];
     createdAt?: string; updatedAt?: string;
-    translationOperationId?: string; translationError?: string;
     blockingDiagnostic?: { code: string; message: string; targetId?: string; path?: string };
     application?: { revision?: number; referenceSync?: Array<{ targetId: string; status: string; referenceCount?: number; diagnostics?: Array<{ code: string; message: string }> }> };
     mediaSubmitted: false;
@@ -1170,6 +1169,14 @@ export function uploadBackendCharacterVoice(options: BackendMediaUploadOptions):
     return postBackendMedia("/media/character-voice", options);
 }
 
+/** 开发重载窗口内 Backend 入口回 503 BACKEND_RELOADING：请求尚未转发到子进程，重试不会重复落库。 */
+const BACKEND_RELOAD_RETRY_DELAYS_MS = [1_500, 3_000, 6_000];
+
+function isBackendReloadingResponse(res: { status: number }, data: { code?: string; error?: string; outcomeUnknown?: boolean }): boolean {
+    if (res.status !== 503 || data.outcomeUnknown) return false;
+    return data.code === "BACKEND_RELOADING" || /正在开发重载|重载中/.test(data.error || "");
+}
+
 async function postBackendMedia(endpoint: string, options: BackendMediaUploadOptions): Promise<BackendMediaResult> {
     const { useBackendStore } = await import("@/stores/use-backend-store");
     const token = useBackendStore.getState().token || "";
@@ -1183,13 +1190,16 @@ async function postBackendMedia(endpoint: string, options: BackendMediaUploadOpt
     if (options.category) headers["x-media-category"] = options.category;
     if (options.storageKey) headers["x-media-storage-key"] = options.storageKey;
     const url = `${getBackendUrl().replace(/\/$/, "")}${endpoint}?token=${encodeURIComponent(token)}`;
-    const res = await fetch(url, { method: "POST", headers, body: options.blob });
-    const data = (await res.json().catch(() => ({}))) as { media?: BackendMediaResult; error?: string };
-    if (!res.ok || !data.media) {
+    for (let attempt = 0; ; attempt++) {
+        const res = await fetch(url, { method: "POST", headers, body: options.blob });
+        const data = (await res.json().catch(() => ({}))) as { media?: BackendMediaResult; error?: string; code?: string; outcomeUnknown?: boolean };
+        if (res.ok && data.media) return data.media;
         if (endpoint === "/media/character-voice" && res.status === 404) throw new Error("CHARACTER_VOICE_COMPRESSION_UNAVAILABLE");
-        throw new Error(`Backend POST ${endpoint} failed: HTTP ${res.status} ${data.error || ""}`);
+        if (!isBackendReloadingResponse(res, data) || attempt >= BACKEND_RELOAD_RETRY_DELAYS_MS.length) {
+            throw new Error(`Backend POST ${endpoint} failed: HTTP ${res.status} ${data.error || ""}`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, BACKEND_RELOAD_RETRY_DELAYS_MS[attempt]));
     }
-    return data.media;
 }
 
 export async function uploadBackendMediaDataUrl(options: {
@@ -1500,9 +1510,15 @@ export type DramaPipelineStatus = {
         drama_id: string; status: string; review_mode: string; media_mode: string;
         pause_reason: string | null; last_tick_at: string | null; revision: number;
     };
+    /** 阶段3单源计数：后端按 drama_id GROUP BY status（前端直读，不再求和）。failed 不进运行/排队/已完成。 */
+    jobCounts?: { running: number; queued: number; succeeded: number; failed: number; byStatus?: Record<string, number> };
     /** 影策四态显式投影：无流水线记录时为 draft（未开始）。 */
     pipelineState?: "draft" | "running" | "paused" | "completed";
     jobs?: Array<Record<string, unknown>>;
+    /** 段级展示行：多段剧集里集级 video 只是扇出器，逐段出片的是 segment_video（审阅闸门卡在这一层）。 */
+    segmentJobs?: Array<Record<string, unknown>>;
+    /** segmentJobs=0 时后端改回的同口径摘要（只给数量与状态分布）。 */
+    segmentJobsSummary?: { total: number; byStatus: Record<string, number>; nextRead?: Record<string, unknown> };
     /** 暂停真值：paused/reason 来自后端持久化状态，前端不需要强转读取。 */
     pause?: { paused?: boolean; reason?: string | null; lastResult?: Record<string, unknown> | null } | null;
     byStage?: Record<string, number>;
@@ -1567,9 +1583,9 @@ export function approveDramaPipelineEpisode(dramaId: string, episodeId: string) 
     return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/approve`, { episodeId });
 }
 /** 手动逐段生成：服务端统一校验审阅/模型/预算闸门后入队，返回新建/复用的段数。 */
-export function generateDramaPipelineSegments(dramaId: string, episodeId: string, segmentIds: string[]) {
+export function generateDramaPipelineSegments(dramaId: string, episodeId: string, segmentIds: string[], options?: { signal?: AbortSignal }) {
     return request<{ ok: boolean; requested: number; created: number; reused: number }>(
-        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, segmentIds });
+        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/segments/generate`, { episodeId, segmentIds }, options);
 }
 export function releaseDramaPipelineMedia(dramaId: string, target: "assets" | "episodes" | "all" = "all") {
     return request<{ ok: boolean }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/release`, { target });
@@ -1580,6 +1596,11 @@ export function retryFailedDramaPipeline(dramaId: string) {
 /** 人工确认的单作业重试：显式重置 attempt 绕过熔断上限（自动 retryFailed 不会重排超限作业）。 */
 export function retryDramaPipelineJob(dramaId: string, jobId: string) {
     return request<{ ok: boolean; jobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId });
+}
+/** 人工取消单条排队作业：只取消这一条，不暂停整条流水线。 */
+export function cancelDramaPipelineJob(dramaId: string, jobId: string) {
+    return request<{ ok: boolean; jobId?: string; canceled?: boolean; message?: string }>(
+        "POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/cancel-job`, { jobId });
 }
 /** 按章编辑原文后重新改编：服务端重置本集全部作业并重入队 script（清旧镜→按新稿重拆→同步画布）。 */
 export function rewriteDramaEpisodeScript(episodeId: string, opts?: { instruction?: string; model?: string; options?: Record<string, unknown> }) {

@@ -49,14 +49,57 @@ export function dedupeCastEntries(orderedInput: CastEntry[]): CastEntry[] {
         .replace(/[-_—·\s]*(?:设定|定妆|造型|立绘|剧照|概念|参考)?图?\s*[vV]\d+(?:\.\d+)*$/, "")
         .replace(/[-_—·\s]*(?:设定|定妆|造型|立绘|剧照|概念图|参考图)图?$/, "")
         .replace(/[-_—·\s]+$/, "");
-    const identityKeysOf = (name: string): string[] => {
+    /**
+     * `form=false` 时不追加形态首段 key：场景名里的 `·` 是并列修饰（「古床内室 · 动画背景」），
+     * 切首段会把不同场景并成一个，只有角色名才把 `·` 后内容当造型分支。
+     */
+    const identityKeysOf = (name: string, form = true): string[] => {
         const n = normalizeName(name);
         const formless = stripFormSuffix(n);
         const stripped = (formless || n).replace(/(?:蟒身|蛇身)$/, "");
-        return Array.from(new Set([n, formless, stripped].filter(Boolean)));
+        // 形态名（`慕璃·人首龙身` / `蟒妻·蟒身`）：`·` 之后是造型分支，身份仍是前段主名。
+        // 与造型面板 identityKeys 同口径；不并入的话同一套妆造在角色页会多出一张独立角色卡
+        // （制作台「角色 5」里那张 0 图的「慕璃·人首龙身」）。只切形态分隔符，不切 `-`，
+        // 保住「县令-反面」这类真实区分。必须按原始名切段——normalizeName 已把 `·` 抹平。
+        const head = form ? stripFormSuffix(normalizeName(String(name || "").split(/[·•・]/)[0])) : "";
+        return Array.from(new Set([n, formless, stripped, head].filter(Boolean)));
     };
     const ordered = orderedInput.map(entry => ({ ...entry, images: [...entry.images], lookThumbs: [...entry.lookThumbs] }));
     ordered.sort((a, b) => (a.scope === "shared" ? 0 : 1) - (b.scope === "shared" ? 0 : 1));
+// 场景按共享节点身份对齐：分集 asset_plan 可能使用 shared-<hash> 镜像 ID，
+// 而共享画布节点使用 AST-SCENE-* / bukkw... 身份；两者指向同一 sourceNodeId 时统一到共享节点 assetId，
+// 避免 dedupe 把同一场景拆成两张卡。
+const sharedScenes = ordered.filter(e => e.scope === "shared" && e.kind === "场景");
+const sharedSceneIdByAsset = new Map<string, string>();
+const sharedSceneIdByName = new Map<string, string>();
+for (const s of sharedScenes) {
+    const canonical = s.assetId || s.id;
+    if (s.assetId) sharedSceneIdByAsset.set(s.assetId, canonical);
+    if (s.libraryAssetId) sharedSceneIdByAsset.set(s.libraryAssetId, canonical);
+    for (const key of identityKeysOf(s.name, false)) sharedSceneIdByName.set(key, canonical);
+}
+for (const e of ordered) {
+    if (e.kind !== "场景" || e.scope !== "episode") continue;
+    let canonical = sharedSceneIdByAsset.get(e.assetId) || sharedSceneIdByAsset.get(e.libraryAssetId);
+    if (!canonical) {
+        for (const key of identityKeysOf(e.name, false)) {
+            const hit = sharedSceneIdByName.get(key);
+            if (hit) { canonical = hit; break; }
+        }
+    }
+    if (!canonical) {
+        const n = normalizeName(e.name);
+        const hit = sharedScenes.find(s => {
+            const sn = normalizeName(s.name);
+            return Boolean(sn) && (sn.includes(n) || n.includes(sn));
+        });
+        if (hit) canonical = hit.assetId || hit.id;
+    }
+    if (canonical && canonical !== (e.assetId || e.id)) {
+        e.assetId = canonical;
+        e.entityId = canonical;
+    }
+}
     const aliasKeyToCanonical = new Map<string, string>();
     const keyPriority = new Map<string, number>();
     const identityById = new Map<string, string>();
@@ -78,7 +121,7 @@ export function dedupeCastEntries(orderedInput: CastEntry[]): CastEntry[] {
         const idRef = e.entityRefId && identityById.get(e.entityRefId);
         const assetRef = e.assetId && identityById.get(e.assetId);
         const byAliases = [e.name, e.canonicalName, ...e.aliasNames]
-            .flatMap(identityKeysOf).map(k => aliasKeyToCanonical.get(k)).filter(Boolean) as string[];
+            .flatMap(value => identityKeysOf(value)).map(k => aliasKeyToCanonical.get(k)).filter(Boolean) as string[];
         // 自身 assetId 绝不能算「别的共享主卡」：分集条目在第二遍里会把自己的
         // entityRefId 登记成自己的 assetId，若把它当权威，别名指向的真主卡会被自己压掉
         // （`巨蟒-设定V2` 因此一直留在蟒妻旁边）。
@@ -119,7 +162,7 @@ export function dedupeCastEntries(orderedInput: CastEntry[]): CastEntry[] {
         if (e.kind !== "角色" || e.scope !== "shared" || e.lookOf) continue;
         const ownIdentity = e.assetId || e.id;
         const canonicalByAlias = [e.name, e.canonicalName, ...e.aliasNames]
-            .flatMap(identityKeysOf).map(k => aliasKeyToCanonical.get(k))
+            .flatMap(value => identityKeysOf(value)).map(k => aliasKeyToCanonical.get(k))
             .map(i => (i && identityById.get(i)) || i)
             .find(i => i && sharedMainIdentities.has(i) && i !== ownIdentity);
         if (!canonicalByAlias) continue;
@@ -150,9 +193,13 @@ export function dedupeCastEntries(orderedInput: CastEntry[]): CastEntry[] {
         if (!seen.has(key) && !isLook) { seen.add(key); result.push(e); }
         const collectedImages = [...(imagesByKey.get(key) || []), ...e.images, ...(e.thumb ? [e.thumb] : [])];
         imagesByKey.set(key, Array.from(new Set(collectedImages.filter(Boolean))));
+        // 封面兜底只给「没有节点造型」的角色卡：角色节点已归档造型时，thumb 可能来自制作稿残留
+        // （ep1 慕璃记的是裁剪拼图 image:5c036721…），把它当额外造型会让缩略条比画布多一张
+        // （制作台 3 张 vs 共享画布 2 张）。造型真值只认 characterImages。
+        const thumbAsLook = e.kind !== "角色" || !e.lookThumbs.length;
         const collectedThumbs: CastLookThumb[] = [
             ...(lookThumbsByKey.get(key) || []), ...e.lookThumbs,
-            ...(e.thumb ? [{ lookId: "", storageKey: "", url: e.thumb, name: "" }] : []),
+            ...(e.thumb && thumbAsLook ? [{ lookId: "", storageKey: "", url: e.thumb, name: "" }] : []),
         ];
         const seenThumbKey = new Set<string>();
         const seenThumbUrl = new Set<string>();
@@ -169,7 +216,14 @@ export function dedupeCastEntries(orderedInput: CastEntry[]): CastEntry[] {
         const key = targetKeyOf(e);
         const extraImages = imagesByKey.get(key);
         if (extraImages?.length) e.images = Array.from(new Set([...e.images, ...extraImages]));
-        e.lookThumbs = e.kind === "角色" ? (lookThumbsByKey.get(key) || []).slice(1) : [];
+        // 卡片上「基础造型」按钮已单独渲染 e.thumb，横条只列额外造型。
+        // 不能按位置 slice(1)：characterPrimaryIndex 未必指向 characterImages[0]
+        // （慕璃主图是第 2 张真龙形态），按位置删会删掉人形三视图、留下与基础造型
+        // 相同的真龙，横条就出现两张一模一样的龙。按 URL 精确剔除基础造型本身。
+        const baseThumb = String(e.thumb || "").trim();
+        e.lookThumbs = e.kind === "角色"
+            ? (lookThumbsByKey.get(key) || []).filter(thumb => !baseThumb || thumb.url !== baseThumb)
+            : [];
     }
     return result;
 }

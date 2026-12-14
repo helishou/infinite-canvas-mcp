@@ -34,7 +34,7 @@ import { productionObjectForPresentation, productionObjectPath, productionObject
 import { type CanvasAgentOp, type CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
 import { isSiteTool, runSiteTool } from "@/lib/agent/agent-site-tools";
 import { acknowledgeCodexHistory, activateAgentClient, AgentApiError, fetchAgentJson, interruptCodexTurn, postCodexApproval, postState, postToolResult } from "@/services/api/canvas-agent";
-import { AgentChatTimeline, AgentTaskProgress, AgentUsageBar } from "./agent-chat";
+import { AgentChatTimeline, AgentUsageBar } from "./agent-chat";
 import { AgentChatComposer } from "./agent-chat-composer";
 import { AgentChatQueue } from "./agent-chat-queue";
 import { useAgentPromptQueue, type AgentPromptSubmissionResult } from "./use-agent-prompt-queue";
@@ -2041,7 +2041,6 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             ) : (
                 <>
                     <AgentChatTimeline theme={theme} pendingTool={pendingTool} pendingApprovals={pendingApprovals} sending={sending} waiting={waiting} onRejectTool={rejectPendingTool} onApproveTool={approvePendingTool} onApprovalDecision={decideApproval} />
-                    <AgentTaskProgress theme={theme} busy={sending || waiting} />
                     {tokenUsage ? <AgentUsageBar usage={tokenUsage} theme={theme} /> : null}
                     <AgentChatQueue items={promptQueue.items} paused={promptQueue.paused} canInsert={promptQueue.canInsert} theme={theme} onRemove={promptQueue.remove} onInsert={(id) => void promptQueue.insert(id)} onRetry={promptQueue.retry} onEdit={editQueuedPrompt} onResume={promptQueue.resume} />
                     <AgentChatComposer

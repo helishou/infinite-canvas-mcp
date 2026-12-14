@@ -1,5 +1,5 @@
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
-import { cancelBackendTask, fetchBackendTask, startCanvasGeneration } from "../backend-api";
+import { BackendApiError, cancelBackendTask, fetchBackendTask, startCanvasGeneration } from "../backend-api";
 import { abortCanvasBrowserTask, kickCanvasBrowserTask } from "./canvas-browser-task";
 
 /** 所有 Backend 托管生成共用：一次提交，结果只读任务终态，画布变化由 realtime ops 到达。 */
@@ -18,7 +18,15 @@ export async function observeCanvasGenerationTask(input: CanvasGenerationCommand
         abortCanvasBrowserTask(started.taskId);
         // Keep the local request alive until Backend confirms cancellation. Otherwise
         // the UI can submit again while the original task still occupies its target.
-        cancellation = cancelBackendTask(started.taskId);
+        // 终态取消（409 TASK_TERMINAL）不是取消失败：任务已 succeeded/failed/cancelled，
+        // 转为查询终态，让主循环按 succeeded 返回结果、failed/cancelled 抛错收敛，
+        // 而非把 409 抛给上层导致 finally 误判为取消且节点残留生成中。
+        cancellation = cancelBackendTask(started.taskId).catch(async (error) => {
+            if (!(error instanceof BackendApiError) || error.details.code !== "TASK_TERMINAL") throw error;
+            const { task } = await fetchBackendTask(started.taskId);
+            if (!task || !["succeeded", "failed", "cancelled"].includes(task.status)) throw error;
+            return { ok: true, task };
+        });
     };
     signal.addEventListener("abort", cancel, { once: true });
     try {
@@ -29,6 +37,16 @@ export async function observeCanvasGenerationTask(input: CanvasGenerationCommand
             if (task.status === "failed" || task.status === "cancelled") throw new Error(task.error || `画布${label}任务${task.status}`);
             await wait(pollMs, signal, started.taskId);
         }
+    } catch (error) {
+        // abort 已发出终态取消且任务已 succeeded 时，轮询/等待会以 AbortError 中断；
+        // 此时以取消查询到的终态为准收敛（succeeded 返回结果），而不是把中止信号误报为失败。
+        if (signal.aborted && cancellation) {
+            const resolved = await cancellation.catch(() => null) as { task?: { status: string; error?: string | null } } | null;
+            const terminalTask = resolved?.task;
+            if (terminalTask?.status === "succeeded" || terminalTask?.status === "awaiting_confirmation") return terminalTask as never;
+            if (terminalTask?.status === "failed" || terminalTask?.status === "cancelled") throw new Error(terminalTask.error || `画布${label}任务${terminalTask.status}`);
+        }
+        throw error;
     } finally {
         signal.removeEventListener("abort", cancel);
         if (cancellation) await cancellation;

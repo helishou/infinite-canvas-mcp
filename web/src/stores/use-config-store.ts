@@ -411,6 +411,24 @@ export function resolveModelForCapability(config: AiConfig, currentModel: string
     return fallbackModel;
 }
 
+/**
+ * 按优先级挑第一个「已登记为 text 能力」的模型（未登记/未知能力按
+ * resolveModelForCapability 口径视为可用，保持原样）。被已知非 text 能力
+ * 拒绝的候选收进 rejected 返回，调用方须据此报错/提示，不能静默回落——
+ * 否则用户选了 Hermes 却实际跑全局 loop-local::local，界面上看不出来。
+ * 全部候选都被拒绝时回落全局 textModel 的解析结果（仍经 rejected 告知）。
+ */
+export function resolvePreferredTextModel(config: AiConfig, candidates: Array<string | undefined | null>) {
+    const rejected: string[] = [];
+    for (const raw of candidates) {
+        const candidate = String(raw || "").trim();
+        if (!candidate) continue;
+        if (resolveModelForCapability(config, candidate, "text") === candidate) return { model: candidate, rejected };
+        rejected.push(candidate);
+    }
+    return { model: resolveModelForCapability(config, config.textModel, "text"), rejected };
+}
+
 export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
     if (!capability) return config.models;
     return [

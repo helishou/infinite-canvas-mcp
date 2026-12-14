@@ -64,6 +64,33 @@ export function productionSubtitleTracks(source: unknown): SubtitleTrack[] {
     for (const shot of rows(record.shots)) {
         const window = windows.get(String(shot.id));
         if (!window) continue;
+        // 镜头自带台词（唯一真值）：没有逐句帧位，按镜头窗等分排布，一句一条 cue。
+        const dialogues = rows(shot.dialogues).filter(row => String(row.text ?? "").trim());
+        if (dialogues.length) {
+            const total = window.endFrame - window.startFrame;
+            const slice = total / dialogues.length;
+            dialogues.forEach((row, index) => {
+                const text = String(row.text ?? "").trim();
+                const startFrame = window.startFrame + Math.round(slice * index);
+                const endFrame = index === dialogues.length - 1 ? window.endFrame : window.startFrame + Math.round(slice * (index + 1));
+                if (!(endFrame > startFrame)) return;
+                cues.push({
+                    index: 0,
+                    timelineId: window.timelineId,
+                    shotId: String(shot.id),
+                    utteranceId: `${String(shot.id)}:${index + 1}`,
+                    speaker: String(row.speaker ?? "").trim(),
+                    voiceover: false,
+                    role: "speaker",
+                    startFrame,
+                    endFrame,
+                    startSeconds: startFrame / fps,
+                    endSeconds: endFrame / fps,
+                    text,
+                });
+            });
+            continue;
+        }
         for (const ref of rows(shot.utterance_refs)) {
             const utterance = utterances.get(String(ref.utteranceId));
             if (!utterance) continue;

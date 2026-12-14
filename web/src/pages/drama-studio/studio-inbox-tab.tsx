@@ -104,6 +104,10 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
     }, [inbox, episodes, paused, pauseReason]);
 
     const failCount = inbox.filter((i) => ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
+    // 可重试口径与按钮入参同一集合：仅真作业行（job_failed 或带 jobId 且非 logOnly）；
+    // 日志派生项单独报数，不并入「将重试全部」提示（2026-12-12 实证：标题5项与实际重排集合不一致）。
+    const retryableCount = inbox.filter((i) => !i.logOnly && (i.kind === "job_failed" || Boolean(i.jobId)) && !i.retryExhausted).length;
+    const logOnlyCount = inbox.filter((i) => Boolean(i.logOnly) && ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
     // 影策 panels.tsx:699：列出上限 8，总失败多于已列出时提示「将重试全部失败项，不只是下列已列出的」。
     // 同口径取失败组（episode_error/cast_failed/segment_failed）的 items，不用 inbox.kind 计数，避免两处打架。
     const failureGroups = groups.filter((g) => ["episode_error", "cast_failed", "segment_failed"].includes(g.kind));
@@ -226,8 +230,11 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
         else modal.info({ title: it.title, content: it.detail || "暂无更多原因", width: 560 });
     };
     const chipLabel = (it: StudioInboxItem) => {
-        if (it.kind === "cast_failed") return `第${it.episodeNo ?? "?"}集 · 参考图`;
+        // 日志派生项无段归属时用节点/日志身份区分（5 个同名「第4集」挤成一排不可定位）：
+        // 有 segmentId 显示段 id；无段归属显示 nodeId（预设下线 5 条各有独立节点名）。
         if (it.kind === "segment_failed") return `第${it.episodeNo ?? "?"}集 · 段${it.segmentId || ""}`;
+        if (it.kind === "cast_failed") return `第${it.episodeNo ?? "?"}集 · 参考图${it.nodeId ? ` ${it.nodeId}` : ""}`;
+        if (it.logOnly) return it.nodeId ? `第${it.episodeNo ?? "?"}集 · ${it.nodeId}` : `第${it.episodeNo ?? "?"}集 · 日志 ${it.logId ? String(it.logId).slice(0, 8) : ""}`;
         // 已删除的分集没有 episodeNo，用错误串里的分集 ID 末段区分，避免 6 个一样的 chip。
         const goneId = it.detail.match(/episode-[A-Za-z0-9_-]+/)?.[0];
         return it.episodeNo ? `第${it.episodeNo}集` : goneId ? `分集 ${goneId.slice(-8)}` : it.title.replace("阶段缺口 · ", "");
@@ -244,7 +251,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
                     ) : null}
                     {!statsPending && failCount ? (
                         <span className="inline-flex h-6 items-center gap-1 rounded-full border border-transparent bg-destructive/10 px-2 text-xs text-destructive">
-                            <CircleAlert className="size-3.5" /> {failCount} 项失败
+                            <CircleAlert className="size-3.5" /> {retryableCount} 项失败可重试{logOnlyCount ? ` · ${logOnlyCount} 项历史日志不可重试` : ""}
                         </span>
                     ) : null}
                     {!statsPending && reviewCount ? (
@@ -331,13 +338,18 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
                                             <RotateCcw className="size-3" /> 手动重试{manualJobIds.length > 1 ? ` ${manualJobIds.length} 项` : ""}
                                         </button>
                                     ) : null}
-                                    {(g.kind === "episode_error" || g.kind === "cast_failed" || g.kind === "segment_failed") && g.items.some((i) => !i.retryExhausted) ? (
+                                    {(g.kind === "episode_error" || g.kind === "cast_failed" || g.kind === "segment_failed") && g.items.some((i) => !i.retryExhausted && !i.logOnly) ? (
                                         <button type="button" disabled={busy} onClick={onRetryAll}
                                             title="独立全部重试：重新拉取制作数据并重试全部失败任务（与顶部按钮同一真实链路）"
                                             data-studio-group-retry
                                             className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50">
-                                            <RotateCcw className="size-3" /> {g.items.length > 1 ? `全部重试 ${g.items.filter((i) => !i.retryExhausted).length} 项` : "重试"}
+                                            <RotateCcw className="size-3" /> {g.items.filter((i) => !i.retryExhausted && !i.logOnly).length > 1 ? `全部重试 ${g.items.filter((i) => !i.retryExhausted && !i.logOnly).length} 项` : "重试"}
                                         </button>
+                                    ) : null}
+                                    {g.items.every((i) => i.logOnly) ? (
+                                        <span data-studio-logonly-hint className="max-w-[180px] text-right text-[10px] leading-tight text-muted-foreground" title={g.items[0]?.retryHint || ""}>
+                                            历史日志，无作业行不可重试，请在段卡单独重新生成
+                                        </span>
                                     ) : null}
                                 </div>
                             </div>

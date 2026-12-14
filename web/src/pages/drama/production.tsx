@@ -2,7 +2,6 @@ import { productionEntities } from "@basketikun/canvas-agent/drama/production-co
 import { matchesProductionAssetNode } from "./production-asset-identity";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { useQuery } from "@tanstack/react-query";
-import { translateCompiledH3Prompts } from "@/services/api/translation";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, App, Button, Input, Select, Tag } from "antd";
 import { ArrowLeft } from "lucide-react";
@@ -1530,21 +1529,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       if (matches.length !== 1) throw new Error(t("director.atomic.clipNodeUnboundReason"));
       const match = matches[0];
       if (["queued", "running", "awaiting_confirmation"].includes(String(match.segment.status))) throw new Error(t("director.atomic.editClipRunning"));
-      const artifact = director.artifacts.find(item => item.kind === "h3" && item.targetId === clipId);
-      const currentPrompt = String(match.segment.prompt || "");
-      // Only translate the unmodified compiler output. An existing translation or
-      // manual canvas prompt remains the user's current execution input.
-      let translatedPrompt: string | undefined;
-      if (artifact?.prompt?.trim() && currentPrompt === artifact.prompt) {
-        const [translated] = await translateCompiledH3Prompts([{ id: clipId, text: artifact.prompt }]);
-        if (translated.translatedText !== currentPrompt) translatedPrompt = translated.translatedText;
-      }
       const latest = (await fetchEpisodeProduction(target)).production;
       if (latest.draft.director?.sourceHash !== director.sourceHash) throw new Error(t("director.atomic.editClipSourceChanged"));
-      if (translatedPrompt) await applyTranslatedCompiledPrompts([{
-          targetId: clipId, nodeId: match.node.id, segmentId: String(match.segment.id),
-          sourcePrompt: artifact!.prompt!, expectedCanvasPrompt: currentPrompt, translatedPrompt,
-        }]);
       await startRun([`segment:${clipId}`], "selected", latest);
     } catch (error) { fail(error); }
     finally { preparingClipRef.current = false; setPreparingClip(false); }
@@ -1841,28 +1827,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       if (refreshProduction) await refreshRemote();
       return true;
     } catch (error) { fail(error); return false; }
-  };
-  const applyTranslatedCompiledPrompts = async (items: Array<{ targetId: string; nodeId: string; segmentId: string; sourcePrompt: string; expectedCanvasPrompt: string; translatedPrompt: string }>) => {
-    if (!canvasId || !items.length || busy || pendingCommandRef.current) throw new Error("当前制作画布正在处理其他操作，无法写入译文");
-    const targets = new Set<string>();
-    for (const item of items) {
-      const identity = `${item.nodeId}\u0000${item.segmentId}`;
-      if (!item.targetId || !item.nodeId || !item.segmentId || !item.sourcePrompt.trim() || !item.translatedPrompt.trim() || targets.has(identity)) throw new Error("翻译结果的 Clip 目标无效或重复");
-      targets.add(identity);
-    }
-    // 译文生成期间可能发生过远端编辑；先收敛已有草稿，再从 Backend 读回并逐项核对原文。
-    await flushCanvasProjectBeforeGeneration(canvasId);
-    const latest = (await fetchBackendProject(canvasId)).project as unknown as CanvasProject;
-    const operations = items.map(item => {
-      const matches = productionSegmentRuntimeMatches(latest.nodes as any, item.targetId, productionContext?.owner);
-      if (matches.length !== 1 || matches[0].node.id !== item.nodeId || String(matches[0].segment.id) !== item.segmentId || !/^minimax|^smart-minimax/i.test(String(matches[0].node.type || ""))) {
-        throw new Error(`Clip ${item.targetId} 的 H3 目标已变化，译文没有写入`);
-      }
-      if (String(matches[0].segment.prompt || "") !== item.expectedCanvasPrompt) throw new Error(`Clip ${item.targetId} 的 H3 提示词在翻译期间发生变化，译文没有写入`);
-      return { type: "update_h3_segment", nodeId: item.nodeId, segmentId: item.segmentId, patch: { prompt: item.translatedPrompt } };
-    });
-    const committed = await applyBackendCanvasOperations(canvasId, operations, Number(latest.revision), nanoid());
-    applyBackendCanvasEvent({ type: "canvas.updated", entityId: canvasId, revision: committed.revision, payload: committed.project }, true);
   };
   const adoptDirectorFields = async (targetId: string, nodeId: string, segmentId: string | undefined, fields: string[]) => {
     if (!canvasId) return false;
@@ -2568,7 +2532,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
               onOpenSharedAsset={(assetId, title) => void openSharedAsset(assetId, title).catch(fail)} onPromoteExistingSharedAsset={(assetId, title) => void promoteExistingSharedAsset(assetId, title).catch(fail)}
               onBoundary={setBoundary} onH3Boundary={setH3Boundary} onPublish={() => void publish()} onSaveContinuity={saveContinuity} onCheckContinuity={checkContinuity} onContinuitySnapshot={changeContinuitySnapshot}
               onReplace={value => void replaceDirector(value)} onAskDirector={askDirectorWithFeedback} onNavigate={navigateWorkspace}
-              onCompile={(sceneId, targetId, targetIds) => void runProductionCompile(sceneId, targetId, targetIds)} onApplyTranslatedPrompts={applyTranslatedCompiledPrompts} compileBusy={compiling} compilePending={Boolean(pendingCompilation)} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets}
+              onCompile={(sceneId, targetId, targetIds) => void runProductionCompile(sceneId, targetId, targetIds)} compileBusy={compiling} compilePending={Boolean(pendingCompilation)} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets}
               onLocateTarget={(kind, id) => {
                 if (kind === "shot") { navigateWorkspace("shots", { kind, id }); return; }
                  const runtime = kind === "segment" ? clipRuntime(id) : undefined;

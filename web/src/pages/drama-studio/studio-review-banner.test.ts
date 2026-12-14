@@ -16,6 +16,7 @@ const baseStatus = () => ({
     releasedMedia: [] as string[],
     sampleMode: false,
     jobs: [] as Array<Record<string, unknown>>,
+    segmentJobs: [] as Array<Record<string, unknown>>,
 });
 
 test("闸门纯函数与后端语义一致", () => {
@@ -52,6 +53,25 @@ test("awaitingMedia：manual 媒体闸门真的卡住本集 assets 作业", () =
     // 真实 release 后闸门态变化 → 横幅消失
     s.releasedMedia = ["assets"];
     assert.equal(deriveReviewBanners(s, episodes, EP2).awaitingMedia, false);
+});
+
+test("reviewing：every 模式集级 video 已被扇出器跑完、段级 segment_video 全排队等审阅也要显示", () => {
+    const s = baseStatus();
+    s.pipeline.review_mode = "every";
+    // 真实形状（第4集）：集级 video 是扇出器已 succeeded，逐段 segment_video 才是被闸门挡住的作业。
+    s.jobs = [job(EP2.id, "prompts", "succeeded"), job(EP2.id, "video", "succeeded")];
+    s.segmentJobs = [
+        { id: "seg:1", stage: "video", status: "queued", episodeId: EP2.id },
+        { id: "seg:2", stage: "video", status: "queued", episodeId: EP2.id },
+    ];
+    assert.equal(deriveReviewBanners(s, episodes, EP2).reviewing, true, "只看集级 video 会让段级卡审阅时横幅静默");
+    // 已 approve：闸门真值变化，横幅消失（段级作业开始派发由后端收敛，前端不臆测时序）。
+    s.approvals = [EP2.id];
+    assert.equal(deriveReviewBanners(s, episodes, EP2).reviewing, false);
+    // 其他集的段级排队不能串到本集。
+    s.approvals = [];
+    s.segmentJobs = [{ id: "seg:x", stage: "video", status: "queued", episodeId: EP1.id }];
+    assert.equal(deriveReviewBanners(s, episodes, EP2).reviewing, false);
 });
 
 test("reviewing：every 模式 prompts 成功但 video 被闸门卡在 queued；approve 后消失", () => {

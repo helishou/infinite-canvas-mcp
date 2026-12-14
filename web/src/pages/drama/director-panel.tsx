@@ -30,6 +30,7 @@ import { SubjectShotEditor } from "./subject-shot-editor";
 import { keyframeBindingState } from "./keyframe-binding-state";
 import { SubjectStoryboardWorkbench, type StoryboardViewMemory } from "./subject-storyboard-workbench";
 import { productionWorkbenchValue, subjectDisplayName, subjectDescriptionField } from "./subject-shot-draft";
+import { speakerRegistryOf, utterancesOfShot } from "@/pages/drama-studio/studio-utterance";
 import { AudioDesignEditor, SevenStepsReferencesEditor, SegmentAudioBindingEditor, type AudioSourceEntry } from "./audio-design-editor";
 import { ReferenceNodeLink } from "./reference-node-link";
 import { matchesProductionEntityTarget, subjectPictureNavigation } from "./subject-picture-navigation";
@@ -691,7 +692,7 @@ export function DirectorPanel({
   compact = false, navigationTitleVisible = false, onSaveScript, generationSupported = true, assetScopeHint,
   onBrief, onPatch, onPatchMany, onEditCanvasClip, onEditCanvasClips, onAdoptDirectorFields, onAdoptClipStyle, onRegroup, onWorkflow, onSettings, onSourceDraftChange, sourceDrafts, onBindAsset, onBoundary, onH3Boundary, onPublish, onReplace, onAskDirector, onAnswerDecision, onNavigate, onLocateTarget, onStart, onPause, onResume, onRetire, onRestore, onRefresh, onSceneCommand, sceneCommandPending, onExport, exporting, runStartPending, activeTargetIds, onSaveContinuity, onCheckContinuity, onContinuitySnapshot,
   onCompile, onGenerateClip, onDeleteClip, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onSplitScene,
-  onApplyTranslatedPrompts, autoTranslateCompilation, readOnly = false, onArchive,
+  readOnly = false, onArchive,
   calibration, calibrating = false, calibrationProgress = 0, onCalibrateSubtitles, onCancelCalibration, onClearCalibration,
 }: {
   workspace: DirectorWorkspace; director?: DirectorProduction; production: EpisodeProduction; readiness?: ProductionReadiness; run?: ProductionBatch | null;
@@ -775,8 +776,6 @@ export function DirectorPanel({
   /** 编译就绪的 Clip 直接提交生成，复用生成页同一条 startRun。 */
   onGenerateClip?: (clipId: string) => void;
   onDeleteClip?: (clipId: string) => Promise<boolean | void>;
-  onApplyTranslatedPrompts?: (items: Array<{ targetId: string; nodeId: string; segmentId: string; sourcePrompt: string; expectedCanvasPrompt: string; translatedPrompt: string }>) => Promise<void>;
-  autoTranslateCompilation?: { id: string; targetIds: string[] } | null;
   /** Archived episodes are read-only: refuse to submit any edit and free the archive toggle to un-archive. */
   readOnly?: boolean;
   onArchive?: (archived: boolean) => Promise<boolean>;
@@ -1860,17 +1859,22 @@ export function DirectorPanel({
         return <button type="button" key={subject.id} aria-current={activeSubject?.id === subject.id ? "true" : undefined} onClick={() => setSelectedSubjectId(subject.id)} className={`block w-full border-b border-border px-3 py-3 text-left last:border-0 ${activeSubject?.id === subject.id ? "bg-muted" : "hover:bg-muted/40"}`}><span className="flex items-center gap-1"><span className="truncate text-sm font-medium">{subjectDisplayName(source, String(subject.id))}</span>{sharedOrigin && <span title={t("director.crud.sharedCanvasOrigin")} aria-hidden><Share2 className="size-3.5 shrink-0 text-muted-foreground/70" /></span>}</span><span className="mt-1 block text-xs text-muted-foreground">{t(`director.workspace.subjectKind.${subjectProductionKind(subject) || "other"}`)} · {t("director.studio.boundPictures", { count: records(subject.pictureBindings).length })}</span></button>; })}</nav><div className="min-w-0">{(activeSubject ? [activeSubject] : []).map(subject => {
         const entity = subject.entityRef || {}, entityId = String(entity.id || ""), character = records(source.character_registry).find(row => row.id === entityId), scene = records(source.scene_registry).find(row => row.id === entityId), asset = assetPlan.find(row => assetIdOf(row) === entityId);
         const title = String(character?.name || scene?.name || asset?.asset_name || asset?.name || entityId || subject.id);
-        const subjectUtterances = records(source.utterances).filter(line => line.speakerSubjectId === subject.id);
-        const usedUtteranceIds = new Set(subjectUtterances.map(line => String(line.id || "")));
+        // 台词唯一真值是镜头自带的 shot.dialogues（老稿回退 utterances，见 studio-utterance）。
+        // 说话人是自由文本名字，按主体显示名匹配即可；不再按 utterance_refs 的 utteranceId 关联——
+        // 新数据不产生 refs，按 id 统计会恒为 0。
+        const dialogueRegistry = speakerRegistryOf(source);
+        const subjectDialogueLines = records(source.shots).flatMap(shot => utterancesOfShot(source, shot, dialogueRegistry)
+          .filter(line => line.speaker === title).map(line => ({ shot, line })));
+        const subjectDialogueShotIds = new Set(subjectDialogueLines.map(item => String(item.shot.id || "")));
         const referencingShots = records(source.shots).filter(shot => records(shot.subject_usages).some(usage => usage.subjectId === subject.id)
           || (Array.isArray(shot.camera?.attention_subject_ids) && shot.camera.attention_subject_ids.some((id: unknown) => String(id) === subject.id))
           || records(shot.keyframes).some(frame => Array.isArray(frame.subjectIds) && frame.subjectIds.some((id: unknown) => String(id) === subject.id))
           || records(shot.reference_requirements).some(reference => Array.isArray(reference.subjectIds) && reference.subjectIds.some((id: unknown) => String(id) === subject.id))
-          || records(shot.utterance_refs).some(reference => usedUtteranceIds.has(String(reference.utteranceId || ""))));
+          || subjectDialogueShotIds.has(String(shot.id || "")));
         const subjectEntityRef = subject.entityRef || {};
         const subjectEntityKinds = subjectEntityRef.kind === "asset" ? ["asset", "prop"] : [String(subjectEntityRef.kind || "")];
         const subjectLedgerFacts = records((source.ledger as Record<string, any> | undefined)?.facts).filter(fact => subjectEntityKinds.includes(String(fact.object_kind || "")) && String(fact.object_id || "") === String(subjectEntityRef.id || ""));
-        const usageCount = referencingShots.length + subjectUtterances.length + subjectLedgerFacts.length;
+        const usageCount = referencingShots.length + subjectDialogueLines.length + subjectLedgerFacts.length;
         const manualAssets = manualAssetsForSubject(source, subject, { kind: typeof subjectOwner === "string" ? "episode" : "canvas", id: typeof subjectOwner === "string" ? subjectOwner : canvasId });
         const entityNode = canvasNodes.find(node => matchesProductionEntityTarget(productionEntityBinding(node.metadata?.productionEntity), { entityId, kind: entity.kind === "asset" ? "prop" : entity.kind, ownerId: entity.ownerId, ownerKind: entity.ownerKind }));
         const entitySource = entityNode ? { projectId: canvasId, nodeId: entityNode.id } : undefined;
@@ -1959,12 +1963,12 @@ export function DirectorPanel({
           }}>
             <div className="space-y-3">
               {deleteSubjectError && <Alert type="error" showIcon message={deleteSubjectError} />}
-              <p className="text-sm text-muted-foreground">{t("director.workspaceHierarchy.subjectDeleteUsageCount", { shots: Math.max(0, referencingShots.length), dialogues: subjectUtterances.length, facts: subjectLedgerFacts.length })}</p>
+              <p className="text-sm text-muted-foreground">{t("director.workspaceHierarchy.subjectDeleteUsageCount", { shots: Math.max(0, referencingShots.length), dialogues: subjectDialogueLines.length, facts: subjectLedgerFacts.length })}</p>
               <Radio.Group value={deleteSubjectAction} onChange={event => { setDeleteSubjectError(""); setDeleteSubjectAction(event.target.value); }} className="grid gap-2">
                 <Radio value="clear">{t("director.workspaceHierarchy.subjectDeleteClearReferences")}</Radio>
                 <Radio value="replace" disabled={!allSubjects.some(item => item.id !== subject.id && item.kind === subject.kind)}>{t("director.workspaceHierarchy.subjectDeleteReplaceReferences")}</Radio>
               </Radio.Group>
-              {deleteSubjectAction === "clear" && subjectUtterances.length > 0 && <Alert type="warning" showIcon message={t("director.workspaceHierarchy.subjectDeleteDialogueWarning", { count: subjectUtterances.length })} />}
+              {deleteSubjectAction === "clear" && subjectDialogueLines.length > 0 && <Alert type="warning" showIcon message={t("director.workspaceHierarchy.subjectDeleteDialogueWarning", { count: subjectDialogueLines.length })} />}
               {deleteSubjectAction === "clear" && subjectLedgerFacts.length > 0 && <Alert type="warning" showIcon message={t("director.workspaceHierarchy.subjectDeleteFactsWarning", { count: subjectLedgerFacts.length })} />}
               {deleteSubjectAction === "replace" && <Alert type="info" showIcon message={t("director.workspaceHierarchy.subjectDeleteReplaceHint")} />}
               {deleteSubjectAction === "replace" && <Select className="w-full" value={replacementSubjectId} placeholder={t("director.workspaceHierarchy.subjectDeleteChooseReplacement")} options={allSubjects.filter(item => item.id !== subject.id && item.kind === subject.kind).map(item => ({ value: String(item.id), label: subjectDisplayName(source, String(item.id)) }))} onChange={value => { setReplacementSubjectId(value); setDeleteSubjectError(""); }} />}
@@ -2187,8 +2191,6 @@ export function DirectorPanel({
         if (subjectAssembly) return null;
         return <div className="space-y-4">{scopedSegments.map(segment => <section key={segment.id} className="border-b border-border pb-4"><h3 className="text-sm font-medium">{segmentTitle(String(segment.id))}</h3><SegmentGroupEditor segment={segment} shots={scopedShots} segments={scopedSegments} fps={fps} draftValue={sourceDrafts[`segment:${segment.id}:shot_ids`]} onDraftChange={value => onSourceDraftChange(`segment:${segment.id}:shot_ids`, value)} disabled={busy || !scope.editable} onSave={onRegroup} /></section>)}</div>;
       }}
-      onApplyTranslatedPrompts={onApplyTranslatedPrompts}
-      autoTranslateCompilation={autoTranslateCompilation}
       onClip={id => onNavigate("production", { kind: "segment", id })}
       busy={busy} lockReadOnly={readOnly} compileBusy={compileBusy} compilePending={compilePending} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets} onCompile={onCompile}
       onGenerateClip={subjectAssembly ? onGenerateClip : undefined} onDeleteClip={subjectAssembly ? onDeleteClip : undefined} runStartPending={runStartPending}

@@ -1,8 +1,8 @@
 /**
  * 导演源稿台词视图（web 本地纯函数，不依赖 canvas-agent dist）。
  *
- * 新剧目真值在 draft.director.source.utterances[]，镜头通过 shot.utterance_refs[]
- * 以 utteranceId 关联；老剧目回填的 shot.dialogues[] 仍然是兼容来源。
+ * 台词唯一真值是镜头自带的 `shot.dialogues[]`（{speaker,text}，随镜头归属，编辑也写这一处）。
+ * 老稿只在 `source.utterances[]` + `shot.utterance_refs[]` 里存对白，这里只读兜底；
  * 说话人解析与 screenplayData 同款：speakerSubjectId → subject_registry.entityRef.id
  * → character_registry.name，缺失再回退 speakerName / speakerSubjectId。
  */
@@ -53,20 +53,30 @@ export type ShotUtteranceLine = {
 };
 
 /**
- * 一个镜头的台词行：优先按 shot.utterance_refs → utteranceId 聚合（含跨镜共享台词），
- * 没有 refs 时兼容 utterance.start.shotId，最后再并入老剧目 shot.dialogues[]。
+ * 一个镜头的台词行。
+ *
+ * 唯一真值是镜头自带的 `shot.dialogues[{speaker,text}]`（详情面板编辑也写这一处，按镜归属，
+ * 不需要 refs / 文字切分 / 跨镜覆盖）。只有在镜头没有自带台词时，才回退到老稿的
+ * `source.utterances`（refs 或 utterance.start.shotId）——只读兜底，首次编辑后就会写成镜头台词。
  */
 export function utterancesOfShot(
     source: StudioSource,
     shot: StudioRow,
     reg: SpeakerRegistry = speakerRegistryOf(source),
 ): ShotUtteranceLine[] {
+    const lines: ShotUtteranceLine[] = [];
+    for (const d of studioRows(shot.dialogues)) {
+        const text = studioStr(d.text).trim();
+        if (!text) continue;
+        lines.push({ speaker: studioStr(d.speaker) || "旁白", text });
+    }
+    if (lines.length) return lines;
+
     const byId = new Map<string, StudioRow>();
     for (const u of studioRows(source.utterances)) {
         const id = studioStr(u.id);
         if (id && !byId.has(id)) byId.set(id, u);
     }
-    const lines: ShotUtteranceLine[] = [];
     const seen = new Set<string>();
     const refs = studioRows(shot.utterance_refs);
     if (refs.length) {
@@ -103,14 +113,6 @@ export function utterancesOfShot(
                 text,
             });
         }
-    }
-    // 老剧目回填在 shot.dialogues[] 的台词仍然保留；同文本不再重复一条。
-    const texts = new Set(lines.map(line => line.text));
-    for (const d of studioRows(shot.dialogues)) {
-        const text = studioStr(d.text).trim();
-        if (!text || texts.has(text)) continue;
-        texts.add(text);
-        lines.push({ speaker: studioStr(d.speaker) || "旁白", text });
     }
     return lines;
 }

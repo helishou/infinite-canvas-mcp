@@ -32,6 +32,10 @@ export type StudioInboxItem = {
     retryExhausted?: boolean;
     /** 流水线作业 id，供卡片上的手动重试调用真接口。 */
     jobId?: string;
+    /** 无作业归属的生成日志失败（如历史预设下线）：不可经「重试失败任务」重排，仅作历史证据展示。 */
+    logOnly?: boolean;
+    /** 日志派生项不可重试的原因（供卡片明示，避免误以为会重试这条）。 */
+    retryHint?: string;
 };
 
 export type InboxLog = {
@@ -80,6 +84,9 @@ export function classifyFailureKind(log: InboxLog): FailureKind {
     const platform = String(log.platform || "").toLowerCase();
     const segment = String(log.segmentId || "").trim();
     if (segment && SEGMENT_VIDEO_PLATFORMS.has(platform)) return "segment_failed";
+    // 段提示词撰写（canvas-text + 段归属）失败也是段级失败：待处理页按段定位，
+    // 不能因为它不是视频任务就降级成整集 episode_error，与段卡「提示词撰写失败」同源。
+    if (segment && platform === "canvas-text") return "segment_failed";
     if (IMAGE_FAILURE_PLATFORMS.has(platform)) return "cast_failed";
     return "episode_error";
 }
@@ -127,14 +134,22 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                 if (kind === "segment_failed" && !active.segments.has(String(log.segmentId || ""))) continue;
             }
             const detail = String(log.error || "").trim().slice(0, 160) || "生成失败";
+            // 日志派生项无 drama_pipeline_jobs 归属：「全部重试」重排的是作业行集合，永不包含它们。
+            // 显式标 logOnly + 明示不可重试原因，避免卡片标题/按钮计数把它们算成可重试对象
+            // （2026-12-12 实证：5 条无段归属预设下线日志被折成「改编拆镜失败」，按钮却重排作业集合）。
+            const logOnlyMark = { logOnly: true, retryHint: "历史生成日志失败，无对应作业行，不可经「全部重试」重排；请在对应段卡单独重新生成" } as const;
             if (kind === "segment_failed") {
                 const segmentId = String(log.segmentId || "");
+                // 段视频失败与段提示词撰写失败同归段级：前者标题「剧情段」，后者须说清是撰写失败，
+                // 否则待处理页看不出该重试撰写还是重跑视频。
+                const isPromptWrite = String(log.platform || "").toLowerCase() === "canvas-text";
                 items.push({
                     id: `segment:${ep.id}:${segmentId || log.id}`,
                     kind: "segment_failed", severity: "error",
-                    title: `第 ${ep.no} 集 · 剧情段 ${segmentId}`,
+                    title: isPromptWrite ? `第 ${ep.no} 集 · 剧情段 ${segmentId} 提示词撰写失败` : `第 ${ep.no} 集 · 剧情段 ${segmentId}`,
                     detail, episodeId: ep.id, episodeNo: ep.no,
                     segmentId, nodeId: String(log.nodeId || ""), logId: log.id,
+                    ...logOnlyMark,
                 });
             } else if (kind === "cast_failed") {
                 items.push({
@@ -143,6 +158,7 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     title: `第 ${ep.no} 集 · 参考图生成失败`,
                     detail, episodeId: ep.id, episodeNo: ep.no,
                     nodeId: String(log.nodeId || ""), logId: log.id,
+                    ...logOnlyMark,
                 });
             } else {
                 items.push({
@@ -150,6 +166,7 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     kind: "episode_error", severity: "error",
                     title: `第 ${ep.no} 集：${ep.title}`,
                     detail, episodeId: ep.id, episodeNo: ep.no, logId: log.id,
+                    ...logOnlyMark,
                 });
             }
             produced += 1;
@@ -194,6 +211,7 @@ export function deriveInboxSegmentFailureItems(
                 kind: "segment_failed", severity: "error",
                 title: `第 ${ep.no} 集 · 剧情段 ${segmentId}`,
                 detail, episodeId: ep.id, episodeNo: ep.no, segmentId,
+                logOnly: true, retryHint: "画布段失败状态，无对应作业行，不可经「全部重试」重排；请在对应段卡单独重新生成",
             });
         }
     }
@@ -238,6 +256,7 @@ export function reasonClassOf(detail: string): string {
 /** 对齐影策 groupInbox：按「kind + 原因类」分组，同因折叠成一张卡并保留逐项 chip。 */
 export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
     const guidance = (item: StudioInboxItem) => {
+        if (item.logOnly) return item.retryHint || "历史日志失败，无对应作业行，不可经「全部重试」重排。";
         if (item.kind === "cast_failed") return "参考图生成失败：可到项目资产页修改外观后重做，或重试失败任务。";
         if (item.kind === "segment_failed") return "剧情段视频生成失败：可定位到对应段查看原因，或重试失败任务。";
         if (item.kind === "stage_gap") return "剧情制作尚未推进到下一阶段，按提示继续改编或生成。";
@@ -248,7 +267,9 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
         if (!["episode_error", "job_failed", "cast_failed", "segment_failed", "stage_gap"].includes(item.kind)) continue;
         const kind: InboxGroup["kind"] = item.kind === "job_failed" ? "episode_error" : item.kind as InboxGroup["kind"];
         const reasonClass = reasonClassOf(item.detail);
-        const key = `${kind}|${reasonClass}`;
+        // 日志派生项与真作业失败同 kind+同因不得同卡：前者不可重排、后者可重排，
+        // 混卡会让「全部重试 N 项」冒充日志项已被重排（2026-12-12 第4集 5 条预设下线日志实证）。
+        const key = `${kind}|${item.logOnly ? "logOnly" : "job"}|${reasonClass}`;
         const existing = groups.get(key);
         if (existing) { existing.items.push(item); continue; }
         const reason = reasonClass === "EPISODE_GONE"
@@ -271,9 +292,12 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
         const label = group.kind === "cast_failed" ? "参考图生成失败"
             : group.kind === "segment_failed" ? "剧情段视频生成失败"
                 : group.kind === "stage_gap" ? "阶段缺口" : "改编拆镜失败";
-        group.title = group.reason?.includes("分集不存在")
-            ? `${group.items.length} 个已删除分集的改编拆镜作业失败`
-            : `${group.items.length} 项${label}`;
+        // 日志派生组只报历史失败数，不冒充可重排的改编拆镜失败；真作业组标题才与按钮集合同口径。
+        group.title = group.items[0]?.logOnly
+            ? `${group.items.length} 项历史生成日志失败（不可重试）`
+            : group.reason?.includes("分集不存在")
+                ? `${group.items.length} 个已删除分集的改编拆镜作业失败`
+                : `${group.items.length} 项${label}`;
     }
     return [...groups.values()].sort((a, b) => order.indexOf(a.kind) - order.indexOf(b.kind));
 }

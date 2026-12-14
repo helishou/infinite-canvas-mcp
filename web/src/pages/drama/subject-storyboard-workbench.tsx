@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import { createPortal } from "react-dom";
-import { Alert, App, Button, Dropdown, Input, Modal, Progress, Radio, Select, Tag } from "antd";
-import { ArrowLeft, ArrowRight, ArrowUpRight, CheckCircle2, ChevronDown, Circle, CircleAlert, Database, Eye, GripHorizontal, Image as ImageIcon, LoaderCircle, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
+import { Alert, App, Button, Dropdown, Input, Modal, Radio, Select, Tag } from "antd";
+import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronDown, Eye, GripHorizontal, Image as ImageIcon, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { productionNumbering, isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness, type CompilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -10,7 +10,6 @@ import { backendMediaUrl, fetchProductionWorkbench, type EpisodeProduction, type
 import { records, formatSeconds, readableText } from "./director-display";
 import { productionWorkbenchValue, subjectDisplayName } from "./subject-shot-draft";
 import { productionSegmentRuntimeMatches } from "@/lib/production-source";
-import { translateCompiledH3Prompts, type H3PromptBatchProgress } from "@/services/api/translation";
 import { continuityPresentation } from "./continuity-presentation";
 import { currentClipRefreshes } from "./production-refresh-display";
 import { compileElapsedSeconds, isCompileActive, useCompileClock } from "./compile-progress";
@@ -85,12 +84,10 @@ type Props = {
     /** Clip 组合使用与交付页相同的 Backend 编译提交与恢复流程。 */
     busy?: boolean; compileBusy?: boolean; compilePending?: boolean; compileError?: string; compileNotice?: string; compileDiagnostics?: ProductionCompilationDiagnostic[];
     compileTargets?: { sourceHash: string; engineRuntimeId?: string; compilerHash?: string; items: Array<{ targetId: string; status: string }>; notReadyTargetIds?: string[] }; onCompile?: (sceneId?: string, targetId?: string, targetIds?: string[]) => void;
-    onApplyTranslatedPrompts?: (items: Array<{ targetId: string; nodeId: string; segmentId: string; sourcePrompt: string; expectedCanvasPrompt: string; translatedPrompt: string }>) => Promise<void>;
     onToggleClipLock?: (clipId: string, locked: boolean) => Promise<boolean>;
     /** 一次提交所有 Clip 的锁定/解锁，避免逐段提交撞 expectedRevision。 */
     onToggleAllClipLocks?: (clipIds: string[], locked: boolean) => Promise<boolean>;
     lockReadOnly?: boolean;
-    autoTranslateCompilation?: { id: string; targetIds: string[] } | null;
     onClip: (id: string) => void;
     onDeleteClip?: (clipId: string) => Promise<boolean | void>;
     /** 编译就绪后直接提交该 Clip 的生成，不再要求切到「生成」工作区。 */
@@ -100,8 +97,6 @@ type Props = {
     /** 跳转到指定工作区（参考素材点开进素材库）。 */
     onNavigate: (workspace: DirectorWorkspace, target?: { kind: string; id: string }) => void;
 };
-
-type TranslationProgressDetail = Omit<H3PromptBatchProgress, "phase"> & { phase: "preparing" | "translating" | "writing" | "complete" | "failed"; targetIds: string[]; writingIds: string[]; writtenIds: string[] };
 
 function compileDiagnosticTaskContext(diagnostics: ProductionCompilationDiagnostic[]) {
     type Group = { severity: string; code: string; path: string; message: string; blocksCompilation?: boolean; blockingActions: string[]; count: number; targetIds: Set<string>; shotIds: Set<string> };
@@ -142,7 +137,7 @@ function compileDiagnosticTaskContext(diagnostics: ProductionCompilationDiagnost
 }
 
 /** The v2 authoring surface: stable Shots, derived Clip packaging, and compiler evidence. */
-export function SubjectStoryboardWorkbench({ director, production, owner, initialShotId, activeView, viewMemory, canvasNodes, canvasId, onLocateClip, renderEditor, renderClipFields, renderShotState, renderContinuity, renderShotActions, clipEditor, onRepartitionClips, onH3Boundary, onEditShot, onSaveShotPatch, onUpdateLegacyShotReferences, shotKeyframe, shotDrafts = {}, busy, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onCompile, onApplyTranslatedPrompts, onToggleClipLock, onToggleAllClipLocks, lockReadOnly = false, autoTranslateCompilation, onClip, onDeleteClip, onGenerateClip, runStartPending = false, onDiscuss, onNavigate }: Props) {
+export function SubjectStoryboardWorkbench({ director, production, owner, initialShotId, activeView, viewMemory, canvasNodes, canvasId, onLocateClip, renderEditor, renderClipFields, renderShotState, renderContinuity, renderShotActions, clipEditor, onRepartitionClips, onH3Boundary, onEditShot, onSaveShotPatch, onUpdateLegacyShotReferences, shotKeyframe, shotDrafts = {}, busy, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onCompile, onToggleClipLock, onToggleAllClipLocks, lockReadOnly = false, onClip, onDeleteClip, onGenerateClip, runStartPending = false, onDiscuss, onNavigate }: Props) {
     const { t } = useTranslation();
     const { message, modal } = App.useApp();
     const source = director.source as Record<string, any>;
@@ -186,14 +181,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     const scrollSaveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
     const storyboardScrollStorageKey = `director-storyboard-scroll-v1:${ownerKey}`;
     const [draggingShotId, setDraggingShotId] = useState("");
-    const [translationProgress, setTranslationProgress] = useState<TranslationProgressDetail | null>(null);
-    const [writtenTranslationStatuses, setWrittenTranslationStatuses] = useState<Record<string, { sourceHash: string; status: "complete" | "cached" }>>({});
-    const [translationError, setTranslationError] = useState("");
-    const [translatingPrompts, setTranslatingPrompts] = useState(false);
     const [promptPreviewClipId, setPromptPreviewClipId] = useState("");
-    const translatingPromptsRef = useRef(false);
-    const autoTranslateHandledRef = useRef("");
-    const activeTranslationRef = useRef<{ controller: AbortController; sourceHash: string } | null>(null);
     const [search, setSearch] = useState(viewMemory?.current?.search || "");
     const [sceneFilter, setSceneFilter] = useState(() => {
         if (initialShotId) return "";
@@ -498,7 +486,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     const allClipIds = clips.map(item => String(item.id || "")).filter(Boolean);
     const lockableIds = allClipIds.filter(id => !lockedClipIds.has(id));
     const unlockableIds = allClipIds.filter(id => lockedClipIds.has(id));
-    const lockControlsDisabled = Boolean(busy || compileBusy || compilePending || translatingPrompts || lockReadOnly || allLockIntent || Object.keys(clipLockPending).length);
+    const lockControlsDisabled = Boolean(busy || compileBusy || compilePending || lockReadOnly || allLockIntent || Object.keys(clipLockPending).length);
     const runAllClipLocks = async (locked: boolean, ids: string[]) => {
         if (!onToggleAllClipLocks || !ids.length || allLockIntent) return;
         setAllLockIntent(locked ? "lock" : "unlock");
@@ -528,156 +516,6 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     const clipsNeedingCompile = activeVisibleClipStates.filter(item => item.tone !== "ready");
     const sceneCompileAvailable = !sceneFilter || sceneDirectory.scenes.some(scene => scene.id === sceneFilter);
     const compileCounts = { ready: activeVisibleClipStates.filter(item => item.tone === "ready").length, pending: activeVisibleClipStates.filter(item => item.tone === "pending").length, stale: activeVisibleClipStates.filter(item => item.tone === "stale").length, running: activeVisibleClipStates.filter(item => item.tone === "live").length, recorded: activeVisibleClipStates.filter(item => item.tone === "recorded").length, blocked: activeVisibleClipStates.filter(item => item.tone === "blocked").length };
-    const canTranslateCompiledPrompts = Boolean(onApplyTranslatedPrompts && activeVisibleClipStates.length && activeVisibleClipStates.every(item => item.tone === "ready") && !busy && !compileBusy && !compilePending && !translatingPrompts);
-    const translateCompiledPrompts = async (requestedTargetIds?: string[], supersedeActive = false) => {
-        const translationClipStates = (requestedTargetIds
-            ? clipStates.filter(item => requestedTargetIds.includes(item.id))
-            : visibleClipStates).filter(item => !lockedClipIds.has(item.id));
-        if (!onApplyTranslatedPrompts || !translationClipStates.length
-            || requestedTargetIds && translationClipStates.length !== new Set(requestedTargetIds).size
-            || translationClipStates.some(item => item.tone !== "ready")
-            || busy || compileBusy || compilePending) return;
-        if (translatingPromptsRef.current && !supersedeActive) return;
-        if (supersedeActive) activeTranslationRef.current?.controller.abort();
-        const controller = new AbortController();
-        const sourceHash = director.sourceHash;
-        activeTranslationRef.current = { controller, sourceHash };
-        const isCurrent = () => activeTranslationRef.current?.controller === controller && !controller.signal.aborted;
-        translatingPromptsRef.current = true;
-        setTranslatingPrompts(true);
-        setTranslationError("");
-        const targetIds = translationClipStates.map(item => item.id);
-        setTranslationProgress({ phase: "preparing", completed: 0, total: translationClipStates.length, targetIds, completedIds: [], cachedIds: [], inProgressIds: [], failedIds: [], writingIds: [], writtenIds: [] });
-        const publishNodeTranslationState = (sources: Array<{ nodeId: string; segmentId: string }>, translating: boolean) => {
-            if (typeof window === "undefined") return;
-            const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("production-h3-prompt-translation") : null;
-            for (const source of sources) {
-                const detail = { projectId: canvasId, nodeId: source.nodeId, segmentId: source.segmentId, translating };
-                window.dispatchEvent(new CustomEvent("production-h3-prompt-translation", { detail }));
-                channel?.postMessage(detail);
-            }
-            channel?.close();
-        };
-        let translationSources: Array<{ nodeId: string; segmentId: string }> = [];
-        try {
-            const sources = translationClipStates.map(item => {
-                const matches = productionSegmentRuntimeMatches(canvasNodes as any, item.id);
-                if (matches.length !== 1) throw new Error(`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })}：无法唯一定位已编译的 H3 Clip`);
-                const match = matches[0];
-                if (!/^minimax|^smart-minimax/i.test(String(match.node.type || ""))) throw new Error(`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })}：目标不是 H3 Clip`);
-                const artifact = director.artifacts.find(artifact => artifact.kind === "h3" && String(artifact.targetId) === item.id);
-                const sourcePrompt = String(artifact?.prompt || "");
-                if (!sourcePrompt.trim()) throw new Error(`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })}：没有可翻译的编译提示词`);
-                return { targetId: item.id, nodeId: match.node.id, segmentId: String(match.segment.id), sourcePrompt, expectedCanvasPrompt: String(match.segment.prompt || "") };
-            });
-            translationSources = sources;
-            publishNodeTranslationState(sources, true);
-            const writtenIds: string[] = [];
-            const writeFailures: string[] = [];
-            let writeQueue = Promise.resolve();
-            const results = await translateCompiledH3Prompts(
-                sources.map((source, index) => ({ id: translationClipStates[index].id, text: source.sourcePrompt })),
-                progress => { if (isCurrent()) setTranslationProgress(current => ({ ...progress, completed: writtenIds.length, targetIds, phase: writeFailures.length ? "failed" : current?.phase === "writing" ? "writing" : "translating", writingIds: current?.writingIds || [], writtenIds: [...writtenIds] })); },
-                { signal: controller.signal },
-                results => {
-                    const write = writeQueue.then(async () => {
-                        if (!isCurrent()) return;
-                        const translated = results.map(result => {
-                            const source = sources.find(item => item.targetId === result.id);
-                            if (!source) throw new Error(`Clip ${result.id} 缺少写入目标`);
-                            return { ...source, translatedPrompt: result.translatedText };
-                        });
-                        const targetIds = translated.map(item => item.targetId);
-                        if (isCurrent()) setTranslationProgress(current => current ? { ...current, phase: "writing", writingIds: [...new Set([...current.writingIds, ...targetIds])] } : current);
-                        try {
-                            if (!isCurrent()) return;
-                            await onApplyTranslatedPrompts(translated);
-                            publishNodeTranslationState(translated, false);
-                            writtenIds.push(...targetIds);
-                            setWrittenTranslationStatuses(current => {
-                                const next = { ...current };
-                                for (const result of results) if (targetIds.includes(result.id)) next[result.id] = { sourceHash, status: result.cached ? "cached" : "complete" };
-                                return next;
-                            });
-                            if (isCurrent()) setTranslationProgress(current => current ? {
-                                ...current,
-                                phase: writeFailures.length ? "failed" : "translating",
-                                completed: writtenIds.length,
-                                writingIds: current.writingIds.filter(id => !targetIds.includes(id)),
-                                writtenIds: [...writtenIds],
-                            } : current);
-                        } catch (error) {
-                            if (!isCurrent()) return;
-                            publishNodeTranslationState(translated, false);
-                            const detail = error instanceof Error ? error.message : String(error);
-                            writeFailures.push(...targetIds);
-                            setTranslationProgress(current => current ? {
-                                ...current,
-                                phase: "failed",
-                                writingIds: current.writingIds.filter(id => !targetIds.includes(id)),
-                            } : current);
-                            setTranslationError(detail);
-                        }
-                    });
-                    writeQueue = write.catch(() => undefined);
-                    return write;
-                },
-            );
-            if (!isCurrent()) return;
-            const cachedCount = results.filter(result => result.cached).length;
-            if (writeFailures.length) throw new Error(`${writeFailures.length} 个 Clip 的译文未能写入画布`);
-            message.success(t("director.atomic.translationDone", { count: writtenIds.length, cached: cachedCount }));
-            setTranslationError("");
-            setTranslationProgress({
-                phase: "complete",
-                completed: writtenIds.length,
-                total: translationClipStates.length,
-                targetIds,
-                completedIds: writtenIds,
-                cachedIds: results.filter(result => result.cached).map(result => result.id),
-                inProgressIds: [],
-                failedIds: [],
-                writingIds: [],
-                writtenIds,
-            });
-        } catch (error) {
-            if (!isCurrent()) return;
-            const detail = clips.reduce((message, clip, index) => message.replaceAll(
-                `Clip ${clip.id}`,
-                t("director.atomic.clipHeading", { number: index + 1 }),
-            ), error instanceof Error ? error.message : String(error));
-            setTranslationError(detail || t("director.atomic.translationFailed"));
-            setTranslationProgress(current => current ? { ...current, phase: "failed" } : current);
-            message.error(t("director.atomic.translationFailed"));
-        } finally {
-            publishNodeTranslationState(translationSources, false);
-            if (activeTranslationRef.current?.controller === controller) {
-                activeTranslationRef.current = null;
-                translatingPromptsRef.current = false;
-                setTranslatingPrompts(false);
-            }
-        }
-    };
-    useEffect(() => {
-        const active = activeTranslationRef.current;
-        if (!active || (active.sourceHash === director.sourceHash && !compileBusy && !compilePending && !busy)) return;
-        active.controller.abort();
-        activeTranslationRef.current = null;
-        translatingPromptsRef.current = false;
-        setTranslatingPrompts(false);
-        setTranslationProgress(null);
-    }, [director.sourceHash, compileBusy, compilePending, busy]);
-    useEffect(() => {
-        setTranslationProgress(null);
-        setWrittenTranslationStatuses({});
-        setTranslationError("");
-    }, [director.sourceHash]);
-    useEffect(() => {
-        const request = autoTranslateCompilation;
-        if (!request?.id || autoTranslateHandledRef.current === request.id || compileBusy || compilePending || busy) return;
-        autoTranslateHandledRef.current = request.id;
-        void translateCompiledPrompts(request.targetIds, true);
-    }, [autoTranslateCompilation, compileBusy, compilePending, busy, clipStates, onApplyTranslatedPrompts]);
     const failedCompileTargetIds = new Set<string>();
     if (compileBasisMatches) for (const targetId of staleReceiptTargets) {
         failedCompileTargetIds.add(String(targetId));
@@ -840,25 +678,6 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         if (shotIds && !shotIds.includes(activeId) && shotIds[0]) setSelectedId(shotIds[0]);
     };
     const sceneMenuItems = sceneOptions.map(option => ({ key: option.key || "__all__", label: <span className="flex items-center gap-3"><span>{option.label}</span><span className="text-xs tabular-nums text-muted-foreground">{option.count}</span></span> }));
-    const translationPercent = translationProgress?.total ? Math.round(translationProgress.completed / translationProgress.total * 100) : 0;
-    const translationInFlightCount = (translationProgress?.inProgressIds.length || 0) + (translationProgress?.writingIds.length || 0);
-    const translationFailedCount = translationProgress?.failedIds.length || 0;
-    const translationWaitingCount = Math.max(0, (translationProgress?.total || 0) - (translationProgress?.completed || 0) - translationInFlightCount - translationFailedCount);
-    const translationStatusFor = (id: string) => {
-        if (!translationProgress?.targetIds.includes(id)) {
-            const written = writtenTranslationStatuses[id];
-            return written?.sourceHash === director.sourceHash ? written.status : undefined;
-        }
-        if (translationProgress?.failedIds.includes(id)) return "failed";
-        if (translationProgress?.writtenIds.includes(id)) return "complete";
-        if (translationProgress?.writingIds.includes(id)) return "writing";
-        if (translationProgress?.phase === "failed" && translationProgress.completedIds.includes(id)) return "writeFailed";
-        if (translationProgress?.phase === "failed") return "failed";
-        if (translationProgress?.phase === "complete" && translationProgress.completedIds.includes(id)) return "complete";
-        if (translationProgress?.inProgressIds.includes(id)) return "translating";
-        if (translationProgress?.completedIds.includes(id)) return translationProgress.cachedIds.includes(id) ? "cached" : "translated";
-        return "waiting";
-    };
     const discussClip = (entry: (typeof clipEntries)[number]) => {
         const clipId = String(entry.group.id);
         onDiscuss(clipId, `${t("director.atomic.discussClipInstruction")} ${clipLabel(entry.index)} (${clipId}).`, "shots", true);
@@ -868,15 +687,9 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                     const refreshJob = activeRefreshJob(item.id);
                     const locked = lockedClipIds.has(item.id);
                     const compiledPrompt = viewableCompiledPrompts.find(candidate => candidate.targetId === item.id);
-                    const translationStatus = translationStatusFor(item.id);
-                    const translationColor = translationStatus === "failed" || translationStatus === "writeFailed" ? "red"
-                        : translationStatus === "complete" || translationStatus === "cached" ? "green"
-                            : translationStatus === "translating" || translationStatus === "writing" ? "blue"
-                                : translationStatus === "translated" ? "cyan" : undefined;
                     return <div className="clip-sheet-actions">
                     {showNumber && <button type="button" onClick={() => onClip(item.id)} className="text-muted-foreground hover:text-foreground">{clipNumber}</button>}
                     <Tag className="!mr-0 !text-[11px] !leading-4" color={locked ? "default" : item.color} title={locked ? t("director.atomic.clipLocked") : item.reason || t("director.atomic.savedSourceStatus")}><span className="grid"><span className={`col-start-1 row-start-1 ${locked ? "invisible" : ""}`} aria-hidden={locked}>{item.label}</span><span className={`col-start-1 row-start-1 ${locked ? "" : "invisible"}`} aria-hidden={!locked}>{t("director.atomic.clipLocked")}</span></span><CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag>
-                    {translationStatus && <Tag className="!mr-0 !text-[11px] !leading-4" color={translationColor} data-clip-translation-status={translationStatus}>{t(`director.atomic.translationClipStatus.${translationStatus}`)}</Tag>}
                     {compiledPrompt && <Button type="text" size="small" className="!px-1.5" icon={<Eye className="size-3" />} aria-label={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} title={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} onClick={() => setPromptPreviewClipId(item.id)} />}
                     {onToggleClipLock && <Button type="text" size="small" className="!px-1.5" icon={locked ? <Lock className="size-3" /> : <LockOpen className="size-3" />} aria-pressed={locked} aria-label={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} title={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} disabled={lockReadOnly || compileBusy || compilePending || clipLockPending[item.id] === true} onClick={() => { const next = !locked; setClipLockOverrides(current => ({ ...current, [item.id]: next })); setClipLockPending(current => ({ ...current, [item.id]: true })); const action = clipLockQueueRef.current.then(async () => {
                         while (lockBusyRef.current) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
@@ -889,7 +702,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                         }
                     }).catch(() => { setClipLockOverrides(current => { const value = { ...current }; delete value[item.id]; return value; }); }).finally(() => setClipLockPending(current => { const value = { ...current }; delete value[item.id]; return value; })); clipLockQueueRef.current = action; }} />}
                     {!locked && onGenerateClip && item.tone === "ready" && <Button type="text" size="small" className="!px-1.5" icon={<Play className="size-3" />} loading={runStartPending} disabled={busy || compileBusy || compilePending || runStartPending} aria-label={t("director.atomic.generateOneClip", { clip: clipNumber })} title={t("director.atomic.generateOneClip", { clip: clipNumber })} onClick={() => onGenerateClip?.(item.id)} />}
-                    {!locked && <Button type="text" size="small" className="!px-1.5" icon={<WandSparkles className="size-3" />} aria-label={t("director.atomic.compileOneClip", { clip: clipNumber })} title={t("director.atomic.compileOneClip", { clip: clipNumber })} disabled={busy || compileBusy || compilePending || translatingPrompts || !onCompile} onClick={() => onCompile?.(undefined, item.id)} />}
+                    {!locked && <Button type="text" size="small" className="!px-1.5" icon={<WandSparkles className="size-3" />} aria-label={t("director.atomic.compileOneClip", { clip: clipNumber })} title={t("director.atomic.compileOneClip", { clip: clipNumber })} disabled={busy || compileBusy || compilePending || !onCompile} onClick={() => onCompile?.(undefined, item.id)} />}
                 </div>;
     };
     const renderSelectedClipActions = () => {
@@ -901,7 +714,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         const job = activeRefreshJob(clipId);
         const matches = productionSegmentRuntimeMatches(canvasNodes as any, clipId);
         const running = matches.some(match => ["queued", "running", "awaiting_confirmation"].includes(String(match.segment.status)));
-        const disabled = busy || compileBusy || compilePending || runStartPending || translatingPrompts || Boolean(job) || locked || running || unsaved;
+        const disabled = busy || compileBusy || compilePending || runStartPending || Boolean(job) || locked || running || unsaved;
         const hint = unsaved ? t("director.atomic.editClipSaveFirst") : locked ? t("director.atomic.clipLocked")
             : running ? t("director.atomic.editClipRunning") : runStartPending ? t("director.atomic.editClipPreparing") : state.reason || state.label;
         return <div className="space-y-2" data-shot-clip-actions={clipId}>
@@ -945,8 +758,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                         <Button size="small" type="text" icon={<Lock className="size-3.5" />} loading={allLockIntent === "lock"} disabled={lockControlsDisabled || !lockableIds.length} aria-label={t("director.atomic.lockAllClips")} title={`${t("director.atomic.lockAllClips")} · ${t("director.atomic.lockAllClipsHint", { count: lockableIds.length })}`} data-production-lock-all onClick={() => void runAllClipLocks(true, lockableIds)}>{t("director.atomic.lockAllClips")}</Button>
                         <Button size="small" type="text" icon={<LockOpen className="size-3.5" />} loading={allLockIntent === "unlock"} disabled={lockControlsDisabled || !unlockableIds.length} aria-label={t("director.atomic.unlockAllClips")} title={`${t("director.atomic.unlockAllClips")} · ${t("director.atomic.unlockAllClipsHint", { count: unlockableIds.length })}`} data-production-unlock-all onClick={() => void runAllClipLocks(false, unlockableIds)}>{t("director.atomic.unlockAllClips")}</Button>
                     </>}
-                    {renderClipFields && activeVisibleClipStates.length > 0 && <Button size="small" type="text" loading={translatingPrompts} disabled={!canTranslateCompiledPrompts} title={!visibleClipStates.every(item => item.tone === "ready") ? t("director.atomic.translationRequiresCompile") : undefined} onClick={() => void translateCompiledPrompts()}>{translatingPrompts ? t("director.atomic.translationRunning") : t("director.atomic.translateCompiledPrompts")}</Button>}
-                    <Button size="small" type="primary" icon={<WandSparkles className="size-3.5" />} loading={compileBusy} disabled={busy || compileBusy || translatingPrompts || !clipsNeedingCompile.length || !onCompile || sceneFilter === "__unassigned__" || !sceneCompileAvailable} title={sceneFilter === "__unassigned__" ? t("director.atomic.compileUnassignedHint") : undefined} onClick={() => onCompile?.(undefined, undefined, clipsNeedingCompile.map(item => item.id))}>{compilePending ? t("drama.production.recoverReceipt") : t("director.atomic.compileAction")}</Button>
+                    <Button size="small" type="primary" icon={<WandSparkles className="size-3.5" />} loading={compileBusy} disabled={busy || compileBusy || !clipsNeedingCompile.length || !onCompile || sceneFilter === "__unassigned__" || !sceneCompileAvailable} title={sceneFilter === "__unassigned__" ? t("director.atomic.compileUnassignedHint") : undefined} onClick={() => onCompile?.(undefined, undefined, clipsNeedingCompile.map(item => item.id))}>{compilePending ? t("drama.production.recoverReceipt") : t("director.atomic.compileAction")}</Button>
                 </div>
             </div>
             {compileError && <Alert type="error" showIcon message={t("director.atomic.compileFailed")} description={compileError} style={{ whiteSpace: "pre-line" }} />}
@@ -955,60 +767,9 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                 <span className="mr-1 text-xs text-muted-foreground">{t("director.atomic.compileStatus")}</span>
                 {visibleClipStates.map(item => <Fragment key={item.id}>{renderClipStatus(item, true)}</Fragment>)}
             </div>}
-            {!renderClipFields && activeVisibleClipStates.length > 0 && <div className="flex flex-wrap items-center justify-end gap-3">
-                <Button size="small" icon={<WandSparkles className="size-3.5" />} loading={translatingPrompts} disabled={!canTranslateCompiledPrompts} title={!visibleClipStates.every(item => item.tone === "ready") ? t("director.atomic.translationRequiresCompile") : undefined} onClick={() => void translateCompiledPrompts()}>
-                    {translatingPrompts ? t("director.atomic.translationRunning") : t("director.atomic.translateCompiledPrompts")}
-                </Button>
-            </div>}
-            <Modal open={Boolean(promptPreviewClipId && selectedPromptPreview)} onCancel={() => setPromptPreviewClipId("")} footer={null} title={t("director.atomic.viewCompiledPrompt")} width={900} destroyOnHidden>
+                        <Modal open={Boolean(promptPreviewClipId && selectedPromptPreview)} onCancel={() => setPromptPreviewClipId("")} footer={null} title={t("director.atomic.viewCompiledPrompt")} width={900} destroyOnHidden>
                 <Input.TextArea value={selectedPromptPreview?.prompt || ""} readOnly autoSize={{ minRows: 18, maxRows: 30 }} className="font-mono text-xs" />
             </Modal>
-            {translationProgress && translationProgress.phase !== "complete" && visibleClipStates.length > 0 && <section className="space-y-3 rounded-xl border border-border bg-card p-4 shadow-sm" aria-live="polite" data-translation-progress>
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div className="flex min-w-0 items-start gap-3">
-                        <span className="mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary"><WandSparkles className="size-4" aria-hidden="true" /></span>
-                        <div className="min-w-0">
-                            <h3 className="m-0 text-sm font-semibold">{translationProgress ? t(`director.atomic.translationPhase.${translationProgress.phase}`) : t("director.atomic.translationClipList")}</h3>
-                            {translationProgress && <p className="mt-1 mb-0 text-xs text-muted-foreground">{t("director.atomic.translationProgressSummary", { completed: translationProgress.completed, total: translationProgress.total })}</p>}
-                        </div>
-                    </div>
-                    {translationProgress && <span className="shrink-0 font-mono text-lg font-semibold tabular-nums">{translationPercent}%</span>}
-                </div>
-                {translationProgress && <Progress percent={translationPercent} showInfo={false} status={translationProgress.phase === "failed" ? "exception" : translationProgress.completed >= translationProgress.total && translationProgress.total > 0 ? "success" : "active"} strokeColor={translationProgress.phase === "failed" ? "#ef4444" : undefined} />}
-                {translationProgress && <div className="flex flex-wrap gap-2 text-xs">
-                    <span className="rounded-full border border-border px-2.5 py-1">{t("director.atomic.translationMetricCompleted", { count: translationProgress.completed })}</span>
-                    {translationInFlightCount > 0 && <span className="rounded-full border border-blue-500/30 bg-blue-500/5 px-2.5 py-1 text-blue-700 dark:text-blue-300">{t("director.atomic.translationMetricActive", { count: translationInFlightCount })}</span>}
-                    {translationWaitingCount > 0 && <span className="rounded-full border border-border px-2.5 py-1 text-muted-foreground">{t("director.atomic.translationMetricWaiting", { count: translationWaitingCount })}</span>}
-                    {translationProgress.cachedIds.length > 0 && <span className="rounded-full border border-border px-2.5 py-1"><Database className="mr-1 inline size-3" aria-hidden="true" />{t("director.atomic.translationMetricCached", { count: translationProgress.cachedIds.length })}</span>}
-                    {translationFailedCount > 0 && <span className="rounded-full border border-red-500/30 bg-red-500/5 px-2.5 py-1 text-red-700 dark:text-red-300">{t("director.atomic.translationMetricFailed", { count: translationFailedCount })}</span>}
-                </div>}
-                <div className="grid max-h-72 grid-cols-1 gap-2 overflow-y-auto sm:grid-cols-2 xl:grid-cols-3" aria-label={t("director.atomic.translationClipList")}>
-                    {visibleClipStates.map(item => {
-                        const status = translationStatusFor(item.id);
-                        const clip = clips.find(candidate => String(candidate.id) === item.id);
-                        const artifact = director.artifacts.find(candidate => candidate.kind === "h3" && String(candidate.targetId) === item.id);
-                        const promptLength = Array.from(String(artifact?.prompt || "")).length;
-                        const shotCount = clip ? clipShotIds(clip).length : 0;
-                        const statusLabel = t(`director.atomic.translationClipStatus.${status}`);
-                        return <button key={item.id} type="button" onClick={() => onClip(item.id)} className="flex min-w-0 items-center justify-between gap-3 rounded-lg border border-border bg-background/70 px-3 py-2.5 text-left transition-colors hover:bg-muted/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary/50">
-                            <span className="flex min-w-0 items-center gap-2.5">
-                                {status === "complete" || status === "cached" ? <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-                                    : status === "failed" ? <CircleAlert className="size-4 shrink-0 text-red-600 dark:text-red-400" aria-hidden="true" />
-                                    : status === "writeFailed" ? <CircleAlert className="size-4 shrink-0 text-red-600 dark:text-red-400" aria-hidden="true" />
-                                    : status === "translating" || status === "writing" ? <LoaderCircle className="size-4 shrink-0 animate-spin text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                                    : status === "translated" ? <CheckCircle2 className="size-4 shrink-0 text-sky-600 dark:text-sky-400" aria-hidden="true" />
-                                    : <Circle className="size-4 shrink-0 text-muted-foreground" aria-hidden="true" />}
-                                <span className="min-w-0">
-                                    <span className="block truncate text-sm font-medium">{clipLabel(clips.findIndex(candidate => String(candidate.id) === item.id))}</span>
-                                    <span className="mt-0.5 block truncate text-xs text-muted-foreground">{t("director.atomic.translationClipDetail", { shots: shotCount, chars: promptLength })}</span>
-                                </span>
-                            </span>
-                            <span className={`shrink-0 text-xs ${status === "failed" || status === "writeFailed" ? "text-red-600 dark:text-red-400" : status === "complete" || status === "cached" ? "text-emerald-700 dark:text-emerald-300" : status === "translating" || status === "writing" ? "text-blue-700 dark:text-blue-300" : "text-muted-foreground"}`}>{statusLabel}</span>
-                        </button>;
-                    })}
-                </div>
-            </section>}
-            {translationError && <Alert type="error" showIcon closable onClose={() => setTranslationError("")} message={t("director.atomic.translationFailed")} description={<pre className="m-0 whitespace-pre-wrap break-words font-sans text-sm">{translationError}</pre>} />}
             {clipsWithCompileErrors.filter(item => !lockedClipIds.has(item.id)).length > 0 && <div className="mt-2 w-full space-y-2" data-previous-clip-compile-errors>
                 {clipsWithCompileErrors.filter(item => !lockedClipIds.has(item.id)).map(item => <Alert key={item.id} type="error" showIcon message={`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })} · ${t("director.atomic.compileTargetError")}`} description={<div className="space-y-2"><ul className="list-disc space-y-1 pl-5">{(item.messages.length ? item.messages : [t("director.atomic.compileTargetNoReason", { status: item.label })]).map((value, index) => <li key={`${item.id}:${index}`}>{value}</li>)}</ul><Button size="small" type="primary" icon={<WandSparkles className="size-3" />} disabled={busy || compileBusy || compilePending || !onCompile} onClick={() => onCompile?.(undefined, item.id)}>{t("director.atomic.compileOneClip", { clip: t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 }) })}</Button></div>} />)}
             </div>}
@@ -1039,15 +800,11 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
             {search.trim() && <div className="storyboard-search-status"><span>{t("director.atomic.searchCount", { count: visible.length })}</span><button type="button" onClick={() => setSearch("")}>{t("director.atomic.clearSearch")}</button>{selected && !visible.some(shot => shot.id === selected.id) && <><span>{t("director.atomic.currentOutsideFilter")}</span><button type="button" onClick={() => revealShot(activeId)}>{t("director.atomic.revealCurrent")}</button></>}</div>}
             <div ref={trackRef} onScroll={event => recordStoryboardScroll(event.currentTarget.scrollTop)} data-clip-track className="storyboard-shot-list relative" aria-label={t("director.atomic.timeline")}>
                 {clipEntries.map((entry, position) => { const next = clipEntries[position + 1]; const boundary = next && next.index === entry.index + 1 ? next : undefined;
-                                        const clipId = String(entry.group.id), compileState = clipCompileState(clipId), refreshJob = activeRefreshJob(clipId), translationStatus = translationStatusFor(clipId);
-                                        const translationColor = translationStatus === "failed" || translationStatus === "writeFailed" ? "red"
-                                            : translationStatus === "complete" || translationStatus === "cached" ? "green"
-                                                : translationStatus === "translating" || translationStatus === "writing" ? "blue"
-                                                    : translationStatus === "translated" ? "cyan" : undefined;
+                                        const clipId = String(entry.group.id), compileState = clipCompileState(clipId), refreshJob = activeRefreshJob(clipId);
                                         return <Fragment key={clipId}>
                     <section ref={element => { if (element) clipCardRefs.current.set(clipId, element); else clipCardRefs.current.delete(clipId); }} data-production-clip-id={clipId} className={`storyboard-clip-group ${entry.group.id === clip?.id ? "is-selected" : ""}`}>
                         <div className="storyboard-clip-heading flex items-center justify-between gap-3">
-                            <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><strong className="text-sm">{clipLabel(entry.index)}</strong><Tag className="!m-0" title={compileState.reason || t("director.atomic.savedSourceStatus")} color={compileState.color}>{compileState.label}<CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag>{translationStatus && <Tag className="!m-0" color={translationColor} data-clip-translation-status={translationStatus}>{t(`director.atomic.translationClipStatus.${translationStatus}`)}</Tag>}</div><p className="mt-1 text-xs text-muted-foreground">{t("director.atomic.clipSummary", { count: entry.members.length, seconds: formatSeconds(entry.members.reduce((sum, shot) => sum + duration(shot), 0)) })} · {String(entry.group.mode || "")}{entry.shown.length !== entry.members.length && <span className="ml-2">{t("director.atomic.filteredMembers", { shown: entry.shown.length, total: entry.members.length })}</span>}</p></div>
+                            <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><strong className="text-sm">{clipLabel(entry.index)}</strong><Tag className="!m-0" title={compileState.reason || t("director.atomic.savedSourceStatus")} color={compileState.color}>{compileState.label}<CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag></div><p className="mt-1 text-xs text-muted-foreground">{t("director.atomic.clipSummary", { count: entry.members.length, seconds: formatSeconds(entry.members.reduce((sum, shot) => sum + duration(shot), 0)) })} · {String(entry.group.mode || "")}{entry.shown.length !== entry.members.length && <span className="ml-2">{t("director.atomic.filteredMembers", { shown: entry.shown.length, total: entry.members.length })}</span>}</p></div>
                             <div className="flex shrink-0 items-center gap-1"><Button type="text" size="small" icon={<WandSparkles className="size-3.5" />} disabled={busy} onClick={() => discussClip(entry)}>{t("productionCanvas.discussObject")}</Button>{onGenerateClip && compileState.tone === "ready" && <Button type="text" size="small" icon={<Play className="size-3.5" />} loading={runStartPending} disabled={busy || compileBusy || compilePending || runStartPending} title={t("director.atomic.generateOneClip", { clip: clipLabel(entry.index) })} onClick={() => onGenerateClip?.(clipId)}>{t("director.workspace.generateClip")}</Button>}{productionSegmentRuntimeMatches(canvasNodes as any, clipId).length === 1 && <Button type="text" size="small" icon={<ArrowUpRight className="size-3.5" />} title={t("director.atomic.locateClip")} onClick={() => onLocateClip?.(clipId)}>H3</Button>}{onDeleteClip && <Button type="text" size="small" danger icon={<Trash2 className="size-3.5" />} disabled={busy || compileBusy || compilePending || runStartPending} title={t("productionCanvas.deleteClip") + " · " + clipLabel(entry.index)} onClick={() => confirmDeleteClip(clipId, clipLabel(entry.index))}>{t("productionCanvas.deleteClip")}</Button>}</div>
                         </div>
                         <div className="storyboard-clip-shots">

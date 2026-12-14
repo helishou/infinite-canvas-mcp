@@ -15,6 +15,8 @@ export type BannerPipelineStatus = {
     releasedMedia?: string[];
     sampleMode?: boolean;
     jobs?: Array<Record<string, unknown>>;
+    /** 段级展示行（status().segmentJobs）：集级 video 是扇出器，真正逐段出片的是 segment_video。 */
+    segmentJobs?: Array<Record<string, unknown>>;
 };
 
 export type BannerEpisode = { id: string; no: number; status: string };
@@ -76,11 +78,17 @@ export function deriveReviewBanners(
         && statusOf(assetsJob) === "queued"
         && mediaHeld(mediaMode, released, "assets");
 
-    // 审批闸门真的卡住本集 video 作业：prompts 已成功、video 仍 queued、未 approve。
+    // 审批闸门真的卡住本集视频：prompts 已成功、未 approve。
+    // 集级 video 在多段剧集里是扇出器（跑完即 succeeded），真正逐段出片的是 segment_video；
+    // 只看集级 video 会让「段视频全排队等审阅」时横幅彻底静默（用户点了生成却看不到待审阅提示）。
     const needsApproval = (sampleMode && current.no === 1) || reviewNeededFor(reviewMode, current.no);
+    const segmentVideoQueued = (status.segmentJobs || []).some((j) =>
+        String(j.episodeId || "") === current.id
+        && String(j.stage || "") === "video"
+        && statusOf(j) === "queued");
     const reviewing = needsApproval && !isApproved(current.id)
         && statusOf(promptsJob) === "succeeded"
-        && statusOf(videoJob) === "queued";
+        && (statusOf(videoJob) === "queued" || segmentVideoQueued);
     const sampleReview = reviewing && current.no === 1 && (sampleMode || reviewMode === "sample") && !isApproved(current.id);
 
     // 非第 1 集、样片模式且第 1 集样片未确认、本集提示词已就绪但视频未出。

@@ -125,6 +125,8 @@ export type StudioProductionSettings = {
     transitionMode: "smart" | "hard" | "fade" | "flash";           // 转场（转场时长见 transitionMs）
     // 文字步骤：新增「分集规划」模型 + 每步思考等级
     planModel: string;
+    bibleModel: string;
+    scriptModel: string;
     textThinking: { plan: ReasoningEffort; extract: ReasoningEffort; storyboard: ReasoningEffort; prompt: ReasoningEffort };
     // 写作技能（来自本地技能库，真值引用 {name,title,path}；plan 用 acheng/story 作默认，其余按槽位映射）
     textSkills: { plan: SkillRef | null; extract: SkillRef | null; storyboard: SkillRef | null; prompt: SkillRef | null };
@@ -170,6 +172,9 @@ export const DEFAULT_STUDIO_SETTINGS: StudioProductionSettings = {
     dialogueDensity: "dense",
     transitionMode: "smart",
     planModel: "",
+    // 阶段4模型槽位补齐：与 planModel/videoPromptModel 同构；缺失且无全局兜底时后端点名报错（不静默）。
+    bibleModel: "",
+    scriptModel: "",
     textThinking: { plan: "auto", extract: "auto", storyboard: "auto", prompt: "auto" },
     textSkills: { plan: null, extract: null, storyboard: null, prompt: null },
     referenceLayout: "auto",
@@ -299,6 +304,8 @@ export function resolveStudioSettings(partial: Partial<StudioProductionSettings>
         segmentRange: clampRange({ ...base.segmentRange, ...(source.segmentRange || {}) }),
         episodeSeconds: Math.max(MIN_EPISODE_SECONDS, Math.min(MAX_EPISODE_SECONDS, Math.round(Number(source.episodeSeconds) || base.episodeSeconds))),
         transitionMs: Math.max(MIN_TRANSITION_MS, Math.min(MAX_TRANSITION_MS, Math.round(Number(source.transitionMs) || MIN_TRANSITION_MS))),
+        bibleModel: String((source as any).bibleModel || "").trim() || String(source.planModel || "").trim(),
+        scriptModel: String((source as any).scriptModel || "").trim() || String(source.planModel || "").trim(),
         textThinking: { ...base.textThinking, ...(source.textThinking || {}) },
         textSkills: { ...base.textSkills, ...(source.textSkills || {}) },
         voiceProfiles: Array.isArray(source.voiceProfiles) ? source.voiceProfiles : [],

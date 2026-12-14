@@ -378,6 +378,10 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
     const isGroup = data.type === CanvasNodeType.Group;
     const isCharacter = data.type === CanvasNodeType.Character;
     const isScene = data.type === CanvasNodeType.Scene;
+    const isProp = data.type === CanvasNodeType.Prop;
+    // 实体节点（角色/场景/道具）缩小后统一用左下大名牌：原先只有角色有大名牌，
+    // 场景与道具共用小字底条，缩小时分不出来。名牌尺寸沿用角色角标的屏幕恒定算法。
+    const isEntityBadge = isCharacter || isScene || isProp;
     const isSmartGenerationNode = data.type === CanvasNodeType.Config && data.metadata?.smart === true;
     const isTextOverview = data.type === CanvasNodeType.Text || (isSmartGenerationNode && data.metadata?.generationMode === "text");
     const textOverviewTitle = data.title || "文本";
@@ -479,12 +483,21 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
             {generating && (hasMediaPreview || isTextOverview) ? <div className="pointer-events-none absolute inset-0" style={{ background: generatingTint }} /> : null}
             {image || videoSource || isH3 ? (
                 <div
-                    className={`pointer-events-none absolute bottom-0 flex min-w-0 items-center text-white ${isCharacter ? "left-0 max-w-full rounded-tr-lg bg-[var(--canvas-media-scrim)] font-semibold" : "inset-x-0 gap-1 bg-[var(--canvas-media-scrim-soft)] px-2 py-1 text-[10px]"}`}
-                    style={isCharacter ? { gap: Math.min(5 / Math.max(scale, 0.01), width * 0.03), padding: `${characterBadgePaddingY}px ${characterBadgePaddingX}px`, fontSize: characterBadgeFontSize, lineHeight: 1.15 } : undefined}
+                    className={`pointer-events-none absolute bottom-0 flex min-w-0 items-center text-white ${isEntityBadge ? "left-0 max-w-full rounded-tr-lg bg-[var(--canvas-media-scrim)] font-semibold" : "inset-x-0 gap-1 bg-[var(--canvas-media-scrim-soft)] px-2 py-1 text-[10px]"}`}
+                    style={isEntityBadge ? { gap: Math.min(5 / Math.max(scale, 0.01), width * 0.03), padding: `${characterBadgePaddingY}px ${characterBadgePaddingX}px`, fontSize: characterBadgeFontSize, lineHeight: 1.15 } : undefined}
                 >
-                    <Icon className={isCharacter ? "shrink-0" : "size-3 shrink-0"} style={isCharacter ? { width: characterBadgeIconSize, height: characterBadgeIconSize } : undefined} />
-                    <span className="min-w-0 truncate">{isCharacter ? data.metadata?.characterName || data.title || summary : data.title || summary}</span>
+                    <Icon className={isEntityBadge ? "shrink-0" : "size-3 shrink-0"} style={isEntityBadge ? { width: characterBadgeIconSize, height: characterBadgeIconSize } : undefined} />
+                    <span className="min-w-0 truncate">{isEntityBadge ? (isCharacter ? data.metadata?.characterName || data.title || summary : isScene ? data.metadata?.sceneName || data.title || summary : data.metadata?.propName || data.title || summary) : data.title || summary}</span>
                 </div>
+            ) : null}
+            {/* 场景/道具补一道类型色内描边：边框在 scale 变换层里会被压细，内描边贴边显示，
+                缩小时靠颜色块即可区分三类实体；角色已有大名牌承载类型色，不再重复加描边。 */}
+            {!active && !generating && (isScene || isProp) ? (
+                <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute inset-0 rounded-[inherit]"
+                    style={{ boxShadow: `inset 0 0 0 ${Math.max(2, Math.min(4 / Math.max(scale, 0.01), Math.min(width, height) * 0.05))}px ${nodeAccentColor(data, theme)}` }}
+                />
             ) : null}
             {/* 本卡计时：生成卡左上角 chip，与右上角状态点/百分比 chip 并存，按 nodeId 关联活跃任务。 */}
             {generating ? <NodeElapsedChip projectId={projectId} nodeId={data.id} theme={theme} pad={generatingBadgePad} fontSize={generatingBadgeFontSize} /> : null}

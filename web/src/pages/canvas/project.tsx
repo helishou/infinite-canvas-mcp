@@ -47,7 +47,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { useAssetStore, saveLibraryAsset, acceptLibraryAsset, libraryErrorText, type Asset, type AudioAsset } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { cropDataUrl, splitDataUrl, resizeDataUrl } from "@/lib/canvas/canvas-image-data";
-import { canvasNodeImage, canvasNodePrimaryImage } from "@/lib/canvas/canvas-image-renderability";
+import { canvasNodeImage, canvasNodePrimaryImage, canvasEntityNodeImage } from "@/lib/canvas/canvas-image-renderability";
 import { canvasNodeDownloadPlan } from "@/lib/canvas/canvas-media-download";
 import { convertImageNodeToProp as convertImageToPropNode } from "@/lib/canvas/prop-node-conversion";
 import { arrangeGroupMembers, computeFlowLayout } from "@/lib/canvas/canvas-agent-ops";
@@ -88,7 +88,7 @@ import { CanvasSidePanel } from "@/components/canvas/canvas-side-panel";
 import { CanvasZoomControls } from "@/components/canvas/canvas-zoom-controls";
 import { useAgentStore } from "@/stores/use-agent-store";
 import { smartImagePrimaryPatch } from "@/components/canvas/smart-image-history";
-import { applyBackendCanvasEvent, ensureCanvasProjectLoaded, flushCanvasProjectBeforeGeneration, useCanvasStore, type CanvasCollaborator } from "@/stores/canvas/use-canvas-store";
+import { applyBackendCanvasEvent, ensureCanvasProjectLoaded, flushCanvasProjectBeforeGeneration, hydrateCanvasProjects, useCanvasStore, type CanvasCollaborator } from "@/stores/canvas/use-canvas-store";
 import { getPluginNodeView } from "@/stores/canvas/plugin-node-view";
 import { emitCanvasEvent } from "@/lib/canvas/canvas-event-bus";
 import { setBackendCanvasPresence } from "@/stores/use-backend-store";
@@ -886,7 +886,49 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     try {
                         await cancelBackendTask(taskId);
                     } catch (error) {
-                        message.error(error instanceof Error ? error.message : String(error));
+                        // 终态任务不可取消（409 TASK_TERMINAL）：重新拉取画布对账并查询任务终态，
+                        // succeeded 时结果由后端 ops 落图并退出生成中；不得只弹 toast 后原地卡住。
+                        if (error instanceof BackendApiError && error.details.code === "TASK_TERMINAL") {
+                            try { await hydrateCanvasProjects(); } catch { /* 对账失败不掩盖终态提示 */ }
+                            try {
+                                const { task } = await fetchBackendTask(taskId);
+                                const terminalStatus = String(task?.status || "");
+                                // 存量形态目标节点可能已不在画布，后端不会再发收敛 ops；
+                                // 此处按终态本地收敛：清 runtimeTaskId 并退出 loading，
+                                // succeeded 时把 task.result 首图补进该节点图片槽，避免永久生成中。
+                                if (["succeeded", "failed", "cancelled"].includes(terminalStatus)) {
+                                    const resultMedia = (task?.result as { media?: Array<{ url?: string; storageKey?: string; mimeType?: string; bytes?: number; width?: number; height?: number }> } | null | undefined)?.media?.[0];
+                                    setNodes((prev) => {
+                                        const next = prev.map((item) => {
+                                            if (item.id !== runningId || String(item.metadata?.runtimeTaskId || "") !== taskId) return item;
+                                            const status = terminalStatus === "succeeded" ? "success" : terminalStatus === "cancelled" ? NODE_STATUS_IDLE : NODE_STATUS_ERROR;
+                                            const metadata: typeof item.metadata = {
+                                                ...item.metadata,
+                                                status: status as never,
+                                                runProgress: terminalStatus === "succeeded" ? 1 : item.metadata?.runProgress,
+                                                errorDetails: terminalStatus === "failed" ? (task?.error || t("canvas.projectPage.generationFailed")) : undefined,
+                                                images: (terminalStatus === "succeeded" && resultMedia?.url
+                                                    ? (item.metadata?.images?.length
+                                                        ? item.metadata.images.map((image) => image.status === NODE_STATUS_LOADING || image.status === "queued"
+                                                            ? { ...image, status: "success" as never, content: resultMedia.url, storageKey: resultMedia.storageKey || image.storageKey, mimeType: resultMedia.mimeType || image.mimeType, bytes: resultMedia.bytes ?? image.bytes, naturalWidth: resultMedia.width ?? image.naturalWidth, naturalHeight: resultMedia.height ?? image.naturalHeight, errorDetails: undefined }
+                                                            : image)
+                                                        : [{ id: `${runningId}-result`, status: "success" as never, content: resultMedia.url, storageKey: resultMedia.storageKey || "", mimeType: resultMedia.mimeType || "image/png", bytes: resultMedia.bytes || 0, naturalWidth: resultMedia.width || 0, naturalHeight: resultMedia.height || 0 }])
+                                                    : item.metadata?.images) as never,
+                                            };
+                                            delete (metadata as Record<string, unknown>).runtimeTaskId;
+                                            if (terminalStatus !== "failed") delete (metadata as Record<string, unknown>).errorDetails;
+                                            return { ...item, metadata };
+                                        });
+                                        nodesRef.current = next;
+                                        return next;
+                                    });
+                                }
+                                if (task?.status === "failed") message.error(task.error || t("canvas.projectPage.generationFailed"));
+                                else if (task?.status === "cancelled") message.warning(t("common.requestCanceled"));
+                            } catch { /* 任务查询失败不重复弹错 */ }
+                        } else {
+                            message.error(error instanceof Error ? error.message : String(error));
+                        }
                     }
                 }
                 return;
@@ -4604,9 +4646,16 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 if (sourceNodeId === styleTransferSourceNodeId) return;
                 const target = nodesRef.current.find((node) => node.id === styleTransferSourceNodeId);
                 const style = nodesRef.current.find((node) => node.id === sourceNodeId);
+                // 风格参考除普通图片/智能图片节点外，也接受实体节点（角色/场景/道具）的主图；
+                // 目标图仍只认普通图片节点，与右侧“可点选”态共用同一条 canvasNodeImage 判定。
                 const targetImage = target ? canvasNodeImage(target) : null;
-                const styleImage = style ? canvasNodeImage(style) : null;
-                if (!target || !style || !targetImage || !styleImage) return;
+                const styleImage = style ? canvasNodeImage(style) || canvasEntityNodeImage(style) : null;
+                if (!target || !style) return;
+                if (!styleImage) {
+                    message.warning(t("canvas.projectPage.styleTransferStyleImageMissing", { name: style.title || t("assets.kinds.image") }));
+                    return;
+                }
+                if (!targetImage) return;
                 try {
                     const [targetUrl, styleUrl] = await Promise.all([
                         resolveImageUrl(targetImage.storageKey, targetImage.content || ""),
@@ -5736,9 +5785,12 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
 
     const generateStyleTransferNode = useCallback(
         async (target: CanvasNodeData, style: CanvasNodeData, params: CanvasImageStyleTransferParams) => {
-            const targetImage = canvasNodePrimaryImage(target);
-            const styleImage = canvasNodePrimaryImage(style);
-            if (!targetImage || !styleImage) return;
+            const targetImage = canvasNodePrimaryImage(target) || canvasNodeImage(target);
+            const styleImage = canvasNodePrimaryImage(style) || canvasNodeImage(style) || canvasEntityNodeImage(style);
+            if (!targetImage || !styleImage) {
+                message.warning(t("canvas.projectPage.styleTransferImageMissing"));
+                return;
+            }
             const childId = nanoid();
             const imageConfig = NODE_DEFAULT_SIZE[CanvasNodeType.Image];
             const imageId = nanoid();
@@ -7460,7 +7512,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                                     styleTransferSourceNodeId
                                         ? node.id === styleTransferSourceNodeId
                                             ? "target"
-                                            : canvasNodeImage(node) ? "available" : "disabled"
+                                            : canvasNodeImage(node) || canvasEntityNodeImage(node) ? "available" : "disabled"
                                         : stitchSourceNodeId
                                         ? node.id === stitchSourceNodeId
                                             ? "target"
