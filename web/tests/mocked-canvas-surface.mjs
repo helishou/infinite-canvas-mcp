@@ -6,7 +6,7 @@ import { createServer } from "vite";
 const root = path.resolve(import.meta.dirname, "..");
 
 // Real CanvasSurface + StrictMode, isolated service traffic and a fresh profile per theme.
-export async function checkCanvasSurface(project, verify, { director = false } = {}) {
+export async function checkCanvasSurface(project, verify, { director = false, viewport = { width: 1440, height: 960 }, hasTouch = false } = {}) {
     const server = await createServer({
         root,
         server: { port: 0, host: "127.0.0.1", hmr: false },
@@ -19,7 +19,7 @@ export async function checkCanvasSurface(project, verify, { director = false } =
         browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
         const colors = new Set();
         for (const theme of ["light", "dark"]) {
-            const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
+            const page = await browser.newPage({ viewport, hasTouch });
             const errors = [], writes = [];
             page.on("pageerror", error => errors.push(error.message));
             await page.addInitScript(theme => {

@@ -10,6 +10,8 @@ export { WORKSPACE_VIEW_MODES, shouldSwitchWorkspace, type WorkspaceViewMode } f
 
 export type WorkspaceViewSwitcherProps = {
     mode: WorkspaceViewMode;
+    /** 有常驻标题栏时参与排版；打开画布 overlay 后仍须切回浮层。 */
+    inline?: boolean;
     onSelect: (mode: WorkspaceViewMode) => void;
 };
 
@@ -18,7 +20,7 @@ export type WorkspaceViewSwitcherProps = {
  * 胶囊轨道 + 两个圆按钮 + aria-pressed 选中态 + 底部气泡提示。
  * 通过 portal 挂到 body，才能在 z-[900] 的画布 overlay 之上保持同一个控件。
  */
-export function WorkspaceViewSwitcher({ mode, onSelect }: WorkspaceViewSwitcherProps) {
+export function WorkspaceViewSwitcher({ mode, onSelect, inline = false }: WorkspaceViewSwitcherProps) {
     const { t } = useTranslation();
     const items = [
         { value: "production" as const, Icon: PanelsTopLeft, label: t("workspaceViewSwitcher.production") },
@@ -33,7 +35,10 @@ export function WorkspaceViewSwitcher({ mode, onSelect }: WorkspaceViewSwitcherP
             role="group"
             aria-label={t("workspaceViewSwitcher.group")}
             data-testid="workspace-view-switcher"
-            className="fixed left-1/2 top-3 z-[950] flex -translate-x-1/2 items-center gap-1 rounded-full border border-border bg-card/90 p-1 shadow-lg backdrop-blur-xl"
+            className={cn(
+                "flex items-center gap-1 rounded-full border border-border",
+                inline ? "shrink-0 bg-muted/70 p-0.5" : "fixed left-1/2 top-3 z-[950] -translate-x-1/2 bg-card/90 p-1 shadow-lg backdrop-blur-xl",
+            )}
         >
             {items.map(({ value, Icon, label }) => {
                 const active = mode === value;
@@ -47,6 +52,7 @@ export function WorkspaceViewSwitcher({ mode, onSelect }: WorkspaceViewSwitcherP
                             aria-label={label}
                             onClick={() => { if (shouldSwitchWorkspace(mode, value)) onSelect(value); }}
                             className={cn(
+                                inline && "cursor-pointer md:size-8",
                                 "grid size-9 place-items-center rounded-full transition-colors duration-150 outline-none focus-visible:ring-2 focus-visible:ring-primary/60",
                                 active ? "bg-primary text-primary-foreground shadow-sm" : "text-muted-foreground hover:bg-muted hover:text-foreground",
                             )}
@@ -58,5 +64,6 @@ export function WorkspaceViewSwitcher({ mode, onSelect }: WorkspaceViewSwitcherP
             })}
         </div>
     );
+    if (inline) return content;
     return typeof document === "undefined" ? null : createPortal(content, document.body);
 }
