@@ -62,6 +62,7 @@ import { resolveLoopInputPlan, upstreamLoopForGeneration } from "@/lib/canvas/ca
 import { CanvasNodeHoverToolbar, CanvasNodeInfoModal } from "@/components/canvas/canvas-node-hover-toolbar";
 import type { CanvasVideoComparison, CanvasVideoCompareItem } from "@/components/canvas/canvas-video-compare-modal";
 import type { CanvasMediaPreview } from "@/types/canvas-plugin";
+import { shouldStartCanvasNodeDrag } from "@/components/canvas/canvas-node-drag";
 import { InfiniteCanvas, type ViewportChangeOptions } from "@/components/canvas/infinite-canvas";
 import { Minimap } from "@/components/canvas/canvas-mini-map";
 import { CanvasNodeViewportItem } from "@/components/canvas/canvas-node";
@@ -2403,7 +2404,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             dragFrame.cancel();
             if (!dragRef.current.isDraggingNode) return;
 
-            const wasClick = !dragRef.current.hasMoved && dragRef.current.initialSelectedNodes.size === 1;
+            const wasClick = clientX != null && clientY != null && !dragRef.current.hasMoved && dragRef.current.initialSelectedNodes.size === 1;
             const clickedNodeId = dragRef.current.initialSelectedNodes.keys().next().value as string | undefined;
             const currentViewport = viewportRef.current;
             const dragStart = { x: dragRef.current.startX, y: dragRef.current.startY };
@@ -2418,6 +2419,9 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             updateOrderedGroupDropPreview(null);
             const referenceDrag = dragRef.current.referenceDrag;
             const referenceTargetNodeId = dragRef.current.referenceTargetNodeId;
+            if (referenceDrag && referenceTargetNodeId && (clientX == null || clientY == null)) {
+                dispatchCanvasReferenceDrag("canvas-reference-drag-end", { ...referenceDrag, targetNodeId: referenceTargetNodeId });
+            }
             if (referenceDrag && referenceTargetNodeId && clientX != null && clientY != null) {
                 // 角色节点：以单条 character payload 派发，H3 端按 readCharacterGroupFromDrop + upsertCharacterGroup 建/复用组
                 if ("characterImages" in referenceDrag) {
@@ -2558,6 +2562,10 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
 
     const handleGlobalPointerMove = useCallback(
         (event: PointerEvent) => {
+            if (event.pointerType === "touch" && (dragRef.current.isDraggingNode || connectingParamsRef.current)) {
+                handleGlobalMouseMove(event);
+                return;
+            }
             const gesture = ctrlGroupMarqueeRef.current;
             if (gesture && !gesture.started && event.buttons !== 0 && (Math.abs(event.clientX - gesture.clientX) > 3 || Math.abs(event.clientY - gesture.clientY) > 3)) {
                 if (startSelectionBoxAt(gesture.clientX, gesture.clientY, true, Array.from(selectedNodeIdsRef.current), [gesture.groupId])) {
@@ -2569,7 +2577,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             }
             scheduleSelectionPreview(event.clientX, event.clientY, event.buttons);
         },
-        [scheduleSelectionPreview, startSelectionBoxAt, updateSelectionPreview],
+        [handleGlobalMouseMove, scheduleSelectionPreview, startSelectionBoxAt, updateSelectionPreview],
     );
 
     const handleGlobalMouseUp = useCallback(
@@ -2597,14 +2605,17 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         [connectNodes, finishCtrlGroupMarquee, finishNodeDrag, finishSelectionBox, flushConnectionPreview, getConnectionDropTarget, projectId, screenToCanvas, setConnecting],
     );
 
+    const cancelNodeDrag = useCallback(() => {
+        finishNodeDrag();
+        if (!finishCtrlGroupMarquee(undefined, undefined, true)) finishSelectionBox();
+        if (connectingParamsRef.current && !pendingConnectionCreateRef.current) setConnecting(null);
+    }, [finishCtrlGroupMarquee, finishNodeDrag, finishSelectionBox, setConnecting]);
+
     useEffect(() => {
         const handlePointerUp = (event: PointerEvent) => {
+            if (event.pointerType === "touch") return handleGlobalMouseUp(event);
             finishNodeDrag(event.clientX, event.clientY);
             if (!finishCtrlGroupMarquee(event.clientX, event.clientY)) finishSelectionBox(event.clientX, event.clientY);
-        };
-        const cancelNodeDrag = () => {
-            finishNodeDrag();
-            if (!finishCtrlGroupMarquee(undefined, undefined, true)) finishSelectionBox();
         };
         if (!active) { cancelNodeDrag(); setConnecting(null); return; }
         window.addEventListener("mousemove", handleGlobalMouseMove);
@@ -2625,7 +2636,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             connectionPreviewRafRef.current = null;
             connectionPreviewPointerRef.current = null;
         };
-    }, [active, cancelSelectionFrame, finishCtrlGroupMarquee, finishNodeDrag, finishSelectionBox, handleGlobalMouseMove, handleGlobalPointerMove, handleGlobalMouseUp, setConnecting]);
+    }, [active, cancelNodeDrag, cancelSelectionFrame, finishCtrlGroupMarquee, finishNodeDrag, finishSelectionBox, handleGlobalMouseMove, handleGlobalPointerMove, handleGlobalMouseUp, setConnecting]);
 
     const { imageInputRef, handleUploadRequest, handleImageInputChange, handleDrop, media } = useCanvasFileImport(insertion, {
         containerRef, screenToCanvas, getViewportBounds, size, setReferencePickerNodeId,
@@ -2748,6 +2759,26 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         },
         [projectId, screenToCanvas, setConnecting],
     );
+
+    const handleTouchNodeDrag = (event: ReactPointerEvent<HTMLDivElement>, nodeId: string) => {
+        if (refPickActive || entityPicker || stitchSourceNodeId || styleTransferSourceNodeId) return false;
+        const target = event.target as Element;
+        const text = target.closest<HTMLElement>("[data-canvas-text-preview]");
+        if (text && text.scrollHeight > text.clientHeight) return false;
+        const handle = target.closest<HTMLElement>("[data-connection-handle]");
+        const node = nodeById.get(nodeId);
+        if (!node) return false;
+        if (handle) {
+            setDialogNodeId(null);
+            handleConnectStart(event, nodeId, handle.dataset.connectionHandle === "left" ? "target" : "source");
+        } else {
+            if (!shouldStartCanvasNodeDrag(target, isH3NodeType(node.type), event)) return false;
+            setDialogNodeId(null);
+            handleNodeSelectCapture(event, nodeId);
+            handleNodeMouseDown(event, nodeId);
+        }
+        return true;
+    };
 
     const handleNodeResize = useCallback(
         (nodeId: string, width: number, height: number, position?: Position) => {
@@ -4313,6 +4344,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
     const screenEditorOpen = Boolean(dialogNodeId
         && !getNodeDefinition(nodeById.get(dialogNodeId)?.type || "")?.Panel
         && !(nodeById.get(dialogNodeId)?.type === CanvasNodeType.Config && nodeById.get(dialogNodeId)?.metadata?.smart === true));
+    const menuAnchor = (position: Position) => ({ x: viewport.x + position.x * viewport.k, y: viewport.y + position.y * viewport.k });
     const pickerTargetName = nodeById.get(pendingVideoComparison?.source.id || entityPicker?.nodeId || pluginReferencePickNodeId || referencePickerNodeId || "")?.title;
     const entityNode = entityEditor ? nodeById.get(entityEditor.nodeId) || null : null;
 
@@ -4383,6 +4415,8 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     tool={canvasTool}
                     backgroundMode={backgroundMode}
                     onViewportChange={handleViewportChange}
+                    onTouchNodeDrag={handleTouchNodeDrag}
+                    onCancelTouchDrag={cancelNodeDrag}
                     overlay={
                         selectionBox ? (
                             <svg
@@ -4552,13 +4586,11 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                             </div>
                         );
                     })()}
-
-
-
-                    {pendingConnectionCreate ? <ConnectionCreateMenu pending={pendingConnectionCreate} onCreate={(type) => type === CanvasNodeType.Group ? createGroupFromConnection(pendingConnectionCreate) : createConnectedNode(type, pendingConnectionCreate)} onClose={cancelPendingConnectionCreate} /> : null}
+                </InfiniteCanvas>
+                    {pendingConnectionCreate ? <ConnectionCreateMenu pending={pendingConnectionCreate} anchor={menuAnchor(pendingConnectionCreate.position)} onCreate={(type) => type === CanvasNodeType.Group ? createGroupFromConnection(pendingConnectionCreate) : createConnectedNode(type, pendingConnectionCreate)} onClose={cancelPendingConnectionCreate} /> : null}
                     {nodeCreatePosition ? (
                         <NodeCreateMenu
-                            position={nodeCreatePosition}
+                            position={menuAnchor(nodeCreatePosition)}
                             onCreate={(type) => {
                                 createNode(type, nodeCreatePosition);
                                 setNodeCreatePosition(null);
@@ -4566,7 +4598,6 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                             onClose={() => setNodeCreatePosition(null)}
                         />
                     ) : null}
-                </InfiniteCanvas>
                     {pendingVideoComparison ? (
                         <button type="button" data-canvas-transient-tool className="canvas-mode-notice" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} onClick={exitReferencePick}>
                             {t("canvas.videoCompare.selectingHint")}<span className="max-w-40 truncate">{pickerTargetName}</span><span className="shrink-0 underline">{t("canvasChrome.exitMode")}</span>
@@ -4585,7 +4616,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                             {t("canvas.references.selectingHint")}<span className="max-w-40 truncate">{pickerTargetName}</span><span className="shrink-0 underline">{t("canvasChrome.exitMode")}</span>
                         </button>
                     ) : null}
-                {connectingParams && <button type="button" data-canvas-transient-tool className="canvas-mode-notice" onClick={cancelPendingConnectionCreate}>{t("canvasChrome.connecting", { name: nodeById.get(connectingParams.nodeId)?.title || connectingParams.nodeId })}<span className="shrink-0 underline">{t("canvasChrome.exitMode")}</span></button>}
+                {connectingParams && !pendingConnectionCreate && <button type="button" data-canvas-transient-tool className="canvas-mode-notice" onClick={cancelPendingConnectionCreate}><span className="min-w-0 truncate">{t("canvasChrome.connecting", { name: nodeById.get(connectingParams.nodeId)?.title || connectingParams.nodeId })}</span><span className="shrink-0 underline">{t("canvasChrome.exitMode")}</span></button>}
                     {stitchSourceNodeId && <button type="button" data-canvas-transient-tool className="canvas-mode-notice" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} onClick={exitImageStitchSelection}>{t("canvas.projectPage.stitchSelectHint")}<span className="max-w-40 truncate">{nodeById.get(stitchSourceNodeId)?.title}</span><span className="shrink-0 underline">{t("canvasChrome.exitMode")}</span></button>}
                     {styleTransferSourceNodeId && <button type="button" data-canvas-transient-tool className="canvas-mode-notice" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} onClick={exitStyleTransferSelection}>{t("canvas.projectPage.styleTransferSelectHint")}<span className="max-w-40 truncate">{nodeById.get(styleTransferSourceNodeId)?.title}</span><span className="shrink-0 underline">{t("canvasChrome.exitMode")}</span></button>}
                 <CanvasRealtimePresenceLayer projectId={projectId} nodeById={nodeById} viewport={viewport} />

@@ -30,7 +30,7 @@
   .canvas-create-dock { gap:0; padding:0 3px; }
   .canvas-create-dock .ant-btn { padding-inline:6px; min-width:36px; }
   .canvas-create-dock > span { margin-inline:2px; }
-  .canvas-selection-actions { top:8px; }
+  .canvas-selection-actions { top:56px; }
   .canvas-zoom-dock > div:first-child { gap:2px; padding-inline:4px; }
   .canvas-zoom-dock input[type="range"] { width:42px; }
   .canvas-zoom-dock [data-canvas-zoom-percent] { width:31px; }
@@ -48,3 +48,23 @@
 @media(max-width:600px) { [data-workbench-canvas] .canvas-topbar { padding-right:112px; } }
 
 @media(max-width:600px), (pointer:coarse) { .canvas-create-menu .ant-dropdown-menu-item { min-height:44px; } }
+
+.canvas-create-popover {
+  --menu-inset: 8px;
+  --menu-height: min(480px, calc(100% - 56px - var(--menu-inset)));
+  max-height: var(--menu-height);
+  max-width: calc(100% - 16px);
+}
+@container (max-width: 600px) {
+  .canvas-create-popover { --menu-inset: min(112px, 25dvh); }
+  .canvas-mode-notice { top:56px; width:max-content; max-width:calc(100% - 24px); }
+  /* Give the fixed-height editor and its sync / retry row separate space. */
+  [data-canvas-node-panel] .canvas-authored-prompt { display:grid; grid-template-rows:80px; height:auto; overflow-wrap:anywhere; }
+  [data-canvas-node-panel] .canvas-authored-prompt > * { min-width:0; }
+}
+@media (pointer: coarse) {
+  /* A world-space port is 48px. Keep at least 44 screen pixels even on overview nodes. */
+  [data-canvas-viewport-transform] [data-connection-handle] { scale:max(1,calc(0.92 / var(--canvas-zoom, 1))); }
+  .canvas-create-popover button, .canvas-node-actions-menu .ant-dropdown-menu-item, [data-production-node-actions] button { min-height:44px; }
+  .canvas-create-popover button { min-width:44px; }
+}

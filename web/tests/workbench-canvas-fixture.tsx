@@ -7,6 +7,8 @@ import { WorkbenchCanvas } from "../src/pages/drama/workbench-canvas";
 import { useWorkbenchCanvas } from "../src/lib/canvas/canvas-host";
 import { SubjectShotEditor } from "../src/pages/drama/subject-shot-editor";
 import { ReferenceNodeLink } from "../src/pages/drama/reference-node-link";
+import { getAntThemeConfig } from "../src/lib/app-theme";
+import { useThemeStore } from "../src/stores/use-theme-store";
 import { useCanvasStore } from "../src/stores/canvas/use-canvas-store";
 import { productionCanvasNodes } from "../src/pages/drama/production-canvas-nodes";
 import "../src/i18n";
@@ -46,7 +48,12 @@ const router = params.has("browserHistory") ? createBrowserRouter([
 ]) : null;
 
 function Fixture() {
-    return <ConfigProvider><App>{router ? <RouterProvider router={router} /> :
+    const theme = useThemeStore(state => state.theme);
+    React.useLayoutEffect(() => {
+        document.documentElement.classList.toggle("dark", theme === "dark");
+        document.documentElement.style.colorScheme = theme;
+    }, [theme]);
+    return <ConfigProvider theme={getAntThemeConfig(theme === "dark")}><App>{router ? <RouterProvider router={router} /> :
         <MemoryRouter initialEntries={["/production?episodeId=fixture"]}><Workbench /></MemoryRouter>}
     </App></ConfigProvider>;
 }

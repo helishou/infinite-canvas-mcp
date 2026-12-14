@@ -1,6 +1,6 @@
 import { useCanvasTransientEscape } from "@/lib/canvas/canvas-host";
 import { createPortal } from "react-dom";
-import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 import { ChevronRight, X, Copy, Download, FileText, Image as ImageIcon, ListRestart, MapPinned, Move, Music2, Package, Plus, Puzzle, RefreshCw, Settings2, Star, Trash2, User, Video, CircleAlert, Check } from "lucide-react";
@@ -1452,6 +1452,18 @@ function TextContent({ projectId, node, theme, isEditingContent, textareaRef, me
     const primaryText = texts.find((text) => text.id === primaryTextId);
     const content = primaryText?.content || node.metadata?.content || "";
     const paddingClass = isBatchRoot ? "px-4 pb-4 pt-14" : "p-4";
+    const preview = useRef<HTMLDivElement>(null);
+    useLayoutEffect(() => {
+        const element = preview.current;
+        if (!element || !window.matchMedia("(pointer: coarse)").matches) return;
+        // An overflow:auto child can steal touch input even if there is nothing
+        // to scroll. Long notes keep native scrolling; the title still drags.
+        const sync = () => { element.style.touchAction = element.scrollHeight > element.clientHeight ? "pan-y" : "none"; };
+        sync();
+        const observer = new ResizeObserver(sync);
+        observer.observe(element);
+        return () => observer.disconnect();
+    }, [content, fontSize, isEditingContent, paddingClass]);
 
     return (
         <BatchFrame batchCount={batchCount} batchExpanded={batchExpanded}>
@@ -1471,7 +1483,7 @@ function TextContent({ projectId, node, theme, isEditingContent, textareaRef, me
                         />
                     </div>
                 ) : content ? (
-                    <div className={`thin-scrollbar block h-full w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent font-mono ${paddingClass}`} data-canvas-no-zoom style={textStyle} onWheel={(event) => event.stopPropagation()}>
+                    <div ref={preview} data-canvas-text-preview className={`thin-scrollbar block h-full w-full overflow-y-auto whitespace-pre-wrap break-words bg-transparent font-mono ${paddingClass}`} data-canvas-no-zoom style={textStyle} onWheel={(event) => event.stopPropagation()}>
                         {content}
                     </div>
                 ) : primaryText ? (
@@ -2544,7 +2556,7 @@ function ConnectionHandleDot({ side, visible, onMouseDown }: { side: "left" | "r
 
     return (
         <div
-            data-connection-handle
+            data-connection-handle={side}
             className={`absolute top-1/2 z-30 flex size-12 -translate-y-1/2 cursor-crosshair items-center justify-center transition-opacity duration-150 ${
                 side === "left" ? "-left-6" : "-right-6"
             } ${visible ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0"}`}
