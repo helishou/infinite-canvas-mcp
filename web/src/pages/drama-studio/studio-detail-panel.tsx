@@ -1,4 +1,5 @@
 import { useMemo, useRef, useState, useEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
+import { useTranslation } from "react-i18next";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
     BookOpen, Sparkles, RefreshCw, Clapperboard, Download, Film, Play, FileUp,
@@ -1441,7 +1442,15 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
     const episodeError = failure?.error || ep.error || "";
     const failureCount = failure?.failed ?? ep.jobs.failed;
     // 原文栏显隐（影策 script-view.tsx:80,126-135 sourceOpen；纯 UI，不影响原文真值）。
-    const [sourceOpen, setSourceOpen] = useState(true);
+    const { t } = useTranslation();
+    // 和剧集列表共用 lg 断点：宽屏并排看，单栏默认先看剧本，旋转屏幕时重新选择合适的布局。
+    const [sourceOpen, setSourceOpen] = useState(() => typeof window === "undefined" || window.matchMedia("(min-width: 64rem)").matches);
+    useEffect(() => {
+        const media = window.matchMedia("(min-width: 64rem)");
+        const resetColumns = () => setSourceOpen(media.matches);
+        media.addEventListener("change", resetColumns);
+        return () => media.removeEventListener("change", resetColumns);
+    }, []);
     const source = useMemo(() => sourceOf(production), [production]);
     // 影策：点「重新改编」立即清空现有镜头列表，让用户看到在重写，而不是继续显示马上要被替换的旧镜头。
     // 后端 runScript 也会在同一批次清空 source.shots/segments，这里前端先乐观清空、作业完成后 refreshAll 对齐真值。
@@ -1548,7 +1557,7 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
         }
         return { sourceHit: -1, sourceHitLen: 0 };
     }, [selectedShot, fullText, source]);
-    useEffect(() => { if (sourceHit >= 0) markRef.current?.scrollIntoView({ block: "center", behavior: "smooth" }); }, [sourceHit, activeChapter]);
+    useEffect(() => { if (sourceOpen && sourceHit >= 0) markRef.current?.scrollIntoView({ block: "center", behavior: "smooth" }); }, [sourceHit, activeChapter, sourceOpen]);
     /** 按章编辑原文的文件导入：与建集弹窗同一解析口径，真写本地章草稿，随「保存本章/保存并重新改编」落库。 */
     const importChapterFile = async (file: File, rowId: string) => {
         try {
@@ -1715,18 +1724,18 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
 
     return (
         <>
-        <div className={cn("grid min-h-0 flex-1 gap-3 p-3", sourceOpen ? "grid-cols-[minmax(0,1fr)_minmax(300px,0.75fr)]" : "grid-cols-[minmax(0,1fr)]")} data-studio-panel="script">
+        <div className={cn("grid min-h-0 flex-1 grid-cols-1 grid-rows-1 gap-3 p-2 lg:p-3", sourceOpen && "lg:grid-cols-[minmax(0,1fr)_minmax(300px,0.75fr)]")} data-studio-panel="script">
             {/* 左：本集梗概 + 钩子/悬念 + 分镜规则 + 状态 */}
-            <div className="min-w-0 space-y-3 overflow-y-auto pr-1">
+            <div className={cn("min-w-0 space-y-3 overflow-y-auto [overflow-wrap:anywhere] lg:pr-1", sourceOpen && "max-lg:hidden")}>
                 <ErrorBanner error={episodeError} failed={failureCount} />
 
-                <section className="rounded-lg border border-border bg-card/60 p-4" data-studio-script-synopsis>
+                <section className="rounded-lg border border-border bg-card/60 p-3 lg:p-4" data-studio-script-synopsis>
                     <div className="mb-2 flex flex-wrap items-center gap-2 text-xs font-semibold">
                         <BookOpen className="size-3.5 text-muted-foreground" /> 本集梗概
                         <Tooltip title={formatInfo.detail}>
                             <span className="cursor-help whitespace-nowrap font-normal text-muted-foreground" data-studio-source-format>素材：{formatInfo.title}</span>
                         </Tooltip>
-                        <div className="ml-auto flex shrink-0 items-center gap-3 text-[11px] font-normal text-muted-foreground">
+                        <div className="ml-auto flex max-w-full flex-wrap items-center gap-3 text-[11px] font-normal text-muted-foreground max-lg:gap-2 max-lg:text-xs max-lg:[&_button]:min-h-10">
                             {scriptProcessJob ? (
                                 <button type="button" onClick={() => onOpenScriptProcess?.(scriptProcessJob.id)} className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground" data-studio-process-open>
                                     <ScanSearch className={cn("size-3")} /> 改编过程
@@ -1735,14 +1744,12 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
                             <button type="button" onClick={confirmRescript} disabled={rescripting} className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground disabled:opacity-50">
                                 {rescripting ? <LoaderCircle className="size-3 animate-spin" /> : <Wand2 className="size-3" />} {rescripting ? "改编中…" : "重新改编"}
                             </button>
-                            <Tooltip title={sourceOpen ? "收起原文" : "对照原文"}>
-                                <button type="button" aria-pressed={sourceOpen} aria-label={sourceOpen ? "收起原文" : "对照原文"}
-                                    onClick={() => setSourceOpen((open) => !open)}
-                                    className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground" data-studio-source-toggle>
-                                    {sourceOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
-                                    <span>{sourceOpen ? "收起原文" : "对照原文"}</span>
-                                </button>
-                            </Tooltip>
+                            <button type="button" aria-pressed={sourceOpen} aria-label={sourceOpen ? "收起原文" : "对照原文"}
+                                onClick={() => setSourceOpen((open) => !open)}
+                                className="flex items-center gap-1 whitespace-nowrap transition hover:text-foreground" data-studio-source-toggle>
+                                {sourceOpen ? <PanelRightClose className="size-3.5" /> : <PanelRightOpen className="size-3.5" />}
+                                <span>{sourceOpen ? "收起原文" : "对照原文"}</span>
+                            </button>
                         </div>
                     </div>
                     <p className="text-[13px] leading-6 text-foreground/90">
@@ -1924,15 +1931,25 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
 
             {/* 右：原文对照（影策 sourceOpen：可收起整栏，不影响原文真值） */}
             {sourceOpen ? (
-            <section className="flex min-h-0 flex-col rounded-lg border border-border bg-card/40" data-studio-script-source>
-                <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-2 text-xs font-medium">
-                    <BookOpen className="size-3.5 text-muted-foreground" /> 原文对照
-                    <div className="ml-auto flex items-center gap-2">
-                        <button type="button" onClick={() => void openChapterEdit()} className="text-[11px] font-medium text-muted-foreground transition hover:text-foreground" data-studio-chapter-edit-open>按章编辑</button>
+            <section className="flex min-h-0 min-w-0 flex-col rounded-lg border border-border bg-card/40" data-studio-script-source>
+                <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1 text-xs font-medium lg:py-2">
+                    <span className="hidden items-center gap-2 lg:flex"><BookOpen className="size-3.5 text-muted-foreground" /> 原文对照</span>
+                    <button type="button" data-studio-source-back onClick={() => setSourceOpen(false)}
+                        className="flex h-10 items-center gap-1 text-sm font-medium text-primary lg:hidden">
+                        <ChevronLeft className="size-4" /> {t("studioLayout.backToScript")}
+                    </button>
+                    {sourceChapters.length > 1 ? (
+                        <select aria-label="原文章节" value={activeChapter ?? ""} onChange={event => selectChapter(Number(event.target.value))}
+                            className="h-10 min-w-0 flex-1 truncate rounded-md border border-border bg-background px-1.5 text-xs lg:hidden">
+                            {sourceChapters.map(ch => <option key={ch.no} value={ch.no}>{ch.title} · {ch.body.length.toLocaleString()} 字</option>)}
+                        </select>
+                    ) : null}
+                    <div className="ml-auto flex shrink-0 items-center gap-2">
+                        <button type="button" onClick={() => void openChapterEdit()} className="text-[11px] font-medium text-muted-foreground transition hover:text-foreground max-lg:min-h-10 max-lg:text-xs" data-studio-chapter-edit-open>按章编辑</button>
                     </div>
                 </div>
                 {sourceChapters.length > 1 ? (
-                    <div className="flex shrink-0 gap-1 overflow-x-auto border-b border-border px-2 py-1.5" role="tablist" aria-label="原文章节" data-studio-source-tabs>
+                    <div className="hidden shrink-0 gap-1 overflow-x-auto border-b border-border px-2 py-1.5 lg:flex" role="tablist" aria-label="原文章节" data-studio-source-tabs>
                         {sourceChapters.map((ch) => (
                             <button key={ch.no} type="button" role="tab" aria-selected={activeChapter === ch.no} onClick={() => selectChapter(ch.no)}
                                 className={cn("shrink-0 rounded px-2 py-0.5 text-[11px] transition", activeChapter === ch.no ? "bg-primary/15 text-foreground" : "text-muted-foreground hover:bg-muted/50")}>
@@ -1943,13 +1960,13 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
                         ))}
                     </div>
                 ) : null}
-                <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground">
+                <div className={cn("flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-[11px] text-muted-foreground", sourceChapters.length > 1 && !selectedShot && "max-lg:hidden")}>
                     <span>{activeChapter != null ? `第 ${activeChapter} 章` : `第 ${ep.no} 段`}</span><span>{fullText.length.toLocaleString()} 字</span>
-                    {selectedShot ? <span className="ml-auto text-rose-500">已定位镜头 {selectedShot}</span> : null}
+                    {selectedShot ? <span className="ml-auto min-w-0 truncate text-rose-500">已定位镜头 {selectedShot}</span> : null}
                 </div>
-                <div className="min-h-0 flex-1 overflow-y-auto px-3 py-2" data-studio-source-text aria-busy={sourceLoading}>
+                <div key={sourceKey + ":" + activeChapter} className="min-h-0 flex-1 overflow-y-auto px-3 py-2 [overflow-wrap:anywhere]" data-studio-source-text aria-busy={sourceLoading}>
                     {fullText ? (
-                        <p className="whitespace-pre-wrap text-[12px] leading-6 text-foreground/85">
+                        <p className="whitespace-pre-wrap text-sm leading-6 text-foreground/85 lg:text-xs">
                             {sourceHit >= 0 ? (
                                 <>{fullText.slice(0, sourceHit)}<mark ref={markRef} className="rounded bg-amber-500/30 px-0.5 text-inherit">{fullText.slice(sourceHit, sourceHit + sourceHitLen)}</mark>{fullText.slice(sourceHit + sourceHitLen)}</>
                             ) : fullText}
@@ -1964,7 +1981,7 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
                         </div>
                     )}
                 </div>
-                <div className="shrink-0 border-t border-border px-3 py-1.5 text-[10px] text-muted-foreground">
+                <div className={cn("shrink-0 border-t border-border px-3 py-1.5 text-[10px] text-muted-foreground", !selectedShot && "max-lg:hidden")}>
                     {selectedShot && fullText && sourceHit < 0 ? "当前镜头的出处不在这一章，可切换章节查看" : sourceHit >= 0 ? "已高亮当前镜头的原文出处" : "点选左侧镜头，自动定位对应原文"}
                 </div>
             </section>

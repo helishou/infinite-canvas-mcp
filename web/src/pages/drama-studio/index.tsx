@@ -477,7 +477,7 @@ function stageFills(ep: StudioEpisode): number[] {
  *  scaleX 250ms 过渡；填充色随 error/review/done 切 err/warn/ok。 */
 function StagePips({ episode, size = "sm", tone }: { episode: StudioEpisode; size?: "sm" | "md"; tone: EpisodeTone }) {
     const fills = stageFills(episode);
-    const bar = size === "md" ? "h-[5px] w-[22px]" : "h-1 w-[14px]";
+    const bar = size === "md" ? "h-[5px] w-[22px] max-lg:w-3" : "h-1 w-[14px]";
     // 与列表行共用 episodeTone：失败集红条、完成集绿条，不再只认 ep.error 一个字段。
     const fillTone = tone === "failed" ? "bg-rose-500"
         : tone === "done" ? "bg-emerald-500"
@@ -662,6 +662,8 @@ function DramaStudioInner() {
 
     const { t } = useTranslation();
     const [controlsOpen, setControlsOpen] = useState(false);
+    // 窄屏选集只切换视图，详情仍挂载；不改路由、剧本草稿或浏览器返回栈。
+    const [episodeRailOpen, setEpisodeRailOpen] = useState(false);
     const [topTab, setTopTab] = useState<TopTab>("制作");
     const [assetsInitialSub, setAssetsInitialSub] = useState<"library" | "audit" | "versions" | undefined>(undefined);
     const [assetsInitialKind, setAssetsInitialKind] = useState<"角色" | "道具" | "场景" | undefined>(undefined);
@@ -1272,7 +1274,7 @@ function DramaStudioInner() {
             return no === noQuery || `第${no}集`.includes(q.replace(/\s+/g, "")) || ep.title.includes(q) || ep.synopsis.includes(q);
         });
     }, [episodes, filter, deferredSearch, awaitingMediaIds, failedEpisodeIds]);
-    // 影策 episode-rail.tsx:90 + drama.css:1247：卡片固定 60px + 行间 2px，虚拟化高度与布局一致。
+    // 固定行高 60px + 间距 2px。选集关闭时容器高度为 0，不实测隐藏的卡片以免污染列表偏移。
     const episodeVirtualizer = useVirtualizer({ count: visibleEpisodes.length, getScrollElement: () => episodeListRef.current, estimateSize: () => 62, overscan: 8 });
 
     // 影策 episode-rail 的状态分页：全部 / 待生成 / 待处理 / 制作中 / 已完成。
@@ -1347,10 +1349,10 @@ function DramaStudioInner() {
     }, [pipeline?.jobs]);
     // 影策 episode-rail.tsx:94：切换集时把当前集滚进可视范围，长列表不丢位置（仅列表模式）。
     useEffect(() => {
-        if (view !== "list") return;
+        if (view !== "list" || !episodeListRef.current?.clientHeight) return;
         const index = visibleEpisodes.findIndex((ep) => ep.id === current?.id);
         if (index >= 0) episodeVirtualizer.scrollToIndex(index, { align: "auto" });
-    }, [current?.id, view, visibleEpisodes, episodeVirtualizer]);
+    }, [current?.id, view, visibleEpisodes, episodeVirtualizer, episodeRailOpen]);
 
     // ── 顶部审阅/放行横幅（对齐影策 detail.tsx:374-409 / 679-729）──────────────
     // 判定收敛到纯函数 studio-review-banner.ts，只吃 status() 真实字段与每集派生状态。
@@ -1408,6 +1410,7 @@ function DramaStudioInner() {
     };
 
     const selectEpisode = (ep: StudioEpisode) => {
+        setEpisodeRailOpen(false);
         const next = new URLSearchParams(query);
         next.set("episodeId", ep.id);
         setQuery(next);
@@ -2623,7 +2626,7 @@ function DramaStudioInner() {
                     active && "outline-2 outline-offset-1 outline-foreground",
                 )}
             >
-                <span className="text-transparent transition-colors group-hover:text-current">{ep.no}</span>
+                <span className="text-transparent transition-colors group-hover:text-current max-lg:text-current">{ep.no}</span>
             </button>
         );
     };
@@ -2654,7 +2657,7 @@ function DramaStudioInner() {
                 type="button"
                 aria-current={current?.id === ep.id}
                 onClick={() => selectEpisode(ep)}
-                className="grid h-full w-full grid-cols-[30px_minmax(0,1fr)] items-center gap-2 pl-2 pr-2 text-left"
+                className="grid h-full w-full grid-cols-[30px_minmax(0,1fr)] items-center gap-2 pl-2 pr-2 text-left max-lg:w-[calc(100%-44px)]"
             >
                 {/* 影策 .drama-ep.is-error 用红底圆角集号方块；其余集保持纯序号文本。 */}
                 {tone === "failed" ? (
@@ -2667,7 +2670,7 @@ function DramaStudioInner() {
                     </span>
                 )}
                 <span className="flex min-w-0 flex-col">
-                    <span className="block truncate pr-6 text-[13px] font-medium" title={ep.title}>{ep.title}</span>
+                    <span className="block truncate lg:pr-6 text-[13px] font-medium" title={ep.title}>{ep.title}</span>
                     <span className="mt-0.5 flex min-w-0 items-center justify-between gap-2 text-[11px] text-muted-foreground">
                         {/* 影策 episode-rail：meta 行只有 episodeStatusText 一条，按 tone 着色。 */}
                         <span className={cn("min-w-0 truncate tabular-nums",
@@ -2685,7 +2688,7 @@ function DramaStudioInner() {
                     type="button"
                     aria-label={`第 ${ep.no} 集更多操作`}
                     onClick={(e) => e.stopPropagation()}
-                    className="absolute right-1.5 top-2 flex size-6 items-center justify-center rounded text-muted-foreground opacity-0 transition hover:bg-muted group-hover:opacity-100 focus:opacity-100 data-[state=open]:opacity-100"
+                    className="absolute right-1 top-1/2 flex size-10 -translate-y-1/2 items-center justify-center rounded text-muted-foreground transition hover:bg-muted lg:right-1.5 lg:top-2 lg:size-6 lg:translate-y-0 lg:opacity-0 lg:group-hover:opacity-100 lg:focus:opacity-100 lg:data-[state=open]:opacity-100"
                 >
                     <MoreHorizontal className="size-3.5" />
                 </button>
@@ -2787,7 +2790,7 @@ function DramaStudioInner() {
                                     type="button"
                                     aria-current={active ? "page" : undefined}
                                     title={tab}
-                                    onClick={() => { setTopTab(tab); setControlsOpen(false); }}
+                                    onClick={() => { setTopTab(tab); setControlsOpen(false); setEpisodeRailOpen(false); }}
                                     className={cn(
                                         "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs transition-colors md:h-9 md:px-2.5",
                                         active
@@ -2923,10 +2926,19 @@ function DramaStudioInner() {
             {/* 主体两栏 */}
             <div className="flex min-h-0 flex-1">
                 {/* 左栏：剧集列表。影策只有「制作」页带集列表侧栏；项目资产 / 待处理 / 设置是全宽页面。 */}
-                {topTab === "制作" ? <aside className="flex w-[292px] shrink-0 flex-col border-r border-border bg-card/40">
+                {topTab === "制作" ? <aside id="studio-episodes"
+                    onKeyDown={event => { if (event.key === "Escape" && event.currentTarget.contains(event.target as Node)) setEpisodeRailOpen(false); }}
+                    className={cn("flex w-full shrink-0 flex-col bg-card/40 lg:w-[292px] lg:border-r lg:border-border", !episodeRailOpen && "max-lg:hidden")}>
+                    <div className="flex shrink-0 items-center gap-3 border-b border-border px-3 py-1 lg:hidden">
+                        <button type="button" data-studio-close-episodes onClick={() => setEpisodeRailOpen(false)}
+                            className="flex h-10 shrink-0 items-center gap-1 text-sm font-medium text-primary">
+                            <ArrowLeft className="size-4" /> {t("studioLayout.backToEpisode")}
+                        </button>
+                        {current && <span className="truncate text-xs text-muted-foreground">第 {current.no} 集 · {current.title}</span>}
+                    </div>
                     {/* 影策 .drama-rail-head：padding 8 / gap 8；搜索框高 32，左缘与顶栏返回键同一竖线（8px）。 */}
-                    <div className="flex items-center gap-2 px-2 pt-2">
-                        <div className="flex h-8 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border bg-background px-2">
+                    <div className="flex shrink-0 items-center gap-2 px-2 pt-2 max-lg:[&>button]:size-10">
+                        <div className="flex h-10 min-w-0 flex-1 items-center gap-1.5 rounded-md border border-border bg-background pl-2 lg:h-8 lg:pr-2">
                             <Search className="size-3.5 shrink-0 text-muted-foreground" />
                             <input
                                 value={search}
@@ -2934,10 +2946,10 @@ function DramaStudioInner() {
                                 onKeyDown={(e) => { if (e.key === "Enter" && visibleEpisodes[0]) selectEpisode(visibleEpisodes[0]); }}
                                 placeholder="集号或标题"
                                 aria-label="搜索剧集"
-                                className="min-w-0 flex-1 bg-transparent text-xs outline-none placeholder:text-muted-foreground/70"
+                                className="min-w-0 flex-1 bg-transparent text-base outline-none lg:text-xs placeholder:text-muted-foreground/70"
                             />
                             {search ? (
-                                <button type="button" aria-label="清空搜索" onClick={() => setSearch("")} className="shrink-0 text-muted-foreground transition hover:text-foreground">
+                                <button type="button" aria-label="清空搜索" onClick={() => setSearch("")} className="grid shrink-0 place-items-center max-lg:size-9 text-muted-foreground transition hover:text-foreground">
                                     <X className="size-3.5" />
                                 </button>
                             ) : null}
@@ -2978,7 +2990,7 @@ function DramaStudioInner() {
                     </div>
 
                     {/* 影策 episode-rail 状态分页：全部 / 待处理 / 制作中 / 已完成，选中为深底胶囊。 */}
-                    <div className="thin-scrollbar flex shrink-0 items-center gap-1 overflow-x-auto px-2 pt-2" role="group" aria-label="分集状态分页" data-studio-status-tabs>
+                    <div className="thin-scrollbar flex shrink-0 items-center gap-1 px-2 py-1 max-lg:flex-wrap lg:overflow-x-auto lg:pb-0 lg:pt-2" role="group" aria-label="分集状态分页" data-studio-status-tabs>
                         {filters.map((f) => (
                             <button
                                 key={f.key}
@@ -2987,7 +2999,7 @@ function DramaStudioInner() {
                                 aria-pressed={filter === f.key}
                                 onClick={() => setFilter(f.key)}
                                 className={cn(
-                                    "h-[26px] shrink-0 rounded-full px-2 text-[11px] leading-none transition-colors",
+                                    "h-10 flex-auto rounded-full px-1 text-xs leading-none transition-colors lg:h-[26px] lg:flex-none lg:px-2 lg:text-[11px]",
                                     filter === f.key
                                         ? "bg-foreground/10 font-medium text-foreground ring-1 ring-foreground/15"
                                         : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
@@ -3012,9 +3024,9 @@ function DramaStudioInner() {
                         </div>
                     ) : null}
 
-                    <div ref={episodeListRef} className={cn("min-h-0 flex-1 overflow-y-auto p-2", view === "grid" && "grid grid-cols-10 content-start gap-1")} data-studio-status-grid={view === "grid" ? "grid" : "list"}>
+                    <div ref={episodeListRef} className={cn("min-h-0 flex-1 overflow-y-auto p-2", view === "grid" && "grid grid-cols-[repeat(auto-fill,minmax(40px,1fr))] content-start gap-1 lg:grid-cols-10")} data-studio-status-grid={view === "grid" ? "grid" : "list"}>
                         {loading ? (
-                            <div className={cn("flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground", view === "grid" && "col-span-10")}>
+                            <div className={cn("flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground", view === "grid" && "col-span-full")}>
                                 <LoaderCircle className="size-4 animate-spin" /> 加载剧集…
                             </div>
                         ) : null}
@@ -3026,7 +3038,6 @@ function DramaStudioInner() {
                                     <div
                                         key={visibleEpisodes[item.index].id}
                                         data-index={item.index}
-                                        ref={episodeVirtualizer.measureElement}
                                         className="absolute left-0 top-0 w-full pb-0.5"
                                         style={{ transform: `translateY(${item.start}px)` }}
                                     >
@@ -3036,7 +3047,7 @@ function DramaStudioInner() {
                             </div>
                         ) : null}
                         {!loading && visibleEpisodes.length === 0 ? (
-                            <div className={cn("py-10 text-center text-xs text-muted-foreground", view === "grid" && "col-span-10")}>
+                            <div className={cn("py-10 text-center text-xs text-muted-foreground", view === "grid" && "col-span-full")}>
                                 {dramaId ? "没有符合条件的分集" : "请先在剧目列表创建一个短剧"}
                             </div>
                         ) : null}
@@ -3044,11 +3055,11 @@ function DramaStudioInner() {
                             本地真实信号 planningState.planDone（fetchDramaPlanningState），
                             且必须等信号拉回（planningLoaded）才显示，默认未加载不误报。 */}
                         {planningLoaded && !planningState.planDone && dramaId ? (
-                            <div className={cn("py-3 pl-1 text-left text-[10px] text-muted-foreground/70", view === "grid" && "col-span-10")}>后续章节正在分集…</div>
+                            <div className={cn("py-3 pl-1 text-left text-[10px] text-muted-foreground/70", view === "grid" && "col-span-full")}>后续章节正在分集…</div>
                         ) : null}
                     </div>
 
-                    <div className="shrink-0 space-y-1.5 border-t border-border p-2">
+                    <div className="shrink-0 space-y-1.5 border-t border-border p-2 max-lg:[&>button]:h-10">
                         {studioInfo.excludedCount > 0 ? (
                             <button
                                 type="button"
@@ -3083,19 +3094,23 @@ function DramaStudioInner() {
                 </aside> : null}
 
                 {/* 右栏：详情 */}
-                <section className="flex min-w-0 flex-1 flex-col bg-background">
+                <section className={cn("flex min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
                     {/* 详情头：影策只在「制作」页显示集头 + 剧本/分镜/成片分页 */}
-                    {topTab === "制作" ? <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-2 border-b border-border px-5 py-2">
-                        {/* 左组（集号/标题/统计）：min-w-0 + flex-1，空间不够时自身换行，右组 shrink-0 永不被裁。 */}
-                        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-3 gap-y-2">
-                            <span className="shrink-0 text-xs text-muted-foreground">
+                    {topTab === "制作" ? <div data-studio-episode-header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-2 py-2 lg:gap-y-2 lg:px-5">
+                        <div className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:flex-wrap lg:gap-x-3 lg:gap-y-2">
+                            <button type="button" data-studio-open-episodes aria-controls="studio-episodes" aria-expanded={episodeRailOpen}
+                                onClick={() => { setEpisodeRailOpen(true); setControlsOpen(false); }}
+                                className="row-span-2 flex h-10 min-w-10 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium text-primary max-[375px]:px-1.5 lg:hidden">
+                                <List className="hidden size-4 min-[375px]:block" /> {t("studioLayout.episodes")}
+                            </button>
+                            <span className="col-start-2 row-start-1 shrink-0 text-xs text-muted-foreground max-[375px]:text-[11px]">
                                 {current ? `第 ${current.no} 集 · ${headStageLabel(current, { reviewing, rendering })}` : "未选择剧集"}
                             </span>
                             {/* 影策 detail.tsx:602-633 的 eyebrow（集号·阶段）与标题是两行；本地并排在同一行，
                                 用极细分隔线断开，避免「第1集·排队中 第1集·标题」读起来像连成一串。 */}
-                            {current ? <span aria-hidden className="h-3.5 w-px shrink-0 bg-border" /> : null}
+                            {current ? <span aria-hidden className="hidden h-3.5 w-px shrink-0 bg-border lg:block" /> : null}
                             {current && renaming ? (
-                                <span className="flex min-w-0 items-center gap-2">
+                                <span className="col-span-3 col-start-2 row-start-2 flex min-w-0 items-center gap-2">
                                     <input
                                         autoFocus
                                         aria-label="集标题"
@@ -3112,12 +3127,12 @@ function DramaStudioInner() {
                                                 e.currentTarget.blur();
                                             }
                                         }}
-                                        className="h-7 w-56 min-w-0 rounded-md border border-primary bg-background px-2 text-sm font-semibold outline-none"
+                                        className="h-10 w-56 min-w-0 rounded-md border border-primary bg-background px-2 text-base font-semibold outline-none lg:h-7 lg:text-sm"
                                     />
                                     <span className="shrink-0 text-[10px] text-muted-foreground">回车保存 · Esc 取消</span>
                                 </span>
                             ) : (
-                                <h2 className="min-w-0 max-w-[46ch] truncate text-sm font-semibold" title={current?.title || undefined}>{current?.title || "—"}</h2>
+                                <h2 className="col-start-2 row-start-2 min-w-0 max-w-[46ch] truncate text-sm font-semibold" title={current?.title || undefined}>{current?.title || "—"}</h2>
                             )}
                             {current && !renaming ? (
                                 <button
@@ -3125,23 +3140,23 @@ function DramaStudioInner() {
                                     aria-label="重命名本集"
                                     title="重命名本集"
                                     onClick={() => handleRenameEpisode(current)}
-                                    className="flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                    className="col-start-4 row-span-2 row-start-1 flex size-10 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-muted hover:text-foreground lg:size-6"
                                 >
                                     <Pencil className="size-3.5" />
                                 </button>
                             ) : null}
                             {/* 影策 detail.tsx:635-639：镜头数 + 时长（formatDuration）；场次/段数影策不显示，本地也不再堆。 */}
                             <span
-                                className="whitespace-nowrap text-[10px] text-muted-foreground/70"
+                                className="col-start-3 row-start-1 whitespace-nowrap text-right text-[11px] text-muted-foreground"
                                 title="镜头数与预计时长（来自真实制作稿）"
                             >
                                 {shots.length} 镜{headDurationSec > 0 ? ` · ${Math.floor(headDurationSec / 60)}分${String(Math.round(headDurationSec % 60)).padStart(2, "0")}秒` : ""}
                             </span>
-                            {current ? <span className="shrink-0"><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds)} /></span> : null}
+                            {current ? <span className={cn("col-start-3 row-start-2 shrink-0 justify-self-end", renaming && "max-lg:hidden")}><StagePips episode={current} size="md" tone={episodeTone(current, awaitingMediaIds, failedEpisodeIds)} /></span> : null}
                             {/* 本集失败横幅嵌进集标题行中间弹性空位：进度指示之后、右侧页签组之前，flex-1 min-w-0 basis-0 占左组剩余空间，
                                 错误文本 truncate（title 看全文），窄宽时先截断横幅，页签组（兄弟节点 shrink-0）不被挤出；剧本页已有 ScriptPanel 错误条故不重复。 */}
                             {currentFailure && detailTab !== "story" ? (
-                                <div className="flex min-w-0 flex-1 basis-0 items-center gap-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] text-rose-700 dark:border-rose-500/20 dark:bg-rose-500/10 dark:text-rose-300" data-studio-current-error data-studio-error-banner>
+                                <div className="col-span-full flex min-w-0 flex-1 basis-0 items-center gap-2 rounded-md max-xl:flex-wrap max-xl:basis-full border border-rose-200 bg-rose-50 px-2.5 py-1 text-[11px] text-rose-700 dark:border-rose-500/20 dark:bg-rose-500/10 dark:text-rose-300" data-studio-current-error data-studio-error-banner>
                                     <CircleAlert className="size-3.5 shrink-0" />
                                     <span className="shrink-0 font-medium">本集遇到问题</span>
                                     <span className="min-w-0 flex-1 truncate text-rose-500/80 dark:text-rose-300/70" title={currentFailure.error || undefined}>{currentFailure.error}</span>
@@ -3151,8 +3166,8 @@ function DramaStudioInner() {
                         </div>
                         {/* 右组：分页 + 「…」+ 主操作。shrink-0 保证按钮自身不被压缩；整组放不下时由外层
                             flex-wrap 换行，且组内也允许换行——任何宽度都不会把按钮推出可视区。 */}
-                        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-2">
-                            <div className="flex items-center rounded-md border border-border p-1" aria-label="制作工作台">
+                        <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:gap-2">
+                            <div className="flex items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:p-1" aria-label="制作工作台">
                                 {WORKSPACE_TABS.map((tab) => {
                                     /* 影策 .drama-tab：高 30 / 左右内边距 16 / 图标 14 + 8 间距，整枚按钮可点；
                                        本地原先只有 8px 内边距且无图标，热区比影策窄一截。 */
@@ -3162,9 +3177,10 @@ function DramaStudioInner() {
                                         key={tab.key}
                                         type="button"
                                         data-studio-workspace={tab.key}
+                                        aria-pressed={activeStudioTab === tab.key}
                                         onClick={() => openWorkspace(tab.key)}
                                         className={cn(
-                                            "inline-flex h-[30px] shrink-0 items-center gap-2 whitespace-nowrap rounded px-4 text-[11px] transition",
+                                            "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-md px-1 text-xs transition lg:h-[30px] lg:flex-none lg:gap-2 lg:px-4 lg:text-[11px]",
                                             activeStudioTab === tab.key ? "bg-accent font-medium text-accent-foreground" : "text-muted-foreground hover:text-foreground",
                                         )}
                                     >
@@ -3181,7 +3197,7 @@ function DramaStudioInner() {
                                     data-studio-detail-more=""
                                     aria-label="更多本集操作"
                                     title="更多本集操作：分镜改编 / 拆镜 / 导演讨论"
-                                    className="flex h-8 shrink-0 items-center justify-center rounded-md border border-border px-2 text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                    className="flex h-10 min-w-10 shrink-0 items-center justify-center rounded-md border border-border px-2 lg:h-8 lg:min-w-0 text-muted-foreground transition hover:bg-muted hover:text-foreground"
                                 >
                                     <MoreHorizontal className="size-3.5" />
                                 </button>
@@ -3189,9 +3205,9 @@ function DramaStudioInner() {
                             <button
                                 type="button"
                                 onClick={() => openInCanvas()}
-                                className="flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground"
+                                className="flex h-10 min-w-10 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-border px-2.5 lg:h-8 lg:min-w-0 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground"
                             >
-                                <ExternalLink className="size-3.5" /> 在画布中打开本集
+                                <ExternalLink className="size-3.5" /><span className="max-sm:sr-only">在画布中打开本集</span>
                             </button>
                         </div>
                     </div> : null}

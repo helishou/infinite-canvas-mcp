@@ -142,3 +142,123 @@ export async function checkLayout(page, theme) {
         if (phone) await use(back);
     }
 }
+
+// node tests/studio-refresh.mjs --episodes [--dark]; this uses Chromium mobile viewport + touch emulation.
+export async function checkEpisodes(page, theme) {
+    page.setDefaultTimeout(8_000);
+    const button = name => page.getByRole("button", { name, exact: true });
+    const source = page.locator("[data-studio-source-text]");
+    const script = page.locator("[data-studio-panel=script]");
+    const synopsis = page.locator("[data-studio-script-synopsis]");
+    const rail = page.locator("#studio-episodes");
+    const open = page.locator("[data-studio-open-episodes]");
+    const close = page.locator("[data-studio-close-episodes]");
+    const waitEpisode = async id => {
+        await page.waitForURL(url => url.searchParams.get("episodeId") === id);
+        await page.locator("[data-studio-episode-header]").getByText("第 " + (Number(id.slice(2)) + 1) + " 集 ·").waitFor();
+        await synopsis.waitFor();
+    };
+    for (const [width, height] of [[390, 844], [320, 568], [768, 1024], [1366, 768], [320, 503]]) {
+        const compact = width < 1024;
+        const label = theme + width + "x" + height;
+        const use = node => compact ? node.tap() : node.click();
+        await page.setViewportSize({ width, height });
+        const capture = async state => {
+            const issues = await page.evaluate(() => {
+                const problems = [];
+                for (const el of document.querySelectorAll("[data-drama-studio], [data-studio-episode-header], [data-studio-panel=script], [data-studio-script-synopsis], [data-studio-script-source], [data-studio-source-text], #studio-episodes, [data-studio-status-grid]")) {
+                    const box = el.getBoundingClientRect();
+                    if (!box.width) continue;
+                    if (box.left < -1 || box.right > innerWidth + 1 || el.scrollWidth > el.clientWidth + 1) problems.push(el.outerHTML.slice(0, 130));
+                }
+                if (innerWidth < 1024) {
+                    for (const el of document.querySelectorAll("[data-studio-episode-header] button, [data-studio-source-back], [data-studio-close-episodes], [data-studio-view], [data-studio-status-tab]")) {
+                        const { x, y, width, height } = el.getBoundingClientRect();
+                        if (!width) continue;
+                        if (height < 36 || width < 36 || !el.contains(document.elementFromPoint(x + width / 2, y + height / 2))) problems.push(el.outerHTML.slice(0, 130));
+                    }
+                }
+                return problems;
+            });
+            if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + label + "-" + state + ".png", animations: "disabled" });
+            assert.deepEqual(issues, [], label + " " + state);
+        };
+        await synopsis.waitFor();
+        if (!compact) await source.waitFor();
+        console.log(label, "script panel width", (await script.boundingBox()).width);
+        if (compact) assert.equal((await script.boundingBox()).width, width);
+        await capture("episode");
+        if (compact) {
+            assert.equal(await rail.isVisible(), false);
+            await use(open);
+            await use(close);
+            await synopsis.waitFor();
+            await use(open);
+        }
+        const search = page.getByLabel("搜索剧集");
+        const selected = rail.locator('[data-studio-episode-tone] button[aria-current="true"]');
+        await selected.waitFor();
+        const currentBox = await selected.boundingBox(), listBox = await rail.locator("[data-studio-status-grid]").boundingBox();
+        assert.ok(currentBox.y >= listBox.y && currentBox.y + currentBox.height <= listBox.y + listBox.height, label + " selected episode visible");
+        await capture("episodes");
+        await use(rail.locator('[data-studio-status-tab="已完成"]'));
+        await rail.getByText("没有符合条件的分集").waitFor();
+        await use(rail.locator('[data-studio-status-tab="全部"]'));
+        await search.fill("暮雪");
+        await rail.getByText("暮雪里的婚书", { exact: false }).last().waitFor();
+        await use(button("清空搜索"));
+        await use(button("切换矩阵视图"));
+        const second = rail.locator('[data-studio-status-cell-no="2"]');
+        await second.waitFor();
+        if (compact) assert.ok((await second.boundingBox()).width >= 40);
+        await capture("matrix");
+        await use(second);
+        await waitEpisode("ep1");
+        if (compact) await use(open);
+        await use(button("切换列表视图"));
+        await use(rail.locator("[data-studio-episode-tone] > button:first-child").first());
+        await waitEpisode("ep0");
+        if (compact) await use(page.locator("[data-studio-source-toggle]"));
+        await source.getByText("ep0 开头 1", { exact: false }).waitFor();
+        const selectChapter = n => compact
+            ? page.getByRole("combobox", { name: "原文章节" }).selectOption(String(n))
+            : use(page.locator("[data-studio-source-tabs] button").nth(n - 1));
+        await selectChapter(2);
+        await source.getByText("ep0 开头 2", { exact: false }).waitFor();
+        const box = await source.boundingBox();
+        assert.ok(box.height >= 150, label + " source " + JSON.stringify(box));
+        await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+        await page.mouse.wheel(0, 6000);
+        await page.waitForFunction(() => {
+            const el = document.querySelector("[data-studio-source-text]");
+            return el.scrollTop > 0 && el.scrollHeight - el.scrollTop <= el.clientHeight + 1;
+        });
+        console.log(label, "original text height", Math.round(box.height));
+        await capture("source-end");
+        if (compact) {
+            await use(open);
+            await use(close);
+            assert.ok(await source.evaluate(el => el.scrollTop > 0), "reading position after picker");
+        }
+        await selectChapter(1);
+        await source.getByText("ep0 开头 1", { exact: false }).waitFor();
+        assert.equal(await source.evaluate(el => el.scrollTop), 0);
+        await capture("source");
+        if (compact) await use(page.locator("[data-studio-source-back]"));
+        else await use(page.locator("[data-studio-source-toggle]"));
+        await synopsis.waitFor();
+        assert.equal(await source.isVisible(), false);
+        await use(page.locator("[data-studio-source-toggle]"));
+        await source.getByText("ep0 开头 1", { exact: false }).waitFor();
+        if (compact) await use(page.locator("[data-studio-source-back]"));
+        // Selecting an episode still pushes a URL entry. Local pickers must not consume browser back.
+        await page.keyboard.press("]");
+        await waitEpisode("ep1");
+        await page.goBack();
+        await waitEpisode("ep0");
+        await page.keyboard.press("]");
+        await waitEpisode("ep1");
+        await page.keyboard.press("[");
+        await waitEpisode("ep0");
+    }
+}

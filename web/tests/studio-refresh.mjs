@@ -10,7 +10,8 @@ const server = await createServer({
     server: { port: 0, host: "127.0.0.1", hmr: false },
     optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html"] },
 });
-const layout = process.argv.includes("--layout") && await import("./studio-layout.mjs");
+const checkEpisodes = process.argv.includes("--episodes");
+const layout = (checkEpisodes || process.argv.includes("--layout")) && await import("./studio-layout.mjs");
 const theme = process.argv.includes("--dark") ? "dark" : "light";
 const episodes = Array.from({ length: 24 }, (_, i) => ({
     id: "ep" + i, canvasId: "canvas" + i, episodeNumber: i + 1, title: layout ? layout.episodeTitle(i) : "Episode " + i, fullPlot: "A scene",
@@ -23,7 +24,7 @@ try {
     await server.listen();
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
-    const page = await browser.newPage({ viewport: { width: 2400, height: 960 }, hasTouch: !!layout });
+    const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
     if (!layout) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
@@ -38,6 +39,11 @@ try {
             folders: [{ id: "demo", name: layout ? layout.project : "Studio Demo", isDrama: true, createdAt: "2026-01-01" }],
             lease: { active: true, owned: true, expiresAt: Date.now() + 60_000 },
         };
+        const chapterId = /^\/drama\/episodes\/(ep\d+)\/chapters$/.exec(url.pathname)?.[1];
+        if (checkEpisodes && chapterId) json.chapters = [1, 2].map(chapterIndex => ({
+            chapterIndex, title: chapterIndex === 1 ? "深夜的院落" : "雪堂灯尽", id: chapterId + "-" + chapterIndex,
+            body: chapterId + " 开头 " + chapterIndex + "\n" + "夜色渐深，走廊的灯火被风吹灭。\n".repeat(80) + "末尾 " + chapterIndex,
+        }));
         if (layout && url.pathname.endsWith("/impact")) Object.assign(json, { episodes: 0, segments: 0, targets: [] });
         if (layout && url.pathname.endsWith("/production/versions")) json.versions = [2, 1].map(version => ({
             version, stage: "director", impact: { shots: ["S1"] }, createdAt: "2026-01-01",
@@ -67,11 +73,12 @@ try {
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0&theme=" + theme);
     await page.getByLabel("切换剧目").waitFor();
     const button = name => page.getByRole("button", { name, exact: true });
-    await page.getByText("项目资产", { exact: true }).first().press("Enter");
+    if (!checkEpisodes) await page.getByText("项目资产", { exact: true }).first().press("Enter");
     const cast = page.locator("[data-studio-cast]");
     if (layout) {
         try {
-            await layout.checkLayout(page, theme);
+            if (checkEpisodes) await layout.checkEpisodes(page, theme);
+            else await layout.checkLayout(page, theme);
         } catch (error) {
             if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/failed.png" });
             console.error(errors, (await page.locator("body").innerText()).slice(0, 650));

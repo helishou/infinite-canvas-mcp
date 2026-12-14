@@ -1252,6 +1252,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         },
     },
     studioLayout: {
+        episodes: "Episodes", backToEpisode: "Back to episode", backToScript: "Back to script",
         versionEpisode: "Choose an episode to compare", versionLeft: "First version", versionRight: "Second version",
         assetTools: "Assets",
         controls: "Tools", backToList: "Back to list", episode: "Choose an episode to review",
