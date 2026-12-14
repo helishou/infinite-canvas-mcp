@@ -1274,7 +1274,7 @@ test("confirmed scene deletion is 30-day restorable with its H3 node and exact s
     const current = f.episode.get("ep");
     await assert.rejects(async () => await f.episode.edit("ep", { operationId: "archive-missing-confirm", expectedRevision: current.revision, ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(beforeProject.revision), confirmed: false } as any] }), /confirmed|true/);
 
-    const removed = await f.episode.edit("ep", { operationId: "archive-morning", expectedRevision: current.revision, ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true }] as any });
+    const removed = await f.episode.edit("ep", { operationId: "archive-morning", expectedRevision: current.revision, ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' }] as any });
     assert.deepEqual((removed.draft.director!.source.shots as any[]).map(shot => shot.id), ["s2"]);
     assert.deepEqual((removed.draft.director!.source.segments as any[]).map(segment => segment.id), ["seg2"]);
     assert.deepEqual(removed.draft.clipGroups.map(group => group.id), ["seg2"]);
@@ -1298,7 +1298,7 @@ test("confirmed scene deletion is 30-day restorable with its H3 node and exact s
 
     const restoredCanvas = f.db.getCanvasProject(project.id)!;
     const archivedAgain = await f.episode.edit("ep", { operationId: "archive-morning-again", expectedRevision: restored.revision,
-        ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(restoredCanvas.revision), confirmed: true }] as any });
+        ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(restoredCanvas.revision), confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' }] as any });
     const expired = f.episode.listArchivedScenes("ep")[0];
     f.db.db.prepare("UPDATE production_scene_archives SET expires_at=? WHERE archive_id=?").run(new Date(Date.now() - 1000).toISOString(), expired.archiveId);
     assert.equal(f.episode.listArchivedScenes("ep").some(item => item.archiveId === expired.archiveId), false);
@@ -1361,7 +1361,7 @@ test("deleting a Clip removes its owned Shots as a unit but keeps the scene H3 n
     const morningNode = (beforeProject.nodes as any[]).find(node => node.metadata?.productionSceneId === "morning");
     const current = f.episode.get("ep");
     const result = await f.episode.edit("ep", { operationId: "delete-last-shot-by-clip", expectedRevision: current.revision,
-        ops: [{ type: "delete_director_clip", segmentId: "seg1", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true }] as any });
+        ops: [{ type: "delete_director_clip", segmentId: "seg1", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' }] as any });
     assert.deepEqual((result.draft.director!.source.shots as any[]).map(shot => shot.id), ["s2"]);
     assert.deepEqual(result.draft.clipGroups.map(group => group.id), ["seg2"]);
     const afterNode = (f.db.getCanvasProject(project.id)!.nodes as any[]).find(node => node.id === morningNode.id);
@@ -2491,7 +2491,7 @@ test("set_director_clip_prompt 用 shotId 解析所在 Clip：免读画布、免
     const shotId = String((d.source.segments as any[]).find(segment => segment.id === "seg1")!.shot_ids[0]);
     const after = await f.episode.edit("ep", { operationId: "shotid-prompt-batch", ops: [
         { type: "patch_director_source", entity: "shot", id: shotId, patch: { title: "雨夜官道" } },
-        { type: "set_director_clip_prompt", shotId, prompt: "新版正文：雨夜官道，马车侧翻。", confirmed: true },
+        { type: "set_director_clip_prompt", shotId, prompt: "新版正文：雨夜官道，马车侧翻。", confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' },
     ] });
     assert.equal(after.revision, prepared.revision + 1);
     assert.equal((after.draft.director!.source.shots as any[]).find(item => item.id === shotId)?.title, "雨夜官道");
@@ -2513,7 +2513,7 @@ test("set_director_clip_prompt 授权回写落状态表终态：ready + 画布�
     const shotId = String((d.source.segments as any[]).find(segment => segment.id === "seg1")!.shot_ids[0]);
     const hashAtWrite = f.episode.get("ep").draft.director!.sourceHash;
     const written = await f.episode.edit("ep", { operationId: "prompt-state-write", ops: [
-        { type: "set_director_clip_prompt", shotId, prompt: "授权回写正文：夜雨长街，灯笼高悬。", confirmed: true },
+        { type: "set_director_clip_prompt", shotId, prompt: "授权回写正文：夜雨长街，灯笼高悬。", confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' },
     ] });
     const row = f.db.db.prepare("SELECT prompt_status, prompt_error FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get("ep", "seg1") as { prompt_status: string; prompt_error: string | null } | undefined;
     assert.equal(row?.prompt_status, "ready", "授权回写的撰写终态必须落状态表；段卡不得在新鲜写入后继续误报过期");
@@ -2521,4 +2521,79 @@ test("set_director_clip_prompt 授权回写落状态表终态：ready + 画布�
     const clip = node.metadata.segments.find((item: any) => item.id === group.segmentId)!;
     assert.equal(clip.promptCustom, true, "显式授权的人工回写应带人工标记");
     assert.equal(clip.promptSourceHash, hashAtWrite, "画布段应记录写入时库内状态下的源稿哈希（提交收尾的规范化重算不在写入路径内）");
+});
+
+test('set_director_clip_prompt 直改熔断：正式 Clip 无放行被拒、显式放行标 direct_clip_edit', async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, 'episode', 'ep').project.id;
+    const d = director();
+    Object.values(d.shotInputs).forEach(input => { input.assetIds = []; input.keyframePolicy = 'none'; delete input.keyframeAssetId; });
+    d.sourceHash = directorHash(d.source);
+    d.artifacts = d.artifacts.map(artifact => ({ ...artifact, sourceHash: d.sourceHash, receipt: { ...artifact.receipt, sourceHash: d.sourceHash } }));
+    save(f.episode, 'ep', d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const prepared = await runner.prepareTargets('ep', f.episode.get('ep').revision, ['segment:seg1'], 'prepare-direct-guard');
+    const group = prepared.draft.clipGroups.find(item => item.id === 'seg1')!;
+    const shotId = String((d.source.segments as any[]).find(segment => segment.id === 'seg1')!.shot_ids[0]);
+    const nodeOf = () => (f.db.getCanvasProject(projectId)!.nodes as any[]).find(item => item.id === group.nodeId)!;
+    const clipOf = () => nodeOf().metadata.segments.find((item: any) => item.id === group.segmentId)!;
+    await f.episode.edit('ep', { operationId: 'seed-guard-prompt', ops: [
+        { type: 'set_director_clip_prompt', shotId, prompt: '直改熔断种子正文：夜雨长街。', confirmed: true, allowDirectClipEdit: true, reason: '测试种子写入需要显式直改放行' },
+    ] });
+    assert.equal(clipOf().prompt, '直改熔断种子正文：夜雨长街。');
+    // 无放行直改被拒（熔断），且回执零写入
+    const blocked: any = await Promise.resolve().then(() => f.episode.edit('ep', { operationId: 'guard-blocked', ops: [
+        { type: 'set_director_clip_prompt', shotId, replacements: [{ oldText: '种子', newText: '污染' }], confirmed: true },
+    ] })).catch((e: any) => e);
+    assert.equal(blocked.diagnostics?.[0]?.code, 'DIRECT_CLIP_EDIT_BLOCKED');
+    assert.equal(blocked.diagnostics?.[0]?.suggestedAction?.tool, 'production_patch_lines');
+    assert.equal(clipOf().prompt, '直改熔断种子正文：夜雨长街。', '熔断拒绝须零写入');
+    // 显式放行通过且回执标 source=direct_clip_edit
+    const allowed: any = await f.episode.edit('ep', { operationId: 'guard-allowed', ops: [
+        { type: 'set_director_clip_prompt', shotId, replacements: [{ oldText: '种子', newText: '放行' }], confirmed: true, allowDirectClipEdit: true, reason: '用户明确要求直改该段正文措辞' },
+    ] });
+    assert.equal(allowed.source, 'direct_clip_edit');
+    assert.equal(clipOf().prompt, '直改熔断放行正文：夜雨长街。');
+});
+
+test('set_director_clip_prompt replacements 原子补丁：唯一命中写入、0/多命中拒写、revision CAS', async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, 'episode', 'ep').project.id;
+    const d = director();
+    Object.values(d.shotInputs).forEach(input => { input.assetIds = []; input.keyframePolicy = 'none'; delete input.keyframeAssetId; });
+    d.sourceHash = directorHash(d.source);
+    d.artifacts = d.artifacts.map(artifact => ({ ...artifact, sourceHash: d.sourceHash, receipt: { ...artifact.receipt, sourceHash: d.sourceHash } }));
+    save(f.episode, 'ep', d);
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
+    const prepared = await runner.prepareTargets('ep', f.episode.get('ep').revision, ['segment:seg1'], 'prepare-replacements');
+    const group = prepared.draft.clipGroups.find(item => item.id === 'seg1')!;
+    const shotId = String((d.source.segments as any[]).find(segment => segment.id === 'seg1')!.shot_ids[0]);
+    const nodeOf = () => (f.db.getCanvasProject(projectId)!.nodes as any[]).find(item => item.id === group.nodeId)!;
+    const clipOf = () => nodeOf().metadata.segments.find((item: any) => item.id === group.segmentId)!;
+    // 先整段写入一段已知正文
+    await f.episode.edit('ep', { operationId: 'seed-prompt-repl2', ops: [
+        { type: 'set_director_clip_prompt', shotId, prompt: '雨夜长街灯笼高悬，雨夜长街行人稀少。', confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' },
+    ] });
+    const canvasRevision = Number(f.db.getCanvasProject(projectId)!.revision);
+    // 唯一命中：写入且只改该处
+    await f.episode.edit('ep', { operationId: 'patch-repl2-ok', ops: [
+        { type: 'set_director_clip_prompt', shotId, replacements: [{ oldText: '灯笼高悬', newText: '灯笼低垂' }], expectedRevision: canvasRevision, confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' },
+    ] });
+    assert.equal(clipOf().prompt, '雨夜长街灯笼低垂，雨夜长街行人稀少。');
+    assert.equal(clipOf().promptCustom, true);
+    // 0 命中拒写
+    const zeroError: any = await Promise.resolve().then(() => f.episode.edit('ep', { operationId: 'patch-repl2-zero', ops: [
+        { type: 'set_director_clip_prompt', shotId, replacements: [{ oldText: '不存在的文本', newText: 'x' }], confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' },
+    ] })).catch((e: any) => e);
+    assert.match(JSON.stringify(zeroError.diagnostics || zeroError.message || zeroError), /命中/);
+    // 多命中拒写
+    const multiError: any = await Promise.resolve().then(() => f.episode.edit('ep', { operationId: 'patch-repl2-multi', ops: [
+        { type: 'set_director_clip_prompt', shotId, replacements: [{ oldText: '雨夜长街', newText: 'x' }], confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' },
+    ] })).catch((e: any) => e);
+    assert.match(JSON.stringify(multiError.diagnostics || multiError.message || multiError), /命中/);
+    assert.equal(clipOf().prompt, '雨夜长街灯笼低垂，雨夜长街行人稀少。');
+    // revision CAS 冲突拒写
+    const staleError: any = await Promise.resolve().then(() => f.episode.edit('ep', { operationId: 'patch-repl2-stale', ops: [
+        { type: 'set_director_clip_prompt', shotId, replacements: [{ oldText: '灯笼低垂', newText: '灯笼高悬' }], expectedRevision: canvasRevision - 1, confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' },
+    ] })).catch((e: any) => e);
+    assert.match(JSON.stringify(staleError.diagnostics || staleError.code || staleError.message || staleError), /版本冲突|REVISION_CONFLICT/);
+    assert.equal(clipOf().prompt, '雨夜长街灯笼低垂，雨夜长街行人稀少。');
 });

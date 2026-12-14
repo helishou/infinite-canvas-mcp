@@ -4,6 +4,8 @@ import { productionEditSchema, productionOperationSchema, productionPreflightSch
 import { productionReadQuery, productionSourceSectionSchema, productionWriteReceipt } from "./production-read.js";
 import { productionOwnerPath } from "./production-owner.js";
 import { planStoryboardWriteOps } from "./chapter-storyboard.js";
+import { auditSegment, planLinePatches, selectSegments, extractClipDialogues, type LinePatchLineInput } from "./production-lines.js";
+import { productionNumbering } from "./production-numbering.js";
 import { createHash } from "node:crypto";
 export { productionOwnerPath } from "./production-owner.js";
 
@@ -94,6 +96,34 @@ function planStoryboardWrite(input: StoryboardWriteInput) {
     }
     return plan(clipSeconds, Boolean(input.clipIds));
 }
+const productionLinePatchLineSchema = z.object({
+    shotId: z.string().min(1),
+    kind: z.enum(["spoken", "os"]).describe("spoken=出声台词（dialogues）；os=内心独白/OS（utterances voiceover:true）"),
+    speakerName: z.string().trim().min(1).optional().describe("os 必填；须与该 shot 现有 dialogues 的 speaker 写法对齐（speakerSubjectId 对不上会被后端拒，只传 speakerName）"),
+    oldText: z.string().min(1).optional().describe("spoken 必填，须在该 shot dialogues 中唯一命中（0 命中 MISS、多命中 AMBIGUOUS 均拒写该条）"),
+    newText: z.string().min(1),
+    localStartFrame: z.number().int().nonnegative().optional().describe("os 必填，须满足 0<=start<end<=该 shot duration_frames"),
+    localEndFrame: z.number().int().positive().optional(),
+    alsoPatchFields: z.array(z.string().min(1)).optional().describe("spoken 同步替换的复述字段，默认含 sourceQuote/videoPrompt/action；替换后全字段旧词计数必须为 0 才继续"),
+}).strict().superRefine((value, ctx) => {
+    if (value.kind === "spoken" && !value.oldText) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["oldText"], message: "spoken 须传 oldText" });
+    if (value.kind === "os" && (value.localStartFrame === undefined || value.localEndFrame === undefined)) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ["localStartFrame"], message: "os 须传 localStartFrame/localEndFrame" });
+});
+const productionAuditLinesSchema = z.object({
+    ...owner,
+    clipNumbers: z.array(z.number().int().positive()).min(1).optional().describe("当前制作页 Clip 编号（1 基），与 segmentIds 二选一或并集；都空=全部段"),
+    segmentIds: z.array(z.string().min(1)).min(1).optional(),
+    oldText: z.string().min(1).optional().describe("可选：新旧关键句计数口径（旧词应为已归零、新词应在源稿与 Clip 全在）"),
+    newText: z.string().min(1).optional(),
+}).strict();
+const productionPatchLinesSchema = z.object({
+    ...owner,
+    operationId: z.string().min(1),
+    expectedRevision: z.number().int().nonnegative().describe("源稿基线 revision，不符标 REVISION_CONFLICT 拒写不覆盖"),
+    lines: z.array(productionLinePatchLineSchema).min(1).max(100),
+    dryRun: z.boolean().default(false).describe("true 只回逐段命中表（HIT/MISS/AMBIGUOUS、计数、revision）零写入"),
+    compileAndApply: z.boolean().default(false).describe("true 时写源稿后自动 production_compile→轮询 compilation.status→取 preparedId→production_apply_compilation，全部 ready 且源稿 revision 递增才标 applied"),
+}).strict();
 export const productionToolSchemas = {
     production_preflight: productionPreflightSchema.extend(owner).extend({ view: z.enum(["summary", "diagnostics", "targets"]).default("summary"), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional(), chunkBytes: z.number().int().positive().max(65536).optional() }).strict(),
     production_get: z.object({ ...owner, ...readSnapshot, view: z.enum(["summary", "numbering"]).default("summary"), pageSize: z.number().int().min(1).max(50).optional(), cursor: z.string().optional(),
@@ -118,6 +148,8 @@ export const productionToolSchemas = {
     production_preview_impact: identity.extend({ stage }),
     production_edit: edit,
     production_patch_shot_inputs: patchShotInputs,
+    production_audit_lines: productionAuditLinesSchema,
+    production_patch_lines: productionPatchLinesSchema,
     production_write_storyboard: storyboardWrite,
     production_publish: identity.extend({ ...write, stage }),
     production_restore: version.extend(write),
@@ -148,6 +180,8 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
     production_get_version_artifact: "按 targetId 分块读取历史正式编译提示词及引用绑定；Picture 编号对应该产物引用列表。Clip 应用时若画布参考顺序不同，Backend 按绑定身份同步重编号。使用 cursor 读完并核对 sha256。",
     production_preview_impact: "按 kind/id/stage 预览发布影响，不提交媒体。",
     production_edit: "以 operationId/expectedRevision 原子编辑 Subject Prompt Assembly v2 + continuity ledger v2 制作稿。expectedRevision 可省略（省略即不做基线比较，局部返修打包无需先读制作稿 revision）；它是基线游标，旧于当前 revision 时 patch 仍按事务顺序应用到 Backend 读取的最新稿；不同字段自动保留，同字段后提交的写入生效。revision 增长本身不要求重读全部分区。set_director_production 将 source 作为整体原子字段，只有基于当前稿重建的完整 source 才可用于替换，不能提交旧快照覆盖后来编辑。patch_director_source 的 patch 字段按 entity 校验，可读取 production_get_contract.patchFields 查看 allowlist；Shot 的 camera/performance 对象按嵌套字段合并，数组、null 和标量按提交值替换。写入的新模型指令文本会检查注册的 Shot/Segment/连续性内部 ID，命中时返回 INTERNAL_ID_IN_PROMPT 并拒绝本次编辑；对白和带引号的可见文字沿用编译校验的豁免规则。Shot、局部帧事件、Subject 图片绑定、关键帧、对白与 Clip 分区均写入唯一当前格式；Clip 音频引用使用 audio_bindings。replace_director_clip_storyboard 默认要求完整 segment/shots/shotInputs；只改当前 Clip 已有镜头的部分字段时传 patch: true，此时只需给出被改镜头（按 id 合并，未提及的镜头与输入沿用当前值），新增镜头用 edit_director_shot：传 shotId 表示插入到现有 Clip；省略 shotId 表示新建 Clip——单镜给 shot，整张镜表给 shots[]，段落时长按合计校验；传 anchorShotId 落在该 Shot 之后，省略则追加到末尾。segment.id 可省略并由 Backend 生成，执行模式继承锚点或末尾 Clip，segment.mode 可显式覆盖。若新 Clip 插入到多镜头 Clip 中间，Backend 会原子拆分原 Clip 并检查连续性、对白和 4–15 秒时长。要在一次编辑中新增镜头后再自定义多个 Clip 分组，可把 edit_director_shot 和 repartition_director_clips 按顺序放进同一 ops。repartition_director_clips 中仅当 shot_ids 完全相同时沿用 Clip ID；范围变化时 Backend 自动生成新 ID，无需调用方手工换号。人工 Prompt 仅在编译器 SourceMap 可唯一定位时用 reverse_sync_director_prompt 回写，否则保留画布文本并返回诊断。set_director_clip_prompt 可只传 shotId（服务端按当前分组解析所在 Clip 的节点与段），canvasRevision 可省略；改镜+改词一次 production_edit 打包完成。选择正式历史媒体时可传精确 generationLogId 或 canvas_task_status 返回的 taskId。删除类 op 的三条硬约束（后端会 400，调用方必须先满足）：delete_shot 不能删掉某条 Clip 的最后一个镜头，要整条删除用 delete_director_clip；delete_director_clip 的 expectedCanvasRevision 必须是提交前紧邻读取的画布版本，且一次 ops 只删一条（同一批删第二条会 CLIP_DELETE_CANVAS_STALE）；对已有场次调用 replace_director_scene_storyboard 时必须保留原 Clip ID 集合，要改分段先整条删除该场 Clip 再整场写，或用 repartition_director_clips。",
+    production_audit_lines: "只读台词对账：逐段比对源稿 shots（dialogues[].text 与 utterance_refs[voiceover 区分出声/OS]）与正式 Clip 语义正文中的 <d>[Chinese]…</d>（完整标签提取）。逐段回 consistent、新旧关键句（oldText/newText）在源稿与 Clip 的出现次数；不一致给出差句与定位（shotId/segmentId）。零写入，不改库。",
+    production_patch_lines: "源稿原子补丁：只改源稿台词真值，不直写正式 Clip。spoken 走 patch_director_source(dialogues+sourceQuote/videoPrompt/action 同句复述一并替换，替换后全字段旧词计数须为 0）；os 走 set_director_shot_utterances（voiceover:true，只传 speakerName，同 shot 已有出声行在同一 utterances 数组原样带回不覆盖）。dryRun 只回命中表零写入；MISS/多命中拒写该条；expectedRevision 不符标 REVISION_CONFLICT。compileAndApply 时自动编译并应用，任一层对账不一致不得标完成。",
     production_patch_shot_inputs: "镜头输入定点补丁：只改指定镜头的 shotInputs 字段（sceneAssetId、keyframePolicy、keyframeAssetId 等），不触碰 source、不触发 Clip 分镜校验、不重算 sourceHash。值为 null 删除该字段。用于场景重映射等只需调整输入、无需走 replace_director_clip_storyboard 全量校验的场景。底层是 production_edit 的 patch_shot_inputs 操作，可与其他 op 合并提交。",
     production_write_storyboard: "按场景一次性写入分镜（改编草案 beats 直接开写，不必手拼 ops）。入参 chapterId + scene{environmentId, sceneName?, sourceSceneId?, beats[]} + operationId/expectedRevision；beats 沿用改编草案字段：title/action/shotSize/camera/imagePrompt/videoPrompt/seconds/dialogue/speaker/sourceQuote/characterIds/propIds。内部复用制作台改编的同一套装箱与诊断（shotSize 定景别、单镜钳 15s、可拍性诊断），整场以 replace_director_scene_storyboard 一次原子替换，因此不会触发“不能单独删 Clip 最后一个镜头”。dryRun=true 只回 preview（镜头数、Clip 数、总秒、景别分布、诊断）不写库；真写返回写入回执。新增/重排后需要编译器跟进时，用 production_compile 按范围编译。",
     production_publish: "按 kind/id 发布指定制作阶段；保留 operationId、expectedRevision，返回短回执。",
@@ -185,6 +219,9 @@ export function productionToolRequest(name: ProductionToolName, raw: unknown) {
         case "production_get_version_artifact_index": return get(`${base}/versions/${input.version}${productionReadQuery({ ...input, view: "artifact_index" })}`);
         case "production_get_version_artifact": return get(`${base}/versions/${input.version}${productionReadQuery({ ...input, view: "artifacts", targetIds: [input.targetId] })}`);
         case "production_preview_impact": return get(`${base}/impact?stage=${input.stage}`);
+        case "production_audit_lines":
+        case "production_patch_lines":
+            throw new Error(`${name} 由 executeProductionTool 本地编排执行（读源稿+读画布→纯计划→写源稿/编译），不直连后端路由`);
         case "production_edit": return post(base + "/ops", input);
         case "production_patch_shot_inputs": {
             const { kind: _kind, id: _id, operationId, expectedRevision, patch } = input as { kind: string; id: string; operationId: string; expectedRevision?: number; patch: Record<string, Record<string, unknown>> };
@@ -310,7 +347,148 @@ function productionBatchSummary(value: unknown): unknown {
     };
 }
 
-export async function executeProductionTool(api: { get(path: string): Promise<unknown>; post(path: string, body: unknown): Promise<unknown> }, name: ProductionToolName, raw: unknown) {
+
+// ---- 台词单数据源治理：本地编排（读源稿+读画布 → 纯计划 → 写源稿/编译）----
+type LinesApi = { get(path: string): Promise<unknown>; post(path: string, body: unknown): Promise<unknown>; getCanvasProject?(projectId: string): Promise<Record<string, unknown>> };
+
+function linesBase(kind: string, id: string) { return productionOwnerPath({ kind: kind as "episode" | "canvas", id }); }
+
+async function readLinesSource(api: LinesApi, kind: string, id: string) {
+    const base = linesBase(kind, id);
+    const view: any = await api.get(base + productionReadQuery({ view: "source", snapshot: "draft", sourceSections: ["shots", "segments", "utterances"], pageSize: 50 }));
+    const sources = view?.sources || view?.production?.sources || {};
+    const single = view?.source;
+    const source = sources.shots || sources.segments ? { shots: sources.shots || [], segments: sources.segments || [], utterances: sources.utterances || [] }
+        : (view?.production?.draft?.director?.source || view?.production?.source || single || {});
+    return { source: source as Record<string, any>, revision: Number(view?.revision ?? view?.production?.revision ?? 0) };
+}
+
+function clipPromptOf(segment: Record<string, any>): string | undefined {
+    return typeof segment.prompt === "string" ? segment.prompt : undefined;
+}
+
+async function readLinesClips(api: LinesApi, kind: string, id: string, source: Record<string, any>, segmentIds: string[]) {
+    // 画布 projectId：kind=canvas 时 id 即画布项目 id；kind=episode 时 id 是 episode id，
+    // 需先由 production 摘要取 projectId（后端 production.episodeInfo.canvasId）。
+    let projectId = kind === "canvas" ? id : "";
+    if (!projectId) {
+        const summary: any = await api.get(linesBase(kind, id) + productionReadQuery({ view: "summary", snapshot: "draft" }));
+        projectId = String(summary?.projectId || summary?.production?.projectId || "");
+    }
+    const byTarget = new Map<string, { nodeId: string; prompt: string }>();
+    if (!projectId || !api.getCanvasProject) return { projectId, byTarget };
+    try {
+        const project: any = await api.getCanvasProject(projectId);
+        for (const node of (project.nodes || []) as any[]) {
+            for (const segment of (((node.metadata || {}).segments || []) as any[])) {
+                const targetId = String(segment.productionClipProjection?.targetId || "");
+                if (targetId && segmentIds.includes(targetId)) byTarget.set(targetId, { nodeId: String(node.id), prompt: clipPromptOf(segment) ?? "" });
+            }
+        }
+    } catch { /* 读不到画布时逐段标 clipUnavailable，不冒充一致 */ }
+    return { projectId, byTarget };
+}
+
+async function buildLinesAudit(api: LinesApi, input: { kind: string; id: string; clipNumbers?: number[]; segmentIds?: string[]; oldText?: string; newText?: string }) {
+    const { source, revision } = await readLinesSource(api, input.kind, input.id);
+    const selected = selectSegments(source, input);
+    const numbering = productionNumbering(source);
+    const clipNumberOf = new Map(numbering.clips.map((c: any) => [String(c.segmentId), c.clipNumber]));
+    const { byTarget, projectId } = await readLinesClips(api, input.kind, input.id, source, selected.map((s: any) => String(s.id)));
+    const segments = selected.map((segment: any) => {
+        const clip = byTarget.get(String(segment.id));
+        const audit = auditSegment({ segment, clipNumber: clipNumberOf.get(String(segment.id)) ?? null, source, clipPrompt: clip?.prompt, oldText: input.oldText, newText: input.newText });
+        return { ...audit, ...(clip ? { nodeId: clip.nodeId } : { clipUnavailable: true }) };
+    });
+    return { source, revision, projectId, segments, consistent: segments.length > 0 && segments.every((s: any) => s.consistent) };
+}
+
+async function compileAndApplyLines(api: LinesApi, kind: string, id: string, operationId: string, baseRevision: number, targetSegmentIds: string[]) {
+    const base = linesBase(kind, id);
+    const compileOp = `${operationId}:compile`;
+    await api.post(`${base}/compile`, { operationId: compileOp, expectedRevision: baseRevision, scope: { targetIds: targetSegmentIds, output: "selected" } });
+    // 轮询 compilation.status（嵌套 compilation.*），上限 60 次
+    let compilation: any;
+    for (let attempt = 0; attempt < 60; attempt++) {
+        const res: any = await api.get(`${base}/compilations/${encodeURIComponent(compileOp)}?view=status&offset=0&pageSize=1`);
+        compilation = res?.compilation || res;
+        const status = String(compilation?.status || "");
+        if (["succeeded", "blocked", "failed", "interrupted"].includes(status)) break;
+        await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+    const status = String(compilation?.status || "");
+    if (status !== "succeeded" || !compilation?.preparedId) {
+        throw Object.assign(new Error(`COMPILE_NOT_READY: compilation.status=${status || "unknown"}，preparedId=${compilation?.preparedId || "-"}`), { code: "COMPILE_NOT_READY", compilation: { status, preparedId: compilation?.preparedId || null } });
+    }
+    const applied: any = await api.post(`${base}/apply-compilation`, { preparedId: compilation.preparedId });
+    return { compilation, applied };
+}
+
+
+async function buildLinesAuditWithSource(source: Record<string, any>, api: LinesApi, input: { kind: string; id: string }, targetSegmentIds: string[], oldText?: string, newText?: string) {
+    const selected = selectSegments(source, { segmentIds: targetSegmentIds });
+    const numbering = productionNumbering(source);
+    const clipNumberOf = new Map(numbering.clips.map((c: any) => [String(c.segmentId), c.clipNumber]));
+    const { byTarget } = await readLinesClips(api, input.kind, input.id, source, selected.map((s: any) => String(s.id)));
+    return { segments: selected.map((segment: any) => { const clip = byTarget.get(String(segment.id)); return { ...auditSegment({ segment, clipNumber: clipNumberOf.get(String(segment.id)) ?? null, source, clipPrompt: clip?.prompt, oldText, newText }), ...(clip ? { nodeId: clip.nodeId } : { clipUnavailable: true }) }; }) };
+}
+
+export async function executeProductionTool(api: LinesApi, name: ProductionToolName, raw: unknown) {
+    if (name === "production_audit_lines") {
+        const input = productionToolSchemas.production_audit_lines.parse(raw);
+        const audit = await buildLinesAudit(api, input);
+        return { ok: true, tool: name, readOnly: true, kind: input.kind, id: input.id, revision: audit.revision, projectId: audit.projectId || undefined, consistent: audit.consistent, segments: audit.segments };
+    }
+    if (name === "production_patch_lines") {
+        const input = productionToolSchemas.production_patch_lines.parse(raw);
+        const { source, revision } = await readLinesSource(api, input.kind, input.id);
+        if (input.expectedRevision !== revision) {
+            return { ok: true, tool: name, dryRun: input.dryRun, applied: false, status: "REVISION_CONFLICT", expectedRevision: input.expectedRevision, actualRevision: revision, revisionBefore: revision, lines: (input.lines as LinePatchLineInput[]).map((line, index) => ({ index, shotId: line.shotId, kind: line.kind, hit: "MISS", status: "rejected", reason: "REVISION_CONFLICT" })) };
+        }
+        const planned = planLinePatches(source, input.lines as LinePatchLineInput[]);
+        const hitTable = planned.map((row) => ({ index: row.index, shotId: row.shotId, kind: row.kind, hit: row.hit, status: row.status, reason: row.reason, fieldCounts: row.fieldCounts, revision }));
+        if (input.dryRun) {
+            return { ok: true, tool: name, dryRun: true, applied: false, revisionBefore: revision, revision, lines: hitTable };
+        }
+        const ops: Array<Record<string, unknown>> = [];
+        for (const row of planned) {
+            if (row.status !== "planned") continue;
+            if (row.kind === "spoken" && row.sourcePatch) ops.push({ type: "patch_director_source", entity: "shot", id: row.shotId, patch: row.sourcePatch });
+            else if (row.kind === "os" && row.utterances) ops.push({ type: "set_director_shot_utterances", shotId: row.shotId, utterances: row.utterances });
+        }
+        if (!ops.length) {
+            return { ok: true, tool: name, dryRun: false, applied: false, status: "rejected", revisionBefore: revision, revision, lines: hitTable };
+        }
+        const editResult: any = await api.post(`${linesBase(input.kind, input.id)}/ops`, { operationId: input.operationId, expectedRevision: input.expectedRevision, ops });
+        const revisionAfter = Number(editResult?.production?.revision ?? editResult?.revision ?? revision);
+        const receipt = productionWriteReceipt(editResult, { tool: name, input: raw as Record<string, any> });
+        // 双层对账：源稿层（新旧计数）必查；compileAndApply 时再查 Clip <d> 层
+        const afterSource = (await readLinesSource(api, input.kind, input.id)).source;
+        const targetSegmentIds = [...new Set((input.lines as LinePatchLineInput[]).flatMap((line) => (afterSource.segments || []).filter((s: any) => (s.shot_ids || []).map(String).includes(line.shotId)).map((s: any) => String(s.id))))];
+        const firstOld = (input.lines as LinePatchLineInput[]).find((l) => l.oldText)?.oldText;
+        const firstNew = (input.lines as LinePatchLineInput[]).find((l) => l.newText)?.newText;
+        let clipAudit: Awaited<ReturnType<typeof buildLinesAudit>> | undefined;
+        let compileReceipt: unknown;
+        if (input.compileAndApply) {
+            compileReceipt = await compileAndApplyLines(api, input.kind, input.id, input.operationId, revisionAfter, targetSegmentIds);
+            clipAudit = await buildLinesAudit(api, { kind: input.kind, id: input.id, segmentIds: targetSegmentIds, oldText: firstOld, newText: firstNew });
+        }
+        const sourceAudit = await buildLinesAuditWithSource(afterSource, api, input, targetSegmentIds, firstOld, firstNew).catch(() => undefined);
+        const sourceLayerOk = (sourceAudit?.segments || []).every((s: any) => (s.counts?.oldText ?? 0) === 0);
+        const clipLayerOk = !input.compileAndApply || Boolean(clipAudit?.consistent);
+        const revisionOk = !input.compileAndApply || revisionAfter > revision;
+        const applied = sourceLayerOk && clipLayerOk && revisionOk && planned.every((r) => r.status !== "rejected");
+        return {
+            ok: true, tool: name, dryRun: false, applied, status: applied ? "applied" : "mismatch",
+            operationId: input.operationId, revisionBefore: revision, revision: revisionAfter, revisionAfter,
+            ...(receipt && typeof receipt === "object" ? { editReceipt: receipt } : {}),
+            ...(compileReceipt ? { compile: compileReceipt } : {}),
+            lines: hitTable,
+            sourceReconciliation: sourceAudit ? { segments: sourceAudit.segments.map((s: any) => ({ segmentId: s.segmentId, clipNumber: s.clipNumber, counts: s.counts, missingInClip: s.missingInClip })) } : undefined,
+            clipReconciliation: clipAudit ? { consistent: clipAudit.consistent, segments: clipAudit.segments.map((s: any) => ({ segmentId: s.segmentId, clipNumber: s.clipNumber, consistent: s.consistent, counts: s.counts, missingInClip: s.missingInClip, extraInClip: s.extraInClip })) } : undefined,
+            sourceLayerOk, clipLayerOk, revisionOk,
+        };
+    }
     // 写镜在本地完成「读现有 Clip → 定分段 → 组 ops」后再提交；其余工具原样透传。
     let preparedInput: unknown = raw;
     // 写镜的 dryRun 只做本地预演：与真写共用同一份 ops/preview，区别只在是否 POST。

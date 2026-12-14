@@ -232,3 +232,52 @@ test("日志派生失败与真作业失败分开计数：5 条预设下线日志
     assert.equal(jobGroup.items.length, 1);
     assert.doesNotMatch(jobGroup.title, /历史生成日志/);
 });
+
+test("孤儿 episode_error 日志：第4集5条历史预设下线日志在提供 active 引用时被过滤，不进待处理", () => {
+    // 复刻真实字段：canvas-video、无 segment_id、nodeId 为历史视频节点且不在 active nodes、带 activeRefMap。
+    const presetLogs: InboxLog[] = [
+        "76fdd1e5-9618-4bda-a975-86a5e6a668f2", "c2f61898-d3f6-4e01-a2f0-1c82483ef1f1",
+        "9d526bd8-5afd-44e5-ab8d-a6c7718fd7a8", "73aaa7a3-a1cf-4a6e-ac78-f513572a34a6", "3e0bf34b-73c4-4008-9c47-89a8145bb766",
+    ].map((id, i) => log({
+        id, platform: "canvas-video", nodeId: `video-ep4clip${[11, 9, 8, 7, 5][i]}-fix-20261212-v1`, segmentId: "",
+        error: "本地 ComfyUI 预设执行已下线：请改用执行引擎提供的模型", finishedAt: `2026-12-12T02:2${i}:00Z`,
+    }));
+    const active: InboxActiveRefMap = new Map([
+        ["ep1", { nodes: new Set(["production-entity-NEW"]), segments: new Set(["clip-1"]) }],
+    ]);
+    const items = deriveInboxFailureItems([episode({ no: 4 })], presetLogs, active);
+    assert.equal(items.length, 0, "5 条孤儿历史日志全过滤，且不留兜底卡");
+});
+
+test("episode_error 日志派生项：nodeId 在 active 内仍保留；无 activeRefMap 时仍保留；两者皆空时被过滤", () => {
+    const active: InboxActiveRefMap = new Map([
+        ["ep1", { nodes: new Set(["video-current"]), segments: new Set(["clip-1"]) }],
+    ]);
+    const inChain = deriveInboxFailureItems([episode({ no: 4 })], [
+        log({ id: "cur", platform: "canvas-video", nodeId: "video-current", segmentId: "", error: "执行引擎失败", finishedAt: "2026-12-12T03:00:00Z" }),
+    ], active);
+    assert.equal(inChain.length, 1);
+    assert.equal(inChain[0].kind, "episode_error");
+    assert.equal(inChain[0].logOnly, true);
+    // 无 activeRefMap（未加载不误杀）：同结构孤儿日志仍保留
+    const noActive = deriveInboxFailureItems([episode({ no: 4 })], [
+        log({ id: "orphan", platform: "canvas-video", nodeId: "video-old", segmentId: "", error: "本地 ComfyUI 预设执行已下线：请改用执行引擎提供的模型", finishedAt: "2026-12-12T03:00:00Z" }),
+    ]);
+    assert.equal(noActive.length, 1);
+    // nodeId 与 segmentId 皆空 + 提供了 active 引用：孤儿，过滤
+    const bothEmpty = deriveInboxFailureItems([episode({ no: 4 })], [
+        log({ id: "empty", platform: "workflow", nodeId: "", segmentId: "", error: "失败", finishedAt: "2026-12-12T03:00:00Z" }),
+    ], active);
+    assert.equal(bothEmpty.length, 0);
+});
+
+test("真作业失败兜底卡不被新过滤误伤：无逐目标日志时 episode_error 兜底仍显示", () => {
+    const active: InboxActiveRefMap = new Map([
+        ["ep1", { nodes: new Set(["video-current"]), segments: new Set(["clip-1"]) }],
+    ]);
+    const items = deriveInboxFailureItems([episode({ error: "改编拆镜失败" })], [], active);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].kind, "episode_error");
+    assert.equal(items[0].id, "episode:ep1");
+    assert.ok(!items[0].logOnly, "兜底卡是真作业失败口径，不标 logOnly");
+});

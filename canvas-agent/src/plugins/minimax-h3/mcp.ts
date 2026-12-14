@@ -317,6 +317,37 @@ const TOOLS: PluginMcpToolWire[] = [
         inputJsonSchema: { type: "object", properties: { taskId: { type: "string", description: "画布任务 id" } }, required: ["taskId"] },
     },
     {
+        id: "h3_status",
+        version: "1.0.0",
+        annotations: { readOnlyHint: true },
+        name: "H3 统一状态",
+        description: "轻量状态查询：一次返回 Backend(ok/protocolVersion/pid/url)、engine/ComfyUI 连接、任务队列(running/queued 计数与摘要)与当前运行任务。传 projectId+segmentId 时按 Clip 发现子任务与父任务；传 taskId 时查该任务并补父任务。任一子项不可用返回 errors.<项>.code=SERVICE_UNAVAILABLE（带 status/kind），不返回空数据冒充就绪。",
+        inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string", description: "与 projectId 一起按 Clip 发现任务链" }, taskId: { type: "string", description: "直查任务（与 segmentId 路径二选一）" } }, additionalProperties: false },
+    },
+    {
+        id: "h3_patch_clip_text",
+        version: "1.0.0",
+        name: "H3 原子补丁改写文本",
+        description: "对单个 Clip 的标量文本字段做精确原子替换：replacements 每项 oldText/newText，要求 oldText 在当前字段中唯一命中（0 命中/多命中整批拒写，code=EDIT_TARGET_MISMATCH）。expectedRevision 可选，传入时与当前画布 revision 不一致拒写（REVISION_CONFLICT）；写入用段字段 CAS + operationId 冻结回执，提交后回读校验。直改熔断：正式制作 Clip（productionClipProjection 命中）默认拒绝，须显式 allowDirectClipEdit:true + reason（>=8 字）才放行，放行回执标 source=direct_clip_edit；草稿 Clip 不受影响。拒绝时 code=DIRECT_CLIP_EDIT_BLOCKED 且 suggestedAction 指向 production_patch_lines。保留旧整段写入签名不变。",
+        inputJsonSchema: { type: "object", properties: {
+            projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 },
+            field: { type: "string", enum: ["prompt", "openingState", "endingState", "continuityIn", "continuityOut", "summary", "soundscape", "music"], default: "prompt" },
+            replacements: { type: "array", minItems: 1, maxItems: 100, items: { type: "object", properties: { oldText: { type: "string", minLength: 1 }, newText: { type: "string" } }, required: ["oldText", "newText"], additionalProperties: false } },
+            expectedRevision: { type: "integer", minimum: 0, description: "可选画布 revision 基线；不符拒写" },
+            allowDirectClipEdit: { type: "boolean", description: "正式制作 Clip（productionClipProjection.targetId 命中）直改熔断：默认拒绝（code=DIRECT_CLIP_EDIT_BLOCKED）；显式 true + reason 才放行。草稿 Clip 不受影响" },
+            reason: { type: "string", minLength: 8, description: "直改正式 Clip 的理由（>=8 字），与 allowDirectClipEdit 一起传" },
+            operationId: { type: "string", description: "可选稳定幂等键；省略由服务端生成，响应未知时用原 ID 恢复回执" },
+        }, required: ["projectId", "segmentId", "replacements"], additionalProperties: false },
+    },
+    {
+        id: "h3_cancel_clip_task",
+        version: "1.0.0",
+        name: "H3 按 Clip 取消任务",
+        description: "按 Clip 发现并取消其当前任务：先由段上 runtimeTaskId/parentTaskId 发现子任务与父任务，scope=child（默认）取消子任务、scope=parent 取消父任务（canonical 取消入口 h3_cancel_task/canvas_task_cancel 仍保留）。返回结构化回执（task/parentTask/taskId/parentTaskId/status）；无可取消任务时返回 TASK_NOT_FOUND 并带 expected/actual。先用 h3_get_clip 或 h3_status 确认状态。",
+        inputJsonSchema: { type: "object", properties: { projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 }, scope: { type: "string", enum: ["child", "parent"], default: "child" }, taskId: { type: "string", description: "显式指定要取消的任务（覆盖发现结果）" } }, required: ["projectId", "segmentId"], additionalProperties: false },
+        annotations: { destructiveHint: true },
+    },
+    {
         id: "h3_move_clip",
         version: "1.0.0",
         name: "H3 移动片段",
@@ -644,16 +675,73 @@ function issueCountsOf(issues: unknown[]) {
     return issues.reduce<Record<string, number>>((counts, issue) => { const severity = String(recordOf(issue).severity || "unknown"); counts[severity] = (counts[severity] || 0) + 1; return counts; }, {});
 }
 
+/**
+ * 统一任务摘要（含阶段/最后活动时间）：h3_get_task、h3_get_clip 顶层 task、h3_status 与
+ * h3_cancel_clip_task 都用它，保证同一任务在各入口字段形状一致。stage 取任务自身字段
+ * （params.stage / result.stage 等），取不到时按 status 派生，不伪造进度。
+ */
+/**
+ * 按 Clip 发现当前任务链：子任务取段上 runtimeTaskId，父任务取 parentTaskId（或子任务的
+ * parentTaskId）。任务查询失败时只回段上已有身份 + 结构化错误码，不伪造任务数据。
+ * 返回 { task: 子任务摘要|null, parentTask: 父任务摘要|null, children: [子任务摘要], error? }。
+ */
+async function discoverClipTasks(context: PluginMcpContext, segment: H3Segment) {
+    const childTaskId = String(segment.runtimeTaskId || "");
+    const parentTaskId = String(segment.parentTaskId || "");
+    let task: ReturnType<typeof summarizeRuntimeTask> | undefined;
+    let parentTask: ReturnType<typeof summarizeRuntimeTask> | undefined;
+    let error: Record<string, unknown> | undefined;
+    const load = async (taskId: string) => {
+        try {
+            const loaded = await context.backend.getTask(taskId);
+            return loaded.task;
+        } catch (cause) {
+            error = unavailableError(cause, taskId);
+            return undefined;
+        }
+    };
+    if (childTaskId) task = await load(childTaskId).then(value => value ? summarizeRuntimeTask(value) : undefined);
+    const resolvedParentId = parentTaskId || String(task?.parentTaskId || "");
+    if (resolvedParentId && resolvedParentId !== childTaskId) parentTask = await load(resolvedParentId).then(value => value ? summarizeRuntimeTask(value) : undefined);
+    // 段上只有父任务（整批运行中本段尚未起子任务）时，父任务本身就是当前任务。
+    if (!task && parentTask) task = parentTask;
+    return {
+        ...(task ? { task } : {}),
+        ...(parentTask ? { parentTask } : {}),
+        ...(task ? { children: [task] } : {}),
+        ...(error ? { error } : {}),
+    };
+}
+
+/** 统一不可用错误：Backend 503/网络/超时 → SERVICE_UNAVAILABLE（带 status/kind 原样信息）。 */
+function unavailableError(cause: unknown, taskId?: string): Record<string, unknown> {
+    const source = cause && typeof cause === "object" ? cause as Record<string, unknown> : {};
+    const status = typeof source.status === "number" ? source.status : undefined;
+    const kind = typeof source.kind === "string" ? source.kind : undefined;
+    return {
+        code: "SERVICE_UNAVAILABLE",
+        message: cause instanceof Error ? cause.message : String(cause || "Backend 不可用"),
+        ...(status !== undefined ? { status } : {}),
+        ...(kind ? { kind } : {}),
+        ...(taskId ? { taskId } : {}),
+    };
+}
+
 function summarizeRuntimeTask(task: import("../../runtime/types.js").RuntimeTask) {
+    const params = recordOf(task.params), result = recordOf(task.result);
+    const stage = String((task as unknown as Record<string, unknown>).stage || params.stage || result.stage || task.status || "");
+    const lastActivityAt = task.updatedAt || String(params.lastActivityAt || "");
     return {
         id: task.id,
         kind: task.kind,
         status: task.status,
         progress: task.progress,
+        stage: stage || undefined,
+        lastActivityAt: lastActivityAt || undefined,
         projectId: task.projectId,
         nodeId: task.nodeId,
         segmentId: task.segmentId,
-        parentTaskId: task.parentTaskId,
+        parentTaskId: task.parentTaskId || (typeof params.parentTaskId === "string" ? params.parentTaskId : undefined),
         executor: task.executor,
         model: task.model,
         outputs: task.outputs,
@@ -1378,6 +1466,12 @@ export const pluginMcp: PluginMcpModule = {
                     const bindings = resolveCharacterGroupBindings(referenceBindingsOf(segment).bindings, segment);
                     const runtime = runtimeValuesOf(segment);
                     const groups = recordOf(segment.h3CharacterGroups);
+                    // 顶层统一状态：revision/status/resultStorageKey/runtimeTaskId 固定在顶层（旧字段不删），
+                    // 并按段上 runtimeTaskId/parentTaskId 发现当前任务链（子任务+父任务+进度+最后活动）。
+                    const discovered = await discoverClipTasks(context, segment).catch(() => ({} as Awaited<ReturnType<typeof discoverClipTasks>>));
+                    const currentTask = recordOf(discovered.task);
+                    const runtimeTaskId = String(segment.runtimeTaskId || currentTask.id || "");
+                    const resultStorageKey = String(segment.resultStorageKey || "");
                     return {
                         ok: true,
                         ...(unchanged ? { unchanged: true } : {}),
@@ -1385,6 +1479,10 @@ export const pluginMcp: PluginMcpModule = {
                         nodeId,
                         segmentId,
                         revision,
+                        status: String(segment.status || "idle"),
+                        resultStorageKey: resultStorageKey || undefined,
+                        runtimeTaskId: runtimeTaskId || undefined,
+                        ...(Object.keys(discovered).length ? { task: discovered.task, parentTask: discovered.parentTask, children: discovered.children, taskError: discovered.error } : {}),
                         segment: {
                             id: String(segment.id || ""), sourceShotId: String(segment.sourceShotId || ""), title: String(segment.title || ""), duration: segment.duration, taskMode: String(segment.taskMode || ""),
                             status: String(segment.status || "idle"),
@@ -1529,6 +1627,177 @@ export const pluginMcp: PluginMcpModule = {
             h3_reclaim_task: async (input) => {
                 const taskId = String(input.taskId || "");
                 return summarizeRuntimeTask(await context.backend.reclaimTask(taskId));
+            },
+            h3_status: async (input) => {
+                // 轻量统一状态：一次返回 backend、engine/ComfyUI、队列与当前运行任务。
+                // 任一子项不可用都记结构化错误码（SERVICE_UNAVAILABLE + status/kind），不返回空数据冒充就绪。
+                const errors: Record<string, unknown> = {};
+                const note = (key: string, cause: unknown) => { errors[key] = unavailableError(cause); };
+                let backend: Record<string, unknown> | undefined;
+                const healthApi = context.backend as unknown as { health?: () => Promise<Record<string, unknown>> };
+                if (typeof healthApi.health === "function") {
+                    try { backend = await healthApi.health(); }
+                    catch (cause) { note("backend", cause); }
+                } else if (context.comfyUi?.status) {
+                    // 无 health 直通口时以 ComfyUI 状态口探活 backend 可达性（同一 Backend HTTP）。
+                    try { await context.comfyUi.status(); }
+                    catch (cause) { note("backend", cause); }
+                }
+                let comfy: Record<string, unknown> | undefined;
+                try { comfy = context.comfyUi?.status ? await context.comfyUi.status() : undefined; }
+                catch (cause) { note("comfyui", cause); }
+                let queue: Record<string, unknown> | undefined;
+                const listApi = context.backend as unknown as { listTasks?: (options?: Record<string, unknown>) => Promise<unknown[]> };
+                if (typeof listApi.listTasks === "function") {
+                    try {
+                        const running = await listApi.listTasks({ status: "running", limit: 20 });
+                        const queued = await listApi.listTasks({ status: "queued", limit: 50 });
+                        const summarizeQueue = (rows: unknown[]) => (Array.isArray(rows) ? rows : []).map(row => summarizeRuntimeTask(row as import("../../runtime/types.js").RuntimeTask));
+                        const runningTasks = summarizeQueue(running as unknown[]);
+                        const queuedTasks = summarizeQueue(queued as unknown[]);
+                        queue = { runningCount: runningTasks.length, queuedCount: queuedTasks.length, runningTasks, queuedTasks };
+                    } catch (cause) { note("queue", cause); }
+                }
+                const clipTask: Record<string, unknown> = {};
+                if (input.projectId && input.segmentId) {
+                    try {
+                        const { segment } = await readH3Clip(context, { ...input, segmentId: String(input.segmentId) }, undefined, false);
+                        Object.assign(clipTask, await discoverClipTasks(context, segment));
+                    } catch (cause) { note("clipTask", cause); }
+                } else if (input.taskId) {
+                    try {
+                        const { task } = await context.backend.getTask(String(input.taskId));
+                        clipTask.task = summarizeRuntimeTask(task);
+                        if (task.parentTaskId) {
+                            try { clipTask.parentTask = summarizeRuntimeTask((await context.backend.getTask(task.parentTaskId)).task); }
+                            catch { /* 父任务不可读不影响子任务回执 */ }
+                        }
+                        clipTask.children = [clipTask.task];
+                    } catch (cause) { note("task", cause); }
+                }
+                const ready = !("backend" in errors) && Boolean(backend?.ok !== false);
+                return {
+                    ok: true,
+                    ready,
+                    backend: backend ? { ok: Boolean(backend.ok), protocolVersion: backend.protocolVersion, node: backend.node, pid: backend.pid, url: (context.backend as { backendUrl?: string }).backendUrl } : { url: (context.backend as { backendUrl?: string }).backendUrl },
+                    engine: comfy ? { connected: Boolean((comfy as Record<string, unknown>).connected), url: String((comfy as Record<string, unknown>).url || ""), engine: (comfy as Record<string, unknown>).engine ?? null } : undefined,
+                    comfyui: comfy,
+                    queue,
+                    currentTask: clipTask.task,
+                    parentTask: clipTask.parentTask,
+                    children: clipTask.children,
+                    ...(Object.keys(clipTask).length && !("task" in clipTask) ? { clipTask } : {}),
+                    ...(Object.keys(errors).length ? { errors } : {}),
+                };
+            },
+            h3_patch_clip_text: async (input, _context, request) => {
+                const projectId = String(input.projectId || "");
+                const segmentId = String(input.segmentId || "");
+                const field = String(input.field || "prompt");
+                if (!segmentId) throw Object.assign(new Error("segmentId 必填"), { code: "INVALID_INPUT" });
+                if (!["prompt", "openingState", "endingState", "continuityIn", "continuityOut", "summary", "soundscape", "music"].includes(field)) throw Object.assign(new Error(`field 只支持标量文本字段，当前:${field}`), { code: "INVALID_INPUT" });
+                const replacements = Array.isArray(input.replacements) ? input.replacements : [];
+                if (!replacements.length) throw Object.assign(new Error("replacements 必须为非空数组"), { code: "INVALID_INPUT" });
+                const read = await readH3Clip(context, input, request?.signal, false);
+                const segment = read.segment, revision = read.revision;
+                const nodeId = String(read.nodeId || input.nodeId || "");
+                if (input.expectedRevision !== undefined && (!Number.isInteger(Number(input.expectedRevision)) || Number(input.expectedRevision) !== revision)) {
+                    throw Object.assign(new Error(`画布版本冲突：expectedRevision=${String(input.expectedRevision)}，当前 revision=${revision}`), { code: "REVISION_CONFLICT", expectedRevision: Number(input.expectedRevision), actualRevision: revision, projectId, nodeId, segmentId });
+                }
+                if (typeof segment[field] !== "string") throw Object.assign(new Error(`字段 ${field} 不存在或不是字符串`), { code: "INVALID_INPUT", field });
+                // 逐项唯一命中校验：0 命中或多命中整批拒写（先全部校验，再一次性替换）。
+                let nextText = String(segment[field]);
+                const applied: Array<{ oldText: string; newText: string; index: number }> = [];
+                for (const raw of replacements) {
+                    const item = recordOf(raw);
+                    const oldText = String(item.oldText ?? "");
+                    const newText = String(item.newText ?? "");
+                    if (!oldText || oldText === newText) throw Object.assign(new Error("replacements 每项需要非空 oldText 且与 newText 不同"), { code: "INVALID_INPUT" });
+                    const first = nextText.indexOf(oldText);
+                    const matches = first < 0 ? 0 : nextText.split(oldText).length - 1;
+                    if (matches !== 1) {
+                        throw Object.assign(new Error(`精确替换命中次数不符：field=${field}，oldText 命中=${matches}（要求唯一命中 1）`), {
+                            code: "EDIT_TARGET_MISMATCH", field, expectedMatches: 1, actualMatches: matches,
+                            details: { projectId, nodeId, segmentId, field, oldTextPreview: oldText.slice(0, 80) },
+                        });
+                    }
+                    applied.push({ oldText, newText, index: first });
+                    nextText = nextText.slice(0, first) + newText + nextText.slice(first + oldText.length);
+                }
+                const operationId = String(input.operationId || `h3-patch:${randomUUID()}`);
+                const requestBody = { projectId, nodeId, segmentId, field, replacements, expectedRevision: revision };
+                const identity = { tool: "h3_patch_clip_text", targetId: nodeId, projectId, request: requestBody };
+                const existing = await context.backend.checkMcpCommandReceipt(operationId, identity, request?.signal).catch(() => ({ command: null }) as { command: Record<string, unknown> | null });
+                if (existing.command?.status === "committed") return { ...recordOf(existing.command.receipt), replayed: true };
+                if (existing.command?.status === "rejected") throw Object.assign(new Error(String(recordOf(existing.command.error).message || "命令已拒绝")), { code: String(recordOf(existing.command.error).code || "MCP_COMMAND_REJECTED") });
+                const patch: Record<string, unknown> = { [field]: nextText };
+                const formal = Boolean(recordOf(segment.productionClipProjection).targetId);
+                // 直改熔断（正式制作 Clip）：经 targetClipMappings/productionClipProjection 反查确认属正式制作后，
+                // 默认拒绝直改；显式 allowDirectClipEdit:true + reason（>=8 字）才放行。草稿 Clip 不受影响。
+                if (formal && !(input.allowDirectClipEdit === true && typeof input.reason === "string" && input.reason.trim().length >= 8)) {
+                    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，须经 production_patch_lines 改源稿后重新编译）"), {
+                        code: "DIRECT_CLIP_EDIT_BLOCKED",
+                        suggestedAction: { tool: "production_patch_lines", message: "改源稿 dialogues/utterances 后 production_compile → production_apply_compilation；确需直改正式 Clip 时传 allowDirectClipEdit:true + reason（>=8 字）" },
+                        details: { projectId, nodeId, segmentId, field, targetId: String(recordOf(segment.productionClipProjection).targetId || "") },
+                    });
+                }
+                if (formal) {
+                    // 正式 Clip 正文只能经授权回写：以 readH3Clip 读到的 revision 做 CAS 基线，Backend 侧再校验归属。
+                    patch.promptCustom = true;
+                }
+                const operations = [{ type: "update_h3_segment", nodeId, segmentId, patch, expectedFields: { [field]: String(segment[field]) } }];
+                const result = await context.backend.applyCanvasOperations(projectId, operations, revision, operationId, true, identity, request?.signal);
+                // 回读校验：写入后的字段必须与预期文本一致，否则报错（不静默成功）。
+                const refreshedNode = (Array.isArray(result.project.nodes) ? result.project.nodes : []).find((value) => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined;
+                const refreshed = refreshedNode ? segmentsOf(refreshedNode).find((item) => String(item.id || "") === segmentId || h3SegmentMatchesId(item, segmentId)) : undefined;
+                if (!refreshed || String(refreshed[field] || "") !== nextText) {
+                    throw Object.assign(new Error("写入后回读校验失败：字段文本与预期不一致"), { code: "WRITE_VERIFY_FAILED", details: { projectId, nodeId, segmentId, field } });
+                }
+                return {
+                    ok: true, applied: true, replayed: result.duplicated === true,
+                    ...(formal ? { source: "direct_clip_edit" } : {}),
+                    projectId, nodeId, segmentId, field, revision: result.revision,
+                    operationId, replacementCount: applied.length,
+                    replacements: applied.map(item => ({ oldText: item.oldText, newText: item.newText, index: item.index })),
+                    promptLength: nextText.length,
+                };
+            },
+            h3_cancel_clip_task: async (input) => {
+                const projectId = String(input.projectId || "");
+                const segmentId = String(input.segmentId || "");
+                if (!projectId || !segmentId) throw Object.assign(new Error("projectId 与 segmentId 必填"), { code: "INVALID_INPUT" });
+                const { nodeId, segment } = await readH3Clip(context, input, undefined, false);
+                const discovered = await discoverClipTasks(context, segment);
+                const child = recordOf(discovered.task);
+                const parent = recordOf(discovered.parentTask);
+                const taskId = String(input.taskId || child.id || segment.runtimeTaskId || "");
+                const parentTaskId = String(child.parentTaskId || parent.id || segment.parentTaskId || "");
+                const scope = input.scope === "parent" ? "parent" : "child";
+                const targetId = scope === "parent" ? (parentTaskId || taskId) : taskId;
+                if (!targetId) {
+                    throw Object.assign(new Error("该 Clip 当前没有可取消的任务"), {
+                        code: "TASK_NOT_FOUND",
+                        details: { projectId, nodeId, segmentId, runtimeTaskId: String(segment.runtimeTaskId || ""), parentTaskId, expected: { taskId: null, storageKey: String(segment.resultStorageKey || "") }, actual: { taskId: String(input.taskId || ""), storageKey: "" } },
+                    });
+                }
+                let cancelled: ReturnType<typeof summarizeRuntimeTask>;
+                try {
+                    cancelled = summarizeRuntimeTask(await context.backend.cancelTask(targetId));
+                } catch (cause) {
+                    const source = cause && typeof cause === "object" ? cause as Record<string, unknown> : {};
+                    throw Object.assign(cause instanceof Error ? cause : new Error(String(cause)), {
+                        code: typeof source.code === "string" ? source.code : undefined,
+                        details: { projectId, nodeId, segmentId, scope, taskId: targetId, parentTaskId: parentTaskId || null, runtimeTaskId: String(segment.runtimeTaskId || ""), resultStorageKey: String(segment.resultStorageKey || "") },
+                    });
+                }
+                return {
+                    ok: true, cancelled: true, scope,
+                    projectId, nodeId, segmentId,
+                    task: cancelled,
+                    parentTask: parent.id ? parent : undefined,
+                    taskId: cancelled.id, parentTaskId: parentTaskId || undefined,
+                    status: cancelled.status,
+                };
             },
             h3_prepare_clip_updates: async (input) => {
                 const projectId = String(input.projectId || ""), nodeId = String(input.nodeId || "");

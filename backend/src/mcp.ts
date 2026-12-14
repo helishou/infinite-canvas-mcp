@@ -158,6 +158,8 @@ async function createBackendMcpInstance(
     canvasRunGeneration: (input) => backendApi.canvasRunGeneration(input),
     previewH3Generation: (input) => backendApi.previewH3Generation(input),
     getTask: (id) => backendApi.getTask(id),
+    listTasks: (options) => backendApi.listTasks(options || {}),
+    health: () => backendApi.health(),
     cancelTask: (id) => backendApi.cancelTask(id),
     reclaimTask: (id) => backendApi.reclaimTask(id),
     getH3Defaults: () => backendApi.getH3Defaults(),
@@ -4383,7 +4385,7 @@ function classifyToolError(
     : undefined;
   const productionNextActions = Array.isArray(recordOf(error).nextActions) ? recordOf(error).nextActions as Array<Record<string, unknown>> : [];
   const domainCode = productionDiagnostics.length || ["SOURCE_FIELDS_UNSUPPORTED", "REFERENCE_INVALID", "MEDIA_IDENTITY_MISMATCH", "IDEMPOTENCY_CONFLICT", "H3_CLIP_OCCUPIED", "STALE_H3_PREVIEW"].includes(backendError.code || "") ? backendError.code : undefined;
-  const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "OPERATION_RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH"].includes(backendError.code || "") ? backendError.code : undefined;
+  const commandCode = ["OPERATION_ID_REUSED", "MCP_COMMAND_MISMATCH", "MCP_COMMAND_REJECTED", "RECEIPT_UNAVAILABLE", "OPERATION_RECEIPT_UNAVAILABLE", "MCP_CALL_CANCELLED", "ASSET_NOT_FOUND", "EDIT_TARGET_MISMATCH", "SERVICE_UNAVAILABLE"].includes(backendError.code || "") ? backendError.code : undefined;
   const authFailure = backendError.status === 401 || backendError.status === 403;
   const timeout = backendError.kind === "timeout";
   const cancelled = backendError.code === "MCP_CALL_CANCELLED" || backendError.kind === "cancelled" || (error instanceof Error && error.name === "AbortError");

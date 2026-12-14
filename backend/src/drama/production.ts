@@ -3578,7 +3578,9 @@ export class EpisodeProductionService {
             : issues.length
                 ? `第 ${index} 个操作（${type}）${fieldPath ? `的 ${fieldPath} ` : ""}${first?.message || issues[0].message || "字段不合法"}；只改这一处后按原 operationId 重提。`
                 : `第 ${index} 个操作（${type}）失败：${error instanceof Error ? error.message : String(error)}`;
-        return { message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}) };
+        const sourceCode = (error as { code?: unknown } | undefined)?.code;
+        const suggestedAction = (error as { suggestedAction?: unknown } | undefined)?.suggestedAction;
+        return { message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}), ...(typeof sourceCode === "string" && sourceCode ? { code: sourceCode } : {}), ...(suggestedAction && typeof suggestedAction === "object" ? { suggestedAction } : {}) };
     }
 
     private editedCandidate(episodeId: string, record: ProductionRecord, input: ProductionEdit, canvasCommits?: CanvasCommit[], sceneRuntime = false, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>) {
@@ -4125,6 +4127,8 @@ export class EpisodeProductionService {
                 (result as any).clipRefreshes = editRefreshes.map(clipRefreshReceipt);
                 if (editRefreshes.length === 1) (result as any).clipRefresh = clipRefreshReceipt(editRefreshes[0]);
             }
+            // 直改熔断放行回执标记：本批次含经熔断放行的 set_director_clip_prompt 时标 source=direct_clip_edit。
+            if (input.ops.some((op: any) => op.type === "set_director_clip_prompt" && op.allowDirectClipEdit === true)) (result as any).source = "direct_clip_edit";
             onStage?.("commit_prepared", Math.round(performance.now() - commitStartedAt));
             return result;
         };
@@ -6314,15 +6318,48 @@ export class EpisodeProductionService {
             if (!projection?.targetId || !draft.clipGroups.some(group => group.id === projection.targetId && group.nodeId === nodeId && group.segmentId === segmentId)) {
                 throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
             }
-            if (typeof op.prompt !== "string" || !op.prompt.trim()) throw new Error("prompt 必须为非空字符串");
+            // 直改熔断：正式制作 Clip 默认拒绝直改正文（台词真源在源稿，直改必造成双写）。
+            // 显式 allowDirectClipEdit + reason 才放行；放行回执标 source=direct_clip_edit（见 submit 收尾标记）。
+            const directOverride = (op as { allowDirectClipEdit?: unknown; reason?: unknown });
+            if (directOverride.allowDirectClipEdit !== true || typeof directOverride.reason !== "string" || !directOverride.reason.trim()) {
+            throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，须经 production_patch_lines 改源稿后重新编译）"), {
+            code: "DIRECT_CLIP_EDIT_BLOCKED",
+            suggestedAction: { tool: "production_patch_lines", message: "改源稿 dialogues/utterances 后 production_compile → production_apply_compilation；确需直改正式 Clip 时传 allowDirectClipEdit:true + reason（>=8 字）" },
+            details: { segmentId, nodeId, targetId: String(projection.targetId) },
+            });
+            }
+            if (typeof op.prompt !== "string" && !Array.isArray((op as { replacements?: unknown }).replacements)) throw new Error("prompt 必须为非空字符串（或改用 replacements 原子补丁模式）");
+            if (typeof op.prompt === "string" && Array.isArray((op as { replacements?: unknown }).replacements)) throw new Error("prompt 与 replacements 互斥，请二选一");
+            // 原子补丁模式：每项要求 oldText 唯一命中，0/多命中拒写；expectedRevision 做画布 CAS。
+            let resolvedPrompt = op.prompt as string;
+            if (Array.isArray((op as { replacements?: unknown }).replacements)) {
+                const expRev = (op as { expectedRevision?: number }).expectedRevision;
+                if (expRev !== undefined && Number(expRev) !== canvasRevision) {
+                    throw Object.assign(new Error(`画布版本冲突：expectedRevision=${String(expRev)}，当前 revision=${canvasRevision}`), { code: "REVISION_CONFLICT", expectedRevision: Number(expRev), actualRevision: canvasRevision });
+                }
+                const current = String(segment.prompt || "");
+                let nextText = current;
+                for (const item of (op as unknown as { replacements: Array<{ oldText: string; newText: string }> }).replacements) {
+                    const oldText = String(item.oldText || ""), newText = String(item.newText ?? "");
+                    if (!oldText || oldText === newText) throw new Error("replacements 每项需要非空 oldText 且与 newText 不同");
+                    const first = nextText.indexOf(oldText);
+                    const matches = first < 0 ? 0 : nextText.split(oldText).length - 1;
+                    if (matches !== 1) {
+                        throw Object.assign(new Error(`精确替换命中次数不符：oldText 命中=${matches}（要求唯一命中 1）`), { code: "EDIT_TARGET_MISMATCH", expectedMatches: 1, actualMatches: matches, details: { nodeId, segmentId, field: "prompt", oldTextPreview: oldText.slice(0, 80) } });
+                    }
+                    nextText = nextText.slice(0, first) + newText + nextText.slice(first + oldText.length);
+                }
+                resolvedPrompt = nextText;
+                // 事务内 CAS：expectedFields 锁正文基线，revision 已在上方比对（同事务内一致）。
+            }
             // runtimeWrite 提交不走 editorialBefore 脏标比较：已出片的 Clip 正文被改写时必须就地标
             // inputOutdated，段卡才会立即显示「视频需重新生成（输入已更改）」；无视频或正文未变则不动。
-            const promptDirty = Boolean(segment.resultStorageKey) && String(segment.prompt || "") !== op.prompt;
+            const promptDirty = Boolean(segment.resultStorageKey) && String(segment.prompt || "") !== resolvedPrompt;
             // 本路径是显式授权的人工 Ref2VA 回写：正文随写入时源稿哈希与人工标记落画布段，撰写终态同步落状态表 ready。
             // 不落表则上一轮级联的 stale 永久残留——段卡在新鲜授权写入后仍误报「提示词已过期」（写入路径与状态表脱节）。
             // 注意：同批次若还改了源稿，提交收尾的输入差异级联会按保守语义把本段重新标 stale（写在先、级联在后）。
             const sourceHashAtWrite = String(draft.director?.sourceHash || "");
-            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { prompt: op.prompt, ...(sourceHashAtWrite ? { promptSourceHash: sourceHashAtWrite } : {}), promptCustom: true, ...(promptDirty ? { inputOutdated: true } : {}) } }];
+            const operations: CanvasOperation[] = [{ type: "update_h3_segment", nodeId, segmentId, patch: { prompt: resolvedPrompt, ...(sourceHashAtWrite ? { promptSourceHash: sourceHashAtWrite } : {}), promptCustom: true, ...(promptDirty ? { inputOutdated: true } : {}) }, ...(Array.isArray((op as unknown as { replacements?: unknown }).replacements) ? { expectedFields: { prompt: String(segment.prompt || "") } } : {}) }];
             if (canvasCommits) this.db.applyCanvasProjectOperations(project.id, canvasRevision, operations, { runtimeWrite: true, withinTransaction: true, deferredCommits: canvasCommits, source: { kind: "system", clientId: "production:set-clip-prompt", label: "写入人工 Ref2VA 提示词" } });
             completeAuthorizedPromptWrite(this.db.db, episodeId, String(projection?.targetId || segmentId));
             return;

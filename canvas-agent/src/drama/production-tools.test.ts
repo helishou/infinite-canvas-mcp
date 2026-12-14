@@ -60,9 +60,10 @@ const cases: Record<string, { input?: Record<string, unknown>; method: string; s
         suffix: "/ops",
     },
 };
-test("25 unified contracts route same IDs by explicit owner and reject mixed identities", () => {
-    assert.equal(productionToolNames.length, 25);
+test("28 unified contracts route same IDs by explicit owner and reject mixed identities", () => {
+    assert.equal(productionToolNames.length, 28);
     for (const name of productionToolNames) for (const kind of ["episode", "canvas"] as const) {
+        if (!cases[name]) { assert.throws(() => productionToolRequest(name, { kind, id: "x" })); continue; }
         const c = cases[name], raw = { kind, id: "same:id", ...c.input };
         const request = productionToolRequest(name, raw);
         assert.equal(request.method, c.method);
@@ -84,6 +85,57 @@ test("25 unified contracts route same IDs by explicit owner and reject mixed ide
         }
     }
 });
+test("production_audit_lines / production_patch_lines routing guards and schema checks", () => {
+    assert.equal(isProductionTool("production_audit_lines"), true);
+    assert.equal(isProductionTool("production_patch_lines"), true);
+    assert.throws(() => productionToolRequest("production_audit_lines", { kind: "episode", id: "e" }), /本地编排/);
+    assert.throws(() => productionToolRequest("production_patch_lines", { kind: "canvas", id: "c", operationId: "op", expectedRevision: 1, lines: [{ shotId: "s", kind: "spoken", newText: "x" }] }), /本地编排|oldText/);
+    assert.equal(productionToolSchemas.production_patch_lines.safeParse({ kind: "canvas", id: "c", operationId: "op", expectedRevision: 1, lines: [{ shotId: "s", kind: "os", speakerName: "甲", newText: "x" }] }).success, false, "os 缺帧窗拒");
+    assert.equal(productionToolSchemas.production_patch_lines.safeParse({ kind: "canvas", id: "c", operationId: "op", expectedRevision: 1, lines: [{ shotId: "s", kind: "spoken", oldText: "a", newText: "b" }] }).success, true);
+});
+
+test("production_patch_lines dryRun 零写入 / 错 oldText 拒写 / revision 冲突拒写 / OS 不覆盖出声行", async () => {
+    const source: any = {
+        shots: [{ id: "SH1", duration_frames: 96, dialogues: [{ speaker: "陆沉", text: "旧台词。" }], sourceQuote: "旧台词。", videoPrompt: "他说旧台词。", action: "开口", utterance_refs: [{ utteranceId: "U1", role: "speaker", localStartFrame: 48, localEndFrame: 96, textStart: 0, textEnd: 4 }] }],
+        segments: [{ id: "SEG1", shot_ids: ["SH1"] }],
+        utterances: [{ id: "U1", speakerName: "陆沉", text: "旧台词。", voiceover: false, start: { shotId: "SH1", localFrame: 48 }, end: { shotId: "SH1", localFrame: 96 } }],
+    };
+    let posts = 0;
+    const api: any = {
+        get: async () => ({ revision: 10, sources: { shots: source.shots, segments: source.segments, utterances: source.utterances } }),
+        post: async () => { posts++; return { production: { revision: 11 } }; },
+    };
+    const dry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-dry", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    assert.equal(dry.dryRun, true);
+    assert.equal(dry.applied, false);
+    assert.equal(posts, 0, "dryRun 零写入");
+    assert.equal(dry.lines[0].hit, "HIT");
+
+    const miss: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-miss", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "不存在。", newText: "x" }] });
+    assert.equal(miss.lines[0].hit, "MISS");
+    assert.equal(miss.lines[0].status, "rejected");
+    assert.equal(posts, 0);
+
+    const conflict: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-c", expectedRevision: 9, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    assert.equal(conflict.status, "REVISION_CONFLICT");
+    assert.equal(posts, 0, "revision 冲突拒写");
+
+    const osDry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-os", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "os", speakerName: "陆沉", newText: "心里想。", localStartFrame: 0, localEndFrame: 48 }] });
+    assert.equal(osDry.lines[0].hit, "HIT");
+    assert.equal(osDry.lines[0].status, "planned");
+});
+
+test("production_audit_lines 无画布时如实标 clipUnavailable 不冒充一致", async () => {
+    const api: any = {
+        get: async () => ({ revision: 3, sources: { shots: [{ id: "SH1", duration_frames: 96, dialogues: [{ speaker: "甲", text: "你好。" }], utterance_refs: [] }], segments: [{ id: "SEG1", shot_ids: ["SH1"] }], utterances: [] } }),
+        post: async () => { throw new Error("只读工具禁止写"); },
+    };
+    const result: any = await executeProductionTool(api, "production_audit_lines", { kind: "canvas", id: "cv" });
+    assert.equal(result.readOnly, true);
+    assert.equal(result.consistent, false);
+    assert.equal(result.segments[0].clipUnavailable, true);
+});
+
 test("retired production names are absent and current guidance is not rewritten", () => {
     assert.equal(Object.hasOwn(productionToolSchemas, "production_list_legacy"), false);
     for (const name of ["production_list_legacy", "production_preview_continuity_upgrade", "drama_get_production", "canvas_get_production"]) {
