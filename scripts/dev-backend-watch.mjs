@@ -44,6 +44,26 @@ function removeLockIfOwned(lockPath, pid) {
     } catch { /* process shutdown or another instance already released it */ }
 }
 
+/** 只读对账 lock：只读文件、只回显，不删不写（清锁仍走 clearPreviousBackend）。
+ *  stale 仅在子进程已 ready 后按 PID 不一致判定；未 ready 时只回原始 pid，不标 stale。 */
+export function readLockStatus(lockPath, childPid, childReady = false) {
+    try {
+        const record = JSON.parse(readFileSync(lockPath, 'utf8'));
+        const lockPid = Number(record?.pid) || null;
+        const matchesChild = childPid != null && lockPid === childPid;
+        return {
+            path: lockPath,
+            pid: lockPid,
+            startedAt: record?.startedAt || null,
+            watchInstance: record?.watchInstance === true,
+            matchesChild,
+            stale: Boolean(childReady && childPid != null && !matchesChild),
+        };
+    } catch {
+        return { path: lockPath, pid: null, startedAt: null, watchInstance: false, matchesChild: false, stale: Boolean(childReady && childPid != null) };
+    }
+}
+
 function clearPreviousBackend(cwd, log, env = process.env, canStop = true) {
     const lockPath = path.join(backendDataDir(cwd, env), 'backend.lock');
     let record;
@@ -105,12 +125,28 @@ export function startBackendWatch({ cwd = backend, directories = [path.join(back
         child = spawn(process.execPath, watchSources ? ['--import', tsx, 'src/index.ts'] : ['dist/index.js'], {
             cwd, env: { ...env, PORT: String(publicPort), INFINITE_CANVAS_BACKEND_LISTEN_PORT: String(backendPort), INFINITE_CANVAS_DEV_WATCH: '1' }, stdio: ['inherit', 'inherit', 'inherit', 'ipc'],
         });
+        proxy.setChildStatus({ pid: child.pid ?? null, expectedPort: backendPort, actualPort: null, ready: false, startedAt: new Date().toISOString(), portMismatch: false });
+        proxy.setLockStatus(readLockStatus(path.join(backendDataDir(cwd, env), 'backend.lock'), child.pid ?? null, false));
         child.on('message', message => {
             if (message?.type === 'dev:ready') {
                 const readyChild = child;
+                // 端口对账：只有 pid 与实际 listenPort 都对上才允许 ready。
+                // 旧子进程无 listenPort 字段：actualPort=null、记警告、保持未 ready（不静默放行）。
+                const actualPort = message.listenPort ?? null;
+                const pidMatches = message.pid === readyChild.pid;
+                const portMatches = actualPort === backendPort;
+                proxy.setChildStatus({ pid: message.pid ?? readyChild.pid ?? null, expectedPort: backendPort, actualPort, ready: false });
+                if (!pidMatches || !portMatches) {
+                    log.error(`[backend-watch] port mismatch: expected ${backendPort}, actual ${actualPort} (pid message=${message.pid} child=${readyChild.pid}); staying not-ready`);
+                    proxy.setLockStatus(readLockStatus(path.join(backendDataDir(cwd, env), 'backend.lock'), readyChild.pid ?? null, false));
+                    return;
+                }
                 void proxy.setListenHost(message.listenHost).then(() => {
                     if (stopped || child !== readyChild) return;
                     ready = true;
+                    proxy.setChildStatus({ ready: true, lastReadyAt: new Date().toISOString() });
+                    // 子进程已 ready 后才允许判 lock.stale（未 ready 时只回原始值）。
+                    proxy.setLockStatus(readLockStatus(path.join(backendDataDir(cwd, env), 'backend.lock'), readyChild.pid ?? null, true));
                     proxy.setBackendReady(true);
                     log.log(`[backend-watch] ready PID=${message.pid} publicHost=${proxy.server.address()?.address} at ${new Date().toISOString()}`);
                     log.log(`[backend-watch] timings ${JSON.stringify({ mode: watchSources ? 'watch' : 'stable', startupMs: Math.round(performance.now() - startedAt), ...(reloadStartedAt !== undefined ? { unavailableMs: Math.round(performance.now() - reloadStartedAt) } : {}) })}`);
@@ -135,11 +171,13 @@ export function startBackendWatch({ cwd = backend, directories = [path.join(back
                 retry = setTimeout(requestReload, 1000);
             }
         });
-        child.on('error', error => { log.error(`[backend-watch] ${error.message}`); child = undefined; ready = false; requested = false; });
+        child.on('error', error => { log.error(`[backend-watch] ${error.message}`); child = undefined; ready = false; requested = false; proxy.setChildStatus({ ready: false, pid: null }); });
         child.on('exit', code => {
             if (reloadStartedAt !== undefined) log.log(`[backend-watch] shutdown ${JSON.stringify({ code, shutdownMs: Math.round(performance.now() - reloadStartedAt) })}`);
             const shouldRestart = restarting || dirty;
             child = undefined; ready = false; requested = false; proxy.setBackendReady(false);
+            proxy.setChildStatus({ ready: false, pid: null, actualPort: null });
+            proxy.setLockStatus(readLockStatus(path.join(backendDataDir(cwd, env), 'backend.lock'), null, false));
             if (stopped) return;
             if (shouldRestart) start();
             else log.error(`[backend-watch] Backend exited (${code}); waiting for the next source edit`);
