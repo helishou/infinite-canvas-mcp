@@ -522,6 +522,71 @@ export function applyCharacterGroupEdits(segment: H3Segment, groupId: string, pa
     return setSegmentCharacterGroups(segment, { ...(segment.h3CharacterGroups || {}), [groupId]: nextGroup });
 }
 
+type ProductionLookSource = {
+    characterName: string;
+    characterAssetId?: string;
+    characterNodeId: string;
+    outfits: Array<{ url: string; name: string; storageKey?: string; mimeType?: string; role?: H3ReferenceRole }>;
+};
+
+/**
+ * 正式制作段的人物 ref 没有 groupId（后端投影是独立绑定，h3CharacterGroups 也可能为空）。
+ * 双击造型时从角色节点 characterImages 现场派生一个「仅用于弹窗展示」的组：不写 segment、
+ * 不进持久状态、不带声线（声线走 autoVoice/voiceOverrides，不进本弹窗）。勾选状态按当前 Clip
+ * 实际存在且启用的同 storageKey/url 图片绑定派生。造型真值回写走 set_segment_subject_look op。
+ */
+export function deriveProductionLookGroup(source: ProductionLookSource, segment: H3Segment | undefined, currentRef: H3Ref): H3CharacterGroup {
+    const presentKeys = new Set(
+        (segment ? refsForSegment(segment) : [])
+            .filter((ref) => ref.type === "image" && ref.enabled !== false)
+            .map((ref) => ref.storageKey || ref.url)
+            .filter((key): key is string => Boolean(key)),
+    );
+    const currentKey = currentRef.storageKey || currentRef.url;
+    const outfits: H3CharacterOutfit[] = source.outfits.map((outfit, index) => {
+        const key = outfit.storageKey || outfit.url;
+        return {
+            id: outfit.storageKey || key || `look-${index}`,
+            url: outfit.url,
+            name: outfit.name,
+            ...(outfit.storageKey ? { storageKey: outfit.storageKey } : {}),
+            ...(outfit.mimeType ? { mimeType: outfit.mimeType } : {}),
+            ...(outfit.role ? { role: outfit.role } : {}),
+            enabled: Boolean(key && (presentKeys.has(key) || key === currentKey)),
+        };
+    });
+    return {
+        id: `derived:${source.characterNodeId}`,
+        characterName: source.characterName,
+        ...(source.characterAssetId ? { characterAssetId: source.characterAssetId } : {}),
+        characterNodeId: source.characterNodeId,
+        subjectId: currentRef.subjectId || source.characterNodeId,
+        outfits,
+        outfitEnabled: outfits.some((outfit) => outfit.enabled),
+        voiceEnabled: false,
+    };
+}
+
+/**
+ * 正式制作段派生造型弹窗的应用语义。后端 set_segment_subject_look 把本段该角色显式切到
+ * 「某一套」造型（单 look 覆写 shot.subject_usages），而弹窗是多选 Checkbox：从勾选集合里取
+ * 相对当前 ref 新选中的那一套。全部取消不支持（后端没有清除显式选择的 op，恢复自动要去制作台）。
+ * 返回 null 表示没有相对当前套的变化（不回写）。
+ */
+export function resolveProductionLookChange(
+    patch: H3CharacterGroupEditPatch | undefined,
+    currentStorageKey: string,
+): { storageKey: string; fromStorageKey: string } | { cleared: true } | null {
+    if (!patch?.outfitEnabledById) return null;
+    const enabledKeys = Object.entries(patch.outfitEnabledById)
+        .filter(([, checked]) => checked)
+        .map(([id]) => id);
+    if (!enabledKeys.length) return { cleared: true };
+    const target = enabledKeys.find((key) => key !== currentStorageKey);
+    if (!target) return null;
+    return { storageKey: target, fromStorageKey: currentStorageKey };
+}
+
 /** 通过 ref 在 ref 槽里的 groupId/outfitId 找到所属角色组。 */
 export function findGroupForRef(segment: H3Segment, ref: H3Ref): H3CharacterGroup | undefined {
     if (!ref.groupId) return undefined;

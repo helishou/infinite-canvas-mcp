@@ -3,11 +3,13 @@ import assert from "node:assert/strict";
 
 import {
     applyCharacterGroupEdits,
+    deriveProductionLookGroup,
     displayReferenceName,
     promoteCharacterSourceReferences,
     refsForSegment,
     refsForSubmission,
     refsFromCharacterGroup,
+    resolveProductionLookChange,
     syncCharacterGroupFromSource,
     upsertCharacterGroup,
     withSegmentRefs,
@@ -299,4 +301,50 @@ test("源角色原位置换已选形象图后，H3 参考槽显示新图并保�
     assert.equal(after.bindingId, before.bindingId);
     assert.equal(groupFrom(updated).outfits.length, sourceOutfits.length);
     assert.equal(syncCharacterGroupFromSource(updated, group.id, { characterName: "苏青璃", characterNodeId: "character-su", outfits: [replacement, ...sourceOutfits.slice(1)] }), updated);
+});
+
+test("正式制作段无角色组快照时从节点目录派生展示组，勾选按当前绑定 storageKey 命中", () => {
+    // 正式投影段：referenceBindings 是后端独立绑定（有 pictureBindingId/subjectId/sourceNodeId），
+    // 没有 groupId/outfitId，h3CharacterGroups 也可能为空。
+    const segment: H3Segment = {
+        id: "prod-1", taskMode: "ref2va",
+        referenceBindings: [
+            { id: "b-look-a", assetId: "a1", label: "慕璃 · 常服", role: "character_turnaround", tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: "image:look-a", sourceNodeId: "char-1", subjectId: "P", picturePurpose: ["clothing"] },
+            { id: "b-scene", assetId: "a2", label: "内景", role: "scene", tags: [], enabled: true, usage: "reference", mediaType: "image", storageKey: "image:scene", sourceNodeId: "scene-1" },
+        ],
+    };
+    const currentRef: H3Ref = { type: "image", url: "https://media.test/a", name: "慕璃 · 常服", storageKey: "image:look-a", nodeId: "char-1", subjectId: "P", bindingId: "b-look-a", role: "character_turnaround" };
+    const source = {
+        characterName: "慕璃", characterNodeId: "char-1",
+        outfits: [
+            { url: "https://media.test/a", name: "常服", storageKey: "image:look-a" },
+            { url: "https://media.test/b", name: "嫁衣", storageKey: "image:look-b" },
+        ],
+    };
+
+    const group = deriveProductionLookGroup(source, segment, currentRef);
+    assert.equal(group.id, "derived:char-1");
+    assert.equal(group.characterNodeId, "char-1");
+    assert.equal(group.subjectId, "P");
+    assert.equal(group.voiceEnabled, false, "派生组不带声线（声线不进造型弹窗）");
+    assert.deepEqual(group.outfits.map((outfit) => [outfit.id, outfit.enabled]), [["image:look-a", true], ["image:look-b", false]]);
+
+    // 勾选嫁衣（常服仍勾着）：解析为从当前 look-a 切到新选 look-b。
+    const switched = resolveProductionLookChange(
+        { outfitEnabled: true, outfitEnabledById: { "image:look-a": true, "image:look-b": true }, voiceEnabled: false },
+        "image:look-a",
+    );
+    assert.deepEqual(switched, { storageKey: "image:look-b", fromStorageKey: "image:look-a" });
+
+    // 全部取消：后端无清除显式选择 op，返回 cleared 由 UI 提示去制作台，不发明空选写入。
+    assert.deepEqual(
+        resolveProductionLookChange({ outfitEnabledById: { "image:look-a": false, "image:look-b": false } }, "image:look-a"),
+        { cleared: true },
+    );
+
+    // 没有相对当前套的变化（只勾当前套）：null，不回写。
+    assert.equal(
+        resolveProductionLookChange({ outfitEnabledById: { "image:look-a": true } }, "image:look-a"),
+        null,
+    );
 });

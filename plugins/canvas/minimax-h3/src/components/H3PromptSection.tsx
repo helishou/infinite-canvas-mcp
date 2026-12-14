@@ -810,7 +810,6 @@ export function H3PromptSection({
   type Translation = { segmentId: string; prompt: string; text: string };
   const [translation, setTranslation] = useState<Translation | null>(null);
   const [translating, setTranslating] = useState(false);
-  const [productionPromptTranslating, setProductionPromptTranslating] = useState(false);
   const [isTranslated, setIsTranslated] = useState(false);
   const [translateError, setTranslateError] = useState<string | null>(null);
   type EnglishPromptToggle = { documentId: string; originalPrompt: string; translatedPrompt: string; cached: boolean };
@@ -825,21 +824,6 @@ export function H3PromptSection({
   promptRef.current = { prompt, segmentId: selected?.id, documentId: textDocument.getDocumentId() };
   const englishPromptRequestRef = useRef<{ controller: AbortController; prompt: string; segmentId?: string; documentId: string } | null>(null);
   const translationRequestRef = useRef<{ controller: AbortController; prompt: string; segmentId?: string } | null>(null);
-  useEffect(() => {
-    setProductionPromptTranslating(false);
-    const applyProductionTranslation = (detail?: { projectId?: string; nodeId?: string; segmentId?: string; translating?: boolean }) => {
-      if (detail?.projectId !== ctx.projectId || detail.nodeId !== ctx.node.id || detail.segmentId !== selected?.id) return;
-      setProductionPromptTranslating(detail.translating === true);
-    };
-    const onProductionTranslation = (event: Event) => applyProductionTranslation((event as CustomEvent<{ projectId?: string; nodeId?: string; segmentId?: string; translating?: boolean }>).detail);
-    const channel = typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("production-h3-prompt-translation") : null;
-    if (channel) channel.onmessage = event => applyProductionTranslation(event.data);
-    window.addEventListener("production-h3-prompt-translation", onProductionTranslation);
-    return () => {
-      window.removeEventListener("production-h3-prompt-translation", onProductionTranslation);
-      channel?.close();
-    };
-  }, [ctx.projectId, ctx.node.id, selected?.id]);
   useEffect(() => {
     const request = translationRequestRef.current;
     if (request && (request.prompt !== prompt || request.segmentId !== selected?.id)) {
@@ -1847,13 +1831,12 @@ export function H3PromptSection({
             <button
               key="translate-prompt-english"
               type="button"
-              disabled={productionPromptTranslating || englishPromptTranslating || enhancing || !textStatus.ready || textStatus.blocked || !prompt.trim()}
+              disabled={englishPromptTranslating || enhancing || !textStatus.ready || textStatus.blocked || !prompt.trim()}
               onClick={() => void handleEnglishPromptToggle()}
-              aria-label={productionPromptTranslating ? "制作台正在翻译为英文提示词" : undefined}
               aria-pressed={englishPromptApplied}
-              title={productionPromptTranslating ? "制作台正在翻译为英文提示词" : englishPromptApplied ? "切回翻译前的原提示词" : "用设置中的翻译模型翻译为英文；再次点击可切回原提示词"}
+              title={englishPromptApplied ? "切回翻译前的原提示词" : "用设置中的翻译模型翻译为英文；再次点击可切回原提示词"}
             >
-              {productionPromptTranslating ? "制作台翻译中…" : englishPromptTranslating ? "翻译中…" : englishPromptApplied ? "切回原文" : "翻译提示词"}
+              {englishPromptTranslating ? "翻译中…" : englishPromptApplied ? "切回原文" : "翻译提示词"}
             </button>
             {englishPromptApplied && activeEnglishPromptToggle ? <span role="status" aria-live="polite" style={{ fontSize: 12, opacity: 0.75 }}>
               {activeEnglishPromptToggle.cached ? "已复用翻译缓存" : "译文已写回当前 Clip"}

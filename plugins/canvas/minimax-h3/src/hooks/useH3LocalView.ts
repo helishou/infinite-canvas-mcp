@@ -166,12 +166,27 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                     if (!result.sourceSaved) throw new Error("制作台未保存分镜与主体引用更改。");
                     if (result.segment) committedSegments.set(String(segment.id), result.segment as Record<string, any>);
                 }
-                for (const { segment, targetId } of referenceRouted) {
-                    const bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : [])
+                for (const { before, segment, targetId } of referenceRouted) {
+                    const additions = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : [])
                         .filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref))
                         .map((ref: Record<string, unknown>) => ({ ...ref }));
+                    // 全量清单里消失的普通参考 = 用户删掉/换掉的派生图。整行快照进 excluded，
+                    // prepare 投影时排除，防派生复活（只靠 additions 缺失挡不住源稿重新派生）。
+                    // 替换语义下新图已在 additions、旧行（同 id 不同 storageKey）不在清单里，同样被排除，旧图不会回来。
+                    const additionIds = new Set(additions.map((ref: Record<string, unknown>) => String(ref.id || "")));
+                    const additionKeys = new Set(additions.map((ref: Record<string, unknown>) => String(ref.storageKey || "")).filter(Boolean));
+                    const excluded = (Array.isArray(before.referenceBindings) ? before.referenceBindings : [])
+                        .filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref))
+                        .filter((ref: Record<string, unknown>) => {
+                            const id = String(ref.id || ""), key = String(ref.storageKey || "");
+                            return !(id && additionIds.has(id) && (!key || additionKeys.has(key) || !additionKeys.size))
+                                && !(key && additionKeys.has(key) && (!id || additionIds.has(id)));
+                        })
+                        .filter((ref: Record<string, unknown>, index: number, all: Array<Record<string, unknown>>) =>
+                            all.findIndex((other) => String(other.id || "") === String(ref.id || "") && String(other.storageKey || "") === String(ref.storageKey || "")) === index)
+                        .map((ref: Record<string, unknown>) => ({ ...ref }));
                     if (!ctx.production?.setSegmentReferencePolicy) throw new Error("正式制作参考回写需要制作台接收；当前工作台未连接。");
-                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, additions: bindings });
+                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, additions, ...(excluded.length ? { excluded } : {}) });
                     if (!result.sourceSaved) throw new Error("制作台未保存段参考清单更改。");
                 }
                 if (nextSegments && ordinaryPatch.segments) {
