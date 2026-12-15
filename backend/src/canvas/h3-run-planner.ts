@@ -67,12 +67,6 @@ export class H3RunPlanner {
             catch (error) { diagnostics.push({ code: 'H3_LATENT_RESUME_UNAVAILABLE', nodeId: firstPlan.nodeId, segmentId: firstPlan.segmentId, message: (error as Error).message }); }
         }
         const hashedReferences = new Map<string, string | null>();
-        const sceneDigestFor = (key: string) => {
-            const media = this.stores.media.meta(key);
-            const digest = media?.sha256 || undefined;
-            if (digest) { hashedReferences.set(key, digest); inspectedReferenceDigests?.set(key, digest); }
-            return digest;
-        };
         const digestFor = (key: string) => {
             if (!hashedReferences.has(key)) {
                 const digest = archivedMediaDigest(this.stores.media.meta(key));
@@ -105,6 +99,18 @@ export class H3RunPlanner {
             // remain compilation baselines, not content locks on this generation entry.
             for (const message of h3StoryboardIssues(segment)) issue('STORYBOARD_MISMATCH', message);
             let compilation: ReturnType<typeof compileReferenceSubmission> | undefined;
+            // A fallback hash from digestFor protects file integrity only. It must not
+            // silently collapse additional Picture slots after the user previews a Clip.
+            const sceneDigestFor = (key: string) => {
+                plan.sceneDigestKeys ??= [];
+                const digest = this.stores.media.meta(key)?.sha256 || undefined;
+                if (digest) {
+                    plan.sceneDigestKeys.push(key);
+                    hashedReferences.set(key, digest);
+                    inspectedReferenceDigests?.set(key, digest);
+                }
+                return digest;
+            };
             try { compilation = compileH3Submission(project, segment, String(effective.params.taskMode), sceneDigestFor).compilation; assertReferenceCompilation(compilation); }
             catch (error) { issue('REFERENCE_INVALID', (error as Error).message); }
             if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
@@ -444,13 +450,16 @@ export class H3RunPlanner {
         }
         const catalog = Array.isArray(project.referenceCatalog) ? project.referenceCatalog as Array<Record<string, unknown>> : [];
         for (const asset of catalog) if (assetIds.has(String(asset.id)) && asset.sourceNodeId) sourceNodeIds.add(String(asset.sourceNodeId));
-        const referenceKeys = [...new Set([...assetIds].map(id => String(catalog.find(asset => asset.id === id)?.storageKey || "")).filter(Boolean))];
-        const referenceDigests = Object.fromEntries(referenceKeys.flatMap(key => {
-            const inspected = inspectedReferenceDigests?.get(key);
-            if (inspected) return [[key, inspected]];
+        // Live source nodes may replace a catalog key. Freeze even the resolved aliases
+        // omitted from referenceMap, so changing their bytes invalidates the submission.
+        const referenceDigests = Object.fromEntries(inspectedReferenceDigests ?? []);
+        for (const asset of catalog) {
+            if (!assetIds.has(String(asset.id))) continue;
+            const key = String(asset.storageKey || "");
+            if (!key || Object.hasOwn(referenceDigests, key)) continue;
             const digest = archivedMediaDigest(this.stores.media.meta(key));
-            return digest ? [[key, digest]] : [];
-        }));
+            if (digest) referenceDigests[key] = digest;
+        }
         Object.assign(referenceDigests, recordOf((before as any).canvasReferenceDigests));
         return structuredClone({
             version: 1, plans,

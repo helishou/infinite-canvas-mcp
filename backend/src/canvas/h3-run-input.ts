@@ -25,7 +25,13 @@ export type H3Segment = Record<string, unknown> & { id?: string; prompt?: string
 /** 最后兜底：全局配置与段/节点都没有默认视频模型时才用，正常路径由全局 config.videoModel 决定。 */
 export const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
 
-export type H3Plan = { nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string; numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number] | null; continuation?: { group: string; index: number } };
+export type H3Plan = {
+    /** Only these scene keys had an indexed digest during preview. Absent on old queued plans. */
+    sceneDigestKeys?: string[];
+    nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string;
+    numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number] | null;
+    continuation?: { group: string; index: number };
+};
 export type H3ResumeSeed = { nodeId: string; sourceNodeId: string; group: string; previousIndex: number; sourceParentTaskId: string; sourceChildTaskId: string; sourceSegmentId: string; sourceStorageKey: string; contextParams: Record<string, unknown> };
 export type H3RunPlan = { referenceDigests?: Record<string, string>; version: 1; plans: H3Plan[]; project: { nodes: Array<Record<string, unknown>>; referenceCatalog: Array<Record<string, unknown>> }; defaults: Record<string, unknown>; requirements?: H3ProductionRequirements | null; resumeSeed?: H3ResumeSeed };
 export type PendingH3 = { nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string; firstPassStorageKey?: string; firstPassChildTaskId: string; previousOutput: { result?: string; resultStorageKey?: string; cacheFingerprint?: string } };

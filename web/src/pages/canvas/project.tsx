@@ -2131,6 +2131,12 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         return () => { window.removeEventListener("production-focus", onFocus); window.removeEventListener("minimax-h3-focus-preview", onPreview); window.removeEventListener("minimax-h3-select-clip", onSelectClip); window.removeEventListener("production-select-clip", onProductionSelectClip); };
     }, [projectId, projectLoaded, focusNode, animateFocus, t]);
 
+    const navigateMinimap = useCallback((center: Position) => {
+        // A small wheel step can be live before React updates the minimap rectangle.
+        const { k } = liveViewportRef.current;
+        commitViewport({ x: size.width / 2 - center.x * k, y: size.height / 2 - center.y * k, k });
+    }, [commitViewport, size.height, size.width]);
+
     const setZoomScale = useCallback(
         (scale: number) => {
             focusEpochRef.current++;
@@ -4667,7 +4673,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     onCanvasToolChange={changeCanvasTool}
                 />
 
-                {isMiniMapOpen ? <Minimap onClose={closeMiniMap} nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={commitViewport} /> : null}
+                {isMiniMapOpen ? <Minimap onClose={closeMiniMap} nodes={nodes} viewport={viewport} viewportSize={size} onNavigate={navigateMinimap} /> : null}
 
                 <CanvasZoomControls backgroundMode={backgroundMode} showImageInfo={showImageInfo} onBackgroundModeChange={setBackgroundMode} onShowImageInfoChange={setShowImageInfo} onFitAll={fitAllNodes} scale={viewport.k} onScaleChange={setZoomScale} onReset={resetViewport} isMiniMapOpen={isMiniMapOpen} onToggleMiniMap={() => setIsMiniMapOpen((value) => !value)} />
 

@@ -58,8 +58,7 @@ export class H3ChildSubmission {
             const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
                 || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
                 || H3_DEFAULT_SELECTED_VIDEO_MODEL;
-            const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, key =>
-                input.runPlan?.referenceDigests?.[key] || this.stores.media.meta(key)?.sha256 || undefined);
+            const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, clip.sceneDigest);
             assertReferenceCompilation(compilation);
             const submittedCompilationReferences = compilation.references;
             const scenePrompt = h3ScenePrompt(project, segment, compilation);

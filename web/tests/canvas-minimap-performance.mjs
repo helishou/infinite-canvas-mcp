@@ -107,20 +107,46 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     near(afterZoom.h, afterPan.h * panned.k / zoomed.k, "minimap zoom height");
 
     const box = await map.boundingBox();
-    await page.mouse.move(box.x + 120, box.y + 80);
-    await page.mouse.down();
-    await page.mouse.move(box.x + 144, box.y + 92, { steps: 4 });
-    await page.mouse.up();
+    const navigate = async (x, y) => {
+        await page.mouse.move(box.x + 120, box.y + 80);
+        await page.mouse.down();
+        await page.mouse.move(box.x + x, box.y + y, { steps: 4 });
+        await page.mouse.up();
+    };
+    await navigate(144, 92);
     await measure("navigate", true);
     const dropped = await rect(), droppedView = await view();
     await page.clock.fastForward(501);
-    await page.clock.resume();
-    await measure("wheel idle");
+    await measure("wheel idle", true);
     const moved = await rect();
     near(moved.x + moved.w / 2, Math.floor(box.x + 144) - box.x, "drag minimap x");
     near(moved.y + moved.h / 2, Math.floor(box.y + 92) - box.y, "drag minimap y");
     assert.deepEqual(moved, dropped, "wheel idle must not rewind the minimap");
     assert.deepEqual(await view(), droppedView, "wheel idle must not rewind the main viewport");
+
+    // Small wheel steps update the DOM without triggering an immediate cull.
+    // An uninterrupted step must commit, and the next drag must keep live zoom.
+    await page.mouse.move(700, 380);
+    const zoomIn = async previous => {
+        await page.mouse.wheel(0, -40);
+        await page.waitForFunction(k => new DOMMatrix(getComputedStyle(document.querySelector("[data-canvas-viewport-transform]")).transform).a > k, previous.k);
+        return view();
+    };
+    const settled = await zoomIn(droppedView);
+    await page.clock.fastForward(501);
+    await page.waitForFunction(() => document.querySelector("[data-canvas-zoom-percent]")?.textContent === "52%");
+    near((await rect()).w, moved.w * droppedView.k / settled.k, "uninterrupted wheel commits");
+    const live = await zoomIn(settled);
+    await navigate(132, 86);
+    const secondDrop = await view();
+    assert.equal(secondDrop.k, live.k, "minimap navigation must preserve latest small wheel zoom");
+    await page.clock.fastForward(501);
+    await page.clock.resume();
+    await measure("second navigation");
+    const second = await rect();
+    near(second.x + second.w / 2, Math.floor(box.x + 132) - box.x, "second drag minimap x");
+    near(second.y + second.h / 2, Math.floor(box.y + 86) - box.y, "second drag minimap y");
+    assert.deepEqual(await view(), secondDrop, "stale small wheel must not move or rescale the main viewport");
 
     await page.mouse.move(700, 380);
     await page.mouse.wheel(0, 6000);

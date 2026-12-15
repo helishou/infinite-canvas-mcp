@@ -35,7 +35,14 @@ export class H3ClipInputs {
         const segments = metadata.segments as H3Segment[];
         const segment = segments.find((item) => String(item.id || "") === plan.segmentId)!;
         const defaults = this.defaults(input.runPlan?.defaults);
-        return { project, metadata, segments, segment, defaults };
+        const sceneDigest = (key: string) => {
+            const frozen = input.runPlan?.referenceDigests?.[key];
+            if (plan.sceneDigestKeys) return plan.sceneDigestKeys.includes(key) ? frozen : undefined;
+            // Old plans did not distinguish indexed digests from integrity-only hashes.
+            const indexed = this.stores.media?.meta(key)?.sha256;
+            return !frozen || frozen === indexed ? indexed || undefined : undefined;
+        };
+        return { project, metadata, segments, segment, defaults, sceneDigest };
     }
 
     cacheState(
@@ -47,13 +54,12 @@ export class H3ClipInputs {
     ) {
         override = withPlannedSeed(input, plan, override);
         const projectId = input.projectId;
-        const { project, metadata, segments, segment, defaults } = this.read(input, plan);
+        const { project, metadata, segments, segment, defaults, sceneDigest } = this.read(input, plan);
         const params = extractParams(segment, override, metadata, defaults);
         // A Clip's authored taskMode is its execution contract. Node-level mode
         // is only a default and can differ when one H3 node contains mixed modes.
         const taskMode = normalizeTaskMode(segment.taskMode || segment.mode || params.taskMode || params.mode);
-        const { compilation } = compileH3Submission(project, segment, taskMode, key =>
-            input.runPlan?.referenceDigests?.[key] || this.stores.media?.meta(key)?.sha256 || undefined);
+        const { compilation } = compileH3Submission(project, segment, taskMode, sceneDigest);
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
         const previous = plan.segmentIndex > 0 ? segments[plan.segmentIndex - 1] : undefined;
         let previousFingerprint = previous ? fingerprints.get(`${plan.nodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";

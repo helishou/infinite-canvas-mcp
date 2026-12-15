@@ -225,7 +225,7 @@ type ReferenceDerivation = {
 };
 
 /** bindings（画布）优先，artifact.references 兜底；两者皆无才返回空数组。 */
-function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: any, artifact: any, director: any): ReferenceDerivation {
+function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: any, artifact: any, director: any, sceneSubmission?: SegmentStateClip["sceneSubmission"]): ReferenceDerivation {
     const truth = Array.isArray(bindings)
         ? bindings
         : Array.isArray(artifact?.references) ? artifact.references as SegmentStateBinding[] : undefined;
@@ -251,10 +251,12 @@ function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: 
         return missingReason ? { ...identity, sent: false, missingReason } : { ...identity, sent: false };
     });
     const withMedia = truth.filter((reference: any) => str(reference?.storageKey).trim() && reference?.enabled !== false).length;
+    // 仍下发每个创作绑定；已折叠的场景别名不占模型图槽，也不是缺图。
+    const imageCount = sceneSubmission ? Object.keys(sceneSubmission.ordinals).length : withMedia;
     return {
         references,
-        sentCount: Math.min(withMedia, MAX_H3_REFERENCE_IMAGES),
-        limited: truth.length > MAX_H3_REFERENCE_IMAGES || withMedia < truth.length,
+        sentCount: Math.min(imageCount, MAX_H3_REFERENCE_IMAGES),
+        limited: imageCount > MAX_H3_REFERENCE_IMAGES || withMedia < truth.length,
     };
 }
 
@@ -360,7 +362,7 @@ export function deriveSegmentState(
         : typeof clip?.segmentIndex === "number" && Number.isInteger(clip.segmentIndex)
             ? clip.segmentIndex
             : foundIndex >= 0 ? foundIndex : undefined;
-    const referenceTruth = deriveReferences(bindings, segment, artifact, director);
+    const referenceTruth = deriveReferences(bindings, segment, artifact, director, clip?.sceneSubmission);
     const runtimeTruth = runtimeFacts(runtime, episodeId ?? str(draft?.episodeId), segmentId);
     const { upstreamStage } = runtimeTruth;
     // 段级 waitReason（tasks/generation_logs.params.waitReason）是真值；集级 job/run 只作兜底。

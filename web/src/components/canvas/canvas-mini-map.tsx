@@ -5,9 +5,9 @@ import { memo, useCallback, useMemo, useRef, useState } from "react";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { getNodeDefinition, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { type CanvasNodeData, type ViewportTransform } from "@/types/canvas";
+import { type CanvasNodeData, type Position, type ViewportTransform } from "@/types/canvas";
 
-export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, onViewportChange, onClose }: { nodes: CanvasNodeData[]; viewport: ViewportTransform; viewportSize: { width: number; height: number }; onViewportChange: (viewport: ViewportTransform) => void; onClose: () => void }) {
+export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, onNavigate, onClose }: { nodes: CanvasNodeData[]; viewport: ViewportTransform; viewportSize: { width: number; height: number }; onNavigate: (center: Position) => void; onClose: () => void }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const containerRef = useRef<HTMLDivElement>(null);
@@ -90,12 +90,7 @@ export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, on
         const rect = containerRef.current?.getBoundingClientRect();
         if (!rect) return;
 
-        const world = toWorld(event.clientX - rect.left, event.clientY - rect.top);
-        onViewportChange({
-            x: viewportSize.width / 2 - world.x * viewport.k,
-            y: viewportSize.height / 2 - world.y * viewport.k,
-            k: viewport.k,
-        });
+        onNavigate(toWorld(event.clientX - rect.left, event.clientY - rect.top));
     };
 
     return (

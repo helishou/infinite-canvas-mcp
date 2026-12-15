@@ -2412,6 +2412,11 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
                 missingReason: str(stateRef?.missingReason),
             };
         });
+        // 段卡、资产区、回执共用提交槽位；提示词编辑/校验继续使用原始绑定编号。
+        const submittedThumbnails = thumbnails.some(t => t.sceneAlias)
+            ? thumbnails.filter(t => !t.sceneAlias).map(t => t.ordinal === t.submitOrdinal ? t
+                : { ...t, ordinal: t.submitOrdinal, label: `图 ${t.submitOrdinal}` })
+            : thumbnails;
         // 视频真值只认画布 H3 段上真实关联到的 video: 产物（clip.storageKey → videoUrl）。
         // 编译回执 art.receipt 只证明「提示词编译过」，不代表这段出过片——之前拿它兜底，
         // 分镜重建后段 id 变了、媒体关联丢了，卡片却仍写「视频已生成」，点开却没有视频。
@@ -2478,7 +2483,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         return {
             id: segId, index: idx, title,
             // 模式标签以画布段真实 taskMode 为准：拆镜/绑定会更新画布段，source.segment.mode 可能过时（T2VA）。
-            prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, shotViews, sec, thumbnails, hasVideo,
+            prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, shotViews, sec, thumbnails, submittedThumbnails, hasVideo,
             firstShot: first, state,
             // 手写改写标记：模型稿无独立保存位置，这是唯一双轨信号。
             promptCustom: clip?.promptCustom === true,
@@ -3929,9 +3934,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             })()}</span>
                         </div>
                         {/* 参考图 chips（影策 .drama-chip）：首帧单独黑底 chip，其余「图 N」；没有首帧真值不造。 */}
-                        {(c.thumbnails.length || c.firstFrame) ? (() => {
-                            const firstFrame = c.thumbnails.find(t => /首帧|first[_ ]?frame|continuity_anchor|storyboard/i.test(`${t.label} ${t.role} ${t.name}`));
-                            const chips = [...(firstFrame ? [firstFrame] : []), ...c.thumbnails.filter(t => t !== firstFrame)];
+                        {(c.submittedThumbnails.length || c.firstFrame) ? (() => {
+                            const firstFrame = c.submittedThumbnails.find(t => /首帧|first[_ ]?frame|continuity_anchor|storyboard/i.test(`${t.label} ${t.role} ${t.name}`));
+                            const chips = [...(firstFrame ? [firstFrame] : []), ...c.submittedThumbnails.filter(t => t !== firstFrame)];
                             return (
                             <div className="flex flex-wrap items-start gap-1" data-studio-segment-refs
                                 onClick={(e) => {
@@ -4226,13 +4231,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             >
                 {editIdx !== null && cards[editIdx] ? (() => {
                     const c = cards[editIdx];
+                    const assetThumbnails = c.submittedThumbnails;
                     const editorSource = sourceOf(production);
                     // 影策 SegmentReceipt「生成依据回执」：常驻展开，每行只写本次生成实际读到的真值（state.references / 段模型能力 / 剧目设置）。
                     const receiptRows: Array<{ key: string; tone: "ok" | "warn" | "info"; label: string; value: string }> = (() => {
                         const out: Array<{ key: string; tone: "ok" | "warn" | "info"; label: string; value: string }> = [];
-                        const totalRefs = c.thumbnails.length;
-                        const sent = c.thumbnails.filter((t: any) => t.sent === true).length;
-                        const hasSentTruth = c.thumbnails.some((t: any) => typeof t.sent === "boolean");
+                        const totalRefs = assetThumbnails.length;
+                        const sent = assetThumbnails.filter((t: any) => t.sent === true).length;
+                        const hasSentTruth = assetThumbnails.some((t: any) => typeof t.sent === "boolean");
                         if (totalRefs) {
                             // 影策 segment-dialog.tsx:412：有未附图时追加「（未附图的按文字设定生成）」。
                             out.push(hasSentTruth
@@ -4429,7 +4435,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </div>
                     );
                     // 影策 ReferenceBoard「本段资产」：抽成变量以便放在左主列（与影策左栏 资产 → 提示词 同构），渲染内容与内联时逐字一致。
-                    const assetThumbnails = c.thumbnails.filter(t => !t.sceneAlias);
                     const imageCandidates = assetThumbnails.filter(t => t.media === "image" && !!(t.storageKey || t.url) && t.sent !== false).length;
                     const refsBoard = (
                         <div data-studio-segment-assets className="rounded-[8px] border border-border bg-card/60 p-3">
@@ -4475,14 +4480,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         const rawName = String(t.name || "");
                                         const displayName = rawName && !/^<图\d+>$/.test(rawName) ? rawName : "";
                                         return (
-                                        <div key={`${t.storageKey}:${ti}`} className="overflow-hidden rounded-[8px] border border-border bg-card p-1" title={referenceHoverText({ ...t, ordinal: t.submitOrdinal })}>
+                                        <div key={`${t.storageKey}:${ti}`} className="overflow-hidden rounded-[8px] border border-border bg-card p-1" title={referenceHoverText(t)}>
                                             {t.media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={t.media} /></div>
                                                 : t.url ? <img src={t.url} alt={String(t.label || "参考图")} className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="flex aspect-[4/3] w-full items-center justify-center rounded-[8px] text-[10px] text-muted-foreground">—</div>}
                                             <div className="pb-1 pt-1">
                                                 {displayName ? <div className="truncate text-[11px] font-semibold text-foreground" data-studio-segment-ref-name>{displayName}</div> : null}
                                                 <div className="mt-1 flex items-center gap-1">
                                                     <span className={`inline-flex h-[18px] items-center rounded-[4px] px-1 text-[11px] font-medium ${kindStyle}`} data-studio-segment-ref-kind>{REF_KIND_LABEL[kind]}</span>
-                                                    <span className="truncate text-[11px] text-muted-foreground" data-studio-segment-ref-ordinal>{t.media === "image" && t.ordinal > 0 ? `参考图 ${t.submitOrdinal}` : t.label}</span>
+                                                    <span className="truncate text-[11px] text-muted-foreground" data-studio-segment-ref-ordinal>{t.media === "image" && t.ordinal > 0 ? `参考图 ${t.ordinal}` : t.label}</span>
                                                 </div>
                                             </div>
                                             {missingLabel ? <div className="truncate px-1 pb-1 text-[9px] text-rose-500" data-studio-segment-ref-missing>{missingLabel}</div> : null}
