@@ -54,8 +54,8 @@ export class H3ChildMedia {
     }
 
     async verifyFrozenReferences(input: H3RunInput, references: ReadonlyArray<{ storageKey?: string }>) {
-        for (const reference of references) {
-            const key = String(reference.storageKey || ""), digest = input.runPlan?.referenceDigests?.[key];
+        for (const key of new Set(references.map(reference => String(reference.storageKey || "")).filter(Boolean))) {
+            const digest = input.runPlan?.referenceDigests?.[key];
             const media = key && this.stores.media.meta(key);
             if (digest && (!media || !fs.existsSync(media.filePath) || await sha256File(media.filePath) !== digest)) throw new Error(`参考文件在提交前已变化：${key}`);
         }

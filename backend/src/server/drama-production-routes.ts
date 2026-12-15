@@ -21,6 +21,7 @@ import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
 import { z } from "zod";
@@ -182,10 +183,31 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             const targets = queue?.targets ?? segmentExecutionTargets(project.nodes, owner, {
                 targetIds: Array.isArray(source.segments) ? new Set(sourceById.keys()) : undefined,
             });
+            const sceneDigests = new Map<string, string | undefined>();
+            const sceneDigest = (key: string) => {
+                if (!sceneDigests.has(key)) {
+                    const media = backend.getMediaFile(key);
+                    // Polling status should not read image bodies on old archives.
+                    sceneDigests.set(key, media?.sha256 || undefined);
+                }
+                return sceneDigests.get(key);
+            };
             for (const [targetId, { clip: segment }] of targets) {
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
                 const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
                 const state = collectClipState(segment, bindings);
+                if (!queue && Array.isArray(segment.referenceBindings)
+                    && segment.referenceBindings.filter(binding => binding?.enabled !== false && binding?.role === "scene").length > 1
+                    && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
+                    && segment.storyboardCompositeEnabled !== true) {
+                    try {
+                        const compilation = compileReferenceSubmission(project, segment, { collapseSceneSlots: true, sceneDigest });
+                        if (compilation.sceneReferenceAliases) state.sceneSubmission = {
+                            aliases: compilation.sceneReferenceAliases,
+                            ordinals: Object.fromEntries(compilation.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])),
+                        };
+                    } catch { /* Leave editable bindings untouched if the submission cannot be resolved. */ }
+                }
                 if (Object.keys(state).length) clipStates[targetId] = state;
                 if (bindings) bindingsBySegment[targetId] = bindings;
             }

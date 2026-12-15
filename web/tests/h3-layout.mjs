@@ -96,6 +96,24 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     const action = async locator => small ? locator.tap() : locator.click();
     await action(scopes.getByRole("button").last());
     assert.equal(await scopes.getByRole("button").last().getAttribute("aria-pressed"), "true");
+    if (small) {
+        // A touch synthesizes mouseover between pointerup and click. The generic
+        // toolbar used to appear over this exact scope button and swallow the tap.
+        const toolbar = canvas.locator("[data-canvas-node-toolbar]");
+        await toolbar.waitFor();
+        const bar = await toolbar.boundingBox();
+        const box = await node.boundingBox();
+        assert.ok(bar.y >= box.y + box.height && bar.y + bar.height <= vp.height - 112, "hover toolbar sits below H3 and above the dock");
+        await root.locator(".nfh3-settings-model .ant-select").tap();
+        const dropdown = page.locator(".ant-select-dropdown:visible");
+        await dropdown.waitFor();
+        await frame(page);
+        const popup = await dropdown.boundingBox();
+        assert.ok(popup.x >= -1 && popup.x + popup.width <= vp.width + 1, "model dropdown stays in the narrow viewport");
+        await page.touchscreen.tap(120, 650);
+        await dropdown.waitFor({ state: "hidden" });
+        assert.equal(await scopes.getByRole("button").last().getAttribute("aria-pressed"), "true");
+    }
     await action(scopes.getByRole("button").first());
     assert.equal(await scopes.getByRole("button").first().getAttribute("aria-pressed"), "true");
     const clips = root.locator(".minimax-tl-clip");

@@ -67,6 +67,20 @@ export class H3RunPlanner {
             catch (error) { diagnostics.push({ code: 'H3_LATENT_RESUME_UNAVAILABLE', nodeId: firstPlan.nodeId, segmentId: firstPlan.segmentId, message: (error as Error).message }); }
         }
         const hashedReferences = new Map<string, string | null>();
+        const sceneDigestFor = (key: string) => {
+            const media = this.stores.media.meta(key);
+            const digest = media?.sha256 || undefined;
+            if (digest) { hashedReferences.set(key, digest); inspectedReferenceDigests?.set(key, digest); }
+            return digest;
+        };
+        const digestFor = (key: string) => {
+            if (!hashedReferences.has(key)) {
+                const digest = archivedMediaDigest(this.stores.media.meta(key));
+                hashedReferences.set(key, digest);
+                if (digest) inspectedReferenceDigests?.set(key, digest);
+            }
+            return hashedReferences.get(key) || undefined;
+        };
         const inspected = plans.map(plan => {
             const node = (project.nodes as Array<Record<string, unknown>>).find(item => item.id === plan.nodeId)!;
             const metadata = recordOf(node.metadata);
@@ -91,7 +105,7 @@ export class H3RunPlanner {
             // remain compilation baselines, not content locks on this generation entry.
             for (const message of h3StoryboardIssues(segment)) issue('STORYBOARD_MISMATCH', message);
             let compilation: ReturnType<typeof compileReferenceSubmission> | undefined;
-            try { compilation = compileH3Submission(project, segment, String(effective.params.taskMode)).compilation; assertReferenceCompilation(compilation); }
+            try { compilation = compileH3Submission(project, segment, String(effective.params.taskMode), sceneDigestFor).compilation; assertReferenceCompilation(compilation); }
             catch (error) { issue('REFERENCE_INVALID', (error as Error).message); }
             if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
             const { params, sources, policy } = effective;
@@ -111,12 +125,7 @@ export class H3RunPlanner {
                     references: clip.referenceMap.map(reference => {
                         const key = String(reference.storageKey || "");
                         if (!key) return { ...reference, sha256: null };
-                        if (!hashedReferences.has(key)) {
-                            const digest = archivedMediaDigest(this.stores.media.meta(key));
-                            hashedReferences.set(key, digest);
-                            if (digest) inspectedReferenceDigests?.set(key, digest);
-                        }
-                        return { ...reference, sha256: hashedReferences.get(key) || null };
+                        return { ...reference, sha256: digestFor(key) || null };
                     }),
                 };
             }),

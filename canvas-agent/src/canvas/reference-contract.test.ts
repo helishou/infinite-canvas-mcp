@@ -489,3 +489,20 @@ test("same archived ordinary scene collapses to one Ref2VA slot and remaps old p
     assert.equal(shared.references.length, 5);
     assert.equal(shared.sceneReferenceAliases, undefined);
 });
+
+test("Ref2VA coalesces distinct scene archive keys only when trusted digests and uses match", () => {
+    const ref = (id: string, storageKey: string, extra = {}) => ({
+        id, assetId: id, label: "澜河河底（纯环境）", mediaType: "image", enabled: true,
+        role: "scene", usage: "reference", storageKey, ...extra,
+    });
+    const original = "水底 <Picture 1> <Picture 2>，下一角度 <Picture 3>，尾帧 <Picture 4>。";
+    const segment = { taskMode: "ref2va", prompt: original, referenceBindings: [
+        ref("base", "image:A"), ref("copy", "image:B"), ref("new-angle", "image:C"), ref("end", "image:B", { usage: "last_frame" }),
+    ] };
+    const digestByKey: Record<string, string> = { "image:A": "a".repeat(64), "image:B": "a".repeat(64), "image:C": "c".repeat(64) };
+    const compiled = compileReferenceSubmission({}, segment, { collapseSceneSlots: true, sceneDigest: key => digestByKey[key] });
+    assert.deepEqual(compiled.references.map(r => r.id), ["base", "new-angle", "end"]);
+    assert.equal(compiled.compiledPrompt, "水底 <Picture 1> <Picture 1>，下一角度 <Picture 2>，尾帧 <Picture 3>。");
+    assert.equal(compileReferenceSubmission({}, segment, { collapseSceneSlots: true }).references.length, 4);
+    assert.equal(compileReferenceSubmission({}, segment, { collapseSceneSlots: true, sceneDigest: () => "not-a-digest" }).references.length, 4);
+});

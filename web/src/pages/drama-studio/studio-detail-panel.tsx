@@ -2383,7 +2383,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const thumbnails = refs.map((r, ri) => {
             const rawLabel = str(r.label);
             const bindingId = str(r.id || ("bindingId" in r ? r.bindingId : undefined));
-            const sceneAlias = !!clip?.sceneReferenceAliases && Object.hasOwn(clip.sceneReferenceAliases, bindingId);
+            const sceneAliases = segState?.sceneSubmission?.aliases ?? clip?.sceneReferenceAliases;
+            const sceneAlias = !!sceneAliases && Object.hasOwn(sceneAliases, bindingId);
             const media = mediaTypes[ri];
             const ordinal = ordinals[ri];
             const storageKey = str(r.storageKey);
@@ -2406,7 +2407,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
                 ordinal,
                 roleKind: referenceKindOf(`${rawLabel} ${str(r.role)} ${str(r.name || "")}`),
                 sceneAlias,
-                submitOrdinal: clip?.submissionOrdinals?.[bindingId] ?? ordinal,
+                submitOrdinal: segState?.sceneSubmission?.ordinals[bindingId] ?? clip?.submissionOrdinals?.[bindingId] ?? ordinal,
                 sent: stateRef?.sent,
                 missingReason: str(stateRef?.missingReason),
             };

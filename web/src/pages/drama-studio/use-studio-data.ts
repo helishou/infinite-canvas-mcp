@@ -211,6 +211,7 @@ export type ClipFailureByTarget = Record<string, string>;
  */
 export type StudioSegmentState = {
     promptStatus?: "none" | "queued" | "running" | "ready" | "stale" | "failed";
+    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>> };
     promptError?: string;
     waitReason?: string;
     upstreamStage?: string;

@@ -58,7 +58,8 @@ export class H3ChildSubmission {
             const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
                 || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
                 || H3_DEFAULT_SELECTED_VIDEO_MODEL;
-            const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode);
+            const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, key =>
+                input.runPlan?.referenceDigests?.[key] || this.stores.media.meta(key)?.sha256 || undefined);
             assertReferenceCompilation(compilation);
             const submittedCompilationReferences = compilation.references;
             const scenePrompt = h3ScenePrompt(project, segment, compilation);
@@ -101,7 +102,7 @@ export class H3ChildSubmission {
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
             const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, params, runtimeTaskMode);
-            await media.verifyFrozenReferences(input, submittedCompilationReferences);
+            await media.verifyFrozenReferences(input, [...submittedCompilationReferences, ...editableReferences]);
             // Reference preparation and tail extraction can yield while the user cancels.
             this.hooks.assertActive(parent.id);
             const submission = {

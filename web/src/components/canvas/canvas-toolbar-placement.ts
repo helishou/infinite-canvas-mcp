@@ -63,3 +63,18 @@ export function overlapsNode(left: number, top: number, card: PlacementSize, nod
         && top < node.top + node.height - slack
         && top + card.height > node.top + slack;
 }
+
+// The generic toolbar translates up by its own height: CSS top is its bottom edge.
+// Keep the phone's top/bottom control strips free. If clamping would put the bar
+// on an interactive H3 workbench, use the space below that node instead.
+export function canvasToolbarBottom(nodeTop: number, canvas: PlacementSize, h3Height?: number) {
+    const gap = 14;
+    const toolbarHeight = 48;
+    const phone = canvas.width <= 600;
+    const minBottom = phone ? 156 : 64;
+    const maxBottom = canvas.height - (phone ? 112 : 16);
+    const usual = Math.max(minBottom, phone ? Math.min(nodeTop - gap, maxBottom) : nodeTop - gap);
+    if (h3Height === undefined || usual <= nodeTop) return usual;
+    const below = Math.max(minBottom, nodeTop + h3Height + gap + toolbarHeight);
+    return below <= maxBottom ? below : usual;
+}

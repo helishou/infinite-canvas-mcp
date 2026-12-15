@@ -275,7 +275,7 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
         (binding) => binding.id);
 }
 
-export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean } = {}): ReferenceCompilation {
+export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean; sceneDigest?: (storageKey: string) => string | undefined } = {}): ReferenceCompilation {
     const catalog = new Map(referenceCatalogOf(project).map((asset) => [asset.id, asset]));
     const { bindings: rawBindings, migratedLegacyRefs } = referenceBindingsOf(segment);
     const originalBindings = resolveCharacterGroupBindings(rawBindings, segment);
@@ -402,7 +402,7 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     const promptWithBoundOutfits = bindOutfitReferenceDetails(promptWithBoundSubjects, project, segment, references, bySubjectId);
     const sceneProjection = !options.collapseSceneSlots
         ? { references, prompt: promptWithBoundOutfits, aliases: {} }
-        : collapseDuplicateScenePictures(segment, references, promptWithBoundOutfits);
+        : collapseDuplicateScenePictures(segment, references, promptWithBoundOutfits, options.sceneDigest);
     if (sceneProjection.references !== references) {
         for (let i = issues.length - 1; i >= 0; i--) {
             const issue = issues[i];
@@ -422,7 +422,8 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
 }
 
 /** Only ordinary archived scene images are interchangeable. Never merge first/last frames, look slots or by title. */
-function collapseDuplicateScenePictures(segment: Record<string, unknown>, references: CompiledReference[], prompt: string) {
+function collapseDuplicateScenePictures(segment: Record<string, unknown>, references: CompiledReference[], prompt: string,
+    sceneDigest?: (storageKey: string) => string | undefined) {
     const aliases: Record<string, string> = Object.create(null);
     const mode = String(segment.taskMode || segment.mode || "ref2va").toLowerCase();
     if (mode !== "ref2va") return { references, prompt, aliases };
@@ -430,11 +431,16 @@ function collapseDuplicateScenePictures(segment: Record<string, unknown>, refere
     const mapping = new Map<number, number>();
     const kept: CompiledReference[] = [];
     let picture = 0;
+    const candidateCount = references.filter(isOrdinaryScenePicture).length;
+    if (candidateCount < 2) return { references, prompt, aliases };
+    const digestByKey = new Map<string, string | undefined>();
     for (const ref of references) {
         if (ref.mediaType !== "image") { kept.push(ref); continue; }
-        const key = ref.role === "scene" && ref.usage === "reference" && ref.storageKey
-            && !ref.groupId && !ref.outfitId
-            ? JSON.stringify([ref.storageKey, ref.subjectId || "", ref.retentionLevel || "",
+        const storageKey = isOrdinaryScenePicture(ref) ? ref.storageKey! : "";
+        if (storageKey && !digestByKey.has(storageKey)) digestByKey.set(storageKey, sceneDigest?.(storageKey));
+        const digest = storageKey ? digestByKey.get(storageKey) : undefined;
+        const key = storageKey
+            ? JSON.stringify([digest && /^[0-9a-f]{64}$/i.test(digest) ? `sha256:${digest.toLowerCase()}` : `key:${storageKey}`, ref.subjectId || "", ref.retentionLevel || "",
                 [...new Set(ref.picturePurpose || [])].sort()])
             : "";
         const prior = key ? seen.get(key) : undefined;
@@ -448,6 +454,11 @@ function collapseDuplicateScenePictures(segment: Record<string, unknown>, refere
     if (!Object.keys(aliases).length) return { references, prompt, aliases };
     return { references: kept, aliases, prompt: prompt.replace(/<Picture\s+(\d+)>/giu,
         (tag, ordinal: string) => mapping.has(Number(ordinal)) ? `<Picture ${mapping.get(Number(ordinal))}>` : tag) };
+}
+
+function isOrdinaryScenePicture(ref: CompiledReference) {
+    return ref.mediaType === "image" && ref.role === "scene" && ref.usage === "reference"
+        && !!ref.storageKey && !ref.groupId && !ref.outfitId;
 }
 
 function promptUsesSubmissionPictureOrder(

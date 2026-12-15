@@ -3,11 +3,15 @@ import { appendScenePalettePrompt, sceneNodesByIds } from "./scene-generation-co
 import { remapCompositePrompt, storyboardCompositeDirective, storyboardCompositePlan } from "./storyboard-composite.js";
 import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
 
-export function compileH3Submission(project: Record<string, unknown>, segment: H3Segment, taskMode: string) {
+export function compileH3Submission(project: Record<string, unknown>, segment: H3Segment, taskMode: string,
+    sceneDigest?: (key: string) => string | undefined) {
     const cleaned = withoutLegacyQuickStoryboard(segment);
     const composite = storyboardCompositePlan({ ...cleaned, taskMode });
-    const original = compileReferenceSubmission(project, { ...cleaned, taskMode }, { collapseSceneSlots: cleaned.storyboardCompositeEnabled !== true });
-    if (!composite) return { compilation: original, composite: null, editableReferences: original.references };
+    const source = { ...cleaned, taskMode };
+    const original = compileReferenceSubmission(project, source, { collapseSceneSlots: cleaned.storyboardCompositeEnabled !== true, sceneDigest });
+    // Preserve both keys for snapshot verification even when one no longer occupies a model slot.
+    const editableReferences = original.sceneReferenceAliases ? compileReferenceSubmission(project, source).references : original.references;
+    if (!composite) return { compilation: original, composite: null, editableReferences };
     const effectiveSegment = { ...cleaned, taskMode, referenceBindings: composite.bindings };
     const collapsed = compileReferenceSubmission(project, effectiveSegment);
     const mappedPrompt = remapCompositePrompt(String(cleaned.prompt || ""), composite, original.references, collapsed.references);

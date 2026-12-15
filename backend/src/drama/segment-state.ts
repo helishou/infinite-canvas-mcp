@@ -69,6 +69,7 @@ export type SegmentStateClip = {
     taskMode?: string;
     /** 段卡和队列共用的有效参考图，包括读取时派生的占位。 */
     referenceBindings?: SegmentStateBinding[];
+    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>> };
     /** 画布段在 Clip 数组里的真实序位。 */
     segmentIndex?: number;
     /** Current task identity and status, as resolved against the exact Clip. */
@@ -112,6 +113,7 @@ export type SegmentReferenceState = {
 
 export type SegmentState = {
     promptStatus: PromptStatus;
+    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>> };
     _promptStateFallback?: true;
     promptError?: string;
     waitReason?: string;
@@ -364,6 +366,7 @@ export function deriveSegmentState(
     // 段级 waitReason（tasks/generation_logs.params.waitReason）是真值；集级 job/run 只作兜底。
     const waitReason = firstText(clip?.waitReason) ?? (clip?.execution ? undefined : runtimeTruth.waitReason);
     const base: SegmentState = { promptStatus: "none", references: referenceTruth.references };
+    if (clip?.sceneSubmission) base.sceneSubmission = clip.sceneSubmission;
     if (upstreamStage) base.upstreamStage = upstreamStage;
     if (waitReason) base.waitReason = waitReason;
 

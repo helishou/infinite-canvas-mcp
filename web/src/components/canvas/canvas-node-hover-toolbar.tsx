@@ -6,7 +6,8 @@ import { useTranslation } from "react-i18next";
 import { useMobileBack } from "@/hooks/use-mobile-back";
 import { useCanvasHost } from "@/lib/canvas/canvas-host";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { placeProductionCard } from "./canvas-toolbar-placement";
+import { isH3NodeType } from "@/lib/canvas/canvas-delta";
+import { canvasToolbarBottom, placeProductionCard } from "./canvas-toolbar-placement";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { formatBytes, getDataUrlByteSize } from "@/lib/image-utils";
 import { useCopyText } from "@/hooks/use-copy-text";
@@ -191,8 +192,8 @@ export function CanvasNodeHoverToolbar({
 
     const activeNode = node;
     const left = viewport.x + (node.position.x + node.width / 2) * viewport.k;
-    const top = viewport.y + node.position.y * viewport.k - 14;
-    if (!Number.isFinite(left) || !Number.isFinite(top)) return null;
+    const nodeTop = viewport.y + node.position.y * viewport.k;
+    if (!Number.isFinite(left) || !Number.isFinite(nodeTop)) return null;
     const isSmartGenerationNode = node.type === CanvasNodeType.Config && node.metadata?.smart === true;
     const smartMode = isSmartGenerationNode ? node.metadata?.generationMode || "image" : undefined;
     const isImage = node.type === CanvasNodeType.Image || (isSmartGenerationNode && smartMode === "image");
@@ -282,7 +283,9 @@ export function CanvasNodeHoverToolbar({
         children: group.actions.map((tool) => ({ key: tool.id, label: tool.label || tool.title, icon: tool.loading ? <LoaderCircle className="size-4 animate-spin" /> : tool.icon, danger: tool.danger || group.id === "danger", disabled: tool.disabled, onClick: tool.onClick })),
     }));
     if (hasImage) actionMenuItems.push({ type: "divider" }, { key: "customize", label: t("canvas.imageTools.customize"), icon: <Settings2 className="size-4" />, onClick: openImageToolSettings });
-    const toolbarTop = availableWidth <= 600 ? Math.max(156, Math.min(top, (canvasSize?.height || window.innerHeight) - 112)) : Math.max(64, top);
+    const toolbarTop = canvasToolbarBottom(nodeTop, {
+        width: availableWidth, height: canvasSize?.height || window.innerHeight,
+    }, isH3NodeType(node.type) ? node.height * viewport.k : undefined);
     const toolbarLeft = Math.min(Math.max(8 + toolbarWidth / 2, left), Math.max(8 + toolbarWidth / 2, availableWidth - toolbarWidth / 2 - 8));
     const selectableImageToolbarTools = [...baseToolbarTools, ...nodeToolbarTools].filter((tool) => tool.id !== "retry") as ImageToolbarSettingsTool[];
 

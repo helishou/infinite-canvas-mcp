@@ -12,7 +12,7 @@ export type H3DraftSnapshot = { project: CanvasProject; defaults: Record<string,
 
 export class H3ClipInputs {
     constructor(
-        private readonly stores: Pick<Stores, "projects" | "settings" | "logs">,
+        private readonly stores: Pick<Stores, "projects" | "settings" | "logs"> & Partial<Pick<Stores, "media">>,
         private readonly snapshot?: H3DraftSnapshot,
     ) {}
 
@@ -52,7 +52,8 @@ export class H3ClipInputs {
         // A Clip's authored taskMode is its execution contract. Node-level mode
         // is only a default and can differ when one H3 node contains mixed modes.
         const taskMode = normalizeTaskMode(segment.taskMode || segment.mode || params.taskMode || params.mode);
-        const { compilation } = compileH3Submission(project, segment, taskMode);
+        const { compilation } = compileH3Submission(project, segment, taskMode, key =>
+            input.runPlan?.referenceDigests?.[key] || this.stores.media?.meta(key)?.sha256 || undefined);
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
         const previous = plan.segmentIndex > 0 ? segments[plan.segmentIndex - 1] : undefined;
         let previousFingerprint = previous ? fingerprints.get(`${plan.nodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
