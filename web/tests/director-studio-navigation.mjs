@@ -1,10 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import path from "node:path";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 
 // Real router, Director and Studio. The only tool event is synthetic; every business request stays in this fixture.
+// Vite 7's optimizer cache key omits entries. Reusing the Studio fixture's cache for index.html
+// can load two React module URLs when lazy routes trigger re-optimization with HMR disabled.
+const cacheDir = mkdtempSync(path.join(tmpdir(), "director-studio-vite-"));
 const server = await createServer({
+    cacheDir,
     root: path.resolve(import.meta.dirname, ".."),
     server: { host: "127.0.0.1", port: 0, hmr: false },
     optimizeDeps: { entries: ["index.html"], include: ["dayjs", "zustand/react/shallow"] },
@@ -93,10 +99,13 @@ try {
         await route.fulfill({ json });
     });
 
-    await page.goto(origin + "/drama-studio?dramaId=recent&episodeId=recent-ep", { waitUntil: "domcontentloaded", timeout: 360000 });
+    await page.goto(origin + "/drama-studio?dramaId=recent&episodeId=recent-ep", { waitUntil: "domcontentloaded" });
     console.log("Opened Studio");
     const header = page.locator("[data-studio-episode-header] h2");
-    await header.filter({ hasText: recent.title }).waitFor({ timeout: 480000 });
+    const routeError = page.getByRole("heading", { level: 1, name: "页面渲染出错", exact: true });
+    await header.filter({ hasText: recent.title }).or(routeError).waitFor();
+    // The route boundary catches render errors before Playwright's pageerror event.
+    if (await routeError.isVisible()) throw new Error(await routeError.locator("..").textContent());
     await page.waitForFunction(() => Boolean(window.fixtureDirector));
     console.log("Ready for synthetic navigation");
     const navigate = async () => {
@@ -203,4 +212,5 @@ try {
 } finally {
     await browser?.close();
     await server.close();
+    rmSync(cacheDir, { recursive: true, force: true });
 }
