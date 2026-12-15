@@ -1,10 +1,21 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import path from "node:path";
+import { tmpdir } from "node:os";
 
 // node tests/studio-refresh.mjs --final-covers [--dark]
 export async function checkFinalCovers(page, origin, theme) {
     const fixture = args => execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=8:d=20", "-threads", "1", ...args]);
-    const media = fixture(["-c:v", "libvpx", "-f", "webm", "pipe:1"]);
+    const dir = mkdtempSync(path.join(tmpdir(), "studio-final-covers-"));
+    let media;
+    try {
+        const file = path.join(dir, "final.webm");
+        fixture(["-c:v", "libvpx", file]);
+        media = readFileSync(file);
+    } finally {
+        rmSync(dir, { recursive: true });
+    }
     const image = fixture(["-frames:v", "1", "-c:v", "libwebp", "-f", "image2pipe", "pipe:1"]);
     const nums = Array.from({ length: 44 }, (_, i) => i);
     const shots = nums.map(i => ({ id: "S" + i, story_order: i, visual: "画面 " + i, duration_frames: 48 }));
@@ -34,7 +45,13 @@ export async function checkFinalCovers(page, origin, theme) {
                 return route.fulfill({ contentType: "image/webp", body: image });
             }
             reads.push({ key, kind: "video" });
-            return route.fulfill({ contentType: "video/webm", body: media });
+            const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || "");
+            if (!range) return route.fulfill({ contentType: "video/webm", body: media });
+            const start = Number(range[1]), end = Math.min(Number(range[2] || media.length - 1), media.length - 1);
+            return route.fulfill({
+                status: 206, contentType: "video/webm", body: media.subarray(start, end + 1),
+                headers: { "accept-ranges": "bytes", "content-range": `bytes ${start}-${end}/${media.length}` },
+            });
         }
         return route.fallback();
     });
@@ -56,10 +73,45 @@ export async function checkFinalCovers(page, origin, theme) {
     assert.equal(await row(43).locator("img").count(), 0);
     const initial = reads.filter(r => r.kind === "poster").length;
     assert.ok(initial < 45);
-    await row(1).click();
+    await final.locator("[data-studio-preview-row]").nth(1).press("Enter");
     await page.waitForFunction(() => (document.querySelector("[data-studio-player] video")?.currentTime ?? 0) > 0.2);
+    const follow = final.locator("[data-studio-preview-follow]");
+    const list = final.locator("[data-studio-preview-list]");
+    const checkAligned = () => page.waitForFunction(() => {
+        const list = document.querySelector("[data-studio-preview-list]");
+        const row = list?.querySelector('[data-studio-preview-row][data-active="true"]');
+        const header = list?.firstElementChild;
+        if (!row || !header) return false;
+        const expected = Math.max(0, Math.min(list.scrollHeight - list.clientHeight,
+            row.getBoundingClientRect().top - list.getBoundingClientRect().top + list.scrollTop - header.getBoundingClientRect().height));
+        return Math.abs(list.scrollTop - expected) < 2;
+    }, null, { timeout: 6_000 });
+    await list.hover();
+    await page.mouse.wheel(0, 9_000);
+    await page.waitForFunction(() => document.querySelector("[data-studio-preview-list]")?.scrollTop > 500);
+    await follow.getByText("跟随播放 关").waitFor();
+    await follow.click();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.match(await follow.innerText(), /跟随播放 开/, "the follow button must not turn itself off when the playhead is far away");
+    await checkAligned();
+    assert.equal(await follow.getAttribute("aria-pressed"), "true");
+    const video = final.locator("video");
+    await video.evaluate(el => { el.currentTime = 12; });
+    await page.waitForFunction(() => {
+        const video = document.querySelector("[data-studio-player] video");
+        const index = document.querySelector('[data-studio-preview-row][data-active="true"] [data-studio-thumb-index]');
+        return !video?.seeking && Math.abs(video?.currentTime - 12) < 0.1 && Number(index?.dataset.studioThumbIndex) > 20;
+    }, null, { timeout: 8_000 });
+    await checkAligned();
+    await follow.getByText("跟随播放 开").waitFor();
+    await list.evaluate(el => el.scrollBy({ top: -250, behavior: "instant" }));
+    await follow.getByText("跟随播放 关").waitFor({ timeout: 6_000 });
+    assert.equal(await follow.getAttribute("aria-pressed"), "false");
+    await follow.click();
+    await checkAligned();
+    await follow.getByText("跟随播放 开").waitFor();
     await row(43).scrollIntoViewIfNeeded();
     await page.waitForFunction(() => document.querySelector('[data-studio-thumb-index="43"] img')?.naturalWidth > 0);
     assert.equal(await final.locator("video").count(), 1);
-    console.log(theme, { shots: 44, initialPosterRequests: initial, uniqueVideoSources: 1, seek: "pass", lazyScroll: "pass" });
+    console.log(theme, { shots: 44, initialPosterRequests: initial, uniqueVideoSources: 1, seek: "pass", lazyScroll: "pass", follow: "pass" });
 }
