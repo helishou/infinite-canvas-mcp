@@ -1,4 +1,5 @@
 import express, { type Express } from "express";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import sharp from "sharp";
@@ -13,6 +14,34 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
   events: BackendEventBus;
 }) {
   // ── Media ────────────────────────────────────────────────────────────
+  // Whole-package preflight, before the first upload. Do not trust an old DB digest
+  // for a missing/truncated backing file; the preserve-existing upload rechecks on commit.
+  app.post("/media/archive/preflight", async (req, res) => {
+    const files = req.body?.files;
+    if (!Array.isArray(files) || files.length > 500 || files.some(file =>
+      !file || typeof file.storageKey !== "string" || !file.storageKey.trim() || file.storageKey.trim() !== file.storageKey
+      || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > 100 * 1024 * 1024
+      || typeof file.sha256 !== "string" || !/^[a-f0-9]{64}$/.test(file.sha256)
+    )) return void res.status(400).json({ ok: false, error: "归档包含无效媒体，或文件超过单个 100 MB 的限制" });
+    for (const { storageKey, bytes, sha256 } of files) {
+      const stored = stores.media.meta(storageKey);
+      if (!stored) continue;
+      let matches = false;
+      try {
+        if (stored.bytes === bytes && (await fs.promises.stat(stored.filePath)).size === bytes) {
+          const digest = createHash("sha256");
+          for await (const chunk of fs.createReadStream(stored.filePath)) digest.update(chunk);
+          matches = digest.digest("hex") === sha256;
+        }
+      } catch { /* existing key without readable bytes is not safe to overwrite */ }
+      if (!matches) return void res.status(409).json({
+        ok: false, code: "MEDIA_ARCHIVE_KEY_CONFLICT",
+        error: `媒体键 ${storageKey} 在当前媒体库指向不同内容，或其原文件缺失。未上传归档文件；请选择匹配的后台或归档。`,
+      });
+    }
+    res.json({ ok: true });
+  });
+
   /** 上传媒体（JSON 兼容入口；新代码优先使用 /media/upload-binary） */
   app.post("/media/upload", (req, res) => {
     const body = req.body as {
@@ -89,6 +118,7 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
           mimeType,
           category,
           storageKey: storageKeyHeader || undefined,
+          preserveExisting: String(req.headers["x-media-preserve-existing"] || "") === "1",
           width: Number(req.headers["x-media-width"]) || null,
           height: Number(req.headers["x-media-height"]) || null,
           durationMs: Number(req.headers["x-media-duration-ms"]) || null,
@@ -108,10 +138,12 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
             },
           });
       } catch (error) {
+        const code = (error as { code?: string } | undefined)?.code === "MEDIA_ARCHIVE_KEY_CONFLICT" ? "MEDIA_ARCHIVE_KEY_CONFLICT" : undefined;
         res
-          .status(400)
+          .status(code ? 409 : 400)
           .json({
             ok: false,
+            ...(code ? { code } : {}),
             error: error instanceof Error ? error.message : String(error),
           });
       }

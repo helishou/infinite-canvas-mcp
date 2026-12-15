@@ -7,6 +7,8 @@ description: Implemented changes that still need manual verification
 
 - H3 workbench layout: open an existing node at desktop and narrow widths, confirm the preview, current Clip and settings do not overlap, and keep model and style selectors reachable. Resize the settings pane and reload, then drag the selected node at low zoom without opening another editor.
 
+- Studio data after save: hold a pre-save production GET, save an asset, and confirm that the new production revision and Clip summary appear before releasing the older response. Switch dramas during another save; the new drama must not be refreshed by the old write. Confirm that storyboards, project assets and looks share one canvas read.
+
 - H3 quality: choose 900p and 1080p with a width/height capable workflow; verify exact dimensions after reload, portrait and current/all Clip scope. A remote model with a 720p cap must not accept higher presets.
 
 - Studio storyboard: in a test episode where a separate Clip has a broken Picture reference, select only the healthy Clip. Verify that preflight and submission address the same Clip. Selecting the broken Clip or selecting both must still block. Check that an enabled tail-frame transition reports a missing predecessor video.

@@ -531,7 +531,7 @@ export type DramaPipelinePauseReport = {
 /** Optional in-process reader for the Backend's own read-only queue projection. */
 export type StudioSegmentQueueReader = {
     listEpisodes(dramaId: string): Array<{ id: string; episodeNumber: number; canvasId: string | null }>;
-    readEpisode(episodeId: string): { segments: Array<Record<string, unknown>>; canvasSegmentIds: ReadonlyMap<string, string> };
+    readEpisode(episodeId: string): { segments: Array<Record<string, unknown>>; canvasSegmentIds: ReadonlyMap<string, string>; canvasNodeIds?: ReadonlyMap<string, string> };
 };
 
 export type DramaPipelineOptions = {
@@ -4429,6 +4429,7 @@ export class DramaPipeline {
                 let segments: Array<Record<string, any>>;
                 let canvasOfEpisode = String(ep.canvasId || "");
                 let directCanvasSegmentIds: ReadonlyMap<string, string> | undefined;
+                let directCanvasNodeIds: ReadonlyMap<string, string> | undefined;
                 try {
                     if (reader) {
                         // The HTTP status response and unrelated clients must
@@ -4437,6 +4438,7 @@ export class DramaPipeline {
                         const direct = reader.readEpisode(episodeId);
                         segments = direct.segments;
                         directCanvasSegmentIds = direct.canvasSegmentIds;
+                        directCanvasNodeIds = direct.canvasNodeIds;
                     } else {
                         const { production } = await this.getProduction(episodeId);
                         const source = (production?.draft?.director?.source || production?.source || {}) as Record<string, any>;
@@ -4444,32 +4446,34 @@ export class DramaPipeline {
                         canvasOfEpisode ||= String(production?.draft?.canvasId || "");
                     }
                 } catch { continue; }
-                // 时间/模型/尝试等仍按精确日志追溯，不从段状态猜测。
-                const logBySegment = new Map<string, Record<string, any>>();
-                if (canvasOfEpisode) {
-                    try {
-                        // 进程内直查（不走 HTTP 自调用）：自调用在重载/高负载下会被 terminated
-                        // 整批打掉，整集段行的时间/模型/taskId 全空还会被 5s 缓存钉住；
-                        // 直查同库只读、只取队列行需要的列（不碰 params/references/inputCounts）。
-                        // 按 segment_id 取最近一次，与原 summary 口径一致（started_at 最新优先）。
-                        const listed = this.store.latestGenerationLogsBySegment(canvasOfEpisode);
-                        for (const log of listed) {
-                            const key = String(log.segmentId || log.segment_id || "");
-                            if (!key) continue;
-                            const prior = logBySegment.get(key);
-                            const at = String(log.startedAt || log.started_at || log.createdAt || "");
-                            const priorAt = String(prior?.startedAt || prior?.started_at || prior?.createdAt || "");
-                            if (!prior || at > priorAt) logBySegment.set(key, log);
+                // Modern rows use the exact task receipt. Load the compact
+                // legacy summary only when a row predates stable task linkage.
+                let legacyLogs: Map<string, Array<Record<string, any>>> | undefined;
+                const legacyLog = (clipId: string, nodeId?: string) => {
+                    if (!canvasOfEpisode || !clipId) return undefined;
+                    if (!legacyLogs) {
+                        legacyLogs = new Map();
+                        try {
+                            for (const log of this.store.latestGenerationLogsBySegment(canvasOfEpisode)) {
+                                const id = String(log.segment_id || "");
+                                const candidates = legacyLogs.get(id) ?? [];
+                                candidates.push(log);
+                                legacyLogs.set(id, candidates);
+                            }
+                        } catch (error) {
+                            this.store.log(dramaId, `段级队列读取历史生成日志失败：${errText(error)}`, "warn");
                         }
-                    } catch (error) {
-                        this.store.log(dramaId, `段级队列读取生成日志失败（时间/模型留空）：${errText(error)}`, "warn");
                     }
-                }
+                    const candidates = legacyLogs.get(clipId) ?? [];
+                    return nodeId ? candidates.find(log => log.node_id === nodeId)
+                        : candidates.length === 1 ? candidates[0] : undefined;
+                };
                 // 制作稿段 id ≠ 生成日志的 segment_id：日志里存的是「画布段 id」。
                 // 桥是画布段上的 productionClipProjection.targetId（= 制作稿段 id），
                 // 实测 28/28 画布段都能与日志 segment_id 对上、28/28 都带 targetId。
                 // 少了这一步，按段查记录永远 0 命中，详情弹窗就全是「—」。
                 const canvasSegByProduction = new Map(directCanvasSegmentIds);
+                const canvasNodeByProduction = new Map(directCanvasNodeIds);
                 if (canvasOfEpisode && !reader) {
                     try {
                         const project = await this.getCanvasProject(canvasOfEpisode);
@@ -4477,7 +4481,10 @@ export class DramaPipeline {
                             for (const seg of rowsOf((node.metadata as Record<string, any>)?.segments)) {
                                 const targetId = String((seg.productionClipProjection as Record<string, any> | undefined)?.targetId || "");
                                 const canvasSegId = String(seg.id || "");
-                                if (targetId && canvasSegId) canvasSegByProduction.set(targetId, canvasSegId);
+                                if (targetId && canvasSegId) {
+                                    canvasSegByProduction.set(targetId, canvasSegId);
+                                    if (node.id) canvasNodeByProduction.set(targetId, String(node.id));
+                                }
                             }
                         }
                     } catch (error) {
@@ -4526,7 +4533,7 @@ export class DramaPipeline {
                                 // 留给后面的孤儿补出按真行单独成行，绝不冒充当前段（2026-12-12 实证：
                                 // 键位行挂当前段 + 孤儿行再补一遍 = 同一真行双行，计数/列表再次对不齐）。
                                 real = bySegment;
-                            } else if (keySegId && !liveSegIds.has(keySegId)) {
+                            } else if (keySegId && keySegId !== segIdForJob) {
                                 // 键位行属于已不在当前制作稿的段：不是当前段的作业，当前段回到 state 派生，
                                 // 该真行由段迭代后的孤儿补出单独成行。
                                 real = undefined;
@@ -4536,7 +4543,8 @@ export class DramaPipeline {
                         const effectiveError = real ? String(real.error || "") : error;
                         // 从没提交过的段没有状态，不占队列；其余（含已完成）都列出来。
                         if (!effectiveStatus) return;
-                        const mapped = ["failed", "error"].includes(effectiveStatus) ? "failed"
+                        const mapped = ["canceled", "cancelled"].includes(effectiveStatus) ? "canceled"
+                            : ["failed", "error"].includes(effectiveStatus) ? "failed"
                             : BUSY.has(effectiveStatus) ? (effectiveStatus === "queued" ? "queued" : "running")
                             : DONE.has(effectiveStatus) ? "succeeded"
                             : "stale";
@@ -4554,13 +4562,18 @@ export class DramaPipeline {
                         // 时间/模型/提示词/输入/产物/错误，绝不按画布段“最新一条”回退——
                         // 同段后来一次无关手动生成（失败）会晚于本作业成功日志，按段最新取
                         // 就把别人的失败当成本作业的当前错误（第4集段14实证）。
-                        const exactTaskId = String(real?.task_id || "");
-                        let exactLogs: Array<Record<string, any>> = [];
+                        const videoTaskId = kind === "video" ? String(state.videoTaskId || "") : "";
+                        const exactTaskId = String(real?.task_id || videoTaskId);
+                        let exactLog: Record<string, any> | undefined;
                         if (kind === "video" && exactTaskId) {
-                            try { exactLogs = this.store.generationLogsForTask(exactTaskId) as Array<Record<string, any>>; } catch { exactLogs = []; }
+                            try { exactLog = this.store.generationLogForTask(exactTaskId, {
+                                projectId: canvasOfEpisode, nodeId: canvasNodeByProduction.get(productionSegId), segmentId: logKey,
+                            }); } catch { /* No matching receipt means incomplete details, not another attempt. */ }
                         }
-                        const exactLog = exactLogs[0];
-                        const log = exactLog || (exactTaskId ? undefined : (logKey ? logBySegment.get(logKey) : undefined));
+                        const log = exactLog || (exactTaskId ? undefined : legacyLog(logKey, canvasNodeByProduction.get(productionSegId)));
+                        // A scheduler row with an explicit task ID must not borrow another
+                        // manual/batch attempt's live wait; the same H3 child/parent pair is allowed.
+                        const ownsWait = !real?.task_id || !videoTaskId || exactTaskId === videoTaskId || exactTaskId === state.videoParentTaskId;
                         const startedAt = log ? String(log.startedAt || log.started_at || "") || null : null;
                         const finishedAt = log ? String(log.finishedAt || log.finished_at || "") || null : null;
                         const tookMs = log ? (Number(log.durationMs ?? log.duration_ms) || null) : null;
@@ -4576,7 +4589,7 @@ export class DramaPipeline {
                             label: `第${no}集 · 段 ${index + 1} · ${kindLabel}`,
                             episodeId,
                             error: rowError,
-                            waitReason: waiting || staleNote || null,
+                            waitReason: (ownsWait && (!videoTaskId || mapped === "queued" || mapped === "running") ? waiting : "") || staleNote || null,
                             segmentId: String(segment.id || ""),
                             attempt: Number(real?.attempt || 0),
                             retryExhausted: false,
@@ -4584,7 +4597,7 @@ export class DramaPipeline {
                             startedAt: real?.started_at || startedAt,
                             finishedAt: real?.finished_at || finishedAt,
                             durationMs: real ? jobDurationMs(real.started_at, real.finished_at) : tookMs,
-                            runtimeTaskId: real?.task_id || (log ? (String(log.runtimeTaskId || log.runtime_task_id || "") || null) : null),
+                            runtimeTaskId: exactTaskId || (log ? (String(log.runtimeTaskId || log.runtime_task_id || "") || null) : null),
                             model: log ? (String(log.model || "") || null) : null,
                             workflow: log ? (String(log.workflow || "") || null) : null,
                             // 影策弹窗里的「提示词 N 字」：直接带该次生成的提示词，详情不必再等二次请求。
@@ -4597,7 +4610,7 @@ export class DramaPipeline {
                             attempts: jobAttempts(real?.attempts_json),
                         });
                     };
-                    add("prompts", "视频提示词", promptStatus, promptError, waitReason);
+                    add("prompts", "视频提示词", promptStatus, promptError, state.videoTaskId ? "" : waitReason);
                     // 段视频排队时如果没有现成等待原因，至少说清「被哪一段挡住、那段为什么没成」。
                     // 之前这里只回落到 segment.state.waitReason，段级链被前一段失败卡住时队列行是空白的，
                     // 看起来就像「点了生成没反应」。
@@ -4624,7 +4637,7 @@ export class DramaPipeline {
                         }
                         return "";
                     })();
-                    add("video", "视频", videoStatus, videoError, waitReason || chainWait);
+                    add("video", "视频", videoStatus, videoError, waitReason || (state.videoTaskId ? "" : chainWait));
                 });
                 // 孤儿真作业行补出：重拆/重排后，旧段作业行（payload.segmentId 不在当前制作稿段集内）
                 // 仍是 drama_pipeline_jobs 真行且计入 status.jobCounts（按已过滤 jobs 聚合）。

@@ -17,7 +17,7 @@ import { applySegmentReferenceOverrides } from "../drama/clip-inputs.js";
 import { deriveSegmentReferenceBindings } from "../drama/segment-reference-bindings.js";
 import { entityStorageMap } from "../drama/reference-storage.js";
 import type { CanvasProject } from "../db.js";
-import { storedJsonText } from "../json-storage.js";
+import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment-execution.js";
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
@@ -92,21 +92,10 @@ function collectClipState(segment: any, bindings?: SegmentStateBinding[]): Segme
     return state;
 }
 
-/** params_json 可能是 TEXT JSON，也可能是 ICBR1 Brotli BLOB（项目统一存储格式）。 */
-function paramsWaitReason(value: unknown): string | undefined {
-    try {
-        const parsed = JSON.parse(storedJsonText(value)) as { waitReason?: unknown } | null;
-        const reason = parsed?.waitReason;
-        return typeof reason === "string" && reason.trim() ? reason.trim() : undefined;
-    } catch {
-        return undefined;
-    }
-}
-
 /**
  * 段状态的运行态真值：
  * - 等待原因/上游阶段：drama_pipeline_jobs（前端 pipeline.jobs 同源）、episode_production_runs，
- *   以及 tasks.params.waitReason / generation_logs.params.waitReason（渠道排队真值，拿到槽位后即清空）。
+ *   段级渠道等待只读当前正式 task，详情见 segment-execution。
  *   upstreamStage 是本地流水线阶段，不是 providerStage：本地 task_events 没有阶段文案，providerStage 不填。
  * - clipStates：画布 Clip 的段状态真值，按 productionClipProjection.targetId 索引（status/errorDetails/
  *   inputOutdated/resultStorageKey/tailFrameContinuation/taskMode/referenceBindings/segmentIndex/waitReason）。
@@ -121,9 +110,13 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
         const backend = service.storageDatabase();
         const db = backend?.db;
         if (!backend || typeof db?.prepare !== "function" || !episodeId) return undefined;
-        const jobs = (db.prepare("SELECT episode_id, stage, status, error FROM drama_pipeline_jobs WHERE episode_id=? ORDER BY priority DESC, created_at ASC")
-            .all(episodeId) as Array<{ episode_id: string; stage: string; status: string; error: string | null }>)
-            .map(row => ({ episodeId: row.episode_id, stage: row.stage, status: row.status, error: row.error }));
+        const jobs = (db.prepare(`SELECT episode_id, kind, stage, status, error,
+                CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.segmentId') END AS segment_id
+                FROM drama_pipeline_jobs WHERE episode_id=? AND status IN ('queued','running','blocked')
+                ORDER BY priority DESC, created_at ASC`)
+            .all(episodeId) as Array<{ episode_id: string; kind: string; stage: string; status: string; error: string | null; segment_id: string | null }>)
+            .map(row => ({ episodeId: row.episode_id, kind: row.kind, stage: row.stage, status: row.status, error: row.error,
+                segmentId: row.segment_id || undefined }));
         const runs = (db.prepare("SELECT episode_id, status, error FROM episode_production_runs WHERE episode_id=? ORDER BY version DESC")
             .all(episodeId) as Array<{ episode_id: string; status: string; error: string | null }>)
             .map(row => ({ episodeId: row.episode_id, status: row.status, error: row.error }));
@@ -189,8 +182,6 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 }
                 for (const [assetId, key] of entityStorageMap(nodes, source)) storageOverride.set(assetId, sharedKeys.get(assetId) ?? key);
             } catch { /* 共享节点读不到时沿用画布段绑定，不阻断其它真值 */ }
-            // segment_id（Clip id）与 targetId 都可能出现在 tasks/generation_logs 上，两者都登记。
-            const clipKeys = new Map<string, string>();
             for (const segment of segments) {
                 const targetId = String(segment?.productionClipProjection?.targetId || "");
                 if (!targetId) continue;
@@ -202,36 +193,32 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 const state = collectClipState(segment, bindings);
                 if (Object.keys(state).length) clipStates[targetId] = state;
                 if (bindings) bindingsBySegment[targetId] = bindings;
-                if (clipId) clipKeys.set(clipId, targetId);
-                clipKeys.set(targetId, targetId);
             }
             if (Object.keys(customSegments).length) runtime.customSegments = customSegments;
 
-            // waitReason 真值：渠道排队时写进 tasks/generation_logs 的 params.waitReason，拿到槽位后清空。
-            // 只认非空的真实文本；按 project_id 走索引，限定本画布的 Clip，避免全表扫描。
             try {
-                const keys = [...clipKeys.keys()].filter(Boolean);
-                if (keys.length) {
-                    const placeholders = keys.map(() => "?").join(",");
-                    const waitReasons: Record<string, string> = {};
-                    for (const table of ["tasks", "generation_logs"] as const) {
-                        const rows = db.prepare(`SELECT segment_id, params_json FROM ${table} WHERE project_id=? AND segment_id IN (${placeholders}) AND segment_id IS NOT NULL`)
-                            .all(canvasId, ...keys) as Array<{ segment_id: unknown; params_json: unknown }>;
-                        for (const row of rows) {
-                            const targetId = clipKeys.get(String(row.segment_id || ""));
-                            if (!targetId || waitReasons[targetId]) continue;
-                            const reason = paramsWaitReason(row.params_json);
-                            if (reason) waitReasons[targetId] = reason;
-                        }
-                    }
-                    for (const [targetId, reason] of Object.entries(waitReasons)) {
-                        if (clipStates[targetId]) clipStates[targetId].waitReason = reason;
-                        else clipStates[targetId] = { waitReason: reason };
+                const owner = service.ownerIdentity?.(episodeId) ?? { kind: "episode", id: episodeId };
+                const targets = segmentExecutionTargets(project.nodes, owner);
+                const executions = readSegmentExecutions(backend, owner, canvasId, targets);
+                for (const [targetId, target] of targets) {
+                    const execution = executions.get(targetId);
+                    const existing = clipStates[targetId];
+                    if (!execution && (!existing || (!target.taskId && !target.parentTaskId))) continue;
+                    const clip = existing ?? (clipStates[targetId] = {});
+                    if (execution) clip.execution = execution;
+                    if (execution?.waitReason) clip.waitReason = execution.waitReason;
+                    if (execution && execution.status !== "succeeded") {
+                        clip.status = execution.status;
+                        clip.errorDetails = execution.error;
+                    } else if ((execution || target.taskId || target.parentTaskId)
+                        && ["loading", "queued", "running", "awaiting_confirmation"].includes(clip.status || "")) {
+                        // Completion is not delivery; a missing/foreign task is
+                        // not active either. Keep durable media, drop stale activity.
+                        delete clip.status;
+                        delete clip.errorDetails;
                     }
                 }
-            } catch {
-                // waitReason 只是诊断信息：读不到（旧库无列/损坏 BLOB）不影响其它真值。
-            }
+            } catch { /* 历史存储不可读时不推测等待；保留其它段数据。 */ }
             // 只有缺有效事件行的段才需要读旧撰写任务和日志。
             try {
                 const targetIds = [...new Set([
@@ -348,12 +335,10 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                 const canvasId = service.episodeInfo(episodeId).canvasId;
                 if (canvasId) project = db.getCanvasProject(canvasId);
             } catch { /* 缺画布时继续提供源稿与原任务状态，不编造关联。 */ }
-            if (Array.isArray(project?.nodes)) for (const node of project.nodes) {
-                for (const clip of Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) {
-                    const targetId = String(clip?.productionClipProjection?.targetId || "");
-                    const clipId = String(clip?.id || "");
-                    if (targetId && clipId) canvasSegmentIds.set(targetId, clipId);
-                }
+            const canvasNodeIds = new Map<string, string>();
+            for (const [targetId, target] of segmentExecutionTargets(project?.nodes, service.ownerIdentity(episodeId))) {
+                canvasSegmentIds.set(targetId, target.segmentId);
+                canvasNodeIds.set(targetId, target.nodeId);
             }
             const runtime = readSegmentStateRuntime(service, episodeId, production, { project });
             const states = deriveSegmentStates(production.draft, runtime, episodeId);
@@ -362,7 +347,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                     id: row.id,
                     state: states.get(typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : "") ?? { promptStatus: "none", references: [] },
                 })),
-                canvasSegmentIds,
+                canvasSegmentIds, canvasNodeIds,
             };
         },
     };
@@ -648,8 +633,8 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                 if (!(selected as any).unchanged && query.targetIds?.length && !query.sourceSections?.length && !["summary", "clip_workbench", "shot_workbench", "subject_workbench"].includes(query.view) && !query.chunkBytes) { (selected as any).targetStatus = service.targetOccupancy(req.params.episodeId, query.targetIds); (selected as any).canvasInputs = service.canvasEditorialState(req.params.episodeId, query.targetIds); }
             }
             // 段状态只在返回副本上派生：draft_json 被多处 UPDATE 重写，写入 state 会被 wiping。
-            const includesSegments = [selected?.draft, selected?.published]
-                .some(snapshot => Array.isArray(snapshot?.director?.source?.segments) && snapshot.director.source.segments.length > 0);
+            const draftSegments = selected?.draft?.director?.source?.segments;
+            const includesSegments = Array.isArray(draftSegments) && draftSegments.length > 0;
             const runtime = includesSegments && base.startsWith("/drama/episodes")
                 ? readSegmentStateRuntime(service, req.params.episodeId, production) : undefined;
             res.json({ ok: true, production: withSegmentState(selected, runtime, req.params.episodeId) });

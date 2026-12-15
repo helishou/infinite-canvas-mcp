@@ -151,7 +151,7 @@ test("readSegmentStateRuntime 采集画布段 clipStates 真值（status/errorDe
     assert.equal(bare.clipStates, undefined, "无画布 → 不编造 clipStates");
 });
 
-test("readSegmentStateRuntime 接上 tasks/generation_logs 的 params.waitReason（JSON 与 ICBR1 压缩）", (t) => {
+test("current task wait and exact legacy log compatibility (TEXT and ICBR1)", (t) => {
     const { db, service } = fixture(t);
     const now = new Date().toISOString();
     // tasks.params_json：明文 JSON，按 Clip id 关联；空 waitReason 是拿到槽位后的真实清空态，不得回填。
@@ -159,15 +159,24 @@ test("readSegmentStateRuntime 接上 tasks/generation_logs 的 params.waitReason
         .run("task-wait-1", "canvas-video", "queued", "{}", JSON.stringify({ waitReason: "渠道并发已满（视频 · 并发 1，前面还有 1 个）" }), now, now, "canvas", "h3", "clip-1");
     db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, node_id, segment_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
         .run("task-cleared-1", "canvas-video", "succeeded", "{}", JSON.stringify({ waitReason: "" }), now, now, "canvas", "h3", "clip-1");
-    // generation_logs.params_json：ICBR1 Brotli BLOB，按 Clip id 关联（fixture 已有 clip-2 的日志）。
-    db.db.prepare("UPDATE generation_logs SET params_json=? WHERE segment_id=?")
-        .run(compressStoredJsonText(JSON.stringify({ waitReason: "渠道并发已满（图片 · 并发 2，前面还有 3 个）" })), "clip-2");
+    // Legacy logs may fill the absent field for the exact still-queued task only.
+    db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, node_id, segment_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run("task-2", "canvas-video", "queued", "{}", "{}", now, now, "canvas", "h3", "clip-2");
+    db.db.prepare("UPDATE generation_logs SET status='queued', params_json=? WHERE segment_id=?")
+        .run(compressStoredJsonText(JSON.stringify({ waitReason: "渠道并发已满（视频 · 并发 2，前面还有 3 个）" })), "clip-2");
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1", patch: { status: "loading", runtimeTaskId: "task-wait-1" } },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-2", patch: { status: "loading", runtimeTaskId: "task-2" } },
+    ], { runtimeWrite: true });
 
     const runtime = readSegmentStateRuntime(service, "ep") as any;
     assert.equal(runtime.clipStates["E01-SEG01"].waitReason, "渠道并发已满（视频 · 并发 1，前面还有 1 个）", "tasks 明文 waitReason 真值");
-    assert.equal(runtime.clipStates["E01-SEG02"].waitReason, "渠道并发已满（图片 · 并发 2，前面还有 3 个）", "generation_logs ICBR1 waitReason 真值");
+    assert.equal(runtime.clipStates["E01-SEG02"].waitReason, "渠道并发已满（视频 · 并发 2，前面还有 3 个）", "generation_logs ICBR1 waitReason 真值");
     assert.equal(runtime.customSegments["E01-SEG01"], true, "新增真值不破坏 custom");
-    assert.equal(runtime.reprocessableSegments["E01-SEG01"], true, "新增真值不破坏 videoReprocessable");
+    db.updateTask("task-2", { params: { waitReason: "" } });
+    assert.equal(readSegmentStateRuntime(service, "ep")?.clipStates?.["E01-SEG02"].waitReason, undefined, "explicit clear suppresses the exact historical mirror");
+    assert.equal(db.getGenerationLog((db.db.prepare("SELECT id FROM generation_logs WHERE segment_id='clip-2'").get() as { id: string }).id)?.params?.waitReason,
+        "渠道并发已满（视频 · 并发 2，前面还有 3 个）", "read projection must not change retained evidence");
 });
 
 test("readSegmentStateRuntime 在画布段无绑定时从源段派生占位参考图（拆镜完成即挂图）", (t) => {
@@ -409,4 +418,115 @@ test("readSegmentStateRuntime 按段消费 canvas-text 撰写任务：failed/run
     assert.equal(segs[0].state.promptStatus, "failed", "撰写失败派生段 failed，刷新后不回落 artifact ready");
     assert.match(segs[0].state.promptError, /local is not ready/, "段 state 必须带真实失败原因供段卡显示");
     assert.equal(segs[1].state.promptStatus, "running", "撰写进行中派生段 running，段卡忙碌与底部计数同源");
+});
+
+test("current child and explicit channel-slot clearing beat cancelled attempts and historic logs", (t) => {
+    const { db, service } = fixture(t);
+    const task = (id: string, status: string, params: Record<string, unknown>) => db.db.prepare(
+        "INSERT INTO tasks (id,kind,status,input_json,params_json,created_at,updated_at,project_id,node_id,segment_id) VALUES (?, 'canvas-video', ?, '{}', ?, ?, ?, 'canvas','h3','clip-1')",
+    ).run(id, status, compressStoredJsonText(JSON.stringify(params)), "2026-01-01", "2026-01-01");
+    task("abandoned", "cancelled", { waitReason: "old attempt still has a wait" });
+    task("current-child", "queued", { waitReason: "current channel slot" });
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { status: "loading", runtimeTaskId: "current-child" }, patchDelete: ["errorDetails"] }], { runtimeWrite: true });
+    const live = () => readSegmentStateRuntime(service, "ep")!.clipStates!["E01-SEG01"];
+    assert.equal(live().waitReason, "current channel slot");
+    db.updateTask("current-child", { status: "running", params: { waitReason: "" } });
+    db.db.prepare("UPDATE generation_logs SET params_json=? WHERE segment_id='clip-1'").run(JSON.stringify({ waitReason: "late history must not come back" }));
+    assert.equal(live().waitReason, undefined);
+    db.updateTask("current-child", { status: "cancelled", params: { waitReason: "not cleared on cancellation" } });
+    assert.equal(live().waitReason, undefined);
+    assert.equal(live().status, "cancelled", "a late loading projection is not the task’s terminal truth");
+});
+
+test("queued multi-Clip parent uses only its frozen plans and ignores a late child of a cancelled run", (t) => {
+    const { db, service } = fixture(t);
+    const plan = [{ nodeId: "h3", segmentId: "clip-1" }];
+    const task = db.createTask("parent-current", "canvas-h3-run", { projectId: "canvas", nodeIds: ["h3"], runPlan: { plans: plan } }, { waitReason: "parent slot" });
+    db.updateTask(task.id, { result: { plans: plan } });
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_node", id: "h3", metadata: { runtimeTaskId: task.id } },
+    ], { runtimeWrite: true });
+    const view = () => readSegmentStateRuntime(service, "ep")!.clipStates!;
+    assert.equal(view()["E01-SEG01"].execution?.status, "queued");
+    assert.equal(view()["E01-SEG01"].waitReason, "parent slot");
+    assert.equal(view()["E01-SEG02"].execution, undefined);
+    assert.equal(view()["E01-SEG02"].waitReason, undefined);
+
+    db.createTask("late-child", "canvas-video", { projectId: "canvas" }, {
+        parentTaskId: task.id, canvasBinding: { projectId: "canvas", nodeId: "h3", segmentId: "clip-1" }, waitReason: "late wait",
+    });
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { status: "loading", runtimeTaskId: "late-child", parentTaskId: task.id } }], { runtimeWrite: true });
+    db.updateTask(task.id, { status: "cancelled" });
+    db.updateTask("late-child", { status: "running" });
+    assert.equal(view()["E01-SEG01"].execution?.taskId, task.id);
+    assert.equal(view()["E01-SEG01"].execution?.status, "cancelled");
+    assert.equal(view()["E01-SEG01"].waitReason, undefined);
+});
+
+test("formal batch receipt recovers an exact waiting target without node runtime hints", (t) => {
+    const { db, service } = fixture(t);
+    const parent = db.createTask("submitted-run-task", "canvas-h3-run", { projectId: "canvas", nodeId: "h3" }, { waitReason: "submitted queue" });
+    db.updateTask(parent.id, { result: { plans: [{ nodeId: "h3", segmentId: "clip-1" }, { nodeId: "h3", segmentId: "clip-2" }] } });
+    db.db.prepare(`INSERT INTO episode_production_batches
+        (run_id,episode_id,idempotency_key,request_hash,version,source_revision,status,targets_json,plan_json,settings_json,submitted_json,created_at,updated_at)
+        VALUES ('formal-run','ep','op','hash',1,0,'running','["segment:E01-SEG02"]','{}','{}',?,'2026-01-01','2026-01-01')`)
+        .run(JSON.stringify([{ kind: "h3", id: "segment:E01-SEG02", taskId: parent.id, projectId: "canvas", nodeId: "h3", segmentId: "clip-2" }]));
+    const view = () => readSegmentStateRuntime(service, "ep")!.clipStates!;
+    assert.equal(view()["E01-SEG01"].execution, undefined, "run submission cannot carry another planned target");
+    assert.deepEqual(view()["E01-SEG02"].execution, { taskId: parent.id, parentTaskId: parent.id, runId: "formal-run", status: "queued", waitReason: "submitted queue" });
+    db.db.prepare("UPDATE episode_production_batches SET status='retired' WHERE run_id='formal-run'").run();
+    assert.equal(view()["E01-SEG02"].execution, undefined, "retained run receipts must not stand in for the current run");
+    assert.match(String(db.db.prepare("SELECT submitted_json FROM episode_production_batches WHERE run_id='formal-run'").get()?.submitted_json), /submitted-run-task/);
+});
+
+test("production detail and its in-process queue share one live execution; published stays historical", async (t) => {
+    const { db } = fixture(t);
+    const draft = {
+        ...emptyEpisodeProduction(),
+        director: {
+            schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" },
+            sourceHash: "f".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
+            source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 }, shots: [],
+                segments: [{ id: "E01-SEG01", shot_ids: ["s1"], mode: "T2VA" }, { id: "E01-SEG02", shot_ids: ["s2"], mode: "T2VA" }] },
+            assets: {}, artifacts: [],
+        },
+    };
+    const frozen = JSON.stringify(draft);
+    db.db.prepare(`INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at)
+        VALUES ('ep',1,?,?,1,'2026-01-01')`).run(frozen, frozen);
+    db.createTask("actual-clip", "canvas-video", { projectId: "canvas", nodeId: "h3", segmentId: "clip-1" }, { waitReason: "exact channel slot" });
+    db.createTask("foreign-clip", "canvas-video", { projectId: "other-canvas", nodeId: "h3", segmentId: "clip-2" }, { waitReason: "same clip ID, other canvas" });
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1", patch: { status: "loading", runtimeTaskId: "actual-clip" } },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-2", patch: { status: "loading", runtimeTaskId: "foreign-clip" } },
+    ], { runtimeWrite: true });
+    const { service, url } = await serveProduction(t, db);
+    const read = async () => {
+        const response = await fetch(url);
+        assert.equal(response.status, 200);
+        const { production } = await response.json() as any;
+        const segments = production.draft.director.source.segments;
+        const execution = ({ videoTaskId, videoStatus, waitReason }: any) => ({ videoTaskId, videoStatus, waitReason });
+        assert.deepEqual(segments.map((segment: any) => execution(segment.state)),
+            studioSegmentQueueReader(service).readEpisode("ep").segments.map(segment => execution(segment.state)));
+        assert.equal(segments[1].state.waitReason, undefined);
+        assert.equal(segments[1].state.videoTaskId, undefined);
+        assert.equal(segments[1].state.videoStatus, undefined, "foreign task ID cannot keep a ghost active projection");
+        const published = production.published.director.source.segments[0].state;
+        assert.equal(published.videoTaskId, undefined);
+        assert.equal(published.waitReason, undefined);
+        return segments[0].state;
+    };
+    const waiting = await read();
+    assert.equal(waiting.videoTaskId, "actual-clip");
+    assert.equal(waiting.videoStatus, "queued");
+    assert.equal(waiting.waitReason, "exact channel slot");
+    db.updateTask("actual-clip", { status: "cancelled", params: { waitReason: "retained cancelled wait" } });
+    const cancelled = await read();
+    assert.equal(cancelled.videoStatus, "cancelled");
+    assert.equal(cancelled.waitReason, undefined);
+    assert.deepEqual({ ...(db.db.prepare("SELECT draft_json, published_json FROM episode_productions WHERE episode_id='ep'").get() || {}) },
+        { draft_json: frozen, published_json: frozen });
 });

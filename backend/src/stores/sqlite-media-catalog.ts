@@ -6,18 +6,18 @@ import type { MediaFile } from "../engine-contract/contracts.js";
 export class SqliteMediaCatalog {
     constructor(private readonly db: DatabaseSync) {}
 
-    upsertMediaFile(media: MediaFile) {
-        this.db.prepare(`
+    upsertMediaFile(media: MediaFile, preserveExisting = false) {
+        return Boolean(this.db.prepare(`
             INSERT INTO media_files (storage_key, file_path, mime_type, file_size, width, height, duration_ms, created_at, sha256)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(storage_key) DO UPDATE SET
+            ON CONFLICT(storage_key) ${preserveExisting ? "DO NOTHING" : `DO UPDATE SET
                 file_path = excluded.file_path, mime_type = excluded.mime_type,
                 file_size = excluded.file_size, width = excluded.width,
-                height = excluded.height, duration_ms = excluded.duration_ms, sha256 = COALESCE(excluded.sha256, media_files.sha256)
+                height = excluded.height, duration_ms = excluded.duration_ms, sha256 = COALESCE(excluded.sha256, media_files.sha256)`}
         `).run(
             media.storageKey, media.filePath, media.mimeType, media.bytes,
             media.width, media.height, media.durationMs, media.createdAt, media.sha256 ?? null,
-        );
+        ).changes);
     }
 
     getMediaFile(storageKey: string): MediaFile | null {

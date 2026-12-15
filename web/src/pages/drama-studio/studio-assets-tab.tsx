@@ -8,7 +8,6 @@ import {
     fetchEpisodeProductionVersions,
     restoreEpisodeProduction,
     fetchProductionSharedAssets,
-    fetchBackendDramaEpisode,
     request,
     backendMediaUrl,
     type EpisodeProduction,
@@ -16,7 +15,8 @@ import {
 } from "@/services/backend-api";
 import { cn } from "@/lib/utils";
 import { useBackendStore } from "@/stores/use-backend-store";
-import { studioProductionQuery, useStableQueryData, useStudioPoll, type StudioEpisode } from "./use-studio-data";
+import { useStableQueryData, useStudioPoll, type StudioEpisode } from "./use-studio-data";
+import { studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, type StudioScope } from "./studio-queries";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioCastPanel, type AssetProduction, type CastSource, type CastKind, type AssetsFocus } from "./studio-cast-panel";
 import {
@@ -575,9 +575,8 @@ function generating(prod: AssetProduction | undefined) {
         || prod.assetCards.some(c => busy((c as Record<string, unknown>)?.generation_status)));
 }
 
-// 只保留角色节点上的归档图，不缓存整张画布；实体和资产的映射随制作稿更新。
-async function fetchCharacterImages(episodeId: string) {
-    const { canvas } = await fetchBackendDramaEpisode(episodeId);
+// 资产列表只看共享画布查询中的角色图投影；实体与资产映射随制作稿更新。
+function selectCharacterImages(canvas: Record<string, unknown> | null) {
     const nodes = (canvas?.nodes || []) as Array<Record<string, any>>;
     return nodes.flatMap(node => {
         if (node.type !== "character") return [];
@@ -588,10 +587,11 @@ async function fetchCharacterImages(episodeId: string) {
     });
 }
 
-function useCastSources(backendUrl: string, episodes: StudioEpisode[]) {
+function useCastSources(scope: StudioScope, episodes: StudioEpisode[], connected: boolean) {
     const productions = useQueries({
         queries: episodes.map(ep => ({
-            ...studioProductionQuery(backendUrl, ep.id),
+            ...studioProductionQuery(scope, ep.id),
+            enabled: connected,
             staleTime: 0,
             select: assetProduction,
         })),
@@ -599,9 +599,9 @@ function useCastSources(backendUrl: string, episodes: StudioEpisode[]) {
     const data = useStableQueryData(productions);
     const images = useQueries({
         queries: episodes.map(ep => ({
-            queryKey: ["drama-studio-cast-images", backendUrl, ep.id, ep.canvasId],
-            staleTime: 0,
-            queryFn: () => fetchCharacterImages(ep.id),
+            ...studioEpisodeCanvasQuery(scope, ep.id, ep.canvasId),
+            enabled: connected && Boolean(ep.canvasId),
+            select: selectCharacterImages,
         })),
     });
     const imagesData = useStableQueryData(images);
@@ -624,12 +624,12 @@ function useCastSources(backendUrl: string, episodes: StudioEpisode[]) {
     // 只轮询正在出图的集；同一 tick 一起读图和稿，不能在终态时漏掉最后一次读图。
     useStudioPoll(data.some(generating), poll => {
         data.forEach((prod, i) => {
-            if (!generating(prod)) return;
+            if (!connected || !generating(prod)) return;
             void productions[i].refetch(poll);
-            void images[i].refetch(poll);
+            if (episodes[i].canvasId) void images[i].refetch(poll);
         });
     });
-    return { sources, pending: productions.some(q => q.isPending) || images.some(q => q.isPending) };
+    return { sources, pending: connected && (productions.some(q => q.isPending) || images.some((q, i) => Boolean(episodes[i].canvasId) && q.isPending)) };
 }
 
 export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episodes, loading, onOpenCanvas, onOpenSharedCanvas, onChanged, onExtractAssets, initialSub, initialKind, voiceProfiles, onOpenSegment, onOpenCast, focusAsset, onAutoResume }: {
@@ -672,6 +672,8 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     const [right, setVerRight] = useState<number | null>(null);
     const [restoring, setRestoring] = useState(false);
     const backendUrl = useBackendStore(state => state.url);
+    const connected = useBackendStore(state => state.connected);
+    const scope: StudioScope = [backendUrl, dramaId];
 
     // URL 切集时同步两个子视图；用户在子视图内独立切集不会被其他数据刷新拉回。
     const urlEpisodeId = urlSelectedEpisodeId();
@@ -686,11 +688,11 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     }, [urlEpisodeId, episodes, auditEp, verEp]);
 
     // 只有资产库需要全剧的造型图。按集核查独立订阅所选集的制作稿，不带动全剧读图。
-    const cast = useCastSources(backendUrl, sub === "library" ? episodes : []);
+    const cast = useCastSources(scope, sub === "library" ? episodes : [], connected);
     const audit = sub === "audit" ? episodes.find(ep => ep.id === auditEp) : undefined;
     const auditQuery = useQuery({
-        ...studioProductionQuery(backendUrl, audit?.id ?? null),
-        enabled: !!audit,
+        ...studioProductionQuery(scope, audit?.id ?? null),
+        enabled: connected && !!audit,
         staleTime: 0,
         select: auditOf,
         refetchInterval: audit && audit.stage !== "draft" ? 4_000 : false,
@@ -699,16 +701,16 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
 
     const versionId = sub === "versions" && episodes.some(ep => ep.id === verEp) ? verEp : "";
     const versionQuery = useQuery({
-        queryKey: ["drama-studio-versions", backendUrl, versionId],
-        enabled: !!versionId,
+        queryKey: studioEpisodeKey(scope, versionId, "versions"),
+        enabled: connected && !!versionId,
         staleTime: 0,
-        queryFn: async () => (await fetchEpisodeProductionVersions(versionId)).versions || [],
+        queryFn: async ({ signal }) => (await fetchEpisodeProductionVersions(versionId, signal)).versions || [],
     });
     const assetVersionQuery = useQuery({
-        queryKey: ["drama-studio-asset-versions", backendUrl, versionId],
-        enabled: !!versionId,
+        queryKey: studioEpisodeKey(scope, versionId, "asset-versions"),
+        enabled: connected && !!versionId,
         staleTime: 0,
-        queryFn: async () => (await fetchProductionSharedAssets(versionId)).versions || [],
+        queryFn: async ({ signal }) => (await fetchProductionSharedAssets(versionId, signal)).versions || [],
     });
     useLayoutEffect(() => { setVerLeft(null); setVerRight(null); }, [versionId]);
     const versions = versionQuery.isError ? [] : versionQuery.data || [];
@@ -716,7 +718,6 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     const verRight = right ?? versions[0]?.version ?? null;
     const verLeft = left ?? versions[1]?.version ?? versions[0]?.version ?? null;
     const handleAssetAdopted = () => {
-        void assetVersionQuery.refetch();
         onChanged();
     };
 

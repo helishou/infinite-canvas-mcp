@@ -1,3 +1,6 @@
+import { useQuery } from "@tanstack/react-query";
+import { useBackendStore } from "@/stores/use-backend-store";
+import { studioSharedCanvasQuery, studioSharedProductionQuery, type StudioScope } from "./studio-queries";
 import { useMemo, useRef, useState, useEffect } from "react";
 import { useTranslation } from "react-i18next";
 import { App, Modal, Input, Checkbox, Switch, Select } from "antd";
@@ -396,11 +399,19 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
 
     // 共享资产画布真值节点（character/scene/prop），跨集共用；与造型面板同一拉取模式。
     type SharedNode = { id: string; type: string; title?: string; metadata?: Record<string, any> };
-    const [rawSharedNodes, setRawSharedNodes] = useState<SharedNode[]>([]);
-    // 渲染期派生门控：只暴露「已拉取完成且画布 id 与当前一致」的节点，切画布首帧绝不拿旧节点配新画布。
-    const [sharedNodesCanvasId, setSharedNodesCanvasId] = useState<string | null>(null);
-    const sharedNodes = sharedNodesCanvasId === sharedAssetCanvasId ? rawSharedNodes : [];
-    const [sharedCanvasRev, setSharedCanvasRev] = useState(0);
+    const backendUrl = useBackendStore(state => state.url);
+    const connected = useBackendStore(state => state.connected);
+    const scope: StudioScope = [backendUrl, dramaId];
+    const sharedCanvas = useQuery({
+        ...studioSharedCanvasQuery(scope, sharedAssetCanvasId),
+        enabled: connected && Boolean(sharedAssetCanvasId),
+    });
+    const sharedNodes = useMemo(() => ((sharedCanvas.data?.nodes || []) as SharedNode[]).filter(node =>
+        ["character", "scene", "prop"].includes(node.type)
+        || (node.type === "image" && /^AC-(CHAR|SCENE|PROP)-/.test(String(node.metadata?.productionAssetId || "")))
+    ), [sharedCanvas.data]);
+    const sharedCanvasRev = Number(sharedCanvas.data?.revision || 0);
+    const sharedLoading = connected && Boolean(sharedAssetCanvasId) && sharedCanvas.isPending;
     // 疑似重复角色：同名/别名有交集、但档案还没互相声明别名的角色组。只提示，不自动改数据；
     // 合并写制作稿 aliasNames（可逆），与手工在「别名与称呼」里加别名等价。
     const duplicateGroups = useMemo(() => {
@@ -443,49 +454,15 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         } catch (error) { message.error(`合并失败：${(error as Error).message}`); }
         finally { setDuplicateBusy(null); }
     };
-    // 共享卡片的锁定标记真值：读共享制作稿 director.assets[*].status，按画布节点投影。
-    // 共享条目本身没有分集 locked 字段（历史实现恒 false），不投影就会出现「锁上了图标不变」。
-    const [sharedLockedState, setSharedLockedState] = useState<{ canvasId: string | null; byNode: Record<string, boolean> }>({ canvasId: null, byNode: {} });
-    const sharedLockedFor = (nodeId?: string): boolean => {
-        if (!nodeId || sharedLockedState.canvasId !== sharedAssetCanvasId) return false;
-        return Boolean(sharedLockedState.byNode[nodeId]);
-    };
-    const [sharedLoading, setSharedLoading] = useState(false);
-    const [sharedRefreshTick, setSharedRefreshTick] = useState(0);
-    useEffect(() => {
-        let alive = true;
-        // 切画布立即清掉上一张画布的真值与 revision，避免写回落到旧画布。
-        setRawSharedNodes([]);
-        setSharedCanvasRev(0);
-        setSharedLockedState({ canvasId: null, byNode: {} });
-        setSharedLoading(true);
-        if (!sharedAssetCanvasId) { setSharedNodesCanvasId(null); setSharedLoading(false); return; }
-        void fetchEpisodeProduction({ projectId: sharedAssetCanvasId })
-            .then((r) => {
-                if (!alive) return;
-                const assets = (((r.production?.draft as Row | undefined)?.director as Row | undefined)?.assets) as Record<string, unknown> | undefined;
-                setSharedLockedState({ canvasId: sharedAssetCanvasId, byNode: sharedAssetLockedByNode(assets) });
-            })
-            .catch(() => { if (alive) setSharedLockedState({ canvasId: sharedAssetCanvasId, byNode: {} }); });
-        void fetchBackendProject(sharedAssetCanvasId)
-            .then((r) => {
-                if (!alive) return;
-                const nodes = ((r.project?.nodes || []) as SharedNode[]).filter(n => {
-                    if (["character", "scene", "prop"].includes(n.type)) return true;
-                    // 影策提升（promotion / adopt-shared-image）进共享画布的资产是 image 节点，
-                    // 实体分类只记在 metadata.productionAssetId 前缀（AC-CHAR-/AC-SCENE-/AC-PROP-）。
-                    // 不认这批节点，七绝山这类剧目的共享资产在新版制作台资产库里会全部消失。
-                    if (n.type !== "image") return false;
-                    return /^AC-(CHAR|SCENE|PROP)-/.test(String(n.metadata?.productionAssetId || ""));
-                });
-                setRawSharedNodes(nodes);
-                setSharedNodesCanvasId(sharedAssetCanvasId);
-                setSharedCanvasRev(Number(r.project?.revision || 0));
-            })
-            .catch(() => { if (alive) { setRawSharedNodes([]); setSharedNodesCanvasId(sharedAssetCanvasId); } })
-            .finally(() => { if (alive) setSharedLoading(false); });
-        return () => { alive = false; };
-    }, [sharedAssetCanvasId, sharedRefreshTick]);
+    const sharedProduction = useQuery({
+        ...studioSharedProductionQuery(scope, sharedAssetCanvasId),
+        enabled: connected && Boolean(sharedAssetCanvasId),
+    });
+    const sharedLockedState = useMemo(() => {
+        const assets = (((sharedProduction.data?.draft as Row | undefined)?.director as Row | undefined)?.assets) as Record<string, unknown> | undefined;
+        return sharedAssetLockedByNode(assets);
+    }, [sharedProduction.data]);
+    const sharedLockedFor = (nodeId?: string): boolean => Boolean(nodeId && sharedLockedState[nodeId]);
 
     // 关联已有作品素材：作品真值来自 canvas/folders（isDrama + sharedAssetCanvasId），
     // 再用 canvas/projects 摘要确认共享画布仍存在；资产只读来源作品共享画布节点。
@@ -597,7 +574,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             message.success(`已导入 ${result.imported} 个素材${skippedCount ? `，跳过 ${skippedCount} 个` : ""}`);
             setWorkImportOpen(false);
             setImportChecked([]);
-            setSharedRefreshTick(tick => tick + 1);
             onChanged();
         } catch (error) {
             setImportError(error instanceof Error ? error.message : "导入失败，请稍后重试");
@@ -915,7 +891,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     }, [focusAsset, entries]);
 
     // 造型 tab 的集 ID 列表要稳定引用，避免子组件读取Effect每次渲染都重跑。
-    const looksEpisodeIds = useMemo(() => sources.map(s => s.episodeId), [sources]);
+    const looksEpisodes = useMemo(() => sources.map(s => ({ id: s.episodeId, canvasId: s.canvasId ?? null })), [sources]);
 
     const counts = useMemo(() => {
         const c: Record<CastKind, number> = { 角色: 0, 造型: 0, 道具: 0, 场景: 0 };
@@ -1069,6 +1045,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             });
             if (!confirmed) return;
             const submitted = await restyleDramaCast(dramaId, currentCastId, { restyleSegments: true });
+            if (submitted.affectedSegments > 0) onChanged();
             if (submitted.affectedSegments) {
                 message.success(`已提交 ${submitted.affectedSegments} 个剧情段重新生成（引用该设定的视频已标脏）`);
             } else {
@@ -1131,7 +1108,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             if (sharedSave) {
                 await applyBackendCanvasOperations(sharedSave.projectId, [sharedSave.operation], current.canvasRevision);
                 message.success(`已保存「${shownDraft.name.trim()}」到共享资产画布`);
-                setSharedRefreshTick(v => v + 1);
                 setDraft(null);
                 onChanged();
                 if (restyle) await doCastRestyle();
@@ -1297,7 +1273,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             }
             message.success(current.scope === "shared" || Boolean(previous) ? t("canvas.sharedLibrary.update") : t("canvas.nodeToolbar.saveAsset"));
             setDraft(null);
-            setSharedRefreshTick((v) => v + 1); // 重新拉共享画布，新 canonical 节点立即出现在列表
             onChanged();
         } catch (error) {
             message.error(libraryErrorText(error));
@@ -1329,7 +1304,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 ]);
                 message.success(nextStatus === "approved" ? "已锁定形象（资产标记 approved）" : "已取消锁定");
                 setDraft(null);
-                setSharedRefreshTick(v => v + 1);
                 onChanged();
                 return;
             }
@@ -1381,7 +1355,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 });
                 const hit = result.results?.find(r => r.assetId === current.assetId);
                 if (!result.ok || !hit?.ok || !hit.storageKey) throw new Error(hit?.error || result.error || "重做失败，未写回资产参考图");
-                setSharedRefreshTick((v) => v + 1); // 共享节点真图已变，立即重拉，卡片不显示旧图
                 message.success(`已为「${current.name}」生成参考图并写回共享资产，引用它的分集自动跟随`);
                 onChanged();
                 return;
@@ -1443,7 +1416,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             if (!result.ok) throw new Error(result.error || "批量生成失败");
             onChanged();
             const failedRows = result.results.filter(r => !r.ok);
-            if (result.results.some(r => r.ok && r.scope === "shared")) setSharedRefreshTick((v) => v + 1);
             if (result.failed) {
                 message.warning(`已生成并写回 ${result.succeeded}/${result.total - result.skipped} 个；${result.failed} 个失败：${failedRows.slice(0, 3).map(r => `${r.assetId}：${r.error || "未知错误"}`).join("；")}`);
             } else {
@@ -1475,7 +1447,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     storageKey,
                     imageId: `adopted:${nanoid()}`,
                 });
-                setSharedRefreshTick((v) => v + 1); // 采用共享源图后立即重拉 canonical 节点
                 message.success(`已采用「${label}」为共享资产「${current.name}」的参考图并锁定：引用它的活动分集剧情段视频按此图生成（已归档分集保持冻结）`);
             } else {
                 if (!current.episodeId || !current.assetId || !current.nodeId) throw new Error("分集设定缺少实体节点定位，请先在画布准备实体");
@@ -1734,7 +1705,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             if (alreadyRegistered) {
                 message.success(`共享画布已有「${plan.name}」，已关联到资产库（不新建第二份档案）`);
                 setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
-                setSharedRefreshTick(tick => tick + 1);
                 onChanged();
                 setAdding(false);
                 return;
@@ -1764,7 +1734,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 await editEpisodeProduction({ projectId: sharedAssetCanvasId }, sharedProd.production.revision, [operation]);
                 message.success(`已新增${addDraft.kind}「${name}」到共享资产`);
                 setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
-                setSharedRefreshTick(tick => tick + 1);
                 onChanged();
                 setAdding(false);
             } catch (error) {
@@ -1815,7 +1784,6 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             await editEpisodeProduction({ projectId: sharedAssetCanvasId }, sharedProd.production.revision, [operation]);
             message.success(`已新增${addDraft.kind}「${name}」到共享资产`);
             setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
-            setSharedRefreshTick(tick => tick + 1);
             onChanged();
             setAdding(false); // 成功才关闭弹窗；失败保留草稿供重试
         } catch (error) {
@@ -1918,7 +1886,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 <StudioLooksPanel
                     dramaId={dramaId}
                     sharedAssetCanvasId={sharedAssetCanvasId}
-                    episodeIds={looksEpisodeIds}
+                    episodes={looksEpisodes}
+                    onChanged={onChanged}
                     active={kind === "造型"}
                     focusLook={focusLook}
                     onOpenCanvas={onOpenCanvas}
@@ -2070,7 +2039,8 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                             <StudioLooksPanel
                                 dramaId={dramaId}
                                 sharedAssetCanvasId={sharedAssetCanvasId}
-                                episodeIds={looksEpisodeIds}
+                                episodes={looksEpisodes}
+                                onChanged={onChanged}
                                 focusLook={castLookFocus}
                                 onlyDetail
                                 onClearFocus={clearCastLookFocus}

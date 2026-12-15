@@ -45,6 +45,16 @@ function reusablePath(db: BackendDatabase, sha256: string, bytes: number): strin
     }
 }
 
+function immutableArchiveMedia(db: BackendDatabase, key: string, data: Buffer): MediaFile | null {
+    const existing = db.getMediaFile(key);
+    if (!existing) return null;
+    // Legacy rows may lack a digest, and matching database metadata alone does not prove the bytes.
+    try {
+        if (existing.bytes === data.length && fs.readFileSync(existing.filePath).equals(data)) return existing;
+    } catch { /* a missing file is not evidence that a key can be overwritten */ }
+    throw Object.assign(new Error(`媒体键 ${key} 已归档为不同内容或原文件缺失，未覆盖现有媒体`), { code: "MEDIA_ARCHIVE_KEY_CONFLICT" });
+}
+
 /** 媒体 store：media_files 表 + runtime-media/{input,output,library} 文件系统。 */
 export function createMediaStore(db: BackendDatabase): MediaStore {
     const kindFor = (mime: string, fileName = "") => mediaKindForMime(mime, fileName);
@@ -61,6 +71,9 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
             const extension = path.extname(name).replace(/[^a-z0-9.]/gi, "").slice(0, 12) || extensionForMime(mimeType);
             const category = safeCategory(options.category);
             const categoryDir = path.join(MEDIA_DIR, category);
+            const preserveExisting = options.preserveExisting === true && Boolean(options.storageKey);
+            const existing = preserveExisting ? immutableArchiveMedia(db, storageKey, data) : null;
+            if (existing) return existing;
             const sha256 = createHash("sha256").update(data).digest("hex");
             // 只复用扩展名一致的物理文件：早期以 .bin 落盘的同一份内容被复用后，
             // 编译仍会拿 .bin 去当参考图并被拒，宁可多存一份也不复用错扩展名。
@@ -82,8 +95,18 @@ export function createMediaStore(db: BackendDatabase): MediaStore {
                 createdAt: new Date().toISOString(),
                 sha256,
             };
-            db.upsertMediaFile(media);
-            return media;
+            try {
+                if (db.upsertMediaFile(media, preserveExisting)) return media;
+            } catch (error) {
+                if (preserveExisting && !reuse) fs.rmSync(filePath, { force: true });
+                throw error;
+            }
+            // A competing writer claimed this key after the first lookup. Remove only our
+            // unregistered file, then compare the winner's bytes without changing its metadata.
+            if (!reuse) fs.rmSync(filePath, { force: true });
+            const winner = immutableArchiveMedia(db, storageKey, data);
+            if (winner) return winner;
+            throw new Error(`媒体键 ${storageKey} 在导入时发生变化，请重试`);
         },
 
         async storeStream(source, options) {

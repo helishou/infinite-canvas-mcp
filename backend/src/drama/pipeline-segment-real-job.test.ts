@@ -1,3 +1,4 @@
+import { compressStoredJsonText } from "../json-storage.js";
 /** 段级队列以 drama_pipeline_jobs 真作业为第一真值，state 派生只在没有 job 时兜底。 */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -323,9 +324,19 @@ test("segmentQueue：成功真行 + 同段后来无关失败日志 → 行 error
         JSON.stringify([{ label: "<Picture 1>", storageKey: "image:other" }]), JSON.stringify([]),
         JSON.stringify({ image: 1 }), JSON.stringify({}), "提交 ComfyUI 工作流失败：http://127.0.0.1:8188/prompt（TypeError: fetch failed）");
     seed.prepare("INSERT INTO tasks(id,kind,status,params_json,error) VALUES(?,?,?,?,?)")
-        .run("child-ok", "canvas-video", "succeeded", JSON.stringify({ parentTaskId: "parent-1" }), null);
+        .run("child-ok", "canvas-video", "succeeded", compressStoredJsonText(JSON.stringify({ parentTaskId: "parent-1" })), null);
     seed.prepare("INSERT INTO tasks(id,kind,status,params_json,error) VALUES(?,?,?,?,?)")
         .run("child-fail", "canvas-video", "failed", JSON.stringify({ parentTaskId: "parent-other" }), "提交 ComfyUI 工作流失败");
+    // Same parent run, but belongs to a different Clip on the same node.
+    insLog.run("sibling", "canvas-ep1", "node-1", "clip-other", "success", "selected-video-model",
+        "other", "other", "ref2va", "sibling prompt", "child-sibling", "2026-12-13T05:00:00.000Z", "2026-12-13T05:00:01.000Z", 1000,
+        "2026-12-13T05:00:00.000Z", "2026-12-13T05:00:01.000Z", "[]", "[]", "{}", "{}", null);
+    seed.prepare("INSERT INTO tasks(id,kind,status,params_json) VALUES(?,?,?,?)")
+        .run("child-sibling", "canvas-video", "succeeded", JSON.stringify({ parentTaskId: "parent-1" }));
+    // Duplicated physical ID on a different carrier must not win by recency.
+    insLog.run("shadow-node", "canvas-ep1", "other-node", "clip-seg-a", "success", "selected-video-model",
+        "shadow", "shadow", "ref2va", "wrong carrier", "child-ok", "2026-12-14T05:00:00.000Z", "2026-12-14T05:00:01.000Z", 1000,
+        "2026-12-14T05:00:00.000Z", "2026-12-14T05:00:01.000Z", "[]", "[]", "{}", "{}", null);
     seed.close();
     const store = new PipelineStore(file);
     const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9" });

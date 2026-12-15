@@ -1,3 +1,7 @@
+import { useQueries, useQuery } from "@tanstack/react-query";
+import { useBackendStore } from "@/stores/use-backend-store";
+import { studioEpisodeCanvasQuery, studioSharedCanvasQuery, type StudioScope } from "./studio-queries";
+import { useStableQueryData } from "./use-studio-data";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { App, InputNumber, Modal, Switch } from "antd";
@@ -5,7 +9,6 @@ import { ArrowLeft, Shirt, RefreshCw, Plus, Trash2, Play, Upload, Library, Spark
 
 import {
     fetchBackendProject,
-    fetchBackendDramaEpisode,
     applyBackendCanvasOperations,
     backendMediaUrl,
     backendThumbUrl,
@@ -163,11 +166,12 @@ function LookThumbStates({ locked, busy, failed, error }: { locked?: boolean; bu
     );
 }
 
-export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, focusLook, onOpenCanvas, onCountChange, artStyle, onlyDetail, onClearFocus, active = true }: {
+export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodes = [], onChanged, focusLook, onOpenCanvas, onCountChange, artStyle, onlyDetail, onClearFocus, active = true }: {
     /** 剧目 ID：单设定 restyle 影响集查询/提交必须带它，null 时只保留诚实提示。 */
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
-    episodeIds?: string[];
+    episodes?: ReadonlyArray<{ id: string; canvasId: string | null }>;
+    onChanged: () => void;
     /** 角色卡造型缩略图点进来的定位目标：lookId/storageKey 是画布真值身份，seq 变化即重新定位。 */
     focusLook?: { castId?: string; castName?: string; lookId?: string; storageKey?: string; lookName?: string; seq: number } | null;
     /** 嵌入角色详情用：只渲染造型设定表单，不渲染左侧造型列表（对齐影策点缩略图只切右栏）。 */
@@ -186,14 +190,11 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
     const config = useConfigStore((s) => s.config);
     const allAssets = useAssetStore((s) => s.assets);
     const imageAssets = useMemo(() => allAssets.filter((a): a is ImageAsset => a.kind === "image"), [allAssets]);
-    const [characters, setCharacters] = useState<CharacterLook[]>([]);
-    const [loading, setLoading] = useState(false);
     const [saving, setSaving] = useState(false);
     /** 锁定开关写回中/写回失败的当前造型：失败只就地报错，不改 UI（刷新后才按真值显示）。 */
     const [lockSaving, setLockSaving] = useState(false);
     const [lockError, setLockError] = useState<{ key: string; message: string } | null>(null);
     const [selectedCast, setSelectedCast] = useState<string>("");
-    const [refreshTick, setRefreshTick] = useState(0);
     const [editing, setEditing] = useState<{ castId: string; index: number | null } | null>(null);
     // 造型图放大预览（对齐影策 cast-looks.tsx:134/220「放大查看」）
     const [preview, setPreview] = useState<{ key: string; title: string } | null>(null);
@@ -219,11 +220,23 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
     /** 已应用的缩略图定位序号：刷新导致 characters 变化时不重复抢选中态。 */
     const appliedFocusSeq = useRef(0);
 
-    const episodeKey = (episodeIds || []).join("|");
-    useEffect(() => {
-        let disposed = false;
-        if (!sharedAssetCanvasId && !episodeKey) return;
-        setLoading(true);
+    const backendUrl = useBackendStore(state => state.url);
+    const connected = useBackendStore(state => state.connected);
+    const scope: StudioScope = [backendUrl, dramaId];
+    const sharedCanvas = useQuery({
+        ...studioSharedCanvasQuery(scope, sharedAssetCanvasId),
+        enabled: connected && Boolean(sharedAssetCanvasId),
+    });
+    const episodeCanvases = useQueries({
+        queries: episodes.map(ep => ({
+            ...studioEpisodeCanvasQuery(scope, ep.id, ep.canvasId),
+            enabled: connected && Boolean(ep.canvasId),
+        })),
+    });
+    const canvasData = useStableQueryData(episodeCanvases);
+    const loading = connected && ((Boolean(sharedAssetCanvasId) && sharedCanvas.isPending)
+        || episodeCanvases.some((query, i) => Boolean(episodes[i].canvasId) && query.isPending));
+    const characters = useMemo(() => {
         const collect = (project: Record<string, unknown> | null | undefined, fallbackSource: string) => {
             const list: CharacterLook[] = [];
             const nodes = (project?.nodes || []) as Array<Record<string, unknown>>;
@@ -255,106 +268,98 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
             }
             return list;
         };
-        const jobs: Promise<CharacterLook[]>[] = [];
-        if (sharedAssetCanvasId) jobs.push(fetchBackendProject(sharedAssetCanvasId).then(r => collect(r.project, "共享画布")).catch(() => []));
-        for (const epId of episodeIds || []) {
-            jobs.push(fetchBackendDramaEpisode(epId).then(r => collect(r.canvas, "分集画布")).catch(() => []));
+        const all = [
+            ...collect(sharedCanvas.data, "共享画布"),
+            ...canvasData.flatMap(canvas => collect(canvas, "分集画布")),
+        ];
+        // 影策 aliasKeys 归一：完整名/规范名/别名/形态名统一走归一 key，禁止裸名精确匹配。
+        // 与 asset-extract.normalizeAssetName 同款：小写、去「角色：」前缀、去空格与 ·•・._- 分隔；
+        // 另去尾部括号限定（崇良（铁鞭武人）→崇良）与形态分支（蟒妻·蟒身→蟒妻）。
+        const stripQualifier = (value: string) => String(value || "")
+            .replace(/^角色[：:]\s*/, "")
+            .replace(/[（(][^）)]*[）)]\s*$/, "")
+            .trim();
+        const aliasKey = (value: string) => stripQualifier(value).toLocaleLowerCase("zh-CN").replace(/[\s·•・._-]+/g, "");
+        const identityKeys = (value?: string) => {
+            const stripped = stripQualifier(value || "");
+            if (!stripped) return [] as string[];
+            return Array.from(new Set([
+                aliasKey(stripped),
+                aliasKey(stripped.split(/[·•・._-]/)[0]),
+            ].filter(Boolean)));
+        };
+        const keysOf = (c: CharacterLook) => Array.from(new Set([
+            ...identityKeys(c.castName),
+            ...identityKeys(c.canonicalName),
+            ...(c.aliases || []).flatMap(identityKeys),
+            ...(c.productionAssetId ? [`production:${c.productionAssetId}`] : []),
+        ].filter(Boolean)));
+        // 共享画布身份索引：完整主卡名 ← 其 identityKeys（productionAssetId / canonicalName / aliases / castName）。
+        // 先注册主卡，形态节点(lookOf)仅在自身未被任何主卡 key 覆盖时补注册，避免抢注主卡名。
+        const shared = all.filter(c => c.source === "共享画布");
+        const sharedDisplayByKey = new Map<string, string>();
+        const canonicalKeyByDisplay = new Map<string, string>();
+        const register = (c: CharacterLook) => {
+            for (const k of keysOf(c)) if (!sharedDisplayByKey.has(k)) sharedDisplayByKey.set(k, c.castName);
+        };
+        const sharedMain = shared.filter(c => !c.lookOf).sort((a, b) => b.images.length - a.images.length);
+        const sharedForms = shared.filter(c => c.lookOf);
+        for (const c of sharedMain) { register(c); canonicalKeyByDisplay.set(c.castName, keysOf(c)[0] || ""); }
+        for (const c of sharedForms) if (!keysOf(c).some(k => sharedDisplayByKey.has(k))) register(c);
+        // 每个角色按归一 key 命中共享主卡，展示名用共享主卡的完整名；未命中的保留自身名。
+        const resolved = new Map<CharacterLook, { groupKey: string; displayName: string }>();
+        for (const c of all) {
+            const keys = keysOf(c);
+            let groupKey = keys[0] || "";
+            let displayName = c.canonicalName || c.castName;
+            for (const k of keys) {
+                const sharedName = sharedDisplayByKey.get(k);
+                if (sharedName) { groupKey = canonicalKeyByDisplay.get(sharedName) || k; displayName = sharedName; break; }
+            }
+            resolved.set(c, { groupKey, displayName });
         }
-        Promise.all(jobs)
-            .then((groups) => {
-                if (disposed) return;
-                const all = groups.flat();
-                // 影策 aliasKeys 归一：完整名/规范名/别名/形态名统一走归一 key，禁止裸名精确匹配。
-                // 与 asset-extract.normalizeAssetName 同款：小写、去「角色：」前缀、去空格与 ·•・._- 分隔；
-                // 另去尾部括号限定（崇良（铁鞭武人）→崇良）与形态分支（蟒妻·蟒身→蟒妻）。
-                const stripQualifier = (value: string) => String(value || "")
-                    .replace(/^角色[：:]\s*/, "")
-                    .replace(/[（(][^）)]*[）)]\s*$/, "")
-                    .trim();
-                const aliasKey = (value: string) => stripQualifier(value).toLocaleLowerCase("zh-CN").replace(/[\s·•・._-]+/g, "");
-                const identityKeys = (value?: string) => {
-                    const stripped = stripQualifier(value || "");
-                    if (!stripped) return [] as string[];
-                    return Array.from(new Set([
-                        aliasKey(stripped),
-                        aliasKey(stripped.split(/[·•・._-]/)[0]),
-                    ].filter(Boolean)));
-                };
-                const keysOf = (c: CharacterLook) => Array.from(new Set([
-                    ...identityKeys(c.castName),
-                    ...identityKeys(c.canonicalName),
-                    ...(c.aliases || []).flatMap(identityKeys),
-                    ...(c.productionAssetId ? [`production:${c.productionAssetId}`] : []),
-                ].filter(Boolean)));
-                // 共享画布身份索引：完整主卡名 ← 其 identityKeys（productionAssetId / canonicalName / aliases / castName）。
-                // 先注册主卡，形态节点(lookOf)仅在自身未被任何主卡 key 覆盖时补注册，避免抢注主卡名。
-                const shared = all.filter(c => c.source === "共享画布");
-                const sharedDisplayByKey = new Map<string, string>();
-                const canonicalKeyByDisplay = new Map<string, string>();
-                const register = (c: CharacterLook) => {
-                    for (const k of keysOf(c)) if (!sharedDisplayByKey.has(k)) sharedDisplayByKey.set(k, c.castName);
-                };
-                const sharedMain = shared.filter(c => !c.lookOf).sort((a, b) => b.images.length - a.images.length);
-                const sharedForms = shared.filter(c => c.lookOf);
-                for (const c of sharedMain) { register(c); canonicalKeyByDisplay.set(c.castName, keysOf(c)[0] || ""); }
-                for (const c of sharedForms) if (!keysOf(c).some(k => sharedDisplayByKey.has(k))) register(c);
-                // 每个角色按归一 key 命中共享主卡，展示名用共享主卡的完整名；未命中的保留自身名。
-                const resolved = new Map<CharacterLook, { groupKey: string; displayName: string }>();
-                for (const c of all) {
-                    const keys = keysOf(c);
-                    let groupKey = keys[0] || "";
-                    let displayName = c.canonicalName || c.castName;
-                    for (const k of keys) {
-                        const sharedName = sharedDisplayByKey.get(k);
-                        if (sharedName) { groupKey = canonicalKeyByDisplay.get(sharedName) || k; displayName = sharedName; break; }
-                    }
-                    resolved.set(c, { groupKey, displayName });
-                }
-                // 按归一 key 分组：每组选一个主卡（优先共享画布 + 造型多），形态节点的图并入主卡且保留来源。
-                type Group = { canonical: string; displayName: string; description: string; members: CharacterLook[] };
-                const groups2 = new Map<string, Group>();
-                for (const c of all) {
-                    const { groupKey, displayName } = resolved.get(c)!;
-                    let g = groups2.get(groupKey);
-                    if (!g) { g = { canonical: groupKey, displayName, description: c.description, members: [] }; groups2.set(groupKey, g); }
-                    g.members.push(c);
-                }
-                const list: CharacterLook[] = [];
-                for (const g of groups2.values()) {
-                    // 主卡：共享画布优先，其次造型图最多；名称用规范名。
-                    const sorted = [...g.members].sort((a, b) =>
-                        (b.source === "共享画布" ? 1 : 0) - (a.source === "共享画布" ? 1 : 0) || b.images.length - a.images.length);
-                    const primary = sorted[0];
-                    // 聚合所有成员的造型图（带 _src 来源），按 storageKey 去重。
-                    const mergedImages: LookImage[] = [];
-                    const seenKey = new Set<string>();
-                    for (const m of sorted) for (const im of m.images) {
-                        // 身份优先 storageKey，其次 url/id/outfit：空 key 不能让多套造型塌缩成一张。
-                        const identity = String(im.storageKey || "").trim() || String(im.url || "").trim()
-                            || String(im.id || "").trim() || String(im.outfit || im.name || "").trim();
-                        if (!identity || seenKey.has(identity)) continue;
-                        seenKey.add(identity);
-                        mergedImages.push(im);
-                    }
-                    list.push({
-                        ...primary,
-                        castName: g.displayName,
-                        description: g.description || primary.description,
-                        images: mergedImages,
-                        primaryIndex: 0,
-                        canonicalName: g.canonical,
-                    });
-                }
-                list.sort((a, b) => a.castName.localeCompare(b.castName));
-                setCharacters(list);
-                // 影策造型计数 = 有父级的额外妆造数；本地 = 每个角色本体之外的造型图总数。
-                const total = list.reduce((sum, c) => sum + Math.max(0, c.images.length - 1), 0);
-                onCountChange?.(total);
-            })
-            .catch((error) => { if (!disposed) message.error(`读取画布造型失败：${(error as Error).message}`); })
-            .finally(() => { if (!disposed) setLoading(false); });
-        return () => { disposed = true; };
-    }, [sharedAssetCanvasId, episodeKey, refreshTick, message, onCountChange]);
+        // 按归一 key 分组：每组选一个主卡（优先共享画布 + 造型多），形态节点的图并入主卡且保留来源。
+        type Group = { canonical: string; displayName: string; description: string; members: CharacterLook[] };
+        const groups2 = new Map<string, Group>();
+        for (const c of all) {
+            const { groupKey, displayName } = resolved.get(c)!;
+            let g = groups2.get(groupKey);
+            if (!g) { g = { canonical: groupKey, displayName, description: c.description, members: [] }; groups2.set(groupKey, g); }
+            g.members.push(c);
+        }
+        const list: CharacterLook[] = [];
+        for (const g of groups2.values()) {
+            // 主卡：共享画布优先，其次造型图最多；名称用规范名。
+            const sorted = [...g.members].sort((a, b) =>
+                (b.source === "共享画布" ? 1 : 0) - (a.source === "共享画布" ? 1 : 0) || b.images.length - a.images.length);
+            const primary = sorted[0];
+            // 聚合所有成员的造型图（带 _src 来源），按 storageKey 去重。
+            const mergedImages: LookImage[] = [];
+            const seenKey = new Set<string>();
+            for (const m of sorted) for (const im of m.images) {
+                // 身份优先 storageKey，其次 url/id/outfit：空 key 不能让多套造型塌缩成一张。
+                const identity = String(im.storageKey || "").trim() || String(im.url || "").trim()
+                    || String(im.id || "").trim() || String(im.outfit || im.name || "").trim();
+                if (!identity || seenKey.has(identity)) continue;
+                seenKey.add(identity);
+                mergedImages.push(im);
+            }
+            list.push({
+                ...primary,
+                castName: g.displayName,
+                description: g.description || primary.description,
+                images: mergedImages,
+                primaryIndex: 0,
+                canonicalName: g.canonical,
+            });
+        }
+        list.sort((a, b) => a.castName.localeCompare(b.castName));
+        return list;
+    }, [sharedCanvas.data, canvasData]);
+    useEffect(() => {
+        const total = characters.reduce((sum, c) => sum + Math.max(0, c.images.length - 1), 0);
+        onCountChange?.(total);
+    }, [characters, onCountChange]);
 
     useEffect(() => {
         if (!characters.length) return;
@@ -409,7 +414,7 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
             setLookVersions(versions);
         });
         return () => { disposed = true; };
-    }, [characters, refreshTick]);
+    }, [characters]);
 
     // 单设定 restyle：真实查询「引用该角色的剧情段」影响集，不用假数字。
     useEffect(() => {
@@ -421,7 +426,7 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
             .catch(() => { if (!disposed) setImpact(null); })
             .finally(() => { if (!disposed) setImpactLoading(false); });
         return () => { disposed = true; };
-    }, [dramaId, selectedCast, impactTick, refreshTick]);
+    }, [dramaId, selectedCast, impactTick, characters]);
 
     const selected = characters.find((c) => c.castId === selectedCast);
     const baseIndexOf = (c: CharacterLook) => Math.min(Math.max(c.primaryIndex, 0), Math.max(0, c.images.length - 1));
@@ -480,6 +485,7 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
             });
             if (!confirmed) return;
             const submitted = await restyleDramaCast(dramaId, ch.castId, { restyleSegments: true, lookId });
+            if (submitted.affectedSegments > 0) onChanged();
             if (submitted.affectedSegments) {
                 message.success(`已提交 ${submitted.affectedSegments} 个剧情段重新生成（引用该角色的视频已标脏）`);
             } else {
@@ -509,7 +515,7 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
             setEditing(null);
             // 刷新后造型数组可能增删，清掉按索引定位的选中态，避免右栏指到别的造型。
             setSelectedLook(null);
-            setRefreshTick((t) => t + 1);
+            onChanged();
             if (withRestyle) await doRestyle(ch, lookId);
         } catch (error) {
             message.error(`保存造型失败：${(error as Error).message}`);
@@ -756,7 +762,7 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
 
             message.success(`已生成「${lookName}」造型图并写回画布角色节点（已锁定）`);
             setInstantStatuses((s) => ({ ...s, [stateKey]: { status: "ready" } }));
-            setRefreshTick((t) => t + 1);
+            onChanged();
         } catch (error) {
             const err = (error as Error).message;
             message.error(`造型图生成失败：${err}`);
@@ -1001,7 +1007,7 @@ export function StudioLooksPanel({ dramaId, sharedAssetCanvasId, episodeIds, foc
                 { type: "update_node", id: nodeId, metadata: { characterImages: nextImages } },
             ], Number(fresh.project?.revision || 0));
             message.success(nextLocked ? "已锁定该造型形象图" : "已解锁该造型形象图");
-            setRefreshTick((t) => t + 1);
+            onChanged();
         } catch (error) {
             setLockError({ key, message: (error as Error).message });
         } finally {

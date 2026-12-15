@@ -596,10 +596,14 @@ export class PipelineStore {
     latestGenerationLogsBySegment(projectId: string): Array<Record<string, unknown>> {
         if (!projectId) return [];
         return this.db.prepare(
-            `SELECT segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at, duration_ms, error, created_at
-             FROM generation_logs
-             WHERE project_id=? AND segment_id IS NOT NULL AND segment_id<>''
-             ORDER BY segment_id, started_at DESC, created_at DESC`
+            `WITH candidates AS (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY node_id, segment_id ORDER BY started_at DESC, created_at DESC, id DESC) AS rank
+                FROM generation_logs WHERE project_id=? AND segment_id IS NOT NULL AND segment_id<>''
+                    AND platform NOT IN ('canvas-text','canvas-browser-script')
+             )
+             SELECT l.node_id, l.segment_id, l.status, l.workflow, l.model, l.task_mode, l.prompt, l.runtime_task_id,
+                    l.started_at, l.finished_at, l.duration_ms, l.error, l.created_at
+             FROM candidates JOIN generation_logs l ON l.id=candidates.id WHERE candidates.rank=1`
         ).all(projectId) as Array<Record<string, unknown>>;
     }
 
@@ -610,28 +614,28 @@ export class PipelineStore {
      * references/outputs 只投影展示必要字段（名称/类型/引用/storageKey/mimeType），
      * 不把完整输入文件内容或 params/workflowJson 带进队列响应。
      */
-    generationLogsForTask(taskId: string): Array<Record<string, unknown>> {
-        if (!taskId) return [];
-        const rows = this.db.prepare(
-            `SELECT id, segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at, duration_ms, error, created_at, references_json, outputs_json, input_counts_json, params_json
-             FROM generation_logs
-             WHERE runtime_task_id=? OR runtime_task_id IN (
-               SELECT id FROM tasks WHERE params_json LIKE ? AND CASE WHEN json_valid(stored_json_text(params_json)) THEN json_extract(stored_json_text(params_json), '$.parentTaskId') END=?
-             )
-             ORDER BY started_at DESC, created_at DESC
-             LIMIT 20`
-        ).all(taskId, `%${taskId}%`, taskId) as Array<Record<string, unknown>>;
-        return rows.map((row) => ({
+    generationLogForTask(taskId: string, target: { projectId: string; nodeId?: string; segmentId: string }): Record<string, unknown> | undefined {
+        if (!taskId || !target.projectId || !target.segmentId) return;
+        const row = this.db.prepare(
+            `SELECT l.id, l.segment_id, l.status, l.workflow, l.model, l.task_mode, l.prompt, l.runtime_task_id, l.started_at, l.finished_at,
+                    l.duration_ms, l.error, l.created_at, l.references_json, l.outputs_json, l.input_counts_json
+             FROM generation_logs l LEFT JOIN tasks child ON child.id=l.runtime_task_id
+             WHERE l.project_id=? AND l.segment_id=? AND (? IS NULL OR l.node_id=?)
+               AND (l.runtime_task_id=? OR CASE WHEN json_valid(stored_json_text(child.params_json))
+                 THEN json_extract(stored_json_text(child.params_json), '$.parentTaskId') END=?)
+             ORDER BY l.started_at DESC, l.created_at DESC, l.id DESC
+             LIMIT 1`
+        ).get(target.projectId, target.segmentId, target.nodeId || null, target.nodeId || null, taskId, taskId) as Record<string, unknown> | undefined;
+        if (!row) return;
+        return {
             ...row,
             references: slimMediaRefs(row.references_json),
             outputs: slimMediaRefs(row.outputs_json),
             inputCounts: parseStoredJson(row.input_counts_json, {}) as Record<string, unknown>,
-            params: parseStoredJson(row.params_json, {}) as Record<string, unknown>,
             references_json: undefined,
             outputs_json: undefined,
             input_counts_json: undefined,
-            params_json: undefined,
-        }));
+        };
     }
 
     /** 阶段游标：存 director.workflow.pipelineStages，但队列状态用本表 job.stage 聚合即可。 */

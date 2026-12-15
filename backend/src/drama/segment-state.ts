@@ -1,3 +1,4 @@
+import type { SegmentExecution } from "./segment-execution.js";
 import type { SegmentPromptStatus } from "../segment-prompt-events.js";
 
 /** 提示词出处「未核对」哨兵：编译时代老稿没有出处时由维护脚本写入，段状态据此提示重新撰写。 */
@@ -14,9 +15,8 @@ export const UNVERIFIED_PROMPT_SOURCE = "unverified";
  * - videoStatus / videoError / request：来自画布 H3 段的真实字段（新入参 clipState / runtime.clipStates），
  *   status 映射为 ready/failed/running/queued/cancelled，inputOutdated 优先映射 stale；
  *   errorDetails 是真实失败原因；request 只从 tailFrameContinuation / taskMode / 参考图真值派生。
- * - waitReason / upstreamStage：段级 waitReason 取 tasks/generation_logs.params.waitReason（真值，
- *   由 route 挂在 clipStates 上），upstreamStage 与兜底 waitReason 取 drama_pipeline_jobs /
- *   episode_production_runs 的真实 status / stage / error / wait / waitReason（统一走 firstText）；查不到就 undefined。
+ * - waitReason / upstreamStage：实时渠道等待由当前精确 task 派生；没有在途绑定的段
+ *   才会显示与自身或整个分集有关的调度阶段提示。生成日志只用于定点还原历史回执。
  *
  * 本模块不 import 任何 DB / service，输入输出都是普通对象；withSegmentState 只返回新副本。
  */
@@ -71,7 +71,9 @@ export type SegmentStateClip = {
     referenceBindings?: SegmentStateBinding[];
     /** 画布段在 Clip 数组里的真实序位。 */
     segmentIndex?: number;
-    /** tasks/generation_logs.params.waitReason：渠道排队真值，拿到槽位后会被清空。 */
+    /** Current task identity and status, as resolved against the exact Clip. */
+    execution?: SegmentExecution;
+    /** Channel wait of that task (not a historical attempt). */
     waitReason?: string;
 };
 
@@ -117,6 +119,9 @@ export type SegmentState = {
     references: SegmentReferenceState[];
     /** 画布段 status 映射；inputOutdated=true 时为 stale。无 status 真值则 undefined。 */
     videoStatus?: VideoStatus;
+    videoTaskId?: string;
+    videoParentTaskId?: string;
+    videoRunId?: string;
     /** 画布段 errorDetails 里的真实失败原因。 */
     videoError?: string;
     request?: SegmentRequestState;
@@ -130,6 +135,7 @@ export type SegmentState = {
 export type RuntimeJob = {
     id?: string;
     episodeId?: string;
+    segmentId?: string;
     kind?: string;
     stage?: string;
     status?: string;
@@ -253,7 +259,7 @@ function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: 
 /** 画布段 status → 规范化视频态；空 / idle / 未列举的态不下发。 */
 function deriveVideoStatus(clip: SegmentStateClip | undefined): VideoStatus | undefined {
     if (!clip) return undefined;
-    if (clip.inputOutdated === true) return "stale";
+    if ((!clip.execution?.status || clip.execution.status === "succeeded") && clip.inputOutdated === true) return "stale";
     switch (str(clip.status).trim().toLowerCase()) {
         case "success":
         case "succeeded":
@@ -264,6 +270,7 @@ function deriveVideoStatus(clip: SegmentStateClip | undefined): VideoStatus | un
             return "failed";
         case "loading":
         case "running":
+        case "awaiting_confirmation":
             return "running";
         case "queued":
             return "queued";
@@ -295,11 +302,13 @@ function deriveOperation(clip: SegmentStateClip | undefined, hasFirstFrame: bool
 }
 
 /** 本地流水线 job 是「集级」真值：stage/error 来自 drama_pipeline_jobs，没有更细的段级等待文本。 */
-function runtimeFacts(runtime: SegmentStateRuntime | undefined, episodeId?: string): { upstreamStage?: string; waitReason?: string } {
+function runtimeFacts(runtime: SegmentStateRuntime | undefined, episodeId?: string, segmentId?: string): { upstreamStage?: string; waitReason?: string } {
     const jobs = (Array.isArray(runtime?.jobs) ? runtime.jobs : [])
-        .filter(job => !episodeId || !str(job?.episodeId) || str(job?.episodeId) === episodeId);
-    const rank: Record<string, number> = { running: 4, queued: 3, blocked: 2, failed: 1 };
-    jobs.sort((a, b) => (rank[str(b?.status).toLowerCase()] || 0) - (rank[str(a?.status).toLowerCase()] || 0));
+        .filter(job => (!episodeId || !str(job?.episodeId) || str(job.episodeId) === episodeId)
+            && (job.segmentId ? str(job.segmentId) === segmentId : !str(job.kind).startsWith("segment_")));
+    const rank: Record<string, number> = { running: 4, queued: 3, blocked: 2 };
+    jobs.sort((a, b) => (rank[str(b?.status).toLowerCase()] || 0) - (rank[str(a?.status).toLowerCase()] || 0)
+        || Number(Boolean(b.segmentId)) - Number(Boolean(a.segmentId)));
     const job = jobs[0];
     if (job) {
         const attempts = Array.isArray(job.attempts) ? job.attempts : [];
@@ -350,10 +359,10 @@ export function deriveSegmentState(
             ? clip.segmentIndex
             : foundIndex >= 0 ? foundIndex : undefined;
     const referenceTruth = deriveReferences(bindings, segment, artifact, director);
-    const runtimeTruth = runtimeFacts(runtime, episodeId ?? str(draft?.episodeId));
+    const runtimeTruth = runtimeFacts(runtime, episodeId ?? str(draft?.episodeId), segmentId);
     const { upstreamStage } = runtimeTruth;
     // 段级 waitReason（tasks/generation_logs.params.waitReason）是真值；集级 job/run 只作兜底。
-    const waitReason = firstText(clip?.waitReason) ?? runtimeTruth.waitReason;
+    const waitReason = firstText(clip?.waitReason) ?? (clip?.execution ? undefined : runtimeTruth.waitReason);
     const base: SegmentState = { promptStatus: "none", references: referenceTruth.references };
     if (upstreamStage) base.upstreamStage = upstreamStage;
     if (waitReason) base.waitReason = waitReason;
@@ -361,6 +370,11 @@ export function deriveSegmentState(
     // 视频态 / 请求真值与提示词 artifact 无关，任何状态下都按段真实 clip 字段下发。
     const videoStatus = deriveVideoStatus(clip);
     if (videoStatus) base.videoStatus = videoStatus;
+    if (clip?.execution) {
+        base.videoTaskId = clip.execution.taskId;
+        if (clip.execution.parentTaskId) base.videoParentTaskId = clip.execution.parentTaskId;
+        if (clip.execution.runId) base.videoRunId = clip.execution.runId;
+    }
     const videoError = firstText(clip?.errorDetails);
     if (videoError) base.videoError = videoError;
 
@@ -509,7 +523,11 @@ export function withSegmentState(
         const director = snapshot.director;
         const segments = director?.source?.segments;
         if (!Array.isArray(segments)) continue;
-        const states = deriveSegmentStates(snapshot, runtime, episodeId ?? str(production.episodeId), inputsBySegment);
+        // A published snapshot has its own compilation receipts and bindings.
+        // Same target ID does not license projecting today's tasks/prompt into it.
+        const live = key === "draft";
+        const states = deriveSegmentStates(snapshot, live ? runtime : undefined,
+            episodeId ?? str(production.episodeId), live ? inputsBySegment : undefined);
         const nextSegments = segments.map((segment: any) => {
             const state = states.get(str(segment?.id)) ?? { promptStatus: "none" as const, references: [] as SegmentReferenceState[] };
             return { ...segment, state };

@@ -417,7 +417,11 @@ test("deriveSegmentStates/withSegmentState：新真值按段下发，运行时�
     assert.equal(first.videoError, undefined);
     assert.deepEqual(first.references, [{ label: "<Picture 1>", sent: true, storageKey: "image:live", ordinal: 1 }]);
     assert.equal(first.request?.referencesSent, 1);
-    assert.equal(segmentOf(out.published).state.videoStatus, "running", "published 快照同样下发");
+    const frozen = segmentOf(out.published).state;
+    assert.equal(frozen.videoStatus, undefined, "发布稿不显示当前 Clip 的运行状态");
+    assert.equal(frozen.waitReason, undefined);
+    assert.equal(frozen.promptStatus, "ready", "发布稿仍展示本版编译回执");
+    assert.ok(frozen.references.every((ref: { storageKey?: string }) => ref.storageKey !== "image:live"));
     assert.deepEqual(production, before, "输入不得被 mutate");
     assert.deepEqual(runtime, runtimeBefore, "runtime 不被 mutate");
 

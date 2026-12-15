@@ -89,7 +89,7 @@ export type CanvasImageReference = {
 /** 媒体 store：media_files 表 + runtime-media/ 文件系统统一入口。 */
 export type MediaStore = {
     /** 入库媒体（web 双写 / 生成结果落地），storageKey 由后台生成。 */
-    store(data: Buffer, options: { name?: string; mimeType?: string; storageKey?: string; category?: MediaCategory } & MediaStats): MediaFile;
+    store(data: Buffer, options: { name?: string; mimeType?: string; storageKey?: string; category?: MediaCategory; preserveExisting?: boolean } & MediaStats): MediaFile;
     /** 流式归档媒体，避免视频下载与落盘期间同时保留整文件 Buffer。 */
     storeStream(source: Readable, options: { name?: string; mimeType?: string; storageKey?: string; category?: MediaCategory; resolveMimeType?: (prefix: Buffer, bytes: number) => string } & MediaStats): Promise<MediaFile & { sha256: string; prefix: Buffer }>;
     /** 按 base64 dataUrl 落地（兼容旧 Agent /runtime/media 与 H3 ref），返回带本地路径的完整记录。 */

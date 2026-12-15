@@ -5,19 +5,16 @@ import { Download, FileUp, LayoutGrid, Plus, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { readZip } from "@/lib/zip";
-import { setMediaBlob } from "@/services/file-storage";
-import { setImageBlob } from "@/services/image-storage";
 import { CanvasDeleteProjectsDialog } from "@/components/canvas/canvas-delete-projects-dialog";
 import { CanvasProjectCard } from "@/components/canvas/canvas-project-card";
 import { CanvasDraftsButton } from "@/components/canvas/canvas-drafts-button";
 import { PageHeader, PageSectionHeader } from "@/components/layout/page-header";
-import type { CanvasExportFile } from "@/types/canvas-export";
-import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { prepareCanvasArchive } from "@/lib/canvas/canvas-archive";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useCanvasUiStore } from "@/stores/canvas/use-canvas-ui-store";
 import { useExportCanvas } from "@/hooks/use-export-canvas";
 import { acquireCanvasTransfer, releaseCanvasTransfer, useCanvasTransfer } from "@/lib/canvas/canvas-transfer";
-import { uploadBackendMedia } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, preflightCanvasArchiveMedia, uploadBackendMedia } from "@/services/backend-api";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { cn } from "@/lib/utils";
 import DramaPage from "@/pages/drama";
@@ -77,34 +74,34 @@ export default function ProjectsPage() {
             return;
         }
         try {
-            const zip = await readZip(file);
-            const projectFile = zip.get("projects.json");
-            if (!projectFile) throw new Error("missing projects.json");
-            const data = JSON.parse(await projectFile.text()) as CanvasExportFile;
-            if (data.app !== "infinite-canvas" || ![3, 4].includes(Number(data.version)) || !Array.isArray(data.projects)) throw new Error("不支持的画布导出包");
-            const entries = data.projects.flatMap((project) => project.files.map((item) => ({ project, item, blob: zip.get(item.path) })));
-            if (entries.some((entry) => !entry.blob)) throw new Error("导出包缺少媒体文件");
-            for (const entry of entries) {
-                const blob = entry.blob!;
-                const typedBlob = blob.type ? blob : blob.slice(0, blob.size, entry.item.mimeType);
-                if (entry.item.sha256 && await sha256(typedBlob) !== entry.item.sha256) throw new Error(`媒体校验失败：${entry.item.storageKey}`);
+            const data = await prepareCanvasArchive(await readZip(file), backendMediaUrl);
+            if (data.media.length && !useBackendStore.getState().connected) throw new Error("总后台未连接，无法恢复画布媒体");
+            for (let offset = 0; offset < data.media.length; offset += 500) {
+                await preflightCanvasArchiveMedia(data.media.slice(offset, offset + 500).map(({ item, blob, sha256 }) =>
+                    ({ storageKey: item.storageKey, bytes: blob.size, sha256 })));
             }
-            const backendConnected = useBackendStore.getState().connected;
-            for (const entry of entries) {
-                const typedBlob = entry.blob!.type ? entry.blob! : entry.blob!.slice(0, entry.blob!.size, entry.item.mimeType);
-                if (backendConnected) await uploadBackendMedia({ name: entry.item.path.split("/").pop() || "media.bin", blob: typedBlob, storageKey: entry.item.storageKey, mimeType: entry.item.mimeType, category: "library" });
-                await (entry.item.storageKey.startsWith("image:") ? setImageBlob(entry.item.storageKey, typedBlob) : setMediaBlob(entry.item.storageKey, typedBlob));
+            try {
+                for (const { item, blob } of data.media) {
+                    await uploadBackendMedia({ name: item.path.split("/").pop() || "media.bin", blob, storageKey: item.storageKey,
+                        mimeType: item.mimeType, category: "library", preserveExisting: true });
+                }
+            } catch (error) {
+                const detail = error instanceof Error ? error.message : t("canvas.importFailed");
+                throw new Error(`${detail}。未创建导入画布；已上传的文件可能留在媒体库，可重试同一归档。`);
             }
             if (Array.isArray(data.folders) && data.folders.length) {
                 const currentFolders = useCanvasStore.getState().folders;
                 const foldersById = new Map(currentFolders.map((folder) => [folder.id, folder]));
-                data.folders.forEach((folder) => foldersById.set(folder.id, folder));
+                data.folders.forEach(folder => { if (!foldersById.has(folder.id)) foldersById.set(folder.id, folder); });
                 useCanvasStore.getState().replaceFolders([...foldersById.values()]);
             }
-            data.projects.forEach((item) => importProject({ ...item.project, logs: item.logs || [] } as Partial<CanvasProject> & { logs: Array<Record<string, unknown>> }));
-            message.success(t("canvas.imported", { count: data.projects.length }));
-        } catch {
-            message.error(t("canvas.importFailed"));
+            data.projects.forEach(importProject);
+            const label = t("canvas.imported", { count: data.projects.length });
+            if (data.historicalMissingMediaCount) message.warning(`${label}。旧归档未携带 ${data.historicalMissingMediaCount} 个引用媒体，部分图片或视频可能不可用。`);
+            else message.success(label);
+        } catch (error) {
+            message.error(error instanceof BackendApiError && typeof error.details.error === "string" ? error.details.error
+                : error instanceof Error ? error.message : t("canvas.importFailed"));
         } finally {
             releaseCanvasTransfer("import");
             if (inputRef.current) inputRef.current.value = "";
@@ -188,9 +185,4 @@ export default function ProjectsPage() {
             <CanvasDeleteProjectsDialog />
         </main>
     );
-}
-
-async function sha256(blob: Blob) {
-    const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
-    return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
 }
