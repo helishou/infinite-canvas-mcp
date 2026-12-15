@@ -1,3 +1,4 @@
+import { H3_WORKBENCH_PANE_DEFAULTS as pane } from "../h3-workbench-layout";
 import { h3ClipNumber } from "../services/h3-data";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { useEffect, useRef, useState, useCallback, useMemo } from "@infinite-canvas/plugin-sdk";
@@ -150,15 +151,15 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
     const imageRefs = selectedRefs.filter((item) => item.type === "image");
     const videoRefs = selectedRefs.filter((item) => item.type === "video");
     const audioRefs = selectedRefs.filter((item) => item.type === "audio");
-    const previewH = Math.max(130, Math.min(2000, Number(metadata.minimaxPreviewH || 220)));
-    const promptW = Math.max(220, Math.min(900, Number(metadata.minimaxPromptW || 480)));
-    const previewW = Math.max(280, Math.min(1400, Number(metadata.minimaxPreviewW || 960)));
+    const previewH = Math.max(130, Math.min(2000, Number(metadata.minimaxPreviewH || pane.previewH)));
+    const promptW = Math.max(220, Math.min(900, Number(metadata.minimaxPromptW || pane.promptW)));
+    const previewW = Math.max(280, Math.min(1400, Number(metadata.minimaxPreviewW || pane.previewW)));
     // 行高模型：行1(预览+当前Clip) 与 行2(时间轴) 固定 px，行3(Output 素材库) 吃剩余高度；
     // Refs 行高可独立调节；时间轴面板高度下限联动 Refs 行高：
     // 面板内部固定需求 = controls 44 + 刻度尺 28 + Video 行最低 ~110；
     // 时间轴收缩时 Refs 行可压到最小高度，避免高 Refs 默认值锁死 Output。
-    const refLaneRaw = Math.max(60, Math.min(900, Number(metadata.minimaxRefLaneH || 150)));
-    const timelineH = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH || 320)));
+    const refLaneRaw = Math.max(60, Math.min(900, Number(metadata.minimaxRefLaneH || pane.refLaneH)));
+    const timelineH = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH || pane.timelineH)));
     const refLaneH = Math.min(refLaneRaw, timelineH - 190);
     // 行高预算：节点被画布手动压小、行1+行2+Output 装不下时连续收敛
     //（预览先让到 130 → 时间轴再让到 max(250, 190+Refs) 下限，Output 始终保底 80）。

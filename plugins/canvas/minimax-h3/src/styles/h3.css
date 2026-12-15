@@ -450,7 +450,7 @@
 /* 精修工作台视觉层级：更清晰的编辑器式密度、统一圆角和交互反馈。 */
 [data-canvas-no-zoom].minimax-canvas-workbench { font-family:var(--font-sans, system-ui, sans-serif); }
 .minimax-canvas-workbench { background:#17191d; color:#e8edf5; }
-.minimax-wb-toolbar { height:52px; flex-basis:52px; padding:0 10px; gap:14px; background:linear-gradient(180deg,#20242a 0%,#191c21 100%); border-bottom-color:#303640; }
+.minimax-wb-toolbar { height:66px; flex-basis:66px; padding:0 14px; gap:14px; background:linear-gradient(180deg,#20242a 0%,#191c21 100%); border-bottom-color:#303640; }
 .minimax-brand { font-size:18px; letter-spacing:.01em; }
 .minimax-brand b { color:#93a4bb; font-size:16px; }
 .minimax-wb-toolbar button,.minimax-timeline-controls button,.minimax-video-add { border-color:#39414c; border-radius:7px; background:#252a31; transition:background .15s ease,border-color .15s ease,color .15s ease,transform .15s ease; }
@@ -717,6 +717,7 @@
 
 /* 无限画布节点质感：克制的中性层次、细边框和一致留白，避免变成独立控制台。 */
 .minimax-canvas-workbench {
+    container:h3-workbench / inline-size;
     border-radius:14px;
     box-shadow:inset 0 1px 0 color-mix(in srgb,var(--h3-text) 7%,transparent),0 10px 28px color-mix(in srgb,var(--h3-active) 8%,transparent);
 }
@@ -784,10 +785,23 @@
 .nfh3-panel-actions { padding-top:10px; }
 .nfh3-panel-actions .minimax-run { box-shadow:0 4px 12px color-mix(in srgb,var(--h3-active) 12%,transparent); }
 
-/* 运行操作固定在节点右下角，避免随 Setting 内容滚动。 */
-.minimax-prompt-side > .minimax-clip-parameters { padding-bottom:72px; overflow:visible; }
-.minimax-prompt-side .nfh3-panel-actions { position:absolute; z-index:50; right:12px; bottom:12px; left:12px; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:18px; padding:0; }
-.minimax-prompt-side .nfh3-panel-actions button { height:44px; border-radius:6px; font-size:14px; font-weight:500; letter-spacing:0; box-shadow:0 6px 18px rgba(0,0,0,.2); }
+/* The header, settings scroller and action footer occupy distinct tracks; no overlay covers the last controls. */
+.minimax-clip-parameters { min-width:0; min-height:0; height:100%; display:grid; grid-template-rows:auto minmax(0,1fr) auto; padding:0; overflow:hidden; }
+.nfh3-settings-header { display:flex; min-width:0; flex-wrap:wrap; column-gap:10px; row-gap:6px; padding:12px 14px; border-bottom:1px solid var(--h3-border); background:var(--h3-toolbar); }
+.nfh3-settings-title { display:inline-flex; flex:1 1 auto; min-width:0; align-items:center; column-gap:8px; color:var(--h3-text); font-weight:600; line-height:1.3; }
+.nfh3-settings-title svg { flex:0 0 auto; width:21px; height:21px; }
+.nfh3-settings-header .nfh3-panel-status { flex:0 0 auto; margin:0; font-size:15px; font-weight:500; }
+.nfh3-settings-header .nfh3-settings-transfer { flex:0 0 auto; margin-left:auto; }
+.nfh3-settings-header .nfh3-transfer-message { flex:1 0 100%; white-space:normal; }
+.nfh3-settings-scroll { display:flex; min-width:0; min-height:0; flex-direction:column; gap:10px; overflow-y:auto; overflow-x:hidden; padding:12px 14px 16px; }
+.nfh3-settings-scroll > * { flex:none; min-width:0; }
+.nfh3-settings-model { display:grid; grid-template-columns:max-content minmax(0,1fr); align-items:center; gap:10px; }
+.nfh3-settings-model-label { display:flex; align-items:center; gap:7px; min-width:0; font-weight:500; }
+.nfh3-settings-model .ant-select { min-width:0; width:100%; min-height:46px; font-size:17px; }
+.nfh3-settings-scroll > .nfh3-settings { overflow:visible; min-width:0; padding:0 0 6px; }
+.minimax-prompt-side .nfh3-panel-actions { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:10px 12px; border-top:1px solid var(--h3-border); background:var(--h3-toolbar); }
+.minimax-prompt-side .nfh3-panel-actions button { height:auto; min-height:50px; gap:7px; padding:5px 8px; border-radius:6px; font-size:17px; font-weight:500; line-height:1.25; white-space:normal; }
+.minimax-prompt-side .nfh3-panel-actions button svg { flex:none; width:20px; height:20px; }
 .minimax-prompt-side .nfh3-panel-actions .minimax-run { border:1px solid color-mix(in srgb,var(--h3-active) 72%,white); background:var(--h3-active-bg); color:var(--h3-active-text); box-shadow:0 7px 20px color-mix(in srgb,var(--h3-active) 30%,transparent); }
 .minimax-prompt-side .nfh3-panel-actions .minimax-run-all { border:1px solid color-mix(in srgb,var(--h3-active) 62%,var(--h3-border)); background:color-mix(in srgb,var(--h3-active-bg) 76%,var(--h3-panel)); color:var(--h3-active-text); }
 .minimax-prompt-side .nfh3-panel-actions button:hover:not(:disabled) { transform:translateY(-2px); filter:brightness(1.14); box-shadow:0 10px 24px color-mix(in srgb,var(--h3-active) 26%,transparent); }
@@ -808,7 +822,13 @@
    不再用容器查询硬性 display:none —— 硬切会让拖动行高时 Output 突然消失/出现、其余行瞬间重排跳变。 */
 
 /* 工作台：Row1 Preview+Setting | Row2 Refs | Row3 Output (tall) | Row4 Clip Prompt | Status 底部。 */
-.minimax-wb-body { grid-template-columns:minmax(280px,min(var(--minimax-preview-w,960px),50%)) minmax(360px,1fr) minmax(240px,var(--minimax-prompt-w,480px)); grid-template-rows:var(--minimax-preview-h,220px) var(--minimax-timeline-h,320px) minmax(0,1fr); }
+/* Keep saved widths as pane preferences, but bound the rendered tracks by the canvas node itself. */
+.minimax-wb-body {
+    --h3-settings-track:min(var(--minimax-prompt-w,600px),44%);
+    --h3-clip-track-reserve:min(500px,28%);
+    grid-template-columns:minmax(0,min(var(--minimax-preview-w,800px),49%,calc(100% - var(--h3-settings-track) - var(--h3-clip-track-reserve) - 20px))) minmax(0,1fr) minmax(0,var(--h3-settings-track));
+    grid-template-rows:var(--minimax-preview-h,340px) var(--minimax-timeline-h,320px) minmax(0,1fr);
+}
 .minimax-player-stage { grid-column:1; grid-row:1; }
 .minimax-current-panel { grid-column:2; grid-row:1; }
 .minimax-prompt-side { grid-column:3; grid-row:1 / span 3; position:relative; z-index:12; min-width:0; min-height:0; display:flex; flex-direction:column; overflow:visible; border:1px solid var(--h3-border); border-radius:11px; background:color-mix(in srgb,var(--h3-panel) 88%,var(--h3-fill)); }
@@ -816,15 +836,9 @@
 .minimax-edit-timeline { grid-column:1 / 3; grid-row:2; }
 .minimax-wb-status { min-width:0; min-height:34px; display:flex; align-items:center; justify-content:center; padding:0 10px; border-top:1px solid var(--h3-border); background:color-mix(in srgb,var(--h3-panel) 88%,var(--h3-fill)); }
 .minimax-wb-status .minimax-status-badge { position:static; max-width:min(80%,720px); }
-.minimax-wb-toolbar { grid-template-columns:minmax(360px,1fr) auto; }
-.minimax-library { min-width:170px; min-height:150px; }
-.minimax-wb-main { min-width:528px; min-height:236px; }
-.minimax-player-stage { min-width:280px; min-height:130px; }
-.minimax-edit-timeline { min-width:528px; min-height:322px; }
-.minimax-current-panel { min-width:528px; min-height:130px; }
-.minimax-current-main { min-width:280px; }
-.minimax-clip-parameters { min-width:480px; }
-.minimax-wb-status { min-width:528px; }
+.minimax-wb-toolbar { grid-template-columns:minmax(0,1fr) minmax(0,auto); }
+.minimax-wb-main { min-height:236px; }
+.minimax-current-main { min-width:0; }
 .minimax-ref-clip > svg { width:32px; height:32px; }
 .minimax-ref-clip > span:not(.minimax-ref-counts) { font-size:14px; }
 
@@ -895,6 +909,45 @@
 .nfh3-control:has(.nfh3-select) { height:auto; min-height:48px; align-content:center; gap:6px; }
 .nfh3-control:has(.nfh3-select) > span:first-child { font-size:12px; line-height:18px; }
 .nfh3-control[data-control="视觉风格模板"]:has(.nfh3-select) { grid-template-columns:128px minmax(0,1fr); }
+
+/* On-canvas text needs more room than a full-size web form: the whole node may be zoomed out. */
+.minimax-canvas-workbench .minimax-brand { gap:10px; font-size:23px; }
+.minimax-canvas-workbench .minimax-brand-name,.minimax-canvas-workbench .minimax-brand b { flex:none; white-space:nowrap; }
+.minimax-canvas-workbench .minimax-brand-node { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:18px; font-weight:500; }
+.minimax-canvas-workbench .minimax-brand em { flex:none; }
+.minimax-canvas-workbench .minimax-brand b { margin-left:auto; font-size:17px; }
+.minimax-canvas-workbench .minimax-top-actions > button { flex:none; width:48px; height:48px; }
+.minimax-canvas-workbench .minimax-top-actions > button svg { width:22px; height:22px; }
+.minimax-canvas-workbench .minimax-clip-parameters > .nfh3-settings-header { font-size:22px; }
+.minimax-canvas-workbench .nfh3-settings-model-label,.minimax-canvas-workbench .nfh3-execution-mode,.minimax-canvas-workbench .nfh3-settings-scope-control { font-size:18px; }
+.minimax-canvas-workbench .nfh3-settings-scope-control button { min-height:44px; padding:6px 12px; font-size:16px; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-section-head { min-height:58px; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-section-head b { font-size:18px; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-section-head small { font-size:15px; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-section-body { padding:12px; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control { min-height:50px; font-size:16px; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control:has(.nfh3-select) > span:first-child { font-size:16px; line-height:1.2; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control:has(.nfh3-select) { grid-template-columns:minmax(0, .8fr) minmax(0,1fr); }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control[data-control="视觉风格模板"] { grid-template-columns:minmax(102px, .55fr) minmax(0,1fr); }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control .nfh3-select { min-height:44px; }
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control .ant-select-selection-item,
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control .ant-select-selection-placeholder,
+.minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control input { font-size:16px !important; }
+.minimax-canvas-workbench .minimax-prompt-side .ant-radio-button-wrapper { min-height:44px; display:inline-flex; align-items:center; padding-inline:10px; font-size:16px; }
+@container h3-workbench (max-width: 1350px) {
+    .minimax-canvas-workbench .minimax-clip-parameters > .nfh3-settings-header { font-size:19px; }
+    .minimax-canvas-workbench .nfh3-settings-scroll .nfh3-control-grid { grid-template-columns:minmax(0,1fr); }
+    .minimax-canvas-workbench .minimax-brand-node { flex:0 1 18ch; }
+    .minimax-canvas-workbench .minimax-brand b { margin-left:0; }
+    .minimax-canvas-workbench .nfh3-settings-scope-control { column-gap:6px; row-gap:8px; }
+}
+@container h3-workbench (max-width: 800px) {
+    .minimax-canvas-workbench .minimax-brand { flex-wrap:wrap; gap:5px; }
+    .minimax-canvas-workbench .minimax-top-actions { gap:3px; }
+    .minimax-canvas-workbench .minimax-top-actions .minimax-video-model-toggle { display:none; }
+    .minimax-canvas-workbench .nfh3-settings-model { grid-template-columns:minmax(0,1fr); }
+    .minimax-canvas-workbench .minimax-prompt-side .nfh3-panel-actions { grid-template-columns:minmax(0,1fr); }
+}
 
 /* 工具栏「原生 H3 / 自选视频模型」快捷开关：与 Clip 设置同源，只切当前 Clip。 */
 .minimax-wb-toolbar .minimax-video-model-toggle { display:inline-flex; align-items:center; gap:8px; min-width:0; max-width:250px; margin-right:4px; }

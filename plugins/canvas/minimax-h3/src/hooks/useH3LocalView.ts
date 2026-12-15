@@ -1,3 +1,4 @@
+import { H3_WORKBENCH_PANE_DEFAULTS as pane } from "../h3-workbench-layout";
 import { getReact } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { readDefaultLayoutPanes } from "../services/h3-defaults";
@@ -15,11 +16,11 @@ export const H3_LOCAL_VIEW_DEFAULTS = {
     h3Scrubbing: false,
     timelineScrollLeft: 0,
     minimaxOutputFilter: "all",
-    minimaxPreviewH: 220,
-    minimaxPreviewW: 960,
-    minimaxPromptW: 480,
-    minimaxTimelineH: 320,
-    minimaxRefLaneH: 150,
+    minimaxPreviewH: pane.previewH,
+    minimaxPreviewW: pane.previewW,
+    minimaxPromptW: pane.promptW,
+    minimaxTimelineH: pane.timelineH,
+    minimaxRefLaneH: pane.refLaneH,
     nanFengExpandedSections: {},
     h3SigmaPresetName: "",
     h3SettingsScope: "clip",

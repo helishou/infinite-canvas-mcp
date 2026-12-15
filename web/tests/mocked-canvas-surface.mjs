@@ -33,7 +33,7 @@ export async function checkCanvasSurface(project, verify, { director = false, vi
             await page.route("**/*", async route => {
                 const request = route.request(), url = new URL(request.url());
                 if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
-                const json = { ok: true, defaults: {}, moves: [], categories: [], assets: [], projects: [], folders: [], tasks: [], operations: [], lease: { active: true, owned: true, expiresAt: Date.now() + 60_000 } };
+                const json = { ok: true, defaults: {}, moves: [], categories: [], assets: [], projects: [], folders: [], tasks: [], operations: [], suggestions: [], lease: { active: true, owned: true, expiresAt: Date.now() + 60_000 } };
                 if (url.pathname === "/canvas/projects/overlay-test-main") json.project = project;
                 if (url.pathname.endsWith("/production-context")) json.context = { role: "ordinary", canvasId: project.id };
                 if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push(url.pathname);

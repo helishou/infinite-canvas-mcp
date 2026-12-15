@@ -1,3 +1,4 @@
+import { H3_WORKBENCH_PANE_DEFAULTS as H3_PANE_DEFAULTS } from "../h3-workbench-layout";
 import { useEffect, useMemo, useRef, useState } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { message } from "antd";
@@ -94,7 +95,6 @@ const H3_PANE_META: Record<H3PaneKey, { metadataKey: string; axis: "x" | "y"; si
     refLaneH: { metadataKey: "minimaxRefLaneH", axis: "y", sign: -1 },   // Refs 行上边缘：上拉 Refs 增高（Video 行让位）
 };
 const H3_PANE_BOUNDS: Record<H3PaneKey, [number, number]> = { previewH: [130, 2000], previewW: [280, 1400], promptW: [220, 900], timelineH: [250, 2000], refLaneH: [60, 900] };
-const H3_PANE_DEFAULTS: Record<H3PaneKey, number> = { previewH: 220, previewW: 960, promptW: 480, timelineH: 320, refLaneH: 150 };
 
 // 从节点 metadata 解析当前各模块区域的实际宽高（钳到 bounds，缺失/非法用内置默认），
 // 供「设为默认参数」把布局快照持久化，让新建节点恢复同一套工作台布局。
@@ -163,9 +163,9 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
             lastBodyHRef.current = bodyH;
             if (drag.current) return;
             const metadata = ctxRef.current.node.metadata || {};
-            const r = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || 150));
-            const p = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || 220));
-            const t = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || 320));
+            const r = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || H3_PANE_DEFAULTS.refLaneH));
+            const p = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || H3_PANE_DEFAULTS.previewH));
+            const t = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || H3_PANE_DEFAULTS.timelineH));
             let next: { p: number; t: number; r: number };
             if (prev > 36 && bodyH > 36 && prev !== bodyH) {
                 // 节点高度变化：以上一次的实际视觉行高为基准等比缩放（Output 是余量，随总空间自然同比）
@@ -236,9 +236,9 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
             const host = hostRef.current?.parentElement;
             // 快照直接取 metadata 真值（钳制与 bounds 一致）。历史 bug 源：这里曾钳到 900，
             // 而行高/节点早已允许 2000，超 900 的节点一抓手就先跳回 900。
-            const refLaneStored = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || 150));
-            const p0 = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || 220));
-            const t0 = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || 320));
+            const refLaneStored = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || H3_PANE_DEFAULTS.refLaneH));
+            const p0 = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || H3_PANE_DEFAULTS.previewH));
+            const t0 = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || H3_PANE_DEFAULTS.timelineH));
             const refLane0 = Math.max(H3_REF_MIN, Math.min(refLaneStored, t0 - H3_TIMELINE_CHROME));
             const bodyH = host?.querySelector<HTMLElement>(".minimax-wb-body")?.clientHeight || 0;
             const library = host?.querySelector<HTMLElement>(".minimax-library");
@@ -266,7 +266,7 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
         // 时间轴面板内部固定需求 = controls 44 + 刻度尺 28 + Video 行最低 ~110；
         // Refs 行在时间轴收缩时可压到 H3_REF_MIN，两把行高手柄互相约束下限/上限。
         const metadataNow = ctx.node.metadata || {};
-        const timelineNow = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadataNow.minimaxTimelineH) || 320));
+        const timelineNow = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadataNow.minimaxTimelineH) || H3_PANE_DEFAULTS.timelineH));
         if (state.key === "timelineH") min = H3_TIMELINE_MIN;
         if (state.key === "refLaneH") max = Math.min(max, timelineNow - H3_TIMELINE_CHROME);
         const factor = scale();
@@ -319,7 +319,7 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
         solveRef.current(); // 松手后补一次挤压归位（拖动期间跳过的回写）
         try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* 同上 */ }
     };
-    return <div ref={hostRef} style={{ display: "contents" }}>{bars.map((bar) => <span key={bar.key} className={`minimax-pane-handle minimax-pane-handle-${bar.dir}`} style={bar.dir === "ns" ? { left: bar.x, top: bar.y - 3, width: bar.w, height: 7 } : { left: bar.x - 3, top: bar.y, width: 7, height: bar.h }} onPointerDown={onPointerDown(bar.key)} onPointerMove={onPointerMove} onPointerUp={release} onPointerCancel={release} />)}</div>;
+    return <div ref={hostRef} style={{ display: "contents" }}>{bars.map((bar) => <span key={bar.key} data-h3-pane-handle={bar.key} className={`minimax-pane-handle minimax-pane-handle-${bar.dir}`} style={bar.dir === "ns" ? { left: bar.x, top: bar.y - 3, width: bar.w, height: 7 } : { left: bar.x - 3, top: bar.y, width: 7, height: bar.h }} onPointerDown={onPointerDown(bar.key)} onPointerMove={onPointerMove} onPointerUp={release} onPointerCancel={release} />)}</div>;
 }
 
 export function H3RulerScrubber({ ctx, segments, total, previewH }: { ctx: CanvasNodeContext; segments: H3Segment[]; total: number; previewH: number }) {
