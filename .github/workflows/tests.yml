@@ -36,19 +36,27 @@ jobs:
       - name: Build pinned Acheng test runtime
         run: pnpm run acheng:vendor
       - run: pnpm --filter @basketikun/media-engine run build
+      - name: Test Media Engine
+        run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/media-engine run test
       - run: pnpm --filter infinite-canvas run typecheck
       - run: pnpm --filter @helishou/infinite-canvas-backend run build
       - name: Build Web
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run build
       - run: pnpm --filter canvas-plugin-minimax-h3 run typecheck
       - run: pnpm --filter canvas-plugin-minimax-h3 run test
+      - run: pnpm exec playwright install --with-deps chromium
+      - name: Verify Studio media covers and final playback
+        working-directory: web
+        run: |
+          node tests/studio-refresh.mjs --covers
+          node tests/studio-refresh.mjs --final-covers
+          node tests/studio-refresh.mjs --final-covers --dark
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/canvas-agent run test
       - name: Test Web
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run test
-      - run: pnpm exec playwright install --with-deps chromium
       - run: node scripts/run-canvas-browser-tests.mjs collaboration
       - run: node scripts/run-canvas-browser-tests.mjs usability
       - run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
