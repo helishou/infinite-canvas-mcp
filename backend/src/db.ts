@@ -2252,6 +2252,14 @@ export class BackendDatabase {
         return rows.map((row) => this.mapDramaEpisodeRow(row));
     }
 
+    /** Status needs ownership and archive state only, never the draft JSON or Shot counts. */
+    activeEpisodeIds(dramaId: string): Set<string> {
+        const rows = this.db.prepare(`SELECT e.id FROM drama_episodes e
+            LEFT JOIN episode_productions p ON p.episode_id=e.id
+            WHERE e.drama_id=? AND (p.archived_at IS NULL OR p.archived_at='')`).all(dramaId);
+        return new Set(rows.map(row => String(row.id)));
+    }
+
     /**
      * 分集制作稿摘要：全剧自动编排用。老剧目从影策迁移过来时没有流水线作业历史，
      * 若只看 jobs 就会被当成「缺改编拆镜」整集重跑，把已有成片覆盖掉。

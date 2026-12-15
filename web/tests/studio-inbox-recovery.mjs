@@ -119,6 +119,7 @@ try {
             assert.doesNotMatch(text, /个生成任务失败|Hermes ACP/);
         }
         await checkQueueNavigation(page, entry);
+        await checkQueuePolling(page, entry);
         assert.deepEqual(writes, [], "queue and inbox navigation never generate, retry or cancel");
         assert.deepEqual(errors, []);
         await page.close();
@@ -207,4 +208,39 @@ async function checkQueueNavigation(page, entry) {
     await locate.waitFor({ state: "hidden" });
     atEpisode(episode.id);
     console.log("PASS queue navigation: exact cross-episode Clip and prompt, ambiguous ID, episode fallback");
+}
+
+async function checkQueuePolling(page, entry) {
+    const terminal = { id: "finished", stage: "script", episodeId: "ep4", status: "succeeded", label: "完成的改编" };
+    const pending = { id: "waiting", stage: "video", episodeId: "ep5", status: "queued", waitReason: "等待调度" };
+    const reads = [];
+    let archived = false;
+    await page.route(/\/drama\/demo\/pipeline(?:\/status)?(?:\?|$)/, route => {
+        const url = new URL(route.request().url());
+        reads.push(url.pathname);
+        return route.fulfill({ json: {
+            ok: true, pipeline: { status: "running" }, jobs: archived ? [terminal] : [terminal, pending],
+            jobCounts: { queued: archived ? 0 : 1, running: 0, succeeded: 1, failed: 0 },
+        } });
+    });
+    await page.clock.install();
+    await page.goto(entry);
+    await page.locator("[data-studio-queue-toggle]").click();
+    const terminalRow = page.locator('[data-studio-queue-row="pipeline:finished"]');
+    const pendingRow = page.locator('[data-studio-queue-row="pipeline:waiting"]');
+    await terminalRow.waitFor();
+    await pendingRow.waitFor();
+    await page.getByRole("tab", { name: "进行中", exact: true }).click();
+    assert.equal(await terminalRow.count(), 0);
+    assert.match(await pendingRow.innerText(), /等待调度/);
+    await page.getByRole("tab", { name: "全部", exact: true }).click();
+    assert.equal(await terminalRow.count(), 1);
+    const initial = reads.splice(0);
+    archived = true;
+    await page.clock.fastForward(3100);
+    await pendingRow.waitFor({ state: "detached" });
+    assert.equal(await terminalRow.count(), 1);
+    console.log(JSON.stringify({ initialQueueGets: initial, busyTickGets: reads }));
+    assert.ok(initial.every(path => path === "/drama/demo/pipeline/status"));
+    assert.deepEqual(reads, ["/drama/demo/pipeline/status"]);
 }

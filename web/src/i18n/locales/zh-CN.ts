@@ -1255,6 +1255,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         },
     },
     studioLayout: {
+        assetTargetUnavailable: "无法在本集中唯一定位该资产，请从资产库选择设定。",
         queueClip: "定位到本段", queuePrompt: "查看本段提示词", queueEpisode: "查看本集分镜",
         queueClipUnavailable: "当前制作稿中无法唯一定位该段，只能查看本集分镜。",
         episodes: "选集", backToEpisode: "返回本集", backToScript: "返回剧本",

@@ -1,3 +1,4 @@
+import { ledgerRowKey } from "./continuity-merge.js";
 import { rows as clipRows } from "../clip-storyboard.js";
 import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -187,7 +188,7 @@ export function editContinuity(draft: EpisodeProductionData, op: Op<"edit_direct
     for (const change of op.changes) {
         const collection = ledger[change.collection];
         if (!Array.isArray(collection)) throw new Error(`连续性集合 ${change.collection} 不存在`);
-        const index = collection.findIndex((entry: any) => String(entry.id || `${entry.timeline_id}:${entry.fact_id}`) === change.id);
+        const index = collection.findIndex((entry: any) => ledgerRowKey(entry) === change.id);
         if (change.action === "delete") {
             if (index < 0) throw new Error(`连续性条目 ${change.id} 不存在`);
             const removed = collection[index];
@@ -212,7 +213,7 @@ export function editContinuity(draft: EpisodeProductionData, op: Op<"edit_direct
             }
         } else {
             if (!change.value) throw new Error(`连续性条目 ${change.id} 缺少 value`);
-            if (String(change.value.id || `${change.value.timeline_id}:${change.value.fact_id}`) !== change.id) throw new Error("连续性条目 ID 与变更目标不符");
+            if (ledgerRowKey(change.value) !== change.id) throw new Error("连续性条目 ID 与变更目标不符");
             if (index < 0) collection.push(structuredClone(change.value)); else collection[index] = structuredClone(change.value);
         }
     }

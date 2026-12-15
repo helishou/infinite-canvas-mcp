@@ -29,7 +29,7 @@ try {
         const activate = locator => phone ? locator.tap() : locator.click();
         const assertFit = async selector => {
             const clipped = await page.locator(selector).evaluateAll(nodes => nodes.filter(el => el.clientWidth && el.scrollWidth > el.clientWidth + 1).map(el => [el.className, el.scrollWidth - el.clientWidth]));
-            assert.deepEqual(clipped, [], `overflow on ${width}px: ${JSON.stringify(clipped)}`);
+            assert.deepEqual(clipped, [], `overflow on ${page.viewportSize().width}px: ${JSON.stringify(clipped)}`);
         };
         const navigate = async (workspace, label) => {
             if (phone) await activate(l("[data-production-mobile-navigation] button"));
@@ -96,6 +96,9 @@ try {
             await activate(l("[data-production-mobile-navigation] button"));
             const drawer = l(".ant-drawer-open");
             await drawer.waitFor();
+            const settingsLabel = en ? "Production settings & history" : "制作设置与历史";
+            assert.equal(await drawer.getByText(settingsLabel, { exact: true }).count(), 1, "Do not repeat the only action as a section title");
+            assert.ok(await drawer.getByRole("button", { name: settingsLabel, exact: true }).isVisible());
             await back(drawer);
         }
         assert.equal(await l("[data-track-shot=S1]").getAttribute("aria-pressed"), "true");
@@ -145,6 +148,27 @@ try {
         await snap("delivery");
         await activate(l("[data-production-section-navigation] button:last-child"));
         assert.equal(await page.evaluate(() => document.activeElement?.getAttribute("data-production-section")), "delivery");
+
+        const overview = en ? "Overview" : "概览";
+        await navigate("overview", overview);
+        await snap("overview");
+        if (phone) {
+            // Also check the narrowest layout with the longer English actions.
+            if (en) await page.setViewportSize({ width: 320, height: 568 });
+            const trigger = l("[data-production-mobile-navigation] button");
+            assert.equal(await trigger.innerText(), overview);
+            assert.match(await trigger.getAttribute("aria-label"), en ? /Open production navigation/ : /打开制作导航/);
+            const title = l("[data-production-overview] h2");
+            assert.ok(await title.evaluate(el => el.clientHeight <= parseFloat(getComputedStyle(el).lineHeight) + 1), "The short task heading must fit one line");
+        }
+        const media = l("[data-overview-media-summary]");
+        await activate(media.locator("summary"));
+        await assertFit("[data-production-workspace-content], [data-overview-media-summary]");
+        const preview = media.locator("[data-director-preview] nav button").nth(1);
+        await activate(preview);
+        assert.equal(await preview.getAttribute("aria-pressed"), "true");
+        await activate(media.getByRole("button", { name: en ? "Edit manually" : "手工编辑当前内容", exact: true }).first());
+        await l('[data-track-shot="S2"][aria-pressed="true"]').waitFor({ state: "attached" });
         assert.deepEqual(errors, []);
         assert.deepEqual(await page.evaluate(() => window.__preparationEvents || []), []);
         await page.close();

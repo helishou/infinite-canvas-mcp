@@ -5,6 +5,7 @@ import { clipShots, rows as clipRows } from "./clip-storyboard.js";
 import { ClipRefreshStore, clipRefreshReceipt, clipRefreshScope } from "./clip-refresh.js";
 import { invalidateEpisodePrompts } from "./production-edit/prompt-invalidation.js";
 import { planClipSync } from "./production-edit/clip-sync.js";
+import { occupiedContinuityFrame, rebaseContinuityChanges } from "./production-edit/continuity-merge.js";
 import { SourceHistory } from "./production-edit/source-history.js";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import crypto from "node:crypto";
@@ -238,7 +239,7 @@ export function productionStageGaps(stage: unknown, kind: "asset" | "keyframe" |
 }
 
 export class ProductionConflictError extends Error {
-    constructor(readonly current: ProductionRecord) { super("制作稿版本已变化，请核对当前版本后重试"); }
+    constructor(readonly current: ProductionRecord, message = "制作稿版本已变化，请核对当前版本后重试") { super(message); }
 }
 
 /** Archived episodes are read-only: user edits, publishing, generation and shared-asset adoption are refused. */
@@ -3425,6 +3426,22 @@ export class EpisodeProductionService {
         return { message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}), ...(typeof sourceCode === "string" && sourceCode ? { code: sourceCode } : {}), ...(suggestedAction && typeof suggestedAction === "object" ? { suggestedAction } : {}) };
     }
 
+    // Only a delayed ledger edit needs a previous snapshot. The receipt proves
+    // what that owner saw at the requested revision; the active draft remains
+    // authoritative. Missing/pruned history must never turn a stale edit into a replace.
+    private continuityBaseline(episodeId: string, revision: number, current: ProductionRecord) {
+        const tables = PRODUCTION_TABLES[this.ownerKind];
+        const row = this.db.db.prepare(`SELECT r.receipt_json FROM production_operation_keys k
+            JOIN ${tables.operations} r ON r.operation_id=k.operation_id AND r.request_hash=k.request_hash AND r.${tables.key}=k.owner_id
+            WHERE k.owner_kind=? AND k.owner_id=? AND k.committed_revision=? LIMIT 1`)
+            .get(this.ownerKind, episodeId, revision) as { receipt_json: StoredReceipt } | undefined;
+        const snapshot = row && decodeReceipt<ProductionRecord>(row.receipt_json);
+        const ledger = snapshot?.draft.director?.source.ledger as Record<string, any> | undefined;
+        if (snapshot?.revision !== revision || snapshot.episodeId !== episodeId || ledger?.contract_version !== 2)
+            throw new ProductionConflictError(current, "无法核对这次连续性修改的原始状态，请读取最新账本后核对。");
+        return ledger;
+    }
+
     private editedCandidate(episodeId: string, record: ProductionRecord, input: ProductionEdit, canvasCommits: CanvasCommit[], sceneRuntime = false, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>) {
         const measure = <T>(name: string, action: () => T): T => {
             const startedAt = performance.now();
@@ -3461,7 +3478,24 @@ export class EpisodeProductionService {
             }
             directorProjectionDirty = false;
         };
-        for (const [index, operation] of input.ops.entries()) {
+        let ledgerBase: Record<string, any> | undefined;
+        for (const [index, original] of input.ops.entries()) {
+            let operation = original;
+            const ledger = draft.director?.source.ledger as Record<string, any> | undefined;
+            if (operation.type === "edit_director_continuity" && ledger?.contract_version === 2) {
+                const stale = revisions.baseRevision < revisions.currentRevision;
+                if (stale) {
+                    ledgerBase ??= this.continuityBaseline(episodeId, revisions.baseRevision, record);
+                    operation = { ...operation, changes: rebaseContinuityChanges(operation.changes, ledgerBase, ledger, () => {
+                        throw new ProductionConflictError(record, "同一条连续性记录已被修改或删除，请核对当前账本后再保存。");
+                    }) };
+                }
+                if (occupiedContinuityFrame(operation.changes, clipRows(ledger.events))) {
+                    const message = "同一状态在该镜头的这一帧已有变化，请调整发生时刻或修改已有事件。";
+                    if (stale) throw new ProductionConflictError(record, message);
+                    throw new ProductionValidationError([{ code: "EVENT_ANCHOR_OCCUPIED", path: `request.ops.${index}.changes`, message, severity: "error" }]);
+                }
+            }
             try {
                 if (history.skipStaleDelete(operation, revisions)) continue;
                 if (operation.type === "patch_director_source" && operation.id && !allowMissingSourceEntityCreate && draft.director) {

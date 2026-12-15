@@ -1619,7 +1619,7 @@ export function resumeDramaPipeline(dramaId: string) {
 export function fetchDramaPipelineStatus(dramaId: string) {
     return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline/status`);
 }
-/** 队列历史：含已删除集的完成/失败作业（默认 status 会过滤掉它们），最近 120 条。 */
+/** 兼容历史入口：与 status 同样过滤已删除和已归档集，仅将 jobs 截为末 120 条。 */
 export function fetchDramaPipelineHistory(dramaId: string) {
     return request<DramaPipelineStatus>("GET", `/drama/${encodeURIComponent(dramaId)}/pipeline?history=1`);
 }

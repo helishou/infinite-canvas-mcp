@@ -1173,8 +1173,8 @@ export class DramaPipeline {
      * 某剧目某池的并发上限：影策 DramaSettings.Concurrency 是单值，四池各自独立计数。
      * 兼容已持久化的旧三值设置（按池取旧值），新设置直接按单值取；越界回退构造期默认。
      */
-    private poolLimitOf(dramaId: string, pool: PoolName): number {
-        const raw = this.optionsOf(dramaId).concurrency as unknown;
+    private poolLimitOf(dramaId: string, pool: PoolName, options = this.optionsOf(dramaId)): number {
+        const raw = options.concurrency as unknown;
         const configured = raw && typeof raw === "object"
             ? Number((raw as Record<string, unknown>)[pool] || 0)
             : Number(raw || 0);
@@ -4342,11 +4342,14 @@ export class DramaPipeline {
         return { ok: true, jobId: job.id, canceled, message: canceled ? "已取消排队作业" : "作业已不在排队状态" };
     }
 
-    status(dramaId: string, options: { excludeMissingEpisodes?: boolean; excludeEpisodeIds?: ReadonlySet<string> } = {}): Record<string, unknown> {
+    status(dramaId: string, options: { activeEpisodeIds?: ReadonlySet<string>; excludeMissingEpisodes?: boolean; excludeEpisodeIds?: ReadonlySet<string> } = {}): Record<string, unknown> {
         const pipeline = this.store.get(dramaId) || null;
         const allJobs = this.store.listJobs(dramaId);
         let jobs = allJobs;
-        if (options.excludeMissingEpisodes) {
+        const active = options.activeEpisodeIds;
+        if (active) {
+            jobs = jobs.filter(job => !job.episode_id || active.has(job.episode_id));
+        } else if (options.excludeMissingEpisodes) {
             // 已删除分集的作业不再是活动待办；历史行仍留在表里，可按 ID 单独查。
             const live = this.store.liveEpisodeIdsOrNull(dramaId);
             if (live && live.size) jobs = jobs.filter((job) => !job.episode_id || live.has(job.episode_id));
@@ -4358,7 +4361,10 @@ export class DramaPipeline {
         }
         const approvals = this.store.approvalTargets(dramaId, "approve");
         const releasedMedia = this.store.approvalTargets(dramaId, "release");
-        const sampleMode = Boolean(this.optionsOf(dramaId).sampleMode);
+        // An unset option has no in-memory entry. Resolve it once for all queued rows,
+        // without caching an absent value beyond the current synchronous read.
+        const runtime = this.optionsOf(dramaId);
+        const sampleMode = Boolean(runtime.sampleMode);
         const queue = new QueueIndex(jobs, job => this.store.jobPayload(job));
         const approved = new Set(approvals);
         const gates = queue.gates(approved, new Set(releasedMedia), sampleMode,
@@ -4366,7 +4372,7 @@ export class DramaPipeline {
         return {
             pipeline, pipelineState: pipeline?.status ?? "draft",
             approvals, releasedMedia, sampleMode,
-            draining: this.optionsOf(dramaId).acceptingWork === false,
+            draining: runtime.acceptingWork === false,
             budget: this.budgetOf(dramaId),
             pause: {
                 paused: pipeline?.status === "paused",
@@ -4375,7 +4381,7 @@ export class DramaPipeline {
             },
             ...projectQueueStatus({
                 pipeline, queue, gates, accountFull: this.effectiveActive() >= this.globalLimit,
-                poolRunning: this.poolRunning, poolLimit: pool => this.poolLimitOf(dramaId, pool),
+                poolRunning: this.poolRunning, poolLimit: pool => this.poolLimitOf(dramaId, pool, runtime),
                 retryAt: this.retryAt, now: Date.now(),
             }),
             logs: this.store.logs(dramaId, 20),
@@ -4438,6 +4444,18 @@ export class DramaPipeline {
         const run = this.computeSegmentQueue(dramaId).finally(() => this.segmentQueueInflight.delete(dramaId));
         this.segmentQueueInflight.set(dramaId, run);
         return run;
+    }
+
+    /** Reuse approval inputs only within one synchronous episode render, never across awaits. */
+    private segmentReviewGate(dramaId: string) {
+        const approvals = new Set(this.store.approvalTargets(dramaId, "approve"));
+        const sampleMode = Boolean(this.optionsOf(dramaId).sampleMode);
+        const mode = this.store.get(dramaId)?.review_mode || "auto";
+        // Only legacy sample approvals need to inspect the jobs of potentially archived episodes.
+        const sampleApproved = (sampleMode || mode === "sample") && approvals.size > 0
+            && (approvals.has("all") || approvals.has(SAMPLE_APPROVED_TARGET) || this.isSampleApproved(dramaId, approvals));
+        return (episodeNumber: number, episodeId: string) =>
+            needsReview(mode, episodeNumber, approvals, episodeId, sampleMode, sampleApproved);
     }
 
     private async computeSegmentQueue(dramaId: string): Promise<Array<Record<string, unknown>>> {
@@ -4537,6 +4555,8 @@ export class DramaPipeline {
                     if (!prior || updatedAt.localeCompare(prior.updatedAt) > 0) jobsBySegment.set(key, { job, updatedAt });
                 }
                 const liveSegIds = new Set(segments.map(seg => String(seg?.id || "")));
+                const seenIds = new Set<string>();
+                let review: ReturnType<DramaPipeline["segmentReviewGate"]> | undefined;
                 segments.forEach((segment, index) => {
                     const state = (segment.state || {}) as Record<string, any>;
                     const promptStatus = String(state.promptStatus || "").toLowerCase();
@@ -4611,8 +4631,10 @@ export class DramaPipeline {
                         const observationWait = real && jobObservationWait(real, jobPayloads.get(real.id) || {});
                         const rowError = mapped === "succeeded" || observationWait ? null
                             : (effectiveError || (log?.error ? String(log.error) : null));
+                        const id = `seg:${episodeId}:${String(segment.id || index)}:${kind}`;
+                        seenIds.add(id);
                         rows.push({
-                            id: `seg:${episodeId}:${String(segment.id || index)}:${kind}`,
+                            id,
                             stage: kind,
                             kind,
                             status: mapped,
@@ -4653,11 +4675,9 @@ export class DramaPipeline {
                         // 本段自己就被审阅闸门挡住时，真实原因是「等确认」而不是「等上一段」；
                         // 之前只有集级 video 行会给「等待审阅」，段级行一律套串行链文案，
                         // 于是第 1 段空白、其余全写「等待第 N 段出片」，用户看不到闸门在等人点确认。
-                        const approvals = new Set(this.store.approvalTargets(dramaId, "approve"));
-                        const sampleMode = Boolean(this.optionsOf(dramaId).sampleMode);
-                        const pipelineRow = this.store.get(dramaId);
+                        review ??= this.segmentReviewGate(dramaId);
                         const episodeNumber = Number(jobPayloads.get(real.id)?.episodeNumber || no || 0);
-                        if (needsReview(pipelineRow?.review_mode || "auto", episodeNumber, approvals, episodeId, sampleMode, this.isSampleApproved(dramaId, approvals))) {
+                        if (review(episodeNumber, episodeId)) {
                             return "等待审阅：确认后继续生成视频";
                         }
                         for (let prior = index - 1; prior >= 0; prior -= 1) {
@@ -4677,7 +4697,6 @@ export class DramaPipeline {
                 // 只按当前 segments 迭代会让这些真行（running/queued/failed）计数有、列表无。
                 // 在每集段迭代后，把未被当前段集命中的段级真作业行按真状态补成队列行（标孤儿原因）。
                 {
-                    const seenIds = new Set(rows.filter(r => String(r.episodeId || "") === episodeId).map(r => String(r.id || "")));
                     for (const job of jobs) {
                         const pl = jobPayloads.get(job.id)!;
                         const sid = String(pl.segmentId || "");

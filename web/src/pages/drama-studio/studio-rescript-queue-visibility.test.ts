@@ -30,7 +30,9 @@ test("队列 active 过滤覆盖 script job 的真实状态，改编中不会被
         "队列 active 过滤必须包含 queued 与 running（改编脚本作业的实际状态）",
     );
     // 队列行确实来自 pipeline.jobs（script job 就在其中），不是只有段级记录。
-    assert.match(index, /\.\.\.\[\.\.\.\(pipeline\?\.jobs \|\| \[\]\), \.\.\.historyJobs\]/, "队列必须并入 pipeline.jobs");
+    const queue = index.slice(index.indexOf("const filteredQueue ="), index.indexOf("const rows = queueJobs"));
+    assert.match(queue, /\.\.\.\(pipeline\?\.jobs \|\| \[\]\)\s*(?:\/\/[^\n]*\s*)*\.filter\(/, "队列必须使用完整的 pipeline.jobs");
+    assert.doesNotMatch(index, /fetchDramaPipelineHistory|historyJobs/, "不能跨轮次重复拉取或合并旧的历史子集");
 });
 
 test("状态栏统计与队列同源，改编 job 计入运行中", () => {

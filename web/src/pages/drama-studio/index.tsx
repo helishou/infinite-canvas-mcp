@@ -73,7 +73,7 @@ import { collectPackClips, buildPackGroupMedia } from "@/lib/director-pack-canva
 import { collectPackRefs, importPackRefs } from "@/lib/director-pack-assets";
 import { productionCanvasNodes } from "@/pages/drama/production-canvas-nodes";
 import {
-    startDramaPipeline, updateDramaPipelineOptions, pauseDramaPipeline, resumeDramaPipeline, fetchDramaPipelineStatus, fetchDramaPipelineHistory,
+    startDramaPipeline, updateDramaPipelineOptions, pauseDramaPipeline, resumeDramaPipeline, fetchDramaPipelineStatus,
     fetchBackendTasks, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
 } from "@/services/backend-api";
 import { StudioDetailPanel, formatTruthOf, type DetailTab } from "./studio-detail-panel";
@@ -87,6 +87,7 @@ import { orderStudioQueue } from "./studio-queue-order";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
+import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
 import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
@@ -626,9 +627,6 @@ function DramaStudioInner() {
             return previous?.owner === pipelineOwner && value === priorValue ? previous : { owner: pipelineOwner, value };
         });
     }, [pipelineOwner]);
-    // 队列历史按 owner 读取，换剧时不闪现上一剧目的已完成作业。
-    const [historySnapshot, setHistorySnapshot] = useState<{ owner: string; jobs: Array<Record<string, unknown>> } | null>(null);
-    const historyJobs = useMemo(() => historySnapshot?.owner === pipelineOwner ? historySnapshot.jobs : [], [historySnapshot, pipelineOwner]);
     /** 运行期轮询信号：流水线运行中，或确有 running 作业（暂停残留的 queued 不计，避免空闲空转）。 */
     const pipelinePollActive = pipeline?.pipeline?.status === "running"
         || (pipeline?.jobs || []).some((job) => String(job.status).toLowerCase() === "running")
@@ -691,7 +689,15 @@ function DramaStudioInner() {
     const [controlsOpen, setControlsOpen] = useState(false);
     // 窄屏选集只切换视图，详情仍挂载；不改路由、剧本草稿或浏览器返回栈。
     const [episodeRailOpen, setEpisodeRailOpen] = useState(false);
-    const [topTab, setTopTab] = useState<TopTab>("制作");
+    const [manualTab, setManualTab] = useState<TopTab>("制作");
+    const sharedAssetCanvasId = currentFolder?.sharedAssetCanvasId || null;
+    const directorAsset = useMemo(() => studioDirectorAsset(query, dramaId, rawEpisodes, production, sharedAssetCanvasId),
+        [query, dramaId, rawEpisodes, production, sharedAssetCanvasId]);
+    const topTab: TopTab = directorAsset ? "项目资产" : query.has("target") ? "制作" : manualTab;
+    const setTopTab = (tab: TopTab) => {
+        if (query.has("target")) setQuery(studioNavigationParams(query));
+        setManualTab(tab);
+    };
     const [inboxSegmentFocus, setInboxSegmentFocus] = useState<InboxSegmentFocus | null>(null);
     const inboxNavigationRef = useRef(0);
     const inboxLocation = query.get("episodeId");
@@ -1057,11 +1063,10 @@ function DramaStudioInner() {
     useEffect(() => { setStudioSettings(loadStudioSettings(dramaId)); }, [dramaId]);
 
     // 全自动流水线状态轮询：有活动作业时 3s（对齐影策调度器 tick），空闲时退到 15s。
-    // `pipeline?history=1` 只在首次挂载与有活动作业时拉：它是全量历史作业，空闲期反复拉没有新信息。
+    // status.jobs 已含终态历史。history=1 只是同一组作业的末 120 条，不能把旧轮次并回本次快照。
     useEffect(() => {
-        if (!dramaId || !connected) { setPipeline(null); setHistorySnapshot(null); return; }
+        if (!dramaId || !connected) { setPipeline(null); return; }
         let alive = true;
-        let first = true;
         const poll = () => {
             // 不因 document.hidden 跳过流水线轮询：隐藏标签（含自动化验收页）底部计数须与后端一致；空闲间隔 15s 成本可接受。
             void fetchDramaPipelineStatus(dramaId).then(s => {
@@ -1074,14 +1079,8 @@ function DramaStudioInner() {
                 const pause = pipelinePauseOf(s);
                 if (pause && pause.paused !== undefined) setPaused(Boolean(pause.paused));
             }).catch(() => { if (alive) setPipelineReadErrorOwner(pipelineOwner); });
-            if (first || pipelinePollBusy) {
-                void fetchDramaPipelineHistory(dramaId).then(s => {
-                    if (alive && s?.ok) setHistorySnapshot({ owner: pipelineOwner, jobs: (s.jobs || []) as Array<Record<string, unknown>> });
-                }).catch(() => undefined);
-            }
         };
         poll();
-        first = false;
         const timer = window.setInterval(poll, pipelinePollBusy ? 3000 : 15000);
         return () => { alive = false; window.clearInterval(timer); };
     }, [dramaId, connected, pipelinePollBusy, pipelineOwner, setPipeline]);
@@ -1289,7 +1288,7 @@ function DramaStudioInner() {
     useEffect(() => {
         if (!dramaId) return;
         if (urlDramaId !== dramaId) {
-            const next = new URLSearchParams(query);
+            const next = studioNavigationParams(query);
             next.set("dramaId", dramaId);
             next.delete("episodeId");
             setQuery(next, { replace: true });
@@ -1300,7 +1299,7 @@ function DramaStudioInner() {
     useEffect(() => {
         if (loading || episodes.length === 0 || query.get("episodeId")) return;
         const focus = episodes.find((ep) => ep.status === "制作中") || episodes[episodes.length - 1];
-        const next = new URLSearchParams(query);
+        const next = studioNavigationParams(query);
         next.set("episodeId", focus.id);
         setQuery(next, { replace: true });
     }, [loading, episodes, query, setQuery]);
@@ -1484,7 +1483,7 @@ function DramaStudioInner() {
 
     const selectEpisode = (ep: StudioEpisode) => {
         setEpisodeRailOpen(false);
-        const next = new URLSearchParams(query);
+        const next = studioNavigationParams(query);
         next.set("episodeId", ep.id);
         setQuery(next);
     };
@@ -1806,8 +1805,8 @@ function DramaStudioInner() {
     const openWorkspace = (next: DirectorWorkspace) => {
         if (!dramaId) return void message.warning("请先选择剧目");
         if (!current) return void message.warning("请先选一集");
-        setTopTab("制作");
-        const params = new URLSearchParams(query);
+        setManualTab("制作");
+        const params = studioNavigationParams(query);
         params.set("dramaId", dramaId);
         params.set("episodeId", current.id);
         params.set("workspace", next);
@@ -1816,24 +1815,24 @@ function DramaStudioInner() {
 
     /** 从待处理卡片跳到某集的指定 workspace（制作=story，审阅=shots）。 */
     const openEpisodeWorkspace = (episodeId: string, next: DirectorWorkspace) => {
-        const params = new URLSearchParams(query);
+        const params = studioNavigationParams(query);
         params.set("episodeId", episodeId);
         params.set("workspace", next);
         setQuery(params);
-        setTopTab("制作");
+        setManualTab("制作");
     };
 
     /** 待处理 cast_failed：跳项目资产页并选中出错集（真实导航）。 */
     const openAssetsFor = (episodeId?: string) => {
-        if (episodeId) {
-            const params = new URLSearchParams(query);
-            params.set("episodeId", episodeId);
+        if (episodeId || query.has("target")) {
+            const params = studioNavigationParams(query);
+            if (episodeId) params.set("episodeId", episodeId);
             setQuery(params);
         }
         setAssetsInitialSub("library");
         setAssetsInitialKind(undefined);
         setAssetsFocus(null);
-        setTopTab("项目资产");
+        setManualTab("项目资产");
     };
 
     /** 待处理 segment_failed：跳到出错集的对应段并直接打开画布定位到该 Clip（不是只切 workspace）。 */
@@ -2035,7 +2034,7 @@ function DramaStudioInner() {
                 : `已${isAdd ? "添加" : "插入"}剧集`);
             setEpisodeDraft(null);
             if (created) {
-                const next = new URLSearchParams(query);
+                const next = studioNavigationParams(query);
                 next.set("episodeId", created.id);
                 setQuery(next);
             }
@@ -2357,12 +2356,11 @@ function DramaStudioInner() {
     const QUEUE_ALL_LIMIT = 120;
     // 队列派生带 O(n log n) 排序与逐行真值映射，队列收起时不必每次父级渲染都跑。
     const filteredQueue = useMemo<QueueJob[]>(() => {
+        if (!queueOpen) return [];
         // 段级队列行的 waitReason 是渠道排队真值（tasks/generation_logs.params.waitReason）；
         // 集级作业行的 waitReason 是流水线闸文案。同一段两处都出现时统一显示渠道真值，
         // 段卡本来就是这个优先级（segment-state.ts:firstText），避免同屏两种因果说法。
-        const segmentRows = Array.isArray((pipeline as unknown as { segmentJobs?: unknown[] })?.segmentJobs)
-            ? (pipeline as unknown as { segmentJobs: Array<Record<string, unknown>> }).segmentJobs
-            : [];
+        const segmentRows = Array.isArray(pipeline?.segmentJobs) ? pipeline.segmentJobs : [];
         const queueJobs: QueueJob[] = [
             // inbox 的 pipeline:<jobId> 项与下面的流水线行同源，且去重时排在前面：把该作业自己的
             // 时间/attempt/attempts 一并带上，否则详情里只剩最终错误，逐次尝试不可查。
@@ -2398,8 +2396,8 @@ function DramaStudioInner() {
             // 不再伪造「等待汇总」行——上游未完成的排队作业本身就是真作业，保留它自己的一行。
             // 流水线阶段作业（script/assets/prompts/video/render）是真正在跑的操作，
             // 后端 status.jobs 已带 stage/status/attempt/error/episodeId 与 createdAt/startedAt/finishedAt/durationMs。
-            // 当前作业在前、历史作业在后：按 id 去重时保留当前那份（带实时 waitReason）。
-            ...[...(pipeline?.jobs || []), ...historyJobs]
+            // 直接使用本剧目的完整作业序列，筛选、排序后再对「全部」视图限量。
+            ...(pipeline?.jobs || [])
                 // P4：段级作业由下方 segmentRows 统一展示（那里带单段时间/模型/产物），
                 // 避免同一段在集级作业映射里重复出现一行。
                 .filter((j) => !String(j.stage || "").startsWith("segment_"))
@@ -2439,9 +2437,7 @@ function DramaStudioInner() {
             // 段级记录（对齐影策每集每段的「视频提示词 / 视频」job 行）：后端从 segment.state 派生，
             // 并把该段最近一次生成日志（时间/耗时/模型/taskId/提示词）按「画布段 id」桥接回填，
             // 所以详情弹窗点开就有内容，不再全是「—」。只读、不进作业表。
-            ...((Array.isArray((pipeline as unknown as { segmentJobs?: unknown[] })?.segmentJobs)
-                ? ((pipeline as unknown as { segmentJobs: Array<Record<string, unknown>> }).segmentJobs)
-                : []).map((j) => {
+            ...segmentRows.map((j) => {
                     const stage = String(j.stage || "");
                     return {
                         id: String(j.id || ""),
@@ -2468,7 +2464,7 @@ function DramaStudioInner() {
                         inputCounts: j.inputCounts && typeof j.inputCounts === "object" ? (j.inputCounts as Record<string, unknown>) : undefined,
                         generationLogId: j.generationLogId ? String(j.generationLogId) : undefined,
                     } as QueueJob;
-                })),
+                }),
         ];
         // 三个页签都是同一批流水线作业，只是过滤状态不同；按 id 去重后按状态桶+真实时间排序。
         const seenQueueIds = new Set<string>();
@@ -2485,7 +2481,7 @@ function DramaStudioInner() {
             });
         const ordered = orderStudioQueue(rows);
         return queueFilter === "all" ? ordered.slice(0, QUEUE_ALL_LIMIT) : ordered;
-    }, [errorInbox, batches, pipeline, pipeline?.jobs, historyJobs, episodeById, queueFilter]);
+    }, [queueOpen, errorInbox, batches, pipeline, episodeById, queueFilter]);
 
     // 改编提交后把该集的新作业滚进可见区；作业还没到达时保留焦点，等下一次状态刷新再试。
     useEffect(() => {
@@ -2849,7 +2845,7 @@ function DramaStudioInner() {
                                 <select
                                     value={dramaId || ""}
                                     onChange={(e) => {
-                                        const next = new URLSearchParams(query);
+                                        const next = studioNavigationParams(query);
                                         next.set("dramaId", e.target.value);
                                         next.delete("episodeId");
                                         setQuery(next);
@@ -2918,7 +2914,7 @@ function DramaStudioInner() {
                                     type="button"
                                     aria-current={active ? "page" : undefined}
                                     title={tab}
-                                    onClick={() => { setTopTab(tab); setControlsOpen(false); setEpisodeRailOpen(false); }}
+                                    onClick={() => { if (topTab !== tab) setTopTab(tab); setControlsOpen(false); setEpisodeRailOpen(false); }}
                                     className={cn(
                                         "inline-flex h-10 flex-auto items-center justify-center gap-1 whitespace-nowrap rounded-lg px-1 text-xs transition-colors md:h-9 md:px-2.5",
                                         active
@@ -3601,8 +3597,9 @@ function DramaStudioInner() {
                         </>
                     ) : topTab === "项目资产" ? (
                         <Suspense fallback={<TabChunkFallback />}><StudioAssetsTab
+                            key={pipelineOwner}
                             dramaId={dramaId}
-                            sharedAssetCanvasId={String((currentFolder as Record<string, unknown> | null)?.sharedAssetCanvasId || "") || null}
+                            sharedAssetCanvasId={sharedAssetCanvasId}
                             artStyle={String(((currentFolder?.productionPlan as Record<string, unknown> | undefined)?.topic as Record<string, unknown> | undefined)?.artStyle || "")}
                             episodes={episodes}
                             loading={loading}
@@ -3625,9 +3622,9 @@ function DramaStudioInner() {
                                     reasoningEffort: studioSettings.textThinking.extract,
                                 });
                             })()}
-                            initialSub={assetsInitialSub}
-                            initialKind={assetsInitialKind}
-                            focusAsset={assetsFocus}
+                            initialSub={directorAsset ? "library" : assetsInitialSub}
+                            initialKind={directorAsset?.kind ?? assetsInitialKind}
+                            focusAsset={directorAsset ?? assetsFocus}
                             onOpenSegment={(episodeId, segmentId) => openSegmentFor(episodeId, segmentId)}
                             onOpenCast={openAssetSettings}
                         /></Suspense>

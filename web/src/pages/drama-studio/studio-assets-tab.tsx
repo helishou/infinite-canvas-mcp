@@ -663,7 +663,9 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     const { t } = useTranslation();
     const [toolsOpen, setToolsOpen] = useState(false);
     const [sub, setSub] = useState<SubView>(initialSub || "library");
-    useEffect(() => { if (initialSub) setSub(initialSub); }, [initialSub]);
+    // Only reset the editor for a new Director object. Keep the episode query observers mounted.
+    const directorAssetKey = focusAsset && "episodeId" in focusAsset ? JSON.stringify(focusAsset) : undefined;
+    useEffect(() => { if (initialSub) setSub(initialSub); }, [initialSub, directorAssetKey]);
     const [extractEp, setExtractEp] = useState("");
     const [extracting, setExtracting] = useState(false);
     const [auditEp, setAuditEp] = useState("");
@@ -808,7 +810,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
             </div>
 
             {sub === "library" ? (
-                <StudioCastPanel dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={cast.sources} artStyle={artStyle} loading={loading || cast.pending} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} initialKind={initialKind} focusAsset={focusAsset} />
+                <StudioCastPanel key={directorAssetKey} dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={cast.sources} artStyle={artStyle} loading={loading || cast.pending} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} initialKind={initialKind} focusAsset={focusAsset} />
             ) : sub === "audit" ? (
                 <EpisodeAuditView
                     episodes={episodes}

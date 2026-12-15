@@ -1252,6 +1252,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         },
     },
     studioLayout: {
+        assetTargetUnavailable: "Could not identify this asset in the current episode. Choose a card from the library.",
         queueClip: "Locate Clip", queuePrompt: "View Clip prompt", queueEpisode: "View episode storyboard",
         queueClipUnavailable: "This Clip has no unique match in the current draft. Only the episode storyboard is available.",
         episodes: "Episodes", backToEpisode: "Back to episode", backToScript: "Back to script",

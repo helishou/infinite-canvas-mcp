@@ -178,34 +178,16 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         try {
             const history = String(req.query.history || "") === "1";
             const dramaId = String(req.params.dramaId);
-            // 手动归档集按「已完成」对待：其历史失败作业不再计入待处理、待重试与队列数字。
-            const archivedEpisodeIds = new Set<string>();
-            if (db) {
-                try {
-                    for (const [episodeId, summary] of Object.entries(db.listEpisodeProductionSummaries(dramaId))) {
-                        if (summary.archived) archivedEpisodeIds.add(episodeId);
-                    }
-                } catch { /* 摘要查询失败不影响状态主体 */ }
-            }
-            const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, excludeEpisodeIds: archivedEpisodeIds });
+            // A single owner-scoped snapshot filters live jobs and the previous async projection.
+            const activeEpisodeIds = db?.activeEpisodeIds(dramaId);
+            const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, activeEpisodeIds });
             // 段级可视化：对齐影策每集每段的「提示词 / 视频」记录，只读派生、不进作业表。
             // 段级明细实测可达 182 条 / 1.08 MB（占整个响应的 94%），是 MCP 单次返回超限的主因：
             // 网页默认仍需明细，非网页读取可传 segmentJobs=0 换成同口径摘要，需要明细时再显式读取。
             const segmentJobsDetail = String(req.query.segmentJobs ?? "1") !== "0";
-            // 详细段队列派生每集串行请求 production+logs+canvas（600s 自调用超时，单进程下
-            // 并发轮询会互相 terminated 且整份 status 长时间不返回——前端拿不到 jobCounts 时
-            // 回退 generation_logs 求和「已完成160/待重试5」，与底部计数双源不一致）。
-            // 主体先返回，段队列在响应后仍异步填充缓存：本次先带缓存行（无则空），下轮轮询即齐。
-            // 注意：底部计数 jobCounts 已在主体中同源返回，不再被段派生阻塞。
-            let segmentQueue: Array<Record<string, unknown>> = [];
-            try {
-                const cached = (pipeline as any).peekSegmentQueueCache?.(dramaId) as Array<Record<string, unknown>> | undefined;
-                segmentQueue = cached ? [...cached] : [];
-            } catch { segmentQueue = []; }
-            if (archivedEpisodeIds.size) {
-                segmentQueue = segmentQueue
-                    .filter(row => !row.episodeId || !archivedEpisodeIds.has(String(row.episodeId)));
-            }
+            // Never block this response on expensive per-episode derivation. A cached row
+            // may already have been archived or removed since the last refresh.
+            const segmentQueue = pipeline.peekSegmentQueueCache?.(dramaId) ?? [];
             // status().segmentJobs 是与 jobCounts 同源同过滤的段真作业行（路由过滤口径一致）：
             // 派生缓存为空时用它兜底，保证进行中/失败列表第一轮就与计数对齐；缓存齐后以派生行（含日志时间）为准。
             // 两源并集去重（按行 id）：派生行带日志真值（模型/taskId/时间/prompt），真作业行带
@@ -214,6 +196,7 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             const byRowId = new Map<string, Record<string, unknown>>();
             for (const row of statusSegmentJobs || []) byRowId.set(String(row.id || ""), row);
             for (const row of segmentQueue) {
+                if (activeEpisodeIds && row.episodeId && !activeEpisodeIds.has(String(row.episodeId))) continue;
                 const id = String(row.id || "");
                 const live = byRowId.get(id);
                 // A cached failure or an older task must never replace a live retry identity.
