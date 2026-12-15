@@ -2,7 +2,7 @@
  * collaboration tests can distinguish prose edits from section changes. */
 export function h3Prompt(body: string) {
     return [
-        "subject_definitions:\n<Subject 1> A visitor.",
+        "subject_definitions:\nA visitor.",
         "summary:\n[T2VA] A visitor enters a room.",
         "retention_analysis:\nN/A",
         `detailed_description:\n[Shot 1] ${body}`,

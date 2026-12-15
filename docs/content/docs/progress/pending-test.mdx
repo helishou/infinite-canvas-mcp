@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- H3 batches: use a stub video provider. Queue two Clips, edit one prompt before dispatch and verify both use the queued inputs. Only the unchanged Clip should switch to the new result. Repeat after changing the H3 default model and check history for both Clips.
+
 - Canvas: in both themes, verify node editors and anchored pop-ups, Clip drops, clipboard ownership, result batches and asset writes. Browser fixtures cover mocked services; test file import and mobile gestures on a physical device separately.
 
 - Touch resizing: select a node and drag a blue square. Check that the opposite corner stays put, images keep their aspect ratio by default, and tapping Undo immediately after a drag restores the original size. Check that Redo applies the change only once and both buttons also work with Enter. Add a second finger mid-drag to zoom the canvas without saving a resize. If the handles are hidden at low zoom, pinch out first.

@@ -16,6 +16,7 @@ import {
     type H3Confirmation, type H3Plan, type H3RunInput, type H3RunPlan, type H3Segment, type PendingH3,
 } from "./h3-run-input.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
+import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import { diagnoseH3Clips } from "./h3-diagnose.js";
 import type { CanvasOperation } from "./project-ops.js";
 import { mediaToolPath } from "../engine-contract/media-tools.js";
@@ -172,6 +173,11 @@ export class CanvasH3Runner {
         const planner = new H3RunPlanner(this.stores, { project: structuredClone(project), defaults });
         const normalized = normalizeInput(input);
         const plan = planner.prepareFrozen(normalized);
+        // A chain shares one parent, but each child must compare its own original
+        // input (before seed normalization) against the live Clip at writeback.
+        for (const clip of plan.plans) {
+            clip.canvasInputHash = inputHash(effectiveTargetInput(project, clip.nodeId, clip.segmentId, defaults));
+        }
         return this.start({ ...normalized, expectedPlanHash: undefined }, clientTaskId, plan);
     }
 

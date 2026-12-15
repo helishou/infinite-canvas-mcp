@@ -1405,7 +1405,7 @@ export class BackendDatabase {
         const terminalStatus = task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
         const active = segments.find((segment) => ["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || "")) && String(segment.id || "") !== binding.segmentId);
         const segmentPatch: Record<string, unknown> = {
-            ...(completion?.cacheFingerprint !== undefined ? { cacheFingerprint: completion.cacheFingerprint } : {}),
+            ...(!inputOutdated && completion?.cacheFingerprint !== undefined ? { cacheFingerprint: completion.cacheFingerprint } : {}),
             ...(completion?.firstPassReady !== undefined ? { firstPassReady: completion.firstPassReady } : {}),
             inputOutdated,
             status: terminalStatus,

@@ -4,7 +4,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { h3Prompt } from '../../tests/h3-prompt.js';
-import { BackendDatabase } from '../db.js';
+import { BackendDatabase, type RuntimeTask } from '../db.js';
+import type { CanvasVideoGenerationInput } from '../canvas/video-dispatcher.js';
 import { createStores } from '../stores/index.js';
 import { BackendEventBus } from '../events.js';
 import { EpisodeProductionService } from './production.js';
@@ -118,6 +119,54 @@ test('frozen H3 planning does not overwrite later canvas edits', t => {
     const task = runner.startFrozen({ projectId: 'canvas', nodeId: 'h3', segmentId: 'clip' }, 'frozen-h3', frozen, {});
     assert.equal((task.input.runPlan as any).project.nodes.find((node: any) => node.id === 'h3').metadata.segments[0].prompt, 'My edited dialogue and camera');
     assert.equal((f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0].prompt, nextPrompt);
+});
+
+for (const edit of ['none', 'prompt', 'model']) test(`queued H3 batch uses saved Clip and model at video dispatch, later edit=${edit}`, async t => {
+    const changed = edit !== 'none';
+    const f = fixture(t);
+    const dispatched: CanvasVideoGenerationInput[] = [];
+    const dispatcher = {
+        generationSettings: () => ({}),
+        start(request: CanvasVideoGenerationInput, bind: (child: RuntimeTask) => void) {
+            dispatched.push(request);
+            const id = request.clientTaskId!;
+            const child = f.stores.tasks.create(id, 'canvas-video', request, request.params!);
+            bind(child);
+            f.stores.media.store(Buffer.from('mock-video'), { name: id + '.mp4', storageKey: id, mimeType: 'video/mp4', category: 'output' });
+            f.stores.tasks.update(id, { status: 'succeeded', progress: 1, result: { media: [{ url: '/media/' + id, storageKey: id, mimeType: 'video/mp4' }] } });
+            return { taskId: id };
+        },
+    };
+    const h3 = new CanvasH3Runner(f.stores, f.events, dispatcher as never);
+    const generation = new GenerationService({} as never, f.stores, f.events, undefined, undefined, h3);
+    const settingsKey = 'plugin:minimax-h3:defaults:v1';
+    const oldPrompt = h3Prompt('The visitor steps into the room.'), newPrompt = h3Prompt('The visitor steps out again.');
+    const write = (prompt: string) => f.stores.projects.applyOperations('canvas', undefined, [
+        { type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt } },
+    ]);
+    write(oldPrompt);
+    f.stores.projects.applyOperations('canvas', undefined, [
+        { type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { resultStorageKey: 'previous', result: '/media/previous', cacheFingerprint: 'previous-cache' } },
+    ], { runtimeWrite: true });
+    f.stores.settings.set(settingsKey, { selectedVideoModel: 'fixture::first', selectedVideoModelEnabled: true });
+    const request = { runId: 'queued', idempotencyKey: 'queued', expectedRevision: 0, targets: ['segment:G'] };
+    const batch = await f.service.startBatch('ep', request);
+    if (edit === 'prompt') write(newPrompt);
+    if (edit === 'model') f.stores.settings.set(settingsKey, { selectedVideoModel: 'fixture::second', selectedVideoModelEnabled: true });
+    await new EpisodeProductionRunner(f.service, f.stores, generation).runBatch('ep', batch.runId);
+    const result = f.service.getBatch('ep', batch.runId)!;
+    assert.equal(result.status, 'succeeded', result.error || '');
+    assert.equal(dispatched.length, 1);
+    assert.equal(dispatched[0].model, 'fixture::first');
+    assert.equal(dispatched[0].prompt, oldPrompt);
+    assert.deepEqual(result.executionSnapshot, batch.executionSnapshot);
+    const clip = (f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    assert.equal(clip.prompt, edit === 'prompt' ? newPrompt : oldPrompt);
+    assert.equal(clip.inputOutdated, changed);
+    assert.equal(clip.resultStorageKey, changed ? 'previous' : dispatched[0].clientTaskId);
+    if (changed) assert.equal(clip.cacheFingerprint, 'previous-cache');
+    assert.equal(clip.results.at(-1).storageKey, dispatched[0].clientTaskId);
+    assert.equal(clip.results.at(-1).inputHash, batch.executionSnapshot!.targets[0].inputHash);
 });
 
 test('edited image input keeps prior active media and archives old-input completion', t => {

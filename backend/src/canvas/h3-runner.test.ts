@@ -1,4 +1,6 @@
 import { H3RunPlanner } from "./h3-run-planner.js";
+import { CanvasGenerationService } from "./generation-service.js";
+import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
@@ -180,7 +182,7 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
         start(request: any, bind?: (task: any) => void) {
             const id = String(request?.clientTaskId || `video-${submitted.length + 1}`);
             submitted.push(String(request?.params?.canvasBinding?.segmentId || id));
-            const child = stores.tasks.create(id, "canvas-video", { model: request?.model }, request?.params || {});
+            const child = stores.tasks.create(id, "canvas-video", request, request?.params || {});
             bind?.(child);
             stores.media.store(Buffer.from("fake-video"), { name: `${id}.mp4`, storageKey: id, mimeType: "video/mp4", category: "output" });
             stores.tasks.update(id, { status: "succeeded", progress: 1, result: { media: [{ url: `/media/${id}`, storageKey: id, mimeType: "video/mp4" }] } });
@@ -510,4 +512,36 @@ test("frozen preview and start use a private draft; seed normalization never edi
     assert.equal(f.segment("a").prompt, "Live prompt");
     assert.notEqual(f.segment("a").noiseSeed, 23);
     assert.deepEqual(f.submitted, ["a"]);
+});
+
+test("frozen selection dispatches only selected Clips with distinct input hashes, while ordinary generation still uses live input", async t => {
+    const f = skipFixture(t, ["a", "b", "c"].map(id => ({ id, mode: "t2v", prompt: "Live " + id })));
+    const service = new CanvasGenerationService({} as never, f.stores, f.events, undefined, undefined, f.runner);
+    const defaults = { selectedVideoModel: "fixture::saved", selectedVideoModelEnabled: true };
+    f.stores.settings.set("plugin:minimax-h3:defaults:v1", defaults);
+    const draft = f.stores.projects.get("p")!;
+    const clips = (draft.nodes as Array<{ metadata: { segments: Record<string, unknown>[] } }>)[0].metadata.segments;
+    clips[0].prompt = "Saved a";
+    const frozen = await service.start({
+        mode: "video", operation: "h3-run", projectId: "p", nodeId: "n", segmentIds: ["a", "c"], forceRegenerate: true,
+    }, { productionManaged: true, executionProject: draft, executionDefaults: defaults });
+    const finished = await f.settle(frozen.taskId);
+    assert.equal(finished.status, "succeeded", finished.error);
+    assert.deepEqual(f.submitted, ["a", "c"]);
+    const children = f.stores.tasks.list({ kind: "canvas-video" });
+    assert.equal(children.length, 2);
+    for (const id of ["a", "c"]) {
+        const task = children.find(child => (child.params.canvasBinding as { segmentId: string }).segmentId === id)!;
+        assert.equal(task.input.prompt, id === "a" ? "Saved a" : "Live c");
+        assert.equal(task.params.canvasInputHash, inputHash(effectiveTargetInput(draft, "n", id, defaults)));
+        assert.equal(f.segment(id).inputOutdated, id === "a");
+        assert.equal(f.segment(id).resultStorageKey, id === "a" ? undefined : task.id);
+    }
+    const live = await service.start({ mode: "video", operation: "h3-run", projectId: "p", nodeId: "n", segmentId: "a",
+        params: { canvasFrozenInput: true, canvasInputDefaults: { selectedVideoModel: "fixture::ignored" } } });
+    assert.equal((await f.settle(live.taskId)).status, "succeeded");
+    const child = f.stores.tasks.list({ kind: "canvas-video" }).find(task => task.params.parentTaskId === live.taskId)!;
+    assert.equal(child.input.prompt, "Live a");
+    assert.equal(child.input.model, "fixture::saved");
+    assert.deepEqual(f.submitted, ["a", "c", "a"]);
 });

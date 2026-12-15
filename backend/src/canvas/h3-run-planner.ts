@@ -127,18 +127,16 @@ export class H3RunPlanner {
     }
 
     prepareFrozen(normalized: H3RunInput) {
-        const inspectedReferenceDigests = new Map<string, string>();
-        const { preview: checked, plans } = this.inspect(normalized, inspectedReferenceDigests);
-        if (!checked.ready || checked.diagnostics.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH')) throw new Error(checked.diagnostics.map(issue => issue.message).join("；"));
-        if (normalized.expectedPlanHash && normalized.expectedPlanHash !== checked.planHash) throw new Error("所选生成输入已变化，请刷新预览");
-        return this.buildRunPlan(normalized, [], inspectedReferenceDigests, plans);
+        if (!this.snapshot || this.snapshot.project.id !== normalized.projectId) throw new Error("H3 执行快照与目标画布不一致");
+        // A snapshot changes the source of inputs, not which Clips may run.
+        return this.prepare(normalized, this.snapshot.project, () => {}).runPlan;
     }
 
     prepare(normalized: H3RunInput, project: CanvasProject, mark: (stage: string) => void) {
         const inspectedReferenceDigests = new Map<string, string>();
         const { preview, plans } = this.inspect(normalized, inspectedReferenceDigests);
         mark("preview");
-        if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error('生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
+        if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error(this.snapshot ? '所选生成输入已变化，请刷新预览' : '生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
         const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
         if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !preview.readyTargets.length)) throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
         // 单个 Clip 的参考素材不完整只跳过它自己；其余 Clip 必须照常入队，不能整批卡死。
