@@ -1278,7 +1278,11 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     if (view === "studio" && kind !== "episode") throw new Error("剧目制作台只支持分集对象");
                     const owner = { kind, id } as const;
                     const productionOwner = productionTarget(owner);
-                    const [{ readiness }, { production }] = await Promise.all([fetchProductionReadiness(productionOwner, { runId }), fetchEpisodeProduction(productionOwner)]);
+                    // A background follow read can predate this tool call and the episode's first canvas binding.
+                    const [{ readiness }, { production }] = await Promise.all([
+                        fetchProductionReadiness(productionOwner, { runId, refreshKey: workId }),
+                        fetchEpisodeProduction(productionOwner),
+                    ]);
                     const presentation = readiness.presentation;
                     if (!presentation || presentation.owner.kind !== kind || presentation.owner.id !== id || presentation.workId !== workId) {
                         throw new Error("Backend 当前制作目标与导航请求不一致；请回读正式工作状态后再导航");

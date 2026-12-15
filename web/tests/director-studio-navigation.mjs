@@ -17,10 +17,12 @@ const server = await createServer({
 });
 const recent = { id: "recent-ep", dramaId: "recent", title: "最近更新的剧目", episodeNumber: 1, canvasId: null };
 const episode = { id: "ep2", dramaId: "older", title: "指定剧目的第二集", episodeNumber: 2, canvasId: "canvas2" };
+const unbound = { ...episode, id: "ep1", title: "第一集", episodeNumber: 1, canvasId: null };
 const folders = [recent, episode].map(({ dramaId: id }, index) => ({ id, name: id, isDrama: true, sharedAssetCanvasId: id === episode.dramaId ? "shared" : null, createdAt: "2026-01-01", updatedAt: "2026-01-0" + (2 - index) }));
 const owner = { kind: "episode", id: episode.id };
 const workId = "work:episode";
 let presentation = { key: "shot", owner, workId, workspace: "shots", action: "author", targetKind: "shot", targetId: "shot:02", canvasId: episode.canvasId, status: "ready" };
+let story = { key: "story", owner: { kind: "episode", id: unbound.id }, workId: "work:story", workspace: "story", action: "author", targetKind: "scene", targetId: "intro", status: "ready" };
 const results = [], writes = [], errors = [], impactReads = [];
 const assetId = "asset:02", character = "CHAR_TARGET", actorName = "沈青";
 function sourceFor(id) {
@@ -46,6 +48,8 @@ function sourceFor(id) {
         ],
     };
 }
+const capturedFollow = Promise.withResolvers(), delayedFollow = Promise.withResolvers();
+let storyReads = 0;
 let contextReads = 0, mismatchedContext = false;
 let browser, page;
 try {
@@ -81,8 +85,9 @@ try {
         // Disable the unrelated periodic prompt-source cache refresh in this isolated profile.
         if (pathname === "/settings/data/prompt-sources") json.value = { sources: [], schedule: { intervalMinutes: 0 } };
         if (pathname === "/drama/projects/recent/episodes") json.episodes = [recent];
-        if (pathname === "/drama/projects/older/episodes") json.episodes = [{ ...episode, id: "ep1", title: "第一集", episodeNumber: 1, canvasId: null }, episode];
-        if (pathname === "/drama/episodes/ep2") Object.assign(json, { episode, canvas: episode.canvasId ? { id: episode.canvasId, nodes: [], connections: [] } : null });
+        if (pathname === "/drama/projects/older/episodes") json.episodes = [unbound, episode];
+        if (pathname === "/drama/episodes/ep1") Object.assign(json, { episode: unbound, canvas: null });
+        if (pathname === "/drama/episodes/ep2") Object.assign(json, { episode, canvas: { id: episode.canvasId, nodes: [], connections: [] } });
         if (pathname === "/canvas/projects/shared") json.project = { id: "shared", revision: 1, nodes: [
             { id: "shared-actor", type: "character", title: actorName, metadata: { characterImages: [{ storageKey: "image:unrelated" }] } },
             { id: "other-node", type: "prop", title: "分集镜像", metadata: {} },
@@ -91,6 +96,13 @@ try {
         if (pathname === "/canvas/projects/canvas2/production-context") {
             contextReads++;
             json.context = { role: "episode", owner: mismatchedContext ? { ...owner, id: recent.id } : owner, canvasId: episode.canvasId, episodeId: episode.id, dramaId: episode.dramaId };
+        }
+        if (pathname === "/drama/episodes/ep1/production/readiness") {
+            json.readiness = { presentation: story, targets: [], modules: {}, unresolved: [] };
+            if (++storyReads === 2) {
+                capturedFollow.resolve();
+                await delayedFollow.promise;
+            }
         }
         if (pathname === "/drama/episodes/ep2/production/readiness") json.readiness = { presentation, targets: [], modules: {}, unresolved: [] };
         if (pathname.endsWith("/production")) json.production = { episodeId: pathname.split("/")[3], revision: 1, draft: {
@@ -108,25 +120,30 @@ try {
     if (await routeError.isVisible()) throw new Error(await routeError.locator("..").textContent());
     await page.waitForFunction(() => Boolean(window.fixtureDirector));
     console.log("Ready for synthetic navigation");
-    const navigate = async () => {
+    const navigate = async ({ owner, workId } = presentation, afterDispatch) => {
         const requestId = "studio:" + results.length;
-        const response = page.waitForResponse(r => new URL(r.url()).pathname === "/agent/canvas/result");
+        const response = page.waitForResponse(r => new URL(r.url()).pathname === "/agent/canvas/result"
+            && r.request().method() === "POST" && r.request().postDataJSON().requestId === requestId);
         await page.evaluate(input => window.fixtureDirector.dispatchEvent(new MessageEvent("tool_call", { data: JSON.stringify(input) })), {
             requestId, name: "site_navigate", input: { production: { ...owner, workId, view: "studio" } },
         });
+        afterDispatch?.();
         await response;
         return results.find(item => item.requestId === requestId);
     };
     const advance = async change => {
         presentation = { ...presentation, ...change };
-        const ready = page.waitForResponse(r => new URL(r.url()).pathname.endsWith("/production/readiness"));
+        const ready = page.waitForResponse(async r => new URL(r.url()).pathname === "/drama/episodes/ep2/production/readiness"
+            && (await r.json()).readiness.presentation.key === change.key);
         await page.evaluate(entityId => window.dispatchEvent(new CustomEvent("backend-event", { detail: { type: "drama-production.updated", entityId } })), episode.id);
         await ready;
     };
-    const checkRoute = async (assetName, shared = false) => {
-        await page.waitForURL(url => url.pathname === "/drama-studio" && url.searchParams.get("dramaId") === episode.dramaId
-            && url.searchParams.get("episodeId") === episode.id && url.searchParams.get("workspace") === presentation.workspace
-            && url.searchParams.get("target") === presentation.targetKind + ":" + presentation.targetId);
+    const checkRoute = async (assetName, { shared = false, target = presentation } = {}) => {
+        const expected = [episode, unbound].find(ep => ep.id === target.owner.id);
+        assert.ok(expected);
+        await page.waitForURL(url => url.pathname === "/drama-studio" && url.searchParams.get("dramaId") === expected.dramaId
+            && url.searchParams.get("episodeId") === expected.id && url.searchParams.get("workspace") === target.workspace
+            && url.searchParams.get("target") === target.targetKind + ":" + target.targetId);
         if (assetName) {
             await page.getByRole("button", { name: "项目资产", exact: true }).and(page.locator('[aria-current="page"]')).waitFor();
             // URL changes before React has replaced the previous episode's form.
@@ -136,7 +153,7 @@ try {
             const head = page.locator("[data-studio-cast-detail-head]");
             if (shared) assert.equal(await head.getAttribute("title"), "跨集共用的共享资产设定");
             else assert.match(await head.innerText(), /第 2 集/);
-        } else await header.filter({ hasText: episode.title }).waitFor();
+        } else await header.filter({ hasText: expected.title }).waitFor();
         await page.locator("[data-agent-launcher][data-chat-open=false]").waitFor();
     };
     const first = await navigate();
@@ -169,7 +186,7 @@ try {
     console.log("PASS exact episode asset settings, preserved draft on follow, mobile prop editor and back");
 
     await advance({ key: "shared", targetId: "mirror" });
-    await checkRoute("共享画布的木簪", true);
+    await checkRoute("共享画布的木簪", { shared: true });
     await advance({ key: "unknown", targetId: "unbound" });
     await page.getByText(/无法在本集中唯一定位该资产/).waitFor();
     assert.equal(await page.locator("[data-studio-cast-detail]").count(), 0, "a missing entity must not fall back to the first card");
@@ -194,18 +211,30 @@ try {
 
     mismatchedContext = true;
     const before = page.url();
-    assert.ok((await navigate())?.error, "a mismatched canvas binding must fail before changing location");
+    assert.equal((await navigate())?.error, "指定分集不属于当前剧目，请从分集列表重新选择。", "a mismatched canvas binding must fail before changing location");
+    assert.equal(contextReads, 2);
     assert.equal(page.url(), before);
 
-    // An episode without a bound canvas can still be opened in Studio without creating one.
-    presentation = { ...presentation, key: "story", workspace: "story", targetKind: "scene", targetId: "intro", canvasId: undefined };
-    episode.canvasId = null;
-    assert.ok((await navigate())?.result?.ok);
-    await checkRoute();
-    assert.equal(contextReads, 2);
+    // A bound episode cannot be unbound. Keep ep2's follow reads intact and navigate to
+    // the always-unbound ep1 so it can never inherit an in-flight ep2 readiness snapshot.
+    const detail = page.waitForResponse(r => new URL(r.url()).pathname === "/drama/episodes/ep1");
+    const opened = await navigate(story);
+    assert.equal(opened?.result?.ok, true, JSON.stringify(opened));
+    const { episode: loaded } = await (await detail).json();
+    assert.deepEqual(loaded, unbound);
+    await checkRoute(undefined, { target: story });
+    // Let an ordinary follow read overlap a new navigation for the same episode/work.
+    // Check the receipt itself: a later follow could repair the URL and hide a stale tool result.
+    const timeout = setTimeout(() => capturedFollow.reject(new Error("expected a follow read after navigation")), 45000);
+    try { await capturedFollow.promise; } finally { clearTimeout(timeout); }
+    story = { ...story, key: "next-scene", targetId: "next" };
+    const moved = await navigate(story, delayedFollow.resolve);
+    assert.deepEqual(moved?.result?.presentation, story, JSON.stringify(moved));
+    await checkRoute(undefined, { target: story });
+    assert.equal(contextReads, 2, "an unbound episode must never read the previous canvas");
     assert.deepEqual(errors, []);
     assert.deepEqual(writes, []);
-    console.log("PASS mismatched context rejected and unbound episode opened; no generation or business writes");
+    console.log("PASS mismatched context rejected, unbound episode opened and stale follow superseded; no generation or business writes");
 } catch (error) {
     console.error({ url: page?.url(), results, writes, errors, text: (await page?.locator("body").innerText())?.slice(0, 600) });
     throw error;

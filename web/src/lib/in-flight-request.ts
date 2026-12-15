@@ -1,20 +1,20 @@
-const inFlightRequests = new Map<string, Promise<unknown>>();
+const inFlightRequests = new Map<string, { promise: Promise<unknown>; refreshKey?: string | symbol }>();
 
-/** Share only an identical request while it is in flight; settled results are never cached. */
-export function coalesceInFlightRequest<T>(key: string, start: () => Promise<T>): Promise<T> {
+/** Ordinary reads join the latest request. A new refresh key supersedes it without cancelling existing consumers. */
+export function coalesceInFlightRequest<T>(key: string, start: () => Promise<T>, refreshKey?: string | symbol): Promise<T> {
     const existing = inFlightRequests.get(key);
-    if (existing) return existing as Promise<T>;
+    if (existing && (refreshKey === undefined || existing.refreshKey === refreshKey)) return existing.promise as Promise<T>;
 
-    let shared!: Promise<T>;
+    let pending: Promise<T>;
     try {
-        shared = Promise.resolve(start()).finally(() => {
-            if (inFlightRequests.get(key) === shared) inFlightRequests.delete(key);
-        });
+        pending = Promise.resolve(start());
     } catch (error) {
-        shared = Promise.reject(error).finally(() => {
-            if (inFlightRequests.get(key) === shared) inFlightRequests.delete(key);
-        });
+        pending = Promise.reject(error);
     }
-    inFlightRequests.set(key, shared);
-    return shared;
+    const promise = pending.finally(() => {
+        // A superseded request still resolves for its original readers only.
+        if (inFlightRequests.get(key)?.promise === promise) inFlightRequests.delete(key);
+    });
+    inFlightRequests.set(key, { promise, refreshKey });
+    return promise;
 }

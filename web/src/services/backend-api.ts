@@ -136,12 +136,12 @@ export async function request<T = unknown>(method: string, path: string, body?: 
 }
 
 /** 相同 GET 在飞行期间只发一次；设置/目录等首屏请求有多个调用点，必须共用通道。 */
-export function sharedGet<T>(path: string, signal?: AbortSignal): Promise<T> {
+export function sharedGet<T>(path: string, signal?: AbortSignal, refreshKey?: string | symbol): Promise<T> {
     // React Query owns deduplication for abortable reads. Do not join a pre-write request
     // that the query client cannot cancel or keep a cancelled response in another cache.
     if (signal) return request<T>("GET", path, undefined, { signal });
     const key = `${getBackendUrl()}\u0000${getBackendTokenShared()}\u0000GET\u0000${path}`;
-    return coalesceInFlightRequest(key, () => request<T>("GET", path));
+    return coalesceInFlightRequest(key, () => request<T>("GET", path), refreshKey);
 }
 
 export type BackendRuntimeTask = {
@@ -991,7 +991,10 @@ export function startProductionSceneWork(target: ProductionTarget, input: { expe
 export function actProductionSceneWork(target: ProductionTarget, action: "pause" | "resume", workId: string, expectedRevision: number, operationId = nanoid()) { return submitProductionSceneAction(target, { action, workId }, expectedRevision, operationId); }
 export function reviewProductionSceneWork(target: ProductionTarget, input: { expectedRevision: number; workId?: string; assetIds?: string[]; inputHash: string; verdict: "approved" | "rejected"; evidence: string }, operationId = nanoid()) { const { expectedRevision, ...fields } = input; return submitProductionSceneAction(target, { action: "review", ...fields }, expectedRevision, operationId); }
 export type ProductionBatch = { executionSnapshot?: { inputBasis: "canvas" | "published"; canvasRevision: number; planHash: string } | null; runId: string; episodeId: string; version: number; sourceRevision: number; idempotencyKey: string; status: string; targets: string[]; plan: NonNullable<EpisodeProduction["impact"]>; engine: Record<string, unknown> | null; settings: Record<string, unknown>; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; pauseRequested: boolean; createdAt: string; updatedAt: string };
-export function fetchProductionReadiness(target: ProductionTarget, options?: { runId?: string }) { return sharedGet<{ ok: boolean; readiness: ProductionReadiness }>(`${productionPath(target)}/readiness${options?.runId ? `?runId=${encodeURIComponent(options.runId)}` : ""}`); }
+export function fetchProductionReadiness(target: ProductionTarget, options?: { runId?: string; refreshKey?: string | symbol }) {
+    const path = `${productionPath(target)}/readiness${options?.runId ? `?runId=${encodeURIComponent(options.runId)}` : ""}`;
+    return sharedGet<{ ok: boolean; readiness: ProductionReadiness }>(path, undefined, options?.refreshKey);
+}
 
 /** 与影策 DramaJianyingDraftPreview 同形状；stale 是 available 的子集，不是独立第三类。 */
 export type DramaJianyingSegmentPreview = { index: number; title: string; included: boolean; stale: boolean; reason?: string; durationMs: number; durationEstimated: boolean };

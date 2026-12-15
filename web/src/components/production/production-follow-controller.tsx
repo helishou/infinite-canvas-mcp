@@ -22,7 +22,7 @@ export function ProductionFollowController() {
     const forceFocus = useRef(false);
     const lastFocusKey = useRef("");
 
-    const refreshPresentation = useCallback(async () => {
+    const refreshPresentation = useCallback(async (refreshKey?: symbol) => {
         const follow = useProductionFollowStore.getState();
         const active = follow.target;
         if (!active || !active.kind || !active.id || !connected) return;
@@ -31,7 +31,7 @@ export function ProductionFollowController() {
         // The same work can be reopened in a different view while the old read is still in flight.
         const stillCurrent = () => sequence === requestSequence.current && useProductionFollowStore.getState().target === active;
         try {
-            const { readiness } = await fetchProductionReadiness(productionTarget(owner), { runId: active.runId });
+            const { readiness } = await fetchProductionReadiness(productionTarget(owner), { runId: active.runId, refreshKey });
             if (!stillCurrent()) return;
             const presentation = readiness.presentation;
             if (!presentation) return;
@@ -92,13 +92,14 @@ export function ProductionFollowController() {
     useEffect(() => {
         if (!target || !connected) return;
         void refreshPresentation();
+        // An update can arrive while even the previous update is still being read.
         const refresh = (event: Event) => {
             const payload = (event as CustomEvent<{ type?: string; entityId?: string; payload?: { status?: string; operations?: Array<{ nodeId?: string; segmentId?: string; patch?: { status?: string } }> } }>).detail;
             const current = useProductionFollowStore.getState().target;
             const latestPresentation = useProductionFollowStore.getState().presentation;
-            if (payload?.type === "drama-production.updated" && current && (payload.entityId === current.id || latestPresentation?.aliases?.includes(String(payload.entityId || "")) || latestPresentation?.canvasId === payload.entityId)) void refreshPresentation();
-            if (latestPresentation?.taskId && payload?.type === "task.updated" && payload.entityId === latestPresentation.taskId && payload.payload?.status && !["queued", "running"].includes(payload.payload.status)) void refreshPresentation();
-            if (latestPresentation?.taskId && payload?.type === "canvas.updated" && payload.entityId === latestPresentation.canvasId && payload.payload?.operations?.some(op => op.nodeId === latestPresentation.nodeId && op.segmentId !== latestPresentation.segmentId && ["running", "loading"].includes(op.patch?.status || ""))) void refreshPresentation();
+            if (payload?.type === "drama-production.updated" && current && (payload.entityId === current.id || latestPresentation?.aliases?.includes(String(payload.entityId || "")) || latestPresentation?.canvasId === payload.entityId)) void refreshPresentation(Symbol());
+            if (latestPresentation?.taskId && payload?.type === "task.updated" && payload.entityId === latestPresentation.taskId && payload.payload?.status && !["queued", "running"].includes(payload.payload.status)) void refreshPresentation(Symbol());
+            if (latestPresentation?.taskId && payload?.type === "canvas.updated" && payload.entityId === latestPresentation.canvasId && payload.payload?.operations?.some(op => op.nodeId === latestPresentation.nodeId && op.segmentId !== latestPresentation.segmentId && ["running", "loading"].includes(op.patch?.status || ""))) void refreshPresentation(Symbol());
         };
         const resume = () => { forceFocus.current = true; void refreshPresentation(); };
         window.addEventListener("backend-event", refresh);
