@@ -9,7 +9,7 @@ import {
     PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat } from "@/services/backend-api";
-import { BackendApiError, backendMediaUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -2190,6 +2190,29 @@ function SegmentCoverImage({ url, index }: { url: string; index: number }) {
             ) : null}
         </>
     );
+}
+
+/** Only mounted visible/nearby cells ask the backend to decode a frame. */
+function FinalShotPoster({ clipKey, localStart, seconds }: { clipKey: string; localStart: number; seconds: number }) {
+    const target = useRef<HTMLSpanElement>(null);
+    const [visible, setVisible] = useState(false);
+    const [failed, setFailed] = useState(false);
+    useEffect(() => {
+        const cell = target.current;
+        if (!cell) return;
+        if (typeof IntersectionObserver === "undefined") { setVisible(true); return; }
+        const observer = new IntersectionObserver(([entry]) => {
+            if (entry?.isIntersecting) { setVisible(true); observer.disconnect(); }
+        }, { root: cell.closest("[data-studio-preview-list]"), rootMargin: "100px 0px" });
+        observer.observe(cell);
+        return () => observer.disconnect();
+    }, []);
+    const sampleTime = localStart + Math.min(0.12, Math.max(0, seconds / 2));
+    return <span ref={target} className="block size-full">
+        {visible && !failed ? <img src={backendVideoPosterUrl(clipKey, sampleTime)} alt="" decoding="async"
+            className="size-full object-cover" onError={() => setFailed(true)} data-studio-shot-poster />
+            : failed ? <span className="grid size-full place-items-center text-[9px] text-muted-foreground">暂无画面</span> : null}
+    </span>;
 }
 
 /** 影策「分镜/board」页数据：统计条 + 剧情段卡片 + 参考图，全部从真实制作稿派生。 */
@@ -5053,30 +5076,6 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const noteVideoKeyRef = useRef<Record<string, string>>({});
     // 提交给导演的意见 key：导演落稿消费（workflow 里消失）后据此清空输入框，防止旧草稿被再次写回。
     const sentNoteKeysRef = useRef<Set<string>>(new Set());
-    // 分镜表缩略图按视口懒加载：行进入视口（留 200px 余量）即加载一次并保持，
-    // 修掉“远离活动镜的行永远显示省略号、有画面也不出图”的问题。
-    const [thumbLoaded, setThumbLoaded] = useState<Set<number>>(new Set());
-    const thumbRefs = useRef<Array<HTMLSpanElement | null>>([]);
-    const thumbObserverRef = useRef<IntersectionObserver | null>(null);
-    useEffect(() => {
-        thumbObserverRef.current = new IntersectionObserver(entries => {
-            setThumbLoaded(prev => {
-                let changed = false;
-                const next = new Set(prev);
-                for (const entry of entries) {
-                    if (!entry.isIntersecting) continue;
-                    const idx = Number((entry.target as HTMLElement).dataset.studioThumbIndex);
-                    if (Number.isInteger(idx) && !next.has(idx)) { next.add(idx); changed = true; }
-                }
-                return changed ? next : prev;
-            });
-        }, { rootMargin: "200px 0px" });
-        return () => { thumbObserverRef.current?.disconnect(); thumbObserverRef.current = null; };
-    }, []);
-    const thumbRefSetter = (index: number) => (el: HTMLSpanElement | null) => {
-        thumbRefs.current[index] = el;
-        if (el) thumbObserverRef.current?.observe(el);
-    };
     const [noteFeedback, setNoteFeedback] = useState("");
     const [submittingNotes, setSubmittingNotes] = useState(false);
     // 只在制作稿首次到达时回填一次；后续 refetch 不再覆盖用户正在输入的意见，避免清空/编辑被旧值冲掉。
@@ -5320,6 +5319,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     key={`final:${finalResource!.storageKey}`}
                                     ref={videoRef}
                                     src={backendMediaUrl(finalResource!.storageKey!)}
+                                    poster={backendVideoPosterUrl(finalResource!.storageKey!)}
                                     controls
                                     playsInline
                                     preload="metadata"
@@ -5333,6 +5333,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     key={`${current.id}:${current.storageKey}`}
                                     ref={videoRef}
                                     src={backendMediaUrl(current.storageKey)}
+                                    poster={backendVideoPosterUrl(current.storageKey)}
                                     controls
                                     playsInline
                                     preload="metadata"
@@ -5352,7 +5353,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     <span>{playerView.error}</span>
                                 </div>
                             ) : playerView.buffering ? (
-                                <div className="absolute inset-0 flex items-center justify-center gap-2 bg-black/30 text-xs text-white/90" role="status" data-studio-player-buffering>
+                                <div className="pointer-events-none absolute right-2 top-10 flex items-center gap-1.5 rounded bg-black/65 px-2 py-1 text-[10px] text-white/90" role="status" data-studio-player-buffering>
                                     <LoaderCircle className="size-4 animate-spin" aria-hidden /> 缓冲中…
                                 </div>
                             ) : null}
@@ -5420,12 +5421,12 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                         <span className="tabular-nums">{fmtDur(shot.sec)}</span>
                                         <span className="truncate" title={shot.framing}>{shot.framing ? framingLabel(shot.framing) : "—"}</span>
                                         <span className="truncate" title={shot.movement}>{shot.movement || "—"}</span>
-                                        <span className="h-10 w-[70px] overflow-hidden rounded bg-black/60" ref={thumbRefSetter(i)} data-studio-thumb-index={i}>
-                                            {shot.clipKey && (Math.abs(i - activeShotIndex) <= 8 || thumbLoaded.has(i)) ? (
-                                                <video src={`${backendMediaUrl(shot.clipKey)}#t=${Math.max(0, shot.clipLocalStart + 0.12).toFixed(3)}`}
-                                                    muted playsInline preload="metadata" className="size-full object-cover" />
+                                        <span className="h-10 w-[70px] overflow-hidden rounded bg-black/60" data-studio-thumb-index={i}>
+                                            {shot.clipKey ? (
+                                                <FinalShotPoster key={`${shot.clipKey}:${shot.clipLocalStart}`} clipKey={shot.clipKey}
+                                                    localStart={shot.clipLocalStart} seconds={shot.sec} />
                                             ) : (
-                                                <span className="flex size-full items-center justify-center text-[9px] text-white/30">{shot.clipKey ? "…" : "无画面"}</span>
+                                                <span className="flex size-full items-center justify-center text-[9px] text-white/30">无画面</span>
                                             )}
                                         </span>
                                         <span className="min-w-0" data-studio-preview-action>

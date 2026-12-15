@@ -11,7 +11,7 @@ const server = await createServer({
     optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html"] },
 });
 const checkCovers = process.argv.includes("--covers");
-const checkFinal = process.argv.includes("--final");
+const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers");
 const checkEpisodes = process.argv.includes("--episodes");
 const layout = (checkEpisodes || process.argv.includes("--layout")) && await import("./studio-layout.mjs");
 const theme = process.argv.includes("--dark") ? "dark" : "light";
@@ -79,7 +79,10 @@ try {
         assert.deepEqual(errors, []);
     } else if (checkFinal) {
         const { checkStudioFinal } = await import("./studio-final.mjs");
-        await checkStudioFinal(page, origin, theme);
+        if (process.argv.includes("--final-covers")) {
+            const { checkFinalCovers } = await import("./studio-final-covers.mjs");
+            await checkFinalCovers(page, origin, theme);
+        } else await checkStudioFinal(page, origin, theme);
         assert.deepEqual(writes, []);
         assert.deepEqual(errors, []);
     } else await checkStudio(page, origin);

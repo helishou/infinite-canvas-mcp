@@ -1290,6 +1290,12 @@ export function backendThumbUrl(storageKey: string, width = 320): string {
     return `${backendMediaUrl(storageKey)}&w=${Math.round(width)}`;
 }
 
+/** Video first frame, or the frame at a shot's Clip-relative time. */
+export function backendVideoPosterUrl(storageKey: string, seconds = 0): string {
+    const ms = Math.min(86_400_000, Math.max(0, Math.round((Number.isFinite(seconds) ? seconds : 0) * 1000)));
+    return `${backendMediaUrl(storageKey)}&poster=1${ms ? `&at=${ms}` : ""}`;
+}
+
 /** acheng-director skill 的 132 段运镜白模镜头库（只读，视频由 Backend 直接流式提供）。 */
 export type CameraLibraryMove = {
     id: string; key: string; nameZh: string; nameEn: string; category: string;

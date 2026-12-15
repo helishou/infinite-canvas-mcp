@@ -72,6 +72,14 @@ test("poster requests return a compact WebP; playback range and missing/corrupt 
     const image = Buffer.from(await a.arrayBuffer());
     assert.equal((await sharp(image).metadata()).width, 384);
     assert.deepEqual(Buffer.from(await (await requestPoster()).arrayBuffer()), image);
+    const later = await fetch(base + "/clip?poster=1&at=1000");
+    assert.equal(later.status, 200);
+    const laterImage = Buffer.from(await later.arrayBuffer());
+    assert.notDeepEqual(laterImage, image, "a later shot must not reuse the clip opener");
+    assert.deepEqual(Buffer.from(await (await fetch(base + "/clip?poster=1&at=01000")).arrayBuffer()), laterImage);
+    for (const query of ["at=-1", "at=1.5", "at=99999999", "at=1&at=2"]) {
+      assert.equal((await fetch(base + "/clip?poster=1&" + query)).status, 400);
+    }
     const original = await fetch(base + "/clip", { method: "HEAD" });
     assert.equal(original.headers.get("content-type"), "video/mp4");
     const originalBytes = Number(original.headers.get("content-length"));

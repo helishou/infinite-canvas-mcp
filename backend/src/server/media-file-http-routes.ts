@@ -2,7 +2,7 @@ import express, { type Express } from "express";
 import fs from "node:fs";
 import path from "node:path";
 import sharp from "sharp";
-import { createVideoPosterCache } from "./video-poster.js";
+import { createVideoPosterCache, videoPosterTime } from "./video-poster.js";
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus } from "../events.js";
 import { runImageOps } from "../canvas/image-ops-run.js";
@@ -194,11 +194,13 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
       return void res.status(404).json({ ok: false, error: "media not found" });
     if (req.query.poster === "1") {
       if (!media.mimeType.startsWith("video/")) return void res.status(404).end();
+      const milliseconds = videoPosterTime(req.query.at);
+      if (milliseconds === undefined) return void res.status(400).end();
       try {
         // Legacy video keys can be reused. Invalidate when the backing file changes.
         const stat = await fs.promises.stat(media.filePath);
-        const key = JSON.stringify([storageKey, media.filePath, stat.size, stat.mtimeMs, stat.ctimeMs]);
-        const poster = await videoPosters.get(key, media.filePath);
+        const key = JSON.stringify([storageKey, media.filePath, stat.size, stat.mtimeMs, stat.ctimeMs, milliseconds]);
+        const poster = await videoPosters.get(key, media.filePath, milliseconds);
         res.setHeader("Cache-Control", "private, max-age=300");
         res.setHeader("Content-Type", "image/webp");
         res.setHeader("Content-Length", String(poster.length));
