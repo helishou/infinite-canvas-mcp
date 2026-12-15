@@ -63,7 +63,7 @@ import { resolveDramaTextModel } from "./drama/outline-proposal.js";
 import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model-video-capability.js";
 import { registerDramaPipelineRoutes } from "./server/drama-pipeline-routes.js";
 import { HermesAuthoring, registerHermesAuthoringRoutes } from "./drama/hermes-authoring.js";
-import { registerDramaProductionRoutes } from "./server/drama-production-routes.js";
+import { registerDramaProductionRoutes, studioSegmentQueueReader } from "./server/drama-production-routes.js";
 import { registerDramaPrerunRoutes } from "./server/drama-prerun-routes.js";
 import { registerDramaVideoReprocessRoutes } from "./server/drama-video-reprocess-routes.js";
 import { registerDramaPlanningRoutes, registerDramaPlanningStateRoutes, registerDramaScriptRoutes, registerDramaStageRoutes, registerDramaTopicProposalRoute, registerDramaEpisodeGroupingRoutes } from "./server/drama-planning-routes.js";
@@ -667,6 +667,7 @@ async function startBackendHttpServer() {
   const pipelineStore = new PipelineStore();
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
+    segmentQueueReader: studioSegmentQueueReader(episodeProduction),
     // 剧目运行期设置持久化：重载后仍能从 runtime_settings 恢复 hermes 模型等选项。
     settings: runtime.stores.settings,
     // 剧目文字步骤默认走导演引擎当前模型（改编/拆镜本就是导演任务），

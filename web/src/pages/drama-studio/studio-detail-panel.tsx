@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState, useEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
+import type { InboxSegmentFocus } from "./studio-inbox-failures";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
     BookOpen, Sparkles, RefreshCw, Clapperboard, Download, Film, Play, FileUp,
@@ -2426,8 +2427,10 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     return { shots, segments, cards, totalSec, promptReady, videoReady, fps };
 }
 
-function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot }: {
+function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
+    inboxSegmentFocus?: InboxSegmentFocus | null;
+    onInboxSegmentFocusHandled?: () => void;
     /** 资产真名表：参考图绑定缺 name 时用它兜底显示「角色 参考图 2 · 崇良」。 */
     assetNames?: Readonly<Record<string, string>>;
     onRescript: () => void; onOpenCanvas: (target?: string | StudioCanvasTarget) => void; onSwitchToScript: () => void;
@@ -3336,6 +3339,20 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
     // ===== #9 分镜键盘快捷键（影策 storyboard.tsx:296-343），基于已有 selected 多选状态 =====
     const anchorRef = useRef<string | null>(null);
     const cardsRef = useRef<HTMLDivElement>(null);
+    const handledInboxFocus = useRef<InboxSegmentFocus | null>(null);
+    useEffect(() => {
+        if (!inboxSegmentFocus || handledInboxFocus.current === inboxSegmentFocus
+            || inboxSegmentFocus.episodeId !== ep.id || production?.episodeId !== ep.id) return;
+        const target = cards.find(card => card.id === inboxSegmentFocus.segmentId);
+        if (!target) return;
+        handledInboxFocus.current = inboxSegmentFocus;
+        setActive(target.id);
+        const card = cardsRef.current?.querySelector<HTMLElement>(`[data-segment="${CSS.escape(target.id)}"]`);
+        card?.scrollIntoView({ block: "nearest" });
+        if (inboxSegmentFocus.step === "prompt") openPromptSegment(target.index);
+        else card?.focus({ preventScroll: true });
+        onInboxSegmentFocusHandled?.();
+    });
     const toggleSel = (id: string) => setSelected(prev => { const n = new Set(prev); if (n.has(id)) n.delete(id); else n.add(id); return n; });
     // 影策 storyboard.tsx:262-266：additive=false 时替换选区（键盘 Shift+方向键），true 时累加（点击连选）。
     const selectRange = (fromId: string, toId: string, additive = true) => {
@@ -5513,8 +5530,10 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, production, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: {
+export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: {
     tab: DetailTab;
+    inboxSegmentFocus?: InboxSegmentFocus | null;
+    onInboxSegmentFocusHandled?: () => void;
     episode: StudioEpisode;
     production: EpisodeProduction | undefined;
     clipMedia: StudioClipMedia[];
@@ -5559,6 +5578,6 @@ export function StudioDetailPanel({ tab, episode, production, clipMedia, clipFai
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} failure={failure} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel ep={episode} production={production} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModel={onSetSegmentVideoModel} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} />;
+    if (tab === "shots") return <ShotsPanel ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModel={onSetSegmentVideoModel} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} />;
     return <FinalPanel ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onOpenCanvas={onOpenCanvas} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

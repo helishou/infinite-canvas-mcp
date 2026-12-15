@@ -86,6 +86,7 @@ import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioInboxTab } from "./studio-inbox-tab";
+import { inboxBulkRetryableCount, inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus } from "./studio-inbox-failures";
 
 /**
  * 首屏按需分包：默认 tab=制作/剧本 只需要左栏 + 剧本面板；
@@ -682,6 +683,10 @@ function DramaStudioInner() {
     // 窄屏选集只切换视图，详情仍挂载；不改路由、剧本草稿或浏览器返回栈。
     const [episodeRailOpen, setEpisodeRailOpen] = useState(false);
     const [topTab, setTopTab] = useState<TopTab>("制作");
+    const [inboxSegmentFocus, setInboxSegmentFocus] = useState<InboxSegmentFocus | null>(null);
+    const inboxNavigationRef = useRef(0);
+    const inboxLocation = query.get("episodeId");
+    useEffect(() => { inboxNavigationRef.current += 1; }, [dramaId, inboxLocation, topTab]);
     const [assetsInitialSub, setAssetsInitialSub] = useState<"library" | "audit" | "versions" | undefined>(undefined);
     const [assetsInitialKind, setAssetsInitialKind] = useState<"角色" | "道具" | "场景" | undefined>(undefined);
     /** 按集核查「打开资产设定」：资产库要选中的真实资产记录（ID+名称+分类）。 */
@@ -973,6 +978,7 @@ function DramaStudioInner() {
     const globalVideoModel = useConfigStore((state) => state.config.videoModel);
     const [savingSettings, setSavingSettings] = useState(false);
     const [busy, setBusy] = useState<string | null>(null);
+    const bulkRetryInFlight = useRef(false);
     // 段卡「生成」防重入：segments/generate 串行 resolve+预检要数秒到十余秒，按钮原先无忙碌态，
     // 连点会并发发 N 个请求、回执一起弹 N 次 toast+refreshAll。用 ref 同步去重（同一渲染周期内
     // 连点靠 state 拦不住）+ state 驱动按钮 disabled/「提交中…」。
@@ -1814,6 +1820,38 @@ function DramaStudioInner() {
         else navigate(dramaWorkbenchPath(dramaId, episodeId, "shots") + `&segmentId=${encodeURIComponent(segmentId)}`);
     };
 
+    const openInboxSegment = async (item: StudioInboxItem) => {
+        const episodeId = item.episodeId;
+        const episode = episodes.find(candidate => candidate.id === episodeId);
+        if (!episodeId || !episode || episode.archived) return void message.warning("该分集已删除或归档，只保留历史失败记录");
+        const request = ++inboxNavigationRef.current;
+        try {
+            const { production: latest } = await fetchEpisodeProduction(episodeId);
+            if (request !== inboxNavigationRef.current) return;
+            const segments = Array.isArray(latest.draft.director?.source?.segments)
+                ? latest.draft.director.source.segments as Array<{ id: string }> : [];
+            // The canonical v2 payload has no clipGroups. Only read the canvas on demand
+            // when an existing H3 node/Clip identity is needed for this navigation.
+            const needsCanvas = Boolean(item.nodeId && (item.segmentStep !== "prompt" || !segments.some(segment => segment.id === item.segmentId)));
+            const detail = needsCanvas ? await fetchBackendDramaEpisode(episodeId) : undefined;
+            if (request !== inboxNavigationRef.current) return;
+            if (detail && (!detail.episode || detail.episode.id !== episodeId || !detail.canvas)) {
+                return void message.warning("当前剧情段的画布已变更或无法核对，未发起新任务");
+            }
+            const target = resolveInboxSegmentFocus(item, {
+                episodeId: latest.episodeId, canvasId: detail?.episode?.canvasId || episode.canvasId, archived: Boolean(latest.archivedAt),
+                segments, clipGroups: detail ? inboxClipBindings(detail.canvas?.nodes) : [],
+            });
+            if (!target) return void message.warning("该历史段已删除、重新拆分或无法唯一对应当前段，未发起新任务");
+            setInboxSegmentFocus(target);
+            setEpisodeRailOpen(false);
+            openEpisodeWorkspace(episodeId, "shots");
+            if (target.step === "video") message.info("请先确认原视频任务已结束，再用本段的生成按钮发起新任务");
+        } catch (error) {
+            if (request === inboxNavigationRef.current) message.warning(`未能核对当前剧情段，未发起新任务：${(error as Error).message}`);
+        }
+    };
+
     /** 按集核查「打开资产设定」：切回资产库并按资产真值选中；分类用本地 CastKind。 */
     const openAssetSettings = (asset: { assetId: string; name: string; kind: string }) => {
         setAssetsFocus(asset);
@@ -1981,6 +2019,8 @@ function DramaStudioInner() {
 
     const handleRetryAll = async () => {
         if (!dramaId) return void message.warning("请先选择剧目");
+        if (busy || bulkRetryableCount === 0 || bulkRetryInFlight.current) return;
+        bulkRetryInFlight.current = true;
         setBusy("retry");
         try {
             // 影策 RetryFailedDrama → requestDramaWork：产出类动作先恢复，否则重排的作业不会被派发。
@@ -2003,6 +2043,7 @@ function DramaStudioInner() {
         } catch (error) {
             message.error(`重试失败：${(error as Error).message}`);
         } finally {
+            bulkRetryInFlight.current = false;
             setBusy(null);
         }
     };
@@ -2186,6 +2227,7 @@ function DramaStudioInner() {
         }
         return items;
     }, [hookInbox, pipeline?.jobs, episodeById]);
+    const bulkRetryableCount = inboxBulkRetryableCount(inbox, pipeline?.jobCounts?.retryableFailed);
 
     // 底部队列失败项：覆盖 inbox 全部真实失败 kind（cast_failed 参考图 / segment_failed 段视频 /
     // episode_error 分集错误 / job_failed 任务失败），排除 stage_gap（规划缺口非生成失败）。
@@ -3339,6 +3381,8 @@ function DramaStudioInner() {
                             ) : (
                                 <StudioDetailPanel
                                     tab={detailTab}
+                                    inboxSegmentFocus={inboxSegmentFocus}
+                                    onInboxSegmentFocusHandled={() => setInboxSegmentFocus(null)}
                                     episode={current}
                                     production={production}
                                     assetNames={detailAssetNames}
@@ -3538,7 +3582,8 @@ function DramaStudioInner() {
                             onRetryJobs={(jobIds) => void handleRetryJobs(jobIds)}
                             onReleaseMedia={handleReleaseMedia}
                             onOpenAssets={openAssetsFor}
-                            onOpenSegment={openSegmentFor}
+                            bulkRetryableCount={bulkRetryableCount}
+                            onOpenSegment={(item) => void openInboxSegment(item)}
                         />
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
@@ -3683,7 +3728,7 @@ function DramaStudioInner() {
                             <button
                                 type="button"
                                 onClick={handleRetryAll}
-                                disabled={busy === "retry"}
+                                disabled={Boolean(busy) || bulkRetryableCount === 0}
                                 className="inline-flex h-6 items-center rounded px-1.5 font-medium text-foreground underline-offset-2 hover:bg-foreground/5 hover:underline disabled:opacity-60"
                             >
                                 {busy === "retry" ? "重试中…" : "全部重试"}

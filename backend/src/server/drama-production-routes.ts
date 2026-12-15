@@ -12,13 +12,15 @@ import { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionC
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { productionCompileSchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionReadSchema, projectProductionRead, projectProductionVersion, validateProductionSourceFields } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
-import { withSegmentState, type SegmentStateRuntime } from "../drama/segment-state.js";
+import { deriveSegmentStates, withSegmentState, type SegmentStateRuntime } from "../drama/segment-state.js";
 import { deriveSegmentReferenceBindings } from "../drama/segment-reference-bindings.js";
 import { entityStorageMap } from "../drama/reference-storage.js";
+import type { CanvasProject } from "../db.js";
 import { storedJsonText } from "../json-storage.js";
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
+import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
 import { z } from "zod";
 import { SceneWorkCoordinator } from "../drama/scene-work.js";
@@ -128,7 +130,7 @@ function paramsWaitReason(value: unknown): string | undefined {
  * 任何读取失败（旧库无表、无画布、无剧集）都退化为不带该真值，绝不编造。
  * 后者按段核对生成日志，但共用已读取的画布，不重复加载整份画布。
  */
-export function readSegmentStateRuntime(service: EpisodeProductionService, episodeId: string, production?: Pick<ProductionRecord, "draft">): SegmentStateRuntime | undefined {
+export function readSegmentStateRuntime(service: EpisodeProductionService, episodeId: string, production?: Pick<ProductionRecord, "draft">, queue?: { project: CanvasProject | null }): SegmentStateRuntime | undefined {
     try {
         const backend = service.storageDatabase();
         const db = backend?.db;
@@ -144,7 +146,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
         try {
             const episode = service.episodeInfo(episodeId);
             const canvasId = String(episode?.canvasId || "");
-            const project = canvasId ? backend.getCanvasProject(canvasId) : undefined;
+            const project = queue ? queue.project : canvasId ? backend.getCanvasProject(canvasId) : undefined;
             if (!project) return runtime;
             const segments = Array.isArray(project.nodes)
                 ? project.nodes.flatMap((node: any) => Array.isArray(node?.metadata?.segments) ? node.metadata.segments : [])
@@ -179,7 +181,8 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 if (!targetId) continue;
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
                 const clipId = String(segment?.id || "");
-                if (clipId) reprocessablePairs.push({ targetId, clipId });
+                // This eligibility flag is used by the workbench, not the queue.
+                if (clipId && !queue) reprocessablePairs.push({ targetId, clipId });
                 const bindings = collectBindings(segment);
                 const state = collectClipState(segment, bindings);
                 if (Object.keys(state).length) clipStates[targetId] = state;
@@ -330,6 +333,47 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
     } catch {
         return undefined;
     }
+}
+
+/** Same draft/Clip state as the full route, without serializing the two snapshots and canvas to loopback HTTP. */
+export function studioSegmentQueueReader(service: EpisodeProductionService): StudioSegmentQueueReader {
+    const db = service.storageDatabase();
+    return {
+        listEpisodes(dramaId) {
+            // Only the durable identity, order and owning canvas are needed.
+            if (!db.listCanvasFolders(dramaId)[0]) throw new Error("剧目不存在");
+            const rows = db.db.prepare(`SELECT id, episode_number AS episodeNumber, canvas_id AS canvasId
+                FROM drama_episodes WHERE drama_id=? ORDER BY episode_number ASC`).all(dramaId) as ReturnType<StudioSegmentQueueReader["listEpisodes"]>;
+            return rows.map(row => ({ ...row }));
+        },
+        readEpisode(episodeId) {
+            const production = service.getForRead(episodeId);
+            const canvasSegmentIds = new Map<string, string>();
+            const rows = production.draft.director?.source?.segments;
+            if (!Array.isArray(rows) || !rows.length) return { segments: [], canvasSegmentIds };
+            let project: CanvasProject | null = null;
+            try {
+                const canvasId = service.episodeInfo(episodeId).canvasId;
+                if (canvasId) project = db.getCanvasProject(canvasId);
+            } catch { /* 缺画布时继续提供源稿与原任务状态，不编造关联。 */ }
+            if (Array.isArray(project?.nodes)) for (const node of project.nodes) {
+                for (const clip of Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) {
+                    const targetId = String(clip?.productionClipProjection?.targetId || "");
+                    const clipId = String(clip?.id || "");
+                    if (targetId && clipId) canvasSegmentIds.set(targetId, clipId);
+                }
+            }
+            const runtime = readSegmentStateRuntime(service, episodeId, production, { project });
+            const states = deriveSegmentStates(production.draft, runtime, episodeId);
+            return {
+                segments: rows.filter(row => row && typeof row === "object").map(row => ({
+                    id: row.id,
+                    state: states.get(typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : "") ?? { promptStatus: "none", references: [] },
+                })),
+                canvasSegmentIds,
+            };
+        },
+    };
 }
 
 export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base = "/drama/episodes/:episodeId/production", events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">, reopenWork?: (episodeId: string) => void) {

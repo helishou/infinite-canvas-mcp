@@ -187,6 +187,15 @@ export function projectQueueStatus(input: StatusInput) {
     const byStatus: Record<string, number> = {};
     const stages: Record<string, Record<string, number>> = {};
     const jobs: Record<string, unknown>[] = [], segmentJobs: Record<string, unknown>[] = [];
+    const eligible = new Set<string>();
+    const byId = new Map(queue.jobs.map(job => [job.id, job]));
+    for (const job of queue.jobs) {
+        if (job.status !== "failed" || String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) continue;
+        if (job.kind === "cast_image") {
+            const parent = job.episode_id ? byId.get(`${job.drama_id}:${job.episode_id}:assets`) : undefined;
+            if (parent && !["queued", "running"].includes(parent.status) && parent.attempt < MAX_ATTEMPTS_HARD) eligible.add(parent.id);
+        } else if (job.attempt < MAX_ATTEMPTS_HARD) eligible.add(job.id);
+    }
     for (const job of queue.jobs) {
         byStatus[job.status] = (byStatus[job.status] || 0) + 1;
         const stage = stages[job.stage] ??= {};
@@ -210,7 +219,7 @@ export function projectQueueStatus(input: StatusInput) {
         jobs, segmentJobs, stages, totals: byStatus,
         jobCounts: {
             running: byStatus.running || 0, queued: byStatus.queued || 0,
-            succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, byStatus,
+            succeeded: byStatus.succeeded || 0, failed: byStatus.failed || 0, retryableFailed: eligible.size, byStatus,
         },
         waitingSummary: waitingSummary(queue),
         inbox, inboxCount: inbox.length, inboxFailureCount: inbox.filter(item => item.severity === "error").length,

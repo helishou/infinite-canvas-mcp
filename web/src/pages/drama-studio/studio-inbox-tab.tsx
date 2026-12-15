@@ -5,7 +5,7 @@ import {
     UserRound, Film,
 } from "lucide-react";
 import type { StudioInboxItem, StudioEpisode } from "./use-studio-data";
-import { groupInboxFailures, type InboxGroup } from "./studio-inbox-failures";
+import { groupInboxFailures, inboxBulkRetryableCount, type InboxGroup } from "./studio-inbox-failures";
 
 /**
  * 影策「待处理」页原生复刻（对照 project studio/inbox）。
@@ -33,7 +33,7 @@ type Group = InboxGroup;
 type GroupKind = Group["kind"];
 
 
-export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJobs, onReleaseMedia, onOpenAssets, onOpenSegment }: {
+export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJobs, onReleaseMedia, onOpenAssets, onOpenSegment, bulkRetryableCount }: {
     inbox: StudioInboxItem[];
     episodes: StudioEpisode[];
     busy: boolean;
@@ -53,8 +53,9 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
     onReleaseMedia?: () => void;
     /** 参考图生成失败 → 跳项目资产页（带出错的集） */
     onOpenAssets?: (episodeId?: string) => void;
-    /** 段视频生成失败 → 跳到对应集的对应段 */
-    onOpenSegment?: (episodeId?: string, segmentId?: string) => void;
+    /** 历史失败仅定位，下一步由段卡现有入口处理。 */
+    onOpenSegment?: (item: StudioInboxItem) => void;
+    bulkRetryableCount?: number;
 }) {
     const { modal } = App.useApp();
     // 「全部开始生成」确认弹窗（对齐影策 detail.tsx:320「为 N 集开始生成视频？/全部开始/再看看」）
@@ -107,13 +108,11 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
     const failCount = inbox.filter((i) => ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
     // 可重试口径与按钮入参同一集合：仅真作业行（job_failed 或带 jobId 且非 logOnly）；
     // 日志派生项单独报数，不并入「将重试全部」提示（2026-12-12 实证：标题5项与实际重排集合不一致）。
-    const retryableCount = inbox.filter((i) => !i.logOnly && (i.kind === "job_failed" || Boolean(i.jobId)) && !i.retryExhausted).length;
+    const retryableCount = inboxBulkRetryableCount(inbox, bulkRetryableCount);
     const logOnlyCount = inbox.filter((i) => Boolean(i.logOnly) && ["episode_error", "job_failed", "cast_failed", "segment_failed"].includes(i.kind)).length;
     // 影策 panels.tsx:699：列出上限 8，总失败多于已列出时提示「将重试全部失败项，不只是下列已列出的」。
     // 同口径取失败组（episode_error/cast_failed/segment_failed）的 items，不用 inbox.kind 计数，避免两处打架。
-    const failureGroups = groups.filter((g) => ["episode_error", "cast_failed", "segment_failed"].includes(g.kind));
-    const totalFailCount = failureGroups.reduce((n, g) => n + g.items.length, 0);
-    const listedFailCount = failureGroups.reduce((n, g) => n + Math.min(g.items.length, 8), 0);
+    const listedRetryableCount = groups.reduce((n, g) => n + inboxBulkRetryableCount(g.items.slice(0, 8)), 0);
     // 对齐影策统计头「M 集待审阅」：仅计视频提示词待审阅（已就绪待开始生成的单列一类）
     const reviewCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
     const readyEpisodeCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
@@ -202,7 +201,13 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
         // 参考图失败：跳项目资产页（真实导航，带出错集），与影策 cast_failed「查看/改外观」对齐。
         if (g.kind === "cast_failed") return { label: "去资产页", fn: () => onOpenAssets?.(g.episodeId) };
         // 段视频失败：跳到对应集的对应段（真实定位），与影策 segment_failed「查看」对齐。
-        if (g.kind === "segment_failed") return { label: "跳段", fn: () => onOpenSegment?.(g.episodeId, g.segmentId) };
+        if (g.kind === "segment_failed") {
+            if (g.items.length !== 1 || !g.items[0]?.segmentId || !g.items[0].episodeId || !onOpenSegment) return {
+                label: "查看原因", fn: () => modal.info({ title: g.title, content: g.reason || g.detail, width: 560 }),
+            };
+            const item = g.items[0];
+            return { label: item.segmentStep === "prompt" ? "去本段撰写提示词" : "查看本段视频与任务", fn: () => onOpenSegment(item) };
+        }
         if (g.kind === "stage_gap") return { label: "去设置", fn: onOpenSettings };
         // 「全部开始生成」：对齐影策 media_ready → 确认弹窗 → 真实启动全自动流水线（不再只跳画布的死按钮）
         if (g.key === "media_ready") return { label: "全部开始生成", fn: () => confirmStartVideo(readyEpisodeCount) };
@@ -211,7 +216,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
     };
     const openChip = (it: StudioInboxItem) => {
         if (it.kind === "cast_failed") { onOpenAssets?.(it.episodeId); return; }
-        if (it.kind === "segment_failed") { onOpenSegment?.(it.episodeId, it.segmentId); return; }
+        if (it.kind === "segment_failed" && it.episodeId && it.segmentId && onOpenSegment) { onOpenSegment(it); return; }
         if (it.episodeId) onOpenEpisode(it.episodeId);
         else modal.info({ title: it.title, content: it.detail || "暂无更多原因", width: 560 });
     };
@@ -248,8 +253,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                     ) : null}
                     {!statsPending ? <span className="inline-flex h-6 items-center rounded-full border border-border bg-muted px-2 text-xs text-muted-foreground">共 {groups.length} 类</span> : null}
                     {/* 影策 panels.tsx:699：总失败多于列出上限时提示会重试全部失败项。 */}
-                    {!statsPending && totalFailCount > listedFailCount ? (
-                        <span className="text-[11px] text-muted-foreground" data-studio-inbox-retry-all-hint>将重试全部失败项，不只是下列已列出的</span>
+                    {!statsPending && retryableCount > listedRetryableCount ? (
+                        <span className="text-[11px] text-muted-foreground" data-studio-inbox-retry-all-hint>仅重试后端仍可重排的作业，含未列出的作业</span>
                     ) : null}
                 </div>
                 {isRefreshing ? (
@@ -264,8 +269,8 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                         <Unlock className="size-3" /> 放行媒体
                     </button>
                 ) : null}
-                <button type="button" disabled={busy} onClick={onRetryAll}
-                    title="重新拉取全部制作数据 / 重试失败任务（含未列出的失败项）"
+                <button type="button" disabled={isRefreshing || retryableCount === 0} onClick={onRetryAll}
+                    title={retryableCount ? "重试后端可重排的失败作业" : "没有可批量重试的作业"}
                     className={`flex items-center gap-1 rounded-md border border-border px-2 py-1 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50 ${onReleaseMedia ? "" : "ml-auto"}`}>
                     <RotateCcw className="size-3" /> 全部重试
                 </button>
@@ -277,7 +282,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                 <div style={{ columnWidth: 460, columnGap: 16 }}>
                 {groups.map((g) => {
                     const action = actionFor(g);
-                    const manualJobIds = g.items.filter((i) => i.retryExhausted && i.jobId).map((i) => i.jobId!);
+                    const manualJobIds = g.items.filter((i) => i.retryExhausted && !i.logOnly && i.jobId).map((i) => i.jobId!);
                     return (
                         <article key={g.key} data-studio-group={g.key} className={`mb-4 break-inside-avoid rounded-xl border bg-card p-4 ${
                             g.severity === "error" ? "border-destructive/30"
@@ -324,17 +329,17 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                                             <RotateCcw className="size-3" /> 手动重试{manualJobIds.length > 1 ? ` ${manualJobIds.length} 项` : ""}
                                         </button>
                                     ) : null}
-                                    {(g.kind === "episode_error" || g.kind === "cast_failed" || g.kind === "segment_failed") && g.items.some((i) => !i.retryExhausted && !i.logOnly) ? (
-                                        <button type="button" disabled={busy} onClick={onRetryAll}
-                                            title="独立全部重试：重新拉取制作数据并重试全部失败任务（与顶部按钮同一真实链路）"
+                                    {inboxBulkRetryableCount(g.items) > 0 && retryableCount > 0 ? (
+                                        <button type="button" disabled={isRefreshing} onClick={onRetryAll}
+                                            title="与顶部相同，重试所有可重排作业，不会按历史日志创建任务"
                                             data-studio-group-retry
                                             className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50">
-                                            <RotateCcw className="size-3" /> {g.items.filter((i) => !i.retryExhausted && !i.logOnly).length > 1 ? `全部重试 ${g.items.filter((i) => !i.retryExhausted && !i.logOnly).length} 项` : "重试"}
+                                            <RotateCcw className="size-3" /> 全部重试
                                         </button>
                                     ) : null}
                                     {g.items.every((i) => i.logOnly) ? (
                                         <span data-studio-logonly-hint className="max-w-[180px] text-right text-[10px] leading-tight text-muted-foreground" title={g.items[0]?.retryHint || ""}>
-                                            历史日志，无作业行不可重试，请在段卡单独重新生成
+                                            历史记录，不会重新排队
                                         </span>
                                     ) : null}
                                 </div>

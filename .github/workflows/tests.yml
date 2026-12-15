@@ -56,6 +56,7 @@ jobs:
           node tests/studio-refresh.mjs --settings
           node tests/studio-refresh.mjs --settings --dark
           node tests/studio-refresh.mjs --inbox
+          node tests/studio-inbox-recovery.mjs
           node tests/web-entrypoints.mjs
           node tests/canvas-drag-release.mjs
           node tests/canvas-drag-release.mjs --desktop

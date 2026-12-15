@@ -172,6 +172,14 @@ function deriveDuration(source: Obj, finalStorageKey: string | null, lookup?: Me
     return { durationSec: null, durationSource: null, shotsDurationSec };
 }
 
+/** Read just the latest published duration without hashing prompts or enumerating its IDs. */
+export function summarizeVersionDuration(snapshot: unknown, lookup?: MediaDurationLookup) {
+    const director = recordOf(recordOf(snapshot)?.director) ?? {};
+    const source = recordOf(director.source) ?? {};
+    const finalResource = recordOf(recordOf(director.workflow)?.finalResource);
+    return deriveDuration(source, text(finalResource?.storageKey) || null, lookup);
+}
+
 function extract(snapshot: unknown, lookup?: MediaDurationLookup): Extracted {
     const root = recordOf(snapshot) ?? {};
     const director = recordOf(root.director) ?? {};

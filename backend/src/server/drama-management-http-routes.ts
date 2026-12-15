@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { EPISODE_SOURCE_CHARS } from "@basketikun/canvas-agent/drama/chapter-episodes";
 import { sharedAssetVersionsForAsset } from "../drama/shared-assets.js";
+import { summarizeVersionDuration } from "../drama/production-version-compare.js";
 import { episodeCanvasRead } from "../drama/episode-read.js";
 import { withDerivedStoryboardTracks } from "../drama/storyboard-track.js";
 import type { Stores } from "../stores/types.js";
@@ -90,6 +91,27 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
     // 制作稿摘要随分集一起给：全剧自动编排据此跳过已有制作稿的老集（迁移剧目没有作业历史）。
     const productions = db.listEpisodeProductionSummaries(dramaId);
     res.json({ ok: true, dramaId, episodes, productions });
+  });
+  // Studio episode cards need only the latest published duration, not every version's comparison summary.
+  app.get("/drama/projects/:dramaId/version-durations", (req, res) => {
+    const dramaId = String(req.params.dramaId || "");
+    if (!db.listCanvasFolders(dramaId)[0]?.isDrama)
+      return void res.status(404).json({ ok: false, code: "DRAMA_NOT_FOUND", error: "剧目不存在" });
+    const rows = db.db.prepare(`SELECT e.id, v.snapshot_json
+      FROM drama_episodes e
+      JOIN episode_production_versions v ON v.episode_id=e.id AND v.version=(
+        SELECT latest.version FROM episode_production_versions latest
+        WHERE latest.episode_id=e.id ORDER BY latest.version DESC LIMIT 1
+      )
+      WHERE e.drama_id=? AND e.canvas_id IS NOT NULL AND e.canvas_id<>''`).all(dramaId) as Array<{ id: string; snapshot_json: string }>;
+    const lookup = (key: string) => db.getMediaFile(key)?.durationMs ?? null;
+    const durations = Object.fromEntries(rows.flatMap(({ id, snapshot_json }) => {
+      let snapshot: unknown;
+      try { snapshot = JSON.parse(snapshot_json); } catch { return []; }
+      const { durationSec, durationSource } = summarizeVersionDuration(snapshot, lookup);
+      return [[id, { durationMs: durationSec === null ? null : durationSec * 1000, durationSource }]];
+    }));
+    res.json({ ok: true, durations });
   });
   app.get("/dramas/:dramaId/scenes", (req, res) => {
     const dramaId = String(req.params.dramaId || "");

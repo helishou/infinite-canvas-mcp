@@ -216,3 +216,29 @@ test("已作废孤儿失败：retryFailed 跳过计 skippedOrphan，单项人工
         } finally { p.stop(); store.close(); }
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("status counts bulk-retryable real jobs only, including segment rows but not exhausted or archived targets", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        enqueue(store, "history-only", "segment_prompt");
+        store.succeed("history-only", {});
+        enqueue(store, "exhausted", "script");
+        store.failCircuit("exhausted", "repeated failure", 6);
+        enqueue(store, "removed", "segment_video");
+        store.fail("removed", "ORPHAN_SEGMENT_CANCELED");
+        enqueue(store, "segment", "segment_video");
+        store.fail("segment", "video failed");
+        const count = (options?: { excludeEpisodeIds: Set<string> }) =>
+            (p.status("d1", options).jobCounts as { retryableFailed: number }).retryableFailed;
+        assert.equal(count(), 1);
+        assert.equal(count({ excludeEpisodeIds: new Set(["ep1"]) }), 0);
+        assert.equal(p.retryFailed("d1").requeued, 1);
+        assert.equal(count(), 0);
+    } finally {
+        p.stop();
+        store.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    }
+});

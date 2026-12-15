@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { classifyFailureKind, deriveInboxFailureItems, deriveInboxSegmentFailureItems, groupInboxFailures, reasonClassOf, type InboxActiveRefMap, type InboxEpisode, type InboxLog, type StudioInboxItem } from "./studio-inbox-failures";
+import { classifyFailureKind, deriveInboxFailureItems, deriveInboxSegmentFailureItems, groupInboxFailures, inboxBulkRetryableCount, inboxClipKey, inboxSegmentFailureKey, resolveInboxSegmentFocus, reasonClassOf, type InboxActiveRefMap, type InboxEpisode, type InboxLog, type StudioInboxItem } from "./studio-inbox-failures";
 
 const episode = (over: Partial<InboxEpisode> = {}): InboxEpisode => ({
     id: "ep1", no: 1, title: "第一集", canvasId: "canvas1", error: null,
@@ -280,4 +280,59 @@ test("真作业失败兜底卡不被新过滤误伤：无逐目标日志时 epis
     assert.equal(items[0].kind, "episode_error");
     assert.equal(items[0].id, "episode:ep1");
     assert.ok(!items[0].logOnly, "兜底卡是真作业失败口径，不标 logOnly");
+});
+
+test("historical prompt and video failures on one segment stay separate and neither is bulk retryable", () => {
+    const base = { nodeId: "h3", segmentId: "clip", error: "timeout" };
+    const currentRefs: InboxActiveRefMap = new Map([["ep1", {
+        nodes: new Set(), segments: new Set(["script-segment"]),
+        clips: new Map([[inboxClipKey("h3", "clip"), "script-segment"]]),
+    }]]);
+    const items = deriveInboxFailureItems([episode()], [
+        log({ ...base, id: "hermes", platform: "canvas-text" }),
+        log({ ...base, id: "comfy", platform: "comfyui" }),
+    ], currentRefs);
+    assert.deepEqual(items.map(i => i.segmentStep), ["prompt", "video"]);
+    assert.equal(new Set(items.map(i => i.id)).size, 2);
+    assert.equal(groupInboxFailures(items).length, 2);
+    assert.ok(items.every(item => item.logOnly && !item.jobId));
+    assert.equal(inboxBulkRetryableCount(items), 0);
+    const projected = deriveInboxSegmentFailureItems([episode()], new Map([["ep1", [
+        { segmentId: "script-segment", status: "failed", error: "video failed" },
+    ]]]));
+    assert.equal(inboxSegmentFailureKey(items[1]), inboxSegmentFailureKey(projected[0]));
+    assert.notEqual(inboxSegmentFailureKey(items[0]), inboxSegmentFailureKey(projected[0]));
+    const real = failureItem({ id: "real", jobId: "row-1", kind: "job_failed" });
+    assert.equal(inboxBulkRetryableCount([...items, real, real]), 1);
+    assert.equal(inboxBulkRetryableCount([...items, real], 0), 0, "authoritative zero overrides stale UI rows");
+    assert.equal(inboxBulkRetryableCount(items, 1), 1, "a true server-side segment job also counts");
+});
+
+test("recovered text does not hide the same segment's distinct unresolved video failure", () => {
+    const base = { nodeId: "n", segmentId: "s1" };
+    const items = deriveInboxFailureItems([episode()], [
+        log({ ...base, id: "old-text", platform: "canvas-text", finishedAt: "2026-12-13T07:01:00Z" }),
+        log({ ...base, id: "video", platform: "comfyui", finishedAt: "2026-12-13T07:02:00Z" }),
+        log({ ...base, id: "new-text", platform: "canvas-text", status: "success", finishedAt: "2026-12-13T07:03:00Z" }),
+    ]);
+    assert.deepEqual(items.map(item => [item.logId, item.segmentStep]), [["video", "video"]]);
+});
+
+test("historical navigation verifies the current episode, canvas and exact production or H3 segment identity", () => {
+    const item = failureItem({ kind: "segment_failed", episodeId: "ep1", canvasId: "canvas1", nodeId: "h3-now", segmentId: "clip-2", segmentStep: "video", logOnly: true });
+    const current = {
+        episodeId: "ep1", canvasId: "canvas1",
+        segments: [{ id: "script-1" }, { id: "script-2" }],
+        clipGroups: [{ id: "script-1", nodeId: "h3-old", segmentId: "clip-2" }, { id: "script-2", nodeId: "h3-now", segmentId: "clip-2" }],
+    };
+    assert.deepEqual(resolveInboxSegmentFocus(item, current), { episodeId: "ep1", segmentId: "script-2", step: "video" });
+    assert.deepEqual(resolveInboxSegmentFocus({ ...item, segmentId: "script-1", segmentStep: "prompt", nodeId: "text-task-node" }, current),
+        { episodeId: "ep1", segmentId: "script-1", step: "prompt" });
+    assert.equal(resolveInboxSegmentFocus({ ...item, nodeId: undefined }, current), null, "a reused Clip ID alone is ambiguous");
+    assert.equal(resolveInboxSegmentFocus({ ...item, segmentId: "script-1" }, current), null, "same production ID but different H3 node");
+    assert.equal(resolveInboxSegmentFocus({ ...item, segmentId: "deleted-segment" }, current), null);
+    assert.equal(resolveInboxSegmentFocus(item, { ...current, segments: [{ id: "script-1" }] }), null);
+    assert.equal(resolveInboxSegmentFocus(item, { ...current, canvasId: "new-canvas" }), null);
+    assert.equal(resolveInboxSegmentFocus(item, { ...current, episodeId: "other-episode" }), null);
+    assert.equal(resolveInboxSegmentFocus(item, { ...current, archived: true }), null);
 });

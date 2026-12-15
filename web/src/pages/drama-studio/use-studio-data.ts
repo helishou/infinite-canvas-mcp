@@ -10,7 +10,7 @@ import {
     fetchBackendAssets,
     fetchBackendGenerationLogs,
     fetchClipVideosCurrent,
-    fetchVersionCompareVersions,
+    BackendApiError, fetchVersionCompareVersions, fetchDramaVersionDurations, type StudioVersionDuration,
     type ClipVideoTruth,
     createBackendDramaEpisode,
     updateBackendDramaEpisode,
@@ -35,7 +35,7 @@ import {
     type ProductionBatch,
     type BackendGenerationLog,
 } from "@/services/backend-api";
-import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, SEGMENT_VIDEO_PLATFORMS, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
+import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, SEGMENT_VIDEO_PLATFORMS, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
 import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt } from "./studio-segment-prompt-writeback";
@@ -830,26 +830,34 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         })),
     });
 
-    /** 逐集已发布快照的成片时长真值：后端从 snapshot 的 finalResource.storageKey → media_files.duration_ms 派生。 */
-    const versionDurationQueries = useQueries({
-        queries: rawEpisodes.map((ep) => ({
-            queryKey: ["drama-studio-version-duration", backendUrl, ep.id],
-            enabled: connected && Boolean(ep.canvasId),
-            queryFn: async (): Promise<{ version: number; durationMs: number | null; durationSource: string | null } | null> => {
+    /** 复用剧目级最新发布时长；打开历史/比较仍走完整快照列表。 */
+    const versionDurationQuery = useQuery({
+        queryKey: ["drama-studio-version-durations", backendUrl, dramaId],
+        enabled,
+        queryFn: async () => {
+            try {
+                const { durations } = await fetchDramaVersionDurations(dramaId!);
+                if (durations) return durations;
+            } catch (error) {
+                if (!(error instanceof BackendApiError) || error.status !== 404) throw error;
+            }
+            // 前后端分开升级时仍兼容旧 Backend；不把失败的网络请求伪装成无时长。
+            const episodes = queryClient.getQueryData<DramaEpisode[]>(["drama-studio-episodes", backendUrl, dramaId])
+                ?? (await fetchBackendDramaEpisodes(dramaId!)).episodes ?? [];
+            const pairs = await Promise.allSettled(episodes.filter((ep) => ep.canvasId).map(async (ep) => {
                 const versions = (await fetchVersionCompareVersions(ep.id)).versions || [];
                 if (!versions.length) return null;
                 const latest = versions.reduce((a, b) => (b.version > a.version ? b : a));
-                // 前端 VersionCompareSummary 类型尚未同步后端新增的 durationSec/durationSource，读侧容忍。
                 const summary = latest.summary as unknown as Record<string, unknown> | undefined;
                 const sec = Number(summary?.durationSec);
                 const source = typeof summary?.durationSource === "string" ? summary.durationSource : null;
-                return { version: latest.version, durationMs: Number.isFinite(sec) && sec > 0 ? sec * 1000 : null, durationSource: source };
-            },
-        })),
+                return [ep.id, { durationMs: Number.isFinite(sec) && sec > 0 ? sec * 1000 : null, durationSource: source }] as const;
+            }));
+            return Object.fromEntries(pairs.flatMap((pair) => pair.status === "fulfilled" && pair.value ? [pair.value] : [])) as Record<string, StudioVersionDuration>;
+        },
     });
 
     const clipVideosData = useStableQueryData(currentClipVideosQueries);
-    const versionDurationData = useStableQueryData(versionDurationQueries);
     const productionData = useStableQueryData(productionQueries);
 
     const clipVideosByEpisodeId = useMemo(() => {
@@ -873,14 +881,10 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return map;
     }, [rawEpisodes, clipVideosData]);
 
-    const versionDurationByEpisodeId = useMemo(() => {
-        const map = new Map<string, { durationMs: number | null; durationSource: string | null }>();
-        rawEpisodes.forEach((ep, i) => {
-            const data = versionDurationData[i];
-            if (data !== undefined) map.set(ep.id, data || { durationMs: null, durationSource: null });
-        });
-        return map;
-    }, [rawEpisodes, versionDurationData]);
+    const versionDurationByEpisodeId = useMemo(
+        () => new Map(Object.entries(versionDurationQuery.data || {})),
+        [versionDurationQuery.data],
+    );
 
     // production 查询结果按索引对应 rawEpisodes
     const prodByEpisodeId = useMemo(() => {
@@ -911,12 +915,11 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 const segState = (seg.state && typeof seg.state === "object" && !Array.isArray(seg.state) ? seg.state : {}) as Record<string, unknown>;
                 const clip = clipByTarget.get(segmentId);
                 // 提示词撰写失败与视频失败同为段级失败：刷新后待处理页必须能看到「撰写失败」，
-                // 不能只认视频态、把撰写失败藏起来只剩段卡一处。两路互斥入账，视频失败优先。
+                // 同一段的提示词与视频是两种操作；分别保留证据，不能互相覆盖。
                 const ps = String(segState.promptStatus || "").toLowerCase();
                 if (ps === "failed") {
                     const error = String(segState.promptError || "").trim();
-                    if (error && error !== "[object Object]") states.push({ segmentId, status: "failed", error });
-                    continue;
+                    if (error && error !== "[object Object]") states.push({ segmentId, step: "prompt", status: "failed", error });
                 }
                 const rawStatus = String(segState.videoStatus || clip?.status || "").toLowerCase();
                 // 同一单一派生：canvas 子任务终态覆盖后端 state.videoStatus（loading 残留对账后不误判失败/进行中）。
@@ -1169,10 +1172,21 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                     if (binding?.nodeId) nodes.add(String(binding.nodeId));
                 }
             }
-            map.set(ep.id, { nodes, segments });
+            const clips = new Map<string, string>();
+            const currentCanvas = ep.id === episodeId ? clipMediaQuery.data?.h3Segments : undefined;
+            for (const row of currentCanvas || []) {
+                const id = String((row.segment.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "");
+                if (segments.has(id) && row.nodeId && row.segment.id) clips.set(inboxClipKey(row.nodeId, String(row.segment.id)), id);
+            }
+            for (const group of Array.isArray(draft.clipGroups) ? draft.clipGroups : []) {
+                if (segments.has(String(group.id || "")) && group.nodeId && group.segmentId) {
+                    clips.set(inboxClipKey(String(group.nodeId), String(group.segmentId)), String(group.id));
+                }
+            }
+            map.set(ep.id, { nodes, segments, clips, clipBindingsPending: !currentCanvas && !Array.isArray(draft.clipGroups) });
         }
         return map;
-    }, [rawEpisodes, prodByEpisodeId]);
+    }, [rawEpisodes, prodByEpisodeId, episodeId, clipMediaQuery.data]);
 
     /** 影策 inbox 失败分类（cast_failed 参考图 / segment_failed 段视频 / episode_error 其余）。
      *  分类来自 generation_logs 写入时即落库的真实字段 platform + segment_id，见 studio-inbox-failures.ts。
@@ -1184,8 +1198,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     const inbox: StudioInboxItem[] = useMemo(() => {
         const fromLogs = deriveInboxFailureItems(episodes, logsQuery.data || [], inboxActiveRefs);
         const fromState = deriveInboxSegmentFailureItems(episodes, segmentFailureStates);
-        const seen = new Set(fromLogs.filter((item) => item.kind === "segment_failed").map((item) => `${item.episodeId}::${item.segmentId}`));
-        return [...fromLogs, ...fromState.filter((item) => !seen.has(`${item.episodeId}::${item.segmentId}`))]
+        const seen = new Set(fromLogs.filter((item) => item.kind === "segment_failed").map(inboxSegmentFailureKey));
+        return [...fromLogs, ...fromState.filter((item) => !seen.has(inboxSegmentFailureKey(item)))]
             .filter((item) => !item.episodeId || !archivedEpisodeIds.has(String(item.episodeId)));
     }, [episodes, logsQuery.data, inboxActiveRefs, segmentFailureStates, archivedEpisodeIds]);
 
@@ -1227,7 +1241,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     const refreshAll = async () => {
         // 同集可同时被列表、详情和核查订阅。按活跃 key 刷新一次，不重复取消在途请求，也不读空 id。
         await Promise.all([
-            ...(enabled ? [episodesQuery.refetch(), stageQuery.refetch(), assetsQuery.refetch(), logsQuery.refetch(), sourceChaptersQuery.refetch()] : []),
+            ...(enabled ? [episodesQuery.refetch(), stageQuery.refetch(), assetsQuery.refetch(), logsQuery.refetch(), sourceChaptersQuery.refetch(), versionDurationQuery.refetch()] : []),
             ...(detailReady ? [batchesQuery.refetch(), clipMediaQuery.refetch()] : []),
             queryClient.refetchQueries({ queryKey: ["drama-studio-production", backendUrl], type: "active" }),
             queryClient.refetchQueries({ queryKey: ["drama-studio-cast-images", backendUrl], type: "active" }),

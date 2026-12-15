@@ -11,7 +11,7 @@ import { createStores } from "../stores/index.js";
 import { EpisodeProductionService } from "../drama/production.js";
 import { withSegmentState } from "../drama/segment-state.js";
 import { ensureProductionCanvas } from "../drama/production-canvas.js";
-import { readSegmentStateRuntime, registerDramaProductionRoutes } from "../server/drama-production-routes.js";
+import { readSegmentStateRuntime, registerDramaProductionRoutes, studioSegmentQueueReader } from "../server/drama-production-routes.js";
 import { compressStoredJsonText } from "../json-storage.js";
 import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/production-contract";
 
@@ -248,7 +248,8 @@ test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessabl
 
     const app = express();
     app.use(express.json());
-    registerDramaProductionRoutes(app, new EpisodeProductionService(db, undefined, dir));
+    const prodService = new EpisodeProductionService(db, undefined, dir);
+    registerDramaProductionRoutes(app, prodService);
     const server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
     t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
@@ -270,6 +271,21 @@ test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessabl
         { id: "E01-SEG01", custom: true, videoReprocessable: true },
         { id: "E01-SEG02", custom: false, videoReprocessable: false },
     ], "GET 响应必须把两门控真值下发到每段 state");
+    const changesBefore = db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const worker = studioSegmentQueueReader(prodService);
+    const queueRow = (segment: Record<string, any>) => ({
+        id: segment.id, promptStatus: segment.state.promptStatus, promptError: segment.state.promptError,
+        videoStatus: segment.state.videoStatus, videoError: segment.state.videoError, waitReason: segment.state.waitReason,
+    });
+    const inputs = worker.readEpisode("ep");
+    assert.deepEqual(inputs.segments.map(queueRow), segs.map(queueRow));
+    assert.deepEqual([...inputs.canvasSegmentIds], [["E01-SEG01", "clip-1"], ["E01-SEG02", "clip-2"]]);
+    assert.deepEqual(worker.listEpisodes("drama"), [{ id: "ep", episodeNumber: 1, canvasId: "canvas" }]);
+    assert.throws(() => worker.readEpisode("missing"), /分集不存在/);
+    assert.throws(() => worker.listEpisodes("missing"), /剧目不存在/);
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, changesBefore, "内部只读队列不得建任务或推进 revision");
+    assert.equal(reads.mock.callCount(), 2, "内部队列也只读一次画布");
+
 });
 
 test("readSegmentStateRuntime 按段消费 canvas-text 撰写任务：failed/running 派生段 promptStatus 且不被 artifact 覆盖", (t) => {

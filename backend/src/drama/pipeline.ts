@@ -528,10 +528,17 @@ export type DramaPipelinePauseReport = {
     truncated: boolean;
 };
 
+/** Optional in-process reader for the Backend's own read-only queue projection. */
+export type StudioSegmentQueueReader = {
+    listEpisodes(dramaId: string): Array<{ id: string; episodeNumber: number; canvasId: string | null }>;
+    readEpisode(episodeId: string): { segments: Array<Record<string, unknown>>; canvasSegmentIds: ReadonlyMap<string, string> };
+};
+
 export type DramaPipelineOptions = {
     store: PipelineStore;
     token: string;
     baseUrl?: string;
+    segmentQueueReader?: StudioSegmentQueueReader;
     /** 文本模型解析（导演引擎优先，generateText 每次调用时取最新值）；可传剧目步骤模型作回退。 */
     resolveTextModel?: (override?: string) => string;
     /** 资产参考图默认模型解析（ai.config.imageModel）；制作设置 imageModelsByKind 可逐类型覆盖。 */
@@ -886,9 +893,11 @@ export class DramaPipeline {
     private readonly pauseReports = new Map<string, DramaPipelinePauseReport>();
     /** jobId → 当前这次执行的令牌：暂停后退回队列又被 resume 重新领取时，旧执行的迟到结果不得结算新作业。 */
     private readonly runTokens = new Map<string, string>();
+    private readonly segmentQueueReader?: StudioSegmentQueueReader;
 
     constructor(options: DramaPipelineOptions) {
         this.store = options.store;
+        this.segmentQueueReader = options.segmentQueueReader;
         this.token = options.token;
         this.baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "");
         this.poolLimit = Math.max(1, options.poolLimit ?? DEFAULT_POOL_LIMIT);
@@ -4410,19 +4419,32 @@ export class DramaPipeline {
         const DONE = new Set(["ready", "success", "succeeded", "completed"]);
         const rows: Array<Record<string, unknown>> = [];
         try {
-            const listing = await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}/episodes`);
-            for (const ep of rowsOf(listing?.episodes)) {
+            const reader = this.segmentQueueReader;
+            const episodes = reader ? reader.listEpisodes(dramaId)
+                : rowsOf((await this.request("GET", `/drama/projects/${encodeURIComponent(dramaId)}/episodes`))?.episodes);
+            for (const ep of episodes) {
                 const episodeId = String(ep?.id || "");
                 if (!episodeId) continue;
                 const no = Number(ep?.episodeNumber || 0) || "?";
-                let production: Record<string, any>;
-                try { production = (await this.getProduction(episodeId)).production; } catch { continue; }
-                const source = (production?.draft?.director?.source || production?.source || {}) as Record<string, any>;
-                const segments = rowsOf(source.segments);
-                // 段行的「加入队列/开始/结束/用时/模型/taskId」真值在 generation_logs（画布每次生成一条），
-                // 段状态只告诉我们 ready/stale。缺了这些，详情弹窗点开全是「—」（影策那边有完整记录）。
-                // 详情里的提示词正文与成片不回填到列表，只给 runtimeTaskId，由详情按它拉自己的请求记录。
-                const canvasOfEpisode = String(ep.canvasId || production?.draft?.canvasId || "");
+                let segments: Array<Record<string, any>>;
+                let canvasOfEpisode = String(ep.canvasId || "");
+                let directCanvasSegmentIds: ReadonlyMap<string, string> | undefined;
+                try {
+                    if (reader) {
+                        // The HTTP status response and unrelated clients must
+                        // be able to run between synchronous SQLite snapshots.
+                        await new Promise<void>(resolve => setImmediate(resolve));
+                        const direct = reader.readEpisode(episodeId);
+                        segments = direct.segments;
+                        directCanvasSegmentIds = direct.canvasSegmentIds;
+                    } else {
+                        const { production } = await this.getProduction(episodeId);
+                        const source = (production?.draft?.director?.source || production?.source || {}) as Record<string, any>;
+                        segments = rowsOf(source.segments);
+                        canvasOfEpisode ||= String(production?.draft?.canvasId || "");
+                    }
+                } catch { continue; }
+                // 时间/模型/尝试等仍按精确日志追溯，不从段状态猜测。
                 const logBySegment = new Map<string, Record<string, any>>();
                 if (canvasOfEpisode) {
                     try {
@@ -4447,8 +4469,8 @@ export class DramaPipeline {
                 // 桥是画布段上的 productionClipProjection.targetId（= 制作稿段 id），
                 // 实测 28/28 画布段都能与日志 segment_id 对上、28/28 都带 targetId。
                 // 少了这一步，按段查记录永远 0 命中，详情弹窗就全是「—」。
-                const canvasSegByProduction = new Map<string, string>();
-                if (canvasOfEpisode) {
+                const canvasSegByProduction = new Map(directCanvasSegmentIds);
+                if (canvasOfEpisode && !reader) {
                     try {
                         const project = await this.getCanvasProject(canvasOfEpisode);
                         for (const node of rowsOf((project as Record<string, any>)?.nodes)) {

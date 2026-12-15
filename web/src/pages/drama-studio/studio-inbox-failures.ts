@@ -17,6 +17,9 @@
  * 不把无法归类的失败（文本/音频/未知平台）伪装成 cast/segment，仍归 episode_error。
  */
 
+export type InboxSegmentStep = "prompt" | "video";
+export type InboxSegmentFocus = { episodeId: string; segmentId: string; step: InboxSegmentStep };
+
 export type StudioInboxItem = {
     id: string;
     kind: "episode_error" | "stage_gap" | "job_failed" | "cast_failed" | "segment_failed";
@@ -26,6 +29,9 @@ export type StudioInboxItem = {
     episodeId?: string;
     episodeNo?: number;
     segmentId?: string;
+    segmentStep?: InboxSegmentStep;
+    currentSegmentId?: string;
+    canvasId?: string;
     nodeId?: string;
     logId?: string;
     /** 流水线作业已达重试上限被熔断：只有用户显式确认的手动重试才会重排。 */
@@ -66,7 +72,7 @@ export type InboxEpisode = {
  * nodes：当前 director.assets 的 nodeId/sourceNodeId + 段 referenceBindings 的 sourceNodeId。
  * segments：当前仍在用的段 id（clip-xxx）。两者都来自该集 production 快照，不是编造。
  */
-export type InboxActiveRefs = { nodes: Set<string>; segments: Set<string> };
+export type InboxActiveRefs = { nodes: Set<string>; segments: Set<string>; clips?: ReadonlyMap<string, string>; clipBindingsPending?: boolean };
 export type InboxActiveRefMap = Map<string, InboxActiveRefs>;
 
 /** 图片生成（参考图）落库的 platform 值。 */
@@ -77,7 +83,54 @@ export const SEGMENT_VIDEO_PLATFORMS = new Set(["comfyui", "local", "selected-vi
 export type FailureKind = "cast_failed" | "segment_failed" | "episode_error";
 
 /** 当前制作稿中仍存在的段的视频失败态（来自 segment.state 或画布 Clip status/errorDetails）。 */
-export type InboxSegmentFailureState = { segmentId: string; status?: string; error?: string };
+export type InboxSegmentFailureState = { segmentId: string; step?: InboxSegmentStep; status?: string; error?: string };
+export const inboxClipKey = (nodeId: string | undefined, segmentId: string | undefined) => JSON.stringify([nodeId || "", segmentId || ""]);
+
+const segmentStepOf = (log: InboxLog): InboxSegmentStep => String(log.platform).toLowerCase() === "canvas-text" ? "prompt" : "video";
+export const inboxSegmentFailureKey = (item: StudioInboxItem) => JSON.stringify([item.episodeId, item.currentSegmentId || item.segmentId, item.segmentStep]);
+
+/** Canonical production responses omit Clip mappings; read them from the episode canvas. */
+export function inboxClipBindings(value: unknown): Array<{ id: string; nodeId: string; segmentId: string }> {
+    const result: Array<{ id: string; nodeId: string; segmentId: string }> = [];
+    if (!Array.isArray(value)) return result;
+    for (const node of value) {
+        if (!node?.id || !String(node.type || "").includes("h3") || String(node.type).includes("image")) continue;
+        for (const clip of Array.isArray(node.metadata?.segments) ? node.metadata.segments : []) {
+            const id = clip?.productionClipProjection?.targetId;
+            if (typeof id === "string" && id && typeof clip?.id === "string" && clip.id) {
+                result.push({ id, nodeId: String(node.id), segmentId: clip.id });
+            }
+        }
+    }
+    return result;
+}
+
+/** Match real production IDs first. A canvas alias must match both the current node and Clip. */
+export function resolveInboxSegmentFocus(item: StudioInboxItem, current: {
+    episodeId: string; canvasId?: string | null; archived?: boolean;
+    segments: ReadonlyArray<{ id: string }>;
+    clipGroups: ReadonlyArray<{ id: string; segmentId?: string | null; nodeId?: string | null }>;
+}): InboxSegmentFocus | null {
+    if (!item.segmentId || item.episodeId !== current.episodeId || current.archived
+        || (item.canvasId && item.canvasId !== current.canvasId)) return null;
+    const step = item.segmentStep || "video";
+    const candidates = current.segments.filter(segment => {
+        const bindings = current.clipGroups.filter(group => group.id === segment.id);
+        if (segment.id === item.segmentId) {
+            // Text logs can use a text task node; only video logs identify their H3 node.
+            return step === "prompt" || !item.nodeId || bindings.some(group => group.nodeId === item.nodeId);
+        }
+        return Boolean(item.nodeId && bindings.some(group => group.nodeId === item.nodeId && group.segmentId === item.segmentId));
+    });
+    return candidates.length === 1 ? { episodeId: current.episodeId, segmentId: candidates[0].id, step } : null;
+}
+
+/** Older servers can safely count only individually identified retryable job rows. */
+export function inboxBulkRetryableCount(items: StudioInboxItem[], serverCount?: number): number {
+    if (typeof serverCount === "number" && Number.isSafeInteger(serverCount) && serverCount >= 0) return serverCount;
+    return new Set(items.filter(item => item.jobId && !item.logOnly && !item.retryExhausted
+        && !item.detail.includes("ORPHAN_SEGMENT_CANCELED")).map(item => item.jobId)).size;
+}
 
 /** 按真实日志字段归类失败；不认识的保持 episode_error，不伪造。 */
 export function classifyFailureKind(log: InboxLog): FailureKind {
@@ -109,14 +162,15 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
     const items: StudioInboxItem[] = [];
     for (const ep of episodes) {
         const flagged = ep.jobs.failed > 0 || Boolean(String(ep.error || "").trim());
-        if (!flagged) continue;
         const active = activeRefMap?.get(ep.id);
+        if (!flagged && !active?.clips?.size) continue;
         const canvasId = String(ep.canvasId || "");
         const canvasLogs = canvasId ? logs.filter((log) => String(log.projectId || "") === canvasId) : [];
 
         const newestByTarget = new Map<string, InboxLog>();
         for (const log of canvasLogs) {
-            const target = `${classifyFailureKind(log)}::${String(log.nodeId || "")}::${String(log.segmentId || "")}`;
+            const kind = classifyFailureKind(log);
+            const target = JSON.stringify([kind, kind === "segment_failed" ? segmentStepOf(log) : "", log.nodeId, log.segmentId]);
             const prev = newestByTarget.get(target);
             if (!prev || logTime(log) >= logTime(prev)) newestByTarget.set(target, log);
         }
@@ -127,11 +181,14 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
             if (!["failed", "error"].includes(String(log.status || "").toLowerCase())) continue;
             sawFailedLog = true;
             const kind = classifyFailureKind(log);
+            const matchedClip = active?.clips?.get(inboxClipKey(log.nodeId, log.segmentId));
+            if (!flagged && (kind !== "segment_failed" || !matchedClip)) continue;
             // 只保留当前仍在制作链路里的失败目标。已被新资产体系取代的旧节点/旧段，
             // 失败日志是历史残留，过滤掉，避免界面整片红色失败。Map 无该集时不过滤。
             if (active) {
                 if (kind === "cast_failed" && !active.nodes.has(String(log.nodeId || ""))) continue;
-                if (kind === "segment_failed" && !active.segments.has(String(log.segmentId || ""))) continue;
+                if (kind === "segment_failed" && !active.segments.has(String(log.segmentId || ""))
+                    && !matchedClip && !(active.clipBindingsPending && Boolean(log.nodeId))) continue;
                 // 无段归属的 episode_error 日志派生项同样适用孤儿口径：nodeId 与 segmentId 都不在
                 // 当前链路引用集合内（或两者皆空）即历史残留（如已下线预设的旧视频节点日志），
                 // 不进待处理；任一命中当前引用仍保留。无逐目标日志时的兜底卡走下方逻辑，不受此过滤影响。
@@ -152,13 +209,14 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                 const segmentId = String(log.segmentId || "");
                 // 段视频失败与段提示词撰写失败同归段级：前者标题「剧情段」，后者须说清是撰写失败，
                 // 否则待处理页看不出该重试撰写还是重跑视频。
-                const isPromptWrite = String(log.platform || "").toLowerCase() === "canvas-text";
+                const segmentStep = segmentStepOf(log);
+                const isPromptWrite = segmentStep === "prompt";
                 items.push({
-                    id: `segment:${ep.id}:${segmentId || log.id}`,
+                    id: `segment:${ep.id}:${segmentStep}:${log.id}`,
                     kind: "segment_failed", severity: "error",
-                    title: isPromptWrite ? `第 ${ep.no} 集 · 剧情段 ${segmentId} 提示词撰写失败` : `第 ${ep.no} 集 · 剧情段 ${segmentId}`,
+                    title: isPromptWrite ? `第 ${ep.no} 集 · 剧情段 ${segmentId} 提示词撰写失败` : `第 ${ep.no} 集 · 剧情段 ${segmentId} 视频生成失败`,
                     detail, episodeId: ep.id, episodeNo: ep.no,
-                    segmentId, nodeId: String(log.nodeId || ""), logId: log.id,
+                    segmentId, segmentStep, canvasId, currentSegmentId: matchedClip, nodeId: String(log.nodeId || ""), logId: log.id,
                     ...logOnlyMark,
                 });
             } else if (kind === "cast_failed") {
@@ -217,10 +275,10 @@ export function deriveInboxSegmentFailureItems(
             const segmentId = String(state.segmentId || "").trim();
             if (!segmentId) continue;
             items.push({
-                id: `segment-state:${ep.id}:${segmentId}`,
+                id: `segment-state:${ep.id}:${state.step || "video"}:${segmentId}`,
                 kind: "segment_failed", severity: "error",
-                title: `第 ${ep.no} 集 · 剧情段 ${segmentId}`,
-                detail, episodeId: ep.id, episodeNo: ep.no, segmentId,
+                title: `第 ${ep.no} 集 · 剧情段 ${segmentId}${state.step === "prompt" ? " 提示词撰写失败" : " 视频生成失败"}`,
+                detail, episodeId: ep.id, episodeNo: ep.no, segmentId, segmentStep: state.step || "video",
                 logOnly: true, retryHint: "画布段失败状态，无对应作业行，不可经「全部重试」重排；请在对应段卡单独重新生成",
             });
         }
@@ -266,10 +324,14 @@ export function reasonClassOf(detail: string): string {
 /** 对齐影策 groupInbox：按「kind + 原因类」分组，同因折叠成一张卡并保留逐项 chip。 */
 export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
     const guidance = (item: StudioInboxItem) => {
+        if (item.logOnly && item.kind === "segment_failed") return item.segmentStep === "prompt"
+            ? "没有可重试的旧作业。可打开本段，核对已有正文后再选择撰写；将按当前输入发起新任务。"
+            : "没有可重试的旧作业。先查看本段队列与已有成片，确认旧任务已结束，再用当前输入生成。";
         if (item.logOnly) return item.retryHint || "历史日志失败，无对应作业行，不可经「全部重试」重排。";
         if (item.kind === "cast_failed") return "参考图生成失败：可到项目资产页修改外观后重做，或重试失败任务。";
         if (item.kind === "segment_failed") return "剧情段视频生成失败：可定位到对应段查看原因，或重试失败任务。";
         if (item.kind === "stage_gap") return "剧情制作尚未推进到下一阶段，按提示继续改编或生成。";
+        if (!item.jobId) return "未找到对应的失败作业，可查看当前分集和失败原因。";
         return item.retryExhausted ? "作业已达重试上限被自动重试熔断。确认根因已处理可点「手动重试」；否则先重新改编本集或重跑流水线。" : "该集生成任务失败，查看原因后可重试。";
     };
     const groups = new Map<string, InboxGroup>();
@@ -279,7 +341,7 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
         const reasonClass = reasonClassOf(item.detail);
         // 日志派生项与真作业失败同 kind+同因不得同卡：前者不可重排、后者可重排，
         // 混卡会让「全部重试 N 项」冒充日志项已被重排（2026-12-12 第4集 5 条预设下线日志实证）。
-        const key = `${kind}|${item.logOnly ? "logOnly" : "job"}|${reasonClass}`;
+        const key = `${kind}|${item.logOnly ? "logOnly" : "job"}|${item.segmentStep || ""}|${reasonClass}`;
         const existing = groups.get(key);
         if (existing) { existing.items.push(item); continue; }
         const reason = reasonClass === "EPISODE_GONE"
@@ -304,7 +366,9 @@ export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
                 : group.kind === "stage_gap" ? "阶段缺口" : "改编拆镜失败";
         // 日志派生组只报历史失败数，不冒充可重排的改编拆镜失败；真作业组标题才与按钮集合同口径。
         group.title = group.items[0]?.logOnly
-            ? `${group.items.length} 项历史生成日志失败（不可重试）`
+            ? group.kind === "segment_failed"
+                ? `${group.items.length} 项历史${group.items[0].segmentStep === "prompt" ? "提示词撰写" : "视频生成"}失败`
+                : `${group.items.length} 项历史生成日志失败（不可重试）`
             : group.reason?.includes("分集不存在")
                 ? `${group.items.length} 个已删除分集的改编拆镜作业失败`
                 : `${group.items.length} 项${label}`;

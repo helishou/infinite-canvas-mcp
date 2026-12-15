@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Studio inbox: with mocked services, open a historical prompt failure and a video failure from the same episode. Check the exact prompt editor and video card, including after a Clip ID mapping, with no retry or generation request. A deleted segment must not open another target; bulk retry is disabled when no actual job can be requeued.
+
 - H3 system model: with a stub provider, queue a Clip that follows model A, switch to B, and resume. Verify a single dispatch to A, history-only writeback, and a new batch using B. Check that a legacy batch with a saved Clip model can resume, and an unsent batch with no model record prompts for confirmation.
 
 - Connection settings: on a Backend that returns `localH3Direct: false`, open Connection and Directories. Check that host controls remain usable and the ComfyUI card points to the execution engine; on a legacy Backend with a directory object, verify the existing controls still appear.
