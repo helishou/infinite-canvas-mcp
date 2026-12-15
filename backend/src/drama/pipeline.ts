@@ -4462,6 +4462,23 @@ export class DramaPipeline {
                         this.store.log(dramaId, `段级队列读取画布段映射失败（记录可能留空）：${errText(error)}`, "warn");
                     }
                 }
+                // One snapshot per episode, after awaiting its inputs. A single
+                // synchronous render can safely reuse these job identities and
+                // payloads for exact matches, displaced rows and orphan history.
+                const jobs = this.store.listEpisodeSegmentJobs(dramaId, episodeId);
+                const jobsById = new Map(jobs.map(job => [job.id, job]));
+                const jobsBySegment = new Map<string, { job: JobRow; updatedAt: string }>();
+                const jobPayloads = new Map<string, ReturnType<PipelineStore["jobPayload"]>>();
+                const segmentKey = (kind: string, segmentId: string) => JSON.stringify([kind, segmentId]);
+                for (const job of jobs) {
+                    const payload = this.store.jobPayload(job);
+                    jobPayloads.set(job.id, payload);
+                    const key = segmentKey(job.kind, String(payload.segmentId || ""));
+                    const updatedAt = String(job.updated_at || "");
+                    const prior = jobsBySegment.get(key);
+                    if (!prior || updatedAt.localeCompare(prior.updatedAt) > 0) jobsBySegment.set(key, { job, updatedAt });
+                }
+                const liveSegIds = new Set(segments.map(seg => String(seg?.id || "")));
                 segments.forEach((segment, index) => {
                     const state = (segment.state || {}) as Record<string, any>;
                     const promptStatus = String(state.promptStatus || "").toLowerCase();
@@ -4478,19 +4495,16 @@ export class DramaPipeline {
                         // 「进行中」列表却看不到（计数与列表同源于 jobs 表，唯独这里猜键会落空）。
                         const jobKind = kind === "video" ? "segment_video" : "segment_prompt";
                         const segIdForJob = String(segment.id || "");
-                        let real = this.store.job(this.segmentJobKey(dramaId, episodeId, jobKind, index));
-                        const keySegId = real ? String(this.store.jobPayload(real).segmentId || "") : "";
+                        let real = jobsById.get(this.segmentJobKey(dramaId, episodeId, jobKind, index));
+                        const keySegId = real ? String(jobPayloads.get(real.id)?.segmentId || "") : "";
                         if (!real || keySegId !== segIdForJob) {
-                            const bySegment = this.store.listJobs(dramaId)
-                                .filter(item => item.episode_id === episodeId && item.kind === jobKind
-                                    && String(this.store.jobPayload(item).segmentId || "") === segIdForJob)
-                                .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
+                            const bySegment = jobsBySegment.get(segmentKey(jobKind, segIdForJob))?.job;
                             if (bySegment) {
                                 // 按 payload.segmentId 命中的才是本段真行，一律优先；键位行段已漂移时
                                 // 留给后面的孤儿补出按真行单独成行，绝不冒充当前段（2026-12-12 实证：
                                 // 键位行挂当前段 + 孤儿行再补一遍 = 同一真行双行，计数/列表再次对不齐）。
                                 real = bySegment;
-                            } else if (keySegId && !segments.some(seg => String((seg as Record<string, any>)?.id || "") === keySegId)) {
+                            } else if (keySegId && !liveSegIds.has(keySegId)) {
                                 // 键位行属于已不在当前制作稿的段：不是当前段的作业，当前段回到 state 派生，
                                 // 该真行由段迭代后的孤儿补出单独成行。
                                 real = undefined;
@@ -4566,7 +4580,7 @@ export class DramaPipeline {
                     // 之前这里只回落到 segment.state.waitReason，段级链被前一段失败卡住时队列行是空白的，
                     // 看起来就像「点了生成没反应」。
                     const chainWait = (() => {
-                        const real = this.store.job(this.segmentJobKey(dramaId, episodeId, "segment_video", index));
+                        const real = jobsById.get(this.segmentJobKey(dramaId, episodeId, "segment_video", index));
                         if (!real || String(real.status || "") !== "queued") return "";
                         // 本段自己就被审阅闸门挡住时，真实原因是「等确认」而不是「等上一段」；
                         // 之前只有集级 video 行会给「等待审阅」，段级行一律套串行链文案，
@@ -4574,12 +4588,12 @@ export class DramaPipeline {
                         const approvals = new Set(this.store.approvalTargets(dramaId, "approve"));
                         const sampleMode = Boolean(this.optionsOf(dramaId).sampleMode);
                         const pipelineRow = this.store.get(dramaId);
-                        const episodeNumber = Number(this.store.jobPayload(real).episodeNumber || no || 0);
+                        const episodeNumber = Number(jobPayloads.get(real.id)?.episodeNumber || no || 0);
                         if (needsReview(pipelineRow?.review_mode || "auto", episodeNumber, approvals, episodeId, sampleMode, this.isSampleApproved(dramaId, approvals))) {
                             return "等待审阅：确认后继续生成视频";
                         }
                         for (let prior = index - 1; prior >= 0; prior -= 1) {
-                            const job = this.store.job(this.segmentJobKey(dramaId, episodeId, "segment_video", prior));
+                            const job = jobsById.get(this.segmentJobKey(dramaId, episodeId, "segment_video", prior));
                             if (!job) continue;
                             const status = String(job.status || "");
                             if (status === "succeeded") continue;
@@ -4595,12 +4609,9 @@ export class DramaPipeline {
                 // 只按当前 segments 迭代会让这些真行（running/queued/failed）计数有、列表无。
                 // 在每集段迭代后，把未被当前段集命中的段级真作业行按真状态补成队列行（标孤儿原因）。
                 {
-                    const liveSegIds = new Set(segments.map(seg => String((seg as Record<string, any>)?.id || "")));
                     const seenIds = new Set(rows.filter(r => String(r.episodeId || "") === episodeId).map(r => String(r.id || "")));
-                    for (const job of this.store.listJobs(dramaId)) {
-                        if (String(job.episode_id || "") !== episodeId) continue;
-                        if (job.kind !== "segment_prompt" && job.kind !== "segment_video") continue;
-                        const pl = this.store.jobPayload(job);
+                    for (const job of jobs) {
+                        const pl = jobPayloads.get(job.id)!;
                         const sid = String(pl.segmentId || "");
                         if (sid && liveSegIds.has(sid)) continue;
                         const kindLabel = job.kind === "segment_video" ? "视频" : "视频提示词";

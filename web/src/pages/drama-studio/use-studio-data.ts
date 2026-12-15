@@ -1920,11 +1920,22 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         || pendingWhenEnabled(clipMediaQuery, detailReady)
         || anyPendingProduction;
 
+    // 待处理只消费分集、制作稿、失败日志和 Clip 状态。不要让素材库、章节或批次详情挡住它。
+    const inboxSources = [
+        ...(enabled ? [episodesQuery, logsQuery] : []),
+        ...(detailReady ? [clipMediaQuery] : []),
+        ...productionQueries.filter((_query, i) => connected && Boolean(rawEpisodes[i]?.canvasId)),
+        ...currentClipVideosQueries.filter((_query, i) => connected && Boolean(rawEpisodes[i]?.canvasId) && rawEpisodes[i].id !== episodeId),
+    ];
+    const inboxLoading = inboxSources.some((query) => query.isPending);
+    const inboxUnavailable = !connected || inboxSources.some((query) => query.isLoadingError);
+
     return {
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
         jobCounts, inbox, productionState, clipMedia, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
         sourceChapterTruth, bibleReady, firstSampleReady,
         loading: dataPending,
+        inboxLoading, inboxUnavailable,
         detailLoading: detailPending,
         error: episodesQuery.error || stageQuery.error || productionQuery.error || batchesQuery.error,
         connected,

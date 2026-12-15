@@ -64,6 +64,12 @@ export function findReprocessableVideo(deps: VideoReprocessDeps, episodeId: stri
     if (!projectId) throw new VideoReprocessFailure("EPISODE_CANVAS_MISSING", "剧集尚未绑定画布，没有可重处理的视频", 409);
     const project = db.getCanvasProject(projectId);
     if (!project) throw new VideoReprocessFailure("CANVAS_MISSING", "剧集画布不存在", 404);
+    return findReprocessableVideoOnCanvas(db, project, segmentId);
+}
+
+/** Verify the same log/Clip association on a canvas already loaded for this read. */
+export function findReprocessableVideoOnCanvas(db: BackendDatabase, project: CanvasProject, segmentId: string): VideoReprocessCandidate {
+    const projectId = project.id;
 
     // 只认有已归档视频输出的日志；没有输出说明模型就没产出视频，重处理无从谈起。
     const logs = db.listGenerationLogs({ projectId, segmentId, limit: 50 });

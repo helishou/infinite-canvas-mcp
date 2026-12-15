@@ -1,5 +1,6 @@
-import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, startTransition, Suspense, useCallback, useDeferredValue, useEffect, useMemo, useRef, useState, type SetStateAction } from "react";
 import { useTranslation } from "react-i18next";
+import { useBackendStore } from "@/stores/use-backend-store";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { App, Checkbox, Input } from "antd";
 import {
@@ -84,14 +85,13 @@ import { orderStudioQueue } from "./studio-queue-order";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
+import { StudioInboxTab } from "./studio-inbox-tab";
 
 /**
  * 首屏按需分包：默认 tab=制作/剧本 只需要左栏 + 剧本面板；
- * 资产/待处理/设置三个 tab、空态开场卡与「拆镜」弹窗都是非首屏交互，拆成独立 chunk 后再加载。
- * 组件本身不变，只把静态 import 换成 lazy（默认导出包装），行为与原先一致。
+ * 资产、设置、空态与各弹窗按需加载。待处理是轻量页面，与顶栏徽标一同就绪，避免点击后再请求一份脚本。
  */
 const StudioAssetsTab = lazy(() => import("./studio-assets-tab").then((m) => ({ default: m.StudioAssetsTab })));
-const StudioInboxTab = lazy(() => import("./studio-inbox-tab").then((m) => ({ default: m.StudioInboxTab })));
 const StudioSettingsTab = lazy(() => import("./studio-settings-tab").then((m) => ({ default: m.StudioSettingsTab })));
 const StudioGenesis = lazy(() => import("./studio-genesis").then((m) => ({ default: m.StudioGenesis })));
 const AdaptStoryboardPanel = lazy(() => import("@/pages/drama/adapt-storyboard-panel").then((m) => ({ default: m.AdaptStoryboardPanel })));
@@ -599,9 +599,26 @@ function DramaStudioInner() {
 
     // 全自动流水线状态（影策服务端自动编排的本地等价物），运行时每 3s 轮询。
     // 提前到 useStudioData 之前声明：数据 hook 需要「流水线是否在跑」来决定是否轮询制作稿/成片。
-    const [pipeline, setPipeline] = useState<DramaPipelineStatus | null>(null);
-    // 影策队列的历史作业：默认 status 过滤了已删除集的作业，重分集后完成记录会消失；这里单独取最近 120 条。
-    const [historyJobs, setHistoryJobs] = useState<Array<Record<string, unknown>>>([]);
+    const backendUrl = useBackendStore((state) => state.url);
+    const pipelineOwner = JSON.stringify([backendUrl, dramaId]);
+    const activePipelineOwner = useRef(pipelineOwner);
+    activePipelineOwner.current = pipelineOwner;
+    const [pipelineSnapshot, setPipelineSnapshot] = useState<{ owner: string; value: DramaPipelineStatus | null } | null>(null);
+    const pipeline = pipelineSnapshot?.owner === pipelineOwner ? pipelineSnapshot.value : null;
+    const [pipelineReadErrorOwner, setPipelineReadErrorOwner] = useState<string | null>(null);
+    const pipelineReadFailed = !pipeline && pipelineReadErrorOwner === pipelineOwner;
+    // 各操作的异步回读都使用本次发起时的 owner，旧剧目的迟到响应不能覆盖当前快照。
+    const setPipeline = useCallback((update: SetStateAction<DramaPipelineStatus | null>) => {
+        setPipelineSnapshot((previous) => {
+            if (activePipelineOwner.current !== pipelineOwner) return previous;
+            const priorValue = previous?.owner === pipelineOwner ? previous.value : null;
+            const value = typeof update === "function" ? update(priorValue) : update;
+            return previous?.owner === pipelineOwner && value === priorValue ? previous : { owner: pipelineOwner, value };
+        });
+    }, [pipelineOwner]);
+    // 队列历史按 owner 读取，换剧时不闪现上一剧目的已完成作业。
+    const [historySnapshot, setHistorySnapshot] = useState<{ owner: string; jobs: Array<Record<string, unknown>> } | null>(null);
+    const historyJobs = useMemo(() => historySnapshot?.owner === pipelineOwner ? historySnapshot.jobs : [], [historySnapshot, pipelineOwner]);
     /** 运行期轮询信号：流水线运行中，或确有 running 作业（暂停残留的 queued 不计，避免空闲空转）。 */
     const pipelinePollActive = pipeline?.pipeline?.status === "running"
         || (pipeline?.jobs || []).some((job) => String(job.status).toLowerCase() === "running")
@@ -638,7 +655,7 @@ function DramaStudioInner() {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
         jobCounts, inbox: hookInbox, productionState, clipMedia, clipFailureByTarget, clipTaskIndex,
         sourceChapterTruth, bibleReady, firstSampleReady,
-        loading, detailLoading, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
+        loading, detailLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
     } = data;
 
     // 强一致分集游标：plan_done=true 后设置页的分集方式/结果一律锁写。
@@ -990,22 +1007,24 @@ function DramaStudioInner() {
     // 全自动流水线状态轮询：有活动作业时 3s（对齐影策调度器 tick），空闲时退到 15s。
     // `pipeline?history=1` 只在首次挂载与有活动作业时拉：它是全量历史作业，空闲期反复拉没有新信息。
     useEffect(() => {
-        if (!dramaId || !connected) { setPipeline(null); setHistoryJobs([]); return; }
+        if (!dramaId || !connected) { setPipeline(null); setHistorySnapshot(null); return; }
         let alive = true;
         let first = true;
         const poll = () => {
             // 不因 document.hidden 跳过流水线轮询：隐藏标签（含自动化验收页）底部计数须与后端一致；空闲间隔 15s 成本可接受。
             void fetchDramaPipelineStatus(dramaId).then(s => {
-                if (!alive || !s?.ok) return;
+                if (!alive) return;
+                if (!s?.ok) { setPipelineReadErrorOwner(pipelineOwner); return; }
+                setPipelineReadErrorOwner(null);
                 setPipeline(prev => pipelineStateSignature(prev) === pipelineStateSignature(s) ? prev : s);
                 // 影策单一真值：状态字段就是 running/paused。每次轮询用后端 pause 校正 UI，
                 // 不让 localStorage 的本地态长期盖住后端（重新改编等动作在后端清 pause 后横幅必须消失）。
                 const pause = pipelinePauseOf(s);
                 if (pause && pause.paused !== undefined) setPaused(Boolean(pause.paused));
-            }).catch(() => undefined);
+            }).catch(() => { if (alive) setPipelineReadErrorOwner(pipelineOwner); });
             if (first || pipelinePollBusy) {
                 void fetchDramaPipelineHistory(dramaId).then(s => {
-                    if (alive && s?.ok) setHistoryJobs((s.jobs || []) as Array<Record<string, unknown>>);
+                    if (alive && s?.ok) setHistorySnapshot({ owner: pipelineOwner, jobs: (s.jobs || []) as Array<Record<string, unknown>> });
                 }).catch(() => undefined);
             }
         };
@@ -1013,7 +1032,7 @@ function DramaStudioInner() {
         first = false;
         const timer = window.setInterval(poll, pipelinePollBusy ? 3000 : 15000);
         return () => { alive = false; window.clearInterval(timer); };
-    }, [dramaId, connected, pipelinePollBusy]);
+    }, [dramaId, connected, pipelinePollBusy, pipelineOwner, setPipeline]);
 
     /** 制作设置真实驱动流水线：审阅方式/生成节奏 + 全部制作设置作为 options 下发到后端运行期。
      *  后端 startSchema 接受 options（模型/思考等级/视频模型/参考图上限/并发/分镜规则），各 job 消费点真实读取。 */
@@ -3212,10 +3231,8 @@ function DramaStudioInner() {
                         </div>
                     </div> : null}
 
-                    {/* 顶部 tab 内容区统一加载门控：loading/detailLoading 来自 react-query isLoading
-                        （仅首次拉取且无缓存时为真），切剧目/剧集/tab 未到位时先显示骨架，
-                        缓存命中不闪屏；断连时 query enabled=false 不会误显加载态。 */}
-                    {loading || detailLoading ? (
+                    {/* 待处理使用自己的读取状态，分集详情或素材未到时也可以先展示已知事项。 */}
+                    {topTab !== "待处理" && (loading || detailLoading) ? (
                         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6" role="status" aria-busy="true">
                             <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
                             <span className="text-xs text-muted-foreground">加载中…</span>
@@ -3505,10 +3522,11 @@ function DramaStudioInner() {
                             onOpenCast={openAssetSettings}
                         /></Suspense>
                     ) : topTab === "待处理" ? (
-                        <Suspense fallback={<TabChunkFallback />}><StudioInboxTab
+                        <StudioInboxTab
                             inbox={inbox}
                             episodes={episodes}
-                            loading={loading || detailLoading}
+                            loading={inboxLoading || Boolean(dramaId && connected && !pipeline && !pipelineReadFailed)}
+                            unavailable={inboxUnavailable || pipelineReadFailed}
                             busy={Boolean(busy)}
                             paused={paused}
                             pauseReason={pauseReasonLabel(backendPauseReason)}
@@ -3521,7 +3539,7 @@ function DramaStudioInner() {
                             onReleaseMedia={handleReleaseMedia}
                             onOpenAssets={openAssetsFor}
                             onOpenSegment={openSegmentFor}
-                        /></Suspense>
+                        />
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
                             dramaId={dramaId}

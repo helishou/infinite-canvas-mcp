@@ -527,6 +527,14 @@ export class PipelineStore {
         return this.db.prepare(`SELECT * FROM drama_pipeline_jobs WHERE drama_id=? ${order}`).all(dramaId) as JobRow[];
     }
 
+    /** Same ordering as listJobs, but load only a single episode's workbench segment rows. */
+    listEpisodeSegmentJobs(dramaId: string, episodeId: string): JobRow[] {
+        return this.db.prepare(`SELECT * FROM drama_pipeline_jobs
+            WHERE drama_id=? AND episode_id=? AND kind IN ('segment_prompt', 'segment_video')
+            ORDER BY COALESCE(json_extract(payload_json, '$.episodeNumber'), 999999) ASC, priority DESC, created_at ASC`)
+            .all(dramaId, episodeId) as JobRow[];
+    }
+
     /**
      * 该剧目仍存在的分集 ID。表不存在时返回 null（测试/旧库无法判定，调用方不过滤），
      * 不把「无分集」误当成「全部作业都失效」。

@@ -254,10 +254,17 @@ test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessabl
     t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
     const port = (server.address() as { port: number }).port;
 
-    const response = await fetch(`http://127.0.0.1:${port}/drama/episodes/ep/production`);
+    const url = `http://127.0.0.1:${port}/drama/episodes/ep/production`;
+    const reads = t.mock.method(db, "getCanvasProject");
+    const summary = await fetch(url + "?view=summary");
+    assert.equal(summary.status, 200);
+    await summary.json();
+    assert.equal(reads.mock.callCount(), 0, "摘要没有段状态，不读取整张画布");
+    const response = await fetch(url);
     assert.equal(response.status, 200);
     const body = await response.json() as Record<string, any>;
     assert.equal(body.ok, true);
+    assert.equal(reads.mock.callCount(), 1, "运行状态与逐段后处理资格必须共用一次画布读取");
     const segs = body.production.draft.director.source.segments as Array<Record<string, any>>;
     assert.deepEqual(segs.map((s) => ({ id: s.id, custom: s.state?.custom, videoReprocessable: s.state?.videoReprocessable })), [
         { id: "E01-SEG01", custom: true, videoReprocessable: true },

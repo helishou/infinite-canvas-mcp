@@ -94,7 +94,16 @@ test("segmentQueue：直写行按 payload.segmentId 命中本段，不按生产 
             } } } } };
             return { ok: true };
         };
+        let reads = 0;
+        const listEpisodeSegmentJobs = store.listEpisodeSegmentJobs.bind(store);
+        store.listEpisodeSegmentJobs = (dramaId, episodeId) => {
+            reads++;
+            assert.equal(episodeId, "ep1");
+            return listEpisodeSegmentJobs(dramaId, episodeId);
+        };
+        store.listJobs = () => { throw new Error("队列段详情不应扫描整个剧目的作业"); };
         const rows = await pipeline.segmentQueue("d1");
+        assert.equal(reads, 1, "命中旧索引、回退段 ID 与孤儿行共用一个分集快照");
         const promptRows = rows.filter(row => row.kind === "prompts");
         assert.equal(promptRows.length, 1, `直写进行中的段必须出现在段队列，实际 ${JSON.stringify(rows.map(r => [r.kind, r.status, r.segmentId]))}`);
         assert.equal(promptRows[0].segmentId, "seg-c");

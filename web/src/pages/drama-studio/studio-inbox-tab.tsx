@@ -1,5 +1,5 @@
 import { App } from "antd";
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import {
     CircleAlert, CheckCheck, Eye, Play, Sparkles, TriangleAlert, Inbox, RotateCcw, Settings, Unlock,
     UserRound, Film,
@@ -33,12 +33,13 @@ type Group = InboxGroup;
 type GroupKind = Group["kind"];
 
 
-export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJobs, onReleaseMedia, onOpenAssets, onOpenSegment }: {
+export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, paused = false, pauseReason = "", onOpenEpisode, onReview, onOpenSettings, onStartVideo, onRetryAll, onRetryJobs, onReleaseMedia, onOpenAssets, onOpenSegment }: {
     inbox: StudioInboxItem[];
     episodes: StudioEpisode[];
     busy: boolean;
-    /** 数据加载中（首屏/切剧目数据未返回时传 true）。可选：未传时靠组件自身首帧门控兜底，保持向后兼容 */
-    loading?: boolean;
+    /** 只等待与待处理项有关的首读；已有事项照常显示。 */
+    loading: boolean;
+    unavailable: boolean;
     /** 影策 paused 分组：后端暂停时给「去设置」，不给「继续制作」。 */
     paused?: boolean;
     pauseReason?: string;
@@ -117,26 +118,11 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
     const reviewCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.segmentCount > 0 && ep.publishedVersion === 0).length;
     const readyEpisodeCount = episodes.filter((ep) => !ep.archived && !ep.error && ep.shotCount > 0 && ep.segmentCount === 0 && ep.publishedVersion === 0).length;
 
-    // 首帧未定态自门控：首屏挂载或切剧目清空时 inbox/episodes 同时为 []，
-    // 这正是「还没加载」而非「全部就绪」。父级未传 loading 时也靠这里兜底。
-    // 依赖长度而非数组引用，避免父级每次渲染重建空数组导致计时器被反复重置。
-    const inboxLen = inbox.length;
-    const episodeLen = episodes.length;
-    const [firstFramePending, setFirstFramePending] = useState(() => inboxLen === 0 && episodeLen === 0);
-    useEffect(() => {
-        if (loading) { setFirstFramePending(true); return; }
-        if (inboxLen > 0 || episodeLen > 0) { setFirstFramePending(false); return; }
-        // 两者皆空：给真实数据到达留一个短窗口，超时后才认定为「确无待处理项」
-        const timer = window.setTimeout(() => setFirstFramePending(false), 400);
-        return () => window.clearTimeout(timer);
-    }, [loading, inboxLen, episodeLen]);
-
     const isRefreshing = busy || loading;
-    // loading 中统计条不显示可能误导的「共 0 类」等数字
-    const statsPending = loading || firstFramePending;
+    const statsPending = loading || unavailable;
 
-    // 骨架屏：数据未返回时（loading 为真，或首帧未定态）绝不误报「全部就绪」。
-    if ((loading || firstFramePending) && groups.length === 0) {
+    // 骨架屏：待处理数据未就绪时绝不误报「全部就绪」。
+    if (loading && groups.length === 0 && !unavailable) {
         return (
             <div className="flex min-h-0 flex-1 flex-col" data-studio-inbox data-studio-inbox-loading aria-busy="true">
                 <div className="flex min-h-14 shrink-0 items-center gap-3 border-b border-border px-5 py-2">
@@ -171,9 +157,9 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
         return (
             <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-2 px-4 py-[18vh] text-center text-xs text-muted-foreground" data-studio-inbox aria-busy={isRefreshing || undefined}>
                 <Inbox className="size-8 opacity-50" />
-                <strong className="text-base font-semibold text-foreground">{isRefreshing ? "正在刷新待处理项" : "一切顺利"}</strong>
-                <span>{isRefreshing ? "数据重新拉取中，请稍候…" : "没有需要你处理的事项，流水线会在需要确认或出错时提醒你。"}</span>
-                {isRefreshing ? <RotateCcw className="mt-1 size-4 animate-spin opacity-60" /> : null}
+                <strong className="text-base font-semibold text-foreground">{unavailable ? "暂时无法确认待处理项" : isRefreshing ? "正在刷新待处理项" : "一切顺利"}</strong>
+                <span>{unavailable ? "部分制作数据没能读取。请检查后端连接，再重新加载制作台。" : isRefreshing ? "数据重新拉取中，请稍候…" : "没有需要你处理的事项，流水线会在需要确认或出错时提醒你。"}</span>
+                {isRefreshing && !unavailable ? <RotateCcw className="mt-1 size-4 animate-spin opacity-60" /> : null}
             </div>
         );
     }
@@ -247,7 +233,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading = false, paused 
                 <h2 className="text-base font-semibold">待处理</h2>
                 <div className="flex flex-wrap items-center gap-2" data-studio-inbox-summary>
                     {statsPending ? (
-                        <span className="inline-flex h-6 items-center rounded-full border border-border bg-muted px-2 text-xs text-muted-foreground">统计中…</span>
+                        <span className="inline-flex h-6 items-center rounded-full border border-border bg-muted px-2 text-xs text-muted-foreground">{unavailable ? "部分制作数据暂不可用" : "统计中…"}</span>
                     ) : null}
                     {!statsPending && failCount ? (
                         <span className="inline-flex h-6 items-center gap-1 rounded-full border border-transparent bg-destructive/10 px-2 text-xs text-destructive">
