@@ -52,7 +52,8 @@ test("scene detection rejects missing or unarchived video nodes before invoking 
 
 test("scene detection python prefers the explicit override, then the repository venv, then PATH", () => {
     assert.equal(resolveSceneDetectPython("win32", () => true, { SCENEDETECT_PYTHON: "C:/py/scene.exe" }), "C:/py/scene.exe");
-    assert.match(resolveSceneDetectPython("win32", (candidate) => String(candidate).endsWith("venv\\Scripts\\python.exe"), {}), /venv[\\/]Scripts[\\/]python\.exe$/);
+    assert.match(resolveSceneDetectPython("win32", (candidate) => /venv[\\/]Scripts[\\/]python\.exe$/.test(String(candidate)), {}), /venv[\\/]Scripts[\\/]python\.exe$/);
     assert.equal(resolveSceneDetectPython("win32", () => false, {}), "python");
+    assert.match(resolveSceneDetectPython("linux", (candidate) => /venv[\\/]bin[\\/]python$/.test(String(candidate)), {}), /venv[\\/]bin[\\/]python$/);
     assert.equal(resolveSceneDetectPython("linux", () => false, {}), "python3");
 });

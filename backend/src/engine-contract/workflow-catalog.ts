@@ -112,7 +112,8 @@ function safeJson(value: string) {
 export class WorkflowCatalog {
     private readonly cache = new Map<string, WorkflowConfig | null>();
     private refreshedAt = 0;
-    private refreshing: Promise<void> | null = null;
+    private listing: Promise<WorkflowListItem[]> | null = null;
+    private resolving: Promise<EngineTarget | null> | null = null;
     private picked: { target: EngineTarget; at: number } | null = null;
 
     constructor(private readonly candidates: () => EngineTarget[]) {}
@@ -120,9 +121,14 @@ export class WorkflowCatalog {
     /** 探测候选渠道，选第一个 /health 有响应的；结果缓存 60 秒。 */
     private async resolve(): Promise<EngineTarget | null> {
         if (this.picked && Date.now() - this.picked.at < 60_000) return this.picked.target;
-        const target = await probeEngineTarget(this.candidates());
-        this.picked = target ? { target, at: Date.now() } : null;
-        return target;
+        if (this.resolving) return this.resolving;
+        this.resolving = probeEngineTarget(this.candidates()).then((target) => {
+            this.picked = target ? { target, at: Date.now() } : null;
+            return target;
+        }).finally(() => {
+            this.resolving = null;
+        });
+        return this.resolving;
     }
 
     private async request<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
@@ -154,22 +160,7 @@ export class WorkflowCatalog {
 
     /** 重新拉一次工作流列表，刷新 `getConfig` 用的同步快照。 */
     async refresh(): Promise<void> {
-        // 还没配引擎渠道时不算错误：启动阶段目录为空，配好渠道后自动填上。
-        if (!(await this.resolve())) return;
-        if (this.refreshing) return this.refreshing;
-        this.refreshing = (async () => {
-            try {
-                const list = await this.request<{ data?: WorkflowListItem[] }>("/api/workflows");
-                this.cache.clear();
-                for (const item of list.data ?? []) {
-                    this.cache.set(item.name, item.config ?? null);
-                }
-                this.refreshedAt = Date.now();
-            } finally {
-                this.refreshing = null;
-            }
-        })();
-        return this.refreshing;
+        await this.list();
     }
 
     private maybeRefresh() {
@@ -196,12 +187,22 @@ export class WorkflowCatalog {
     }
 
     async list(): Promise<WorkflowListItem[]> {
+        if (this.listing) return this.listing;
+        this.listing = this.loadList().finally(() => {
+            this.listing = null;
+        });
+        return this.listing;
+    }
+
+    private async loadList(): Promise<WorkflowListItem[]> {
+        // 还没配引擎渠道时不算错误；此时保留最后一次成功的同步快照。
         if (!(await this.resolve())) return [];
         const list = await this.request<{ data?: WorkflowListItem[] }>("/api/workflows");
+        const items = list.data ?? [];
         this.cache.clear();
-        for (const item of list.data ?? []) this.cache.set(item.name, item.config ?? null);
+        for (const item of items) this.cache.set(item.name, item.config ?? null);
         this.refreshedAt = Date.now();
-        return list.data ?? [];
+        return items;
     }
 
     async get(name: string): Promise<WorkflowDetail> {
