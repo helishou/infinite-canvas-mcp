@@ -901,11 +901,12 @@ export type VideoPrerunReport = {
     summary: string;
     next: string;
 };
-export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean } = {}) {
+export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }> } = {}, signal?: AbortSignal) {
     return request<VideoPrerunReport>(
         "POST",
         `/drama/episodes/${encodeURIComponent(episodeId)}/prerun`,
         options,
+        { signal },
     );
 }
 

@@ -2699,27 +2699,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         if (paused && onAutoResume) {
             try { await onAutoResume(); } catch (error) { return void message.error(`恢复制作失败：${(error as Error).message}`); }
         }
-        // 真闸门：提交前实时只读体检，failed>0 一律拦住（如「资产已有参考图但段 0 绑定」断链）。
-        // 用后端 prerun 唯一真值，不在前端重复实现判定；体检不创建任务/不扣费。
+        if (batchAbortRef.current) return;
         setBatchGenerating(true);
-        setBatchPhase(`体检中…（${toGenerate.length} 段）`);
-        let gatePassed = false;
-        try {
-            const gate = await prerunEpisode(ep.id, { includeAll: true });
-            if (gate.failed > 0) {
-                const failedItems = gate.items.filter(item => item.status === "error");
-                const epLabel = ep.no ? `第${ep.no}集` : "";
-                message.error(prerunBlockedMessage(epLabel, failedItems.length ? failedItems : gate.items));
-                setPrerunReport(gate);
-                return;
-            }
-            gatePassed = true;
-        } catch (error) {
-            message.error(`体检失败，已阻止生成：${(error as Error).message}`);
-            return;
-        } finally {
-            if (!gatePassed) setBatchGenerating(false);
-        }
+        setPrerunReport(null);
         let ok = 0;
         const errors: string[] = [];
         // 逐段提交可能要几十秒：显示「提交中 第几段/共几段」并允许中止，避免一个请求卡住就永远停在「提交中…」。
@@ -2728,31 +2710,47 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         setBatchProgress({ done: 0, total: toGenerate.length });
         setBatchPhase("解析画布目标…");
         try {
-            // 段卡一般自带 nodeId；缺的一次性建索引补齐（整画布 + 制作稿各只取一次），
-            // 只有索引里真没有的段才回退单段解析，避免 23 段各拉一次整画布把进度卡在 1/23。
-            const targets: Array<{ nodeId: string; segmentId: string }> = [];
-            const missing: typeof toGenerate = [];
-            for (const card of toGenerate) {
-                const known = String((card as { nodeId?: string }).nodeId || "");
-                if (known && card.id) { targets.push({ nodeId: known, segmentId: card.id }); continue; }
-                missing.push(card);
-            }
+            // 制作段 ID 与画布 Clip ID 不一定相同。体检、提交、重拍共用同一组精确画布目标。
+            const targetKey = (target: { nodeId: string; segmentId: string }) => JSON.stringify([target.nodeId, target.segmentId]);
+            const currentClips = new Map(clipMedia.filter(clip => clip.targetId && clip.nodeId).map(clip => [clip.targetId!, { nodeId: clip.nodeId!, segmentId: clip.id }]));
+            const missing = toGenerate.filter(card => !currentClips.has(card.id));
             if (missing.length) {
-                const index = await resolveSegmentCanvasTargetsForPanel(ep, missing.map((card) => card.id)).catch(() => new Map<string, { nodeId: string; segmentId: string }>());
-                for (const card of missing) {
-                    const hit = index.get(card.id);
-                    if (hit) { targets.push({ nodeId: hit.nodeId, segmentId: hit.segmentId }); continue; }
-                    try {
-                        const resolved = await resolveSegmentCanvasTargetForPanel(ep, card.id);
-                        targets.push({ nodeId: resolved.nodeId, segmentId: resolved.canvasSegmentId });
-                    } catch { errors.push(`第 ${card.index + 1} 段：还没同步到画布 H3 节点`); }
+                for (const [id, target] of await resolveSegmentCanvasTargetsForPanel(ep, missing.map(card => card.id))) {
+                    currentClips.set(id, target);
                 }
             }
-            const unresolved = toGenerate.length - targets.length;
-            if (!targets.length) {
-                message.error("选中的段都还没有同步到画布 H3 节点，请先在画布中打开本集");
+            const targets: Array<{ nodeId: string; segmentId: string }> = [];
+            const cardByTarget = new Map<string, (typeof toGenerate)[number]>();
+            const unresolved: number[] = [];
+            for (const card of toGenerate) {
+                const target = currentClips.get(card.id);
+                if (!target) { unresolved.push(card.index + 1); continue; }
+                targets.push(target);
+                cardByTarget.set(targetKey(target), card);
+            }
+            if (unresolved.length) {
+                message.error(`第 ${unresolved.join("、")} 段还没有同步到画布 H3 节点，本次未提交`);
                 return;
             }
+            setBatchPhase(`体检中…（${targets.length} 段）`);
+            try {
+                const gate = await prerunEpisode(ep.id, { targets }, controller.signal);
+                const returned = new Set(gate.items.map(targetKey));
+                if (gate.items.length !== targets.length || returned.size !== targets.length || targets.some(target => !returned.has(targetKey(target)))) {
+                    throw new Error("后端没有返回所选段的体检结果，请更新后端并重试");
+                }
+                const failedItems = gate.items.filter(item => item.status === "error");
+                if (!gate.ok || gate.failed > 0 || failedItems.length) {
+                    const epLabel = ep.no ? `第${ep.no}集` : "";
+                    message.error(prerunBlockedMessage(epLabel, failedItems.length ? failedItems : gate.items));
+                    setPrerunReport(gate);
+                    return;
+                }
+            } catch (error) {
+                if (!controller.signal.aborted) message.error(`体检失败，已阻止生成：${(error as Error).message}`);
+                return;
+            }
+            controller.signal.throwIfAborted();
             // 模型只写一次（18 段各写一次整图是后端被占满的一半原因）；已等于目标模型的段不重复写。
             const modelTargets = targets.filter((target) => {
                 const current = segmentVideoModels[target.segmentId];
@@ -2775,7 +2773,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             // 但前端可见 stale 的段仍显式 forceRegenerate，避免后端指纹回落标志位时又被跳过；
             // 其余段保持 skipCompleted:true 幂等跳过，不整批强制重拍。
             const staleTargets = targets.filter((target) => {
-                const card = toGenerate.find((item) => item.id === target.segmentId);
+                const card = cardByTarget.get(targetKey(target));
                 return card?.state?.tone === "stale" || card?.videoInputOutdated === true || String(card?.videoStatus || "").toLowerCase() === "stale";
             });
             const freshTargets = targets.filter((target) => !staleTargets.includes(target));
@@ -2803,10 +2801,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             setBatchProgress({ done: targets.length, total: targets.length });
             const plannedClips = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
             for (const failure of result.failures) {
-                const card = toGenerate.find((item) => item.id === failure.segmentId);
+                const card = cardByTarget.get(targetKey(failure));
                 errors.push(`第 ${card ? card.index + 1 : "?"} 段：${failure.error}`);
             }
-            if (unresolved > 0) errors.push(`${unresolved} 段还没同步到画布 H3 节点，已跳过`);
             const forcePrompt = controller.signal.aborted ? null : batchForcePrompt({ ok, plannedClips });
             if (controller.signal.aborted) {
                 message.info(`已中止：本次提交了 ${ok}/${targets.length} 段，已提交的段照常执行`);

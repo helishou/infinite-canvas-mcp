@@ -37,12 +37,20 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
             segments: [
                 { id: "seg-ok", title: "正常段", prompt: "角色进门。<Picture 1>", duration: 5, referenceBindings: [binding("image:hero")] },
                 { id: "seg-missing", title: "参考缺失", prompt: "角色进门。<Picture 1>", duration: 5, referenceBindings: [binding("image:missing")] },
-                { id: "seg-bad-tag", title: "标签越界", prompt: "角色进门。<Picture 2>", duration: 5, referenceBindings: [binding("image:hero")] },
-                { id: "seg-no-ref", title: "无参考图", prompt: "纯文本镜头。", duration: 5, referenceBindings: [] },
+                { id: "seg-bad-tag", title: "标签越界", prompt: "角色进门。<Picture 4>", duration: 5, referenceBindings: [binding("image:hero")] },
+                { id: "seg-no-ref", title: "无参考图", prompt: "纯文本镜头。", duration: 5, tailFrameContinuation: true, referenceBindings: [] },
                 { id: "seg-empty", title: "空提示词", prompt: "  ", duration: 5, referenceBindings: [binding("image:hero")] },
                 { id: "seg-done", title: "已生成", prompt: "已生成段。<Picture 1>", duration: 5, resultStorageKey: "video:done", status: "success", referenceBindings: [binding("image:hero")] },
             ],
         },
+    }, {
+        id: "h3-second", type: "minimax-h3:video", title: "同名 Clip", position: { x: 400, y: 0 }, width: 300, height: 200,
+        metadata: { segments: [
+            { id: "seg-ok", title: "另一节点的同名失败段", prompt: "角色进门。<Picture 4>",
+                duration: 5, referenceBindings: [binding("image:hero")] },
+            { id: "seg-next", title: "另一节点独立段", prompt: "独立镜头。<Picture 1>",
+                duration: 5, referenceBindings: [binding("image:hero")] },
+        ] },
     }] });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Episode", synopsis: "", canvasId: "canvas" });
 
@@ -66,10 +74,10 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     assert.equal(response.status, 200);
     const report = await response.json() as any;
     assert.equal(report.ok, false);
-    assert.equal(report.total, 5, "已有成功结果的段按 skipCompleted 口径跳过");
-    assert.equal(report.failed, 3);
+    assert.equal(report.total, 7, "已有成功结果的段按 skipCompleted 口径跳过");
+    assert.equal(report.failed, 4);
     assert.equal(report.warnings, 1);
-    assert.deepEqual(report.items.map((item: any) => item.segmentId), ["seg-ok", "seg-missing", "seg-bad-tag", "seg-no-ref", "seg-empty"]);
+    assert.deepEqual(report.items.map((item: any) => item.segmentId), ["seg-ok", "seg-missing", "seg-bad-tag", "seg-no-ref", "seg-empty", "seg-ok", "seg-next"]);
     assert.equal(report.items[0].status, "ok");
     assert.equal(report.items[1].status, "error");
     assert.ok(report.items[1].issues.some((issue: string) => issue.includes("媒体文件未入库")));
@@ -83,8 +91,44 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
 
     // GET 同一实现、同样只读。
     const get = await (await fetch(base)).json() as any;
-    assert.equal(get.total, 5);
+    assert.equal(get.total, 7);
     assert.deepEqual(get.items.map((item: any) => item.status), report.items.map((item: any) => item.status));
+
+    const selected = async (targets: unknown, includeAll = true) => {
+        const response = await fetch(base, { method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ targets, includeAll }) });
+        return { status: response.status, report: await response.json() as any };
+    };
+    const first = { nodeId: "h3-node", segmentId: "seg-ok" };
+    const bad = { nodeId: "h3-node", segmentId: "seg-bad-tag" };
+    const scoped = await selected([first]);
+    assert.equal(scoped.status, 200);
+    assert.equal(scoped.report.failed, 0, "unselected broken Clips cannot veto a healthy selection");
+    assert.deepEqual(scoped.report.items.map(({ nodeId, segmentId }: any) => ({ nodeId, segmentId })), [first]);
+    const broken = await selected([bad]);
+    assert.equal(broken.report.failed, 1);
+    assert.equal(broken.report.items[0].index, 2, "report the original segment position, not the filtered position");
+    assert.ok(broken.report.items[0].issues.some((issue: string) => issue.includes("<Picture 4>")));
+    assert.equal((await selected([first, bad])).report.failed, 1);
+    assert.equal((await selected([{ nodeId: "h3-node", segmentId: "seg-done" }], false)).report.total, 1,
+        "an explicitly selected completed Clip is checked because it may be forced to regenerate");
+    assert.equal((await selected([{ nodeId: "missing-node", segmentId: "seg-ok" }])).status, 400);
+    assert.equal((await selected([{ nodeId: "h3-node", segmentId: "removed-clip" }])).status, 400);
+    assert.equal((await selected([])).status, 400);
+    assert.equal((await selected([first, first])).status, 400);
+    const ambiguity = await selected([first, { nodeId: "h3-second", segmentId: "seg-next" }]);
+    assert.equal(ambiguity.status, 400, "cross-node scope must not add a different Clip with a repeated ID");
+    assert.match(ambiguity.report.error, /分别提交/);
+    const preceding = { nodeId: "h3-node", segmentId: "seg-no-ref" };
+    const following = { nodeId: "h3-node", segmentId: "seg-empty" };
+    const dependency = await selected([following]);
+    assert.equal(dependency.report.total, 1, "dependency is reported on the requested Clip, not as another generation target");
+    assert.ok(dependency.report.items[0].issues.some((issue: string) => issue.includes("依赖上一段「无参考图」")));
+    assert.ok(dependency.report.items[0].issues.some((issue: string) => issue.includes("提示词为空")));
+    const chain = await selected([preceding, following]);
+    assert.ok(!chain.report.items[1].issues.some((issue: string) => issue.includes("依赖上一段")));
+    assert.equal(chain.report.failed, 1, "including the predecessor still does not bypass the selected Clip's validation");
+
 
     // 只读证明：任务数 / 媒体数 / 制作稿行数完全不变，画布段内容不变。
     assert.deepEqual(db.db.prepare("SELECT COUNT(*) n FROM tasks").get(), before.tasks);

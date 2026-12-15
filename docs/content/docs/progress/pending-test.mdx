@@ -5,6 +5,9 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Studio storyboard: in a test episode where a separate Clip has a broken Picture reference, select only the healthy Clip. Verify that preflight and submission address the same Clip. Selecting the broken Clip or selecting both must still block. Check that an enabled tail-frame transition reports a missing predecessor video.
+
+
 - Studio inbox: with mocked services, open a historical prompt failure and a video failure from the same episode. Check the exact prompt editor and video card, including after a Clip ID mapping, with no retry or generation request. A deleted segment must not open another target; bulk retry is disabled when no actual job can be requeued.
 
 - Studio episode list: check an episode with an H3 Clip and no failed logs, then one where the same operation succeeded after a failure. Neither the list nor the inbox should report a failure. Keep review prompts visible and verify that successful prompt writing does not dismiss a video failure.
