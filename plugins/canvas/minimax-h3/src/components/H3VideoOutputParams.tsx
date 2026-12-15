@@ -1,4 +1,4 @@
-import { useEffect, useState } from "@infinite-canvas/plugin-sdk";
+import { useEffect, useRef, useState } from "@infinite-canvas/plugin-sdk";
 import { scaleH3ShortEdge, type H3OutputSize } from "../services/h3-output-size";
 
 // 画布 H3 的预设候选；实际尺寸和可选范围由当前工作流决定。
@@ -19,9 +19,10 @@ type Props = {
     seconds?: number;
     secondsMax?: number;
     showSize?: boolean;
+    applyCurrentToAll?: boolean;
     showSeconds?: boolean;
     resolveSize: (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => H3OutputSize | null;
-    onSize: (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => void;
+    onSize: (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => void | Promise<void>;
     onSeconds: (seconds: number) => void;
 };
 
@@ -34,7 +35,7 @@ function H3SizePreview({ width, height }: { width: number; height: number }) {
  * 标准化「视频参数」分组：清晰度 → 尺寸 → 秒数 → 精确尺寸（折叠）。
  * 顺序、分组标题、pill/尺寸卡片形态与主项目视频参数面板一致；H3 面板不再自造方角按钮。
  */
-export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, showSize = true, showSeconds = true, resolveSize, onSize, onSeconds }: Props) {
+export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, showSize = true, showSeconds = true, applyCurrentToAll = false, resolveSize, onSize, onSeconds }: Props) {
     const hasSize = showSize && Number(width) > 0 && Number(height) > 0;
     const sizeWidth = hasSize ? Number(width) : 1280;
     const sizeHeight = hasSize ? Number(height) : 720;
@@ -46,6 +47,8 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
     const [widthDraft, setWidthDraft] = useState(String(sizeWidth));
     const [heightDraft, setHeightDraft] = useState(String(sizeHeight));
     const [sizeError, setSizeError] = useState(false);
+    const [saveStatus, setSaveStatus] = useState("");
+    const saveAttempt = useRef(0);
     useEffect(() => { setWidthDraft(String(sizeWidth)); setHeightDraft(String(sizeHeight)); setSizeError(false); }, [sizeWidth, sizeHeight]);
     const size = { width: sizeWidth, height: sizeHeight };
     const sameSize = (other: H3OutputSize | null) => other?.width === sizeWidth && other.height === sizeHeight;
@@ -58,7 +61,19 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
         setQualityDraft(String(quality ?? ""));
         setWidthDraft(String(sizeWidth));
         setHeightDraft(String(sizeHeight));
-        if (resolved && !sameSize(resolved)) onSize(requested, kind);
+        if (resolved && (applyCurrentToAll || !sameSize(resolved))) {
+            const attempt = ++saveAttempt.current;
+            setSaveStatus("正在保存清晰度…");
+            void (async () => {
+                try {
+                    await onSize(requested, kind);
+                    if (saveAttempt.current === attempt) setSaveStatus("清晰度已保存");
+                } catch (error) {
+                    const detail = error instanceof Error ? error.message : "";
+                    if (saveAttempt.current === attempt) setSaveStatus(`清晰度未获保存确认，请重试。${detail ? ` ${detail}` : ""}`);
+                }
+            })();
+        }
     };
     const commitQualityDraft = () => {
         const next = Number(qualityDraft);
@@ -99,6 +114,10 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
                     <span>p</span>
                 </label>
             </div>
+            {tiers.some(tier => !tier.size) ? <small className="nfh3-hint">
+                {applyCurrentToAll ? "灰色档位超出至少一个 Clip 的模型限制；可改用「当前 Clip」。" : "灰色档位超出当前模型限制。"}
+            </small> : null}
+            {saveStatus ? <small role="status">{saveStatus}</small> : null}
             {sizeError ? <small role="alert">当前工作流不支持该尺寸</small> : null}
         </div> : null}
         {showSize ? <div className="nfh3-video-group">

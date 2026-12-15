@@ -57,6 +57,7 @@ jobs:
           node tests/studio-refresh.mjs --settings --dark
           node tests/studio-refresh.mjs --inbox
           node tests/studio-inbox-recovery.mjs
+          node tests/studio-inbox-retry.mjs
           node tests/studio-owner-cache.mjs
           node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs
@@ -68,6 +69,7 @@ jobs:
           node tests/h3-playback.mjs
           node tests/studio-refresh.mjs --segment-models
           node tests/h3-quality-presets-check.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-quality-workbench-check.mjs
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent

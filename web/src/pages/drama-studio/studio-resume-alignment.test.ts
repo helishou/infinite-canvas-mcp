@@ -17,8 +17,14 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
         ["rescript", /await resumeIfPaused\(\);[\s\S]{0,120}rewriteDramaEpisodeScript/],
         ["release media", /await resumeIfPaused\(\);[\s\S]{0,120}releaseDramaPipelineMedia/],
         ["approve", /await resumeIfPaused\(\);[\s\S]{0,120}approveEpisodeVideo/],
-        ["retry all", /await resumeIfPaused\(\);[\s\S]{0,200}retryFailedDramaPipeline/],
+
     ] as const) assert.match(source, re, `缺少自动恢复调用：${name}`);
+
+    const retry = source.match(/^    const handleRetryJobs = [\s\S]*?^    \};/m)?.[0] || "";
+    assert.ok(retry.indexOf("await resumeIfPaused();") !== -1
+        && retry.indexOf("await retryDramaPipelineJob(") > retry.indexOf("await resumeIfPaused();"),
+        "重试的精确作业必须先恢复");
+    assert.doesNotMatch(retry, /retryFailedDramaPipeline/, "不以隐式全剧重排替代用户确认的作业集合");
 
     // 按回调边界核对，不能让其他入口中的恢复调用或新增的分集过滤逻辑影响断言。
     const releaseAll = source.match(/^    const confirmReleaseAll = [\s\S]*?^    \};/m)?.[0] || "";

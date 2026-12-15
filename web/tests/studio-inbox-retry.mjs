@@ -1,0 +1,105 @@
+import assert from "node:assert/strict";
+import os from "node:os";
+import path from "node:path";
+import { mkdtempSync, rmSync } from "node:fs";
+import { chromium } from "playwright";
+import { createServer } from "vite";
+
+const cacheDir = mkdtempSync(path.join(os.tmpdir(), "studio-retry-vite-"));
+const server = await createServer({
+    root: path.resolve(import.meta.dirname, ".."), cacheDir,
+    server: { port: 0, host: "127.0.0.1", hmr: false },
+    optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-inbox-retry.html"] },
+});
+const episode = { id: "ep4", canvasId: "canvas4", dramaId: "demo", episodeNumber: 4, title: "第4集", fullPlot: "丹房" };
+const targets = ["A", "B", "VIDEO", "PROMPT"];
+const shots = targets.map(id => ({ id: "shot-" + id, duration_frames: 48, visual: "镜头 " + id }));
+const segments = targets.map(id => ({ id, shot_ids: ["shot-" + id], title: "段 " + id }));
+const nodes = [{ id: "h3", type: "minimax-h3:video", metadata: { segments: [{
+    id: "physical-video", productionClipProjection: { targetId: "VIDEO" }, prompt: "丹炉明灭", status: "failed",
+    errorDetails: "查询 ComfyUI 任务状态失败",
+}] } }];
+const real = {
+    "job-real-a": { jobId: "job-real-a", kind: "segment_failed", stage: "segment_video", severity: "error", title: "第 4 集 · 第 1 段视频", episodeId: "ep4", detail: "工作流执行失败" },
+    "job-real-b": { jobId: "job-real-b", kind: "segment_failed", stage: "segment_prompt", severity: "error", title: "第 4 集 · 第 2 段提示词", episodeId: "ep4", detail: "正文校验不通过" },
+};
+let browser;
+try {
+    await server.listen();
+    const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+    browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
+    const page = await browser.newPage({ viewport: { width: 1450, height: 900 } });
+    const writes = [], errors = [], done = new Set();
+    let refuseB = true;
+    page.on("pageerror", error => errors.push(error.message));
+    await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
+    await page.route("**/*", async route => {
+        const request = route.request(), url = new URL(request.url());
+        if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
+        if (!["GET", "HEAD", "OPTIONS"].includes(request.method())) writes.push({ path: url.pathname, body: request.postDataJSON() });
+        const json = { ok: true, folders: [{ id: "demo", isDrama: true, name: "短剧" }], projects: [], assets: [], logs: [], tasks: [], clips: [], batches: [], models: {}, explicit: {} };
+        if (url.pathname === "/drama/projects/demo/episodes") json.episodes = [episode];
+        if (url.pathname === "/drama/episodes/ep4") Object.assign(json, { episode, canvas: { nodes } });
+        if (url.pathname === "/drama/episodes/ep4/production") json.production = { episodeId: "ep4", revision: 1, draft: { director: { source: { shots, segments } } } };
+        if (url.pathname === "/drama/demo/pipeline/status") Object.assign(json, {
+            jobs: [],
+            jobCounts: { failed: 3 - done.size, retryableFailed: 3 - done.size, running: 0, queued: done.size, succeeded: 0 },
+            inbox: Object.values(real).filter(item => !done.has(item.jobId)),
+            segmentJobs: [
+                { id: "seg:ep4:A:video", jobId: "job-real-a", stage: "video", segmentId: "A", episodeId: "ep4", status: done.has("job-real-a") ? "queued" : "failed" },
+                { id: "seg:ep4:B:prompts", jobId: "job-real-b", stage: "prompts", segmentId: "B", episodeId: "ep4", status: done.has("job-real-b") ? "queued" : "failed" },
+                { id: "seg:ep4:old:video", stage: "video", segmentId: "old", episodeId: "ep4", status: "failed" },
+            ],
+        });
+        if (url.pathname === "/generation-logs") json.logs = [
+            { id: "old-prompt", projectId: "canvas4", nodeId: "text-node", segmentId: "PROMPT", platform: "canvas-text", status: "failed", error: "Hermes ACP session/prompt 超时" },
+            { id: "old-video", runtimeTaskId: "old-engine-task", projectId: "canvas4", nodeId: "h3", segmentId: "physical-video", platform: "comfyui", status: "failed", error: "查询 ComfyUI 任务状态失败" },
+        ];
+        if (url.pathname === "/tasks" && url.searchParams.get("taskId") === "old-engine-task") json.tasks = [
+            { id: "old-engine-task", kind: "canvas-video", projectId: "canvas4", nodeId: "h3", segmentId: "physical-video", status: "running", params: { engineObservationBlocked: true } },
+        ];
+        if (url.pathname === "/drama/demo/pipeline/retry-job") {
+            const { jobId } = request.postDataJSON();
+            if (jobId === "job-real-b" && refuseB) return route.fulfill({ status: 409, json: { ok: false, error: "该项状态已变化" } });
+            if (!real[jobId]) return route.fulfill({ status: 404, json: { ok: false, error: "无正式作业" } });
+            done.add(jobId);
+            json.jobId = jobId;
+        }
+        return route.fulfill({ json });
+    });
+    await page.goto(origin + "/tests/studio-inbox-retry.html?dramaId=demo&episodeId=ep4", { waitUntil: "commit" });
+    const navigation = page.getByRole("navigation", { name: "制作台视图" });
+    await navigation.getByRole("button", { name: /待处理/ }).click({ timeout: 60_000 });
+    const inbox = page.locator("[data-studio-inbox]");
+    await inbox.getByText(/2 项已列出.*1 项未列出身份，不会重试/).waitFor();
+    assert.deepEqual(await inbox.locator("[data-studio-retry-job]").evaluateAll(nodes => nodes.map(node => node.getAttribute("data-studio-retry-job")).sort()), ["job-real-a", "job-real-b"]);
+    await inbox.getByRole("button", { name: "检查原任务", exact: true }).click();
+    const dialog = page.getByRole("dialog");
+    await dialog.getByText("原任务状态尚不能确认", { exact: false }).waitFor();
+    assert.deepEqual(writes, []);
+    await dialog.getByRole("button", { name: "OK", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    await inbox.getByRole("button", { name: "重试已确认项", exact: true }).click();
+    await dialog.getByText("后端另统计 1 项未列出身份，本次不会提交。", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "确认重新排队" }).click();
+    await dialog.locator(".ant-modal-confirm-title").filter({ hasText: "已确认重新排队 1 项 · 1 项未重新排队" }).waitFor();
+    await dialog.getByText("该项状态已变化", { exact: false }).waitFor();
+    assert.deepEqual(writes, [
+        { path: "/drama/demo/pipeline/retry-job", body: { jobId: "job-real-a" } },
+        { path: "/drama/demo/pipeline/retry-job", body: { jobId: "job-real-b" } },
+    ]);
+    await dialog.getByRole("button", { name: "OK", exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    refuseB = false;
+    await inbox.locator('[data-studio-retry-job="job-real-b"]').click();
+    await dialog.getByRole("button", { name: "确认重试" }).click();
+    await page.getByText("已确认重新排队 1 项（尝试次数已重置）", { exact: true }).waitFor();
+    assert.deepEqual(writes.at(-1), { path: "/drama/demo/pipeline/retry-job", body: { jobId: "job-real-b" } });
+    assert.equal(writes.length, 3);
+    assert.deepEqual(errors, []);
+    console.log("Studio retries confirmed job IDs only; separates unseen work, partial failures and read-only remote observation.");
+} finally {
+    await browser?.close();
+    await server.close();
+    rmSync(cacheDir, { recursive: true, force: true });
+}

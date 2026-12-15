@@ -61,6 +61,6 @@ test("底部待重试与失败页签单一真值：只认作业行失败，不�
     assert.match(index, /Boolean\(\(item as \{ jobId\?: string \}\)\.jobId\)/, "段级失败必须带 jobId 才入页签");
     // 待重试数直接取去重后的 errorInbox.length，不再 jobCounts.failed + errorInbox 双计。
     assert.doesNotMatch(index, /jobCounts[^\n]*failed[^\n]*\+ errorInbox\.length/, "待重试不得再与 jobCounts.failed 双计");
-    assert.match(index, /待重试 <b[^>]*>\{retryCount\}<\/b>/, "待重试数必须与失败页签行数逐行对应");
+    assert.match(index, /作业失败 <b[^>]*>\{retryCount\}<\/b>/, "失败数必须与失败页签行数逐行对应");
     assert.match(index, /errorInbox\.length \+ best\.size/, "段级失败须按段去重补计入待重试");
 });

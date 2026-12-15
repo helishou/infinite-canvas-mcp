@@ -1,5 +1,5 @@
 import type { CanvasVideoModelField, CanvasVideoModelSchema } from "@infinite-canvas/plugin-sdk";
-import { H3_VIDEO_MEGAPIXELS } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
+import { H3_VIDEO_MEGAPIXELS, H3_VIDEO_RATIOS } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { estimateH3Dimensions } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 
 export type H3OutputSize = { width: number; height: number };
@@ -35,6 +35,40 @@ export function resolveH3ModelSize(size: H3OutputSize, fields: NonNullable<Retur
     const width = modelDimension(size.width, fields.width, align);
     const height = modelDimension(size.height, fields.height, align);
     return width && height ? { width, height } : null;
+}
+
+/** Discrete workflows may align the same quality tier to different output grids. */
+export function resolveH3ModelQuality(size: H3OutputSize, current: H3OutputSize | undefined, aspect: string | null,
+    fields: NonNullable<ReturnType<typeof h3ModelDimensionFields>>, kind: "quality" | "ratio" | "exact") {
+    const natural = resolveH3ModelSize(size, fields, kind !== "exact");
+    if (kind !== "quality" || !current || !aspect) return natural;
+    const [width, height] = H3_VIDEO_RATIOS[aspect] || [];
+    if (!width || !height) return natural;
+    const currentShortEdge = Math.min(current.width, current.height);
+    const shortEdge = Math.min(size.width, size.height);
+    if (shortEdge === currentShortEdge && natural) return natural;
+    const nominal = scaleH3ShortEdge({ width, height }, currentShortEdge);
+    // Only undo the small error of a previous latent-grid rounding. A real custom
+    // aspect or an unsupported provider tier must still fail validation.
+    if (Math.abs(nominal.width - current.width) > 16 || Math.abs(nominal.height - current.height) > 16) return natural;
+    // Prefer the nominal ratio at every tier change. Falling back only when a
+    // limit is hit lets 864×480 → 1296×720 → 1620×900 accumulate rounding error.
+    return resolveH3ModelSize(scaleH3ShortEdge({ width, height }, shortEdge), fields, true) ?? natural;
+}
+
+export function resolveH3WorkflowSizes(schemas: Array<CanvasVideoModelSchema | undefined>, size: H3OutputSize,
+    current: H3OutputSize | undefined, aspect: string | null, kind: "quality" | "ratio" | "exact") {
+    let actual: H3OutputSize | undefined;
+    const modelFields: Record<string, Record<string, number>> = {};
+    for (const schema of schemas) {
+        const fields = h3ModelDimensionFields(schema);
+        if (!fields || !schema?.workflow) return null;
+        const accepted = resolveH3ModelQuality(size, current, aspect, fields, kind);
+        if (!accepted) return null;
+        actual ??= accepted;
+        modelFields[`${schema.model}::${schema.workflow}`] = { [fields.width.id]: accepted.width, [fields.height.id]: accepted.height };
+    }
+    return actual ? { actual, modelFields } : null;
 }
 
 /** The engine receives the first-pass binary MP calculation, including rounding to the 32 px grid. */

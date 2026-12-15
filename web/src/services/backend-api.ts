@@ -1556,6 +1556,8 @@ export type DramaPipelineStatus = {
     jobCounts?: { running: number; queued: number; succeeded: number; failed: number; retryableFailed?: number; byStatus?: Record<string, number> };
     /** 影策四态显式投影：无流水线记录时为 draft（未开始）。 */
     pipelineState?: "draft" | "running" | "paused" | "completed";
+    /** 后端待处理投影：失败行含真实 jobId，与仅展示的段队列 id 不同。 */
+    inbox?: Array<Record<string, unknown>>;
     jobs?: Array<Record<string, unknown>>;
     /** 段级展示行：多段剧集里集级 video 只是扇出器，逐段出片的是 segment_video（审阅闸门卡在这一层）。 */
     segmentJobs?: Array<Record<string, unknown>>;
@@ -1637,7 +1639,7 @@ export function retryFailedDramaPipeline(dramaId: string) {
 }
 /** 人工确认的单作业重试：显式重置 attempt 绕过熔断上限（自动 retryFailed 不会重排超限作业）。 */
 export function retryDramaPipelineJob(dramaId: string, jobId: string) {
-    return request<{ ok: boolean; jobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId });
+    return request<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId });
 }
 /** 人工取消单条排队作业：只取消这一条，不暂停整条流水线。 */
 export function cancelDramaPipelineJob(dramaId: string, jobId: string) {

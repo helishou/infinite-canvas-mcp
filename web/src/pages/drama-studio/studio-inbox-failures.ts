@@ -34,6 +34,9 @@ export type StudioInboxItem = {
     canvasId?: string;
     nodeId?: string;
     logId?: string;
+    runtimeTaskId?: string;
+    retryBlocked?: string;
+    observationOnly?: boolean;
     /** 流水线作业已达重试上限被熔断：只有用户显式确认的手动重试才会重排。 */
     retryExhausted?: boolean;
     /** 流水线作业 id，供卡片上的手动重试调用真接口。 */
@@ -47,6 +50,7 @@ export type StudioInboxItem = {
 export type InboxLog = {
     id: string;
     projectId?: string;
+    runtimeTaskId?: string;
     nodeId?: string;
     segmentId?: string;
     platform: string;
@@ -129,7 +133,7 @@ export function resolveInboxSegmentFocus(item: StudioInboxItem, current: {
 /** Older servers can safely count only individually identified retryable job rows. */
 export function inboxBulkRetryableCount(items: StudioInboxItem[], serverCount?: number): number {
     if (typeof serverCount === "number" && Number.isSafeInteger(serverCount) && serverCount >= 0) return serverCount;
-    return new Set(items.filter(item => item.jobId && !item.logOnly && !item.retryExhausted
+    return new Set(items.filter(item => item.jobId && !item.logOnly && !item.retryBlocked && !item.retryExhausted
         && !item.detail.includes("ORPHAN_SEGMENT_CANCELED")).map(item => item.jobId)).size;
 }
 
@@ -218,7 +222,7 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     kind: "segment_failed", severity: "error",
                     title: isPromptWrite ? `第 ${ep.no} 集 · 剧情段 ${segmentId} 提示词撰写失败` : `第 ${ep.no} 集 · 剧情段 ${segmentId} 视频生成失败`,
                     detail, episodeId: ep.id, episodeNo: ep.no,
-                    segmentId, segmentStep, canvasId, currentSegmentId: matchedClip, nodeId: String(log.nodeId || ""), logId: log.id,
+                    segmentId, segmentStep, canvasId, currentSegmentId: matchedClip, nodeId: String(log.nodeId || ""), logId: log.id, runtimeTaskId: log.runtimeTaskId,
                     ...logOnlyMark,
                 });
             } else if (kind === "cast_failed") {
@@ -227,7 +231,7 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     kind: "cast_failed", severity: "error",
                     title: `第 ${ep.no} 集 · 参考图生成失败`,
                     detail, episodeId: ep.id, episodeNo: ep.no, canvasId,
-                    nodeId: String(log.nodeId || ""), logId: log.id,
+                    nodeId: String(log.nodeId || ""), logId: log.id, runtimeTaskId: log.runtimeTaskId,
                     ...logOnlyMark,
                 });
             } else {
@@ -235,7 +239,7 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     id: `episode:${ep.id}:${log.id}`,
                     kind: "episode_error", severity: "error",
                     title: `第 ${ep.no} 集：${ep.title}`,
-                    detail, episodeId: ep.id, episodeNo: ep.no, canvasId, logId: log.id,
+                    detail, episodeId: ep.id, episodeNo: ep.no, canvasId, logId: log.id, runtimeTaskId: log.runtimeTaskId,
                     ...logOnlyMark,
                 });
             }
@@ -323,6 +327,7 @@ export function reasonClassOf(detail: string): string {
 /** 对齐影策 groupInbox：按「kind + 原因类」分组，同因折叠成一张卡并保留逐项 chip。 */
 export function groupInboxFailures(items: StudioInboxItem[]): InboxGroup[] {
     const guidance = (item: StudioInboxItem) => {
+        if (item.retryBlocked) return item.retryBlocked;
         if (item.logOnly && item.kind === "segment_failed") return item.segmentStep === "prompt"
             ? "没有可重试的旧作业。可打开本段，核对已有正文后再选择撰写；将按当前输入发起新任务。"
             : "没有可重试的旧作业。先查看本段队列与已有成片，确认旧任务已结束，再用当前输入生成。";

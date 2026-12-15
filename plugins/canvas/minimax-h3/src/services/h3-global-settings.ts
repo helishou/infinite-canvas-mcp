@@ -1,5 +1,5 @@
 import type { H3Segment } from "../types";
-import { compactSegmentStarts } from "../hooks/useH3Segments";
+import { compactSegmentStarts, H3_DEFAULT_SELECTED_VIDEO_MODEL } from "../hooks/useH3Segments";
 import { readDefaultParams } from "./h3-defaults";
 import { resolveH3Runtime, withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 
@@ -9,11 +9,40 @@ export function globalH3Settings(metadata: Record<string, unknown>): Record<stri
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
 
+type ModelFieldValues = NonNullable<H3Segment["selectedVideoModelFieldValues"]>;
+
+export function effectiveH3VideoModel(segment: H3Segment, metadata: Record<string, unknown>, defaults = readDefaultParams()) {
+    const effective = resolveH3Runtime(segment as unknown as Record<string, unknown>, {}, metadata, defaults).params;
+    return String(effective.selectedVideoModel || segment.selectedVideoModel || metadata.h3LastSelectedVideoModel || H3_DEFAULT_SELECTED_VIDEO_MODEL).trim();
+}
+
+function fieldsForModel(fields: ModelFieldValues, model: string, allowLegacy = false) {
+    return Object.fromEntries(Object.entries(fields).filter(([key]) => {
+        if (key.startsWith("direct:")) return key === `direct:${model}`;
+        const separator = key.lastIndexOf("::");
+        return key.slice(0, separator) === model || (allowLegacy && (separator < 0 || key === model));
+    }));
+}
+
 export function applyH3GlobalSettings(segment: H3Segment, metadata: Record<string, unknown>): H3Segment {
     const settings = globalH3Settings(metadata);
     const patch = Object.fromEntries(Object.entries(settings)
         .filter(([key]) => key !== "motionContextEnabled" && key !== "tailFrameContinuation")
         .map(([key, value]) => [key, value === null ? undefined : value]));
+    const fields = patch.selectedVideoModelFieldValues as ModelFieldValues | undefined;
+    if (fields) {
+        const model = effectiveH3VideoModel({ ...segment, ...patch } as H3Segment, metadata);
+        const matching = fieldsForModel(fields, model, true);
+        if (Object.keys(matching).length) {
+            patch.selectedVideoModelFieldValues = mergeModelSizeFields(segment.selectedVideoModelFieldValues, matching);
+            // A new Clip has no model override yet. Persist the model that owns
+            // these sizes rather than showing sizes the executor would ignore.
+            if (!patch.selectedVideoModel && !segment.selectedVideoModel && metadata.h3LastSelectedVideoModel) {
+                patch.selectedVideoModel = model;
+                patch.selectedVideoModelEnabled = true;
+            }
+        } else delete patch.selectedVideoModelFieldValues;
+    }
     const firstShotId = segment.storyboardShots?.[0]?.referenceBindingId;
     const firstShotRef = segment.referenceBindings?.find(ref => ref.id === firstShotId);
     const mode = String(segment.taskMode || segment.mode || "").toLowerCase();
@@ -39,15 +68,24 @@ function mergeModelSizeFields(base: unknown, sizes: NonNullable<H3Segment["selec
 
 export function patchAllH3Clips(metadata: Record<string, unknown>, segments: H3Segment[], patch: Partial<H3Segment>, mergeSizeFields = false): Record<string, unknown> & { h3GlobalSettings: Record<string, unknown>; segments: H3Segment[]; h3LastSelectedVideoModel?: string } {
     const sizes = mergeSizeFields ? patch.selectedVideoModelFieldValues : undefined;
-    const applied = (base: unknown) => sizes ? { ...patch, selectedVideoModelFieldValues: mergeModelSizeFields(base, sizes) } : patch;
-    const { h3ParameterOverrides: _overrides, ...atomicPatch } = withH3ParameterEdits({}, applied(globalH3Settings(metadata).selectedVideoModelFieldValues));
+    const { h3ParameterOverrides: _overrides, ...atomicPatch } = withH3ParameterEdits({}, sizes ? {
+        ...patch, selectedVideoModelFieldValues: mergeModelSizeFields(globalH3Settings(metadata).selectedVideoModelFieldValues, sizes),
+    } : patch);
+    const selected = segments.find(segment => segment.id === metadata.selectedSegmentId) || segments[0];
+    const defaultModel = sizes && selected && !metadata.h3LastSelectedVideoModel ? effectiveH3VideoModel(selected, metadata) : undefined;
     return {
         ...patchH3GlobalSettings(metadata, atomicPatch as Partial<H3Segment>),
+        ...(defaultModel ? { h3LastSelectedVideoModel: defaultModel } : {}),
         segments: compactSegmentStarts(segments.map(segment => {
             const saved = segment as unknown as Record<string, unknown>;
-            const effective = sizes ? resolveH3Runtime(saved, {}, metadata, readDefaultParams()).params.selectedVideoModelFieldValues : undefined;
-            const base = { ...segment.selectedVideoModelFieldValues, ...(effective as H3Segment["selectedVideoModelFieldValues"]) };
-            return { ...segment, ...withH3ParameterEdits(saved, applied(base)) } as H3Segment;
+            if (!sizes) return { ...segment, ...withH3ParameterEdits(saved, patch) } as H3Segment;
+            const model = effectiveH3VideoModel(segment, metadata);
+            const matching = fieldsForModel(sizes, model);
+            if (!Object.keys(matching).length) return segment;
+            const effective = resolveH3Runtime(saved, {}, metadata, readDefaultParams()).params;
+            const base = { ...segment.selectedVideoModelFieldValues, ...(effective.selectedVideoModelFieldValues as ModelFieldValues) };
+            const modelSelection = effective.selectedVideoModel && effective.selectedVideoModelEnabled ? {} : { selectedVideoModel: model, selectedVideoModelEnabled: true };
+            return { ...segment, ...withH3ParameterEdits(saved, { ...patch, ...modelSelection, selectedVideoModelFieldValues: mergeModelSizeFields(base, matching) }) } as H3Segment;
         })),
     };
 }

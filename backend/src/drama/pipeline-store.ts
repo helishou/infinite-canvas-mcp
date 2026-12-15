@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { DB_FILE } from "../config.js";
 import { storedJsonText } from "../json-storage.js";
+import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
 
 /** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
 function parseStoredJson(value: unknown, fallback: unknown): unknown {
@@ -617,16 +618,13 @@ export class PipelineStore {
      */
     generationLogForTask(taskId: string, target: { projectId: string; nodeId?: string; segmentId: string }): Record<string, unknown> | undefined {
         if (!taskId || !target.projectId || !target.segmentId) return;
+        const id = latestClipVideoReceiptId(this.db, { ...target, taskId });
+        if (!id) return;
         const row = this.db.prepare(
-            `SELECT l.id, l.segment_id, l.status, l.workflow, l.model, l.task_mode, l.prompt, l.runtime_task_id, l.started_at, l.finished_at,
-                    l.duration_ms, l.error, l.created_at, l.references_json, l.outputs_json, l.input_counts_json
-             FROM generation_logs l LEFT JOIN tasks child ON child.id=l.runtime_task_id
-             WHERE l.project_id=? AND l.segment_id=? AND (? IS NULL OR l.node_id=?)
-               AND (l.runtime_task_id=? OR CASE WHEN json_valid(stored_json_text(child.params_json))
-                 THEN json_extract(stored_json_text(child.params_json), '$.parentTaskId') END=?)
-             ORDER BY l.started_at DESC, l.created_at DESC, l.id DESC
-             LIMIT 1`
-        ).get(target.projectId, target.segmentId, target.nodeId || null, target.nodeId || null, taskId, taskId) as Record<string, unknown> | undefined;
+            `SELECT id, segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at,
+                    duration_ms, error, created_at, references_json, outputs_json, input_counts_json
+             FROM generation_logs WHERE id=?`,
+        ).get(id) as Record<string, unknown> | undefined;
         if (!row) return;
         return {
             ...row,

@@ -152,7 +152,6 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             const segRows = Array.isArray(source.segments) ? source.segments as Array<Record<string, any>> : [];
             const sourceById = new Map(segRows.map(seg => [String(seg?.id || ""), seg]));
             const customSegments: Record<string, boolean> = {};
-            const reprocessablePairs: Array<{ targetId: string; clipId: string }> = [];
             const clipStates: Record<string, SegmentStateClip> = {};
             // 下游 segment-state 同时读 bindingsBySegment（references 真值源）；与 clipStates.referenceBindings 同源同值。
             const bindingsBySegment: Record<string, SegmentStateBinding[]> = {};
@@ -186,9 +185,6 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 const targetId = String(segment?.productionClipProjection?.targetId || "");
                 if (!targetId) continue;
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
-                const clipId = String(segment?.id || "");
-                // This eligibility flag is used by the workbench, not the queue.
-                if (clipId && !queue) reprocessablePairs.push({ targetId, clipId });
                 const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
                 const state = collectClipState(segment, bindings);
                 if (Object.keys(state).length) clipStates[targetId] = state;
@@ -196,10 +192,11 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             }
             if (Object.keys(customSegments).length) runtime.customSegments = customSegments;
 
+            const owner = service.ownerIdentity?.(episodeId) ?? { kind: "episode", id: episodeId };
+            const targets = segmentExecutionTargets(project.nodes, owner);
+            let executions: ReturnType<typeof readSegmentExecutions> | undefined;
             try {
-                const owner = service.ownerIdentity?.(episodeId) ?? { kind: "episode", id: episodeId };
-                const targets = segmentExecutionTargets(project.nodes, owner);
-                const executions = readSegmentExecutions(backend, owner, canvasId, targets);
+                executions = readSegmentExecutions(backend, owner, canvasId, targets);
                 for (const [targetId, target] of targets) {
                     const execution = executions.get(targetId);
                     const existing = clipStates[targetId];
@@ -290,11 +287,12 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             if (Object.keys(clipStates).length) runtime.clipStates = clipStates;
             if (Object.keys(bindingsBySegment).length) runtime.bindingsBySegment = bindingsBySegment;
 
-            if (reprocessablePairs.length) {
+            if (!queue && targets.size) {
                 const reprocessableSegments: Record<string, boolean> = {};
-                for (const { targetId, clipId } of reprocessablePairs) {
+                for (const [targetId, { nodeId, segmentId }] of targets) {
                     try {
-                        const candidate = findReprocessableVideoOnCanvas(backend, project, clipId);
+                        const candidate = findReprocessableVideoOnCanvas(backend, project, segmentId,
+                            { owner, nodeId, ...(executions ? { execution: executions.get(targetId) } : {}) });
                         reprocessableSegments[targetId] = !candidate.alreadyReady;
                     } catch (error) {
                         if (!(error instanceof VideoReprocessFailure)) continue; // 未知异常静默跳过，不编造。

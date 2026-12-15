@@ -9,8 +9,9 @@ import { H3_STYLE_TEMPLATES, styleTemplateFromPrompt } from "@basketikun/canvas-
 import { resolveAvailableH3StyleTemplates } from "../services/h3-style-templates";
 import type { H3Segment } from "../types";
 import { H3VideoOutputParams } from "./H3VideoOutputParams";
+import { effectiveH3VideoModel } from "../services/h3-global-settings";
 import { H3_DEFAULT_SELECTED_VIDEO_MODEL, segmentsFor } from "../hooks/useH3Segments";
-import { h3ModelDimensionFields, h3ModelMayUseOutputSizeFallback, resolveH3FallbackSize, resolveH3ModelSize, scaleH3ShortEdge, type H3OutputSize } from "../services/h3-output-size";
+import { h3ModelDimensionFields, h3ModelMayUseOutputSizeFallback, resolveH3FallbackSize, resolveH3WorkflowSizes, scaleH3ShortEdge, type H3OutputSize } from "../services/h3-output-size";
 import { h3Label, useH3Locale } from "../h3-locale";
 
 // 画布 H3 只保留「自选视频模型」一条链路：参数全部来自所选模型的工作流字段，
@@ -40,19 +41,18 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     const defaults = useDefaultParams();
     const styleTemplates = resolveAvailableH3StyleTemplates(defaults);
     const resolved = resolveH3Runtime(raw as Record<string, unknown>, {}, metadata, defaults);
-    const segment = inputSegment ? { ...inputSegment, ...resolved.params, videoSteps: resolved.params.steps } as H3Segment : undefined;
+    const model = inputSegment ? effectiveH3VideoModel(raw as H3Segment, metadata, defaults) : "";
+    const segment = inputSegment ? { ...inputSegment, ...resolved.params, videoSteps: resolved.params.steps, selectedVideoModel: model, selectedVideoModelEnabled: true } as H3Segment : undefined;
     // 制作台绑定的正式 Clip：时长由制作稿 Shot 时长求和派生，不是可编辑配置（canvas-contracts.md:96）。
     // 画布侧禁止手改 duration，避免与源稿分叉；普通手工 Clip 不受限制。
     const projection = (segment?.productionClipProjection || raw.productionClipProjection) as Record<string, unknown> | undefined;
     const durationLocked = typeof projection?.targetId === "string" && Boolean(projection.targetId);
     const patch = savePatch;
-    const model = String(segment?.selectedVideoModel || "").trim();
     const preferredCount = selectedVideoWorkflowReferenceCount(segment);
     const savedClips = new Map((Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : []).map(clip => [clip.id, clip]));
     const targets = metadata.h3SettingsScope === "global" ? segmentsFor(metadata).map(clip => {
         const saved = savedClips.get(clip.id) || clip;
-        const effective = resolveH3Runtime(saved as unknown as Record<string, unknown>, {}, metadata, defaults).params;
-        return { model: String(effective.selectedVideoModel || clip.selectedVideoModel || ""), references: selectedVideoWorkflowReferenceCount(clip) };
+        return { model: effectiveH3VideoModel(saved, metadata, defaults), references: selectedVideoWorkflowReferenceCount(clip) };
     }) : [];
     const queries = [[model, preferredCount], ...targets.map(target => [target.model, target.references])];
     const modelQuery = segment?.selectedVideoModelEnabled !== true || !model ? "" : JSON.stringify(
@@ -151,17 +151,8 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     const planSize = (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
         if (!compatibleBatch || !sizeEditable) return null;
         if (dimensionFields) {
-            const actual = resolveH3ModelSize(size, dimensionFields, kind !== "exact");
-            if (!actual) return null;
-            const values: NonNullable<H3Segment["selectedVideoModelFieldValues"]> = {};
-            for (const schema of schemas) {
-                const fields = h3ModelDimensionFields(schema);
-                if (!fields || !schema?.workflow) return null;
-                const accepted = resolveH3ModelSize(size, fields, kind !== "exact");
-                if (!accepted || accepted.width !== actual.width || accepted.height !== actual.height) return null;
-                values[`${schema.model}::${schema.workflow}`] = { [fields.width.id]: actual.width, [fields.height.id]: actual.height };
-            }
-            return { actual, modelFields: values };
+            const current = presetWidth && presetHeight ? { width: presetWidth, height: presetHeight } : undefined;
+            return resolveH3WorkflowSizes(schemas, size, current, nodeAspect, kind);
         }
         if (!Number.isSafeInteger(size.width) || !Number.isSafeInteger(size.height) || size.width < 1 || size.height < 1) return null;
         const requestedRatio = size.width / size.height;
@@ -175,13 +166,18 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
         const actual = resolveH3FallbackSize(desired, aspect);
         return actual ? { actual, fallback: { aspectRatio: actual.aspectRatio, megapixels: actual.megapixels } } : null;
     };
-    const writePresetSize = (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
+    const writePresetSize = async (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
         const plan = planSize(size, kind);
-        if (plan?.fallback) patch(plan.fallback);
-        if (plan?.modelFields) {
+        if (!plan) throw new Error("当前工作流不支持该尺寸");
+        if ("fallback" in plan) patch(plan.fallback);
+        else {
             if (metadata.h3SettingsScope === "global") patch({ selectedVideoModelFieldValues: plan.modelFields }, true);
-            else patch({ selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: { ...selectedModelValues, ...plan.modelFields[selectedModelSchemaKey] } } });
+            else patch({
+                ...(!resolved.params.selectedVideoModel || !resolved.params.selectedVideoModelEnabled ? { selectedVideoModel: model, selectedVideoModelEnabled: true } : {}),
+                selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: { ...selectedModelValues, ...plan.modelFields[selectedModelSchemaKey] } },
+            });
         }
+        await ctx.flush?.();
     };
     // 秒数：标准 seconds 经引擎 durationTarget 注入帧；H3 段的权威时长是 segment.duration。
     // 帧数字段是派生落点（引擎会从 seconds 重算并摘掉它），不写入，避免把秒数误当帧数存进去。
@@ -190,11 +186,13 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     // 秒数独立渲染；清晰度只显示真实模型路径。
     // 制作台绑定的正式 Clip 时长由源稿派生，隐藏秒数入口，避免与源稿分叉。
     const standardPresetsPanel = <H3VideoOutputParams
+        key={`${segment.id}:${model}`}
         width={presetWidth}
         height={presetHeight}
         seconds={presetSeconds}
         secondsMax={15}
         showSize={sizeEditable && compatibleBatch}
+        applyCurrentToAll={metadata.h3SettingsScope === "global"}
         resolveSize={(size, kind) => planSize(size, kind)?.actual ?? null}
         showSeconds={!durationLocked}
         onSize={writePresetSize}

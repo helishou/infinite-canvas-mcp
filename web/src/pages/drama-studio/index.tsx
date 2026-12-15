@@ -72,7 +72,7 @@ import { collectPackRefs, importPackRefs } from "@/lib/director-pack-assets";
 import { productionCanvasNodes } from "@/pages/drama/production-canvas-nodes";
 import {
     startDramaPipeline, updateDramaPipelineOptions, pauseDramaPipeline, resumeDramaPipeline, fetchDramaPipelineStatus, fetchDramaPipelineHistory,
-    retryFailedDramaPipeline, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
+    fetchBackendTasks, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
 } from "@/services/backend-api";
 import { StudioDetailPanel, formatTruthOf, type DetailTab } from "./studio-detail-panel";
 import { studioFlowSignals } from "@/components/agent/agent-studio-flow";
@@ -86,7 +86,8 @@ import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioInboxTab } from "./studio-inbox-tab";
-import { inboxBulkRetryableCount, inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus } from "./studio-inbox-failures";
+import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, studioRetryCandidates } from "./studio-inbox-retry";
+import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus } from "./studio-inbox-failures";
 
 /**
  * 首屏按需分包：默认 tab=制作/剧本 只需要左栏 + 剧本面板；
@@ -557,7 +558,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     const pause = (status as DramaPipelineStatus & { pause?: { paused?: boolean; reason?: string | null } }).pause;
     const jobs = (status.jobs || []).map((job) => [
         job.id, job.stage, job.kind, job.status, job.attempt, job.episodeId, job.error,
-        job.retryExhausted, job.createdAt, job.startedAt, job.finishedAt, job.durationMs,
+        job.retryExhausted, job.retryBlockReason, job.createdAt, job.startedAt, job.finishedAt, job.durationMs,
         job.runtimeTaskId, job.waitReason, Array.isArray(job.attempts) ? job.attempts.length : 0,
     ].join("\u0001")).join("\u0002");
     // segmentJobs 必须进签名：段提示词/段视频是独立通道（后端 status 的 jobs 已剔除 segment_*，
@@ -565,8 +566,11 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     // 会被旧快照盖住——页脚 jobCounts 已更新、列表却停在上一帧。只取列表真正消费的字段拼签名，
     // 避免把每段 prompt/model 等大字段塞进签名导致每次轮询都视为变化。
     const segmentJobs = ((status as DramaPipelineStatus & { segmentJobs?: Array<Record<string, unknown>> }).segmentJobs || []).map((job) => [
-        job.id, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitReason,
+        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitReason, job.retryExhausted, job.retryBlockReason,
         job.createdAt, job.startedAt, job.finishedAt, job.durationMs, job.runtimeTaskId, job.segmentId,
+    ].join("\u0001")).join("\u0002");
+    const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
+        job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.detail,
     ].join("\u0001")).join("\u0002");
     return [
         status.pipeline?.status, status.pipeline?.review_mode, status.pipeline?.media_mode,
@@ -574,7 +578,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
         (status.approvals || []).join(","), (status.releasedMedia || []).join(","), status.sampleMode,
         status.budget?.limitMicrocredits, status.budget?.spentMicrocredits, status.budget?.exceeded,
         pause?.paused, pause?.reason, jobs, (status as any).jobCounts ? JSON.stringify((status as any).jobCounts) : "",
-        segmentJobs,
+        segmentJobs, inbox,
     ].join("\u0003");
 }
 
@@ -602,6 +606,8 @@ function DramaStudioInner() {
     // 提前到 useStudioData 之前声明：数据 hook 需要「流水线是否在跑」来决定是否轮询制作稿/成片。
     const backendUrl = useBackendStore((state) => state.url);
     const pipelineOwner = JSON.stringify([backendUrl, dramaId]);
+    const retryOwnerRef = useRef(pipelineOwner);
+    retryOwnerRef.current = pipelineOwner;
     const activePipelineOwner = useRef(pipelineOwner);
     activePipelineOwner.current = pipelineOwner;
     const [pipelineSnapshot, setPipelineSnapshot] = useState<{ owner: string; value: DramaPipelineStatus | null } | null>(null);
@@ -689,6 +695,33 @@ function DramaStudioInner() {
     useEffect(() => { inboxNavigationRef.current += 1; }, [dramaId, inboxLocation, topTab]);
     const [assetsInitialSub, setAssetsInitialSub] = useState<"library" | "audit" | "versions" | undefined>(undefined);
     const [assetsInitialKind, setAssetsInitialKind] = useState<"角色" | "道具" | "场景" | undefined>(undefined);
+    const inspectInboxTask = async (item: StudioInboxItem) => {
+        if (!dramaId || !item.runtimeTaskId) return;
+        try {
+            const { tasks } = await fetchBackendTasks({ taskId: item.runtimeTaskId });
+            const task = tasks?.length === 1 ? tasks[0] : undefined;
+            if (retryOwnerRef.current !== pipelineOwner) return;
+            if (!task || !matchesStudioOriginalTask(task, item, dramaId)) {
+                return void message.warning("未能核对原任务的归属或状态，没有重新提交");
+            }
+            const reason = String(task.params?.waitReason || task.error || "");
+            const unknown = Boolean(task.params?.engineObservationBlocked) || (item.observationOnly && task.status !== "succeeded" && task.status !== "cancelled"
+                && (task.status !== "failed" || !reason || isVideoObservationFailure(reason)));
+            modal.info({
+                title: "原任务状态",
+                content: <div className="space-y-1">
+                    <p>{unknown ? "原任务状态尚不能确认，未重新提交。连接恢复后请再次检查。" :
+                        task.status === "succeeded" ? "原任务已完成，请先核对本段已有结果。" :
+                        task.status === "failed" || task.status === "cancelled" ? "原任务已结束。请先核对本段的当前提示词、参考图和已有结果，再决定是否发起新任务。" :
+                        "原任务仍在队列中或未结束，不能重复提交。"}</p>
+                    {reason ? <p className="break-words text-muted-foreground">{reason}</p> : null}
+                </div>,
+            });
+        } catch {
+            message.warning("暂时读不到原任务，没有重新提交");
+        }
+    };
+
     /** 按集核查「打开资产设定」：资产库要选中的真实资产记录（ID+名称+分类）。 */
     const [assetsFocus, setAssetsFocus] = useState<{ assetId: string; name: string; kind: string } | null>(null);
     const [pipelineBusy, setPipelineBusy] = useState(false);
@@ -1111,10 +1144,12 @@ function DramaStudioInner() {
     // 影策暂停按钮看后端 production.status，不是「每集都完成」的本地派生：重新改编会把后端流水线
     // 重新置 running，此时即使集状态还停在已完成，也必须继续显示暂停/继续入口。
     const showProductionControls = !pipelineAllDone || productionState.stage !== "done";
-    /** 影策「重试失败」入口的 N：只取 pipeline jobs 里 status=failed 的真实数量，不拿 generation-logs 近似。 */
-    const pipelineFailedCount = useMemo(() => (pipeline?.jobs || []).filter((j) => String(j.status) === "failed").length, [pipeline]);
-    /** 「待重试」只算后端真会重排的作业；熔断终态需人工介入，点了重试也不会变。 */
-    const pipelineRetryableCount = useMemo(() => (pipeline?.jobs || []).filter((j) => String(j.status) === "failed" && !j.retryExhausted).length, [pipeline]);
+    const formalRecoveryItems = useMemo(() => pipelineRecoveryItems(pipeline, episodes), [pipeline, episodes]);
+    const batchRecoveryJobs = useMemo(() => studioRetryCandidates(formalRecoveryItems), [formalRecoveryItems]);
+    const pipelineFailedCount = formalRecoveryItems.length;
+    const pipelineRetryableCount = batchRecoveryJobs.size;
+    const unlistedRetryJobs = Math.max(0, Number(pipeline?.jobCounts?.retryableFailed || 0) - pipelineRetryableCount
+        - formalRecoveryItems.filter(item => item.observationOnly && !item.retryExhausted).length);
     const pipelineModeLabel = `${studioSettings.reviewMode === "auto" ? "全自动" : studioSettings.reviewMode === "sample" ? "样片确认" : "每集审阅"} · ${studioSettings.mediaMode === "auto" ? "自动出片" : "手动放行"}`;
 
     const handlePipelineStart = () => {
@@ -2017,35 +2052,21 @@ function DramaStudioInner() {
         });
     };
 
-    const handleRetryAll = async () => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        if (busy || bulkRetryableCount === 0 || bulkRetryInFlight.current) return;
-        bulkRetryInFlight.current = true;
-        setBusy("retry");
-        try {
-            // 影策 RetryFailedDrama → requestDramaWork：产出类动作先恢复，否则重排的作业不会被派发。
-            await resumeIfPaused();
-            // 影策 /retry-failed：把流水线里失败的任务重新入队；后端新能力此前只 import 未调用。
-            const result = await retryFailedDramaPipeline(dramaId);
-            // 重放后立即刷新 pipeline 状态，让顶部失败计数/按钮随真值变化。
-            await fetchDramaPipelineStatus(dramaId).then((s) => setPipeline(s)).catch(() => undefined);
-            await refreshAll();
-            const requeued = Number(result?.requeued || 0);
-            const skipped = Number(result?.skippedByLimit || 0);
-            // 熔断作业保留 failed 终态：只说「没有可重试」会让人误以为错误已解决，必须点明需人工介入。
-            if (skipped > 0) {
-                message.warning(requeued > 0
-                    ? `已重新排队 ${requeued} 项失败任务；另有 ${skipped} 项已达重试上限，需人工处理`
-                    : `${skipped} 项已达重试上限，需人工处理（已刷新制作数据；重试不会重排这些作业）`);
-            } else {
-                message.success(requeued > 0 ? `已重新排队 ${requeued} 项失败任务` : "没有可重试的失败任务，已刷新全部制作数据");
-            }
-        } catch (error) {
-            message.error(`重试失败：${(error as Error).message}`);
-        } finally {
-            bulkRetryInFlight.current = false;
-            setBusy(null);
-        }
+    const handleRetryAll = () => {
+        if (!batchRecoveryJobs.size || busy || bulkRetryInFlight.current) return;
+        const jobs = [...batchRecoveryJobs.values()];
+        modal.confirm({
+            title: `重新排队 ${jobs.length} 项已确认的失败作业？`,
+            content: <div className="space-y-1">
+                <p>仅提交以下已确认身份的失败作业（含本页折叠项），重置其尝试次数。历史日志、待核对及已达上限的作业不在这批。</p>
+                {unlistedRetryJobs > 0 ? <p>后端另统计 {unlistedRetryJobs} 项未列出身份，本次不会提交。</p> : null}
+                <ul className="list-disc pl-4">{jobs.slice(0, 8).map(item => <li key={item.id}>{item.title}</li>)}</ul>
+                {jobs.length > 8 ? <p>另有 {jobs.length - 8} 项已确认身份的折叠作业。</p> : null}
+                {paused ? <p>将先恢复本剧制作，再按作业重新排队。</p> : null}
+            </div>,
+            okText: "确认重新排队", cancelText: "取消",
+            onOk: () => handleRetryJobs(jobs, false),
+        });
     };
 
     const handleTogglePause = async () => {
@@ -2122,33 +2143,58 @@ function DramaStudioInner() {
         message.success("已自动继续制作");
     };
 
-    /** 人工确认的重试：后端按作业重置 attempt 绕过熔断上限；暂停时先恢复，否则重排了也不会派发。 */
-    const handleRetryJobs = async (jobIds: string[]) => {
-        if (!dramaId) return void message.warning("请先选择剧目");
-        if (!jobIds.length) return;
+    /** Revalidate the captured job list before writing, and acknowledge only matching Backend receipts. */
+    const handleRetryJobs = async (items: StudioInboxItem[], includeExhausted: boolean) => {
+        if (!dramaId || !items.length || bulkRetryInFlight.current || retryOwnerRef.current !== pipelineOwner) return;
+        bulkRetryInFlight.current = true;
         setBusy("retry");
         try {
-            await resumeIfPaused();
+            const snapshot = await fetchDramaPipelineStatus(dramaId);
+            if (!snapshot.ok || retryOwnerRef.current !== pipelineOwner) return;
+            const safe = studioRetryCandidates(pipelineRecoveryItems(snapshot, episodes), includeExhausted);
+            const failures: Array<{ id: string; title: string; reason: string }> = [];
+            const ready = items.filter(item => {
+                if (item.jobId && safe.has(item.jobId)) return true;
+                failures.push({ id: item.id, title: item.title, reason: "当前状态或归属已变化，未重新排队" });
+                return false;
+            });
+            if (ready.length) await resumeIfPaused();
             let requeued = 0;
-            const failures: string[] = [];
-            for (const jobId of jobIds) {
+            for (const item of ready) {
                 try {
-                    const res = await retryDramaPipelineJob(dramaId, jobId);
-                    if (res?.ok) requeued += 1;
-                    else failures.push(`${jobId}：后端未确认`);
+                    if (retryOwnerRef.current !== pipelineOwner || useBackendStore.getState().url !== backendUrl) throw new Error("剧目或后端已切换，未提交");
+                    const res = await retryDramaPipelineJob(dramaId, item.jobId!);
+                    if (res?.ok && (res.jobId === item.jobId || (res.jobId && res.retriedCastJobId === item.jobId))) requeued += 1;
+                    else throw new Error("后端未返回该作业的确认");
                 } catch (error) {
-                    failures.push(`${jobId}：${(error as Error).message}`);
+                    failures.push({ id: item.id, title: item.title, reason: (error as Error).message });
                 }
             }
-            await fetchDramaPipelineStatus(dramaId).then((s) => setPipeline(s)).catch(() => undefined);
-            await refreshAll();
-            if (failures.length) message.warning(`已手动重新排队 ${requeued} 项；${failures.length} 项失败：${failures[0]}`);
-            else message.success(`已手动重新排队 ${requeued} 项失败任务（尝试次数已重置）`);
+            if (retryOwnerRef.current === pipelineOwner) {
+                await fetchDramaPipelineStatus(dramaId).then((next) => { if (retryOwnerRef.current === pipelineOwner) setPipeline(next); }).catch(() => undefined);
+            }
+            if (failures.length) modal.info({
+                title: `已确认重新排队 ${requeued} 项 · ${failures.length} 项未重新排队`,
+                content: <ul className="max-h-60 space-y-1 overflow-auto">{failures.map(failure => <li key={failure.id}>{failure.title}：{failure.reason}</li>)}</ul>,
+            });
+            else if (requeued > 0) message.success(`已确认重新排队 ${requeued} 项（尝试次数已重置）`);
+            await refreshAll().catch(() => undefined);
         } catch (error) {
-            message.error(`手动重试失败：${(error as Error).message}`);
+            message.error(`未能重新排队：${(error as Error).message}`);
         } finally {
+            bulkRetryInFlight.current = false;
             setBusy(null);
         }
+    };
+
+    const confirmRetryJob = (item: StudioInboxItem) => {
+        if (!studioRetryCandidates([item], true).size || busy) return;
+        modal.confirm({
+            title: `重试：${item.title}？`,
+            content: `${item.retryExhausted ? "这项已达重试上限。确认后将重置尝试次数并重新入队。" : "将重置该作业尝试次数并重新入队。"}${paused ? "会先恢复本剧制作。" : ""}`,
+            okText: item.retryExhausted ? "手动重试" : "确认重试", cancelText: "取消",
+            onOk: () => handleRetryJobs([item], true),
+        });
     };
 
     /** 人工取消单条排队作业：只取消这一条，不恢复暂停中的流水线；成功后关详情并刷新队列。 */
@@ -2200,34 +2246,16 @@ function DramaStudioInner() {
         return sum + (Number.isFinite(f) && f > 0 ? f / headFps : 0);
     }, 0);
 
-    // 影策 inbox：真实生成错误 + 阶段缺口，已由数据层按集归并。
-    // 数据层的 inbox 只来自 generation_logs，不含 pipeline.jobs 的失败作业（script/assets/
-    // prompts/video/render）。这些作业失败是流水线真正的错误，底部队列能看到、待处理页却
-    // 显示「一切顺利」，两处口径不一致。这里把失败的 pipeline 作业补进待处理页。
     const inbox = useMemo<StudioInboxItem[]>(() => {
-        const items: StudioInboxItem[] = [...hookInbox];
-        for (const j of pipeline?.jobs || []) {
-            if (String(j.status || "").toLowerCase() !== "failed") continue;
-            const stage = String(j.stage || "");
-            const ep = episodeById.get(String(j.episodeId || ""));
-            const label = PIPELINE_STAGE_LABEL[stage] || stage || "作业";
-            items.push({
-                id: `pipeline:${String(j.id || "")}`,
-                kind: "job_failed",
-                severity: "error",
-                title: `${ep ? `第 ${ep.no} 集` : "剧目"} · ${label}失败`,
-                detail: String(j.error || `${label}作业失败${Number(j.attempt) > 1 ? `（已重试 ${j.attempt} 次）` : ""}`),
-                // 分集已删除时 ep 查不到，但仍要保留作业自带的 ID：卡片「查看原因」据此跳转，
-                // 页面会给出「分集不存在」的可恢复提示，而不是点了没反应。
-                episodeId: ep?.id || String(j.episodeId || "") || undefined,
-                episodeNo: ep?.no,
-                retryExhausted: Boolean(j.retryExhausted),
-                jobId: String(j.id || ""),
-            });
-        }
-        return items;
-    }, [hookInbox, pipeline?.jobs, episodeById]);
-    const bulkRetryableCount = inboxBulkRetryableCount(inbox, pipeline?.jobCounts?.retryableFailed);
+        const coveredRuntime = new Set(formalRecoveryItems.filter(item => item.runtimeTaskId)
+            .map(item => JSON.stringify([item.episodeId, item.runtimeTaskId, item.segmentStep])));
+        const history = hookInbox.filter(item => !item.runtimeTaskId
+            || !coveredRuntime.has(JSON.stringify([item.episodeId, item.runtimeTaskId, item.segmentStep]))).map(item =>
+            item.logOnly && item.segmentStep === "video" && isVideoObservationFailure(item.detail)
+                ? { ...item, observationOnly: true } : item);
+        return [...formalRecoveryItems, ...history];
+    }, [hookInbox, formalRecoveryItems]);
+    const bulkRetryableCount = batchRecoveryJobs.size;
 
     // 底部队列失败项：覆盖 inbox 全部真实失败 kind（cast_failed 参考图 / segment_failed 段视频 /
     // episode_error 分集错误 / job_failed 任务失败），排除 stage_gap（规划缺口非生成失败）。
@@ -2237,7 +2265,7 @@ function DramaStudioInner() {
     // 不进待重试计数——否则失败页签数能大于 jobCounts.failed（2026-12-12 实证：待重试5 vs 作业 failed=1）。
     // 段级失败同样走 segmentJobs 真作业行（后端 inbox segment_failed 同口径去重后由 pipeline jobFailed 合并）。
     const errorInbox = useMemo(() => inbox.filter((item) => {
-        if (item.kind === "stage_gap") return false;
+        if (item.kind === "stage_gap" || item.kind === "segment_failed") return false;
         if (item.kind === "job_failed") return true;
         return Boolean((item as { jobId?: string }).jobId);
     }), [inbox]);
@@ -3578,7 +3606,9 @@ function DramaStudioInner() {
                             onOpenSettings={() => setTopTab("设置")}
                             onStartVideo={() => void handlePipelineStart()}
                             onRetryAll={() => void handleRetryAll()}
-                            onRetryJobs={(jobIds) => void handleRetryJobs(jobIds)}
+                            onRetryJob={confirmRetryJob}
+                            unlistedRetryJobs={unlistedRetryJobs}
+                            onInspectTask={(item) => void inspectInboxTask(item)}
                             onReleaseMedia={handleReleaseMedia}
                             onOpenAssets={openAssetsFor}
                             bulkRetryableCount={bulkRetryableCount}
@@ -3723,14 +3753,14 @@ function DramaStudioInner() {
                         不再 jobCounts.failed + errorInbox 双计（2026-12-12 实证双计成「待重试5 vs 页签7」）。 */}
                     {retryCount > 0 ? (
                         <>
-                            <span className="flex items-center gap-2 text-rose-600"><CircleAlert className="size-3.5" /> 待重试 <b className="font-semibold">{retryCount}</b></span>
+                            <span className="flex items-center gap-2 text-rose-600"><CircleAlert className="size-3.5" /> 作业失败 <b className="font-semibold">{retryCount}</b>{bulkRetryableCount > 0 ? ` · 可重试 ${bulkRetryableCount}` : ""}</span>
                             <button
                                 type="button"
                                 onClick={handleRetryAll}
                                 disabled={Boolean(busy) || bulkRetryableCount === 0}
                                 className="inline-flex h-6 items-center rounded px-1.5 font-medium text-foreground underline-offset-2 hover:bg-foreground/5 hover:underline disabled:opacity-60"
                             >
-                                {busy === "retry" ? "重试中…" : "全部重试"}
+                                {busy === "retry" ? "重试中…" : unlistedRetryJobs ? "重试已确认项" : "全部重试"}
                             </button>
                         </>
                     ) : null}

@@ -14,16 +14,23 @@ export type SegmentExecutionOwner = { kind: "episode" | "canvas"; id: string };
 export type SegmentExecutionTarget = { targetId: string; nodeId: string; segmentId: string; taskId: string; parentTaskId: string; nodeTaskId: string };
 export type SegmentExecution = { taskId: string; parentTaskId?: string; runId?: string; status?: string; waitReason?: string; error?: string };
 
+/** The production owner and archive gate apply before resolving task or receipt identity. */
+export function isOwnedH3ExecutionNode(node: Record<string, unknown>, owner: SegmentExecutionOwner): boolean {
+    if (!isH3CanvasNode(node)) return false;
+    const metadata = object(node.metadata);
+    return !metadata.productionArchiveLabel && (!metadata.productionOwnerKind || metadata.productionOwnerKind === owner.kind)
+        && (!metadata.productionOwnerId || metadata.productionOwnerId === owner.id);
+}
+
 /** An archived/copied sibling is not an execution target. Legacy untagged nodes
  * are accepted only on the episode's own canvas and with an unambiguous target. */
 export function segmentExecutionTargets(nodes: unknown, owner: SegmentExecutionOwner): Map<string, SegmentExecutionTarget> {
     const byTarget = new Map<string, SegmentExecutionTarget>();
     const ambiguous = new Set<string>();
     for (const node of rows(nodes)) {
-        if (!isH3CanvasNode(node)) continue;
+        if (!isOwnedH3ExecutionNode(node, owner)) continue;
         const metadata = object(node.metadata), nodeId = str(node.id);
-        if (!nodeId || metadata.productionArchiveLabel || (metadata.productionOwnerKind && metadata.productionOwnerKind !== owner.kind)
-            || (metadata.productionOwnerId && metadata.productionOwnerId !== owner.id)) continue;
+        if (!nodeId) continue;
         for (const clip of rows(metadata.segments)) {
             const targetId = str(object(clip.productionClipProjection).targetId), segmentId = str(clip.id);
             if (!targetId || !segmentId || ambiguous.has(targetId)) continue;

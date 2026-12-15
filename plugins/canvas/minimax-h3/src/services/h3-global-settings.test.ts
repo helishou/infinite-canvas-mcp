@@ -78,8 +78,8 @@ test("global continuation edits target every formal outgoing boundary and keep t
 test("global resolution preserves unrelated workflow inputs, legacy keys and inherited values", () => {
     const key = "local::test::flow";
     const clips: H3Segment[] = [
-        { id: "a", selectedVideoModelFieldValues: { flow: { seed: 17 }, discarded: { seed: 99 } } },
-        { id: "b", h3ParameterPolicy: "defaults" },
+        { id: "a", selectedVideoModel: "local::test", selectedVideoModelEnabled: true, selectedVideoModelFieldValues: { flow: { seed: 17 }, discarded: { seed: 99 } } },
+        { id: "b", selectedVideoModel: "local::test", h3ParameterPolicy: "defaults" },
     ];
     const metadata = { h3GlobalSettings: { selectedVideoModelFieldValues: { previous: { mode: "saved" } } } };
     const patch = { selectedVideoModelFieldValues: { [key]: { width: 1620, height: 900 } } };
