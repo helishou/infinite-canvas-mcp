@@ -738,9 +738,10 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                     const key = String(s.resultStorageKey || "");
                     const results = Array.isArray(s.results) ? s.results : [];
                     // 与 resultStorageKey 对齐地取结果条目：restore_h3_output 回切旧版本时，末尾条目未必是当前视频。
-                    const chosen = results.find((item) => String((item as Record<string, unknown>).storageKey || "") === key)
-                        ?? (results.length ? results[results.length - 1] : s);
-                    const r = chosen as Record<string, unknown>;
+                    const chosen = key
+                        ? results.find((item) => String((item as Record<string, unknown>)?.storageKey || "") === key)
+                        : results.slice().reverse().find((item) => (item as Record<string, unknown>)?.storageKey);
+                    const r = (chosen || {}) as Record<string, unknown>;
                     // 画布段的提示词/参考图绑定是创作真值，即使该段还没有成片也要带出（段卡据此显示，不再只依赖过时 artifact）。
                     const canvasPrompt = String(s.prompt || "");
                     const canvasRefs = Array.isArray(s.referenceBindings) ? s.referenceBindings as Array<Record<string, unknown>> : [];
@@ -759,7 +760,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                         // 段卡片的 segId 就是 productionClipProjection.targetId；没有投影就不猜关联。
                         targetId: targetId || undefined,
                         title: String(s.title || node.title || "剧情段"),
-                        storageKey: String(r.storageKey || key),
+                        storageKey: key || String(r.storageKey || ""),
                         duration: Number(s.duration || 0),
                         status: String(s.status || ""),
                         inputOutdated: Boolean(s.inputOutdated),

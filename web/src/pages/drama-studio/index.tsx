@@ -3395,9 +3395,8 @@ function DramaStudioInner() {
                                         } finally { markRescripting(rescriptId, false); }
                                     })()}
                                     rescripting={rescriptingIds.has(current.id)}
-                                    onCompose={() => void (async () => {
+                                    onCompose={(clips) => void (async () => {
                                         const composeId = current.id;
-                                        const clips = clipMedia.filter((c) => String(c.storageKey || "").startsWith("video:"));
                                         const videos = clips.map((c, i) => ({ name: `Clip-${i + 1}.mp4`, storageKey: c.storageKey, url: "" }));
                                         if (!videos.length) { message.warning("本集还没有可用的段视频，无法合成"); return; }
                                         markComposing(composeId, true);

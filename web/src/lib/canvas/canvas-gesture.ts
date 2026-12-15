@@ -1,3 +1,6 @@
+// CSS pixels, independent of world zoom.
+export const TOUCH_DRAG_THRESHOLD = 8;
+
 export type CanvasTool = "select" | "pan";
 
 /** Decide whether this pointer-down belongs to viewport panning or a canvas control. */

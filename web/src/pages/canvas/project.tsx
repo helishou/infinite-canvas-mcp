@@ -2805,11 +2805,10 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         [projectId],
     );
     const handleNodeResizeEnd = useCallback(
-        (nodeId: string, boundsOverride?: CanvasResizePreviewBounds) => {
-            const previewBounds = boundsOverride || resizePreviewBoundsRef.current.get(nodeId);
-            // 只有用户拖拽（没有自动适配传入的 bounds）才把尺寸记为用户选择；
-            // 换图自动适配也会调用这里，不能反过来覆盖这个标记。
-            const manualResize = !boundsOverride;
+        (nodeId: string, boundsOverride?: CanvasResizePreviewBounds | null) => {
+            // 仅手动松开才提交预览并标记用户尺寸；取消传 null，换图自动适配传实际尺寸。
+            const manualResize = boundsOverride === undefined;
+            const previewBounds = manualResize ? resizePreviewBoundsRef.current.get(nodeId) : boundsOverride;
             if (previewBounds) {
                 setNodes((prev) => {
                     const resizedNode = prev.find((node) => node.id === nodeId);

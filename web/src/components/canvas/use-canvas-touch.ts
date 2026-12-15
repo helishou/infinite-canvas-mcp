@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useRef, type PointerEvent as ReactPointerEvent, type RefObject } from "react";
+import { TOUCH_DRAG_THRESHOLD } from "@/lib/canvas/canvas-gesture";
 import type { ViewportTransform } from "@/types/canvas";
 import type { ViewportChangeOptions } from "./infinite-canvas";
 
 type Contact = ReactPointerEvent<HTMLDivElement>;
 type Point = Pick<Contact, "clientX" | "clientY">;
-
-const DRAG_THRESHOLD = 8; // CSS pixels, independent of world zoom.
 
 function cameraAnchor(first: Point, second: Point, surface: DOMRect, view: ViewportTransform) {
     const x = (first.clientX + second.clientX) / 2 - surface.left;
@@ -51,7 +50,7 @@ export function useCanvasTouch({
     const onPointerDownCapture = (event: Contact) => {
         if (!active || event.pointerType !== "touch") return;
         const target = event.target as Element;
-        if (!event.currentTarget.contains(target) || target.closest("[data-canvas-node-panel],[data-canvas-node-toolbar],[data-connection-create-menu],[data-resize-handle]")) return;
+        if (!event.currentTarget.contains(target) || target.closest("[data-canvas-node-panel],[data-canvas-node-toolbar],[data-connection-create-menu]")) return;
         if (!gesture.current) {
             if (!target.closest("[data-node-id]") && target.closest("button,input,textarea,select,[data-canvas-no-zoom],[data-connection-id]")) return;
             gesture.current = { start: event, points: new Map(), mode: "pending" };
@@ -75,7 +74,10 @@ export function useCanvasTouch({
         const { start, points } = state;
         points.set(event.pointerId, event);
         if (state.mode === "pending") {
-            if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) <= DRAG_THRESHOLD) return;
+            // The corner owns its one-finger resize. Track the contact so a
+            // second finger can still take over as a camera gesture.
+            if ((start.target as Element).closest("[data-resize-handle]")) return;
+            if (Math.hypot(event.clientX - start.clientX, event.clientY - start.clientY) <= TOUCH_DRAG_THRESHOLD) return;
             const nodeId = (start.target as Element).closest<HTMLElement>("[data-node-id]")?.dataset.nodeId;
             if (nodeId) {
                 if (!onTouchNodeDrag?.(start, nodeId)) return;

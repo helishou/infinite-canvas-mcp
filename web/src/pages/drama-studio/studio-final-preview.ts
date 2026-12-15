@@ -7,10 +7,12 @@
  * - 播放器 loadedmetadata 拿到的成片真实时长是最终锚点：整条时间轴按实测时长缩放，避免拼接误差导致高亮漂移。
  * 没有真值（无 shots / 无 fps / 无时长）时不编造：返回空列表或按可用帧数均分。
  */
+import { buildSegmentTargetIndex } from "./studio-segment-targets";
 import { studioRows, utterancesOfShot, type StudioRow, type StudioSource } from "./studio-utterance";
 
 export type PreviewClip = {
     id?: string;
+    nodeId?: string;
     targetId?: string;
     storageKey?: string;
     duration?: number;
@@ -75,13 +77,29 @@ type SegmentGroup = {
     fallbackSec: number;
 };
 
-function clipForSegment(segments: StudioRow[], clips: PreviewClip[], seg: StudioRow, i: number): PreviewClip | undefined {
-    const id = str(seg.id);
-    return clips.find((c) => (id && (str(c.targetId) === id || str(c.id) === id)))
-        ?? (clips.length === segments.length ? clips[i] : undefined);
+/**
+ * 只按当前制作稿的剧情段和真实 H3 绑定取片。重拆镜后，旧段仍可能留在同一张画布上；
+ * 数量相等不意味着一一对应。返回的下标始终是源稿段号，缺段留空，避免预览和批注移位。
+ */
+export function finalClipSlots<T extends PreviewClip>(source: StudioSource, media: readonly T[], clipGroups?: unknown): (T | undefined)[] {
+    const segments = studioRows(source.segments);
+    const videos = media.filter(clip => str(clip.storageKey).startsWith("video:"));
+    if (!segments.length) return videos;
+    const targets = buildSegmentTargetIndex({ clipGroups });
+    const address = (nodeId: string, clipId: string) => JSON.stringify([nodeId, clipId]);
+    const bound = new Map([...targets].map(([id, target]) => [address(target.nodeId, target.segmentId), id]));
+    const byTarget = new Map<string, T | undefined>();
+    for (const clip of videos) {
+        const binding = bound.get(address(str(clip.nodeId), str(clip.id)));
+        const id = str(clip.targetId) || binding || str(clip.id);
+        if (!id || (binding ? binding !== id : targets.has(id))) continue;
+        // 无完整制作绑定且多个节点声称同一段时，不能按遍历顺序任选。
+        byTarget.set(id, byTarget.has(id) ? undefined : clip);
+    }
+    return segments.map(segment => byTarget.get(str(segment.id)));
 }
 
-function buildGroups(source: StudioSource, clips: PreviewClip[]): SegmentGroup[] {
+function buildGroups(source: StudioSource, clips: readonly (PreviewClip | undefined)[]): SegmentGroup[] {
     const shots = studioRows(source.shots);
     const segments = studioRows(source.segments);
     if (!segments.length) {
@@ -93,7 +111,7 @@ function buildGroups(source: StudioSource, clips: PreviewClip[]): SegmentGroup[]
     shots.forEach((sh, i) => position.set(sh, i));
     const groups: SegmentGroup[] = segments.map((seg, i) => ({
         segmentIndex: i,
-        clip: clipForSegment(segments, clips, seg, i),
+        clip: clips[i],
         shots: [],
         fallbackSec: segmentSec(seg, source),
     }));
@@ -147,17 +165,18 @@ function buildGroups(source: StudioSource, clips: PreviewClip[]): SegmentGroup[]
 export function finalPreviewTimeline(
     source: StudioSource,
     clipMedia: readonly PreviewClip[] = [],
-    options: { segmentIndex?: number; videoDuration?: number } = {},
+    options: { segmentIndex?: number; videoDuration?: number; clipGroups?: unknown } = {},
 ): { shots: FinalPreviewShot[]; totalSec: number } {
     const shots = studioRows(source.shots);
     if (!shots.length) return { shots: [], totalSec: 0 };
-    const videos = clipMedia.filter((c) => str(c.storageKey).startsWith("video:"));
-    let groups = buildGroups(source, videos);
+    let groups = buildGroups(source, finalClipSlots(source, clipMedia, options.clipGroups));
+    let shotOffset = 0;
     if (typeof options.segmentIndex === "number") {
         const picked = groups[options.segmentIndex];
-        // 段关联缺失时单段播放也要有分镜可看，不能空表。
-        if (picked?.shots.length) groups = [picked];
-        else if (groups.length) groups = [{ ...groups[0], clip: picked?.clip || groups[0].clip, shots }];
+        if (!picked) return { shots: [], totalSec: 0 };
+        // 修改意见按全集镜 key 写回。单段播放器只重置时间，不能把第二段的镜 key 从 0 重编。
+        shotOffset = groups.slice(0, options.segmentIndex).reduce((count, group) => count + group.shots.length, 0);
+        groups = [picked];
     }
 
     type TimedGroup = SegmentGroup & { start: number; dur: number; localSecs: number[]; scale: number };
@@ -183,9 +202,10 @@ export function finalPreviewTimeline(
             const end = t + local * globalScale;
             const lines = utterancesOfShot(source, sh);
             const cam = (sh.camera || {}) as StudioRow;
-            const order = num(sh.story_order);
+            const order = Number(sh.story_order ?? NaN);
+            const index = shotOffset + result.length;
             result.push({
-                key: `${str(sh.id) || sh.story_order || result.length}:${result.length}`,
+                key: `${str(sh.id) || sh.story_order || index}:${index}`,
                 id: str(sh.id),
                 no: Number.isFinite(order) && order >= 0 ? order + 1 : shots.indexOf(sh) + 1,
                 start: t,

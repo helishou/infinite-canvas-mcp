@@ -7,6 +7,8 @@ description: Implemented changes that still need manual verification
 
 - Canvas: in both themes, verify node editors and anchored pop-ups, Clip drops, clipboard ownership, result batches and asset writes. Browser fixtures cover mocked services; test file import and mobile gestures on a physical device separately.
 
+- Touch resizing: select a node and drag a blue square. Check that the opposite corner stays put, images keep their aspect ratio by default, and one undo restores the original size. Add a second finger mid-drag to zoom the canvas without saving a resize. If the handles are hidden at low zoom, pinch out first.
+
 - Production and media: exercise stale task recovery, approval gates, atomic rollback, active reloading and cancellation during file/channel waits. A superseded task must not overwrite its replacement or leave a held budget. Use stubbed providers before trying real generation.
 - MCP node reads: call `canvas_get_state` with `nodeIds` for a Clip node with past results. With `projection` omitted, toggling `includeConnections` should change only the edges, preserving current prompts and history counts. Request `projection: full` for complete history; the existing output limit still applies.
 
@@ -16,6 +18,8 @@ description: Implemented changes that still need manual verification
 - Canvas entity editing: open a character, scene, and prop in both themes; select a compatible image or cancel with Escape. Verify draft values survive cancellation, the scene color card keeps its own slot, and choosing a reference does not replace a character’s primary look.
 
 - Local engine development: several saves during an active job should coalesce into one rebuild/restart after idle; if task status cannot be read, keep the running process. This launcher check does not replace end-to-end testing against the separate comfyui2api checkout.
+
+- Studio final preview: use a two-segment draft with only the second video and an obsolete video on the canvas. Expect 1/2 ready, the second segment’s shots in the player and manual composition disabled. Add a review note, then finish the first segment. Manual composition should submit only the two current videos in script order, even with reversed canvas order. Check that the note stays on its original shot.
 
 - Batch reference generation for props: with several props whose display names differ from asset-card names, generation must resolve the exact production-entity node by asset ID instead of failing with REGEN_NODE_NOT_FOUND or writing to another prop. If the entity node is genuinely missing, the existing prepareTargets path must materialize it idempotently before generation.
 

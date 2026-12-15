@@ -63,6 +63,22 @@
   [data-canvas-node-panel] .canvas-authored-prompt > * { min-width:0; }
 }
 @media (pointer: coarse) {
+  /* Show screen-sized corners only on a selection large enough for the
+     two 44px targets (corner and mid-edge port) to stay distinct. */
+  /* A nearby clickable title can win browser touch retargeting even
+     when elementFromPoint reports the corner. Leave it its own hit area. */
+  [data-touch-resize] > [data-canvas-node-drag-handle] {
+    inset-inline:max(12px, calc(26px / var(--canvas-zoom, 1)));
+  }
+  [data-resize-handle] { pointer-events:none; }
+  [data-touch-resize] > div > [data-resize-handle] {
+    display:grid; place-items:center; pointer-events:auto; z-index:66;
+    border-color:inherit; scale:calc(1.58 / var(--canvas-zoom, 1));
+  }
+  [data-touch-resize] > div > [data-resize-handle]::before {
+    content:""; width:7px; height:7px; border:1.5px solid; border-color:inherit;
+    border-radius:2px; background:var(--popover);
+  }
   /* A world-space port is 48px. Keep at least 44 screen pixels even on overview nodes. */
   [data-canvas-viewport-transform] [data-connection-handle] { scale:max(1,calc(0.92 / var(--canvas-zoom, 1))); }
   .canvas-create-popover button, .canvas-node-actions-menu .ant-dropdown-menu-item, [data-production-node-actions] button { min-height:44px; }

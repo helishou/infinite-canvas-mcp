@@ -1,4 +1,4 @@
-import { useCanvasTransientEscape } from "@/lib/canvas/canvas-host";
+import { useCanvasHost, useCanvasTransientEscape } from "@/lib/canvas/canvas-host";
 import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { useNavigate } from "react-router-dom";
@@ -28,6 +28,7 @@ import type { EntityDrop } from "@/lib/canvas/entity-node-edit";
 import { canvasNodeImage, hasRenderableCanvasImage, isEntityAssetNode } from "@/lib/canvas/canvas-image-renderability";
 import { SmartImageHistoryActions } from "./smart-image-history-actions";
 import { fitImageNodeSize, IMAGE_NODE_MIN_SIDE, isAspectLockedImageNode } from "@/lib/canvas/canvas-node-size";
+import { TOUCH_DRAG_THRESHOLD } from "@/lib/canvas/canvas-gesture";
 import { shouldStartCanvasNodeDrag } from "./canvas-node-drag";
 import { CanvasNodePanelFrame } from "./canvas-node-panel-frame";
 import { useCanvasNodeLivePreview, type CanvasNodeLivePreview } from "@/services/canvas-node-live-preview";
@@ -85,7 +86,8 @@ export type CanvasNodeProps = {
     onConnectStart: (event: React.MouseEvent, nodeId: string, handleType: "source" | "target") => void;
     onResizeStart: (nodeId: string) => void;
     onResize: (nodeId: string, width: number, height: number, position?: Position) => void;
-    onResizeEnd: (nodeId: string, bounds?: { width: number; height: number; position: Position }) => void;
+    // Omitted bounds commit the manual preview; null discards it; explicit bounds auto-fit media.
+    onResizeEnd: (nodeId: string, bounds?: { width: number; height: number; position: Position } | null) => void;
     onEditEntity?: (node: CanvasNodeData) => void;
     onEntityDrop?: (node: CanvasNodeData, ref: EntityDrop) => void;
     onTitleChange: (nodeId: string, title: string) => void;
@@ -803,18 +805,9 @@ export const CanvasNode = React.memo(function CanvasNode({
                         : theme.node.stroke;
     const textareaRef = useRef<HTMLDivElement>(null);
     const titleInputRef = useRef<HTMLInputElement>(null);
-    const resizeRef = useRef({
-        isResizing: false,
-        corner: "bottom-right" as ResizeCorner,
-        startX: 0,
-        startY: 0,
-        startLeft: 0,
-        startTop: 0,
-        startWidth: 0,
-        startHeight: 0,
-        keepRatio: false,
-        ratio: 1,
-    });
+    const active = useCanvasHost()?.active ?? true;
+    const cancelResize = useRef<(() => void) | null>(null);
+    useEffect(() => () => cancelResize.current?.(), [active, data.id, projectId]);
     useEffect(() => {
         setTitleDraft(data.title || "");
     }, [data.title]);
@@ -867,26 +860,40 @@ export const CanvasNode = React.memo(function CanvasNode({
         return () => window.removeEventListener("pointerdown", handleOutsidePointerDown, true);
     }, [isEditingContent]);
 
-    const handleResizeMove = useCallback(
-        (event: MouseEvent) => {
-            if (!resizeRef.current.isResizing) return;
+    const handleResizePointerDown = (event: React.PointerEvent<HTMLDivElement>, corner: ResizeCorner) => {
+        if (!active || !event.isPrimary || event.button !== 0) return;
+        const { currentTarget: handle, pointerId, pointerType, clientX, clientY } = event;
+        // Keep mouse selection on mousedown, but suppress a second compatibility
+        // mousedown after a finger has already adjusted the node.
+        if (pointerType === "touch") event.preventDefault();
+        handle.setPointerCapture(pointerId);
+        const controller = new AbortController();
+        const { signal } = controller;
+        const ordered = isGroup && data.metadata?.orderedGroup === true;
+        const keepRatio = isAspectLockedImage || data.type === CanvasNodeType.Video || ordered || Boolean(definition?.keepAspectRatio?.(data));
+        const ratio = ordered ? data.width / Math.max(data.height, 1) : imageAspectRatio(data);
+        const isImage = data.type === CanvasNodeType.Image || isSmartImageNode;
+        const minWidth = isImage ? IMAGE_NODE_MIN_SIDE : 220;
+        const minHeight = isImage ? IMAGE_NODE_MIN_SIDE : 160;
+        const fromLeft = corner.includes("left");
+        const fromTop = corner.includes("top");
+        let moving = false;
 
-            const dx = (event.clientX - resizeRef.current.startX) / scale;
-            const dy = (event.clientY - resizeRef.current.startY) / scale;
-            // 竖向裁剪图经常接近尺寸下限，图片节点和智能图片节点都允许缩到 IMAGE_NODE_MIN_SIDE；其他节点保留原有可读性下限。
-            const isImageResize = data.type === CanvasNodeType.Image || isSmartImageNode;
-            const minWidth = isImageResize ? IMAGE_NODE_MIN_SIDE : 220;
-            const minHeight = isImageResize ? IMAGE_NODE_MIN_SIDE : 160;
-            const startRight = resizeRef.current.startLeft + resizeRef.current.startWidth;
-            const startBottom = resizeRef.current.startTop + resizeRef.current.startHeight;
-            const fromLeft = resizeRef.current.corner.includes("left");
-            const fromTop = resizeRef.current.corner.includes("top");
-            const rawWidth = Math.max(minWidth, resizeRef.current.startWidth + (fromLeft ? -dx : dx));
-            const rawHeight = Math.max(minHeight, resizeRef.current.startHeight + (fromTop ? -dy : dy));
-            let width = rawWidth;
-            let height = rawHeight;
-            if (resizeRef.current.keepRatio) {
-                const ratio = resizeRef.current.ratio;
+        // Use the pointerdown geometry throughout, including when the content
+        // or its live resize preview rerenders under the captured pointer.
+        const preview = (next: PointerEvent) => {
+            if (next.pointerId !== pointerId) return;
+            if (!moving) {
+                const distance = Math.hypot(next.clientX - clientX, next.clientY - clientY);
+                if (distance <= (pointerType === "touch" ? TOUCH_DRAG_THRESHOLD : 0)) return;
+                moving = true;
+                onResizeStart(data.id);
+            }
+            const dx = (next.clientX - clientX) / scale;
+            const dy = (next.clientY - clientY) / scale;
+            let width = Math.max(minWidth, data.width + (fromLeft ? -dx : dx));
+            let height = Math.max(minHeight, data.height + (fromTop ? -dy : dy));
+            if (keepRatio) {
                 if (Math.abs(dx) >= Math.abs(dy)) {
                     height = width / ratio;
                 } else {
@@ -901,58 +908,31 @@ export const CanvasNode = React.memo(function CanvasNode({
                     height = width / ratio;
                 }
             }
-
             onResize(data.id, width, height, {
-                x: fromLeft ? startRight - width : resizeRef.current.startLeft,
-                y: fromTop ? startBottom - height : resizeRef.current.startTop,
+                x: fromLeft ? data.position.x + data.width - width : data.position.x,
+                y: fromTop ? data.position.y + data.height - height : data.position.y,
             });
-        },
-        [data.id, onResize, scale],
-    );
-
-    const handleResizeUp = useCallback(() => {
-        if (!resizeRef.current.isResizing) return;
-        resizeRef.current.isResizing = false;
-        window.removeEventListener("mousemove", handleResizeMove);
-        window.removeEventListener("mouseup", handleResizeUp);
-        window.removeEventListener("pointerup", handleResizeUp);
-        window.removeEventListener("pointercancel", handleResizeUp);
-        window.removeEventListener("blur", handleResizeUp);
-        onResizeEnd(data.id);
-    }, [data.id, handleResizeMove, onResizeEnd]);
-
-    const handleResizeMouseDown = (event: React.MouseEvent, corner: ResizeCorner) => {
-        event.stopPropagation();
-        event.preventDefault();
-        onResizeStart(data.id);
-        resizeRef.current = {
-            isResizing: true,
-            corner,
-            startX: event.clientX,
-            startY: event.clientY,
-            startLeft: data.position.x,
-            startTop: data.position.y,
-            startWidth: data.width,
-            startHeight: data.height,
-            keepRatio: isAspectLockedImage || data.type === CanvasNodeType.Video || (isGroup && data.metadata?.orderedGroup === true) || Boolean(definition?.keepAspectRatio?.(data)),
-            ratio: isGroup && data.metadata?.orderedGroup === true ? data.width / Math.max(data.height, 1) : imageAspectRatio(data),
         };
-        window.addEventListener("mousemove", handleResizeMove);
-        window.addEventListener("mouseup", handleResizeUp);
-        window.addEventListener("pointerup", handleResizeUp);
-        window.addEventListener("pointercancel", handleResizeUp);
-        window.addEventListener("blur", handleResizeUp);
+        const finish = (commit: boolean) => {
+            controller.abort();
+            cancelResize.current = null;
+            if (moving) onResizeEnd(data.id, commit ? undefined : null);
+        };
+        const cancel = () => finish(false);
+        cancelResize.current = cancel;
+        handle.addEventListener("pointermove", preview, { signal });
+        handle.addEventListener("pointerup", (next: PointerEvent) => {
+            if (next.pointerId !== pointerId) return;
+            if (moving) preview(next);
+            finish(true);
+        }, { signal });
+        handle.addEventListener("pointercancel", cancel, { signal });
+        handle.addEventListener("lostpointercapture", cancel, { signal });
+        // Cancel before the canvas takes over for pinch, including a second
+        // contact outside the node, or before the browser interrupts editing.
+        window.addEventListener("pointerdown", cancel, { capture: true, signal });
+        window.addEventListener("blur", cancel, { signal });
     };
-
-    useEffect(() => {
-        return () => {
-            window.removeEventListener("mousemove", handleResizeMove);
-            window.removeEventListener("mouseup", handleResizeUp);
-            window.removeEventListener("pointerup", handleResizeUp);
-            window.removeEventListener("pointercancel", handleResizeUp);
-            window.removeEventListener("blur", handleResizeUp);
-        };
-    }, [handleResizeMove, handleResizeUp]);
 
     const panelContent = showPanel && !isGroup && renderPanel ? renderPanel(data) : null;
     useCanvasTransientEscape(Boolean(panelContent && panelContainer), () => onClosePanel?.(), true);
@@ -993,6 +973,7 @@ export const CanvasNode = React.memo(function CanvasNode({
 
     return (
         <div
+            data-touch-resize={isSelected && !isConnecting && Math.min(data.width, data.height) * scale >= 88 ? "true" : undefined}
             data-node-id={data.id}
             className={`node-element group/node absolute flex select-none flex-col transition-shadow duration-200 ${isGroup ? "z-[5]" : isSelected ? "z-50" : "z-10"} ${referenceSelectionState === "available" ? "cursor-pointer" : referenceSelectionState ? "cursor-not-allowed" : "cursor-grab active:cursor-grabbing"}`}
             style={{
@@ -1049,9 +1030,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 // contenteditable（CodeMirror 文本编辑器）与 data-canvas-shortcuts-ignore（编辑器容器）
                 // 必须排除：capture 先于编辑器自身的 stopPropagation 执行，命中拖拽会掐断 mousedown，
                 // 导致文本节点双击进入编辑后光标放不进去、拖动变成移动节点。
-                // 四角缩放手柄是纯 div，会命中上面的拖拽分支；但若在此处触发拖拽，
-                // handleNodeMouseDown 的 event.stopPropagation() 会掐断事件，使 ResizeHandle 自己的
-                // onMouseDown（冒泡阶段）无法执行，缩放被拖拽彻底劫持。故需显式排除缩放手柄。
+                // 四角缩放手柄自行处理指针，兼容鼠标事件不能再启动节点拖拽。
                 // 连线手柄（ConnectionHandleDot）与缩放手柄同理：纯 div 会命中拖拽分支，
                 // capture 阶段触发 handleNodeMouseDown 的 stopPropagation 会掐断其自身
                 // onMouseDown（onConnectStart，冒泡阶段），导致无法连线、反而变成拖拽。需显式排除。
@@ -1227,10 +1206,10 @@ export const CanvasNode = React.memo(function CanvasNode({
                     </div>
                 ) : null}
 
-                {!referenceSelectionState ? <ResizeHandle corner="top-left" onMouseDown={handleResizeMouseDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="top-right" onMouseDown={handleResizeMouseDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="bottom-left" onMouseDown={handleResizeMouseDown} /> : null}
-                {!referenceSelectionState ? <ResizeHandle corner="bottom-right" onMouseDown={handleResizeMouseDown} /> : null}
+                {!referenceSelectionState ? <ResizeHandle corner="top-left" onPointerDown={handleResizePointerDown} /> : null}
+                {!referenceSelectionState ? <ResizeHandle corner="top-right" onPointerDown={handleResizePointerDown} /> : null}
+                {!referenceSelectionState ? <ResizeHandle corner="bottom-left" onPointerDown={handleResizePointerDown} /> : null}
+                {!referenceSelectionState ? <ResizeHandle corner="bottom-right" onPointerDown={handleResizePointerDown} /> : null}
             </div>
 
             {!referenceSelectionState && !isGroup ? <ConnectionHandleDot side="left" visible={hovered || isSelected || isConnecting} onMouseDown={(event) => onConnectStart(event, data.id, "target")} /> : null}
@@ -2540,7 +2519,7 @@ function BatchFrame({ batchCount, batchExpanded, children }: { batchCount: numbe
         </div>
     );
 }
-function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDown: (event: React.MouseEvent, corner: ResizeCorner) => void }) {
+function ResizeHandle({ corner, onPointerDown }: { corner: ResizeCorner; onPointerDown: (event: React.PointerEvent<HTMLDivElement>, corner: ResizeCorner) => void }) {
     const positionClass = {
         "top-left": "-left-[14px] -top-[14px] cursor-nwse-resize",
         "top-right": "-right-[14px] -top-[14px] cursor-nesw-resize",
@@ -2548,7 +2527,7 @@ function ResizeHandle({ corner, onMouseDown }: { corner: ResizeCorner; onMouseDo
         "bottom-right": "-bottom-[14px] -right-[14px] cursor-nwse-resize",
     }[corner];
 
-    return <div data-resize-handle className={`absolute z-50 size-7 ${positionClass}`} onMouseDown={(event) => onMouseDown(event, corner)} />;
+    return <div data-resize-handle={corner} className={`absolute z-50 size-7 touch-none ${positionClass}`} onPointerDown={event => onPointerDown(event, corner)} onDoubleClick={event => event.stopPropagation()} />;
 }
 
 function ConnectionHandleDot({ side, visible, onMouseDown }: { side: "left" | "right"; visible: boolean; onMouseDown: (event: React.MouseEvent) => void }) {

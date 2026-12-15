@@ -10,6 +10,7 @@ const server = await createServer({
     server: { port: 0, host: "127.0.0.1", hmr: false },
     optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html"] },
 });
+const checkFinal = process.argv.includes("--final");
 const checkEpisodes = process.argv.includes("--episodes");
 const layout = (checkEpisodes || process.argv.includes("--layout")) && await import("./studio-layout.mjs");
 const theme = process.argv.includes("--dark") ? "dark" : "light";
@@ -26,7 +27,7 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout) await page.clock.install();
+    if (!layout && !checkFinal) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
@@ -70,6 +71,18 @@ try {
         }
         return route.fulfill({ json });
     });
+    if (checkFinal) {
+        const { checkStudioFinal } = await import("./studio-final.mjs");
+        await checkStudioFinal(page, origin, theme);
+        assert.deepEqual(writes, []);
+        assert.deepEqual(errors, []);
+    } else await checkStudio(page, origin);
+} finally {
+    await browser?.close();
+    await server.close();
+}
+
+async function checkStudio(page, origin) {
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0&theme=" + theme);
     await page.getByLabel("切换剧目").waitFor();
     const button = name => page.getByRole("button", { name, exact: true });
@@ -87,9 +100,6 @@ try {
         assert.deepEqual(writes, []);
         assert.deepEqual(errors, []);
     } else await checkRefresh(page, cast, button);
-} finally {
-    await browser?.close();
-    await server.close();
 }
 
 async function checkRefresh(page, cast, button) {

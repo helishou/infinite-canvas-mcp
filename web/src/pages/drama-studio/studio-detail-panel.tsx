@@ -24,7 +24,7 @@ import { buildSegmentTargetIndex, findSegmentTarget } from "./studio-segment-tar
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
 import { deriveFinalStale, SOURCE_LABEL } from "./use-studio-data";
-import { activePreviewShotIndex, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
+import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
 import { activeReviewNotes, collectReviewNotes, FINAL_REVIEW_NOTES_KEY, formatReviewFocus, parseReviewNotes } from "./studio-final-review-notes";
 import { launchPlanningDirector, planningPrompt } from "@/pages/drama/planning-director-launch";
 // 设置的真值读取放在轻模块里：studio-settings-tab 是大组件（按需 chunk），
@@ -4995,7 +4995,7 @@ function fmtDur(sec: number): string {
 
 function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, onOpenCanvas, composing, dramaId, onChanged }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[];
-    onCompose: () => void; onExportJianying: () => void; onOpenCanvas: () => void; composing?: boolean;
+    onCompose: (clips: StudioClipMedia[]) => void; onExportJianying: () => void; onOpenCanvas: () => void; composing?: boolean;
     dramaId?: string | null; onChanged?: () => void;
     // 本集失败横幅已移到 index 集标题行中间空位行内渲染，FinalPanel 不再接收/渲染 failure，避免同页双条。
 }) {
@@ -5006,10 +5006,12 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const aspectLabel = String((production?.draft as Record<string, any> | undefined)?.settings?.videoAspectRatio || "16:9");
     const aspect = finalAspectOf(aspectLabel);
     const totalSec = segments.reduce((s, seg) => s + framesToSec(seg.duration_frames, source), 0);
-    const clips = useMemo(() => clipMedia.filter((c) => c.storageKey.startsWith("video:")), [clipMedia]);
+    const clipGroups = production?.draft?.clipGroups;
+    const slots = useMemo(() => finalClipSlots(source, clipMedia, clipGroups), [source, clipMedia, clipGroups]);
+    const clips = useMemo(() => slots.filter((clip): clip is StudioClipMedia => Boolean(clip)), [slots]);
+    const activeClip = Math.max(0, slots.findIndex(Boolean));
     // 影策 finalStale：只用真实产物对账（段输入 hash 变化 / 段视频晚于成片合成时间），不读只写不更新的 stale 字段。
-    const finalStale = useMemo(() => deriveFinalStale(production, clipMedia), [production, clipMedia]);
-    const [activeClip, setActiveClip] = useState(0);
+    const finalStale = useMemo(() => deriveFinalStale(production, clips), [production, clips]);
     const videoRef = useRef<HTMLVideoElement>(null);
     // 成片预览：播放进度、媒体实测时长只由 video 事件驱动；换片源时清零，不拿上一段的时间码冒充。
     const [previewTime, setPreviewTime] = useState(0);
@@ -5022,7 +5024,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         (((production?.draft as Record<string, any> | undefined)?.director as Record<string, any> | undefined)?.workflow as Record<string, any> | undefined)?.[FINAL_REVIEW_NOTES_KEY],
     ), [production]);
     // 全集镜头（不受单段预览过滤）：意见过期判定必须看全部分镜，否则切段前清不掉旧意见。
-    const noteShots = useMemo(() => finalPreviewTimeline(source, clips).shots, [source, clips]);
+    const noteShots = useMemo(() => finalPreviewTimeline(source, clips, { clipGroups }).shots, [source, clips, clipGroups]);
     // 段视频重新生成后，针对旧视频写的意见自动失效：不回填、不提交，并从 workflow 里清掉。
     const { active: activeSavedNotes, staleIds: staleNoteIds } = useMemo(
         () => activeReviewNotes(savedNoteEntries, noteShots),
@@ -5094,7 +5096,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const previewScrollTargetRef = useRef<number | null>(null);
     const previewScrollRafRef = useRef<number | null>(null);
     const readyClips = clips.filter((c) => c.status === "success" || !c.status).length;
-    const current = clips[activeClip];
+    const current = slots[activeClip];
+    const composeReady = segments.length > 0 && readyClips === segments.length;
     // 播放器读取态：只由 video 真实事件驱动；换片源按 key 隔离，避免上一段的缓冲/错误串到新片源。
     const playerKey = hasFinal ? `final:${finalResource!.storageKey}` : current ? `${current.id}:${current.storageKey}` : "";
     const [playerState, setPlayerState] = useState<{ key: string; buffering: boolean; error: string }>({ key: "", buffering: false, error: "" });
@@ -5119,10 +5122,9 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     };
     useEffect(() => { setPreviewTime(0); setPreviewDuration(0); previewRowRefs.current = []; previewScrollTargetRef.current = null; }, [playerKey]);
     // 有合成片时展示全集分镜；单段预览时只展示当前段镜头。成片实测时长参与整体缩放，保证高亮对得上画面。
-    const previewTimeline = useMemo(() => finalPreviewTimeline(source, clips, hasFinal
-        ? { videoDuration: previewDuration }
-        : { segmentIndex: activeClip, videoDuration: previewDuration }),
-        [source, clips, hasFinal, activeClip, previewDuration]);
+    const previewTimeline = useMemo(() => finalPreviewTimeline(source, clips, {
+        clipGroups, videoDuration: previewDuration, segmentIndex: hasFinal ? undefined : activeClip,
+    }), [source, clips, clipGroups, hasFinal, activeClip, previewDuration]);
     const activeShotIndex = activePreviewShotIndex(previewTimeline.shots, previewTime);
     const activeShot = previewTimeline.shots[activeShotIndex];
     const activeShotProgress = activeShot && activeShot.sec > 0
@@ -5223,7 +5225,6 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         const target = Math.max(0, shot.start + 0.001);
         if (videoRef.current) { try { videoRef.current.currentTime = target; } catch { /* 媒体尚未就绪，进度仍先更新 */ } }
         setPreviewTime(target);
-        if (!hasFinal && shot.segmentIndex !== activeClip) setActiveClip(shot.segmentIndex);
     };
     const skipPreviewShot = (delta: number) => {
         const target = previewTimeline.shots[activeShotIndex + delta];
@@ -5283,18 +5284,6 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     }, [followActiveShot]);
     // 只有本集正在合成才显示「合成中…」（影策 composeFinal.isPending），其它操作不占用这个按钮。
     const rendering = Boolean(composing);
-    // 合成片的真实时间轴：按 clipMedia 顺序累加每段实测时长（与 index.tsx 的拼接顺序一致）。
-    const starts: number[] = [];
-    clips.reduce((cursor, c) => { starts.push(cursor); return cursor + (Number(c.duration) || 0); }, 0);
-    // composeReady：每段都有真实视频即可手动合成（含 inputOutdated 段——那是段级「需重新生成」，
-    // 不是无产物；成片过期与否由 deriveFinalStale 的时间对账判定，见上方 finalStale）。
-    // 段视频重新生成并回写后，后端会自动重新合成成片（见 final-composer / task.completed 订阅）。
-    const clipFor = (seg: Row, i: number) => clips.find((c) => c.targetId === String(seg.id) || c.id === String(seg.id)) ?? (clips.length === segments.length ? clips[i] : undefined);
-    const composeReady = segments.length > 0 && segments.every((seg, i) => {
-        const c = clipFor(seg, i);
-        return Boolean(c && (c.status === "success" || !c.status));
-    });
-
     return (
         <div className="flex min-h-0 flex-1 flex-col gap-4 p-4" data-studio-panel="final">
             <div className="grid min-h-0 flex-1 grid-cols-[minmax(0,1fr)_minmax(260px,380px)] grid-rows-[minmax(0,1fr)_minmax(0,1fr)] gap-x-5 gap-y-3">
@@ -5461,7 +5450,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         <div className="mt-2 rounded-md bg-muted/50 px-2.5 py-1.5 text-[11px] leading-relaxed text-muted-foreground" data-studio-final-status>
                             {finalResource?.storageKey
                                 ? `成片已合成 · ${finalResource.at ? new Date(finalResource.at).toLocaleString("zh-CN", { hour12: false }) : ""}`
-                                : clips.length && readyClips === clips.length
+                                : composeReady
                                     ? "全部段视频已生成 · 可点「合成成品」生成集成片"
                                     : "等待段视频生成 · 全部就绪后可合成成片"}
                         </div>
@@ -5470,7 +5459,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                 {rendering ? "正在重新合成成片…" : "内容已修改，当前成片是修改前的版本：段提示词/引用已变更或段视频在成片合成后重新生成。相关段重新生成后会自动重新合成；如需立即更新也可点「合成成品」。"}
                             </p>
                         ) : null}
-                        <div className="mt-2 text-muted-foreground">{Math.round(totalSec)}秒 · {segments.length} 个剧情段{clips.length ? ` · 已生成 ${readyClips}/${clips.length} 段视频` : ""}</div>
+                        <div className="mt-2 text-muted-foreground">{Math.round(totalSec)}秒 · {segments.length} 个剧情段{segments.length ? ` · 已生成 ${readyClips}/${segments.length} 段视频` : ""}</div>
                         
                         {previewTimeline.shots.length ? <div className="mt-1 text-muted-foreground" data-studio-preview-count>下方 {previewTimeline.shots.length} 个分镜随播放高亮，点击分镜可跳转</div> : null}
                         <div className="mt-1 text-muted-foreground">对白与音效来自视频模型</div>
@@ -5478,7 +5467,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                     {/* 操作按钮 2×2 紧凑排布：给下方全宽分镜表让出可视高度。 */}
                     <div className="grid grid-cols-2 gap-2">
                         {/* 影策 final-view.tsx:97-106：disabled=每段 ready、loading=合成中、title 说明原因。 */}
-                        <button type="button" onClick={onCompose} disabled={!composeReady || rendering}
+                        <button type="button" onClick={() => onCompose(clips)} disabled={!composeReady || rendering}
                             title={composeReady ? (rendering ? "正在合成成片" : "按各段视频实测时长重新拼接成片") : "所有剧情段视频就绪后才能合成"}
                             data-studio-compose
                             className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] transition hover:bg-muted disabled:opacity-50">
@@ -5520,7 +5509,7 @@ export function StudioDetailPanel({ tab, episode, production, clipMedia, clipFai
     /** 资产真名表（assetId / 节点 id → 名称），来自项目资产真值；参考图绑定里没带 name 时用它兜底。 */
     assetNames?: Readonly<Record<string, string>>;
     onRescript: () => void;
-    onCompose: () => void;
+    onCompose: (clips: StudioClipMedia[]) => void;
     onExportJianying: () => void;
     onOpenCanvas: (target?: string | StudioCanvasTarget) => void;
     onGenerateSegment?: (segmentId: string) => void | Promise<void>;
