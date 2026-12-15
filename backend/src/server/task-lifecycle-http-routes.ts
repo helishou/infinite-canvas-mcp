@@ -42,45 +42,28 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     // summary=true：纯展示场景（首页、全局任务按钮）只要标量 + 输出媒体引用，不吐多 MB 的提示词大列。
     // 过滤条件与全量列表共用同一构造器，两条路径行为一致。
     const useSummary = req.query.summary === "true";
-    const taskIds = list(req.query.taskIds);
-    const tasks = taskId
-      ? stores.tasks.get(taskId)
-        ? [stores.tasks.get(taskId)!]
-        : []
-      : taskIds.length
-        ? taskIds.flatMap((id) => {
+    const taskIds = taskId ? [taskId] : list(req.query.taskIds);
+    if (taskIds.length) {
+      const tasks = useSummary
+        ? stores.tasks.listSummaries({ taskIds })
+        : taskIds.flatMap(id => {
             const task = stores.tasks.get(id);
             return task ? [task] : [];
-          })
-        : useSummary
-          ? stores.tasks.listSummaries({
-              status: status as RuntimeTaskStatus | undefined,
-              kind,
-              model,
-              scope,
-              projectId:
-                typeof req.query.projectId === "string"
-                  ? req.query.projectId
-                  : undefined,
-              nodeIds: list(req.query.nodeIds),
-              segmentIds: list(req.query.segmentIds),
-              limit: Number(req.query.limit || 500),
-              offset: Number(req.query.offset || 0),
-            })
-          : stores.tasks.list({
-          status: status as RuntimeTaskStatus | undefined,
-          kind,
-          model,
-          scope,
-          projectId:
-            typeof req.query.projectId === "string"
-              ? req.query.projectId
-              : undefined,
-          nodeIds: list(req.query.nodeIds),
-          segmentIds: list(req.query.segmentIds),
-          limit: Number(req.query.limit || 500),
-          offset: Number(req.query.offset || 0),
-        });
+          });
+      return void res.json({ ok: true, tasks });
+    }
+    const filter = {
+      status: status as RuntimeTaskStatus | undefined,
+      kind,
+      model,
+      scope,
+      projectId: typeof req.query.projectId === "string" ? req.query.projectId : undefined,
+      nodeIds: list(req.query.nodeIds),
+      segmentIds: list(req.query.segmentIds),
+      limit: Number(req.query.limit || 500),
+      offset: Number(req.query.offset || 0),
+    };
+    const tasks = useSummary ? stores.tasks.listSummaries(filter) : stores.tasks.list(filter);
     res.json({ ok: true, tasks });
   });
   app.get(`${CANVAS_TASK_ROUTE}/status`, (req, res) => {

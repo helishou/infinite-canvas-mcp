@@ -353,6 +353,7 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         {
           operationId,
           source,
+          strictRevision: req.body?.strictRevision === true,
           ...(req.body?.baseRevision !== undefined
             ? { baseRevision: Number(req.body.baseRevision) }
             : {}),

@@ -48,6 +48,7 @@ test("promotion is atomic, idempotent and stores a single source with live refer
         assert.equal((db.getCanvasProject("b")!.nodes as any[]).find(n => n.id === "reference").metadata.characterDescription, "本地");
         assert.equal((rawProject(db, "a")!.nodes as any[])[0].metadata.sharedAssetReference.edits, undefined);
         assert.throws(() => db.deleteAsset(asset.id), /仍被画布引用/);
+        assert.throws(() => db.applyCanvasProjectOperations(source.sourceProjectId, undefined, [{ type: "delete_node", ids: ["missing", source.sourceNodeId] }]), /仍被画布引用/);
         assert.throws(() => db.applyCanvasProjectOperations(source.sourceProjectId, undefined, [{ type: "delete_node", id: source.sourceNodeId }]), /仍被画布引用/);
     } finally { db.close(); }
 });

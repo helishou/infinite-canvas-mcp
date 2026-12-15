@@ -16,6 +16,8 @@ export type CanvasCommandContext = {
     source?: Record<string, unknown>;
     /** 与旧 expectedRevision 的整图 CAS 分离：新协议按写入字段检查并发。 */
     baseRevision?: number;
+    /** A frozen MCP plan was validated against exactly expectedRevision. Ordinary edits still merge. */
+    strictRevision?: boolean;
     /** Backend-frozen external MCP intent bound to this ops transaction. */
     mcpCommand?: { tool: string; targetId: string; request: unknown };
 };
@@ -34,6 +36,30 @@ export type CanvasCommit = {
     source: Record<string, unknown>;
     updatedAt: string;
 };
+
+/** Every successful add starts a new lifecycle, even if the stable ID was reused. */
+export function addedNodeIds(commits: CanvasCommit[]) {
+    const added = new Set<string>();
+    for (const commit of commits) for (const op of commit.operations) {
+        if (op.type === "add_node") added.add(String(op.id));
+    }
+    return added;
+}
+
+export function clipRecreated(commits: CanvasCommit[], nodeId: string, segmentId: string) {
+    let removed = false;
+    for (const commit of commits) for (const op of commit.operations) {
+        if (op.nodeId !== nodeId) continue;
+        if (op.type === "delete_h3_segment" && op.segmentId === segmentId) removed = true;
+        if (op.type === "add_h3_segment" && String((op.segment as Record<string, unknown>)?.id) === segmentId) return true;
+        if (op.type === "replace_h3_segments") {
+            const present = Array.isArray(op.segments) && op.segments.some(item => String(item.id) === segmentId);
+            if (removed && present) return true;
+            if (!present) removed = true;
+        }
+    }
+    return false;
+}
 
 export function commandFingerprint(value: unknown): string {
     const canonical = (item: unknown): unknown => {

@@ -148,3 +148,27 @@ test("摘要不包含节点内容，详情单独读取；SSE 断线补发和实�
         db.close();
     }
 });
+
+test("frozen writes check revisions at commit, but receipt replay and ordinary edits remain available", async t => {
+    const db = new BackendDatabase(":memory:");
+    db.createCanvasProject({ id: "p", nodes: [{ id: "n", type: "text", metadata: {} }], connections: [] });
+    const { app } = startServer(db, { url: "http://127.0.0.1", token: "test", port: 0, origins: ["*"] });
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    t.after(() => { server.closeAllConnections(); server.close(); db.close(); });
+    const submit = (operationId: string, title: string, strictRevision: boolean) =>
+        fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/canvas/projects/p/ops?response=delta`, {
+            method: "POST", headers: { Authorization: "Bearer test", "Content-Type": "application/json" },
+            body: JSON.stringify({ operationId, expectedRevision: 0, strictRevision, operations: [{ type: "update_node", id: "n", patch: { title } }] }),
+        });
+    const first = await (await submit("frozen", "first", true)).json() as Record<string, unknown>;
+    assert.equal(first.revision, 1);
+    assert.equal((await submit("normal", "latest", false)).status, 200);
+    const stale = await submit("stale", "replacement", true);
+    assert.equal(stale.status, 409);
+    const conflict = await stale.json() as Record<string, unknown>;
+    assert.deepEqual([conflict.code, conflict.expectedRevision, conflict.actualRevision], ["REVISION_CONFLICT", 0, 2]);
+    assert.deepEqual(await (await submit("frozen", "first", true)).json(), { ...first, duplicated: true });
+    assert.equal(db.getCanvasProjectRevision("p"), 2);
+    assert.equal((db.getCanvasProject("p")!.nodes as any[])[0].title, "latest");
+});

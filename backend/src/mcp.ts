@@ -4984,7 +4984,7 @@ async function applyBackendCanvasOperations(
       headers: { "content-type": "application/json" },
       signal,
       body: JSON.stringify({
-        ...(strictRevision ? { expectedRevision } : { baseRevision: expectedRevision }),
+        ...(strictRevision ? { expectedRevision, strictRevision: true } : { baseRevision: expectedRevision }),
         operations,
         operationId,
         source: { clientId, kind: "mcp", label: "MCP" },

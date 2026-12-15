@@ -289,7 +289,11 @@ export function validateAssetOperation(db: BackendDatabase, projectId: string, p
     if (context?.runtimeWrite) return;
     const node = nodes(project).find(n => n.id === operation.id);
     if (operation.type === "delete_node") {
-        for (const asset of db.listSharedAssetRecordsForProject(projectId)) { const source = sourceOf(asset); if (source?.sourceProjectId === projectId && source.sourceNodeId === operation.id) assertUnused(db, source); }
+        const targets = new Set(Array.isArray(operation.ids) ? operation.ids.map(String) : [String(operation.id || "")]);
+        for (const asset of db.listSharedAssetRecordsForProject(projectId)) {
+            const source = sourceOf(asset);
+            if (source?.sourceProjectId === projectId && targets.has(source.sourceNodeId)) assertUnused(db, source);
+        }
     }
     const metadata = operation.metadata as Record<string, any> | undefined;
     const changedRef = metadata?.sharedAssetReference;

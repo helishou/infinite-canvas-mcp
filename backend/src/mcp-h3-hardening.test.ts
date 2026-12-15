@@ -68,7 +68,7 @@ async function fixture(t: TestContext) {
     api.post("/canvas/projects/:id/ops", (req, res) => {
         writes.push(req.body);
         if (race) { race = false; db.applyCanvasProjectOperations("hardening", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "A", patch: { prompt: "Peer edit", referenceBindings: [{ id: "peer-race-binding", assetId: "peer-asset", role: "character_identity", enabled: true, usage: "reference", label: "Peer" }] } }]); }
-        try { res.json({ ok: true, ...db.applyCanvasProjectOperations(req.params.id, req.body.expectedRevision, req.body.operations, { baseRevision: req.body.baseRevision, operationId: req.body.operationId }) }); }
+        try { res.json({ ok: true, ...db.applyCanvasProjectOperations(req.params.id, req.body.expectedRevision, req.body.operations, { baseRevision: req.body.baseRevision, strictRevision: req.body.strictRevision === true, operationId: req.body.operationId }) }); }
         catch (error) {
             const detail = error as Error & { code?: string; revision?: number; expectedRevision?: number; conflictTargets?: string[] };
             res.status(detail.code === "REVISION_CONFLICT" ? 409 : 400).json({ ok: false, code: detail.code || "REVISION_CONFLICT", error: detail.message || String(error), ...(detail.revision === undefined ? {} : { revision: detail.revision }), ...(detail.expectedRevision === undefined ? {} : { expectedRevision: detail.expectedRevision }), ...(detail.conflictTargets ? { conflictTargets: detail.conflictTargets } : {}) });
