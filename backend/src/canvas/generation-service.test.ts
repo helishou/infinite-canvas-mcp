@@ -5,18 +5,16 @@ import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { CanvasGenerationService } from "./generation-service.js";
 
-function serviceWith(overrides: { image?: Record<string, unknown>; h3?: Record<string, unknown>; comfy?: Record<string, unknown>; stores?: Record<string, unknown>; video?: Record<string, unknown>; audio?: Record<string, unknown>; browser?: Record<string, unknown> } = {}) {
+function serviceWith(overrides: { image?: Record<string, unknown>; h3?: Record<string, unknown>; text?: Record<string, unknown>; stores?: Record<string, unknown>; video?: Record<string, unknown>; audio?: Record<string, unknown>; browser?: Record<string, unknown> } = {}) {
     const supplied = overrides.stores || {};
     const stores = { ...supplied, tasks: { get: () => null, list: () => [], ...(supplied.tasks as Record<string, unknown> || {}) } };
     return new CanvasGenerationService(
         (overrides.image || {}) as never,
-        (overrides.h3 || {}) as never,
         stores as never,
         {} as never,
-        (overrides.comfy || {}) as never,
-        {} as never,
-        undefined,
+        overrides.text as never,
         overrides.video as never,
+        overrides.h3 as never,
         overrides.audio as never,
         overrides.browser as never,
     );
@@ -115,12 +113,12 @@ test("文本命令进入统一文本执行器", async () => {
     let received: unknown;
     const task = { id: "text-1", kind: "canvas-text", status: "queued", progress: 0, input: {}, params: {}, createdAt: "", updatedAt: "" };
     const service = serviceWith({
+        text: { start: (input: unknown) => { received = input; return { taskId: task.id, executor: "direct-text" }; } },
         stores: {
             projects: { get: () => ({ id: "project-1", nodes: [{ id: "config-1", type: "config" }], connections: [] }) },
             tasks: { get: () => task },
         },
     });
-    Object.assign(service, { text: { start: (input: unknown) => { received = input; return { taskId: task.id, executor: "direct-text" }; } } });
 
     const command = { mode: "text" as const, model: "channel::gpt-5-5", prompt: "分析参考图", projectId: "project-1", nodeId: "config-1" };
     const result = await service.start(command);
@@ -346,14 +344,22 @@ test("图片命令与 H3/视频一样使用 idempotencyKey 复用任务", async 
 
 test("视频命令保留统一 input、params 和幂等键", async () => {
     const calls: unknown[] = [];
-    const task = { id: "video-1", kind: "comfy", status: "queued", progress: 0, input: {}, params: {}, createdAt: "", updatedAt: "" };
-    const service = serviceWith({ comfy: { run: (...args: unknown[]) => { calls.push(args); return Promise.resolve(task); } } });
-
-    const result = await service.start({ mode: "video", model: "minimax-h3:video", preset: "minimax-h3", input: { prompt: "test" }, params: { duration: 8 }, comfyUrl: "http://comfy.local", idempotencyKey: "video-key" });
-
+    const task = { id: "video-1", kind: "canvas-video", status: "queued", progress: 0, input: {}, params: {}, createdAt: "", updatedAt: "" };
+    const service = serviceWith({
+        video: { start: (input: unknown) => { calls.push(input); return { taskId: task.id, executor: "engine" }; } },
+        stores: { tasks: { get: () => task } },
+    });
+    const command = { mode: "video" as const, model: "engine-local::H3 展开流", prompt: "test", input: { prompt: "test" }, params: { duration: 8 }, idempotencyKey: "video-key" };
+    const result = await service.start(command);
     assert.equal(result.taskId, task.id);
-    assert.equal(result.executor, "h3");
-    assert.deepEqual(calls, [["minimax-h3", { prompt: "test" }, { duration: 8, executor: "h3", model: "minimax-h3:video", projectId: undefined, nodeId: undefined, segmentId: undefined }, "http://comfy.local", "video-key", undefined]]);
+    assert.equal(result.task, task);
+    assert.equal(result.executor, "engine");
+    assert.deepEqual(calls, [{ ...command, clientTaskId: "video-key" }]);
+});
+
+test("未注入视频执行器时不再回退到已下线的本地 ComfyUI 预设", async () => {
+    const service = serviceWith();
+    await assert.rejects(service.start({ mode: "video", model: "minimax-h3:video", preset: "minimax-h3", input: { prompt: "test" }, params: { duration: 8 }, comfyUrl: "http://comfy.local", idempotencyKey: "video-key" }), /本地 ComfyUI 预设执行已下线/);
 });
 
 test("普通视频命令进入 Backend 视频父任务并按画布图谱解析图片参考", async () => {
