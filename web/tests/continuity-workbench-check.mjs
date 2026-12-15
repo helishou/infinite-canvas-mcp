@@ -42,6 +42,24 @@ try {
         { text: "→ 左手握住顺子的右上臂", clipped: false },
     ]);
 
+    // Hold the opening motion halfway so a real field interaction reliably
+    // precedes afterOpenChange, regardless of browser or CI speed.
+    const hold = await page.addStyleTag({ content: ".continuity-inline-popover { animation-play-state: paused !important }" });
+    const trigger = grid.locator(".continuity-event-label");
+    await trigger.press("Enter");
+    await inline.and(page.locator(":focus")).waitFor();
+    const opening = await page.waitForFunction(() => document.querySelector(".continuity-inline-popover")?.getAnimations().find(a => a.playState === "paused"));
+    await opening.evaluate(a => { a.currentTime = a.effect.getComputedTiming().duration / 2; });
+    const field = inline.getByRole("combobox", { name: "变化后" });
+    await field.click();
+    await field.and(page.locator('[aria-expanded="true"]:focus')).waitFor();
+    await hold.evaluate(style => style.remove());
+    await page.waitForFunction(() => document.querySelector(".continuity-inline-popover")?.getAnimations().length === 0);
+    await page.locator(".ant-select-dropdown .ant-select-item-option").filter({ hasText: "左手握住顺子的右上臂" }).click();
+    await field.and(page.locator('[aria-expanded="false"]:focus')).waitFor();
+    await page.keyboard.press("Escape");
+    await trigger.and(page.locator(":focus")).waitFor();
+
     // Row-level add: reachable without hunting for the right Shot cell, and it
     // announces the exact Shot/frame it will use.
     const rowAdd = grid.locator("[data-continuity-row-add]").first();
@@ -88,6 +106,7 @@ try {
     await page.getByRole("button", { name: "取消新增" }).click();
     await inline.getByRole("button", { name: /关闭就地编辑/ }).click();
     await inline.waitFor({ state: "hidden" });
+    await rowAdd.and(page.locator(":focus")).waitFor();
     await page.locator("[data-continuity-save-action]").click();
     await page.waitForFunction(
         text => (document.querySelector('[data-testid="continuity-ledger"]')?.textContent || "").includes(text),

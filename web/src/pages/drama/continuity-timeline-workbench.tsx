@@ -158,11 +158,17 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
     const selectedState = selected?.view.segments.find(segment => selectedFrame >= segment.start && selectedFrame < segment.end)?.value;
     const inlineOpen = Boolean(inlinePoint && selected?.fact.id === inlinePoint.factId && selected?.shot.id === inlinePoint.shotId && visibleShots.some(shot => shot.id === inlinePoint.shotId) && groups.some(group => expanded.has(String(group.subject.id)) && group.facts.some(fact => fact.id === inlinePoint.factId)));
     useMobileBack(inlineOpen, () => closeInline(true));
+    const focusInlineOnOpen = () => {
+        const editor = inlineBody.current;
+        // The popup can finish opening after the user has already focused a field.
+        if (!editor || editor.contains(editor.ownerDocument.activeElement)) return;
+        (changeDraft ? editor.querySelector<HTMLElement>("[data-continuity-frame-slider]") : editor)?.focus({ preventScroll: true });
+    };
     useEffect(() => {
         if (!inlineOpen) return;
         const frame = requestAnimationFrame(() => {
             inlinePopover.current?.forceAlign();
-            (changeDraft ? inlineBody.current?.querySelector<HTMLElement>("[data-continuity-frame-slider]") : inlineBody.current)?.focus({ preventScroll: true });
+            focusInlineOnOpen();
         });
         return () => cancelAnimationFrame(frame);
     }, [inlineOpen]);
@@ -293,7 +299,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
     const inlinePosition = selected ? Math.min(Number(selected.shot.duration_frames) - 1, Math.max(0, inlineFrame)) / Number(selected.shot.duration_frames) : 0;
     const renderInline = (fact: Row, shot: Row) => {
         if (!inlinePoint || !inlineOpen || inlinePoint.factId !== fact.id || inlinePoint.shotId !== shot.id) return null;
-        return <Popover ref={inlinePopover} open trigger={[]} placement="right" align={{ offset: [0, 0] }} autoAdjustOverflow classNames={{ root: "continuity-inline-popover" }} afterOpenChange={open => { if (open) (changeDraft ? inlineBody.current?.querySelector<HTMLElement>("[data-continuity-frame-slider]") : inlineBody.current)?.focus({ preventScroll: true }); }} content={
+        return <Popover ref={inlinePopover} open trigger={[]} placement="right" align={{ offset: [0, 0] }} autoAdjustOverflow classNames={{ root: "continuity-inline-popover" }} afterOpenChange={open => { if (open) focusInlineOnOpen(); }} content={
             <div ref={inlineBody} className="continuity-inline-editor" data-continuity-inline-editor role="dialog" aria-modal="false" aria-label={label("inlineTitle")} tabIndex={-1} onKeyDown={key => { if (key.key === "Escape" && !key.defaultPrevented && (key.target as HTMLElement).getAttribute("aria-expanded") !== "true") { key.stopPropagation(); closeInline(true); } }}>
                 <header><div><strong>{display.fact(String(fact.id))}</strong><small>{display.target(String(shot.id))} · {label("localFrameOnly", { frame: changeDraft ? changeDraft.frame : event && Number.isFinite(eventFrame) ? eventFrame : inlinePoint.frame })}</small></div>
                     {event && !changeDraft && editable && <Button danger type="text" size="small" disabled={disabled} title={t("director.workspace.continuity.removeEntry")} aria-label={t("director.workspace.continuity.removeEntry")} icon={<Trash2 size={14} />} onClick={deleteSelectedEvent} />}
@@ -352,7 +358,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
                             return <div key={shot.id} className="continuity-presence-cell"><span className="continuity-presence-label">{label("visible")}</span>{open ? events.length > 0 && <span className="continuity-change-count">{label("changeCount", { count: events.length })}</span> : events.length ? events.map(({ marker, fact }, index) => <button key={marker.event.id} className="continuity-collapsed-event" style={{ top: 13 + index * 26 }} type="button" data-continuity-inline-trigger disabled={Boolean(changeDraft) || creating} onClick={click => selectMarker(String(fact.id), String(shot.id), String(marker.event.id), click.currentTarget)} title={`${display.fact(fact.id)} · ${markerText(fact.id, marker)}`}><span>{transition(fact.id, marker)}</span><small>f{marker.frame}</small><i style={{ left: `${marker.position * 100}%` }} /></button>) : <span className="continuity-collapsed-state" title={subjectFacts.map(fact => display.value(fact.id, viewFor(String(fact.id), String(shot.id))?.segments.at(-1)?.value)).join(" · ")}>{showOrigin ? subjectFacts.map(fact => display.value(fact.id, viewFor(String(fact.id), String(shot.id))?.segments.at(-1)?.value)).join(" · ") : "―"}</span>}</div>;
                         })}</div>{open && subjectFacts.map(fact => {
                             const target = rowInsertTarget(String(fact.id));
-                            return <div key={fact.id} className="continuity-grid-row continuity-fact-row"><div className="continuity-label-cell continuity-fact-label" title={display.fact(String(fact.id))}><span className="continuity-fact-name">{shortFact(fact)}</span>{editable && <button type="button" data-continuity-row-add className="continuity-row-add" disabled={disabled || Boolean(changeDraft) || creating || !target} title={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} aria-label={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} onClick={() => target && beginInlineChange(String(fact.id), target.shotId, target.frame)}><Plus size={12} /></button>}</div>{visibleShots.map(shot => renderTrack(fact, shot))}</div>;
+                            return <div key={fact.id} className="continuity-grid-row continuity-fact-row"><div className="continuity-label-cell continuity-fact-label" title={display.fact(String(fact.id))}><span className="continuity-fact-name">{shortFact(fact)}</span>{editable && <button type="button" data-continuity-row-add className="continuity-row-add" disabled={disabled || Boolean(changeDraft) || creating || !target} title={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} aria-label={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} onClick={click => target && beginInlineChange(String(fact.id), target.shotId, target.frame, click.currentTarget)}><Plus size={12} /></button>}</div>{visibleShots.map(shot => renderTrack(fact, shot))}</div>;
                         })}</Fragment>;
                     })}
                     {!groups.length && <p className="continuity-empty">{label("empty")}</p>}
