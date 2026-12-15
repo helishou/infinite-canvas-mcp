@@ -58,9 +58,9 @@ function clipOf(project: CanvasProject, scope: { owner: SegmentExecutionOwner; s
         const node = record(raw);
         if (!isOwnedH3ExecutionNode(node, scope.owner) || (scope.nodeId && scope.nodeId !== node.id)) return [];
         const metadata = record(node.metadata);
-        return (Array.isArray(metadata.segments) ? metadata.segments : []).flatMap((item) => {
+        return (Array.isArray(metadata.segments) ? metadata.segments : []).flatMap((item, index) => {
             const clip = record(item);
-            return clip.id === scope.segmentId ? [{ clip, nodeId: String(node.id || ""), nodeTaskId: String(metadata.runtimeTaskId || "") }] : [];
+            return clip.id === scope.segmentId ? [{ clip, index, nodeId: String(node.id || ""), nodeTaskId: String(metadata.runtimeTaskId || "") }] : [];
         });
     }).filter(candidate => candidate.nodeId);
     if (candidates.length > 1) throw new VideoReprocessFailure("SEGMENT_AMBIGUOUS", "同一 Clip ID 对应多个活动节点，无法安全重处理", 409);
