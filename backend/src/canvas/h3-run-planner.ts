@@ -9,7 +9,7 @@ import { compileH3Submission } from "./h3-clip-compilation.js";
 import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
 import { H3_PARAM_KEYS, normalizeH3Params, randomH3Seed, estimateH3Dimensions, h3StoryboardIssues } from "./h3-params.js";
 import {
-    confirmationOf, effectiveH3Runtime, extractParams, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, normalizeTaskMode, recordOf,
+    confirmationOf, effectiveH3Runtime, extractParams, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, recordOf,
     type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
 } from "./h3-run-input.js";
 import type { CanvasOperation } from "./project-ops.js";
@@ -129,20 +129,30 @@ export class H3RunPlanner {
     prepareFrozen(normalized: H3RunInput) {
         if (!this.snapshot || this.snapshot.project.id !== normalized.projectId) throw new Error("H3 执行快照与目标画布不一致");
         // A snapshot changes the source of inputs, not which Clips may run.
-        return this.prepare(normalized, this.snapshot.project, () => {}).runPlan;
+        return this.prepare(normalized, () => {}).runPlan;
     }
 
-    prepare(normalized: H3RunInput, project: CanvasProject, mark: (stage: string) => void) {
+    prepare(normalized: H3RunInput, mark: (stage: string) => void) {
         const inspectedReferenceDigests = new Map<string, string>();
         const { preview, plans } = this.inspect(normalized, inspectedReferenceDigests);
         mark("preview");
         if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error(this.snapshot ? '所选生成输入已变化，请刷新预览' : '生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
         const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
         if (blocking.length && (blocking.some(issue => issue.code === 'H3_UI_PARAMETER_MISMATCH') || !preview.readyTargets.length)) throw Object.assign(new Error(blocking.map(issue => `${issue.segmentId}: ${issue.message}`).join('；')), { code: 'H3_EXECUTION_CONTRACT_MISMATCH', diagnostics: blocking });
-        // 单个 Clip 的参考素材不完整只跳过它自己；其余 Clip 必须照常入队，不能整批卡死。
-        const blockedPlans = this.validatePlannedReferences(project, normalized);
+        // Preview already validates every selected Clip against the execution projection.
+        // A second pass over node defaults can inspect the first pending, unselected Clip.
+        const blockedByTarget = new Map<string, BlockedClip>();
+        for (const issue of preview.diagnostics) {
+            const key = JSON.stringify([issue.nodeId, issue.segmentId]);
+            if (blockedByTarget.has(key)) continue;
+            const plan = plans.find(candidate => candidate.nodeId === issue.nodeId && candidate.segmentId === issue.segmentId);
+            blockedByTarget.set(key, {
+                nodeId: issue.nodeId, segmentId: issue.segmentId,
+                clipNumber: plan?.numbering?.clipNumber ?? ((plan?.segmentIndex ?? -1) + 1), reason: issue.message,
+            });
+        }
+        const blockedPlans = [...blockedByTarget.values()];
         mark("validate");
-        for (const issue of blocking) if (!blockedPlans.some(plan => plan.nodeId === issue.nodeId && plan.segmentId === issue.segmentId)) blockedPlans.push({ nodeId: issue.nodeId, segmentId: issue.segmentId, clipNumber: 0, reason: issue.message });
         const failedGroups = new Set<string>();
         const blocked = new Set(blockedPlans.map(item => `${item.nodeId}:${item.segmentId}`));
         for (const plan of plans) {
@@ -154,27 +164,6 @@ export class H3RunPlanner {
         }
         mark("plansFor");
         return { runPlan: this.buildRunPlan(normalized, blockedPlans, inspectedReferenceDigests, plans), blockedPlans };
-    }
-
-    private validatePlannedReferences(project: Record<string, unknown>, input: H3RunInput) {
-        const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
-        const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
-        // 逐 Clip 收集：坏 Clip 只影响自己，不能因为一个 Clip 而否掉整批计划。
-        const blocked: BlockedClip[] = [];
-        for (const node of nodes.filter((item) => String(item.type || "").includes("minimax") && (!wanted || wanted.has(String(item.id || ""))))) {
-            const segments = Array.isArray(recordOf(node.metadata).segments) ? recordOf(node.metadata).segments as H3Segment[] : [];
-            for (const plan of this.planNode(node, input)) {
-                const segment = segments.find((item) => String(item.id || "") === plan.segmentId);
-                if (!segment) continue;
-                const taskMode = normalizeTaskMode(input.params?.taskMode || input.params?.mode || segment.taskMode || segment.mode);
-                try {
-                    assertReferenceCompilation(compileH3Submission(project, segment, taskMode).compilation);
-                } catch (error) {
-                    blocked.push({ nodeId: String(node.id || ""), segmentId: String(plan.segmentId || ""), clipNumber: plan.segmentIndex + 1, reason: (error as Error).message });
-                }
-            }
-        }
-        return blocked;
     }
 
     /**
@@ -224,11 +213,7 @@ export class H3RunPlanner {
     }
 
     private targetKeys(project: Record<string, unknown>, input: H3RunInput) {
-        const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
-        const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
-        return nodes
-            .filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || ""))))
-            .flatMap((node) => this.planNode(node, input).map((plan) => `${plan.nodeId}:${plan.segmentId}`));
+        return this.selectPlans(project, input).map(plan => `${plan.nodeId}:${plan.segmentId}`);
     }
 
     plansForTask(task: RuntimeTask): H3Plan[] {
@@ -242,34 +227,34 @@ export class H3RunPlanner {
     plansFor(input: H3RunInput) {
         const project = this.clips.getProject(input.projectId);
         if (!project) throw new Error("H3 画布不存在");
-        const nodes = project.nodes as Array<Record<string, unknown>>;
-        const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
         const requirements = this.stores.projects.getH3DraftRequirements?.(input.projectId);
-        const decorate = (node: Record<string, unknown>, plans: H3Plan[]) => {
-            const segments = recordOf(node.metadata).segments as H3Segment[];
-            return plans.map(plan => {
-                const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
-                const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
-                return { ...plan, ...(targetId ? { numbering: numbering || null } : {}) };
-            });
-        };
-        return nodes.filter((node) => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || "")))).flatMap((node) => {
-            // 显式多段：只取被点选的这些 Clip，每段各算一份计划（不按区间展开，也不连带未点选的段）。
-            if (input.segmentIds?.length) {
-                const nodeSegmentIds = new Set((recordOf(node.metadata).segments as H3Segment[] || []).map(segment => String(segment.id || "")));
-                const requested = new Set(input.segmentIds.map(String));
-                const collected = new Map<string, H3Plan>();
-                // 跨节点的段列表：只处理确实属于这个节点的段，别把别的节点的段当成「找不到所选 Clip」。
-                for (const requestId of requested) {
-                    if (!nodeSegmentIds.has(requestId)) continue;
-                    for (const plan of decorate(node, this.planNode(node, { ...input, segmentId: requestId, segmentIds: undefined, endSegmentId: undefined }))) {
-                        if (!requested.has(String(plan.segmentId)) || collected.has(String(plan.segmentId))) continue;
-                        collected.set(String(plan.segmentId), plan);
-                    }
+        const nodes = new Map((project.nodes as Array<Record<string, unknown>>).map(node => [String(node.id || ""), node]));
+        return this.selectPlans(project, input).map(plan => {
+            const segments = recordOf(nodes.get(plan.nodeId)?.metadata).segments as H3Segment[];
+            const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
+            const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
+            return { ...plan, ...(targetId ? { numbering: numbering || null } : {}) };
+        });
+    }
+
+    /** The same explicit selection drives preview, execution, and the active-task guard. */
+    private selectPlans(project: Record<string, unknown>, input: H3RunInput): H3Plan[] {
+        const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
+        const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
+        const requested = input.segmentIds?.length ? new Set(input.segmentIds) : null;
+        return nodes.filter(node => String(node.type || "").includes("minimax") && (!wanted || wanted.has(String(node.id || "")))).flatMap(node => {
+            if (!requested) return this.planNode(node, input);
+            const segments = recordOf(node.metadata).segments as H3Segment[] | undefined;
+            const nodeSegmentIds = new Set((segments || []).map(segment => String(segment.id || "")));
+            const collected = new Map<string, H3Plan>();
+            for (const requestId of requested) {
+                if (!nodeSegmentIds.has(requestId)) continue;
+                for (const plan of this.planNode(node, { ...input, segmentId: requestId, segmentIds: undefined, endSegmentId: undefined })) {
+                    // A motion group may be planned together, but explicit selection never authorizes extra Clip dispatches.
+                    if (requested.has(plan.segmentId) && !collected.has(plan.segmentId)) collected.set(plan.segmentId, plan);
                 }
-                return [...collected.values()].sort((a, b) => a.segmentIndex - b.segmentIndex);
             }
-            return decorate(node, this.planNode(node, input));
+            return [...collected.values()].sort((a, b) => a.segmentIndex - b.segmentIndex);
         });
     }
 

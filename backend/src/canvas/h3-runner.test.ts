@@ -2,6 +2,10 @@ import { H3RunPlanner } from "./h3-run-planner.js";
 import { CanvasGenerationService } from "./generation-service.js";
 import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import express from "express";
+import { CANVAS_GENERATION_BATCH_PATH } from "@basketikun/canvas-agent/generation-api";
+import { registerCanvasGenerationRoutes } from "../server/canvas-generation-routes.js";
 import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
@@ -210,6 +214,85 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
 const completedClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", result: `/media/${id}.mp4`, resultStorageKey: `video:${id}` });
 const keyOnlyClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", resultStorageKey: `video:${id}` });
 const pendingClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 待生成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults" });
+
+async function postH3Batch(t: TestContext, f: ReturnType<typeof skipFixture>) {
+    const app = express();
+    app.use(express.json());
+    registerCanvasGenerationRoutes(app, new CanvasGenerationService({} as never, f.stores, f.events, undefined, undefined, f.runner));
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}${CANVAS_GENERATION_BATCH_PATH}`;
+    return async (selection: string | Array<{ nodeId: string; segmentId: string }>, skipCompleted = true) => {
+        const targets = typeof selection === "string" ? [{ nodeId: "n", segmentId: selection }] : selection;
+        const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ command: { projectId: "p", mode: "video", operation: "h3-run", skipCompleted },
+                targets }) });
+        return { status: response.status, body: await response.json() as any };
+    };
+}
+
+test("H3 batch skipCompleted ignores a broken unselected Clip; forced run keeps the selected Clip", async t => {
+    const f = skipFixture(t, [
+        { ...pendingClip("other"), taskMode: "ref2va", prompt: "坏引用 <Picture 4>", referenceBindings: [] },
+        completedClip("selected"),
+    ]);
+    const submit = await postH3Batch(t, f);
+    const skipped = await submit("selected");
+    assert.equal(skipped.status, 201, JSON.stringify(skipped.body));
+    assert.equal(skipped.body.tasks[0].plans, 0);
+    await f.settle(skipped.body.tasks[0].taskId);
+    assert.deepEqual(f.submitted, []);
+    const forced = await submit("selected", false);
+    assert.equal(forced.status, 201, JSON.stringify(forced.body));
+    assert.equal((await f.settle(forced.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["selected"]);
+    const failed = await submit("other");
+    assert.equal(failed.status, 400, JSON.stringify(failed.body));
+    assert.match(failed.body.failures[0].error, /Picture 4/);
+    assert.equal(failed.body.tasks.length, 0);
+    assert.deepEqual(f.submitted, ["selected"]);
+});
+
+test("H3 batch occupancy guard uses the selected Clip instead of the first pending Clip", async t => {
+    const f = skipFixture(t, [pendingClip("active-a"), pendingClip("free"), pendingClip("active-b")]);
+    for (const segmentId of ["active-a", "active-b"]) {
+        const task = f.stores.tasks.create(`task-${segmentId}`, "canvas-h3-run", { projectId: "p", nodeId: "n", segmentId }, {});
+        f.stores.tasks.update(task.id, { status: "running", result: { plans: [{ nodeId: "n", segmentId }] } });
+    }
+    const submit = await postH3Batch(t, f);
+    const free = await submit("free");
+    assert.equal(free.status, 201, JSON.stringify(free.body));
+    assert.equal(free.body.tasks[0].plans, 1);
+    assert.equal((await f.settle(free.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["free"]);
+    const occupied = await submit("active-b");
+    assert.equal(occupied.status, 400);
+    assert.equal(occupied.body.failures[0].code, "H3_CLIP_OCCUPIED");
+    assert.match(occupied.body.failures[0].error, /task-active-b/);
+    assert.deepEqual(f.submitted, ["free"]);
+});
+
+test("H3 batch rejects cross-node ambiguity and removed targets before dispatch", async t => {
+    const f = skipFixture(t, [pendingClip("reused"), pendingClip("still-present")]);
+    const project = f.stores.projects.get("p")!;
+    f.stores.projects.applyOperations("p", Number(project.revision || 0), [{
+        type: "add_node", id: "n2", nodeType: "minimax-h3:video", title: "other", position: { x: 300, y: 0 }, width: 300, height: 200,
+        metadata: { segments: [pendingClip("reused"), pendingClip("other")] },
+    }]);
+    const other = (f.stores.projects.get("p")!.nodes as Array<{ id: string; metadata: { segments: Array<{ id: string }> } }>).find(node => node.id === "n2");
+    assert.deepEqual(other?.metadata.segments.map(clip => clip.id), ["reused", "other"]);
+    const submit = await postH3Batch(t, f);
+    const selected = { nodeId: "n", segmentId: "reused" };
+    const ambiguous = await submit([selected, { nodeId: "n2", segmentId: "other" }]);
+    assert.equal(ambiguous.status, 400, JSON.stringify(ambiguous.body));
+    assert.match(ambiguous.body.failures[0].error, /分别提交/);
+    const missing = await submit([selected, { nodeId: "n", segmentId: "removed" }]);
+    assert.equal(missing.status, 400, JSON.stringify(missing.body));
+    assert.match(missing.body.failures[0].error, /不再存在/);
+    assert.deepEqual(f.submitted, []);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
 
 test("skipCompleted 全完成：成功空跑，任务 succeeded 且不生成任何 Clip", async (t) => {
     const f = skipFixture(t, [completedClip("s1"), completedClip("s2")]);

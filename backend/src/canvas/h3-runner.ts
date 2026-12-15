@@ -224,7 +224,7 @@ export class CanvasH3Runner {
         }
         const { runPlan, blockedPlans } = preparedPlan
             ? { runPlan: preparedPlan, blockedPlans: [] }
-            : this.planner.prepare(normalized, project, mark);
+            : this.planner.prepare(normalized, mark);
         mark("buildRunPlan");
         if (blockedPlans.length) logger.warn("H3 批量运行跳过参考素材不完整的 Clip", { projectId: normalized.projectId, blocked: blockedPlans.map((item) => `${item.segmentId}: ${item.reason}`) });
         const frozenInput = { ...normalized, runPlan };

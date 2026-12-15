@@ -767,10 +767,14 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         const segStart = Number(seg.start || 0);
         const segEnd = segStart + Math.max(0.5, Number(seg.duration || 1));
         return playhead >= segStart && playhead < segEnd && resultUrl(seg.result);
-    }) || segments.find((item) => Boolean(resultUrl(item.result))) || segments[0];
+    }) || segments.find((item) => Boolean(resultUrl(item.result)));
 
     const playAll = () => {
         const fromSegment = startSegment;
+        if (!fromSegment) {
+            message.warning("没有可播放的 Clip，请先生成或导入视频。");
+            return;
+        }
         // 保留 playhead 在当前 clip 内的相对位置
         const localPlayhead = Math.max(0, playhead - Number(fromSegment.start || 0));
         setPlayToken((token) => token + 1);

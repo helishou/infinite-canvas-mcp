@@ -44,6 +44,10 @@ description: Implemented changes that still need manual verification
 
 - Local engine development: several saves during an active job should coalesce into one rebuild/restart after idle; if task status cannot be read, keep the running process. This launcher check does not replace end-to-end testing against the separate comfyui2api checkout.
 
+- Canvas H3 playback: play two Clips in sequence with the second already buffered, then with a slow response. Missing video files must stop at the affected Clip and show a load error. Changing Clips or closing the H3 surface while loading must not start a video in the background.
+
+- Studio playback follow: scroll away from the active shot, turn Follow playback back on, and check that the highlighted row returns beneath the header. Seek far ahead and verify that follow stays on. Manual scrolling should still pause follow.
+
 - Studio final preview: use a two-segment draft with only the second video and an obsolete video on the canvas. Expect 1/2 ready, the second segment’s shots in the player and manual composition disabled. Add a review note, then finish the first segment. Manual composition should submit only the two current videos in script order, even with reversed canvas order. Check that the note stays on its original shot.
 
 - Batch reference generation for props: with several props whose display names differ from asset-card names, generation must resolve the exact production-entity node by asset ID instead of failing with REGEN_NODE_NOT_FOUND or writing to another prop. If the entity node is genuinely missing, the existing prepareTargets path must materialize it idempotently before generation.

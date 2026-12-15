@@ -61,7 +61,8 @@ export function registerCanvasGenerationRoutes(router: Router, service: CanvasGe
             if (!segmentIds.includes(target.segmentId)) segmentIds.push(target.segmentId);
         }
         try {
-            const result = await service.start({ ...parsed.data.command, nodeId: undefined, nodeIds, segmentId: undefined, segmentIds } as CanvasGenerationCommand);
+            const result = await service.start({ ...parsed.data.command, nodeId: undefined, nodeIds, segmentId: undefined, segmentIds } as CanvasGenerationCommand,
+                { h3BatchTargets: parsed.data.targets });
             const taskId = String((result as { taskId?: string }).taskId || "");
             const executor = (result as { executor?: string }).executor;
             // plans 告诉前端「这次真排队了几段」：全部已完成时是 0，界面要如实说「都已完成、跳过」，

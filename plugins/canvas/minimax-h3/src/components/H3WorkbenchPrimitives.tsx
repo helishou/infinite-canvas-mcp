@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "@infinite-canvas/plugin-sdk";
+import { useEffect, useMemo, useRef, useState } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { message } from "antd";
 import { resultUrl } from "../services/h3-data";
@@ -379,6 +379,10 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
     // 双槽交叉淡入续播：当前段在 active 槽播放，下一段提前预载进另一槽；
     // 当前段 ended 时直接切换到已就绪的 buffer 槽播放，消除「换 src 重载」造成的卡顿。
     const videosRef = useRef<[HTMLMediaElement | null, HTMLMediaElement | null]>([null, null]);
+    const bindVideoSlots = useMemo(() => ([0, 1] as const).map(slot => (video: HTMLVideoElement | null) => {
+        if (!video && !livePreview) videosRef.current[slot]?.pause();
+        videosRef.current[slot] = video;
+    }), [livePreview]);
     const loadedUrlRef = useRef<[string | null, string | null]>([null, null]);
     const activeRef = useRef(0);
     const [active, setActive] = useState(0);
@@ -576,7 +580,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
                     return;
                 }
             }
-            const continuous = ctx.node.metadata?.h3PlaybackAll === true;
+            const continuous = playbackAllRef.current;
             const next = nextUrlRef.current;
             const i = activeRef.current === 0 ? 1 : 0;
             const buf = videosRef.current[i];
@@ -601,14 +605,14 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
             if (continuous && next && buf && loadedUrlRef.current[i] === next) {
                 // 交叉淡入续播：buffer 槽直接接手播放。传 true 告知父组件「已经在播了」，
                 // 父组件据此不再递增 playRequest（否则下面那个 toggle 会把刚起播的下一段暂停）。
-                onEndedRef.current?.(true);
                 activeRef.current = i;
                 setActive(i);
+                onEndedRef.current?.(true);
                 try { buf.currentTime = 0; } catch { /* 尚未可 seek */ }
-                void buf.play().catch(() => {
-                    // 自动播放被浏览器策略拦截（如已取消静音）：回退到常规换段路径，
-                    // 由父组件递增 playRequest 重新起播，避免永远停在首帧。
-                    onEndedRef.current?.();
+                void buf.play().catch((error) => {
+                    if (error?.name === "AbortError" || !playbackAllRef.current || videosRef.current[activeRef.current] !== buf) return;
+                    ctx.updateMetadata({ h3PlaybackAll: false });
+                    if (error?.name === "NotAllowedError") message.warning("浏览器阻止自动续播，请点击播放器继续。");
                 });
             } else {
                 onEndedRef.current?.();
@@ -670,6 +674,8 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
         const a = activeRef.current;
         const i = a === 0 ? 1 : 0;
         if (loadedUrlRef.current[a] === url) return;
+        // 手动切源时停掉旧槽（包括还在等数据的播放请求）。
+        if (!livePreview) videosRef.current[a]?.pause();
         if (loadedUrlRef.current[i] === url) {
             activeRef.current = i;
             setActive(i);
@@ -677,7 +683,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
         }
         loadedUrlRef.current[a] = url;
         setSlotSrc((cur) => { const next = [...cur] as [string, string]; next[a] = url; return next; });
-    }, [url]);
+    }, [url, livePreview]);
     // 预载下一段进 inactive 槽：播放当前段时后台暖缓存+解码，换段即可即时续播
     useEffect(() => {
         if (livePreview) return;
@@ -789,8 +795,9 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
             {[0, 1].map((slot) => (
                 <video
                     key={slot}
-                    ref={(node) => { videosRef.current[slot] = node; }}
-                    src={slotSrc[slot] && (slot === active || livePreview || preloadNext && Boolean(nextUrl) || preloadIntentUrl === slotSrc[slot]) ? videoSource(slotSrc[slot], retryNonce[slot]) : undefined}
+                    ref={bindVideoSlots[slot]}
+                    // 连播交接先切换当前 Clip，活动槽尚未提交时也不能拿掉该 Clip 的 src。
+                    src={slotSrc[slot] && (slot === active || slotSrc[slot] === url || livePreview || preloadNext && Boolean(nextUrl) || preloadIntentUrl === slotSrc[slot]) ? videoSource(slotSrc[slot], retryNonce[slot]) : undefined}
                     controls={active === slot}
                     // 只有生成中的实时视频自动循环；普通成片仍由用户起播，播完停帧或续播下一段。
                     autoPlay={livePreview && active === slot}
@@ -843,6 +850,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
                                 return next;
                             });
                         } else {
+                            if (slot === activeRef.current && playbackAllRef.current) ctx.updateMetadata({ h3PlaybackAll: false });
                             setLoadFailed((current) => {
                                 if (current[slot]) return current;
                                 const next = [...current] as [boolean, boolean];
@@ -854,6 +862,8 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
                     onPause={(event) => {
                         if (livePreview || slot !== activeRef.current) return;
                         const m = event.currentTarget;
+                        const expected = videoSource(url, retryNonce[slot]);
+                        if (expected && m.currentSrc && m.currentSrc !== new URL(expected, document.baseURI).href) return;
                         // 自然播完也会触发 pause，不算「用户暂停」；只有未到末尾的 pause 才冻结换段。
                         if (!m.ended) userPausedRef.current = true;
                         const localTime = Math.max(0, Math.min(Number(m.currentTime || 0), Number(m.duration || Infinity)));

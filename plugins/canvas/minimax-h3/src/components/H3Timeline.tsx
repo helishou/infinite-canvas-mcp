@@ -420,7 +420,7 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
     }, [persistScroll]);
     const selectTimelineClip = (segment: H3Segment) => {
         window.dispatchEvent(new CustomEvent("minimax-h3-select-clip", { detail: { projectId: ctx.projectId, nodeId: ctx.node.id, segmentId: segment.id } }));
-        ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0) });
+        ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0), h3PlaybackAll: false });
         scrollTimelineToSegment(segment);
     };
     const focusRequest = Number(ctx.node.metadata?.h3FocusRequest || 0);
@@ -728,7 +728,7 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
                 draggable={ref ? true : undefined}
                 onClick={ref ? undefined : (event) => {
                     event.stopPropagation();
-                    ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0) });
+                    ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0), h3PlaybackAll: false });
                     onRequestPickRef(segment.id, refIndex);
                 }}
                 onDoubleClick={(event) => {
