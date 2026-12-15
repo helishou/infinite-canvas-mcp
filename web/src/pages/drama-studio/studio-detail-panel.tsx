@@ -2569,8 +2569,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         return () => { cancelled = true; };
     }, [editingSegmentId, versionReload]);
     // Backend 提供模型解析，制作段与画布 Clip 不互猜 ID。
-    const [{ models: segmentVideoModels, explicit: segmentModelOverrides }, setSegmentVideoModels] =
-        useState<StudioClipVideoModels>({ models: {}, explicit: {} });
+    const [segmentVideoModelRead, setSegmentVideoModelRead] = useState<{ episodeId: string; value: StudioClipVideoModels }>();
+    const { models: segmentVideoModels, explicit: segmentModelOverrides } =
+        segmentVideoModelRead?.episodeId === ep.id ? segmentVideoModelRead.value : { models: {}, explicit: {} };
     const { t } = useTranslation();
     const followDefaultModel = t("director.studio.clipModel.followDefault");
     /** 段模型映射读取态：初值 true，回包前不把默认模型当作本段真值展示。 */
@@ -2605,9 +2606,15 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     useEffect(() => {
         let cancelled = false;
         setModelsLoading(true);
-        Promise.resolve(modelsLoaderRef.current?.() ?? { models: {}, explicit: {} })
-            .then((modelState) => { if (!cancelled) setSegmentVideoModels(modelState); })
-            .catch(() => { if (!cancelled) setSegmentVideoModels({ models: {}, explicit: {} }); })
+        Promise.resolve(modelsLoaderRef.current?.())
+            .then((modelState) => {
+                // A partial/old read cannot erase a confirmed selection or blank the storyboard.
+                if (cancelled || !modelState?.models || !modelState.explicit
+                    || typeof modelState.models !== "object" || typeof modelState.explicit !== "object"
+                    || Array.isArray(modelState.models) || Array.isArray(modelState.explicit)) return;
+                setSegmentVideoModelRead({ episodeId: ep.id, value: modelState });
+            })
+            .catch(() => { /* Endpoint is optional for rendering; keep this episode's latest confirmed values. */ })
             .finally(() => { if (!cancelled) setModelsLoading(false); });
         return () => { cancelled = true; };
     }, [ep.id, production?.revision, modelReload]);
