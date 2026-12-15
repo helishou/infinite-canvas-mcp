@@ -22,7 +22,7 @@ import {
   executeCollaborationTool,
   isCollaborationTool,
 } from "@basketikun/canvas-agent/collaboration-tools";
-import { CanvasStateOverflowError, summarizeCanvasState, validateCanvasStateInput } from "@basketikun/canvas-agent/state-summary";
+import { CanvasStateOverflowError, canvasStateProjection, summarizeCanvasState, validateCanvasStateInput } from "@basketikun/canvas-agent/state-summary";
 import { nanoid } from "nanoid";
 import type { Express, Request, Response } from "express";
 
@@ -1022,12 +1022,13 @@ async function executeDirectCanvasTool(
   }
   if (name === "canvas_get_state") {
     validateCanvasStateInput(input);
+    const projection = canvasStateProjection(input);
     const nodeIds = Array.isArray(input.nodeIds) ? input.nodeIds.map(String) : undefined;
     const project = nodeIds || input.view === "graph"
-      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds, input) : await fetchCurrentCanvasProject(config, projectId)
+      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds, { ...input, projection }) : await fetchCurrentCanvasProject(config, projectId)
       : await fetchCanvasProjectIndex(config, projectId, input.ifRevision as number | undefined);
     // Older remote Backends may ignore additive query parameters. Never expose their full snapshot as a lightweight view.
-    return (input.projection !== undefined || input.includeConnections !== undefined) && (project as Record<string, unknown>).projection === (input.projection || "full")
+    return projection !== undefined && (project as Record<string, unknown>).projection === projection
       ? project : compactProjectSummary(project as Record<string, unknown>, input);
   }
   if (name === "canvas_get_selection") {

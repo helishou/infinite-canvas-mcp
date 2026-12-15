@@ -98,6 +98,24 @@ test("Agent 节点投影与 HTTP MCP 共用轻量读取契约", async t => {
     await assert.rejects(session.callTool("canvas_get_state", { projection: "summary" }), /nodeIds/);
 });
 
+test("Agent 的连线开关不应展开重历史或改变当前 Clip 正文", async t => {
+    const session = new CanvasSession();
+    const client = connect(session, "history");
+    t.after(() => client.close());
+    const results = Array.from({ length: 20 }, (_, i) => ({ id: String(i), prompt: "旧镜头".repeat(3200) }));
+    session.updateState({ ...snapshot("p"), nodes: [
+        { id: "h3", type: "minimax-h3:video", position: { x: 0, y: 0 }, width: 100, height: 100,
+            metadata: { segments: [{ id: "clip", prompt: "撑伞", results }] } },
+    ] }, "history");
+    const input = { projectId: "p", nodeIds: ["h3"] };
+    const regular = await session.callTool("canvas_get_state", input) as any;
+    const read = await session.callTool("canvas_get_state", { ...input, includeConnections: false }) as any;
+    assert.deepEqual(read.nodes, regular.nodes);
+    assert.equal(read.connections, undefined);
+    assert.equal(read.metadataTrimmed, true);
+    assert.deepEqual(read.nodes[0].metadata.segments, [{ id: "clip", prompt: "撑伞", resultsCount: results.length }]);
+});
+
 test("重连握手完成前的焦点上报被忽略且不丢失原焦点，重连后补发生效", (t) => {
     const session = new CanvasSession();
     const first = connect(session, "first");

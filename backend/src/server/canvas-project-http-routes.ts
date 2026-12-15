@@ -85,7 +85,9 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
       input.nodeIds = req.query.view === "selection"
         ? (project.nodes as Array<{ id: string }>).map(node => String(node.id))
         : nodeIds;
-      return void res.json({ ok: true, project: projection !== undefined || connections !== undefined ? summarizeCanvasState(project, input) : project });
+      // REST 的连线开关不改变节点正文；MCP 需要裁剪时会显式请求 trim。
+      return void res.json({ ok: true, project: projection !== undefined || connections !== undefined
+        ? summarizeCanvasState(project, { projection: "full", ...input }) : project });
     }
     if (req.query.view === "index") {
       const rawRevision = req.query.ifRevision;

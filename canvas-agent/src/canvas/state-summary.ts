@@ -29,6 +29,11 @@ export function validateCanvasStateInput(input: StateInput) {
     }
 }
 
+/** Edge-only options use the projected response envelope, never opt into full history. */
+export function canvasStateProjection(input: StateInput): StateInput["projection"] {
+    return input.projection ?? (input.includeConnections !== undefined ? "trim" : undefined);
+}
+
 /** Explicit allowlists keep prompts, references and history out of lightweight reads. */
 function projectNode(node: Node, projection: NonNullable<StateInput["projection"]>): Node {
     if (projection === "full") return node;
@@ -120,19 +125,19 @@ export function summarizeCanvasState(project: Project, input: StateInput, maxByt
         const selected = nodes.filter((node) => wanted.has(String(node.id || "")));
         const includeConnections = input.includeConnections ?? input.projection === undefined;
         const related = includeConnections ? connections.filter((edge) => wanted.has(String(edge.fromNodeId)) || wanted.has(String(edge.toNodeId))) : [];
-        if (input.projection !== undefined || input.includeConnections !== undefined) {
-            const projection = input.projection || "full";
+        const projection = canvasStateProjection(input);
+        const projected = selected.map(node => projectNode(node, projection ?? "trim"));
+        const trimmed = (!projection || projection === "trim") && projected.some((node, index) => node !== selected[index]);
+        const notice = trimmed ? { metadataTrimmed: true, hint: '已裁剪重历史字段（styleTemplates/tasks 与逐段 results 以计数代替）；需要完整 metadata 时传 projection="full"。' } : {};
+        if (projection) {
             const found = new Set(selected.map(node => String(node.id)));
             const result = { ...base, projection, requestedCount: wanted.size, returnedCount: selected.length,
-                missingNodeIds: [...wanted].filter(id => !found.has(id)), nodes: selected.map(node => projectNode(node, projection)),
-                ...(includeConnections ? { connections: related } : {}), truncated: false };
+                missingNodeIds: [...wanted].filter(id => !found.has(id)), nodes: projected,
+                ...(includeConnections ? { connections: related } : {}), truncated: false, ...notice };
             if (maxBytes && bytes(result) > maxBytes) throw new CanvasStateOverflowError(bytes(result), JSON.stringify(result).length);
             return result;
         }
-        const trimmedNodes = selected.map(trimHeavyNodeMetadata);
-        const trimmedAny = trimmedNodes.some((node, index) => node !== selected[index]);
-        const full = { ...base, nodes: trimmedNodes, connections: related, truncated: false,
-            ...(trimmedAny ? { metadataTrimmed: true, hint: '默认读取已裁剪重历史字段（styleTemplates/tasks 与逐段 results 以计数代替）；需要完整 metadata 时传 projection="full"。' } : {}) };
+        const full = { ...base, nodes: projected, connections: related, truncated: false, ...notice };
         if (!maxBytes || bytes(full) <= maxBytes) return full;
         return { ...base, nodes: selected.map(canvasNodeGraph), connections: related, truncated: false, metadataTruncated: true,
             hint: "完整 metadata 超过输出上限；H3 内容请使用 h3_get_node 与 h3_get_clip 定向读取。" };

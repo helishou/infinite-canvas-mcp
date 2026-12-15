@@ -72,7 +72,7 @@ test("HTTP MCP lightweight reads preserve media identity, selection and batch sn
         fromNodeId: "focus", toNodeId: `target-${i}`, metadata: { note: "edge".repeat(30) },
     }));
     db.createCanvasProject({ id: "selection", title: "Selection fixture", nodes: [
-        { id: "focus", type: "image", title: selectedTitle, metadata: { prompt: "preserve exact node" } },
+        { id: "focus", type: "image", title: selectedTitle, metadata: { prompt: "preserve exact node", tasks: [{ id: "prior" }] } },
         ...edgeFixture.map((_, i) => ({ id: `target-${i}`, type: "image", metadata: {} })),
     ], selectedNodeIds: ["focus"], connections: edgeFixture });
     const oldRest = await (await fetch(url + "/canvas/projects/selection?view=selection&token=fixture")).json() as any;
@@ -92,6 +92,34 @@ test("HTTP MCP lightweight reads preserve media identity, selection and batch sn
     assert.ok(snapshots.every(read => !Array.isArray(read.connections) || read.connections.length === 0));
     const bytes = (item: unknown) => Buffer.byteLength(JSON.stringify(item));
     console.log(JSON.stringify({ selectionPreviousSnapshotBytes: bytes(oldRest.project), selectionIndexedSnapshotBytes: bytes(snapshots.at(-1)) }));
+    const focus = { projectId: "selection", nodeIds: ["focus"] };
+    const unprojected = await (await fetch(url + "/canvas/projects/selection?view=nodes&nodeIds=%5B%22focus%22%5D&includeConnections=false&token=fixture")).json() as any;
+    assert.deepEqual(unprojected.project.nodes, oldRest.project.nodes, "REST callers still get the untrimmed node");
+    assert.deepEqual(value(await call("canvas_get_state", { ...focus, projection: "full", includeConnections: false })).nodes, oldRest.project.nodes);
+
+    const results = Array.from({ length: 12 }, (_, i) => ({ id: String(i), prompt: largeText }));
+    db.createCanvasProject({ id: "history", title: "Clip history", nodes: [
+        { id: "source", type: "image", metadata: {} },
+        { id: "clip", type: "minimax-h3:video", metadata: {
+            tasks: [{ id: "old" }], styleTemplates: [{ id: "rain" }],
+            segments: [{ id: "first", prompt: "撑伞", results }],
+        } },
+    ], connections: [{ id: "ref", fromNodeId: "source", toNodeId: "clip" }] });
+    const target = { projectId: "history", nodeIds: ["clip", "absent"] };
+    const regular = value(await call("canvas_get_state", target));
+    assert.deepEqual(regular.nodes[0].metadata.segments, [{ id: "first", prompt: "撑伞", resultsCount: results.length }]);
+    for (const includeConnections of [false, true]) {
+        const request = { ...target, includeConnections };
+        const read = value(await call("canvas_get_state", request));
+        assert.equal(read.projection, "trim");
+        assert.equal(read.metadataTrimmed, true);
+        assert.match(read.hint, /full/);
+        assert.deepEqual(read.nodes, regular.nodes);
+        assert.deepEqual(read.connections, includeConnections ? regular.connections : undefined);
+        assert.deepEqual(read.missingNodeIds, ["absent"]);
+        const repeated = value(await call("canvas_get_state", { ...request, ifChanged: read.contentFingerprint }));
+        assert.equal(repeated.unchanged, true);
+    }
     db.createCanvasProject({ id: "oversized", title: "Full read fixture", revision: 0, nodes: [{ id: "large", type: "image", metadata: { prompt: "中文".repeat(150000) } }], connections: [] });
     const overflow: any = await call("canvas_get_state", { projectId: "oversized", nodeIds: ["large"], projection: "full" });
     assert.equal(overflow.isError, true);
