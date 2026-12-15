@@ -5,7 +5,11 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Drag a Studio cut across neighboring Clips with mouse, touch and keyboard. Refresh to verify the H3 durations, moved references, original transition setting and historical video. Verify publication must reflect the new grouping before composition.
+- On 320/390 px Studio settings, emulate a visual keyboard, save once and reload. For long scripts and a 1,200-node canvas, check unchanged rows and minimap markers stay stable while edits, viewport motion and collaboration remain functional.
+
 - H3 storyboard boundaries and covers: drag a cut within a Clip at 50%, 100%, and 125% zoom; verify the two durations, 0.5s minimum, release vs click, and reload. In lists validate thumbnails before original media, video only on hover, and graceful missing-cover fallback.
+- Episode render: disconnect after a test concat starts, restart and verify one task, one final version and subtitles. Repeat after editing, regrouping Clips or selecting a newer final; the old render must not become current.
 - Production ownership: add archived and foreign-episode copies of a live H3 Clip and verify detail, queue, current video, and history. A standalone canvas cannot use a same-ID episode; a take/release key collision preserves the older record and logs a warning.
 
 - H3 workbench layout: open an existing node at desktop and narrow widths, confirm the preview, current Clip and settings do not overlap, and keep model and style selectors reachable. Resize the settings pane and reload, then drag the selected node at low zoom without opening another editor.

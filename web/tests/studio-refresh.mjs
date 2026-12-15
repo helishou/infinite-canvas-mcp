@@ -33,7 +33,7 @@ try {
     await server.listen();
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
-    const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout, isMobile: checkEpisodes });
+    const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout || checkSettings, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
     if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());

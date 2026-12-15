@@ -172,6 +172,15 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
     const oldGroups = allSegments.filter(segment => (segment.shot_ids || []).some((id: string) => selected.has(id)));
     if (!oldGroups.length || oldGroups.some(segment => (segment.shot_ids || []).some((id: string) => !selected.has(id)))) reject("CLIP_PARTITION_SCOPE", "shotIds", "所选范围须完整覆盖受影响的旧 Clip");
     const oldIds = new Set(oldGroups.map(segment => String(segment.id)));
+    // Shifting one divider preserves each side's authored settings, but not its coverage identity.
+    const shift = oldGroups.length === 2 && op.segments.length === 2
+        && oldGroups[0].shot_ids.length !== op.segments[0].shot_ids?.length
+        && oldGroups.every((group, index) => group.shot_ids.some((id: string) => op.segments[index].shot_ids?.includes(id)));
+    if (shift) {
+        if (oldGroups.some(segment => segment.locked)) reject("CLIP_LOCKED", "segments", "请先解锁需要调整边界的 Clip");
+        const scenes = productionSceneEntries(d.source).filter(scene => scene.shotIds.some(id => selected.has(id)));
+        if (scenes.length > 1) reject("CLIP_PARTITION_SCENE", "shotIds", "请在同一叙事场次内调整 Clip 边界");
+    }
     const totalFrames = op.shotIds.reduce((sum, shotId) => sum + Number(allShots.find(shot => shot.id === shotId)!.duration_frames), 0);
     if (op.segments.reduce((sum, segment) => sum + (Array.isArray(segment.shot_ids) ? segment.shot_ids.length : 0), 0) !== op.shotIds.length) reject("CLIP_PARTITION_COVERAGE", "segments", "新分组必须完整覆盖所选 Shots");
     const createdIds = new Set<string>();
@@ -198,14 +207,30 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
         const priorProfiles = profileSources.map(segment => ({ mode: segment.mode, mode_lock: segment.mode_lock, styleTemplateId: segment.styleTemplateId }));
         const sameProfile = priorProfiles.length > 0 && priorProfiles.every(profile => canonicalProduction(profile) === canonicalProduction(priorProfiles[0]));
         const selectedProfileSourceId = String(raw.executionProfileSourceId || "");
-        const selectedProfile = sameProfile ? profileSources[0] : profileSources.find(segment => String(segment.id) === selectedProfileSourceId);
+        if (selectedProfileSourceId && !profileSources.some(segment => String(segment.id) === selectedProfileSourceId))
+            reject("CLIP_PARTITION_CHANGED", "segments", "Clip 分组已变化，请按最新镜头重新调整");
+        const selectedProfile = sameProfile ? (shift ? oldGroups[index] : profileSources[0]) : profileSources.find(segment => String(segment.id) === selectedProfileSourceId);
         if (!sameProfile && !selectedProfile) reject("CLIP_EXECUTION_PROFILE_CONFLICT", `segments.${index}.executionProfileSourceId`, "组合了不同执行配置的旧 Clip；必须明确选择一个完整的旧 Clip 配置");
         const sourceFields = Object.fromEntries(Object.entries(raw).filter(([key]) => !["references", "subjects", "definition", "retention", "duration", "duration_frames", "start_frame", "end_frame", "summary", "overall_soundscape", "non_diegetic_music", "executionProfileSourceId"].includes(key)));
         const inheritedProfile = selectedProfile || {};
         const profileFields = Object.fromEntries(["mode", "mode_lock", "mode_selection_reason", "styleTemplateId"].flatMap(key =>
             Object.hasOwn(raw, key) ? [[key, raw[key]]] : Object.hasOwn(inheritedProfile, key) ? [[key, inheritedProfile[key]]] : []));
-        groups.push({ ...(matchingOld && sameProfile ? structuredClone(matchingOld) : {}), ...sourceFields, id, shot_ids: ids,
-            ...profileFields });
+        const base = shift ? structuredClone(oldGroups[index]) : matchingOld && sameProfile ? structuredClone(matchingOld) : {};
+        if (shift) {
+            // Audio attachments follow their Shots, not the receiving side.
+            const audio = new Map<string, Record<string, any>>();
+            for (const binding of oldGroups.flatMap(group => rows(group.audio_bindings))) {
+                const shotIds = binding.shotIds.filter((shotId: string) => ids.includes(shotId));
+                if (!shotIds.length) continue;
+                const prior = audio.get(binding.id);
+                // A previously split attachment can be reunited on the reverse drag.
+                if (prior && canonicalProduction({ ...prior, shotIds: [] }) !== canonicalProduction({ ...binding, shotIds: [] }))
+                    reject("CLIP_AUDIO_CONFLICT", "segments", "移入的镜头与目标 Clip 存在同名音频绑定，请先核对");
+                audio.set(binding.id, { ...binding, shotIds: [...(prior?.shotIds ?? []), ...shotIds] });
+            }
+            if (audio.size || base.audio_bindings) base.audio_bindings = [...audio.values()];
+        }
+        groups.push({ ...base, ...sourceFields, id, shot_ids: ids, ...profileFields });
     }
     if (cursor !== op.shotIds.length) reject("CLIP_PARTITION_COVERAGE", "segments", "新分组没有覆盖到所选范围末端");
     const fps = Number(d.source.fps_num || 24) / Number(d.source.fps_den || 1);
@@ -217,20 +242,25 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
     }
     const firstSegment = Math.min(...oldGroups.map(segment => allSegments.findIndex(candidate => candidate.id === segment.id)));
     const replacement = [...allSegments.slice(0, firstSegment), ...groups, ...allSegments.slice(firstSegment).filter(segment => !oldIds.has(String(segment.id)))];
-    const orderedSegmentIds = replacement.map(segment => String(segment.id));
-    const oldEdges = new Map(d.boundaries.map(edge => [`${edge.from}\0${edge.to}`, edge]));
+    const renamed = new Map(shift ? oldGroups.map((old, index) => [String(old.id), String(groups[index].id)] as const) : []);
+    const oldEdges = new Map(d.boundaries.map(edge => {
+        const from = renamed.get(edge.from) || edge.from, to = renamed.get(edge.to) || edge.to;
+        return [`${from}\0${to}`, { ...edge, from, to }];
+    }));
     const newBoundaries = replacement.slice(0, -1).map((segment, index) => {
         const from = String(segment.id), to = String(replacement[index + 1].id), old = oldEdges.get(`${from}\0${to}`);
         return old || defaultDirectorBoundary(d, from, to, { destination: replacement[index + 1] });
     });
     const next = structuredClone(d);
     next.source.segments = replacement;
+    const final = next.workflow.finalResource as Record<string, unknown> | undefined;
+    if (final?.storageKey && shift) next.workflow.finalResource = { ...final, stale: true };
     next.boundaries = newBoundaries;
     next.sourceHash = compilationHash(next.source);
     next.artifacts = next.artifacts.map(artifact => oldIds.has(artifact.targetId) ? { ...artifact, status: "stale" } : artifact);
     next.executionAuthorized = false;
     Object.assign(d, directorProductionSchema.parse(next));
-    return { previousIds: [...oldIds], currentIds: groups.map(segment => String(segment.id)), totalFrames };
+    return { previousIds: [...oldIds], currentIds: groups.map(segment => String(segment.id)), totalFrames, renamed };
 }
 
 /** Check the completed batch so continuity patches can repair deleted-shot references. */

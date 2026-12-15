@@ -19,7 +19,8 @@ import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
-import type { ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
@@ -2552,6 +2553,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const castNames = useMemo(() => Array.from(new Set(Object.values(assetNames || {}).map((n) => str(n)).filter((n) => n.length >= 2))).sort((a, b) => b.length - a.length), [assetNames]);
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
     const [matrix, setMatrix] = useState(false);
+    const [showBoundaries, setShowBoundaries] = useState(false);
+    const canAdjustBoundaries = segments.length > 1 && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
     const [selected, setSelected] = useState<Set<string>>(new Set());
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
     const [prerunReport, setPrerunReport] = useState<VideoPrerunReport | null>(null);
@@ -3441,7 +3444,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             // 对齐影策 use-studio.ts isTypingTarget：只有真正吃键的输入类目标（含 antd 弹层）才让开；
             // 卡内的按钮（标题/封面/镜头行）不作为屏蔽条件，否则点过按钮后快捷键就全失效。
             if (el && (el.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)
-                || el.closest(".ant-select, .ant-modal, .ant-drawer, .ant-popover, .ant-dropdown, [role=dialog], [aria-haspopup], [role=listbox]:not([data-studio-segment-board])"))) return;
+                || el.closest("[data-studio-adjust-boundaries], [data-studio-boundaries], .ant-select, .ant-modal, .ant-drawer, .ant-popover, .ant-dropdown, [role=dialog], [aria-haspopup], [role=listbox]:not([data-studio-segment-board])"))) return;
             if (event.altKey) return;
             const key = event.key.toLowerCase();
             if ((event.metaKey || event.ctrlKey) && key === "a") {
@@ -3780,12 +3783,21 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     <span className="shrink-0 text-[11px] text-muted-foreground/80">段按顺序生成，第 2 段起以上一段最后一帧为首帧</span>
                         </>
                     )}
+                    {canAdjustBoundaries && !selected.size && <button type="button" data-studio-adjust-boundaries
+                        aria-expanded={showBoundaries} onClick={() => setShowBoundaries(value => !value)}
+                        className="shrink-0 rounded border border-border px-2 py-1 text-xs hover:bg-accent aria-expanded:bg-accent">
+                        {t("director.atomic.adjustBoundary")}
+                    </button>}
                     <button type="button" aria-label="切换矩阵视图" onClick={() => setMatrix(v => !v)} className="ml-auto rounded p-1 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" title={matrix ? "列表视图" : "矩阵视图"}>
                         <Film className="size-4" />
                     </button>
                 </div>
             </div>
 
+            {production && canAdjustBoundaries && !selected.size && showBoundaries &&
+                <StudioClipBoundaries key={ep.id} episodeId={ep.id} revision={production.revision} shots={shots} segments={segments}
+                    fps={fps} onRefresh={refreshPanelSnapshot} disabledIds={new Set(cards.filter(c => isVideoBusyCard(c) || c.promptBusy
+                        || generatingSegmentIds?.has(c.id) || promptWritebackRetryById[c.id]).map(c => c.id))} />}
             {/* 剧情段卡片列表（对齐影策 .drama-sg 卡片：320/400px 自动填充网格）。
                 影策快捷键提示是滚动内容的一部分（storyboard.tsx:460，滚到底才出现），
                 所以滚动容器放在外层，网格与提示同属滚动内容，不再是固定底栏。 */}

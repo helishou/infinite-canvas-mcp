@@ -127,9 +127,9 @@ const REVIEW_POINT_LABELS: Record<string, string> = { none: "不审阅", automat
 function Section({ icon, title, desc, shortDesc, aside, children, marker }: { icon: React.ReactNode; title: string; desc?: string; shortDesc?: string; aside?: React.ReactNode; children: React.ReactNode; marker?: string }) {
     // 影策设置卡：12px 圆角、标题与一行灰字说明、卡片间距 12；长说明只做 title 悬浮，正文保持简洁。
     return (
-        <section className="rounded-[12px] border border-foreground/10 bg-card px-4 py-3" data-studio-settings-section={marker}>
+        <section className="@container min-w-0 rounded-[12px] border border-foreground/10 bg-card px-3 py-3 wrap-anywhere sm:px-4" data-studio-settings-section={marker}>
             <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-0.5">
-                <h3 className="flex shrink-0 items-center gap-2 text-[11px] font-semibold" style={{ fontWeight: 600 }}>
+                <h3 className="flex max-w-full items-center gap-2 text-xs font-semibold @xl:text-[11px]" style={{ fontWeight: 600 }}>
                     <span className="flex shrink-0 items-center text-foreground">{icon}</span>
                     {title}
                 </h3>
@@ -141,12 +141,12 @@ function Section({ icon, title, desc, shortDesc, aside, children, marker }: { ic
     );
 }
 
-function Field({ label, hint, children }: { label: string; hint?: string; children: React.ReactNode }) {
+function Field({ label, hint, children, controls }: { label: string; hint?: string; children: React.ReactNode; controls?: string }) {
     return (
-        <label className="flex items-center gap-2 text-[13px]">
-            <span className="w-28 shrink-0 text-[11px] font-semibold text-foreground/55">{label}</span>
-            <span className="flex min-w-0 flex-1 items-center gap-2">{children}</span>
-            {hint ? <span className="shrink-0 text-[11px] text-foreground/40">{hint}</span> : null}
+        <label className="flex flex-col gap-1 text-[13px] @xl:flex-row @xl:items-center @xl:gap-2">
+            <span className="shrink-0 text-xs font-semibold text-foreground/75 @xl:w-28 @xl:text-[11px] @xl:text-foreground/55">{label}</span>
+            <span className={cn("flex min-w-0 items-center gap-2 @xl:flex-1 @max-xl:[&>input]:min-w-0 @max-xl:[&>input]:min-h-9 @max-xl:[&>select]:min-h-9", controls)}>{children}</span>
+            {hint ? <span className="text-[11px] text-muted-foreground @xl:max-w-[42%] @xl:shrink-0 @xl:text-foreground/40">{hint}</span> : null}
         </label>
     );
 }
@@ -205,9 +205,9 @@ function TickSlider({ value, labels, tickValues, min, max, onValue, readout, bub
                 onFocus={() => setBubbleVisible(true)}
                 onBlur={() => setBubbleVisible(false)}>
                 {/* 整条轨道按 step 切成等宽可点区段：点哪儿取该档值，不依赖 clientX（避免坐标系错位）。
-                    h-6 = 24px 命中高度：影策同名滑轨本体只有 12px（轨道 4px），照抄反而更难点，
-                    这里只保留下方 24px 的可点带；轨道/节点仍靠 top-1/2 垂直居中，视觉位置不变。 */}
-                <div className="relative h-6" data-studio-tick-track={marker}>
+                    常规轨道 24px、窄卡片 36px 命中高度：影策同名滑轨本体只有 12px（轨道 4px），照抄反而更难点，
+                    这里保留下方的可点带；轨道/节点仍靠 top-1/2 垂直居中，视觉位置不变。 */}
+                <div className="relative h-9 @xl:h-6" data-studio-tick-track={marker}>
                     <SliderValueBubble pct={clampPct(frac(value))} text={bubble ?? readout ?? String(value)} visible={bubbleVisible} />
                     <div className="absolute left-0 right-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-foreground/5" />
                     <div className="absolute left-0 top-1/2 h-1 -translate-y-1/2 rounded-full bg-foreground/80" style={{ width: `${clampPct(frac(value))}%` }} />
@@ -226,10 +226,10 @@ function TickSlider({ value, labels, tickValues, min, max, onValue, readout, bub
                         style={{ left: `${clampPct(frac(value))}%` }} data-studio-tick-handle={marker} />
                 </div>
                 {/* 刻度标签按真实 fraction 定位，与节点/手柄同坐标；首尾标签做边界内收，避免溢出 */}
-                <div className="relative mt-0.5 h-4">
+                <div className="relative mt-0.5 h-8 @xl:h-4">
                     {labels.map((label, i) => (
                         <button key={label} type="button" onClick={() => onValue(tickValues[i])}
-                            className={cn("absolute whitespace-nowrap text-[11px] transition",
+                            className={cn("absolute h-full whitespace-nowrap text-[11px] transition",
                                 i === activeIndex ? "text-foreground" : "text-foreground/55 hover:text-foreground",
                                 i === 0 ? "left-0" : i === labels.length - 1 ? "right-0" : "-translate-x-1/2")}
                             style={i > 0 && i < labels.length - 1 ? { left: `${clampPct(frac(tickValues[i]))}%`, fontSize: 11 } : { fontSize: 11 }}
@@ -282,6 +282,37 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     // 转场时长原生 range 的数值气泡：pointerdown/focus/input 显示并随值实时更新；pointerup/blur 后只切 opacity，
     // 由 CSS transition（400ms）淡出，不排定时器，连续拖动不会堆积。
     const [transitionBubbleVisible, setTransitionBubbleVisible] = useState(false);
+    const settingsPane = useRef<HTMLDivElement>(null);
+    const settingsHeader = useRef<HTMLDivElement>(null);
+
+    // 部分软键盘只缩小 visualViewport。只滚动设置区，让输入框露在吸顶栏与键盘之间。
+    useEffect(() => {
+        const pane = settingsPane.current;
+        const header = settingsHeader.current;
+        if (!pane || !header) return;
+        const viewport = window.visualViewport;
+        const reveal = () => {
+            const field = document.activeElement;
+            const bounds = pane.getBoundingClientRect();
+            const top = Math.max(header.getBoundingClientRect().bottom, viewport?.offsetTop ?? 0);
+            const bottom = Math.min(bounds.bottom, viewport ? viewport.offsetTop + viewport.height : window.innerHeight);
+            // 软键盘覆盖到末尾时也要能滚到最后一个字段。页面缩放交给浏览器处理。
+            const inset = viewport?.scale === 1 ? Math.max(0, bounds.bottom - bottom) : 0;
+            pane.style.setProperty("--keyboard-inset", `${inset}px`);
+            if (viewport && viewport.scale !== 1) return;
+            if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) || !pane.contains(field)) return;
+            const rect = field.getBoundingClientRect();
+            if (bottom > top && (rect.bottom > bottom || rect.top < top)) {
+                pane.scrollTop += rect.top - top - Math.max(0, (bottom - top - rect.height) / 2);
+            }
+        };
+        window.addEventListener("resize", reveal);
+        viewport?.addEventListener("resize", reveal);
+        return () => {
+            window.removeEventListener("resize", reveal);
+            viewport?.removeEventListener("resize", reveal);
+        };
+    }, []);
 
     // 单集时长文本输入（影策 EpisodeDurationInput）：草稿与真值分离，失焦/回车才解析成秒并夹到 30–1200；
     // 支持「90 / 5分钟 / 2:30」三种写法，非法写法就地报错并还原为当前真值。
@@ -762,14 +793,14 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     }
 
     return (
-        <div className="min-h-0 flex-1 overflow-y-auto" data-studio-settings>
-            <div className="w-full space-y-4">
-                <div className="sticky top-0 z-10 flex flex-wrap items-center gap-3 border-b border-foreground/10 bg-background px-5 py-2.5">
-                    <div className="flex items-baseline gap-3">
+        <div ref={settingsPane} className="min-h-0 flex-1 scroll-pt-16 overflow-y-auto" data-studio-settings>
+            <div className="w-full space-y-2 pb-[var(--keyboard-inset,0px)] sm:space-y-4">
+                <div ref={settingsHeader} className="sticky top-0 z-10 flex items-center gap-1 border-b border-foreground/10 bg-background px-2 py-1.5 sm:flex-wrap sm:gap-3 sm:px-5 sm:py-2.5">
+                    <div className="flex min-w-0 flex-col sm:flex-row sm:items-baseline sm:gap-3">
                         <h2 className="text-base font-semibold" style={{ fontWeight: 600 }}>制作设置</h2>
-                        <span className="text-[11px] text-foreground/40">{dirty ? "有未保存的修改" : "修改只影响之后新开始的任务"}</span>
+                        <span className={cn("text-[11px]", dirty ? "text-primary" : "text-muted-foreground")}>{dirty ? "有未保存的修改" : "修改只影响之后新开始的任务"}</span>
                     </div>
-                    <div className="ml-auto flex items-center gap-2">
+                    <div className="ml-auto flex shrink-0 items-center gap-1 sm:gap-2 max-sm:[&>button]:h-9 max-sm:[&>button]:gap-1 max-sm:[&>button]:px-2">
                         <button
                             type="button"
                             onClick={onReset}
@@ -796,7 +827,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                     </div>
                 </div>
 
-                <div className="grid grid-cols-1 gap-3 px-5 lg:grid-cols-[minmax(0,1fr)_340px] lg:items-start">
+                <div className="grid grid-cols-1 gap-3 px-2 pb-3 sm:px-5 lg:grid-cols-[minmax(0,1fr)_340px] lg:items-start">
                 <div className="min-w-0 space-y-3">
                     <Section icon={<FilmIcon />} title="分集方式" aside={planLocked ? "分集已完成，不能再调整；之后可在制作台逐集追加新的一集" : "只影响还没分集的章节，保存后下一轮调度生效"}>
                                         {planLocked ? (
@@ -894,24 +925,24 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                     commitEpisodeSeconds((e.target as HTMLInputElement).value);
                                                     (e.target as HTMLInputElement).blur();
                                                 }}
-                                                className="h-[34px] w-32 rounded-[12px] border border-foreground/10 bg-card px-3 text-[13px] outline-none focus:border-primary" />
+                                                className="h-[34px] min-w-0 flex-1 rounded-[12px] @xl:w-32 @xl:flex-none border border-foreground/10 bg-card px-3 text-[13px] outline-none focus:border-primary" />
                                             <select aria-label="单集时长常用档位" data-studio-episode-presets
                                                 value={(EPISODE_PRESETS as readonly number[]).includes(settings.episodeSeconds) ? settings.episodeSeconds : ""}
                                                 onChange={(e) => { if (!e.target.value) return; setEpisodeSecondsError(""); patch("episodeSeconds", Number(e.target.value)); }}
-                                                className="h-[34px] rounded-[12px] border border-foreground/10 bg-card px-2 text-[13px] text-foreground outline-none focus:border-primary">
+                                                className="h-[34px] min-w-0 max-w-[55%] rounded-[12px] border border-foreground/10 bg-card px-2 text-[13px] text-foreground outline-none focus:border-primary">
                                                 <option value="">常用档位</option>
                                                 {EPISODE_PRESETS.map((seconds) => (
                                                     <option key={seconds} value={seconds}>{formatEpisodeSeconds(seconds)}（{seconds} 秒）</option>
                                                 ))}
                                             </select>
                                         </Field>
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-episode-hint>
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-episode-hint>
                                             约 {Math.round((settings.episodeSeconds / 60) * 10) / 10} 分钟 · 也可直接输入
                                         </p>
                                         <p className="sr-only">可输入 {formatEpisodeSeconds(MIN_EPISODE_SECONDS)}–{formatEpisodeSeconds(MAX_EPISODE_SECONDS)}，如“90 / 5分钟 / 2:30”
                                         </p>
-                                        {episodeSecondsError ? <p className="pl-[120px] text-[11px] text-destructive" role="alert" data-studio-episode-seconds-error>{episodeSecondsError}</p> : null}
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="episode-seconds" title="软约束：只写进拆镜/提示词的时长目标，不改成片剪辑时长。">
+                                        {episodeSecondsError ? <p className="@xl:pl-[120px] text-[11px] text-destructive" role="alert" data-studio-episode-seconds-error>{episodeSecondsError}</p> : null}
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="episode-seconds" title="软约束：只写进拆镜/提示词的时长目标，不改成片剪辑时长。">
                                             软约束：只影响拆镜时长目标，不强制成片剪辑。
                                         </p>
                                         <Field label="剧情段">
@@ -919,7 +950,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 options={(["auto", "fixed", "range"] as const).map((value) => ({ value, label: SEGMENT_MODE_LABEL[value] }))}
                                                 onChange={(v) => patch("segmentMode", v)} />
                                         </Field>
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-segment-mode-detail>
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-segment-mode-detail>
                                             {settings.segmentMode === "auto"
                                                 ? maxVideoSeconds !== undefined
                                                     ? `按场景与冲突切段，单段不超过 ${maxVideoSeconds} 秒（${modelLabel}上限）`
@@ -959,7 +990,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 bubble={settings.pacing}
                                                 onValue={(i) => patch("pacing", PACING_LABEL[i])} />
                                         </Field>
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-pacing-detail>
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-pacing-detail>
                                             {settings.pacing}：{PACING_DETAIL[settings.pacing] || ""}
                                         </p>
                                         <Field label="对白密度">
@@ -967,7 +998,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 options={(["dense", "standard", "restrained", "custom"] as const).map((value) => ({ value, label: DIALOGUE_LABEL[value] }))}
                                                 onChange={(v) => patch("dialogueDensity", v)} />
                                         </Field>
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-dialogue-detail>
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-dialogue-detail>
                                             {{ dense: "密集", standard: "标准", restrained: "克制", custom: "自定义" }[settings.dialogueDensity] || settings.dialogueDensity}：{dialogueHintText}{DIALOGUE_DETAIL[settings.dialogueDensity] || ""}
                                         </p>
                                         <Field label="表演强度">
@@ -977,7 +1008,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 bubble={`${settings.performanceIntensity} · ${PERFORMANCE_BANDS_LABEL[levelBandIndex(settings.performanceIntensity)]}`}
                                                 onValue={(v) => patch("performanceIntensity", v)} />
                                         </Field>
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-performance-detail>
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-performance-detail>
                                             {PERFORMANCE_BANDS_LABEL[levelBandIndex(settings.performanceIntensity)]}：{PERFORMANCE_BANDS_DETAIL[levelBandIndex(settings.performanceIntensity)]}
                                         </p>
                                         <Field label="运镜动感">
@@ -987,7 +1018,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 bubble={`${settings.cameraDynamics} · ${CAMERA_BANDS_LABEL[levelBandIndex(settings.cameraDynamics)]}`}
                                                 onValue={(v) => patch("cameraDynamics", v)} />
                                         </Field>
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-camera-detail>
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-camera-detail>
                                             {CAMERA_BANDS_LABEL[levelBandIndex(settings.cameraDynamics)]}：{CAMERA_BANDS_DETAIL[levelBandIndex(settings.cameraDynamics)]}
                                         </p>
                                         <Field label="转场">
@@ -995,7 +1026,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 options={(["smart", "hard", "fade", "flash"] as const).map((value) => ({ value, label: TRANSITION_LABEL[value] }))}
                                                 onChange={(v) => patch("transitionMode", v)} />
                                         </Field>
-                                        <p className="pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-transition-detail>
+                                        <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-foreground/40" data-studio-transition-detail>
                                             {{ smart: "智能", hard: "硬切", fade: "黑场过渡", flash: "闪白" }[settings.transitionMode] || settings.transitionMode}：{TRANSITION_DETAIL[settings.transitionMode] || ""}
                                         </p>
                                         {/* 影策：硬切不需要时长，只在其它转场下给 150–1500 毫秒（step 50）。 */}
@@ -1023,7 +1054,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                     </div>
                                                     <span className="w-16 shrink-0 text-right text-[11px] font-semibold tabular-nums text-foreground">{settings.transitionMs} 毫秒</span>
                                                 </Field>
-                                                <p className="pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="transition-ms" title="软约束：只写进拆镜的转场描述要求，不改实际剪辑时长。">
+                                                <p className="@xl:pl-[120px] text-[11px] leading-relaxed text-amber-600/90" data-studio-soft-hint="transition-ms" title="软约束：只写进拆镜的转场描述要求，不改实际剪辑时长。">
                                                     软约束：只影响拆镜转场描述，不改变成片剪辑。
                                                 </p>
                                             </>
@@ -1051,21 +1082,21 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         ]).map((row) => (
                                             <div key={row.key} className="rounded-[8px] border border-foreground/10 p-2.5">
                                                 <p className="mb-1 text-[11px] leading-relaxed text-foreground/40" data-studio-step-hint={row.key}>{row.hint}</p>
-                                                <Field label={row.label}>
+                                                <Field label={row.label} controls="@max-xl:grid @max-xl:grid-cols-[auto_minmax(0,1fr)]">
                                                     <span className="shrink-0 text-[11px] text-foreground/40">文本模型</span>
                                                     <ModelSelect capability="text" config={config} value={settings[row.modelKey]}
                                                         onChange={(v) => patch(row.modelKey, v)} />
                                                     <span className="shrink-0 text-[11px] text-foreground/40">思考等级</span>
                                                     <select value={settings.textThinking[row.thinkKey]}
                                                         onChange={(e) => patch("textThinking", { ...settings.textThinking, [row.thinkKey]: e.target.value as ReasoningEffort })}
-                                                        className="h-[34px] w-20 shrink-0 rounded-[12px] border border-foreground/10 bg-card px-2 text-[13px] outline-none focus:border-primary"
+                                                        className="h-[34px] min-w-0 shrink-0 rounded-[12px] @xl:w-20 border border-foreground/10 bg-card px-2 text-[13px] outline-none focus:border-primary"
                                                         aria-label={`${row.label}思考等级`} data-studio-thinking={row.thinkKey}>
                                                         {THINKING_OPTIONS.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
                                                     </select>
                                                 </Field>
                                                 { row.skillKey ? (
                                                     <div className="mt-2 flex items-start gap-2">
-                                                        <span className="w-28 shrink-0 pt-0.5 text-[11px] font-semibold text-foreground/55" title={`留空默认：acheng/${ { plan: "story", extract: "assets", storyboard: "shots", prompt: "model" }[row.skillKey] }`}>技能</span>
+                                                        <span className="w-11 shrink-0 pt-0.5 text-[11px] font-semibold text-foreground/55 @xl:w-28" title={`留空默认：acheng/${ { plan: "story", extract: "assets", storyboard: "shots", prompt: "model" }[row.skillKey] }`}>技能</span>
                                                         <SkillPickerField step={row.skillKey}
                                                             value={settings.textSkills[row.skillKey]}
                                                             onChange={(ref) => patch("textSkills", { ...settings.textSkills, [row.skillKey]: ref })} />
@@ -1091,7 +1122,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         </Field>
                                         {/* 影策「资产方案」：方案卡片（名称 + 画幅徽标 + 说明 + 选中勾），点卡片即写回；不再用下拉。 */}
                                         <Field label="参考图方案">
-                                            <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3" role="radiogroup" aria-label="参考图方案" data-studio-reference-layout>
+                                            <div className="grid w-full min-w-0 grid-cols-1 gap-2 @lg:grid-cols-2 @4xl:grid-cols-3" role="radiogroup" aria-label="参考图方案" data-studio-reference-layout>
                                                 {([
                                                     { value: "auto" as const, name: "自定义 / 自动", aspect: "自选", description: "按资产类型自动匹配：角色=定妆照、场景=场景空镜、道具=道具设定图；也可在单条资产里自选方案覆盖。" },
                                                     ...ASSET_SCHEME_OPTIONS.map((o) => ({ value: o.value, name: o.name, aspect: "16:9", description: o.description })),
@@ -1148,7 +1179,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                         <button key={key} type="button" role="tab" aria-selected={templateKind === key}
                                                             onClick={() => setTemplateKind(key)}
                                                             data-studio-prompt-template-tab={key}
-                                                            className={cn("h-[30px] rounded-[8px] px-4 text-[11px] transition",
+                                                            className={cn("h-9 rounded-[8px] px-2 text-[11px] transition @xl:h-[30px] @xl:px-4",
                                                                 templateKind === key ? "border border-foreground/10 bg-card font-medium text-foreground shadow-sm" : "border border-transparent text-foreground/55 hover:text-foreground")}>
                                                             {label}
                                                         </button>
@@ -1230,7 +1261,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                                 <input type="text" value={regenAssetId}
                                                     onChange={(e) => setRegenAssetId(e.target.value)}
                                                     placeholder="资产 ID，如 asset-character-xxxxxx"
-                                                    className="h-8 min-w-56 flex-1 rounded-md border border-border bg-background px-2 text-xs"
+                                                    className="h-9 min-w-0 basis-full rounded-md @xl:h-8 @xl:min-w-56 @xl:flex-1 border border-border bg-background px-2 text-xs"
                                                     aria-label="要重做的资产 ID" />
                                                 <button type="button" disabled={!dramaId || !regenAssetId.trim() || regenBusy}
                                                     onClick={runOneClickRegen}
@@ -1280,7 +1311,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             本地引擎实测未上报字数上限：留空 = 不启用硬上限（段提示词沿用软提醒）。填写后按码点硬校验、超限拒绝；8000 是影策视频模型参考默认值，不是本地模型实测值，请按模型实际能力登记。
                                         </p>
                                         {promptMaxCharsError ? <p className="text-xs text-destructive" role="alert" data-studio-prompt-max-chars-error>{promptMaxCharsError}</p> : null}
-                                        <Field label="单次时长上限（秒）" hint="1–600">
+                                        <Field label="单次时长上限（秒）" hint="1–600" controls="@max-xl:flex-wrap @max-xl:[&>input]:w-full">
                                             <input type="number" min={1} max={600} step={1} value={maxVideoSecondsDraft}
                                                 onChange={(e) => setMaxVideoSecondsDraft(e.target.value)}
                                                 onBlur={(e) => void commitMaxVideoSeconds(e.target.value)}
@@ -1366,16 +1397,16 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         <p className="text-[10px] leading-relaxed text-muted-foreground">样本需是素材库中真实存在的音频；音色描述会写回该角色的 voice_description。</p>
                                         <div className="space-y-2">
                                             {settings.voiceProfiles.map((vp, index) => (
-                                                <div key={vp.id} className="flex items-center gap-2 rounded-md border border-border bg-background/40 p-2">
+                                                <div key={vp.id} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 rounded-md border border-border bg-background/40 p-2 @xl:flex @max-xl:[&>input]:h-9">
                                                     <Mic2 className="size-3.5 shrink-0 text-muted-foreground" />
                                                     <input value={vp.name} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, name: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="音色名称" className="h-7 w-32 rounded border border-border bg-background px-2 text-xs outline-none" />
+                                                        placeholder="音色名称" className="h-7 min-w-0 @xl:w-32 rounded border border-border bg-background px-2 text-xs outline-none" />
                                                     <input value={vp.description} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, description: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="音色描述" className="h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none" />
+                                                        placeholder="音色描述" className="col-span-full h-7 min-w-0 flex-1 rounded border border-border bg-background px-2 text-xs outline-none" />
                                                     <input value={vp.sampleRef} onChange={(e) => { const next = [...settings.voiceProfiles]; next[index] = { ...vp, sampleRef: e.target.value }; patch("voiceProfiles", next); }}
-                                                        placeholder="样本 storageKey" className="h-7 w-40 rounded border border-border bg-background px-2 text-[11px] outline-none" />
+                                                        placeholder="样本 storageKey" className="col-span-full h-7 min-w-0 @xl:w-40 rounded border border-border bg-background px-2 text-[11px] outline-none" />
                                                     <button type="button" onClick={() => patch("voiceProfiles", settings.voiceProfiles.filter((_, i) => i !== index))}
-                                                        className="text-muted-foreground hover:text-rose-500"><Trash2 className="size-3.5" /></button>
+                                                        aria-label="移除音色" className="col-start-3 row-start-1 grid place-items-center text-muted-foreground hover:text-rose-500 @max-xl:size-9"><Trash2 className="size-3.5" /></button>
                                                 </div>
                                             ))}
                                             <button type="button" onClick={() => patch("voiceProfiles", [...settings.voiceProfiles, { id: `vp-${Date.now()}`, name: "", description: "", sampleRef: "" }])}
@@ -1404,7 +1435,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             ))}
                                         </div>
                                         {settings.reviewPolicy.mode === "mixed" ? (
-                                            <div className="grid grid-cols-2 gap-2" data-studio-review-policy-points>
+                                            <div className="grid gap-2 @sm:grid-cols-2" data-studio-review-policy-points>
                                                 {(["shared", "scene"] as const).map((point) => (
                                                     <label key={point} className="flex items-center gap-2 text-xs">
                                                         <span className="w-16 shrink-0 text-muted-foreground">{point === "shared" ? "共享资产" : "场次"}</span>
@@ -1512,7 +1543,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         <Field label="预算（微积分）">
                                             <input type="number" min={0} step={1000} value={settings.budgetMicrocredits}
                                                 onChange={(e) => patch("budgetMicrocredits", Math.max(0, Number(e.target.value) || 0))}
-                                                className="flex-1" data-studio-budget-input />
+                                                className="min-w-0 flex-1 rounded-md border border-border bg-background px-2" data-studio-budget-input />
                                             <span className="text-[10px] text-muted-foreground">0=不限</span>
                                         </Field>
                                     </Section>
@@ -1521,7 +1552,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                         <Field label="同时制作集数">
                                             <input type="number" min={0} step={1} value={settings.episodeWindow}
                                                 onChange={(e) => patch("episodeWindow", Math.max(0, Math.floor(Number(e.target.value) || 0)))}
-                                                className="flex-1" data-studio-episode-window-input />
+                                                className="min-w-0 flex-1 rounded-md border border-border bg-background px-2" data-studio-episode-window-input />
                                             <span className="text-[10px] text-muted-foreground">0=默认12</span>
                                         </Field>
                                     </Section>

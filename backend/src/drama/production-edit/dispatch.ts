@@ -62,7 +62,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "adopt_director_clip_style": return prompt.adoptClipStyle(draft, op, ctx);
         case "reverse_sync_director_prompt": return prompt.reverseSyncPrompt(draft, op, ctx);
 
-        case "repartition_director_clips": return segments.repartitionClips(draft, op);
+        case "repartition_director_clips": return segments.repartitionClips(draft, op, ctx);
         case "set_segment_subject_look":
         case "set_segment_subject_replacement": return segments.changeSegmentSubject(draft, op, ctx);
         case "set_segment_reference_policy": return segments.setSegmentReferencePolicy(draft, op);

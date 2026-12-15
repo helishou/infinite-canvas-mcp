@@ -1579,6 +1579,27 @@ export function claimableProductionClipNodes(project: Record<string, any>, data:
  * whole Clip list, so missing rows are restored; `materializeTargets` additionally
  * gates node creation and every addition inside a Shot-local projection.
  */
+// A canvas-only storyboard slot belongs to its Shot. Formal projection alone
+// cannot reconstruct it on the opposite row. Work on the original node snapshot
+// so either drag direction is independent of the operation application order.
+function retainBoundarySlots(track: NonNullable<ReturnType<typeof formalStoryboardTrack>>,
+    bindings: Record<string, any>[], peers: Record<string, any>[]) {
+    for (const shot of track.storyboardShots) {
+        const matches = peers.flatMap(peer => (Array.isArray(peer.storyboardShots) ? peer.storyboardShots : [])
+            .filter((item: any) => item.id === shot.id && item.referenceBindingId)
+            .map((item: any) => ({ peer, id: String(item.referenceBindingId) })));
+        if (!matches.length) continue;
+        if (matches.length > 1) throw new Error("同一镜头有多个画布图像槽，请先核对归属");
+        const { peer, id } = matches[0];
+        const prior = (peer.referenceBindings || []).find((item: any) => item.id === id);
+        const current = bindings.find(item => item.id === (shot.referenceBindingId || id));
+        if (!prior || current && current.storageKey !== prior.storageKey)
+            throw new Error("镜头图像绑定缺失或与目标 Clip 冲突，请先核对参考图");
+        if (!current) bindings.push({ ...prior, order: bindings.length });
+        shot.referenceBindingId = current?.id || id;
+    }
+}
+
 export function clipInputOperations(project: Record<string, any>, data: EpisodeProductionData, layout: ProductionLayoutPlan,
     defaults: Record<string, unknown> = {}, materializeTargets: ReadonlySet<string> = new Set(), onlyTargets?: ReadonlySet<string>, overwriteCompiledPromptTargets?: ReadonlySet<string>, forceBoundaryTargets?: ReadonlySet<string>, pendingCompilationTargets?: ReadonlySet<string>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = []) {
     const operations: CanvasOperation[] = [], referenceSync: ReferenceSync[] = [];
@@ -1642,6 +1663,63 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         const nodeMetadata = pendingNode ? object(pendingNode.metadata) : object(node?.metadata);
         const existingSegments = Array.isArray(nodeMetadata.segments) ? nodeMetadata.segments as Array<Record<string, any>> : [];
         const existing = existingSegments.find(segment => segment.id === segmentId || segment.productionClipProjection?.targetId === group.id);
+        // A newly minted target needs its actual row and Shot track immediately.
+        // Pending Prompt authoring must only defer prose, never ownership or timing.
+        if (existing?.productionClipProjection?.targetId && forceBoundaryTargets?.has(group.id)
+            && existing.productionClipProjection.targetId !== group.id && data.director) {
+            if (hasActiveH3SegmentTask(existing)) throw new Error("Clip 正在执行任务，请在任务结束后调整边界");
+            const catalog = Array.isArray(project.referenceCatalog) ? project.referenceCatalog : [];
+            const track = formalStoryboardTrack(data, group, existing, catalog);
+            if (!track) throw new Error("Clip 镜头或帧率不完整，无法更新边界");
+            const source = data.director.source;
+            const derived = deriveSegmentReferenceBindings(source, data.director, group.id, group.shotIds,
+                Array.isArray(source.shots) ? source.shots : []).bindings.filter(binding => binding.storageKey);
+            const bindings = mergeAutoReferenceBindings(track.referenceBindings ?? existing.referenceBindings, derived);
+            const peerIds = new Set(data.clipGroups.filter(item => item.nodeId === nodeId && forceBoundaryTargets.has(item.id)).map(item => item.segmentId));
+            retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id)));
+            const boundary = data.director.boundaries.find(item => item.from === group.id);
+            const patch: Record<string, any> = {
+                tailFrameContinuation: boundary?.tailFrame === true,
+                motionContextEnabled: boundary?.motionContext === true,
+                videoContinuation: boundary?.videoContinuation === true,
+                ...track, sourceShotId: group.shotIds.join("~"),
+                referenceBindings: bindings, referenceOrder: bindings.map(item => item.id),
+                directorSourceHash: data.director.sourceHash,
+                ...(existing.prompt && !existing.promptSourceHash ? { promptSourceHash: existing.directorSourceHash || existing.productionClipProjection?.sourceHash } : {}),
+            };
+            applySegmentReferenceOverrides(patch, source.segments, group.id);
+            if (track.storyboardShots.some(shot => shot.referenceBindingId && !patch.referenceBindings.some((item: any) => item.id === shot.referenceBindingId)))
+                throw new Error("目标 Clip 的引用策略排除了镜头图像，请先核对参考图");
+            const projection = object(existing.productionClipProjection);
+            const hashes = { ...object(projection.fieldHashes) };
+            for (const key of CLIP_PROJECTION_FIELDS) if (Object.hasOwn(patch, key)) hashes[key] = clipFieldHash(patch[key]);
+            patch.productionClipProjection = {
+                targetId: group.id, sourceHash: data.director.sourceHash, fieldHashes: hashes,
+                ...(projection.styleTemplateDeclared ? { styleTemplateDeclared: true } : {}),
+            };
+            patch.productionClipProjection.inputHash = clipInputHash({ ...existing, ...patch });
+            // An old take remains available in version history, never as the new
+            // cut's selected output or a source for downstream tail frames.
+            const history: Record<string, any>[] = Array.isArray(existing.results) ? existing.results : [];
+            if (existing.result && !existing.resultStorageKey && !history.some(item => item.url === existing.result && item.storageKey))
+                throw new Error("旧视频尚未归档，请先保存视频后调整边界");
+            if (existing.resultStorageKey && !history.some(item => item.storageKey === existing.resultStorageKey)) {
+                patch.results = [...history, { storageKey: existing.resultStorageKey, url: existing.result, generationLogId: existing.generationLogId,
+                    taskId: existing.runtimeTaskId || existing.parentTaskId, duration: existing.duration }];
+            }
+            if (existing.resultStorageKey || history.length || existing.result) patch.inputOutdated = true;
+            patch.status = "idle";
+            operations.push({ type: "update_h3_segment", nodeId, segmentId: existing.id, patch,
+                patchDelete: ["resultStorageKey", "result", "tailFrameAnchor", "runtimeTaskId", "taskId", "parentTaskId", "generationLogId",
+                    "archivedResultOrigin", "progress", "errorDetails", "cacheFingerprint", "firstPassReady"] });
+            if (existing.resultStorageKey && existing.resultStorageKey === nodeMetadata.storageKey) {
+                operations.push({ type: "update_node", id: nodeId, metadata: {}, metadataDelete: ["storageKey", "content"] });
+            }
+            const retained = retainedProjectedSegments.get(nodeId) || new Set<string>();
+            retained.add(String(existing.id));
+            retainedProjectedSegments.set(nodeId, retained);
+            continue;
+        }
         const pendingCompilation = pendingCompilationTargets?.has(group.id) === true;
         const projected: ReturnType<typeof productionClipProjection> = pendingCompilation
             ? { result: { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] } }

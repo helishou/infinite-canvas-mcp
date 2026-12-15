@@ -292,9 +292,20 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     source.segments = segments;
 }
 
-export function repartitionClips(draft: EpisodeProductionData, op: Op<"repartition_director_clips">) {
+export function repartitionClips(draft: EpisodeProductionData, op: Op<"repartition_director_clips">, ctx: Pick<EditContext, "assertTargetsIdle">) {
     if (!draft.director || !isSubjectPromptAssembly(draft.director.source)) throw new Error("SUBJECT_SOURCE_VERSION_REQUIRED: 仅 Subject Prompt v2 可重组 Clip");
-    repartitionDirectorClips(draft.director, op);
+    const { previousIds, renamed } = repartitionDirectorClips(draft.director, op);
+    ctx.assertTargetsIdle("CLIP", previousIds);
+    // Keep each side on its physical row even if more than half of one side moves.
+    for (const [from, to] of renamed) {
+        const group = draft.clipGroups.find(item => item.id === from);
+        if (group) group.id = to;
+        const models = draft.settings.h3Models;
+        if (Object.hasOwn(models, from)) {
+            models[to] = models[from];
+            delete models[from];
+        }
+    }
     projectDirector(draft);
 }
 

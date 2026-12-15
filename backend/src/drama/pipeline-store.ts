@@ -441,6 +441,7 @@ export class PipelineStore {
         const changed = this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='queued', error=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=?
             WHERE drama_id=? AND status='running' AND COALESCE(task_id,'')=''
+                AND (kind <> 'render' OR COALESCE(json_extract(payload_json, '$.renderSubmissionPending'), 0) = 0)
                 AND (started_at IS NULL OR started_at < ?)`).run(at, at, dramaId, cutoff);
         return Number(changed.changes);
     }
@@ -470,11 +471,26 @@ export class PipelineStore {
         // 若留在作业里，队列详情会把它们当当前错误反复列出，看起来像「猛猛报错」。
         const update = this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, attempts_json='[]', payload_json=?, created_at=?, updated_at=? WHERE id=?");
         for (const job of rows) {
-            const base = this.jobPayload(job);
-            const payload = scriptPatch && job.stage === "script" ? { ...base, ...scriptPatch } : base;
+            const payload = this.resetPayload(job, scriptPatch);
             update.run(JSON.stringify(payload), now, now, job.id);
         }
         return rows.length;
+    }
+
+    /** 显式重拆/重排产生新输入，与失败后仅重试原成片写回不同。 */
+    private resetPayload(job: JobRow, scriptPatch?: Record<string, unknown>) {
+        const payload = this.jobPayload(job);
+        if (job.kind === "render") {
+            delete payload.renderSubmissionPending;
+            delete payload.renderInput;
+            delete payload.renderRecoveryTaskId;
+            delete payload.renderRecoveryStorageKey;
+            delete payload.recoveryTaskId;
+            delete payload.recoveryStage;
+            delete payload.recoveryFingerprint;
+            delete payload.awaitingObservationForTaskId;
+        }
+        return scriptPatch && job.stage === "script" ? { ...payload, ...scriptPatch } : payload;
     }
 
     /**
@@ -489,8 +505,7 @@ export class PipelineStore {
         // 与 resetJobsForEpisode 同口径：重排后的阶段作业从干净尝试记录开始。
         const update = this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, attempts_json='[]', payload_json=?, created_at=?, updated_at=? WHERE id=?");
         for (const job of rows) {
-            const base = this.jobPayload(job);
-            const payload = scriptPatch && job.stage === "script" ? { ...base, ...scriptPatch } : base;
+            const payload = this.resetPayload(job, scriptPatch);
             update.run(JSON.stringify(payload), now, now, job.id);
         }
         return rows.length;

@@ -25,6 +25,7 @@ const DEPENDENCY_RETRY_MS = 30_000;
 const RESOURCE_BUSY_PATTERN = /H3 Clip 正被任务|H3_CLIP_OCCUPIED|正被任务 .* 占用|Clip.*占用.*请先完成|resource.*busy|HERMES_POOL_BUSY/i;
 /** 旧执行令牌被显式重置时留下的可恢复错误码（暂停本身不再用它中断作业）。 */
 export const PAUSED_BY_USER = "paused_by_user";
+export const RENDER_SUBMISSION_UNKNOWN = "RENDER_SUBMISSION_UNKNOWN: 成片合成提交结果未知，请核对任务中心，不自动重提";
 
 /** Transport and observer expiry are not terminal task receipts. */
 export class TaskObservationPending extends Error {
@@ -36,6 +37,9 @@ export class TaskObservationPending extends Error {
 export function isLegacyTaskObservationError(error: unknown): boolean {
     return /ENGINE_VIDEO_STATUS_UNVERIFIED|TASK_(?:TIMEOUT|OBSERVATION_PENDING)|查询\s*ComfyUI\s*任务状态失败|ComfyUI\s*(?:任务)?状态查询失败/i.test(String(error || ""));
 }
+
+/** Lost the claim before submission, or while awaiting its exact task. */
+export class StaleClaimError extends Error {}
 
 export class StaleRetryError extends Error {
     constructor() { super("作业状态或失败记录已变化，请刷新后核对"); }
@@ -50,6 +54,7 @@ export function retryTarget(job: JobRow, lookup: (id: string) => JobRow | undefi
 }
 
 export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_id">): string | null {
+    if (job.kind === "render" && job.error?.startsWith("RENDER_SUBMISSION_UNKNOWN:")) return "合成提交结果未知，请先核对任务中心";
     if (!["video", "segment_video"].includes(job.kind)) return null;
     return isLegacyTaskObservationError(job.error) || (job.task_id && /fetch failed/i.test(String(job.error || "")))
         ? "原任务状态未核验；请先检查原任务回执，不会重新派发" : null;
@@ -100,6 +105,9 @@ type Outcome =
     | { action: "dependency" | "failed"; message: string; delay?: number };
 
 export function classifyFailure(message: string, attempt: number): Outcome {
+    if (/^RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK):/.test(message)) {
+        return { action: "failed", message };
+    }
     if (message === PAUSED_BY_USER) return { action: "reset", message };
     if ((DEPENDENCY_NOT_READY_CODES as readonly string[]).includes(message.split(":")[0].trim())) {
         return { action: "dependency", message, delay: DEPENDENCY_RETRY_MS };
@@ -131,7 +139,7 @@ async function withWatchdog(job: JobRow, ports: ClaimPorts) {
                 const taskState = taskId ? String(store.taskStatus(taskId) || "") : "";
                 const decision = stallWatchdogDecision({ taskState, deadlineMs: deadline, stallMs });
                 if (decision.action === "fail") {
-                    if (taskId && job.kind === "segment_video") { reject(new TaskObservationPending(taskId)); return; }
+                    if (taskId && (job.kind === "segment_video" || job.kind === "render")) { reject(new TaskObservationPending(taskId)); return; }
                     reject(new Error(`JOB_STALLED: ${job.stage}/${job.kind} ${decision.reason}`));
                     return;
                 }
@@ -204,6 +212,7 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
         try {
             outcome = { action: "done", result: (await withWatchdog(job, ports)) || {} };
         } catch (error) {
+            if (error instanceof StaleClaimError) return;
             outcome = error instanceof TaskObservationPending
                 ? { action: "observe", taskId: error.taskId }
                 : classifyFailure(error instanceof Error ? error.message : String(error), job.attempt);
@@ -215,7 +224,8 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
         || current.started_at !== job.started_at || current.drama_id !== job.drama_id
         || current.episode_id !== job.episode_id || current.kind !== job.kind
         || store.jobPayload(current).directWrite
-        || (outcome.action === "observe" && current.task_id !== outcome.taskId)) {
+        || (outcome.action === "observe" && current.task_id !== outcome.taskId)
+        || (job.kind === "render" && outcome.action === "done" && current.task_id !== outcome.result.taskId)) {
         store.log(job.drama_id, `忽略已重置作业的迟到结果 ${job.stage}/${job.kind} (${job.id})`, "warn", job.episode_id, job.id);
         return;
     }

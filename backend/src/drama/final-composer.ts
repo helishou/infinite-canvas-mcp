@@ -71,13 +71,16 @@ function canvasRenderSegments(canvas: RenderRecord | null | undefined, manifest?
     const nodeSegments = new Map(nodes.map((node) => [String(node.id ?? ""), new Map(segments(node).map((segment) => [String(segment.id ?? ""), segment]))]));
     return manifest.groups.map((group) => {
         if (!group.nodeId || !group.segmentId) return undefined;
-        return nodeSegments.get(String(group.nodeId))?.get(String(group.segmentId));
+        const segment = nodeSegments.get(String(group.nodeId))?.get(String(group.segmentId));
+        const target = segment?.productionClipProjection?.targetId;
+        return target && group.id && target !== group.id ? undefined : segment;
     });
 }
 
 function currentVideo(segment: RenderRecord | undefined): string {
     if (!segment) return "";
     if (segment.resultStorageKey) return String(segment.resultStorageKey);
+    if (segment.inputOutdated) return ""; // A repartition retired this selection; results are history only.
     const history: RenderRecord[] = Array.isArray(segment.results) ? segment.results : [];
     return String(history.findLast((result) => Boolean(result?.storageKey))?.storageKey ?? "");
 }

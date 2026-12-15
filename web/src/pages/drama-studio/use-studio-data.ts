@@ -638,7 +638,7 @@ function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips:
             // 与 resultStorageKey 对齐地取结果条目：restore_h3_output 回切旧版本时，末尾条目未必是当前视频。
             const chosen = key
                 ? results.find((item) => String((item as Record<string, unknown>)?.storageKey || "") === key)
-                : results.slice().reverse().find((item) => (item as Record<string, unknown>)?.storageKey);
+                : s.inputOutdated ? undefined : results.slice().reverse().find((item) => (item as Record<string, unknown>)?.storageKey);
             const r = (chosen || {}) as Record<string, unknown>;
             // 画布段的提示词/参考图绑定是创作真值，即使该段还没有成片也要带出（段卡据此显示，不再只依赖过时 artifact）。
             const canvasPrompt = String(s.prompt || "");

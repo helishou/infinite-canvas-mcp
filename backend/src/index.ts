@@ -58,6 +58,7 @@ import { NativeProductionGeneration } from "./drama/native-generation.js";
 import { EpisodeProductionRunner } from "./drama/production-runner.js";
 import { PipelineStore } from "./drama/pipeline-store.js";
 import { DramaPipeline } from "./drama/pipeline.js";
+import { renderCommit } from "./drama/pipeline/render-commit.js";
 import { readCheckpoint } from "./drama/media-recovery.js";
 import { resolveDramaTextModel } from "./drama/outline-proposal.js";
 import { resolveConfiguredVideoModel, videoCapabilitiesOf } from "./canvas/model-video-capability.js";
@@ -668,6 +669,7 @@ async function startBackendHttpServer() {
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
     segmentQueueReader: studioSegmentQueueReader(episodeProduction),
+    commitRender: renderCommit(runtime.db, episodeProduction, pipelineStore),
     // 剧目运行期设置持久化：重载后仍能从 runtime_settings 恢复 hermes 模型等选项。
     settings: runtime.stores.settings,
     // 剧目文字步骤默认走导演引擎当前模型（改编/拆镜本就是导演任务），

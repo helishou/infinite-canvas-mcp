@@ -53,7 +53,7 @@ export function SkillPickerField({ step, value, onChange }: {
     const copy = STEP_COPY[step] || STEP_COPY.prompt;
 
     return (
-        <div className="flex min-w-0 items-center gap-2" data-studio-skill={step}>
+        <div className="flex min-w-0 items-center gap-2 max-sm:[&>button]:min-h-9" data-studio-skill={step}>
             {value ? (
                 <>
                     <BookMarked className="size-3.5 shrink-0 text-primary" />
@@ -124,19 +124,19 @@ function SkillModal({ step, initial, onClose, onPick }: {
         // 影策没有技能库，但浮层行为走 antd Modal：Esc 关闭、焦点圈定、层级与其它弹窗一致。
         <Modal open onCancel={onClose} footer={null} width={960} centered destroyOnClose
             aria-label={copy.title} styles={{ body: { padding: 0 } }} data-studio-skill-dialog>
-            <div className="flex h-[560px] w-full flex-col overflow-hidden bg-card" data-studio-skill-modal>
-                <div className="border-b border-border px-4 py-3">
-                    <div className="text-sm font-semibold">{copy.title}</div>
+            <div className="flex h-[min(560px,calc(100dvh-72px))] min-h-80 w-full flex-col overflow-hidden bg-card" data-studio-skill-modal>
+                <div className="border-b border-border pb-2 sm:px-4 sm:py-3">
+                    <div className="pr-6 text-sm font-semibold">{copy.title}</div>
                     <div className="mt-0.5 text-[11px] text-muted-foreground">{copy.detail}</div>
                 </div>
-                <div className="flex min-h-0 flex-1">
-                    <aside className="flex w-60 shrink-0 flex-col border-r border-border">
+                <div className="flex min-h-0 flex-1 flex-col overflow-y-auto sm:flex-row">
+                    <aside className="flex h-36 shrink-0 flex-col border-b border-border sm:h-auto sm:w-60 sm:border-r sm:border-b-0">
                         <div className="border-b border-border p-2">
                             <div className="flex items-center gap-1.5 rounded-md border border-border px-2">
                                 <Search className="size-3.5 opacity-50" />
                                 <input value={keyword} onChange={(e) => setKeyword(e.target.value)}
                                     placeholder="搜索本地已添加技能" aria-label="搜索技能"
-                                    className="h-7 min-w-0 flex-1 bg-transparent text-xs outline-none" />
+                                    className="h-9 min-w-0 flex-1 bg-transparent text-base outline-none sm:h-7 sm:text-xs" />
                             </div>
                         </div>
                         <div className="min-h-0 flex-1 overflow-y-auto">
@@ -153,20 +153,20 @@ function SkillModal({ step, initial, onClose, onPick }: {
                             {!loading && !filtered.length ? <div className="p-4 text-center text-[11px] text-muted-foreground">没有匹配的技能</div> : null}
                         </div>
                     </aside>
-                    <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-                        <div className="flex items-center gap-2 border-b border-border px-3 py-2 text-[11px] text-muted-foreground">
+                    <section className="flex min-h-44 min-w-0 flex-1 flex-col sm:min-h-0">
+                        <div className="flex flex-wrap items-center gap-x-2 border-b border-border px-2 py-1 text-[11px] wrap-anywhere text-muted-foreground sm:px-3 sm:py-2">
                             <FileText className="size-3.5" />
                             {skill ? `${skill.title || skill.name} · SKILL.md` : "选择技能后预览方法全文"}
                             {content ? <span className="ml-auto">{content.length.toLocaleString("zh-CN")} 字 · 注入改编时取方法要点（≤1900 字）</span> : null}
                         </div>
-                        <pre className="thin-scrollbar min-h-0 flex-1 overflow-auto whitespace-pre-wrap p-3 text-[11px] leading-relaxed" data-studio-skill-preview>
-                            {loadingContent ? "正在读取…" : content || "选择左侧技能后在这里查看全文。"}
+                        <pre className="thin-scrollbar min-h-0 flex-1 overflow-auto p-2 text-xs leading-relaxed wrap-anywhere whitespace-pre-wrap sm:p-3 sm:text-[11px]" data-studio-skill-preview>
+                            {loadingContent ? "正在读取…" : content || "选择技能后在这里查看全文。"}
                         </pre>
                     </section>
                 </div>
-                <div className="flex items-center justify-between border-t border-border px-4 py-2.5">
+                <div className="flex flex-col gap-2 border-t border-border pt-2 sm:flex-row sm:items-center sm:justify-between sm:px-4 sm:pb-2.5">
                     <span className="text-[11px] text-muted-foreground">技能来自本地「技能」库；修改技能后下次改编会读到新内容。</span>
-                    <div className="flex gap-2">
+                    <div className="flex shrink-0 justify-end gap-2 whitespace-nowrap max-sm:[&>button]:min-h-9">
                         <button type="button" onClick={onClose} className="rounded-md border border-border px-3 py-1.5 text-xs hover:bg-muted">取消</button>
                         <button type="button" disabled={!skill || !content}
                             onClick={() => skill && onPick({ name: skill.name, title: skill.title || skill.name, path: "SKILL.md" })}

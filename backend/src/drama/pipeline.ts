@@ -74,10 +74,10 @@ import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js"
 
 import { PipelineStore, retryVersion, type JobRow, type PipelineRow } from "./pipeline-store.js";
 import { collectFinalClips, productionRenderManifest, renderReadiness } from "./final-composer.js";
-import { productionSubtitleTracks } from "./jianying-export.js";
+import type { renderCommit } from "./pipeline/render-commit.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
-import { executeClaim, backoffMs, PAUSED_BY_USER, TaskObservationPending, jobObservationWait, isLegacyTaskObservationError, jobRetryBlockReason, retryTarget, StaleRetryError } from "./pipeline/execution.js";
+import { executeClaim, backoffMs, PAUSED_BY_USER, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, TaskObservationPending, jobObservationWait, isLegacyTaskObservationError, jobRetryBlockReason, retryTarget, StaleRetryError } from "./pipeline/execution.js";
 import {
     BudgetReservations, type BudgetHold, type BudgetState,
     budgetReached, DEFAULT_STEP_COST_MICROCREDITS, sumExternalHeld, sumExternalSpend, taskCostMicrocredits,
@@ -539,6 +539,7 @@ export type DramaPipelineOptions = {
     token: string;
     baseUrl?: string;
     segmentQueueReader?: StudioSegmentQueueReader;
+    commitRender?: ReturnType<typeof renderCommit>;
     /** 文本模型解析（导演引擎优先，generateText 每次调用时取最新值）；可传剧目步骤模型作回退。 */
     resolveTextModel?: (override?: string) => string;
     /** 资产参考图默认模型解析（ai.config.imageModel）；制作设置 imageModelsByKind 可逐类型覆盖。 */
@@ -894,10 +895,12 @@ export class DramaPipeline {
     /** jobId → 当前这次执行的令牌：暂停后退回队列又被 resume 重新领取时，旧执行的迟到结果不得结算新作业。 */
     private readonly runTokens = new Map<string, string>();
     private readonly segmentQueueReader?: StudioSegmentQueueReader;
+    private readonly commitRender?: DramaPipelineOptions["commitRender"];
 
     constructor(options: DramaPipelineOptions) {
         this.store = options.store;
         this.segmentQueueReader = options.segmentQueueReader;
+        this.commitRender = options.commitRender;
         this.token = options.token;
         this.baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "");
         this.poolLimit = Math.max(1, options.poolLimit ?? DEFAULT_POOL_LIMIT);
@@ -1684,7 +1687,8 @@ export class DramaPipeline {
             },
             readTask: async taskId => (await this.request("GET", `/tasks/${encodeURIComponent(taskId)}`))?.task,
             locallyRunning: jobId => this.runTokens.has(jobId),
-            repairPrompt: (job, task) => this.repairSegmentPromptFromTask(job.id, task, job),
+            repairResult: (job, task) => job.kind === "render" ? this.finishRender(job)
+                : this.repairSegmentPromptFromTask(job.id, task, job),
             recordVideo: (job, payload, taskId) => {
                 const dramaId = job.drama_id;
                 const episodeId = String(job.episode_id || payload.episodeId || "");
@@ -3665,73 +3669,98 @@ export class DramaPipeline {
         }
     }
 
-    /** render 段：收集各段视频 storageKey → video-concat → finalResource 写回制作稿。 */
+    /** 合成只提交一次。重试写回时重新绑定原任务，决不拿新输入冒充原任务。 */
     private async runRender(episodeId: string, job: JobRow): Promise<Record<string, unknown>> {
-        const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
-        const canvas = (episodeRes?.canvas || null) as Record<string, any> | null;
-        // 剪辑与合成类规则没有可自动执行的 ffmpeg 参数：记入本段流水线事件，供合成与验收时核对。
-        const renderRules = await learnedRulesCompact(["render"], 1200);
-        if (renderRules) this.store.log(String(job.drama_id || ""), `剪辑与合成长期规则：${renderRules}`, "info");
-        const recoveredKey = String(this.store.jobPayload(job).renderRecoveryStorageKey || "");
-        const productionForRender = (await this.getProduction(episodeId)).production;
-        const manifest = productionRenderManifest(productionForRender);
-        if (manifest && !recoveredKey) {
-            const readiness = renderReadiness(canvas, manifest.groups, manifest.sources);
-            if (readiness.missing) {
-                throw Object.assign(new Error(`RENDER_SEGMENTS_NOT_READY: 本集 ${readiness.total} 段中 ${readiness.missing} 段未出片，暂不合成`), { code: "RENDER_SEGMENTS_NOT_READY" });
-            }
-        }
-        // 即使画布仍保留历史 H3 节点，也只消费正式分组绑定的产物，且按分组顺序拼接。
-        const clips = collectFinalClips(canvas, manifest);
-        if (!clips.length && !recoveredKey) {
-            throw new Error("RENDER_NO_VIDEO: 画布还没有可用的分镜视频 storageKey");
-        }
-        let storageKey = recoveredKey;
-        let taskId = String(this.store.jobPayload(job).renderRecoveryTaskId || "");
-        const dramaId = String(job.drama_id || "");
-        if (!storageKey) {
-            await this.assertNotPaused(dramaId);
-            const started = await this.request("POST", "/agent/video-concat/tasks", {
-                videos: clips.map((clip) => clip.storageKey),
-                durations: clips.map((clip) => clip.duration),
-                layout: "sequence",
-                longEdge: "auto",
-            });
-            taskId = String(started?.task?.id || started?.taskId || "");
-            if (!taskId) throw new Error("VIDEO_CONCAT_NO_TASK");
-            this.store.markRunning(job.id, taskId);
-            await this.assertNotPaused(dramaId, taskId, true);
-            const task = await this.waitTask(taskId, true, dramaId);
-            storageKey = String(task?.result?.media?.storageKey || task?.result?.storageKey || task?.result?.media?.url || "");
-            if (!storageKey) throw new Error("VIDEO_CONCAT_NO_RESULT: 合成任务没有产出 storageKey");
-            // 合成成功即落恢复点；后续写回若失败，重放时跳过合成直接写回。
-            this.store.setJobRecovery(job.id, { renderRecoveryStorageKey: storageKey, renderRecoveryTaskId: taskId });
+        if (!this.commitRender) throw new Error("RENDER_UNAVAILABLE: 成片写回服务未就绪");
+        const payload = this.store.jobPayload(job);
+        let taskId = String(payload.renderRecoveryTaskId || "");
+        if (payload.renderSubmissionPending) throw new Error(RENDER_SUBMISSION_UNKNOWN);
+        if (payload.renderRecoveryStorageKey || taskId) {
+            if (!taskId) throw new Error("RENDER_RECOVERY_NO_TASK: 缺少合成任务凭证");
+            if (!this.store.commitCurrentJob(job, () => {
+                this.store.markRunning(job.id, taskId);
+                return true;
+            })) throw new TaskObservationPending(taskId);
         } else {
-            this.store.log(String(job.drama_id || ""), `render 复用已合成成片 storageKey=${storageKey}（task=${taskId}），跳过二次合成`, "info", episodeId, job.id);
+            const { episode, canvas } = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
+            if (!canvas?.id || episode?.id !== episodeId || episode.dramaId !== job.drama_id
+                || episode.canvasId !== canvas.id || job.episode_id !== episodeId) throw new Error("RENDER_OWNER_MISMATCH: 分集或画布归属不一致");
+            const renderRules = await learnedRulesCompact(["render"], 1200);
+            if (renderRules) this.store.log(job.drama_id, `剪辑与合成长期规则：${renderRules}`, "info");
+            const { production } = await this.getProduction(episodeId);
+            const manifest = productionRenderManifest(production);
+            if (manifest) {
+                const readiness = renderReadiness(canvas, manifest.groups, manifest.sources);
+                if (readiness.missing) {
+                    throw new Error(`RENDER_SEGMENTS_NOT_READY: 本集 ${readiness.total} 段中 ${readiness.missing} 段未出片，暂不合成`);
+                }
+            }
+            const clips = collectFinalClips(canvas, manifest);
+            if (!clips.length) throw new Error("RENDER_NO_VIDEO: 画布还没有可用的分镜视频 storageKey");
+            await this.assertNotPaused(job.drama_id);
+            // POST 不支持幂等键。即使进程在收到回包前退出，TTL 重领也不能再次提交。
+            if (!this.store.commitCurrentJob(job, () => {
+                this.store.setJobRecovery(job.id, { renderSubmissionPending: true });
+                return true;
+            })) throw new StaleClaimError();
+            const submitting = this.store.job(job.id)!;
+            try {
+                const started = await this.request("POST", "/agent/video-concat/tasks", {
+                    videos: clips.map((clip) => clip.storageKey),
+                    durations: clips.map((clip) => clip.duration),
+                    layout: "sequence",
+                    longEdge: "auto",
+                });
+                taskId = String(started?.task?.id || started?.taskId || "");
+            } catch (error) {
+                if (!this.store.isCurrentJob(submitting)) throw new StaleClaimError();
+                if (/^HTTP (400|401|403|404|422)\b/.test(errText(error))) {
+                    // 服务明确拒绝了提交，原有报错与重试策略仍适用。
+                    this.store.setJobRecovery(job.id, { renderSubmissionPending: undefined });
+                    throw error;
+                }
+                throw new Error(RENDER_SUBMISSION_UNKNOWN, { cause: error });
+            }
+            if (!taskId) throw new Error(RENDER_SUBMISSION_UNKNOWN);
+            if (!this.store.commitCurrentJob(submitting, () => {
+                this.store.markRunning(job.id, taskId);
+                this.store.setJobRecovery(job.id, {
+                    renderSubmissionPending: undefined,
+                    renderInput: { taskId, canvasId: canvas.id, revision: production.revision, previousFinal: episode.finalResource || "" },
+                });
+                return true;
+            })) throw new TaskObservationPending(taskId);
+            const bound = this.store.job(job.id);
+            if (!bound || bound.task_id !== taskId) throw new TaskObservationPending(taskId);
+            const task = await this.waitTask(taskId, true, job.drama_id, bound).catch(error => {
+                if (!this.store.isCurrentJob(bound)) throw new StaleClaimError();
+                throw error;
+            });
+            const storageKey = task.result?.media?.storageKey;
+            if (!storageKey || !this.store.commitCurrentJob(bound, () => {
+                this.store.setJobRecovery(job.id, { renderRecoveryStorageKey: storageKey, renderRecoveryTaskId: taskId });
+                return true;
+            })) throw new TaskObservationPending(taskId);
         }
+        const current = this.store.job(job.id);
+        if (!current || current.task_id !== taskId) throw new TaskObservationPending(taskId);
+        return this.finishRender(current);
+    }
 
-        const production = productionForRender;
-        // 字幕轨来自制作稿既有台词的帧窗投影（与剪映导出同源，不是语音识别）；
-        // 自动成片只落 SRT 文件/字段，不烧录进 mp4（影策自动时间线同样只有视频轨）。
-        const sourceForSubtitles = productionForRender?.draft?.director?.source || productionForRender?.published?.director?.source || {};
-        const subtitleSrt = productionSubtitleTracks(sourceForSubtitles).map(track => String(track.srt || "")).filter(Boolean).join("\n");
-        const finalAt = new Date().toISOString();
-        await this.productionOps(episodeId, production.revision, [{
-            type: "set_director_workflow",
-            patch: { finalResource: { storageKey, at: finalAt, stale: false, subtitleSrt } },
-        }]);
-        await this.writeFinalColumns(episodeId, { storageKey, stale: false, subtitleSrt });
-        await this.recordTakeVersion(episodeId, `final:${episodeId}`, "final", storageKey, taskId);
-        // 收尾对账：compile/apply 会从空的 pictureBindings 重建 assets 把参考图清掉；
-        // 全部阶段跑完后从画布实体节点把图重新贴回 draft.assets（此时不再有 compile）。
+    private async finishRender(job: JobRow) {
+        if (!this.commitRender) throw new Error("RENDER_UNAVAILABLE: 成片写回服务未就绪");
+        const result = await this.commitRender(job).catch(error => {
+            if (!this.store.isCurrentJob(job)) throw new TaskObservationPending(job.task_id!);
+            throw new Error("RENDER_RECOVERY_WRITEBACK_FAILED: " + errText(error));
+        });
         let restoredAssets = 0;
         try {
-            const restored = await this.request("POST", "/drama/pipeline/assets/restore", { episodeId });
+            const restored = await this.request("POST", "/drama/pipeline/assets/restore", { episodeId: job.episode_id });
             restoredAssets = Number(restored?.restored || 0);
         } catch (error) {
             this.store.log(job.drama_id, `资产参考图收尾对账失败（不阻断）：${errText(error)}`, "warn");
         }
-        return { taskId, storageKey, videos: clips.length, restoredAssets };
+        return { ...result, restoredAssets };
     }
 
     // ── 编译链 / 通用能力 ───────────────────────────────────────────────
@@ -3901,25 +3930,27 @@ export class DramaPipeline {
     /** 轮询画布/agent 任务；agent=true 走 /agent/runtime/tasks/:id，否则走 /tasks/:id。 */
     private async waitTask(taskId: string, agent: boolean, dramaId?: string, job?: JobRow): Promise<Record<string, any>> {
         const path = agent ? `/agent/runtime/tasks/${encodeURIComponent(taskId)}` : `/tasks/${encodeURIComponent(taskId)}`;
+        const observe = job?.kind === "segment_video" || job?.kind === "render";
         const deadline = Date.now() + TASK_TIMEOUT_MS;
         while (Date.now() < deadline) {
             // 暂停不再中断已派发作业的等待（影策：暂停后任务照常完成并回写）。
             let task: Record<string, any>;
             try { task = ((await this.request("GET", path))?.task || {}) as Record<string, any>; }
             catch (error) {
-                if (job?.kind === "segment_video") throw new TaskObservationPending(taskId);
+                if (observe) throw new TaskObservationPending(taskId);
                 throw error;
             }
             const status = String(task.status || "");
-            if (job?.kind === "segment_video" && (!status || (task.id && task.id !== taskId))) throw new TaskObservationPending(taskId);
+            if (observe && (!status || (task.id && task.id !== taskId)
+                || (job.kind === "render" && (task.id !== taskId || task.kind !== "video-concat")))) throw new TaskObservationPending(taskId);
             if (["succeeded", "success", "completed", "done"].includes(status)) return task;
             if (["failed", "error", "canceled", "cancelled", "interrupted"].includes(status)) {
-                if (job?.kind === "segment_video" && isLegacyTaskObservationError(task.error)) throw new TaskObservationPending(taskId);
+                if (observe && isLegacyTaskObservationError(task.error)) throw new TaskObservationPending(taskId);
                 throw new Error(`TASK_${status.toUpperCase()}: ${task?.error || status}`);
             }
             await this.sleep(TASK_POLL_MS);
         }
-        if (job?.kind === "segment_video") throw new TaskObservationPending(taskId);
+        if (observe) throw new TaskObservationPending(taskId);
         throw new Error("TASK_TIMEOUT");
     }
 

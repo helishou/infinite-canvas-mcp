@@ -71,6 +71,7 @@ jobs:
           node tests/canvas-touch.mjs --h3 --desktop
           node tests/h3-playback.mjs
           node tests/studio-refresh.mjs --segment-models
+          node tests/studio-clip-boundary.mjs
           node tests/h3-quality-presets-check.mjs
           node tests/h3-storyboard-boundary.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-quality-workbench-check.mjs

@@ -1,8 +1,8 @@
 import { useMobileBack } from "@/hooks/use-mobile-back";
-import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { Fragment, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { ClipBoundaryGrip } from "./clip-boundary-grip";
 import { Alert, App, Button, Dropdown, Input, Modal, Radio, Select, Tag } from "antd";
-import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronDown, Eye, GripHorizontal, Image as ImageIcon, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
+import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronDown, Eye, Image as ImageIcon, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { blocksCompilationDiagnostic, productionNumbering, isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness, type CompilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -21,7 +21,7 @@ import { ShotOperations, type ShotOperation } from "./shot-operations";
 import { readShotFormDraft, shotDraftChanged } from "./subject-shot-draft";
 import type { DirectorWorkspace } from "./director-panel";
 import { storyboardArtifactState, storyboardDurationFrames, storyboardPeople, storyboardReportedState, storyboardScenes, storyboardSceneShotIds } from "./storyboard-display";
-import { boundaryCounts, clipBoundaryAutoScrollDelta, clipBoundaryPositions, clipDurationSeconds, clipProfileKey, clipShotIds, createClipBoundaryPointerHandlers, materializeClipPartition, nearestBoundaryCount, outsideClipWindow, partitionAt } from "./clip-boundary";
+import { clipDurationSeconds, clipProfileKey, clipShotIds, materializeClipPartition, outsideClipWindow, partitionAt, shiftedClipGroups } from "./clip-boundary";
 
 /** 单独计时的最小节点：只有它每秒重渲染，避免把整条时间线一起带动。 */
 function CompileElapsed({ updatedAt, status }: { updatedAt?: string; status?: string }) {
@@ -629,7 +629,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         const parted = partitionAt(clipShotIds(left), clipShotIds(right), count);
         if (!parted.left.length || !parted.right.length) return message.warning(t("director.atomic.clipBoundaryMinOne"));
         // 两侧各自沿用自己原来的执行配置；跨配置移动时 Backend 要求显式指明来源，否则整批被拒（CLIP_EXECUTION_PROFILE_CONFLICT）。
-        const groups = materializeClipPartition(clips, [{ ids: parted.left, profileSourceId: String(left.id) }, { ids: parted.right, profileSourceId: String(right.id) }]);
+        const groups = shiftedClipGroups(left, right, parted);
         const saved = await saveClipPartition([...clipShotIds(left), ...clipShotIds(right)], groups);
         if (saved) {
             const crossed = clipProfileKey(left) !== clipProfileKey(right);
@@ -651,7 +651,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     // 时间线按 Clip 分组渲染；只有顺序相邻且都被渲染出来的两组之间才放分割块，避免搜索过滤后错配边界。
     const clipEntries = clips.map((group, index) => ({ group, index, members: shots.filter(shot => clipShotIds(group).includes(String(shot.id))) }))
         .map(entry => ({ ...entry, shown: entry.members.filter(shot => visible.includes(shot)) })).filter(entry => entry.shown.length);
-    const partitionEnabled = Boolean(onRepartitionClips) && !busy;
+    const partitionEnabled = Boolean(onRepartitionClips) && !busy && !compileBusy && !compilePending;
     const moveShotByDrop = (event: React.DragEvent<HTMLButtonElement>, targetShotId: string) => {
         event.preventDefault();
         const sourceShotId = event.dataTransfer.getData("text/plain") || draggingShotId;
@@ -815,7 +815,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                                 const leftIds = ids.slice(0, boundaryIndex), rightIds = ids.slice(boundaryIndex);
                                 return <Fragment key={String(shot.id)}>
                                     <ShotOperations source={{ ...source, shots: operationShots }} shot={operationShots.find(item => item.id === shot.id)} busy={busy} onEdit={onEditShot || (async () => false)} onSelect={selectShot} contextMenu={subjectAssembly && Boolean(onEditShot)}>
-                                        <button type="button" draggable={Boolean(subjectAssembly && onEditShot && !busy)} data-track-shot={String(shot.id)} ref={element => { if (element) chipRefs.current.set(String(shot.id), element); else chipRefs.current.delete(String(shot.id)); }} onClick={() => selectShot(String(shot.id))} onContextMenu={() => setSelectedId(String(shot.id))} onDragStart={event => { if (!subjectAssembly || !onEditShot || busy) return event.preventDefault(); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", String(shot.id)); setDraggingShotId(String(shot.id)); }} onDragOver={event => { const sourceId = event.dataTransfer.getData("text/plain") || draggingShotId; if (sourceId && sourceId !== String(shot.id) && clips.some(item => clipShotIds(item).includes(sourceId) && clipShotIds(item).includes(String(shot.id)))) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }} onDrop={event => moveShotByDrop(event, String(shot.id))} onDragEnd={() => setDraggingShotId("")} aria-pressed={activeId === String(shot.id)} title={title(shot)} className={`storyboard-shot-row w-full text-left ${draggingShotId === String(shot.id) ? "opacity-50" : ""} ${activeId === String(shot.id) ? "is-selected" : ""} ${subjectAssembly && onEditShot && !busy ? "cursor-grab active:cursor-grabbing" : ""}`}><span className="flex items-start gap-3"><ShotKeyframeThumb storageKey={shotFrame(String(shot.id))} /><span className="min-w-0 flex-1"><span className="storyboard-shot-meta flex items-start justify-between gap-3"><span className="storyboard-shot-title">{String(shots.findIndex(item => item.id === shot.id) + 1).padStart(2, "0")} · {title(shot)}{unsavedIds.has(String(shot.id)) && <span className="storyboard-unsaved-mark"> · {t("director.atomic.unsavedShort")}</span>}</span><span className="flex shrink-0 flex-col items-end text-xs leading-4 tabular-nums text-muted-foreground"><span>{formatSeconds(duration(shot))}s</span>{range && <span>{t("director.atomic.clipFilmRange", { start: formatSeconds(range.start), end: formatSeconds(range.end) })}</span>}</span></span><span className="mt-1 block text-xs text-muted-foreground">{framing(shot)} · {people(shot)}</span><span className="mt-2 line-clamp-2 block text-sm leading-6 text-muted-foreground">{String(shot.visual?.description || shot.visual?.text || (typeof shot.visual === "string" ? shot.visual : ""))}</span></span></span></button>
+                                        <button type="button" draggable={Boolean(subjectAssembly && onEditShot && !busy)} data-track-shot={String(shot.id)} ref={element => { if (element) chipRefs.current.set(String(shot.id), element); else chipRefs.current.delete(String(shot.id)); }} onClick={() => selectShot(String(shot.id))} onContextMenu={() => setSelectedId(String(shot.id))} onDragStart={event => { if (!subjectAssembly || !onEditShot || busy) return event.preventDefault(); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", String(shot.id)); setDraggingShotId(String(shot.id)); }} onDragOver={event => { const sourceId = event.dataTransfer.getData("text/plain") || draggingShotId; if (sourceId && sourceId !== String(shot.id) && clips.some(item => clipShotIds(item).includes(sourceId) && clipShotIds(item).includes(String(shot.id)))) { event.preventDefault(); event.dataTransfer.dropEffect = "move"; } }} onDrop={event => moveShotByDrop(event, String(shot.id))} onDragEnd={() => setDraggingShotId("")} aria-pressed={activeId === String(shot.id)} title={title(shot)} className={`storyboard-shot-row w-full text-left data-[clip-moving]:ring-2 data-[clip-moving]:ring-inset data-[clip-moving]:ring-primary ${draggingShotId === String(shot.id) ? "opacity-50" : ""} ${activeId === String(shot.id) ? "is-selected" : ""} ${subjectAssembly && onEditShot && !busy ? "cursor-grab active:cursor-grabbing" : ""}`}><span className="flex items-start gap-3"><ShotKeyframeThumb storageKey={shotFrame(String(shot.id))} /><span className="min-w-0 flex-1"><span className="storyboard-shot-meta flex items-start justify-between gap-3"><span className="storyboard-shot-title">{String(shots.findIndex(item => item.id === shot.id) + 1).padStart(2, "0")} · {title(shot)}{unsavedIds.has(String(shot.id)) && <span className="storyboard-unsaved-mark"> · {t("director.atomic.unsavedShort")}</span>}</span><span className="flex shrink-0 flex-col items-end text-xs leading-4 tabular-nums text-muted-foreground"><span>{formatSeconds(duration(shot))}s</span>{range && <span>{t("director.atomic.clipFilmRange", { start: formatSeconds(range.start), end: formatSeconds(range.end) })}</span>}</span></span><span className="mt-1 block text-xs text-muted-foreground">{framing(shot)} · {people(shot)}</span><span className="mt-2 line-clamp-2 block text-sm leading-6 text-muted-foreground">{String(shot.visual?.description || shot.visual?.text || (typeof shot.visual === "string" ? shot.visual : ""))}</span></span></span></button>
                                     </ShotOperations>
                                     {canSplitHere && <ShotClipSplitHandle vertical disabled={!partitionEnabled} onSplit={() => {
                                         void saveClipPartition(ids, materializeClipPartition(clips, [{ ids: leftIds }, { ids: rightIds }]));
@@ -832,7 +832,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                         const transitionMode = runtimeBoundary
                             ? runtimeBoundary.tailFrameContinuation ? "tailFrame" : runtimeBoundary.motionContextEnabled ? "motionContext" : runtimeBoundary.videoContinuation ? "videoContinuation" : "none"
                                 : savedBoundary?.tailFrame ? "tailFrame" : savedBoundary?.motionContext ? "motionContext" : savedBoundary?.videoContinuation ? "videoContinuation" : "none";
-                        return <ClipBoundaryHandle vertical pairIndex={entry.index} leftClipId={from} rightClipId={to} leftIds={clipShotIds(entry.group)} rightIds={clipShotIds(boundary.group)} profileConflict={clipProfileKey(entry.group) !== clipProfileKey(boundary.group)} shots={shots} fps={fps} chips={chipRefs} track={trackRef} disabled={!partitionEnabled} transitionMode={transitionMode} transitionDisabled={busy || compileBusy || compilePending || !onH3Boundary} onTransitionChange={mode => onH3Boundary?.({ from, to, tailFrame: mode === "tailFrame", motionContext: mode === "motionContext", videoContinuation: mode === "videoContinuation", reason: savedBoundary?.reason || "" })} onCommit={count => commitBoundary(entry.index, count)} onMerge={profileSourceId => mergeBoundaryClips(entry.index, profileSourceId)} addClip={onEditShot && partitionEnabled && subjectAssembly ? (() => {
+                        return <ClipBoundaryHandle pairIndex={entry.index} leftClipId={from} rightClipId={to} leftIds={clipShotIds(entry.group)} rightIds={clipShotIds(boundary.group)} profileConflict={clipProfileKey(entry.group) !== clipProfileKey(boundary.group)} shots={shots} fps={fps} chips={chipRefs} track={trackRef} disabled={!partitionEnabled || Boolean(entry.group.locked || boundary.group.locked)} transitionMode={transitionMode} transitionDisabled={busy || compileBusy || compilePending || !onH3Boundary} onTransitionChange={mode => onH3Boundary?.({ from, to, tailFrame: mode === "tailFrame", motionContext: mode === "motionContext", videoContinuation: mode === "videoContinuation", reason: savedBoundary?.reason || "" })} onCommit={count => commitBoundary(entry.index, count)} onMerge={profileSourceId => mergeBoundaryClips(entry.index, profileSourceId)} addClip={onEditShot && partitionEnabled && subjectAssembly ? (() => {
                     const anchorShot = shots.find(item => String(item.id) === String(clipShotIds(entry.group)[clipShotIds(entry.group).length - 1]));
                     if (!anchorShot) return undefined;
                     const segmentBase = { ...(entry.group.mode ? { mode: entry.group.mode } : {}), ...(entry.group.mode_lock !== undefined ? { mode_lock: entry.group.mode_lock } : {}), ...(entry.group.styleTemplateId !== undefined ? { styleTemplateId: entry.group.styleTemplateId } : {}) };
@@ -923,119 +923,16 @@ function ShotClipSplitHandle({ disabled, onSplit, vertical = false }: { disabled
  * 相邻两个 Clip 之间的分割块：拖动按镜头边界重新划分归属，右键做「并入相邻片段 / 合并」。
  * 每个 Clip 至少保留 1 个镜头，边界被夹在两侧非空的位置，因此不可能越过相邻的其他分割块。
  */
-function ClipBoundaryHandle({ pairIndex, leftClipId, rightClipId, leftIds, rightIds, profileConflict, shots, fps, chips, track, disabled, transitionMode = "none", transitionDisabled = true, onTransitionChange, onCommit, onMerge, addClip, vertical = false }: {
-    vertical?: boolean; pairIndex: number; leftClipId: string; rightClipId: string; leftIds: string[]; rightIds: string[]; profileConflict: boolean; shots: Array<Record<string, any>>; fps: number;
+function ClipBoundaryHandle({ pairIndex, leftClipId, rightClipId, leftIds, rightIds, profileConflict, shots, fps, chips, track, disabled, transitionMode = "none", transitionDisabled = true, onTransitionChange, onCommit, onMerge, addClip }: {
+    pairIndex: number; leftClipId: string; rightClipId: string; leftIds: string[]; rightIds: string[]; profileConflict: boolean; shots: Array<Record<string, any>>; fps: number;
     chips: { current: Map<string, HTMLElement> }; track: { current: HTMLDivElement | null }; disabled: boolean;
     transitionMode?: "tailFrame" | "motionContext" | "videoContinuation" | "none"; transitionDisabled?: boolean; onTransitionChange?: (mode: "tailFrame" | "motionContext" | "videoContinuation" | "none") => void;
     onCommit: (count: number) => Promise<unknown> | unknown; onMerge: (profileSourceId?: string) => Promise<unknown> | unknown;
     addClip?: { source: Record<string, any>; anchorShot: Record<string, any>; segmentBase: Record<string, any>; onEdit: (operation: ShotOperation) => Promise<boolean>; onSelect: (id: string) => void };
 }) {
     const { t } = useTranslation();
-    // 拖动状态全部留在本组件：move 期间不触发父级重渲染（被移动镜头的高亮直接操作芯片 DOM）。
-    type DragState = { count: number; edges: Array<{ count: number; viewport: number; content: number }>; guide: number };
-    const [drag, setDrag] = useState<DragState | null>(null);
     const [merge, setMerge] = useState<{ profileSourceId: string } | null>(null);
-    const activeDrag = useRef<DragState | null>(null);
-    const activePointerId = useRef<number | null>(null);
-    const dragPointerY = useRef<number | null>(null);
-    const autoScrollFrame = useRef<number | null>(null);
     const leftCount = leftIds.length, rightCount = rightIds.length, allIds = [...leftIds, ...rightIds];
-    const movingIds = (count: number) => count < leftCount ? leftIds.slice(count) : allIds.slice(leftCount, count);
-    const leftNow = drag ? drag.count : leftCount;
-    const secondsOf = (ids: string[]) => formatSeconds(clipDurationSeconds(ids, shots, fps));
-    const highlight = (ids: string[]) => {
-        for (const [shotId, element] of chips.current) {
-            const on = ids.includes(shotId);
-            element.classList.toggle("border-primary", on);
-            element.classList.toggle("ring-2", on);
-            element.classList.toggle("ring-primary/40", on);
-        }
-    };
-    const updateDragAt = (position: number) => {
-        const current = activeDrag.current;
-        if (!current) return;
-        const elements = allIds.map(id => chips.current.get(id));
-        const trackElement = track.current;
-        const edges = trackElement && elements.every(Boolean)
-            ? clipBoundaryPositions(elements.map(item => item!.getBoundingClientRect()), boundaryCounts(leftCount, rightCount), trackElement.getBoundingClientRect(), vertical ? trackElement.scrollTop : trackElement.scrollLeft, vertical)
-            : current.edges;
-        const count = nearestBoundaryCount(position, edges.map(item => ({ count: item.count, edge: item.viewport }))) ?? current.count;
-        const target = edges.find(item => item.count === count);
-        if (!target) return;
-        const next = { count, edges, guide: target.content };
-        const edgesChanged = edges.length !== current.edges.length || edges.some((edge, index) => edge.viewport !== current.edges[index]?.viewport || edge.content !== current.edges[index]?.content);
-        if (count !== current.count) highlight(movingIds(count));
-        activeDrag.current = next;
-        if (count !== current.count || next.guide !== current.guide || edgesChanged) setDrag(next);
-    };
-    const stopAutoScroll = () => {
-        if (autoScrollFrame.current !== null) {
-            window.cancelAnimationFrame(autoScrollFrame.current);
-            autoScrollFrame.current = null;
-        }
-    };
-    const scheduleAutoScroll = () => {
-        if (!vertical || autoScrollFrame.current !== null) return;
-        autoScrollFrame.current = window.requestAnimationFrame(() => {
-            autoScrollFrame.current = null;
-            const trackElement = track.current;
-            const pointerY = dragPointerY.current;
-            if (!activeDrag.current || !trackElement || pointerY === null) return;
-            const rect = trackElement.getBoundingClientRect();
-            const delta = clipBoundaryAutoScrollDelta(pointerY, rect, trackElement.scrollTop, trackElement.scrollHeight, trackElement.clientHeight);
-            if (!delta) return;
-            const before = trackElement.scrollTop;
-            const maxScrollTop = Math.max(0, trackElement.scrollHeight - trackElement.clientHeight);
-            trackElement.scrollTop = Math.min(Math.max(0, before + delta), maxScrollTop);
-            if (trackElement.scrollTop === before) return;
-            updateDragAt(pointerY);
-            scheduleAutoScroll();
-        });
-    };
-    useEffect(() => () => {
-        if (autoScrollFrame.current !== null) window.cancelAnimationFrame(autoScrollFrame.current);
-    }, []);
-    const begin = (event: ReactPointerEvent<HTMLDivElement>) => {
-        if (disabled || allIds.length < 2) return false;
-        const elements = allIds.map(id => chips.current.get(id));
-        if (elements.some(element => !element)) return false; // 搜索过滤掉边界上的镜头时不做几何吸附，右键仍可用
-        const trackElement = track?.current ?? event.currentTarget.closest("[data-clip-track]");
-        if (!trackElement) return false;
-        const rects = elements.map(element => element!.getBoundingClientRect());
-        const trackRect = trackElement.getBoundingClientRect();
-        // 引导线吸附到「未来边界」的真实位置：相邻两枚芯片间隙的中点（含跨组的那条缝）。
-        const edges = clipBoundaryPositions(rects, boundaryCounts(leftCount, rightCount), trackRect, vertical ? trackElement.scrollTop : trackElement.scrollLeft, vertical);
-        stopAutoScroll();
-        highlight(movingIds(leftCount));
-        const initial = { count: leftCount, edges, guide: edges.find(item => item.count === leftCount)!.content };
-        activeDrag.current = initial;
-        dragPointerY.current = vertical ? event.clientY : null;
-        setDrag(initial);
-        return true;
-    };
-    const move = (event: ReactPointerEvent<HTMLDivElement>) => {
-        if (!activeDrag.current) return;
-        const position = vertical ? event.clientY : event.clientX;
-        if (vertical) dragPointerY.current = event.clientY;
-        updateDragAt(position);
-        scheduleAutoScroll();
-    };
-    const finish = (event: ReactPointerEvent<HTMLDivElement>) => {
-        stopAutoScroll();
-        if (activeDrag.current) updateDragAt(vertical ? event.clientY : event.clientX);
-        dragPointerY.current = null;
-        const current = activeDrag.current;
-        activeDrag.current = null;
-        setDrag(null); highlight([]);
-        if (current && current.count !== leftCount) void onCommit(current.count);
-    };
-    const cancel = () => {
-        stopAutoScroll();
-        dragPointerY.current = null;
-        activeDrag.current = null;
-        setDrag(null); highlight([]);
-    };
-    const pointerHandlers = createClipBoundaryPointerHandlers<ReactPointerEvent<HTMLDivElement>>(activePointerId, { begin, move, finish, cancel });
     const items = [
         { key: "to-left", label: t("director.atomic.clipBoundaryToLeft", { clip: pairIndex + 1 }), disabled: rightCount <= 1 },
         { key: "to-right", label: t("director.atomic.clipBoundaryToRight", { clip: pairIndex + 2 }), disabled: leftCount <= 1 },
@@ -1057,39 +954,21 @@ function ClipBoundaryHandle({ pairIndex, leftClipId, rightClipId, leftIds, right
             else setMerge({ profileSourceId: leftClipId });
         }
     };
-    const guide = drag && track.current ? createPortal(
-        <div className={`pointer-events-none absolute z-20 ${vertical ? "inset-x-0 border-t-2 border-primary" : "inset-y-0"}`} style={vertical ? { top: drag.guide } : { left: drag.guide }} data-clip-boundary-guide>
-            <span className="absolute inset-y-0 -ml-px w-0.5 bg-primary/80" />
-            <span data-clip-boundary-badge className={`absolute top-0 ${vertical ? "left-2" : "left-0 -translate-x-1/2"} inline-flex items-center gap-2 whitespace-nowrap rounded bg-primary px-1.5 py-0.5 text-xs text-primary-foreground`}>
-                <span data-clip-owner="left">{t("director.atomic.clipHeading", { number: pairIndex + 1 })} · {t("director.atomic.clipSummary", { count: leftNow, seconds: secondsOf(allIds.slice(0, leftNow)) })}</span>
-                <span aria-hidden="true">|</span>
-                <span data-clip-owner="right">{t("director.atomic.clipHeading", { number: pairIndex + 2 })} · {t("director.atomic.clipSummary", { count: allIds.length - leftNow, seconds: secondsOf(allIds.slice(leftNow)) })}</span>
-            </span>
-        </div>, track.current) : null;
-    return <>{guide}
-    {vertical ? <div className="storyboard-boundary group" data-clip-boundary={`${pairIndex + 1}-${pairIndex + 2}`}>
+    return <>
+    <div className="storyboard-boundary group" data-clip-boundary={`${pairIndex + 1}-${pairIndex + 2}`}>
         {onTransitionChange ? <Dropdown trigger={["click"]} disabled={transitionDisabled} menu={{ items: transitionItems, selectedKeys: [transitionMode], onClick: ({ key }) => onTransitionChange(key as "tailFrame" | "motionContext" | "videoContinuation" | "none") }}>
             <button type="button" disabled={transitionDisabled} aria-label={t("director.atomic.clipTransitionLabel")} title={t("director.atomic.clipTransitionLabel")} aria-haspopup="menu" className="storyboard-boundary-menu storyboard-boundary-transition">
                 {transitionItems.find(item => item.key === transitionMode)?.label} <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
             </button>
         </Dropdown> : null}
-        <div aria-hidden="true" data-clip-boundary-grip className={`storyboard-boundary-grip ${drag ? "is-dragging" : ""} ${disabled ? "is-disabled" : ""}`} {...pointerHandlers}>
-            <span className="storyboard-boundary-grip-icon"><GripHorizontal className="size-4" /></span>
-        </div>
+        <ClipBoundaryGrip vertical {...{ pairIndex, leftIds, rightIds, shots, fps, chips, track, disabled, onCommit }} />
         <Dropdown trigger={["contextMenu", "click"]} disabled={disabled} menu={{ items, onClick: handleMenuClick }}>
             <button type="button" disabled={disabled} aria-label={t("director.atomic.clipBoundary")} title={disabled ? undefined : t("director.atomic.clipBoundaryHint")} aria-haspopup="menu" className="storyboard-boundary-menu">
                 {t("director.atomic.adjustBoundary")} <ChevronDown className="size-3 shrink-0" aria-hidden="true" />
             </button>
         </Dropdown>
         {addClip ? <ShotOperations source={addClip.source} anchor={{ shot: addClip.anchorShot, segment: addClip.segmentBase }} busy={disabled} onEdit={addClip.onEdit} onSelect={addClip.onSelect} /> : null}
-    </div> : <Dropdown trigger={["contextMenu"]} disabled={disabled} menu={{ items, onClick: handleMenuClick }}>
-        <div role="separator" tabIndex={disabled ? -1 : 0} aria-orientation="vertical" aria-label={t("director.atomic.clipBoundary")} title={disabled ? undefined : t("director.atomic.clipBoundaryHint")}
-            data-clip-boundary={`${pairIndex + 1}-${pairIndex + 2}`}
-            {...pointerHandlers}
-            className={`group relative flex w-3 shrink-0 touch-none items-stretch justify-center ${disabled ? "cursor-default" : "cursor-col-resize"}`}>
-            <span className={`my-1 w-[3px] rounded-full transition-colors ${drag ? "bg-primary" : disabled ? "bg-border" : "bg-border group-hover:bg-primary/60"}`} />
-        </div>
-    </Dropdown>}
+    </div>
         <Modal open={Boolean(merge)} title={t("director.atomic.clipBoundaryMergeTitle", { left: pairIndex + 1, right: pairIndex + 2 })} okText={t("director.atomic.clipBoundaryMergeOk")} cancelText={t("common.cancel")}
             onCancel={() => setMerge(null)} onOk={async () => { const chosen = merge?.profileSourceId; setMerge(null); await onMerge(chosen); }}>
             <p>{t("director.atomic.clipBoundaryMergeBody", { shots: allIds.length, duration: formatSeconds(mergedDuration) })}</p>

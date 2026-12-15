@@ -1,9 +1,9 @@
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
-import { isLegacyTaskObservationError } from "./execution.js";
+import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, TaskObservationPending } from "./execution.js";
 import { MAX_ATTEMPTS } from "./stages.js";
 
 type Payload = Record<string, unknown>;
-type Task = { id?: string; status: string; error?: unknown; result?: unknown; result_json?: unknown };
+type Task = { id?: string; kind?: string; status: string; error?: unknown; result?: unknown; result_json?: unknown };
 type Observation =
     | { state: "succeeded" | "failed" | "active"; task: Task }
     | { state: "missing" | "unknown" };
@@ -16,12 +16,12 @@ type Recovery =
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
         | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
-        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId">;
+        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
     readTask(taskId: string): Promise<Task | undefined>;
     locallyRunning(jobId: string): boolean;
-    repairPrompt(job: JobRow, task: Task): Promise<unknown>;
+    repairResult(job: JobRow, task: Task): Promise<unknown>;
     recordVideo(job: JobRow, payload: Payload, taskId: string): void;
     retryTime(attempt: number): number;
     afterCommit(job: JobRow, retryAt?: number): void;
@@ -44,16 +44,20 @@ async function observe(ports: RecoveryPorts, taskId: string): Promise<Observatio
     }
 }
 
-/** 直写由任务中心负责，不能重提；旧视频按原协议可无凭证收敛，文本必须补写后才算成功。 */
+/** 直写由任务中心负责，不能重提；旧视频按原协议可无凭证收敛，段提示词与成片必须补写后才算成功。 */
 function planRecovery(job: JobRow, payload: Payload, taskId: string, observation: Observation): Recovery {
     if (observation.state === "active" && payload.directWrite && job.task_id !== taskId) return { action: "attach" };
     if (observation.state !== "succeeded" && observation.state !== "failed") return { action: "ignore" };
-    if (job.kind === "segment_video" && observation.state === "failed" && isLegacyTaskObservationError(observation.task.error))
+    if (job.kind === "render" && (observation.task.id !== taskId || observation.task.kind !== "video-concat"
+        || payload.recoveryTaskId !== taskId)) return { action: "ignore" };
+    if (job.kind === "render" && observation.state === "failed"
+        && (payload.renderInput as Payload | undefined)?.taskId !== taskId) return { action: "ignore" };
+    if ((job.kind === "segment_video" || job.kind === "render") && observation.state === "failed" && isLegacyTaskObservationError(observation.task.error))
         return { action: "ignore" };
     if (observation.state === "succeeded") {
         if (payload.directWrite || job.kind === "segment_video") return { action: "succeed" };
         if (payload.recoveryTaskId === taskId) {
-            return job.kind === "segment_prompt" ? { action: "succeed", repair: observation.task } : { action: "succeed" };
+            return job.kind === "segment_prompt" || job.kind === "render" ? { action: "succeed", repair: observation.task } : { action: "succeed" };
         }
     }
     const { status, error } = observation.task;
@@ -123,25 +127,34 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
         // ensureSegmentPromptJobRow can reuse a scheduler row without replacing its old
         // recoveryTaskId. Only a missing live binding permits that historical fallback.
         const taskId = String(job.task_id || (direct ? payload.recoveryTaskId : "") || "");
-        if (!taskId) continue;
-        const observation = await observe(ports, taskId);
-        let plan = planRecovery(job, payload, taskId, observation);
+        if (!taskId && !(job.kind === "render" && payload.renderSubmissionPending)) continue;
+        const observation: Observation = taskId ? await observe(ports, taskId) : { state: "unknown" };
+        let plan: Recovery = taskId ? planRecovery(job, payload, taskId, observation)
+            : { action: "fail", message: RENDER_SUBMISSION_UNKNOWN, retry: false };
         if (plan.action === "ignore") continue;
         if (plan.action === "succeed" && plan.repair) {
             if (ports.locallyRunning(job.id) || !store.isCurrentJob(job)) continue;
             try {
-                await ports.repairPrompt(job, plan.repair);
+                await ports.repairResult(job, plan.repair);
             } catch (error) {
-                plan = { action: "fail", message: `PROMPT_RECOVERY_WRITEBACK_FAILED: ${errorText(error)}`, retry: false };
+                if (error instanceof TaskObservationPending) continue;
+                const message = job.kind === "render" ? errorText(error) : `PROMPT_RECOVERY_WRITEBACK_FAILED: ${errorText(error)}`;
+                plan = { action: "fail", message, retry: false };
             }
         }
         const retryAt = plan.action === "fail" && plan.retry ? ports.retryTime(job.attempt) : undefined;
         const committed = store.commitCurrentJob(job, () => {
             if (ports.locallyRunning(job.id)) return false;
+            if (job.kind === "render" && observation.state === "succeeded") {
+                // 写回失败后即使用户再次重试，也只能补写这次任务，不能再次合成。
+                const key = (observation.task.result as { media?: { storageKey?: unknown } } | undefined)?.media?.storageKey;
+                store.setJobRecovery(job.id, { renderRecoveryTaskId: taskId,
+                    renderRecoveryStorageKey: payload.renderRecoveryStorageKey || (typeof key === "string" ? key : undefined) });
+            }
             if (plan.action === "attach") {
                 store.backfillTaskId(job.id, taskId);
             } else if (plan.action === "succeed") {
-                if (!direct) store.markRunning(job.id, taskId);
+                if (!direct && job.kind !== "render") store.markRunning(job.id, taskId);
                 store.succeed(job.id, direct
                     ? { recoveredFromTask: taskId, directWriteReconciled: true }
                     : { recoveredFromTask: taskId, recoveryFingerprint: String(payload.recoveryFingerprint || ""),
@@ -153,11 +166,11 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                 store.log(dramaId, message, "info", job.episode_id, job.id);
             } else if (plan.action === "fail") {
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
-                if (!direct) store.markRunning(job.id, null);
+                if (!direct && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, null);
                 store.fail(job.id, plan.message);
                 const context = direct ? "直写队列对账" : "任务终态对账";
                 store.log(dramaId, `${context}：${job.stage}/${job.kind} (${job.id}) ${plan.message}`,
-                    plan.message.startsWith("PROMPT_RECOVERY_WRITEBACK_FAILED") ? "error" : "warn", job.episode_id, job.id);
+                    plan.message.includes("_RECOVERY_WRITEBACK_FAILED") ? "error" : "warn", job.episode_id, job.id);
                 if (retryAt !== undefined) {
                     store.requeue(job.id);
                     store.setRetryAfter(job.id, retryAt);

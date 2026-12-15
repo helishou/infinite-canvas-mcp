@@ -68,6 +68,12 @@ export function partitionAt(leftIds: string[], rightIds: string[], count: number
     return { left: all.slice(0, safe), right: all.slice(safe), count: safe };
 }
 
+/** Only submit group membership and the two profile identities. The server owns their current settings. */
+export function shiftedClipGroups(left: ClipRow, right: ClipRow, partition: ReturnType<typeof partitionAt>) {
+    return [{ shot_ids: partition.left, executionProfileSourceId: String(left.id) },
+        { shot_ids: partition.right, executionProfileSourceId: String(right.id) }];
+}
+
 /** 指针位置吸附到最近的边界候选；候选来自各 Shot 芯片的右边缘与当前分割块中心。 */
 export function nearestBoundaryCount(x: number, edges: Array<{ count: number; edge: number }>): number | undefined {
     let best: { count: number; distance: number } | undefined;

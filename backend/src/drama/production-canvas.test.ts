@@ -1,6 +1,7 @@
 import { h3Prompt } from "../../tests/h3-prompt.js";
 import { resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { buildProductionClip, clipInputHash, productionClipProjection } from "./clip-inputs.js";
+import { collectFinalClips, productionRenderManifest, renderReadiness } from "./final-composer.js";
 import { productionLayoutStableId } from "./production-layout-geometry.js";
 import { createH3NodeMetadata } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import assert from "node:assert/strict";
@@ -468,6 +469,91 @@ test("scene storyboard replacement replays once without changing other scenes an
     assert.equal(savedOther.story_order, 2, "later Shots shift to keep the timeline order contiguous");
     assert.deepEqual({ ...savedOther, story_order: 0 }, { ...beforeOther, story_order: 0 });
     await assert.rejects(async () => await f.episode.edit("ep", { ...request, operationId: "future-revision", expectedRevision: saved.revision + 1 }), /版本已变化/);
+});
+
+test("cross-Clip drag persists both physical rows and isolates old results, publication and late tasks", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const d = director(), source = d.source as Record<string, any>, ids = ["s1", "s2", "s3", "s4"];
+    source.shots = ids.map((id, story_order) => ({ ...source.shots[0], id, story_order, source_scene_id: "morning", duration_frames: 96 }));
+    source.project_id = projectId;
+    const audio = { id: "voice", role: "source_audio", label: "Voice", shotIds: ["s1", "s2"], mimeType: "audio/wav",
+        sourceNode: { projectId, nodeId: "voice-node" }, storageKey: "audio:voice", sha256: "b".repeat(64) };
+    source.segments = [
+        { ...source.segments[0], shot_ids: ids.slice(0, 2), summary: "Left", styleTemplateId: null, audio_bindings: [audio] },
+        { ...source.segments[1], shot_ids: ids.slice(2), summary: "Right" },
+    ];
+    d.workflow.finalResource = { storageKey: "video:old-final", stale: false };
+    d.shotInputs = {}; d.artifacts = []; d.assets = {}; source.asset_plan = [];
+    await save(f.episode, "ep", d);
+    await publish(f.episode, "ep");
+    const before = f.episode.get("ep");
+    const readRows = () => (f.db.getCanvasProject(projectId)!.nodes as any[]).flatMap(node => node.metadata?.segments || []);
+    const patch = (index: number, changes: Record<string, unknown>) => {
+        const row = before.draft.clipGroups[index];
+        f.db.applyCanvasProjectOperations(projectId, Number(f.db.getCanvasProject(projectId)!.revision), [
+            { type: "update_h3_segment", nodeId: row.nodeId!, segmentId: row.segmentId!, patch: changes },
+        ], { runtimeWrite: true });
+    };
+    const move = (count: number) => {
+        const current = f.episode.get("ep");
+        return f.episode.edit("ep", { expectedRevision: current.revision, operationId: crypto.randomUUID(), ops: [{
+            type: "repartition_director_clips", shotIds: ids,
+            segments: [ids.slice(0, count), ids.slice(count)].map((shot_ids, index) => ({
+                shot_ids, executionProfileSourceId: current.draft.clipGroups[index].id,
+            })),
+        }] });
+    };
+    const frame = { id: "frame", mediaType: "image", role: "storyboard", storageKey: "image:second" };
+    patch(0, { status: "running", runtimeTaskId: "old-task", referenceBindings: [frame],
+        storyboardShots: [{ id: "s1", duration: 4 }, { id: "s2", duration: 4, referenceBindingId: frame.id }] });
+    await assert.rejects(async () => move(1), /OCCUPIED|正在执行任务/);
+    assert.equal(f.episode.get("ep").revision, before.revision);
+    patch(0, { status: "success", resultStorageKey: "video:left", generationLogId: "log-left", cacheFingerprint: "old" });
+    patch(1, { status: "success", resultStorageKey: "video:right", results: [{ storageKey: "video:right" }],
+        referenceBindings: [{ id: "manual", mediaType: "image", role: "reference", storageKey: "image:manual" }] });
+    assert.equal(f.episode.currentClipVideos("ep").length, 2);
+    for (const count of [1, 2, 3]) {
+        await move(count);
+        const reopened = new EpisodeProductionService(f.db, undefined, f.directory, false, () => {}).get("ep");
+        const groups = reopened.draft.clipGroups, rows = readRows();
+        const coverage = [ids.slice(0, count), ids.slice(count)];
+        assert.deepEqual(groups.map(group => group.shotIds), coverage);
+        assert.deepEqual(groups.map(group => group.segmentId), before.draft.clipGroups.map(group => group.segmentId));
+        assert.deepEqual(rows.map(row => row.productionClipProjection.targetId), groups.map(group => group.id));
+        assert.deepEqual(rows.map(row => row.storyboardShots.map((shot: any) => shot.id)), coverage);
+        assert.deepEqual(rows.map(row => row.duration), [count * 4, (4 - count) * 4]);
+        const owner = rows[count === 1 ? 1 : 0];
+        assert.equal(owner.storyboardShots.find((item: any) => item.id === "s2").referenceBindingId, frame.id);
+        assert.equal(owner.referenceBindings.find((item: any) => item.id === frame.id).storageKey, frame.storageKey);
+        assert.equal(rows.flatMap(row => row.referenceBindings).filter(item => item.id === frame.id).length, 1);
+        assert.ok(rows[1].referenceBindings.some((item: any) => item.id === "manual"));
+        const segments = reopened.draft.director!.source.segments as any[];
+        assert.deepEqual(segments.map(segment => segment.summary), ["Left", "Right"]);
+        assert.deepEqual(segments.flatMap(segment => (segment.audio_bindings || []).flatMap((item: any) => item.shotIds)), audio.shotIds);
+        assert.equal(segments[0].styleTemplateId, null);
+        assert.equal(Object.hasOwn(segments[1], "styleTemplateId"), false);
+        assert.deepEqual(reopened.draft.director!.boundaries, [{ ...d.boundaries[0], from: groups[0].id, to: groups[1].id }]);
+        assert.equal(rows[0].tailFrameContinuation, false);
+        assert.deepEqual(reopened.published!.director!.source, before.published!.director!.source);
+        assert.deepEqual(reopened.published!.director!.workflow.finalResource, { storageKey: "video:old-final", stale: false });
+        assert.deepEqual(reopened.draft.director!.workflow.finalResource, { storageKey: "video:old-final", stale: true });
+        assert.deepEqual(f.episode.currentClipVideos("ep"), []);
+        assert.deepEqual(rows.map(row => row.results.map((item: any) => item.storageKey)), [["video:left"], ["video:right"]]);
+        assert.ok(rows.every(row => row.inputOutdated && !row.cacheFingerprint && !row.resultStorageKey && !row.runtimeTaskId));
+        assert.deepEqual(collectFinalClips(f.db.getCanvasProject(projectId), productionRenderManifest({ draft: reopened.draft })), []);
+        assert.deepEqual(renderReadiness(f.db.getCanvasProject(projectId), groups, segments), { total: 2, missing: 2, stale: 0 });
+    }
+    // Exercise the real completion path (including its CAS), even for an old task with no frozen input hash.
+    const [first] = before.draft.clipGroups;
+    const late = f.db.writeBackH3Task({ id: "old-task", status: "succeeded", progress: 100, input: {} } as any,
+        { projectId, nodeId: first.nodeId!, segmentId: first.segmentId! }, { storageKey: "video:late", url: "late" });
+    assert.equal(late, null);
+    assert.equal(readRows()[0].resultStorageKey, undefined);
+    patch(0, { status: "success", resultStorageKey: "video:new", inputOutdated: false });
+    assert.deepEqual(collectFinalClips(f.db.getCanvasProject(projectId), productionRenderManifest(before)), []);
+    const after = f.episode.get("ep");
+    assert.deepEqual(collectFinalClips(f.db.getCanvasProject(projectId), productionRenderManifest({ draft: after.draft })),
+        [{ storageKey: "video:new", duration: 12 }]);
 });
 
 test("Clip storyboard edits replace formal Shots and immediately reproject H3 track cells", async t => {

@@ -46,7 +46,7 @@ test("property: recovery follows the currently bound task, falling back to a rec
                         return { id, status: observation };
                     },
                     episodeIds: async () => [], segmentIds: async () => undefined,
-                    locallyRunning: () => false, repairPrompt: async () => assert.fail(trace),
+                    locallyRunning: () => false, repairResult: async () => assert.fail(trace),
                     recordVideo: () => assert.fail(trace), retryTime: () => assert.fail(trace),
                     afterCommit: () => assert.fail(trace),
                 };

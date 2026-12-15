@@ -3715,6 +3715,13 @@ export class EpisodeProductionService {
                 }
             }
             if (record.draft.director && draft.director && isSubjectPromptAssembly(draft.director.source)) {
+                // New formal IDs are generated server-side, not supplied by drag requests.
+                for (const op of input.ops) if (op.type === "repartition_director_clips" && op.segments.length === 2) {
+                    const affected = new Set(op.shotIds);
+                    const overlaps = (group: { shotIds: string[] }) => group.shotIds.some(id => affected.has(id));
+                    if (record.draft.clipGroups.filter(overlaps).length !== 2) continue;
+                    for (const group of draft.clipGroups.filter(overlaps)) forceBoundaryTargets.add(group.id);
+                }
                 Object.assign(clipSync, planClipSync({
                     before: record.draft.director, after: draft.director, sceneRuntime, shotProjectionIds, referencePolicyTargetIds,
                     overwriteCompiledPromptTargets, forceBoundaryTargets, measure,
