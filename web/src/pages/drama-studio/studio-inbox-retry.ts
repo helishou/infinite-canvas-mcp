@@ -79,3 +79,19 @@ export function matchesStudioOriginalTask(task: BackendRuntimeTask, item: Studio
     if (item.segmentId && segmentId !== item.segmentId && segmentId !== item.currentSegmentId) return false;
     return Boolean(item.nodeId || item.segmentId);
 }
+
+/** A status read provides context, not proof that our particular POST succeeded. */
+export function studioRetryObservation(snapshot: DramaPipelineStatus | null, jobId: string): string {
+    const unknown = "未确认是否受理，未自动重发；请稍后刷新队列核对";
+    if (!snapshot?.ok || !jobId) return unknown;
+    const status = (snapshot.jobs || []).find(row => row.id === jobId)?.status
+        || (snapshot.segmentJobs || []).find(row => row.jobId === jobId)?.status;
+    switch (status) {
+        case "queued": return "该作业当前已在队列，请勿重复提交";
+        case "running": return "该作业当前正在运行，请勿重复提交";
+        case "succeeded":
+        case "success": return "该作业当前已成功，请查看结果";
+        case "failed": return "该作业当前仍显示失败；请刷新核对最新记录后再决定是否重试";
+        default: return unknown;
+    }
+}

@@ -45,7 +45,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { WorkspaceViewSwitcher } from "@/components/production/workspace-view-switcher";
-import { backendMediaUrl } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl } from "@/services/backend-api";
 import { resolveBackendAgentEndpoint, runVideoConcatTask } from "@/services/api/comfyui";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { useConfigStore } from "@/stores/use-config-store";
@@ -86,7 +86,7 @@ import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioInboxTab } from "./studio-inbox-tab";
-import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, studioRetryCandidates } from "./studio-inbox-retry";
+import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
 import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus } from "./studio-inbox-failures";
 
 /**
@@ -1012,6 +1012,7 @@ function DramaStudioInner() {
     const [savingSettings, setSavingSettings] = useState(false);
     const [busy, setBusy] = useState<string | null>(null);
     const bulkRetryInFlight = useRef(false);
+    const retryConfirmOpen = useRef(false);
     // 段卡「生成」防重入：segments/generate 串行 resolve+预检要数秒到十余秒，按钮原先无忙碌态，
     // 连点会并发发 N 个请求、回执一起弹 N 次 toast+refreshAll。用 ref 同步去重（同一渲染周期内
     // 连点靠 state 拦不住）+ state 驱动按钮 disabled/「提交中…」。
@@ -2053,7 +2054,8 @@ function DramaStudioInner() {
     };
 
     const handleRetryAll = () => {
-        if (!batchRecoveryJobs.size || busy || bulkRetryInFlight.current) return;
+        if (!batchRecoveryJobs.size || busy || bulkRetryInFlight.current || retryConfirmOpen.current) return;
+        retryConfirmOpen.current = true;
         const jobs = [...batchRecoveryJobs.values()];
         modal.confirm({
             title: `重新排队 ${jobs.length} 项已确认的失败作业？`,
@@ -2065,6 +2067,7 @@ function DramaStudioInner() {
                 {paused ? <p>将先恢复本剧制作，再按作业重新排队。</p> : null}
             </div>,
             okText: "确认重新排队", cancelText: "取消",
+            afterClose: () => { retryConfirmOpen.current = false; },
             onOk: () => handleRetryJobs(jobs, false),
         });
     };
@@ -2150,7 +2153,8 @@ function DramaStudioInner() {
         setBusy("retry");
         try {
             const snapshot = await fetchDramaPipelineStatus(dramaId);
-            if (!snapshot.ok || retryOwnerRef.current !== pipelineOwner) return;
+            if (retryOwnerRef.current !== pipelineOwner || useBackendStore.getState().url !== backendUrl) return;
+            if (!snapshot.ok) throw new Error("暂时无法核对失败作业，未提交重试");
             const safe = studioRetryCandidates(pipelineRecoveryItems(snapshot, episodes), includeExhausted);
             const failures: Array<{ id: string; title: string; reason: string }> = [];
             const ready = items.filter(item => {
@@ -2160,22 +2164,29 @@ function DramaStudioInner() {
             });
             if (ready.length) await resumeIfPaused();
             let requeued = 0;
+            const uncertain: StudioInboxItem[] = [];
             for (const item of ready) {
                 try {
                     if (retryOwnerRef.current !== pipelineOwner || useBackendStore.getState().url !== backendUrl) throw new Error("剧目或后端已切换，未提交");
                     const res = await retryDramaPipelineJob(dramaId, item.jobId!);
                     if (res?.ok && (res.jobId === item.jobId || (res.jobId && res.retriedCastJobId === item.jobId))) requeued += 1;
-                    else throw new Error("后端未返回该作业的确认");
+                    else uncertain.push(item);
                 } catch (error) {
-                    failures.push({ id: item.id, title: item.title, reason: (error as Error).message });
+                    // A dropped response is not a rejected write. Never replay the POST here.
+                    if (error instanceof BackendApiError && (error.status === 0 || error.status === 408 || error.status >= 500)) uncertain.push(item);
+                    else failures.push({ id: item.id, title: item.title, reason: (error as Error).message });
                 }
             }
-            if (retryOwnerRef.current === pipelineOwner) {
-                await fetchDramaPipelineStatus(dramaId).then((next) => { if (retryOwnerRef.current === pipelineOwner) setPipeline(next); }).catch(() => undefined);
-            }
-            if (failures.length) modal.info({
-                title: `已确认重新排队 ${requeued} 项 · ${failures.length} 项未重新排队`,
-                content: <ul className="max-h-60 space-y-1 overflow-auto">{failures.map(failure => <li key={failure.id}>{failure.title}：{failure.reason}</li>)}</ul>,
+            if (retryOwnerRef.current !== pipelineOwner || useBackendStore.getState().url !== backendUrl) return;
+            const next = await fetchDramaPipelineStatus(dramaId).catch(() => null);
+            if (retryOwnerRef.current !== pipelineOwner || useBackendStore.getState().url !== backendUrl) return;
+            if (next?.ok) setPipeline(next);
+            const observations = uncertain.map(item => ({
+                id: item.id, title: item.title, reason: studioRetryObservation(next, item.jobId!),
+            }));
+            if (failures.length || observations.length) modal.info({
+                title: `已确认重新排队 ${requeued} 项${failures.length ? ` · ${failures.length} 项未重新排队` : ""}${observations.length ? ` · ${observations.length} 项未收到回执` : ""}`,
+                content: <ul className="max-h-60 space-y-1 overflow-auto">{[...failures, ...observations].map(failure => <li key={failure.id}>{failure.title}：{failure.reason}</li>)}</ul>,
             });
             else if (requeued > 0) message.success(`已确认重新排队 ${requeued} 项（尝试次数已重置）`);
             await refreshAll().catch(() => undefined);
@@ -2188,11 +2199,13 @@ function DramaStudioInner() {
     };
 
     const confirmRetryJob = (item: StudioInboxItem) => {
-        if (!studioRetryCandidates([item], true).size || busy) return;
+        if (!studioRetryCandidates([item], true).size || busy || bulkRetryInFlight.current || retryConfirmOpen.current) return;
+        retryConfirmOpen.current = true;
         modal.confirm({
             title: `重试：${item.title}？`,
             content: `${item.retryExhausted ? "这项已达重试上限。确认后将重置尝试次数并重新入队。" : "将重置该作业尝试次数并重新入队。"}${paused ? "会先恢复本剧制作。" : ""}`,
             okText: item.retryExhausted ? "手动重试" : "确认重试", cancelText: "取消",
+            afterClose: () => { retryConfirmOpen.current = false; },
             onOk: () => handleRetryJobs([item], true),
         });
     };

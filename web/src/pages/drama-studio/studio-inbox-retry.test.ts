@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, studioRetryCandidates } from "./studio-inbox-retry.js";
+import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry.js";
 import type { BackendRuntimeTask } from "@/services/backend-api";
 
 const episodes = [{ id: "E", no: 4, title: "第4集", canvasId: "C" }];
@@ -45,4 +45,16 @@ test("checking historical runtime uses exact provenance for video and episode-le
     assert.equal(matchesStudioOriginalTask({ ...task, nodeId: "other" }, base, "D"), false);
     assert.equal(matchesStudioOriginalTask({ ...task, kind: "drama-hermes-author", input: { dramaId: "other", episodeId: "E" } }, base, "D"), false);
     assert.equal(matchesStudioOriginalTask({ ...task, kind: "drama-hermes-author", input: { dramaId: "D", episodeId: "E" } }, base, "D"), true);
+});
+
+test("lost retry receipt observes exact job without treating a status as a POST acknowledgement", () => {
+    const snapshot = {
+        ok: true,
+        jobs: [{ id: "other", status: "succeeded" }, { id: "B", status: "failed" }],
+        segmentJobs: [{ id: "legacy", status: "queued" }, { jobId: "A", status: "queued" }],
+    };
+    assert.match(studioRetryObservation(snapshot, "A"), /当前已在队列/);
+    assert.match(studioRetryObservation(snapshot, "B"), /当前仍显示失败/);
+    assert.match(studioRetryObservation(snapshot, "legacy"), /未确认是否受理/);
+    assert.match(studioRetryObservation(null, "A"), /未自动重发/);
 });

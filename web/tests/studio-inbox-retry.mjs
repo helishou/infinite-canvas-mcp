@@ -31,6 +31,7 @@ try {
     const page = await browser.newPage({ viewport: { width: 1450, height: 900 } });
     const writes = [], errors = [], done = new Set();
     let refuseB = true;
+    let dropA = false;
     page.on("pageerror", error => errors.push(error.message));
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
@@ -63,6 +64,7 @@ try {
             if (jobId === "job-real-b" && refuseB) return route.fulfill({ status: 409, json: { ok: false, error: "该项状态已变化" } });
             if (!real[jobId]) return route.fulfill({ status: 404, json: { ok: false, error: "无正式作业" } });
             done.add(jobId);
+            if (jobId === "job-real-a" && dropA) return route.abort("timedout");
             json.jobId = jobId;
         }
         return route.fulfill({ json });
@@ -97,6 +99,24 @@ try {
     await page.getByText("已确认重新排队 1 项（尝试次数已重置）", { exact: true }).waitFor();
     assert.deepEqual(writes.at(-1), { path: "/drama/demo/pipeline/retry-job", body: { jobId: "job-real-b" } });
     assert.equal(writes.length, 3);
+
+    // Simulate a POST accepted by Backend whose response never reaches the browser.
+    done.delete("job-real-a");
+    dropA = true;
+    await page.reload({ waitUntil: "commit" });
+    await navigation.getByRole("button", { name: /待处理/ }).click({ timeout: 60_000 });
+    const retryA = inbox.locator('[data-studio-retry-job="job-real-a"]');
+    await retryA.waitFor();
+    await retryA.evaluate(button => { button.click(); button.click(); });
+    const confirmation = page.getByRole("dialog", { name: "重试：第 4 集 · 第 1 段视频？", exact: true });
+    await confirmation.locator(".ant-modal-confirm-title").waitFor();
+    assert.equal(await confirmation.count(), 1);
+    await confirmation.getByRole("button", { name: "确认重试" }).click();
+    const unknown = page.getByRole("dialog", { name: "已确认重新排队 0 项 · 1 项未收到回执", exact: true });
+    await unknown.getByText("该作业当前已在队列，请勿重复提交", { exact: false }).waitFor();
+    await retryA.waitFor({ state: "hidden" });
+    assert.equal(writes.filter(write => write.body?.jobId === "job-real-a").length, 2);
+    assert.equal(writes.length, 4);
     assert.deepEqual(errors, []);
     console.log("Studio retries confirmed job IDs only; separates unseen work, partial failures and read-only remote observation.");
 } finally {
