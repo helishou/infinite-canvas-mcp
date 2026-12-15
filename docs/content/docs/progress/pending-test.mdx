@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Connection settings: on a Backend that returns `localH3Direct: false`, open Connection and Directories. Check that host controls remain usable and the ComfyUI card points to the execution engine; on a legacy Backend with a directory object, verify the existing controls still appear.
+
 - Skills: with both imported and catalog entries, select the created-by-me scope. Only Markdown and ZIP imports should be shown; clear filters and check the count. Return to all skills to inspect catalog details and slot mapping.
 
 - Studio settings: apply the automatic reference layout to a test project. Check portraits, empty scenes and prop sheets across episodes, then select the turnaround layout and verify only characters change. Expand the manual reference actions and check that each opens the intended asset type without starting generation. A video model without an audio declaration should still default to sound; explicitly silent models must remain silent.

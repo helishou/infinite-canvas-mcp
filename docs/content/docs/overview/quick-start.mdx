@@ -24,17 +24,21 @@ Basic canvas use needs no Python, GPU or Codex login. Video tools need FFmpeg/FF
 ## Run locally
 
 ```bash
-git clone --depth 1 --recurse-submodules https://github.com/helishou/infinite-canvas-mcp.git
+git clone --depth 1 https://github.com/helishou/infinite-canvas-mcp.git
 cd infinite-canvas-mcp
 corepack pnpm install --frozen-lockfile
-corepack pnpm run dev
+corepack pnpm run start:backend
+```
+
+In a second terminal at the repository root:
+
+```bash
+corepack pnpm run dev:web
 ```
 
 Open `http://localhost:3001`.
 
-`corepack pnpm run dev` builds the official plugin registry and `canvas-agent/dist` before starting either service and does not clear existing services. Root-level `dev:backend`, `dev:web`, and `dev:services` also build those shared assets first; direct workspace `dev` commands do not. Backend `dev` and `dev:watch` reload after source changes when tasks, confirmations, Agent turns and writes are idle. Use `dev:once` for a single run. Rebuild shared Agent sources to update the watched `dist` outputs.
-
-For daily production, stop the existing Backend while it is idle, then run `corepack pnpm run start:backend`. This builds the shared Agent and Backend and serves the compiled Backend through the persistent public endpoint. Source edits and later builds leave the running process on its loaded version. Repeat the startup procedure to apply updates. Keep using the existing frontend, or run `corepack pnpm run dev:web` in another terminal. Existing data directories and connection settings are reused.
+The base stack does not require the private comfyui2api submodule. Backend already serves Agent and MCP. For full-stack development including the execution engine, initialize its submodule only if you have access, then run `corepack pnpm run dev`. The stable Backend command above reloads only when you restart it.
 
 | Address | Purpose |
 | --- | --- |
@@ -43,7 +47,7 @@ For daily production, stop the existing Backend while it is idle, then run `core
 | `http://127.0.0.1:17371` | Optional legacy compatibility proxy |
 | `http://localhost:3000` | Docker gateway with a same-origin Backend proxy |
 
-Use `dev:services` when the compatibility proxy is needed. Windows-only `dev:local` clears old services on those ports before starting three processes; it is not a liveness probe.
+With Backend already running, use `corepack pnpm run dev:agent` only for legacy clients. The full `dev:services` stack also needs the execution engine. Windows-only `dev:local` clears old services on those ports before starting three processes; it is not a liveness probe.
 
 Use source mode or the full Compose deployment for the base stack; configure model services, ComfyUI and the director engine separately.
 
