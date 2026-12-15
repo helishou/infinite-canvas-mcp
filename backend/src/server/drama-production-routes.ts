@@ -30,6 +30,7 @@ import type { BackendEventBus } from "../events.js";
 import { directorHash, publicProductionRecord } from "../drama/director.js";
 import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/production";
 import { createLogger } from "../logger.js";
+import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 
 const sceneCoordinators = new Map<string, SceneWorkCoordinator>();
@@ -427,6 +428,16 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}) });
     };
     if (base === "/drama/episodes/:episodeId/production") {
+        router.post<Record<string, string>>(`${base}/segment-submission-preview`, (req, res) => {
+            try {
+                const id = z.string().trim().min(1).max(256);
+                const input = z.object({
+                    canvasId: id, targetId: id, nodeId: id, segmentId: id,
+                    expectedCanvasRevision: z.number().int().nonnegative(), prompt: z.string().max(100_000, "本段过长，无法预览提交全文").trim().min(1),
+                }).strict().parse(req.body);
+                res.json({ ok: true, ...previewStudioSubmission(service, req.params.episodeId, input), mediaSubmitted: false });
+            } catch (error) { handle(res, error); }
+        });
         router.get<Record<string, string>>(`${base}/segment-video-models`, (req, res) => {
             try { res.json({ ok: true, ...listStudioClipVideoModels(service, req.params.episodeId) }); }
             catch (error) { handle(res, error); }

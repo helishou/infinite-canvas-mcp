@@ -19,7 +19,20 @@ const log = (id, time) => ({
 });
 
 export async function checkStudioVersionOwnership(page, origin, theme) {
-    const reads = [];
+    const reads = [], previews = [];
+    const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
+    const draft = "Draft " + stored;
+    const compiledPrompt = "Draft River <Picture 1> <Picture 1>, bell <Picture 2>.";
+    const secondClip = nodes[1].metadata.segments[0];
+    secondClip.prompt = stored;
+    secondClip.referenceBindings = ["river", "same", "bell"].map((id, i) => ({
+        id, assetId: id, storageKey: "image:" + id, label: id, order: i, mediaType: "image",
+        role: id === "bell" ? "prop" : "scene", enabled: true, usage: "reference", tags: [],
+    }));
+    await page.addInitScript(() => {
+        window.copied = [];
+        Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => window.copied.push(text) } });
+    });
     const logs = [log("A2", "2026-01-03T10:00:00Z"), log("A1", "2026-01-02T10:00:00Z")];
     await page.route("**/*", async route => {
         const url = new URL(route.request().url());
@@ -29,11 +42,18 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         if (url.pathname.endsWith("/segment-video-models")) return route.fulfill({ json: { ok: true, models: {}, explicit: {} } });
         if (url.pathname === "/drama/episodes/ep0" || url.pathname === "/canvas/projects/canvas0") {
             reads.push(url.pathname);
-            return route.fulfill({ json: { ok: true, canvas: { nodes }, project: { nodes } } });
+            return route.fulfill({ json: { ok: true, canvas: { nodes, revision: 7 }, project: { nodes, revision: 7 } } });
         }
         if (url.pathname === "/drama/episodes/ep0/production") {
             reads.push(url.pathname);
             return route.fulfill({ json: { ok: true, production: { episodeId: "ep0", revision: 1, draft: { director: { source } } } } });
+        }
+        if (url.pathname === "/drama/episodes/ep0/production/segment-submission-preview") {
+            previews.push(route.request().postDataJSON());
+            if (previews.length > 1) return route.fulfill({ status: 400, json: { ok: false, error: "画布已变化" } });
+            return route.fulfill({ json: { ok: true, mediaSubmitted: false, compiledPrompt, images: [
+                { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
+            ] } });
         }
         if (url.pathname === "/generation-logs") {
             reads.push(url.pathname + url.search);
@@ -60,6 +80,21 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     const second = await open(2, "A2");
     assert.equal(await page.locator('[data-studio-version="log-A1"]').count(), 0);
     assert.ok((await second.innerText()).includes("4.5 秒"));
+    const editor = page.locator("[data-studio-seg-prompt-input]");
+    await editor.fill(draft);
+    const copySubmission = page.locator("[data-studio-seg-copy-submission]");
+    await copySubmission.click();
+    await page.waitForFunction(() => window.copied.length === 1);
+    assert.deepEqual(previews, [{ canvasId: "canvas0", targetId: "A2", nodeId: "node-A2", segmentId: "same-local-id", expectedCanvasRevision: 7, prompt: draft }]);
+    const full = "【本段参考图 · 按提交顺序】\nPicture 1: river · image:river\nPicture 2: bell · image:bell\n\n" + compiledPrompt;
+    assert.deepEqual(await page.evaluate(() => window.copied), [full]);
+    await page.locator("[data-studio-seg-copy-prompt]").click();
+    await page.waitForFunction(() => window.copied.length === 2);
+    await copySubmission.click();
+    await page.getByText("复制提交全文失败：画布已变化").waitFor();
+    assert.deepEqual(await page.evaluate(() => window.copied), [full, draft], "a rejected preview cannot fall back to raw or stale data");
+    assert.equal(previews.length, 2);
+    await editor.press("Escape");
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 1);
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 1);
     assert.equal(reads.filter(path => path === "/canvas/projects/canvas0").length, 0);

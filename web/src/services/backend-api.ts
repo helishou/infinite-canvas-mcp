@@ -736,6 +736,13 @@ const productionPath = (target: ProductionTarget) => typeof target === "string"
         ? `/drama/scenes/${encodeURIComponent(target.sceneId)}/production`
         : `/canvas/projects/${encodeURIComponent(target.projectId)}/production`;
 export function fetchEpisodeProduction(episodeId: ProductionTarget, signal?: AbortSignal) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId), signal); }
+export type StudioSubmissionImage = { ordinal: number; label: string; storageKey: string };
+export function previewStudioSubmission(episodeId: string, input: {
+    canvasId: string; targetId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number; prompt: string;
+}, signal: AbortSignal) {
+    return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string }>(
+        "POST", `${productionPath(episodeId)}/segment-submission-preview`, input, { signal });
+}
 export type StudioClipVideoModels = { models: Record<string, string>; explicit: Record<string, string> };
 export type StudioClipVideoModelReceipt = {
     applied: Array<{ segmentId: string; binding: "canvas" | "draft" }>;

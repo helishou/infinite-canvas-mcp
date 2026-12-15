@@ -1,4 +1,4 @@
-import { memo, useCallback, useMemo, useRef, useState, useEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
+import { memo, useCallback, useMemo, useRef, useState, useEffect, useLayoutEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import { refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
@@ -22,7 +22,7 @@ import { useAssetStore } from "@/stores/use-asset-store";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { StudioShotReferences } from "./studio-shot-references";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/backend-api";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
 import { assignReferenceOrdinals, referenceMediaTypeOf, type ReferenceMediaType } from "./studio-reference-ordinals";
@@ -1003,39 +1003,13 @@ type ManageImageItem = { key: string; storageKey: string; url: string; label: st
 /** 影策 ASSET_KINDS 的中文标签：参考图管理里给候选卡片打类型角标。 */
 const REF_MANAGE_KIND_LABEL: Record<string, string> = { character: "人物", scene: "场景", prop: "道具", image: "图片" };
 
-/** 提交头的单行真值：编号来自编译器提交顺序，label/storageKey 来自画布绑定快照。 */
-export type SubmissionRefLine = { ordinal: number; label: string; storageKey: string };
-
-/**
- * 把已按提交顺序编号的参考图拼成「提交全文」的头部（纯函数，不读 DOM、不发请求）。
- * 本地段上并不存在影策的 request.header 字段，这里只用已有真值现拼等价文本，绝不伪造该字段。
- * 没有 storageKey 的条目如实标注，避免让人误以为它会随请求发送。
- */
-export function buildSegmentSubmissionHeader(refs: SubmissionRefLine[]): string {
-    const lines = refs.map((ref) => {
+/** Only the server can resolve scene content identity, effective model options and submitted numbering. */
+export function buildSegmentSubmissionHeader(refs: StudioSubmissionImage[]): string {
+    const lines = refs.map(ref => {
         const label = ref.label || `参考 ${ref.ordinal}`;
-        const key = ref.storageKey ? ref.storageKey : "无 storageKey（不会随请求发送）";
-        return `Picture ${ref.ordinal}: ${label} · ${key}`;
+        return `Picture ${ref.ordinal}: ${label} · ${ref.storageKey || "暂无归档键"}`;
     });
     return lines.length ? `【本段参考图 · 按提交顺序】\n${lines.join("\n")}` : "";
-}
-
-/**
- * 「复制提交全文」真值：段 prompt + compileReferenceSubmission 按提交顺序编号的参考图头。
- * 复用画布 H3 段的 referenceBindings + referenceOrder，编号与真正提交给视频模型的一致；
- * 不读取也不伪造影策的 request.header。
- */
-async function buildSegmentSubmissionFull(ep: StudioEpisode, segmentId: string, prompt: string): Promise<string> {
-    const target = await resolveSegmentCanvasTargetForPanel(ep, segmentId);
-    const projectRes = await fetchBackendProject(target.canvasId);
-    const project = ((projectRes as any).project || projectRes) as Row;
-    const compiled = compileReferenceSubmission(project as Record<string, unknown>, target.seg as Record<string, unknown>);
-    const images: SubmissionRefLine[] = compiled.references
-        .filter((r) => r.mediaType === "image")
-        .sort((a, b) => a.ordinal - b.ordinal)
-        .map((r) => ({ ordinal: r.ordinal, label: str(r.label || r.subjectId || r.groupId), storageKey: str(r.storageKey) }));
-    const header = buildSegmentSubmissionHeader(images);
-    return [header, String(prompt || "").trim()].filter(Boolean).join("\n\n");
 }
 
 /** 生产稿 op 提交：读最新 revision 作基线；409 REVISION_CONFLICT / 400 SOURCE_CHANGED_DURING_VALIDATION 都回读重试（连续失焦多字段不丢写）。 */
@@ -2616,6 +2590,42 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             return { target: null, error: (error as Error).message };
         }
     }, [editingSegmentId, ep.id, ep.canvasId, panelCanvas.data, production?.draft?.clipGroups]);
+    // A late preview must not overwrite a newer raw copy, draft or another Clip's clipboard.
+    const pendingCopy = useRef<AbortController | null>(null);
+    useLayoutEffect(() => () => pendingCopy.current?.abort(), [
+        ep.id, ep.canvasId, editingSegmentId, panelSnapshot.target?.nodeId, panelSnapshot.target?.canvasSegmentId,
+        panelSnapshot.target?.revision, editPrompt,
+    ]);
+    const copySegmentPrompt = async (full: boolean) => {
+        pendingCopy.current?.abort();
+        const copy = new AbortController();
+        pendingCopy.current = copy;
+        try {
+            let text = editPrompt;
+            if (full) {
+                const target = panelSnapshot.target;
+                if (!editingSegmentId || !target?.seg) throw new Error(panelSnapshot.error || "本段画布尚未就绪，请刷新后重试");
+                if (str(target.seg.prompt).trim() !== promptBaseline.trim()) throw new Error("段提示词已变化，请重新打开本段核对");
+                const preview = await previewStudioSubmission(ep.id, {
+                    canvasId: target.canvasId, targetId: editingSegmentId, nodeId: target.nodeId, segmentId: target.canvasSegmentId,
+                    expectedCanvasRevision: target.revision, prompt: editPrompt,
+                }, copy.signal);
+                if (copy.signal.aborted) return;
+                if (!preview.ok || preview.mediaSubmitted !== false || !preview.compiledPrompt?.trim() || !Array.isArray(preview.images)
+                    || preview.images.some((image, i) => image.ordinal !== i + 1 || typeof image.label !== "string" || typeof image.storageKey !== "string")) {
+                    throw new Error("未取得完整的提交预览，请刷新后重试");
+                }
+                text = [buildSegmentSubmissionHeader(preview.images), preview.compiledPrompt].filter(Boolean).join("\n\n");
+            }
+            await navigator.clipboard.writeText(text);
+            if (!copy.signal.aborted) message.success(full ? "提交全文已复制" : "提示词已复制");
+        } catch (error) {
+            const reason = error instanceof BackendApiError ? str(error.details.error) : (error as Error)?.message;
+            if (!copy.signal.aborted) message.error(`复制${full ? "提交全文" : "提示词"}失败：${reason || "请检查连接后重试"}`);
+        } finally {
+            if (pendingCopy.current === copy) pendingCopy.current = null;
+        }
+    };
     const refreshPanelSnapshot = () => refreshStudioQueries(studioClient, studioScope, { episodeId: ep.id, dramaResources: [] });
     const historyTruth = editingSegmentId ? clipMedia.find((clip) => clip.targetId === editingSegmentId) : undefined;
     const versionOwner = JSON.stringify([ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id, historyTruth?.storageKey, historyTruth?.generationLogId, versionReload]);
@@ -4793,8 +4803,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         {promptWritebackRetryById[c.id] ? (
                                             <button type="button" disabled={Boolean(promptWritingById[c.id])} onClick={() => void handleRetryWriteback(c.id)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center gap-1 rounded-[8px] border border-amber-500/60 px-2 text-amber-700 transition hover:bg-amber-500/10 disabled:opacity-50" data-studio-seg-retry-writeback title="模型已撰写成功、仅写回画布失败；重试写回不重新调用模型">重试写回</button>
                                         ) : null}
-                                        <button type="button" onClick={() => void navigator.clipboard.writeText(editPrompt).then(() => message.success("提示词已复制"))} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" data-studio-seg-copy-prompt>复制提示词</button>
-                                        <button type="button" disabled={!editPrompt} title="段提示词 + 按提交顺序编号的参考图（来自画布真实绑定，不含伪造字段）" onClick={() => void buildSegmentSubmissionFull(ep, c.id, editPrompt).then(text => navigator.clipboard.writeText(text)).then(() => message.success("提交全文已复制")).catch((error: unknown) => message.error(`复制提交全文失败：${(error as Error)?.message || "未知错误"}`))} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground disabled:opacity-50" data-studio-seg-copy-submission>复制提交全文</button>
+                                        <button type="button" onMouseDown={e => e.preventDefault()} onClick={() => void copySegmentPrompt(false)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground" data-studio-seg-copy-prompt>复制提示词</button>
+                                        <button type="button" disabled={!editPrompt.trim()} title="按当前编辑内容预览提交正文和参考图编号" onMouseDown={e => e.preventDefault()} onClick={() => void copySegmentPrompt(true)} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground disabled:opacity-50" data-studio-seg-copy-submission>复制提交全文</button>
                                         <button type="button" disabled={savingPrompt || !c.prompt} onClick={() => void handleRestorePrompt()} style={{ fontSize: 12 }} className="inline-flex h-7 items-center rounded-[8px] border border-border px-2 text-muted-foreground transition hover:bg-foreground/5 hover:text-foreground disabled:opacity-50" data-studio-seg-restore title="用模型生成的原版提示词覆盖当前手动改写">恢复模型版本</button>
                                         {/* 影策弹窗工具栏右侧主按钮「重新生成视频」：本地出片在画布，点了定位到本段画布 H3 节点。 */}
                                         <button type="button" disabled={!c.prompt || promptRefInvalid} onClick={() => { setSelected(new Set([c.id])); onOpenCanvas(c.id); }}
@@ -4807,7 +4817,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 {!c.prompt ? <p className="text-[11px] text-muted-foreground" data-studio-seg-prompt-hint>提示词就绪后才能生成视频</p> : null}
                                 {/* 旧的一排「@引用 <图N>」chip 已删（与富编辑器引用条重复）；插入引用统一走引用条与正文 pill。 */}
                                 {/* 影策 segment-dialog.tsx:747「失焦或 ⌘↵ 保存，Esc 放弃」：失焦自动写回，⌘/Ctrl+↵ 立刻保存。 */}
-                                <div onBlur={autosavePrompt} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void handleSavePrompt(); } }} data-studio-prompt-editor-wrap>
+                                <div onBlur={event => {
+                                    if (!event.relatedTarget?.closest("[data-studio-seg-copy-prompt], [data-studio-seg-copy-submission]")) autosavePrompt();
+                                }} onKeyDown={(e) => { if (e.key === "Enter" && (e.metaKey || e.ctrlKey)) { e.preventDefault(); void handleSavePrompt(); } }} data-studio-prompt-editor-wrap>
                                 <RichPromptEditor
                                     value={editPrompt}
                                     onChange={(next) => setEditPrompt(next)}

@@ -25,6 +25,37 @@ type RunHooks = {
     captureTailFrame: (videoPath: string, name: string) => Promise<ReturnType<Stores["media"]["store"]>>;
 };
 
+/** Pure projection shared by read-only Studio copy and dispatch. No media preparation or writes. */
+export function projectH3Submission(
+    { project, segment, defaults, sceneDigest }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest">,
+    params: Record<string, unknown>, aiConfigForAudioLimit: unknown,
+) {
+    const taskMode = normalizeTaskMode(params.taskMode || params.mode || segment.taskMode || segment.mode);
+    // 影策 profile.MaxAudios 真值链：按本段实际选用的视频模型读 maxAudios，
+    // 节点 selectedVideoModel 已由 extractParams 解析（含制作设置/默认值回落）；
+    // 非 reference_to_video 模式上限 0。整个执行链不再写死 3/0。
+    const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
+        || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
+        || H3_DEFAULT_SELECTED_VIDEO_MODEL;
+    const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest);
+    assertReferenceCompilation(compilation);
+    const submittedCompilationReferences = compilation.references;
+    const scenePrompt = h3ScenePrompt(project, segment, compilation);
+    // 模型 promptMaxChars 真值：登记了上限才按码点硬拦（超限抛 PROMPT_TOO_LONG），
+    // 缺省/非法上限保持原行为。对齐影策 RuneCount 口径，不静默截断（截断会毁台词/时间码）。
+    assertVideoPromptWithinLimit(aiConfigForAudioLimit, selectedVideoModelForLimit, scenePrompt);
+    const styleTemplates = defaults.styleTemplates;
+    const styleTemplateId = params.styleTemplateId === undefined ? styleTemplateFromPrompt(scenePrompt, taskMode, styleTemplates) : params.styleTemplateId;
+    if (styleTemplateId && !isH3StyleTemplateId(styleTemplateId, styleTemplates)) throw new Error(`无效的 H3 视觉风格模板：${styleTemplateId}`);
+    const refs = submittedCompilationReferences.map((reference) => ({ ...reference, type: reference.mediaType, name: reference.label } as H3Ref));
+    const selected = selectH3References(segment, refs, taskMode, selectedVideoModelForLimit, aiConfigForAudioLimit);
+    const promptFor = (segmentIndex: number, tailImageOrdinal?: number) => {
+        const withTail = tailImageOrdinal === undefined ? scenePrompt : appendTailFramePrompt(scenePrompt, `Clip ${segmentIndex}`, tailImageOrdinal);
+        return applyH3StyleTemplate(withTail, taskMode, styleTemplateId as string | null, styleTemplates);
+    };
+    return { taskMode, compilation, composite, editableReferences, selected, promptFor };
+}
+
 /** Only reached once the parent has claimed the Clip and persisted its deterministic child intent. */
 export class H3ChildSubmission {
     constructor(
@@ -50,26 +81,9 @@ export class H3ChildSubmission {
                 await media.resolveRef({ url: pending.firstPassResult, storageKey: pending.firstPassStorageKey, name: `first-pass-${plan.segmentId}.mp4`, type: "video" });
             }
             params = h3ConfirmationPhaseParams(segment, params, confirmingSecondPass);
-            const taskMode = normalizeTaskMode(params.taskMode || params.mode || segment.taskMode || segment.mode);
-            // 影策 profile.MaxAudios 真值链：按本段实际选用的视频模型读 maxAudios，
-            // 节点 selectedVideoModel 已由 extractParams 解析（含制作设置/默认值回落）；
-            // 非 reference_to_video 模式上限 0。整个执行链不再写死 3/0。
-            const aiConfigForAudioLimit = this.stores.settings.get("ai.config");
-            const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
-                || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
-                || H3_DEFAULT_SELECTED_VIDEO_MODEL;
-            const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, clip.sceneDigest);
-            assertReferenceCompilation(compilation);
+            const { taskMode, compilation, composite, editableReferences, selected, promptFor } =
+                projectH3Submission(clip, params, this.stores.settings.get("ai.config"));
             const submittedCompilationReferences = compilation.references;
-            const scenePrompt = h3ScenePrompt(project, segment, compilation);
-            // 模型 promptMaxChars 真值：登记了上限才按码点硬拦（超限抛 PROMPT_TOO_LONG），
-            // 缺省/非法上限保持原行为。对齐影策 RuneCount 口径，不静默截断（截断会毁台词/时间码）。
-            assertVideoPromptWithinLimit(aiConfigForAudioLimit, selectedVideoModelForLimit, scenePrompt);
-            const styleTemplates = defaults.styleTemplates;
-            const styleTemplateId = params.styleTemplateId === undefined ? styleTemplateFromPrompt(scenePrompt, taskMode, styleTemplates) : params.styleTemplateId;
-            if (styleTemplateId && !isH3StyleTemplateId(styleTemplateId, styleTemplates)) throw new Error(`无效的 H3 视觉风格模板：${styleTemplateId}`);
-            const refs = submittedCompilationReferences.map((reference) => ({ ...reference, type: reference.mediaType, name: reference.label } as H3Ref));
-            const selected = selectH3References(segment, refs, taskMode, selectedVideoModelForLimit, aiConfigForAudioLimit);
             const { imageRefs, videoRefs, audioRefs, changedVoiceNotes } = selected;
             let { audioLimitNote } = selected;
             if (audioLimitNote) logger.warn(`[h3-runner] ${audioLimitNote}`);
@@ -95,8 +109,7 @@ export class H3ChildSubmission {
                 : undefined;
             const runtimeTaskMode = routed?.taskMode ?? taskMode;
             const actualReferences = routed?.actualReferences ?? references;
-            const withTail = routed ? appendTailFramePrompt(scenePrompt, `Clip ${plan.segmentIndex}`, routed.tailImageOrdinal) : scenePrompt;
-            const prompt = applyH3StyleTemplate(withTail, taskMode, styleTemplateId as string | null, styleTemplates);
+            const prompt = promptFor(plan.segmentIndex, routed?.tailImageOrdinal);
             const selectedVideoModel = String(params.selectedVideoModel || "").trim();
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");

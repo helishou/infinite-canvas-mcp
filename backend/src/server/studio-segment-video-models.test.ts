@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
+import { createHash } from "node:crypto";
+import { CanvasH3Runner } from "../canvas/h3-runner.js";
+import { BackendEventBus } from "../events.js";
+import type { CanvasVideoGenerationInput } from "../canvas/video-dispatcher.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -14,7 +18,7 @@ import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { directorHash, withoutDirectorProjection } from "../drama/director.js";
 import { registerDramaProductionRoutes } from "./drama-production-routes.js";
 
-async function fixture(t: TestContext, withCanvas = true) {
+async function fixture(t: TestContext, withCanvas = true, clipFields: Record<string, unknown> = {}) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-clip-model-"));
     const db = new BackendDatabase(path.join(dir, "db.sqlite"));
     const now = new Date().toISOString();
@@ -23,7 +27,7 @@ async function fixture(t: TestContext, withCanvas = true) {
         { id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", productionSceneId: "scene",
             segments: [{ id: "physical-bound", taskMode: "t2v", prompt: "Keep this prompt.", duration: 5,
                 h3ParameterPolicy: "defaults", h3ParameterOverrides: ["aspectRatio"], aspectRatio: "9:16",
-                productionClipProjection: { targetId: "bound" } }] } },
+                productionClipProjection: { targetId: "bound" }, ...clipFields }] } },
         { id: "foreign", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "other",
             segments: [{ id: "physical-foreign", productionClipProjection: { targetId: "foreign" } }] } },
     ], connections: [] });
@@ -64,7 +68,7 @@ async function fixture(t: TestContext, withCanvas = true) {
     const models = async () => (await (await fetch(endpoint)).json() as any).models;
     const clip = (targetId: string) => (db.getCanvasProject(db.getDramaEpisode("ep")?.canvasId || "")?.nodes as Array<Record<string, any>> || [])
         .flatMap(node => node.metadata?.segments || []).find(segment => segment.productionClipProjection?.targetId === targetId);
-    return { db, post, models, clip, endpoint, service, runner, stores };
+    return { db, post, models, clip, endpoint, service, runner, stores, production, dir };
 }
 
 test("a formal segment without a canvas can save and clear its next video model", async t => {
@@ -174,4 +178,55 @@ test("deleting the formal draft segment drops only that segment’s unsynced cho
     assert.deepEqual(db.getSetting("production:episode:ep:unbound-clip-video-models"), { bound: "fixture::selected" });
     const removed = await (await post("deleted", ["draft"], "fixture::obsolete")).json() as any;
     assert.deepEqual(removed.applied, []);
+});
+
+test("read-only Studio copy uses the H3 dispatcher's prompt and image order, including archived scene aliases", async t => {
+    const prompt = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
+    const referenceBindings = ["river", "same", "bell"].map(id => ({
+        id, assetId: id, storageKey: "image:" + id, label: id, mediaType: "image", role: id === "bell" ? "prop" : "scene",
+        enabled: true, usage: "reference", tags: [], url: "https://invalid.example/private",
+    }));
+    const { db, stores, production, dir } = await fixture(t, true, { prompt, referenceBindings, taskMode: "ref2va", styleTemplateId: "soft-light", h3ParameterOverrides: ["styleTemplateId"] });
+    for (const { id, storageKey } of referenceBindings) {
+        const filePath = path.join(dir, id + ".png"), bytes = id === "bell" ? "bell" : "river";
+        fs.writeFileSync(filePath, bytes);
+        db.upsertMediaFile({ filePath, storageKey, sha256: createHash("sha256").update(bytes).digest("hex"),
+            mimeType: "image/png", bytes: bytes.length, width: null, height: null, durationMs: null, createdAt: new Date().toISOString() });
+    }
+    const before = stores.projects.get("canvas")!;
+    const input = { targetId: "bound", canvasId: "canvas", nodeId: "h3", segmentId: "physical-bound", expectedCanvasRevision: before.revision, prompt };
+    const post = (patch = {}) => fetch(production + "/segment-submission-preview", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...input, ...patch }),
+    });
+    const response = await post();
+    const preview = await response.json() as { compiledPrompt: string; images: Array<{ ordinal: number; label: string; storageKey: string }> };
+    assert.equal(response.status, 200, JSON.stringify(preview));
+    assert.deepEqual(preview.images, [{ ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" }]);
+    assert.ok(preview.compiledPrompt.includes("River <Picture 1> <Picture 1>, bell <Picture 2>."));
+    assert.ok(preview.compiledPrompt.startsWith("summary:"), "copy must include the resolved style template");
+    assert.doesNotMatch(JSON.stringify(preview), /invalid\.example|image:same|<Picture 3>/);
+    const draft = await (await post({ prompt: "Draft <Picture 3>" })).json() as { compiledPrompt: string };
+    assert.ok(draft.compiledPrompt.includes("Draft <Picture 2>"));
+    for (const patch of [{ targetId: "foreign", nodeId: "foreign", segmentId: "physical-foreign" }, { segmentId: "other" },
+        { canvasId: "other" }, { expectedCanvasRevision: Number(before.revision) + 1 }, { prompt: "<Picture 42>" },
+        { prompt: "x".repeat(100_001) }, { targetId: "x".repeat(257) }, { referenceBindings: [] }]) {
+        assert.ok(!(await post(patch)).ok, JSON.stringify(patch));
+    }
+    assert.deepEqual(stores.projects.get("canvas"), before);
+    assert.equal(stores.tasks.list().length, 0);
+    assert.equal(stores.logs.list().length, 0);
+
+    const sent: CanvasVideoGenerationInput[] = [];
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), {
+        generationSettings: () => ({}),
+        start(request: CanvasVideoGenerationInput) {
+            sent.push(request);
+            throw new Error("stop at the simulated provider");
+        },
+    } as never);
+    const parent = runner.start({ projectId: input.canvasId, nodeId: input.nodeId, segmentId: input.segmentId });
+    for (let i = 0; i < 200 && stores.tasks.get(parent.id)?.status !== "failed"; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(sent.length, 1, stores.tasks.get(parent.id)?.error || "");
+    assert.equal(preview.compiledPrompt, sent[0].prompt);
+    assert.deepEqual(preview.images.map(image => image.storageKey), sent[0].references?.map(ref => ref.storageKey));
 });

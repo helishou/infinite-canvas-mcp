@@ -498,7 +498,7 @@ export class H3RunPlanner {
      * 只吸收「同槽位换图」——槽位或绑定身份变了会重排 `<Picture N>`，必须重新编译后才行；
      * 这类 Clip 进 `stale`，由调用方给诊断而不是拿旧提示词配新参考出片。
      */
-    private projectWithDerivedStoryboard(projectId: string): { project: CanvasProject | undefined; stale: string[] } {
+    projectWithDerivedStoryboard(projectId: string): { project: CanvasProject | undefined; stale: string[] } {
         const project = this.clips.getProject(projectId);
         if (!project) return { project: undefined, stale: [] as string[] };
         const tracks = this.stores.projects.getStoryboardTracks?.(projectId);
