@@ -29,8 +29,7 @@ export function registerComfyRoutes(
     const engine = async (): Promise<EngineTarget | null> => probeEngineTarget(candidates());
 
     /** ComfyUI 自身地址（媒体桥拼 /view 用）；引擎 /health 里带这个字段。 */
-    const comfyUrl = async (): Promise<string | null> => {
-        const target = await engine();
+    const comfyUrl = async (target: EngineTarget | null): Promise<string | null> => {
         if (!target) return null;
         try {
             const response = await fetch(`${target.baseUrl}/health`, { signal: AbortSignal.timeout(3000) });
@@ -45,7 +44,7 @@ export function registerComfyRoutes(
     app.get(routePath("/comfy/status"), async (_req, res) => {
         const target = await engine();
         if (!target) return void res.json({ ok: true, connected: false, url: "", engine: null });
-        const url = await comfyUrl();
+        const url = await comfyUrl(target);
         res.json({ ok: true, connected: Boolean(url), url: url || "", engine: target.baseUrl });
     });
 
@@ -69,7 +68,7 @@ export function registerComfyRoutes(
 
     app.get(routePath("/comfy/config"), async (_req, res) => {
         const target = await engine();
-        const url = await comfyUrl();
+        const url = await comfyUrl(target);
         res.json({ ok: true, url: url || "", engine: target?.baseUrl || "", localH3Direct: false, releaseBeforeRepeat: false });
     });
 
@@ -158,7 +157,7 @@ export function registerComfyRoutes(
     app.get(routePath("/comfy/media"), async (req: Request, res: Response) => {
         const filename = String(req.query.filename || "");
         if (!filename || filename.includes("..") || filename.includes("\\")) return void res.status(400).json({ ok: false, error: "媒体文件名无效" });
-        const base = await comfyUrl();
+        const base = await comfyUrl(await engine());
         if (!base) return void res.status(503).json({ ok: false, error: "ComfyUI 不可达" });
         const query = new URLSearchParams({
             filename,
@@ -176,7 +175,7 @@ export function registerComfyRoutes(
         const url = String(req.body?.url || "");
         const name = path.basename(String(req.body?.name || `materialized-${Date.now()}.mp4`));
         try {
-            const base = await comfyUrl();
+            const base = await comfyUrl(await engine());
             if (!base) return void res.status(503).json({ ok: false, error: "ComfyUI 不可达" });
             const source = new URL(url);
             const response = await fetch(`${base}/view${source.search || ""}`);

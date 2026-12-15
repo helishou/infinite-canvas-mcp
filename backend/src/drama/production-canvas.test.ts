@@ -1,3 +1,4 @@
+import { h3Prompt } from "../../tests/h3-prompt.js";
 import { resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { buildProductionClip, clipInputHash, productionClipProjection } from "./clip-inputs.js";
 import { productionLayoutStableId } from "./production-layout-geometry.js";
@@ -1621,7 +1622,7 @@ test("native H3 tracking follows the active Clip while a pending decision keeps 
     assert.equal(storedClip.productionClipProjection.inputHash, clipInputHash(storedClip), JSON.stringify(clipReady.referenceSync));
     const current = await publish(f.episode, "ep"), groups = current.published!.clipGroups;
     const nodeId = groups[0].nodeId!, first = groups[0].segmentId!, second = groups[1].segmentId!;
-    f.stores.projects.applyOperations(projectId, Number(f.db.getCanvasProject(projectId)!.revision), [{ type: "update_h3_segment", nodeId, segmentId: first, patch: { prompt: "integrated_multimodal_description:\nManual Clip edit.\n\noverall_soundscape:\nN/A\n\nnon_diegetic_music:\nN/A" } }], { operationId: "native-manual-prompt" });
+    f.stores.projects.applyOperations(projectId, Number(f.db.getCanvasProject(projectId)!.revision), [{ type: "update_h3_segment", nodeId, segmentId: first, patch: { prompt: h3Prompt("Manual Clip edit.") } }], { operationId: "native-manual-prompt" });
     const observer = new NativeProductionGeneration(f.db, f.stores, f.episode, f.shared, f.events);
     const prepared = observer.prepare({ mode: "video", operation: "h3-run", projectId, nodeId, segmentId: first, runFromCurrent: true, endSegmentId: second });
     const task = f.stores.tasks.create("native-h3", "canvas-h3", { projectId, nodeId, segmentId: first }, { canvasBinding: { projectId, nodeId, segmentId: first } });
@@ -1717,14 +1718,17 @@ test("draft readiness blocks a Segment without an executable Clip prompt and gui
     await f.episode.edit("ep", { operationId: "stale-compiled-segment", expectedRevision: before.revision,
         ops: [{ type: "patch_director_source", entity: "shot", id: "s1", patch: { visual: "A new entrance makes the compiled Segment prompt outdated." } }] });
     assert.equal(f.episode.get("ep").draft.director!.artifacts.find(item => item.targetId === "seg1")!.status, "stale");
+    const group = f.episode.get("ep").draft.clipGroups.find(item => item.id === "seg1")!;
+    // A prior valid projection can already contain a prompt. Exercise an
+    // actually empty canvas field rather than relying on projection failure.
+    f.db.applyCanvasProjectOperations(projectId, undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: "" } }], { runtimeWrite: true });
     const target = f.episode.workflowReadiness("ep").targets.find(item => item.id === "segment:seg1")!;
     assert.equal(target.status, "blocked", JSON.stringify({ target, artifact: f.episode.get("ep").draft.director!.artifacts.find(item => item.targetId === "seg1") }));
     // 新口径：stale artifact 不再硬拦；缺可执行正文才拦，且文案指引起 set_director_clip_prompt 回写。
     assert.match(target.blockers.join("; "), /缺少可执行 H3 正文|set_director_clip_prompt/);
     // 正例：画布段写入可执行正文后，即使 artifact 仍 stale，"缺正文"指引也应消失。
-    const group = f.episode.get("ep").draft.clipGroups.find(item => item.id === "seg1")!;
     const project = f.db.getCanvasProject(projectId)!;
-    f.db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: "subject_definitions:\n<Subject 1> fixture entrance.\n" } }], { runtimeWrite: true });
+    f.db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: h3Prompt("A visitor enters.") } }], { runtimeWrite: true });
     const afterPrompt = f.episode.workflowReadiness("ep").targets.find(item => item.id === "segment:seg1")!;
     assert.doesNotMatch(afterPrompt.blockers.join("; "), /缺少可执行 H3 正文|set_director_clip_prompt/);
     assert.ok(f.db.getCanvasProject(projectId));

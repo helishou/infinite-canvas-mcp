@@ -109,6 +109,10 @@ function safeJson(value: string) {
     }
 }
 
+export class WorkflowCatalogError extends Error {
+    constructor(readonly status: number, message: string) { super(message); }
+}
+
 export class WorkflowCatalog {
     private readonly cache = new Map<string, WorkflowConfig | null>();
     private refreshedAt = 0;
@@ -133,7 +137,7 @@ export class WorkflowCatalog {
 
     private async request<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
         const target = await this.resolve();
-        if (!target) throw new Error("找不到可用的执行引擎渠道，无法访问工作流");
+        if (!target) throw new WorkflowCatalogError(503, "找不到可用的执行引擎渠道，无法访问工作流");
         const response = await fetch(`${target.baseUrl}${path}`, {
             method: init?.method ?? "GET",
             headers: {
@@ -153,7 +157,7 @@ export class WorkflowCatalog {
                     : raw && typeof raw === "object" && typeof (raw as { message?: unknown }).message === "string"
                       ? String((raw as { message: string }).message)
                       : `${response.status} ${response.statusText}`;
-            throw new Error(message);
+            throw new WorkflowCatalogError(response.status, message);
         }
         return (payload ?? {}) as T;
     }
@@ -254,6 +258,13 @@ export class WorkflowCatalog {
             method: "POST",
             body: { fields, ...(clientTaskId ? { clientTaskId } : {}) },
         });
+    }
+
+    async getTask(id: string): Promise<{
+        status: string; error?: string | null;
+        media?: Array<{ url: string; storage_key?: string; mime_type?: string; filename?: string }>;
+    }> {
+        return this.request(`/api/tasks/${encodeURIComponent(id)}`);
     }
 
     async getComboOptions(name: string): Promise<Record<string, Record<string, string[]>>> {

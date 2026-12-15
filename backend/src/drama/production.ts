@@ -434,6 +434,10 @@ export class EpisodeProductionService {
             if (!segmentId || targetIds && !targetIds.includes(segmentId)) continue;
             const h3Mode = h3ModesByTarget.get(segmentId);
             if (h3Mode) {
+                // A read/preflight must not invalidate a matching artifact by
+                // manufacturing a new lock/reason solely because its Clip now exists.
+                // Compilation still freezes the authoritative canvas mode.
+                if (!forCompilation && segment.mode === h3Mode) continue;
                 const reason = "Synchronized from the authoritative H3 Clip taskMode.";
                 if (segment.mode !== h3Mode || segment.mode_lock !== h3Mode || segment.mode_selection_reason !== reason) {
                     segment.mode = h3Mode;

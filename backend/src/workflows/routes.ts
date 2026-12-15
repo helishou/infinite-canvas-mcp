@@ -2,7 +2,7 @@ import type { Request, Response, Router } from "express";
 import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
-import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
+import { WorkflowCatalogError, type WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import type { WorkflowConfig } from "../db.js";
 import { findUiWorkflowFile } from "../engine-contract/ui-workflow-file.js";
 import {
@@ -454,6 +454,17 @@ export function registerWorkflowRoutes(
     },
   );
 
+  router.get("/api/workflows/tasks/:id", async (req: Request, res: Response) => {
+    try {
+      res.json(await store.getTask(req.params.id as string));
+    } catch (error) {
+      // Preserve not-found for pre-migration tasks that may still be in the canvas DB.
+      const status = error instanceof WorkflowCatalogError && error.status === 404 ? 404
+        : error instanceof WorkflowCatalogError && error.status === 503 ? 503 : 502;
+      res.status(status).json({ error: error instanceof Error ? error.message : String(error) });
+    }
+  });
+
   // POST /api/workflows/:name/run - 运行工作流
   router.post(
     "/api/workflows/:name/run",
@@ -465,23 +476,7 @@ export function registerWorkflowRoutes(
           config?: WorkflowConfig;
           clientTaskId?: string;
         };
-        // config 是 WorkflowExecutor.run 第一个会用到的字段（processImageFields 读
-        // config.fields），前端如果漏传会让 executor 立刻崩
-        // "Cannot read properties of undefined (reading 'fields')"。
-        // 给个空 config 兜底，等前端在 workflows 页面配完字段再传真 config。
-        const config: WorkflowConfig = body.config ?? {
-          title:
-            name
-              .split("/")
-              .pop()
-              ?.replace(/\.json$/, "") || name,
-          backend: "",
-          operation: "",
-          description: "",
-          fields: [],
-        };
         const fields = body.fields ?? {};
-        const detail = await store.get(name);
         const clientId = randomUUID();
         // 后台运行：立即返回 taskId，ComfyUI 执行在后台进行；前端轮询任务状态取结果。
         // 避免同步长连接被中断导致前端 "Failed to fetch" 而后端已提交 ComfyUI（重复点击堆积任务）。

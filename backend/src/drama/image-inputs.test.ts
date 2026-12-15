@@ -87,7 +87,7 @@ test("five formal references project exact media, ordering and roles before any 
     const calls: CanvasGenerationCommand[] = [];
     const generation = new CanvasGenerationService({ start(command: CanvasGenerationCommand) {
         calls.push(structuredClone(command)); const task = f.stores.tasks.create(command.clientTaskId || crypto.randomUUID(), "canvas-image", command, {}); return { taskId: task.id, executor: "fixture" };
-    } } as any, {} as any, f.stores, f.events, {} as any, {} as any);
+    } } as any, f.stores, f.events, {} as any, {} as any);
     const native = new NativeProductionGeneration(f.db, f.stores, f.service, f.service, f.events);
     generation.observeProduction(native);
     await generation.start({ mode: "image", projectId: "canvas", nodeId: input.sourceNodeId, model: "test-image", prompt: f.director.artifacts[0].prompt, idempotencyKey: "manual" });

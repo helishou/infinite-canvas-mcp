@@ -1,6 +1,6 @@
 // 工作流配置与执行。管理入口由 /workflows 指向独立执行引擎。
 // 后端 API：backend/src/workflows/routes.ts
-import { request, fetchBackendTask } from "@/services/backend-api";
+import { BackendApiError, request, fetchBackendTask } from "@/services/backend-api";
 
 export type WorkflowItem = {
     name: string;
@@ -67,43 +67,15 @@ export type WorkflowRunFields = {
     [fieldId: string]: unknown;
 };
 
-/**
- * 引擎基址：画布后端 `/api/engine/status` 告知有没有配置独立执行引擎。
- *
- * 配了就经后端代理把工作流管理请求打到引擎（令牌不出服务端），没配仍走画布后端。
- * 结果只缓存一次——设置改了刷新页面即可，不在会话里反复探测。
- */
-let engineReady: Promise<boolean> | null = null;
-
 type PolledMedia = { url: string; storageKey?: string; mimeType?: string; filename?: string };
 type PolledTask = { status: string; error?: string; result?: { media?: PolledMedia[]; images?: PolledMedia[]; texts?: Array<{ nodeId?: string; content: string }> } };
 
-async function enginePath(path: string): Promise<string> {
-    engineReady ??= request<{ enabled?: boolean }>("GET", "/api/engine/status")
-        .then((status) => Boolean(status?.enabled))
-        .catch(() => false);
-    return (await engineReady) ? `/api/engine${path}` : path;
-}
-
-type EngineWorkflowItem = { name: string; title?: string; builtin?: boolean; fieldCount?: number; config?: WorkflowConfig | null };
-
-export async function fetchWorkflows(): Promise<{ workflows: WorkflowItem[] }> {
-    const path = await enginePath("/api/workflows");
-    if (path.startsWith("/api/engine")) {
-        const response = await request<{ data?: EngineWorkflowItem[] }>("GET", path);
-        return {
-            workflows: (response.data ?? []).map((item) => ({
-                name: item.name,
-                description: item.config?.description,
-                hasConfig: Boolean(item.config),
-            })),
-        };
-    }
-    return request<{ workflows: WorkflowItem[] }>("GET", path);
+export function fetchWorkflows(): Promise<{ workflows: WorkflowItem[] }> {
+    return request("GET", "/api/workflows");
 }
 
 export async function fetchWorkflowDetail(name: string): Promise<WorkflowDetail> {
-    return request<WorkflowDetail>("GET", await enginePath(`/api/workflows/${encodeURIComponent(name)}`));
+    return request<WorkflowDetail>("GET", `/api/workflows/${encodeURIComponent(name)}`);
 }
 
 export async function runWorkflow(name: string, fields: WorkflowRunFields, config?: WorkflowConfig, clientTaskId?: string): Promise<{ taskId: string }> {
@@ -113,7 +85,7 @@ export async function runWorkflow(name: string, fields: WorkflowRunFields, confi
     // "Cannot read properties of undefined (reading 'fields')"。
     // 用户后续在 workflows 页面配完字段后，前端传真 config 让
     // processImageFields 能把 image 类型的 dataURL 上传到 ComfyUI。
-    return request<{ taskId: string }>("POST", await enginePath(`/api/workflows/${encodeURIComponent(name)}/run`), {
+    return request<{ taskId: string }>("POST", `/api/workflows/${encodeURIComponent(name)}/run`, {
         fields,
         clientTaskId,
         config: config ?? {
@@ -139,18 +111,21 @@ export async function pollWorkflowTask(
     // 与后端 ComfyUI 执行时限一致：后端仍在排队/执行时，前端不能先用 30 分钟把任务判死。
     const timeout = options?.timeoutMs ?? 120 * 60 * 1000;
     const startedAt = Date.now();
-    const engine = await enginePath("");
+
     for (;;) {
         if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
         if (Date.now() - startedAt > timeout) throw new Error(`工作流任务轮询超时（${Math.round(timeout / 60000)} 分钟）；任务可能仍在 ComfyUI 队列中，请到任务面板查看实际状态`);
-        const task: PolledTask | undefined = engine
-            ? await request<{ id: string; status: string; error?: string | null; media?: Array<{ url: string; storage_key?: string; mime_type?: string; filename?: string }> }>("GET", `${engine}/api/tasks/${encodeURIComponent(taskId)}`)
-                .then((value): PolledTask => ({
-                    status: value.status,
-                    error: value.error ?? undefined,
-                    result: { media: (value.media ?? []).map((item) => ({ url: item.url, storageKey: item.storage_key, mimeType: item.mime_type, filename: item.filename })) },
-                }))
-            : ((await fetchBackendTask(taskId, options?.signal)).task as PolledTask | undefined);
+        let task: PolledTask | undefined;
+        try {
+            const value = await request<{ status: string; error?: string | null; media?: Array<{ url: string; storage_key?: string; mime_type?: string; filename?: string }> }>(
+                "GET", `/api/workflows/tasks/${encodeURIComponent(taskId)}`, undefined, { signal: options?.signal },
+            );
+            task = { status: value.status, error: value.error ?? undefined,
+                result: { media: (value.media ?? []).map((item) => ({ url: item.url, storageKey: item.storage_key, mimeType: item.mime_type, filename: item.filename })) } };
+        } catch (error) {
+            if (!(error instanceof BackendApiError) || error.status !== 404) throw error;
+            task = (await fetchBackendTask(taskId, options?.signal)).task as PolledTask | undefined;
+        }
         if (!task) throw new Error("工作流任务不存在");
         if (task.status === "succeeded") {
             const media = ((task.result?.media ?? task.result?.images ?? []) as Array<{ url: string; storageKey?: string; mimeType?: string; filename?: string }>).map((m) => ({

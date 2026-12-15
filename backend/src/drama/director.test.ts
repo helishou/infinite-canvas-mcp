@@ -166,7 +166,7 @@ for (const edited of [false, true]) test(`fresh compilation owns the prepared Cl
     const clip = () => (db.getCanvasProject("canvas")!.nodes as any[]).find(node => node.id === group.nodeId).metadata.segments.find((clip: any) => clip.id === group.segmentId);
     assert.equal(clip().prompt, "");
     assert.equal(clip().productionClipProjection.targetId, "seg0");
-    if (edited) db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: "User authored replacement" } }]);
+    if (edited) db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: h3Prompt("User authored replacement") } }]);
     const applied = await service.edit("ep", { operationId: "apply-compiled-prompt", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director }] }, undefined, false, undefined, undefined, new Set(["seg0"]));
     assert.equal(clip().prompt, director.artifacts[0].prompt);
     assert.ok(applied.referenceSync?.some(item => item.targetId === "seg0" && item.status === "ready"));

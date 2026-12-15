@@ -985,12 +985,13 @@ export function formalStoryboardTrack(data: EpisodeProductionData, group: Episod
 export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [], allowEmpty = false) {
     const result: ReferenceSync = { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] };
     try {
-        // 新版制作台不走编译：段提示词/参考图由 prompts 阶段写回 source.segments。
-        // 优先从源稿直投，避免用「编译产物缺失」异常当控制流（每次 sync 都白抛一次，
-        // 还会掩盖真正的投影错误）。只有源稿尚无可投数据（如未改编的分集）才回退旧编译路径，
-        // 兼容历史制作稿。allowEmpty 由 script 阶段的 syncCanvasDirect 开启：重拆镜后段只有
-        // 结构、prompt 待 prompts 阶段填，此时允许投影空段，prompts 才有 segmentId 可写回。
-        const direct = sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty);
+        // A deliberately applied receipt must go through the three-way merge,
+        // even when an empty scaffold already has bindings. Do not rerun a
+        // compiler or replace a modern, authored canvas prompt on normal sync.
+        const artifact = data.director?.artifacts?.find(item => item.kind === "h3" && item.targetId === group.id);
+        const compiled = artifact && !allowEmpty && (overwriteCompiledPrompt
+            || (!existing?.promptSourceHash && (existing?.directorEngine || !existing?.productionClipProjection || !existing?.prompt)));
+        const direct = compiled ? undefined : sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty);
         if (direct) {
             // 单一数据源：直投也必须过覆写投影（excluded 过滤/ additions/排序），否则与编译路径两套口径。
             applySegmentReferenceOverrides(direct, data.director?.source.segments, group.id);
@@ -1120,6 +1121,19 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                         .map(artifact => object(artifact))
                         .find(artifact => String(artifact.targetId || "") === String(group.id))?.references as Array<Record<string, any>> || [],
                 );
+                // A full permutation of the same binding identities is a
+                // user order, not a new set of references. Honor it before
+                // rebasing <Picture N> below. Partial/duplicate/stale orders
+                // cannot safely reorder a freshly compiled set.
+                const requestedOrder = Array.isArray(existing.referenceOrder) ? existing.referenceOrder.map(String) : [];
+                if (overwriteCompiledPrompt && requestedOrder.length === mergedSegment.referenceBindings.length
+                    && new Set(requestedOrder).size === requestedOrder.length) {
+                    const byId = new Map((mergedSegment.referenceBindings as Array<Record<string, any>>)
+                        .map(binding => [String(binding.id || ""), binding]));
+                    if (requestedOrder.every(id => id && byId.has(id))) {
+                        mergedSegment.referenceBindings = requestedOrder.map(id => byId.get(id)!);
+                    }
+                }
                 // 节点侧最终按 referenceOrder 渲染槽位（而不是数组顺序），
                 // 排序后必须把顺序表一起重写，否则换了数组顺序也白搭。
                 mergedSegment.referenceOrder = (mergedSegment.referenceBindings as Array<Record<string, any>>)
@@ -1355,7 +1369,11 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // 源稿 segment 按契约不存 prompt（production-contract 禁止该字段，由 Shots 派生），
     // 所以这里不再从 srcSegment.prompt 读——那只会读到空值或历史残留，并在投影时覆盖画布段的正确结果。
     // 投影只从源稿取结构（镜头、时长、模式、尾帧边界），prompt 沿用画布段现有值。
-    const prompt = String(object(existing).prompt || "").trim();
+    const canvasPrompt = String(object(existing).prompt || "");
+    // Only an imported pre-v2 segment can carry its initial prompt. Neither a
+    // saved empty prompt nor a modern source draft may resurrect stale prose.
+    const importedPrompt = !existing && !isSubjectPromptAssembly(source) && !allowEmpty ? String(srcSegment.prompt || "") : "";
+    const prompt = canvasPrompt.trim() ? canvasPrompt : importedPrompt;
     // 提示词来源哈希＝「写这段提示词时的制作源」：投影只搬运结构，绝不能把它的来源刷新成当前源稿。
     // 之前投影把 directorSourceHash 刷成 live，镜头被改后哈希跟着变，于是旧提示词永远显示「正常」。
     // 规则：画布段已有来源哈希就原样保留（真实出处）；老数据没有时，用本次投影的源稿哈希补一次基线，
@@ -1365,6 +1383,11 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     const promptSourceHash = prompt ? (existingPromptSourceHash || String(director.sourceHash || "").trim()) : "";
     const sourceBindings = (Array.isArray(srcSegment.referenceBindings) ? srcSegment.referenceBindings : []).map(object)
         .filter(binding => String(binding.storageKey || "").trim());
+    // Old source shells have no direct projection data. Counting the canvas
+    // itself as source would mark an unchanged legacy Clip ready and wipe its
+    // boundary switches even when the source and compiler receipt are missing.
+    if (!allowEmpty && !isSubjectPromptAssembly(source) && !sourceBindings.length
+        && !importedPrompt.trim() && !existingPromptSourceHash) return undefined;
     // prompts 阶段把按当前资产派生的绑定写进画布段并打标记；源稿段按契约不存 referenceBindings。
     // 只有「标记过且未在重新分镜回退」的画布段才能在源段为空时保留绑定，避免 sync-clips 把已写回的图冲掉；
     // 重拆后的新段没有标记，绝不会复活旧段绑定的旧图。
@@ -1485,7 +1508,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
         directorSourceHash: String(director.sourceHash || ""),
         storyboardModeEnabled: true,
         storyboardShots: Array.isArray(srcSegment.storyboardShots) ? srcSegment.storyboardShots : undefined,
-        aspectRatio: object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
+        aspectRatio: object(existing).aspectRatio || data.settings?.videoAspectRatio || object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
         modelName: object(node?.metadata).modelName || object(h3Defaults).modelName || BASE_H3_NODE_METADATA.modelName,
     };
     if (!segment.storyboardShots) delete segment.storyboardShots;

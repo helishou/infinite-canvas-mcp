@@ -53,7 +53,8 @@ function fixture(t: TestContext, pending = false) {
 }
 
 async function settle(db: BackendDatabase, id = "outer") {
-    for (let index = 0; index < 100 && ["queued", "running"].includes(db.getTask(id)!.status); index++) await new Promise((resolve) => setTimeout(resolve, 5));
+    for (let index = 0; index < 500 && ["queued", "running"].includes(db.getTask(id)!.status); index++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(!["queued", "running"].includes(db.getTask(id)!.status), `video task ${id} did not settle`);
 }
 
 test("普通 Comfy 视频绑定父任务，结果经 ops 原地回写并保留运行中布局", async (t) => {

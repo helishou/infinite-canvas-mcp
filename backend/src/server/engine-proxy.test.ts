@@ -1,77 +1,45 @@
 import assert from "node:assert/strict";
-import http from "node:http";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import test from "node:test";
 import express from "express";
 
-import { registerEngineProxy } from "./engine-proxy.js";
-import type { CanvasEngineClient } from "../canvas/engine-client.js";
+import { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
+import { registerWorkflowRoutes } from "../workflows/routes.js";
 
-function start(stub: CanvasEngineClient | undefined) {
-    const app = express();
-    app.use(express.json({ limit: "5mb" }));
-    registerEngineProxy(app, () => stub);
-    const server = http.createServer(app);
-    return new Promise<{ base: string; close: () => Promise<void> }>((resolve) => {
-        server.listen(0, "127.0.0.1", () => {
-            const port = (server.address() as { port: number }).port;
-            resolve({ base: `http://127.0.0.1:${port}`, close: () => new Promise((done) => server.close(() => done())) });
-        });
+test("workflow receipts can be polled through the same canvas API after submission", async (t) => {
+    const calls: Array<{ path: string; method: string; authorized: boolean; body: string }> = [];
+    const listener = createServer(async (req, res) => {
+        let body = "";
+        for await (const chunk of req) body += chunk.toString();
+        calls.push({ path: req.url || "", method: req.method || "", authorized: req.headers.authorization === "Bearer fixture-engine", body });
+        res.setHeader("content-type", "application/json");
+        if (req.url === "/health") return res.end("{}");
+        if (req.method === "POST" && req.url === "/api/workflows/demo.json/run") return res.end('{"taskId":"receipt"}');
+        if (req.url === "/api/tasks/receipt") return res.end('{"status":"succeeded","media":[{"url":"/media/fixture"}]}');
+        res.statusCode = 404;
+        res.end('{"error":"missing"}');
     });
-}
-
-/** 只实现代理需要的那一个方法，其余字段不参与断言。 */
-function stubClient(seen: Array<{ url: string; method: string; body?: string }>): CanvasEngineClient {
-    return {
-        url: "http://engine.test",
-        proxyFetch: async (url: string, init: { method: string; body?: string }) => {
-            seen.push({ url, method: init.method, body: init.body });
-            return { status: 200, contentType: "application/json", body: Buffer.from(JSON.stringify({ ok: true })) };
-        },
-    } as unknown as CanvasEngineClient;
-}
-
-test("未配置引擎：status 报未启用，代理回 503 并带原因", async () => {
-    const { base, close } = await start(undefined);
-    try {
-        const status = await (await fetch(`${base}/api/engine/status`)).json() as { enabled: boolean; url: string | null };
-        assert.deepEqual(status, { enabled: false, url: null });
-        const proxy = await fetch(`${base}/api/engine/api/workflows`);
-        assert.equal(proxy.status, 503);
-        assert.match(String((await proxy.json() as { error: { message: string } }).error.message), /未配置执行引擎/);
-    } finally {
-        await close();
-    }
-});
-
-test("配置引擎：转发路径、去掉画布令牌、透传方法与 JSON 体", async () => {
-    const seen: Array<{ url: string; method: string; body?: string }> = [];
-    const { base, close } = await start(stubClient(seen));
-    try {
-        const status = await (await fetch(`${base}/api/engine/status`)).json() as { enabled: boolean; url: string };
-        assert.equal(status.enabled, true);
-        assert.equal(status.url, "http://engine.test");
-
-        // GET：canvas 的 ?token= 不能带到引擎
-        const listed = await fetch(`${base}/api/engine/api/workflows/index-tts.json?token=canvas-token`);
-        assert.equal(listed.status, 200);
-        assert.equal(seen[0].url, "http://engine.test/api/workflows/index-tts.json");
-        assert.equal(seen[0].method, "GET");
-        assert.equal(seen[0].body, undefined);
-
-        // 保留业务查询参数，只剥 token
-        await fetch(`${base}/api/engine/api/tasks?token=canvas-token&limit=5`);
-        assert.equal(seen[1].url, "http://engine.test/api/tasks?limit=5");
-
-        // POST：JSON 体原样转发
-        await fetch(`${base}/api/engine/api/workflows/index-tts.json/title?token=canvas-token`, {
-            method: "PUT",
-            headers: { "content-type": "application/json" },
-            body: JSON.stringify({ title: "改名·中文" }),
-        });
-        assert.equal(seen[2].method, "PUT");
-        assert.equal(seen[2].url, "http://engine.test/api/workflows/index-tts.json/title");
-        assert.deepEqual(JSON.parse(String(seen[2].body)), { title: "改名·中文" });
-    } finally {
-        await close();
-    }
+    listener.listen(0, "127.0.0.1");
+    await once(listener, "listening");
+    t.after(() => { listener.closeAllConnections(); return new Promise<void>((resolve) => listener.close(() => resolve())); });
+    const address = listener.address() as { port: number };
+    const app = express(); app.use(express.json());
+    const repo = new WorkflowCatalog(() => [{ baseUrl: `http://127.0.0.1:${address.port}`, token: "fixture-engine" }]);
+    registerWorkflowRoutes(app, repo);
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); return new Promise<void>((resolve) => server.close(() => resolve())); });
+    const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    const response = await fetch(base + "/api/workflows/demo.json/run", {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ fields: { prompt: "draft" }, clientTaskId: "stable" }),
+    });
+    assert.equal(response.status, 200);
+    assert.deepEqual(await response.json(), { taskId: "receipt" });
+    const finished = await fetch(base + "/api/workflows/tasks/receipt");
+    assert.deepEqual(await finished.json(), { status: "succeeded", media: [{ url: "/media/fixture" }] });
+    assert.equal((await fetch(base + "/api/workflows/tasks/missing")).status, 404);
+    assert.deepEqual(calls.map(call => call.path), ["/health", "/api/workflows/demo.json/run", "/api/tasks/receipt", "/api/tasks/missing"]);
+    assert.ok(calls.slice(1).every(call => call.authorized));
+    assert.deepEqual(JSON.parse(calls[1].body), { fields: { prompt: "draft" }, clientTaskId: "stable" });
 });

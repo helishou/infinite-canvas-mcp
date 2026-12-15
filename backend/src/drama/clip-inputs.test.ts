@@ -344,7 +344,9 @@ const characterGroup = (outfitId: string) => ({
     },
 });
 
-const authoredFields = { sourceShotId: "SH-A", title: "推门入雨", duration: 4, taskMode: "ref2va", prompt: "compiled", referenceBindings: [],
+// The obsolete Shot must not overlap SH-A: current timeline re-partitioning
+// intentionally reclaims matching rows before the orphan sweep.
+const authoredFields = { sourceShotId: "SH-GONE", title: "推门入雨", duration: 4, taskMode: "ref2va", prompt: "compiled", referenceBindings: [],
     tailFrameContinuation: false, motionContextEnabled: false, directorEngine: { runtimeId: "runtime" }, directorSourceHash: "h",
     styleTemplateId: null, storyboardShots: [], aspectRatio: "16:9", modelName: "model" };
 
