@@ -800,7 +800,7 @@
 .nfh3-settings-model .ant-select { min-width:0; width:100%; min-height:46px; font-size:17px; }
 .nfh3-settings-scroll > .nfh3-settings { overflow:visible; min-width:0; padding:0 0 6px; }
 .minimax-prompt-side .nfh3-panel-actions { grid-template-columns:repeat(2,minmax(0,1fr)); gap:10px; padding:10px 12px; border-top:1px solid var(--h3-border); background:var(--h3-toolbar); }
-.minimax-prompt-side .nfh3-panel-actions button { height:auto; min-height:50px; gap:7px; padding:5px 8px; border-radius:6px; font-size:17px; font-weight:500; line-height:1.25; white-space:normal; }
+.minimax-prompt-side .nfh3-panel-actions button { height:auto; min-height:50px; gap:7px; padding:5px 8px; border-radius:6px; font-size:17px; font-weight:500; letter-spacing:0; line-height:1.25; white-space:normal; }
 .minimax-prompt-side .nfh3-panel-actions button svg { flex:none; width:20px; height:20px; }
 .minimax-prompt-side .nfh3-panel-actions .minimax-run { border:1px solid color-mix(in srgb,var(--h3-active) 72%,white); background:var(--h3-active-bg); color:var(--h3-active-text); box-shadow:0 7px 20px color-mix(in srgb,var(--h3-active) 30%,transparent); }
 .minimax-prompt-side .nfh3-panel-actions .minimax-run-all { border:1px solid color-mix(in srgb,var(--h3-active) 62%,var(--h3-border)); background:color-mix(in srgb,var(--h3-active-bg) 76%,var(--h3-panel)); color:var(--h3-active-text); }
