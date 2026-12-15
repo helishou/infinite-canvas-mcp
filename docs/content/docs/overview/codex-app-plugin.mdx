@@ -1,51 +1,33 @@
 ---
 title: Codex App Plugin
-description: Install and use the Infinite Canvas plugin in Codex App
+description: Install the Infinite Canvas plugin and connect it to Backend MCP
 ---
 
 # Codex App Plugin
 
-The plugin connects Codex to a local Canvas Agent, allowing Codex to open Infinite Canvas, read and create nodes, connect nodes, and start generation workflows. Its source is in `plugins/infinite-canvas/`.
+The Infinite Canvas plugin lets Codex App call canvas tools. **Start Backend first.** The plugin connects to Backend's local Streamable HTTP MCP endpoint (`http://127.0.0.1:17370/mcp`). It does not start Backend or require the legacy `17371` Canvas Agent proxy.
 
-## Ask Codex to install it
+## Install and update
 
-Send this request to Codex:
-
-```text
-Install the Infinite Canvas Codex plugin from https://github.com/helishou/infinite-canvas-mcp.git.
-Clone it to ~/plugins/infinite-canvas, verify plugins/infinite-canvas/.codex-plugin/plugin.json,
-add the repository to my personal marketplace with `codex plugin marketplace add ~`,
-then install `infinite-canvas@personal`. Validate the installation and tell me whether a new
-conversation is required to load the Skill and MCP tools.
-```
-
-## Manual installation
+In a terminal with the Codex CLI installed, add the repository marketplace and then install the plugin. Run the first command on one line:
 
 ```bash
-mkdir -p ~/plugins
-git clone https://github.com/helishou/infinite-canvas-mcp.git ~/plugins/infinite-canvas
-codex plugin marketplace add ~
-codex plugin add infinite-canvas@personal
-```
-
-The personal marketplace entry must point to `./plugins/infinite-canvas/plugins/infinite-canvas`. Start a new Codex conversation after installation so the Skill and MCP tools load completely.
-
-For development from this repository:
-
-```bash
-cd /path/to/infinite-canvas
-codex plugin marketplace add "$(pwd)"
+codex plugin marketplace add helishou/infinite-canvas-mcp --sparse .agents/plugins --sparse plugins/infinite-canvas
 codex plugin add infinite-canvas@infinite-canvas-local
 ```
 
-## Usage
+If you already cloned the repository for development, replace the first command with `codex plugin marketplace add "$(pwd)"` from the repository root (use "$PWD" in PowerShell or "%cd%" in CMD). Use `codex plugin marketplace upgrade infinite-canvas-local` to update. Start a new Codex conversation after installing or updating.
 
-In a new Codex conversation, ask it to open Infinite Canvas, create a canvas, and connect Codex. The plugin starts Canvas Agent, reads its connection URL and token, opens `https://canvas.best/`, and creates and connects a canvas. It starts a local frontend only when explicitly requested.
+## Verify the connection
 
-You can then ask Codex to summarize the current canvas, create prompts from selected nodes, or organize nodes into a generation workflow.
+1. Follow the [Quick start](./quick-start) to run Backend and the web app. The web connection settings take a Backend base URL and key. The plugin uses the URL ending in `/mcp`. Both should reach the same Backend.
+2. Open a test canvas in the browser and ask Codex to list projects and read the summary of the one you specify. Start with a read-only check. Pass a `projectId` when several windows are open or the browser is closed.
+3. If tools are missing, confirm that you installed the plugin and started a new conversation. If the tools are present but cannot connect, check `http://127.0.0.1:17370/health` from **the same machine as Codex**. The plugin's default loopback address does not automatically reach Backend on another host or inside a container. If old instructions tell you to get a token from the 17371 proxy's startup output, use the actual Backend connection settings instead.
 
-Reinstall or refresh the plugin after changing its manifest, MCP configuration, Skills, exposed MCP tools, app, or entry scripts. The plugin connects directly to the resident Backend Streamable HTTP MCP endpoint:
+If you just want MCP in the terminal and do not need the plugin Skills, add the endpoint directly. Do not register both under the same name in one client:
 
-```text
-http://127.0.0.1:17370/mcp
+```bash
+codex mcp add infinite-canvas --url http://127.0.0.1:17370/mcp
 ```
+
+To uninstall, use `codex plugin remove infinite-canvas` or `codex mcp remove infinite-canvas`, depending on the installation path. Follow your deployment's authentication rules for remote connections. Do not share the key or disable authentication to make a connection work. See [How Canvas Agent and MCP connect](../development/local-codex-canvas).
