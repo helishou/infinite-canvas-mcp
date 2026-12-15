@@ -61,11 +61,13 @@ try {
         args: ["--disable-features=LocalNetworkAccessChecks"],
     });
     const contexts = await Promise.all([browser.newContext(), browser.newContext()]);
+    const backendAlias = new URL(backend);
+    backendAlias.hostname = backendAlias.hostname === "localhost" ? "127.0.0.1" : "localhost";
     const pages = await Promise.all(contexts.map(async (context) => {
         await context.grantPermissions(["local-network-access"], { origin: web });
         await context.route("**/*", (route) => {
             const { origin, pathname } = new URL(route.request().url());
-            if (origin !== backend && origin !== web) return route.abort();
+            if (origin !== backend && origin !== web && origin !== backendAlias.origin) return route.abort();
             if (/^\/(?:agent\/)?(?:codex|hermes)\//.test(pathname)) return route.fulfill({ json: { ok: true, data: [], nextCursor: null } });
             return route.continue();
         });
@@ -669,7 +671,7 @@ try {
     // 连接界面验证只读测试、确认取消、切换窗口隔离；绝不保存真实主机开放设置。
     const networkBefore = await api("GET", "/connection");
     await copied.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).useConfigStore.getState().openConfigDialog(false, "connection"));
-    await copied.getByRole("tab", { name: "连接与目录", exact: true }).click();
+    // openConfigDialog already selects this tab; wait for its loaded controls.
     const connectionDialog = copied.getByRole("dialog").filter({ has: copied.getByLabel("后台地址", { exact: true }) });
     await connectionDialog.getByLabel("允许局域网连接", { exact: true }).waitFor();
     await connectionDialog.getByLabel("连接密钥", { exact: true }).fill("intentionally-wrong");
@@ -686,7 +688,7 @@ try {
     await connectionPeer.goto(web + "/canvas");
     await waitForCanvasApp(connectionPeer);
     const otherConnectionBefore = await connectionPeer.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl());
-    const alias = new URL(backend); alias.hostname = alias.hostname === "localhost" ? "127.0.0.1" : "localhost";
+    const alias = backendAlias;
     await connectionDialog.getByLabel("后台地址", { exact: true }).fill(alias.origin);
     await connectionDialog.getByRole("button", { name: "连接并重新加载", exact: true }).click();
     await copied.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click();
