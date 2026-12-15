@@ -669,10 +669,13 @@ try {
     assert.deepEqual(importedRequest.source, importedCommand.source);
     console.log("PASS: 内存备份文件预览后显式导入；中断刷新保留完整档案且不重放半份，继续导入后恢复原 ID/基线/来源");
     // 连接界面验证只读测试、确认取消、切换窗口隔离；绝不保存真实主机开放设置。
+    const connectionPage = await copied.context().newPage();
+    await connectionPage.goto(web + "/canvas");
+    await waitForCanvasApp(connectionPage);
     const networkBefore = await api("GET", "/connection");
-    await copied.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).useConfigStore.getState().openConfigDialog(false, "connection"));
+    await connectionPage.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).useConfigStore.getState().openConfigDialog(false, "connection"));
     // openConfigDialog already selects this tab; wait for its loaded controls.
-    const connectionDialog = copied.getByRole("dialog").filter({ has: copied.getByLabel("后台地址", { exact: true }) });
+    const connectionDialog = connectionPage.getByRole("dialog").filter({ has: connectionPage.getByLabel("后台地址", { exact: true }) });
     await connectionDialog.getByLabel("允许局域网连接", { exact: true }).waitFor();
     await connectionDialog.getByLabel("连接密钥", { exact: true }).fill("intentionally-wrong");
     await connectionDialog.getByRole("button", { name: "测试连接", exact: true }).click();
@@ -680,27 +683,28 @@ try {
     await connectionDialog.getByLabel("连接密钥", { exact: true }).fill(config.token);
     await connectionDialog.getByRole("button", { name: "测试连接", exact: true }).click();
     await connectionDialog.getByRole("status").filter({ hasText: "验证通过" }).waitFor();
-    if (process.env.CANVAS_CONNECTION_SCREENSHOT) await copied.screenshot({ path: process.env.CANVAS_CONNECTION_SCREENSHOT, animations: "disabled" });
+    if (process.env.CANVAS_CONNECTION_SCREENSHOT) await connectionPage.screenshot({ path: process.env.CANVAS_CONNECTION_SCREENSHOT, animations: "disabled" });
     await connectionDialog.getByRole("button", { name: "保存主机设置", exact: true }).click();
-    await copied.getByRole("dialog").filter({ hasText: /保存.*设置？/ }).getByRole("button", { name: /^取\s*消$/ }).click();
+    await connectionPage.getByRole("dialog").filter({ hasText: /保存.*设置？/ }).getByRole("button", { name: /^取\s*消$/ }).click();
     assert.deepEqual(await api("GET", "/connection"), networkBefore);
-    const connectionPeer = await copied.context().newPage();
+    const connectionPeer = await connectionPage.context().newPage();
     await connectionPeer.goto(web + "/canvas");
     await waitForCanvasApp(connectionPeer);
     const otherConnectionBefore = await connectionPeer.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl());
     const alias = backendAlias;
     await connectionDialog.getByLabel("后台地址", { exact: true }).fill(alias.origin);
     await connectionDialog.getByRole("button", { name: "连接并重新加载", exact: true }).click();
-    await copied.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click();
-    await copied.waitForURL(web + "/canvas");
-    await waitForCanvasApp(copied);
-    assert.equal(await copied.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), alias.origin);
+    await connectionPage.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click();
+    await connectionPage.waitForURL(web + "/canvas");
+    await waitForCanvasApp(connectionPage);
+    assert.equal(await connectionPage.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), alias.origin);
     assert.equal(await connectionPeer.evaluate(() => localStorage.getItem("backend-url")), alias.origin);
     assert.equal(await connectionPeer.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), otherConnectionBefore);
     await connectionPeer.reload();
     await waitForCanvasApp(connectionPeer);
     assert.equal(await connectionPeer.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), otherConnectionBefore);
     await connectionPeer.close();
+    await connectionPage.close();
     console.log("PASS: 连接设置验证密钥、取消不改监听配置；切换只影响本窗口，另一窗口刷新仍保留原后台");
 
     const disconnected = await browser.newPage();
