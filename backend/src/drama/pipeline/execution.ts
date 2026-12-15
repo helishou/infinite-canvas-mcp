@@ -26,6 +26,28 @@ const RESOURCE_BUSY_PATTERN = /H3 Clip 正被任务|H3_CLIP_OCCUPIED|正被任�
 /** 旧执行令牌被显式重置时留下的可恢复错误码（暂停本身不再用它中断作业）。 */
 export const PAUSED_BY_USER = "paused_by_user";
 
+/** Transport and observer expiry are not terminal task receipts. */
+export class TaskObservationPending extends Error {
+    constructor(readonly taskId: string) { super("TASK_OBSERVATION_PENDING"); }
+}
+
+/** Older runtimes stored an observer error as a failure. Such text only
+ * establishes uncertainty; it authorizes neither re-submission nor recovery. */
+export function isLegacyTaskObservationError(error: unknown): boolean {
+    return /ENGINE_VIDEO_STATUS_UNVERIFIED|TASK_(?:TIMEOUT|OBSERVATION_PENDING)|查询\s*ComfyUI\s*任务状态失败|ComfyUI\s*(?:任务)?状态查询失败/i.test(String(error || ""));
+}
+
+export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_id">): string | null {
+    if (!["video", "segment_video"].includes(job.kind)) return null;
+    return isLegacyTaskObservationError(job.error) || (job.task_id && /fetch failed/i.test(String(job.error || "")))
+        ? "原任务状态未核验；请先检查原任务回执，不会重新派发" : null;
+}
+
+export function jobObservationWait(job: Pick<JobRow, "status" | "task_id">, payload: Record<string, unknown>) {
+    return job.status === "running" && job.task_id && payload.awaitingObservationForTaskId === job.task_id
+        ? "原任务状态暂不可核验，等待重新查询" : null;
+}
+
 /**
  * 阶段卡死判定的唯一裁决点：超时到点先问引擎侧的任务状态，而不是由流水线自己判死。
  *
@@ -60,6 +82,7 @@ export function backoffMs(attempt: number) {
 
 type Outcome =
     | { action: "done"; result: Record<string, unknown> }
+    | { action: "observe"; taskId: string }
     | { action: "deleted" | "exhausted" }
     | { action: "reset" | "circuit"; message: string }
     | { action: "dependency" | "failed"; message: string; delay?: number };
@@ -76,7 +99,7 @@ export function classifyFailure(message: string, attempt: number): Outcome {
 interface ClaimPorts {
     store: Pick<PipelineStore, "liveEpisodeIdsOrNull" | "cancelById" | "log" | "job" | "jobPayload" | "taskStatus"
         | "succeed" | "fail" | "markPaused" | "deferDependency" | "failCircuit" | "setRetryAfter"
-        | "requeue" | "commitCurrentJob">;
+        | "requeue" | "commitCurrentJob" | "setJobRecovery">;
     execute(): Promise<Record<string, unknown>>;
     ownsClaim(): boolean;
     afterCommit(retryAt?: number): void;
@@ -96,6 +119,7 @@ async function withWatchdog(job: JobRow, ports: ClaimPorts) {
                 const taskState = taskId ? String(store.taskStatus(taskId) || "") : "";
                 const decision = stallWatchdogDecision({ taskState, deadlineMs: deadline, stallMs });
                 if (decision.action === "fail") {
+                    if (taskId && job.kind === "segment_video") { reject(new TaskObservationPending(taskId)); return; }
                     reject(new Error(`JOB_STALLED: ${job.stage}/${job.kind} ${decision.reason}`));
                     return;
                 }
@@ -119,6 +143,10 @@ function persistOutcome(store: Store, job: JobRow, outcome: Outcome, retryAt?: n
     const log = (message: string, level: "info" | "warn" | "error") =>
         store.log(job.drama_id, message, level, job.episode_id, job.id);
     switch (outcome.action) {
+        case "observe":
+            store.setJobRecovery(job.id, { awaitingObservationForTaskId: outcome.taskId });
+            log(`暂停本轮观察 ${label}：原任务 ${outcome.taskId} 状态尚不可核验，不重新提交`, "warn");
+            break;
         case "done":
             store.succeed(job.id, outcome.result);
             log(`完成 ${label}`, "info");
@@ -164,7 +192,9 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
         try {
             outcome = { action: "done", result: (await withWatchdog(job, ports)) || {} };
         } catch (error) {
-            outcome = classifyFailure(error instanceof Error ? error.message : String(error), job.attempt);
+            outcome = error instanceof TaskObservationPending
+                ? { action: "observe", taskId: error.taskId }
+                : classifyFailure(error instanceof Error ? error.message : String(error), job.attempt);
         }
     }
     // 执行中 markRunning 可更新 task_id 与恢复凭证，所以先识别同一次领取，再用当前行做 CAS。
@@ -172,7 +202,8 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     if (!ports.ownsClaim() || !current || current.status !== "running" || current.attempt !== job.attempt
         || current.started_at !== job.started_at || current.drama_id !== job.drama_id
         || current.episode_id !== job.episode_id || current.kind !== job.kind
-        || store.jobPayload(current).directWrite) {
+        || store.jobPayload(current).directWrite
+        || (outcome.action === "observe" && current.task_id !== outcome.taskId)) {
         store.log(job.drama_id, `忽略已重置作业的迟到结果 ${job.stage}/${job.kind} (${job.id})`, "warn", job.episode_id, job.id);
         return;
     }

@@ -242,3 +242,34 @@ test("status counts bulk-retryable real jobs only, including segment rows but no
         fs.rmSync(dir, { recursive: true, force: true });
     }
 });
+
+test("历史 ComfyUI 状态查询失败不会被单项、批量或自动解阻重新派发", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        store.upsert({ dramaId: "d1", status: "running", reviewMode: "auto", mediaMode: "auto" });
+        enqueue(store, "unknown", "segment_video");
+        store.claimById("unknown");
+        store.markRunning("unknown", "same-provider-attempt");
+        store.fail("unknown", "TASK_FAILED: 查询 ComfyUI 任务状态失败: TypeError: fetch failed");
+        enqueue(store, "confirmed", "segment_video");
+        store.fail("confirmed", "TASK_FAILED: 工作流缺少必需输入");
+        enqueue(store, "cast-missing-parent", "cast_image");
+        store.fail("cast-missing-parent", "参考图失败");
+
+        const before = store.job("unknown")!;
+        const status = p.status("d1") as any;
+        assert.equal(status.jobCounts.retryableFailed, 1);
+        assert.match(status.segmentJobs.find((item: any) => item.jobId === "unknown").retryBlockReason, /原任务/);
+        assert.throws(() => p.retryJobManually("d1", "unknown"), /原任务状态未核验/);
+
+        const result = p.retryFailed("d1");
+        assert.equal(result.requeued, 1);
+        assert.equal((result as any).skippedUnverified, 1);
+        assert.equal(store.job("confirmed")!.status, "queued");
+        assert.deepEqual(store.job("unknown"), before);
+        assert.equal(p.recoverStaleBlockers({ olderThanMs: 0, circuitOlderThanMs: 0 }), 0);
+        assert.deepEqual(store.job("unknown"), before);
+    } finally { p.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

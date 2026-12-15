@@ -1,4 +1,5 @@
 import type { PipelineRow, JobRow } from "../pipeline-store.js";
+import { jobObservationWait, jobRetryBlockReason } from "./execution.js";
 import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
 import { MAX_ATTEMPTS_HARD, STAGE_LABEL, STAGE_SHORT_LABEL, POOL_OF_KIND, POOL_LABEL, type PoolName, type JobKind } from "./stages.js";
 
@@ -62,8 +63,10 @@ function jobsAhead(jobs: JobRow[]) {
 
 function waitReason(job: JobRow, input: StatusInput, ahead: number): string | null {
     const { pipeline, queue, gates } = input;
-    if (!pipeline || job.status !== "queued") return null;
     const payload = queue.payload(job);
+    const observing = jobObservationWait(job, payload);
+    if (observing) return observing;
+    if (!pipeline || job.status !== "queued") return null;
     const episodeId = episodeOf(job, payload);
     if (input.accountFull) return "等待账号空位：同时排队或运行的任务已达上限（含画布等其他任务），有任务完成后自动提交";
     const pool = POOL_OF_KIND[job.kind as JobKind];
@@ -113,6 +116,7 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
                 : kind === "segment_failed" ? `第${no || "?"}集 · 第${segmentIndex === null ? "?" : segmentIndex + 1}段失败`
                     : `第${no || "?"}集 · ${STAGE_LABEL[job.stage] || job.stage}失败`,
             detail: job.error || "生成失败",
+            retryBlockReason: jobRetryBlockReason(job),
             episodeId: job.episode_id || null, jobId: job.id, stage: job.stage,
             episodeNumber: no || null, segmentIndex,
         });
@@ -190,7 +194,7 @@ export function projectQueueStatus(input: StatusInput) {
     const eligible = new Set<string>();
     const byId = new Map(queue.jobs.map(job => [job.id, job]));
     for (const job of queue.jobs) {
-        if (job.status !== "failed" || String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) continue;
+        if (job.status !== "failed" || String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED") || jobRetryBlockReason(job)) continue;
         if (job.kind === "cast_image") {
             const parent = job.episode_id ? byId.get(`${job.drama_id}:${job.episode_id}:assets`) : undefined;
             if (parent && !["queued", "running"].includes(parent.status) && parent.attempt < MAX_ATTEMPTS_HARD) eligible.add(parent.id);
@@ -203,6 +207,7 @@ export function projectQueueStatus(input: StatusInput) {
         const common = {
             status: job.status, label: job.label ?? null, episodeId: job.episode_id, error: job.error, attempt: job.attempt,
             retryExhausted: job.attempt >= MAX_ATTEMPTS_HARD,
+            retryBlockReason: job.status === "failed" ? jobRetryBlockReason(job) : null,
             createdAt: job.created_at ?? null, startedAt: job.started_at ?? null, finishedAt: job.finished_at ?? null,
             durationMs: jobDurationMs(job.started_at, job.finished_at), runtimeTaskId: job.task_id ?? null,
             attempts: jobAttempts(job.attempts_json), waitReason: waitReason(job, input, ahead.get(job.id) ?? 0),
@@ -211,7 +216,7 @@ export function projectQueueStatus(input: StatusInput) {
         if (job.kind === "segment_video" || job.kind === "segment_prompt") {
             const kind = job.kind === "segment_video" ? "video" : "prompts";
             const segmentId = String(queue.payload(job).segmentId || "");
-            segmentJobs.push({ id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId });
+            segmentJobs.push({ jobId: job.id, id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId });
         }
     }
     const inbox = inboxOf(queue, pipeline, gates);

@@ -1,4 +1,5 @@
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
+import { isLegacyTaskObservationError } from "./execution.js";
 import { MAX_ATTEMPTS } from "./stages.js";
 
 type Payload = Record<string, unknown>;
@@ -47,6 +48,8 @@ async function observe(ports: RecoveryPorts, taskId: string): Promise<Observatio
 function planRecovery(job: JobRow, payload: Payload, taskId: string, observation: Observation): Recovery {
     if (observation.state === "active" && payload.directWrite && job.task_id !== taskId) return { action: "attach" };
     if (observation.state !== "succeeded" && observation.state !== "failed") return { action: "ignore" };
+    if (job.kind === "segment_video" && observation.state === "failed" && isLegacyTaskObservationError(observation.task.error))
+        return { action: "ignore" };
     if (observation.state === "succeeded") {
         if (payload.directWrite || job.kind === "segment_video") return { action: "succeed" };
         if (payload.recoveryTaskId === taskId) {

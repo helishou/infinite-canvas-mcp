@@ -414,16 +414,17 @@ export class PipelineStore {
     /**
      * 进程重启后，内存中的执行 Promise 随之消失，但数据库里的 job 仍是 running，
      * 后续阶段因前置依赖未 succeeded 永远无法入队（队列整体卡死）。
-     * 这里把 started_at 超过 TTL 的 running 作业退回 queued，让调度器重新执行。
+     * 只回收超过 TTL 且没有正式任务号的 running 作业。已派发作业必须等同一任务对账。
      * TTL 取 30 分钟，大于正常单作业耗时，避免误伤真正在跑的长任务。
      */
     recoverStaleRunning(dramaId: string, ttlMs: number): number {
         const cutoff = new Date(Date.now() - ttlMs).toISOString();
-        const rows = this.db.prepare("SELECT id FROM drama_pipeline_jobs WHERE drama_id=? AND status='running' AND (started_at IS NULL OR started_at < ?)").all(dramaId, cutoff) as Array<{ id: string }>;
-        const now = new Date().toISOString();
-        const update = this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE id=?");
-        for (const row of rows) update.run(now, now, row.id);
-        return rows.length;
+        const at = new Date().toISOString();
+        const changed = this.db.prepare(`UPDATE drama_pipeline_jobs
+            SET status='queued', error=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=?
+            WHERE drama_id=? AND status='running' AND COALESCE(task_id,'')=''
+                AND (started_at IS NULL OR started_at < ?)`).run(at, at, dramaId, cutoff);
+        return Number(changed.changes);
     }
 
     cancelQueued(dramaId: string) {

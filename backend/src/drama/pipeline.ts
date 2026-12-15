@@ -77,7 +77,7 @@ import { collectFinalClips, productionRenderManifest, renderReadiness } from "./
 import { productionSubtitleTracks } from "./jianying-export.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
-import { executeClaim, backoffMs, PAUSED_BY_USER } from "./pipeline/execution.js";
+import { executeClaim, backoffMs, PAUSED_BY_USER, TaskObservationPending, jobObservationWait, isLegacyTaskObservationError, jobRetryBlockReason } from "./pipeline/execution.js";
 import {
     BudgetReservations, type BudgetHold, type BudgetState,
     budgetReached, DEFAULT_STEP_COST_MICROCREDITS, sumExternalHeld, sumExternalSpend, taskCostMicrocredits,
@@ -3546,7 +3546,7 @@ export class DramaPipeline {
         this.upsertSegmentJob({ dramaId, episodeId, episodeNumber: Number(payload.episodeNumber || 0),
             index: Number(payload.segmentIndex || 0), segmentId, kind: "segment_video", status: "running", runtimeTaskId: taskId });
         await this.assertNotPaused(dramaId, taskId);
-        const task = await this.waitTask(taskId, false, dramaId);
+        const task = await this.waitTask(taskId, false, dramaId, job);
         // 成功收口清手动强制标记（见上方注释）：失败抛错在此之前已退出，标记保留给自动重试。
         if (manualForceRegenerate) this.store.setJobRecovery(job.id, { manualForceRegenerate: false });
         if (dramaId) this.chargeGeneration(dramaId, "video", task);
@@ -3899,20 +3899,27 @@ export class DramaPipeline {
     }
 
     /** 轮询画布/agent 任务；agent=true 走 /agent/runtime/tasks/:id，否则走 /tasks/:id。 */
-    private async waitTask(taskId: string, agent: boolean, dramaId?: string): Promise<Record<string, any>> {
+    private async waitTask(taskId: string, agent: boolean, dramaId?: string, job?: JobRow): Promise<Record<string, any>> {
         const path = agent ? `/agent/runtime/tasks/${encodeURIComponent(taskId)}` : `/tasks/${encodeURIComponent(taskId)}`;
         const deadline = Date.now() + TASK_TIMEOUT_MS;
         while (Date.now() < deadline) {
             // 暂停不再中断已派发作业的等待（影策：暂停后任务照常完成并回写）。
-            const res = await this.request("GET", path);
-            const task = (res?.task || {}) as Record<string, any>;
-            const status = String(task?.status || "");
+            let task: Record<string, any>;
+            try { task = ((await this.request("GET", path))?.task || {}) as Record<string, any>; }
+            catch (error) {
+                if (job?.kind === "segment_video") throw new TaskObservationPending(taskId);
+                throw error;
+            }
+            const status = String(task.status || "");
+            if (job?.kind === "segment_video" && (!status || (task.id && task.id !== taskId))) throw new TaskObservationPending(taskId);
             if (["succeeded", "success", "completed", "done"].includes(status)) return task;
             if (["failed", "error", "canceled", "cancelled", "interrupted"].includes(status)) {
+                if (job?.kind === "segment_video" && isLegacyTaskObservationError(task.error)) throw new TaskObservationPending(taskId);
                 throw new Error(`TASK_${status.toUpperCase()}: ${task?.error || status}`);
             }
             await this.sleep(TASK_POLL_MS);
         }
+        if (job?.kind === "segment_video") throw new TaskObservationPending(taskId);
         throw new Error("TASK_TIMEOUT");
     }
 
@@ -4087,6 +4094,7 @@ export class DramaPipeline {
         };
         let recovered = 0;
         for (const job of this.failedJobsSnapshot()) {
+            if (jobRetryBlockReason(job)) continue;
             const message = String(job.error || "");
             const circuit = /RESOURCE_BUSY_CIRCUIT/i.test(message);
             if (!circuit && !RECOVERABLE_FAILURE_PATTERN.test(message)) continue;
@@ -4208,11 +4216,13 @@ export class DramaPipeline {
         } catch { return new Set(); }
     }
 
-    retryFailed(dramaId: string): { requeued: number; skippedByLimit: number; skippedArchived: number; skippedOrphan: number; byKind: Record<string, number>; replayedRender: number } {
+    retryFailed(dramaId: string): { requeued: number; skippedByLimit: number; skippedArchived: number; skippedOrphan: number; skippedUnverified: number; byKind: Record<string, number>; replayedRender: number } {
         const failed = this.store.listJobs(dramaId, ["failed"]);
         const archivedIds = this.archivedIdsOf(dramaId);
         const byKind: Record<string, number> = {};
         let replayedRender = 0;
+        let skippedUnverified = 0;
+        let requeued = 0;
         let skippedByLimit = 0;
         let skippedArchived = 0;
         let skippedOrphan = 0;
@@ -4225,6 +4235,7 @@ export class DramaPipeline {
             // 已作废孤儿（ORPHAN_SEGMENT_CANCELED 留痕）永不重排：段已重拆消失，重试必然在错段烧生成；
             // 与孤儿 queued 对账同口径，此处以失败态同样拦截并单独计数，不静默吞。
             if (String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) { skippedOrphan += 1; continue; }
+            if (jobRetryBlockReason(job)) { skippedUnverified += 1; continue; }
             if (job.kind === "cast_image") {
                 const parentId = `${dramaId}:${job.episode_id || ""}:assets`;
                 const parent = parentId.endsWith(":assets") && job.episode_id ? this.store.job(parentId) : undefined;
@@ -4233,14 +4244,11 @@ export class DramaPipeline {
                 if (["queued", "running"].includes(String(parent.status))) { requeuedParents.add(parent.id); continue; }
                 if (parent.attempt >= MAX_ATTEMPTS_HARD) { skippedByLimit += 1; continue; }
                 this.store.requeueForRetry(parent.id);
+                requeued += 1;
                 this.retryAt.delete(parent.id);
                 requeuedParents.add(parent.id);
                 byKind[parent.kind] = (byKind[parent.kind] || 0) + 1;
                 continue;
-            }
-            byKind[job.kind] = (byKind[job.kind] || 0) + 1;
-            if (job.kind === "render" && String(this.store.jobPayload(job).renderRecoveryStorageKey || "")) {
-                replayedRender += 1;
             }
             // 熔断：历史 attempt 已远超硬上限的作业说明反复失败无望，不再 requeue，
             // 保持 failed 终态等人工介入，杜绝「超限fail→retryFailed再捞起」的死循环。
@@ -4249,14 +4257,18 @@ export class DramaPipeline {
                 skippedByLimit += 1;
                 continue;
             }
+            byKind[job.kind] = (byKind[job.kind] || 0) + 1;
+            if (job.kind === "render" && String(this.store.jobPayload(job).renderRecoveryStorageKey || "")) {
+                replayedRender += 1;
+            }
             this.store.requeueForRetry(job.id);
+            requeued += 1;
             this.retryAt.delete(job.id);
         }
-        const requeued = failed.length - skippedByLimit - skippedArchived - skippedOrphan - (failed.filter(j => j.kind === "cast_image").length - requeuedParents.size) + (failed.filter(j => j.kind === "cast_image").length ? 0 : 0);
         const parts = Object.entries(byKind).map(([kind, n]) => `${kind}:${n}`).join(" ");
-        this.store.log(dramaId, `失败作业分级重试：${requeuedParents.size ? `${requeued} 条（${parts}）` : `${failed.length - skippedByLimit - skippedArchived - skippedOrphan} 条（${parts}）`}；熔断保留 ${skippedByLimit} 条；归档集跳过 ${skippedArchived} 条；孤儿作废跳过 ${skippedOrphan} 条；其中 render 复用已合成成片 ${replayedRender} 条`);
-        this.requestDramaWork(dramaId);
-        return { requeued: Math.max(0, failed.length - skippedByLimit - skippedArchived - skippedOrphan - failed.filter(j => j.kind === "cast_image" && !(j.episode_id && archivedIds.has(String(j.episode_id)))).length) + requeuedParents.size, skippedByLimit, skippedArchived, skippedOrphan, byKind, replayedRender };
+        this.store.log(dramaId, `失败作业分级重试：${requeued} 条${parts ? `（${parts}）` : ""}；熔断保留 ${skippedByLimit} 条；归档集跳过 ${skippedArchived} 条；孤儿作废跳过 ${skippedOrphan} 条；状态待核验 ${skippedUnverified} 条；其中 render 复用已合成成片 ${replayedRender} 条`);
+        if (requeued) this.requestDramaWork(dramaId);
+        return { requeued, skippedByLimit, skippedArchived, skippedOrphan, skippedUnverified, byKind, replayedRender };
     }
 
     /**
@@ -4271,6 +4283,8 @@ export class DramaPipeline {
         if (String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) throw new Error("该段已不在当前制作稿（作业已作废），不可重试；如需生成请在新段上重新发起");
         // 归档集整体冻结：单作业重试也不放行，先取消归档再重试。
         if (job.episode_id && this.archivedIdsOf(dramaId).has(String(job.episode_id))) throw new Error("该集已归档，按已完成对待；如需重试请先取消归档");
+        const retryBlockReason = jobRetryBlockReason(job);
+        if (retryBlockReason) throw new Error(retryBlockReason);
         // 展示行没有执行者：手动重试改为重排同集 assets 父作业，由父作业回写子行，子行本身不入队。
         if (job.kind === "cast_image") {
             const parent = job.episode_id ? this.store.job(`${dramaId}:${job.episode_id}:assets`) : undefined;
@@ -4579,7 +4593,8 @@ export class DramaPipeline {
                         const tookMs = log ? (Number(log.durationMs ?? log.duration_ms) || null) : null;
                         // 终态为准：mapped=succeeded 时行级 error 必须为空（真行 error 已为 NULL 时
                         // 也不得回退日志 error）；失败尝试只保留在 attempts 里，不冒充当前错误。
-                        const rowError = mapped === "succeeded" ? null
+                        const observationWait = real && jobObservationWait(real, jobPayloads.get(real.id) || {});
+                        const rowError = mapped === "succeeded" || observationWait ? null
                             : (effectiveError || (log?.error ? String(log.error) : null));
                         rows.push({
                             id: `seg:${episodeId}:${String(segment.id || index)}:${kind}`,
@@ -4587,9 +4602,11 @@ export class DramaPipeline {
                             kind,
                             status: mapped,
                             label: `第${no}集 · 段 ${index + 1} · ${kindLabel}`,
-                            episodeId,
+                            episodeId, jobId: real?.id || null,
                             error: rowError,
-                            waitReason: (ownsWait && (!videoTaskId || mapped === "queued" || mapped === "running") ? waiting : "") || staleNote || null,
+                            retryBlockReason: real && mapped === "failed" ? jobRetryBlockReason(real) : null,
+                            waitReason: observationWait
+                                || (ownsWait && (!videoTaskId || mapped === "queued" || mapped === "running") ? waiting : "") || staleNote || null,
                             segmentId: String(segment.id || ""),
                             attempt: Number(real?.attempt || 0),
                             retryExhausted: false,
@@ -4665,7 +4682,8 @@ export class DramaPipeline {
                             // 统一口径：孤儿行不冒充任何现行段序号，只标旧段身份 + 已重拆作废，
                             // 段身份由 segmentId 字段追溯；活段序号一律以当前 source.segments 顺序为准。
                             label: `第${no}集 · ${kindLabel}（旧段 ${sid || "?"}，已重拆）`,
-                            episodeId, error: job.error || null,
+                            episodeId, jobId: job.id, error: job.error || null,
+                            retryBlockReason: mapped === "failed" ? jobRetryBlockReason(job) : null,
                             waitReason: orphanCanceled
                                 ? "该段已不在当前制作稿（已重拆/重排），作业行已作废，不再计入排队"
                                 : "该段已不在当前制作稿（已重拆/重排），作业行仍计入计数",

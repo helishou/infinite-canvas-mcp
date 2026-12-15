@@ -230,3 +230,68 @@ test("property: direct-write takeover before the final canvas CAS suppresses bot
         } finally { f.close(); }
     }
 });
+
+test("生产作业查询断线不会终态、重新排队或丢失 taskId；恢复后按原 taskId 成功", async () => {
+    const f = fixture();
+    const { executeClaim } = await import("./pipeline/execution.js");
+    try {
+        f.store.enqueue({ id: "j-observe", dramaId: DRAMA, episodeId: "ep1", kind: "segment_video",
+            stage: "segment_video", dedupeKey: "observe", payload: { segmentId: "clip" } });
+        const job = f.store.claimById("j-observe")!;
+        f.store.markRunning(job.id, "t-original");
+        const calls: string[] = [];
+        (f.pipeline as any).request = async (method: string, url: string) => {
+            assert.equal(method, "GET");
+            calls.push(url);
+            if (calls.length === 1) throw new TypeError("fetch failed");
+            return { task: { id: "t-original", status: "succeeded", result: { media: [{ storageKey: "test-video" }] } } };
+        };
+        await executeClaim(job, { store: f.store, execute: () => (f.pipeline as any).waitTask("t-original", false, DRAMA, job),
+            ownsClaim: () => true, afterCommit() {} });
+        const pending = f.store.job(job.id)!;
+        assert.equal(pending.status, "running");
+        assert.equal(pending.task_id, "t-original");
+        assert.equal(pending.attempt, job.attempt);
+        assert.deepEqual(JSON.parse(pending.attempts_json || "[]"), []);
+        assert.equal((f.pipeline.status(DRAMA) as any).segmentJobs[0].waitReason, "原任务状态暂不可核验，等待重新查询");
+        assert.equal(f.store.recoverStaleRunning(DRAMA, 0), 0);
+        await (f.pipeline as any).reconcileRunningJobs(DRAMA);
+        const done = f.store.job(job.id)!;
+        assert.equal(done.status, "succeeded");
+        assert.equal(done.task_id, "t-original");
+        assert.equal(done.attempt, job.attempt);
+        assert.deepEqual(calls, ["/tasks/t-original", "/tasks/t-original"]);
+    } finally { f.close(); }
+});
+
+test("重启后的 TTL 只回收确实无 taskId 的作业，保留活的及暂时不可查的正式任务", async () => {
+    const f = fixture();
+    try {
+        for (const id of ["bound", "unbound"]) {
+            f.store.enqueue({ id, dramaId: DRAMA, episodeId: "ep1", kind: "segment_video", stage: "segment_video", dedupeKey: id });
+            f.store.claimById(id);
+        }
+        f.store.markRunning("bound", "t-owned");
+        f.raw.prepare("UPDATE drama_pipeline_jobs SET started_at=? WHERE drama_id=?").run("2020-01-01T00:00:00.000Z", DRAMA);
+        (f.pipeline as any).request = async () => { throw new Error("HTTP 404"); };
+        await (f.pipeline as any).reconcileRunningJobs(DRAMA);
+        assert.equal(f.store.recoverStaleRunning(DRAMA, 0), 1);
+        assert.equal(f.store.job("bound")?.status, "running");
+        assert.equal(f.store.job("bound")?.task_id, "t-owned");
+        assert.equal(f.store.job("unbound")?.status, "queued");
+    } finally { f.close(); }
+});
+
+test("制作台仍接受原任务的确定失败，但不采信其他 ID 的终态", async () => {
+    const f = fixture();
+    try {
+        const job = { kind: "segment_video" };
+        const wait = (f.pipeline as any).waitTask.bind(f.pipeline, "t-owned", false, DRAMA, job);
+        (f.pipeline as any).request = async () => ({ task: { id: "t-owned", status: "failed", error: "任务参数确实非法" } });
+        await assert.rejects(wait(), /TASK_FAILED: 任务参数确实非法/);
+        (f.pipeline as any).request = async () => ({ task: { id: "t-other", status: "succeeded" } });
+        await assert.rejects(wait(), /TASK_OBSERVATION_PENDING/);
+        (f.pipeline as any).request = async () => ({ task: { id: "t-owned", status: "cancelled" } });
+        await assert.rejects(wait(), /TASK_CANCELLED/);
+    } finally { f.close(); }
+});
