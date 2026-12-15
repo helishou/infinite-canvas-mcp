@@ -29,7 +29,7 @@ import { syncH3ModeEdits } from "./drama/h3-mode-sync.js";
 import { syncH3SegmentStructureEdits } from "./drama/canvas-production-sync.js";
 import { syncImageReferenceEdits } from "./drama/image-inputs.js";
 import { productionLayoutPlanSchema, type ProductionLayoutPlan, type ProductionLayoutReceipt } from "@basketikun/canvas-agent/drama/production-contract";
-import { completedImageSlots, dropImageSlots, entityNodeImageUpdates, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
+import { completedImageSlots, dropImageSlots, entityImageTarget, entityNodeImageUpdates, sharedEntityOutput, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
 import { applyCanvasProjectOperations, canonicalizeH3References, isH3CanvasNode, registerH3ReferenceAssets, type CanvasOperation, type CanvasOperationResult } from "./canvas/project-ops.js";
 import { prepareClientCanvasOperation, stripCanvasLocalViewState } from "./canvas/operation-authority.js";
 import { addedNodeIds, clipRecreated, collaborationError, commandFingerprint, type CanvasCommandContext, type CanvasCommit } from "./canvas/collaboration.js";
@@ -1521,18 +1521,20 @@ export class BackendDatabase {
             if (frozenHash) {
                 try { changed = frozenHash !== inputHash(effectiveTargetInput(project, input.nodeId, undefined, this.canvasEditorDefaults(input.projectId))); } catch { changed = true; }
             }
-            if (changed) {
+            const target = entityImageTarget(source);
+            const partial = target && task.status === "failed";
+            if (changed || partial || (task.params?.entityImageTarget && task.params.entityImageTarget !== target)) {
                 const history = Array.isArray(sourceMetadata.generatedImageHistory) ? sourceMetadata.generatedImageHistory as unknown[] : [];
                 const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: {
-                    inputOutdated: true, generatedImageHistory: [...history, ...media.map(output => ({ ...output, taskId: task.id, inputHash: frozenHash }))],
-                    status: "success", runProgress: 1,
-                } }];
-                const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "保留旧输入生成历史" } });
+                    generatedImageHistory: [...history, ...media.map(output => ({ ...output, taskId: task.id, inputHash: frozenHash }))],
+                    ...(partial ? { status: "error", errorDetails: task.error } : { inputOutdated: true, status: "success", runProgress: 1 }),
+                }, ...(runtimeTaskId === task.id ? { metadataDelete: ["runtimeTaskId"] } : {}) }];
+                const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "保留生成历史" } });
                 return { project: result.project, operations: result.operations };
             }
             if (recordOf(recordOf(task.input).params).writeBackToTarget === true) {
-                const output = media[0];
-                if (!output) throw new Error("生成完成但没有返回图片");
+                const output = target ? media.findLast(item => item.storageKey) : media[0];
+                if (!output) throw new Error(target ? "实体生成结果缺少归档媒体" : "生成完成但没有返回图片");
                 const taskParams = recordOf(recordOf(task.input).params);
                 const productionInput = recordOf(sourceMetadata.productionImageInput);
                 const projection = recordOf(sourceMetadata.productionImageProjection);
@@ -1544,9 +1546,16 @@ export class BackendDatabase {
                     && productionInput.promptHash === crypto.createHash("sha256").update(input.prompt).digest("hex")
                     && productionInput.stale !== true
                     && !(Array.isArray(projection.conflicts) && projection.conflicts.includes("prompt"));
+                // Commit the authoritative slot once. A preceding legacy preview write would also
+                // replace the cover and briefly invalidate unrelated consumers' explicit selections.
+                const shared = target && recordOf(sourceMetadata.sharedAssetReference).writeThrough === true
+                    ? sharedEntityOutput(task, output, this.getMediaFile(String(output.storageKey))) : undefined;
+                const entity = target ? entityNodeImageUpdates(project, input.nodeId, [shared || output])[0] : undefined;
                 const metadata = {
-                    content: output.url, url: output.url, storageKey: output.storageKey || "", mimeType: output.mimeType || "image/png",
-                    bytes: output.bytes, naturalWidth: output.width, naturalHeight: output.height,
+                    ...(entity ? recordOf(entity.metadata) : {
+                        content: output.url, url: output.url, storageKey: output.storageKey || "", mimeType: output.mimeType || "image/png",
+                        bytes: output.bytes, naturalWidth: output.width, naturalHeight: output.height,
+                    }),
                     // 提示词与 composerContent 成对写入：画布输入框和用户回看都以 composerContent 为准，
                     // 只写 prompt 会让生成节点打开后显示为空（共享资产画布的生图节点曾踩此坑）。
                     ...(!taskParams.canvasFrozenInput || restoreFrozenProductionPrompt
@@ -1556,11 +1565,11 @@ export class BackendDatabase {
                     status: "success", runProgress: 1, generationTaskId: task.id, inputOutdated: false, generatedImageHistory: [...(Array.isArray(sourceMetadata.generatedImageHistory) ? sourceMetadata.generatedImageHistory : []), ...media.map(output => ({ ...output, taskId: task.id, inputHash: frozenHash }))],
                 };
                 const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata,
-                    metadataDelete: ["runtimeTaskId", "errorDetails"] },
-                    ...entityNodeImageUpdates(project, input.nodeId, media),
+                    metadataDelete: ["runtimeTaskId", "errorDetails", ...(entity?.metadataDelete as string[] || [])] },
                     ...linkedCharacterImageUpdates(project, input.nodeId, media)];
                 const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
-                    { runtimeWrite: true, operationId: `image-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "图片生成任务" } });
+                    { runtimeWrite: true, operationId: `image-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "图片生成任务" },
+                        imageCompletion: shared ? { taskId: task.id, nodeId: input.nodeId, storageKey: shared.storageKey } : undefined });
                 return { project: result.project, operations: result.operations };
             }
             if (input.imageIds) {

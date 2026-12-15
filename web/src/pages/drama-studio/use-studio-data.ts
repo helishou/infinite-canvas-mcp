@@ -35,7 +35,7 @@ import {
     type ProductionBatch,
     type BackendGenerationLog,
 } from "@/services/backend-api";
-import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, SEGMENT_VIDEO_PLATFORMS, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
+import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
 import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt } from "./studio-segment-prompt-writeback";
@@ -941,78 +941,81 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return map;
     }, [rawEpisodes, prodByEpisodeId, episodeId, clipMedia, clipVideosByEpisodeId]);
 
-    // 只统计本剧分集画布的日志（generation-log.projectId === episode.canvasId），
-    // 避免把全局日志算进本剧；同时过滤 [object Object] 这类无意义错误串。
-    const logStatByCanvas = useMemo(() => {
-        const canvasIds = new Set<string>(rawEpisodes.map((ep) => ep.canvasId).filter(Boolean) as string[]);
-        // 归档集：历史成功日志照常计入「已完成」，失败/进行中一律不计（归档 = 视为完成，红字不该挂着）。
-        const archivedCanvasIds = new Set<string>();
+    /** 每集当前仍在制作链路的引用集合（来自 production 快照，真值非编造）。
+     *  用于过滤已被新资产体系取代的旧 image-canvas 失败日志；只为已加载 production 的集建 key，
+     *  未加载的集不建 key，避免 production 尚未到达时误杀真实失败。 */
+    const inboxActiveRefs: InboxActiveRefMap = useMemo(() => {
+        const map: InboxActiveRefMap = new Map();
         for (const ep of rawEpisodes) {
-            if (!ep.canvasId) continue;
-            if (prodByEpisodeId.get(ep.id)?.archivedAt) archivedCanvasIds.add(String(ep.canvasId));
-        }
-        // 每集当前资产节点集合（canvas-image 失败是否仍算数，看目标节点是否还在制作链路）。
-        const activeNodesByCanvas = new Map<string, Set<string>>();
-        const activeSegmentsByCanvas = new Map<string, Set<string>>();
-        for (const ep of rawEpisodes) {
-            if (!ep.canvasId) continue;
             const prod = prodByEpisodeId.get(ep.id);
+            if (!prod?.draft) continue;
+            const draft = prod.draft as unknown as Record<string, any>;
+            const director = (draft.director || {}) as Record<string, any>;
+            const source = (director.source || {}) as Record<string, any>;
             const nodes = new Set<string>();
             const segments = new Set<string>();
-            if (prod?.draft) {
-                const draft = prod.draft as unknown as Record<string, any>;
-                const director = (draft.director || {}) as Record<string, any>;
-                const source = (director.source || {}) as Record<string, any>;
-                for (const asset of Object.values(director.assets || {})) {
-                    const a = asset as Record<string, any>;
-                    if (a?.nodeId) nodes.add(String(a.nodeId));
-                    if (a?.sourceNodeId) nodes.add(String(a.sourceNodeId));
-                }
-                for (const seg of (source.segments || []) as Array<Record<string, any>>) {
-                    if (seg?.id) segments.add(String(seg.id));
-                    for (const binding of (seg?.referenceBindings || []) as Array<Record<string, any>>) {
-                        if (binding?.sourceNodeId) nodes.add(String(binding.sourceNodeId));
-                        if (binding?.nodeId) nodes.add(String(binding.nodeId));
-                    }
+            for (const asset of Object.values(director.assets || {})) {
+                const a = asset as Record<string, any>;
+                if (a?.nodeId) nodes.add(String(a.nodeId));
+                if (a?.sourceNodeId) nodes.add(String(a.sourceNodeId));
+            }
+            for (const seg of (source.segments || []) as Array<Record<string, any>>) {
+                if (seg?.id) segments.add(String(seg.id));
+                for (const binding of (seg?.referenceBindings || []) as Array<Record<string, any>>) {
+                    if (binding?.sourceNodeId) nodes.add(String(binding.sourceNodeId));
+                    if (binding?.nodeId) nodes.add(String(binding.nodeId));
                 }
             }
-            activeNodesByCanvas.set(String(ep.canvasId), nodes);
-            activeSegmentsByCanvas.set(String(ep.canvasId), segments);
-        }
-        const map = new Map<string, LogStat>();
-        for (const log of logsQuery.data || []) {
-            const key = String(log.projectId || "");
-            if (!key || !canvasIds.has(key)) continue;
-            const status = String(log.status || "").toLowerCase();
-            const platform = String(log.platform || "").toLowerCase();
-            // 归档集：失败与进行中日志不计（历史成功照算），否则「待重试」红字与失败徽标会一直挂在这集上。
-            if (archivedCanvasIds.has(key) && status !== "success" && status !== "succeeded") continue;
-            // 已被新资产体系取代的旧 image-canvas 节点失败日志，是历史残留：
-            // 不计入 failed（与 inbox 口径一致），避免底部「待重试」红色数字虚高。
-            if (status === "failed" || status === "error") {
-                if (platform === "canvas-image") {
-                    const active = activeNodesByCanvas.get(key);
-                    if (active && !active.has(String(log.nodeId || ""))) continue;
-                } else if (SEGMENT_VIDEO_PLATFORMS.has(platform) && String(log.segmentId || "").trim()) {
-                    const segs = activeSegmentsByCanvas.get(key);
-                    if (segs && !segs.has(String(log.segmentId))) continue;
-                } else if (platform === "canvas-text" && String(log.segmentId || "").trim()) {
-                    // 段提示词撰写任务的失败日志同样按当前段集合过滤：已重拆掉的孤儿段不重复计入底部待重试。
-                    const segs = activeSegmentsByCanvas.get(key);
-                    if (segs && !segs.has(String(log.segmentId))) continue;
+            const clips = new Map<string, string>();
+            const currentCanvas = ep.id === episodeId ? clipMediaQuery.data?.h3Segments : undefined;
+            for (const row of currentCanvas || []) {
+                const id = String((row.segment.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "");
+                if (segments.has(id) && row.nodeId && row.segment.id) clips.set(inboxClipKey(row.nodeId, String(row.segment.id)), id);
+            }
+            for (const group of Array.isArray(draft.clipGroups) ? draft.clipGroups : []) {
+                if (segments.has(String(group.id || "")) && group.nodeId && group.segmentId) {
+                    clips.set(inboxClipKey(String(group.nodeId), String(group.segmentId)), String(group.id));
                 }
             }
-            const stat = map.get(key) || { failed: 0, succeeded: 0, running: 0, lastError: null };
-            if (status === "success" || status === "succeeded") stat.succeeded += 1;
-            else if (status === "failed" || status === "error") {
-                stat.failed += 1;
-                const msg = String(log.error || "").trim();
-                if (!stat.lastError && msg && msg !== "[object Object]") stat.lastError = msg.slice(0, 160);
-            } else if (["running", "pending", "queued"].includes(status)) stat.running += 1;
-            map.set(key, stat);
+            map.set(ep.id, { nodes, segments, clips, clipBindingsPending: !currentCanvas && !Array.isArray(draft.clipGroups) });
         }
         return map;
-    }, [logsQuery.data, rawEpisodes, prodByEpisodeId]);
+    }, [rawEpisodes, prodByEpisodeId, episodeId, clipMediaQuery.data]);
+
+    // 先按当前节点、段和操作取尚未恢复的失败，再由同一份记录派生集卡与待处理。
+    // 不用这些日志的历史失败总数反向制造一个独立的分集错误。
+    const logFailures = useMemo(() => deriveInboxFailureItems(
+        rawEpisodes.filter(ep => !prodByEpisodeId.get(ep.id)?.archivedAt).map(ep => ({
+            id: ep.id, no: ep.episodeNumber, canvasId: ep.canvasId, title: ep.title || `第 ${ep.episodeNumber} 集`,
+        })),
+        logsQuery.data || [],
+        inboxActiveRefs,
+    ), [rawEpisodes, prodByEpisodeId, logsQuery.data, inboxActiveRefs]);
+
+    const logStatByCanvas = useMemo(() => {
+        const map = new Map<string, LogStat>();
+        const archived = new Set<string>();
+        for (const ep of rawEpisodes) {
+            if (!ep.canvasId) continue;
+            map.set(ep.canvasId, { ...emptyLogStat });
+            if (prodByEpisodeId.get(ep.id)?.archivedAt) archived.add(ep.canvasId);
+        }
+        // 成功仍统计全部历史。归档集只保留成功记录，不计运行与失败。
+        for (const log of logsQuery.data || []) {
+            const stat = map.get(log.projectId);
+            if (!stat) continue;
+            const status = String(log.status || "").toLowerCase();
+            if (status === "success" || status === "succeeded") stat.succeeded += 1;
+            else if (!archived.has(log.projectId) && ["running", "pending", "queued"].includes(status)) stat.running += 1;
+        }
+        for (const item of logFailures) {
+            const stat = map.get(item.canvasId || "");
+            if (!stat) continue;
+            stat.failed += 1;
+            stat.lastError ??= item.detail;
+        }
+        return map;
+    }, [logsQuery.data, rawEpisodes, prodByEpisodeId, logFailures]);
 
     const episodes: StudioEpisode[] = useMemo(() => {
         const stageByNo = new Map<number, { episodeNumber: number; stage: string | null; done: string[] }>();
@@ -1147,61 +1150,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return { succeeded, failed, running };
     }, [logStatByCanvas]);
 
-    /** 每集当前仍在制作链路的引用集合（来自 production 快照，真值非编造）。
-     *  用于过滤已被新资产体系取代的旧 image-canvas 失败日志；只为已加载 production 的集建 key，
-     *  未加载的集不建 key，避免 production 尚未到达时误杀真实失败。 */
-    const inboxActiveRefs: InboxActiveRefMap = useMemo(() => {
-        const map: InboxActiveRefMap = new Map();
-        for (const ep of rawEpisodes) {
-            const prod = prodByEpisodeId.get(ep.id);
-            if (!prod?.draft) continue;
-            const draft = prod.draft as unknown as Record<string, any>;
-            const director = (draft.director || {}) as Record<string, any>;
-            const source = (director.source || {}) as Record<string, any>;
-            const nodes = new Set<string>();
-            const segments = new Set<string>();
-            for (const asset of Object.values(director.assets || {})) {
-                const a = asset as Record<string, any>;
-                if (a?.nodeId) nodes.add(String(a.nodeId));
-                if (a?.sourceNodeId) nodes.add(String(a.sourceNodeId));
-            }
-            for (const seg of (source.segments || []) as Array<Record<string, any>>) {
-                if (seg?.id) segments.add(String(seg.id));
-                for (const binding of (seg?.referenceBindings || []) as Array<Record<string, any>>) {
-                    if (binding?.sourceNodeId) nodes.add(String(binding.sourceNodeId));
-                    if (binding?.nodeId) nodes.add(String(binding.nodeId));
-                }
-            }
-            const clips = new Map<string, string>();
-            const currentCanvas = ep.id === episodeId ? clipMediaQuery.data?.h3Segments : undefined;
-            for (const row of currentCanvas || []) {
-                const id = String((row.segment.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "");
-                if (segments.has(id) && row.nodeId && row.segment.id) clips.set(inboxClipKey(row.nodeId, String(row.segment.id)), id);
-            }
-            for (const group of Array.isArray(draft.clipGroups) ? draft.clipGroups : []) {
-                if (segments.has(String(group.id || "")) && group.nodeId && group.segmentId) {
-                    clips.set(inboxClipKey(String(group.nodeId), String(group.segmentId)), String(group.id));
-                }
-            }
-            map.set(ep.id, { nodes, segments, clips, clipBindingsPending: !currentCanvas && !Array.isArray(draft.clipGroups) });
-        }
-        return map;
-    }, [rawEpisodes, prodByEpisodeId, episodeId, clipMediaQuery.data]);
-
-    /** 影策 inbox 失败分类（cast_failed 参考图 / segment_failed 段视频 / episode_error 其余）。
-     *  分类来自 generation_logs 写入时即落库的真实字段 platform + segment_id，见 studio-inbox-failures.ts。
-     *  只按每集真实错误/失败任务派生，不把规划台 stage gaps 当待处理。
-     *  传入 inboxActiveRefs 过滤已被新资产体系取代的孤儿失败日志。 */
     /** 手动归档集：其历史失败日志一律不再进待处理（归档即「视为已完成」，见 stageFills/状态派生）。 */
     const archivedEpisodeIds = useMemo(() => new Set(episodes.filter((ep) => ep.archived).map((ep) => ep.id)), [episodes]);
 
     const inbox: StudioInboxItem[] = useMemo(() => {
-        const fromLogs = deriveInboxFailureItems(episodes, logsQuery.data || [], inboxActiveRefs);
         const fromState = deriveInboxSegmentFailureItems(episodes, segmentFailureStates);
-        const seen = new Set(fromLogs.filter((item) => item.kind === "segment_failed").map(inboxSegmentFailureKey));
-        return [...fromLogs, ...fromState.filter((item) => !seen.has(inboxSegmentFailureKey(item)))]
+        const seen = new Set(logFailures.filter((item) => item.kind === "segment_failed").map(inboxSegmentFailureKey));
+        return [...logFailures, ...fromState.filter((item) => !seen.has(inboxSegmentFailureKey(item)))]
             .filter((item) => !item.episodeId || !archivedEpisodeIds.has(String(item.episodeId)));
-    }, [episodes, logsQuery.data, inboxActiveRefs, segmentFailureStates, archivedEpisodeIds]);
+    }, [episodes, logFailures, segmentFailureStates, archivedEpisodeIds]);
 
     /** 影策 production 状态机（本地派生） */
     const productionState: StudioProductionState = useMemo(() => {

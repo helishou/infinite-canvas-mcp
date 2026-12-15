@@ -1,3 +1,5 @@
+import type { SegmentPromptStatus } from "../segment-prompt-events.js";
+
 /** 提示词出处「未核对」哨兵：编译时代老稿没有出处时由维护脚本写入，段状态据此提示重新撰写。 */
 export const UNVERIFIED_PROMPT_SOURCE = "unverified";
 
@@ -5,9 +7,7 @@ export const UNVERIFIED_PROMPT_SOURCE = "unverified";
  * draft segment 状态纯派生（只读，不写库、不改 draft_json）。
  *
  * 真值口径（全部来自真实存储字段，不造影策话术）：
- * - 段本身只有 id/shot_ids/mode；提示词与回执真值在 director.artifacts[]。
- * - stale 双真值：artifact.status === 'stale' 或 artifact.sourceHash !== director.sourceHash。
- * - failed：artifact.status === 'failed' 或 receipt.diagnostics.blockers 非空，原因取真实 blocker/error 文本。
+ * - 提示词状态与错误优先取同一条段状态事件行；缺行才按画布出处、撰写任务、旧编译回执回退。
  * - references：优先取画布段 referenceBindings（新入参 bindings / runtime.bindingsBySegment），
  *   回退 artifact.references；storageKey 存在且未禁用即 sent。实测 artifact.references 大面积为空，不能再当唯一真值。
  *   缺 storageKey 时按段真实 mode / director.assets[].status 派生原因。
@@ -21,7 +21,15 @@ export const UNVERIFIED_PROMPT_SOURCE = "unverified";
  * 本模块不 import 任何 DB / service，输入输出都是普通对象；withSegmentState 只返回新副本。
  */
 
-export type PromptStatus = "none" | "queued" | "running" | "ready" | "stale" | "failed";
+export type PromptStatus = SegmentPromptStatus;
+
+export function segmentPromptStatus(value: unknown): PromptStatus | undefined {
+    const status = typeof value === "string" ? value.toLowerCase() : "";
+    switch (status) {
+        case "none": case "queued": case "running": case "ready": case "stale": case "failed": return status;
+        default: return undefined;
+    }
+}
 
 /** 段提示词 canvas-text 撰写任务的最小真值形状（route 只读 tasks/generation_logs 的列）。 */
 export type SegmentPromptWriteTask = {
@@ -59,7 +67,7 @@ export type SegmentStateClip = {
     /** 画布语义：本段尾帧交给下一段；deriveSegmentStates 会从上一 clip 派生本段的首帧承接。 */
     tailFrameContinuation?: boolean;
     taskMode?: string;
-    /** 画布 referenceBindings（由 route 从画布段原样搬运），references 的真值源。 */
+    /** 段卡和队列共用的有效参考图，包括读取时派生的占位。 */
     referenceBindings?: SegmentStateBinding[];
     /** 画布段在 Clip 数组里的真实序位。 */
     segmentIndex?: number;
@@ -102,6 +110,7 @@ export type SegmentReferenceState = {
 
 export type SegmentState = {
     promptStatus: PromptStatus;
+    _promptStateFallback?: true;
     promptError?: string;
     waitReason?: string;
     upstreamStage?: string;
@@ -156,7 +165,7 @@ export type SegmentStateRuntime = {
     bindingsBySegment?: Record<string, SegmentStateBinding[]>;
     /** 段 targetId → 最近一次段提示词 canvas-text 撰写任务真值。 */
     promptWriteTasks?: Record<string, SegmentPromptWriteTask>;
-    /** 阶段1双跑：状态表段行（episode_segment_prompt_states），阶段2起为现行判据（有行直读；缺行回退旧派生并标记 _promptStateFallback）。 */
+    /** 本集提示词事件行；缺行回退旧派生并标记 _promptStateFallback。 */
     promptStates?: Record<string, { status: string; error?: string | null; revision?: number; inputHash?: string; taskId?: string | null }>;
 };
 
@@ -373,15 +382,22 @@ export function deriveSegmentState(
     const reprocessable = segmentFlag(runtime?.reprocessableSegments, segmentId);
     if (reprocessable !== undefined) base.videoReprocessable = reprocessable;
 
-    const diagnostics = artifact?.receipt?.diagnostics;
-    // 显式错误字段是真值：即便不在 failed 分支，也不要把已记录的错误吞掉。
-    const explicitError = firstText(artifact?.promptError, diagnostics?.error);
-    if (explicitError) base.promptError = explicitError;
-    // 新版制作台不走编译，提示词直接写在画布段上（segment.prompt + promptSourceHash）。
-    // 镜头/台词被改过（director.sourceHash 变了）而提示词还是旧稿时，必须显式标成「已过期，需要重新撰写」，
-    // 否则用户改完镜头照常出片，用的还是旧提示词。
-    const promptText = str(clip?.prompt);
+    // 出处哈希只用于解释过期，以及在缺事件行的旧稿上判定过期。
     const promptSourceHash = str(clip?.promptSourceHash);
+    const staleReason = promptSourceHash === UNVERIFIED_PROMPT_SOURCE
+        ? "这段提示词是编译时代的老稿，出处无法核对；请重新撰写本段提示词后再出片"
+        : "镜头或台词已修改，提示词仍是旧稿；请重新撰写本段提示词再出片";
+    // 状态与错误必须来自同一轮。当前事件行有效时，旧任务和旧编译回执只作追溯。
+    const stateTable = runtime?.promptStates?.[segmentId];
+    const status = segmentPromptStatus(stateTable?.status);
+    if (status) {
+        base.promptStatus = status;
+        const reason = status === "failed" ? firstText(stateTable?.error) : status === "stale" ? staleReason : undefined;
+        if (reason) base.promptError = reason;
+        return base;
+    }
+    base._promptStateFallback = true;
+    const promptText = str(clip?.prompt);
     const directorSourceHash = str(director?.sourceHash);
     const promptStaleBySource = Boolean(promptText && promptSourceHash && directorSourceHash && promptSourceHash !== directorSourceHash);
     // 段提示词撰写任务真值（canvas-text，按 (projectId,targetId) 归属落库）：进行中/终态失败直接派生。
@@ -390,23 +406,9 @@ export function deriveSegmentState(
     const writeTask = inputs?.promptWriteTask ?? runtime?.promptWriteTasks?.[segmentId];
     const writeStatus = str(writeTask?.status).toLowerCase();
     const writeError = firstText(writeTask?.error);
-    // 阶段2裁决（a）：事件驱动状态表为真值，优先于整集哈希派生过期。撰写终态 ready/failed 优先于 promptSourceHash 派生 stale；整集哈希与段级 input_hash 仅作对账诊断，不再作段卡判据。缺行回退旧派生并标记 _promptStateFallback，禁止缺行冒充 none。
-    const stateTable = runtime?.promptStates?.[segmentId];
-    if (stateTable) {
-        const st = str(stateTable.status).toLowerCase();
-        if (["none", "queued", "running", "ready", "stale", "failed"].includes(st)) {
-            base.promptStatus = st as never;
-            if (st === "failed") { const e = firstText(stateTable.error); if (e) base.promptError = e; }
-            else if (st === "stale" && !base.promptError) base.promptError = promptSourceHash === UNVERIFIED_PROMPT_SOURCE ? "这段提示词是编译时代的老稿，出处无法核对；请重新撰写本段提示词后再出片" : "镜头或台词已修改，提示词仍是旧稿；请重新撰写本段提示词再出片";
-            return base;
-        }
-    }
-    (base as any)._promptStateFallback = true;
     if (promptStaleBySource && !["queued", "running"].includes(writeStatus)) {
         base.promptStatus = "stale";
-        base.promptError = promptSourceHash === UNVERIFIED_PROMPT_SOURCE
-            ? "这段提示词是编译时代的老稿，出处无法核对；请重新撰写本段提示词后再出片"
-            : "镜头或台词已修改，提示词仍是旧稿；请重新撰写本段提示词再出片";
+        base.promptError = staleReason;
         return base;
     }
     // 撰写任务进行中（queued/running）：压过 artifact 的 stale/ready 与无 artifact 的 none。
@@ -420,6 +422,10 @@ export function deriveSegmentState(
         if (writeError) base.promptError = writeError;
         return base;
     }
+    // 仅在确实回退到旧编译回执时展示其诊断，包括旧格式的非失败态提示。
+    const diagnostics = artifact?.receipt?.diagnostics;
+    const explicitError = firstText(artifact?.promptError, diagnostics?.error);
+    if (explicitError) base.promptError = explicitError;
     if (!artifact || !str(artifact.prompt)) {
         return base;
     }

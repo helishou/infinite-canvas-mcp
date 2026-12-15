@@ -1,4 +1,7 @@
-import type { CanvasProject } from "../db.js";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import type { CanvasProject, MediaFile, RuntimeTask } from "../db.js";
+import { commandFingerprint } from "./collaboration.js";
 import type { CanvasOperation } from "./project-ops.js";
 
 export function imageSourceStatus(project: CanvasProject, nodeId: string, sourceNodeId: string | undefined, taskId: string, status: string, binding = false): CanvasOperation[] {
@@ -27,14 +30,49 @@ export function linkedCharacterImageUpdates(project: CanvasProject, sourceNodeId
     });
 }
 
+function generationSlot(metadata: Record<string, any>, length: number) {
+    const requested = Number(metadata.characterGenerationTargetIndex ?? metadata.characterPrimaryIndex ?? 0);
+    return Number.isFinite(requested) ? Math.min(Math.max(Math.trunc(requested), 0), length) : 0;
+}
+
+/** Freeze only the destination and its prior media, not sibling outfits, layout or display names. */
+export function entityImageTarget(node: Record<string, any>) {
+    if (!["character", "scene", "prop"].includes(node.type)) return undefined;
+    const metadata = node.metadata || {};
+    const ref = metadata.sharedAssetReference;
+    const index = node.type === "character" ? generationSlot(metadata, metadata.characterImages?.length || 0) : undefined;
+    const image = index === undefined ? metadata[node.type + "Image"] : metadata.characterImages?.[index];
+    return commandFingerprint([node.type, ref?.sourceProjectId, ref?.sourceNodeId, ref?.assetId, ref?.writeThrough,
+        index, image?.id, image?.storageKey || image?.url]);
+}
+
+/** Verify the exact shared output before the ops write lock. Never persist a provider URL or file path. */
+export function sharedEntityOutput(task: RuntimeTask, output: Record<string, unknown>, media: MediaFile | null) {
+    const storageKey = String(output.storageKey || "");
+    if (task.status !== "succeeded" || !Array.isArray(task.result?.media)
+        || !task.result.media.some(item => item?.storageKey === storageKey)) {
+        throw new Error("共享实体生成结果与本次任务不匹配");
+    }
+    if (!media?.mimeType.startsWith("image/") || !media.bytes || media.storageKey !== storageKey) {
+        throw new Error("共享实体生成结果缺少归档媒体");
+    }
+    const bytes = readFileSync(media.filePath);
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    if (bytes.length !== media.bytes || media.sha256 && sha256 !== media.sha256) {
+        throw new Error("共享实体归档媒体摘要不匹配");
+    }
+    return { storageKey, url: `/media/${encodeURIComponent(storageKey)}`, mimeType: media.mimeType, bytes: media.bytes,
+        width: media.width ?? output.width, height: media.height ?? output.height, sha256, generationTaskId: task.id };
+}
+
 /**
  * 实体节点（角色/场景/道具）原地生成的结果写回权威图字段：
  * 场景/道具直接替换 sceneImage/propImage；角色写入被选中的造型槽（characterGenerationTargetIndex，
- * 缺省用 characterPrimaryIndex），并把旧图推进 generatedImageHistory 作为版本记录。
+ * 缺省用 characterPrimaryIndex），并把旧图推进对应槽的 history 作为版本记录。
  * 只认真实归档媒体（有 storageKey），不伪造。
  */
 export function entityNodeImageUpdates(project: CanvasProject, nodeId: string, outputs: Record<string, unknown>[]) {
-    const media = outputs.filter(output => output.storageKey || output.url).at(-1);
+    const media = outputs.findLast(output => output.storageKey);
     if (!media) return [] as CanvasOperation[];
     const node = (project.nodes as Array<Record<string, any>>).find(item => String(item.id || "") === nodeId);
     if (!node) return [] as CanvasOperation[];
@@ -42,17 +80,16 @@ export function entityNodeImageUpdates(project: CanvasProject, nodeId: string, o
     if (!["character", "scene", "prop"].includes(type)) return [] as CanvasOperation[];
     const metadata = (node.metadata && typeof node.metadata === "object" ? node.metadata : {}) as Record<string, any>;
     const image = { url: String(media.url || ""), storageKey: String(media.storageKey || ""),
+        ...(media.generationTaskId ? { generationTaskId: media.generationTaskId, sha256: media.sha256 } : {}),
         mimeType: String(media.mimeType || "image/png"), bytes: Number(media.bytes || 0),
         width: Number(media.width || 0), height: Number(media.height || 0) };
     if (type === "character") {
         const images = Array.isArray(metadata.characterImages) ? [...metadata.characterImages] : [];
-        const requested = Number(metadata.characterGenerationTargetIndex ?? metadata.characterPrimaryIndex ?? 0);
         // 空槽位 = 「新增一套造型」：前端点「+」会先追加一个只有占位 id 的空槽并把生成目标指向它，
         // 结果回来时若该槽还没有媒体，就原地填充而不是覆盖上一套造型。
         const isEmptySlot = (slot: Record<string, any> | undefined) => !slot?.storageKey && !slot?.url;
-        const rawIndex = Number.isFinite(requested) ? Math.trunc(requested) : 0;
-        const atEnd = rawIndex >= images.length;
-        const index = atEnd ? images.length : Math.min(Math.max(rawIndex, 0), Math.max(images.length - 1, 0));
+        const index = generationSlot(metadata, images.length);
+        const atEnd = index === images.length;
         const prior = atEnd ? undefined : images[index];
         const outfitName = String(metadata.characterPendingOutfitName || "").trim();
         if (atEnd || isEmptySlot(prior)) {
@@ -66,12 +103,13 @@ export function entityNodeImageUpdates(project: CanvasProject, nodeId: string, o
                 history.push({
                     storageKey: prior.storageKey, url: prior.url, mimeType: prior.mimeType,
                     width: prior.width, height: prior.height, bytes: prior.bytes,
-                    outfit: prior.outfit, name: prior.name,
+                    outfit: prior.outfit, name: prior.name, sha256: prior.sha256, generationTaskId: prior.generationTaskId,
                     replacedAt: new Date().toISOString(),
                 });
             }
-            images[index] = { ...(prior || {}), ...image, name: prior?.name || metadata.characterName || node.title || "",
-                history };
+            // Keep outfit identity and settings, never the prior image's digest, task or preview.
+            const { sha256, generationTaskId, content, naturalWidth, naturalHeight, ...outfit } = prior;
+            images[index] = { ...outfit, ...image, name: prior.name || metadata.characterName || node.title || "", history };
         }
         return [{ type: "update_node", id: nodeId, metadata: { characterImages: images,
             characterGenerationTargetIndex: index,

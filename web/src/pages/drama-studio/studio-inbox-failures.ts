@@ -64,7 +64,8 @@ export type InboxEpisode = {
     title: string;
     canvasId?: string | null;
     error?: string | null;
-    jobs: { failed: number; succeeded: number; running: number };
+    /** 仅兼容独立的分集汇总。不要再把同批日志的失败次数当作第二个错误来源。 */
+    jobs?: { failed: number; succeeded: number; running: number };
 };
 
 /**
@@ -160,35 +161,35 @@ function logTime(log: InboxLog): number {
  */
 export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog[], activeRefMap?: InboxActiveRefMap): StudioInboxItem[] {
     const items: StudioInboxItem[] = [];
+    const byCanvas = new Map<string, Map<string, InboxLog>>();
+    for (const log of logs) {
+        if (!log.projectId) continue;
+        const targets = byCanvas.get(log.projectId) ?? new Map<string, InboxLog>();
+        byCanvas.set(log.projectId, targets);
+        const kind = classifyFailureKind(log);
+        const target = JSON.stringify([kind, kind === "segment_failed" ? segmentStepOf(log) : "", log.nodeId || "", log.segmentId || ""]);
+        const prev = targets.get(target);
+        if (!prev || logTime(log) >= logTime(prev)) targets.set(target, log);
+    }
     for (const ep of episodes) {
-        const flagged = ep.jobs.failed > 0 || Boolean(String(ep.error || "").trim());
         const active = activeRefMap?.get(ep.id);
-        if (!flagged && !active?.clips?.size) continue;
+        const aggregate = String(ep.error || "").trim();
+        const failedCount = ep.jobs?.failed ?? 0;
+        const hasAggregateError = Boolean(aggregate) || failedCount > 0;
         const canvasId = String(ep.canvasId || "");
-        const canvasLogs = canvasId ? logs.filter((log) => String(log.projectId || "") === canvasId) : [];
-
-        const newestByTarget = new Map<string, InboxLog>();
-        for (const log of canvasLogs) {
-            const kind = classifyFailureKind(log);
-            const target = JSON.stringify([kind, kind === "segment_failed" ? segmentStepOf(log) : "", log.nodeId, log.segmentId]);
-            const prev = newestByTarget.get(target);
-            if (!prev || logTime(log) >= logTime(prev)) newestByTarget.set(target, log);
-        }
-
-        let produced = 0;
-        let sawFailedLog = false;
-        for (const log of newestByTarget.values()) {
-            if (!["failed", "error"].includes(String(log.status || "").toLowerCase())) continue;
-            sawFailedLog = true;
+        const failed = Array.from(byCanvas.get(canvasId)?.values() ?? [])
+            .filter(log => ["failed", "error"].includes(String(log.status).toLowerCase()))
+            .sort((a, b) => logTime(b) - logTime(a));
+        for (const log of failed) {
             const kind = classifyFailureKind(log);
             const matchedClip = active?.clips?.get(inboxClipKey(log.nodeId, log.segmentId));
-            if (!flagged && (kind !== "segment_failed" || !matchedClip)) continue;
             // 只保留当前仍在制作链路里的失败目标。已被新资产体系取代的旧节点/旧段，
             // 失败日志是历史残留，过滤掉，避免界面整片红色失败。Map 无该集时不过滤。
             if (active) {
                 if (kind === "cast_failed" && !active.nodes.has(String(log.nodeId || ""))) continue;
+                // 未选中的分集尚无画布映射。没有独立失败信号时，不能仅凭旧节点 ID 将孤儿段判成当前失败。
                 if (kind === "segment_failed" && !active.segments.has(String(log.segmentId || ""))
-                    && !matchedClip && !(active.clipBindingsPending && Boolean(log.nodeId))) continue;
+                    && !matchedClip && !(hasAggregateError && active.clipBindingsPending && Boolean(log.nodeId))) continue;
                 // 无段归属的 episode_error 日志派生项同样适用孤儿口径：nodeId 与 segmentId 都不在
                 // 当前链路引用集合内（或两者皆空）即历史残留（如已下线预设的旧视频节点日志），
                 // 不进待处理；任一命中当前引用仍保留。无逐目标日志时的兜底卡走下方逻辑，不受此过滤影响。
@@ -200,7 +201,8 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     if (!inNodes && !inSegments) continue;
                 }
             }
-            const detail = String(log.error || "").trim().slice(0, 160) || "生成失败";
+            const reason = String(log.error || "").trim();
+            const detail = reason && reason !== "[object Object]" ? reason.slice(0, 160) : "生成失败";
             // 日志派生项无 drama_pipeline_jobs 归属：「全部重试」重排的是作业行集合，永不包含它们。
             // 显式标 logOnly + 明示不可重试原因，避免卡片标题/按钮计数把它们算成可重试对象
             // （2026-12-12 实证：5 条无段归属预设下线日志被折成「改编拆镜失败」，按钮却重排作业集合）。
@@ -224,7 +226,7 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     id: `cast:${ep.id}:${String(log.nodeId || log.id)}`,
                     kind: "cast_failed", severity: "error",
                     title: `第 ${ep.no} 集 · 参考图生成失败`,
-                    detail, episodeId: ep.id, episodeNo: ep.no,
+                    detail, episodeId: ep.id, episodeNo: ep.no, canvasId,
                     nodeId: String(log.nodeId || ""), logId: log.id,
                     ...logOnlyMark,
                 });
@@ -233,21 +235,18 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
                     id: `episode:${ep.id}:${log.id}`,
                     kind: "episode_error", severity: "error",
                     title: `第 ${ep.no} 集：${ep.title}`,
-                    detail, episodeId: ep.id, episodeNo: ep.no, logId: log.id,
+                    detail, episodeId: ep.id, episodeNo: ep.no, canvasId, logId: log.id,
                     ...logOnlyMark,
                 });
             }
-            produced += 1;
         }
-        // 兼容历史数据：本集被标失败但拿不到逐目标失败（如仅有 Aggregate 错误）时保留原归并卡片。
-        // 例外：本集提供了当前链路引用集合，且所有失败日志目标都被判定为孤儿（不在链路里），
-        // 说明这些失败已随资产迁移失效，不再显示兜底卡片，否则界面仍会残留一条红色失败。
-        const allFilteredAsOrphan = Boolean(active) && sawFailedLog && produced === 0;
-        if (produced === 0 && !allFilteredAsOrphan) {
+        // 只有独立的失败汇总才需要兜底。当前 Clip 绑定只负责定位，不能凭它创建失败卡。
+        // 若逐目标失败均为孤儿，也不能还原成整集错误。
+        if (!failed.length && hasAggregateError) {
             items.push({
                 id: `episode:${ep.id}`, kind: "episode_error", severity: "error",
                 title: `第 ${ep.no} 集：${ep.title}`,
-                detail: String(ep.error || `${ep.jobs.failed} 个生成任务失败`),
+                detail: aggregate || `${failedCount} 个生成任务失败`,
                 episodeId: ep.id, episodeNo: ep.no,
             });
         }

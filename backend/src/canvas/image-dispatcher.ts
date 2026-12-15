@@ -136,6 +136,7 @@ export class CanvasImageDispatcher {
         ...imageTaskSettings(normalized),
         resultPolicy: normalized.resultPolicy || "replace-active",
         imageTargetSize: normalized.imageIds && prepared.targetSize ? prepared.targetSize : undefined,
+        entityImageTarget: prepared.entityImageTarget,
       },
     );
     try {
@@ -454,7 +455,7 @@ export class CanvasImageDispatcher {
     return {
       onCompleted: async (result, task) => {
         const written = this.stores.projects.writeBackCanvasImageTask(
-          task,
+          result.failure ? { ...task, status: "failed", error: result.failure.message } : task,
           {
             projectId: input.projectId!,
             nodeId: input.nodeId!,
@@ -474,11 +475,13 @@ export class CanvasImageDispatcher {
         // 正式制作资产实体节点的生成结果还要写回制作台资产卡与实体节点权威图，
         // 否则资产卡一直显示未生成、后续取参考图仍读不到这张图。普通生成节点没有
         // productionEntity 绑定，sync 会明确跳过，不改变既有画布生成行为。
-        const storedKey = String(
-          (((written.project.nodes || []) as Array<Record<string, any>>)
-            .find((node) => node?.id === input.nodeId)?.metadata || {}).storageKey || "",
-        );
-        if (!storedKey) return;
+        const saved = (written.project.nodes as Array<Record<string, any>> | undefined)
+          ?.find(node => node.id === input.nodeId)?.metadata;
+        const storedKey = String(saved?.storageKey || "");
+        // Shared references have already followed their local/write-through policy in the ops transaction.
+        // Never re-adopt an unchanged cover as the result of a different outfit, partial batch or stale task.
+        if (result.failure || saved?.sharedAssetReference || saved?.inputOutdated || !storedKey
+          || !result.media.some(media => media.storageKey === storedKey)) return;
         try {
           this.stores.projects.syncProductionAssetImageWriteBack({
             projectId: input.projectId!, nodeId: input.nodeId!, storageKey: storedKey, taskId: task.id,

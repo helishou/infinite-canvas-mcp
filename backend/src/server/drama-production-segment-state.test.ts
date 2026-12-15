@@ -9,10 +9,11 @@ import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { EpisodeProductionService } from "../drama/production.js";
-import { withSegmentState } from "../drama/segment-state.js";
+import { withSegmentState, type SegmentState } from "../drama/segment-state.js";
 import { ensureProductionCanvas } from "../drama/production-canvas.js";
 import { readSegmentStateRuntime, registerDramaProductionRoutes, studioSegmentQueueReader } from "../server/drama-production-routes.js";
 import { compressStoredJsonText } from "../json-storage.js";
+import { completeSegmentPromptWrite, markSegmentPromptRequested } from "../segment-prompt-events.js";
 import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/production-contract";
 
 /** 真值 fixture：剧集绑定画布，两个 H3 Clip 分别对应两个 draft 段。 */
@@ -60,6 +61,22 @@ function fixture(t: TestContext) {
         episodeInfo: (id: string) => ({ id, canvasId: id === "ep" ? "canvas" : null }),
     } as unknown as EpisodeProductionService;
     return { db, stores, media1, media2, service };
+}
+
+async function serveProduction(t: TestContext, db: BackendDatabase) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-state-route-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const app = express();
+    app.use(express.json());
+    const prodService = new EpisodeProductionService(db, undefined, dir);
+    registerDramaProductionRoutes(app, prodService);
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as { port: number }).port;
+
+    const url = `http://127.0.0.1:${port}/drama/episodes/ep/production`;
+    return { service: prodService, url };
 }
 
 const clipOf = (db: BackendDatabase, id: string) =>
@@ -177,7 +194,7 @@ test("readSegmentStateRuntime 在画布段无绑定时从源段派生占位参�
     assert.ok(refs.some((ref: any) => ref.assetId === "asset-char" && ref.label === "<Picture 2>"));
 });
 
-test("readSegmentStateRuntime 读共享画布 canonical 图，不被分集缓存旧 key 带偏", (t) => {
+test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集缓存旧 key 带偏", async (t) => {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     const now = new Date().toISOString();
@@ -187,28 +204,113 @@ test("readSegmentStateRuntime 读共享画布 canonical 图，不被分集缓存
     db.applyCanvasProjectOperations(shared.id, undefined, [{ type: "add_node", id: "shared-char", nodeType: "character", title: "崇良",
         position: { x: 0, y: 0 }, metadata: { productionAssetId: "AC-CHAR", storageKey: "image:shared-canonical" } }], { runtimeWrite: true });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "E", synopsis: "", canvasId: "canvas", createdAt: now, updatedAt: now });
-    const draft = { director: { source: { segments: [{ id: "SEG", shot_ids: ["s1"], mode: "ref2va" }],
+    const draft = { ...emptyEpisodeProduction(), director: {
+        schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
+        sourceHash: "f".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
+        source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+        segments: [{ id: "SEG", shot_ids: ["s1"], mode: "ref2va", referenceOverrides: {
+            mode: "manual", order: [], disabled: [],
+            additions: [{ id: "added", assetId: "AC-CHAR", label: "<Picture 3>", storageKey: "image:manual" }],
+        } }],
         shots: [{ id: "s1", characters: [{ id: "char-a" }], scene_id: "" }],
         asset_plan: [{ id: "AC-CHAR", entity_id: "char-a", kind: "character", asset_name: "崇良",
             sharedSource: { dramaId: "drama", assetId: "AC-CHAR", sourceProjectId: shared.id, sourceNodeId: "shared-char" } }] },
-        assets: { "AC-CHAR": { storageKey: "image:stale-cache" } }, artifacts: [] } } as Record<string, any>;
+        assets: { "AC-CHAR": { version: "v1", status: "generated", storageKey: "image:stale-cache" } }, artifacts: [] } } as Record<string, any>;
     db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,updated_at) VALUES (?,?,?,NULL,?)")
-        .run("ep", 1, compressStoredJsonText(JSON.stringify(draft)), now);
-    const service = { storageDatabase: () => db, episodeInfo: (id: string) => ({ id, canvasId: "canvas", dramaId: "drama" }), get: () => ({ draft }) } as unknown as EpisodeProductionService;
-    const runtime = readSegmentStateRuntime(service, "ep") as any;
+        .run("ep", 1, JSON.stringify(draft), now);
+    const { service, url } = await serveProduction(t, db);
+    const runtime = readSegmentStateRuntime(service, "ep", service.getForRead("ep")) as any;
     const refs = runtime.bindingsBySegment?.["SEG"] || [];
-    assert.equal(refs.length, 1);
+    assert.equal(refs.length, 2);
+    assert.equal(refs[1].storageKey, "image:manual");
     assert.equal(refs[0].storageKey, "image:shared-canonical", "段卡缩略图取共享画布真图");
     assert.notEqual(refs[0].storageKey, "image:stale-cache");
 
     // 画布段已有旧绑定时同样要被共享 canonical 图覆盖（段卡与提交都认同一真值）。
     db.applyCanvasProjectOperations("canvas", undefined, [{ type: "add_node", id: "h3", nodeType: "minimax-h3", title: "H3",
         position: { x: 0, y: 0 }, metadata: { segments: [{ id: "clip", productionClipProjection: { targetId: "SEG" },
-            referenceBindings: [{ id: "rb", assetId: "AC-CHAR", label: "<Picture 1>", storageKey: "image:stale-cache" }] }] } }], { runtimeWrite: true });
-    const runtime2 = readSegmentStateRuntime(service, "ep") as any;
-    const refs2 = runtime2.bindingsBySegment?.["SEG"] || [];
-    assert.equal(refs2.length, 1);
-    assert.equal(refs2[0].storageKey, "image:shared-canonical", "已有画布绑定也取共享真图");
+            referenceBindings: [
+                { id: "rb", assetId: "AC-CHAR", label: "<Picture 1>", storageKey: "image:stale-cache" },
+                { id: "look", assetId: "AC-CHAR", label: "<Picture 2>", storageKey: "image:outfit", pictureBindingId: "look-b" },
+                { id: "added", assetId: "AC-CHAR", label: "<Picture 3>", storageKey: "image:manual" },
+                { id: "pinned", assetId: "AC-CHAR", label: "<Picture 4>", storageKey: "image:pinned",
+                    resultSelectionPolicy: { mode: "selected_result", resultId: "second" } },
+            ] }] } }], { runtimeWrite: true });
+    const before = db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    const body = await response.json() as any;
+    const state = body.production.draft.director.source.segments[0].state;
+    const saved = clipOf(db, "clip").referenceBindings;
+    assert.deepEqual(state.references, saved.map((row: any, index: number) => ({
+        label: row.label, assetId: row.assetId, storageKey: index ? row.storageKey : "image:shared-canonical", sent: true,
+    })), "自动槽跟随共享主图，保留画布登记的独立素材 ID 和选图");
+    assert.deepEqual(state.references.map((row: any) => row.storageKey),
+        ["image:shared-canonical", "image:outfit", "image:manual", "image:pinned"]);
+    const queued = studioSegmentQueueReader(service).readEpisode("ep").segments[0];
+    assert.deepEqual((queued.state as SegmentState).references, state.references);
+    const runtime2 = readSegmentStateRuntime(service, "ep", service.getForRead("ep"));
+    assert.equal(runtime2?.bindingsBySegment?.SEG?.[0].storageKey, "image:shared-canonical");
+    assert.equal(runtime2?.clipStates?.SEG?.referenceBindings, runtime2?.bindingsBySegment?.SEG);
+
+    // 旧快照不同槽位可能共用同一素材 ID；不能借取共享主图覆盖用户手选。
+    const project = db.getCanvasProject("canvas")!;
+    const clip = (project.nodes[0].metadata as any).segments[0];
+    for (const binding of clip.referenceBindings) binding.assetId = "AC-CHAR";
+    const legacy = readSegmentStateRuntime(service, "ep", service.getForRead("ep"), { project });
+    assert.deepEqual(legacy?.bindingsBySegment?.SEG?.map(row => row.storageKey),
+        ["image:shared-canonical", "image:outfit", "image:manual", "image:pinned"]);
+    const unrelated = service.getForRead("ep");
+    (unrelated.draft.director!.source.asset_plan as any[])[0].sharedSource.sourceNodeId = "different-node";
+    const unmatched = readSegmentStateRuntime(service, "ep", unrelated, { project });
+    assert.equal(unmatched?.bindingsBySegment?.SEG?.[0].storageKey, "image:stale-cache", "来源身份不符时不能按素材 ID 猜图");
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before, "只读展示不能重写源稿、画布和历史");
+});
+
+test("空 Clip 的拆镜占位也要遵守本段删图、手选和禁用，不复活已删的参考图", t => {
+    const { service } = fixture(t);
+    const source = {
+        segments: [{ id: "E01-SEG02", shot_ids: ["s"], mode: "ref2va", referenceOverrides: {
+            mode: "manual", order: ["manual"], disabled: ["manual"],
+            excluded: [{ storageKey: "image:removed" }],
+            additions: [{ id: "manual", label: "<Picture 1>", assetId: "added", storageKey: "image:added" }],
+        } }],
+        shots: [{ id: "s", characters: ["P"] }], asset_plan: [{ id: "A", entity_id: "P", kind: "character" }],
+    };
+    const draft = { director: { source, assets: { A: { storageKey: "image:removed" } } } };
+    const runtime = readSegmentStateRuntime(service, "ep", { draft } as any);
+    const state = withSegmentState({ draft }, runtime, "ep").draft.director.source.segments[0].state;
+    assert.deepEqual(state.references, [
+        { label: "<Picture 1>", assetId: "added", sent: false, missingReason: "参考图已禁用" },
+    ]);
+    assert.equal(state.request.referencesSent, 0);
+
+    source.segments[0].referenceOverrides.additions = [];
+    const noSelection = { director: { ...draft.director, artifacts: [
+        { targetId: "E01-SEG02", references: [{ storageKey: "image:old-artifact" }] },
+    ] } };
+    const empty = readSegmentStateRuntime(service, "ep", { draft: noSelection } as any);
+    assert.deepEqual(empty?.bindingsBySegment?.["E01-SEG02"], []);
+    assert.deepEqual(withSegmentState({ draft: noSelection }, empty, "ep").draft.director.source.segments[0].state.references, []);
+});
+
+test("提示词已重写成功，缺画布仍读本集事件行，有画布也不再混入旧撰写任务", t => {
+    const { db, service } = fixture(t);
+    const id = "E01-SEG01";
+    const revision = markSegmentPromptRequested(db.db, "ep", id, "current");
+    assert.equal(completeSegmentPromptWrite(db.db, "ep", id, { expectedRevision: revision, ok: true }), true);
+    db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, segment_id, error) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run("old", "canvas-text", "failed", "{}", "{}", "2026-01-01", "2026-01-01", "canvas", id, "旧错误");
+    const before = db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const draft = { director: { source: { segments: [{ id }] }, artifacts: [{ targetId: id, promptError: "旧编译失败" }] } };
+    for (const queue of [{ project: null }, undefined]) {
+        const runtime = readSegmentStateRuntime(service, "ep", { draft } as any, queue);
+        const state = withSegmentState({ draft }, runtime, "ep").draft.director.source.segments[0].state;
+        assert.equal(state.promptStatus, "ready");
+        assert.equal(state.promptError, undefined);
+        assert.equal(runtime?.promptWriteTasks?.[id], undefined);
+    }
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before);
 });
 
 test("route 派生 runtime 经 withSegmentState 下发到每段 state", (t) => {
@@ -229,8 +331,6 @@ test("route 派生 runtime 经 withSegmentState 下发到每段 state", (t) => {
 
 test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessable 真值", async (t) => {
     const { db } = fixture(t);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-state-route-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const director = {
         schemaVersion: 1,
         engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
@@ -246,16 +346,7 @@ test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessabl
     db.db.prepare("INSERT INTO episode_productions (episode_id, revision, draft_json, published_json, published_version, updated_at) VALUES (?,?,?,?,?,?)")
         .run("ep", 1, JSON.stringify(draft), JSON.stringify(draft), 1, now);
 
-    const app = express();
-    app.use(express.json());
-    const prodService = new EpisodeProductionService(db, undefined, dir);
-    registerDramaProductionRoutes(app, prodService);
-    const server = app.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    const port = (server.address() as { port: number }).port;
-
-    const url = `http://127.0.0.1:${port}/drama/episodes/ep/production`;
+    const { service: prodService, url } = await serveProduction(t, db);
     const reads = t.mock.method(db, "getCanvasProject");
     const summary = await fetch(url + "?view=summary");
     assert.equal(summary.status, 200);

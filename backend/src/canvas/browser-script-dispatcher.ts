@@ -47,6 +47,7 @@ export class CanvasBrowserScriptDispatcher {
             executor,
             model: input.model,
             mode: input.mode,
+            entityImageTarget: prepared.entityImageTarget,
             ...(targetSize && input.mode === "image" ? { imageTargetSize: targetSize } : {}),
             ...(targetSize && input.mode === "video" ? { videoTargetSize: targetSize } : {}),
         });

@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { archivedMediaDigest } from "./archived-media-digest.js";
+import { entityImageTarget } from "./image-result-slots.js";
 import type { Asset, BackendDatabase, CanvasProject } from "../db.js";
 import type { CanvasCommandContext, CanvasCommit } from "./collaboration.js";
 import { commandFingerprint, collaborationError } from "./collaboration.js";
@@ -347,12 +348,28 @@ export function captureAssetEdits(db: BackendDatabase, project: CanvasProject, o
     const touched = new Set([...(isText ? ["metadata.content"] : []), ...(Object.keys(operation.patch || {}).includes("title") ? ["title"] : []), ...Object.keys(operation.metadata || {}).map(k => `metadata.${k}`), ...(operation.metadataDelete as string[] || []).map(k => `metadata.${k}`)]);
     if (ref.writeThrough) {
         if (context?.source?.kind === "task") {
-            const taskId = String(node.metadata?.generationTaskId || node.metadata?.runtimeTaskId || String(context.source.clientId || "").replace(/^task:/, ""));
+            const taskId = String(context.source.clientId || "").replace(/^task:/, "");
             const task = taskId ? db.getTask(taskId) : null;
-            const storageKey = String(node.metadata?.storageKey || "");
-            const outputs = task ? [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as Array<Record<string, unknown>> : [])] : [];
-            if (!task || task.status !== "succeeded" || task.projectId !== project.id || task.nodeId !== node.id || node.metadata?.inputOutdated === true
-                || !storageKey || !outputs.some(output => String(output.storageKey || "") === storageKey)) return [];
+            const completion = context.imageCompletion;
+            if (completion && completion.nodeId === node.id) {
+                // Task success is published *after* the canvas commit. Only the in-process
+                // dispatcher's exact, archived output can enter this path during that gap.
+                const slot = node.type === "character"
+                    ? node.metadata?.characterImages?.[node.metadata.characterGenerationTargetIndex]
+                    : node.metadata?.[node.type + "Image"];
+                if (!context.runtimeWrite || !task || task.status !== "running" || task.projectId !== project.id || task.nodeId !== node.id
+                    || (task.kind !== "canvas-image" && !(task.kind === "canvas-browser-script" && task.input.mode === "image"))
+                    || completion.taskId !== taskId || previousNode?.metadata?.runtimeTaskId !== taskId || node.metadata?.generationTaskId !== taskId
+                    || node.metadata.inputOutdated || completion.storageKey !== slot?.storageKey
+                    || (task.params.entityImageTarget && task.params.entityImageTarget !== entityImageTarget(previousNode))) {
+                    throw new Error("共享实体写回与当前任务、目标或归档媒体不匹配");
+                }
+            } else {
+                const storageKey = String(node.metadata?.storageKey || "");
+                const outputs = task ? [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as Array<Record<string, unknown>> : [])] : [];
+                if (!task || task.status !== "succeeded" || task.projectId !== project.id || task.nodeId !== node.id || node.metadata?.inputOutdated === true
+                    || !storageKey || !outputs.some(output => String(output.storageKey || "") === storageKey)) return [];
+            }
         }
         const sourceNode = rawSource;
         const before = previousNode || node;

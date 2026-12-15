@@ -336,3 +336,34 @@ test("historical navigation verifies the current episode, canvas and exact produ
     assert.equal(resolveInboxSegmentFocus(item, { ...current, episodeId: "other-episode" }), null);
     assert.equal(resolveInboxSegmentFocus(item, { ...current, archived: true }), null);
 });
+
+test("an H3 binding does not turn an empty or recovered log into an aggregate failure", () => {
+    const owner = episode({ jobs: { failed: 0, succeeded: 0, running: 0 } });
+    const refs: InboxActiveRefMap = new Map([[owner.id, {
+        nodes: new Set(), segments: new Set(["seg"]),
+        clips: new Map([[inboxClipKey("h3", "clip"), "seg"]]),
+    }]]);
+    const failed = log({ platform: "comfyui", nodeId: "h3", segmentId: "clip", finishedAt: "2026-12-13T07:01:00Z" });
+    assert.deepEqual(deriveInboxFailureItems([owner], [], refs), []);
+    assert.equal(deriveInboxFailureItems([owner], [failed], refs)[0].currentSegmentId, "seg");
+    for (const status of ["running", "success"]) {
+        const newer = { ...failed, id: "newer", status, finishedAt: "2026-12-13T07:03:00Z" };
+        assert.deepEqual(deriveInboxFailureItems([owner], [newer, failed], refs), []);
+        const otherCanvas = { ...newer, projectId: "other-canvas" };
+        assert.deepEqual(deriveInboxFailureItems([owner], [otherCanvas, failed], refs).map(item => item.logId), [failed.id]);
+    }
+});
+
+test("episode diagnostics use only current targets, newest failure first, without a second error count", () => {
+    const owner = episode({ jobs: undefined });
+    const refs: InboxActiveRefMap = new Map([[owner.id, {
+        nodes: new Set(["image"]), segments: new Set(["seg"]), clipBindingsPending: true,
+    }]]);
+    const items = deriveInboxFailureItems([owner], [
+        log({ id: "image", nodeId: "image", finishedAt: "2026-12-13T07:00:00Z" }),
+        log({ id: "prompt", platform: "canvas-text", nodeId: "text", segmentId: "seg", finishedAt: "2026-12-13T07:03:00Z" }),
+        log({ id: "deleted", platform: "comfyui", nodeId: "h3", segmentId: "removed", finishedAt: "2026-12-13T07:04:00Z" }),
+    ], refs);
+    assert.deepEqual(items.map(item => [item.canvasId, item.logId]), [["canvas1", "prompt"], ["canvas1", "image"]]);
+    assert.equal(inboxBulkRetryableCount(items), 0);
+});

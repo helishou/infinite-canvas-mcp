@@ -12,7 +12,8 @@ import { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionC
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { productionCompileSchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionReadSchema, projectProductionRead, projectProductionVersion, validateProductionSourceFields } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
-import { deriveSegmentStates, withSegmentState, type SegmentStateRuntime } from "../drama/segment-state.js";
+import { deriveSegmentStates, segmentPromptStatus, withSegmentState, type SegmentStateBinding, type SegmentStateClip, type SegmentStateRuntime } from "../drama/segment-state.js";
+import { applySegmentReferenceOverrides } from "../drama/clip-inputs.js";
 import { deriveSegmentReferenceBindings } from "../drama/segment-reference-bindings.js";
 import { entityStorageMap } from "../drama/reference-storage.js";
 import type { CanvasProject } from "../db.js";
@@ -53,34 +54,18 @@ function batchReceipt(batch: ReturnType<EpisodeProductionService["getBatch"]>) {
         canvasRevision: snapshot.canvasRevision, planHash: snapshot.planHash, targets: snapshot.targets.map(({ id, nodeId, segmentId, inputHash, dependencies }) => ({ id, nodeId, segmentId, inputHash, dependencies })), blockedTargets: snapshot.blockedTargets, warnings: snapshot.warnings } };
 }
 
-/**
- * 画布 Clip 段状态真值：逐字段从 metadata.segments[] 原样搬运，缺席字段留 undefined（不编造默认）。
- * referenceBindings 只取 storageKey/label/ordinal（真实存储里 ordinal 常写作 order）。
- */
-type ClipStateTruth = {
-    status?: string;
-    errorDetails?: unknown;
-    inputOutdated?: boolean;
-    resultStorageKey?: string;
-    tailFrameContinuation?: boolean;
-    taskMode?: string;
-    referenceBindings?: Array<{ storageKey?: string; label?: string; ordinal?: number }>;
-    segmentIndex?: number;
-    /** 渠道排队原因：tasks/generation_logs 的 params.waitReason，拿到槽位后会被清空，只有非空才填。 */
-    waitReason?: string;
-    /** 画布段上人工/Agent 写入的提示词真值，以及写入时的制作源哈希（用于判定「提示词是否已过期」）。 */
-    prompt?: string;
-    promptSourceHash?: string;
-};
-
-type BindingTruth = { storageKey?: string; label?: string; ordinal?: number; enabled?: boolean; assetId?: string };
-
 /** 画布参考绑定真值：真实存储里序号写作 order，少数写作 ordinal；enabled/assetId 也原样带给下游过滤。 */
-function collectBindings(segment: any): BindingTruth[] | undefined {
+function collectBindings(segment: any, sharedKeys: Map<string, string>, overrides?: Record<string, any>): SegmentStateBinding[] | undefined {
     if (!Array.isArray(segment?.referenceBindings)) return undefined;
     return segment.referenceBindings.map((binding: any) => {
-        const item: BindingTruth = {};
-        if (typeof binding?.storageKey === "string" && binding.storageKey) item.storageKey = binding.storageKey;
+        const item: SegmentStateBinding = {};
+        // 只有自动跟随共享资产的槽位用当前主图。精确选图、服装及本段手选由正式投影负责。
+        const manual = binding?.pictureBindingId || binding?.sourceNodeId || binding?.outfitId
+            || binding?.resultSelectionPolicy?.mode === "selected_result"
+            || (Array.isArray(overrides?.additions) && overrides.additions.some((row: any) => row?.id === binding?.id))
+            || (Array.isArray(overrides?.lookOverrides) && overrides.lookOverrides.some((row: any) => row?.toStorageKey === binding?.storageKey));
+        const storageKey = (!manual && sharedKeys.get(binding?.assetId)) || binding?.storageKey;
+        if (typeof storageKey === "string" && storageKey) item.storageKey = storageKey;
         if (typeof binding?.label === "string" && binding.label) item.label = binding.label;
         const ordinal = binding?.ordinal ?? binding?.order;
         if (typeof ordinal === "number" && Number.isFinite(ordinal)) item.ordinal = ordinal;
@@ -90,8 +75,8 @@ function collectBindings(segment: any): BindingTruth[] | undefined {
     });
 }
 
-function collectClipState(segment: any, bindings?: BindingTruth[]): ClipStateTruth {
-    const state: ClipStateTruth = {};
+function collectClipState(segment: any, bindings?: SegmentStateBinding[]): SegmentStateClip {
+    const state: SegmentStateClip = {};
     if (typeof segment?.status === "string" && segment.status) state.status = segment.status;
     if (segment?.errorDetails !== undefined && segment.errorDetails !== null) state.errorDetails = segment.errorDetails;
     if (typeof segment?.inputOutdated === "boolean") state.inputOutdated = segment.inputOutdated;
@@ -143,8 +128,21 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             .map(row => ({ episodeId: row.episode_id, status: row.status, error: row.error }));
         const runtime: SegmentStateRuntime = { jobs, runs };
 
+        const episode = service.episodeInfo(episodeId);
+        // 事件行属于分集而非画布。即使画布暂时读不到，本轮状态和错误也必须同源。
         try {
-            const episode = service.episodeInfo(episodeId);
+            const rows = db.prepare(
+                "SELECT segment_id, prompt_status, prompt_error, prompt_revision, input_hash, task_id FROM episode_segment_prompt_states WHERE episode_id=?",
+            ).all(episodeId) as Array<{ segment_id: string; prompt_status: string; prompt_error: string | null; prompt_revision: number; input_hash: string; task_id: string | null }>;
+            const promptStates: NonNullable<SegmentStateRuntime["promptStates"]> = {};
+            for (const row of rows) {
+                const status = segmentPromptStatus(row.prompt_status);
+                if (status) promptStates[row.segment_id] = { status, error: row.prompt_error, revision: row.prompt_revision, inputHash: row.input_hash, taskId: row.task_id };
+            }
+            if (Object.keys(promptStates).length) runtime.promptStates = promptStates;
+        } catch { /* 旧库缺表时保留撰写任务与编译回执的回退。 */ }
+
+        try {
             const canvasId = String(episode?.canvasId || "");
             const project = queue ? queue.project : canvasId ? backend.getCanvasProject(canvasId) : undefined;
             if (!project) return runtime;
@@ -157,22 +155,38 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             try { director = (production ?? service.get(episodeId)).draft?.director || {}; }
             catch { /* 无正式稿时仍可读取当前画布的任务状态。 */ }
             const source = director.source || {};
+            const segRows = Array.isArray(source.segments) ? source.segments as Array<Record<string, any>> : [];
+            const sourceById = new Map(segRows.map(seg => [String(seg?.id || ""), seg]));
             const customSegments: Record<string, boolean> = {};
             const reprocessablePairs: Array<{ targetId: string; clipId: string }> = [];
-            const clipStates: Record<string, ClipStateTruth> = {};
+            const clipStates: Record<string, SegmentStateClip> = {};
             // 下游 segment-state 同时读 bindingsBySegment（references 真值源）；与 clipStates.referenceBindings 同源同值。
-            const bindingsBySegment: Record<string, BindingTruth[]> = {};
+            const bindingsBySegment: Record<string, SegmentStateBinding[]> = {};
             // 共享画布 canonical 图优先于画布段里可能过期的 storageKey；提交路径同样以它为真值。
             const storageOverride = new Map<string, string>();
+            const sharedKeys = new Map<string, string>();
             try {
                 const nodes = [...(Array.isArray(project.nodes) ? project.nodes : [])] as Array<Record<string, any>>;
                 const dramaId = String(episode?.dramaId || "");
                 const sharedCanvasId = dramaId ? backend.listCanvasFolders(dramaId)[0]?.sharedAssetCanvasId : undefined;
                 if (sharedCanvasId && sharedCanvasId !== canvasId) {
                     const sharedNodes = backend.getCanvasProject(sharedCanvasId)?.nodes;
-                    if (Array.isArray(sharedNodes)) nodes.push(...sharedNodes as Array<Record<string, any>>);
+                    if (Array.isArray(sharedNodes)) {
+                        // 用本剧目已登记的来源身份限定已有 Clip 的刷新；本集素材和共享素材同名不代表同源。
+                        const sharedById = new Map(sharedNodes.map(node => [node.id, node]));
+                        for (const plan of Array.isArray(source.asset_plan) ? source.asset_plan : []) {
+                            const ref = plan?.sharedSource;
+                            if (ref?.sourceProjectId !== sharedCanvasId || ref.dramaId !== dramaId) continue;
+                            const assetId = String(plan.id || plan.asset_id || "");
+                            const node = sharedById.get(ref.sourceNodeId);
+                            if (!node || node.metadata?.productionAssetId !== assetId) continue;
+                            const key = entityStorageMap([node], { asset_plan: [plan] }).get(assetId);
+                            if (key) sharedKeys.set(assetId, key);
+                        }
+                        nodes.push(...sharedNodes as Array<Record<string, any>>);
+                    }
                 }
-                for (const [assetId, key] of entityStorageMap(nodes, source)) storageOverride.set(assetId, key);
+                for (const [assetId, key] of entityStorageMap(nodes, source)) storageOverride.set(assetId, sharedKeys.get(assetId) ?? key);
             } catch { /* 共享节点读不到时沿用画布段绑定，不阻断其它真值 */ }
             // segment_id（Clip id）与 targetId 都可能出现在 tasks/generation_logs 上，两者都登记。
             const clipKeys = new Map<string, string>();
@@ -183,16 +197,10 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 const clipId = String(segment?.id || "");
                 // This eligibility flag is used by the workbench, not the queue.
                 if (clipId && !queue) reprocessablePairs.push({ targetId, clipId });
-                const bindings = collectBindings(segment);
+                const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
                 const state = collectClipState(segment, bindings);
                 if (Object.keys(state).length) clipStates[targetId] = state;
-                if (bindings) {
-                    const overridden = bindings.map((binding) => {
-                        const key = storageOverride.get(String(binding.assetId || ""));
-                        return key ? { ...binding, storageKey: key } : binding;
-                    });
-                    bindingsBySegment[targetId] = overridden;
-                }
+                if (bindings) bindingsBySegment[targetId] = bindings;
                 if (clipId) clipKeys.set(clipId, targetId);
                 clipKeys.set(targetId, targetId);
             }
@@ -223,22 +231,13 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             } catch {
                 // waitReason 只是诊断信息：读不到（旧库无列/损坏 BLOB）不影响其它真值。
             }
-            // 段提示词撰写任务真值：制作台直写链的 canvas-text 任务按 (projectId, targetId) 归属落库，
-            // 取最近一条的终态/进行态派生段 promptStatus，刷新后失败原因与进行态不再回落 artifact 的 stale/none。
+            // 只有缺有效事件行的段才需要读旧撰写任务和日志。
             try {
-                const draftSegIds: string[] = [];
-                try {
-                    const sourceSegs = source.segments;
-                    if (Array.isArray(sourceSegs)) for (const seg of sourceSegs as Array<Record<string, any>>) {
-                        const id = String(seg?.id || "");
-                        if (id) draftSegIds.push(id);
-                    }
-                } catch { /* 制作稿读不到时只用画布段 targetId 集合，撰写真值仍可按画布段派生 */ }
                 const targetIds = [...new Set([
                     ...Object.keys(clipStates),
-                    ...segments.map((segment: any) => String(segment?.productionClipProjection?.targetId || segment?.id || "")).filter(Boolean),
-                    ...draftSegIds,
-                ])];
+                    ...segments.map((segment: any) => String(segment?.productionClipProjection?.targetId || segment?.id || "")),
+                    ...sourceById.keys(),
+                ])].filter(id => id && !runtime.promptStates?.[id]);
                 if (canvasId && targetIds.length) {
                     const placeholders = targetIds.map(() => "?").join(",");
                     const promptWriteTasks: Record<string, { status?: string; error?: string; updatedAt?: string }> = {};
@@ -271,45 +270,37 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             } catch {
                 // 撰写任务真值读不到（旧库缺列）不影响其它段状态真值。
             }
-            // 阶段1双跑：状态表段行旁路读取（仅诊断，不参与现行下发；表不存在时静默跳过）。
-            try {
-                const stateRows = db.prepare(
-                    "SELECT segment_id, prompt_status, prompt_error, prompt_revision, input_hash, task_id FROM episode_segment_prompt_states WHERE episode_id=?",
-                ).all(episodeId) as Array<{ segment_id: string; prompt_status: string; prompt_error: string | null; prompt_revision: number; input_hash: string; task_id: string | null }>;
-                if (stateRows.length) {
-                    const promptStates: Record<string, { status: string; error?: string | null; revision?: number; inputHash?: string; taskId?: string | null }> = {};
-                    for (const r of stateRows) promptStates[r.segment_id] = { status: r.prompt_status, error: r.prompt_error, revision: r.prompt_revision, inputHash: r.input_hash, taskId: r.task_id };
-                    runtime.promptStates = promptStates;
-                }
-            } catch {
-                // 状态表未建（<54 库）或读不到：双跑跳过，现行派生不受影响。
-            }
             // 读时占位：拆镜刚完成、画布段还没有 referenceBindings 时，从制作稿的结构化镜头引用
             // 派生「参考图N」条目（含未归档图的灰态），让段卡一拆完就挂图，与影策 request.references 同语义。
             // storageOverride 取画布实体节点的真图，director.assets 缓存被 compile/apply 清空也不影响。
             try {
                 // storageOverride 已在循环前按共享+分集节点算好，这里只用它派生无绑定段的占位。
-                const segRows = Array.isArray(source.segments) ? source.segments as Array<Record<string, any>> : [];
                 const shotRows = Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [];
                 for (const seg of segRows) {
                     // 源段 id 就是画布 H3 段 productionClipProjection.targetId 的指向；源段自身没有 projection 字段。
                     const targetId = String(seg?.id || "");
                     if (!targetId || (bindingsBySegment[targetId] || []).length) continue;
                     const shotIds = (Array.isArray(seg?.shot_ids) ? seg.shot_ids : []).map(String);
-                    const derived = deriveSegmentReferenceBindings(source, director, String(seg.id || targetId), shotIds, shotRows, storageOverride, true);
-                    const bindings = derived.bindings.map((binding: Record<string, any>) => ({
+                    const derived = deriveSegmentReferenceBindings(source, director, targetId, shotIds, shotRows, storageOverride, true);
+                    // 沿用正式投影的删图、手选、排序、禁用策略。明确删光时保留 []，不能再回退旧编译图。
+                    const projected = applySegmentReferenceOverrides({ referenceBindings: derived.bindings }, [seg], targetId);
+                    const bindings = projected.referenceBindings.map((binding: Record<string, any>) => ({
                         storageKey: String(binding.storageKey || "") || undefined,
                         label: String(binding.label || ""),
                         ordinal: typeof binding.order === "number" ? binding.order + 1 : undefined,
                         assetId: String(binding.assetId || "") || undefined,
+                        enabled: binding.enabled,
                     }));
-                    if (bindings.length) bindingsBySegment[targetId] = bindings;
+                    if (bindings.length || seg.referenceOverrides) {
+                        bindingsBySegment[targetId] = bindings;
+                        if (clipStates[targetId]) clipStates[targetId].referenceBindings = bindings;
+                    }
                 }
             } catch {
                 // 读时占位失败不影响其它段真值（旧库缺字段时保持无 chip）。
             }
-            if (Object.keys(clipStates).length) (runtime as any).clipStates = clipStates;
-            if (Object.keys(bindingsBySegment).length) (runtime as any).bindingsBySegment = bindingsBySegment;
+            if (Object.keys(clipStates).length) runtime.clipStates = clipStates;
+            if (Object.keys(bindingsBySegment).length) runtime.bindingsBySegment = bindingsBySegment;
 
             if (reprocessablePairs.length) {
                 const reprocessableSegments: Record<string, boolean> = {};

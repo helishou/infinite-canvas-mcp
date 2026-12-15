@@ -28,6 +28,7 @@ try {
         const page = await browser.newPage({ viewport: { width: 1366, height: 840 } });
         const writes = [], errors = [];
         let dropPromptOnNextRead = false;
+        let healthyLogs = null;
         page.on("pageerror", error => errors.push(error.message));
         await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
         await page.route("**/*", async route => {
@@ -41,7 +42,7 @@ try {
                 lease: { active: true, owned: true, expiresAt: Date.now() + 60_000 },
             };
             if (url.pathname === "/drama/projects/demo/episodes") json.episodes = [episode];
-            if (url.pathname === "/generation-logs") json.logs = logs;
+            if (url.pathname === "/generation-logs") json.logs = healthyLogs ?? logs;
             if (url.pathname === "/drama/demo/pipeline/status") {
                 json.jobs = [];
                 json.jobCounts = { failed: 0, retryableFailed: 0, running: 0, queued: 0, succeeded: 0 };
@@ -49,11 +50,13 @@ try {
             if (url.pathname === "/drama/episodes/ep4") {
                 json.episode = episode;
                 json.canvas = { id: "canvas4", nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments: [
-                    { id: "canvas-video-clip", productionClipProjection: { targetId: "seg-video" }, prompt: "丹炉明灭", status: "failed", errorDetails: "查询 ComfyUI 任务状态失败" },
+                    { id: "canvas-video-clip", productionClipProjection: { targetId: "seg-video" }, prompt: "丹炉明灭",
+                        ...(healthyLogs ? { status: "success" } : { status: "failed", errorDetails: "查询 ComfyUI 任务状态失败" }) },
                 ] } }] };
             }
             if (url.pathname === "/drama/episodes/ep4/production") {
-                const active = dropPromptOnNextRead ? segments.filter(item => item.id !== "seg-prompt") : segments;
+                const active = healthyLogs ? segments.map(segment => ({ ...segment, state: {} }))
+                    : dropPromptOnNextRead ? segments.filter(item => item.id !== "seg-prompt") : segments;
                 json.production = { episodeId: "ep4", revision: 1, draft: { director: { assets: {}, source: {
                     version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
                     fps_num: 24, fps_den: 1, scenes: [],
@@ -63,13 +66,16 @@ try {
             }
             return route.fulfill({ json });
         });
-        await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep4&theme=" + theme);
+        const entry = origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep4&theme=" + theme;
+        await page.goto(entry);
         const inboxTab = page.getByRole("navigation", { name: "制作台视图" }).getByRole("button", { name: /待处理/ });
         await inboxTab.click();
         const inbox = page.locator("[data-studio-inbox]");
         const retryAll = inbox.getByRole("button", { name: "全部重试", exact: true });
         await retryAll.waitFor();
+        await inbox.locator("[data-studio-inbox-summary]").getByText(/2 项历史日志不可重试/).waitFor();
         assert.equal(await retryAll.isDisabled(), true, "historical logs are not jobs");
+        assert.equal(await inbox.locator("[data-studio-logonly-hint]").count(), 2, "both historical failures are labelled");
 
         const writePrompt = inbox.getByRole("button", { name: "去本段撰写提示词", exact: true });
         await writePrompt.click();
@@ -93,10 +99,29 @@ try {
         await writePrompt.click();
         await page.getByText(/该历史段已删除、重新拆分或无法唯一对应当前段/).waitFor();
         assert.equal(await editor.count(), 0, "deleted targets never fall back to a different segment");
+        // A mapped H3 Clip is an address for historical failures, not a failure in itself.
+        for (const history of [[], [
+            { ...logs[0], id: "recovered", status: "success", error: "", finishedAt: "2026-12-13T07:02:00Z" },
+            { ...logs[0], finishedAt: "2026-12-13T07:01:00Z" },
+        ]]) {
+            healthyLogs = history;
+            await page.goto(entry);
+            await page.locator('[data-studio-panel="script"]').waitFor();
+            const tone = await page.locator("[data-studio-episode-tone]").first().getAttribute("data-studio-episode-tone");
+            await inboxTab.click();
+            await inbox.locator("[data-studio-inbox-summary]").getByText(/共 \d+ 类/).waitFor();
+            const badge = (await inboxTab.innerText()).trim();
+            const text = await inbox.innerText();
+            assert.equal(badge, "待处理", "healthy or recovered Clips should never create pending failures");
+            assert.equal(tone, "pending");
+            assert.match(text, /1 集待审阅/);
+            assert.equal(await inbox.locator("[data-studio-logonly-hint]").count(), 0, "review cards are not historical failures");
+            assert.doesNotMatch(text, /个生成任务失败|Hermes ACP/);
+        }
         assert.deepEqual(writes, [], "opening, reopening or rejecting a historical issue makes no generation or retry request");
         assert.deepEqual(errors, []);
         await page.close();
-        console.log(`PASS ${theme}: correct prompt editor, video card focus, deleted target and no mutation`);
+        console.log(`PASS ${theme}: correct prompt editor, video card focus, deleted target, healthy and recovered episodes, no mutation`);
     }
 } finally {
     await browser?.close();

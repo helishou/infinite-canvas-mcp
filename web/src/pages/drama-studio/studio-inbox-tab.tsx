@@ -329,7 +329,7 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                                             <RotateCcw className="size-3" /> 手动重试{manualJobIds.length > 1 ? ` ${manualJobIds.length} 项` : ""}
                                         </button>
                                     ) : null}
-                                    {g.items.every((i) => i.logOnly) ? (
+                                    {g.items.length > 0 && g.items.every((i) => i.logOnly) ? (
                                         <span data-studio-logonly-hint className="max-w-[180px] text-right text-[10px] leading-tight text-muted-foreground" title={g.items[0]?.retryHint || ""}>
                                             历史记录，不会重新排队
                                         </span>

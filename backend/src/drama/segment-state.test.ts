@@ -336,6 +336,23 @@ test("request.operation：taskMode 映射与承接首帧覆盖", () => {
     assert.equal(deriveSegmentState(segment, d).request, undefined, "无请求真值不下发 request");
 });
 
+test("提示词状态与原因同源：事件行、撰写任务不混入旧编译错误，缺行保留原回退", () => {
+    const d = draft({ artifacts: [artifact({ promptError: "上一轮编译失败" })] });
+    const segment = segmentOf(d);
+    const current = (status: string, error?: string) => deriveSegmentState(segment, d, {
+        promptStates: { "E01-SEG01": { status, error } },
+        promptWriteTasks: { "E01-SEG01": { status: "failed", error: "旧任务错误" } },
+    });
+    for (const status of ["ready", "none", "queued", "running", "failed"]) {
+        assert.equal(current(status).promptStatus, status);
+        assert.equal(current(status).promptError, undefined, status);
+    }
+    assert.equal(current("failed", "本轮撰写失败").promptError, "本轮撰写失败");
+    assert.match(current("stale").promptError || "", /重新撰写/);
+    assert.equal(deriveSegmentState(segment, d, undefined, undefined, { promptWriteTask: { status: "running" } }).promptError, undefined);
+    assert.equal(deriveSegmentState(segment, d).promptError, "上一轮编译失败");
+});
+
 test("promptError：非 failed 分支也读 artifact.promptError / diagnostics.error；failed 分支 blockers 优先", () => {
     const base = artifact();
     const explicit = draft({ artifacts: [artifact({ promptError: "提示词改写失败" })] });
