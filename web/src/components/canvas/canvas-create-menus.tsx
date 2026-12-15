@@ -1,7 +1,8 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { Group, ImageIcon, List, ListRestart, Music2, Package, Settings2, Video, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { useCanvasTouchButtons } from "./use-canvas-touch-buttons";
 import { useCanvasTransientEscape } from "@/lib/canvas/canvas-host";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -14,54 +15,6 @@ export type PendingConnectionCreate = {
     connection: ConnectionHandle | null;
     position: Position;
 };
-
-// Chromium can drop the first compatibility click on a menu opened by a long
-// touch drag. Confirm a stationary single tap once, without consuming a scroll,
-// double-firing a creation command, or replacing the keyboard/mouse click path.
-function useCreateMenuRef() {
-    const ref = useRef<HTMLDivElement>(null);
-    useEffect(() => {
-        const menu = ref.current;
-        if (!menu) return;
-        let start: Touch | undefined;
-        let confirmed: HTMLButtonElement | null = null;
-        const begin = (event: TouchEvent) => {
-            confirmed = null;
-            start = event.touches.length === 1 ? event.touches[0] : undefined;
-        };
-        const move = (event: TouchEvent) => {
-            const point = event.changedTouches[0];
-            if (!start || !point || point.identifier !== start.identifier || Math.hypot(point.clientX - start.clientX, point.clientY - start.clientY) > 8) start = undefined;
-        };
-        const end = (event: TouchEvent) => {
-            move(event);
-            if (!start || event.touches.length || !event.cancelable) return;
-            start = undefined;
-            const button = (event.target as Element).closest("button");
-            if (!button || !menu.contains(button)) return;
-            event.preventDefault();
-            confirmed = button;
-            button.click();
-        };
-        // A device may still deliver a compatibility click after touchend.
-        const ignoreDuplicate = (event: MouseEvent) => {
-            if ((event as PointerEvent).pointerType !== "touch" || !confirmed?.contains(event.target as Node)) return;
-            event.preventDefault();
-            event.stopPropagation();
-        };
-        menu.addEventListener("click", ignoreDuplicate, true);
-        menu.addEventListener("touchstart", begin, { passive: true });
-        menu.addEventListener("touchmove", move, { passive: true });
-        menu.addEventListener("touchend", end, { passive: false });
-        return () => {
-            menu.removeEventListener("click", ignoreDuplicate, true);
-            menu.removeEventListener("touchstart", begin);
-            menu.removeEventListener("touchmove", move);
-            menu.removeEventListener("touchend", end);
-        };
-    }, []);
-    return ref;
-}
 
 // Keep menus in screen coordinates; moving the popup must not move the new node.
 function menuPosition(anchor: Position) {
@@ -85,7 +38,7 @@ export function ConnectionCreateMenu({
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     useCanvasTransientEscape(true, onClose);
-    const menuRef = useCreateMenuRef();
+    const menuRef = useCanvasTouchButtons();
     return (
         <div
             className="canvas-create-popover absolute z-[120] w-[240px] overflow-y-auto overscroll-contain rounded-2xl border p-2 shadow-2xl backdrop-blur"
@@ -149,7 +102,7 @@ export function NodeCreateMenu({ position, onCreate, onClose }: { position: Posi
     const { t } = useTranslation();
     useCanvasTransientEscape(true, onClose);
     useNodeRegistryVersion();
-    const menuRef = useCreateMenuRef();
+    const menuRef = useCanvasTouchButtons();
     const definitions = listNodeDefinitions().filter((def) => def.showInCreateMenu !== false);
     // Close automatically when clicking outside the menu.
     useEffect(() => {

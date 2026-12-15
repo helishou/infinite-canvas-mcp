@@ -100,12 +100,45 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
         await toolbar.waitFor();
         if (corner === "bottom-right") {
             await snapshot("after");
+            // A tap finishes before the compatibility click and history render
+            // are guaranteed to settle. Wait for the actual undo/redo state.
+            const redo = dock.getByRole("button", { name: "重做", disabled: false });
+            if (!desktop) {
+                // Reproduce Chromium delivering touchend without the following
+                // compatibility click after a drag. Do not retry the tap.
+                await page.evaluate(() => window.addEventListener("touchend", event => event.preventDefault(), { once: true, passive: false }));
+            }
             await tap(undo);
-            await frame(page);
+            await redo.waitFor();
+            assert.ok(await undo.isDisabled(), "one resize must take exactly one history entry");
             check(await source.boundingBox(), before, "one undo");
-            await tap(dock.getByRole("button", { name: "重做" }));
-            await frame(page);
+            if (!desktop) {
+                // Other devices also emit a compatibility click after touchend.
+                // Replay it while the button is still enabled, before React commits.
+                await redo.evaluate(el => el.addEventListener("click", () => {
+                    const accepted = el.dispatchEvent(new PointerEvent("click", { pointerType: "touch", bubbles: true, cancelable: true, detail: 1 }));
+                    el.dataset.duplicate = accepted ? "accepted" : "prevented";
+                }, { once: true }));
+            }
+            await tap(redo);
+            await dock.getByRole("button", { name: "重做", disabled: true }).waitFor();
+            if (!desktop) assert.equal(await dock.getByRole("button", { name: "重做" }).getAttribute("data-duplicate"), "prevented");
+            assert.ok(await undo.isEnabled(), "redo returns the resize to history");
             check(await source.boundingBox(), expected, "redo");
+            await undo.press("Enter");
+            await redo.waitFor();
+            check(await source.boundingBox(), before, "keyboard undo");
+            await redo.press("Enter");
+            await dock.getByRole("button", { name: "重做", disabled: true }).waitFor();
+            check(await source.boundingBox(), expected, "keyboard redo");
+            if (!desktop) {
+                const box = await undo.boundingBox();
+                await touch("touchStart", [box.x + box.width / 2, box.y + box.height / 2]);
+                await touch("touchCancel");
+                await frame(page);
+                check(await source.boundingBox(), expected, "cancelled undo tap");
+                assert.ok(await undo.isEnabled(), "cancelled tap must keep the current history entry");
+            }
         }
     }
 

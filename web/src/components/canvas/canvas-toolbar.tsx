@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import { getNodePluginId, listNodeDefinitions, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
 import { getNodeSpec } from "@/constant/canvas";
 import { canvasThemes } from "@/lib/canvas-theme";
+import { useCanvasTouchButtons } from "./use-canvas-touch-buttons";
 import { useThemeStore } from "@/stores/use-theme-store";
 
 export function CanvasToolbar({
@@ -77,6 +78,7 @@ export function CanvasToolbar({
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore(state => state.theme)];
     useNodeRegistryVersion();
+    const dockRef = useCanvasTouchButtons("button[data-canvas-history]");
     const extensionDefs = listNodeDefinitions().filter(def => def.showInCreateMenu !== false && getNodePluginId(def.type) !== "builtin");
     const item = (key: string, onClick: () => void) => ({ key, label: t(`canvas.toolbar.${key}`), onClick });
     const creationItems: MenuProps["items"] = [
@@ -86,10 +88,10 @@ export function CanvasToolbar({
         ...(extensionDefs.length ? [{ type: "group" as const, label: t("canvas.toolbar.extensions"), children: extensionDefs.map(def => ({ key: `extension:${def.type}`, label: getNodeSpec(def.type).title, icon: <span>{def.icon}</span>, onClick: () => onAddExtensionNode(def.type) })) }] : []),
     ];
     return <>
-        <div data-canvas-create-tools className="canvas-create-dock" style={{ color: theme.toolbar.item }} onPointerDown={event => event.stopPropagation()}>
+        <div ref={dockRef} data-canvas-create-tools className="canvas-create-dock" style={{ color: theme.toolbar.item }} onPointerDown={event => event.stopPropagation()}>
             <Tooltip title={t(canvasTool === "select" ? "canvas.toolbar.select" : "canvas.toolbar.pan")}><Button type="text" aria-label={t(canvasTool === "select" ? "canvas.toolbar.select" : "canvas.toolbar.pan")} onClick={() => onCanvasToolChange(canvasTool === "select" ? "pan" : "select")} icon={canvasTool === "select" ? <MousePointer2 className="size-4" /> : <Hand className="size-4" />} /></Tooltip>
-            <Tooltip title={t("canvas.undo")}><Button type="text" aria-label={t("canvas.undo")} disabled={!canUndo} onClick={onUndo} icon={<Undo2 className="size-4" />} /></Tooltip>
-            <Tooltip title={t("canvas.redo")}><Button type="text" aria-label={t("canvas.redo")} disabled={!canRedo} onClick={onRedo} icon={<Redo2 className="size-4" />} /></Tooltip>
+            <Tooltip title={t("canvas.undo")}><Button data-canvas-history type="text" aria-label={t("canvas.undo")} disabled={!canUndo} onClick={onUndo} icon={<Undo2 className="size-4" />} /></Tooltip>
+            <Tooltip title={t("canvas.redo")}><Button data-canvas-history type="text" aria-label={t("canvas.redo")} disabled={!canRedo} onClick={onRedo} icon={<Redo2 className="size-4" />} /></Tooltip>
             <span className="mx-1 h-5 border-l border-border" />
             <Dropdown destroyOnHidden trigger={["click"]} placement="top" popupRender={menu => <div className="canvas-create-menu">{menu}</div>} menu={{ items: creationItems, style: { maxHeight: "min(520px, 65dvh)", overflowY: "auto" } }}><Button type="text" icon={<Plus className="size-4" />}>{t("canvasChrome.add")}</Button></Dropdown>
             <Tooltip title={t("canvas.toolbar.upload")}><Button type="text" aria-label={t("canvas.toolbar.upload")} onClick={onUpload} icon={<Upload className="size-4" />} /></Tooltip>
