@@ -6,7 +6,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { BackendDatabase } from "../db.js";
 import { DATABASE_SCHEMA_VERSION } from "../database-upgrade.js";
-import { adoptTake, listTakes, recordTake } from "./clip-video-versions.js";
+import { adoptTake, listTakes, recordTake, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
 
 type TestFn = (name: string, fn: () => void | Promise<void>) => void;
 let test: TestFn;
@@ -65,3 +65,31 @@ for (const oldSchema of [false, true]) {
         } finally { f.close(); }
     });
 }
+
+test("takes are not publish snapshots, and a physical key collision preserves the existing row", () => {
+    const f = fixture();
+    try {
+        const { db } = f;
+        const release = { clipId: "clip", segmentId: "physical", title: "Clip", storageKey: "video:published",
+            durationMs: 4000, source: null, generationLogId: null, status: "success" };
+        recordTake(db, { episodeId: "ep", ownerId: "clip", kind: "video", storageKey: "video:take" });
+        recordTake(db, { episodeId: "ep", ownerId: "character", kind: "cast", storageKey: "image:reference", taskId: "cast" });
+        recordTake(db, { episodeId: "ep", ownerId: "final", kind: "final", storageKey: "video:episode", taskId: "final" });
+        assert.equal(adoptTake(db, "ep", "clip", "video", 1), true);
+        const take = listTakes(db, "ep", "clip", "video");
+        assert.equal(recordClipVideoVersions(db, "ep", 1, [release, { ...release, clipId: "other" }]), 1);
+        assert.deepEqual(listTakes(db, "ep", "clip", "video"), take);
+        assert.equal(recordClipVideoVersions(db, "ep", 2, [release]), 1);
+        assert.equal(recordClipVideoVersions(db, "ep", 2, [{ ...release, storageKey: "video:later-change" }]), 0);
+        assert.deepEqual([...countClipVideoVersions(db, "ep")], [[1, 1], [2, 1]]);
+        const history = readClipVideoVersions(db, "ep", [1, 2]);
+        assert.deepEqual(history.get(1)?.map(row => row.clipId), ["other"]);
+        assert.deepEqual(history.get(2), [release]);
+        assert.equal(adoptTake(db, "ep", "clip", "video", 2), false);
+        assert.deepEqual(listTakes(db, "ep", "clip", "video"), take);
+        assert.deepEqual(recordTake(db, { episodeId: "ep", ownerId: "clip", kind: "video", storageKey: "video:next" }),
+            { version: 3, inserted: true });
+        assert.equal(adoptTake(db, "ep", "clip", "video", 3), true);
+        assert.deepEqual(readClipVideoVersions(db, "ep", [2]).get(2), [release]);
+    } finally { f.close(); }
+});

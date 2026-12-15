@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { ImageOff, Music, Play, Workflow } from "lucide-react";
-import { backendMediaUrl } from "@/services/backend-api";
+import { backendMediaUrl, backendVideoPosterUrl } from "@/services/backend-api";
 import { ensureImagePreview, previewUrlFor, subscribeImagePreview } from "@/services/image-storage";
 import type { WorkbenchMedia } from "./workbench-data";
 
@@ -24,6 +24,8 @@ export function WorkbenchMediaPreview({ media, label, controls = false, fit = "c
     const preview = useSyncExternalStore(subscribe, getPreview, () => undefined);
     const [checkedSource, setCheckedSource] = useState("");
     const [failedSource, setFailedSource] = useState("");
+    const [failedPreview, setFailedPreview] = useState("");
+    const [video, setVideo] = useState<{ src: string; play: boolean }>();
 
     useEffect(() => {
         if (active) return;
@@ -44,7 +46,7 @@ export function WorkbenchMediaPreview({ media, label, controls = false, fit = "c
     useEffect(() => {
         if (!active || !previewKey) return;
         let disposed = false;
-        void ensureImagePreview(previewKey).catch(() => undefined).then(() => {
+        void ensureImagePreview(previewKey, "card").catch(() => undefined).then(() => {
             if (!disposed) setCheckedSource(src);
         });
         return () => { disposed = true; };
@@ -67,24 +69,35 @@ export function WorkbenchMediaPreview({ media, label, controls = false, fit = "c
                 <Music className="size-8 text-muted-foreground" />
             </div>
         );
-    if (media.kind === "video")
+    if (media.kind === "video") {
+        // preload="none" alone is only a hint. Keep the stream detached until
+        // hover, explicit preview, or a failed poster requires the original.
+        const poster = !controls && media.storageKey && video?.src !== src ? backendVideoPosterUrl(media.storageKey) : undefined;
+        const fitClass = controls || fit === "contain" ? "object-contain" : "object-cover";
         return (
             <div className="relative h-full w-full bg-muted">
                 <video
-                    src={src}
+                    key={src}
+                    src={poster ? undefined : src}
+                    autoPlay={!controls && video?.src === src && video.play}
                     controls={controls}
                     muted={!controls}
                     playsInline
                     preload="metadata"
-                    className={`h-full w-full ${controls || fit === "contain" ? "object-contain" : "object-cover"}`}
+                    className={`h-full w-full ${fitClass}`}
                     onError={() => setFailedSource(src)}
                     onPointerEnter={(event) => {
-                        if (!controls && event.pointerType === "mouse" && !window.matchMedia("(prefers-reduced-motion: reduce)").matches) void event.currentTarget.play().catch(() => {});
+                        if (controls || event.pointerType !== "mouse" || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+                        if (poster) setVideo({ src, play: true });
+                        else void event.currentTarget.play().catch(() => {});
                     }}
                     onPointerLeave={(event) => {
-                        if (!controls) event.currentTarget.pause();
+                        if (controls) return;
+                        if (video?.src === src && video.play) setVideo({ src, play: false });
+                        event.currentTarget.pause();
                     }}
                 />
+                {poster && <img src={poster} alt={label} decoding="async" className={`pointer-events-none absolute inset-0 h-full w-full ${fitClass}`} onError={() => setVideo({ src, play: false })} />}
                 {!controls && (
                     <span className="pointer-events-none absolute bottom-2 right-2 rounded bg-black/65 p-1 text-white">
                         <Play className="size-3" />
@@ -92,13 +105,15 @@ export function WorkbenchMediaPreview({ media, label, controls = false, fit = "c
                 )}
             </div>
         );
+    }
+    const thumbnail = preview && preview !== failedPreview ? preview : undefined;
     return <img
-        src={preview || src}
+        src={thumbnail || src}
         alt={label}
         loading={controls ? "eager" : "lazy"}
         decoding="async"
         className={`h-full w-full ${controls || fit === "contain" ? "object-contain" : "object-cover"}`}
         onLoad={(event) => onImageSize?.({ width: event.currentTarget.naturalWidth, height: event.currentTarget.naturalHeight })}
-        onError={() => setFailedSource(src)}
+        onError={() => thumbnail ? setFailedPreview(thumbnail) : setFailedSource(src)}
     />;
 }

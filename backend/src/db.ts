@@ -478,11 +478,16 @@ export class BackendDatabase {
             const header = this.db.prepare("SELECT id, updated_at AS updatedAt, json_extract(data_json, '$.title') AS title, COALESCE(json_extract(data_json, '$.revision'),0) AS revision, json_extract(data_json, '$.selectedNodeIds') AS selectedNodeIds, node_count AS nodeCount, connection_count AS connectionCount FROM canvas_projects WHERE id = ?").get(id) as Record<string, unknown> | undefined;
             if (!header) return null;
             const selected = selection ? JSON.parse(String(header.selectedNodeIds || "[]")) : undefined;
-            const ids = selection
-                ? (Array.isArray(selected) ? selected.map(String) : [])
-                : [...new Set((nodeIds || []).map(String).filter(Boolean))];
+            // 选区模式下 nodeIds 是实时选区，与持久选区在同一快照内合并后只读取、解析一次。
+            const requested = (nodeIds || []).map(String).filter(Boolean);
+            const ids = [...new Set(Array.isArray(selected) ? [...selected.map(String), ...requested] : requested)];
             const nodes = readOrderedNodes(this.db, id, ids);
-            const connections = ids.length && options.includeConnections !== false ? readOrderedConnections(this.db, id, ids) : [];
+            let edgeIds = options.includeConnections === false ? [] : ids;
+            if (selection && edgeIds.length > nodes.length && (nodes.length || nodeIds?.length)) {
+                // 保持原始 REST 连线范围：有效持久节点和实时 ID；两者全空时保留原持久选区。
+                edgeIds = [...new Set([...nodes.map(node => String(node.id)), ...requested])];
+            }
+            const connections = edgeIds.length ? readOrderedConnections(this.db, id, edgeIds) : [];
             return { id, title: String(header.title || ""), updatedAt: String(header.updatedAt || ""), revision: Number(header.revision || 0), nodeCount: Number(header.nodeCount || 0), connectionCount: Number(header.connectionCount || 0), nodes: resolveProjectAssets(this, { id, nodes }).nodes, connections };
         });
     }

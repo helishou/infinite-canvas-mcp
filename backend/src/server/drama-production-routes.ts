@@ -105,7 +105,7 @@ function collectClipState(segment: any, bindings?: SegmentStateBinding[]): Segme
  * 任何读取失败（旧库无表、无画布、无剧集）都退化为不带该真值，绝不编造。
  * 后者按段核对生成日志，但共用已读取的画布，不重复加载整份画布。
  */
-export function readSegmentStateRuntime(service: EpisodeProductionService, episodeId: string, production?: Pick<ProductionRecord, "draft">, queue?: { project: CanvasProject | null }): SegmentStateRuntime | undefined {
+export function readSegmentStateRuntime(service: EpisodeProductionService, episodeId: string, production?: Pick<ProductionRecord, "draft">, queue?: { project: CanvasProject | null; targets?: ReturnType<typeof segmentExecutionTargets> }): SegmentStateRuntime | undefined {
     try {
         const backend = service.storageDatabase();
         const db = backend?.db;
@@ -139,10 +139,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
         try {
             const canvasId = String(episode?.canvasId || "");
             const project = queue ? queue.project : canvasId ? backend.getCanvasProject(canvasId) : undefined;
-            if (!project) return runtime;
-            const segments = Array.isArray(project.nodes)
-                ? project.nodes.flatMap((node: any) => Array.isArray(node?.metadata?.segments) ? node.metadata.segments : [])
-                : [];
+            if (!project || project.id !== canvasId) return runtime;
             // HTTP reads already have the canonical draft. Runtime hydration
             // only reconstructs Clip associations, not the director inputs used here.
             let director: Record<string, any> = {};
@@ -181,9 +178,11 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 }
                 for (const [assetId, key] of entityStorageMap(nodes, source)) storageOverride.set(assetId, sharedKeys.get(assetId) ?? key);
             } catch { /* 共享节点读不到时沿用画布段绑定，不阻断其它真值 */ }
-            for (const segment of segments) {
-                const targetId = String(segment?.productionClipProjection?.targetId || "");
-                if (!targetId) continue;
+            const owner = service.ownerIdentity?.(episodeId) ?? { kind: "episode", id: episodeId };
+            const targets = queue?.targets ?? segmentExecutionTargets(project.nodes, owner, {
+                targetIds: Array.isArray(source.segments) ? new Set(sourceById.keys()) : undefined,
+            });
+            for (const [targetId, { clip: segment }] of targets) {
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
                 const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
                 const state = collectClipState(segment, bindings);
@@ -192,8 +191,6 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             }
             if (Object.keys(customSegments).length) runtime.customSegments = customSegments;
 
-            const owner = service.ownerIdentity?.(episodeId) ?? { kind: "episode", id: episodeId };
-            const targets = segmentExecutionTargets(project.nodes, owner);
             let executions: ReturnType<typeof readSegmentExecutions> | undefined;
             try {
                 executions = readSegmentExecutions(backend, owner, canvasId, targets);
@@ -219,8 +216,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
             // 只有缺有效事件行的段才需要读旧撰写任务和日志。
             try {
                 const targetIds = [...new Set([
-                    ...Object.keys(clipStates),
-                    ...segments.map((segment: any) => String(segment?.productionClipProjection?.targetId || segment?.id || "")),
+                    ...targets.keys(),
                     ...sourceById.keys(),
                 ])].filter(id => id && !runtime.promptStates?.[id]);
                 if (canvasId && targetIds.length) {
@@ -334,11 +330,14 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                 if (canvasId) project = db.getCanvasProject(canvasId);
             } catch { /* 缺画布时继续提供源稿与原任务状态，不编造关联。 */ }
             const canvasNodeIds = new Map<string, string>();
-            for (const [targetId, target] of segmentExecutionTargets(project?.nodes, service.ownerIdentity(episodeId))) {
+            const targets = segmentExecutionTargets(project?.nodes, service.ownerIdentity(episodeId), {
+                targetIds: new Set(rows.map(row => String(row?.id || ""))),
+            });
+            for (const [targetId, target] of targets) {
                 canvasSegmentIds.set(targetId, target.segmentId);
                 canvasNodeIds.set(targetId, target.nodeId);
             }
-            const runtime = readSegmentStateRuntime(service, episodeId, production, { project });
+            const runtime = readSegmentStateRuntime(service, episodeId, production, { project, targets });
             const states = deriveSegmentStates(production.draft, runtime, episodeId);
             return {
                 segments: rows.filter(row => row && typeof row === "object").map(row => ({
@@ -783,7 +782,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     // 逐clip成片真值链：当前画布实时段结果（可与版本记录做诚实对比）；版本记录来自 clip_video_versions。
     router.get<Record<string, string>>(`${base}/clip-videos/current`, (req, res) => {
-        try { res.json({ ok: true, clipVideos: service.currentClipVideos(req.params.episodeId), promptReady: service.canvasPromptReady(req.params.episodeId) }); }
+        try { res.json({ ok: true, ...service.currentClipSummary(req.params.episodeId) }); }
         catch (error) { handle(res, error); }
     });
     router.get<Record<string, string>>(`${base}/clip-videos/:version`, (req, res) => {

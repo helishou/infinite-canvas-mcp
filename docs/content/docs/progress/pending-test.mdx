@@ -5,6 +5,9 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- H3 storyboard boundaries and covers: drag a cut within a Clip at 50%, 100%, and 125% zoom; verify the two durations, 0.5s minimum, release vs click, and reload. In lists validate thumbnails before original media, video only on hover, and graceful missing-cover fallback.
+- Production ownership: add archived and foreign-episode copies of a live H3 Clip and verify detail, queue, current video, and history. A standalone canvas cannot use a same-ID episode; a take/release key collision preserves the older record and logs a warning.
+
 - H3 workbench layout: open an existing node at desktop and narrow widths, confirm the preview, current Clip and settings do not overlap, and keep model and style selectors reachable. Resize the settings pane and reload, then drag the selected node at low zoom without opening another editor.
 
 - Studio data after save: hold a pre-save production GET, save an asset, and confirm that the new production revision and Clip summary appear before releasing the older response. Switch dramas during another save; the new drama must not be refreshed by the old write. Confirm that storyboards, project assets and looks share one canvas read.

@@ -1,8 +1,9 @@
 import localforage from "localforage";
 import { nanoid } from "nanoid";
 import i18n from "@/i18n";
-import { createImageThumbnail } from "@/lib/image-thumbnail";
-import { uploadBackendMedia, deleteBackendMedia, backendMediaUrl, resolveComfyMediaUrl } from "@/services/backend-api";
+import { CANVAS_IMAGE_PREVIEW_MAX_EDGE, createImageThumbnail } from "@/lib/image-thumbnail";
+import { coalesceInFlightRequest } from "@/lib/in-flight-request";
+import { uploadBackendMedia, deleteBackendMedia, backendMediaUrl, backendThumbUrl, resolveComfyMediaUrl } from "@/services/backend-api";
 import { useBackendStore } from "@/stores/use-backend-store";
 
 export type UploadedImage = {
@@ -203,13 +204,41 @@ export function getImagePreviewRevisionFor(storageKey?: string) {
     return storageKey ? previewRevisionsByKey.get(previewCacheKey(storageKey)) || 0 : 0;
 }
 
-export async function ensureImagePreview(storageKey?: string) {
+export async function ensureImagePreview(storageKey?: string, usage: "canvas" | "card" = "canvas") {
     if (!storageKey) return undefined;
     const cacheKey = previewCacheKey(storageKey);
     const cached = previewUrls.get(cacheKey);
     if (cached) return cached;
+    if (usage === "card") {
+        // Capture the backend before the asynchronous disk read. StrictMode, recent
+        // canvases and the resume card can all request the same cover at once.
+        const url = backendThumbUrl(storageKey, CANVAS_IMAGE_PREVIEW_MAX_EDGE);
+        return coalesceInFlightRequest(`card-preview:${url}`, () => loadImagePreview(storageKey, cacheKey, url));
+    }
+    return loadImagePreview(storageKey, cacheKey);
+}
+
+async function loadImagePreview(storageKey: string, cacheKey: string, cardUrl?: string) {
     const stored = await previewStore.getItem<StoredImagePreview>(cacheKey).catch(() => null);
-    if (stored?.version === IMAGE_PREVIEW_VERSION) return stored.blob ? cacheImagePreview(storageKey, stored.blob, cacheKey) : undefined;
+    const cached = previewUrls.get(cacheKey);
+    if (cached) return cached;
+    if (stored?.version === IMAGE_PREVIEW_VERSION) {
+        if (stored.blob) return cacheImagePreview(storageKey, stored.blob, cacheKey);
+        if (!cardUrl) return undefined;
+    }
+    if (cardUrl) {
+        // Cards need a visible thumbnail now, not a full download queued behind
+        // other canvases. A failed/unsupported thumbnail falls back to the <img>.
+        const response = await fetch(cardUrl);
+        if (!response.ok) return undefined;
+        const source = await response.blob();
+        if (!source.type.startsWith("image/") || source.type === "image/svg+xml") return undefined;
+        // The server constrains width, the shared cache constrains the long edge.
+        // Reuse an already-small WebP without another lossy encode.
+        const preview = await createImageThumbnail(source) || (source.type === "image/webp" ? source : undefined);
+        if (!preview) return undefined;
+        return saveImagePreview(storageKey, preview, cacheKey);
+    }
     queueImagePreview(storageKey, undefined, cacheKey);
     return undefined;
 }
@@ -236,6 +265,10 @@ function scheduleIdle(callback: () => void) {
 
 async function storeImagePreview(storageKey: string, original: Blob, cacheKey = previewCacheKey(storageKey)) {
     const preview = original.type === "image/svg+xml" ? undefined : await createImageThumbnail(original).catch(() => undefined);
+    return saveImagePreview(storageKey, preview, cacheKey);
+}
+
+async function saveImagePreview(storageKey: string, preview: Blob | undefined, cacheKey: string) {
     await previewStore.setItem<StoredImagePreview>(cacheKey, { version: IMAGE_PREVIEW_VERSION, blob: preview }).catch(() => undefined);
     return preview ? cacheImagePreview(storageKey, preview, cacheKey) : undefined;
 }

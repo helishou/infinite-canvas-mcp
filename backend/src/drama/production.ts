@@ -52,7 +52,7 @@ import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnos
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
 
 import { directorHash, projectDirector, validateDirectorMedia, directorMediaReadContext, assertDirectorEngine, withoutDirectorProjection, publicProductionRecord } from "./director.js";
-import { captureCanvasClipVideos, captureCanvasPromptReady, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
+import { captureCanvasClipVideos, captureCanvasClipSummary, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
 import { DATA_DIR } from "../config.js";
 import { resolveCanvasCharacterImageReferences, resolveCanvasImageReferenceNode } from "../canvas/image-references.js";
 import type { BackendDatabase } from "../db.js";
@@ -3274,7 +3274,6 @@ export class EpisodeProductionService {
 
     /** 只读原始版本快照行。刻意不经过 episodeProductionHistoryDataSchema，避免旧版 director.source 被校验拒绝；对比只读 JSON 原文。 */
     private rawVersionRows(episodeId: string): Array<{ version: number; stage: string; created_at: string; snapshot_json: string }> {
-        const linked = this.linked(episodeId); if (linked) return linked.service.rawVersionRows(linked.id);
         this.episode(episodeId);
         return this.prepare("SELECT version, stage, created_at, snapshot_json FROM episode_production_versions WHERE episode_id = ? ORDER BY version DESC").all(episodeId) as Array<{ version: number; stage: string; created_at: string; snapshot_json: string }>;
     }
@@ -3291,10 +3290,11 @@ export class EpisodeProductionService {
      *  clipVideoCount 来自 clip_video_versions 表的真计数（countClipVideoVersions），不是快照推断；
      *  同一真值同时放在 summary 内与条目顶层（summary 供摘要消费方，顶层保留既有契约）。 */
     versionCompareList(episodeId: string): Array<VersionRef & { summary: VersionSnapshotSummary & { clipVideoCount: number }; clipVideoCount: number }> {
-        const counts = countClipVideoVersions(this.db, episodeId);
+        const linked = this.linked(episodeId); if (linked) return linked.service.versionCompareList(linked.id);
+        const counts = this.projectScope ? undefined : countClipVideoVersions(this.db, episodeId);
         const lookup = this.mediaDurationLookup();
         return this.rawVersionRows(episodeId).map((row) => {
-            const clipVideoCount = counts.get(row.version) ?? 0;
+            const clipVideoCount = counts?.get(row.version) ?? 0;
             return {
                 version: row.version, stage: row.stage, createdAt: row.created_at,
                 summary: { ...summarizeVersionSnapshot(JSON.parse(row.snapshot_json) as unknown, lookup), clipVideoCount },
@@ -3308,27 +3308,34 @@ export class EpisodeProductionService {
         for (const [label, value] of [["v1", v1], ["v2", v2]] as const) {
             if (!Number.isInteger(value) || value < 1) throw new Error(`${label} 必须为已发布正整数版本`);
         }
+        const linked = this.linked(episodeId); if (linked) return linked.service.versionCompare(linked.id, v1, v2);
         const rows = this.rawVersionRows(episodeId);
         const fromRow = rows.find((row) => row.version === v1);
         const toRow = rows.find((row) => row.version === v2);
         if (!fromRow) throw new Error(`找不到制作稿版本 v${v1}`);
         if (!toRow) throw new Error(`找不到制作稿版本 v${v2}`);
-        const clipVideos = readClipVideoVersions(this.db, episodeId, [v1, v2]);
+        const clipVideos = this.projectScope ? undefined : readClipVideoVersions(this.db, episodeId, [v1, v2]);
         const lookup = this.mediaDurationLookup();
         return compareVersionSnapshots(episodeId, {
             version: v1, stage: fromRow.stage, createdAt: fromRow.created_at, snapshot: JSON.parse(fromRow.snapshot_json) as unknown, lookupMediaDurationMs: lookup,
         }, {
             version: v2, stage: toRow.stage, createdAt: toRow.created_at, snapshot: JSON.parse(toRow.snapshot_json) as unknown, lookupMediaDurationMs: lookup,
-        }, clipVideos.get(v1) ?? [], clipVideos.get(v2) ?? []);
+        }, clipVideos?.get(v1) ?? [], clipVideos?.get(v2) ?? []);
     }
 
-    /** 当前画布逐clip成片真值（实时读段 resultStorageKey），供与某版本记录做诚实对比。 */
-    currentClipVideos(episodeId: string) { return captureCanvasClipVideos(this.db, episodeId); }
-    /** 已写好提示词的段数（画布 Clip 真值），供列表「提示词 N/M」分子使用。 */
-    canvasPromptReady(episodeId: string) { return captureCanvasPromptReady(this.db, episodeId); }
+    currentClipSummary(id: string) {
+        const linked = this.linked(id);
+        return captureCanvasClipSummary(this.db, linked ? { kind: "episode", id: linked.id } : { kind: this.ownerKind, id });
+    }
+    currentClipVideos(id: string) { return this.currentClipSummary(id).clipVideos; }
+    canvasPromptReady(id: string) { return this.currentClipSummary(id).promptReady; }
 
-    /** 指定版本已记录的逐clip成片真值；旧版本无记录返回空数组。 */
-    clipVideosAtVersion(episodeId: string, version: number) { return readClipVideoVersions(this.db, episodeId, [version]).get(version) ?? []; }
+    /** The release table is episode-only; a standalone canvas can have the same ID. */
+    clipVideosAtVersion(id: string, version: number) {
+        const linked = this.linked(id);
+        if (this.projectScope && !linked) return [];
+        return readClipVideoVersions(this.db, linked?.id ?? id, [version]).get(version) ?? [];
+    }
 
     exportMarkdown(episodeId: string, stage: "script" | "shots" | "director", version?: number) {
         const current = this.get(episodeId);
@@ -3894,7 +3901,11 @@ export class EpisodeProductionService {
             // 逐clip成片真值：发布时刻捕获当前画布段 resultStorageKey，按版本落 clip_video_versions。
             // 快照 director.artifacts 没有逐clip成片地址，这条链是逐clip对比唯一可信来源。
             try {
-                recordClipVideoVersions(this.db, episodeId, publishedVersion, captureCanvasClipVideos(this.db, episodeId), updatedAt);
+                if (!this.projectScope) {
+                    const clips = captureCanvasClipVideos(this.db, episodeId);
+                    const inserted = recordClipVideoVersions(this.db, episodeId, publishedVersion, clips, updatedAt);
+                    if (inserted !== clips.length) console.warn("CLIP_VIDEO_VERSION_OCCUPIED", { episodeId, version: publishedVersion, skipped: clips.length - inserted });
+                }
             } catch (error) {
                 // 真值捕获失败不阻断发布，但必须留痕；不写入任何推断或占位的成片地址。
                 console.warn("CLIP_VIDEO_TRUTH_CAPTURE_FAILED", JSON.stringify({ episodeId, version: publishedVersion, error: String(error) }));

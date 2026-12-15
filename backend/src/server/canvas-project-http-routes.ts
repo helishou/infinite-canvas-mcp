@@ -63,19 +63,10 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
       const includeConnections = input.includeConnections ?? projection === undefined;
       let project: Record<string, unknown> | null;
       if (req.query.view === "selection") {
-        // 合并持久化选区（select_nodes 协作操作写入）与网页实时选区（presence）。
-        // 否则用户在网页上直接点选的节点只存在于实时协作状态，工具读取不到。
-        const persisted = db.getCanvasProjectNodeSnapshot(req.params.id, [], true, { includeConnections });
-        if (!persisted) return void res.status(404).json({ ok: false, error: "画布不存在" });
-        const persistedIds = (persisted.nodes as Array<{ id: string }>).map(node => String(node.id));
-        const selectionRealtime = getSelectionRealtime();
-        const realtimeIds = selectionRealtime
-          ? [...new Set((selectionRealtime.participants(req.params.id) as Array<{ selectedNodeIds?: unknown }>).flatMap(peer => Array.isArray(peer.selectedNodeIds) ? (peer.selectedNodeIds as unknown[]).map(String) : []))]
-          : [];
-        const effectiveIds = [...new Set([...persistedIds, ...realtimeIds])];
-        project = effectiveIds.length
-          ? db.getCanvasProjectNodeSnapshot(req.params.id, effectiveIds, false, { includeConnections })
-          : persisted;
+        // 只合并浏览器 presence 和持久选区，不把请求中的 nodeIds 当成已选节点。
+        const peers = getSelectionRealtime()?.participants(req.params.id) ?? [];
+        const realtimeIds = peers.flatMap(peer => Array.isArray(peer.selectedNodeIds) ? peer.selectedNodeIds : []);
+        project = db.getCanvasProjectNodeSnapshot(req.params.id, realtimeIds, true, { includeConnections });
       } else {
         project = db.getCanvasProjectNodeSnapshot(req.params.id, nodeIds, false, { includeConnections });
       }

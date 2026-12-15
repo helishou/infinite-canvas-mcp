@@ -85,10 +85,14 @@ test("HTTP MCP lightweight reads preserve media identity, selection and batch sn
         return snapshot;
     };
     const selection = value(await call("canvas_get_selection", { projectId: "selection" }));
+    assert.equal(snapshots.length, 1, "selection summary must resolve selected nodes only once");
     assert.deepEqual(selection.nodes, [{ id: "focus", type: "image", title: selectedTitle.slice(0, 240), titleLength: 241, titleTruncated: true }]);
     assert.deepEqual(selection.nextRead.input, { projectId: "selection", nodeIds: ["focus"] });
     assert.deepEqual(value(await call("canvas_get_selection", { projectId: "selection", view: "full" })).nodes, oldRest.project.nodes);
-    assert.ok(snapshots.length >= 2);
+    assert.equal(snapshots.length, 2, "full selection must use one fresh snapshot, too");
+    const selectedContext = value(await call("canvas_inspect", { projectId: "selection", view: "context" }));
+    assert.deepEqual(selectedContext.selection, [{ id: "focus", type: "image", title: selectedTitle.slice(0, 239) + "…" }]);
+    assert.equal(snapshots.length, 3, "context must not reread the persisted selection");
     assert.ok(snapshots.every(read => !Array.isArray(read.connections) || read.connections.length === 0));
     const bytes = (item: unknown) => Buffer.byteLength(JSON.stringify(item));
     console.log(JSON.stringify({ selectionPreviousSnapshotBytes: bytes(oldRest.project), selectionIndexedSnapshotBytes: bytes(snapshots.at(-1)) }));

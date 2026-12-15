@@ -530,3 +530,55 @@ test("production detail and its in-process queue share one live execution; publi
     assert.deepEqual({ ...(db.db.prepare("SELECT draft_json, published_json FROM episode_productions WHERE episode_id='ep'").get() || {}) },
         { draft_json: frozen, published_json: frozen });
 });
+
+test("detail, queue and live Clip summary resolve one active carrier, never a copy from another owner or archive", async t => {
+    const { db, media2 } = fixture(t);
+    const draft = { ...emptyEpisodeProduction(), director: {
+        schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
+        source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+            segments: [{ id: "E01-SEG01", shot_ids: ["S1"], mode: "Ref2VA" }, { id: "E01-SEG02", shot_ids: ["S2"], mode: "T2VA" }] },
+        sourceHash: "f".repeat(64), artifacts: [], assets: {}, modules: {}, boundaries: [], shotInputs: {},
+        executionAuthorized: false, unresolved: [], workflow: {},
+    } };
+    const frozen = JSON.stringify(draft);
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at) VALUES ('ep',1,?,?,1,'2026-01-01')")
+        .run(frozen, frozen);
+    const copy = (id: string, targetId: string, metadata: Record<string, unknown>) => ({
+        type: "add_node" as const, id, nodeType: "minimax-h3", title: id, position: { x: 0, y: 0 },
+        metadata: { ...metadata, segments: [{ id: id + "-clip", productionClipProjection: { targetId }, prompt: id,
+            promptCustom: true, status: "error", errorDetails: id, resultStorageKey: "video:" + id,
+            referenceBindings: [{ label: id, storageKey: "image:" + id }] }] },
+    });
+    const owner = { productionOwnerKind: "episode", productionOwnerId: "ep" };
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        copy("archive", "E01-SEG02", { ...owner, productionArchiveLabel: "原视频归档" }),
+        copy("wrong-kind", "E01-SEG02", { ...owner, productionOwnerKind: "canvas" }),
+        copy("previous-episode", "E01-SEG02", { ...owner, productionOwnerId: "elsewhere" }),
+        copy("contested", "E01-SEG01", owner),
+        copy("deleted", "E01-SEG99", owner),
+    ], { runtimeWrite: true });
+    const { service, url } = await serveProduction(t, db);
+    const changes = () => db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const before = changes();
+    const detail = await (await fetch(url)).json() as any;
+    const queue = studioSegmentQueueReader(service).readEpisode("ep");
+    for (const segments of [detail.production.draft.director.source.segments, queue.segments]) {
+        const [contested, live] = segments.map((segment: any) => segment.state);
+        assert.equal(live.videoStatus, "ready");
+        assert.equal(live.videoError, undefined);
+        assert.equal(live.custom, false);
+        assert.deepEqual(live.references, []);
+        assert.equal(contested.videoStatus, undefined);
+        assert.equal(contested.custom, undefined);
+        assert.deepEqual(contested.references, []);
+    }
+    assert.deepEqual([...queue.canvasSegmentIds], [["E01-SEG02", "clip-2"]]);
+    const summary = await (await fetch(url + "/clip-videos/current")).json() as any;
+    assert.equal(summary.promptReady, 1);
+    assert.deepEqual(summary.clipVideos.map((row: any) => [row.clipId, row.storageKey]), [["E01-SEG02", media2.storageKey]]);
+    assert.equal(changes(), before, "no write to archived nodes, draft or historical snapshot");
+    draft.director.source.segments = [];
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(draft));
+    assert.deepEqual(await (await fetch(url + "/clip-videos/current")).json(), { ok: true, clipVideos: [], promptReady: 0 });
+    assert.equal(db.db.prepare("SELECT published_json FROM episode_productions WHERE episode_id='ep'").get()!.published_json, frozen);
+});

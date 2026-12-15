@@ -22,20 +22,23 @@ export function isOwnedH3ExecutionNode(node: Record<string, unknown>, owner: Seg
         && (!metadata.productionOwnerId || metadata.productionOwnerId === owner.id);
 }
 
-/** An archived/copied sibling is not an execution target. Legacy untagged nodes
- * are accepted only on the episode's own canvas and with an unambiguous target. */
-export function segmentExecutionTargets(nodes: unknown, owner: SegmentExecutionOwner): Map<string, SegmentExecutionTarget> {
-    const byTarget = new Map<string, SegmentExecutionTarget>();
+/** Resolve the Clip and its execution identity together: a later copy cannot supply
+ * the prompt, references or media for another Clip's live task. Bare physical IDs
+ * are only for legacy canvas summaries without a formal source. */
+export function segmentExecutionTargets(nodes: unknown, owner: SegmentExecutionOwner,
+    options: { targetIds?: ReadonlySet<string>; allowUnprojected?: boolean } = {}) {
+    const byTarget = new Map<string, SegmentExecutionTarget & { clip: Record<string, unknown> }>();
     const ambiguous = new Set<string>();
     for (const node of rows(nodes)) {
         if (!isOwnedH3ExecutionNode(node, owner)) continue;
         const metadata = object(node.metadata), nodeId = str(node.id);
         if (!nodeId) continue;
         for (const clip of rows(metadata.segments)) {
-            const targetId = str(object(clip.productionClipProjection).targetId), segmentId = str(clip.id);
-            if (!targetId || !segmentId || ambiguous.has(targetId)) continue;
+            const segmentId = str(clip.id);
+            const targetId = str(object(clip.productionClipProjection).targetId) || (options.allowUnprojected ? segmentId : "");
+            if (!targetId || !segmentId || ambiguous.has(targetId) || (options.targetIds && !options.targetIds.has(targetId))) continue;
             if (byTarget.has(targetId)) { byTarget.delete(targetId); ambiguous.add(targetId); continue; }
-            byTarget.set(targetId, { targetId, nodeId, segmentId, taskId: str(clip.runtimeTaskId) || str(clip.runtimeRunId),
+            byTarget.set(targetId, { targetId, nodeId, segmentId, clip, taskId: str(clip.runtimeTaskId) || str(clip.runtimeRunId),
                 parentTaskId: str(clip.parentTaskId), nodeTaskId: str(metadata.runtimeTaskId) });
         }
     }

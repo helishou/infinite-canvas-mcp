@@ -70,6 +70,7 @@ jobs:
           node tests/h3-playback.mjs
           node tests/studio-refresh.mjs --segment-models
           node tests/h3-quality-presets-check.mjs
+          node tests/h3-storyboard-boundary.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-quality-workbench-check.mjs
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
