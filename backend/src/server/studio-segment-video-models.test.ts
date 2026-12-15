@@ -18,14 +18,14 @@ import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { directorHash, withoutDirectorProjection } from "../drama/director.js";
 import { registerDramaProductionRoutes } from "./drama-production-routes.js";
 
-async function fixture(t: TestContext, withCanvas = true, clipFields: Record<string, unknown> = {}) {
+async function fixture(t: TestContext, withCanvas = true, clipFields: Record<string, unknown> = {}, preceding: Record<string, unknown>[] = []) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-clip-model-"));
     const db = new BackendDatabase(path.join(dir, "db.sqlite"));
     const now = new Date().toISOString();
     db.upsertCanvasFolder({ id: "drama", name: "Drama", isDrama: true, createdAt: now });
     if (withCanvas) db.createCanvasProject({ id: "canvas", nodes: [
         { id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", productionSceneId: "scene",
-            segments: [{ id: "physical-bound", taskMode: "t2v", prompt: "Keep this prompt.", duration: 5,
+            segments: [...preceding, { id: "physical-bound", taskMode: "t2v", prompt: "Keep this prompt.", duration: 5,
                 h3ParameterPolicy: "defaults", h3ParameterOverrides: ["aspectRatio"], aspectRatio: "9:16",
                 productionClipProjection: { targetId: "bound" }, ...clipFields }] } },
         { id: "foreign", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "other",
@@ -180,18 +180,30 @@ test("deleting the formal draft segment drops only that segment’s unsynced cho
     assert.deepEqual(removed.applied, []);
 });
 
-test("read-only Studio copy uses the H3 dispatcher's prompt and image order, including archived scene aliases", async t => {
+test("read-only Studio copy uses the H3 dispatcher's prompt and image order, including archived scene aliases", t => checkSubmission(t, false));
+test("Studio copy places the previous Clip's current tail after the deduplicated images", t => checkSubmission(t, true));
+
+async function checkSubmission(t: TestContext, withTail: boolean) {
     const prompt = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const referenceBindings = ["river", "same", "bell"].map(id => ({
         id, assetId: id, storageKey: "image:" + id, label: id, mediaType: "image", role: id === "bell" ? "prop" : "scene",
         enabled: true, usage: "reference", tags: [], url: "https://invalid.example/private",
     }));
-    const { db, stores, production, dir } = await fixture(t, true, { prompt, referenceBindings, taskMode: "ref2va", styleTemplateId: "soft-light", h3ParameterOverrides: ["styleTemplateId"] });
-    for (const { id, storageKey } of referenceBindings) {
-        const filePath = path.join(dir, id + ".png"), bytes = id === "bell" ? "bell" : "river";
+    const preceding = withTail ? [{ id: "previous", prompt: "Opening", tailFrameContinuation: true, result: "/media/video%3Aprevious",
+        resultStorageKey: "video:previous", tailFrameAnchor: { sourceStorageKey: "video:previous", storageKey: "image:tail" } }] : [];
+    const { db, stores, production, dir } = await fixture(t, true, {
+        prompt, referenceBindings, taskMode: "ref2va", styleTemplateId: "soft-light", h3ParameterOverrides: ["styleTemplateId"],
+    }, preceding);
+    function archive(storageKey: string, bytes: string, mimeType = "image/png") {
+        const filePath = path.join(dir, storageKey.split(":")[1]);
         fs.writeFileSync(filePath, bytes);
-        db.upsertMediaFile({ filePath, storageKey, sha256: createHash("sha256").update(bytes).digest("hex"),
-            mimeType: "image/png", bytes: bytes.length, width: null, height: null, durationMs: null, createdAt: new Date().toISOString() });
+        db.upsertMediaFile({ filePath, storageKey, sha256: createHash("sha256").update(bytes).digest("hex"), mimeType,
+            bytes: bytes.length, width: null, height: null, durationMs: null, createdAt: new Date().toISOString() });
+    }
+    for (const { id, storageKey } of referenceBindings) archive(storageKey, id === "bell" ? "bell" : "river");
+    if (withTail) {
+        archive("video:previous", "previous", "video/mp4");
+        archive("image:tail", "tail");
     }
     const before = stores.projects.get("canvas")!;
     const input = { targetId: "bound", canvasId: "canvas", nodeId: "h3", segmentId: "physical-bound", expectedCanvasRevision: before.revision, prompt };
@@ -201,10 +213,15 @@ test("read-only Studio copy uses the H3 dispatcher's prompt and image order, inc
     const response = await post();
     const preview = await response.json() as { compiledPrompt: string; images: Array<{ ordinal: number; label: string; storageKey: string }> };
     assert.equal(response.status, 200, JSON.stringify(preview));
-    assert.deepEqual(preview.images, [{ ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" }]);
+    assert.deepEqual(preview.images, [
+        { ordinal: 1, label: "river", storageKey: "image:river" }, { ordinal: 2, label: "bell", storageKey: "image:bell" },
+        ...(withTail ? [{ ordinal: 3, label: "Clip 1 尾帧参考", storageKey: "image:tail" }] : []),
+    ]);
     assert.ok(preview.compiledPrompt.includes("River <Picture 1> <Picture 1>, bell <Picture 2>."));
     assert.ok(preview.compiledPrompt.startsWith("summary:"), "copy must include the resolved style template");
-    assert.doesNotMatch(JSON.stringify(preview), /invalid\.example|image:same|<Picture 3>/);
+    assert.doesNotMatch(JSON.stringify(preview), /invalid\.example|image:same|video:previous/);
+    if (withTail) assert.match(preview.compiledPrompt, /<Picture 3> is the ending frame from Clip 1/);
+    else assert.doesNotMatch(preview.compiledPrompt, /<Picture 3>/);
     const draft = await (await post({ prompt: "Draft <Picture 3>" })).json() as { compiledPrompt: string };
     assert.ok(draft.compiledPrompt.includes("Draft <Picture 2>"));
     for (const patch of [{ targetId: "foreign", nodeId: "foreign", segmentId: "physical-foreign" }, { segmentId: "other" },
@@ -229,4 +246,20 @@ test("read-only Studio copy uses the H3 dispatcher's prompt and image order, inc
     assert.equal(sent.length, 1, stores.tasks.get(parent.id)?.error || "");
     assert.equal(preview.compiledPrompt, sent[0].prompt);
     assert.deepEqual(preview.images.map(image => image.storageKey), sent[0].references?.map(ref => ref.storageKey));
-});
+}
+
+for (const flag of ["tailFrameContinuation", "videoContinuation"]) {
+    test(`Studio refuses to copy ${flag} without a previous video`, async t => {
+        const { stores, production } = await fixture(t, true, {}, [{ id: "previous", [flag]: true }]);
+        const before = stores.projects.get("canvas")!;
+        const response = await fetch(production + "/segment-submission-preview", {
+            method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ targetId: "bound", canvasId: "canvas", nodeId: "h3", segmentId: "physical-bound",
+                expectedCanvasRevision: before.revision, prompt: "Next shot." }),
+        });
+        assert.equal(response.status, 400);
+        assert.match(await response.text(), /上一段没有可用成品视频/);
+        assert.deepEqual(stores.projects.get("canvas"), before);
+        assert.equal(stores.tasks.list().length, 0);
+    });
+}

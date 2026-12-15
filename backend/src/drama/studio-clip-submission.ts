@@ -37,7 +37,10 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     }, params, stores.settings.get("ai.config"));
 
     const previous = segments[index - 1];
-    const { useTailFrame, needsPreviousVideo } = resolveClipContinuation(segment, previous, false, params);
+    const { useTailFrame, useVideoContinuation, needsPreviousVideo } = resolveClipContinuation(segment, previous, false, params);
+    if ((useTailFrame || useVideoContinuation) && !previous?.result) {
+        throw new Error("上一段没有可用成品视频，请先完成上一段再复制提交全文");
+    }
     // Dynamic images have no final storage key until the child prepares them. Never advertise a
     // storyboard panel as the composed sheet, or extract a frame while copying text.
     const refs = limitH3Images(selected.imageRefs, Number(params.referenceLimit || 0), needsPreviousVideo ? String(previous.result) : "");
