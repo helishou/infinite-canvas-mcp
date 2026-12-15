@@ -63,7 +63,8 @@ try {
     await once(http, "listening");
     const backend = "http://127.0.0.1:" + http.address().port;
     process.env.CANVAS_TEST_BACKEND = backend;
-    vite = await createServer({ root: join(import.meta.dirname, ".."), server: { port: 0, host: "127.0.0.1", hmr: false, watch: null },
+    // Do not reuse the optimizer output from the studio-refresh.html fixture.
+    vite = await createServer({ cacheDir: join(directory, "vite"), root: join(import.meta.dirname, ".."), server: { port: 0, host: "127.0.0.1", hmr: false, watch: null },
         optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["index.html"] } });
     await vite.listen();
     const origin = "http://127.0.0.1:" + vite.httpServer.address().port;
@@ -85,7 +86,9 @@ try {
     };
     page = await openEditor(studioUrl);
     const grid = page.locator("[data-continuity-timeline]");
-    await grid.waitFor({timeout:120000});
+    const routeError = page.getByRole("heading", { level: 1, name: "页面渲染出错", exact: true });
+    await grid.or(routeError).waitFor({ timeout: 45000 });
+    if (await routeError.isVisible()) throw new Error(await routeError.locator("..").textContent());
     await page.locator('[data-studio-continuity] [data-continuity-shot-id="SH03"].is-selected').waitFor();
     const opsPath = "/drama/episodes/ep/production/ops";
     const otherPath = "/canvas/projects/canvas/production/ops";
