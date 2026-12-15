@@ -1,6 +1,6 @@
 import { memo, useCallback, useMemo, useRef, useState, useEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { replaceEqualDeep, useQuery, useQueryClient } from "@tanstack/react-query";
 import { refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
@@ -1427,6 +1427,83 @@ function ShotEditor({ shot, fps, busy, isFirst, onPatch, onDialogueSave, onDone 
     );
 }
 
+/** 点选只改变新旧两行；按章编辑不应重绘后台的整集镜头。编辑器和写操作始终由当前面板维护。 */
+const ScriptShotSummary = memo(function ScriptShotSummary({ shot, isSelected, onToggle }: {
+    shot: ScreenplayShot; isSelected: boolean; onToggle: (id: string) => void;
+}) {
+    const body = shot.action || shot.visual;
+    return (
+        <div
+            role="button"
+            tabIndex={0}
+            aria-current={isSelected}
+            onClick={() => onToggle(shot.id)}
+            onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); onToggle(shot.id); } }}
+            className="flex w-full cursor-pointer gap-2 px-2.5 py-2 text-left transition hover:bg-foreground/[0.03]"
+            data-studio-script-shot={shot.id}
+        >
+            <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">{shot.no}</span>
+            <span className="min-w-0 flex-1">
+                <span className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
+                    {shot.framing ? <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5 font-medium" title={shot.framing}>{framingLabel(shot.framing)}</span> : null}
+                    {shot.movement ? <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5">{shot.movement}</span> : null}
+                    <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5 tabular-nums">{shot.sec.toFixed(1)}s</span>
+                    {shot.transition && shot.transition !== "cut" ? <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5" title={shot.transition}>{STORYBOARD_TRANSITION_LABEL[shot.transition] ?? shot.transition}进入</span> : null}
+                    {shot.sourceQuote ? <span className="inline-flex items-center gap-1 rounded bg-foreground/[0.06] px-1.5 py-0.5" title={shot.sourceQuote} data-studio-shot-source-quote><Quote className="size-3" />有原文出处</span> : null}
+                    {shot.title ? <span className="min-w-0 truncate">{shot.title}</span> : null}
+                </span>
+                {body ? <span title={body} className={cn("mt-1 block whitespace-pre-wrap text-[12px] leading-5 text-foreground/80", !isSelected && "line-clamp-1")}>{body}</span> : null}
+                {shot.lines.length ? (
+                    <span className="mt-1.5 block space-y-1">
+                        {shot.lines.map((ln, li) => (
+                            // 影策 drama.css:4156-4172 .drama-screenplay-line：台词是独立描边卡，
+                            // 说话人用强调色单独一列，不是挤在画面描述里的一行小字。
+                            <span key={li} className="flex items-start gap-2 rounded-md border border-border bg-background/60 px-2 py-1.5">
+                                <b className="shrink-0 text-[12px] font-semibold text-foreground/70">{ln.speaker || "旁白"}</b>
+                                <span className="min-w-0 flex-1 text-[12px] leading-5 text-foreground/85">{ln.text}</span>
+                            </span>
+                        ))}
+                    </span>
+                ) : null}
+                {/* 影策 script-view.tsx:234：空镜头占位提示（原有字段派生，不新增假数据） */}
+                {!body && !shot.lines.length ? (
+                    <span className="mt-1 block text-[11px] italic leading-5 text-muted-foreground/60">空镜头，点击填写动作或台词</span>
+                ) : null}
+            </span>
+            {!isSelected ? <Pencil className="mt-0.5 size-3 shrink-0 text-muted-foreground/40" /> : null}
+        </div>
+    );
+}, (prev, next) => prev.isSelected === next.isSelected && prev.onToggle === next.onToggle
+    // 保存回读时 screenplayData 会重建每行。只比较这一镜的投影（含台词），源稿未变时直接按引用命中。
+    && replaceEqualDeep(prev.shot, next.shot) === prev.shot);
+
+/** 只把展开的编辑器传给它所在的场次，其余场次无需反复构造镜头列表。 */
+const ScriptScene = memo(function ScriptScene({ scene, selectedShot, onToggle, children }: {
+    scene: ScreenplayScene; selectedShot?: ScreenplayShot; onToggle: (id: string) => void; children: ReactNode;
+}) {
+    return (
+        <div className="rounded-md border border-border">
+            {/* 影策 drama.css:4075-4102：场头吸顶 + 场号 accent 徽章 + 右侧「N 镜 · N 秒」。 */}
+            <div className="sticky top-0 z-10 flex items-center gap-2 rounded-t-md border-b border-border bg-card/95 px-2.5 py-1.5 text-[11px] backdrop-blur">
+                <span className="rounded-md bg-foreground/[0.07] px-2 py-0.5 font-semibold text-foreground/80">场 {scene.no}</span>
+                <strong className="min-w-0 truncate font-medium" title={scene.name}>{scene.name || "未命名场景"}</strong>
+                <span className="ml-auto shrink-0 font-normal tabular-nums text-muted-foreground">{scene.shots.length} 镜 · {Math.round(scene.sec)} 秒</span>
+            </div>
+            <div className="divide-y divide-border">
+                {scene.shots.map((shot) => {
+                    const isSelected = selectedShot === shot;
+                    return (
+                        <div key={shot.id} className={cn(isSelected && "bg-foreground/[0.04] ring-1 ring-inset ring-foreground/15")}>
+                            <ScriptShotSummary shot={shot} isSelected={isSelected} onToggle={onToggle} />
+                            {isSelected ? children : null}
+                        </div>
+                    );
+                })}
+            </div>
+        </div>
+    );
+});
+
 type ChapterSourceRow = { no: number; title: string; body: string; id?: string; sourceFormat?: string };
 type SourceSnapshot = { chapterSource: string; sourceChapters: ChapterSourceRow[]; activeChapter: number | null };
 /**
@@ -1472,6 +1549,7 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
     const sourceFormat = String((ep as unknown as Record<string, unknown>).sourceFormat || "");
     const formatInfo = SOURCE_FORMAT_LABEL[sourceFormat] || SOURCE_FORMAT_LABEL.novel;
     const [selectedShot, setSelectedShot] = useState<string | null>(null);
+    const toggleShot = useCallback((id: string) => setSelectedShot(prev => prev === id ? null : id), []);
     const [savingShot, setSavingShot] = useState(false);
     // 原文真值只在 source_chapters.body：按章编辑改它，改编链直接读。剧目级全文仅导入留档，不参与制作。
     // 按章编辑弹窗（对齐影策 SourceEditModal）：每章一行 body/title/sourceFormat，PATCH 带 revision 乐观锁。
@@ -1662,7 +1740,6 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
         } finally { setChapterSavingAll(false); }
     };
 
-    const shots = rows(source.shots);
     const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1) || 24;
     // 对齐影策 segmentSizes：按 source.segments[].shot_ids 统计每个镜头所属剧情段的镜头数；段内仅 1 镜时禁止删除。
     const segmentSizes = useMemo(() => {
@@ -1798,123 +1875,67 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
                             <span className="font-normal text-muted-foreground">按场次组织 · 点选镜头定位原文并原地编辑</span>
                         </div>
                         <div className="space-y-2">
-                            {sp.scenes.map((scene) => (
-                                <div key={`${scene.key}-${scene.no}`} className="rounded-md border border-border">
-                                    {/* 影策 drama.css:4075-4102：场头吸顶 + 场号 accent 徽章 + 右侧「N 镜 · N 秒」。 */}
-                                    <div className="sticky top-0 z-10 flex items-center gap-2 rounded-t-md border-b border-border bg-card/95 px-2.5 py-1.5 text-[11px] backdrop-blur">
-                                        <span className="rounded-md bg-foreground/[0.07] px-2 py-0.5 font-semibold text-foreground/80">场 {scene.no}</span>
-                                        <strong className="min-w-0 truncate font-medium" title={scene.name}>{scene.name || "未命名场景"}</strong>
-                                        <span className="ml-auto shrink-0 font-normal tabular-nums text-muted-foreground">{scene.shots.length} 镜 · {Math.round(scene.sec)} 秒</span>
-                                    </div>
-                                    <div className="divide-y divide-border">
-                                        {scene.shots.map((shot) => {
-                                            const isSelected = selectedShot === shot.id;
-                                            return (
-                                                <div key={shot.id} className={cn(isSelected && "bg-foreground/[0.04] ring-1 ring-inset ring-foreground/15")}>
-                                                    <div
-                                                        role="button"
-                                                        tabIndex={0}
-                                                        aria-current={isSelected}
-                                                        onClick={() => setSelectedShot(prev => (prev === shot.id ? null : shot.id))}
-                                                        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setSelectedShot(prev => (prev === shot.id ? null : shot.id)); } }}
-                                                        className="flex w-full cursor-pointer gap-2 px-2.5 py-2 text-left transition hover:bg-foreground/[0.03]"
-                                                        data-studio-script-shot={shot.id}
-                                                    >
-                                                        <span className="mt-0.5 shrink-0 font-mono text-[11px] font-semibold text-muted-foreground">{shot.no}</span>
-                                                        <span className="min-w-0 flex-1">
-                                                            <span className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
-                                                                {shot.framing ? <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5 font-medium" title={shot.framing}>{framingLabel(shot.framing)}</span> : null}
-                                                                {shot.movement ? <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5">{shot.movement}</span> : null}
-                                                                <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5 tabular-nums">{shot.sec.toFixed(1)}s</span>
-                                                                {shot.transition && shot.transition !== "cut" ? <span className="rounded bg-foreground/[0.06] px-1.5 py-0.5" title={shot.transition}>{STORYBOARD_TRANSITION_LABEL[shot.transition] ?? shot.transition}进入</span> : null}
-                                                                {shot.sourceQuote ? <span className="inline-flex items-center gap-1 rounded bg-foreground/[0.06] px-1.5 py-0.5" title={shot.sourceQuote} data-studio-shot-source-quote><Quote className="size-3" />有原文出处</span> : null}
-                                                                {shot.title ? <span className="min-w-0 truncate">{shot.title}</span> : null}
-                                                            </span>
-                                                            {/* 影策 script-view.tsx:230 优先展示 action（可拍到的动作/画面），本地无 action 时退回 visual；未选中只给两行，密度对齐影策。 */}
-                                                            {(() => {
-                                                                const body = shot.action || shot.visual;
-                                                                if (!body) return null;
-                                                                return <span title={body} className={cn("mt-1 block whitespace-pre-wrap text-[12px] leading-5 text-foreground/80", !isSelected && "line-clamp-1")}>{body}</span>;
-                                                            })()}
-                                                            {shot.lines.length ? (
-                                                                <span className="mt-1.5 block space-y-1">
-                                                                    {shot.lines.map((ln, li) => (
-                                                                        // 影策 drama.css:4156-4172 .drama-screenplay-line：台词是独立描边卡，
-                                                                        // 说话人用强调色单独一列，不是挤在画面描述里的一行小字。
-                                                                        <span key={li} className="flex items-start gap-2 rounded-md border border-border bg-background/60 px-2 py-1.5">
-                                                                            <b className="shrink-0 text-[12px] font-semibold text-foreground/70">{ln.speaker || "旁白"}</b>
-                                                                            <span className="min-w-0 flex-1 text-[12px] leading-5 text-foreground/85">{ln.text}</span>
-                                                                        </span>
-                                                                    ))}
-                                                                </span>
-                                                            ) : null}
-                                                            {/* 影策 script-view.tsx:234：空镜头占位提示（原有字段派生，不新增假数据） */}
-                                                            {!shot.visual && !shot.action && !shot.lines.length ? (
-                                                                <span className="mt-1 block text-[11px] italic leading-5 text-muted-foreground/60">空镜头，点击填写动作或台词</span>
-                                                            ) : null}
-                                                        </span>
-                                                        {!isSelected ? <Pencil className="mt-0.5 size-3 shrink-0 text-muted-foreground/40" /> : null}
-                                                    </div>
-                                                    {isSelected ? (
-                                                        <div className="border-t border-border px-2.5 pb-2 pt-4" data-studio-shot-editor onClick={(e) => e.stopPropagation()}>
-                                                            <ShotEditor
-                                                                key={shot.id}
-                                                                shot={shot}
-                                                                fps={fps}
-                                                                busy={savingShot}
-                                                                isFirst={shots[0]?.id === shot.id}
-                                                                onPatch={(patch) => void patchShot(shot.id, patch)}
-                                                                onDialogueSave={(changes) => void submitShotOp(
-                                                                    changes.map(change => ({
-                                                                        type: "update_shot_dialogue" as const,
-                                                                        shotId: shot.id,
-                                                                        ...(change.dialogueIndex !== undefined ? { dialogueIndex: change.dialogueIndex } : {}),
-                                                                        ...(change.utteranceId ? { utteranceId: change.utteranceId } : {}),
-                                                                        text: change.text,
-                                                                        ...(change.speaker ? { speaker: change.speaker } : {}),
-                                                                    })),
-                                                                    "台词已保存，本段提示词与视频已标记为过期",
-                                                                    true,
-                                                                )}
-                                                                onDone={() => setSelectedShot(null)}
-                                                            />
-                                                            {/* 对齐影策 ScriptView：选中镜头展开后的 4 个操作中的 3 个（前插/后插/删除），写回真实 production op。 */}
-                                                            <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2" data-studio-shot-actions>
-                                                                <button type="button" disabled={savingShot} onClick={() => insertShot(shot.id, "before")}
-                                                                    className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50"
-                                                                    data-studio-shot-insert-before>
-                                                                    <ArrowUpToLine className="size-3" /> 在前面插入镜头
-                                                                </button>
-                                                                <button type="button" disabled={savingShot} onClick={() => insertShot(shot.id, "after")}
-                                                                    className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50"
-                                                                    data-studio-shot-insert-after>
-                                                                    <ArrowDownToLine className="size-3" /> 在后面插入镜头
-                                                                </button>
-                                                                {onDiscussShot ? (
-                                                                    <button type="button" onClick={() => onDiscussShot(shot as unknown as { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown })}
-                                                                        className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60"
-                                                                        data-studio-shot-discuss>
-                                                                        <MessageCircle className="size-3" /> 跟导演讨论
-                                                                    </button>
-                                                                ) : null}
-                                                                <Tooltip title={(segmentSizes.get(shot.id) || 0) <= 1 ? "这是本剧情段唯一的镜头，删除会改变分段；可以改写内容或重新改编本集" : ""}>
-                                                                    <span>
-                                                                        <button type="button" disabled={savingShot || (segmentSizes.get(shot.id) || 0) <= 1} onClick={() => deleteShot(shot.id)}
-                                                                            className="flex h-6 items-center gap-1 rounded border border-rose-200 px-1.5 text-[10px] text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
-                                                                            data-studio-shot-delete>
-                                                                            <Trash2 className="size-3" /> 删除镜头
-                                                                        </button>
-                                                                    </span>
-                                                                </Tooltip>
-                                                            </div>
-                                                        </div>
+                            {sp.scenes.map((scene) => {
+                                const shot = scene.shots.find(item => item.id === selectedShot);
+                                return (
+                                    <ScriptScene key={`${scene.key}-${scene.no}`} scene={scene} selectedShot={shot} onToggle={toggleShot}>
+                                        {shot ? (
+                                            <div className="border-t border-border px-2.5 pb-2 pt-4" data-studio-shot-editor onClick={(e) => e.stopPropagation()}>
+                                                <ShotEditor
+                                                    key={shot.id}
+                                                    shot={shot}
+                                                    fps={fps}
+                                                    busy={savingShot}
+                                                    isFirst={sp.scenes[0]?.shots[0]?.id === shot.id}
+                                                    onPatch={(patch) => void patchShot(shot.id, patch)}
+                                                    onDialogueSave={(changes) => void submitShotOp(
+                                                        changes.map(change => ({
+                                                            type: "update_shot_dialogue" as const,
+                                                            shotId: shot.id,
+                                                            ...(change.dialogueIndex !== undefined ? { dialogueIndex: change.dialogueIndex } : {}),
+                                                            ...(change.utteranceId ? { utteranceId: change.utteranceId } : {}),
+                                                            text: change.text,
+                                                            ...(change.speaker ? { speaker: change.speaker } : {}),
+                                                        })),
+                                                        "台词已保存，本段提示词与视频已标记为过期",
+                                                        true,
+                                                    )}
+                                                    onDone={() => setSelectedShot(null)}
+                                                />
+                                                {/* 对齐影策 ScriptView：选中镜头展开后的 4 个操作中的 3 个（前插/后插/删除），写回真实 production op。 */}
+                                                <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2" data-studio-shot-actions>
+                                                    <button type="button" disabled={savingShot} onClick={() => insertShot(shot.id, "before")}
+                                                        className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50"
+                                                        data-studio-shot-insert-before>
+                                                        <ArrowUpToLine className="size-3" /> 在前面插入镜头
+                                                    </button>
+                                                    <button type="button" disabled={savingShot} onClick={() => insertShot(shot.id, "after")}
+                                                        className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50"
+                                                        data-studio-shot-insert-after>
+                                                        <ArrowDownToLine className="size-3" /> 在后面插入镜头
+                                                    </button>
+                                                    {onDiscussShot ? (
+                                                        <button type="button" onClick={() => onDiscussShot(shot as unknown as { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown })}
+                                                            className="flex h-6 items-center gap-1 rounded border border-border px-1.5 text-[10px] text-muted-foreground transition hover:bg-muted/60"
+                                                            data-studio-shot-discuss>
+                                                            <MessageCircle className="size-3" /> 跟导演讨论
+                                                        </button>
                                                     ) : null}
+                                                    <Tooltip title={(segmentSizes.get(shot.id) || 0) <= 1 ? "这是本剧情段唯一的镜头，删除会改变分段；可以改写内容或重新改编本集" : ""}>
+                                                        <span>
+                                                            <button type="button" disabled={savingShot || (segmentSizes.get(shot.id) || 0) <= 1} onClick={() => deleteShot(shot.id)}
+                                                                className="flex h-6 items-center gap-1 rounded border border-rose-200 px-1.5 text-[10px] text-rose-600 transition hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
+                                                                data-studio-shot-delete>
+                                                                <Trash2 className="size-3" /> 删除镜头
+                                                            </button>
+                                                        </span>
+                                                    </Tooltip>
                                                 </div>
-                                            );
-                                        })}
-                                    </div>
-                                </div>
-                            ))}
+                                            </div>
+                                        ) : null}
+                                    </ScriptScene>
+                                );
+                            })}
                         </div>
                     </section>
                 ) : null}

@@ -13,6 +13,7 @@ const server = await createServer({
 const checkProfile = process.argv.includes("--profile");
 const checkInbox = process.argv.includes("--inbox");
 const checkSettings = process.argv.includes("--settings");
+const checkScript = process.argv.includes("--script-perf");
 const checkMedia = process.argv.includes("--media-perf");
 const checkVersionOwnership = process.argv.includes("--version-ownership");
 const checkCovers = process.argv.includes("--covers");
@@ -34,7 +35,7 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels) await page.clock.install();
+    if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
@@ -78,7 +79,12 @@ try {
         }
         return route.fulfill({ json });
     });
-    if (checkMedia) {
+    if (checkScript) {
+        const { checkScriptEditing } = await import("./studio-script-perf.mjs");
+        await checkScriptEditing(page, origin, theme);
+        assert.deepEqual(writes, []);
+        assert.deepEqual(errors, []);
+    } else if (checkMedia) {
         const { checkStudioMedia } = await import("./studio-media-perf.mjs");
         await checkStudioMedia(page, origin, theme);
         assert.deepEqual(writes, []);

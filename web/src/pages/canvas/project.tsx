@@ -461,6 +461,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
     const [contextMenu, setContextMenu] = useState<ContextMenuState | null>(null);
     const [nodeCreatePosition, setNodeCreatePosition] = useState<Position | null>(null);
     const [isMiniMapOpen, setIsMiniMapOpen] = useState(false);
+    const closeMiniMap = useCallback(() => setIsMiniMapOpen(false), []);
     const [clearConfirmOpen, setClearConfirmOpen] = useState(false);
     const [assetPickerOpen, setAssetPickerOpen] = useState(false);
     const [assetPickerAllowedKinds, setAssetPickerAllowedKinds] = useState<string[] | undefined>();
@@ -4666,7 +4667,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     onCanvasToolChange={changeCanvasTool}
                 />
 
-                {isMiniMapOpen ? <Minimap onClose={() => setIsMiniMapOpen(false)} nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={commitViewport} /> : null}
+                {isMiniMapOpen ? <Minimap onClose={closeMiniMap} nodes={nodes} viewport={viewport} viewportSize={size} onViewportChange={commitViewport} /> : null}
 
                 <CanvasZoomControls backgroundMode={backgroundMode} showImageInfo={showImageInfo} onBackgroundModeChange={setBackgroundMode} onShowImageInfoChange={setShowImageInfo} onFitAll={fitAllNodes} scale={viewport.k} onScaleChange={setZoomScale} onReset={resetViewport} isMiniMapOpen={isMiniMapOpen} onToggleMiniMap={() => setIsMiniMapOpen((value) => !value)} />
 

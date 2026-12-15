@@ -44,12 +44,20 @@ async function findUiWorkflowJson(name: string): Promise<Record<string, unknown>
   return null;
 }
 
+function localComfyInstances(instances: string[]) {
+  return instances.map(address => address.trim().replace(/^https?:\/\//, "").replace(/\/$/, ""))
+    .filter(instance => /^(?:localhost|127\.0\.0\.1):\d+$/.test(instance));
+}
+
+function isWorkflowFile(name: string) {
+  const lower = name.toLowerCase();
+  return lower.endsWith(".json") && !lower.endsWith(".config.json");
+}
+
 async function localComfyWorkflowFiles(): Promise<LocalComfyWorkflowFile[]> {
   const data = await loadInstances();
   const files: LocalComfyWorkflowFile[] = [];
-  for (const rawAddress of data.instances || []) {
-    const instance = rawAddress.trim().replace(/^https?:\/\//, "").replace(/\/$/, "");
-    if (!/^(?:localhost|127\.0\.0\.1):\d+$/.test(instance)) continue;
+  for (const instance of localComfyInstances(data.instances)) {
     const root = localInstanceRoot(data.roots, instance);
     if (!root) continue;
     try { await fs.access(path.join(root, "main.py")); } catch { continue; }
@@ -61,7 +69,7 @@ async function localComfyWorkflowFiles(): Promise<LocalComfyWorkflowFile[]> {
         if (entry.isSymbolicLink()) continue;
         const absolutePath = path.join(directory, entry.name);
         if (entry.isDirectory()) { await visit(absolutePath); continue; }
-        if (!entry.isFile() || !entry.name.toLowerCase().endsWith(".json") || entry.name.toLowerCase().endsWith(".config.json")) continue;
+        if (!entry.isFile() || !isWorkflowFile(entry.name)) continue;
         const stat = await fs.stat(absolutePath).catch(() => undefined);
         if (!stat) continue;
         const relativePath = path.relative(workflowsDir, absolutePath).split(path.sep).join("/");
@@ -74,20 +82,31 @@ async function localComfyWorkflowFiles(): Promise<LocalComfyWorkflowFile[]> {
 }
 
 async function readLocalComfyWorkflow(instance: string, relativePath: string) {
-  const selected = (await localComfyWorkflowFiles()).find((item) => item.instance === instance && item.relativePath === relativePath);
-  if (!selected) throw new Error("所选工作流已不存在或不在已登记的本机 ComfyUI 工作流目录中，请刷新列表");
+  const unavailable = new Error("所选工作流已不存在或不在已登记的本机 ComfyUI 工作流目录中，请刷新列表");
   const data = await loadInstances();
+  if (!localComfyInstances(data.instances).includes(instance)) throw unavailable;
   const root = localInstanceRoot(data.roots, instance);
+  if (!root || !isWorkflowFile(relativePath)) throw unavailable;
+
+  // 详情、导入和同步已有精确来源；只检查这条路径，保持列表不跟随符号链接的约束。
   const workflowsDir = path.resolve(root, "user", "default", "workflows");
-  const absolutePath = path.resolve(workflowsDir, ...relativePath.split("/"));
+  const parts = relativePath.split("/");
+  const absolutePath = path.resolve(workflowsDir, ...parts);
   const rel = path.relative(workflowsDir, absolutePath);
-  if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) throw new Error("工作流路径无效");
+  if (!rel || rel.startsWith("..") || path.isAbsolute(rel) || rel.split(path.sep).join("/") !== relativePath
+    || (process.platform === "win32" && relativePath.includes(":"))) throw new Error("工作流路径无效");
+  try { await fs.access(path.join(root, "main.py")); } catch { throw unavailable; }
+  let cursor = workflowsDir;
+  for (const [index, part] of parts.entries()) {
+    cursor = path.join(cursor, part);
+    const stat = await fs.lstat(cursor).catch(() => undefined);
+    if (index === parts.length - 1 ? !stat?.isFile() : !stat?.isDirectory()) throw unavailable;
+  }
   const realWorkflowsDir = await fs.realpath(workflowsDir);
   const realFilePath = await fs.realpath(absolutePath);
-  const realRel = path.relative(realWorkflowsDir, realFilePath);
-  if (realRel.startsWith("..") || path.isAbsolute(realRel)) throw new Error("工作流文件必须位于 ComfyUI 工作流目录内");
+  if (path.relative(realWorkflowsDir, realFilePath) !== rel) throw unavailable;
   const raw = await fs.readFile(realFilePath, "utf8");
-  return { selected, raw, sha256: createHash("sha256").update(raw, "utf8").digest("hex") };
+  return { selected: { instance, relativePath }, raw, sha256: createHash("sha256").update(raw, "utf8").digest("hex") };
 }
 
 export function registerWorkflowRoutes(

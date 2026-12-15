@@ -55,6 +55,8 @@ jobs:
           node tests/studio-refresh.mjs --final-covers --dark
           node tests/studio-refresh.mjs --settings
           node tests/studio-refresh.mjs --settings --dark
+          node tests/studio-refresh.mjs --script-perf
+          node tests/canvas-minimap-performance.mjs
           node tests/studio-refresh.mjs --inbox
           node tests/studio-inbox-recovery.mjs
           node tests/studio-inbox-retry.mjs
