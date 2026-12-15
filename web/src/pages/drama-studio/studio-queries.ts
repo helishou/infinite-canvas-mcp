@@ -1,5 +1,5 @@
 import { queryOptions, type QueryClient } from "@tanstack/react-query";
-import { fetchBackendDramaEpisode, fetchBackendProject, fetchEpisodeProduction } from "@/services/backend-api";
+import { fetchBackendDramaEpisode, fetchBackendGenerationLogs, fetchBackendProject, fetchEpisodeProduction } from "@/services/backend-api";
 
 export type StudioScope = readonly [backendUrl: string, dramaId: string | null];
 const ownerKey = ([backendUrl, dramaId]: StudioScope) => ["drama-studio", backendUrl, dramaId] as const;
@@ -28,6 +28,19 @@ export const studioSharedCanvasQuery = (scope: StudioScope, canvasId: string | n
 export const studioSharedProductionQuery = (scope: StudioScope, canvasId: string | null) => queryOptions({
     queryKey: [...ownerKey(scope), "shared", canvasId, "production"],
     queryFn: async ({ signal }) => (await fetchEpisodeProduction({ projectId: canvasId! }, signal)).production,
+});
+
+/** History uses the physical H3 owner; a Clip ID is local to its node. */
+export const studioSegmentHistoryQuery = (
+    scope: StudioScope, episodeId: string, canvasId: string, nodeId: string, segmentId: string,
+) => queryOptions({
+    queryKey: [...studioEpisodeKey(scope, episodeId, "segment-history", canvasId), nodeId, segmentId] as const,
+    // Opening the dialog and using its refresh button should always revalidate the history.
+    staleTime: 0,
+    queryFn: async ({ signal }) => {
+        const { logs } = await fetchBackendGenerationLogs({ projectId: canvasId, nodeId, segmentId, limit: 200, mediaDuration: true }, signal);
+        return (logs || []).filter((log) => log.projectId === canvasId && log.nodeId === nodeId && log.segmentId === segmentId);
+    },
 });
 
 type StudioRefresh = { episodeId?: string; dramaResources?: readonly string[] };

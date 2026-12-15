@@ -8,12 +8,13 @@ import { createServer } from "vite";
 const server = await createServer({
     root: path.resolve(import.meta.dirname, ".."),
     server: { port: 0, host: "127.0.0.1", hmr: false },
-    optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html"] },
+    optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html", "tests/studio-version-ownership.html"] },
 });
 const checkProfile = process.argv.includes("--profile");
 const checkInbox = process.argv.includes("--inbox");
 const checkSettings = process.argv.includes("--settings");
 const checkMedia = process.argv.includes("--media-perf");
+const checkVersionOwnership = process.argv.includes("--version-ownership");
 const checkCovers = process.argv.includes("--covers");
 const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers");
 const checkEpisodes = process.argv.includes("--episodes");
@@ -33,7 +34,7 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout && !checkMedia && !checkFinal && !checkCovers && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels) await page.clock.install();
+    if (!layout && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
@@ -100,6 +101,11 @@ try {
     } else if (checkSegmentModels) {
         const { checkStudioClipModels } = await import("./studio-clip-models.mjs");
         await checkStudioClipModels(page, origin, theme);
+        assert.deepEqual(errors, []);
+    } else if (checkVersionOwnership) {
+        const { checkStudioVersionOwnership } = await import("./studio-version-ownership.mjs");
+        await checkStudioVersionOwnership(page, origin, theme);
+        assert.deepEqual(writes, []);
         assert.deepEqual(errors, []);
     } else if (checkCovers) {
         const { checkStudioCovers } = await import("./studio-covers.mjs");

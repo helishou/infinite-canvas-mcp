@@ -1,5 +1,8 @@
 import { memo, useCallback, useMemo, useRef, useState, useEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
+import { useBackendStore } from "@/stores/use-backend-store";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
@@ -723,16 +726,10 @@ type SegmentVoiceTruth = {
     notes: VoiceReferenceNoteView[];
 };
 
-/** 音色、参考图与重跑共用一次单段定位。制作稿暂不可读时仍可按画布投影定位。 */
-async function loadPanelSegment(ep: StudioEpisode, segmentId: string) {
-    if (!ep?.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
-    const projectRes = await fetchBackendProject(ep.canvasId);
-    const project = (projectRes.project || projectRes) as Row;
-    const nodes = (Array.isArray(project?.nodes) ? project.nodes : []) as Row[];
-    let clipGroups: unknown;
-    try {
-        clipGroups = (await fetchEpisodeProduction(ep.id)).production?.draft?.clipGroups;
-    } catch { /* clipGroups 只是加速路径，解析不到就按 targetId 扫画布 */ }
+/** Pure selection from the same confirmed canvas and production that drive the storyboard. */
+function panelSegmentSnapshot(ep: StudioEpisode, segmentId: string, project: Row, clipGroups: unknown) {
+    if (!ep.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
+    const nodes = (Array.isArray(project.nodes) ? project.nodes : []) as Row[];
     const target = findSegmentTarget({ clipGroups, nodes }, segmentId, "panel");
     const nodeId = target?.nodeId;
     const canvasSegmentId = target?.segmentId;
@@ -742,8 +739,18 @@ async function loadPanelSegment(ep: StudioEpisode, segmentId: string) {
     return { canvasId: ep.canvasId, nodeId, canvasSegmentId, revision: Number(project.revision || 0), nodes, node, seg };
 }
 
-async function resolveSegmentVoiceTruth(ep: StudioEpisode, segmentId: string): Promise<SegmentVoiceTruth> {
-    const { canvasId, nodeId, canvasSegmentId, revision, node, seg } = await loadPanelSegment(ep, segmentId);
+/** Before a write, keep reading its latest canvas/revision from the backend. */
+async function loadPanelSegment(ep: StudioEpisode, segmentId: string) {
+    if (!ep.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
+    const [project, episode] = await Promise.all([
+        fetchBackendProject(ep.canvasId),
+        fetchEpisodeProduction(ep.id).catch(() => null),
+    ]);
+    return panelSegmentSnapshot(ep, segmentId, (project.project || project) as Row, episode?.production?.draft?.clipGroups);
+}
+
+function projectSegmentVoiceTruth(target: ReturnType<typeof panelSegmentSnapshot>): SegmentVoiceTruth {
+    const { canvasId, nodeId, canvasSegmentId, revision, node, seg } = target;
     const groups = (seg?.h3CharacterGroups || {}) as Record<string, Row>;
     const overrides = (seg?.voiceOverrides || {}) as Record<string, unknown>;
     const voices: SegmentVoiceView[] = Object.entries(groups).map(([groupId, g]) => {
@@ -864,8 +871,12 @@ export type SegmentReferenceTruth = {
     /** 本项目全部可替换角色（有造型目录且能对上制作稿主体）。 */
     characters: SegmentCharacterOption[];
 };
-async function resolveSegmentReferenceTruth(ep: StudioEpisode, segmentId: string, subjectRegistry?: unknown): Promise<SegmentReferenceTruth> {
-    const target = await resolveSegmentCanvasTargetForPanel(ep, segmentId);
+async function projectSegmentReferenceTruth(
+    target: ReturnType<typeof panelSegmentSnapshot>, segmentId: string, production: EpisodeProduction | undefined,
+    readSharedCanvas: (id: string) => Promise<Row | null>,
+): Promise<SegmentReferenceTruth> {
+    if (!target.seg) throw new Error("段数据已变化，请刷新后重试");
+    const subjectRegistry = sourceOf(production)?.subject_registry;
     // 段弹窗真值 = 画布存储段的 referenceBindings（prepare 时由源稿直接投影写入）。
     // 不再读派生轨覆盖：源稿改动只有在 prepare 投影落画布后才可见，保证单一数据源。
     const shownSeg = target.seg;
@@ -934,8 +945,7 @@ async function resolveSegmentReferenceTruth(ep: StudioEpisode, segmentId: string
             if (projectId && sourceNodeId) {
                 if (!sharedProjects.has(projectId)) {
                     try {
-                        const res = await fetchBackendProject(projectId) as any;
-                        sharedProjects.set(projectId, (res?.project || res) as Row);
+                        sharedProjects.set(projectId, await readSharedCanvas(projectId));
                     } catch { sharedProjects.set(projectId, null); }
                 }
                 const sharedProject = sharedProjects.get(projectId);
@@ -959,9 +969,8 @@ async function resolveSegmentReferenceTruth(ep: StudioEpisode, segmentId: string
     let mode: "auto" | "manual" = "auto";
     let truthOrder: string[] = ids;
     let disabled: string[] = [];
-    try {
-        const prodRes = await fetchEpisodeProduction(ep.id as never);
-        const draft = ((prodRes?.production?.draft || {}) as Record<string, unknown>);
+    {
+        const draft = (production?.draft || {}) as Record<string, unknown>;
         const director = (draft.director || {}) as Record<string, unknown>;
         // v2 制作的 referenceOverrides 真值在 director.source.segments[]，draft 不带旧 segments 投影数组。
         const segments = (Array.isArray(director.source && (director.source as Row).segments) ? (director.source as Row).segments : (Array.isArray(draft.segments) ? draft.segments : [])) as Row[];
@@ -971,7 +980,7 @@ async function resolveSegmentReferenceTruth(ep: StudioEpisode, segmentId: string
             truthOrder = Array.isArray(ov.order) ? ov.order.map(str).filter(Boolean) : ids;
             disabled = Array.isArray(ov.disabled) ? ov.disabled.map(str).filter(Boolean) : [];
         }
-    } catch { /* 读不到覆写就按画布当前生效顺序展示 */ }
+    }
     // disabled 真值优先取源稿覆写；画布 binding 上已 disabled 的也纳入（兼容尚未重新编译的场景）。
     const disabledSet = new Set([...disabled, ...bindings.filter(b => !b.enabled).map(b => b.id)]);
     // UI 顺序必须立即反映用户写入的覆写真值，不能等异步重新编译把画布 referenceOrder 改过来。
@@ -2542,32 +2551,49 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     // 字数只做统计显示 + 本地软提醒；本地无模型字数上限真值，不据此禁止保存（见 promptCharStats 注释）。
     const { sentChars, overSoftLimit } = promptCharStats(editPrompt);
     // 影策段视频版本：所有 Hooks 必须在下面「还没有分镜」的早退之前声明。
-    const [segmentVersions, setSegmentVersions] = useState<StudioSegmentVersion[]>([]);
-    const [versionsLoading, setVersionsLoading] = useState(false);
-    const [versionsError, setVersionsError] = useState("");
+    const [versionRead, setVersionRead] = useState<{ owner: string; rows: StudioSegmentVersion[]; error?: string }>();
     const [versionReload, setVersionReload] = useState(0);
     const [previewVersion, setPreviewVersion] = useState<StudioSegmentVersion | null>(null);
     /** 预览来源是改编前遗留 Clip 时，弹窗标题不能冒充「第 N 段」。 */
     const [previewLegacy, setPreviewLegacy] = useState(false);
     const [versionsExpanded, setVersionsExpanded] = useState(false);
     const [settingVersionId, setSettingVersionId] = useState<string | null>(null);
-    // 用 ref 取回调，避免父组件每次渲染的新箭头函数触发 effect 重跑（无限请求）。
     const versionsLoaderRef = useRef(onListSegmentVersions);
     versionsLoaderRef.current = onListSegmentVersions;
-    const editingSegmentId = editIdx !== null ? cards[editIdx]?.id : undefined;
+    const editingSegmentId = editingCard?.id;
+    const studioClient = useQueryClient();
+    const backendUrl = useBackendStore(state => state.url);
+    const studioScope = useMemo(() => [backendUrl, dramaId ?? null] as const, [backendUrl, dramaId]);
+    const panelCanvas = useQuery({
+        ...studioEpisodeCanvasQuery(studioScope, ep.id, ep.canvasId ?? null),
+        // The workbench already owns fetching and refreshing this query. Here we observe its raw fields.
+        enabled: false,
+    });
+    const panelSnapshot = useMemo(() => {
+        if (!editingSegmentId || !panelCanvas.data) return { target: null, error: "" };
+        try {
+            return { target: panelSegmentSnapshot(ep, editingSegmentId, panelCanvas.data, production?.draft?.clipGroups), error: "" };
+        } catch (error) {
+            return { target: null, error: (error as Error).message };
+        }
+    }, [editingSegmentId, ep.id, ep.canvasId, panelCanvas.data, production?.draft?.clipGroups]);
+    const refreshPanelSnapshot = () => refreshStudioQueries(studioClient, studioScope, { episodeId: ep.id, dramaResources: [] });
+    const historyTruth = editingSegmentId ? clipMedia.find((clip) => clip.targetId === editingSegmentId) : undefined;
+    const versionOwner = JSON.stringify([ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id, historyTruth?.storageKey, historyTruth?.generationLogId, versionReload]);
+    const activeVersionRead = versionRead?.owner === versionOwner ? versionRead : undefined;
+    const segmentVersions = activeVersionRead?.rows ?? [];
+    const versionsError = activeVersionRead?.error ?? "";
+    const versionsLoading = Boolean(editingSegmentId && !activeVersionRead);
     useEffect(() => {
-        if (!editingSegmentId) { setSegmentVersions([]); setVersionsError(""); return; }
+        if (!editingSegmentId) return;
         let cancelled = false;
-        setVersionsLoading(true);
-        setVersionsError("");
         Promise.resolve(versionsLoaderRef.current?.(editingSegmentId) ?? [])
-            .then((rows) => { if (!cancelled) setSegmentVersions(rows); })
+            .then((rows) => { if (!cancelled) setVersionRead({ owner: versionOwner, rows }); })
             .catch((error: unknown) => {
-                if (!cancelled) { setSegmentVersions([]); setVersionsError((error as Error)?.message || "读取生成历史失败"); }
-            })
-            .finally(() => { if (!cancelled) setVersionsLoading(false); });
+                if (!cancelled) setVersionRead({ owner: versionOwner, rows: [], error: (error as Error)?.message || "读取生成历史失败" });
+            });
         return () => { cancelled = true; };
-    }, [editingSegmentId, versionReload]);
+    }, [editingSegmentId, versionOwner]);
     // Backend 提供模型解析，制作段与画布 Clip 不互猜 ID。
     const [segmentVideoModelRead, setSegmentVideoModelRead] = useState<{ episodeId: string; value: StudioClipVideoModels }>();
     const { models: segmentVideoModels, explicit: segmentModelOverrides } =
@@ -2933,8 +2959,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         setPromptBaseline(text);
         if (switching) {
             // 切段同帧清掉上一段的异步读数（effect 在提交后才跑），否则首帧旧列表配新段标题闪一次。
-            setSegmentVersions([]); setVersionsError(""); setVersionsLoading(true); setPreviewVersion(null);
-            setSegmentVoices([]); setVoiceTruth(null); setVoicesError(""); setVoicesLoading(true);
+            setVersionRead(undefined); setPreviewVersion(null);
+            setSegmentVoices([]); setVoiceTruth(null); setVoicesError("");
             setRefTruth(null); setRefError(""); setRefLoading(true);
         }
     };
@@ -2948,25 +2974,17 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
 
     // ===== #8 段级音色：真值在画布 H3 段 h3CharacterGroups[].voiceEnabled，随本段视频请求发送 =====
     const [segmentVoices, setSegmentVoices] = useState<SegmentVoiceView[]>([]);
-    const [voicesLoading, setVoicesLoading] = useState(false);
+    const voicesLoading = Boolean(editingSegmentId && panelCanvas.isFetching && !panelSnapshot.target);
     const [voicesError, setVoicesError] = useState("");
     const [voiceTruth, setVoiceTruth] = useState<SegmentVoiceTruth | null>(null);
     const [voiceBusy, setVoiceBusy] = useState<string | null>(null);
     const [voiceModeBusy, setVoiceModeBusy] = useState(false);
-    const [voiceReload, setVoiceReload] = useState(0);
     useEffect(() => {
-        if (!editingSegmentId) { setSegmentVoices([]); setVoiceTruth(null); setVoicesError(""); return; }
-        let cancelled = false;
-        setVoicesLoading(true);
-        setVoicesError("");
-        resolveSegmentVoiceTruth(ep, editingSegmentId)
-            .then((truth) => { if (!cancelled) { setVoiceTruth(truth); setSegmentVoices(truth.voices); } })
-            .catch((error: unknown) => {
-                if (!cancelled) { setVoiceTruth(null); setSegmentVoices([]); setVoicesError((error as Error)?.message || "读取音色失败"); }
-            })
-            .finally(() => { if (!cancelled) setVoicesLoading(false); });
-        return () => { cancelled = true; };
-    }, [editingSegmentId, ep.id, ep.canvasId, voiceReload]);
+        const truth = panelSnapshot.target ? projectSegmentVoiceTruth(panelSnapshot.target) : null;
+        setVoiceTruth(truth);
+        setSegmentVoices(truth?.voices || []);
+        setVoicesError(editingSegmentId ? panelSnapshot.error || (panelCanvas.error?.message ?? "") : "");
+    }, [editingSegmentId, panelSnapshot, panelCanvas.error]);
     const handleSetVoiceMode = async (mode: "auto" | "custom") => {
         if (!voiceTruth) return void message.warning("本段音色数据尚未就绪，请稍后刷新重试");
         if (voiceTruth.audioReferenceMode === mode) return;
@@ -2984,7 +3002,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             setSegmentVoices(prev => prev.map(v => enabledById ? { ...v, enabled: enabledById.includes(v.groupId) } : v));
             setVoiceTruth(prev => prev ? { ...prev, audioReferenceMode: mode, voices: prev.voices.map(v => enabledById ? { ...v, enabled: enabledById.includes(v.groupId) } : v) } : prev);
             message.success(mode === "auto" ? "已恢复按对白自动音色" : "已切换为手动指定音色");
-            setVoiceReload((n) => n + 1);
         } catch (error) {
             message.error(`音色模式切换失败：${(error as Error).message}`);
         } finally { setVoiceModeBusy(false); }
@@ -3009,7 +3026,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             setSegmentVoices(prev => prev.map(v => v.groupId === groupId ? { ...v, enabled } : v));
             setVoiceTruth(prev => prev ? { ...prev, audioReferenceMode: "custom", voices: prev.voices.map(v => v.groupId === groupId ? { ...v, enabled } : v) } : prev);
             message.success(enabled ? "音色已开启（手动模式），将随本段视频请求发送" : "音色已关闭（手动模式），不再随本段视频请求发送");
-            setVoiceReload((n) => n + 1);
         } catch (error) {
             message.error(`音色切换失败：${(error as Error).message}`);
         } finally { setVoiceBusy(null); }
@@ -3017,20 +3033,26 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
 
     // ===== #10 段级参考图排序/启停（真值：director.source.segments[].referenceOverrides + 画布 referenceBindings）=====
     const [refTruth, setRefTruth] = useState<SegmentReferenceTruth | null>(null);
-    const [refLoading, setRefLoading] = useState(false);
+    const [projectingRefs, setRefLoading] = useState(false);
+    const refLoading = projectingRefs || Boolean(editingSegmentId && panelCanvas.isFetching && !panelSnapshot.target);
     const [refError, setRefError] = useState("");
     const [refBusy, setRefBusy] = useState<string | null>(null);
-    const [refReload, setRefReload] = useState(0);
     useEffect(() => {
-        if (!editingSegmentId) { setRefTruth(null); setRefError(""); return; }
+        if (!editingSegmentId || !panelSnapshot.target) {
+            setRefTruth(null);
+            setRefError(editingSegmentId ? panelSnapshot.error || (panelCanvas.error?.message ?? "") : "");
+            setRefLoading(false);
+            return;
+        }
         let cancelled = false;
         setRefLoading(true); setRefError("");
-        resolveSegmentReferenceTruth(ep, editingSegmentId, sourceOf(production)?.subject_registry)
+        projectSegmentReferenceTruth(panelSnapshot.target, editingSegmentId, production, async (projectId) =>
+            (await studioClient.ensureQueryData(studioSharedCanvasQuery(studioScope, projectId))) as Row | null)
             .then(t => { if (!cancelled) setRefTruth(t); })
             .catch((error: unknown) => { if (!cancelled) { setRefTruth(null); setRefError((error as Error)?.message || "读取参考图策略失败"); } })
             .finally(() => { if (!cancelled) setRefLoading(false); });
         return () => { cancelled = true; };
-    }, [editingSegmentId, ep.id, ep.canvasId, refReload, production?.revision]);
+    }, [editingSegmentId, panelSnapshot, production, panelCanvas.error, studioClient, studioScope]);
 
     /** 组内上移/下移：改 order（稳定 binding id 数组），保留当前 disabled，写 mode=manual。 */
     const handleReferenceMove = async (index: number, delta: number) => {
@@ -3047,7 +3069,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             }]);
             await prepareSegmentReference(ep.id as never, editingSegmentId);
             message.success(delta < 0 ? "参考图已上移，画布已按新顺序投影" : "参考图已下移，画布已按新顺序投影");
-            setRefReload(n => n + 1);
             onChanged?.();
         } catch (error) { message.error(`参考图排序失败：${(error as Error).message}`); }
         finally { setRefBusy(null); }
@@ -3063,7 +3084,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             }]);
             await prepareSegmentReference(ep.id as never, editingSegmentId);
             message.success(enabled ? "参考图已启用，画布已同步" : "参考图已禁用，不随本段视频请求发送");
-            setRefReload(n => n + 1);
             onChanged?.();
         } catch (error) { message.error(`参考图启停失败：${(error as Error).message}`); }
         finally { setRefBusy(null); }
@@ -3075,7 +3095,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             await commitProductionOps(ep.id as never, [{ type: "set_segment_reference_policy", segmentId: editingSegmentId, mode: "auto" }]);
             await prepareSegmentReference(ep.id as never, editingSegmentId);
             message.success("已恢复自动参考图：画布已按源稿重新投影");
-            setRefReload(n => n + 1);
             onChanged?.();
         } catch (error) { message.error(`恢复自动参考失败：${(error as Error).message}`); }
         finally { setRefBusy(null); }
@@ -3098,7 +3117,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             await commitProductionOps(ep.id as never, ops);
             await prepareSegmentReference(ep.id as never, editingSegmentId);
             message.success(swap ? "已把本段这个角色换成所选角色/造型，画布参考已同步；重新生成这一段即可生效" : "已换成本段该角色的所选造型，画布参考已同步；重新生成这一段即可生效");
-            setRefReload(n => n + 1);
             onChanged?.();
         } catch (error) { message.error(`换造型失败：${(error as Error).message}`); }
         finally { setLookBusy(null); }
@@ -3256,7 +3274,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             message.success(`已加入 ${chosen.length} 张参考图并投影到画布，可继续排序 / 启停`);
             setRefManageOpen(false);
             setRefManageSelected({});
-            setRefReload(n => n + 1);
             onChanged?.();
         } catch (error) {
             message.error(`加入参考图失败：${(error as Error).message}`);
@@ -3303,7 +3320,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         try {
             await applyVoiceOverridePatch(voiceTruth, { voiceOverrides: overrides });
             message.success(storageKey ? "已为该角色指定声音样本（段级覆写）" : "已清除该角色的段级音色覆写");
-            setVoiceReload(n => n + 1);
             onChanged?.();
         } catch (error) { message.error(`指定音色失败：${(error as Error).message}`); }
         finally { setOverrideBusy(null); }
@@ -3314,7 +3330,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         try {
             await applyVoiceOverridePatch(voiceTruth, {}, ["voiceOverrides"]);
             message.success("已恢复自动音色：段级覆写已清除，沿用角色本体声音");
-            setVoiceReload(n => n + 1);
             onChanged?.();
         } catch (error) { message.error(`恢复自动音色失败：${(error as Error).message}`); }
         finally { setOverrideBusy(null); }
@@ -3324,18 +3339,20 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [reprocessStatus, setReprocessStatus] = useState<Record<string, SegmentVideoReprocessPreview>>({});
     const [reprocessBusy, setReprocessBusy] = useState<string | null>(null);
     const [reprocessResult, setReprocessResult] = useState<{ code: string; message: string } | null>(null);
-    const reprocessPreview = editingSegmentId ? reprocessStatus[editingSegmentId] : undefined;
+    const reprocessOwner = JSON.stringify([ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id]);
+    const reprocessPreview = editingSegmentId ? reprocessStatus[reprocessOwner] : undefined;
     useEffect(() => {
         if (!editingSegmentId) return;
         let cancelled = false;
-        resolveSegmentCanvasTargetForPanel(ep, editingSegmentId)
-            .then(target => getSegmentVideoReprocessStatus(ep.id as never, target.canvasSegmentId))
-            .then(preview => { if (!cancelled) setReprocessStatus(prev => ({ ...prev, [editingSegmentId]: preview })); })
-            .catch(() => { if (!cancelled) setReprocessStatus(prev => ({ ...prev, [editingSegmentId]: { ok: false, reprocessable: false } })); });
+        const physicalId = panelSnapshot.target?.canvasSegmentId;
+        if (!physicalId) return;
+        getSegmentVideoReprocessStatus(ep.id as never, physicalId)
+            .then(preview => { if (!cancelled) setReprocessStatus(prev => ({ ...prev, [reprocessOwner]: preview })); })
+            .catch(() => { if (!cancelled) setReprocessStatus(prev => ({ ...prev, [reprocessOwner]: { ok: false, reprocessable: false } })); });
         return () => { cancelled = true; };
-    }, [editingSegmentId, ep.id, ep.canvasId, versionReload]);
+    }, [editingSegmentId, ep.id, panelSnapshot.target?.canvasSegmentId, reprocessOwner, versionReload]);
     const handleReprocess = async () => {
-        if (!editingSegmentId || !reprocessStatus[editingSegmentId]?.reprocessable) return;
+        if (!editingSegmentId || !reprocessStatus[reprocessOwner]?.reprocessable) return;
         setReprocessBusy(editingSegmentId);
         setReprocessResult(null);
         try {
@@ -3343,7 +3360,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             const result = await reprocessSegmentVideo(ep.id as never, target.canvasSegmentId);
             setReprocessResult({ code: result.code, message: result.message || "" });
             message.success(`视频后处理完成：${result.code}（未重新生成、未扣费）`);
-            setReprocessStatus(prev => ({ ...prev, [editingSegmentId]: { ok: true, reprocessable: false, alreadyReady: true } }));
+            setReprocessStatus(prev => ({ ...prev, [reprocessOwner]: { ok: true, reprocessable: false, alreadyReady: true } }));
             setVersionReload(n => n + 1);
             onChanged?.();
         } catch (error) {
@@ -4508,7 +4525,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                 <span className="text-[11px] text-muted-foreground" data-studio-ref-mode>（{refTruth?.mode === "manual" ? "手动" : "自动"}）</span>
                                             </div>
                                             <div className="flex items-center gap-1.5">
-                                                <button type="button" aria-label="刷新参考图与音色真值" onClick={() => { setRefReload(n => n + 1); setVoiceReload(n => n + 1); }} className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground" data-studio-refs-refresh data-studio-voices-refresh><RefreshCw className="size-3" /> 刷新</button>
+                                                <button type="button" aria-label="刷新参考图与音色真值" onClick={() => void refreshPanelSnapshot()} className="flex items-center gap-1 text-[10px] text-muted-foreground hover:text-foreground" data-studio-refs-refresh data-studio-voices-refresh><RefreshCw className="size-3" /> 刷新</button>
                                                 {refTruth?.mode === "manual" ? (
                                                     <button type="button" disabled={Boolean(refBusy)} onClick={() => void handleReferenceRestoreAuto()} className="flex items-center gap-1 rounded border border-border px-1.5 py-0.5 text-[10px] text-muted-foreground hover:bg-muted disabled:opacity-50" data-studio-refs-restore-auto><RotateCcw className="size-3" /> 恢复自动参考</button>
                                                 ) : null}

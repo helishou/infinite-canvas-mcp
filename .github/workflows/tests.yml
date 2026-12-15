@@ -58,8 +58,10 @@ jobs:
           node tests/studio-refresh.mjs --inbox
           node tests/studio-inbox-recovery.mjs
           node tests/studio-owner-cache.mjs
+          node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs
           node tests/web-entrypoints.mjs
+          node tests/canvas-task-result-query.mjs
           node tests/canvas-drag-release.mjs
           node tests/canvas-drag-release.mjs --desktop
           node tests/canvas-touch.mjs --h3 --desktop
