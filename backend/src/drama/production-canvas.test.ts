@@ -1274,7 +1274,7 @@ test("confirmed scene deletion is 30-day restorable with its H3 node and exact s
     const current = f.episode.get("ep");
     await assert.rejects(async () => await f.episode.edit("ep", { operationId: "archive-missing-confirm", expectedRevision: current.revision, ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(beforeProject.revision), confirmed: false } as any] }), /confirmed|true/);
 
-    const removed = await f.episode.edit("ep", { operationId: "archive-morning", expectedRevision: current.revision, ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' }] as any });
+    const removed = await f.episode.edit("ep", { operationId: "archive-morning", expectedRevision: current.revision, ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true }] });
     assert.deepEqual((removed.draft.director!.source.shots as any[]).map(shot => shot.id), ["s2"]);
     assert.deepEqual((removed.draft.director!.source.segments as any[]).map(segment => segment.id), ["seg2"]);
     assert.deepEqual(removed.draft.clipGroups.map(group => group.id), ["seg2"]);
@@ -1298,7 +1298,7 @@ test("confirmed scene deletion is 30-day restorable with its H3 node and exact s
 
     const restoredCanvas = f.db.getCanvasProject(project.id)!;
     const archivedAgain = await f.episode.edit("ep", { operationId: "archive-morning-again", expectedRevision: restored.revision,
-        ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(restoredCanvas.revision), confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' }] as any });
+        ops: [{ type: "archive_director_scene", sceneId: "morning", expectedCanvasRevision: Number(restoredCanvas.revision), confirmed: true }] });
     const expired = f.episode.listArchivedScenes("ep")[0];
     f.db.db.prepare("UPDATE production_scene_archives SET expires_at=? WHERE archive_id=?").run(new Date(Date.now() - 1000).toISOString(), expired.archiveId);
     assert.equal(f.episode.listArchivedScenes("ep").some(item => item.archiveId === expired.archiveId), false);
@@ -1361,7 +1361,7 @@ test("deleting a Clip removes its owned Shots as a unit but keeps the scene H3 n
     const morningNode = (beforeProject.nodes as any[]).find(node => node.metadata?.productionSceneId === "morning");
     const current = f.episode.get("ep");
     const result = await f.episode.edit("ep", { operationId: "delete-last-shot-by-clip", expectedRevision: current.revision,
-        ops: [{ type: "delete_director_clip", segmentId: "seg1", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true, allowDirectClipEdit: true, reason: '既有测试的授权回写需要显式直改放行' }] as any });
+        ops: [{ type: "delete_director_clip", segmentId: "seg1", expectedCanvasRevision: Number(beforeProject.revision), confirmed: true }] });
     assert.deepEqual((result.draft.director!.source.shots as any[]).map(shot => shot.id), ["s2"]);
     assert.deepEqual(result.draft.clipGroups.map(group => group.id), ["seg2"]);
     const afterNode = (f.db.getCanvasProject(project.id)!.nodes as any[]).find(node => node.id === morningNode.id);

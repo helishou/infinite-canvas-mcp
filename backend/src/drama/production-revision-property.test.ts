@@ -15,6 +15,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { h3Prompt } from "../../tests/h3-prompt.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { ensureProductionCanvas } from "./production-canvas.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
@@ -186,7 +187,8 @@ test("property: direct prompt batches are atomic at every failure point and repl
         notices: notices.slice(),
     });
     const write = (shot: number, prompt: string) => ({
-        type: "set_director_clip_prompt", shotId: "s" + shot, confirmed: true, prompt,
+        type: "set_director_clip_prompt", shotId: "s" + shot, confirmed: true, prompt: h3Prompt(prompt),
+        allowDirectClipEdit: true, reason: "测试正式片段的原子写回与幂等重放",
     });
     let rollbacks = 0, batches = 0;
     // Exhaust all nonempty words over two targets with length <= 2. This includes repeated writes to a single Clip.

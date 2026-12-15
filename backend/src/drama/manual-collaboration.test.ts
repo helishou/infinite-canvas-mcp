@@ -3,6 +3,7 @@ import test from 'node:test';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { h3Prompt } from '../../tests/h3-prompt.js';
 import { BackendDatabase } from '../db.js';
 import { createStores } from '../stores/index.js';
 import { BackendEventBus } from '../events.js';
@@ -54,7 +55,7 @@ function fixture(t: test.TestContext, persisted = false) {
     const service = new EpisodeProductionService(db, events, undefined, false, () => {});
     const observer = new NativeProductionGeneration(db, stores, service, new EpisodeProductionService(db, events, undefined, true, () => {}), events);
     const project = () => stores.projects.get('canvas')!;
-    return { db, stores, service, observer, data, project, directory, file };
+    return { db, stores, events, service, observer, data, project, directory, file };
 }
 
 test('unpublished edited Clip and image run from current saved input with unapproved references', t => {
@@ -110,13 +111,13 @@ test('invalid references block their own target without blocking independent cli
 });
 
 test('frozen H3 planning does not overwrite later canvas edits', t => {
-    const f = fixture(t), runner = new CanvasH3Runner(f.stores, new BackendEventBus(), {} as never, {} as never);
-    const frozen = structuredClone(f.project());
-    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: 'Next generation' } }]);
+    const f = fixture(t), runner = new CanvasH3Runner(f.stores, f.events);
+    const frozen = structuredClone(f.project()), nextPrompt = h3Prompt('Next generation');
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: nextPrompt } }]);
     t.mock.method(runner as any, 'execute', async () => {});
     const task = runner.startFrozen({ projectId: 'canvas', nodeId: 'h3', segmentId: 'clip' }, 'frozen-h3', frozen, {});
     assert.equal((task.input.runPlan as any).project.nodes.find((node: any) => node.id === 'h3').metadata.segments[0].prompt, 'My edited dialogue and camera');
-    assert.equal((f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0].prompt, 'Next generation');
+    assert.equal((f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0].prompt, nextPrompt);
 });
 
 test('edited image input keeps prior active media and archives old-input completion', t => {
@@ -245,7 +246,7 @@ test('missing selected references bind once to exact upstream task media without
 test('editing a completed Clip marks its existing media as old input without replacing it', t => {
     const f = fixture(t);
     f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { resultStorageKey: 'old-video' } }], { runtimeWrite: true });
-    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: 'My next version' } }]);
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: h3Prompt('My next version') } }]);
     const segment = (f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
     assert.equal(segment.inputOutdated, true); assert.equal(segment.resultStorageKey, 'old-video');
 });
@@ -284,20 +285,20 @@ test('generated image output continues without an approval step even under a leg
 
 
 test('H3 preflight ignores Backend provenance, task progress and unrelated changes, but detects real input changes', t => {
-    const f = fixture(t), runner = new CanvasH3Runner(f.stores, new BackendEventBus(), {} as never, {} as never);
+    const f = fixture(t), runner = new CanvasH3Runner(f.stores, f.events);
     const input = { projectId: 'canvas', nodeId: 'h3', segmentId: 'clip', params: { sampler: 'euler' } };
     const before = runner.preview(input);
     assert.equal(runner.preview({ ...input, params: { ...input.params, canvasInputHash: 'internal', canvasCallerHash: 'internal', canvasInputDefaults: {}, canvasProductionTarget: { owner: 'internal' } } }).planHash, before.planHash);
     f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { status: 'loading', progress: 0.3 } }, { type: 'update_node', id: 'image', metadata: { prompt: 'Unrelated image edit' } }], { runtimeWrite: true });
     assert.equal(runner.preview(input).planHash, before.planHash);
-    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: 'Changed actual prose' } }]);
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: h3Prompt('Changed actual prose') } }]);
     assert.notEqual(runner.preview(input).planHash, before.planHash);
 });
 
 test('the actual native H3 generation entry accepts the preview hash after adding task provenance', async t => {
-    const f = fixture(t), runner = new CanvasH3Runner(f.stores, new BackendEventBus(), {} as never, {} as never);
+    const f = fixture(t), runner = new CanvasH3Runner(f.stores, f.events);
     t.mock.method(runner as any, 'execute', async () => {});
-    const service = new GenerationService({} as never, runner, f.stores, new BackendEventBus(), {} as never, {} as never);
+    const service = new GenerationService({} as never, f.stores, f.events, undefined, undefined, runner);
     service.observeProduction(f.observer);
     const input = { mode: 'video' as const, operation: 'h3-run' as const, projectId: 'canvas', nodeId: 'h3', segmentId: 'clip', params: { sampler: 'euler' } };
     const preview = service.previewH3(input);
@@ -307,7 +308,7 @@ test('the actual native H3 generation entry accepts the preview hash after addin
     assert.equal(task.taskId, 'native-preview-replay');
     assert.ok(task.task);
     assert.equal((task.task.input.params as any).canvasCallerHash.length, 64);
-    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: 'After submission' } }]);
+    f.stores.projects.applyOperations('canvas', undefined, [{ type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: { prompt: h3Prompt('After submission') } }]);
     assert.equal((await service.start(request)).taskId, task.taskId);
     assert.equal(f.stores.tasks.list().filter(task => task.kind === 'canvas-h3-run').length, 1);
 });
