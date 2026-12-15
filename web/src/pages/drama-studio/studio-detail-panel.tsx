@@ -5211,6 +5211,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const notePurgeRef = useRef("");
     // 跟随滚动用 rAF 连续逼近目标位置，不在 timeupdate 里一跳一跳地改 scrollTop。
     const previewScrollTargetRef = useRef<number | null>(null);
+    const previewDrivenScrollTopRef = useRef<number | null>(null);
     const previewScrollRafRef = useRef<number | null>(null);
     const readyClips = clips.filter((c) => c.status === "success" || !c.status).length;
     const current = slots[activeClip];
@@ -5380,6 +5381,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     )), [previewTimeline.shots, activeShotIndex, noteDraft, seekPreviewShot, updateNote, onNoteKeyDown]);
     // 跟随播放：高亮镜始终锁定在 sticky 表头正下方，切镜时平滑滚一行；镜内进度由进度条表达。
     // 早期按镜内进度插值滚动会让高亮行一路飘到表头上方被遮住，与画面错开，这里改为按镜锁定。
+    const pausePreviewFollow = () => {
+        previewScrollTargetRef.current = null;
+        setFollowActiveShot(false);
+    };
     useEffect(() => {
         if (!followActiveShot || activeShotIndex < 0) { previewScrollTargetRef.current = null; return; }
         const list = previewListRef.current;
@@ -5388,13 +5393,13 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         const listRect = list.getBoundingClientRect();
         const rowRect = row.getBoundingClientRect();
         const headerH = list.firstElementChild?.getBoundingClientRect().height || 26;
+        // 重新开启或视频跳转都可能离当前镜头很远，距离不是用户滚动的信号。
+        previewDrivenScrollTopRef.current = list.scrollTop;
         // 行顶对齐表头下沿：无论行高差异、镜头长短，高亮镜都完整贴在表头下。
         const target = rowRect.top - listRect.top + list.scrollTop - headerH;
         previewScrollTargetRef.current = Math.max(0, Math.min(target, list.scrollHeight - list.clientHeight));
     }, [followActiveShot, activeShotIndex, previewTimeline.shots]);
-    // 每帧逼近目标：切镜时平滑滚一行（约 10 帧收敛），镜内保持锁定不漂移。
-    // 用户手动滚动（滚轮关闭跟随之外的程序化/键盘/拖滚动条）也会改 scrollTop：若偏离目标超过一行高，
-    // 判定为手动浏览，自动关闭跟随——否则 RAF 会把用户刚滚到的位置逐帧拽回去，看着像「滚不到底」。
+    // 每帧逼近目标，记录程序写入的实际位置；只有来自列表的其他滚动才关闭跟随。
     useEffect(() => {
         if (!followActiveShot) return;
         const tick = () => {
@@ -5402,9 +5407,10 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
             const target = previewScrollTargetRef.current;
             if (list && target !== null) {
                 const diff = target - list.scrollTop;
-                if (Math.abs(diff) > 120) { setFollowActiveShot(false); previewScrollTargetRef.current = null; }
-                else if (Math.abs(diff) > 0.5) list.scrollTop += diff * 0.28;
-                else list.scrollTop = target;
+                if (Math.abs(diff) > 0.5) {
+                    list.scrollTop = Math.abs(diff) > 2 ? list.scrollTop + diff * 0.28 : target;
+                    previewDrivenScrollTopRef.current = list.scrollTop;
+                }
             }
             previewScrollRafRef.current = requestAnimationFrame(tick);
         };
@@ -5508,7 +5514,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     {submittingNotes ? <Loader2 className="mr-1 inline size-3 animate-spin" aria-hidden /> : <MessageCircle className="mr-1 inline size-3" aria-hidden />}
                                     提交给导演
                                 </button>
-                                <button type="button" onClick={() => setFollowActiveShot((v) => !v)}
+                                <button type="button" aria-pressed={followActiveShot} onClick={() => setFollowActiveShot((v) => !v)}
                                     className={cn("rounded border px-1.5 py-0.5 text-[10px] transition", followActiveShot ? "border-primary/40 bg-primary/10 text-primary" : "border-border text-muted-foreground hover:bg-muted/50")}
                                     title="高亮镜锁定在表头下方，切镜时平滑滚动；下方细条显示镜内进度。手动滚动会自动关闭跟随，点这里重新开启" data-studio-preview-follow>
                                     跟随播放 {followActiveShot ? "开" : "关"}
@@ -5520,8 +5526,15 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             {/* 在表上接收批注失焦：上层每次刷新都会传入新的 onChanged，不能让保存回调带着每行重绘。 */}
                             <div ref={previewListRef} className="min-h-0 flex-1 overflow-y-auto"
                                 onBlur={(e) => { if (e.target.matches("input[data-studio-shot-note]")) saveNoteOnBlur(); }}
-                                onWheel={() => setFollowActiveShot(false)}
-                                onTouchStart={() => setFollowActiveShot(false)}
+                                onWheel={pausePreviewFollow}
+                                onTouchStart={pausePreviewFollow}
+                                onScroll={({ currentTarget: list }) => {
+                                    const written = previewDrivenScrollTopRef.current;
+                                    if (!followActiveShot || written === null || Math.abs(list.scrollTop - written) <= 1) return;
+                                    // 缩放窗口可以把旧位置夹到新的底边，不代表手动接管。
+                                    const max = list.scrollHeight - list.clientHeight;
+                                    if (written <= max || Math.abs(list.scrollTop - max) > 1) pausePreviewFollow();
+                                }}
                                 data-studio-preview-list>
                                 <div className="sticky top-0 z-[1] grid grid-cols-[38px_50px_52px_64px_70px_minmax(0,1fr)_minmax(0,1.2fr)_180px] gap-2 border-b border-border bg-card px-2 py-1 text-[10px] text-muted-foreground">
                                     <span>镜号</span><span>时长</span><span>景别</span><span>运镜</span><span>画面</span><span>动作</span><span>起幅画面</span><span>修改意见</span>
