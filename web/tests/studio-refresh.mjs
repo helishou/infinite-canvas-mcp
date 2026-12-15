@@ -13,6 +13,7 @@ const server = await createServer({
 const checkProfile = process.argv.includes("--profile");
 const checkInbox = process.argv.includes("--inbox");
 const checkSettings = process.argv.includes("--settings");
+const checkMedia = process.argv.includes("--media-perf");
 const checkCovers = process.argv.includes("--covers");
 const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers");
 const checkEpisodes = process.argv.includes("--episodes");
@@ -31,7 +32,7 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout && !checkFinal && !checkCovers && !checkSettings && !checkInbox && !checkProfile) await page.clock.install();
+    if (!layout && !checkMedia && !checkFinal && !checkCovers && !checkSettings && !checkInbox && !checkProfile) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
@@ -75,7 +76,12 @@ try {
         }
         return route.fulfill({ json });
     });
-    if (checkProfile) {
+    if (checkMedia) {
+        const { checkStudioMedia } = await import("./studio-media-perf.mjs");
+        await checkStudioMedia(page, origin, theme);
+        assert.deepEqual(writes, []);
+        assert.deepEqual(errors, []);
+    } else if (checkProfile) {
         const { checkStudioProfile } = await import("./studio-profile.mjs");
         await checkStudioProfile(page, origin, theme);
         assert.deepEqual(writes, []);

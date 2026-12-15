@@ -15,6 +15,10 @@ description: Implemented changes that still need manual verification
 
 - Studio settings: apply the automatic reference layout to a test project. Check portraits, empty scenes and prop sheets across episodes, then select the turnaround layout and verify only characters change. Expand the manual reference actions and check that each opens the intended asset type without starting generation. A video model without an audio declaration should still default to sound; explicitly silent models must remain silent.
 
+- Storyboard references: open a large episode with images, audio and video. Scroll through the cards and return from Final. Only nearby covers and small images should load. In the segment prompt bar, click video and audio references to open their players, close each preview and double-click an image to see the original.
+
+- Final review: play a long episode, confirm that the highlighted shot follows the timecode, and type a note. Return to Final and verify the note, keyboard focus, up/down shot navigation and left/right three-second seeks.
+
 - Studio media previews: open Storyboard and confirm cards load still covers without requesting Clip video until opened. In Final, only the main player should request video. Scroll to load more shot thumbnails, click a shot to verify the seek, and check on a production-sized episode after deploying both web and backend.
 
 - H3 batches: use a stub video provider. Queue two Clips, edit one prompt before dispatch and verify both use the queued inputs. Only the unchanged Clip should switch to the new result. Repeat after changing the H3 default model and check history for both Clips.

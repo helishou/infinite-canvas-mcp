@@ -329,14 +329,6 @@ export function StudioInboxTab({ inbox, episodes, busy, loading, unavailable, pa
                                             <RotateCcw className="size-3" /> 手动重试{manualJobIds.length > 1 ? ` ${manualJobIds.length} 项` : ""}
                                         </button>
                                     ) : null}
-                                    {inboxBulkRetryableCount(g.items) > 0 && retryableCount > 0 ? (
-                                        <button type="button" disabled={isRefreshing} onClick={onRetryAll}
-                                            title="与顶部相同，重试所有可重排作业，不会按历史日志创建任务"
-                                            data-studio-group-retry
-                                            className="flex h-7 items-center gap-1 rounded-md border border-border px-2 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground disabled:opacity-50">
-                                            <RotateCcw className="size-3" /> 全部重试
-                                        </button>
-                                    ) : null}
                                     {g.items.every((i) => i.logOnly) ? (
                                         <span data-studio-logonly-hint className="max-w-[180px] text-right text-[10px] leading-tight text-muted-foreground" title={g.items[0]?.retryHint || ""}>
                                             历史记录，不会重新排队

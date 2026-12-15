@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, useEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
+import { memo, useCallback, useMemo, useRef, useState, useEffect, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent, type ReactNode, type SyntheticEvent } from "react";
 import { useTranslation } from "react-i18next";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
@@ -10,7 +10,7 @@ import {
     PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat } from "@/services/backend-api";
-import { BackendApiError, backendMediaUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -19,13 +19,13 @@ import type { ProductionOperation } from "@basketikun/canvas-agent/drama/product
 import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
-import { assignReferenceOrdinals } from "./studio-reference-ordinals";
+import { assignReferenceOrdinals, referenceMediaTypeOf, type ReferenceMediaType } from "./studio-reference-ordinals";
 import { batchForcePrompt, forcedBatchResult } from "./studio-batch-force";
 import { buildSegmentTargetIndex, findSegmentTarget } from "./studio-segment-targets";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
 import { deriveFinalStale, SOURCE_LABEL } from "./use-studio-data";
-import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
+import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, type FinalPreviewShot } from "./studio-final-preview";
 import { activeReviewNotes, collectReviewNotes, FINAL_REVIEW_NOTES_KEY, formatReviewFocus, parseReviewNotes } from "./studio-final-review-notes";
 import { launchPlanningDirector, planningPrompt } from "@/pages/drama/planning-director-launch";
 // 设置的真值读取放在轻模块里：studio-settings-tab 是大组件（按需 chunk），
@@ -238,7 +238,13 @@ function refThumbHtml(url: unknown, name: unknown, size = 20): string {
 /**
  * 引用 chip 文案的口径见 studio-reference-ordinals：视频/音频不占 `<Picture N>` 编号。
  */
-const MEDIA_LABEL: Record<"image" | "video" | "audio", string> = { image: "参考图", video: "视频", audio: "音频" };
+const MEDIA_LABEL: Record<ReferenceMediaType, string> = { image: "参考图", video: "视频", audio: "音频" };
+
+/** 视频和音频不送进 img 解码。只有用户点开引用条时才挂载真正的播放器。 */
+function ReferenceMediaIcon({ media }: { media: "audio" | "video" }) {
+    const Icon = media === "audio" ? Volume2 : Film;
+    return <span className="grid size-full place-items-center text-muted-foreground" aria-label={MEDIA_LABEL[media]}><Icon className="size-4" /></span>;
+}
 
 /** 引用的参考图短文案：有资产真名才带名字，没有就只写编号（不编名）；非图片引用不显示 Picture 编号。 */
 const refCaptionOf = (t: { n: number; name?: unknown; media?: string }): string => {
@@ -267,7 +273,7 @@ function pictureTokenHtml(t: { n: number; kind?: string; url?: unknown; name?: u
 function tokenizedPromptHtml(text: string, tokens: Array<{ n: number; kind: string; url?: string; name?: string; media?: string }>): string {
     return escapeHtmlText(text).replace(/&lt;Picture\s+(\d+)&gt;/g, (_all, raw: string) => {
         const n = Number(raw);
-        const t = tokens.find((x) => x.n === n);
+        const t = tokens.find((x) => n > 0 && x.n === n);
         return pictureTokenHtml({ n, kind: t?.kind, url: t?.url, name: t?.name, media: t?.media, stale: !t });
     });
 }
@@ -309,7 +315,7 @@ function RichPromptEditor({ value, onChange, tokens, onEscape, placeholder, orig
     const caret = useRef<Range | null>(null);
     // 单击 chip 插入引用，240ms 内的第二击按双击处理（预览原图），因此插入要等一个短窗。
     const insertTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
-    const [preview, setPreview] = useState<{ url: string; caption: string } | null>(null);
+    const [preview, setPreview] = useState<{ url: string; caption: string; media?: string } | null>(null);
 
     // 外部改写（重新撰写 / 恢复模型版本）才重绘；用户打字时不重绘，避免光标跳动。
     useEffect(() => {
@@ -333,11 +339,11 @@ function RichPromptEditor({ value, onChange, tokens, onEscape, placeholder, orig
         const sel = window.getSelection();
         if (sel && sel.rangeCount && ref.current?.contains(sel.anchorNode)) caret.current = sel.getRangeAt(0).cloneRange();
     };
-    /** 只有真有缩略图地址时才预览原图，缺图不弹空窗。 */
-    const openPreview = (t: { n: number; url?: string; name?: string }) => {
+    /** 按引用原始地址预览，缩略图或占位不替代原始媒体。 */
+    const openPreview = (t: { n: number; url?: string; name?: string; media?: string }) => {
         const url = str(t.url).trim();
         if (!url) return;
-        setPreview({ url, caption: refCaptionOf(t) });
+        setPreview({ url, caption: refCaptionOf(t), media: t.media });
     };
     const insertToken = (n: number) => {
         const el = ref.current;
@@ -353,7 +359,7 @@ function RichPromptEditor({ value, onChange, tokens, onEscape, placeholder, orig
             sel?.removeAllRanges();
             sel?.addRange(r);
         }
-        const t = tokens.find((x) => x.n === n);
+        const t = tokens.find((x) => n > 0 && x.n === n);
         const holder = document.createElement("div");
         holder.innerHTML = pictureTokenHtml({ n, kind: t?.kind, url: t?.url, name: t?.name, media: t?.media });
         const span = holder.firstElementChild;
@@ -369,7 +375,7 @@ function RichPromptEditor({ value, onChange, tokens, onEscape, placeholder, orig
         commit();
     };
     const activateChip = (t: { n: number; url?: string; name?: string; media?: string }) => {
-        // 视频/音频不占 <Picture N>：没有可插入的图片编号，单击直接看图，避免插出 <Picture 0>。
+        // 视频/音频不占 <Picture N>：单击预览，避免插出 <Picture 0>。
         if (!t.n || t.n <= 0) { openPreview(t); return; }
         if (insertTimer.current) {
             clearTimeout(insertTimer.current);
@@ -404,16 +410,19 @@ function RichPromptEditor({ value, onChange, tokens, onEscape, placeholder, orig
             </div>
             {/* 引用条：一行（可横向滚动）chip，单击插引用，双击看原图。 */}
             <div className="thin-scrollbar flex flex-nowrap items-center gap-1.5 overflow-x-auto border-b border-border px-2 py-2" data-studio-ref-bar>
-                {tokens.length ? tokens.map((t) => {
+                {tokens.length ? tokens.map((t, index) => {
                     const kind = (t.kind || "other") as ReturnType<typeof referenceKindOf>;
                     const caption = refCaptionOf(t);
+                    const playable = t.media === "video" || t.media === "audio";
                     return (
-                        <button key={t.n} type="button" data-studio-prompt-token={t.n} data-studio-ref-chip={t.n}
+                        <button key={playable ? `${t.media}:${index}` : t.n} type="button" data-studio-prompt-token={t.n} data-studio-ref-chip={t.n}
                             onClick={() => activateChip(t)}
                             onDoubleClick={() => openPreview(t)}
-                            title={str(t.url).trim() ? `${caption} · 双击查看原图` : caption}
+                            title={str(t.url).trim() ? `${caption} · ${playable ? "点击预览" : "双击查看原图"}` : caption}
                             className={cn("inline-flex h-[26px] shrink-0 items-center gap-1.5 rounded-full border pl-[3px] pr-2 text-[12px] transition hover:opacity-85", PROMPT_TOKEN_STYLE[kind] || PROMPT_TOKEN_STYLE.other)}>
-                            <RefThumb url={t.url} name={t.name} size={20} />
+                            {t.media === "video" || t.media === "audio"
+                                ? <span className="size-5 shrink-0"><ReferenceMediaIcon media={t.media} /></span>
+                                : <RefThumb url={t.url} name={t.name} size={20} />}
                             <span className="font-semibold">{REF_KIND_LABEL[kind] || "参考"}</span>
                             <span className="opacity-80">{caption}</span>
                         </button>
@@ -435,7 +444,7 @@ function RichPromptEditor({ value, onChange, tokens, onEscape, placeholder, orig
                     const pill = (e.target as HTMLElement | null)?.closest?.("[data-picture-token]") as HTMLElement | null;
                     if (!pill) return;
                     const n = Number(pill.getAttribute("data-picture-token") || 0);
-                    const t = tokens.find((x) => x.n === n);
+                    const t = tokens.find((x) => n > 0 && x.n === n);
                     if (t) openPreview(t);
                 }}
                 onKeyDown={(e) => {
@@ -444,10 +453,12 @@ function RichPromptEditor({ value, onChange, tokens, onEscape, placeholder, orig
                 style={{ fontSize: 14, lineHeight: 1.85, whiteSpace: "pre-wrap" }}
                 className="thin-scrollbar max-h-[558px] min-h-[558px] overflow-y-auto px-[14px] py-3 outline-none empty:before:pointer-events-none empty:before:text-muted-foreground/70 empty:before:content-[attr(data-placeholder)]"
             />
-            <Modal open={Boolean(preview)} onCancel={() => setPreview(null)} centered width={760} title={preview?.caption || "参考图原图"}
+            <Modal open={Boolean(preview)} destroyOnHidden onCancel={() => setPreview(null)} centered width={760} title={preview?.caption || "参考图原图"}
                 footer={<button type="button" onClick={() => setPreview(null)} className="h-8 rounded-md bg-primary px-3 text-xs text-primary-foreground">关闭</button>}
                 data-studio-ref-preview-modal>
-                {preview ? <img src={preview.url} alt={preview.caption} className="max-h-[70vh] w-full rounded-lg object-contain" /> : null}
+                {preview?.media === "video" ? <video src={preview.url} aria-label={preview.caption} controls playsInline preload="metadata" className="max-h-[70vh] w-full rounded-lg" />
+                    : preview?.media === "audio" ? <audio src={preview.url} aria-label={preview.caption} controls preload="metadata" className="w-full" />
+                    : preview ? <img src={preview.url} alt={preview.caption} className="max-h-[70vh] w-full rounded-lg object-contain" /> : null}
             </Modal>
         </div>
     );
@@ -2174,10 +2185,11 @@ function formatRelativeTime(value: string | undefined, now: number = Date.now())
 
 /** The list only downloads a still image. The actual video belongs to the opened player. */
 function SegmentCoverImage({ url, index }: { url: string; index: number }) {
+    const [target, visible] = useNearStudioList<HTMLImageElement>(index < 3);
     const [state, setState] = useState<"loading" | "ready" | "missing">("loading");
     return (
         <>
-            <img src={`${url}&poster=1`} alt="" loading={index < 3 ? "eager" : "lazy"} decoding="async"
+            <img ref={target} src={visible ? `${url}&poster=1` : undefined} alt="" loading={index < 3 ? "eager" : "lazy"} decoding="async"
                 className="pointer-events-none size-full object-cover"
                 onLoad={() => setState("ready")}
                 onError={() => setState("missing")}
@@ -2195,24 +2207,42 @@ function SegmentCoverImage({ url, index }: { url: string; index: number }) {
 
 /** Only mounted visible/nearby cells ask the backend to decode a frame. */
 function FinalShotPoster({ clipKey, localStart, seconds }: { clipKey: string; localStart: number; seconds: number }) {
-    const target = useRef<HTMLSpanElement>(null);
-    const [visible, setVisible] = useState(false);
+    const [target, visible] = useNearStudioList<HTMLSpanElement>();
     const [failed, setFailed] = useState(false);
-    useEffect(() => {
-        const cell = target.current;
-        if (!cell) return;
-        if (typeof IntersectionObserver === "undefined") { setVisible(true); return; }
-        const observer = new IntersectionObserver(([entry]) => {
-            if (entry?.isIntersecting) { setVisible(true); observer.disconnect(); }
-        }, { root: cell.closest("[data-studio-preview-list]"), rootMargin: "100px 0px" });
-        observer.observe(cell);
-        return () => observer.disconnect();
-    }, []);
     const sampleTime = localStart + Math.min(0.12, Math.max(0, seconds / 2));
     return <span ref={target} className="block size-full">
         {visible && !failed ? <img src={backendVideoPosterUrl(clipKey, sampleTime)} alt="" decoding="async"
             className="size-full object-cover" onError={() => setFailed(true)} data-studio-shot-poster />
             : failed ? <span className="grid size-full place-items-center text-[9px] text-muted-foreground">暂无画面</span> : null}
+    </span>;
+}
+
+/** 两个滚动区复用同一预取距离；浏览器原生 lazy 在长分镜表中还会取数屏外的图。 */
+function useNearStudioList<T extends HTMLElement>(eager = false) {
+    const target = useRef<T>(null);
+    const [visible, setVisible] = useState(false);
+    useEffect(() => {
+        if (eager || visible) return;
+        const cell = target.current;
+        if (!cell) return;
+        if (typeof IntersectionObserver === "undefined") { setVisible(true); return; }
+        const observer = new IntersectionObserver(([entry]) => {
+            if (entry?.isIntersecting) { setVisible(true); observer.disconnect(); }
+        }, { root: cell.closest("[data-studio-preview-list], [data-studio-board-list]"), rootMargin: "100px 0px" });
+        observer.observe(cell);
+        return () => observer.disconnect();
+    }, [eager, visible]);
+    return [target, eager || visible] as const;
+}
+
+function BoardThumb({ storageKey, url, label, dim, firstFrame }: {
+    storageKey: string; url: string; label: string; dim?: boolean; firstFrame?: boolean;
+}) {
+    const [target, visible] = useNearStudioList<HTMLSpanElement>();
+    return <span ref={target} className="block size-full">
+        {visible && <img src={storageKey ? backendThumbUrl(storageKey, 160) : url} alt={label}
+            className={cn("size-full object-cover", dim && "opacity-45")} decoding="async" loading="lazy"
+            data-studio-card-first-frame-thumb={firstFrame} />}
     </span>;
 }
 
@@ -3736,7 +3766,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             {/* 剧情段卡片列表（对齐影策 .drama-sg 卡片：320/400px 自动填充网格）。
                 影策快捷键提示是滚动内容的一部分（storyboard.tsx:460，滚到底才出现），
                 所以滚动容器放在外层，网格与提示同属滚动内容，不再是固定底栏。 */}
-            <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-1 pt-3">
+            <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-1 pt-3" data-studio-board-list>
             <div ref={cardsRef} role="listbox" data-studio-segment-board aria-multiselectable aria-label="剧情段" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${boardLandscape ? 400 : 320}px, 1fr))` }} className="grid content-start items-stretch gap-2" aria-busy={modelsLoading}>
                 {cards.map((c) => {
                     // 本段出片进行中：只认有效状态（子任务终态已覆盖画布残留），stale/blocked 不进 busy。
@@ -3872,7 +3902,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         <div className="inline-flex max-w-[140px] shrink-0 items-center gap-1 text-[11px]" aria-label="首帧" data-studio-card-first-frame data-studio-segment-ref-first-frame>
                                             <span className="relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border" style={{ width: 34, aspectRatio: "4 / 3" }}>
                                                 {c.firstFrame.url
-                                                    ? <img src={c.firstFrame.url} alt="首帧" className="size-full object-cover" loading="lazy" data-studio-card-first-frame-thumb />
+                                                    ? <BoardThumb storageKey={c.firstFrame.storageKey} url={c.firstFrame.url} label="首帧" firstFrame />
                                                     : <span className="grid size-full place-items-center text-[11px] text-muted-foreground">等待</span>}
                                                 <em className="absolute bottom-0.5 left-0.5 rounded-[4px] bg-black/60 px-1 text-[11px] font-semibold not-italic leading-[12px] text-white">首帧</em>
                                             </span>
@@ -3887,8 +3917,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         const body = (
                                             <>
                                                 <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: isFirst ? 34 : 40, aspectRatio: isFirst ? "4 / 3" : "16 / 9" }} title={missingLabel || referenceHoverText(t)}>
-                                                    {t.url
-                                                        ? <img src={t.url} alt={chipLabel} className={cn("size-full object-cover", missingLabel && "opacity-45")} loading="lazy" />
+                                                    {t.media !== "image" ? <ReferenceMediaIcon media={t.media} /> : t.url
+                                                        ? <BoardThumb storageKey={t.storageKey} url={t.url} label={chipLabel} dim={Boolean(missingLabel)} />
                                                         : <span className="grid size-full place-items-center text-[11px] text-muted-foreground">{isFirst ? "首帧" : chipLabel.replace("图 ", "")}</span>}
                                                     <em className="absolute bottom-0.5 left-0.5 rounded-[4px] bg-black/60 px-1 text-[11px] font-semibold not-italic leading-[12px] text-white">{chipLabel}</em>
                                                     {missingLabel ? <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-rose-500" title={missingLabel} data-studio-segment-ref-missing /> : null}
@@ -4405,7 +4435,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         const displayName = rawName && !/^<图\d+>$/.test(rawName) ? rawName : "";
                                         return (
                                         <div key={String(t.storageKey || ti)} className="overflow-hidden rounded-[8px] border border-border bg-card p-1" title={referenceHoverText({ ...t, ordinal: ti + 1 })}>
-                                            {t.url ? <img src={t.url} alt={String(t.label || "参考图")} className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="flex aspect-[4/3] w-full items-center justify-center rounded-[8px] text-[10px] text-muted-foreground">—</div>}
+                                            {t.media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={t.media} /></div>
+                                                : t.url ? <img src={t.url} alt={String(t.label || "参考图")} className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="flex aspect-[4/3] w-full items-center justify-center rounded-[8px] text-[10px] text-muted-foreground">—</div>}
                                             <div className="pb-1 pt-1">
                                                 {displayName ? <div className="truncate text-[11px] font-semibold text-foreground" data-studio-segment-ref-name>{displayName}</div> : null}
                                                 <div className="mt-1 flex items-center gap-1">
@@ -4543,6 +4574,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                             {group.items.map((b) => {
                                                                 const i = refTruth?.bindings.findIndex((x) => x.id === b.id) ?? -1;
                                                                 const kind = refBindingKind(b);
+                                                                const media = referenceMediaTypeOf(b);
                                                                 const voice = voiceOfCard(b);
                                                                 const localIdx = group.items.findIndex((x) => x.id === b.id);
                                                                 const prev = group.items[localIdx - 1];
@@ -4565,9 +4597,10 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 return (
                                                                 <div key={b.id} className="relative overflow-hidden rounded-[8px] border border-border bg-card p-2" data-studio-ref-policy={b.id} data-studio-ref-card={b.id}>
                                                                     <div className="relative">
-                                                                        {b.url ? <img src={b.url} alt="" className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="grid aspect-[4/3] w-full place-items-center rounded-[8px] text-[10px] text-muted-foreground">无图</div>}
+                                                                        {media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={media} /></div>
+                                                                            : b.url ? <img src={b.url} alt="" className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="grid aspect-[4/3] w-full place-items-center rounded-[8px] text-[10px] text-muted-foreground">无图</div>}
                                                                         <span className="absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white" data-studio-ref-badge>参考图 {i + 1}</span>
-                                                                        {b.url ? (
+                                                                        {media === "image" && b.url ? (
                                                                             <div className="absolute right-1.5 top-1.5">
                                                                                 <Popover trigger={["hover", "focus"]} mouseEnterDelay={0.2} placement="top"
                                                                                     content={<figure className="m-0 w-56"><img src={b.url} alt={`参考图 ${i + 1}`} className="max-h-64 w-full rounded object-contain" /><figcaption className="mt-1 text-[10px] text-muted-foreground">{referenceHoverText({ ordinal: i + 1, roleKind: kind, name: refNameOf(b) }).replace(/\n/g, " ")}</figcaption></figure>}>
@@ -5049,6 +5082,58 @@ function fmtDur(sec: number): string {
     return `${s.toFixed(1)}s`;
 }
 
+/** 更新时间码时复用整张表；切镜与打字也只需刷新高亮或批注实际变化的行。 */
+const FinalShotRow = memo(function FinalShotRow({
+    shot, i, active, note, previewRowRefs, seekPreviewShot, updateNote, onNoteKeyDown,
+}: {
+    shot: FinalPreviewShot; i: number; active: boolean; note: string;
+    previewRowRefs: React.RefObject<Array<HTMLDivElement | null>>;
+    seekPreviewShot: (shot: FinalPreviewShot) => void;
+    updateNote: (shotKey: string, text: string) => void;
+    onNoteKeyDown: (e: ReactKeyboardEvent<HTMLInputElement>, i: number) => void;
+}) {
+    return (
+        <div role="button" tabIndex={0}
+            ref={(el) => { previewRowRefs.current[i] = el; }}
+            onClick={(e) => { seekPreviewShot(shot); e.currentTarget.querySelector<HTMLInputElement>("input[data-studio-shot-note]")?.focus({ preventScroll: true }); }}
+            onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); seekPreviewShot(shot); } }}
+            title={`跳转到分镜 ${shot.no} · ${formatPreviewTimecode(shot.start)}`}
+            data-studio-preview-row
+            data-active={active ? "true" : "false"}
+            className={cn("grid w-full cursor-pointer grid-cols-[38px_50px_52px_64px_70px_minmax(0,1fr)_minmax(0,1.2fr)_180px] items-center gap-2 border-l-2 px-2 py-1.5 text-left text-[11px] transition-colors",
+                active ? "border-l-primary bg-primary/15 text-foreground" : "border-l-transparent text-muted-foreground hover:bg-muted/50")}>
+            <span className="font-medium tabular-nums">{shot.no}</span>
+            <span className="tabular-nums">{fmtDur(shot.sec)}</span>
+            <span className="truncate" title={shot.framing}>{shot.framing ? framingLabel(shot.framing) : "—"}</span>
+            <span className="truncate" title={shot.movement}>{shot.movement || "—"}</span>
+            <span className="h-10 w-[70px] overflow-hidden rounded bg-black/60" data-studio-thumb-index={i}>
+                {shot.clipKey ? (
+                    <FinalShotPoster key={`${shot.clipKey}:${shot.clipLocalStart}`} clipKey={shot.clipKey}
+                        localStart={shot.clipLocalStart} seconds={shot.sec} />
+                ) : (
+                    <span className="flex size-full items-center justify-center text-[9px] text-white/30">无画面</span>
+                )}
+            </span>
+            <span className="min-w-0" data-studio-preview-action>
+                <span className="line-clamp-2" title={shot.action}>{shot.action || "—"}</span>
+                {shot.dialogue ? <span className="mt-0.5 block truncate text-[10px] text-primary" title={shot.dialogue}>{shot.speaker ? `${shot.speaker}：` : ""}{shot.dialogue}</span> : null}
+            </span>
+            <span className="min-w-0 line-clamp-2" title={shot.imagePrompt} data-studio-preview-opening>{shot.imagePrompt || "—"}</span>
+            <span className="min-w-0" onClick={(e) => e.stopPropagation()}>
+                <input
+                    value={note}
+                    onChange={(e) => updateNote(shot.key, e.target.value)}
+                    onKeyDown={(e) => onNoteKeyDown(e, i)}
+                    placeholder="填写修改意见…"
+                    title="空格播放/暂停，↑↓切换镜头，←→快退/快进3秒；失焦自动保存，点「提交给导演」汇总交回导演"
+                    className="w-full rounded border border-border bg-background/70 px-1.5 py-0.5 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
+                    data-studio-shot-note={shot.no}
+                />
+            </span>
+        </div>
+    );
+});
+
 function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, onOpenCanvas, composing, dramaId, onChanged }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[];
     onCompose: (clips: StudioClipMedia[]) => void; onExportJianying: () => void; onOpenCanvas: () => void; composing?: boolean;
@@ -5142,17 +5227,17 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
         onCanPlay: () => setBuffering(false),
         onError: () => setPlayerState({ key: playerKey, buffering: false, error: "视频加载失败，请检查网络或稍后重试" }),
     };
-    const syncPreviewTime = (video: HTMLVideoElement) => {
+    const syncPreviewTime = useCallback((video: HTMLVideoElement) => {
         setPreviewTime(Number.isFinite(video.currentTime) ? video.currentTime : 0);
         if (Number.isFinite(video.duration) && video.duration > 0) setPreviewDuration(video.duration);
-    };
+    }, []);
     const previewVideoEvents = {
         onLoadedMetadata: (e: SyntheticEvent<HTMLVideoElement>) => syncPreviewTime(e.currentTarget),
         onDurationChange: (e: SyntheticEvent<HTMLVideoElement>) => syncPreviewTime(e.currentTarget),
         onTimeUpdate: (e: SyntheticEvent<HTMLVideoElement>) => syncPreviewTime(e.currentTarget),
         onSeeked: (e: SyntheticEvent<HTMLVideoElement>) => syncPreviewTime(e.currentTarget),
     };
-    useEffect(() => { setPreviewTime(0); setPreviewDuration(0); previewRowRefs.current = []; previewScrollTargetRef.current = null; }, [playerKey]);
+    useEffect(() => { setPreviewTime(0); setPreviewDuration(0); previewScrollTargetRef.current = null; }, [playerKey]);
     // 有合成片时展示全集分镜；单段预览时只展示当前段镜头。成片实测时长参与整体缩放，保证高亮对得上画面。
     const previewTimeline = useMemo(() => finalPreviewTimeline(source, clips, {
         clipGroups, videoDuration: previewDuration, segmentIndex: hasFinal ? undefined : activeClip,
@@ -5168,14 +5253,14 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     );
     const canSeekPrev = activeShotIndex > 0;
     const canSeekNext = activeShotIndex >= 0 && activeShotIndex < previewTimeline.shots.length - 1;
-    const updateNote = (shotKey: string, text: string) => {
+    const updateNote = useCallback((shotKey: string, text: string) => {
         const next = { ...noteDraftRef.current, [shotKey]: text };
         noteDraftRef.current = next;
         // 记住这条意见是对着哪一版段视频写的：段视频重新生成后，它就该被清掉。
         noteVideoKeyRef.current = { ...noteVideoKeyRef.current, [shotKey]: noteVideoKeyByShot.get(shotKey) || "" };
         setNoteDraft(next);
-        if (noteFeedback) setNoteFeedback("");
-    };
+        setNoteFeedback("");
+    }, [noteVideoKeyByShot]);
     const commitNotes = async () => {
         // 按全集镜头汇总：单段预览时也只写回改动过的那部分，不能把别的段意见从 workflow 里抹掉。
         const notes = collectReviewNotes(noteShots, noteDraftRef.current, new Date().toISOString(), noteVideoKeyRef.current);
@@ -5252,32 +5337,47 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
             setSubmittingNotes(false);
         }
     };
-    const seekPreviewShot = (shot: (typeof previewTimeline.shots)[number]) => {
+    const seekPreviewShot = useCallback((shot: FinalPreviewShot) => {
         setFollowActiveShot(true);
         const target = Math.max(0, shot.start + 0.001);
         if (videoRef.current) { try { videoRef.current.currentTime = target; } catch { /* 媒体尚未就绪，进度仍先更新 */ } }
         setPreviewTime(target);
-    };
+    }, []);
     const skipPreviewShot = (delta: number) => {
         const target = previewTimeline.shots[activeShotIndex + delta];
         if (target) seekPreviewShot(target);
     };
-    const togglePreviewPlay = () => {
-        const v = videoRef.current;
-        if (!v) return;
-        if (v.paused) void v.play().catch(() => { /* 媒体未就绪时忽略 */ });
-        else v.pause();
-    };
-    const focusRowNote = (index: number) => {
-        previewRowRefs.current[index]?.querySelector<HTMLInputElement>("input[data-studio-shot-note]")?.focus({ preventScroll: true });
-    };
-    const seekPreviewSeconds = (delta: number) => {
-        const v = videoRef.current;
-        if (!v) return;
-        const cap = Number.isFinite(v.duration) && v.duration > 0 ? v.duration : Infinity;
-        v.currentTime = Math.max(0, Math.min(cap, v.currentTime + delta));
-        syncPreviewTime(v);
-    };
+    const onNoteKeyDown = useCallback((e: ReactKeyboardEvent<HTMLInputElement>, i: number) => {
+        e.stopPropagation();
+        if (e.nativeEvent.isComposing) return;
+        if (e.key === "Enter") { e.currentTarget.blur(); return; }
+        if (e.key === "ArrowUp" || e.key === "ArrowDown") {
+            const index = i + (e.key === "ArrowUp" ? -1 : 1);
+            const shot = previewTimeline.shots[index];
+            if (!shot) return;
+            e.preventDefault();
+            seekPreviewShot(shot);
+            previewRowRefs.current[index]?.querySelector<HTMLInputElement>("input[data-studio-shot-note]")?.focus({ preventScroll: true });
+            return;
+        }
+        if (e.key !== " " && e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+        e.preventDefault();
+        const video = videoRef.current;
+        if (!video) return;
+        if (e.key === " ") {
+            if (video.paused) void video.play().catch(() => { /* 媒体未就绪时忽略 */ });
+            else video.pause();
+        } else {
+            const cap = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : Infinity;
+            video.currentTime = Math.max(0, Math.min(cap, video.currentTime + (e.key === "ArrowLeft" ? -3 : 3)));
+            syncPreviewTime(video);
+        }
+    }, [previewTimeline.shots, seekPreviewShot, syncPreviewTime]);
+    const previewRows = useMemo(() => previewTimeline.shots.map((shot, i) => (
+        <FinalShotRow key={shot.key} shot={shot} i={i} active={i === activeShotIndex} note={noteDraft[shot.key] ?? ""}
+            previewRowRefs={previewRowRefs} seekPreviewShot={seekPreviewShot} updateNote={updateNote}
+            onNoteKeyDown={onNoteKeyDown} />
+    )), [previewTimeline.shots, activeShotIndex, noteDraft, seekPreviewShot, updateNote, onNoteKeyDown]);
     // 跟随播放：高亮镜始终锁定在 sticky 表头正下方，切镜时平滑滚一行；镜内进度由进度条表达。
     // 早期按镜内进度插值滚动会让高亮行一路飘到表头上方被遮住，与画面错开，这里改为按镜锁定。
     useEffect(() => {
@@ -5417,63 +5517,16 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                                     <span className="block h-full bg-primary" style={{ width: `${(activeShotProgress * 100).toFixed(1)}%` }} data-studio-shot-progress />
                                 </span>
                             </div>
+                            {/* 在表上接收批注失焦：上层每次刷新都会传入新的 onChanged，不能让保存回调带着每行重绘。 */}
                             <div ref={previewListRef} className="min-h-0 flex-1 overflow-y-auto"
+                                onBlur={(e) => { if (e.target.matches("input[data-studio-shot-note]")) saveNoteOnBlur(); }}
                                 onWheel={() => setFollowActiveShot(false)}
                                 onTouchStart={() => setFollowActiveShot(false)}
                                 data-studio-preview-list>
                                 <div className="sticky top-0 z-[1] grid grid-cols-[38px_50px_52px_64px_70px_minmax(0,1fr)_minmax(0,1.2fr)_180px] gap-2 border-b border-border bg-card px-2 py-1 text-[10px] text-muted-foreground">
                                     <span>镜号</span><span>时长</span><span>景别</span><span>运镜</span><span>画面</span><span>动作</span><span>起幅画面</span><span>修改意见</span>
                                 </div>
-                                {previewTimeline.shots.map((shot, i) => (
-                                    <div key={shot.key} role="button" tabIndex={0}
-                                        ref={(el) => { previewRowRefs.current[i] = el; }}
-                                        onClick={(e) => { seekPreviewShot(shot); e.currentTarget.querySelector<HTMLInputElement>("input[data-studio-shot-note]")?.focus({ preventScroll: true }); }}
-                                        onKeyDown={(e) => { if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) { e.preventDefault(); seekPreviewShot(shot); } }}
-                                        title={`跳转到分镜 ${shot.no} · ${formatPreviewTimecode(shot.start)}`}
-                                        data-studio-preview-row
-                                        data-active={i === activeShotIndex ? "true" : "false"}
-                                        className={cn("grid w-full cursor-pointer grid-cols-[38px_50px_52px_64px_70px_minmax(0,1fr)_minmax(0,1.2fr)_180px] items-center gap-2 border-l-2 px-2 py-1.5 text-left text-[11px] transition-colors",
-                                            i === activeShotIndex ? "border-l-primary bg-primary/15 text-foreground" : "border-l-transparent text-muted-foreground hover:bg-muted/50")}>
-                                        <span className="font-medium tabular-nums">{shot.no}</span>
-                                        <span className="tabular-nums">{fmtDur(shot.sec)}</span>
-                                        <span className="truncate" title={shot.framing}>{shot.framing ? framingLabel(shot.framing) : "—"}</span>
-                                        <span className="truncate" title={shot.movement}>{shot.movement || "—"}</span>
-                                        <span className="h-10 w-[70px] overflow-hidden rounded bg-black/60" data-studio-thumb-index={i}>
-                                            {shot.clipKey ? (
-                                                <FinalShotPoster key={`${shot.clipKey}:${shot.clipLocalStart}`} clipKey={shot.clipKey}
-                                                    localStart={shot.clipLocalStart} seconds={shot.sec} />
-                                            ) : (
-                                                <span className="flex size-full items-center justify-center text-[9px] text-white/30">无画面</span>
-                                            )}
-                                        </span>
-                                        <span className="min-w-0" data-studio-preview-action>
-                                            <span className="line-clamp-2" title={shot.action}>{shot.action || "—"}</span>
-                                            {shot.dialogue ? <span className="mt-0.5 block truncate text-[10px] text-primary" title={shot.dialogue}>{shot.speaker ? `${shot.speaker}：` : ""}{shot.dialogue}</span> : null}
-                                        </span>
-                                        <span className="min-w-0 line-clamp-2" title={shot.imagePrompt} data-studio-preview-opening>{shot.imagePrompt || "—"}</span>
-                                        <span className="min-w-0" onClick={(e) => e.stopPropagation()}>
-                                            <input
-                                                value={noteDraft[shot.key] ?? ""}
-                                                onChange={(e) => updateNote(shot.key, e.target.value)}
-                                                onBlur={saveNoteOnBlur}
-                                                onKeyDown={(e) => {
-                                                e.stopPropagation();
-                                                if (e.nativeEvent.isComposing) return;
-                                                if (e.key === "Enter") { e.currentTarget.blur(); return; }
-                                                if (e.key === " ") { e.preventDefault(); togglePreviewPlay(); return; }
-                                                if (e.key === "ArrowUp" && i > 0) { e.preventDefault(); seekPreviewShot(previewTimeline.shots[i - 1]); focusRowNote(i - 1); }
-                                                else if (e.key === "ArrowDown" && i < previewTimeline.shots.length - 1) { e.preventDefault(); seekPreviewShot(previewTimeline.shots[i + 1]); focusRowNote(i + 1); }
-                                                else if (e.key === "ArrowLeft") { e.preventDefault(); seekPreviewSeconds(-3); }
-                                                else if (e.key === "ArrowRight") { e.preventDefault(); seekPreviewSeconds(3); }
-                                            }}
-                                                placeholder="填写修改意见…"
-                                                title="空格播放/暂停，↑↓切换镜头，←→快退/快进3秒；失焦自动保存，点「提交给导演」汇总交回导演"
-                                                className="w-full rounded border border-border bg-background/70 px-1.5 py-0.5 text-[11px] text-foreground outline-none placeholder:text-muted-foreground/60 focus:border-primary"
-                                                data-studio-shot-note={shot.no}
-                                            />
-                                        </span>
-                                    </div>
-                                ))}
+                                {previewRows}
                             </div>
                         </div>
                     ) : null}
