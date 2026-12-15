@@ -6,6 +6,7 @@ import { fetchComfyConfig, saveComfyReleaseBeforeRepeat, saveComfyRoot } from "@
 export function ConfigComfyui({ active, showHeading = true }: { active: boolean; showHeading?: boolean }) {
     const { message } = App.useApp();
     const { t } = useTranslation();
+    const [movedToEngine, setMovedToEngine] = useState(false);
     const [root, setRoot] = useState("");
     const [mediaDir, setMediaDir] = useState("");
     const [releaseBeforeRepeat, setReleaseBeforeRepeat] = useState(false);
@@ -22,8 +23,9 @@ export function ConfigComfyui({ active, showHeading = true }: { active: boolean;
         setError("");
         fetchComfyConfig().then(({ localH3Direct, releaseBeforeRepeat }) => {
             if (!disposed) {
-                setRoot(localH3Direct.rootDir);
-                setMediaDir(localH3Direct.mediaDir);
+                setMovedToEngine(localH3Direct === false);
+                setRoot(localH3Direct ? localH3Direct.rootDir ?? "" : "");
+                setMediaDir(localH3Direct ? localH3Direct.mediaDir ?? "" : "");
                 setReleaseBeforeRepeat(releaseBeforeRepeat === true);
             }
         }).catch((error) => {
@@ -37,7 +39,7 @@ export function ConfigComfyui({ active, showHeading = true }: { active: boolean;
         setError("");
         try {
             const result = await saveComfyRoot(root.trim());
-            setRoot(result.localH3Direct.rootDir);
+            setRoot(result.localH3Direct ? result.localH3Direct.rootDir ?? "" : "");
             message.success("ComfyUI 目录已生效");
         } catch (error) {
             setError(error instanceof Error ? error.message : "保存 ComfyUI 目录失败");
@@ -57,6 +59,8 @@ export function ConfigComfyui({ active, showHeading = true }: { active: boolean;
             setReleaseError(error instanceof Error ? error.message : t("config.preferences.comfyReleaseRepeatError"));
         } finally { setReleaseSaving(false); }
     };
+
+    if (movedToEngine) return <p className="my-2 text-sm text-muted-foreground">ComfyUI 的目录与释放策略已迁移到执行引擎，请在引擎的「实例」页配置。</p>;
 
     return <>
         {showHeading && <div className="mb-2 mt-4 text-sm font-semibold">本地 ComfyUI</div>}

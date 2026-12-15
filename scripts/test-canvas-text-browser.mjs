@@ -677,6 +677,7 @@ try {
     // openConfigDialog already selects this tab; wait for its loaded controls.
     const connectionDialog = connectionPage.getByRole("dialog").filter({ has: connectionPage.getByLabel("后台地址", { exact: true }) });
     await connectionDialog.getByLabel("允许局域网连接", { exact: true }).waitFor();
+    await connectionDialog.getByText("ComfyUI 的目录与释放策略已迁移到执行引擎", { exact: false }).waitFor();
     await connectionDialog.getByLabel("连接密钥", { exact: true }).fill("intentionally-wrong");
     await connectionDialog.getByRole("button", { name: "测试连接", exact: true }).click();
     await connectionDialog.getByRole("alert").filter({ hasText: "连接密钥不正确" }).waitFor();
