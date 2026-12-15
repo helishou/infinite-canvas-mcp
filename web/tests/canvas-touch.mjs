@@ -59,9 +59,14 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     const stage = await canvas.locator("[data-canvas-interaction-surface]").boundingBox();
     const dock = canvas.locator(".canvas-create-dock");
     const dockTop = (await dock.boundingBox()).y;
-    const moveNode = async (dx, dy) => {
+    const moveNode = async (dx, dy, surface = source) => {
         const [x, y] = await center(source);
-        await swipe([x, y], [x + dx, y + dy]);
+        const start = surface === source ? [x, y] : await center(surface);
+        if (surface !== source) {
+            assert.ok(await surface.evaluate((el, [sx, sy]) => el.contains(document.elementFromPoint(sx, sy)), start),
+                "the drag must start on the exposed node surface");
+        }
+        await swipe(start, [start[0] + dx, start[1] + dy]);
         const [x2, y2] = await center(source);
         near(x2, x + dx, "drag x");
         near(y2, y + dy, "drag y");
@@ -115,8 +120,12 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     await menu.waitFor({ state: "hidden" });
     assert.equal(await more.getAttribute("aria-expanded"), "false");
 
-    // The selected node now has its full renderer instead of the overview shell.
-    await moveNode(-24, 18);
+    // The selected H3 now has its full renderer. Its geometric center can move
+    // onto the interactive timeline when pane sizes change. Use the empty output
+    // area to exercise dragging from the body, even away from the title handle.
+    const dragSurface = h3 ? source.locator(".minimax-library-empty") : source;
+    await moveNode(-24, 18, dragSurface);
+    if (h3) await moveNode(12, -8, dragSurface);
     if (!h3) {
         await swipe(await center(port), await center(node("target")));
         assert.equal(await canvas.locator("[data-connection-id]").count(), 1);
