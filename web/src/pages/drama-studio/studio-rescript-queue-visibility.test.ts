@@ -34,13 +34,12 @@ test("队列 active 过滤覆盖 script job 的真实状态，改编中不会被
 });
 
 test("状态栏统计与队列同源，改编 job 计入运行中", () => {
-    // 页脚已改单源：直读后端 jobCounts（与 status.jobs/segmentJobs 同表聚合），不再前端求和；
-    // 队列列表行来自同一份 pipeline 状态（jobs + segmentJobs），计数字段变化须进签名（见下条）。
-    assert.match(
-        index,
-        /阶段3单源[\s\S]{0,300}jobCounts/,
-        "状态栏运行中/排队数必须与队列读同一份后端 jobCounts 单源",
-    );
+    // Check the actual values passed to the footer, not the wording of a source comment.
+    assert.match(index, /const jc = \(pipeline as any\)\?\.jobCounts\b/);
+    const input = index.match(/const bottom = deriveStudioBottomCounts\(\{([\s\S]+?)\}\);/)?.[1] || "";
+    assert.match(input, /pipelineRunning: jc \? Number\(jc\.running \|\| 0\)/);
+    assert.match(input, /pipelineQueued: jc \? Number\(jc\.queued \|\| 0\)/);
+    assert.match(index, /const running = bottom\.running;\s*const queued = bottom\.queued;/);
 });
 
 test("段级队列进轮询签名与忙判据：直写段状态变化不被旧快照盖住", () => {

@@ -53,6 +53,8 @@ jobs:
           node tests/studio-refresh.mjs --covers
           node tests/studio-refresh.mjs --final-covers
           node tests/studio-refresh.mjs --final-covers --dark
+          node tests/studio-refresh.mjs --settings
+          node tests/studio-refresh.mjs --settings --dark
           node tests/canvas-drag-release.mjs
           node tests/canvas-drag-release.mjs --desktop
           node tests/canvas-touch.mjs --h3 --desktop

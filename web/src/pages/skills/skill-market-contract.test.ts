@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
+import { fetchMarketSkills, fetchSkillDetail, fetchSkillSlotMap, installCatalogSkill, readSkillFrontmatter, splitSkillFrontmatter } from "@/services/api/skill-market";
 import test from "node:test";
 
 const read = (relative: string) => readFileSync(new URL(relative, import.meta.url), "utf8");
@@ -55,8 +56,51 @@ test("中英文案覆盖广场、范围、分类、安装与详情", () => {
     }
 });
 
-test("导演大师技能包作为可安装 catalog 源导入，正文与版权声明原样保留", () => {
-    const catalogUrl = new URL("../../../../.canvas-runtime/skill-market/catalog/dm-v0.7.2/catalog.json", import.meta.url);
+test("catalog 列表、详情和功能槽保留声明，安装仅引用目录条目，不重传正文", async (t) => {
+    // Original synthetic data: the proprietary bundle cannot be distributed in the repo.
+    const name = "test-story";
+    const title = "测试分镜";
+    const notice = "版权声明：合成测试文本";
+    const body = "# " + title + "\n\n" + notice + "\n";
+    const content = "---\nname: " + title + "\nlicense: proprietary\nredistribution: forbidden\n---\n" + body;
+    const skill = { name, title, installed: false, source: "catalog", catalog: { slots: ["boardSplit"], notice } };
+    const slot = { key: "boardSplit", defaultSkill: name, skills: [name] };
+    const posts: unknown[] = [];
+    t.mock.method(globalThis, "fetch", async (input: string, init: RequestInit) => {
+        const url = new URL(input, "http://localhost");
+        switch (url.pathname) {
+            case "/api/skill-market/skills": return Response.json({ ok: true, data: [skill], revision: "r1" });
+            case "/api/skill-market/detail":
+                assert.equal(url.searchParams.get("name"), name);
+                return Response.json({ ok: true, data: { name, content } });
+            case "/api/skill-market/slot-map": return Response.json({ ok: true, data: { notice, slots: [slot] } });
+            case "/api/skill-market/install":
+                assert.equal(init.method, "POST");
+                posts.push(JSON.parse(String(init.body)));
+                return Response.json({ ok: true, data: { ...skill, installed: true } });
+            default: throw new Error("unexpected market endpoint: " + url.pathname);
+        }
+    });
+    const entry = (await fetchMarketSkills()).skills[0];
+    assert.deepEqual(entry, skill);
+    const detail = await fetchSkillDetail(entry.name);
+    assert.equal(detail.content, content);
+    assert.equal(readSkillFrontmatter(detail.content).name, entry.title);
+    assert.equal(splitSkillFrontmatter(detail.content).body, body);
+    const map = await fetchSkillSlotMap();
+    assert.equal(map?.notice, notice);
+    assert.deepEqual(map?.slots, [slot]);
+    assert.equal((await installCatalogSkill(entry.name, "drama")).installed, true);
+    assert.deepEqual(posts, [{ name, source: "catalog", tag: "drama" }]);
+});
+
+// Check the actual package whenever present. An incomplete installation must fail,
+// including a directory without catalog.json; only a missing private bundle is optional.
+const directorBundle = new URL("../../../../.canvas-runtime/skill-market/catalog/dm-v0.7.2/", import.meta.url);
+test("导演大师技能包作为可安装 catalog 源导入，正文与版权声明原样保留", {
+    skip: existsSync(directorBundle) ? false : "未安装不可再分发的 dm-v0.7.2 私有技能包",
+}, () => {
+    const catalogUrl = new URL("catalog.json", directorBundle);
     const catalog = JSON.parse(readFileSync(catalogUrl, "utf8")) as {
         id: string; notice: string; skills: Array<{ slug: string; title: string; group: string; slots: string[] }>;
         functionSlots: Record<string, { label: string; defaultSkill: string; skills: string[] }>;
@@ -69,7 +113,7 @@ test("导演大师技能包作为可安装 catalog 源导入，正文与版权�
     assert.ok(catalog.skills.some(skill => skill.title === "选题立项"), "中文 frontmatter 名保留");
     assert.ok(catalog.skills.some(skill => skill.slots.includes("boardSplit")), "技能带功能槽标注");
     // 抽查正文版权声明未被改写
-    const topicSkill = readFileSync(new URL("../../../../.canvas-runtime/skill-market/catalog/dm-v0.7.2/drama-topic/SKILL.md", import.meta.url), "utf8");
+    const topicSkill = readFileSync(new URL("drama-topic/SKILL.md", directorBundle), "utf8");
     assert.match(topicSkill, /license: proprietary/);
     assert.match(topicSkill, /redistribution: forbidden/);
     assert.match(topicSkill, /版权声明/);

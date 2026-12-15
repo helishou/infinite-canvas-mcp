@@ -63,9 +63,10 @@ export class CanvasVideoDispatcher {
         const params = { ...(plan.input.params || {}) };
         const workflowConfig = plan.workflow ? this.workflows.getConfig(plan.workflow) : null;
         const workflowFields = workflowConfig?.fields || [];
-        if (plan.workflow) {
+        const workflow = plan.engine?.model || plan.workflow;
+        if (workflow) {
             const configured = recordOf(params.selectedVideoModelFieldValues);
-            const selected = selectedWorkflowFieldValues(configured, plan.input.model, plan.workflow);
+            const selected = selectedWorkflowFieldValues(configured, plan.input.model, workflow);
             Object.assign(params, selected);
         } else if (plan.kind === "direct") {
             const configured = recordOf(params.selectedVideoModelFieldValues);

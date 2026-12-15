@@ -21,6 +21,6 @@ export const useMediaPreviewStore = create<MediaPreviewState>((set) => ({
 }));
 
 // 开发期排查用：浏览器控制台可直接读 window.__mediaPreviewStore.getState()。
-if (import.meta.env.DEV && typeof window !== "undefined") {
+if (typeof window !== "undefined" && import.meta.env.DEV) {
     (window as unknown as Record<string, unknown>).__mediaPreviewStore = useMediaPreviewStore;
 }

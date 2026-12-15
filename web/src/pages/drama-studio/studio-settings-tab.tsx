@@ -417,7 +417,12 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
     };
     const applyReferenceLayout = async () => {
         const scheme = settings.referenceLayout;
-        if (!dramaId || !ASSET_SCHEME_OPTIONS.some((o) => o.value === scheme)) return;
+        if (!dramaId || layoutApplying) return;
+        // "auto" is a per-kind choice, not a concrete AssetSchemeId.
+        if (scheme !== "auto" && !ASSET_SCHEME_OPTIONS.some((o) => o.value === scheme)) {
+            setLayoutNote("请选择当前可用的参考图方案");
+            return;
+        }
         setLayoutApplying(true);
         setLayoutNote("");
         try {
@@ -1124,7 +1129,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
                                             </button>
                                             <span className="text-[10px] text-muted-foreground" title="随「保存设置」落盘；应用后按资产类型写进每集资产卡，可单条覆盖。">保存后随设置落盘，可单条覆盖。</span>
                                         </div>
-                                        {layoutNote ? <p className="text-[10px] text-emerald-600" data-studio-reference-layout-note>{layoutNote}</p> : null}
+                                        {layoutNote ? <p role="status" className="text-[10px] text-muted-foreground" data-studio-reference-layout-note>{layoutNote}</p> : null}
                                         <div className="rounded-md border border-border bg-background/40 p-2.5" data-studio-ref-preview>
                                             <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">内置方案模板对照（只读 · 来自本地技能模板）</div>
                                             <ul className="space-y-0.5 text-[11px] leading-relaxed">
@@ -1217,7 +1222,7 @@ export function StudioSettingsTab({ dramaId, settings, onChange, onSave, onReset
 
                     <Section marker="redo-guide" icon={<ImageIcon className="size-4" />} title="重做参考图" shortDesc="高级：按当前方案重做参考图或跳转到资产库手动重做。"
                         desc="一键按资产卡设定 + 当前方案真出图并写回；不想覆盖旧图时，仍可用下方按钮到资产库手动重做。"
-                        aside={<button type="button" onClick={() => setRedoOpen((v) => !v)} className="text-[11px] text-muted-foreground hover:text-foreground" data-studio-redo-toggle>{redoOpen ? "收起" : "展开"}</button>}>
+                        aside={<button type="button" onClick={() => setRedoOpen((v) => !v)} aria-expanded={redoOpen} className="text-[11px] text-muted-foreground hover:text-foreground" data-studio-redo-toggle>{redoOpen ? "收起" : "展开"}</button>}>
                      {redoOpen ? (<>
                                         <div className="rounded-md border border-border bg-background/40 p-2.5" data-studio-regen-one-click>
                                             <div className="mb-1.5 text-[11px] font-medium text-muted-foreground">一键按当前方案重做（真出图 · 真写回）</div>

@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { createElement } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { MemoryRouter } from "react-router-dom";
+import "@/i18n";
+import { useWorkbenchCanvas } from "../../lib/canvas/canvas-host";
+import { WorkbenchCanvas } from "../../pages/drama/workbench-canvas";
 
 import { WORKSPACE_VIEW_MODES, shouldSwitchWorkspace } from "./workspace-view-switcher-model";
 
@@ -34,7 +40,15 @@ test("the switcher is the single production/canvas entry point", () => {
     const workbench = read("../../pages/drama/workbench-canvas.tsx");
     assert.ok(!workbench.includes("PanelBottomClose"), "old overlay close button must be gone");
     assert.ok(!workbench.includes('"director.canvasOverlay.collapse"'), "old collapse label must be gone");
-    assert.match(workbench, /hasCanvas: Boolean\(target\), collapse \}\}/, "collapse must be exposed through the workbench context");
+    function Probe() {
+        const context = useWorkbenchCanvas();
+        assert.equal(context?.hasCanvas, false, "no target on first render");
+        assert.equal(typeof context?.collapse, "function", "collapse must be exposed through the workbench context");
+        return "context ready";
+    }
+    assert.match(renderToStaticMarkup(createElement(MemoryRouter, null,
+        createElement(WorkbenchCanvas, { children: createElement(Probe) }),
+    )), /context ready/);
 });
 
 test("switcher stays above the canvas overlay and exposes accessible pressed state", () => {

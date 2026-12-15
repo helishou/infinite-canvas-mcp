@@ -338,8 +338,7 @@ export function normalizeModelVideoCapabilities(value: unknown): ModelVideoCapab
         ? model.videoResolutions.slice()
         : undefined;
     if (resolutions) out.videoResolutions = resolutions;
-    // 用户口径：视频模型默认都能出声；只有显式登记 generateAudio:false 才当无声模型。
-    out.generateAudio = typeof model.generateAudio === "boolean" ? model.generateAudio : true;
+    if (typeof model.generateAudio === "boolean") out.generateAudio = model.generateAudio;
     if (typeof model.tailFrameChain === "boolean") out.tailFrameChain = model.tailFrameChain;
     if (typeof model.maxVideoSeconds === "number" && Number.isFinite(model.maxVideoSeconds) && model.maxVideoSeconds > 0) {
         out.maxVideoSeconds = model.maxVideoSeconds;
@@ -351,11 +350,14 @@ export function normalizeModelVideoCapabilities(value: unknown): ModelVideoCapab
 }
 
 /**
- * 当前模型的真实视频能力（来自模型登记/引擎上报，不存在返回空对象）。
- * 调用方按「缺字段 = 不告警」处理；normalizeConfig 也用同一个校验器保字段。
+ * 读取已登记模型的有效能力。视频模型默认可出声，显式 false 优先；
+ * 仅在消费时应用此默认值，不把它写入用户配置或套用到非视频、未知模型。
  */
 export function modelVideoCapabilitiesOf(config: AiConfig, value: string): ModelVideoCapabilities {
-    return normalizeModelVideoCapabilities(findChannelModel(config, value)?.model);
+    const model = findChannelModel(config, value)?.model;
+    const capabilities = normalizeModelVideoCapabilities(model);
+    if (model?.capability === "video" && capabilities.generateAudio === undefined) capabilities.generateAudio = true;
+    return capabilities;
 }
 
 /**
