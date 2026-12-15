@@ -9,9 +9,9 @@ export type ProductionCanvasContext = {
     sharedAssetCanvasId?: string | null;
 };
 
-/** `project` lets callers that already parsed the canvas skip a second full JSON parse. */
+/** Ownership needs only the project header. Reuse an explicit existence check, including null. */
 export function productionCanvasContext(db: BackendDatabase, canvasId: string, project?: CanvasProject | null): ProductionCanvasContext {
-    if (project === undefined ? !db.getCanvasProject(canvasId) : !project) throw new Error("画布不存在");
+    if (project === undefined ? db.getCanvasProjectRevision(canvasId) === null : !project) throw new Error("画布不存在");
     const episode = db.getDramaEpisodeByCanvasId(canvasId);
     const drama = db.db.prepare("SELECT folder_id, shared_asset_canvas_id FROM drama_projects WHERE folder_id=? OR shared_asset_canvas_id=?")
         .get(episode?.dramaId || "", canvasId) as { folder_id: string; shared_asset_canvas_id: string | null } | undefined;

@@ -454,3 +454,38 @@ test("单一数据源：look 无 url / url 指别图 / 后缀与快照不一致�
     assert.equal(defaulted.references[0]?.storageKey, "image:4d78fc18-0000-4000-8000-000000000000");
     assert.ok(defaulted.issues.some((issue) => issue.code === "binding_storage_key_overridden" && issue.severity === "warning"));
 });
+
+test("same archived ordinary scene collapses to one Ref2VA slot and remaps old prompts", () => {
+    const ref = (id: string, key: string, extra = {}) => ({
+        id, assetId: id, label: id, mediaType: "image", enabled: true, role: "scene", usage: "reference",
+        storageKey: "image:" + key, ...extra,
+    });
+    const referenceBindings = [
+        ref("person-a", "person-a", { role: "character_identity" }),
+        ref("person-b", "person-b", { role: "character_identity" }),
+        ref("scene-from-shot-1", "river"),
+        ref("scene-from-shot-2", "river"),
+        ref("angle", "angle", { role: "other" }),
+    ];
+    const prompt = "河底参考 <Picture 3> 和 <Picture 4>，构图 <Picture 5>。";
+    const result = compileReferenceSubmission({}, { taskMode: "ref2va", prompt, referenceBindings }, { collapseSceneSlots: true });
+    assert.deepEqual(result.references.map(r => [r.id, r.ordinal]), [
+        ["person-a", 1], ["person-b", 2], ["scene-from-shot-1", 3], ["angle", 4],
+    ]);
+    assert.equal(result.compiledPrompt, "河底参考 <Picture 3> 和 <Picture 3>，构图 <Picture 4>。");
+    assert.equal(result.semanticPrompt, prompt);
+    assert.equal(result.bindings.length, 5);
+    assert.equal(result.sceneReferenceAliases?.["scene-from-shot-2"], "scene-from-shot-1");
+    assert.equal(result.sceneAuthoredOrdinals?.angle, 5);
+    assert.equal(result.issues.some(i => i.severity === "error"), false);
+    const preserved = compileReferenceSubmission({}, { taskMode: "ref2va", prompt, referenceBindings });
+    assert.equal(preserved.references.length, 5);
+    assert.equal(preserved.compiledPrompt, prompt);
+    const shared = compileReferenceSubmission({}, { taskMode: "ref2va", referenceBindings: [
+        ref("first", "river", { usage: "first_frame" }), ref("scene", "river"),
+        ref("subject-a", "river", { subjectId: "A" }), ref("subject-b", "river", { subjectId: "B" }),
+        ref("other-image", "river-other", { label: "scene" }),
+    ] }, { collapseSceneSlots: true });
+    assert.equal(shared.references.length, 5);
+    assert.equal(shared.sceneReferenceAliases, undefined);
+});

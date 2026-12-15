@@ -1476,6 +1476,28 @@ test("deleting a Clip removes its owned Shots as a unit but keeps the scene H3 n
     assert.ok(!Array.isArray(afterNode.metadata.segments) || afterNode.metadata.segments.length === 0);
 });
 
+test("production context resolves every owner without materializing its canvas", t => {
+    const f = fixture(t);
+    const episode = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const shared = ensureProductionCanvas(f.db, "shared-assets", "drama").project.id;
+    f.db.createCanvasProject({ id: "free", nodes: [], connections: [] });
+    const fullReads = t.mock.method(f.db, "getCanvasProject");
+    assert.deepEqual(productionCanvasContext(f.db, episode), {
+        role: "episode", canvasId: episode, episodeId: "ep", dramaId: "drama",
+        sharedAssetCanvasId: shared, owner: { kind: "episode", id: "ep" },
+    });
+    assert.deepEqual(productionCanvasContext(f.db, shared), {
+        role: "shared-assets", canvasId: shared, dramaId: "drama", sharedAssetCanvasId: shared, owner: { kind: "canvas", id: shared },
+    });
+    assert.deepEqual(productionCanvasContext(f.db, "free"), { role: "ordinary", canvasId: "free" });
+    f.db.db.prepare("INSERT INTO canvas_productions (project_id, revision, draft_json, published_version, updated_at) VALUES (?, 1, ?, 0, ?)")
+        .run("free", JSON.stringify(emptyEpisodeProduction()), new Date().toISOString());
+    assert.deepEqual(productionCanvasContext(f.db, "free"), { role: "standalone", canvasId: "free", owner: { kind: "canvas", id: "free" } });
+    assert.throws(() => productionCanvasContext(f.db, "missing"), /画布不存在/);
+    assert.throws(() => productionCanvasContext(f.db, episode, null), /画布不存在/);
+    assert.equal(fullReads.mock.callCount(), 0);
+});
+
 test("fixed episode and shared canvases: repeated preparation, ownership, initial binding and protected deletion", t => {
     const f = fixture(t);
     const a = ensureProductionCanvas(f.db, "episode", "ep"), b = ensureProductionCanvas(f.db, "episode", "ep");

@@ -31,9 +31,9 @@ export type H3NodeMaterial = {
 export type CanvasProjectFilter = { episodeId?: string; id?: string };
 export type H3ProductionRequirements = { ownerId: string; revision: number; version: number; videoAspectRatio?: string; clips: Array<{ nodeId: string; segmentId: string; targetId?: string; numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number]; storyboardRequired: boolean; promptContentHash?: string; sourceHash?: string; literalDialogues?: Array<{ blockId: string; speaker: string; text: string }>; shots: Array<{ id: string; duration: number }> }> };
 export type CanvasProjectStore = {
-    getH3ProductionRequirements?(projectId: string): H3ProductionRequirements | null;
+    getH3ProductionRequirements?(projectId: string, project?: CanvasProject): H3ProductionRequirements | null;
     /** Current draft requirements; used as the diagnosis baseline before a version is published. */
-    getH3DraftRequirements?(projectId: string): H3ProductionRequirements | null;
+    getH3DraftRequirements?(projectId: string, project?: CanvasProject): H3ProductionRequirements | null;
     /**
      * 制作稿 `shot.keyframes` → 画布分镜格的派生轨（segmentId → track）。
      * 读取时现算，画布上存的那份不作为权威。

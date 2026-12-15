@@ -14,10 +14,10 @@ const aKey = omni + "::全能视频模型V";
 const bKey = cloud + "::Cloud";
 function create(id) {
     const model = id === "fallback" ? fallback : omni;
-    db.createCanvasProject({ id, title: id, connections: [], nodes: [{ id: "h3", type: "minimax-h3:video", width: 2600, height: 1100, metadata: { segments: [
-        { id: "a", prompt: "First", mode: "t2v", duration: 5, selectedVideoModel: model, selectedVideoModelEnabled: true, aspectRatio: "16:9", megapixels: 0.4,
+    db.createCanvasProject({ id, title: id, connections: [], nodes: [{ id: "h3", type: "minimax-h3:video", width: id === "controls" ? 1250 : 2600, height: 1100, metadata: { segments: [
+        { id: "a", prompt: "First", mode: "t2v", duration: 5, ...(id === "controls" ? { start: 0 } : { selectedVideoModel: model, selectedVideoModelEnabled: true }), aspectRatio: "16:9", megapixels: 0.4,
             ...(id === "fallback" ? {} : { selectedVideoModelFieldValues: { [aKey]: { width: 864, height: 480, seed: 7 } } }) },
-        { id: "b", prompt: "Second", mode: "t2v", duration: 5, selectedVideoModel: id.startsWith("mixed") ? cloud : model, selectedVideoModelEnabled: true,
+        { id: "b", prompt: "Second", mode: "t2v", ...(id === "controls" ? { start: 5, duration: 9 } : { duration: 5 }), selectedVideoModel: id.startsWith("mixed") ? cloud : model, selectedVideoModelEnabled: true,
             h3ParameterPolicy: "defaults", h3ParameterOverrides: ["selectedVideoModel", "selectedVideoModelEnabled"],
             ...(id.startsWith("mixed") ? { selectedVideoModelFieldValues: { [bKey]: { w: 1280, h: 720 } } } : {}) },
     ] } }] });
@@ -107,6 +107,58 @@ try {
     await input.press("Enter");
     await page.waitForFunction(() => document.querySelector(".nfh3-video-precise summary")?.textContent.includes("1920×1088"));
     assert.match(await width.textContent(), /1920×1088/);
+
+    // H3 nodes without saved model flags must still allow an explicit choice.
+    await page.setViewportSize({ width: 720, height: 740 });
+    await go("controls");
+    const seconds = page.getByLabel("自定义秒数");
+    const model = page.locator(".nfh3-settings-model .ant-select");
+    const globalScope = page.locator(".nfh3-settings-scope-control button").last();
+    const saved = async action => Promise.all([
+        page.waitForResponse(response => response.url().endsWith("/controls/ops") && response.ok()),
+        action(),
+    ]);
+    await model.waitFor();
+    const original = clips("controls");
+    assert.equal(await page.locator(".minimax-video-model-label").textContent(), fallback);
+    const opened = operations.length;
+    await model.click();
+    const option = page.locator(".ant-select-dropdown:visible").getByText(cloud, { exact: true });
+    await option.waitFor();
+    assert.ok(await option.evaluate(el => el.clientWidth >= el.scrollWidth), "readable popup labels when the canvas is scaled");
+    assert.equal(operations.length, opened, "opening the model picker never saves a default");
+    await saved(() => option.click());
+    assert.deepEqual(operations.slice(opened), [
+        { type: "update_node", id: "h3", patch: {}, metadata: { h3LastSelectedVideoModel: cloud } },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "a", patch: {
+            selectedVideoModel: cloud, selectedVideoModelEnabled: true,
+            h3ParameterOverrides: ["selectedVideoModel", "selectedVideoModelEnabled"],
+        } },
+    ]);
+    assert.equal(clips("controls")[0].selectedVideoModel, cloud);
+    assert.equal(clips("controls")[0].selectedVideoModelEnabled, true);
+    assert.deepEqual(clips("controls")[1], original[1]);
+    assert.deepEqual(clips("controls")[0].selectedVideoModelFieldValues, original[0].selectedVideoModelFieldValues);
+    await globalScope.click();
+    const before = operations.length;
+    await seconds.click();
+    await seconds.press("Tab");
+    await seconds.fill("8");
+    await seconds.press("Escape");
+    await seconds.press("Tab");
+    assert.equal(await seconds.inputValue(), "5");
+    assert.deepEqual(clips("controls").map(clip => clip.duration), [5, 9]);
+    assert.equal(operations.length, before, "focus, tab and cancel must not edit any Clip");
+    await saved(() => seconds.press("Enter")); // Explicitly apply the current 5s to both.
+    assert.deepEqual(clips("controls").map(clip => clip.duration), [5, 5]);
+    await seconds.fill("7.5");
+    await saved(() => seconds.press("Tab"));
+    assert.deepEqual(clips("controls").map(clip => clip.duration), [7.5, 7.5]);
+    await saved(() => page.getByRole("button", { name: "10s", exact: true }).click());
+    await page.reload();
+    await seconds.waitFor();
+    assert.equal(await seconds.inputValue(), "10");
+    assert.deepEqual(clips("controls").map(clip => [clip.duration, clip.prompt, clip.selectedVideoModel]), [[10, "First", cloud], [10, "Second", omni]]);
     assert.deepEqual(errors, []);
     console.log("PASS: H3 Workbench, real SQLite ops, model-scoped dimensions, new Clip and refresh");
 } finally {

@@ -20,6 +20,7 @@ import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-
 import { uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { StudioShotReferences } from "./studio-shot-references";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "./use-studio-data";
@@ -1903,6 +1904,7 @@ function ScriptPanel({ ep, production, dramaId, failure, onRescript, onChanged, 
                                                     )}
                                                     onDone={() => setSelectedShot(null)}
                                                 />
+                                                <StudioShotReferences ep={ep} dramaId={dramaId} shotId={shot.id} disabled={savingShot} />
                                                 {/* 对齐影策 ScriptView：选中镜头展开后的 4 个操作中的 3 个（前插/后插/删除），写回真实 production op。 */}
                                                 <div className="mt-2 flex flex-wrap items-center gap-1.5 border-t border-border pt-2" data-studio-shot-actions>
                                                     <button type="button" disabled={savingShot} onClick={() => insertShot(shot.id, "before")}
@@ -2375,11 +2377,13 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 编号真值见 studio-reference-ordinals：编译序号 > label 编号 > 最大号 +1，非图片不占号。
         // 之前用数组下标兜底，视频/音频绑定和没有编译条目的绑定会撞号（实测 445 段里 102 段出现
         // 「两个参考图 2」），正文 <Picture 3> 因此匹配不到引用条、灰显成「参考」。
-        const assigned = assignReferenceOrdinals(refs as Array<Record<string, unknown>>, clip?.submissionOrdinals ?? undefined);
+        const assigned = assignReferenceOrdinals(refs as Array<Record<string, unknown>>, clip?.sceneAuthoredOrdinals ?? clip?.submissionOrdinals ?? undefined);
         const mediaTypes = assigned.map(item => item.media);
         const ordinals = assigned.map(item => item.ordinal);
         const thumbnails = refs.map((r, ri) => {
             const rawLabel = str(r.label);
+            const bindingId = str(r.id || r.bindingId);
+            const sceneAlias = !!clip?.sceneReferenceAliases && Object.hasOwn(clip.sceneReferenceAliases, bindingId);
             const media = mediaTypes[ri];
             const ordinal = ordinals[ri];
             const storageKey = str(r.storageKey);
@@ -2401,6 +2405,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
                 source: referenceSourceLabel({ assetId, nodeId, storageKey }),
                 ordinal,
                 roleKind: referenceKindOf(`${rawLabel} ${str(r.role)} ${str(r.name || "")}`),
+                sceneAlias,
+                submitOrdinal: clip?.submissionOrdinals?.[bindingId] ?? ordinal,
                 sent: stateRef?.sent,
                 missingReason: str(stateRef?.missingReason),
             };
@@ -4412,6 +4418,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                         )}
                                                         onDone={() => setEditingShotId(null)}
                                                     />
+                                                    <StudioShotReferences ep={ep} dramaId={dramaId} shotId={shotId} disabled={savingShot} />
                                                 </div>
                                             ) : null}
                                         </div>
@@ -4421,6 +4428,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </div>
                     );
                     // 影策 ReferenceBoard「本段资产」：抽成变量以便放在左主列（与影策左栏 资产 → 提示词 同构），渲染内容与内联时逐字一致。
+                    const assetThumbnails = c.thumbnails.filter(t => !t.sceneAlias);
+                    const imageCandidates = assetThumbnails.filter(t => t.media === "image" && !!(t.storageKey || t.url) && t.sent !== false).length;
                     const refsBoard = (
                         <div data-studio-segment-assets className="rounded-[8px] border border-border bg-card/60 p-3">
                             {/* 影策 ReferenceBoard 头部：左侧「本段资产 N 项 · 随请求发送 M 张」，右侧灰色说明取图规则。 */}
@@ -4428,7 +4437,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 <span className="flex flex-wrap items-center gap-1.5 text-[11px]">
                                     <span className="font-semibold text-foreground">本段资产</span>
                                     <span className="inline-flex h-[22px] items-center rounded-full bg-muted px-2 text-[11px] font-semibold text-muted-foreground" data-studio-segment-assets-count>
-                                        {c.thumbnails.length} 项 · 随请求发送 {c.thumbnails.length + (editIdx && editIdx > 0 ? 1 : 0)} 张
+                                        {assetThumbnails.length} 项 · {imageCandidates} 张可用参考图
                                     </span>
                                 </span>
                                 <span className="text-[11px] text-muted-foreground">
@@ -4454,9 +4463,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     按集核查
                                 </button>
                             </div>
-                            {c.thumbnails.length ? (
+                            {assetThumbnails.length ? (
                                 <div className="grid grid-cols-[repeat(auto-fill,minmax(112px,1fr))] gap-2">
-                                    {c.thumbnails.map((t: any, ti: number) => {
+                                    {assetThumbnails.map((t, ti) => {
                                         const missingLabel = referenceMissingLabel(t);
                                         // referenceKindOf 只接受字符串标签：用真值编号文本（如「角色1」）+ label 判定类型。
                                         const kind = referenceKindOf(`${refChipLabel(t)} ${String(t.label || "")}`);
@@ -4465,14 +4474,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         const rawName = String(t.name || "");
                                         const displayName = rawName && !/^<图\d+>$/.test(rawName) ? rawName : "";
                                         return (
-                                        <div key={String(t.storageKey || ti)} className="overflow-hidden rounded-[8px] border border-border bg-card p-1" title={referenceHoverText({ ...t, ordinal: ti + 1 })}>
+                                        <div key={`${t.storageKey}:${ti}`} className="overflow-hidden rounded-[8px] border border-border bg-card p-1" title={referenceHoverText({ ...t, ordinal: t.submitOrdinal })}>
                                             {t.media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={t.media} /></div>
                                                 : t.url ? <img src={t.url} alt={String(t.label || "参考图")} className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="flex aspect-[4/3] w-full items-center justify-center rounded-[8px] text-[10px] text-muted-foreground">—</div>}
                                             <div className="pb-1 pt-1">
                                                 {displayName ? <div className="truncate text-[11px] font-semibold text-foreground" data-studio-segment-ref-name>{displayName}</div> : null}
                                                 <div className="mt-1 flex items-center gap-1">
                                                     <span className={`inline-flex h-[18px] items-center rounded-[4px] px-1 text-[11px] font-medium ${kindStyle}`} data-studio-segment-ref-kind>{REF_KIND_LABEL[kind]}</span>
-                                                    <span className="truncate text-[11px] text-muted-foreground" data-studio-segment-ref-ordinal>参考图 {ti + 1}</span>
+                                                    <span className="truncate text-[11px] text-muted-foreground" data-studio-segment-ref-ordinal>{t.media === "image" && t.ordinal > 0 ? `参考图 ${t.submitOrdinal}` : t.label}</span>
                                                 </div>
                                             </div>
                                             {missingLabel ? <div className="truncate px-1 pb-1 text-[9px] text-rose-500" data-studio-segment-ref-missing>{missingLabel}</div> : null}

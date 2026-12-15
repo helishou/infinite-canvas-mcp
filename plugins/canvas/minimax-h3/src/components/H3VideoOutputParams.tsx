@@ -81,10 +81,18 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
         if (hasSize && Number.isFinite(next) && next > 0) commit(scaled(next), "quality");
         else setQualityDraft(String(quality ?? ""));
     };
-    const commitSecondsDraft = () => {
+    const resetSeconds = () => setSecondsDraft(seconds == null ? "" : String(seconds));
+    const commitSecondsDraft = (explicit: boolean) => {
         const next = Number(secondsDraft);
-        if (Number.isFinite(next) && next >= 1) onSeconds(Math.min(secondsMax, next));
-        else setSecondsDraft(seconds == null ? "" : String(seconds));
+        // Tabbing past the field must not copy this Clip's duration to the whole node.
+        // Enter, like a preset button, can deliberately apply an unchanged value to all.
+        if (!Number.isFinite(next) || next < 1 || (next === seconds && !(explicit && applyCurrentToAll))) {
+            resetSeconds();
+            return;
+        }
+        const value = Math.min(secondsMax, next);
+        setSecondsDraft(String(value));
+        if (value !== seconds || applyCurrentToAll) onSeconds(value);
     };
     const writeEdge = (edge: "w" | "h") => {
         const value = Number(edge === "w" ? widthDraft : heightDraft);
@@ -151,8 +159,17 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
                         value={secondsDraft}
                         onMouseDown={(event) => event.stopPropagation()}
                         onChange={(event) => setSecondsDraft(event.target.value)}
-                        onBlur={commitSecondsDraft}
-                        onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); commitSecondsDraft(); } }}
+                        onBlur={() => commitSecondsDraft(false)}
+                        onKeyDown={(event) => {
+                            if (event.key === "Escape") {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                resetSeconds();
+                            } else if (event.key === "Enter") {
+                                event.preventDefault();
+                                commitSecondsDraft(true);
+                            }
+                        }}
                     />
                     <span>s</span>
                 </label>

@@ -5,8 +5,8 @@ import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
 
 export function compileH3Submission(project: Record<string, unknown>, segment: H3Segment, taskMode: string) {
     const cleaned = withoutLegacyQuickStoryboard(segment);
-    const original = compileReferenceSubmission(project, { ...cleaned, taskMode });
     const composite = storyboardCompositePlan({ ...cleaned, taskMode });
+    const original = compileReferenceSubmission(project, { ...cleaned, taskMode }, { collapseSceneSlots: cleaned.storyboardCompositeEnabled !== true });
     if (!composite) return { compilation: original, composite: null, editableReferences: original.references };
     const effectiveSegment = { ...cleaned, taskMode, referenceBindings: composite.bindings };
     const collapsed = compileReferenceSubmission(project, effectiveSegment);

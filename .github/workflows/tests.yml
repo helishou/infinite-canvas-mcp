@@ -60,6 +60,8 @@ jobs:
           node tests/studio-refresh.mjs --inbox
           node tests/studio-inbox-recovery.mjs
           node tests/studio-inbox-retry.mjs
+          node tests/continuity-workbench-check.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-shot-references.mjs
           node tests/studio-owner-cache.mjs
           node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs

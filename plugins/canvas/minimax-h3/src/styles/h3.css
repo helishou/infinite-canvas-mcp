@@ -944,22 +944,12 @@
 @container h3-workbench (max-width: 800px) {
     .minimax-canvas-workbench .minimax-brand { flex-wrap:wrap; gap:5px; }
     .minimax-canvas-workbench .minimax-top-actions { gap:3px; }
-    .minimax-canvas-workbench .minimax-top-actions .minimax-video-model-toggle { display:none; }
+    .minimax-canvas-workbench .minimax-top-actions .minimax-video-model-label { display:none; }
     .minimax-canvas-workbench .nfh3-settings-model { grid-template-columns:minmax(0,1fr); }
     .minimax-canvas-workbench .minimax-prompt-side .nfh3-panel-actions { grid-template-columns:minmax(0,1fr); }
 }
 
-/* 工具栏「原生 H3 / 自选视频模型」快捷开关：与 Clip 设置同源，只切当前 Clip。 */
-.minimax-wb-toolbar .minimax-video-model-toggle { display:inline-flex; align-items:center; gap:8px; min-width:0; max-width:250px; margin-right:4px; }
-.minimax-wb-toolbar .minimax-video-model-toggle .ant-switch { flex:0 0 auto; width:38px; min-width:38px; height:22px; padding:2px; border:0; border-radius:11px; background:color-mix(in srgb,var(--h3-muted) 42%,transparent); }
-.minimax-wb-toolbar .minimax-video-model-toggle .ant-switch:hover { background:color-mix(in srgb,var(--h3-muted) 58%,transparent); }
-.minimax-wb-toolbar .minimax-video-model-toggle .ant-switch.ant-switch-checked,
-.minimax-wb-toolbar .minimax-video-model-toggle .ant-switch.ant-switch-checked:hover { background:var(--h3-active); }
-.minimax-wb-toolbar .minimax-video-model-toggle .ant-switch .ant-switch-handle { width:18px; height:18px; inset-block-start:2px; inset-inline-start:2px; }
-.minimax-wb-toolbar .minimax-video-model-toggle .ant-switch.ant-switch-checked .ant-switch-handle { inset-inline-start:18px; }
-.minimax-wb-toolbar .minimax-video-model-toggle .ant-switch:disabled { opacity:.45; }
-.minimax-wb-toolbar .minimax-video-model-label { min-width:0; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--h3-muted); font-size:16px; font-weight:600; }
-.minimax-wb-toolbar .minimax-video-model-toggle.is-on .minimax-video-model-label { color:var(--h3-active-text); }
+.minimax-wb-toolbar .minimax-video-model-label { min-width:0; max-width:250px; margin-right:4px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:var(--h3-active-text); font-size:16px; font-weight:600; }
 
 .minimax-quick-storyboard { display:flex; flex-direction:column; gap:14px; padding:4px 2px 2px; color:var(--h3-text); font-size:13px; }
 .minimax-quick-storyboard-trigger.ant-btn { color:var(--h3-muted); border-color:transparent; background:transparent; transition:color .12s ease,background-color .12s ease,border-color .12s ease; }

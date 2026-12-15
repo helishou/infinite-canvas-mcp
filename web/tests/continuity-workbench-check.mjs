@@ -3,22 +3,44 @@ import { mkdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium } from "playwright";
+import { createServer } from "vite";
 
-// Drives the real subject timeline against the running Vite dev server, so the
-// direct add/edit entry points are verified on the surface that consumes them.
-const browser = await chromium.launch({ channel: "msedge", headless: true });
+// From web/: node tests/continuity-workbench-check.mjs. CANVAS_TEST_URL
+// reuses a running Vite server; otherwise serve only the isolated fixture here.
+const server = process.env.CANVAS_TEST_URL ? undefined : await createServer({
+    root: join(import.meta.dirname, ".."),
+    server: { port: 0, host: "127.0.0.1", hmr: false },
+    optimizeDeps: { entries: ["tests/continuity-workbench.html"] },
+});
+let browser;
 try {
+    await server?.listen();
+    const base = process.env.CANVAS_TEST_URL || "http://127.0.0.1:" + server.httpServer.address().port;
+    const executablePath = process.env.CHROMIUM_PATH;
+    browser = await chromium.launch({
+        headless: true, executablePath,
+        channel: !executablePath && process.platform === "win32" ? "msedge" : undefined,
+    });
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const errors = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.route("http://127.0.0.1:17370/**", route => route.fulfill({ status: 503, json: { ok: false } }));
-    await page.goto(`${process.env.CANVAS_TEST_URL || "http://localhost:3001"}/tests/continuity-workbench.html`);
+    const url = `${base}/tests/continuity-workbench.html`;
+    await page.goto(url);
     const grid = page.locator("[data-continuity-timeline]");
     await grid.waitFor();
     assert.equal(errors.length, 0, `page errors: ${errors.join(" | ")}`);
     assert.match(await grid.innerText(), /抓握状态/);
 
     const inline = page.locator("[data-continuity-inline-editor]");
+    const transition = grid.locator(".continuity-event-label .continuity-transition > span");
+    const parts = await transition.evaluateAll(items => items.map(item => ({
+        text: item.innerText.trim(), clipped: item.scrollHeight > item.clientHeight + 1 || item.scrollWidth > item.clientWidth + 1,
+    })));
+    assert.deepEqual(parts, [
+        { text: "尚未抓住顺子的手臂", clipped: false },
+        { text: "→ 左手握住顺子的右上臂", clipped: false },
+    ]);
 
     // Row-level add: reachable without hunting for the right Shot cell, and it
     // announces the exact Shot/frame it will use.
@@ -109,7 +131,128 @@ try {
     const images = join(tmpdir(), "canvas-continuity-workbench");
     await mkdir(images, { recursive: true });
     await page.screenshot({ path: join(images, "workbench-light.png"), animations: "disabled" });
-    console.log("continuity workbench entry points verified");
+    // First event on a new fact: no inferred baseline and no partial ledger
+    // writes, including when the form is abandoned after both picks.
+    await page.goto(url + "?scenario=first-change");
+    await grid.locator(".continuity-subject-toggle").click();
+    const first = grid.locator('[data-continuity-track="F_GRIP:SH01"]');
+    const absent = grid.locator('[data-continuity-empty="F_GRIP:SH02"]');
+    const reentry = grid.locator('[data-continuity-track="F_GRIP:SH03"]');
+    const firstAdd = grid.locator('[data-continuity-add="F_GRIP:SH01"]');
+    const apply = inline.getByRole("button", { name: "确认这次变化" });
+    const save = page.locator("[data-continuity-save-action]");
+    const output = page.getByTestId("continuity-ledger");
+    const readLedger = async () => JSON.parse(await output.textContent());
+    const choose = async (name, text) => {
+        const picker = inline.locator('.ant-select:has([aria-label="' + name + '"])');
+        await picker.click();
+        // Both state pickers share the same values. Ant keeps the previous
+        // dropdown mounted while it fades out, so follow the active list ID.
+        const list = await picker.getByRole("combobox").getAttribute("aria-controls");
+        assert.ok(list);
+        const dropdown = page.locator(".ant-select-dropdown").filter({ has: page.locator('[id="' + list + '"]') });
+        await dropdown.locator(".ant-select-item-option").filter({ hasText: text }).click();
+    };
+    const saveOnce = async count => {
+        await save.click();
+        await page.locator('[data-testid="continuity-ledger"][data-saves="' + count + '"]').waitFor({ state: "attached" });
+        assert.equal(await save.count(), 0);
+        return readLedger();
+    };
+    const before = "尚未抓住顺子的手臂", after = "左手握住顺子的右上臂", released = "已松开顺子的手臂";
+    const assertAbsent = async () => {
+        assert.equal(await absent.count(), 1);
+        assert.equal(await absent.locator("button, .continuity-state-line").count(), 0);
+        assert.equal(await absent.innerText(), "");
+    };
+    await firstAdd.click();
+    await assertAbsent();
+    await choose("变化后", after);
+    assert.equal(await apply.isDisabled(), true, "missing initial must not be guessed");
+    await choose("初始状态", before);
+    assert.equal(await apply.isEnabled(), true);
+    await inline.getByRole("button", { name: "取消新增" }).click();
+    assert.equal(await save.count(), 0, "cancelling must not leave a pending initial");
+    assert.equal(await output.getAttribute("data-saves"), "0");
+    assert.deepEqual((await readLedger()).initial, []);
+    await inline.getByRole("button", { name: /关闭就地编辑/ }).click();
+    const rect = await first.boundingBox();
+    await first.click({ position: { x: Math.ceil(rect.width * 36 / 96), y: 17 } });
+    await inline.locator("[data-continuity-add-here]").click();
+    await choose("初始状态", before);
+    await choose("变化后", after);
+    await apply.click();
+    const label = grid.locator(".continuity-event-label");
+    await label.waitFor();
+    assert.equal(await output.getAttribute("data-saves"), "0", "confirmation updates only the shared draft");
+    assert.equal(await save.count(), 1);
+    await inline.getByRole("button", { name: /关闭就地编辑/ }).click();
+    const created = await saveOnce(1);
+    assert.deepEqual(created.initial, [{ timeline_id: "T", fact_id: "F_GRIP", value: "not_holding" }]);
+    assert.equal(created.events.length, 1);
+    const event = created.events[0];
+    assert.equal(event.shot_id, "SH01");
+    assert.equal(event.local_frame, 36);
+    assert.equal(event.before, "not_holding");
+    assert.equal(event.after, "holding");
+    assert.deepEqual(created.requirements[0].event_ids, [event.id]);
+    assert.deepEqual(created.coverage[0].event_ids, [event.id]);
+    assert.equal(await reentry.innerText(), after);
+    await assertAbsent();
+    const pin = grid.locator("[data-continuity-event]");
+    const checkFrame = async frame => {
+        const box = await pin.boundingBox(), track = await first.boundingBox();
+        assert.ok(Math.abs(box.x + box.width / 2 - track.x - track.width * frame / 96) < 1);
+        assert.match(await label.innerText(), new RegExp("第 " + frame + " 帧"));
+    };
+    await checkFrame(36);
+    await label.click();
+    await choose("变化后", released);
+    await inline.locator("[data-continuity-frame-slider]").press("ArrowRight");
+    await checkFrame(37);
+    await inline.getByRole("button", { name: /关闭就地编辑/ }).click();
+    const updated = await saveOnce(2);
+    assert.deepEqual(updated.events, [{ ...event, local_frame: 37, after: "released" }]);
+    assert.deepEqual(updated.coverage, created.coverage);
+    assert.equal(await reentry.innerText(), released);
+    await assertAbsent();
+    const remove = async () => {
+        await label.click();
+        await inline.getByRole("button", { name: "删除", exact: true }).click();
+        const modal = page.locator(".ant-modal-confirm");
+        await modal.waitFor();
+        assert.match(await modal.innerText(), /翠子伸手抓住顺子[\s\S]*镜内第 37 帧[\s\S]*已松开顺子的手臂/);
+        await modal.getByRole("button", { name: /删\s*除/ }).click();
+        await modal.waitFor({ state: "hidden" });
+        assert.equal(await label.count(), 0);
+        assert.equal(await reentry.innerText(), before);
+    };
+    await remove();
+    await page.getByRole("button", { name: "撤销最近一次删除" }).click();
+    await checkFrame(37);
+    assert.equal(await save.count(), 0);
+    await remove();
+    const deleted = await saveOnce(3);
+    assert.deepEqual(deleted.initial, created.initial);
+    for (const key of ["events", "requirements", "coverage"]) assert.deepEqual(deleted[key], []);
+    await assertAbsent();
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.goto(url + "?english&dark&readonly");
+    await label.waitFor();
+    assert.equal(await grid.locator("[data-continuity-add]").count(), 0);
+    await label.click();
+    await inline.waitFor();
+    assert.equal(await inline.locator("[data-continuity-frame-slider]").isDisabled(), true);
+    assert.equal(await inline.getByRole("button", { name: "Remove" }).count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
+    await page.goto(url + "?legacy");
+    await page.getByText(/升级后重新提交/).waitFor();
+    assert.equal(await grid.count(), 0);
+    assert.equal(await save.count(), 0);
+    assert.deepEqual(errors, []);
+    console.log("PASS: first-change cancellation and explicit initial, in-cell create/read/edit/delete/undo, exact frames, absence and reentry, read-only mobile and legacy upgrade notice.");
 } finally {
-    await browser.close();
+    await browser?.close();
+    await server?.close();
 }

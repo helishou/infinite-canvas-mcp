@@ -367,3 +367,12 @@ test("episode diagnostics use only current targets, newest failure first, withou
     assert.deepEqual(items.map(item => [item.canvasId, item.logId]), [["canvas1", "prompt"], ["canvas1", "image"]]);
     assert.equal(inboxBulkRetryableCount(items), 0);
 });
+
+test("queue navigation matches a unique production segment inside the requested episode only", () => {
+    const item = { episodeId: "ep2", segmentId: "s1", segmentStep: "prompt" } as const;
+    const episode = { episodeId: "ep2", segments: [{ id: "s2" }, { id: "s1" }], clipGroups: [] };
+    assert.deepEqual(resolveInboxSegmentFocus(item, episode), { episodeId: "ep2", segmentId: "s1", step: "prompt" });
+    assert.equal(resolveInboxSegmentFocus(item, { ...episode, episodeId: "ep1" }), null);
+    assert.equal(resolveInboxSegmentFocus(item, { ...episode, segments: [{ id: "s1" }, { id: "s1" }] }), null);
+    assert.equal(resolveInboxSegmentFocus(item, { ...episode, segments: [{ id: "s2" }] }), null);
+});

@@ -16,6 +16,7 @@ Object.assign(window, { InfiniteCanvasRuntime: { React } });
 await initializeCanvasDraftSession();
 const { diffCanvasProject, applyBackendCanvasDelta } = await import("../src/stores/canvas/use-canvas-store");
 const id = new URLSearchParams(location.search).get("case") || "standard";
+const zoom = id === "controls" ? 0.5 : 1;
 const endpoint = `/synthetic-h3-quality/${id}`;
 const omni = "engine-local::全能视频模型V";
 const cloud = "engine-remote::Cloud";
@@ -64,7 +65,7 @@ function Harness() {
         });
     };
     const ctx = {
-        node: project.nodes[0], projectId: project.id, theme: canvasThemes.light, scale: 1, ai, view,
+        node: project.nodes[0], projectId: project.id, theme: canvasThemes.light, scale: zoom, ai, view,
         getNode: () => project.nodes[0], getNodes: () => project.nodes, getConnections: () => [], getUpstream: () => [], getDownstream: () => [],
         updateMetadata, flush: () => pending, emit: () => {}, on: () => () => {},
         mediaUrl: () => "", references: { list: async () => [] }, h3Defaults: { get: async () => ({}) }, generationLogs: { list: async () => [] },
@@ -75,7 +76,7 @@ function Harness() {
     } as unknown as CanvasNodeContext;
     return <ConfigProvider theme={getAntThemeConfig(false)}><App>
         <button onClick={() => view.update({ selectedSegmentId: "b" })}>Fixture select B</button>
-        <div className="minimax-h3-node" style={{ width: 2600, height: 1100 }}><H3ContentExact ctx={ctx} /></div>
+        <div className="minimax-h3-node" style={{ width: project.nodes[0].width, height: 1100, transform: `scale(${zoom})`, transformOrigin: "top left" }}><H3ContentExact ctx={ctx} /></div>
     </App></ConfigProvider>;
 }
 createRoot(document.getElementById("root")!).render(<Harness />);

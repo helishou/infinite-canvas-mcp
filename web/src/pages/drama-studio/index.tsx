@@ -52,6 +52,8 @@ import { useConfigStore } from "@/stores/use-config-store";
 import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxItem } from "./use-studio-data";
 import { deriveStudioBottomCounts } from "./studio-clip-task-state";
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { useQueryClient } from "@tanstack/react-query";
+import { studioProductionQuery } from "./studio-queries";
 import { Dropdown, Modal, Tooltip, type MenuProps } from "antd";
 import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
 import { WorkbenchCanvas } from "@/pages/drama/workbench-canvas";
@@ -87,7 +89,7 @@ import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
-import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus } from "./studio-inbox-failures";
+import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
 
 /**
  * 首屏按需分包：默认 tab=制作/剧本 只需要左栏 + 剧本面板；
@@ -583,6 +585,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
 }
 
 function DramaStudioInner() {
+    const queryClient = useQueryClient();
     const navigate = useNavigate();
     const canvasHost = useWorkbenchCanvas();
     const { message, modal } = App.useApp();
@@ -692,7 +695,7 @@ function DramaStudioInner() {
     const [inboxSegmentFocus, setInboxSegmentFocus] = useState<InboxSegmentFocus | null>(null);
     const inboxNavigationRef = useRef(0);
     const inboxLocation = query.get("episodeId");
-    useEffect(() => { inboxNavigationRef.current += 1; }, [dramaId, inboxLocation, topTab]);
+    useEffect(() => { inboxNavigationRef.current += 1; }, [pipelineOwner, inboxLocation, topTab]);
     const [assetsInitialSub, setAssetsInitialSub] = useState<"library" | "audit" | "versions" | undefined>(undefined);
     const [assetsInitialKind, setAssetsInitialKind] = useState<"角色" | "道具" | "场景" | undefined>(undefined);
     const inspectInboxTask = async (item: StudioInboxItem) => {
@@ -777,13 +780,22 @@ function DramaStudioInner() {
     const [queueOpen, setQueueOpen] = useState(false);
     const [queueFocusEpisode, setQueueFocusEpisode] = useState<string | null>(null);
     const [queueFilter, setQueueFilter] = useState<"all" | "active" | "failed">("all");
-    const [queueDetail, setQueueDetail] = useState<{
-        id: string; title: string; error: string; prompt?: string; status?: string; episodeId?: string; kind?: string;
-        createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number; runtimeTaskId?: string;
-        attempt?: number; waitReason?: string; model?: string; workflow?: string; segmentId?: string; attempts?: QueueAttemptRecord[];
-        inputs?: Array<Record<string, unknown>> | null; outputs?: Array<Record<string, unknown>> | null;
-        inputCounts?: Record<string, unknown> | null; generationLogId?: string | null;
-    } | null>(null);
+    type QueueJob = {
+        id: string; title: string; error: string; prompt?: string; status: string; episodeId?: string; kind?: string;
+        createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number;
+        runtimeTaskId?: string; waitReason?: string; stage?: string; attempt?: number;
+        /** 段级行：来自该段最近一条 generation_logs，详情弹窗按影策样式展示模型与提示词。 */
+        model?: string;
+        workflow?: string;
+        segmentId?: string;
+        attempts?: QueueAttemptRecord[];
+        inputs?: Array<Record<string, unknown>> | null;
+        outputs?: Array<Record<string, unknown>> | null;
+        inputCounts?: Record<string, unknown> | null;
+        generationLogId?: string | null;
+    };
+    const [queueDetail, setQueueDetail] = useState<(QueueJob & { segmentUnavailable?: boolean }) | null>(null);
+    useEffect(() => { setQueueDetail(null); }, [pipelineOwner]);
     const [queueAttempts, setQueueAttempts] = useState<BackendGenerationLog[] | null>(null);
     /** 详情日志与选中作业的关联口径：job=按 runtimeTaskId 命中本作业；episode=仅本集上下文（非本作业）。 */
     const [queueLogScope, setQueueLogScope] = useState<"job" | "episode" | "none">("none");
@@ -1856,13 +1868,20 @@ function DramaStudioInner() {
         else navigate(dramaWorkbenchPath(dramaId, episodeId, "shots") + `&segmentId=${encodeURIComponent(segmentId)}`);
     };
 
-    const openInboxSegment = async (item: StudioInboxItem) => {
+    const queueEpisode = queueDetail?.episodeId ? episodeById.get(queueDetail.episodeId) : undefined;
+    const queueSegmentStep = !queueEpisode?.archived && queueDetail?.segmentId && !queueDetail.segmentUnavailable
+        ? (queueDetail.stage === "prompts" ? "prompt" : queueDetail.stage === "video" ? "video" : undefined)
+        : undefined;
+
+    const openStudioSegment = async (item: StudioSegmentAddress, origin: "inbox" | "queue") => {
         const episodeId = item.episodeId;
         const episode = episodes.find(candidate => candidate.id === episodeId);
         if (!episodeId || !episode || episode.archived) return void message.warning("该分集已删除或归档，只保留历史失败记录");
         const request = ++inboxNavigationRef.current;
         try {
-            const { production: latest } = await fetchEpisodeProduction(episodeId);
+            // Read through the same cache as the card, so a re-split while the queue was open cannot
+            // redirect the editor to an older Clip index. A queued segmentId is a production ID.
+            const latest = await queryClient.fetchQuery({ ...studioProductionQuery([backendUrl, dramaId], episodeId), staleTime: 0 });
             if (request !== inboxNavigationRef.current) return;
             const segments = Array.isArray(latest.draft.director?.source?.segments)
                 ? latest.draft.director.source.segments as Array<{ id: string }> : [];
@@ -1878,14 +1897,31 @@ function DramaStudioInner() {
                 episodeId: latest.episodeId, canvasId: detail?.episode?.canvasId || episode.canvasId, archived: Boolean(latest.archivedAt),
                 segments, clipGroups: detail ? inboxClipBindings(detail.canvas?.nodes) : [],
             });
-            if (!target) return void message.warning("该历史段已删除、重新拆分或无法唯一对应当前段，未发起新任务");
+            if (!target) {
+                if (origin === "queue") return setQueueDetail(current => current && { ...current, segmentUnavailable: true });
+                return void message.warning("该历史段已删除、重新拆分或无法唯一对应当前段，未发起新任务");
+            }
+            if (origin === "queue") { setQueueDetail(null); setQueueOpen(false); }
             setInboxSegmentFocus(target);
             setEpisodeRailOpen(false);
             openEpisodeWorkspace(episodeId, "shots");
-            if (target.step === "video") message.info("请先确认原视频任务已结束，再用本段的生成按钮发起新任务");
+            if (origin === "inbox" && target.step === "video") message.info("请先确认原视频任务已结束，再用本段的生成按钮发起新任务");
         } catch (error) {
             if (request === inboxNavigationRef.current) message.warning(`未能核对当前剧情段，未发起新任务：${(error as Error).message}`);
         }
+    };
+
+    const locateQueueTarget = () => {
+        if (!queueEpisode || !queueDetail) return;
+        if (queueSegmentStep) {
+            void openStudioSegment({ episodeId: queueEpisode.id, segmentId: queueDetail.segmentId, segmentStep: queueSegmentStep }, "queue");
+            return;
+        }
+        setQueueDetail(null);
+        setQueueOpen(false);
+        setEpisodeRailOpen(false);
+        setInboxSegmentFocus(null);
+        openEpisodeWorkspace(queueEpisode.id, "shots");
     };
 
     /** 按集核查「打开资产设定」：切回资产库并按资产真值选中；分类用本地 CastKind。 */
@@ -2317,20 +2353,6 @@ function DramaStudioInner() {
 
     // 底部队列统一视图（对齐影策 queue-bar）：errorInbox + 批次，带筛选状态。
     // 时间字段全部来自后端按作业补的真值（pipeline.jobs / generation_logs），缺失才留空显示「—」。
-    type QueueJob = {
-        id: string; title: string; error: string; prompt?: string; status: string; episodeId?: string; kind?: string;
-        createdAt?: string; startedAt?: string; finishedAt?: string; durationMs?: number;
-        runtimeTaskId?: string; waitReason?: string; stage?: string; attempt?: number;
-        /** 段级行：来自该段最近一条 generation_logs，详情弹窗按影策样式展示模型与提示词。 */
-        model?: string;
-        workflow?: string;
-        segmentId?: string;
-        attempts?: QueueAttemptRecord[];
-        inputs?: Array<Record<string, unknown>> | null;
-        outputs?: Array<Record<string, unknown>> | null;
-        inputCounts?: Record<string, unknown> | null;
-        generationLogId?: string | null;
-    };
     // 影策队列行 = DramaJob（流水线作业 + 失败 inbox + 批次），不把 generation_logs 的单次模型请求当行。
     const QUEUE_ALL_LIMIT = 120;
     // 队列派生带 O(n log n) 排序与逐行真值映射，队列收起时不必每次父级渲染都跑。
@@ -3629,7 +3651,7 @@ function DramaStudioInner() {
                             onReleaseMedia={handleReleaseMedia}
                             onOpenAssets={openAssetsFor}
                             bulkRetryableCount={bulkRetryableCount}
-                            onOpenSegment={(item) => void openInboxSegment(item)}
+                            onOpenSegment={(item) => void openStudioSegment(item, "inbox")}
                         />
                     ) : (
                         <Suspense fallback={<TabChunkFallback />}><StudioSettingsTab
@@ -3697,17 +3719,7 @@ function DramaStudioInner() {
                                 ].filter(Boolean).join(" · ");
                                 return (
                                     <button key={job.id} type="button" role="listitem"
-                                        onClick={() => setQueueDetail({
-                                            id: job.id, title: job.title, error: queueDetailCurrentError({ status: job.status, error: job.error }), prompt: job.prompt, status: job.status,
-                                            episodeId: job.episodeId, kind: job.kind, createdAt: job.createdAt,
-                                            startedAt: job.startedAt, finishedAt: job.finishedAt, durationMs: job.durationMs,
-                                            runtimeTaskId: job.runtimeTaskId, attempt: job.attempt,
-                                            model: job.model, workflow: job.workflow, segmentId: job.segmentId,
-                                            attempts: job.attempts,
-                                            inputs: job.inputs ?? null, outputs: job.outputs ?? null,
-                                            inputCounts: job.inputCounts ?? null, generationLogId: job.generationLogId ?? null,
-                                            ...(job.waitReason ? { waitReason: job.waitReason } : {}),
-                                        })}
+                                        onClick={() => setQueueDetail(job)}
                                         className="grid h-11 w-full grid-cols-[16px_56px_minmax(0,1.1fr)_minmax(0,2fr)_50px_14px] md:h-[34px] md:grid-cols-[16px_72px_1.1fr_2fr_64px_14px] items-center gap-2 rounded-[8px] px-2 text-left !text-[11px] leading-none text-muted-foreground transition hover:bg-foreground/[0.04]"
                                         title={job.title}
                                         data-studio-queue-row={job.id}
@@ -3995,21 +4007,22 @@ function DramaStudioInner() {
             <Modal
                 title={queueDetail?.title || "任务详情"}
                 open={Boolean(queueDetail)}
-                onCancel={() => setQueueDetail(null)}
+                onCancel={() => { inboxNavigationRef.current += 1; setQueueDetail(null); }}
                 footer={null}
                 width={760}
                 destroyOnClose
             >
                 {queueDetail ? (
                     <div className="space-y-3 py-2" data-studio-queue-detail>
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                             <JobStatusIcon status={queueDetail.status || ""} />
                             <div className="text-[11px] text-muted-foreground">状态：{jobStatusText(queueDetail.status)}</div>
-                            <div className="ml-auto flex items-center gap-2">
-                                {queueDetail.episodeId ? (
-                                    <button type="button" onClick={() => { openEpisodeWorkspace(queueDetail.episodeId!, "shots"); setQueueDetail(null); }}
-                                        className="flex items-center gap-1 rounded border border-border px-2 py-0.5 text-[11px] text-muted-foreground transition hover:bg-muted" data-studio-queue-locate>
-                                        <Crosshair className="size-3" /> 定位到镜头
+                            <div className="ml-auto flex flex-wrap items-center gap-2">
+                                {queueEpisode ? (
+                                    <button type="button" onClick={locateQueueTarget}
+                                        className="flex min-h-10 items-center gap-1 rounded border border-border px-2 text-xs transition hover:bg-muted md:min-h-7" data-studio-queue-locate>
+                                        <Crosshair className="size-3" /> {queueSegmentStep === "prompt" ? t("studioLayout.queuePrompt")
+                                            : queueSegmentStep === "video" ? t("studioLayout.queueClip") : t("studioLayout.queueEpisode")}
                                     </button>
                                 ) : null}
                                 {String(queueDetail.status || "").toLowerCase() === "queued" && queueDetail.id.startsWith("pipeline:") ? (
@@ -4021,6 +4034,7 @@ function DramaStudioInner() {
                                 ) : null}
                             </div>
                         </div>
+                        {queueDetail.segmentUnavailable && <p role="status" className="text-xs text-muted-foreground">{t("studioLayout.queueClipUnavailable")}</p>}
                         {queueDetail.waitReason ? (
                             <div className="rounded-md border border-amber-500/30 bg-amber-500/5 px-2 py-1 text-[11px] text-amber-600 dark:text-amber-400" data-studio-queue-wait-reason>
                                 排队原因：{queueDetail.waitReason}

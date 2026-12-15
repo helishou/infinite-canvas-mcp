@@ -157,6 +157,13 @@ export function ContinuityPanel({ ledger: savedLedger, source, sourceHash, subje
       if (group === "facts") return display.fact(identity);
       if (group === "timelines") return display.timeline(identity);
       if (group === "shots") return display.target(identity);
+      if (group === "events" && item) {
+        const shot = shots.find(row => row.id === item.shot_id);
+        const frame = shot && continuityLocalFrame(item, shot);
+        const position = Number.isFinite(frame) ? t("director.workspace.continuity.subjectTimeline.localFrameOnly", { frame }) : "";
+        const change = display.value(item.fact_id, item.before) + " → " + display.value(item.fact_id, item.after);
+        return [display.fact(item.fact_id), display.target(item.shot_id), position, change, display.timeline(item.timeline_id), item.source_anchor?.block_id && display.source(item.source_anchor.block_id)].filter(Boolean).join(" · ");
+      }
       if (item) return [item.fact_id ? display.fact(item.fact_id) : "", item.shot_id ? display.target(item.shot_id) : "", item.timeline_id ? display.timeline(item.timeline_id) : "", item.source_anchor?.block_id ? display.source(item.source_anchor.block_id) : ""].filter(Boolean).join(" · ") || t(`director.workspace.continuity.entryType.${group}`);
       return t("director.workspace.continuity.crud.deleteReferences");
     };
@@ -169,7 +176,7 @@ export function ContinuityPanel({ ledger: savedLedger, source, sourceHash, subje
       {["events", "initial"].includes(collection) && <p>{t("director.workspace.continuity.crud.deleteDownstream")}</p>}
     </div>;
     if (!plan.allowed) { dialog = modal.info({ title: t("director.workspace.continuity.crud.deleteBlocked"), content }); return; }
-    dialog = modal.confirm({ title: t("director.workspace.continuity.crud.deleteTitle"), content, okText: t("director.workspace.continuity.removeEntry"), cancelText: t("common.cancel"), okButtonProps: { danger: true }, onOk: () => {
+    dialog = modal.confirm({ focusable: { autoFocusButton: "cancel" }, title: t("director.workspace.continuity.crud.deleteTitle"), content, okText: t("director.workspace.continuity.removeEntry"), cancelText: t("common.cancel"), okButtonProps: { danger: true }, onOk: () => {
       if (!activeEditContext.current.alive || !activeEditContext.current.editable || activeEditContext.current.busy || activeEditContext.current.key !== sourceKey) { message.warning(t("director.workspace.continuity.crud.deleteChanged")); return; }
       const current = latestLedger.current, nextPlan = analyzeContinuityDeletion(source, current, collection, entryId);
       const rows = nextPlan.removals.flatMap(removal => records(current[removal.collection]).flatMap((item, index) => continuityLedgerEntryId(removal.collection, item) === removal.id ? [{ collection: removal.collection, row: structuredClone(item), index }] : []));

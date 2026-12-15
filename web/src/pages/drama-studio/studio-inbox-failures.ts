@@ -113,8 +113,10 @@ export function inboxClipBindings(value: unknown): Array<{ id: string; nodeId: s
     return result;
 }
 
+export type StudioSegmentAddress = Pick<StudioInboxItem, "episodeId" | "canvasId" | "nodeId" | "segmentId" | "segmentStep">;
+
 /** Match real production IDs first. A canvas alias must match both the current node and Clip. */
-export function resolveInboxSegmentFocus(item: StudioInboxItem, current: {
+export function resolveInboxSegmentFocus(item: StudioSegmentAddress, current: {
     episodeId: string; canvasId?: string | null; archived?: boolean;
     segments: ReadonlyArray<{ id: string }>;
     clipGroups: ReadonlyArray<{ id: string; segmentId?: string | null; nodeId?: string | null }>;

@@ -62,6 +62,47 @@ test("a draft without stored clip groups derives targets from the Clips that app
     assert.equal(requirements?.clips[0].nodeId, "n");
     assert.equal(requirements?.clips[0].segmentId, "phys-a");
     assert.equal(requirements?.clips[0].promptContentHash, hash("新正文。"));
+    assert.deepEqual(stores.projects.getH3DraftRequirements?.("p", { id: "other", nodes: [] }), requirements,
+        "a snapshot from a different canvas cannot replace the requested project");
+});
+
+test("diagnosis reuses the full canvas for group inference, even for filtered and paged reads", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const ids = ["z", "a", "b"];
+    stores.projects.create({
+        id: "p",
+        nodes: ids.map(id => ({ id, type: "minimax-h3", metadata: { segments: [
+            { id: "same", prompt: id, productionClipProjection: { targetId: id } },
+        ] } })),
+        connections: [],
+    });
+    const draft = {
+        director: {
+            source: { segments: ids.map(id => ({ id, shot_ids: [] })), shots: [] },
+            artifacts: ids.map(id => ({ kind: "h3", targetId: id, prompt: id })),
+        },
+    };
+    const published = { director: { source: draft.director.source, artifacts: [] } };
+    db.db.prepare("INSERT INTO canvas_productions (project_id, revision, draft_json, published_json, published_version, updated_at) VALUES (?, ?, ?, ?, ?, ?)")
+        .run("p", 3, JSON.stringify(draft), JSON.stringify(published), 2, new Date().toISOString());
+    const reads = t.mock.method(db, "getCanvasProject");
+    const page = diagnoseH3Clips(stores, { projectId: "p", nodeIds: ["b", "z"], offset: 1, pageSize: 1 });
+    assert.equal(page.ownerId, "p");
+    assert.equal(page.publishedVersion, 2);
+    assert.equal(page.baseline, "draft");
+    assert.equal(page.total, 2);
+    assert.equal(page.counts.match, 2);
+    assert.deepEqual(page.rows.map(row => row.targetId), ["b"]);
+    assert.equal(reads.mock.callCount(), 1);
+    db.db.prepare("UPDATE canvas_productions SET published_json=? WHERE project_id=?").run(JSON.stringify(draft), "p");
+    const drafts = t.mock.method(stores.projects, "getH3DraftRequirements");
+    const current = diagnoseH3Clips(stores, { projectId: "p" });
+    assert.equal(current.baseline, "published");
+    assert.deepEqual(current.rows.map(row => row.targetId), ids);
+    assert.equal(reads.mock.callCount(), 2);
+    assert.equal(drafts.mock.callCount(), 0);
 });
 
 test("identical text is a match, including after reference renumbering", t => {

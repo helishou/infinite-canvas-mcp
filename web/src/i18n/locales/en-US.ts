@@ -1252,6 +1252,8 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         },
     },
     studioLayout: {
+        queueClip: "Locate Clip", queuePrompt: "View Clip prompt", queueEpisode: "View episode storyboard",
+        queueClipUnavailable: "This Clip has no unique match in the current draft. Only the episode storyboard is available.",
         episodes: "Episodes", backToEpisode: "Back to episode", backToScript: "Back to script",
         versionEpisode: "Choose an episode to compare", versionLeft: "First version", versionRight: "Second version",
         assetTools: "Assets",
