@@ -73,7 +73,7 @@ import { learnedRulesCompact } from "./learned-rules.js";
 import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
 
 import { PipelineStore, type JobRow, type PipelineRow } from "./pipeline-store.js";
-import { collectFinalClips, collectFinalVideos, renderReadiness } from "./final-composer.js";
+import { collectFinalClips, productionRenderManifest, renderReadiness } from "./final-composer.js";
 import { productionSubtitleTracks } from "./jianying-export.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
@@ -3660,31 +3660,22 @@ export class DramaPipeline {
     private async runRender(episodeId: string, job: JobRow): Promise<Record<string, unknown>> {
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const canvas = (episodeRes?.canvas || null) as Record<string, any> | null;
-        const canvasNodes: Array<Record<string, any>> = Array.isArray(canvas?.nodes) ? canvas!.nodes : [];
         // 剪辑与合成类规则没有可自动执行的 ffmpeg 参数：记入本段流水线事件，供合成与验收时核对。
         const renderRules = await learnedRulesCompact(["render"], 1200);
         if (renderRules) this.store.log(String(job.drama_id || ""), `剪辑与合成长期规则：${renderRules}`, "info");
-        // 每段只取当前有效产物（复用 final-composer 的同一口径）；results[] 是审计历史，
-        // 把全部历史 storageKey 送进 concat 会让重试过的段在成片里重复出现。
-        const unique = collectFinalVideos(canvas);
-        // 声明时长与 unique 一一对应：合成时按段裁齐，避免实际出片时长逐段累加把分镜时间码顶偏。
-        const declaredDurations = collectFinalClips(canvas).map((clip) => clip.duration);
         const recoveredKey = String(this.store.jobPayload(job).renderRecoveryStorageKey || "");
-        if (!unique.length && !recoveredKey) {
-            throw new Error("RENDER_NO_VIDEO: 画布还没有可用的分镜视频 storageKey");
+        const productionForRender = (await this.getProduction(episodeId)).production;
+        const manifest = productionRenderManifest(productionForRender);
+        if (manifest && !recoveredKey) {
+            const readiness = renderReadiness(canvas, manifest.groups, manifest.sources);
+            if (readiness.missing) {
+                throw Object.assign(new Error(`RENDER_SEGMENTS_NOT_READY: 本集 ${readiness.total} 段中 ${readiness.missing} 段未出片，暂不合成`), { code: "RENDER_SEGMENTS_NOT_READY" });
+            }
         }
-
-        // 只挡「未出片」：段已过期(inputOutdated)仍可合成——成片过期由时间对账判定，
-        // 手动合成正是更新它的手段，不能因过期反而挡住合成（与前端 composeReady 同口径）。
-        // 锁定的段显式跳过。已合成过的恢复点允许直接重放写回，不再要求产物仍在画布上。
-        const productionForRender = (await this.getProduction(episodeId)).production as any;
-        const groups = Array.isArray(productionForRender?.published?.clipGroups) ? productionForRender.published.clipGroups
-            : Array.isArray(productionForRender?.draft?.clipGroups) ? productionForRender.draft.clipGroups : [];
-        const sources = Array.isArray(productionForRender?.published?.director?.source?.segments) ? productionForRender.published.director.source.segments
-            : Array.isArray(productionForRender?.draft?.director?.source?.segments) ? productionForRender.draft.director.source.segments : [];
-        const readiness = renderReadiness(canvas, groups as Array<Record<string, unknown>>, sources as Array<Record<string, unknown>>);
-        if (readiness.missing && !recoveredKey) {
-            throw Object.assign(new Error(`RENDER_SEGMENTS_NOT_READY: 本集 ${readiness.total} 段中 ${readiness.missing} 段未出片，暂不合成`), { code: "RENDER_SEGMENTS_NOT_READY" });
+        // 即使画布仍保留历史 H3 节点，也只消费正式分组绑定的产物，且按分组顺序拼接。
+        const clips = collectFinalClips(canvas, manifest);
+        if (!clips.length && !recoveredKey) {
+            throw new Error("RENDER_NO_VIDEO: 画布还没有可用的分镜视频 storageKey");
         }
         let storageKey = recoveredKey;
         let taskId = String(this.store.jobPayload(job).renderRecoveryTaskId || "");
@@ -3692,8 +3683,8 @@ export class DramaPipeline {
         if (!storageKey) {
             await this.assertNotPaused(dramaId);
             const started = await this.request("POST", "/agent/video-concat/tasks", {
-                videos: unique,
-                ...(declaredDurations.length === unique.length ? { durations: declaredDurations } : {}),
+                videos: clips.map((clip) => clip.storageKey),
+                durations: clips.map((clip) => clip.duration),
                 layout: "sequence",
                 longEdge: "auto",
             });
@@ -3731,7 +3722,7 @@ export class DramaPipeline {
         } catch (error) {
             this.store.log(job.drama_id, `资产参考图收尾对账失败（不阻断）：${errText(error)}`, "warn");
         }
-        return { taskId, storageKey, videos: unique.length, restoredAssets };
+        return { taskId, storageKey, videos: clips.length, restoredAssets };
     }
 
     // ── 编译链 / 通用能力 ───────────────────────────────────────────────
