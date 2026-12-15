@@ -9,7 +9,7 @@ import { compileH3Submission } from "./h3-clip-compilation.js";
 import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
 import { H3_PARAM_KEYS, normalizeH3Params, randomH3Seed, estimateH3Dimensions, h3StoryboardIssues } from "./h3-params.js";
 import {
-    effectiveH3Runtime, extractParams, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, normalizeTaskMode, recordOf,
+    confirmationOf, effectiveH3Runtime, extractParams, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, normalizeTaskMode, recordOf,
     type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
 } from "./h3-run-input.js";
 import type { CanvasOperation } from "./project-ops.js";
@@ -198,6 +198,9 @@ export class H3RunPlanner {
         }
         const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
         return active.find((task) => {
+                // A lost canvas projection can look terminal while the parent still owns
+                // a first-pass decision. A released sibling in the same chain stays free.
+                if (confirmationOf(task).pending.some(item => requested.has(`${item.nodeId}:${item.segmentId}`))) return true;
                 const targets = task.result?.plans;
                 const original = normalizeInput(task.input as H3RunInput);
                 const keys = Array.isArray(targets) ? targets.map((plan) => `${String(recordOf(plan).nodeId || "")}:${String(recordOf(plan).segmentId || "")}`) : this.targetKeys(project, { ...original, skipCompleted: false });

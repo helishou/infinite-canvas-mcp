@@ -20,11 +20,9 @@ function serviceWithArtStyle(artStyle: string, dramaId = "drama-A") {
     };
     const service = new CanvasGenerationService(
         { start: (input: Record<string, unknown>) => { received = input; return { taskId: task.id, executor: "direct-image" }; } } as never,
-        {} as never,
         stores as never,
         {} as never,
-        {} as never,
-        {} as never,
+        undefined,
         undefined,
         undefined,
         undefined,

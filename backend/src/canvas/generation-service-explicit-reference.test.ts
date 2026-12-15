@@ -1,23 +1,10 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { BackendDatabase } from "../db.js";
-import { createStores } from "../stores/index.js";
 import { CanvasGenerationService } from "./generation-service.js";
 
-function serviceWith(overrides: { image?: Record<string, unknown>; h3?: Record<string, unknown>; comfy?: Record<string, unknown>; stores?: Record<string, unknown>; video?: Record<string, unknown>; browser?: Record<string, unknown> } = {}) {
-    return new CanvasGenerationService(
-        (overrides.image || {}) as never,
-        (overrides.h3 || {}) as never,
-        (overrides.stores || {}) as never,
-        {} as never,
-        (overrides.comfy || {}) as never,
-        {} as never,
-        undefined,
-        overrides.video as never,
-        undefined,
-        overrides.browser as never,
-    );
+function serviceWith(overrides: { image: Record<string, unknown>; stores: Record<string, unknown> }) {
+    return new CanvasGenerationService(overrides.image as never, overrides.stores as never, {} as never);
 }
 
 test("referenceNodeIds 明确选择的智能图片节点不会被图谱解析覆盖", async () => {

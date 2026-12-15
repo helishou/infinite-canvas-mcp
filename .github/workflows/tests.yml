@@ -44,7 +44,9 @@ jobs:
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run build
       - run: pnpm --filter canvas-plugin-minimax-h3 run typecheck
       - run: pnpm --filter canvas-plugin-minimax-h3 run test
-      - run: pnpm exec playwright install --with-deps chromium
+      - name: Install browser for tests
+        id: browser
+        run: pnpm exec playwright install --with-deps chromium
       - name: Verify Studio previews and canvas drag release
         working-directory: web
         run: |
@@ -57,12 +59,17 @@ jobs:
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/canvas-agent run test
       - name: Test Web
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run test
-      - run: node scripts/run-canvas-browser-tests.mjs collaboration
-      - run: node scripts/run-canvas-browser-tests.mjs usability
-      - run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs collaboration
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs usability
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

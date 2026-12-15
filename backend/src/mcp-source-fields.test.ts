@@ -16,7 +16,7 @@ import { registerBackendMcpHttpRoutes } from "./mcp.js";
 
 function value(result: any) { assert.notEqual(result.isError, true, JSON.stringify(result)); return JSON.parse(result.content[0].text); }
 
-test("HTTP source fields reduce a targeted read without fetching hidden canvas context and preserve history/scene routes", async t => {
+test("HTTP source fields reduce a targeted read without fetching hidden canvas context and preserve history and legacy HTTP scene reads", async t => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "source-fields-"));
     const db = new BackendDatabase(":memory:");
     const service = new EpisodeProductionService(db, undefined, root);
@@ -66,9 +66,16 @@ test("HTTP source fields reduce a targeted read without fetching hidden canvas c
     assert.ok(fieldBytes < fullBytes * 0.1);
     const history = value(await call("production_get_version_source", { ...input, version: 1, fields: ["camera"] }));
     assert.deepEqual(history.version.snapshot.source.items[0], { id: "shot", camera: { framing: "wide" } });
-    const scene = value(await call("production_get_scene_production", { sceneId: "s", view: "source", sourceSection: "shots", fields: ["duration_frames"] }));
+    const legacySceneRead = async (subpath: string, fields: string[]) => {
+        const query = new URLSearchParams({ view: "source", sourceSection: "shots", fields: JSON.stringify(fields) });
+        const response = await fetch(`${url}/drama/scenes/s/production${subpath}?${query}`);
+        assert.equal(response.status, 200);
+        return response.json();
+    };
+    assert.ok(!catalog.tools.some(tool => ["production_get_scene_production", "production_get_scene_version"].includes(tool.name)));
+    const scene = await legacySceneRead("", ["duration_frames"]);
     assert.deepEqual(scene.production.source[0], { id: "shot", duration_frames: 96 });
-    const sceneVersion = value(await call("production_get_scene_version", { sceneId: "s", version: 1, view: "source", sourceSection: "shots", fields: ["camera"] }));
+    const sceneVersion = await legacySceneRead("/versions/1", ["camera"]);
     assert.deepEqual(sceneVersion.version.snapshot.source[0], { id: "shot", camera: { framing: "wide" } });
     const old: any = await call("production_get_source", { ...input, id: "old", fields: ["camera"] });
     assert.equal(old.isError, true);

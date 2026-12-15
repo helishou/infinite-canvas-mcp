@@ -111,6 +111,9 @@ test("MCP exposes only current tools and retired names are unavailable", async t
     // 剧目制作台 6 个工具进入目录后重测基线；旧峰值保留在历史记录，不用于掩盖本批新增。
     assert.ok(bytes < 230000, `catalog must shrink from the observed baseline: ${bytes}`);
     console.log(JSON.stringify({ catalogTools: catalog.tools.length, catalogBytes: bytes, unifiedTools: productionToolNames.length }));
-    assert.equal(catalog.tools.length, 172);
+    assert.equal(catalog.tools.length, 163);
+    for (const name of ["production_list_scenes", "production_get_scene_production", "production_get_scene_version", "production_edit_scene_production", "production_start_scene_work"]) {
+        assert.ok(!names.has(name), `retired scene tool leaked into the catalog: ${name}`);
+    }
     assert.equal(names.size, catalog.tools.length, "catalog names must remain unique");
 });

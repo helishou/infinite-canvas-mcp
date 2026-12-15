@@ -56,8 +56,11 @@ test("HTTP MCP exposes drama-studio pipeline, rescript and restyle tools with pa
   const catalog = await client.listTools();
   for (const name of ["drama_pipeline_status", "drama_pipeline_control", "drama_rescript_episode", "drama_restyle_impact", "drama_restyle_apply", "drama_get_legacy_clips"]) assert.ok(catalog.tools.find(tool => tool.name === name), name);
 
+  const statusSchema = catalog.tools.find(tool => tool.name === "drama_pipeline_status")!.inputSchema;
+  assert.ok(statusSchema.required?.includes("dramaId"));
+  assert.ok(statusSchema.properties?.pageSize);
   const status = JSON.parse(textOf(await client.callTool({ name: "drama_pipeline_status", arguments: { dramaId: "d1" } })));
-  assert.equal(status.status, "running");
+  assert.equal(status.status, "running", JSON.stringify({ status, calls }));
   assert.equal(status.totalJobs, 2);
   assert.equal(status.nextCursor, null);
   // 段级明细默认不下发：实测 182 条 / 1.08 MB，占整个响应 94%；jobs 分页仍在 MCP 层由游标完成。

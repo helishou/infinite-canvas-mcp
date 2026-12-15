@@ -1,3 +1,4 @@
+import { videoDispatcher } from "../../tests/h3-video-dispatcher.js";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
@@ -21,8 +22,8 @@ function fixture(t: TestContext, segments: Array<Record<string, unknown>>) {
             return stores.tasks.update(child.id, { status: "succeeded", progress: 1, result: { media: [{ url: `/media/${child.id}`, storageKey: child.id, mimeType: "video/mp4" }] } });
         },
     };
-    const localProvider = { ready: () => false, queue: { select: () => "local", unreserve() {} } };
-    const runner = new CanvasH3Runner(stores, new BackendEventBus(), comfy as never, localProvider as never);
+
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), videoDispatcher(stores, comfy));
     const settle = async (id: string) => {
         for (let i = 0; i < 200 && !["succeeded", "failed"].includes(db.getTask(id)!.status); i++) await new Promise((resolve) => setTimeout(resolve, 5));
         assert.equal(db.getTask(id)?.status, "succeeded", db.getTask(id)?.error || "runner timeout");

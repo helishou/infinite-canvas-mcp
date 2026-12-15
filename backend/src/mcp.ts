@@ -1,7 +1,7 @@
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
 import { executeDirectorSubagentTool } from "@basketikun/canvas-agent/agent/delegation";
 import { productionToolNames, executeProductionTool } from "@basketikun/canvas-agent/drama/production-tools";
-import { studioToolNames, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
+import { studioToolNames, studioToolSchemas, studioToolDescriptions, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
 import { deriveLegacyClipHistory } from "@basketikun/canvas-agent/drama/legacy-history";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -2093,8 +2093,8 @@ function registerBackendCanvasTools(
     return { history, binding: { ...binding, episodeId } };
   }
   // 工具表按名字容错取值：共享层的工具集合会随弃用名单收缩，这里不能把推导类型当作固定形状。
-  const descriptionOf = (name: string) => (toolDescriptions as Record<string, string | undefined>)[name];
-  const schemaOf = (name: string) => (toolInputSchemas as Record<string, { parse: (value: unknown) => unknown }>)[name];
+  const descriptionOf = (name: (typeof studioToolNames)[number]) => studioToolDescriptions[name];
+  const schemaOf = (name: (typeof studioToolNames)[number]) => studioToolSchemas[name];
   /**
    * MCP SDK 调用 handler 时会把 RequestHandlerExtra（signal / sessionId / _meta / authInfo…）一起带进来，
    * 而共享层这些工具用 zod `.strict()` 校验业务入参——于是每条调用都会先被判成

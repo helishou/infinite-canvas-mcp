@@ -601,7 +601,7 @@ export class CanvasH3Runner {
                 if (child.status !== "succeeded" || !output) {
                     const message = String(child.error || `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 生成失败或缺少视频`);
                     clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
-                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "failed", errorDetails: message, runtimeTaskId: "", parentTaskId: "" });
+                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "error", errorDetails: message, failureLayer: classifyH3Failure(message), runtimeTaskId: "", parentTaskId: "" });
                     continue;
                 }
                 const segment = this.segmentFor(input.projectId, plan);

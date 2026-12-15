@@ -1,3 +1,4 @@
+import { videoDispatcher } from "../../tests/h3-video-dispatcher.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { BackendDatabase } from "../db.js";
@@ -27,7 +28,7 @@ test("native batch draft edit preserves active bindings and frozen inputs for cu
         },
         cancel() { assert.fail("draft edits must not cancel tasks"); },
     };
-    const runner = new CanvasH3Runner(stores, new BackendEventBus(), comfy as never, { ready: () => false, queue: { select: () => "local", unreserve: () => {} } } as never);
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), videoDispatcher(stores, comfy));
     const parent = runner.start({ projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: false }, "snapshot-parent");
     const waitFor = async (predicate: () => boolean) => {
         for (let i = 0; i < 200 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 5));
