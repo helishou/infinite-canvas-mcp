@@ -96,16 +96,24 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     const hit = await port.boundingBox();
     if (!desktop) assert.ok(hit.width >= 44 && hit.height >= 44);
     await snapshot("selected");
-    await tap(toolbar.locator("button[aria-expanded]").last());
-    const menu = page.getByRole("menu").first();
-    await menu.waitFor();
-    await menu.evaluate(el => Promise.all(el.closest(".ant-dropdown").getAnimations().map(animation => animation.finished.catch(() => {}))));
-    await frame(page);
+    const more = toolbar.locator("button[aria-expanded]").last();
+    await tap(more);
+    const menu = page.locator(".canvas-node-actions-menu").getByRole("menu");
+    const firstAction = menu.getByRole("menuitem").first();
+    // Positioning can expose the menu before the scale(0) entry frame.
+    await page.waitForFunction(() => [...document.querySelectorAll(".canvas-node-actions-menu [role=menu]")].some(element => {
+        const popup = element.closest(".ant-dropdown");
+        const rect = element.getBoundingClientRect();
+        return popup && getComputedStyle(popup).opacity === "1" && rect.width > 0 && rect.height > 0;
+    }));
+    await firstAction.click({ trial: true });
+    assert.equal(await more.getAttribute("aria-expanded"), "true");
     await inside(menu, { x: 0, y: 0, ...viewport });
-    if (!desktop) assert.ok(await menu.getByRole("menuitem").first().evaluate(el => el.offsetHeight >= 44));
+    if (!desktop) assert.ok(await firstAction.evaluate(el => el.offsetHeight >= 44));
     await snapshot("more");
     await page.keyboard.press("Escape");
     await menu.waitFor({ state: "hidden" });
+    assert.equal(await more.getAttribute("aria-expanded"), "false");
 
     // The selected node now has its full renderer instead of the overview shell.
     await moveNode(-24, 18);
