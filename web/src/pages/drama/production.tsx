@@ -2394,10 +2394,10 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   return <main ref={editorRootRef} data-production-inspector={embedded && !dialog || undefined} data-production-dialog={dialog || undefined} data-director-workspace data-production-workspace-shell={!embedded || undefined} data-shot-workspace-shell={!embedded && workspace === "shots" || undefined} className={embedded ? "min-h-full bg-background p-3 text-foreground" : "min-h-full bg-background px-4 py-5 text-foreground sm:px-6 lg:px-10 lg:py-7"}>
       {loadError && <div className="mx-auto w-full max-w-[1440px]"><Alert className="mb-5" type="warning" showIcon message={t("director.loadFailed")} description={loadError} /></div>}
       {notice && <div className="mx-auto w-full max-w-[1440px]">{notice}</div>}
-      {embedded && viewSwitcher}
+      {embedded && !hideWorkspaceNavigation && viewSwitcher}
     <div className="mx-auto max-w-[1440px]">
-      <ProductionWorkspaceBreadcrumb items={breadcrumbs} />
-      {episode && production && workspace !== "series" && (
+      {!hideWorkspaceNavigation && <ProductionWorkspaceBreadcrumb items={breadcrumbs} />}
+      {!hideWorkspaceNavigation && episode && production && workspace !== "series" && (
         <DirectorPackBar episode={episode} production={production as unknown as { revision: number; draft?: { director?: { source?: Record<string, unknown> } } }} onImported={() => void load(() => true, true).catch(fail)} />
       )}
       {!embedded && <div data-production-workspace-heading className="mb-7 flex flex-wrap items-center justify-between gap-x-6 gap-y-4">

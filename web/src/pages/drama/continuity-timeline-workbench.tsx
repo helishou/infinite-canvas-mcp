@@ -19,6 +19,7 @@ import "./continuity-timeline.css";
 type Selection = { shotId: string; factId: string; eventId?: string; frame?: number };
 type InlinePoint = { shotId: string; factId: string; frame: number };
 type Props = {
+    focusShotId?: string;
     recordContext?: { shotId: string; factId: string; visibleStart: number; eventId?: string }; onRecordContext: (context: { shotId: string; factId: string; visibleStart: number; eventId?: string } | undefined) => void; changeDraft?: ContinuityChangeInput; onChangeDraft: (value: ContinuityChangeInput | undefined) => void; focusEventId?: string; source: Row; ledger: Row; savedLedger: Row; shots: Row[]; display: ReturnType<typeof continuityPresentation>; sourceBlocks: Row[];
     subjectAssembly: boolean; disabled: boolean; editable: boolean; dirty: boolean; busy: boolean; saveBlocked: boolean;
     actions: { update: Dispatch<SetStateAction<Row>>;
@@ -26,7 +27,7 @@ type Props = {
 };
 
 /** One presentation of the parent's ledger draft; no business state or storage copy. */
-export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, busy, saveBlocked, actions }: Props) {
+export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, busy, saveBlocked, actions }: Props) {
     const { t } = useTranslation();
     const label = (key: string, values?: Record<string, unknown>) => t(`director.workspace.continuity.subjectTimeline.${key}`, values);
     const workbenchRoot = useRef<HTMLElement>(null);
@@ -77,11 +78,26 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const [selection, setSelection] = useState<Selection | undefined>(() => focusedEvent ? { shotId: String(focusedEvent.shot_id), factId: String(focusedEvent.fact_id), eventId: String(focusedEvent.id) } : recordContext ? { shotId: recordContext.shotId, factId: recordContext.factId, eventId: recordContext.eventId } : undefined);
     const timelines = records(ledger.timelines), facts = records(ledger.facts), subjects = records(source.subject_registry);
     const adaptedShots = useMemo(() => continuityTimelineShots(source, ledger, shots), [source, ledger, shots]);
+    // Follow a new Director target once. A readback must not steal an editor's selection.
+    const focusTimeline = adaptedShots.find(shot => shot.id === focusShotId)?.timeline_id;
+    const followedShot = useRef<string>(undefined);
+    useEffect(() => {
+        if (!focusShotId) { followedShot.current = undefined; return; }
+        if (!focusTimeline || changeDraft || creating || inlinePoint || followedShot.current === focusShotId) return;
+        followedShot.current = focusShotId;
+        setTimelineFilter(String(focusTimeline));
+        setSceneFilter("all");
+        setSelection({ shotId: focusShotId, factId: "" });
+    }, [focusShotId, focusTimeline, changeDraft, creating, inlinePoint]);
     const timelineId = changeDraft ? String(adaptedShots.find(row => row.id === changeDraft.shotId)?.timeline_id || "") : timelines.some(row => row.id === timelineFilter) ? timelineFilter : String(timelines[0]?.id || adaptedShots[0]?.timeline_id || "");
     const fullShots = orderedContinuityShots(adaptedShots, timelineId);
     const scenes = productionSceneEntries({ ...source, shots: adaptedShots });
     const occurrence = scenes.find(scene => scene.id === sceneFilter);
     const visibleShots = fullShots.filter(shot => sceneFilter === "all" || occurrence?.shotIds.includes(String(shot.id)));
+    const focusedColumn = focusShotId && selection?.shotId === focusShotId && visibleShots.some(shot => shot.id === focusShotId) ? focusShotId : undefined;
+    useEffect(() => {
+        if (focusedColumn) workbenchRoot.current?.querySelector<HTMLElement>(`[data-continuity-shot-id="${CSS.escape(focusedColumn)}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
+    }, [focusedColumn]);
     const tracks = useMemo(() => new Map(facts.map(fact => [String(fact.id), replayContinuityFact(ledger, adaptedShots, timelineId, String(fact.id))])), [ledger, adaptedShots, timelineId]);
     const owner = new Map(facts.map(fact => [String(fact.id), subjects.find(subject => continuityEntityKey(subject.entityRef?.kind, subject.entityRef?.id) === continuityEntityKey(fact.object_kind, fact.object_id))]));
     // People read positions in seconds; the exact frame stays next to it.
@@ -103,7 +119,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const explicitFact = facts.find(fact => fact.id === (changeDraft?.factId || explicitEvent?.fact_id)), explicitShot = (changeDraft ? fullShots : visibleShots).find(shot => shot.id === (changeDraft?.shotId || explicitEvent?.shot_id));
     const explicitView = explicitFact && explicitShot ? viewFor(String(explicitFact.id), String(explicitShot.id)) : undefined;
     const explicitSelection = explicitFact && explicitShot && explicitView ? { fact: explicitFact, shot: explicitShot, view: explicitView } : undefined;
-    const selected = explicitSelection || candidates.find(item => item.fact.id === selection?.factId && item.shot.id === selection?.shotId) || candidates.find(item => item.shot.id === selection?.shotId) || (!selection ? candidates.find(item => expanded.has(String(owner.get(String(item.fact.id))?.id)) && item.view.markers.length) : undefined) || candidates.find(item => item.view.markers.length) || candidates[0];
+    const selected = explicitSelection || candidates.find(item => item.fact.id === selection?.factId && item.shot.id === selection?.shotId) || candidates.find(item => item.shot.id === selection?.shotId) || (focusedColumn ? undefined : (!selection ? candidates.find(item => expanded.has(String(owner.get(String(item.fact.id))?.id)) && item.view.markers.length) : undefined) || candidates.find(item => item.view.markers.length) || candidates[0]);
     const selectedEvent = selected && selection?.eventId ? records(ledger.events).find(row => row.id === selection.eventId && row.fact_id === selected.fact.id && row.shot_id === selected.shot.id && row.timeline_id === timelineId) : undefined;
     const event = selectedEvent || (!selection ? selected?.view.markers[0]?.event : undefined);
     useEffect(() => { if (inspectorBody.current) inspectorBody.current.scrollTop = 0; }, [Boolean(changeDraft), event?.id, selected?.shot.id, selected?.fact.id]);
@@ -321,7 +337,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
                     <div className="continuity-grid-row continuity-ruler"><div className="continuity-label-cell">{label("subjectProperty")}</div>{visibleShots.map(shot => {
                         const clips = records(source.segments), clipIndex = clips.findIndex(clip => (clip.shot_ids || []).includes(shot.id)), clip = clips[clipIndex], nextClip = clips[clipIndex + 1];
                         const boundary = showClips && clip && nextClip && clip.shot_ids?.at(-1) === shot.id;
-                        return <div key={shot.id} className="relative min-w-0"><button type="button" disabled={Boolean(changeDraft) || creating} className={`continuity-shot-head h-full w-full ${selected?.shot.id === shot.id ? "is-selected" : ""}`} onClick={() => setSelection({ shotId: String(shot.id), factId: String(selected?.fact.id || "") })}><small className="pr-5">{showClips && clip ? display.clip(String(clip.id)) : ""}</small><strong title={display.target(shot.id)}>{display.target(shot.id)}</strong><span>{label("duration", { frames: shot.duration_frames })}</span><span className="continuity-axis"><i>0</i><i>{shot.duration_frames}</i></span></button>{boundary && <button type="button" className="absolute right-1 top-1 flex size-6 items-center justify-center rounded hover:bg-muted" title={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} aria-label={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} onClick={() => actions.openBoundary(String(clip.id))}><ChevronRight className="size-3.5" /></button>}</div>;
+                        return <div key={shot.id} className="relative min-w-0"><button type="button" disabled={Boolean(changeDraft) || creating} data-continuity-shot-id={shot.id} className={`continuity-shot-head h-full w-full ${(focusedColumn || selected?.shot.id) === shot.id ? "is-selected" : ""}`} onClick={() => setSelection({ shotId: String(shot.id), factId: String(selected?.fact.id || "") })}><small className="pr-5">{showClips && clip ? display.clip(String(clip.id)) : ""}</small><strong title={display.target(shot.id)}>{display.target(shot.id)}</strong><span>{label("duration", { frames: shot.duration_frames })}</span><span className="continuity-axis"><i>0</i><i>{shot.duration_frames}</i></span></button>{boundary && <button type="button" className="absolute right-1 top-1 flex size-6 items-center justify-center rounded hover:bg-muted" title={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} aria-label={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} onClick={() => actions.openBoundary(String(clip.id))}><ChevronRight className="size-3.5" /></button>}</div>;
                     })}</div>
                     {groups.map(({ subject, facts: subjectFacts }) => {
                         const open = expanded.has(String(subject.id));

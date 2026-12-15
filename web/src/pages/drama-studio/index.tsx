@@ -98,6 +98,7 @@ import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus, ty
  */
 const StudioAssetsTab = lazy(() => import("./studio-assets-tab").then((m) => ({ default: m.StudioAssetsTab })));
 const StudioSettingsTab = lazy(() => import("./studio-settings-tab").then((m) => ({ default: m.StudioSettingsTab })));
+const StudioContinuityEditor = lazy(() => import("@/pages/drama/production").then((m) => ({ default: m.ProductionEditor })));
 const StudioGenesis = lazy(() => import("./studio-genesis").then((m) => ({ default: m.StudioGenesis })));
 const AdaptStoryboardPanel = lazy(() => import("@/pages/drama/adapt-storyboard-panel").then((m) => ({ default: m.AdaptStoryboardPanel })));
 const StudioChapterPickerModal = lazy(() => import("./studio-chapter-picker").then((m) => ({ default: m.StudioChapterPickerModal })));
@@ -3441,6 +3442,12 @@ function DramaStudioInner() {
                                         description="在左侧点击「添加第一集」开始，或先到剧目列表创建一个短剧。"
                                     />
                                 )
+                            ) : workspace === "continuity" ? (
+                                <div data-studio-continuity className="min-h-0 min-w-0 flex-1 overflow-auto">
+                                    <Suspense fallback={<TabChunkFallback />}>
+                                        <StudioContinuityEditor key={current.id} owner={{ kind: "episode", id: current.id }} embedded hideWorkspaceNavigation />
+                                    </Suspense>
+                                </div>
                             ) : (
                                 <StudioDetailPanel
                                     tab={detailTab}

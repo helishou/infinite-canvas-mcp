@@ -68,10 +68,10 @@ try {
     await vite.listen();
     const origin = "http://127.0.0.1:" + vite.httpServer.address().port;
     config.origins.push(origin);
-    const url = origin + "/director/canvas?workspace=continuity";
+    const studioUrl = origin + "/drama-studio?dramaId=drama&episodeId=ep&workspace=continuity&target=shot:SH03";
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH, args: ["--disable-dev-shm-usage", "--disable-gpu", "--disable-software-rasterizer"] });
     const errors = [];
-    const openEditor = async () => {
+    const openEditor = async url => {
         const context = await browser.newContext({ viewport: { width: 1600, height: 1100 } });
         await context.addInitScript(value => {
             if (location.protocol === "http:") sessionStorage.setItem("backend-connection", JSON.stringify(value));
@@ -83,10 +83,12 @@ try {
         await tab.goto(url, { waitUntil: "domcontentloaded", timeout: 180000 });
         return tab;
     };
-    page = await openEditor();
+    page = await openEditor(studioUrl);
     const grid = page.locator("[data-continuity-timeline]");
     await grid.waitFor({timeout:120000});
-    const opsPath = "/canvas/projects/canvas/production/ops";
+    await page.locator('[data-studio-continuity] [data-continuity-shot-id="SH03"].is-selected').waitFor();
+    const opsPath = "/drama/episodes/ep/production/ops";
+    const otherPath = "/canvas/projects/canvas/production/ops";
     const writes = [];
     page.on("request", request => {
         if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/production/ops")) writes.push(request.postDataJSON());
@@ -223,7 +225,7 @@ try {
     console.log("PASS: deletion and undo, no duplicate writes");
     // Two independent editors have read r4. Delay only the second request in
     // transit; both run through real authenticated HTTP handlers without mocks.
-    const other = await openEditor();
+    const other = await openEditor(origin + "/director/canvas?workspace=continuity");
     await visible(other);
     const draft = async (tab, state) => {
         const cell = tab.locator('[data-continuity-track="F_GRIP:SH01"]');
@@ -237,13 +239,13 @@ try {
     await draft(page, after);
     await draft(other, released);
     const inFlight = Promise.withResolvers();
-    await other.route(url => url.pathname === opsPath, route => inFlight.resolve(route), { times: 1 });
-    const stalled = other.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === opsPath);
+    await other.route(url => url.pathname === otherPath, route => inFlight.resolve(route), { times: 1 });
+    const stalled = other.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === otherPath);
     await other.locator("[data-continuity-save-action]").click();
     const otherCommand = (await stalled).postDataJSON();
     assert.equal(otherCommand.expectedRevision, 4);
     const committed = await write(5, ["events", "requirements", "coverage"]);
-    const conflict = other.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === opsPath);
+    const conflict = other.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === otherPath);
     await (await inFlight.promise).continue();
     const response = await conflict;
     const body = await response.json();
