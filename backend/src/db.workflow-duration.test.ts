@@ -32,22 +32,22 @@ function tempDatabase(context: { after: (fn: () => void) => void }) {
     return path.join(directory, "runtime.sqlite");
 }
 
-test("老库自动补 duration_target_json 列，旧配置保持未配置状态", (context) => {
+test("拒绝直接打开未迁移的早期工作流数据库并保留原配置", (context) => {
     const file = tempDatabase(context);
     const legacy = new DatabaseSync(file);
     legacy.exec(LEGACY_SCHEMA);
     legacy.exec(`INSERT INTO workflow_configs (name, title, fields_json, updated_at) VALUES ('custom/legacy.json', '旧流', '[{"id":"duration","node":"132","input":"value"}]', '2026-01-01T00:00:00Z')`);
     legacy.close();
 
-    const db = new BackendDatabase(file);
+    assert.throws(() => new BackendDatabase(file), /Unsupported database schema version 0.*previous Backend/);
+    const preserved = new DatabaseSync(file, { readOnly: true });
     try {
-        const columns = (db.db.prepare("PRAGMA table_info(workflow_configs)").all() as Array<{ name: string }>).map((item) => item.name);
-        assert.ok(columns.includes("duration_target_json"));
-        const row = db.getWorkflowConfig("custom/legacy.json");
-        assert.equal(row?.durationTargetJson, "");
-        assert.equal(row?.title, "旧流");
-        assert.equal(JSON.parse(row?.fieldsJson || "[]")[0].node, "132");
-    } finally { db.db.close(); }
+        const columns = (preserved.prepare("PRAGMA table_info(workflow_configs)").all() as Array<{ name: string }>).map(item => item.name);
+        assert.ok(!columns.includes("duration_target_json"));
+        const row = preserved.prepare("SELECT title, fields_json FROM workflow_configs WHERE name='custom/legacy.json'").get() as { title: string; fields_json: string };
+        assert.equal(row.title, "旧流");
+        assert.equal(JSON.parse(row.fields_json)[0].node, "132");
+    } finally { preserved.close(); }
 });
 
 test("新库写入 / 读回 / 显式清空 / 不带字段沿用旧值", (context) => {

@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { clipInputHash } from "./clip-inputs.js";
 import { canonicalProduction, isSubjectPromptAssembly, productionEntities, type EpisodeProductionData, type ProductionEntityBinding, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
 import { applyDirectorSourcePatch, changedModelTextIdDiagnostics, ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import type { BackendDatabase } from "../db.js";
@@ -10,13 +11,7 @@ import { resolveCanvasImageReferenceNode } from "../canvas/image-references.js";
 
 type Owner = { kind: "episode" | "canvas" | "scene"; id: string };
 const nodes = (project: Record<string, any>): Record<string, any>[] => project.nodes || [];
-const h3ProjectionFields = ["sourceShotId", "title", "duration", "taskMode", "prompt", "referenceBindings", "tailFrameContinuation", "motionContextEnabled", "videoContinuation", "directorEngine", "directorSourceHash", "styleTemplateId", "h3CharacterGroups", "storyboardShots", "aspectRatio", "modelName"];
 const projectionHash = (value: unknown) => crypto.createHash("sha256").update(canonicalProduction(value ?? null)).digest("hex");
-function h3InputHash(segment: Record<string, any>) {
-    const fields: Array<[string, unknown]> = h3ProjectionFields.map(key => [key, segment[key] ?? null]);
-    if (segment.productionClipProjection?.styleTemplateDeclared === true) fields.push(["styleTemplateDeclared", true]);
-    return projectionHash(fields);
-}
 function subjectImageForEntity(project: Record<string, any>, source: Record<string, any>, owner: Owner, entity: { kind: string; entityId: string }) {
     if (entity.kind !== "prop" && entity.kind !== "scene") return undefined;
     const refKind = entity.kind === "prop" ? "asset" : "scene";
@@ -409,7 +404,7 @@ export function syncH3SceneImageReferences(before: Record<string, any>, after: R
                 ...(segment.result || segment.resultStorageKey ? { inputOutdated: true } : {}) };
             if (segment.productionClipProjection) {
                 const projection = { ...segment.productionClipProjection, fieldHashes: { ...segment.productionClipProjection.fieldHashes, referenceBindings: projectionHash(nextReferences) } };
-                nextSegment.productionClipProjection = { ...projection, inputHash: h3InputHash(nextSegment) };
+                nextSegment.productionClipProjection = { ...projection, inputHash: clipInputHash(nextSegment) };
             }
             return nextSegment;
         });

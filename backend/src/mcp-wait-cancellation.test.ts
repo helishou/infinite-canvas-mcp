@@ -18,12 +18,13 @@ test("cancelling MCP task wait aborts the in-flight Backend poll without cancell
   let reads = 0;
   let pollStarted!: () => void;
   const pollStartedPromise = new Promise<void>(resolve => { pollStarted = resolve; });
-  let pollAborted = false;
+  let pollAborted!: (aborted: boolean) => void;
+  const pollAbortedPromise = new Promise<boolean>(resolve => { pollAborted = resolve; });
   api.get("/tasks", (_req, res) => {
     reads++;
     if (reads === 1) return void res.json({ tasks: [task] });
     pollStarted();
-    res.on("close", () => { if (!res.writableEnded) pollAborted = true; });
+    res.on("close", () => pollAborted(!res.writableEnded));
     const timer = setTimeout(() => { if (!res.destroyed) res.json({ tasks: [task] }); }, 5000);
     res.on("close", () => clearTimeout(timer));
   });
@@ -52,8 +53,7 @@ test("cancelling MCP task wait aborts the in-flight Backend poll without cancell
   await pollStartedPromise;
   controller.abort(new DOMException("test cancellation", "AbortError"));
   await assert.rejects(call);
-  await new Promise(resolve => setTimeout(resolve, 30));
-  assert.equal(pollAborted, true);
+  assert.equal(await pollAbortedPromise, true, "abort the in-flight HTTP request before its response");
   assert.equal(task.status, "queued");
   assert.equal(reads, 2);
 });

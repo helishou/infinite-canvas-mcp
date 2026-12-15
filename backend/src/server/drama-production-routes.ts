@@ -8,7 +8,7 @@ import { JianyingRevisionConflictError, JianyingZipWriter, writeJianyingExport, 
 import { resolveProductionTarget } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionRunner } from "../drama/production-runner.js";
 import { getProductionContract } from "@basketikun/canvas-agent/skills/acheng";
-import { productionWorkspaceSchemas, productionContractQuerySchema, validateProductionContractQuery } from "@basketikun/canvas-agent/drama/production-contract";
+import { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionContractQuerySchema, validateProductionContractQuery } from "@basketikun/canvas-agent/drama/production-contract";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { productionCompileSchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionReadSchema, projectProductionRead, projectProductionVersion, validateProductionSourceFields } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -364,7 +364,11 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     }
     refreshes.recover();
     const handle = (res: { status: (code: number) => { json: (body: unknown) => void } }, error: unknown) => {
-        if (error instanceof ProductionValidationError) return res.status(400).json({ ok: false, code: error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: error.message, diagnostics: error.diagnostics, nextActions: error.diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []) });
+        if (error instanceof ProductionValidationError) {
+            const unsupported = error.diagnostics.find(item => item.code === "UNSUPPORTED_PRODUCTION_FORMAT");
+            const nextActions = error.diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []);
+            return res.status(unsupported ? 422 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
+        }
         if (error instanceof ZodError) {
             const diagnostics = error.issues.map(issue => ({ code: issue.message.startsWith("UNSUPPORTED_PRODUCTION_FORMAT:") ? "UNSUPPORTED_PRODUCTION_FORMAT" : "INVALID_SCHEMA", path: issue.path.join("."), message: issue.message, severity: "error" }));
             const unsupported = diagnostics.find(item => item.code === "UNSUPPORTED_PRODUCTION_FORMAT");
@@ -389,8 +393,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     for (const action of ["start", "resume", "pause", "review"] as const) router.post<Record<string, string>>(`${base}/scene-work/${action}`, async (req, res) => {
         try {
-            const tool = `production_${action}_scene_work` as "production_start_scene_work" | "production_resume_scene_work" | "production_pause_scene_work" | "production_review_scene_work";
-            const input = productionWorkspaceSchemas[tool].parse({ ...req.body, kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId });
+            const input = productionSceneWorkHttpSchemas[action].parse({ ...req.body, kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId });
             const current = service.get(req.params.episodeId);
             const { id, coordinator } = sceneOwner(req.params.episodeId);
             const prior = coordinator.commandReceipt(id, input.operationId, { action, input: { ...input, id, kind: current.episodeId !== req.params.episodeId ? "episode" : input.kind } });

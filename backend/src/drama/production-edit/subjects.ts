@@ -1,5 +1,6 @@
 import { initializeDirector } from "./source.js";
 import { createManualDirectorAsset, deleteDirectorAsset } from "../director-asset-delete.js";
+import { entityAliases } from "../entity-nodes.js";
 import { sourceOf } from "../../canvas/drama-asset-library.js";
 import { rows as clipRows } from "../clip-storyboard.js";
 import crypto from "node:crypto";
@@ -402,6 +403,48 @@ export function repairSubjectBindings(draft: EpisodeProductionData) {
     projectDirector(draft);
 }
 
+// An explicit sharedSource is checked by createManualAsset below. For an unbound
+// manual registration, never equate distinct entities just because titles match.
+function manualCharacterSource(director: DirectorProduction, op: Op<"create_manual_director_asset">, ctx: Pick<EditContext, "owner" | "db">) {
+    if (ctx.owner.kind !== "episode" || op.registryKind !== "character" || op.assetPlan.kind !== "character") return;
+    const name = String(op.registryEntity?.name || op.assetPlan.asset_name || "").trim();
+    if (!name) return;
+    const matches = (row: Record<string, any>) => String(row.name || "").trim() === name
+        || entityAliases({}, row, undefined, undefined).includes(name);
+    if (clipRows(director.source.character_registry).some(matches)) {
+        throw new Error("CHARACTER_ALREADY_IN_EPISODE: 本集角色名称或别名已存在，请核对原角色档案");
+    }
+    const dramaId = ctx.db.getDramaEpisode(ctx.owner.id)?.dramaId;
+    if (!dramaId) return;
+    const projectId = ctx.db.listCanvasFolders().find(folder => folder.isDrama && folder.id === dramaId)?.sharedAssetCanvasId;
+    if (projectId && !op.subject) {
+        // Only an exact canonical name on a unique node backed by its own library
+        // record can be registered implicitly. Aliases/looks require explicit selection.
+        const nodes = clipRows(ctx.db.getCanvasProject(projectId)?.nodes).filter(node =>
+            node.type === "character" && !node.metadata?.characterLookOf && !node.metadata?.lookOf
+            && String(node.metadata?.characterCanonicalName || node.metadata?.characterName || "").trim() === name);
+        if (nodes.length) {
+            const [node] = nodes;
+            const candidates = ctx.db.listSharedAssetRecordsForProject(projectId).filter(asset =>
+                asset.kind === "character" && asset.dramaId === dramaId && sourceOf(asset)?.sourceNodeId === node.id);
+            const [asset] = candidates, source = asset && sourceOf(asset);
+            if (nodes.length !== 1 || candidates.length !== 1 || !source || source.dramaId !== dramaId
+                || source.sourceProjectId !== projectId || source.assetId !== asset.id || asset.id !== node.metadata.productionAssetId) {
+                throw new Error("CHARACTER_SHARED_SOURCE_AMBIGUOUS: 请明确选择共享角色节点");
+            }
+            return source;
+        }
+    }
+    const siblings = ctx.db.db.prepare(`SELECT json_extract(p.draft_json,'$.director.source.character_registry') AS registry
+        FROM drama_episodes e JOIN episode_productions p ON p.episode_id=e.id
+        WHERE e.drama_id=? AND e.id<>? AND p.archived_at IS NULL`).iterate(dramaId, ctx.owner.id);
+    for (const { registry } of siblings) {
+        if (typeof registry === "string" && clipRows(JSON.parse(registry)).some(matches)) {
+            throw new Error("CHARACTER_ALREADY_IN_PRODUCTION: 其他分集有同名角色，请核对身份并选择共享节点");
+        }
+    }
+}
+
 export function createManualAsset(
     draft: EpisodeProductionData,
     op: Op<"create_manual_director_asset">,
@@ -420,8 +463,8 @@ export function createManualAsset(
         projectDirector(draft);
         return;
     }
-    const sharedSource = op.assetPlan.sharedSource;
-    let assetOperation = op;
+    const sharedSource = op.assetPlan.sharedSource || manualCharacterSource(draft.director, op, ctx);
+    let assetOperation = sharedSource ? { ...op, assetPlan: { ...op.assetPlan, sharedSource } } : op;
     if (sharedSource) {
         if (ctx.owner.kind !== "episode") throw new Error("共享节点只能登记到分集制作稿");
         const existingPlan = clipRows(draft.director.source.asset_plan).find(item => item.sharedSource?.sourceProjectId === sharedSource.sourceProjectId && item.sharedSource?.sourceNodeId === sharedSource.sourceNodeId);

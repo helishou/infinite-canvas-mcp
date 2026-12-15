@@ -30,6 +30,14 @@ const productionWorkspaceSchemasAll = {
     production_get_shared_assets: owner,
     production_arrange_scene: owner.extend({ sceneId: id, expectedRevision: z.number().int().nonnegative(), operationId: id }),
 };
+// These HTTP endpoints are still used by saved clients. Their validation
+// schemas must not disappear when the MCP catalog retires a tool name.
+export const productionSceneWorkHttpSchemas = {
+    start: productionWorkspaceSchemasAll.production_start_scene_work,
+    resume: productionWorkspaceSchemasAll.production_resume_scene_work,
+    pause: productionWorkspaceSchemasAll.production_pause_scene_work,
+    review: productionWorkspaceSchemasAll.production_review_scene_work,
+};
 /** 已下线：新制作台按分集操作，场次制作族不再有调用方；continuity / shared_assets 等仍在用，所以按名字过滤而不是摘模块。 */
 export const DEPRECATED_WORKSPACE_TOOLS = new Set<string>([
     "production_list_scenes", "production_get_scene", "production_get_scene_production",

@@ -293,28 +293,32 @@ test("episode asset registration creates an identity-bound shared reference and 
     const parsedOperation = productionEditSchema.parse({ operationId: "probe-shared", expectedRevision: current.revision, ops: [operation] }).ops[0] as any;
     assert.equal(parsedOperation.registryEntity.id, "CHAR_SHARED_PERSON");
     const added = await f.episode.edit("ep", { operationId: "include-shared-person", expectedRevision: current.revision, ops: [operation] });
-    const plan = added.draft.director!.source.asset_plan.find((item: any) => item.id === "AST_SHARED_PERSON") as any;
+    const canonicalId = f.db.listSharedAssetRecordsForProject(shared.project.id)
+        .find(asset => asset.metadata.sharedAssetSource?.sourceNodeId === "shared-person")!.id;
+    const plan = added.draft.director!.source.asset_plan.find((item: any) => item.id === canonicalId) as any;
     const projectId = f.db.getDramaEpisode("ep")!.canvasId!;
     const ref = (f.db.getCanvasProject(projectId)!.nodes as any[]).find(node => node.metadata?.productionEntity?.entityId === "CHAR_SHARED_PERSON");
     const registeredSubject = added.draft.director!.source.subject_registry.find((subject: any) => subject.id === "SUBJECT_SHARED_PERSON") as any;
     assert.equal(plan.sharedSource.sourceNodeId, "shared-person");
-    assert.equal(added.draft.director!.source.asset_cards.find((card: any) => card.id === "AST_SHARED_PERSON")?.reference_policy, "none");
-    assert.equal(registeredSubject.pictureBindings.length, 1);
+    assert.equal(added.draft.director!.source.asset_cards.find((card: any) => card.id === canonicalId)?.reference_policy, "none");
+    assert.equal(registeredSubject.pictureBindings.length, 2);
+    assert.deepEqual(registeredSubject.pictureBindings[1].provides, ["clothing"]);
+    assert.equal(registeredSubject.pictureBindings[1].selection.resultId, ref.id + ":character-image:image:shared-person");
     assert.deepEqual(registeredSubject.pictureBindings[0].sourceNode, { projectId, nodeId: ref.id });
-    assert.equal(registeredSubject.pictureBindings[0].assetId, "AST_SHARED_PERSON");
+    assert.equal(registeredSubject.pictureBindings[0].assetId, canonicalId);
     assert.equal(ref.metadata.sharedAssetReference.writeThrough, true);
     assert.equal(ref.metadata.sharedAssetReference.sourceProjectId, shared.project.id);
-    assert.equal(f.db.getAssetRecord("AST_SHARED_PERSON")!.metadata.sharedAssetSource.sourceNodeId, "shared-person");
+    assert.equal(f.db.getAssetRecord(canonicalId)!.metadata.sharedAssetSource.sourceNodeId, "shared-person");
     f.db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "update_node", id: "shared-person", metadata: { characterImages: [{ storageKey: "image:shared-person-v2", name: "共享人物身份图 v2", width: 640, height: 960, bytes: 456, mimeType: "image/png" }], characterPrimaryIndex: 0 } }]);
     assert.equal((f.db.getCanvasProject(projectId)!.nodes as any[]).find(node => node.id === ref.id).metadata.characterImages[0].storageKey, "image:shared-person-v2");
     const duplicate = await f.episode.edit("ep", { operationId: "include-shared-person-again", expectedRevision: added.revision, ops: [operation] });
-    assert.equal(duplicate.draft.director!.source.asset_plan.filter((item: any) => item.id === "AST_SHARED_PERSON").length, 1);
+    assert.equal(duplicate.draft.director!.source.asset_plan.filter((item: any) => item.id === canonicalId).length, 1);
     assert.equal((f.db.getCanvasProject(projectId)!.nodes as any[]).filter(node => node.metadata?.productionEntity?.entityId === "CHAR_SHARED_PERSON").length, 1);
     await f.episode.edit("ep", { operationId: "clear-shared-picture-binding", expectedRevision: duplicate.revision, ops: [{ type: "upsert_director_subject", subject: { ...registeredSubject, pictureBindings: [] } }] });
     const generation = { run: () => { throw new Error("Picture binding preparation must not submit media"); } } as unknown as CanvasGenerationService;
     const runner = new EpisodeProductionRunner(f.episode, f.stores, generation);
     const repaired = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["entity:character:CHAR_SHARED_PERSON"], "repair-shared-picture-binding");
-    assert.equal(repaired.draft.director!.source.subject_registry.find((subject: any) => subject.id === "SUBJECT_SHARED_PERSON")!.pictureBindings.length, 1);
+    assert.equal(repaired.draft.director!.source.subject_registry.find((subject: any) => subject.id === "SUBJECT_SHARED_PERSON")!.pictureBindings.length, 2);
 
     ensureProductionCanvas(f.db, "episode", "ep2");
     save(f.episode, "ep2", director());
@@ -340,15 +344,15 @@ test("episode asset registration creates an identity-bound shared reference and 
     assert.equal((f.db.getCanvasProject(ep2Canvas)!.nodes as any[]).find(node => node.metadata?.productionEntity?.entityId === "CHAR_SHARED_PERSON").title, "共享人物新名");
     const ep2ReferenceId = (f.db.getCanvasProject(ep2Canvas)!.nodes as any[]).find(node => node.metadata?.productionEntity?.entityId === "CHAR_SHARED_PERSON").id;
     f.db.applyCanvasProjectOperations(ep2Canvas, undefined, [{ type: "delete_node", id: ep2ReferenceId }]);
-    assert.equal(f.episode.get("ep2").draft.director!.source.asset_plan.some((item: any) => item.id === "AST_SHARED_PERSON"), false);
+    assert.equal(f.episode.get("ep2").draft.director!.source.asset_plan.some((item: any) => item.id === canonicalId), false);
     assert.ok((f.db.getCanvasProject(shared.project.id)!.nodes as any[]).some(node => node.id === "shared-person"));
 
-    const removed = await f.episode.edit("ep", { operationId: "remove-shared-person", expectedRevision: f.episode.get("ep").revision, ops: [{ type: "remove_shared_director_asset", id: "AST_SHARED_PERSON" }] });
-    const repeatedRemoval = await f.episode.edit("ep", { operationId: "remove-shared-person-again", expectedRevision: removed.revision, ops: [{ type: "remove_shared_director_asset", id: "AST_SHARED_PERSON" }] });
-    assert.equal(repeatedRemoval.draft.director!.source.asset_plan.some((item: any) => item.id === "AST_SHARED_PERSON"), false);
+    const removed = await f.episode.edit("ep", { operationId: "remove-shared-person", expectedRevision: f.episode.get("ep").revision, ops: [{ type: "remove_shared_director_asset", id: canonicalId }] });
+    const repeatedRemoval = await f.episode.edit("ep", { operationId: "remove-shared-person-again", expectedRevision: removed.revision, ops: [{ type: "remove_shared_director_asset", id: canonicalId }] });
+    assert.equal(repeatedRemoval.draft.director!.source.asset_plan.some((item: any) => item.id === canonicalId), false);
     assert.equal((f.db.getCanvasProject(projectId)!.nodes as any[]).some(node => node.id === ref.id), false);
     assert.ok((f.db.getCanvasProject(shared.project.id)!.nodes as any[]).some(node => node.id === "shared-person"));
-    assert.ok(f.db.getAssetRecord("AST_SHARED_PERSON"), "removing a usage does not delete its shared source record");
+    assert.ok(f.db.getAssetRecord(canonicalId), "removing a usage does not delete its shared source record");
 });
 
 test("saving a Subject with a shared binding supersedes a local copy and keeps its Shot reference valid", async t => {
@@ -377,10 +381,12 @@ test("saving a Subject with a shared binding supersedes a local copy and keeps i
 
     const current = f.episode.get("ep");
     const dirtySubject = current.draft.director!.source.subject_registry.find((subject: any) => subject.id === "SUBJECT_SHARED_PERSON")!;
-    assert.deepEqual(dirtySubject.pictureBindings.map((binding: any) => binding.id), [sharedBinding.id, localBinding.id]);
+    const outfitBinding = dirtySubject.pictureBindings.find((binding: any) => binding.provides.includes("clothing"))!;
+    assert.equal(outfitBinding.assetId, sharedBinding.assetId);
+    assert.deepEqual(dirtySubject.pictureBindings.map((binding: any) => binding.id), [sharedBinding.id, outfitBinding.id, localBinding.id]);
     const saved = await f.episode.edit("ep", { operationId: "save-subject-with-local-copy", expectedRevision: current.revision, ops: [{ type: "upsert_director_subject", subject: dirtySubject as any }] });
     const savedSubject = saved.draft.director!.source.subject_registry.find((subject: any) => subject.id === "SUBJECT_SHARED_PERSON")!;
-    assert.deepEqual(savedSubject.pictureBindings.map((binding: any) => binding.id), [sharedBinding.id], "the local copy yields to the shared reference binding");
+    assert.deepEqual(savedSubject.pictureBindings.map((binding: any) => binding.id), [sharedBinding.id, outfitBinding.id], "the local copy yields to the shared reference binding");
     assert.deepEqual(saved.draft.director!.source.shots[0].subject_usages[0].pictureBindingIds, [sharedBinding.id], "the Shot keeps a valid reference by pointing at the shared binding");
 });
 
@@ -434,9 +440,12 @@ test("switching a Subject directly to an unregistered shared node includes it an
     const updatedSubject = switched.draft.director!.source.subject_registry.find((row: any) => row.id === "SUBJECT_LOCAL") as any;
     const projected = (f.db.getCanvasProject(canvasId)!.nodes as any[]).find(node => node.metadata?.productionEntity?.entityId === "CHAR_CANON_PERSON");
     assert.equal(updatedSubject.entityRef.id, "CHAR_CANON_PERSON");
-    assert.equal(updatedSubject.pictureBindings.length, 1);
+    assert.equal(updatedSubject.pictureBindings.length, 2);
+    assert.deepEqual(updatedSubject.pictureBindings[1].provides, ["clothing"]);
+    assert.equal(updatedSubject.pictureBindings[1].selection.resultId, projected.id + ":character-image:image:shared-person");
     assert.deepEqual(updatedSubject.pictureBindings[0].sourceNode, { projectId: canvasId, nodeId: projected.id });
-    assert.equal(f.episode.subjectWorkbench("ep", "SUBJECT_LOCAL").subjectWorkbench.pictureBindings[0].assetId, "SHARED_CANON_PERSON");
+    const canonicalId = f.db.listSharedAssetRecordsForProject(shared.project.id).find(asset => asset.metadata.sharedAssetSource?.sourceNodeId === "shared-person")!.id;
+    assert.equal(f.episode.subjectWorkbench("ep", "SUBJECT_LOCAL").subjectWorkbench.pictureBindings[0].assetId, canonicalId);
 });
 
 test("scene storyboard replacement replays once without changing other scenes and refuses future revisions", async t => {
@@ -572,7 +581,15 @@ test("large preparation, arrangement and synchronization recover lost responses 
     const arrangeInput = { kind: "episode", id: "ep", sceneId: "morning", expectedRevision: arrangeRevision, operationId: "lost-arrange" };
     await measure("production_arrange_scene", arrangeInput, () => runner.arrangeScene("ep", "morning", arrangeRevision, arrangeInput.operationId));
     const afterArrange = f.db.getCanvasProject(projectId)!;
-    assert.equal((await recover("production_arrange_scene", arrangeInput)).production.replayed, true);
+    const advertised = (await client.listTools()).tools.map(tool => tool.name);
+    assert.equal(advertised.includes("production_arrange_scene"), false, "layout is now a REST-only command");
+    const arranged = await fetch(url + "/drama/episodes/ep/production/arrange-scene", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(arrangeInput),
+    });
+    assert.equal(arranged.status, 200);
+    const response = await arranged.json() as any;
+    assert.equal(response.production.replayed, true);
+    assert.equal(response.mediaSubmitted, false);
     assert.equal(f.db.getCanvasProject(projectId)!.revision, afterArrange.revision);
     await measure("production_sync_clips", { kind: "episode", id: "ep" }, () => runner.syncClips("ep", published.publishedVersion));
     const afterSync = f.db.getCanvasProject(projectId)!;
@@ -745,7 +762,10 @@ test("history selection atomically restores one formal result, preserves task in
     assert.equal(selected.draft.director!.assets.ROLE.status, "generated");
     assert.deepEqual(withoutDirectorProjection(selected.published!), withoutDirectorProjection(f.episode.version("ep", selected.publishedVersion)!.snapshot));
     assert.equal(selected.published!.director!.assets.ROLE.storageKey, undefined);
-    assert.equal((f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(node => node.id === op.nodeId).metadata.storageKey, "image:old");
+    const restored = (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(node => node.id === op.nodeId).metadata;
+    assert.equal(restored.storageKey, "image:old");
+    assert.equal(restored.smartImageReferenceSelection.resultId, restored.primaryImageId);
+    assert.equal(restored.images.find((image: any) => image.id === restored.primaryImageId).storageKey, "image:old");
     assert.ok(notifications > 0); assert.deepEqual(f.db.getTask("history:ROLE"), originalTask);
     const committedNotifications = notifications;
     assert.equal((await f.episode.edit("ep", request)).replayed, true); assert.equal(notifications, committedNotifications);
@@ -1319,7 +1339,7 @@ test("async source validation runs outside SQLite transactions and rolls back si
     assert.ok(morningNode);
     const service = new EpisodeProductionService(f.db, f.events, f.directory);
     let called = false;
-    (service as any).validateSource = async () => {
+    (service as any).sourceDiagnostics = async () => {
         called = true;
         assert.equal(f.db.db.isTransaction, false, "external Python validation must not hold a SQLite transaction");
         assert.equal((f.db.db.prepare("SELECT count(*) AS n FROM production_scene_archives").get() as any).n, 0, "simulation archive writes must already be rolled back");
@@ -1447,6 +1467,9 @@ test("selecting an episode shared-entity image is the sole adoption source and i
         exclude: ["pose"], applicableState: {}, defaultFor: ["identity"] };
     const subject = { id: "SUB_ROLE", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "ROLE" }, pictureBindings: [binding] };
     d.source.subject_registry = [subject as any];
+    // This is a consuming reference, not a design-only image on a text-only Clip.
+    Object.assign((d.source.segments as any[])[0], { mode: "Ref2VA", mode_lock: "Ref2VA" });
+    d.artifacts = d.artifacts.filter(artifact => artifact.targetId !== "seg1"); // no T2VA receipt applies to this re-bound Clip
     d.source.shots[0].subject_usages = [{ subjectId: subject.id, presentation: "visible", pictureBindingIds: [binding.id], referencePurpose: ["identity"], continuityFactIds: [], stateRequirements: [] }];
     (d.assets as any).ROLE = { nodeId: oldProjectionId, version: "old-v1", status: "generated", storageKey: legacyKey, sha256: legacyHash,
         sharedSource: { dramaId: "drama", assetId: "asset-hongxiao-v1", sourceProjectId: sharedCanvas, sourceNodeId: "old-human-image-node" } };

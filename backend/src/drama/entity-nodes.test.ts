@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import crypto from "node:crypto";
+import { CLIP_PROJECTION_FIELDS } from "./clip-inputs.js";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,7 +34,7 @@ function fixture(t: test.TestContext, bound = true) {
 const entity = (db: BackendDatabase, id: string) => (db.getCanvasProject("canvas")!.nodes as any[]).find(node => node.metadata?.productionEntity?.entityId === id);
 const projectionHash = (value: unknown) => crypto.createHash("sha256").update(canonicalProduction(value ?? null)).digest("hex");
 function clipProjectionInputHash(segment: Record<string, any>) {
-    const fields: Array<[string, unknown]> = ["sourceShotId", "title", "duration", "taskMode", "prompt", "referenceBindings", "tailFrameContinuation", "motionContextEnabled", "directorEngine", "directorSourceHash", "styleTemplateId", "h3CharacterGroups", "storyboardShots", "aspectRatio", "modelName"].map(key => [key, segment[key] ?? null]);
+    const fields: Array<[string, unknown]> = CLIP_PROJECTION_FIELDS.map(key => [key, segment[key] ?? null]);
     if (segment.productionClipProjection?.styleTemplateDeclared === true) fields.push(["styleTemplateDeclared", true]);
     return projectionHash(fields);
 }
@@ -181,7 +182,7 @@ test("workbench edits on a promoted entity persist as reference intent until exp
     assert.equal(f.db.getAsset(asset.id)!.title, "本集名称");
     assert.equal(entity(f.db, "C1").metadata.sharedAssetReference.edits, undefined);
     assert.equal((f.db.getCanvasProject(asset.metadata!.sharedAssetSource.sourceProjectId)!.nodes as any[]).length, 1);
-    f.db.upsertAsset({ ...f.db.getAsset(asset.id)!, title: "公共名称" }, { operationId: "direct-library-entity-edit" });
+    f.db.upsertAsset({ ...f.db.getAsset(asset.id)!, title: "公共名称", data: { ...f.db.getAsset(asset.id)!.data, name: "公共名称" } }, { operationId: "direct-library-entity-edit" });
     assert.equal(entity(f.db, "C1").metadata.characterName, "公共名称");
     assert.equal((f.service.get("ep").draft.director!.source.character_registry as any[])[0].name, "公共名称");
 
@@ -218,7 +219,10 @@ test("HTTP MCP prepares entity nodes, reads exact identity, edits and promotes t
     const registered = await call("production_edit", { kind: "episode", id: "ep", operationId: "mcp-entity-subject", expectedRevision: prepared.production.revision, ops: [{ type: "upsert_director_subject", subject: { id: "SUBJECT_C1", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "C1" }, pictureBindings: [] } }] });
     const read = await call("production_get_workbench", { kind: "episode", id: "ep", targetId: "SUBJECT_C1", view: "subject_workbench" });
     const node = entity(f.db, "C1");
-    assert.deepEqual(read.production.workbench.entityNodeSource, { projectId: "canvas", nodeId: node.id, kind: "character", entityId: "C1" });
+    const { chunk } = read.production;
+    assert.equal(chunk.bytes, Buffer.byteLength(chunk.text));
+    assert.equal(chunk.sha256, crypto.createHash("sha256").update(chunk.text).digest("hex"));
+    assert.deepEqual(JSON.parse(chunk.text).entityNodeSource, { projectId: "canvas", nodeId: node.id, kind: "character", entityId: "C1" });
     await call("production_edit", { kind: "episode", id: "ep", operationId: "mcp-entity-name", expectedRevision: registered.production.revision, ops: [{ type: "patch_director_source", entity: "character", id: "C1", patch: { name: "MCP角色" } }] });
     assert.equal(entity(f.db, "C1").metadata.characterName, "MCP角色");
     const image = { url: "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aO7sAAAAASUVORK5CYII=", width: 1, height: 1, bytes: 68, mimeType: "image/png", name: "测试角色图" };

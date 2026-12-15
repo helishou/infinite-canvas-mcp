@@ -133,3 +133,17 @@ test("真正的新角色仍然可以新建", t => {
     const source = saved.draft.director!.source as Record<string, any>;
     assert.ok((source.asset_plan as any[]).some(row => row.id === "MANUAL_CHARACTER_素衣女子"));
 });
+
+test("同名共享节点身份不唯一时，拒绝按名字猜测来源", t => {
+    const { service, db, linkShared } = fixture(t);
+    const created = service.get("ep");
+    service.edit("ep", { operationId: "save", expectedRevision: created.revision, ops: [{ type: "set_director_production", director: directorOf([]) }] });
+    db.applyCanvasProjectOperations(SHARED, undefined, [{ type: "add_node", id: "other", nodeType: "character", title: "蟒妻", position: { x: 400, y: 0 },
+        metadata: { characterName: "蟒妻", productionAssetId: "other-asset" } }], { runtimeWrite: true });
+    linkShared();
+    const before = service.get("ep");
+    assert.throws(() => service.edit("ep", { operationId: "ambiguous", expectedRevision: before.revision, ops: [manualCharacter("蟒妻")] as any }),
+        /CHARACTER_SHARED_SOURCE_AMBIGUOUS/);
+    assert.deepEqual(service.get("ep").draft, before.draft);
+    assert.equal(service.get("ep").revision, before.revision);
+});

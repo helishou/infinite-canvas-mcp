@@ -2,7 +2,7 @@ import { z } from "zod";
 import { isH3StyleTemplateId } from "../plugins/minimax-h3/style-templates.js";
 export { productionSceneEntries, productionScriptGroups } from "./production-directory.js";
 export { productionEntities, productionEntityBinding, productionEntityDescriptionField, productionEntityText, type ProductionEntityBinding } from "./production-entities.js";
-export { productionWorkspaceSchemas, productionWorkspaceDescriptions, productionWorkspaceToolNames, productionWorkspaceRequest } from "./production-workspace-contract.js";
+export { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionWorkspaceDescriptions, productionWorkspaceToolNames, productionWorkspaceRequest } from "./production-workspace-contract.js";
 export { productionToolPreflightRequest, productionToolPreflight } from "./production-tool-preflight.js";
 
 const id = z.string().trim().min(1);

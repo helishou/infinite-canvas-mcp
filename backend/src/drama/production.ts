@@ -437,7 +437,7 @@ export class EpisodeProductionService {
                 // A read/preflight must not invalidate a matching artifact by
                 // manufacturing a new lock/reason solely because its Clip now exists.
                 // Compilation still freezes the authoritative canvas mode.
-                if (!forCompilation && segment.mode === h3Mode) continue;
+                if (segment.mode === h3Mode && (segment.mode_lock === h3Mode || !forCompilation && !segment.mode_lock)) continue;
                 const reason = "Synchronized from the authoritative H3 Clip taskMode.";
                 if (segment.mode !== h3Mode || segment.mode_lock !== h3Mode || segment.mode_selection_reason !== reason) {
                     segment.mode = h3Mode;
@@ -3725,6 +3725,7 @@ export class EpisodeProductionService {
             const noOpSubjectWrite = input.ops.length > 0 && input.ops.every(operation => operation.type === "upsert_director_subject")
                 && !input.adoptions && !packets.length && !archiveOp
                 && canonicalProduction(record.draft.director?.source) === canonicalProduction(draft.director?.source)
+                && canonicalProduction(record.draft.director?.assets) === canonicalProduction(draft.director?.assets)
                 && fingerprint(record.draft.settings) === fingerprint(draft.settings)
                 && canonicalProduction(record.published ?? null) === canonicalProduction(published ?? null);
             if (noOpSubjectWrite) return record;
@@ -4605,7 +4606,15 @@ export class EpisodeProductionService {
                 selectedMetadata.activeImageHistoryExplicit = true;
                 selectedMetadata.smartImageReferenceSelection = { mode: "selected_result", resultId: selectedImageId };
             }
-            operations = [{ type: "update_node", id: op.nodeId, metadata: selectedMetadata }];
+            // A history item can be absent from the current gallery. Restore
+            // its verified archive entry before pinning it in the same atomic
+            // canvas command. The normal selection guard must see a successful
+            // image even on first restore and must still reject invented ids.
+            const { smartImageReferenceSelection, ...restoredMetadata } = selectedMetadata;
+            operations = [{ type: "update_node", id: op.nodeId, metadata: restoredMetadata }];
+            if (smartImageReferenceSelection) {
+                operations.push({ type: "update_node", id: op.nodeId, metadata: { smartImageReferenceSelection } });
+            }
         }
         if (canvasCommits && operations.length) this.db.applyCanvasProjectOperations(canvasId!, op.canvasRevision, operations, { operationId: `${operationId}:result:${op.targetKind}:${op.targetId}`, runtimeWrite: true, withinTransaction: true, deferredCommits: canvasCommits, source: { kind: "system", clientId: "production:history", label: "选用制作历史结果" } });
     }

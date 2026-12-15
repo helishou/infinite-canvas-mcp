@@ -35,7 +35,7 @@ test("an episode production record reads and writes only the episode table", t =
     assert.equal(f.db.db.prepare("SELECT revision FROM episode_productions WHERE episode_id='ep'").get()!.revision, 2);
 });
 
-test("continuity upgrade preview sees in-flight native media tasks for its exact owner", t => {
+test("target occupancy sees in-flight native media tasks for its exact owner", t => {
     const f = fixture(t);
     const now = new Date().toISOString();
     f.db.db.prepare(`INSERT INTO tasks (id, kind, status, progress, input_json, params_json, created_at, updated_at)
@@ -48,7 +48,9 @@ test("continuity upgrade preview sees in-flight native media tasks for its exact
     f.db.db.prepare(`INSERT INTO production_task_bindings
         (task_id, owner_kind, owner_id, version, source_hash, target_kind, target_id, project_id, node_id, targets_json, status)
         VALUES (?, 'episode', 'elsewhere', 1, ?, 'segment', 'SEG99', 'other', 'h3-node', ?, 'submitted')`).run("other-owner-active", "b".repeat(64), JSON.stringify([{ targetId: "SEG99", segmentId: "clip-99" }]));
-    assert.deepEqual(f.episode.continuityUpgradeActiveRuns("ep"), [{ runId: "native-active", status: "awaiting_confirmation", targets: [{ targetId: "SEG01", segmentId: "clip-1" }] }]);
+    const occupied = f.episode.targetOccupancy("ep", ["segment:SEG01", "segment:SEG99"]);
+    assert.deepEqual(occupied.map(row => [row.targetId, row.status, row.taskIds]), [["segment:SEG01", "awaiting_confirmation", ["native-active"]]]);
+    assert.equal(occupied[0].nextAction.input.taskId, "native-active");
 });
 
 test("the canvas owner keeps its own project-keyed table", t => {

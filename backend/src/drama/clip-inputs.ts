@@ -1386,15 +1386,16 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // Old source shells have no direct projection data. Counting the canvas
     // itself as source would mark an unchanged legacy Clip ready and wipe its
     // boundary switches even when the source and compiler receipt are missing.
-    if (!allowEmpty && !isSubjectPromptAssembly(source) && !sourceBindings.length
+    if (!allowEmpty && !isSubjectPromptAssembly(source) && !srcSegment.referenceOverrides && !sourceBindings.length
         && !importedPrompt.trim() && !existingPromptSourceHash) return undefined;
-    // prompts 阶段把按当前资产派生的绑定写进画布段并打标记；源稿段按契约不存 referenceBindings。
-    // 只有「标记过且未在重新分镜回退」的画布段才能在源段为空时保留绑定，避免 sync-clips 把已写回的图冲掉；
-    // 重拆后的新段没有标记，绝不会复活旧段绑定的旧图。
-    // 画布权威：画布已有绑定原样保留（含手选/手删/未附图占位），源稿派生只补缺，不覆盖不重排。
-    // 「新加/换资产自动进片」由 mergeAutoReferenceBindings 的追加与媒体快照回填承担，
-    // 不再需要 pipelineReferenceBindings 标记来猜这批绑定是谁写的。
-    const keptBindings = (Array.isArray(existing?.referenceBindings) ? existing.referenceBindings : []).map(object);
+    // v2 and explicit manual selections own their canvas bindings, including
+    // placeholders. A pre-v2 pipeline shell has no such ownership; only its
+    // marked prompt bindings survive, and never across a script rewind.
+    const rewound = object(director.workflow?.pipelineRewind).to === "script";
+    const retain = isSubjectPromptAssembly(source) || Boolean(srcSegment.referenceOverrides)
+        || Array.isArray(existing?.referenceOrder) || Boolean(existing?.promptSourceHash)
+        || existing?.pipelineReferenceBindings === true && !rewound;
+    const keptBindings = (retain && Array.isArray(existing?.referenceBindings) ? existing.referenceBindings : []).map(object);
     let bindings = mergeAutoReferenceBindings(keptBindings, sourceBindings);
     // 段级换造型/换角色是「用户对这一段显式做的选择」，必须压过画布已有绑定的权威：
     // 源稿 referenceOverrides.lookOverrides 记录 from→to 的媒体替换，投影时按序落到画布绑定。

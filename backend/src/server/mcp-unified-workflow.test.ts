@@ -90,11 +90,14 @@ test("unsupported production format returns the same upgrade hint over HTTP and 
     db.upsertCanvasFolder({ id: "drama", name: "fixture", isDrama: true, createdAt: new Date().toISOString() });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "fixture", synopsis: "", canvasId: null });
     const service = new EpisodeProductionService(db, undefined, temporary);
-    service.edit("ep", { operationId: "seed", expectedRevision: 0, ops: [{ type: "upsert_scene", scene: { id: "scene", heading: "内景", location: "房间", timeOfDay: "日", blocks: [] } }] });
-    const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get("ep") as { draft_json: string };
-    const stored = JSON.parse(row.draft_json);
-    stored.director = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" }, source: { prompt_assembly: { version: 1 }, ledger: { contract_version: 1 } }, sourceHash: "b".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], unresolved: [], workflow: {} };
-    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(stored), "ep");
+    // Seed an actual historical row, bypassing today's write schema only in this SQLite fixture.
+    const validEmptyDraft = structuredClone(service.get("ep").draft);
+    db.db.prepare("INSERT INTO episode_productions (episode_id, revision, draft_json, published_version, updated_at) VALUES (?, ?, ?, ?, ?)")
+        .run("ep", 1, JSON.stringify({ ...validEmptyDraft, director: {
+            schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
+            source: { prompt_assembly: { version: 1 }, ledger: { contract_version: 1 } }, sourceHash: "b".repeat(64),
+            modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], unresolved: [], workflow: {},
+        } }), 0, new Date().toISOString());
     const config = { url: "http://127.0.0.1", token: "fixture", port: 0, origins: [] };
     const { app } = startServer(db, config);
     registerDramaProductionRoutes(app, service);
@@ -112,12 +115,12 @@ test("unsupported production format returns the same upgrade hint over HTTP and 
     assert.equal(http.status, 422);
     const body = await http.json() as { code: string; error: string };
     assert.equal(body.code, "UNSUPPORTED_PRODUCTION_FORMAT");
-    assert.match(body.error, /请使用当前版 Acheng Director 升级后重新提交/);
+    assert.match(body.error, /生产源稿维护命令.*显式迁移/);
     const mcp: any = await client.callTool({ name: "production_get", arguments: { kind: "episode", id: "ep" } });
     assert.equal(mcp.isError, true);
     const detail = mcp.content.map((item: any) => item.text || "").join("\n");
     assert.match(detail, /UNSUPPORTED_PRODUCTION_FORMAT/);
-    assert.match(detail, /请使用当前版 Acheng Director 升级后重新提交/);
+    assert.match(detail, /生产源稿维护命令.*显式迁移/);
     const unchanged = JSON.parse((db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get("ep") as { draft_json: string }).draft_json);
     assert.equal(unchanged.director.source.prompt_assembly.version, 1);
     assert.equal(unchanged.director.source.ledger.contract_version, 1);

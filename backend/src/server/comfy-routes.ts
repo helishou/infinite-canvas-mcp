@@ -1,4 +1,5 @@
 import path from "node:path";
+import { projectModelCatalog } from "@basketikun/canvas-agent/runtime/model-catalog";
 import type { Request, Response } from "express";
 
 import { type ResolvedConfig } from "../config.js";
@@ -55,6 +56,33 @@ export function registerComfyRoutes(
             code: "COMFY_CONSOLE_MOVED",
             error: "ComfyUI 模型清单已并入执行引擎：请用引擎界面或 GET /v1/models",
         });
+    });
+
+    // MCP needs the published model identities, not the retired local checkpoint inventory.
+    app.get(routePath("/comfy/engine-models"), async (req, res) => {
+        const target = await engine();
+        if (!target) return void res.status(503).json({ ok: false, error: "没有可用的执行引擎渠道" });
+        let data: Array<{ id?: unknown; capability?: unknown; model_type?: unknown }>;
+        try {
+            const response = await fetch(`${target.baseUrl.replace(/\/v1$/i, "")}/v1/models`, {
+                headers: target.token ? { Authorization: `Bearer ${target.token}` } : {},
+                signal: AbortSignal.timeout(5000),
+            });
+            if (!response.ok) return void res.status(502).json({ ok: false, error: "执行引擎拒绝读取模型目录" });
+            const catalog = await response.json();
+            if (!Array.isArray(catalog?.data)) return void res.status(502).json({ ok: false, error: "执行引擎返回了无效的模型目录" });
+            data = catalog.data;
+        } catch {
+            return void res.status(502).json({ ok: false, error: "无法读取执行引擎模型目录" });
+        }
+        const models = [...new Set(data.filter(model => model && (model.capability ?? model.model_type) === "video")
+            .flatMap(model => typeof model.id === "string" && model.id ? [model.id] : []))].sort();
+        try {
+            const query = { ...req.query, ...(typeof req.query.categories === "string" ? { categories: req.query.categories.split(",") } : {}) };
+            res.json({ ok: true, data: projectModelCatalog({ models, loras: [], textEncoders: [], videoVaes: [], audioVaes: [], latentUpscaleModels: [], refreshedAt: "engine" }, query) });
+        } catch (error) {
+            res.status(400).json({ ok: false, error: error instanceof Error ? error.message : "无效的模型目录查询" });
+        }
     });
 
     // H3 预设随 H3 迁移为引擎「H3 展开流」模型后不再存在。

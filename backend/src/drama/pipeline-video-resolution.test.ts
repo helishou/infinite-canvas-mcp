@@ -54,7 +54,7 @@ test("剧目级 videoResolution 真实写进 H3 段保存值（aspectRatio+megap
     assert.ok(opsCall, "必须真实调用 update_h3_segment 写保存值");
     assert.equal(opsCall!.body.operations.length, 2);
     assert.equal(opsCall!.body.operations[0].type, "update_h3_segment");
-    assert.deepEqual(opsCall!.body.operations[0].patch, { aspectRatio: "9:16", megapixels: 0.9 });
+    assert.deepEqual(opsCall!.body.operations[0].patch, { aspectRatio: "9:16", megapixels: 0.9, h3ParameterOverrides: ["aspectRatio", "megapixels"] });
     assert.equal(opsCall!.body.expectedRevision, 7);
 });
 
@@ -67,9 +67,13 @@ test("runVideo：设 720p + 9:16 后生成请求 params.size 真被覆盖为竖�
     assert.equal(genCall!.body.operation, "h3-run");
     assert.equal(genCall!.body.params.size, "736x1280", "生成请求的 size 已被剧目级档位覆盖");
     assert.equal(genCall!.body.params.resolution, "736");
-    assert.equal(genCall!.body.params.selectedVideoModel, "model-x", "原有视频模型下发不被破坏");
-    const opsCall = calls.find((call) => call.method === "POST" && call.path.endsWith("/ops"));
-    assert.deepEqual(opsCall!.body.operations[0].patch, { aspectRatio: "9:16", megapixels: 0.9 });
+    assert.equal(genCall!.body.params.selectedVideoModel, undefined, "模型只写入段保存值，不能用请求覆盖触发参数守卫");
+    const updates = calls.filter(call => call.method === "POST" && call.path.endsWith("/ops"));
+    const [modelCall, opsCall] = updates;
+    assert.deepEqual(modelCall.body.operations.map((op: any) => [op.segmentId, op.patch.selectedVideoModel, op.patch.selectedVideoModelEnabled]),
+        [["s1", "model-x", true], ["s2", "model-x", true]]);
+    assert.ok(calls.indexOf(opsCall) < calls.indexOf(genCall!));
+    assert.deepEqual(opsCall!.body.operations[0].patch, { aspectRatio: "9:16", megapixels: 0.9, h3ParameterOverrides: ["aspectRatio", "megapixels"] });
 });
 
 test("runVideo：未设档位时不写段、不带 size，回退模型默认（无假开关）", async () => {
@@ -108,7 +112,7 @@ test("runVideo：横屏 1080p 下发 1920x1088 与 megapixels=2", async () => {
     (pipeline as any).runOptions.set("drama-1", { videoResolution: "1080p", videoAspectRatio: "16:9" });
     await (pipeline as any).runVideo("ep-1", job());
     const opsCall = calls.find((call) => call.method === "POST" && call.path.endsWith("/ops"));
-    assert.deepEqual(opsCall!.body.operations[0].patch, { aspectRatio: "16:9", megapixels: 2 });
+    assert.deepEqual(opsCall!.body.operations[0].patch, { aspectRatio: "16:9", megapixels: 2, h3ParameterOverrides: ["aspectRatio", "megapixels"] });
     const genCall = calls.find((call) => call.method === "POST" && call.path === "/canvas/generation");
     assert.equal(genCall!.body.params.size, "1920x1088");
 });
