@@ -6,7 +6,7 @@ import { createServer } from "vite";
 const root = path.resolve(import.meta.dirname, "..");
 
 // Real CanvasSurface + StrictMode, isolated service traffic and a fresh profile per theme.
-export async function checkCanvasSurface(project, verify, { director = false, viewport = { width: 1440, height: 960 }, hasTouch = false, isMobile = false, browserHistory = false, initScript } = {}) {
+export async function checkCanvasSurface(project, verify, { director = false, viewport = { width: 1440, height: 960 }, hasTouch = false, isMobile = false, browserHistory = false, initScript, fakeClock = false } = {}) {
     const server = await createServer({
         root,
         server: { port: 0, host: "127.0.0.1", hmr: false },
@@ -20,9 +20,12 @@ export async function checkCanvasSurface(project, verify, { director = false, vi
         const colors = new Set();
         for (const theme of ["light", "dark"]) {
             const page = await browser.newPage({ viewport, hasTouch, isMobile });
+            // Pending native timers cannot be cancelled after Playwright replaces
+            // the clock (e.g. Ant Design's button animation cleanup deadline).
+            if (fakeClock) await page.clock.install();
             if (initScript) await page.addInitScript(initScript);
             const errors = [], writes = [];
-            page.on("pageerror", error => errors.push(error.message));
+            page.on("pageerror", error => errors.push(error.stack || error.message));
             await page.addInitScript(theme => {
                 localStorage.setItem("infinite-canvas:theme_store", JSON.stringify({ state: { theme }, version: 0 }));
                 localStorage.setItem("backend-url", "http://127.0.0.1:17370");
@@ -50,7 +53,7 @@ export async function checkCanvasSurface(project, verify, { director = false, vi
             await canvas.locator("[data-node-id]").first().waitFor();
             colors.add(await canvas.evaluate(el => getComputedStyle(el).backgroundColor));
             await verify({ page, canvas, theme, writes });
-            assert.deepEqual(errors, []);
+            assert.deepEqual(errors, [], `${theme} canvas page errors:\n${errors.join('\n')}`);
             await page.close();
         }
         assert.equal(colors.size, 2, "the canvas must use a distinct color in each theme");

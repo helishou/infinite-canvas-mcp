@@ -96,8 +96,7 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     await page.mouse.move(700, 380);
     // Hold the 500 ms wheel commit across real minimap navigation. Otherwise a
     // slow renderer can finish zooming before pointerdown, masking a snap-back.
-    await page.clock.install();
-    await page.clock.pauseAt(new Date(Date.now() + 1000));
+    await page.clock.pauseAt(new Date(await page.evaluate(() => Date.now() + 1000)));
     await page.mouse.wheel(0, 500);
     await page.waitForFunction(() => document.querySelector("[data-canvas-zoom-percent]")?.textContent === "50%");
     await measure("zoom", true);
@@ -200,4 +199,4 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     assert.equal(await link.getAttribute("d"), initialPath);
     await canvas.locator("[data-canvas-minimap]").getByRole("button", { name: "关闭小地图" }).click();
     await map.waitFor({ state: "detached" });
-}, { initScript: installProbe });
+}, { initScript: installProbe, fakeClock: true });
