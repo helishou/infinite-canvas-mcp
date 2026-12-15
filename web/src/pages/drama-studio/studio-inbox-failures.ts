@@ -41,6 +41,9 @@ export type StudioInboxItem = {
     retryExhausted?: boolean;
     /** 流水线作业 id，供卡片上的手动重试调用真接口。 */
     jobId?: string;
+    /** Opaque version of the confirmed failure, including its executable parent for cast images. */
+    retryVersion?: string;
+    retryTargetId?: string;
     /** 无作业归属的生成日志失败（如历史预设下线）：不可经「重试失败任务」重排，仅作历史证据展示。 */
     logOnly?: boolean;
     /** 日志派生项不可重试的原因（供卡片明示，避免误以为会重试这条）。 */
@@ -134,7 +137,7 @@ export function resolveInboxSegmentFocus(item: StudioInboxItem, current: {
 export function inboxBulkRetryableCount(items: StudioInboxItem[], serverCount?: number): number {
     if (typeof serverCount === "number" && Number.isSafeInteger(serverCount) && serverCount >= 0) return serverCount;
     return new Set(items.filter(item => item.jobId && !item.logOnly && !item.retryBlocked && !item.retryExhausted
-        && !item.detail.includes("ORPHAN_SEGMENT_CANCELED")).map(item => item.jobId)).size;
+        && !item.detail.includes("ORPHAN_SEGMENT_CANCELED")).map(item => item.retryTargetId || item.jobId)).size;
 }
 
 /** 按真实日志字段归类失败；不认识的保持 episode_error，不伪造。 */

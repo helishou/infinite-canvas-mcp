@@ -1093,19 +1093,6 @@ function sourceOf(production: EpisodeProduction | undefined): Source {
  *  剧本页 chip 用 `${label}进入` 展示；未收录的码回退显示原码，不编造。 */
 const STORYBOARD_TRANSITION_LABEL: Record<string, string> = { cut: "硬切", fadeblack: "黑场过渡", fadewhite: "闪白" };
 
-/** 镜头在全集里的真实编号（影策 storyboard.tsx:178 用 shot.position + 1）。
- *  本地真值是 source.shots[].story_order；缺失时回退到它在全量 shots 数组里的位置，
- *  绝不用「段内序号」冒充——同一段里的镜头可能是第 8、9 镜。 */
-function shotDisplayNumber(source: Source, sh: Row): number {
-    // 制作稿 story_order 是 **0 基**（第一镜 = 0），影策 storyboard.tsx:178 也按 `position + 1` 显示，
-    // 所以这里必须 +1；之前直接把 story_order 当编号，会让第 2 镜起全部少 1，缺字段时还会两镜都显示 1。
-    const order = Number(sh.story_order);
-    if (Number.isFinite(order) && order >= 0) return order + 1;
-    const list = rows(source.shots);
-    const at = list.findIndex((item) => String(item.id || "") === String(sh.id || ""));
-    return at >= 0 ? at + 1 : 1;
-}
-
 /** 影策剧本页数据：梗概、钩子、悬念、分镜规则，全部从真实制作稿/分集字段派生。 */
 /** 影策 lib/drama/storyboard.ts:23-25 PACING_LABEL/PACING_AVERAGE_SECONDS：
  *  档位→「中文名（平均 N 秒/镜）」。本地值域是中文档位，兼容英文 key。 */
@@ -2260,14 +2247,17 @@ function BoardThumb({ storageKey, url, label, dim, firstFrame }: {
 /** 段卡片镜头预览：画面描述与台词分成两栏真值。
  *  影策 storyboard.tsx:163-172 单镜卡片是「画面描述一行 + 台词一行」，不是二选一；
  *  之前只有台词时把画面描述吞掉了，卡片就只剩台词。 */
-function shotPreview(source: Source, sh: Row): { speaker: string; text: string; action: string; dialogue: string } {
-    const first = utterancesOfShot(source, sh)[0];
+function shotPreview(sh: Row, lines: ShotUtteranceLine[], fallbackNumber: number) {
+    const first = lines[0];
     const dialogue = String(first?.text || "").trim();
     const speaker = dialogue ? String(first?.speaker || "旁白") : "";
     const action = str(sh.visual || sh.action || sh.imagePrompt || "");
+    // story_order 为 0 基；缺失时回退到全集中的第一处位置，不按段重新编号。
+    const order = Number(sh.story_order);
     return {
+        shot: sh, lines,
+        no: Number.isFinite(order) && order >= 0 ? order + 1 : fallbackNumber,
         speaker,
-        text: dialogue || action || "未描述画面",
         action: action || "未描述画面",
         dialogue,
     };
@@ -2293,7 +2283,17 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     const clipByTarget = new Map<string, StudioClipMedia>();
     for (const clip of clipMedia) if (clip.targetId && !clipByTarget.has(clip.targetId)) clipByTarget.set(clip.targetId, clip);
     const shotById = new Map<string, Row>();
-    for (const sh of shots) if (str(sh.id)) shotById.set(str(sh.id), sh);
+    const numberById = new Map<string, number>();
+    const shotsBySegment = new Map<string, Row[]>();
+    for (const [i, sh] of shots.entries()) {
+        if (str(sh.id)) shotById.set(str(sh.id), sh);
+        const numberKey = String(sh.id || "");
+        if (!numberById.has(numberKey)) numberById.set(numberKey, i + 1);
+        const group = shotsBySegment.get(str(sh.segment_id));
+        if (group) group.push(sh);
+        else shotsBySegment.set(str(sh.segment_id), [sh]);
+    }
+    const speakers = speakerRegistryOf(source);
     const sceneName = new Map<string, string>();
     for (const sc of rows(source.scene_registry)) if (str(sc.id)) sceneName.set(str(sc.id), sceneDisplayName(str(sc.name || sc.heading || sc.title)));
     for (const sc of rows(source.script_scenes)) {
@@ -2309,7 +2309,9 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const segId = str(seg.id);
         const ids = (Array.isArray(seg.shot_ids) ? seg.shot_ids : []).map(str).filter(Boolean);
         const segShots = ids.map(id => shotById.get(id)).filter(Boolean) as Row[];
-        const shotsList = segShots.length ? segShots : shots.filter(sh => str(sh.segment_id) === segId);
+        const shotsList = segShots.length ? segShots : shotsBySegment.get(segId) || [];
+        // 与卡片一起派生，预览和段编辑器复用同一份对白；输入提示词、切换选区不再扫描源稿。
+        const shotViews = shotsList.map(sh => shotPreview(sh, utterancesOfShot(source, sh, speakers), numberById.get(String(sh.id || "")) ?? 1));
         const sec = shotsList.reduce((s, sh) => s + shotSec(sh), 0);
         const art = h3ByTarget.get(segId);
         const clip = clipByTarget.get(segId);
@@ -2447,7 +2449,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         return {
             id: segId, index: idx, title,
             // 模式标签以画布段真实 taskMode 为准：拆镜/绑定会更新画布段，source.segment.mode 可能过时（T2VA）。
-            prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, sec, thumbnails, hasVideo,
+            prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, shotViews, sec, thumbnails, hasVideo,
             firstShot: first, state,
             // 手写改写标记：模型稿无独立保存位置，这是唯一双轨信号。
             promptCustom: clip?.promptCustom === true,
@@ -3966,7 +3968,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             多镜不再换行成两三行，一行一镜才能像影策那样一屏看清每段有几个镜。 */}
                         <div className="h-[52px] shrink-0 overflow-hidden">
                         {c.shots.length === 1 ? (() => {
-                            const p = shotPreview(sourceOf(production), c.shots[0]);
+                            const p = c.shotViews[0];
                             // 影策 storyboard.tsx:163-172：单镜预览整体是一个按钮，单击直接打开本段弹窗并定位该镜。
                             // 字号用内联：全局无层级 `button{font:inherit}` 会压掉 text-[Npx]，导致卡片正文比影策大一号。
                             return <button type="button"
@@ -3984,15 +3986,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             </button>;
                         })() : c.shots.length > 1 ? (
                             <ol className="space-y-px" data-studio-segment-shots>
-                                {c.shots.slice(0, SHOT_PREVIEW).map((sh, si) => {
-                                    const p = shotPreview(sourceOf(production), sh);
+                                {c.shotViews.slice(0, SHOT_PREVIEW).map((p, si) => {
                                     return <li key={si}><button type="button"
                                         onClick={(e) => selectSurface(e)}
-                                        onDoubleClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index, sh.id); }}
+                                        onDoubleClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index, p.shot.id); }}
                                         title={p.dialogue ? `${p.speaker}：${p.dialogue}` : p.action}
                                         style={{ fontSize: 11, lineHeight: "17px" }}
                                         className="flex w-full cursor-pointer items-baseline gap-2 rounded-[4px] px-1 text-left transition hover:bg-foreground/[0.03]">
-                                        <b className="min-w-[14px] shrink-0 font-semibold tabular-nums text-muted-foreground/80">{shotDisplayNumber(sourceOf(production), sh)}</b>
+                                        <b className="min-w-[14px] shrink-0 font-semibold tabular-nums text-muted-foreground/80">{p.no}</b>
                                         <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-foreground/75" data-studio-shot-line>
                                             {p.dialogue
                                                 ? <><em className="not-italic font-semibold text-foreground">{p.speaker} </em>{p.dialogue}</>
@@ -4185,9 +4186,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             >
                 {editIdx !== null && cards[editIdx] ? (() => {
                     const c = cards[editIdx];
-                    // 逐镜卡片的对白取导演源稿 utterance 真值（新稿 utterance_refs / 老稿 dialogues）。
-                    const editorDraft = (production?.draft || {}) as Record<string, any>;
-                    const editorSource = (editorDraft.director?.source || {}) as Source;
+                    const editorSource = sourceOf(production);
                     // 影策 SegmentReceipt「生成依据回执」：常驻展开，每行只写本次生成实际读到的真值（state.references / 段模型能力 / 剧目设置）。
                     const receiptRows: Array<{ key: string; tone: "ok" | "warn" | "info"; label: string; value: string }> = (() => {
                         const out: Array<{ key: string; tone: "ok" | "warn" | "info"; label: string; value: string }> = [];
@@ -4281,11 +4280,10 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             {/* 影策段弹窗里「本段镜头」不单独限高：整列跟随弹窗滚动（.drama-sdx-main overflow-y-auto），
                                 这里再加 max-h + 内滚动会出现“框内滚动条 + 内容被裁”的双滚动。 */}
                             <div className="space-y-2 rounded-[8px] border border-border p-2.5" data-studio-seg-shot-cards>
-                                {c.shots.map((sh: any, si: number) => {
+                                {c.shotViews.map(({ shot: sh, lines }, si) => {
                                     const frames = Number(sh?.duration_frames || sh?.durationMs || 0);
                                     const startFrame = c.shots.slice(0, si).reduce((sum: number, prev: any) => sum + Number(prev?.duration_frames || prev?.durationMs || 0), 0);
                                     const cam = sh?.camera && typeof sh.camera === "object" ? sh.camera : {};
-                                    const lines = utterancesOfShot(editorSource, sh);
                                     const kind = lines.length ? "对白" : str(sh?.action) ? "动作" : str(sh?.visual) || str(sh?.imagePrompt) ? "画面" : "";
                                     const shotId = str(sh?.id);
                                     const movement = str(cam.movement) || str(cam.description) || str(sh?.movement);

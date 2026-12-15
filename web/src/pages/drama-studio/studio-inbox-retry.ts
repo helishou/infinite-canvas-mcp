@@ -50,6 +50,7 @@ export function pipelineRecoveryItems(pipeline: DramaPipelineStatus | null | und
             segmentId: segmentId || undefined, segmentStep: segment ? (prompt ? "prompt" : "video") : undefined,
             currentSegmentId: segmentId || undefined, runtimeTaskId: text(row.runtimeTaskId) || undefined,
             retryExhausted: Boolean(row.retryExhausted), jobId,
+            retryVersion: text(row.retryVersion) || undefined, retryTargetId: text(row.retryTargetId) || undefined,
             retryBlocked: backendBlock || (observationOnly ? "原任务状态待核对，不能重新提交" : retired ? "分集或制作段已变更，只保留历史" : undefined),
             observationOnly,
         };
@@ -62,6 +63,24 @@ export function studioRetryCandidates(items: readonly StudioInboxItem[], include
         if (item.jobId && !item.logOnly && !item.retryBlocked && (includeExhausted || !item.retryExhausted)) byId.set(item.jobId, item);
     }
     return byId;
+}
+
+/** Several failed reference images can share one assets executor. Submit it once. */
+export function studioBulkRetryTargets(items: readonly StudioInboxItem[]) {
+    const targets = new Map<string, StudioInboxItem>();
+    for (const [id, item] of studioRetryCandidates(items)) {
+        const target = item.retryTargetId || id;
+        if (!targets.has(target) || id === target) targets.set(target, item);
+    }
+    return targets;
+}
+
+export function sameRetryFailure(item: StudioInboxItem, current?: StudioInboxItem): boolean {
+    return Boolean(current && item.jobId === current.jobId && item.episodeId === current.episodeId
+        && item.segmentId === current.segmentId && item.retryTargetId === current.retryTargetId
+        && item.retryVersion === current.retryVersion
+        && (item.retryVersion || (item.runtimeTaskId === current.runtimeTaskId && item.detail === current.detail
+            && item.retryExhausted === current.retryExhausted)));
 }
 
 /** Historical tasks are only read after the item identifies an exact, verified owner. */

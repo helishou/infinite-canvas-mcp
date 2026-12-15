@@ -1,5 +1,5 @@
-import type { PipelineRow, JobRow } from "../pipeline-store.js";
-import { jobObservationWait, jobRetryBlockReason } from "./execution.js";
+import { retryVersion, type PipelineRow, type JobRow } from "../pipeline-store.js";
+import { jobObservationWait, jobRetryBlockReason, retryTarget } from "./execution.js";
 import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
 import { MAX_ATTEMPTS_HARD, STAGE_LABEL, STAGE_SHORT_LABEL, POOL_OF_KIND, POOL_LABEL, type PoolName, type JobKind } from "./stages.js";
 
@@ -91,7 +91,7 @@ function waitReason(job: JobRow, input: StatusInput, ahead: number): string | nu
     return "排队中，等待调度提交";
 }
 
-function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateState) {
+function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateState, failures: ReadonlyMap<string, Record<string, unknown>>) {
     const { approvals, sampleMode, sampleApproved } = gates;
     const jobs = queue.jobs;
     const failedSegments = new Set<string>();
@@ -116,7 +116,7 @@ function inboxOf(queue: QueueIndex, pipeline: PipelineRow | null, gates: GateSta
                 : kind === "segment_failed" ? `第${no || "?"}集 · 第${segmentIndex === null ? "?" : segmentIndex + 1}段失败`
                     : `第${no || "?"}集 · ${STAGE_LABEL[job.stage] || job.stage}失败`,
             detail: job.error || "生成失败",
-            retryBlockReason: jobRetryBlockReason(job),
+            ...failures.get(job.id),
             episodeId: job.episode_id || null, jobId: job.id, stage: job.stage,
             episodeNumber: no || null, segmentIndex,
         });
@@ -193,12 +193,18 @@ export function projectQueueStatus(input: StatusInput) {
     const jobs: Record<string, unknown>[] = [], segmentJobs: Record<string, unknown>[] = [];
     const eligible = new Set<string>();
     const byId = new Map(queue.jobs.map(job => [job.id, job]));
+    const failures = new Map<string, Record<string, unknown>>();
     for (const job of queue.jobs) {
-        if (job.status !== "failed" || String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED") || jobRetryBlockReason(job)) continue;
-        if (job.kind === "cast_image") {
-            const parent = job.episode_id ? byId.get(`${job.drama_id}:${job.episode_id}:assets`) : undefined;
-            if (parent && !["queued", "running"].includes(parent.status) && parent.attempt < MAX_ATTEMPTS_HARD) eligible.add(parent.id);
-        } else if (job.attempt < MAX_ATTEMPTS_HARD) eligible.add(job.id);
+        if (job.status !== "failed") continue;
+        const target = retryTarget(job, id => byId.get(id));
+        const retryBlockReason = jobRetryBlockReason(job)
+            || (!target ? "找不到同集参考图作业" : target.status === "queued" || target.status === "running" ? "同集参考图已在排队或运行" : null);
+        const retryExhausted = (target ?? job).attempt >= MAX_ATTEMPTS_HARD;
+        failures.set(job.id, {
+            retryVersion: retryVersion(job, target), retryExhausted, retryBlockReason,
+            ...(target && target !== job ? { retryTargetId: target.id } : {}),
+        });
+        if (target && !retryBlockReason && !retryExhausted && !String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) eligible.add(target.id);
     }
     for (const job of queue.jobs) {
         byStatus[job.status] = (byStatus[job.status] || 0) + 1;
@@ -207,7 +213,7 @@ export function projectQueueStatus(input: StatusInput) {
         const common = {
             status: job.status, label: job.label ?? null, episodeId: job.episode_id, error: job.error, attempt: job.attempt,
             retryExhausted: job.attempt >= MAX_ATTEMPTS_HARD,
-            retryBlockReason: job.status === "failed" ? jobRetryBlockReason(job) : null,
+            retryBlockReason: null, ...failures.get(job.id),
             createdAt: job.created_at ?? null, startedAt: job.started_at ?? null, finishedAt: job.finished_at ?? null,
             durationMs: jobDurationMs(job.started_at, job.finished_at), runtimeTaskId: job.task_id ?? null,
             attempts: jobAttempts(job.attempts_json), waitReason: waitReason(job, input, ahead.get(job.id) ?? 0),
@@ -219,7 +225,7 @@ export function projectQueueStatus(input: StatusInput) {
             segmentJobs.push({ jobId: job.id, id: `seg:${job.episode_id || ""}:${segmentId || job.id}:${kind}`, stage: kind, kind, ...common, segmentId });
         }
     }
-    const inbox = inboxOf(queue, pipeline, gates);
+    const inbox = inboxOf(queue, pipeline, gates, failures);
     return {
         jobs, segmentJobs, stages, totals: byStatus,
         jobCounts: {

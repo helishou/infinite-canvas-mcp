@@ -51,6 +51,41 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     await back(menu);
     assert.ok(await canvasLayer.isVisible(), "Back collapsed the canvas instead of closing its menu");
 
+    const note = canvas.locator('[data-node-id="note"]').first();
+    const panel = canvas.locator("[data-canvas-node-panel]").first();
+    const more = button("全部节点操作");
+    for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }]) {
+        await page.setViewportSize(viewport);
+        for (const [trigger, label] of [["添加", "文本"], ["画布操作", "清空画布"]]) {
+            await button(trigger).tap();
+            const item = page.getByRole("menuitem", { name: label, exact: true });
+            await item.waitFor();
+            await back(item);
+            assert.ok(await canvasLayer.isVisible(), `Back collapsed the canvas under ${trigger}`);
+        }
+        await note.tap();
+        await panel.waitFor();
+        await more.tap();
+        const actions = page.locator(".canvas-node-actions-menu").getByRole("menu");
+        await actions.waitFor();
+        await back(actions);
+        assert.equal(await more.getAttribute("aria-expanded"), "false");
+        assert.ok(await panel.isVisible(), "Closing More must not also close the node editor");
+        await back(panel);
+        assert.ok(await canvasLayer.isVisible(), "Closing the node editor must not also collapse the canvas");
+        assert.equal(await canvas.locator(".node-element").count(), 1);
+        console.log("PASS", theme, viewport.width, "Back: Add, canvas actions, More, anchored node editor");
+    }
+
+    // Following a menu action should leave only its confirmation on the stack.
+    await button("画布操作").tap();
+    await page.getByRole("menuitem", { name: "清空画布" }).tap();
+    const clear = page.getByRole("dialog", { name: "清空画布？" });
+    await clear.waitFor();
+    await back(clear);
+    assert.ok(await note.isVisible(), "Back must cancel Clear without losing the node");
+    assert.ok(await page.getByRole("menuitem", { name: "清空画布" }).isHidden());
+
     await button("与导演对话").tap();
     const director = page.locator('#canvas-director-dialog[aria-hidden="false"]');
     await director.waitFor();
@@ -70,6 +105,12 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     await canvasLayer.waitFor();
     const nativeClose = await page.evaluate(() => Boolean(window.CloseWatcher));
     if (nativeClose) {
+        await button("添加").tap();
+        const create = page.locator(".canvas-create-menu");
+        await create.waitFor();
+        await page.evaluate(() => window.requestFixtureClose());
+        await create.waitFor({ state: "hidden" });
+        assert.ok(await canvasLayer.isVisible(), "Native close must dismiss Add before the canvas");
         await page.evaluate(() => window.requestFixtureClose());
         await canvasLayer.waitFor({ state: "hidden" });
     } else await back(canvasLayer);

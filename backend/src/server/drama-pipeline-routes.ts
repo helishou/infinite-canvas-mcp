@@ -4,6 +4,7 @@
  */
 import type { Router } from "express";
 import { z } from "zod";
+import { StaleRetryError } from "../drama/pipeline/execution.js";
 import type { DramaPipeline } from "../drama/pipeline.js";
 import type { BackendDatabase } from "../db.js";
 import { adoptSharedAssetImage, bindPipelineAssetImage, restoreAssetsFromCanvas } from "../drama/pipeline-asset-image.js";
@@ -91,7 +92,8 @@ const rewriteScriptSchema = z.object({
 }).strict();
 
 const approveSchema = z.object({ episodeId: z.string().min(1) }).strict();
-const manualRetrySchema = z.object({ jobId: z.string().min(1) }).strict();
+const jobIdSchema = z.object({ jobId: z.string().min(1) }).strict();
+const manualRetrySchema = jobIdSchema.extend({ retryVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const releaseSchema = z.object({ target: z.enum(["assets", "episodes", "all"]).default("all") }).strict();
 const bindAssetImageSchema = z.object({
     episodeId: z.string().min(1),
@@ -211,7 +213,14 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             const statusSegmentJobs = (result as any).segmentJobs as Array<Record<string, unknown>> | undefined;
             const byRowId = new Map<string, Record<string, unknown>>();
             for (const row of statusSegmentJobs || []) byRowId.set(String(row.id || ""), row);
-            for (const row of segmentQueue) byRowId.set(String(row.id || ""), row);
+            for (const row of segmentQueue) {
+                const id = String(row.id || "");
+                const live = byRowId.get(id);
+                // A cached failure or an older task must never replace a live retry identity.
+                if ((live?.status === "failed" || (row.jobId && row.status === "failed"))
+                    && (!live || live.jobId !== row.jobId || live.retryVersion !== row.retryVersion)) continue;
+                byRowId.set(id, row);
+            }
             const mergedSegmentJobs = [...byRowId.values()];
             result.segmentJobs = segmentJobsDetail ? mergedSegmentJobs as never : undefined;
             if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(mergedSegmentJobs) as never;
@@ -290,13 +299,13 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
     // 人工单作业重试：只有用户点击才绕过熔断上限，重置 attempt 后重新入队。
     router.post("/drama/:dramaId/pipeline/retry-job", (req, res) => {
         const parsed = manualRetrySchema.safeParse(req.body || {});
-        if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
-        try { res.json(pipeline.retryJobManually(String(req.params.dramaId), parsed.data.jobId)); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "作业 ID 或失败记录标识无效" });
+        try { res.json(pipeline.retryJobManually(String(req.params.dramaId), parsed.data.jobId, parsed.data.retryVersion)); }
+        catch (error) { res.status(error instanceof StaleRetryError ? 409 : 400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     // 人工取消单条作业：只作用于该剧目这一条，不暂停整条流水线，也不触碰其它集。
     router.post("/drama/:dramaId/pipeline/cancel-job", (req, res) => {
-        const parsed = manualRetrySchema.safeParse(req.body || {});
+        const parsed = jobIdSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
         try { res.json(pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }

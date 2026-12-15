@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry.js";
+import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry.js";
 import type { BackendRuntimeTask } from "@/services/backend-api";
 
 const episodes = [{ id: "E", no: 4, title: "第4集", canvasId: "C" }];
@@ -57,4 +57,19 @@ test("lost retry receipt observes exact job without treating a status as a POST 
     assert.match(studioRetryObservation(snapshot, "B"), /当前仍显示失败/);
     assert.match(studioRetryObservation(snapshot, "legacy"), /未确认是否受理/);
     assert.match(studioRetryObservation(null, "A"), /未自动重发/);
+});
+
+test("a shared reference-image parent is retried once, without swapping a confirmed child or failure", () => {
+    const items = pipelineRecoveryItems({ ok: true, jobs: ["A", "B"].map(id => ({
+        id, episodeId: "E", kind: "cast_image", stage: "cast_image", status: "failed",
+        retryVersion: "failure-" + id, retryTargetId: "assets-parent",
+    })) }, episodes);
+    assert.deepEqual([...studioBulkRetryTargets(items).keys()], ["assets-parent"]);
+    const confirmed = items[0];
+    assert.equal(confirmed.retryVersion, "failure-A");
+    assert.equal(sameRetryFailure(confirmed, items[1]), false);
+    assert.equal(sameRetryFailure(confirmed, { ...confirmed, retryVersion: "next" }), false);
+    assert.equal(sameRetryFailure(confirmed, { ...confirmed, retryVersion: undefined }), false);
+    assert.equal(sameRetryFailure(confirmed, { ...confirmed, retryTargetId: "other" }), false);
+    assert.equal(sameRetryFailure(confirmed, { ...confirmed }), true);
 });

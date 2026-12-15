@@ -37,6 +37,18 @@ export function isLegacyTaskObservationError(error: unknown): boolean {
     return /ENGINE_VIDEO_STATUS_UNVERIFIED|TASK_(?:TIMEOUT|OBSERVATION_PENDING)|查询\s*ComfyUI\s*任务状态失败|ComfyUI\s*(?:任务)?状态查询失败/i.test(String(error || ""));
 }
 
+export class StaleRetryError extends Error {
+    constructor() { super("作业状态或失败记录已变化，请刷新后核对"); }
+}
+
+/** Display-only cast jobs can only requeue the exact episode's assets executor. */
+export function retryTarget(job: JobRow, lookup: (id: string) => JobRow | undefined) {
+    if (job.kind !== "cast_image") return job;
+    const parent = job.episode_id ? lookup(`${job.drama_id}:${job.episode_id}:assets`) : undefined;
+    return parent && parent.drama_id === job.drama_id && parent.episode_id === job.episode_id
+        && parent.kind === "assets" && parent.stage === "assets" ? parent : undefined;
+}
+
 export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_id">): string | null {
     if (!["video", "segment_video"].includes(job.kind)) return null;
     return isLegacyTaskObservationError(job.error) || (job.task_id && /fetch failed/i.test(String(job.error || "")))

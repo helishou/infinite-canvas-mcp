@@ -8,7 +8,7 @@
  * 没有真值（无 shots / 无 fps / 无时长）时不编造：返回空列表或按可用帧数均分。
  */
 import { buildSegmentTargetIndex } from "./studio-segment-targets";
-import { studioRows, utterancesOfShot, type StudioRow, type StudioSource } from "./studio-utterance";
+import { studioRows, speakerRegistryOf, utterancesOfShot, type StudioRow, type StudioSource } from "./studio-utterance";
 
 export type PreviewClip = {
     id?: string;
@@ -193,6 +193,7 @@ export function finalPreviewTimeline(
     const rawTotal = cursor;
     const globalScale = num(options.videoDuration) > 0 && rawTotal > 0 ? num(options.videoDuration) / rawTotal : 1;
     const result: FinalPreviewShot[] = [];
+    const speakers = speakerRegistryOf(source);
     for (const group of timed) {
         let t = group.start * globalScale;
         group.shots.forEach((sh, j) => {
@@ -200,7 +201,7 @@ export function finalPreviewTimeline(
                 ? group.localSecs[j] * group.scale
                 : group.dur / Math.max(1, group.shots.length);
             const end = t + local * globalScale;
-            const lines = utterancesOfShot(source, sh);
+            const lines = utterancesOfShot(source, sh, speakers);
             const cam = (sh.camera || {}) as StudioRow;
             const order = Number(sh.story_order ?? NaN);
             const index = shotOffset + result.length;

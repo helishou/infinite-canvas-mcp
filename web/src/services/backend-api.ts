@@ -1638,8 +1638,8 @@ export function retryFailedDramaPipeline(dramaId: string) {
     return request<{ ok: boolean; requeued?: number; skippedByLimit?: number }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-failed`, {});
 }
 /** 人工确认的单作业重试：显式重置 attempt 绕过熔断上限（自动 retryFailed 不会重排超限作业）。 */
-export function retryDramaPipelineJob(dramaId: string, jobId: string) {
-    return request<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId });
+export function retryDramaPipelineJob(dramaId: string, jobId: string, retryVersion?: string) {
+    return request<{ ok: boolean; jobId?: string; retriedCastJobId?: string }>("POST", `/drama/${encodeURIComponent(dramaId)}/pipeline/retry-job`, { jobId, retryVersion });
 }
 /** 人工取消单条排队作业：只取消这一条，不暂停整条流水线。 */
 export function cancelDramaPipelineJob(dramaId: string, jobId: string) {

@@ -17,6 +17,8 @@ description: Implemented changes that still need manual verification
 
 
 - Studio inbox: with mocked services, open a historical prompt failure and a video failure from the same episode. Check the exact prompt editor and video card, including after a Clip ID mapping, with no retry or generation request. A deleted segment must not open another target; bulk retry is disabled when no actual job can be requeued.
+- Studio retries across two tabs: retry and fail the same job again in one tab; its stale confirmation in the other tab must not requeue the newer failure. Confirm shared reference-image parent jobs are submitted only once.
+- Long storyboard dialogue: after editing a Clip prompt, verify shot-local dialogue, cross-shot references, and episode-wide numbering. The same source snapshot must not repeatedly scan registries.
 
 - Studio episode list: check an episode with an H3 Clip and no failed logs, then one where the same operation succeeded after a failure. Neither the list nor the inbox should report a failure. Keep review prompts visible and verify that successful prompt writing does not dismiss a video failure.
 
@@ -35,6 +37,8 @@ description: Implemented changes that still need manual verification
 - Studio media previews: open Storyboard and confirm cards load still covers without requesting Clip video until opened. In Final, only the main player should request video. Scroll to load more shot thumbnails, click a shot to verify the seek, and check on a production-sized episode after deploying both web and backend.
 
 - H3 batches: use a stub video provider. Queue two Clips, edit one prompt before dispatch and verify both use the queued inputs. Only the unchanged Clip should switch to the new result. Repeat after changing the H3 default model and check history for both Clips.
+
+- On a phone, open the canvas from the workbench. Back should dismiss Add or Canvas actions without collapsing the canvas, and cancel Clear without deleting nodes. Select a text node and open More. Successive Back presses should close More, the editor beneath the node, then the canvas, preserving the workbench draft.
 
 - Canvas: in both themes, verify node editors and anchored pop-ups, Clip drops, clipboard ownership, result batches and asset writes. Browser fixtures cover mocked services; test file import and mobile gestures on a physical device separately.
 

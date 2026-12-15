@@ -72,12 +72,12 @@ import { canonicalH3AspectRatio } from "@basketikun/canvas-agent/plugins/minimax
 import { learnedRulesCompact } from "./learned-rules.js";
 import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
 
-import { PipelineStore, type JobRow, type PipelineRow } from "./pipeline-store.js";
+import { PipelineStore, retryVersion, type JobRow, type PipelineRow } from "./pipeline-store.js";
 import { collectFinalClips, productionRenderManifest, renderReadiness } from "./final-composer.js";
 import { productionSubtitleTracks } from "./jianying-export.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
-import { executeClaim, backoffMs, PAUSED_BY_USER, TaskObservationPending, jobObservationWait, isLegacyTaskObservationError, jobRetryBlockReason } from "./pipeline/execution.js";
+import { executeClaim, backoffMs, PAUSED_BY_USER, TaskObservationPending, jobObservationWait, isLegacyTaskObservationError, jobRetryBlockReason, retryTarget, StaleRetryError } from "./pipeline/execution.js";
 import {
     BudgetReservations, type BudgetHold, type BudgetState,
     budgetReached, DEFAULT_STEP_COST_MICROCREDITS, sumExternalHeld, sumExternalSpend, taskCostMicrocredits,
@@ -4114,8 +4114,7 @@ export class DramaPipeline {
                 if (mine >= 0 && theirs > mine) return true;
                 return stageRank(item.stage) > stageRank(job.stage);
             });
-            if (!blocks) continue;
-            this.store.requeueForRetry(job.id);
+            if (!blocks || !this.store.requeueForRetry(job)) continue;
             this.recoveredJobs.set(job.id, recoveredTimes + 1);
             this.store.log(job.drama_id, `解除阻塞并重新排队 ${job.stage}/${job.kind}（${job.id}，第 ${recoveredTimes + 1} 次自愈）：${message.slice(0, 80)}`, "warn", job.episode_id, job.id);
             this.wake(job.drama_id);
@@ -4228,7 +4227,7 @@ export class DramaPipeline {
         let skippedOrphan = 0;
         // cast_image 是展示行（pool 为空，dispatch 永不领取）：失败时只重排同集 assets 父作业，
         // 由父作业重跑时经 castJobIds 回写子行状态。直接 requeue 子行只会把它永久留在 queued。
-        const requeuedParents = new Set<string>();
+        const requeuedTargets = new Set<string>();
         for (const job of failed) {
             // 归档集不参与重试：用户已按「这集做完」归档，重试会把它重新拉起来跑。
             if (job.episode_id && archivedIds.has(String(job.episode_id))) { skippedArchived += 1; continue; }
@@ -4236,34 +4235,22 @@ export class DramaPipeline {
             // 与孤儿 queued 对账同口径，此处以失败态同样拦截并单独计数，不静默吞。
             if (String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) { skippedOrphan += 1; continue; }
             if (jobRetryBlockReason(job)) { skippedUnverified += 1; continue; }
-            if (job.kind === "cast_image") {
-                const parentId = `${dramaId}:${job.episode_id || ""}:assets`;
-                const parent = parentId.endsWith(":assets") && job.episode_id ? this.store.job(parentId) : undefined;
-                if (!parent) { skippedByLimit += 1; continue; }
-                if (requeuedParents.has(parent.id)) continue;
-                if (["queued", "running"].includes(String(parent.status))) { requeuedParents.add(parent.id); continue; }
-                if (parent.attempt >= MAX_ATTEMPTS_HARD) { skippedByLimit += 1; continue; }
-                this.store.requeueForRetry(parent.id);
-                requeued += 1;
-                this.retryAt.delete(parent.id);
-                requeuedParents.add(parent.id);
-                byKind[parent.kind] = (byKind[parent.kind] || 0) + 1;
-                continue;
-            }
-            // 熔断：历史 attempt 已远超硬上限的作业说明反复失败无望，不再 requeue，
-            // 保持 failed 终态等人工介入，杜绝「超限fail→retryFailed再捞起」的死循环。
-            if (job.attempt >= MAX_ATTEMPTS_HARD) {
-                this.store.log(dramaId, `作业已达重试上限，保留失败终态需人工介入 ${job.stage}/${job.kind} (${job.id}) attempt=${job.attempt}`, "error", job.episode_id, job.id);
+            const target = retryTarget(job, id => this.store.job(id));
+            if (!target) { skippedByLimit += 1; continue; }
+            if (requeuedTargets.has(target.id) || target.status === "queued" || target.status === "running") continue;
+            if (target.attempt >= MAX_ATTEMPTS_HARD) {
+                this.store.log(dramaId, `作业已达重试上限，保留失败终态需人工介入 ${target.stage}/${target.kind} (${target.id}) attempt=${target.attempt}`, "error", target.episode_id, target.id);
                 skippedByLimit += 1;
                 continue;
             }
-            byKind[job.kind] = (byKind[job.kind] || 0) + 1;
-            if (job.kind === "render" && String(this.store.jobPayload(job).renderRecoveryStorageKey || "")) {
+            if (!this.store.requeueForRetry(target, target === job ? undefined : job)) { skippedUnverified += 1; continue; }
+            requeuedTargets.add(target.id);
+            byKind[target.kind] = (byKind[target.kind] || 0) + 1;
+            if (target.kind === "render" && String(this.store.jobPayload(target).renderRecoveryStorageKey || "")) {
                 replayedRender += 1;
             }
-            this.store.requeueForRetry(job.id);
             requeued += 1;
-            this.retryAt.delete(job.id);
+            this.retryAt.delete(target.id);
         }
         const parts = Object.entries(byKind).map(([kind, n]) => `${kind}:${n}`).join(" ");
         this.store.log(dramaId, `失败作业分级重试：${requeued} 条${parts ? `（${parts}）` : ""}；熔断保留 ${skippedByLimit} 条；归档集跳过 ${skippedArchived} 条；孤儿作废跳过 ${skippedOrphan} 条；状态待核验 ${skippedUnverified} 条；其中 render 复用已合成成片 ${replayedRender} 条`);
@@ -4275,9 +4262,12 @@ export class DramaPipeline {
      * 人工从待处理卡片确认的单作业重试：显式重置 attempt 并重新入队，不受自动熔断上限限制。
      * 仅用户主动点击才调用；自动 retryFailed 仍跳过超限作业，避免「超限→自动再捞起」死循环。
      */
-    retryJobManually(dramaId: string, jobId: string): { ok: boolean; jobId: string; stage: string; kind: string; retriedCastJobId?: string } {
+    retryJobManually(dramaId: string, jobId: string, expectedVersion?: string): { ok: boolean; jobId: string; stage: string; kind: string; retriedCastJobId?: string } {
         const job = this.store.job(jobId);
         if (!job || job.drama_id !== dramaId) throw new Error("作业不存在或不属于该剧本");
+        const target = retryTarget(job, id => this.store.job(id));
+        if (!target) throw new Error("CAST_IMAGE_PARENT_MISSING: 找不到同集 assets 父作业，无法重试该参考图");
+        if (expectedVersion !== undefined && (job.status !== "failed" || expectedVersion !== retryVersion(job, target))) throw new StaleRetryError();
         if (job.status !== "failed") throw new Error("只有失败的作业可以手动重试");
         // 已作废孤儿不可单项重试：段已不在当前制作稿，复活只会错段生成；明确拒绝而非静默重排。
         if (String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) throw new Error("该段已不在当前制作稿（作业已作废），不可重试；如需生成请在新段上重新发起");
@@ -4285,24 +4275,18 @@ export class DramaPipeline {
         if (job.episode_id && this.archivedIdsOf(dramaId).has(String(job.episode_id))) throw new Error("该集已归档，按已完成对待；如需重试请先取消归档");
         const retryBlockReason = jobRetryBlockReason(job);
         if (retryBlockReason) throw new Error(retryBlockReason);
-        // 展示行没有执行者：手动重试改为重排同集 assets 父作业，由父作业回写子行，子行本身不入队。
-        if (job.kind === "cast_image") {
-            const parent = job.episode_id ? this.store.job(`${dramaId}:${job.episode_id}:assets`) : undefined;
-            if (!parent) throw new Error("CAST_IMAGE_PARENT_MISSING: 找不到同集 assets 父作业，无法重试该参考图");
-            if (["queued", "running"].includes(String(parent.status))) {
-                return { ok: true, jobId: parent.id, stage: parent.stage, kind: parent.kind, retriedCastJobId: job.id };
-            }
-            this.store.requeueForRetry(parent.id);
-            this.retryAt.delete(parent.id);
-            this.store.log(dramaId, `人工重试参考图 ${job.stage}/${job.kind} (${job.id})：改为重排 assets 父作业 (${parent.id})，由父作业回写子行状态`, "warn", job.episode_id, job.id);
-            this.requestDramaWork(dramaId);
-            return { ok: true, jobId: parent.id, stage: parent.stage, kind: parent.kind, retriedCastJobId: job.id };
+        const cast = target === job ? undefined : job;
+        const receipt = { ok: true, jobId: target.id, stage: target.stage, kind: target.kind,
+            ...(cast ? { retriedCastJobId: job.id } : {}) };
+        if (target.status === "queued" || target.status === "running") {
+            if (expectedVersion !== undefined) throw new StaleRetryError();
+            return receipt; // Legacy cast request already covered by the active parent.
         }
-        this.store.requeueForRetry(job.id);
-        this.retryAt.delete(job.id);
-        this.store.log(dramaId, `人工重试 ${job.stage}/${job.kind} (${job.id})：重置 attempt 并重新入队，不受自动熔断上限约束`, "warn", job.episode_id, job.id);
+        if (!this.store.requeueForRetry(target, cast)) throw new StaleRetryError();
+        this.retryAt.delete(target.id);
+        this.store.log(dramaId, `人工重试 ${job.stage}/${job.kind} (${job.id})：重置 ${target.id} 尝试次数并重新入队`, "warn", job.episode_id, job.id);
         this.requestDramaWork(dramaId);
-        return { ok: true, jobId: job.id, stage: job.stage, kind: job.kind };
+        return receipt;
     }
 
     /**
@@ -4605,11 +4589,12 @@ export class DramaPipeline {
                             episodeId, jobId: real?.id || null,
                             error: rowError,
                             retryBlockReason: real && mapped === "failed" ? jobRetryBlockReason(real) : null,
+                            retryVersion: real && mapped === "failed" ? retryVersion(real) : undefined,
                             waitReason: observationWait
                                 || (ownsWait && (!videoTaskId || mapped === "queued" || mapped === "running") ? waiting : "") || staleNote || null,
                             segmentId: String(segment.id || ""),
                             attempt: Number(real?.attempt || 0),
-                            retryExhausted: false,
+                            retryExhausted: Number(real?.attempt || 0) >= MAX_ATTEMPTS_HARD,
                             createdAt: real?.created_at || startedAt,
                             startedAt: real?.started_at || startedAt,
                             finishedAt: real?.finished_at || finishedAt,
@@ -4684,11 +4669,12 @@ export class DramaPipeline {
                             label: `第${no}集 · ${kindLabel}（旧段 ${sid || "?"}，已重拆）`,
                             episodeId, jobId: job.id, error: job.error || null,
                             retryBlockReason: mapped === "failed" ? jobRetryBlockReason(job) : null,
+                            retryVersion: mapped === "failed" ? retryVersion(job) : undefined,
                             waitReason: orphanCanceled
                                 ? "该段已不在当前制作稿（已重拆/重排），作业行已作废，不再计入排队"
                                 : "该段已不在当前制作稿（已重拆/重排），作业行仍计入计数",
                             segmentId: sid, attempt: Number(job.attempt || 0),
-                            retryExhausted: Number(job.attempt || 0) >= 6,
+                            retryExhausted: Number(job.attempt || 0) >= MAX_ATTEMPTS_HARD,
                             createdAt: job.created_at || null, startedAt: job.started_at || null,
                             finishedAt: job.finished_at || null, durationMs: jobDurationMs(job.started_at, job.finished_at),
                             runtimeTaskId: job.task_id || null, model: null, workflow: null, prompt: null,

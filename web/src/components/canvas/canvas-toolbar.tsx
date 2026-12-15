@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { useCanvasTransientEscape } from "@/lib/canvas/canvas-host";
 import { Button, Dropdown, Tooltip, type MenuProps } from "antd";
 import { Plus, Upload, MousePointer2, Hand, Undo2, Redo2, Ellipsis, Focus, PencilLine, Grid2x2, Trash2, Group, Scaling, Download } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -78,6 +80,15 @@ export function CanvasToolbar({
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore(state => state.theme)];
     useNodeRegistryVersion();
+    const [menu, setMenu] = useState<"add" | "actions" | null>(null);
+    useCanvasTransientEscape(menu !== null, () => setMenu(null));
+    const menuProps = (id: NonNullable<typeof menu>) => ({
+        open: menu === id,
+        onOpenChange: (open: boolean) => {
+            if (open) setMenu(id);
+            else setMenu(current => current === id ? null : current);
+        },
+    });
     const dockRef = useCanvasTouchButtons("button[data-canvas-history]");
     const extensionDefs = listNodeDefinitions().filter(def => def.showInCreateMenu !== false && getNodePluginId(def.type) !== "builtin");
     const item = (key: string, onClick: () => void) => ({ key, label: t(`canvas.toolbar.${key}`), onClick });
@@ -93,9 +104,9 @@ export function CanvasToolbar({
             <Tooltip title={t("canvas.undo")}><Button data-canvas-history type="text" aria-label={t("canvas.undo")} disabled={!canUndo} onClick={onUndo} icon={<Undo2 className="size-4" />} /></Tooltip>
             <Tooltip title={t("canvas.redo")}><Button data-canvas-history type="text" aria-label={t("canvas.redo")} disabled={!canRedo} onClick={onRedo} icon={<Redo2 className="size-4" />} /></Tooltip>
             <span className="mx-1 h-5 border-l border-border" />
-            <Dropdown destroyOnHidden trigger={["click"]} placement="top" popupRender={menu => <div className="canvas-create-menu">{menu}</div>} menu={{ items: creationItems, style: { maxHeight: "min(520px, 65dvh)", overflowY: "auto" } }}><Button type="text" icon={<Plus className="size-4" />}>{t("canvasChrome.add")}</Button></Dropdown>
+            <Dropdown {...menuProps("add")} destroyOnHidden trigger={["click"]} placement="top" popupRender={menu => <div className="canvas-create-menu">{menu}</div>} menu={{ items: creationItems, style: { maxHeight: "min(520px, 65dvh)", overflowY: "auto" } }}><Button type="text" icon={<Plus className="size-4" />}>{t("canvasChrome.add")}</Button></Dropdown>
             <Tooltip title={t("canvas.toolbar.upload")}><Button type="text" aria-label={t("canvas.toolbar.upload")} onClick={onUpload} icon={<Upload className="size-4" />} /></Tooltip>
-            <Dropdown destroyOnHidden trigger={["click"]} placement="topRight" menu={{ items: [{ type: "group", label: t("canvasChrome.danger"), children: [{ key: "clear", danger: true, label: t("canvas.toolbar.clear"), onClick: onClear }] }] }}><Button type="text" aria-label={t("canvasChrome.canvasActions")} icon={<Ellipsis className="size-4" />} /></Dropdown>
+            <Dropdown {...menuProps("actions")} destroyOnHidden trigger={["click"]} placement="topRight" menu={{ items: [{ type: "group", label: t("canvasChrome.danger"), children: [{ key: "clear", danger: true, label: t("canvas.toolbar.clear"), onClick: onClear }] }] }}><Button type="text" aria-label={t("canvasChrome.canvasActions")} icon={<Ellipsis className="size-4" />} /></Dropdown>
         </div>
         {showSelectionActions && selectedCount > 0 && <div className="canvas-selection-actions" style={{ color: theme.toolbar.item }} onPointerDown={event => event.stopPropagation()}>
             <Tooltip title={t("canvasChrome.selected", { count: selectedCount })}><span className="canvas-selection-count" aria-label={t("canvasChrome.selected", { count: selectedCount })}>{selectedCount}</span></Tooltip>

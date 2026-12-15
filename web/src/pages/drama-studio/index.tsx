@@ -86,7 +86,7 @@ import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioInboxTab } from "./studio-inbox-tab";
-import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
+import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
 import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus } from "./studio-inbox-failures";
 
 /**
@@ -558,7 +558,7 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     const pause = (status as DramaPipelineStatus & { pause?: { paused?: boolean; reason?: string | null } }).pause;
     const jobs = (status.jobs || []).map((job) => [
         job.id, job.stage, job.kind, job.status, job.attempt, job.episodeId, job.error,
-        job.retryExhausted, job.retryBlockReason, job.createdAt, job.startedAt, job.finishedAt, job.durationMs,
+        job.retryExhausted, job.retryBlockReason, job.retryVersion, job.createdAt, job.startedAt, job.finishedAt, job.durationMs,
         job.runtimeTaskId, job.waitReason, Array.isArray(job.attempts) ? job.attempts.length : 0,
     ].join("\u0001")).join("\u0002");
     // segmentJobs 必须进签名：段提示词/段视频是独立通道（后端 status 的 jobs 已剔除 segment_*，
@@ -566,11 +566,11 @@ function pipelineStateSignature(status: DramaPipelineStatus | null | undefined):
     // 会被旧快照盖住——页脚 jobCounts 已更新、列表却停在上一帧。只取列表真正消费的字段拼签名，
     // 避免把每段 prompt/model 等大字段塞进签名导致每次轮询都视为变化。
     const segmentJobs = ((status as DramaPipelineStatus & { segmentJobs?: Array<Record<string, unknown>> }).segmentJobs || []).map((job) => [
-        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitReason, job.retryExhausted, job.retryBlockReason,
+        job.id, job.jobId, job.stage, job.kind, job.status, job.episodeId, job.error, job.waitReason, job.retryExhausted, job.retryBlockReason, job.retryVersion,
         job.createdAt, job.startedAt, job.finishedAt, job.durationMs, job.runtimeTaskId, job.segmentId,
     ].join("\u0001")).join("\u0002");
     const inbox = (status.inbox || []).map(job => [job.id, job.jobId, job.kind, job.stage, job.severity,
-        job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.detail,
+        job.episodeId, job.segmentId, job.runtimeTaskId, job.retryExhausted, job.retryBlockReason, job.retryVersion, job.detail,
     ].join("\u0001")).join("\u0002");
     return [
         status.pipeline?.status, status.pipeline?.review_mode, status.pipeline?.media_mode,
@@ -1146,7 +1146,7 @@ function DramaStudioInner() {
     // 重新置 running，此时即使集状态还停在已完成，也必须继续显示暂停/继续入口。
     const showProductionControls = !pipelineAllDone || productionState.stage !== "done";
     const formalRecoveryItems = useMemo(() => pipelineRecoveryItems(pipeline, episodes), [pipeline, episodes]);
-    const batchRecoveryJobs = useMemo(() => studioRetryCandidates(formalRecoveryItems), [formalRecoveryItems]);
+    const batchRecoveryJobs = useMemo(() => studioBulkRetryTargets(formalRecoveryItems), [formalRecoveryItems]);
     const pipelineFailedCount = formalRecoveryItems.length;
     const pipelineRetryableCount = batchRecoveryJobs.size;
     const unlistedRetryJobs = Math.max(0, Number(pipeline?.jobCounts?.retryableFailed || 0) - pipelineRetryableCount
@@ -2158,7 +2158,7 @@ function DramaStudioInner() {
             const safe = studioRetryCandidates(pipelineRecoveryItems(snapshot, episodes), includeExhausted);
             const failures: Array<{ id: string; title: string; reason: string }> = [];
             const ready = items.filter(item => {
-                if (item.jobId && safe.has(item.jobId)) return true;
+                if (item.jobId && sameRetryFailure(item, safe.get(item.jobId))) return true;
                 failures.push({ id: item.id, title: item.title, reason: "当前状态或归属已变化，未重新排队" });
                 return false;
             });
@@ -2168,8 +2168,12 @@ function DramaStudioInner() {
             for (const item of ready) {
                 try {
                     if (retryOwnerRef.current !== pipelineOwner || useBackendStore.getState().url !== backendUrl) throw new Error("剧目或后端已切换，未提交");
-                    const res = await retryDramaPipelineJob(dramaId, item.jobId!);
-                    if (res?.ok && (res.jobId === item.jobId || (res.jobId && res.retriedCastJobId === item.jobId))) requeued += 1;
+                    const res = await retryDramaPipelineJob(dramaId, item.jobId!, item.retryVersion);
+                    const matches = item.retryTargetId
+                        ? res?.jobId === item.retryTargetId && res.retriedCastJobId === item.jobId
+                        : res?.jobId === item.jobId || (!item.retryVersion && item.kind === "cast_failed" && item.episodeId
+                            && res?.jobId === `${dramaId}:${item.episodeId}:assets` && res.retriedCastJobId === item.jobId);
+                    if (res?.ok && matches) requeued += 1;
                     else uncertain.push(item);
                 } catch (error) {
                     // A dropped response is not a rejected write. Never replay the POST here.
@@ -2182,7 +2186,7 @@ function DramaStudioInner() {
             if (retryOwnerRef.current !== pipelineOwner || useBackendStore.getState().url !== backendUrl) return;
             if (next?.ok) setPipeline(next);
             const observations = uncertain.map(item => ({
-                id: item.id, title: item.title, reason: studioRetryObservation(next, item.jobId!),
+                id: item.id, title: item.title, reason: studioRetryObservation(next, item.retryTargetId || item.jobId!),
             }));
             if (failures.length || observations.length) modal.info({
                 title: `已确认重新排队 ${requeued} 项${failures.length ? ` · ${failures.length} 项未重新排队` : ""}${observations.length ? ` · ${observations.length} 项未收到回执` : ""}`,

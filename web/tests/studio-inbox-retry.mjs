@@ -32,6 +32,7 @@ try {
     const writes = [], errors = [], done = new Set();
     let refuseB = true;
     let dropA = false;
+    let retryVersion;
     page.on("pageerror", error => errors.push(error.message));
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
@@ -47,7 +48,7 @@ try {
             jobCounts: { failed: 3 - done.size, retryableFailed: 3 - done.size, running: 0, queued: done.size, succeeded: 0 },
             inbox: Object.values(real).filter(item => !done.has(item.jobId)),
             segmentJobs: [
-                { id: "seg:ep4:A:video", jobId: "job-real-a", stage: "video", segmentId: "A", episodeId: "ep4", status: done.has("job-real-a") ? "queued" : "failed" },
+                { id: "seg:ep4:A:video", jobId: "job-real-a", retryVersion, stage: "video", segmentId: "A", episodeId: "ep4", status: done.has("job-real-a") ? "queued" : "failed" },
                 { id: "seg:ep4:B:prompts", jobId: "job-real-b", stage: "prompts", segmentId: "B", episodeId: "ep4", status: done.has("job-real-b") ? "queued" : "failed" },
                 { id: "seg:ep4:old:video", stage: "video", segmentId: "old", episodeId: "ep4", status: "failed" },
             ],
@@ -117,6 +118,29 @@ try {
     await retryA.waitFor({ state: "hidden" });
     assert.equal(writes.filter(write => write.body?.jobId === "job-real-a").length, 2);
     assert.equal(writes.length, 4);
+    await unknown.getByRole("button", { name: "OK", exact: true }).click();
+    await unknown.waitFor({ state: "hidden" });
+
+    // Another tab completes a retry and the same job fails again before confirmation.
+    done.delete("job-real-a");
+    dropA = false;
+    retryVersion = "a".repeat(64);
+    await page.reload({ waitUntil: "commit" });
+    await navigation.getByRole("button", { name: /待处理/ }).click({ timeout: 60_000 });
+    await retryA.click();
+    await confirmation.locator(".ant-modal-confirm-title").waitFor();
+    retryVersion = "b".repeat(64);
+    await confirmation.getByRole("button", { name: "确认重试" }).click();
+    const stale = page.getByRole("dialog", { name: "已确认重新排队 0 项 · 1 项未重新排队", exact: true });
+    await stale.getByText("当前状态或归属已变化", { exact: false }).waitFor();
+    assert.equal(writes.length, 4, "stale dialog must not submit the new failure");
+    await stale.getByRole("button", { name: "OK", exact: true }).click();
+    await stale.waitFor({ state: "hidden" });
+    await retryA.click();
+    await confirmation.getByRole("button", { name: "确认重试" }).click();
+    await retryA.waitFor({ state: "hidden" });
+    assert.equal(writes.length, 5);
+    assert.deepEqual(writes.at(-1).body, { jobId: "job-real-a", retryVersion });
     assert.deepEqual(errors, []);
     console.log("Studio retries confirmed job IDs only; separates unseen work, partial failures and read-only remote observation.");
 } finally {

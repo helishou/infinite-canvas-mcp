@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { useCanvasHost, useCanvasTransientEscape } from "@/lib/canvas/canvas-host";
 import { createPortal } from "react-dom";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
@@ -934,6 +935,8 @@ export const CanvasNode = React.memo(function CanvasNode({
     };
 
     const panelContent = showPanel && !isGroup && renderPanel ? renderPanel(data) : null;
+    // Anchored editors have their own keyboard shortcuts but still own a Back step.
+    useMobileBack(Boolean(active && panelContent && !panelContainer), () => onClosePanel?.(), "panel");
     useCanvasTransientEscape(Boolean(panelContent && panelContainer), () => onClosePanel?.(), true);
     const compact = scale < (isH3NodeType(data.type) ? 0.1 : 0.24) && !isSelected && !hovered && !showPanel && !referenceSelectionState;
     // Drag/resize previews update the shell every frame. Reuse unchanged content so

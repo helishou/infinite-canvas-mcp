@@ -15,6 +15,10 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
     test = (await import("node:test")).default as unknown as TestFn;
 }
 import { DatabaseSync } from "node:sqlite";
+import { once } from "node:events";
+import type { AddressInfo } from "node:net";
+import express from "express";
+import { registerDramaPipelineRoutes } from "../server/drama-pipeline-routes.js";
 import { DRAMA_PIPELINE_DDL } from "../database-schema.js";
 import { DramaPipeline } from "./pipeline.js";
 import { PipelineStore } from "./pipeline-store.js";
@@ -272,4 +276,130 @@ test("历史 ComfyUI 状态查询失败不会被单项、批量或自动解阻�
         assert.equal(p.recoverStaleBlockers({ olderThanMs: 0, circuitOlderThanMs: 0 }), 0);
         assert.deepEqual(store.job("unknown"), before);
     } finally { p.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("retry-job only consumes the failure the user confirmed, even after the same job fails again", async () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    const app = express();
+    app.use(express.json());
+    registerDramaPipelineRoutes(app, p);
+    const server = app.listen(0, "127.0.0.1");
+    try {
+        await once(server, "listening");
+        const base = "http://127.0.0.1:" + (server.address() as AddressInfo).port + "/drama/d1/pipeline";
+        const retry = (body: Record<string, unknown>) => fetch(base + "/retry-job", {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        const status = async () => (await (await fetch(base + "/status")).json()) as { segmentJobs: any[]; inbox: any[] };
+        p.segmentQueue = async () => [];
+        const jobId = "same-slot";
+        enqueue(store, jobId, "segment_prompt");
+        store.claimById(jobId);
+        store.fail(jobId, "failed");
+        const first = (await status()).segmentJobs[0];
+        const version = first.retryVersion;
+        assert.ok(version);
+        assert.equal((await status()).inbox[0].retryVersion, version);
+        const request = { jobId, retryVersion: version };
+        const pair = await Promise.all([retry(request), retry(request)]);
+        assert.deepEqual(pair.map(r => r.status).sort(), [200, 409]);
+        assert.equal(store.job(jobId)?.status, "queued");
+
+        // The cached queue can still show the first failure after a new attempt.
+        p.peekSegmentQueueCache = () => [first];
+        assert.equal((await status()).segmentJobs[0].status, "queued");
+        store.claimById(jobId);
+        store.fail(jobId, "failed");
+        const second = store.job(jobId);
+        const current = (await status()).segmentJobs[0];
+        assert.notEqual(current.retryVersion, version);
+        assert.equal((await retry(request)).status, 409);
+        assert.deepEqual(store.job(jobId), second);
+        assert.equal((await retry({ jobId, retryVersion: current.retryVersion })).status, 200);
+        store.fail(jobId, "failed");
+        assert.equal((await retry({ jobId })).status, 200, "old clients still work");
+    } finally {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        p.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true });
+    }
+});
+
+test("stale retry cannot replace a newer running task, even for a legacy caller", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const peer = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t", resolveArchivedEpisodes: () => {
+        peer.requeueForRetry("job");
+        peer.claimById("job");
+        peer.markRunning("job", "new-task");
+        return new Set();
+    } });
+    try {
+        enqueue(store, "job", "video");
+        store.fail("job", "failed");
+        assert.throws(() => p.retryJobManually("d1", "job"), /已变化/);
+        assert.equal(store.job("job")?.task_id, "new-task");
+        store.fail("job", "failed again");
+        assert.equal(p.retryFailed("d1").requeued, 0);
+        assert.equal(store.job("job")?.task_id, "new-task");
+    } finally { p.stop(); peer.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("cast retries bind the exact assets parent and cannot replay an earlier parent attempt", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        const parent = "d1:ep1:assets";
+        enqueue(store, parent, "assets");
+        enqueue(store, "child", "cast_image");
+        store.fail("child", "failed");
+        store.succeed(parent, {});
+        const child = () => (p.status("d1").jobs as any[]).find(row => row.id === "child");
+        const { retryVersion } = child();
+        assert.equal(p.retryJobManually("d1", "child", retryVersion).jobId, parent);
+        store.failCircuit(parent, "failed again", 6);
+        assert.throws(() => p.retryJobManually("d1", "child", retryVersion), /已变化/);
+        assert.equal(child().retryExhausted, true);
+        store.failCircuit(parent, "failed again", 1);
+        enqueue(store, "child2", "cast_image");
+        store.fail("child2", "another failure");
+        assert.equal(p.retryFailed("d1").requeued, 1, "parent and both display rows count as one execution");
+        store.fail(parent, "failed");
+        const db = new DatabaseSync(file);
+        try {
+            db.prepare("UPDATE drama_pipeline_jobs SET drama_id='other', attempt=0 WHERE id=?").run(parent);
+            assert.ok(child().retryBlockReason);
+            assert.throws(() => p.retryJobManually("d1", "child"), /CAST_IMAGE_PARENT_MISSING/);
+            assert.equal(p.retryFailed("d1").requeued, 0);
+            assert.equal(store.job(parent)?.status, "failed");
+        } finally { db.close(); }
+    } finally { p.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("automatic recovery cannot displace a task that was retried after its scan", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const peer = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        store.upsert({ dramaId: "d1" });
+        enqueue(store, "job", "script");
+        enqueue(store, "next", "assets");
+        store.fail("job", "fetch failed");
+        const list = store.listJobs.bind(store);
+        store.listJobs = (dramaId, statuses) => {
+            const rows = list(dramaId, statuses);
+            if (statuses?.includes("failed")) {
+                peer.requeueForRetry("job");
+                peer.claimById("job");
+                peer.markRunning("job", "new-task");
+            }
+            return rows;
+        };
+        assert.equal(p.recoverStaleBlockers({ olderThanMs: 0 }), 0);
+        assert.equal(store.job("job")?.task_id, "new-task");
+    } finally { p.stop(); peer.close(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });

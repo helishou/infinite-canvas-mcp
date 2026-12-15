@@ -3,6 +3,8 @@ import { App, Dropdown, Input, Modal, Segmented, Tooltip, type MenuProps } from 
 import { AudioLines, Columns2, Download, Ellipsis, FolderPlus, Image as ImageIcon, Images, Info, LayoutGrid, ListOrdered, LoaderCircle, Lock, MapPinned, MessageSquare, Minus, Music2, Package, Paintbrush, Plus, RefreshCw, Scissors, Settings2, Trash2, Unlock, Upload, User, Video, WandSparkles, Workflow as WorkflowIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { useMobileBack } from "@/hooks/use-mobile-back";
+import { useCanvasHost } from "@/lib/canvas/canvas-host";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { placeProductionCard } from "./canvas-toolbar-placement";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
@@ -149,6 +151,12 @@ export function CanvasNodeHoverToolbar({
     const productionToolbarRef = useRef<HTMLDivElement>(null);
     const [productionToolbarHeight, setProductionToolbarHeight] = useState(0);
     const hasProductionActions = Boolean(productionActions);
+    const active = useCanvasHost()?.active ?? true;
+    const productionMenuVisible = hasProductionActions && productionSelected;
+    useMobileBack(active && actionsOpen && Boolean(node) && (!hasProductionActions || productionMenuVisible), () => {
+        setActionsOpen(false);
+        actionsTriggerRef.current?.focus({ preventScroll: true });
+    });
     const { message } = App.useApp();
     const { t } = useTranslation();
     const copyText = useCopyText();
@@ -157,7 +165,7 @@ export function CanvasNodeHoverToolbar({
     useEffect(() => {
         setImageToolSettingsOpen(false);
         setActionsOpen(false);
-    }, [node?.id]);
+    }, [node?.id, productionMenuVisible]);
 
     useLayoutEffect(() => {
         const element = productionToolbarRef.current;
@@ -319,7 +327,7 @@ export function CanvasNodeHoverToolbar({
         <span className="max-w-[132px] truncate px-1.5 text-xs font-medium" title={node.title}>{node.title || node.type}</span>
         {productionStatus && <span data-production-node-status className="px-1 text-[11px]" style={{ color: theme.node.muted }}>{productionStatus}</span>}
         {productionActions.map(action => <button key={action.id} type="button" disabled={action.disabled} className="rounded px-1.5 py-1 text-xs hover:bg-black/5 disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/10" aria-label={action.title} onClick={action.onClick}>{action.label}</button>)}
-        <Dropdown trigger={["click"]} popupRender={(menu) => <div className="canvas-node-actions-menu">{menu}</div>} menu={{ items: dropdownTools.map(tool => ({ key: tool.id, label: tool.label || tool.title, icon: tool.loading ? <LoaderCircle className="size-4 animate-spin" /> : tool.icon, danger: tool.danger, disabled: "disabled" in tool && tool.disabled === true, onClick: tool.onClick })) }}><button type="button" aria-label={t("productionCanvas.moreNodeActions")} className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/10">{t("productionCanvas.more")}<Ellipsis className="size-4" /></button></Dropdown>
+        <Dropdown open={productionMenuVisible && actionsOpen} onOpenChange={setActionsOpen} trigger={["click"]} popupRender={(menu) => <div className="canvas-node-actions-menu">{menu}</div>} menu={{ items: dropdownTools.map(tool => ({ key: tool.id, label: tool.label || tool.title, icon: tool.loading ? <LoaderCircle className="size-4 animate-spin" /> : tool.icon, danger: tool.danger, disabled: "disabled" in tool && tool.disabled === true, onClick: tool.onClick })) }}><button ref={actionsTriggerRef} type="button" aria-expanded={actionsOpen} aria-label={t("productionCanvas.moreNodeActions")} className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/10">{t("productionCanvas.more")}<Ellipsis className="size-4" /></button></Dropdown>
     </div>;
     }
 

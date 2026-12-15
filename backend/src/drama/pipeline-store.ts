@@ -82,6 +82,16 @@ const snapshotWhere = "drama_id=? AND episode_id IS ? AND kind=? AND stage=? AND
 const snapshotValues = (job: JobRow) => [job.drama_id, job.episode_id, job.kind, job.stage, job.attempt,
     job.task_id, job.updated_at, job.payload_json];
 
+// A retry resets attempt, so a later failure can have the very same attempt and timestamp.
+// Project and compare the same evidence, including the attempt history and frozen input.
+const retryWhere = `id=? AND status=? AND ${snapshotWhere} AND created_at=? AND attempts_json=? AND error IS ? AND dedupe_key=? AND finished_at IS ?`;
+const retryValues = (job: JobRow) => [job.id, job.status, ...snapshotValues(job), job.created_at,
+    job.attempts_json, job.error, job.dedupe_key, job.finished_at];
+
+export function retryVersion(job: JobRow, target = job) {
+    return createHash("sha256").update(JSON.stringify([retryValues(job), target === job ? null : retryValues(target)])).digest("hex");
+}
+
 export class PipelineStore {
     private db: DatabaseSync;
 
@@ -382,9 +392,16 @@ export class PipelineStore {
     }
 
     /** 手动/分级重试：退回 queued 且重置 attempt，让重跑从干净计数开始（避免历史 attempt 累加触发硬上限死循环）。 */
-    requeueForRetry(id: string) {        const now = new Date().toISOString();
-        this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE id=?")
-            .run(now, now, id);
+    requeueForRetry(target: string | JobRow, cast?: JobRow): boolean {
+        const now = new Date().toISOString();
+        // Explicit generation/reset commands still use IDs. Failed retries must compare both
+        // the executor and (for a reference image) its display row in the same UPDATE.
+        const where = typeof target === "string" ? "id=?" : retryWhere;
+        const args = typeof target === "string" ? [target] : retryValues(target);
+        const display = cast ? ` AND EXISTS (SELECT 1 FROM drama_pipeline_jobs WHERE ${retryWhere})` : "";
+        return this.db.prepare(`UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0,
+            task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE ${where}${display}`)
+            .run(now, now, ...args, ...(cast ? retryValues(cast) : [])).changes === 1;
     }
 
     /**

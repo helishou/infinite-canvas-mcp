@@ -17,7 +17,13 @@ export const studioRows = (value: unknown): StudioRow[] =>
 const studioStr = (value: unknown): string =>
     (typeof value === "string" || typeof value === "number") ? String(value) : "";
 
-export type SpeakerRegistry = { subjectById: Map<string, StudioRow>; charNameById: Map<string, string> };
+/** 一份源稿的只读索引。跨镜共享的是原始台词，展示顺序和去重仍由每个镜头自己决定。 */
+export type SpeakerRegistry = {
+    subjectById: Map<string, StudioRow>;
+    charNameById: Map<string, string>;
+    utteranceById: Map<string, StudioRow>;
+    utterancesByStartShot: Map<string, StudioRow[]>;
+};
 
 export function speakerRegistryOf(source: StudioSource): SpeakerRegistry {
     const subjectById = new Map<string, StudioRow>();
@@ -30,7 +36,18 @@ export function speakerRegistryOf(source: StudioSource): SpeakerRegistry {
         const id = studioStr(c.id);
         if (id) charNameById.set(id, studioStr(c.name));
     }
-    return { subjectById, charNameById };
+    const utteranceById = new Map<string, StudioRow>();
+    const utterancesByStartShot = new Map<string, StudioRow[]>();
+    for (const u of studioRows(source.utterances)) {
+        const id = studioStr(u.id);
+        if (id && !utteranceById.has(id)) utteranceById.set(id, u);
+        const shotId = studioStr(u.start?.shotId);
+        if (!shotId) continue;
+        const group = utterancesByStartShot.get(shotId);
+        if (group) group.push(u);
+        else utterancesByStartShot.set(shotId, [u]);
+    }
+    return { subjectById, charNameById, utteranceById, utterancesByStartShot };
 }
 
 export function speakerNameOf(reg: SpeakerRegistry, u: StudioRow): string {
@@ -62,7 +79,7 @@ export type ShotUtteranceLine = {
 export function utterancesOfShot(
     source: StudioSource,
     shot: StudioRow,
-    reg: SpeakerRegistry = speakerRegistryOf(source),
+    reg?: SpeakerRegistry,
 ): ShotUtteranceLine[] {
     const lines: ShotUtteranceLine[] = [];
     for (const d of studioRows(shot.dialogues)) {
@@ -72,18 +89,14 @@ export function utterancesOfShot(
     }
     if (lines.length) return lines;
 
-    const byId = new Map<string, StudioRow>();
-    for (const u of studioRows(source.utterances)) {
-        const id = studioStr(u.id);
-        if (id && !byId.has(id)) byId.set(id, u);
-    }
+    reg ??= speakerRegistryOf(source);
     const seen = new Set<string>();
     const refs = studioRows(shot.utterance_refs);
     if (refs.length) {
         for (const ref of refs) {
             const uid = studioStr(ref.utteranceId);
             if (!uid || seen.has(uid)) continue;
-            const u = byId.get(uid);
+            const u = reg.utteranceById.get(uid);
             if (!u) continue;
             const text = studioStr(u.text).trim();
             if (!text) continue;
@@ -98,9 +111,7 @@ export function utterancesOfShot(
         }
     } else {
         const shotId = studioStr(shot.id);
-        for (const u of studioRows(source.utterances)) {
-            const start = (u.start || {}) as StudioRow;
-            if (!shotId || studioStr(start.shotId) !== shotId) continue;
+        for (const u of reg.utterancesByStartShot.get(shotId) || []) {
             const uid = studioStr(u.id);
             if (uid && seen.has(uid)) continue;
             const text = studioStr(u.text).trim();
