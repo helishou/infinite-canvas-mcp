@@ -125,7 +125,9 @@ async function checkTouchSettings(page, theme) {
         await modal.getByText("分镜测试", { exact: true }).tap();
         const preview = modal.locator("[data-studio-skill-preview]");
         await modal.locator("[data-studio-skill-use]:enabled").waitFor();
-        assert.ok((await preview.boundingBox()).width >= width - 80, tag + " skill text");
+        // Ant animates the modal with a scale transform. Check the real layout width,
+        // not the transient onscreen width while the opening animation runs.
+        assert.ok(await preview.evaluate(el => el.offsetWidth) >= width - 80, tag + " skill text");
         assert.ok(await modal.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
         await modal.locator("[data-studio-skill-use]").tap();
         await modal.waitFor({ state: "hidden" });
