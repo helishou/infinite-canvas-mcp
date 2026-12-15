@@ -2171,22 +2171,22 @@ function formatRelativeTime(value: string | undefined, now: number = Date.now())
     return new Date(ts).toLocaleDateString("zh-CN", { month: "long", day: "numeric" });
 }
 
-/** 段封面静帧：首帧解码前用真实 video 事件（loadeddata/canplay）驱动 shimmer，不用定时器假装；换片源按 url 隔离状态。 */
-function SegmentCoverVideo({ url }: { url: string }) {
-    const [media, setMedia] = useState<{ url: string; decoded: boolean; failed: boolean }>({ url, decoded: false, failed: false });
-    const view = media.url === url ? media : { url, decoded: false, failed: false };
+/** The list only downloads a still image. The actual video belongs to the opened player. */
+function SegmentCoverImage({ url, index }: { url: string; index: number }) {
+    const [state, setState] = useState<"loading" | "ready" | "missing">("loading");
     return (
         <>
-            <video key={url} src={`${url}#t=0.1`} muted playsInline preload="metadata" className="pointer-events-none size-full object-cover"
-                onLoadedData={() => setMedia({ url, decoded: true, failed: false })}
-                onCanPlay={() => setMedia({ url, decoded: true, failed: false })}
-                onError={() => setMedia({ url, decoded: false, failed: true })}
-                data-studio-segment-video />
-            {!view.decoded && !view.failed ? (
-                <span className="pointer-events-none absolute inset-0 animate-pulse bg-gradient-to-r from-muted/20 via-muted/50 to-muted/20" role="status" data-studio-cover-shimmer />
-            ) : null}
-            {view.failed ? (
-                <span className="pointer-events-none absolute inset-0 flex items-center justify-center bg-muted/40 text-[9px] text-muted-foreground" data-studio-cover-error>封面加载失败</span>
+            <img src={`${url}&poster=1`} alt="" loading={index < 3 ? "eager" : "lazy"} decoding="async"
+                className="pointer-events-none size-full object-cover"
+                onLoad={() => setState("ready")}
+                onError={() => setState("missing")}
+                data-studio-segment-poster />
+            {state === "loading" ? (
+                <span className="pointer-events-none absolute inset-0 animate-pulse bg-gradient-to-r from-muted/20 via-muted/50 to-muted/20" aria-hidden data-studio-cover-shimmer />
+            ) : state === "missing" ? (
+                <span className="pointer-events-none absolute inset-0 flex items-center justify-center gap-1.5 bg-muted/40 text-[10px] text-muted-foreground" data-studio-cover-error>
+                    <Film className="size-3.5" aria-hidden /> 暂无封面
+                </span>
             ) : null}
         </>
     );
@@ -3780,7 +3780,7 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
                             ) : null}
                             {c.videoUrl && (c.state.tone === "ready" || c.state.tone === "stale") ? (
                                 <>
-                                    <SegmentCoverVideo url={c.videoUrl} />
+                                    <SegmentCoverImage key={c.videoUrl} url={c.videoUrl} index={c.index} />
                                     <span className="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 text-[11px] font-semibold leading-[15px] tabular-nums text-white">{formatClipSec(c.videoDuration)}</span>
                                     <span className="pointer-events-none absolute bottom-1 left-1 flex size-7 items-center justify-center rounded-full bg-black/60 text-white ring-1 ring-white/40"><Play className="size-2.5" aria-hidden /></span>
                                 </>

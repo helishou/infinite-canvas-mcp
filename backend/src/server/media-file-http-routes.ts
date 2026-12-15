@@ -2,6 +2,7 @@ import express, { type Express } from "express";
 import fs from "node:fs";
 import path from "node:path";
 import sharp from "sharp";
+import { createVideoPosterCache } from "./video-poster.js";
 import type { Stores } from "../stores/types.js";
 import type { BackendEventBus } from "../events.js";
 import { runImageOps } from "../canvas/image-ops-run.js";
@@ -185,11 +186,29 @@ export function registerMediaFileHttpRoutes(app: Express, { stores, events }: {
     return data;
   };
 
+  const videoPosters = createVideoPosterCache();
   app.get("/media/:storageKey", async (req, res) => {
     const storageKey = decodeURIComponent(req.params.storageKey);
     const media = stores.media.meta(storageKey);
     if (!media)
       return void res.status(404).json({ ok: false, error: "media not found" });
+    if (req.query.poster === "1") {
+      if (!media.mimeType.startsWith("video/")) return void res.status(404).end();
+      try {
+        // Legacy video keys can be reused. Invalidate when the backing file changes.
+        const stat = await fs.promises.stat(media.filePath);
+        const key = JSON.stringify([storageKey, media.filePath, stat.size, stat.mtimeMs, stat.ctimeMs]);
+        const poster = await videoPosters.get(key, media.filePath);
+        res.setHeader("Cache-Control", "private, max-age=300");
+        res.setHeader("Content-Type", "image/webp");
+        res.setHeader("Content-Length", String(poster.length));
+        return void res.end(poster);
+      } catch {
+        // A failed poster must never fall through to a full video download.
+        res.setHeader("Cache-Control", "no-store");
+        return void res.status(404).end();
+      }
+    }
     try {
       const thumbWidth = Number(req.query.w);
       if (
