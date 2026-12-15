@@ -1,5 +1,6 @@
 import { appendScenePalettePrompt, sceneNodesByIds } from "../canvas/scene-generation-context.js";
 import crypto from 'node:crypto';
+import { H3_DEFAULT_SELECTED_VIDEO_MODEL } from '../canvas/h3-run-input.js';
 import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
 import { canonicalProduction, productionImageModel, productionSceneEntries, type EpisodeProductionData } from '@basketikun/canvas-agent/drama/production-contract';
 import { compileReferenceSubmission, assertReferenceCompilation, productionImageInput } from '@basketikun/canvas-agent/reference-contract';
@@ -132,7 +133,9 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                     if (!ref.storageKey && selectedByNode.has(ref.sourceNodeId)) dependencies.push({ targetId: selectedByNode.get(ref.sourceNodeId)!, nodeId: ref.sourceNodeId, bindingId: ref.id });
                 }
                 if (!dependencies.length) { const compiled = compileReferenceSubmission(frozen, { ...segment, taskMode: runtime.params.taskMode }); assertReferenceCompilation(compiled); compiledKeys = compiled.references.map(ref => String(ref.storageKey || "")).filter(Boolean); }
-                command = { mode: 'video', operation: 'h3-run', projectId: project.id, nodeId, segmentId, skipCompleted: false, forceRegenerate: true, params: runtime.params };
+                // Record even the built-in fallback so an old, unresolved batch can be distinguished from a new one.
+                const model = String(runtime.params.selectedVideoModel || '').trim() || H3_DEFAULT_SELECTED_VIDEO_MODEL;
+                command = { mode: 'video', operation: 'h3-run', projectId: project.id, nodeId, segmentId, model, skipCompleted: false, forceRegenerate: true, params: runtime.params };
             } else {
                 const image = effective as ReturnType<typeof effectiveTargetInput> & { references: Array<Record<string, any>>; referenceNodes: string[]; sourceNodeId: string; model: string };
                 for (const refNodeId of image.referenceNodes) if (!image.references.some(ref => ref.id === refNodeId || ref.sourceNodeId === refNodeId)) {

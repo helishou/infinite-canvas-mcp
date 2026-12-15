@@ -61,17 +61,18 @@ export class NativeProductionGeneration {
         const artifactIds = kind === "keyframe" ? [director.shotInputs[targetId].keyframeAssetId!] : targets.map(target => target.targetId);
         service.validateExecution(owner.id, current.publishedVersion, artifactIds);
         const executionProject = structuredClone(this.db.getCanvasProject(command.projectId!)!);
+        const executionDefaults = kind === "segment" ? this.db.h3ExecutionDefaults() : {};
         if (kind === "segment") {
             const node = (executionProject.nodes as any[]).find(node => node.id === command.nodeId);
             for (const target of targets) {
                 const group = current.published!.clipGroups.find(group => group.id === target.targetId)!;
-                const expected = buildPublishedProductionClip(executionProject, current.published!, group, target.segmentId!, this.stores.settings.get("plugin:minimax-h3:defaults:v1") as Record<string, unknown> || {});
+                const expected = buildPublishedProductionClip(executionProject, current.published!, group, target.segmentId!, executionDefaults);
                 const index = node?.metadata?.segments?.findIndex((clip: any) => clip.id === target.segmentId);
                 if (index < 0) throw new Error("已发布 Clip 节点不存在");
                 node.metadata.segments[index] = expected;
             }
         }
-        return { command, executionProject: kind === "segment" ? executionProject : undefined, executionDefaults: this.stores.settings.get("plugin:minimax-h3:defaults:v1") as Record<string, unknown> || {}, context: { owner: { kind: owner.kind, id: owner.id }, version: current.publishedVersion, sourceHash: director.sourceHash, projectId: command.projectId!, nodeId: command.nodeId!, kind, targetId, targets } };
+        return { command, executionProject: kind === "segment" ? executionProject : undefined, executionDefaults, context: { owner: { kind: owner.kind, id: owner.id }, version: current.publishedVersion, sourceHash: director.sourceHash, projectId: command.projectId!, nodeId: command.nodeId!, kind, targetId, targets } };
     }
     private prepareCanvas(command: CanvasGenerationCommand): { command: CanvasGenerationCommand; context?: NativeProductionTarget } {
         const project = this.db.getCanvasProject(command.projectId!);
@@ -115,7 +116,7 @@ export class NativeProductionGeneration {
         }
         const targetId = ids[0].slice(ids[0].indexOf(":") + 1);
         const executionData = kind !== "segment" && command.model ? { ...data, settings: { ...data.settings, imageModels: { ...data.settings.imageModels, [targetId]: command.model } } } : data;
-        const snapshot = captureCanvasInputs(project, executionData, ids, this.stores.settings.get("plugin:minimax-h3:defaults:v1") as Record<string, unknown> || {}, key => this.stores.media.meta(key));
+        const snapshot = captureCanvasInputs(project, executionData, ids, this.db.h3ExecutionDefaults(ids), key => this.stores.media.meta(key));
         if (!snapshot.targets.length || snapshot.targets.some(target => target.dependencies.length)) throw new Error(snapshot.blockedTargets.map(item => item.message).join("；") || "参考素材尚未生成");
         const target = snapshot.targets[0];
         if (command.params?.canvasFrozenInput === true && (command.prompt !== target.command.prompt ||

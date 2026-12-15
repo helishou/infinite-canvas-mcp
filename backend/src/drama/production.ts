@@ -45,7 +45,7 @@ import {
     type ProductionOperation,
 } from "@basketikun/canvas-agent/drama/production-contract";
 import { BASE_H3_NODE_METADATA, isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
-import { H3_DEFAULTS_KEY, H3_PARAM_KEYS } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import { H3_PARAM_KEYS } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import { auditAchengContinuity, validateAchengSource, preflightCompilationDirector, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
@@ -2501,7 +2501,7 @@ export class EpisodeProductionService {
                 const frozen = batch.executionSnapshot?.targets.find(target => target.id === `segment:${segmentId}` && target.nodeId === group.nodeId && target.segmentId === group.segmentId);
                 if (batch.executionSnapshot) {
                     const project = this.db.getCanvasProject(this.episodeInfo(id).canvasId!);
-                    if (!frozen || !project || frozen.inputHash !== inputHash(effectiveTargetInput(project, group.nodeId!, group.segmentId!, record(this.db.getSetting(H3_DEFAULTS_KEY))))) return false;
+                    if (!frozen || !project || frozen.inputHash !== inputHash(effectiveTargetInput(project, group.nodeId!, group.segmentId!, this.db.h3ExecutionDefaults()))) return false;
                 }
                 const original = this.version(id, batch.version).snapshot.director;
                 const scope = { targetIds: [segmentId] };
@@ -2860,7 +2860,7 @@ export class EpisodeProductionService {
         const project = canvasId && this.db.getCanvasProject(canvasId);
         if (!project) throw new Error("制作对象未关联可用画布");
         if (expectedCanvasRevision !== undefined && expectedCanvasRevision > Number(project.revision)) throw new Error("请求画布基线晚于当前画布版本");
-        const snapshot = captureCanvasInputs(project, current.draft, targets, record(this.db.getSetting(H3_DEFAULTS_KEY)), key => this.db.getMediaFile(key));
+        const snapshot = captureCanvasInputs(project, current.draft, targets, this.db.h3ExecutionDefaults(targets), key => this.db.getMediaFile(key));
         if (!this.isSharedAssetCanvas(id) && current.draft.director) {
             const plans = new Map((Array.isArray(current.draft.director.source.asset_plan) ? current.draft.director.source.asset_plan : []).map(item => [String(item.asset_id || item.id || ""), item]));
             for (const blocked of snapshot.blockedTargets) {
@@ -3008,12 +3008,13 @@ export class EpisodeProductionService {
             }
             const executionProject = structuredClone(this.db.getCanvasProject(canvasId)!);
             const nodes = executionProject.nodes as any[];
+            const executionDefaults = this.db.h3ExecutionDefaults(selectedTargets);
             for (const id of selectedTargets) {
                 if (id.startsWith("segment:")) {
                     const group: EpisodeProductionData["clipGroups"][number] | undefined = current.published.clipGroups.find(group => group.id === id.slice(8));
                     const node: any = nodes.find(node => node.id === group?.nodeId);
                     const index = node?.metadata?.segments?.findIndex((segment: any) => segment.id === group?.segmentId);
-                    if (group?.segmentId && index >= 0) node.metadata.segments[index] = buildPublishedProductionClip(executionProject, current.published, group, group.segmentId, record(this.db.getSetting(H3_DEFAULTS_KEY)), runSettings, undefined, this.db.resolveEpisodeChapterNumbers(episodeId));
+                    if (group?.segmentId && index >= 0) node.metadata.segments[index] = buildPublishedProductionClip(executionProject, current.published, group, group.segmentId, executionDefaults, runSettings, undefined, this.db.resolveEpisodeChapterNumbers(episodeId));
                 } else {
                     const assetId = id.startsWith("frame:") ? director.shotInputs[id.slice(6)]?.keyframeAssetId : id.slice(6);
                     const node = nodes.find(node => node.id === director.assets[assetId || ""]?.nodeId);
@@ -3028,7 +3029,7 @@ export class EpisodeProductionService {
                     for (const [order, ref] of artifact.references.entries()) (executionProject.connections as any[]).push({ id: `published:${source.id}:${order}`, fromNodeId: ref.nodeId, toNodeId: source.id, order });
                 }
             }
-            const captured = captureCanvasInputs(executionProject, current.published, selectedTargets, record(this.db.getSetting(H3_DEFAULTS_KEY)), key => this.db.getMediaFile(key));
+            const captured = captureCanvasInputs(executionProject, current.published, selectedTargets, executionDefaults, key => this.db.getMediaFile(key));
             const executionSnapshot = captured.targets.length === selectedTargets.length ? { ...captured, inputBasis: "published" as const } : null;
             return { selectedTargets, plan, workflow, runSettings, nextDraft, director, executionSnapshot };
     }

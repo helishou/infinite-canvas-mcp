@@ -8,6 +8,7 @@ import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/st
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
 import { resolveSharedAssetNode, type AssetNode } from "@basketikun/canvas-agent/shared-asset-reference";
 import { effectiveTargetInput, inputHash } from "./drama/canvas-inputs.js";
+import { h3Defaults } from "./canvas/h3-run-input.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -1354,8 +1355,14 @@ export class BackendDatabase {
         try { this.canvasCommitListener?.(commit); } catch (error) { console.error("画布提交成功，但实时通知失败", error); }
     }
 
+    h3ExecutionDefaults(targetIds?: readonly string[]) {
+        // Image-only preflight hashes must not depend on the system video model.
+        if (targetIds && !targetIds.some(id => id.startsWith("segment:"))) return recordOf(this.getSetting("plugin:minimax-h3:defaults:v1"));
+        return h3Defaults({ get: key => this.getSetting(key) });
+    }
+
     canvasEditorDefaults(projectId: string): Record<string, unknown> {
-        const defaults = recordOf(this.getSetting("plugin:minimax-h3:defaults:v1"));
+        const defaults = this.h3ExecutionDefaults();
         const episode = this.getDramaEpisodeByCanvasId(projectId);
         const row = episode
             ? this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episode.id)

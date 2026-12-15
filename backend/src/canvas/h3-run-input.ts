@@ -38,10 +38,13 @@ export const H3_OUTGOING_CONTEXT_KEYS = ["contextLength", "audioContextLength", 
  * resolveH3Runtime 的层级为 request > clip > node > nodeParams > defaults > builtIn，
  * 段/节点/请求显式选过模型时不受影响；「跟随默认」才落到全局配置上。
  */
-export function h3Defaults(settings: Stores["settings"], fromPlan?: Record<string, unknown>): Record<string, unknown> {
-    const base = recordOf(fromPlan || settings.get(H3_DEFAULTS_KEY));
+export function h3Defaults(settings: Pick<Stores["settings"], "get">, fromPlan?: Record<string, unknown>): Record<string, unknown> {
+    // An empty saved defaults object means the built-in fallback, not today's system model.
+    if (fromPlan !== undefined) return fromPlan;
+    const base = recordOf(settings.get(H3_DEFAULTS_KEY));
     if (String(base.selectedVideoModel || "").trim()) return base;
-    const globalModel = String(recordOf(settings.get("ai.config")).videoModel || "").trim();
+    const configured = recordOf(settings.get("ai.config")).videoModel;
+    const globalModel = typeof configured === "string" ? configured.trim() : "";
     if (!globalModel) return base;
     return { ...base, selectedVideoModel: globalModel, selectedVideoModelEnabled: true };
 }
