@@ -57,8 +57,9 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
         const { x, y, width, height } = el.parentElement.getBoundingClientRect();
         return { x: m.e, y: m.f, k: m.a, left: x, top: y, width, height };
     });
-    const measure = async label => {
-        await frame(page);
+    const measure = async (label, paused = false) => {
+        if (paused) await page.clock.runFor(34); // two animation frames, well before the wheel idle commit
+        else await frame(page);
         const stats = await page.evaluate(() => {
             const result = window.markers;
             window.markers = { updates: 0, renders: 0, ms: 0 };
@@ -93,9 +94,13 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     near(afterPan.y, original.y + 50 * original.h / start.height, "minimap pan");
 
     await page.mouse.move(700, 380);
+    // Hold the 500 ms wheel commit across real minimap navigation. Otherwise a
+    // slow renderer can finish zooming before pointerdown, masking a snap-back.
+    await page.clock.install();
+    await page.clock.pauseAt(new Date(Date.now() + 1000));
     await page.mouse.wheel(0, 500);
     await page.waitForFunction(() => document.querySelector("[data-canvas-zoom-percent]")?.textContent === "50%");
-    await measure("zoom");
+    await measure("zoom", true);
     const zoomed = await view(), afterZoom = await rect();
     near((700 - zoomed.left - zoomed.x) / zoomed.k, (700 - panned.left - panned.x) / panned.k, "zoom anchor");
     near(afterZoom.w, afterPan.w * panned.k / zoomed.k, "minimap zoom width");
@@ -106,10 +111,16 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     await page.mouse.down();
     await page.mouse.move(box.x + 144, box.y + 92, { steps: 4 });
     await page.mouse.up();
-    await measure("navigate");
+    await measure("navigate", true);
+    const dropped = await rect(), droppedView = await view();
+    await page.clock.fastForward(501);
+    await page.clock.resume();
+    await measure("wheel idle");
     const moved = await rect();
     near(moved.x + moved.w / 2, Math.floor(box.x + 144) - box.x, "drag minimap x");
     near(moved.y + moved.h / 2, Math.floor(box.y + 92) - box.y, "drag minimap y");
+    assert.deepEqual(moved, dropped, "wheel idle must not rewind the minimap");
+    assert.deepEqual(await view(), droppedView, "wheel idle must not rewind the main viewport");
 
     await page.mouse.move(700, 380);
     await page.mouse.wheel(0, 6000);

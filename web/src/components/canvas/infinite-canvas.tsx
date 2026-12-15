@@ -89,8 +89,10 @@ export function InfiniteCanvas({ containerRef, viewportRef, registerViewportWrit
         }
         const next = wheelViewportRef.current;
         wheelViewportRef.current = null;
-        if (next) onViewportChange(next, { live: false });
-    }, [onViewportChange]);
+        // A minimap drag, reset or focus can replace the live viewport without
+        // a pointerdown on this surface. Never replay an older wheel position.
+        if (next && next === viewportRef.current) onViewportChange(next, { live: false });
+    }, [onViewportChange, viewportRef]);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isControlPressed, setIsControlPressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
@@ -184,7 +186,8 @@ export function InfiniteCanvas({ containerRef, viewportRef, registerViewportWrit
             k: newScale,
         };
         onViewportChange(next, { live: true });
-        wheelViewportRef.current = next;
+        // The host normalizes each write. Track the resulting live snapshot.
+        wheelViewportRef.current = viewportRef.current;
         if (wheelCommitTimerRef.current) clearTimeout(wheelCommitTimerRef.current);
         // 滚轮停止后提交最终视口，让裁剪范围、持久化快照与命令式 DOM 回到同一版本。
         wheelCommitTimerRef.current = setTimeout(flushPendingWheelViewport, 500);
