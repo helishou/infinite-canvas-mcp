@@ -45,12 +45,14 @@ jobs:
       - run: pnpm --filter canvas-plugin-minimax-h3 run typecheck
       - run: pnpm --filter canvas-plugin-minimax-h3 run test
       - run: pnpm exec playwright install --with-deps chromium
-      - name: Verify Studio media covers and final playback
+      - name: Verify Studio previews and canvas drag release
         working-directory: web
         run: |
           node tests/studio-refresh.mjs --covers
           node tests/studio-refresh.mjs --final-covers
           node tests/studio-refresh.mjs --final-covers --dark
+          node tests/canvas-drag-release.mjs
+          node tests/canvas-drag-release.mjs --desktop
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent

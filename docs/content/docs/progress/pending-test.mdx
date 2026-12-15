@@ -13,6 +13,8 @@ description: Implemented changes that still need manual verification
 
 - Touch resizing: select a node and drag a blue square. Check that the opposite corner stays put, images keep their aspect ratio by default, and tapping Undo immediately after a drag restores the original size. Check that Redo applies the change only once and both buttons also work with Enter. Add a second finger mid-drag to zoom the canvas without saving a resize. If the handles are hidden at low zoom, pinch out first.
 
+- Canvas drag: on touch and desktop, release immediately after a fast move. Check the final position and undo once. Locked groups should reject incoming members and prevent members leaving; a locked ordered group should still allow swaps within it. Unlock to check cross-group replacement.
+
 - Production and media: exercise stale task recovery, approval gates, atomic rollback, active reloading and cancellation during file/channel waits. A superseded task must not overwrite its replacement or leave a held budget. Use stubbed providers before trying real generation.
 - MCP node reads: call `canvas_get_state` with `nodeIds` for a Clip node with past results. With `projection` omitted, toggling `includeConnections` should change only the edges, preserving current prompts and history counts. Request `projection: full` for complete history; the existing output limit still applies.
 

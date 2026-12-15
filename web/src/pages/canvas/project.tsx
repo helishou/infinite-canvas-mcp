@@ -88,10 +88,10 @@ import { useExportCanvas } from "@/hooks/use-export-canvas";
 import { applyNodeConfigPatch, buildImageGenerationMetadata, createCanvasNode, imageMetadata, referenceUrl } from "@/lib/canvas/canvas-node-factory";
 import { findFreeNodePosition, placementObstacles, NODE_PLACEMENT_GAP } from "@/lib/canvas/canvas-node-placement";
 import { findGroupDropTarget, getConnectionTargetAnchor, normalizeConnection } from "@/lib/canvas/canvas-node-geometry";
-import { arrangeOrderedGroupMembers, inheritOrderedGroupOutputs, orderedGroupColumnCount, orderedGroupDisplaySlots, orderedGroupDraggedCenter, orderedGroupDropTarget, orderedGroupLayout, orderedGroupResizeLayout, orderedGroupSlots, transferOrderedGroupH3References } from "@/lib/canvas/ordered-group";
-import { buildOrderedGroupDragCommit } from "@/lib/canvas/canvas-ordered-group-drag";
+import { arrangeOrderedGroupMembers, inheritOrderedGroupOutputs, orderedGroupColumnCount, orderedGroupDisplaySlots, orderedGroupLayout, orderedGroupResizeLayout, orderedGroupSlots, transferOrderedGroupH3References } from "@/lib/canvas/ordered-group";
+import { buildOrderedGroupDragCommit, findOrderedGroupDrop, type CanvasOrderedGroupDrop } from "@/lib/canvas/canvas-ordered-group-drag";
 import { buildCanvasNodeDragCommit } from "@/lib/canvas/canvas-node-drag-commit";
-import { buildCanvasNodeDragSelection, buildCanvasReferenceDragPayload, canvasNodeDragOffset, canvasNodeDragPreviewPositions, hasCanvasNodeDragMoved, type AnyReferenceDrag, type CanvasReferenceDrag, type CharacterReferenceDrag } from "@/lib/canvas/canvas-node-drag";
+import { buildCanvasDragTargets, type CanvasDragTargets, buildCanvasNodeDragSelection, buildCanvasReferenceDragPayload, canvasNodeDragOffset, canvasNodeDragPreviewPositions, hasCanvasNodeDragMoved, type AnyReferenceDrag, type CanvasReferenceDrag, type CharacterReferenceDrag } from "@/lib/canvas/canvas-node-drag";
 import { canvasSelectionOverlayBounds } from "@/lib/canvas/canvas-selection";
 import { clearCanvasDragPreview, clearCanvasResizePreview, writeCanvasDragPreview, writeCanvasResizePreview, type CanvasResizePreviewBounds } from "@/lib/canvas/canvas-drag-preview";
 import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
@@ -347,21 +347,7 @@ export default function CanvasPage() {
     return <CanvasSurface key={id} projectId={id || ""} />;
 }
 
-type OrderedGroupDropPreview = { groupId: string; draggedId: string; drop: NonNullable<ReturnType<typeof orderedGroupDropTarget>> };
-
-function findOrderedGroupDrop(nodes: CanvasNodeData[], point: Position) {
-    const group = [...nodes].reverse().find((item) => item.type === CanvasNodeType.Group && item.metadata?.orderedGroup && point.x >= item.position.x && point.x <= item.position.x + item.width && point.y >= item.position.y && point.y <= item.position.y + item.height);
-    if (!group) return null;
-    const displaySlots = orderedGroupDisplaySlots(orderedGroupSlots(group, nodes), orderedGroupColumnCount(group));
-    const slotAreas = orderedGroupLayout(group, displaySlots.length).flatMap((cell, index) => {
-        const memberId = displaySlots[index];
-        if (!memberId) return [{ ...cell, x: group.position.x + cell.x, y: group.position.y + cell.y }];
-        const member = nodes.find((item) => item.id === memberId);
-        return member ? [{ index, x: member.position.x, y: member.position.y, width: member.width, height: member.height }] : [];
-    });
-    const drop = orderedGroupDropTarget(group, displaySlots.length, point, slotAreas);
-    return drop ? { group, drop } : null;
-}
+type OrderedGroupDropPreview = { groupId: string; draggedId: string; drop: CanvasOrderedGroupDrop };
 
 export function CanvasSurface({ projectId }: { projectId: string }) {
     const { message, modal } = App.useApp();
@@ -399,9 +385,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         startY: number;
         initialSelectedNodes: Map<string, Position>;
         movedIds: Set<string>;
-        hasMovedGroup: boolean;
-        movingNodes: CanvasNodeData[];
-        groupDropCandidates: CanvasNodeData[];
+        targets?: CanvasDragTargets;
         referenceDrag?: AnyReferenceDrag;
         referenceTargetNodeId?: string;
     }>({
@@ -411,9 +395,6 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         startY: 0,
         initialSelectedNodes: new Map(),
         movedIds: new Set(),
-        hasMovedGroup: false,
-        movingNodes: [],
-        groupDropCandidates: [],
     });
 
     const config = useConfigStore((state) => state.config);
@@ -666,7 +647,6 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
     const connectionPreviewRafRef = useRef<number | null>(null);
     const connectionPreviewPointerRef = useRef<{ clientX: number; clientY: number } | null>(null);
     const pendingConnectionCreateRef = useRef(pendingConnectionCreate);
-    const dragPreviewPositionsRef = useRef<Map<string, Position>>(EMPTY_DRAG_PREVIEW);
     const orderedGroupDropPreviewRef = useRef<OrderedGroupDropPreview | null>(null);
     const resizePreviewBoundsRef = useRef<Map<string, CanvasResizePreviewBounds>>(EMPTY_RESIZE_PREVIEW);
     const updateDropTargetGroupId = useCallback((next: string | null) => {
@@ -2018,10 +1998,11 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
         if (selected.length < 2) return;
         const reference = selected[0];
         const selectedIds = new Set(selected.map((node) => node.id));
+        const index = selectGraphIndex(nodesRef.current, connectionsRef.current);
         const resizedGroupMembers = new Map<string, { position: Position; width: number; height: number }>();
         for (const node of selected) {
             if (node.type !== CanvasNodeType.Group || !node.metadata?.orderedGroup) continue;
-            orderedGroupResizeLayout(node, { position: node.position, width: reference.width, height: reference.height }, nodesRef.current)
+            orderedGroupResizeLayout(node, { position: node.position, width: reference.width, height: reference.height }, nodesRef.current, index)
                 .forEach((bounds, nodeId) => resizedGroupMembers.set(nodeId, bounds));
         }
         setNodes((previous) => {
@@ -2039,7 +2020,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             });
             return changed ? next : previous;
         });
-    }, [setNodes]);
+    }, [selectGraphIndex, setNodes]);
     const fitAllNodes = useCallback(() => {
         const target = viewportForCanvasNodes(nodesRef.current, size);
         if (target) animateFocus(target);
@@ -2305,9 +2286,10 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 pendingNodeClickRef.current = null;
                 return;
             }
-            const clickedNode = nodesRef.current.find((node) => node.id === nodeId);
+            const index = selectGraphIndex(nodesRef.current, connectionsRef.current);
+            const clickedNode = index.nodeById.get(nodeId);
             const groupId = clickedNode?.type === CanvasNodeType.Group ? clickedNode.id : clickedNode?.metadata?.groupId;
-            const belongsToGroup = Boolean(groupId && nodesRef.current.some((node) => node.id === groupId && node.type === CanvasNodeType.Group));
+            const belongsToGroup = groupId && index.nodeById.get(groupId)?.type === CanvasNodeType.Group;
             if ((event.ctrlKey || event.metaKey) && belongsToGroup && !target.closest("button, input, textarea, select, video, [contenteditable='true'], [data-canvas-node-panel], [data-resize-handle], [data-connection-handle]")) {
                 setContextMenu(null);
                 setHoveredNodeId(null);
@@ -2339,7 +2321,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 pendingNodeClickRef.current = { nodeId, clientX: event.clientX, clientY: event.clientY };
             }
         },
-        [selectNodeByEvent],
+        [selectGraphIndex, selectNodeByEvent],
     );
 
     const handleNodeMouseDown = useCallback(
@@ -2349,7 +2331,8 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             const currentNodes = nodesRef.current;
             const nextSelected = pendingSelectionRef.current ?? selectNodeByEvent(event, nodeId).nextSelected;
             pendingSelectionRef.current = null;
-            const dragSelection = buildCanvasNodeDragSelection(currentNodes, nextSelected);
+            const index = selectGraphIndex(currentNodes, connectionsRef.current);
+            const dragSelection = buildCanvasNodeDragSelection(currentNodes, nextSelected, index);
             dragRef.current = {
                 isDraggingNode: true,
                 hasMoved: false,
@@ -2357,39 +2340,43 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 startY: event.clientY,
                 initialSelectedNodes: dragSelection.initialSelectedNodes,
                 movedIds: dragSelection.movedIds,
-                hasMovedGroup: dragSelection.hasMovedGroup,
-                movingNodes: dragSelection.movingNodes,
-                groupDropCandidates: dragSelection.groupDropCandidates,
-                referenceDrag: nextSelected.size === 1 ? buildCanvasReferenceDragPayload(currentNodes.find((item) => nextSelected.has(item.id))) : undefined,
+                targets: dragSelection,
+                referenceDrag: nextSelected.size === 1 ? buildCanvasReferenceDragPayload(index.nodeById.get([...nextSelected][0])) : undefined,
             };
-            dragPreviewPositionsRef.current = EMPTY_DRAG_PREVIEW;
             writeCanvasDragPreview(projectId, EMPTY_DRAG_PREVIEW);
             nodeDraggingRef.current = true;
             setIsNodeDragging(true);
         },
-        [projectId],
+        [projectId, selectGraphIndex, selectNodeByEvent],
     );
 
-    const applyOrderedGroupDrop = useCallback((draggedId: string, point: Position) => {
-        const current = nodesRef.current;
-        const dragged = current.find((item) => item.id === draggedId);
-        if (!dragged || dragged.type === CanvasNodeType.Group) return false;
-        const target = findOrderedGroupDrop(current, point);
-        if (!target) return false;
-        const { group: targetGroup, drop } = target;
-        let inheritedOutputSourceId: string | undefined;
-        setNodes((prev) => {
-            const result = buildOrderedGroupDragCommit(prev, dragged, targetGroup.id, drop);
-            inheritedOutputSourceId = result.inheritedOutputSourceId;
-            return result.nodes;
-        });
-        if (inheritedOutputSourceId) {
-            const resources = nodeResourceItems(dragged).map((resource) => ({ ...resource, mimeType: dragged.metadata?.mimeType }));
-            setNodes((prev) => prev.map((node) => transferOrderedGroupH3References(node, inheritedOutputSourceId!, dragged, resources)));
-            setConnections((prev) => inheritOrderedGroupOutputs(prev, inheritedOutputSourceId!, draggedId));
+    const currentDragTargets = useCallback((current: CanvasNodeData[]) => {
+        const drag = dragRef.current;
+        if (drag.targets?.nodes !== current) {
+            // Recheck membership, locks and geometry after a collaborator edit.
+            drag.targets = buildCanvasDragTargets(current, drag.movedIds, selectGraphIndex(current, connectionsRef.current));
         }
-        return true;
-    }, []);
+        return drag.targets;
+    }, [selectGraphIndex]);
+
+    const commitDrag = useCallback((positions: ReadonlyMap<string, Position>) => {
+        let inherited: { from: string; to: string } | undefined;
+        setNodes(previous => {
+            const targets = currentDragTargets(previous);
+            const ordered = findOrderedGroupDrop(targets, positions);
+            if (!ordered) return buildCanvasNodeDragCommit(targets, positions);
+            const { dragged, group, drop } = ordered;
+            const { nodes, inheritedOutputSourceId } = buildOrderedGroupDragCommit(previous, dragged, group.id, drop, targets);
+            if (!inheritedOutputSourceId) return nodes;
+            inherited = { from: inheritedOutputSourceId, to: dragged.id };
+            const resources = nodeResourceItems(dragged).map(resource => ({ ...resource, mimeType: dragged.metadata?.mimeType }));
+            return nodes.map(node => transferOrderedGroupH3References(node, inheritedOutputSourceId, dragged, resources));
+        });
+        if (inherited) {
+            const { from, to } = inherited;
+            setConnections(previous => inheritOrderedGroupOutputs(previous, from, to));
+        }
+    }, [currentDragTargets, setNodes, setConnections]);
 
     const finishNodeDrag = useCallback(
         (clientX?: number, clientY?: number) => {
@@ -2411,7 +2398,6 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             const dragPointer = { x: clientX ?? dragStart.x, y: clientY ?? dragStart.y };
             const { x: dx, y: dy } = canvasNodeDragOffset(dragStart, dragPointer, currentViewport.k);
             const initialPositions = dragRef.current.initialSelectedNodes;
-            const previewPositions = dragPreviewPositionsRef.current;
 
             nodeDraggingRef.current = false;
             setIsNodeDragging(false);
@@ -2423,39 +2409,19 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 dispatchCanvasReferenceDrag("canvas-reference-drag-end", { ...referenceDrag, targetNodeId: referenceTargetNodeId });
             }
             if (referenceDrag && referenceTargetNodeId && clientX != null && clientY != null) {
-                // 角色节点：以单条 character payload 派发，H3 端按 readCharacterGroupFromDrop + upsertCharacterGroup 建/复用组
-                if ("characterImages" in referenceDrag) {
-                    dispatchCanvasReferenceDrag("canvas-reference-drop", { ...referenceDrag, targetNodeId: referenceTargetNodeId, clientX, clientY });
-                    dispatchCanvasReferenceDrag("canvas-reference-drag-end", { ...referenceDrag, targetNodeId: referenceTargetNodeId, clientX, clientY });
-                } else {
-                    dispatchCanvasReferenceDrag("canvas-reference-drop", { ...referenceDrag, targetNodeId: referenceTargetNodeId, clientX, clientY });
-                    dispatchCanvasReferenceDrag("canvas-reference-drag-end", { ...referenceDrag, targetNodeId: referenceTargetNodeId, clientX, clientY });
-                }
-                dragPreviewPositionsRef.current = EMPTY_DRAG_PREVIEW;
-                writeCanvasDragPreview(projectId, EMPTY_DRAG_PREVIEW);
+                dispatchCanvasReferenceDrag("canvas-reference-drop", { ...referenceDrag, targetNodeId: referenceTargetNodeId, clientX, clientY });
+                dispatchCanvasReferenceDrag("canvas-reference-drag-end", { ...referenceDrag, targetNodeId: referenceTargetNodeId, clientX, clientY });
             } else if (dragRef.current.hasMoved && clientX != null && clientY != null) {
-                const movedIds = dragRef.current.movedIds;
-                const draggedId = movedIds.size === 1 ? [...movedIds][0] : undefined;
-                const draggedNode = draggedId ? nodesRef.current.find((node) => node.id === draggedId) : undefined;
-                const draggedInitialPosition = draggedId ? initialPositions.get(draggedId) || draggedNode?.position : undefined;
-                const pointerPoint = screenToCanvas(clientX, clientY);
-                const orderedDropPoint = draggedNode && draggedInitialPosition ? orderedGroupDraggedCenter(draggedInitialPosition, { x: dx, y: dy }, draggedNode) : pointerPoint;
-                const orderedHandled = draggedId ? applyOrderedGroupDrop(draggedId, orderedDropPoint) : false;
-                if (!orderedHandled) setNodes((prev) => buildCanvasNodeDragCommit(prev, movedIds, initialPositions, previewPositions, { x: dx, y: dy }));
-                dragPreviewPositionsRef.current = EMPTY_DRAG_PREVIEW;
-                writeCanvasDragPreview(projectId, EMPTY_DRAG_PREVIEW);
-            } else {
-                dragPreviewPositionsRef.current = EMPTY_DRAG_PREVIEW;
-                writeCanvasDragPreview(projectId, EMPTY_DRAG_PREVIEW);
+                // pointerup can arrive before the last scheduled preview paints.
+                commitDrag(canvasNodeDragPreviewPositions(initialPositions, { x: dx, y: dy }));
             }
+            writeCanvasDragPreview(projectId, EMPTY_DRAG_PREVIEW);
 
             dragRef.current.isDraggingNode = false;
             dragRef.current.hasMoved = false;
             dragRef.current.initialSelectedNodes = new Map();
             dragRef.current.movedIds = new Set();
-            dragRef.current.hasMovedGroup = false;
-            dragRef.current.movingNodes = [];
-            dragRef.current.groupDropCandidates = [];
+            dragRef.current.targets = undefined;
             dragRef.current.referenceDrag = undefined;
             dragRef.current.referenceTargetNodeId = undefined;
             if (wasClick && clickedNodeId) {
@@ -2469,7 +2435,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 }
             }
         },
-        [applyOrderedGroupDrop, dragFrame, projectId, publishRealtimeDrag, screenToCanvas, updateDropTargetGroupId, updateOrderedGroupDropPreview],
+        [commitDrag, dragFrame, projectId, publishRealtimeDrag, updateDropTargetGroupId, updateOrderedGroupDropPreview],
     );
 
     const handleGlobalMouseMove = useCallback(
@@ -2493,7 +2459,6 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     if (follow.presentation?.nodeId && !dragRef.current.movedIds.has(follow.presentation.nodeId)) follow.pause(t("productionCanvas.manualPause"));
                 }
 
-                const movedIds = dragRef.current.movedIds;
                 const referenceDrag = dragRef.current.referenceDrag;
                 const h3Target = referenceDrag ? h3DropTargetAt(event.clientX, event.clientY) : null;
                 if (referenceDrag && h3Target) {
@@ -2504,7 +2469,6 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     }
                     dispatchCanvasReferenceDrag("canvas-reference-drag-over", { ...referenceDrag, targetNodeId: h3Target.dataset.canvasRefDropTarget || "", clientX: event.clientX, clientY: event.clientY });
                     dragFrame.cancel();
-                    dragPreviewPositionsRef.current = EMPTY_DRAG_PREVIEW;
                     writeCanvasDragPreview(projectId, EMPTY_DRAG_PREVIEW);
                     updateDropTargetGroupId(null);
                     updateOrderedGroupDropPreview(null);
@@ -2514,23 +2478,14 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     dispatchCanvasReferenceDrag("canvas-reference-drag-end", { ...referenceDrag, targetNodeId: dragRef.current.referenceTargetNodeId, clientX: event.clientX, clientY: event.clientY });
                     dragRef.current.referenceTargetNodeId = undefined;
                 }
-                const groupDropCandidates = {
-                    hasMovedGroup: dragRef.current.hasMovedGroup,
-                    movingNodes: dragRef.current.movingNodes,
-                    groups: dragRef.current.groupDropCandidates,
-                };
                 dragFrame.schedule(() => {
                     const previewPositions = canvasNodeDragPreviewPositions(initialPositions, { x: dx, y: dy });
-                    dragPreviewPositionsRef.current = previewPositions;
                     publishRealtimeDrag(previewPositions);
                     writeCanvasDragPreview(projectId, previewPositions);
-                    updateDropTargetGroupId(findGroupDropTarget(movedIds, nodesRef.current, previewPositions, groupDropCandidates)?.id || null);
-                    const draggedId = dragRef.current.hasMoved && movedIds.size === 1 && !groupDropCandidates.hasMovedGroup ? [...movedIds][0] : undefined;
-                    const draggedNode = draggedId ? nodesRef.current.find((node) => node.id === draggedId) : undefined;
-                    const initial = draggedId ? initialPositions.get(draggedId) : undefined;
-                    const point = draggedNode && initial ? orderedGroupDraggedCenter(initial, { x: dx, y: dy }, draggedNode) : null;
-                    const orderedTarget = point ? findOrderedGroupDrop(nodesRef.current, point) : null;
-                    updateOrderedGroupDropPreview(orderedTarget && draggedId ? { groupId: orderedTarget.group.id, draggedId, drop: orderedTarget.drop } : null);
+                    const targets = currentDragTargets(nodesRef.current);
+                    const ordered = dragRef.current.hasMoved ? findOrderedGroupDrop(targets, previewPositions) : null;
+                    updateDropTargetGroupId(ordered ? null : findGroupDropTarget(targets, previewPositions)?.id || null);
+                    updateOrderedGroupDropPreview(ordered ? { groupId: ordered.group.id, draggedId: ordered.dragged.id, drop: ordered.drop } : null);
                 });
                 return;
             }
@@ -2539,7 +2494,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                 scheduleConnectionPreview(event.clientX, event.clientY);
             }
         },
-        [dragFrame, finishNodeDrag, projectId, publishRealtimeCursor, publishRealtimeDrag, scheduleConnectionPreview, screenToCanvas, updateOrderedGroupDropPreview],
+        [currentDragTargets, dragFrame, projectId, publishRealtimeCursor, publishRealtimeDrag, scheduleConnectionPreview, screenToCanvas, updateOrderedGroupDropPreview],
     );
 
     const finishCtrlGroupMarquee = useCallback((clientX?: number, clientY?: number, cancelled = false) => {
@@ -2782,18 +2737,19 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
 
     const handleNodeResize = useCallback(
         (nodeId: string, width: number, height: number, position?: Position) => {
-            const node = nodesRef.current.find((item) => item.id === nodeId);
+            const index = selectGraphIndex(nodesRef.current, connectionsRef.current);
+            const node = index.nodeById.get(nodeId);
             if (!node) return;
             const bounds = { width, height, position: position || node.position };
             const next = new Map(resizePreviewBoundsRef.current);
             next.set(nodeId, bounds);
             if (node.type === CanvasNodeType.Group && node.metadata?.orderedGroup) {
-                orderedGroupResizeLayout(node, bounds, nodesRef.current).forEach((memberBounds, memberId) => next.set(memberId, memberBounds));
+                orderedGroupResizeLayout(node, bounds, nodesRef.current, index).forEach((memberBounds, memberId) => next.set(memberId, memberBounds));
             }
             resizePreviewBoundsRef.current = next;
             writeCanvasResizePreview(projectId, next);
         },
-        [projectId],
+        [projectId, selectGraphIndex],
     );
 
     const handleNodeResizeStart = useCallback(
@@ -2820,7 +2776,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                         ...(markUserSized ? { metadata: { ...node.metadata, userSized: true } } : {}),
                     });
                     if (!resizedNode.metadata?.orderedGroup || resizedNode.type !== CanvasNodeType.Group) return prev.map((node) => (node.id === nodeId ? withPreviewBounds(node) : node));
-                    const memberBounds = orderedGroupResizeLayout(resizedNode, previewBounds, prev);
+                    const memberBounds = orderedGroupResizeLayout(resizedNode, previewBounds, prev, selectGraphIndex(prev, connectionsRef.current));
                     return prev.map((node) => {
                         if (node.id === nodeId) return withPreviewBounds(node);
                         const bounds = memberBounds.get(node.id);
@@ -2832,7 +2788,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
             writeCanvasResizePreview(projectId, EMPTY_RESIZE_PREVIEW);
             setIsNodeResizing(false);
         },
-        [projectId],
+        [projectId, selectGraphIndex, setNodes],
     );
 
     const toggleNodeFreeResize = useCallback((nodeId: string) => {
@@ -4557,7 +4513,7 @@ export function CanvasSurface({ projectId }: { projectId: string }) {
                     {orderedGroupDropPreview && (() => {
                         const group = nodeById.get(orderedGroupDropPreview.groupId);
                         if (!group) return null;
-                        const slots = orderedGroupSlots(group, nodes);
+                        const slots = orderedGroupSlots(group, nodes, graphIndex);
                         const cells = orderedGroupLayout(group, orderedGroupDisplaySlots(slots, orderedGroupColumnCount(group)).length);
                         const index = orderedGroupDropPreview.drop.index;
                         const cell = cells[Math.min(index, cells.length - 1)];

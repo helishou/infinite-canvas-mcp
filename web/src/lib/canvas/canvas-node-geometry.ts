@@ -1,3 +1,4 @@
+import type { CanvasDragTargets } from "./canvas-node-drag";
 import { CanvasNodeType, type CanvasNodeData, type ConnectionHandle, type Position } from "@/types/canvas";
 
 export function nodeBounds(nodes: CanvasNodeData[]) {
@@ -38,21 +39,13 @@ export function groupFrameOfMembers(rects: Array<{ x: number; y: number; width: 
     };
 }
 
-type GroupDropCandidates = {
-    hasMovedGroup: boolean;
-    movingNodes: readonly CanvasNodeData[];
-    groups: readonly CanvasNodeData[];
-};
-
-export function findGroupDropTarget(movedIds: Set<string>, nodes: CanvasNodeData[], previewPositions?: ReadonlyMap<string, Position>, candidates?: GroupDropCandidates) {
-    if (candidates?.hasMovedGroup || (!candidates && nodes.some((node) => movedIds.has(node.id) && node.type === CanvasNodeType.Group))) return null;
-    const movingNodes = candidates?.movingNodes || nodes.filter((node) => movedIds.has(node.id) && node.type !== CanvasNodeType.Group);
-    if (!movingNodes.length) return null;
-    const groups = candidates?.groups || nodes;
-    for (let index = groups.length - 1; index >= 0; index -= 1) {
-        const group = groups[index];
-        if (group.type !== CanvasNodeType.Group || group.metadata?.orderedGroup || (!candidates && (movedIds.has(group.id) || group.metadata?.groupLocked))) continue;
-        if (movingNodes.some((node) => containsCenter(group, node, previewPositions))) return group;
+export function findGroupDropTarget(targets: CanvasDragTargets, positions: ReadonlyMap<string, Position>) {
+    const { hasMovedGroup, movingNodes, groupDropCandidates, lockedParents } = targets;
+    if (hasMovedGroup || lockedParents.size === movingNodes.length) return null;
+    for (let index = groupDropCandidates.length - 1; index >= 0; index--) {
+        const group = groupDropCandidates[index];
+        if (group.metadata?.orderedGroup) continue;
+        if (movingNodes.some(node => !lockedParents.has(node.id) && containsCenter(group, node, positions))) return group;
     }
     return null;
 }
@@ -72,14 +65,6 @@ export function snapNodesIntoGroup(movedIds: Set<string>, nodes: CanvasNodeData[
         if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
         return { ...node, position: { x: node.position.x + dx, y: node.position.y + dy }, metadata: { ...node.metadata, groupId: group.id } };
     });
-}
-
-export function findContainingGroupId(node: CanvasNodeData, nodes: CanvasNodeData[]) {
-    for (let index = nodes.length - 1; index >= 0; index -= 1) {
-        const group = nodes[index];
-        if (group.type === CanvasNodeType.Group && !group.metadata?.orderedGroup && group.id !== node.id && containsCenter(group, node)) return group.id;
-    }
-    return undefined;
 }
 
 function containsCenter(group: CanvasNodeData, node: CanvasNodeData, previewPositions?: ReadonlyMap<string, Position>) {
@@ -155,25 +140,13 @@ export function findRightSidePosition(nodes: CanvasNodeData[], anchor: CanvasNod
     return { x: startX, y: centerY - size.height / 2 };
 }
 
-export function keepNodesInLockedGroups(movedIds: Set<string>, originalNodes: CanvasNodeData[], nextNodes: CanvasNodeData[]) {
-    const lockedParents = new Map<string, string>();
-    originalNodes.forEach((node) => {
-        const groupId = node.metadata?.groupId;
-        const group = groupId ? originalNodes.find((candidate) => candidate.id === groupId) : undefined;
-        if (groupId && group?.type === CanvasNodeType.Group && group.metadata?.groupLocked) lockedParents.set(node.id, groupId);
-    });
-    return nextNodes.map((node) => {
-        const groupId = lockedParents.get(node.id);
-        if (!movedIds.has(node.id) || !groupId) return node;
-        const group = nextNodes.find((candidate) => candidate.id === groupId);
-        if (!group) return node;
-        const pad = 24;
-        const left = group.position.x + pad;
-        const top = group.position.y + pad;
-        const right = Math.max(left, group.position.x + group.width - pad - node.width);
-        const bottom = Math.max(top, group.position.y + group.height - pad - node.height);
-        return { ...node, position: { x: Math.max(left, Math.min(right, node.position.x)), y: Math.max(top, Math.min(bottom, node.position.y)) }, metadata: { ...node.metadata, groupId } };
-    });
+export function constrainToLockedGroup(node: CanvasNodeData, group: CanvasNodeData): CanvasNodeData {
+    const pad = 24;
+    const left = group.position.x + pad;
+    const top = group.position.y + pad;
+    const right = Math.max(left, group.position.x + group.width - pad - node.width);
+    const bottom = Math.max(top, group.position.y + group.height - pad - node.height);
+    return { ...node, position: { x: Math.max(left, Math.min(right, node.position.x)), y: Math.max(top, Math.min(bottom, node.position.y)) } };
 }
 
 export function getConnectionTargetAnchor(node: CanvasNodeData, current: ConnectionHandle) {

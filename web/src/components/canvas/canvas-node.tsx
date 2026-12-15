@@ -438,12 +438,11 @@ export const CanvasNodeOverview = React.memo(function CanvasNodeOverview({
             onMouseLeave={() => onHoverEnd(data.id)}
             onDoubleClick={(event) => event.stopPropagation()}
             onMouseDownCapture={(event) => {
-                if (event.button === 0) onSelectCapture?.(event, data.id);
-            }}
-            onMouseDown={(event) => {
-                if (event.defaultPrevented) return;
-                event.stopPropagation();
-                onMouseDown(event, data.id);
+                if (event.button !== 0) return;
+                // Selection swaps the overview for the detailed renderer. The
+                // overview's bubble handler can disappear before the same press.
+                onSelectCapture?.(event, data.id);
+                if (!event.defaultPrevented) onMouseDown(event, data.id);
             }}
             onContextMenu={(event) => onContextMenu(event, data.id)}
         >

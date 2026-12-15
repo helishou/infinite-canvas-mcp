@@ -1,68 +1,52 @@
-import { findContainingGroupId, findGroupDropTarget, keepNodesInLockedGroups, snapNodesIntoGroup } from "@/lib/canvas/canvas-node-geometry";
-import {
-    orderedGroupColumnCount,
-    orderedGroupDisplaySlots,
-    orderedGroupMemberBounds,
-    orderedGroupSlots,
-} from "@/lib/canvas/ordered-group";
-import { CanvasNodeType, type CanvasNodeData, type Position } from "@/types/canvas";
+import { constrainToLockedGroup, findGroupDropTarget, snapNodesIntoGroup } from "./canvas-node-geometry";
+import type { CanvasDragTargets } from "./canvas-node-drag";
+import { orderedGroupColumnCount, orderedGroupDisplaySlots, orderedGroupMemberBounds } from "./ordered-group";
+import type { CanvasNodeData, Position } from "@/types/canvas";
 
-/** Build the ordinary node/group membership update; callers persist the returned array in their existing transaction. */
-export function buildCanvasNodeDragCommit(
-    nodes: CanvasNodeData[],
-    movedIds: Set<string>,
-    initialPositions: ReadonlyMap<string, Position>,
-    previewPositions: ReadonlyMap<string, Position>,
-    offset: Position,
-): CanvasNodeData[] {
-    const moved = nodes.map((node) => {
-        const initial = initialPositions.get(node.id);
-        const position = initial ? previewPositions.get(node.id) || { x: initial.x + offset.x, y: initial.y + offset.y } : null;
-        return position ? { ...node, position } : node;
-    });
-    const movingGroup = moved.some((node) => movedIds.has(node.id) && node.type === CanvasNodeType.Group);
-    const targetGroup = movingGroup ? null : findGroupDropTarget(movedIds, moved);
-    // Group dragging only moves its recorded frame and members; never infer membership again from geometry.
-    const grouped = movingGroup
-        ? moved.map((node) => {
-              if (node.type !== CanvasNodeType.Group || !node.metadata?.orderedGroup) return node;
-              // Legacy/MCP snapshots may omit ordered slots; the first drag materializes current membership.
-              return { ...node, metadata: { ...node.metadata, groupSlots: orderedGroupSlots(node, nodes) } };
-          })
-        : targetGroup
-          ? snapNodesIntoGroup(movedIds, moved, targetGroup)
-          : moved.map((node) => {
-                if (!movedIds.has(node.id) || node.type === CanvasNodeType.Group) return node;
-                const groupId = findContainingGroupId(node, moved);
-                if (node.metadata?.groupId === groupId) return node;
-                return { ...node, metadata: { ...node.metadata, groupId } };
-            });
-
-    const movedOutOfOrderedGroups = new Map<string, Set<string>>();
-    nodes.forEach((node) => {
-        if (!movedIds.has(node.id) || !node.metadata?.groupId) return;
-        const group = nodes.find((item) => item.id === node.metadata?.groupId);
-        if (group?.type === CanvasNodeType.Group && group.metadata?.orderedGroup && grouped.find((item) => item.id === node.id)?.metadata?.groupId !== group.id) {
-            const ids = movedOutOfOrderedGroups.get(group.id) || new Set<string>();
-            ids.add(node.id);
-            movedOutOfOrderedGroups.set(group.id, ids);
+/** The same hit test drives the preview and the drop. No second geometry pass
+ * can accidentally assign a free node to a locked group. */
+export function buildCanvasNodeDragCommit(targets: CanvasDragTargets, positions: ReadonlyMap<string, Position>): CanvasNodeData[] {
+    const { nodes, hasMovedGroup, orderedSlots, lockedParents, orderedParents } = targets;
+    const target = findGroupDropTarget(targets, positions);
+    const free = new Set<string>();
+    const departed = new Set<CanvasNodeData>();
+    const moved = nodes.map(node => {
+        const position = positions.get(node.id);
+        if (!position) return node;
+        const locked = lockedParents.get(node.id);
+        // Locked members can move with their frame. Otherwise only an in-group
+        // slot swap or insert may move a locked ordered member.
+        if (locked && !positions.has(locked.id)) {
+            return locked.metadata?.orderedGroup ? node : constrainToLockedGroup({ ...node, position }, locked);
         }
+        if (hasMovedGroup) {
+            // Translate the frame and its members without reassigning membership.
+            // Materialize missing legacy slots only on a moving group.
+            const slots = orderedSlots.get(node.id);
+            if (slots && !node.metadata?.groupSlots?.length) {
+                return { ...node, position, metadata: { ...node.metadata, groupSlots: slots } };
+            }
+            return { ...node, position };
+        }
+        free.add(node.id);
+        const source = orderedParents.get(node.id);
+        if (source) departed.add(source);
+        if (!target && node.metadata?.groupId) return { ...node, position, metadata: { ...node.metadata, groupId: undefined } };
+        return { ...node, position };
     });
-    const constrained = keepNodesInLockedGroups(movedIds, nodes, grouped);
-    const orderedReflows = new Map([...movedOutOfOrderedGroups].flatMap(([groupId, movedOut]) => {
-        const group = nodes.find((item) => item.id === groupId);
-        if (!group) return [];
-        const slots = orderedGroupSlots(group, nodes).filter((id) => typeof id === "string" && !movedOut.has(id));
-        return [[groupId, { group, slots, displayCount: orderedGroupDisplaySlots(slots, orderedGroupColumnCount(group)).length }] as const];
-    }));
+    const grouped = target ? snapNodesIntoGroup(free, moved, target) : moved;
+    if (!departed.size) return grouped;
 
-    return constrained.map((node) => {
-        const ownReflow = orderedReflows.get(node.id);
-        if (ownReflow) return { ...node, metadata: { ...node.metadata, groupSlots: ownReflow.slots } };
-        const memberReflow = node.metadata?.groupId ? orderedReflows.get(node.metadata.groupId) : undefined;
-        if (!memberReflow) return node;
-        const slotIndex = memberReflow.slots.indexOf(node.id);
-        if (slotIndex < 0) return node;
-        return { ...node, ...orderedGroupMemberBounds(memberReflow.group, slotIndex, node, memberReflow.displayCount) };
-    });
+    // Resolve the members once per affected group, not once per canvas node.
+    const replacements = new Map<string, CanvasNodeData>();
+    for (const group of departed) {
+        const slots = orderedSlots.get(group.id)!.filter(id => !free.has(id));
+        const count = orderedGroupDisplaySlots(slots, orderedGroupColumnCount(group)).length;
+        replacements.set(group.id, { ...group, metadata: { ...group.metadata, groupSlots: slots } });
+        slots.forEach((id, index) => {
+            const member = targets.graph.nodeById.get(id)!;
+            replacements.set(id, { ...member, ...orderedGroupMemberBounds(group, index, member, count) });
+        });
+    }
+    return grouped.map(node => replacements.get(node.id) || node);
 }
