@@ -356,6 +356,9 @@ importers:
       '@ant-design/icons':
         specifier: ^6.1.1
         version: 6.3.4(react-dom@19.2.5(react@19.2.5))(react@19.2.5)
+      '@basketikun/canvas-agent':
+        specifier: workspace:^
+        version: link:../canvas-agent
       '@codemirror/autocomplete':
         specifier: ^6.20.3
         version: 6.20.3

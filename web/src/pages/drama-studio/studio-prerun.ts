@@ -28,3 +28,38 @@ export function prerunBanner(failed: number, warnings: number, total: number): {
     if (warnings > 0) return { tone: "warning", text: `体检通过，${warnings} 段有提醒（共 ${total} 段），可生成但建议先核对` };
     return { tone: "ok", text: `体检通过，${total} 段待生成内容就绪` };
 }
+
+export type PrerunFailureSummaryItem = {
+    index: number;
+    segmentId?: string;
+    targetId?: string;
+    clipId?: string;
+    title?: string;
+    referenceCount?: number;
+    issues?: string[];
+};
+
+/** 一条失败项的定位标签：`第 N 段「标题」`，没有标题时只报段号；绝不编造集号。 */
+export function prerunItemLabel(item: PrerunFailureSummaryItem): string {
+    const title = String(item.title || "").trim();
+    return title ? `第 ${item.index + 1} 段「${title}」` : `第 ${item.index + 1} 段`;
+}
+
+/** 体检被拦时顶部提示必须带集段定位：列出全部失败段（标题+绑定的参考图数），
+ *  使「卡在第几集第几段」一眼可见；epLabel 由调用方按当前集传入（如「第4集」）。 */
+export function prerunBlockedMessage(epLabel: string, items: PrerunFailureSummaryItem[]): string {
+    const failures = items.filter(item => item.issues?.length);
+    const list = failures.length ? failures : items;
+    const parts = list.map(item => {
+        const refs = typeof item.referenceCount === "number" && item.referenceCount > 0 ? `，已绑定 ${item.referenceCount} 张参考图` : "";
+        const issue = item.issues?.[0] ? `：${item.issues[0]}` : "";
+        return `${prerunItemLabel(item)}${refs}${issue}`;
+    });
+    const where = epLabel ? `${epLabel} ` : "";
+    return `体检未通过，已阻止生成。失败 ${list.length} 段 —— ${where}${parts.join("；") || "请打开下方逐段结果查看"}`;
+}
+
+/** 制作台段卡定位键：优先制作稿目标 id（段卡 id 即 target），其次画布 Clip id，最后体检 segmentId。 */
+export function prerunCardId(item: PrerunFailureSummaryItem): string {
+    return String(item.targetId || item.clipId || item.segmentId || "").trim();
+}

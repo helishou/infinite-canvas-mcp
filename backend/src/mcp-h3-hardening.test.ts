@@ -135,6 +135,11 @@ test("real HTTP Clip result lookup rejects the other Clip's exact task or storag
     const read = (extra: any) => f.client.callTool({ name: "h3_get_clip", arguments: { ...f.args, include: ["result"], ...extra } });
     const wrongTask = await read({ taskId: "task-B", storageKey: "video:B" }); assert.equal(wrongTask.isError, true);
     assert.equal(payload(wrongTask).error.code, "MEDIA_IDENTITY_MISMATCH");
+    // 结构化回执：expected 是该 Clip 真正归属，actual 是调用方传入值（经 Backend details 透传）。
+    // details 经 BackendClientError.details 透传（structuredErrorMetadata 原样保留）
+    assert.equal(payload(wrongTask).error.details?.expected?.storageKey, null);
+    assert.equal(payload(wrongTask).error.details?.actual?.taskId, "task-B");
+    assert.equal(payload(wrongTask).error.details?.actual?.storageKey, "video:B");
     const wrongFile = await read({ taskId: "task-A", storageKey: "video:B" }); assert.equal(wrongFile.isError, true);
     const correct = await read({ taskId: "task-A", storageKey: "video:A" }); assert.notEqual(correct.isError, true);
     assert.deepEqual(payload(correct).result.identity, { projectId: "hardening", nodeId: "h3", segmentId: "A", taskId: "task-A", storageKey: "video:A" });

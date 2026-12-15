@@ -6,6 +6,7 @@ import path from "node:path";
 import { BackendDatabase, type Asset } from "../db.js";
 import { rawProject, reconcileSharedAssetConsumers, sourceOf } from "./drama-asset-library.js";
 import { ensureProductionCanvas } from "../drama/production-canvas.js";
+import { EpisodeProductionService } from "../drama/production.js";
 import { startServer } from "../server.js";
 import { registerBackendMcpHttpRoutes } from "../mcp.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -422,4 +423,87 @@ test("HTTP and MCP share identity, compact replay receipts, reference reads and 
     assert.equal(JSON.parse(repeated.content[0].text).replayed, true);
     const source = sourceOf(db.getAsset("mcp-text"))!;
     assert.equal((db.getCanvasProject(source.sourceProjectId)!.nodes as any[]).filter(n => n.id === source.sourceNodeId).length, 1);
+});
+
+test("新增设定走共享资产入口：首集归档不阻断、资产进共享画布且首集归档不变", async () => {
+    const { db } = fixture();
+    const events = { publish: () => {} } as any;
+    const episodeService = new EpisodeProductionService(db, events, ":memory:", false, () => {});
+    try {
+        // episode-a 是第1集：归档后其 production 只读；episode-b 是第4集示意（当前查看集）。
+        const before = episodeService.get("episode-a");
+        const archived = await episodeService.edit("episode-a", { operationId: "archive-ep1-for-shared-add", expectedRevision: before.revision, ops: [{ type: "set_archived", archived: true }] as any });
+        assert.ok(archived.archivedAt, "前置：第1集已归档");
+        const archivedAt = archived.archivedAt;
+        // 新保存链第一步：POST /canvas/assets 等价的 writeDramaAsset（无 canvasSource、带 dramaId）
+        // 在共享画布建 canonical 节点 library-{id}，与任一分集归档状态无关。
+        const newAsset: Asset = {
+            id: "MANUAL_CHARACTER_fenglingxiao", kind: "character", dramaId: "drama", title: "凤凌霄",
+            coverUrl: "", tags: [], folderId: null, note: null, source: "studio", metadata: { source: "studio" },
+            data: { name: "凤凌霄", englishName: "", description: "玄衣长发", voice: "", voiceName: "", voiceDescription: "少年音", voiceAssetId: "", images: [], primaryIndex: 0, aliases: [], role: "" },
+            createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        };
+        const saved = db.upsertAsset(newAsset, { operationId: "shared-add-fenglingxiao", request: newAsset });
+        const source = sourceOf(saved)!;
+        assert.ok(source, "共享资产必须带 sharedAssetSource 指向共享画布 canonical 节点");
+        assert.equal(source.sourceNodeId, "library-MANUAL_CHARACTER_fenglingxiao");
+        const sharedNodes = (db.getCanvasProject(source.sourceProjectId)!.nodes as any[]);
+        const canonical = sharedNodes.find(n => n.id === source.sourceNodeId);
+        assert.equal(canonical?.type, "character");
+        assert.equal(canonical?.metadata?.characterName, "凤凌霄");
+        assert.equal(canonical?.metadata?.characterVoiceDescription, "少年音");
+        // 全剧只有一份 canonical：同 operationId + 同一请求重放不新增节点。
+        db.upsertAsset(newAsset, { operationId: "shared-add-fenglingxiao", request: newAsset });
+        assert.equal((db.getCanvasProject(source.sourceProjectId)!.nodes as any[]).filter(n => n.id === source.sourceNodeId).length, 1);
+        // 第1集归档状态与 revision 未被共享新增触碰。
+        const after = episodeService.get("episode-a");
+        assert.equal(after.archivedAt, archivedAt);
+        assert.equal(after.revision, archived.revision);
+    } finally { db.close(); }
+});
+
+test("共享画布 production 为空时登记正式实体自动初始化且重复登记幂等", async () => {
+    const { db } = fixture();
+    const events = { publish: () => {} } as any;
+    const episodeService = new EpisodeProductionService(db, events, ":memory:", false, () => {});
+    const canvasService = new EpisodeProductionService(db, events, ":memory:", true, () => {});
+    try {
+        const before = episodeService.get("episode-a");
+        const archived = await episodeService.edit("episode-a", { operationId: "archive-ep1-for-register", expectedRevision: before.revision, ops: [{ type: "set_archived", archived: true }] as any });
+        const newAsset: Asset = {
+            id: "MANUAL_CHARACTER_fenglingxiao2", kind: "character", dramaId: "drama", title: "凤凌霄",
+            coverUrl: "", tags: [], folderId: null, note: null, source: "studio", metadata: { source: "studio" },
+            data: { name: "凤凌霄", englishName: "", description: "玄衣长发", voice: "", voiceName: "", voiceDescription: "少年音", voiceAssetId: "", images: [], primaryIndex: 0, aliases: [], role: "" },
+            createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
+        };
+        const saved = db.upsertAsset(newAsset, { operationId: "shared-register-fenglingxiao", request: newAsset });
+        const source = sourceOf(saved)!;
+        assert.ok(source);
+        const sharedId = source.sourceProjectId;
+        // 前置复现：共享画布 production 尚不存在（revision 0、无 director.source）。
+        const emptyProd = canvasService.get(sharedId);
+        assert.equal(emptyProd.revision, 0);
+        assert.equal(emptyProd.draft.director, undefined);
+        const operation = {
+            type: "create_manual_director_asset",
+            assetPlan: { id: newAsset.id, kind: "character", asset_name: "凤凌霄", entity_id: "CHAR_MANUAL_FENG2", version: "v1", description: "玄衣长发", purpose: "手工新增设定", depends_on: [], status: "planned", canvas_scope: "shared" },
+            assetCard: { id: newAsset.id, asset_id: newAsset.id, asset_kind: "character", asset_version: "v1", prompt: "玄衣长发", references: [], reference_policy: "none" },
+            registryKind: "character",
+            registryEntity: { id: "CHAR_MANUAL_FENG2", name: "凤凌霄", description: "玄衣长发", appearance: "玄衣长发", voice_description: "少年音" },
+        } as any;
+        const registered = await canvasService.edit(sharedId, { operationId: "register-fenglingxiao-shared", expectedRevision: emptyProd.revision, ops: [operation] });
+        const director = registered.draft.director!;
+        assert.ok(director?.source, "共享 production 应自动初始化 director.source");
+        assert.equal((director.source.asset_plan as any[]).filter((p: any) => p.id === newAsset.id).length, 1);
+        assert.equal((director.source.character_registry as any[]).filter((e: any) => e.id === "CHAR_MANUAL_FENG2").length, 1);
+        assert.ok(director.assets[newAsset.id], "正式实体资产映射应落 director.assets");
+        // 重复保存同名：同一 operationId 重放 + 新 operationId 再登记同一 canonical，均不建第二份正式实体。
+        const replayed = await canvasService.edit(sharedId, { operationId: "register-fenglingxiao-shared", expectedRevision: emptyProd.revision, ops: [operation] });
+        assert.equal(replayed.replayed, true);
+        const current = canvasService.get(sharedId);
+        const repeated = await canvasService.edit(sharedId, { operationId: "register-fenglingxiao-shared-2", expectedRevision: current.revision, ops: [operation] });
+        assert.equal((repeated.draft.director!.source.asset_plan as any[]).filter((p: any) => p.id === newAsset.id).length, 1, "重复登记不建第二份 asset_plan");
+        assert.equal((db.getCanvasProject(sharedId)!.nodes as any[]).filter((n: any) => n.id === source.sourceNodeId).length, 1, "canonical 仍只有一份");
+        assert.equal(episodeService.get("episode-a").archivedAt, archived.archivedAt, "第1集归档不变");
+    } finally { db.close(); }
 });

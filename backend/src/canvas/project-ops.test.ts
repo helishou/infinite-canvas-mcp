@@ -63,6 +63,44 @@ test("Clip 编辑、插入、移动和删除均在后端重算起点", () => {
     assert.deepEqual(segments().map((s: any) => [s.id, s.start]), [["b", 0], ["c", 5]]);
 });
 
+test("六段完整正文写回正式段通过，309 字摘要被拒且段上正文未变；草稿自由段不受影响", () => {
+    const completePrompt = [
+        "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>",
+        "summary:\n[Ref2VA] 甲撑伞。",
+        "retention_analysis:\n<Picture 1> (shots): fully_preserved",
+        "detailed_description:\n[Shot 1] 0.0-2.0s 甲撑伞，台词：走。",
+        "overall_soundscape:\n雨声",
+        "non_diegetic_music:\nN/A",
+    ].join("\n\n");
+    // 正式段：已有六段式正文 + 投影
+    const formal = makeProject([makeH3Node({
+        segments: [{ id: "s1", prompt: completePrompt, productionClipProjection: { targetId: "seg1" } }, { id: "s2", prompt: "中段草稿", status: "idle" }],
+    })]);
+    const summary309 = "雨夜官道，马车侧翻，众人惊呼，镜头缓推。".repeat(12).slice(0, 309);
+    assert.throws(() => applyCanvasProjectOperations(formal as Record<string, unknown>, [
+        { type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { prompt: summary309, promptCustom: true } },
+    ], { sixSectionGate: true }), (error: any) => error.code === "PROMPT_INCOMPLETE_H3_SIX_SECTION" && Array.isArray(error.missing) && error.missing.length > 0);
+    const formalSegments = (formal.nodes[0].metadata as Record<string, unknown>).segments as Array<Record<string, unknown>>;
+    assert.equal(formalSegments[0].prompt, completePrompt, "被拒时段上正文未变");
+    // 六段完整正文通过
+    const updatedComplete = completePrompt.replace("台词：走。", "台词：快走。");
+    applyCanvasProjectOperations(formal as Record<string, unknown>, [
+        { type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { prompt: updatedComplete, promptCustom: true } },
+    ], { sixSectionGate: true });
+    assert.equal(((formal.nodes[0].metadata as Record<string, unknown>).segments as Array<Record<string, unknown>>)[0].prompt, updatedComplete);
+    // 草稿自由段（无投影、旧正文非六段、未标 promptCustom）不受影响
+    applyCanvasProjectOperations(formal as Record<string, unknown>, [
+        { type: "update_h3_segment", nodeId: "h3-1", segmentId: "s2", patch: { prompt: "任意自由文本草稿" } },
+    ], { sixSectionGate: true });
+    assert.equal(((formal.nodes[0].metadata as Record<string, unknown>).segments as Array<Record<string, unknown>>)[1].prompt, "任意自由文本草稿");
+    // 无闸时系统写路径不受影响（编译应用口径在 db.ts 关闭闸）
+    const ungated = makeProject([makeH3Node({ segments: [{ id: "s1", prompt: completePrompt, productionClipProjection: { targetId: "seg1" } }] })]);
+    applyCanvasProjectOperations(ungated as Record<string, unknown>, [
+        { type: "update_h3_segment", nodeId: "h3-1", segmentId: "s1", patch: { prompt: "投影结构正文" } },
+    ]);
+    assert.equal(((ungated.nodes[0].metadata as Record<string, unknown>).segments as Array<Record<string, unknown>>)[0].prompt, "投影结构正文");
+});
+
 test("update_h3_segment：按 segmentId 原子更新单段字段，不动其它段", () => {
     const project = makeProject([makeH3Node()]);
     const results = applyCanvasProjectOperations(project as Record<string, unknown>, [

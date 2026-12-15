@@ -22,6 +22,24 @@ export function assertCompleteH3SixSectionPrompt(promptText: string): string {
     return promptText;
 }
 
+/**
+ * 手动保存/恢复模型版本的前置六段闸：仅当该段当前正文已经是六段式（含 subject_definitions:）时启用，
+ * 新正文必须六段完整；草稿自由文本段（当前正文非六段式）不拦。与后端直写 ops 同判据
+ * （validateH3SixSectionPrompt 单点），错误文案带 code 前缀供上层识别。
+ * 调用方应在保存入口调用；抛错时保留编辑框原文、不写画布。
+ */
+export function assertManualSaveSixSectionPrompt(currentPromptText: string, nextPromptText: string): string {
+    if (!/^subject_definitions:/m.test(String(currentPromptText || ""))) return nextPromptText;
+    const result = validateH3SixSectionPrompt(nextPromptText);
+    if (!result.ok) {
+        throw Object.assign(
+            new Error(`${result.error}；本段当前正文是六段式，手动保存的新正文必须六段完整，已保留编辑框原文、未写画布`),
+            { code: "PROMPT_INCOMPLETE_H3_SIX_SECTION", missing: result.missing, placeholders: result.placeholders },
+        );
+    }
+    return nextPromptText;
+}
+
 /** 写回失败的阶段标记：模型已成功、正文已拿到，仅画布 ops 被拒。错误文案点明阶段，正文可直接重试写回。 */
 export class SegmentPromptWritebackError extends Error {
     readonly stage = "writeback" as const;

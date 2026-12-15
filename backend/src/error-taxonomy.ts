@@ -53,6 +53,7 @@ const CODE_SCOPE: Record<string, ErrorScope> = {
   MODEL_FILE_MISSING: "environment",
   DEVICE_OUT_OF_MEMORY: "environment",
   BACKEND_UNREACHABLE: "environment",
+  SERVICE_UNAVAILABLE: "transient",
   BACKEND_HTTP_401: "environment",
   BACKEND_HTTP_403: "environment",
   SOURCE_FIELDS_UNSUPPORTED: "environment",

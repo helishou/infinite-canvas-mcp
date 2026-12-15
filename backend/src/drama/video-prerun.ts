@@ -42,6 +42,10 @@ export type PrerunReference = {
 export type PrerunSegment = {
     nodeId: string;
     segmentId: string;
+    /** 画布 Clip 段 id（与 segmentId 不同源时可分别定位制作台段卡与画布节点）。 */
+    clipId?: string;
+    /** 制作稿段目标 id（director segment / clipGroup id）；制作台定位用它对齐段卡。 */
+    targetId?: string;
     title?: string;
     prompt: string;
     /** 秒。0/undefined/非有限值视为未设置（warning）。 */
@@ -56,6 +60,13 @@ export type PrerunItem = {
     index: number;
     nodeId: string;
     segmentId: string;
+    /** 画布 Clip 段 id；前端定位段卡时优先用 targetId 对齐制作稿段，缺失时回退 segmentId。 */
+    clipId?: string;
+    /** 制作稿段目标 id（director segment / clipGroup）；制作台段卡定位键。 */
+    targetId?: string;
+    episodeId?: string;
+    /** 本段启用的参考图绑定数（ Picture 标签缺失类失败项的定位信息）。 */
+    referenceCount?: number;
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];
@@ -209,6 +220,10 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
             index,
             nodeId: String(segment.nodeId || ""),
             segmentId: String(segment.segmentId || ""),
+            ...(segment.clipId ? { clipId: String(segment.clipId) } : {}),
+            ...(segment.targetId ? { targetId: String(segment.targetId) } : {}),
+            ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
+            referenceCount: imageReferences.length,
             title: truncateRunes(String(segment.title || `第 ${index + 1} 段`), 60),
             status: level,
         };
