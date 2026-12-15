@@ -55,6 +55,7 @@ try {
     browser = await chromium.launch({
         ...(process.env.CANVAS_BROWSER_CHANNEL ? { channel: process.env.CANVAS_BROWSER_CHANNEL } : {}),
         headless: true,
+        ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
         // 新版 Chromium 即使已 grant local-network-access，自动化上下文仍可能在导航前拦截 loopback。
         // 仅测试进程关闭该检查；生产页面的连接与 CORS 校验不受影响。
         args: ["--disable-features=LocalNetworkAccessChecks"],
@@ -62,6 +63,12 @@ try {
     const contexts = await Promise.all([browser.newContext(), browser.newContext()]);
     const pages = await Promise.all(contexts.map(async (context) => {
         await context.grantPermissions(["local-network-access"], { origin: web });
+        await context.route("**/*", (route) => {
+            const { origin, pathname } = new URL(route.request().url());
+            if (origin !== backend && origin !== web) return route.abort();
+            if (/^\/(?:agent\/)?(?:codex|hermes)\//.test(pathname)) return route.fulfill({ json: { ok: true, data: [], nextCursor: null } });
+            return route.continue();
+        });
         await context.addInitScript(({ token, backend }) => { if (!localStorage.getItem("backend-url")) { localStorage.setItem("backend-token", token); localStorage.setItem("backend-url", backend); } }, { token: config.token, backend });
         await context.route("**/__canvas_text_test__?*", (route) => route.fulfill({ contentType: "text/html", body: '<html><body><div id="root"></div><script type="module">import RefreshRuntime from "/@react-refresh"; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true; await (await import("/src/lib/canvas/canvas-draft-session.ts")).initializeCanvasDraftSession(); await import("/tests/canvas-text-harness.tsx");</script></body></html>' }));
         const page = await context.newPage();
@@ -208,8 +215,9 @@ try {
     await api("POST", "/agent/api/tools", { name: "canvas_replace_text", input: { projectId, operationId: randomUUID(), target: { nodeId: "live-text", field: "content" }, documentId: agentRead.result.documentId, expectedText: agentRead.result.text, text: "Agent统一协议回写" } });
     await a.getByText("Agent统一协议回写", { exact: true }).first().waitFor();
     console.log("PASS: Agent 无面板连接也可读取和条件替换，画布实时显示");
-    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
-    const { StreamableHTTPClientTransport } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
+    const agentRequire = createRequire(new URL("../canvas-agent/package.json", import.meta.url));
+    const { Client } = agentRequire("@modelcontextprotocol/sdk/client/index.js");
+    const { StreamableHTTPClientTransport } = agentRequire("@modelcontextprotocol/sdk/client/streamableHttp.js");
     mcp = new Client({ name: "canvas-collaboration-test", version: "1.0.0" });
     mcpTransport = new StreamableHTTPClientTransport(new URL(backend + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + config.token } } });
     await mcp.connect(mcpTransport);
@@ -366,7 +374,8 @@ try {
             remoteRequests.push({ operationId: input.operationId, baseRevision: input.baseRevision, operations: input.operations, status: response.status(), code: output.code, conflictTargets: output.conflictTargets, revision: output.revision });
             await route.fulfill({ response });
         });
-        const baselineTitle = (await api("GET", "/canvas/projects/" + projectId)).project.title;
+        const baseline = (await api("GET", "/canvas/projects/" + projectId)).project;
+        const baselineTitle = baseline.title;
         await Promise.all(pages.map((page) => page.waitForFunction(async ({ id, title }) => {
             const { useCanvasStore } = await import("/tests/canvas-command-harness.ts");
             const state = useCanvasStore.getState();
@@ -408,10 +417,14 @@ try {
         await editCanvas(a, { kind: "flush" });
         const settled = (await api("GET", "/canvas/projects/" + projectId)).project;
         assert.equal(settled.title, decision === "keep" ? "keep：我的标题" : "remote：远端标题");
-        if (decision === "keep") {
-            assert.equal(requests.length, 2, JSON.stringify(requests.map(({ operationId, operations, baseRevision }) => ({ operationId, operations, baseRevision }))));
-            assert.notEqual(requests[0].operationId, requests[1].operationId);
-        } else assert.equal(requests.length, 1);
+        // A worker or page may send through different transports. Verify durable commits,
+        // not whether Playwright's page-level interception saw every retry.
+        const { reset, commits } = await api("GET", `/canvas/projects/${projectId}/changes?afterRevision=${baseline.revision}`);
+        assert.equal(reset, false);
+        const titleCommits = commits.filter(commit => commit.operations.some(op => op.type === "update_project" && typeof op.patch?.title === "string"));
+        assert.equal(titleCommits.length, decision === "keep" ? 2 : 1);
+        assert.ok(titleCommits.every(commit => commit.operationId !== requests[0].operationId), "the rejected operation must never be committed");
+        if (decision === "keep") assert.ok(titleCommits[1].operations.some(op => op.patch?.title === "keep：我的标题"));
         await a.unroute(opsRoute);
         await b.unroute(opsRoute);
     }

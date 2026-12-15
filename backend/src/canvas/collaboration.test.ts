@@ -398,3 +398,19 @@ test("add_node 未给尺寸时按类型默认规格落地，未知类型用兜�
     assert.deepEqual([byId.get("conf")!.width, byId.get("conf")!.height], [420, 540], "配置节点应与界面默认尺寸一致");
     assert.deepEqual([byId.get("custom")!.width, byId.get("custom")!.height], [340, 240], "未知类型用共享兜底尺寸");
 });
+
+test("concurrent browser renames require a decision but unrelated stale edits still merge", t => {
+    const db = fixture(t);
+    const alice = { kind: "browser", clientId: "alice" }, bob = { kind: "browser", clientId: "bob" };
+    const rename = (title: string) => [{ type: "update_project", patch: { title } }];
+    const first = db.applyCanvasProjectOperations("canvas", undefined, rename("远端标题"), { source: bob, operationId: "remote-title", baseRevision: 1 });
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, rename("本地标题"), { source: alice, operationId: "old-title", baseRevision: 1 }),
+        (error: unknown) => (error as { code?: string }).code === "FIELD_CONFLICT");
+    assert.equal(db.getCanvasProject("canvas")?.title, "远端标题");
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_node", id: "text", patch: { title: "与画布标题无关" } }], { source: alice, baseRevision: 1 });
+    const applied = db.applyCanvasProjectOperations("canvas", undefined, rename("本地标题"), { source: alice, operationId: "confirmed-title", baseRevision: first.revision });
+    const replay = db.applyCanvasProjectOperations("canvas", undefined, rename("本地标题"), { source: alice, operationId: "confirmed-title", baseRevision: first.revision });
+    assert.equal(replay.revision, applied.revision);
+    assert.equal(replay.duplicated, true);
+    assert.equal(db.getCanvasProject("canvas")?.title, "本地标题");
+});

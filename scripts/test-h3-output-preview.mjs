@@ -6,7 +6,7 @@ import { chromium } from "playwright";
 if (!process.env.CANVAS_TEST_WEB || !process.env.CANVAS_TEST_ARTIFACTS) throw new Error("Use the isolated browser launcher");
 const fixture = path.join(process.env.CANVAS_TEST_ARTIFACTS, "fixture.mp4");
 execFileSync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-f", "lavfi", "-i", "color=c=teal:s=480x270:r=24", "-t", "3", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-y", fixture], { windowsHide: true });
-const browser = await chromium.launch({ headless: true });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
 const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
 const unexpectedRequests = [];
 await page.route("**/*", (route) => {

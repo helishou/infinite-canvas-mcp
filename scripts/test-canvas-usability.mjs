@@ -14,18 +14,26 @@ const api = async (method, route, body) => {
 };
 const node = (id, title, x, y = 150) => ({ id, title, type: "text", position: { x, y }, width: 240, height: 180, metadata: { content: `${title} source text` } });
 const nodes = [node("a", "镜头 A", 120), node("b", "镜头 B", 650), node("far", "远方的猫", 4600), { ...node("h3", "H3 Clip", -1800), type: "minimax-h3:video", width: 620, height: 700, metadata: { segments: [{ id: "clip-one", prompt: "夜晚追逐", duration: 4, status: "idle", referenceBindings: [] }] } }];
-const browser = await chromium.launch({ headless: true });
-const context = await browser.newContext({ viewport: { width: 1600, height: 1000 } });
+const browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
+const context = await browser.newContext({ viewport: { width: 1600, height: 1000 }, serviceWorkers: "block" });
+// Exercise the real local canvas Backend, without letting the director's
+// background model/history queries start an optional external runtime.
+await context.route("**/*", (route) => {
+    const { origin, pathname } = new URL(route.request().url());
+    if (origin !== backend && origin !== web) return route.abort();
+    if (pathname.startsWith("/agent/codex/")) return route.fulfill({ json: { ok: true, data: [], nextCursor: null } });
+    return route.continue();
+});
 await context.addInitScript(({ backend, token }) => { localStorage.setItem("backend-url", backend); localStorage.setItem("backend-token", token); }, { backend, token });
 const page = await context.newPage();
 const errors = [];
 page.on("pageerror", (error) => errors.push(error.message));
 const flush = () => page.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).flushCanvasSyncNow());
 const project = async () => (await api("GET", `/canvas/projects/${id}`)).project;
-const selectedActions = (count) => page.getByRole("button", { name: `已选 ${count} 个对象`, exact: true });
+const selectedCount = (count) => page.getByLabel("已选 " + count + " 个对象", { exact: true });
 const openBatchRename = async (count) => {
-    await selectedActions(count).click();
-    await page.getByRole("menuitem", { name: "批量重命名", exact: true }).click();
+    await selectedCount(count).waitFor();
+    await page.getByRole("button", { name: "批量重命名", exact: true }).click();
 };
 const readyDialog = async (title) => page.waitForFunction((title) => {
     const dialog = [...document.querySelectorAll('[role="dialog"]')].find((element) => element.textContent.includes(title));
@@ -102,11 +110,11 @@ try {
     assert.equal(await page.locator('[data-canvas-node-row="a"]').getAttribute("aria-pressed"), "false");
     assert.equal(await page.locator('[data-canvas-node-row="b"]').getAttribute("aria-pressed"), "true");
     await page.locator('[data-canvas-node-row="a"]').click();
-    await selectedActions(2).waitFor();
+    await selectedCount(2).waitFor();
     await page.keyboard.press("f"); await visible("a"); await visible("b");
     await page.keyboard.press("Shift+f");
     for (const node of nodes) await visible(node.id);
-    await selectedActions(2).waitFor();
+    await selectedCount(2).waitFor();
     console.log("PASS: Sidebar multi-selection drives canvas actions; F/Shift+F focus without clearing selection");
 
     const peer = await context.newPage();
@@ -141,7 +149,7 @@ try {
     console.log("PASS: Batch rename previews numbering, updates the other window, changes titles only, and supports one-step undo/redo");
 
     await sidebar.getByRole("button", { name: "完成多选", exact: true }).click();
-    await selectedActions(2).waitFor();
+    await selectedCount(2).waitFor();
     await page.locator('[data-canvas-node-row="far"]').click({ modifiers: ["Control"] });
     await openBatchRename(3);
     await readyDialog("批量重命名");

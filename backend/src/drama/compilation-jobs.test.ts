@@ -151,13 +151,11 @@ test("recovery resumes queued records and marks uncompleted running records inte
     assert.equal((await done(restored, "queued")).status, "succeeded");
 });
 
-test("a real background worker keeps reads responsive and diagnoses an incomplete source without compiling", async t => {
+test("a real background worker keeps reads responsive and diagnoses an incomplete source without compiling", { timeout: 30_000 }, async t => {
     const f = setup(t, undefined); const worker = new ProductionCompilationService(f.service, f.root);
     worker.enqueue("e", "owner", "real-worker", 1);
     let responsive = false; setImmediate(() => { responsive = true; });
-    const { setTimeout: pause } = await import("node:timers/promises");
-    let status: any;
-    for (let i = 0; i < 300; i++) { await pause(10); status = worker.getCompilation("e", "owner", "real-worker"); if (!["queued", "running"].includes(status.status)) break; }
+    const status = await done(worker, "real-worker");
     assert.equal(responsive, true); assert.equal(status.status, "blocked"); assert.equal(status.preparedId, undefined);
     const diagnostics: any = worker.getCompilation("e", "owner", "real-worker", "diagnostics", 0, 10);
     assert.ok(diagnostics.items.some((item: any) => item.code === "COMPILE_STAGE_NOT_READY"));

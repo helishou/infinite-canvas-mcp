@@ -1046,6 +1046,17 @@ export class BackendDatabase {
                     ? [] : this.canvasCommitsSince(id, baseRevision, currentRevision);
                 return history;
             };
+            // Browser rename conflicts have an explicit keep/adopt UI. A request already
+            // in flight must not overwrite a competing rename before that decision.
+            if (context?.source?.kind === "browser" && baseRevision !== undefined && baseRevision < currentRevision
+                && operations.some(operation => operation.type === "update_project" && Object.hasOwn(operation.patch ?? {}, "title"))) {
+                const changes = commitsSinceBase();
+                if (!changes || changes.some(commit => commit.source.clientId !== context.source?.clientId
+                    && commit.operations.some(operation => operation.type === "update_project" && Object.hasOwn(operation.patch ?? {}, "title")))) {
+                    throw Object.assign(collaborationError("FIELD_CONFLICT", "画布标题已被其他窗口修改，请选择保留本地或采用远端标题"),
+                        { project: current, revision: currentRevision, conflictTargets: ["project/title"] });
+                }
+            }
             let addedSinceBase: Set<string> | undefined;
             const project = current as CanvasProject;
             const assetBefore = structuredClone(current);
