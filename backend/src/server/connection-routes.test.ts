@@ -106,3 +106,19 @@ test("部署显式要求密钥时，本机代理也不能匿名发现密钥、�
         db.close();
     }
 });
+
+
+test("restricted hosts still return connection settings when interfaces cannot be listed", async (t) => {
+    t.mock.method(os, "networkInterfaces", () => { throw new Error("interface enumeration unavailable"); });
+    const db = new BackendDatabase(":memory:");
+    const { app } = startServer(db, { url: "http://127.0.0.1", token: "fixture", port: 0, origins: [] });
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); db.close(); });
+    const { port } = server.address() as AddressInfo;
+    const result = await fetch(`http://127.0.0.1:${port}/connection`, { headers: { Authorization: "Bearer fixture" } });
+    assert.equal(result.status, 200);
+    const payload = await result.json();
+    assert.equal(payload.canConfigure, true);
+    assert.deepEqual(payload.addresses, []);
+});

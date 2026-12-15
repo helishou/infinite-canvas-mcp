@@ -37,13 +37,24 @@ export function applyNetworkSettings(config: ResolvedConfig, value: unknown) {
     applyNetworkEnvironment(config);
 }
 
+function advertisedAddresses(port: number) {
+    try {
+        return [...new Set(Object.values(os.networkInterfaces()).flatMap(entries =>
+            (entries || []).filter(entry => entry.family === "IPv4" && !entry.internal).map(entry => `http://${entry.address}:${port}`)))];
+    } catch {
+        // Interface discovery is optional in a restricted container; configuration
+        // and loopback connections must remain available.
+        return [];
+    }
+}
+
 export function registerConnectionRoutes(app: Express, config: ResolvedConfig, settings: SettingStore) {
     const current = { lanEnabled: config.listenHost === "0.0.0.0", origins: config.origins };
     const state = (req: Request) => {
         const configured = settings.get(NETWORK_SETTINGS_KEY) ?? current;
         return { ok: true, current, configured, canConfigure: isLocalConnection(req),
             restartRequired: JSON.stringify(configured) !== JSON.stringify(current),
-            addresses: [...new Set(Object.values(os.networkInterfaces()).flatMap((entries) => (entries || []).filter((entry) => entry.family === "IPv4" && !entry.internal).map((entry) => `http://${entry.address}:${config.port}`)))],
+            addresses: advertisedAddresses(config.port),
         };
     };
     app.get("/connection", (req, res) => res.json(state(req)));
