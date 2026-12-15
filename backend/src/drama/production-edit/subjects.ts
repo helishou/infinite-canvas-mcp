@@ -1,3 +1,4 @@
+import { initializeDirector } from "./source.js";
 import { createManualDirectorAsset, deleteDirectorAsset } from "../director-asset-delete.js";
 import { sourceOf } from "../../canvas/drama-asset-library.js";
 import { rows as clipRows } from "../clip-storyboard.js";
@@ -406,9 +407,19 @@ export function createManualAsset(
     op: Op<"create_manual_director_asset">,
     ctx: Pick<EditContext, "assertPlanningTopic" | "owner" | "db">,
 ) {
-    // 共享源登记只是把共享画布已有资产引用进来，不算新建底稿，不受选题门禁约束。
-    if (!op.assetPlan?.sharedSource) ctx.assertPlanningTopic("建资产");
+    const sharedCanvas = ctx.owner.kind === "canvas" && op.assetPlan.canvas_scope === "shared" && !op.assetPlan.sharedSource
+        ? ctx.db.listCanvasFolders().find(folder => folder.isDrama && folder.sharedAssetCanvasId === ctx.owner.id)
+        : undefined;
+    if (!draft.director && sharedCanvas) {
+        initializeDirector(draft, `《${sharedCanvas.name}》共享资产制作稿；以共享画布正式节点为唯一来源。`);
+    }
+    if (!op.assetPlan.sharedSource && !sharedCanvas) ctx.assertPlanningTopic("建资产");
     if (!draft.director) throw new Error("DIRECTOR_NOT_INITIALIZED: 没有正式制作稿");
+    if (sharedCanvas && clipRows(draft.director.source.asset_plan).some(item => String(item.id || item.asset_id || "") === op.assetPlan.id)) {
+        draft.director.assets[op.assetPlan.id] ||= { version: op.assetPlan.version, status: "planned" };
+        projectDirector(draft);
+        return;
+    }
     const sharedSource = op.assetPlan.sharedSource;
     let assetOperation = op;
     if (sharedSource) {
@@ -463,7 +474,13 @@ export function createManualAsset(
         }
     }
     createManualDirectorAsset(draft.director, assetOperation, ctx.owner);
-    if (sharedSource) {
+    if (sharedCanvas) {
+        const nodeId = `library-${assetOperation.assetPlan.id}`;
+        const node = clipRows(ctx.db.getCanvasProject(ctx.owner.id)?.nodes).find(item => String(item.id) === nodeId);
+        if (!node) throw new Error(`共享画布 canonical 节点不存在：${nodeId}`);
+        if (node.type !== assetOperation.assetPlan.kind) throw new Error("共享画布 canonical 节点类型与登记不一致");
+        draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned", nodeId };
+    } else if (sharedSource) {
         draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned" };
         const episodeCanvasId = ctx.db.getDramaEpisode(ctx.owner.id)?.canvasId;
         if (episodeCanvasId) {

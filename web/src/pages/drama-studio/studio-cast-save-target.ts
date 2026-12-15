@@ -26,6 +26,68 @@ export type SharedCastNodeSave = {
     operation: Record<string, unknown>;
 };
 
+export type AddCastTargetSource = {
+    episodeId: string;
+    episodeNo?: number;
+    archived?: boolean;
+    source?: unknown;
+};
+
+export type AddCastSharedExisting = {
+    nodeId: string;
+    name: string;
+    aliases: string[];
+};
+
+/**
+ * 「新增设定」的保存链判定（纯函数）：产品语义是全剧共享资产，不是某一集分片。
+ * 1) 共享画布已有同名角色 → 只关联，不新建第二份档案（canonical 节点已存在）。
+ * 2) 否则先经 POST /canvas/assets 建 canonical 共享节点，再登记进共享画布制作稿。
+ * 绝不走分集 production ops（任一分集归档都不应阻断共享资产新增）。
+ */
+export type AddCastPlan =
+    | { mode: "existing-shared"; nodeId: string; name: string }
+    | { mode: "create-shared"; requiresSharedCanvas: true; episodeId: null }
+    | { mode: "unavailable"; reason: string };
+
+export function planAddCast(input: {
+    kind: "character" | "scene" | "prop";
+    name: string;
+    dramaId?: string | null;
+    sharedCanvasId?: string | null;
+    existingShared?: AddCastSharedExisting | undefined;
+}): AddCastPlan {
+    if (input.existingShared) {
+        return { mode: "existing-shared", nodeId: input.existingShared.nodeId, name: input.existingShared.name };
+    }
+    if (!input.dramaId) return { mode: "unavailable", reason: "未定位到当前剧目，无法新增共享设定" };
+    if (!input.sharedCanvasId) return { mode: "unavailable", reason: "共享资产画布尚未就绪，无法新增设定" };
+    return { mode: "create-shared", requiresSharedCanvas: true, episodeId: null };
+}
+
+/**
+ * 「新增设定」的目标集选择：必须写用户当前正在查看的集（URL episodeId），
+ * 不能按选中卡片/列表首集猜——卡片列表是全剧汇总，默认选中第 1 集卡片时
+ * 会把写入打到已归档的首集（后端归档拦截文案正确，前端不应绕行）。
+ * 优先级：URL 当前集 > 当前选中卡片所属集 > 首个未归档且制作稿就绪的集 > 首个未归档集 > 首集兜底。
+ */
+export function selectAddCastTarget<T extends AddCastTargetSource>(
+    sources: readonly T[] | null | undefined,
+    options: { urlEpisodeId?: string | null; currentEpisodeId?: string | null } = {},
+): T | undefined {
+    if (!sources?.length) return undefined;
+    const byId = (id: string | null | undefined) => {
+        const wanted = (id || "").trim();
+        return wanted ? sources.find((s) => s.episodeId === wanted) : undefined;
+    };
+    return byId(options.urlEpisodeId)
+        || byId(options.currentEpisodeId)
+        || sources.find((s) => !s.archived && s.source)
+        || sources.find((s) => !s.archived)
+        || sources.find((s) => Boolean(s.source))
+        || sources[0];
+}
+
 export function sharedCastNodeOperation(input: SharedCastNodeSaveInput): SharedCastNodeSave | null {
     if (input.scope !== "shared") return null;
     if (!input.canvasId || !input.nodeId) return null;

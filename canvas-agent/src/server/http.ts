@@ -73,7 +73,7 @@ import { checkVersions } from "../version-check.js";
 import { SkillStore, SkillStoreError } from "../skills/store.js";
 import { bundledSkillWarnings } from "../skills/bundled.js";
 import { learnFromTurn, withLearnedRulesContext, type LearnTurnInput } from "../rules/auto-learn.js";
-import { parseRuleDraft, ruleDraftPrompt, ruleDraftToCandidates, RULE_DRAFT_OUTPUT_SCHEMA, type RuleLearnMessage } from "../rules/learn.js";
+import { isRuleDraftText, parseRuleDraft, ruleDraftPrompt, ruleDraftToCandidates, RULE_DRAFT_OUTPUT_SCHEMA, type RuleLearnMessage } from "../rules/learn.js";
 import { addRuleCandidates, deleteRule, enabledRulesFor, formatRulesContext, readLearnedRules, reviewRule, selectRuleCategories, setAutoLearn, setRuleEnabled, updateRule } from "../rules/store.js";
 import {
   backendComfyUi,
@@ -1064,10 +1064,15 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
     return validateAgentSkillDraft(result.output);
   }
   /** 规则提炼的结构化输出：Hermes 与 Codex 共用同一份 prompt/schema，输出格式一致。 */
-  async function structuredRuleDraft(prompt: string, options: { model?: string; effort?: CodexReasoningEffort; hermesThread: boolean }) {
+  async function structuredRuleDraft(prompt: string, options: { model?: string; effort?: CodexReasoningEffort; hermesThread: boolean; loopThread?: boolean }) {
     const cwd = ensureSiteWorkspace(config).workspacePath;
     if (options.hermesThread && hermes) {
       const result = await hermes.structured({ cwd, model: options.model, effort: options.effort, schema: RULE_DRAFT_OUTPUT_SCHEMA, onThread: () => {}, prompt });
+      return result.output;
+    }
+    // loop 引擎回合轮末提炼必须走 loop.structured；此前落到 Codex 分支会用主模型再跑一轮且不兼容。
+    if (options.loopThread && loop) {
+      const result = await loop.structured({ cwd, model: options.model, schema: RULE_DRAFT_OUTPUT_SCHEMA, onThread: () => {}, prompt });
       return result.output;
     }
     return await generateCodexRulesDraft(emit, cwd, { prompt, model: options.model, effort: options.effort });
@@ -1475,18 +1480,24 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
               ? (payload as Record<string, unknown>)
               : { value: payload };
           // 只留本轮用户原话与导演回复，用于轮末自动提炼；流式中重复的文本按最后一条覆盖。
+          // 提炼自身的 JSON 回包（Hermes 结构化回合串台时）绝不入转录，且同条目去重，避免流式增量/final 重复灌入把用户原话从尾窗挤掉。
+          const pushLearnMessage = (text: string) => {
+            if (!text.trim() || isRuleDraftText(text)) return;
+            const last = turnMessages[turnMessages.length - 1];
+            if (last?.role === "assistant" && last.text === text) return;
+            turnMessages.push({ role: "assistant", text });
+            if (turnMessages.length > 8) turnMessages.splice(1, 1);
+          };
           if (type === "agent_event") {
             const item = value.item as { type?: string; text?: unknown } | undefined;
             if (item && typeof item.text === "string" && /agent_message|assistant/i.test(String(item.type || ""))) {
-              turnMessages.push({ role: "assistant", text: item.text });
-              if (turnMessages.length > 8) turnMessages.splice(1, 1);
+              pushLearnMessage(item.text);
             }
           }
           if (type === "chat_message") {
             const message = value.message as { role?: string; text?: unknown } | undefined;
             if (message?.role === "assistant" && typeof message.text === "string") {
-              turnMessages.push({ role: "assistant", text: message.text });
-              if (turnMessages.length > 8) turnMessages.splice(1, 1);
+              pushLearnMessage(message.text);
             }
           }
           const eventThreadId = String(
@@ -1515,7 +1526,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
           : hermesTurn
             ? (prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[] = [], options: Parameters<typeof runCodexTurn>[3] = {}) => hermes!.run(prompt, lifecycleEmit, attachments, { ...options, contextText }, String(session.canvasStateForClient(clientId)?.projectId || "") || undefined)
             : runCodexTurn;
-        const turnMessages: RuleLearnMessage[] = [{ role: "user", text: prompt }];
+        const turnMessages: RuleLearnMessage[] = [{ role: "user", text: messageText }];
         void runTurn(
           withLearnedRulesContext(withAttachmentContext(prompt, attachmentRefs), hermesTurn ? "" : contextText),
           lifecycleEmit,
@@ -1629,9 +1640,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
                       model,
                       effort,
                       hermesThread: isHermesThread(threadId),
+                      loopThread: isLoopThread(threadId),
                     }),
                   };
                   const result = await learnFromTurn(input);
+                  logger.info("Automatic rule learning finished", { threadId, added: result.added, summary: result.summary });
                   if (result.added) session.emitAll("rules_changed", { added: result.added, summary: result.summary, threadId });
                   if (result.added) logger.info("Learned rule candidates", { threadId, added: result.added });
                 })().catch((error) => logger.warn("Automatic rule learning failed", { threadId, error: errorMessage(error) }));

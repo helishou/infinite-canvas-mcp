@@ -69,3 +69,7 @@ deliverables/
 # 本地安装的第三方技能包，不入库
 /.agents/skills/drama-topic/
 
+
+# 运行期临时产物不入库
+browse/
+scratch/

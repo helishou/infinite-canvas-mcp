@@ -65,6 +65,26 @@ test("绑定了参考图但提示词没有 <Picture> 标签 = error（参考图�
     assert.ok(report.items[0].issues!.some(issue => issue.includes("参考图不会进入视频")));
 });
 
+test("失败项带集段定位字段：episodeId/targetId/clipId/referenceCount 齐全", () => {
+    const seg = segment({ prompt: "无标签正文。", segmentId: "clip-aaa", clipId: "clip-aaa", targetId: "SEG_target-1", title: "第 2 段标题" });
+    const report = planVideoPrerun({ episodeId: "ep-4", segments: [seg] });
+    const item = report.items[0];
+    assert.equal(item.status, "error");
+    assert.equal(item.episodeId, "ep-4");
+    assert.equal(item.targetId, "SEG_target-1");
+    assert.equal(item.clipId, "clip-aaa");
+    assert.equal(item.segmentId, "clip-aaa");
+    assert.equal(item.referenceCount, 1);
+    assert.equal(item.title, "第 2 段标题");
+});
+
+test("标签齐全时体检通过：每张绑定图都有对应 <Picture N>", () => {
+    const refs = [imageRef("<Picture 1> 角色", "image:hero"), imageRef("<Picture 2> 场景", "image:room")];
+    const report = planVideoPrerun({ segments: [segment({ references: refs, prompt: "<Picture 1> 与 <Picture 2> 同框。" })] });
+    assert.equal(report.ok, true);
+    assert.equal(report.items[0].status, "ok");
+});
+
 test("部分绑定未被提示词引用 = warning，不误判为 error", () => {
     const refs = [imageRef("<Picture 1> 角色", "image:hero"), imageRef("<Picture 2> 场景", "image:room")];
     const report = planVideoPrerun({ segments: [segment({ references: refs, prompt: "只用到了 <Picture 1>。" })] });

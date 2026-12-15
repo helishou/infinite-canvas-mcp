@@ -82,6 +82,8 @@ export type PluginMcpBackend = {
     canvasRunGeneration(input: CanvasGenerationCommand): Promise<{ ok?: boolean } & CanvasGenerationStartResult>;
     previewH3Generation?(input: CanvasGenerationCommand): Promise<import('../canvas/generation-contract.js').H3ExecutionPreview>;
     getTask(id: string): Promise<{ task: import("../runtime/types.js").RuntimeTask; events: import("../runtime/types.js").RuntimeTaskEvent[] }>;
+    listTasks?(options?: { status?: string; limit?: number }): Promise<import("../runtime/types.js").RuntimeTask[]>;
+    health?(): Promise<{ ok: boolean; protocolVersion?: number; node?: string; pid?: number }>;
     cancelTask(id: string): Promise<import("../runtime/types.js").RuntimeTask>;
     reclaimTask(id: string): Promise<import("../runtime/types.js").RuntimeTask>;
     getH3Defaults(): Promise<Record<string, unknown>>;

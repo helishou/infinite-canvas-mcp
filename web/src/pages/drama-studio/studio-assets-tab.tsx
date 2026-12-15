@@ -559,6 +559,7 @@ function assetProduction(production: EpisodeProduction): AssetProduction {
         assets: (director.assets && typeof director.assets === "object" ? director.assets : {}) as Record<string, unknown>,
         assetCards: Array.isArray(source?.asset_cards) ? source.asset_cards : [],
         artifacts: Array.isArray(director.artifacts) ? director.artifacts : [],
+        archived: Boolean(production.archivedAt),
     };
 }
 
@@ -616,7 +617,7 @@ function useCastSources(backendUrl: string, episodes: StudioEpisode[]) {
         return {
             episodeNo: ep.no, episodeId: ep.id, revision: prod?.revision ?? 0, source: prod?.source || null,
             assets: prod?.assets || {}, assetCards: prod?.assetCards || [], canvasId: ep.canvasId || undefined,
-            entityImages,
+            entityImages, archived: Boolean(prod?.archived),
         };
     }), [episodes, data, imagesData]);
 

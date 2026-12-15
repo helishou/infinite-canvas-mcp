@@ -31,9 +31,9 @@ import { launchPlanningDirector, planningPrompt } from "@/pages/drama/planning-d
 // 这里只需要 loadStudioSettings，静态从 tab 模块导入会把整个设置页拉回首屏。
 import { loadStudioSettings, resolutionTierMatches, VIDEO_RESOLUTION_OPTIONS } from "./studio-settings-store";
 import { dramaVideoResolutionShortSide } from "@basketikun/canvas-agent/drama/video-resolution";
-import { PRERUN_TONE_CLASS, PRERUN_TONE_LABEL, prerunBanner, prerunTone } from "./studio-prerun";
+import { PRERUN_TONE_CLASS, PRERUN_TONE_LABEL, prerunBanner, prerunBlockedMessage, prerunCardId, prerunItemLabel, prerunTone } from "./studio-prerun";
 import { projectVoiceReferenceNotes, VOICE_NOTE_LABEL, VOICE_NOTE_STYLE, type VoiceReferenceNoteView } from "./voice-reference-note-view";
-import { isSegmentPromptWritebackError, segmentPromptFailureLabel, segmentPromptWritebackRetry } from "./studio-segment-prompt-writeback";
+import { isSegmentPromptWritebackError, segmentPromptFailureLabel, segmentPromptWritebackRetry, assertManualSaveSixSectionPrompt } from "./studio-segment-prompt-writeback";
 import { dialogueShotLinesOf, speakerRegistryOf, utterancesOfShot, type ShotUtteranceLine } from "./studio-utterance";
 import { cn } from "@/lib/utils";
 import { modelOptionLabel, modelVideoCapabilitiesOf, selectableModelsByCapability, segmentAudioLimitOf, useConfigStore } from "@/stores/use-config-store";
@@ -2651,8 +2651,9 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
         try {
             const gate = await prerunEpisode(ep.id, { includeAll: true });
             if (gate.failed > 0) {
-                const firstIssue = gate.items.find(item => item.status === "error")?.issues?.[0];
-                message.error(`体检未通过（${gate.failed} 个失败项），已阻止生成。${firstIssue ? `原因：${firstIssue}` : "请先修正后再生成"}`);
+                const failedItems = gate.items.filter(item => item.status === "error");
+                const epLabel = ep.no ? `第${ep.no}集` : "";
+                message.error(prerunBlockedMessage(epLabel, failedItems.length ? failedItems : gate.items));
                 setPrerunReport(gate);
                 return;
             }
@@ -3532,6 +3533,11 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
         }
         if (!onSaveSegmentPrompt) { message.warning("保存入口尚未就绪"); return false; }
         const savingText = editPrompt;
+        // 六段完整性闸：本段当前正文（card.prompt）是六段式时，手动保存的新正文必须六段完整；
+        // 不合规时报错并保留编辑框原文，不写画布。后端直写 ops 另有同判据拦截兜底。
+        try {
+            assertManualSaveSixSectionPrompt(card.prompt, savingText);
+        } catch (error) { message.error(`保存失败：${(error as Error).message}`); return false; }
         setSavingPrompt(true);
         try {
             await onSaveSegmentPrompt(card.id, savingText);
@@ -3554,6 +3560,11 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
             return void message.error(`模型原版提示词超过视频模型上限 ${promptMaxChars} 个字符，无法恢复`);
         }
         if (!onSaveSegmentPrompt) return void message.warning("保存入口尚未就绪");
+        // 恢复模型版本同样过六段闸：本段当前正文（card.prompt 即模型原版）是六段式时，
+        // 恢复正文必须六段完整；不合规时报错、不写画布，保留当前编辑框/段上正文。
+        try {
+            assertManualSaveSixSectionPrompt(card.prompt, card.prompt);
+        } catch (error) { return void message.error(`恢复失败：${(error as Error).message}`); }
         setSavingPrompt(true);
         try {
             await onSaveSegmentPrompt(card.id, card.prompt);
@@ -3999,9 +4010,14 @@ function ShotsPanel({ ep, production, clipMedia, clipFailureByTarget, legacyClip
                                 return (
                                     <div key={item.segmentId || item.index} className={cn("rounded border px-2 py-1", PRERUN_TONE_CLASS[tone])} data-studio-prerun-item>
                                         <div className="flex items-center gap-2">
-                                            <span className="font-medium">第 {item.index + 1} 段</span>
-                                            <span className="truncate text-muted-foreground">{item.title}</span>
+                                            <span className="font-medium">{prerunItemLabel(item)}</span>
+                                            {typeof item.referenceCount === "number" && item.referenceCount > 0 ? <span className="shrink-0 text-muted-foreground">已绑定 {item.referenceCount} 张参考图</span> : null}
                                             <span className="ml-auto shrink-0">{PRERUN_TONE_LABEL[tone]}</span>
+                                            {tone === "error" && prerunCardId(item) ? (
+                                                <button type="button" className="shrink-0 underline underline-offset-2" data-studio-prerun-locate
+                                                    onClick={() => { const cardId = prerunCardId(item); setActive(cardId); setSelected(new Set([cardId])); }}
+                                                    title="定位到本段（段卡会滚动到可见处）">定位本段</button>
+                                            ) : null}
                                         </div>
                                         {item.issues?.length ? (
                                             <ul className="mt-0.5 list-inside list-disc opacity-90">{item.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>

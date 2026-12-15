@@ -880,7 +880,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
     z.object({ type: z.literal("rebuild_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
-    z.object({ type: z.literal("set_director_clip_prompt"), shotId: id.optional().describe("传 shotId 即可：服务端按 clipGroups 解析该镜所在 Clip 的 nodeId/segmentId，免读画布；与显式 nodeId+segmentId 二选一"), nodeId: id.optional(), segmentId: id.optional(), canvasRevision: z.number().int().nonnegative().optional(), prompt: z.string().min(1), confirmed: z.literal(true) }).strict().describe("shotId 与 nodeId+segmentId 二选一（服务端校验；shotId 路径自动解析所在 Clip 与画布段）"),
+    z.object({ type: z.literal("set_director_clip_prompt"), shotId: id.optional().describe("传 shotId 即可：服务端按 clipGroups 解析该镜所在 Clip 的 nodeId/segmentId，免读画布；与显式 nodeId+segmentId 二选一"), nodeId: id.optional(), segmentId: id.optional(), canvasRevision: z.number().int().nonnegative().optional(), prompt: z.string().min(1).optional(), replacements: z.array(z.object({ oldText: z.string().min(1), newText: z.string() }).strict()).min(1).max(100).optional().describe("原子补丁模式：每项要求 oldText 在当前 Clip 正文唯一命中（0/多命中拒写 EDIT_TARGET_MISMATCH）；与 prompt 互斥（二选一），expectedRevision 可选 CAS"), expectedRevision: z.number().int().nonnegative().optional(), allowDirectClipEdit: z.boolean().optional().describe("正式制作 Clip 直改熔断：默认拒绝（code=DIRECT_CLIP_EDIT_BLOCKED，suggestedAction 指向 production_patch_lines）；显式 true + reason（>=8 字）才放行，放行回执标 source=direct_clip_edit。草稿 Clip 不走此 op"), reason: z.string().trim().min(8).max(400).optional(), confirmed: z.literal(true) }).strict().describe("shotId 与 nodeId+segmentId 二选一（服务端校验；shotId 路径自动解析所在 Clip 与画布段）。整段写法用 prompt；原子补丁用 replacements（与 prompt 互斥）"),
     z.object({ type: z.literal("archive_director_scene"), sceneId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
     z.object({ type: z.literal("restore_director_scene"), archiveId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("delete_director_clip"), segmentId: id, expectedCanvasRevision: z.number().int().nonnegative(), confirmed: z.literal(true) }).strict(),
@@ -977,8 +977,8 @@ const productionOperationInputSchema = productionOperationSchema.superRefine((op
         if (!shotOnly && !clipOnly) context.addIssue({
             code: z.ZodIssueCode.custom, message: "请只传 shotId，或只传完整的 nodeId + segmentId",
         });
-        if (!operation.prompt.trim()) context.addIssue({
-            code: z.ZodIssueCode.custom, path: ["prompt"], message: "prompt 必须为非空字符串",
+        if ((typeof operation.prompt === "string" && !operation.prompt.trim()) || (operation.prompt === undefined) === (operation.replacements === undefined)) context.addIssue({
+            code: z.ZodIssueCode.custom, path: ["prompt"], message: "请二选一：非空 prompt 或 replacements",
         });
         return;
     }

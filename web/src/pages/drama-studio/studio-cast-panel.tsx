@@ -35,7 +35,7 @@ import { ASSET_SCHEMES, defaultSchemeFor, schemeAppliesTo, type AssetSchemeId } 
 import { dedupeCastEntries, type CastEntry, type CastKind, type Entity, type GenStatus, type CastLookThumb } from "./studio-cast-dedupe";
 import { parseCastExtra, readCastAliases } from "./studio-cast-alias";
 import { findCharacterDuplicates, findSharedCharacterByName } from "./studio-character-duplicates";
-import { sharedCastNodeOperation, sharedAssetKeyForNode, sharedAssetStatus, nextSharedAssetStatus, sharedAssetLockedByNode } from "./studio-cast-save-target";
+import { sharedCastNodeOperation, sharedAssetKeyForNode, sharedAssetStatus, nextSharedAssetStatus, sharedAssetLockedByNode, planAddCast } from "./studio-cast-save-target";
 import { artStyleOptions } from "@/pages/drama/planning-topic-logic";
 import { uploadMediaFile } from "@/services/file-storage";
 import { nanoid } from "nanoid";
@@ -45,11 +45,11 @@ import { cn } from "@/lib/utils";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 
 /** 一集制作稿的可编辑快照：source（真值）+ revision（乐观锁基线）+ 生成状态。 */
-export type AssetProduction = { source: Record<string, unknown> | null; revision: number; assets: Record<string, unknown>; assetCards: unknown[]; /** 段请求附图真值（director.artifacts 的 h3），按集核查用它判 issue。 */ artifacts?: Array<Record<string, unknown>> };
+export type AssetProduction = { source: Record<string, unknown> | null; revision: number; assets: Record<string, unknown>; assetCards: unknown[]; /** 段请求附图真值（director.artifacts 的 h3），按集核查用它判 issue。 */ artifacts?: Array<Record<string, unknown>>; /** 该集在 Backend 已归档（archivedAt）时为 true；新增设定选集要避开已归档集。 */ archived?: boolean };
 /** 「打开资产设定」跳转目标：来自按集核查的真实资产记录 ID / 名称 / 分类。 */
 export type AssetsFocus = { assetId: string; name: string; kind: string };
 /** 汇总到资产库的单集来源（带 episodeId + revision 供写回）。 */
-export type CastSource = { episodeNo: number; episodeId: string; revision: number; source: Record<string, unknown> | null; assets: Record<string, unknown>; assetCards: unknown[]; /** 该集画布 ID：制作稿 media.nodeId 据此定位实体节点，存入共享画布时作为 canvasSource。 */ canvasId?: string; /** 分集实体节点上真实归档的造型图 storageKey（按 assetId）：制作稿残留但节点没有的图不算分集造型，避免与造型页不同步。 */ entityImages?: Record<string, string[]> };
+export type CastSource = { episodeNo: number; episodeId: string; revision: number; source: Record<string, unknown> | null; assets: Record<string, unknown>; assetCards: unknown[]; /** 该集画布 ID：制作稿 media.nodeId 据此定位实体节点，存入共享画布时作为 canvasSource。 */ canvasId?: string; /** 分集实体节点上真实归档的造型图 storageKey（按 assetId）：制作稿残留但节点没有的图不算分集造型，避免与造型页不同步。 */ entityImages?: Record<string, string[]>; /** 该集在 Backend 已归档时为 true；「新增设定」选集须避开，卡片仍可只读展示。 */ archived?: boolean };
 
 type Row = Record<string, any>;
 export type { CastKind, Entity, GenStatus, CastLookThumb } from "./studio-cast-dedupe";
@@ -246,13 +246,16 @@ function asCardThumb(url: string, width = 320): string {
 
 /** 影策 panels.tsx:100-105 castImageFailed：图片解码失败时不再静默空白，给「图片加载失败」提示。 */
 function CastCoverImg({ url, alt, width = 320 }: { url: string; alt: string; width?: number }) {
-    const [failed, setFailed] = useState(false);
-    if (failed) return (
+    const [failedUrl, setFailedUrl] = useState("");
+    const src = asCardThumb(url, width);
+    // failed 只对当前 src 有效：切角色/url 变化或后端瞬时失败恢复后自动重试同一图，
+    // 不能把一次 onError（如开发重载 503 窗口）永久粘住到整个面板生命周期。
+    if (failedUrl === src) return (
         <span className="absolute inset-0 grid place-items-center gap-1 text-[11px] text-muted-foreground" role="status" data-studio-cast-image-failed>
             <AlertCircle className="size-3.5" /> 图片加载失败
         </span>
     );
-    return <img src={asCardThumb(url, width)} alt={alt} className="size-full object-contain" loading="lazy" draggable={false} onError={() => setFailed(true)} />;
+    return <img key={src} src={src} alt={alt} className="size-full object-contain" loading="lazy" draggable={false} onError={() => setFailedUrl(src)} />;
 }
 
 type CastDraft = {
@@ -1698,26 +1701,59 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
     // 可删的只有造型子行（造型页）和声音绑定（上方声音选择）；这里不再提供「删除设定」按钮，
     // 避免把 registry 实体 ID / 资产定义 ID 混进删除 op，也不制造本地独有的破坏性入口。
 
-    // 新增设定：createManualDirectorAsset helper → create_manual_director_asset op，写到当前选中的集
-    const targetEpisode = sources.find(s => s.episodeId === (current?.episodeId || sources[0]?.episodeId)) || sources[0];
+    // 新增设定：全剧共享资产语义——走共享资产权威入口，不按任一分集 production ops 写入。
+    // 旧链：createManualDirectorAsset(targetEpisode.source) → POST /drama/episodes/{episodeId}/production/ops
+    //   （episodeId 由选中卡片/首集猜测，第1集已归档时被后端 ProductionArchivedError 拦截）。
+    // 新链：saveLibraryAsset → POST /canvas/assets → writeDramaAsset 在共享画布建 canonical 节点
+    //   （id=library-{assetId}）+ assets 记录 sharedAssetSource；再向共享画布 production
+    //   ({projectId: sharedAssetCanvasId}) 登记 create_manual_director_asset(canvas_scope=shared)，
+    //   使共享卡片的正式生成目标（productionEntity）可被编译/生成消费。任一分集归档都不阻断本链。
     const handleAdd = async () => {
         const name = addDraft.name.trim();
         if (!name) return void message.warning("请填写名称");
         if (!addDraft.description.trim()) return void message.warning("请填写外观 / 描述");
-        if (!targetEpisode || !targetEpisode.source) return void message.warning("目标集制作稿尚未就绪");
+        if (!dramaId) return void message.warning("未定位到当前剧目，无法新增共享设定");
         const kindMap = { 角色: "character", 场景: "scene", 道具: "prop" } as const;
         const k = kindMap[addDraft.kind as keyof typeof kindMap] || "prop";
-        const stamp = Date.now().toString(36);
-        const assetId = `MANUAL_${k.toUpperCase()}_${stamp}`;
-        const entityId = k === "prop" ? undefined : `${k === "character" ? "CHAR" : "SCENE"}_MANUAL_${stamp}`;
+        const existingShared = k === "character"
+            ? findSharedCharacterByName(sharedNodes.filter(node => node.type === "character").map(node => ({
+                nodeId: String(node.id), name: String(node.metadata?.characterName || node.title || node.id),
+                aliases: Array.isArray(node.metadata?.characterAliases) ? node.metadata.characterAliases.map(String) : [],
+            })), name)
+            : undefined;
+        const plan = planAddCast({ kind: k, name, dramaId, sharedCanvasId: sharedAssetCanvasId, existingShared });
+        if (plan.mode === "unavailable") return void message.warning(plan.reason);
+        if (plan.mode === "existing-shared") {
+            // 本次或上次点击已在共享画布建过 canonical 节点、但正式实体还没登记：
+            // 不是“只关联就算成功”——必须在同一次保存里补登记，只复用已有节点、不新建资产。
+            // 只有节点已带 productionEntity 正式绑定时才直接关联完成。
+            const existingNode = sharedNodes.find(node => String(node.id) === plan.nodeId);
+            const alreadyRegistered = Boolean((existingNode?.metadata as Row | undefined)?.productionEntity);
+            // 共享稿无 director.source（revision 0 空稿）时，后端登记 op 会在同一事务内
+            // 自动初始化空导演稿；前端不能先在此拦截，否则永远到不了登记、且每次重试多建一份节点。
+            if (alreadyRegistered) {
+                message.success(`共享画布已有「${plan.name}」，已关联到资产库（不新建第二份档案）`);
+                setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
+                setSharedRefreshTick(tick => tick + 1);
+                onChanged();
+                setAdding(false);
+                return;
+            }
+            if (!sharedAssetCanvasId) return void message.warning("共享资产画布尚未就绪，无法登记正式实体");
+            const reusableAssetId = String((existingNode?.metadata as Row | undefined)?.sharedLibraryAssetId || String(plan.nodeId).replace(/^library-/, ""));
+            const reusableEntityId = k === "prop" ? undefined : `${k === "character" ? "CHAR" : "SCENE"}_MANUAL_${reusableAssetId.replace(/^MANUAL_(?:CHARACTER|SCENE|PROP)_/, "")}`;
         setAddPending(true);
         try {
-            const built = createManualDirectorAsset(targetEpisode.source, {
-                id: assetId, ...(entityId ? { entityId } : {}), kind: k, name,
+                const sharedProd = await fetchEpisodeProduction({ projectId: sharedAssetCanvasId });
+                const sharedDraft = sharedProd.production.draft as Row;
+                const sharedSource = ((sharedDraft?.director as Row | undefined)?.source as Record<string, unknown> | null) || {};
+                const built = createManualDirectorAsset(sharedSource, {
+                    id: reusableAssetId, ...(reusableEntityId ? { entityId: reusableEntityId } : {}), kind: k, name,
                 description: addDraft.description.trim() || name,
                 ...(addDraft.voice.trim() ? { voiceDescription: addDraft.voice.trim() } : {}),
                 prompt: addDraft.description.trim() || name, purpose: "手工新增设定",
-                registerSubject: false, ownerKind: "episode", ownerId: targetEpisode.episodeId,
+                    canvasScope: "shared",
+                    registerSubject: false, ownerKind: "canvas", ownerId: sharedAssetCanvasId,
             });
             const operation = {
                 type: "create_manual_director_asset" as const,
@@ -1725,20 +1761,25 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                 ...(built.registryKind && built.registryEntity ? { registryKind: built.registryKind, registryEntity: built.registryEntity } : {}),
                 ...(built.subject ? { subject: built.subject } : {}),
             } as Extract<ProductionOperation, { type: "create_manual_director_asset" }>;
-            await editEpisodeProduction(targetEpisode.episodeId as never, targetEpisode.revision, [operation]);
-            // 同一人物已在共享画布：这次只是把本集登记成引用（后端把档案归到 canonical 资产），
-            // 再写一份库资产只会多出一张卡，所以跳过。
-            const existingShared = k === "character"
-                ? findSharedCharacterByName(sharedNodes.filter(node => node.type === "character").map(node => ({
-                    nodeId: String(node.id), name: String(node.metadata?.characterName || node.title || node.id),
-                    aliases: Array.isArray(node.metadata?.characterAliases) ? node.metadata.characterAliases.map(String) : [],
-                })), name)
-                : undefined;
-            if (existingShared) {
-                message.success(`已把「${existingShared.name}」关联到第 ${targetEpisode.episodeNo} 集（共享画布已有同一人物，不新建档案）`);
-            } else {
-                // 统一数据源：新设定同时写入共享画布 canonical。分集制作稿只保留注册项供本集引用，
-                // 制作台资产卡按共享节点优先展示，避免新建的设定只落在一集、共享画布缺失。
+                await editEpisodeProduction({ projectId: sharedAssetCanvasId }, sharedProd.production.revision, [operation]);
+                message.success(`已新增${addDraft.kind}「${name}」到共享资产`);
+                setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
+                setSharedRefreshTick(tick => tick + 1);
+                onChanged();
+                setAdding(false);
+            } catch (error) {
+                const raw = (error as Error).message || "";
+                const guarded = raw.match(/CHARACTER_ALREADY_IN_(?:EPISODE|PRODUCTION):\s*(.+)$/s);
+                message.error(guarded ? `未新增：${guarded[1].trim()}` : `新增失败：${raw}`);
+            } finally {
+                setAddPending(false);
+            }
+            return;
+        }
+        const stamp = Date.now().toString(36);
+        const assetId = `MANUAL_${k.toUpperCase()}_${stamp}`;
+        const entityId = k === "prop" ? undefined : `${k === "character" ? "CHAR" : "SCENE"}_MANUAL_${stamp}`;
+        setAddPending(true);
                 try {
                     const stampNow = new Date().toISOString();
                     const image = { url: "", name, width: 0, height: 0, bytes: 0, mimeType: "" };
@@ -1748,16 +1789,36 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     else if (k === "scene") sharedAsset = { ...base, kind: "scene", data: { name, description: addDraft.description.trim(), image, colorCardPrompt: "" } };
                     else sharedAsset = { ...base, kind: "prop", data: { name, description: addDraft.description.trim(), image } };
                     await saveLibraryAsset(sharedAsset, { operationId: nanoid() });
-                } catch (error) {
-                    message.warning(`设定已写入第 ${targetEpisode.episodeNo} 集，但同步共享画布失败：${(error as Error).message}`);
-                }
-                message.success(`已新增${addDraft.kind}「${name}」到第 ${targetEpisode.episodeNo} 集`);
-            }
+            // canonical 节点已在共享画布；再把正式实体登记进共享画布 production（canvas_scope=shared），
+            // 否则共享卡片只有库节点、没有 productionEntity 绑定，生成参考图会报「没有正式制作实体绑定」。
+            if (!sharedAssetCanvasId) throw new Error("共享资产画布尚未就绪，无法登记正式实体");
+            const sharedProd = await fetchEpisodeProduction({ projectId: sharedAssetCanvasId });
+            const sharedDraft = sharedProd.production.draft as Row;
+            // 共享画布尚无 production 行时 draft.director 为空：不能在此拦截。
+            // 后端 create_manual_director_asset 在同一事务内自动初始化空导演稿（canvas_scope=shared），
+            // 前端只用 {} 占位其 source 形状去构造 assetPlan/assetCard，不冒充已保存。
+            const sharedSource = ((sharedDraft?.director as Row | undefined)?.source as Record<string, unknown> | null) || {};
+            const built = createManualDirectorAsset(sharedSource, {
+                id: assetId, ...(entityId ? { entityId } : {}), kind: k, name,
+                description: addDraft.description.trim() || name,
+                ...(addDraft.voice.trim() ? { voiceDescription: addDraft.voice.trim() } : {}),
+                prompt: addDraft.description.trim() || name, purpose: "手工新增设定",
+                canvasScope: "shared",
+                registerSubject: false, ownerKind: "canvas", ownerId: sharedAssetCanvasId,
+            });
+            const operation = {
+                type: "create_manual_director_asset" as const,
+                assetPlan: built.assetPlan, assetCard: built.assetCard,
+                ...(built.registryKind && built.registryEntity ? { registryKind: built.registryKind, registryEntity: built.registryEntity } : {}),
+                ...(built.subject ? { subject: built.subject } : {}),
+            } as Extract<ProductionOperation, { type: "create_manual_director_asset" }>;
+            await editEpisodeProduction({ projectId: sharedAssetCanvasId }, sharedProd.production.revision, [operation]);
+            message.success(`已新增${addDraft.kind}「${name}」到共享资产`);
             setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
+            setSharedRefreshTick(tick => tick + 1);
             onChanged();
-            setAdding(false); // 成功才关闭弹窗（对齐影策 onSuccess 的 onClose）；失败保留草稿供重试
+            setAdding(false); // 成功才关闭弹窗；失败保留草稿供重试
         } catch (error) {
-            // 后端角色身份守卫会拒绝「同一人物第二次建档」，把操作码剥掉只留可执行的那句话。
             const raw = (error as Error).message || "";
             const guarded = raw.match(/CHARACTER_ALREADY_IN_(?:EPISODE|PRODUCTION):\s*(.+)$/s);
             message.error(guarded ? `未新增：${guarded[1].trim()}` : `新增失败：${raw}`);
@@ -2478,7 +2539,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                         <label className="block"><span className="mb-1 block text-xs text-muted-foreground">声线（可选）</span>
                             <Input value={addDraft.voice} onChange={(e) => setAddDraft({ ...addDraft, voice: e.target.value })} placeholder="少年音，坚毅，语速偏快" /></label>
                     ) : null}
-                    <p className="text-[10px] leading-relaxed text-muted-foreground">保存后可生成参考图；造型需在画布中创建。</p>
+                    <p className="text-[10px] leading-relaxed text-muted-foreground">保存后可生成参考图；造型需在画布中创建。新增设定进入全剧共享资产，不按分集归档状态阻断。</p>
                 </div>
             </Modal>
             {/* 素材库选图：复用本地真实素材库资产（allowedKinds=image），选中即写 storageKey 并锁定 */}

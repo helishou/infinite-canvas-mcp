@@ -132,6 +132,16 @@ export function deriveInboxFailureItems(episodes: InboxEpisode[], logs: InboxLog
             if (active) {
                 if (kind === "cast_failed" && !active.nodes.has(String(log.nodeId || ""))) continue;
                 if (kind === "segment_failed" && !active.segments.has(String(log.segmentId || ""))) continue;
+                // 无段归属的 episode_error 日志派生项同样适用孤儿口径：nodeId 与 segmentId 都不在
+                // 当前链路引用集合内（或两者皆空）即历史残留（如已下线预设的旧视频节点日志），
+                // 不进待处理；任一命中当前引用仍保留。无逐目标日志时的兜底卡走下方逻辑，不受此过滤影响。
+                if (kind === "episode_error") {
+                    const nodeId = String(log.nodeId || "").trim();
+                    const segmentId = String(log.segmentId || "").trim();
+                    const inNodes = Boolean(nodeId) && active.nodes.has(nodeId);
+                    const inSegments = Boolean(segmentId) && active.segments.has(segmentId);
+                    if (!inNodes && !inSegments) continue;
+                }
             }
             const detail = String(log.error || "").trim().slice(0, 160) || "生成失败";
             // 日志派生项无 drama_pipeline_jobs 归属：「全部重试」重排的是作业行集合，永不包含它们。

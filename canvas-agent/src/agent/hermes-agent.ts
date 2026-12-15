@@ -161,6 +161,7 @@ export class HermesAgent {
                 const text = String(item.text ?? "");
                 if (delta) active.messageText += delta;
                 if (value.type === "item.completed" && text.trim()) {
+                    // 静默结构化回合的完成帧只落到自己的静默线程，绝不写进被顶掉的主会话历史。
                     active.turn.display.push(this.display(active.thread.id, active.turn.id, String(item.id || active.itemId), "assistant", text.trim()));
                     // 文本已完整：立即落盘会话消息。Hermes 是独立进程，先流式吐完文本、
                     // 再返回 session/prompt 响应；若 backend 在等待响应期间重载，响应丢失，
@@ -461,8 +462,14 @@ export class HermesAgent {
         this.save(thread);
         request.onTurn?.(turn.id);
         const itemId = crypto.randomUUID();
+        // 结构化回合与正在运行的主回合必须隔离 active：dispatch 按 thread/turn 路由帧到各自线程，
+        // 结构化回合用新建静默线程 + 独立 session，绝不能顶掉主会话的 active 或写进其历史。
+        const previousActive = this.active;
         this.active = { thread, turn, emit: () => undefined, messageText: "", itemId };
         this.lastActivityAt = Date.now();
+        // 若主回合正在运行（轮末提炼在 onFinish 后触发，正常情况下主回合已结束），
+        // 结构化回合的 ACP 帧必须按 thread_id 路由到静默线程，绝不能写进主会话：
+        // dispatch 只落 active.turn（即本静默线程），且完成后恢复 previousActive。
         // 取消信号贯通到 ACP：abort 时立即 session/cancel，中止后台回合并让 prompt 返回，
         // 否则回合挂到看门狗超时才释放池槽，后续任务全报 HERMES_POOL_BUSY。
         let cancelOnAbort: (() => void) | undefined;
@@ -502,8 +509,10 @@ export class HermesAgent {
             throw error;
         } finally {
             if (cancelOnAbort) request.signal?.removeEventListener("abort", cancelOnAbort);
-            this.active = undefined;
+            // 恢复被结构化回合临时顶掉的主回合 active；没有主回合则保持 undefined。
+            this.active = previousActive;
             this.save(thread);
+            if (previousActive) this.save(previousActive.thread);
         }
     }
 

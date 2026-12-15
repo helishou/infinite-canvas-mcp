@@ -113,3 +113,35 @@ const base = {
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
 };
+
+test("提炼转录过滤自身回包、长模板不判空、JSON 尾随文本可解析（2026-12-14 回归）", async () => {
+    assert.equal(learn.isRuleDraftText('{"summary":"本轮没有新的长期规则","rules":[]}'), true);
+    assert.equal(learn.isRuleDraftText("导演回复正文"), false);
+    assert.equal(learn.shouldLearnFromMessage('{"summary":"x","rules":[]}'), false);
+    // 超过旧 4000 上限、含明确长期约束的真实用户长消息必须能过筛选（创意入口拼接模板很长）
+    const longUser = "【制作中心创意入口】" + "背景。".repeat(1400) + "以后所有分镜提示词里一律不写抽象形容词，只写可见动作。";
+    assert.ok(longUser.length > 4000);
+    assert.equal(learn.shouldLearnFromMessage(longUser), true);
+    // 对照：一次性改稿即使很长也不应仅凭长度过筛选
+    assert.equal(learn.shouldLearnFromMessage("把第4集第3镜的台词改一下。" + "填充。".repeat(50)), false);
+    const prompt = learn.ruleDraftPrompt({
+        messages: [
+            { role: "user", text: longUser },
+            { role: "assistant", text: '{"summary":"本轮没有新的长期规则","rules":[]}' },
+            { role: "assistant", text: "已写回。" },
+        ],
+        existingStatements: [],
+    });
+    assert.ok(prompt.includes("以后所有分镜提示词里一律不写抽象形容词"));
+    assert.ok(!prompt.includes("导演：{\"summary\""));
+    // 带代码块/推理前言/尾随文本的回包应可解析为候选（此前整段 JSON.parse 必失败、被吞成空）
+    const wrapped = "💭 推理过程……\n```json\n" + JSON.stringify({ summary: "提炼一条", rules: [{ title: "提示词只写可见动作", statement: "分镜提示词只写可见动作，不写抽象形容词。", detail: "", category: "prompt", evidence: "以后所有分镜提示词里一律不写抽象形容词" }] }) + "\n```\n尾随说明";
+    const draft = learn.parseRuleDraft(wrapped);
+    assert.equal(draft.rules.length, 1);
+    assert.equal(draft.rules[0].category, "prompt");
+    const added = await store.addRuleCandidates(learn.ruleDraftToCandidates(draft), "thread-regression");
+    assert.equal(added.length, 1);
+    assert.equal(added[0].enabled, false);
+    assert.equal(added[0].reviewed, false);
+    await store.deleteRule(added[0].id);
+});

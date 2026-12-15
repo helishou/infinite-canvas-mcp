@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { nextSharedAssetStatus, sharedAssetKeyForNode, sharedAssetLockedByNode, sharedAssetStatus, sharedCastNodeOperation } from "./studio-cast-save-target";
+import { nextSharedAssetStatus, sharedAssetKeyForNode, sharedAssetLockedByNode, sharedAssetStatus, sharedCastNodeOperation, planAddCast, selectAddCastTarget } from "./studio-cast-save-target";
 
 const base = {
     scope: "shared" as const,
@@ -75,4 +75,39 @@ test("卡片锁定标记按画布节点投影，只认 approved（锁图标不�
     assert.equal(locked["production-entity-976d9339cbc48f0456e83cec"], undefined, "planned 不显示为已锁");
     assert.deepEqual(sharedAssetLockedByNode(undefined), {});
     assert.deepEqual(sharedAssetLockedByNode({ broken: null, missingNode: { status: "approved" } } as never), {});
+});
+
+// 「新增设定」保存链：全剧共享语义。首集已归档、当前在第4集时，新增不得走分集 ops，
+// 必须进共享资产（POST /canvas/assets canonical 节点 + 共享画布 production 登记）。
+test("新增设定：首集归档不阻断共享创建，计划落点是共享画布而非任一分集", () => {
+    const plan = planAddCast({
+        kind: "character", name: "凤凌霄", dramaId: "drama-1",
+        sharedCanvasId: "production-shared-assets-x",
+    });
+    assert.deepEqual(plan, { mode: "create-shared", requiresSharedCanvas: true, episodeId: null });
+});
+
+test("新增设定：共享画布已有同名角色时只关联，不再新建第二份", () => {
+    const plan = planAddCast({
+        kind: "character", name: "凤凌霄", dramaId: "drama-1",
+        sharedCanvasId: "production-shared-assets-x",
+        existingShared: { nodeId: "library-asset-1", name: "凤凌霄", aliases: [] },
+    });
+    assert.deepEqual(plan, { mode: "existing-shared", nodeId: "library-asset-1", name: "凤凌霄" });
+});
+
+test("新增设定：无剧目或共享画布未就绪时明确不可用，不静默回落分集写入", () => {
+    assert.equal(planAddCast({ kind: "character", name: "凤凌霄", dramaId: null, sharedCanvasId: "c1" }).mode, "unavailable");
+    assert.equal(planAddCast({ kind: "character", name: "凤凌霄", dramaId: "d1", sharedCanvasId: null }).mode, "unavailable");
+});
+
+// 旧分集选集纯函数保留作回归对照：URL 当前集优先于列表顺序/选中卡片，首集归档时也不选首集。
+test("选集对照：URL 第4集优先于首集归档与列表顺序", () => {
+    const sources = [
+        { episodeId: "ep1", episodeNo: 1, archived: true, source: { id: 1 } },
+        { episodeId: "ep4", episodeNo: 4, archived: false, source: { id: 4 } },
+    ];
+    assert.equal(selectAddCastTarget(sources, { urlEpisodeId: "ep4", currentEpisodeId: "ep1" })?.episodeId, "ep4");
+    assert.equal(selectAddCastTarget(sources, { currentEpisodeId: "ep4" })?.episodeId, "ep4");
+    assert.equal(selectAddCastTarget(sources, {})?.episodeId, "ep4", "无 URL/选中时避开已归档首集");
 });

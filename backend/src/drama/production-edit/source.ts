@@ -9,7 +9,7 @@ import { directorHash, projectDirector } from "../director.js";
 import { importDemandScriptBlocks } from "../script-demand-import.js";
 import { type EditContext, type Op, record, patchDirectorSource, refreshSource } from "./contract.js";
 
-function initializeDirector(data: EpisodeProductionData, brief: string, initialScriptScenes?: Record<string, unknown>[], mediaProductionMode?: "prompt_only" | "per_item" | "automatic") {
+export function initializeDirector(data: EpisodeProductionData, brief: string, initialScriptScenes?: Record<string, unknown>[], mediaProductionMode?: "prompt_only" | "per_item" | "automatic") {
     const runtime = resolveAchengEngine();
     const source = { version: 2, prompt_assembly: { version: 2 }, background_music_enabled: data.settings.backgroundMusicEnabled === true, brief, fps_num: 24, fps_den: 1,
         script_scenes: initialScriptScenes || [], shots: [], utterances: [], subject_registry: [],

@@ -135,10 +135,13 @@ function validateSharedAssetPlanSources(db: BackendDatabase, canvasId: string, d
             const assetId = String(plan.asset_id || plan.id || "");
             const asset = director.assets[assetId];
             const node = asset?.nodeId && (db.getCanvasProject(canvasId)?.nodes as Record<string, any>[] || []).find(item => String(item.id) === asset.nodeId);
+            // 共享画布自有资产（canvas_scope=shared、无 sharedSource）：源节点就在本画布，
+            // director.assets[assetId].nodeId 只需指向本画布真实节点即为已选来源，不再要求 sharedSource。
+            const sharedCanvasOwn = productionCanvasContext(db, canvasId).role === "shared-assets" && Boolean(node);
             const localPromotionCandidate = allowLocalPromotionCandidates && productionCanvasContext(db, canvasId).role === "episode"
                 && Boolean(node && asset?.storageKey && asset.sha256 && ["generated", "approved"].includes(asset.status)
                     && JSON.stringify(node).includes(String(asset.storageKey)));
-            if (!localPromotionCandidate) throw new Error(`共享素材 ${assetId} 尚未选择共享画布来源`);
+            if (!sharedCanvasOwn && !localPromotionCandidate) throw new Error(`共享素材 ${assetId} 尚未选择共享画布来源`);
         }
     }
 }
@@ -3399,7 +3402,9 @@ export class EpisodeProductionService {
             : issues.length
                 ? `第 ${index} 个操作（${type}）${fieldPath ? `的 ${fieldPath} ` : ""}${first?.message || issues[0].message || "字段不合法"}；只改这一处后按原 operationId 重提。`
                 : `第 ${index} 个操作（${type}）失败：${error instanceof Error ? error.message : String(error)}`;
-        return { message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}) };
+        const sourceCode = (error as { code?: unknown } | undefined)?.code;
+        const suggestedAction = (error as { suggestedAction?: unknown } | undefined)?.suggestedAction;
+        return { message: message.slice(0, 400), opIndex: index, opType: type, ...(fieldPath ? { fieldPath } : {}), ...(unexpectedKeys.length ? { unexpectedKeys } : {}), ...(typeof sourceCode === "string" && sourceCode ? { code: sourceCode } : {}), ...(suggestedAction && typeof suggestedAction === "object" ? { suggestedAction } : {}) };
     }
 
     private editedCandidate(episodeId: string, record: ProductionRecord, input: ProductionEdit, canvasCommits: CanvasCommit[], sceneRuntime = false, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>) {
@@ -3785,6 +3790,8 @@ export class EpisodeProductionService {
                 (result as any).clipRefreshes = editRefreshes.map(clipRefreshReceipt);
                 if (editRefreshes.length === 1) (result as any).clipRefresh = clipRefreshReceipt(editRefreshes[0]);
             }
+            // 直改熔断放行回执标记：本批次含经熔断放行的 set_director_clip_prompt 时标 source=direct_clip_edit。
+            if (input.ops.some((op: any) => op.type === "set_director_clip_prompt" && op.allowDirectClipEdit === true)) (result as any).source = "direct_clip_edit";
             onStage?.("commit_prepared", Math.round(performance.now() - commitStartedAt));
             return result;
         };
