@@ -18,6 +18,9 @@ test("部署网络变量覆盖已有文件和 SQLite 设置；来源严格校验
         assert.deepEqual(config.origins, ["https://canvas.example.com"]);
         for (const origin of ["*", "https://x/path", "https://u:p@x", "https://x?token=y", "https://x#y", "file:///tmp", "https://x,"]) assert.throws(() => applyNetworkEnvironment(config, { INFINITE_CANVAS_ORIGINS: origin }));
         assert.throws(() => applyNetworkEnvironment(config, { INFINITE_CANVAS_LISTEN_HOST: "typo" }));
+        applyNetworkEnvironment(config, { INFINITE_CANVAS_REQUIRE_NETWORK_TOKEN: "1" });
+        assert.equal(config.requireNetworkToken, true);
+        assert.throws(() => applyNetworkEnvironment(config, { INFINITE_CANVAS_REQUIRE_NETWORK_TOKEN: "typo" }));
     } finally {
         for (const [key, value] of [["INFINITE_CANVAS_LISTEN_HOST", previous.host], ["INFINITE_CANVAS_ORIGINS", previous.origins]]) {
             if (value === undefined) delete process.env[key!]; else process.env[key!] = value;

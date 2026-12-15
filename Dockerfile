@@ -36,6 +36,7 @@ RUN python3 -m pip install --break-system-packages --no-cache-dir \
 ENV NODE_ENV=production \
     PORT=17370 \
     INFINITE_CANVAS_LISTEN_HOST=0.0.0.0 \
+    INFINITE_CANVAS_REQUIRE_NETWORK_TOKEN=1 \
     INFINITE_CANVAS_DATA_DIR=/data/backend \
     INFINITE_CANVAS_AGENT_CONFIG_DIR=/data/agent \
     CODEX_HOME=/data/codex \

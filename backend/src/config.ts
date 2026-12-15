@@ -86,7 +86,7 @@ export const MEDIA_TOOLS_DIR = (() => {
 // 画布部署目录注入执行引擎：所有 backend 入口（服务、测试、维护脚本）经 config 统一生效。
 setEngineDirs({ dataDir: DATA_DIR, mediaDir: MEDIA_DIR, mediaToolsDir: MEDIA_TOOLS_DIR });
 
-export type ResolvedConfig = Required<Pick<BackendConfig, "url" | "token">> & { port: number; origins: string[]; listenHost?: BackendConfig["listenHost"] };
+export type ResolvedConfig = Required<Pick<BackendConfig, "url" | "token">> & { port: number; origins: string[]; listenHost?: BackendConfig["listenHost"]; requireNetworkToken?: boolean };
 
 /** Deployment overrides take precedence over file and SQLite network settings. */
 export function applyNetworkEnvironment(config: ResolvedConfig, env: NodeJS.ProcessEnv = process.env) {
@@ -94,6 +94,11 @@ export function applyNetworkEnvironment(config: ResolvedConfig, env: NodeJS.Proc
     if (host) {
         if (host !== "127.0.0.1" && host !== "0.0.0.0") throw new Error("INFINITE_CANVAS_LISTEN_HOST must be 127.0.0.1 or 0.0.0.0");
         config.listenHost = host;
+    }
+    const requireToken = env.INFINITE_CANVAS_REQUIRE_NETWORK_TOKEN?.trim();
+    if (requireToken) {
+        if (requireToken !== "0" && requireToken !== "1") throw new Error("INFINITE_CANVAS_REQUIRE_NETWORK_TOKEN must be 0 or 1");
+        config.requireNetworkToken = requireToken === "1";
     }
     const origins = env.INFINITE_CANVAS_ORIGINS?.trim();
     if (origins) {

@@ -170,10 +170,10 @@ export function startServer(
     const url = req.url!.split("?")[0];
     if (url === "/health" || url === "/config") return next();
     const clientAddress = effectiveClientAddress(req.socket.remoteAddress, req.headers["x-forwarded-for"], process.env.INFINITE_CANVAS_DEV_WATCH === "1");
-    if (isLanAuthBypassed(clientAddress, config.listenHost)) return next();
+    if (isLanAuthBypassed(clientAddress, config.listenHost, config.requireNetworkToken)) return next();
     // Codex 插件连接本机共享 MCP 时使用 loopback；该豁免只覆盖 MCP 路由，
     // 并同时校验 socket、Host 与 Origin，不能被远端请求或本机代理头伪造。
-    if (url === "/mcp" && isLocalConnection(req)) return next();
+    if (url === "/mcp" && !config.requireNetworkToken && isLocalConnection(req)) return next();
     // 只读媒体端点免 token：浏览器来源已由上方 CORS 白名单限制，且媒体 URL 内嵌的
     // token 会在 backend 重启后失效，豁免后可避免历史产物在 token 轮换后 401 而“消失”。
     // 仅豁免 GET/HEAD 读取类端点，写入类（如 POST /runtime/media）仍受 token 保护；
@@ -238,11 +238,12 @@ export function startServer(
     // 0.0.0.0 无关。原先把披露绑到 listenHost!=="0.0.0.0"，一旦开启局域网绑定就会让本机
     // 浏览器也丢掉回环自动披露——轮换密钥后旧客户端既过不了业务接口、又打不开 /config
     // 取新值，永久静默卡在 invalid token，无人自愈。远端调用方不受影响（其真实对端非回环）。
-    const localDiscoveryAllowed = isLocalConnection(req);
+    // A reverse proxy may appear local; deployed Backend instances can require explicit credentials.
+    const localDiscoveryAllowed = !config.requireNetworkToken && isLocalConnection(req);
     const clientAddress = effectiveClientAddress(req.socket.remoteAddress, req.headers["x-forwarded-for"], process.env.INFINITE_CANVAS_DEV_WATCH === "1");
     if (
       !localDiscoveryAllowed &&
-      !isLanAuthBypassed(clientAddress, config.listenHost) &&
+      !isLanAuthBypassed(clientAddress, config.listenHost, config.requireNetworkToken) &&
       token !== config.token
     )
       return void res

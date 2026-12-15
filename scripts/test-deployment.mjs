@@ -26,7 +26,11 @@ for (;;) {
     if (Date.now() >= deadline) throw new Error('Isolated deployment did not become ready');
     await new Promise(resolve => setTimeout(resolve, 250));
 }
-assert.equal((await fetch(`${base}/config`, { headers: { Origin: origin } })).status, 401);
+for (const route of ["/config", "/canvas/projects", "/mcp"]) {
+    const denied = await fetch(`${base}${route}`, { headers: { Origin: origin } });
+    assert.equal(denied.status, 401, `${route} requires the deployment token`);
+    await denied.body?.cancel();
+}
 assert.equal((await call('/canvas/projects', { headers: { ...headers, Origin: 'https://untrusted.invalid' } })).status, 403);
 assert.equal((await json('/config')).ok, true);
 
