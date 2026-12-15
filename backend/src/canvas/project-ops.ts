@@ -4,6 +4,7 @@ import { characterReferenceUpdates, h3CharacterSourceFromNode, referenceBindings
 import { normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
 import { canvasNodeDefaultSize } from "@basketikun/canvas-agent/canvas/node-sizes";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 
 export type CanvasOperation = Record<string, unknown> & { type: string };
 
@@ -21,6 +22,28 @@ export type CanvasOperationResult = {
     insertedSegmentIndex?: number;
     skipped?: boolean;
 };
+
+/** 旧正文是否已经是六段式（含段名）。判据只看 subject_definitions: 段名出现，不做第二套正则。 */
+export function isH3SixSectionPromptText(text: unknown): boolean {
+    return typeof text === "string" && /^subject_definitions:/m.test(text);
+}
+
+/** 结构化「六段不完整」错误：code 供上层透传，message 点名缺段与占位符。整批 ops 在调用方事务内不落库。 */
+export function promptIncompleteSixSectionError(detail: {
+    nodeId: string;
+    segmentId: string;
+    missing: string[];
+    placeholders: string[];
+    message?: string;
+}): Error {
+    return Object.assign(new Error(detail.message || `PROMPT_INCOMPLETE_H3_SIX_SECTION: 缺段[${detail.missing.join(",") || "无"}] 占位符[${detail.placeholders.join(",") || "无"}]，拒绝写入正式 H3 段`), {
+        code: "PROMPT_INCOMPLETE_H3_SIX_SECTION",
+        nodeId: detail.nodeId,
+        segmentId: detail.segmentId,
+        missing: detail.missing,
+        placeholders: detail.placeholders,
+    });
+}
 
 // H3 节点类型前缀（与前端 isH3Node / node-definition.ts 保持一致）
 const H3_NODE_TYPE_PATTERN = /^minimax|^smart-minimax/;
@@ -67,7 +90,7 @@ function assertFullSegmentsReplacement(node: Record<string, unknown>, incomingSe
     }
 }
 
-export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[] } = {}) {
+export function applyCanvasProjectOperations(project: Record<string, unknown>, operations: CanvasOperation[], options: { committedReplay?: boolean; derivedOperations?: CanvasOperation[]; sixSectionGate?: boolean } = {}) {
     const nodes = nodesOf(project);
     const connections = connectionsOf(project);
     const results: CanvasOperationResult[] = [];
@@ -261,6 +284,25 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                 patch.taskMode = mode;
                 patch.mode = mode;
                 operation.patch = patch;
+            }
+            // 六段完整性闸（堵直写摘要覆盖正式段）：仅当调用方显式开启（db.ts 非编译应用路径）、
+            // patch.prompt 为非空字符串，且该段已有六段式正文或本段是正式制作 Clip（有 productionClipProjection）
+            // 或 patch 标 promptCustom 时启用；草稿自由文本段（无投影、旧正文非六段、未标 promptCustom）不受影响。
+            // 抛错使调用方整批 ops 事务回滚、不落库；committedReplay 只重建已提交状态，不在此复检。
+            if (options.sixSectionGate && !options.committedReplay
+                && typeof patch.prompt === "string" && patch.prompt.trim()) {
+                const existing = segments[index];
+                const hasProjection = Boolean(recordOf(existing.productionClipProjection).targetId);
+                const gateEnabled = isH3SixSectionPromptText(existing.prompt) || hasProjection || patch.promptCustom === true;
+                if (gateEnabled) {
+                    const sixSection = validateH3SixSectionPrompt(patch.prompt);
+                    if (!sixSection.ok) {
+                        throw promptIncompleteSixSectionError({
+                            nodeId, segmentId, missing: sixSection.missing, placeholders: sixSection.placeholders,
+                            message: `${sixSection.error}；节点 ${nodeId} 段 ${segmentId} 拒绝写入`,
+                        });
+                    }
+                }
             }
             // CAS：expectedFields 用于防止旧任务回写覆盖新任务，不是快照字节比对。
             // 对可编辑数组字段按语义比较，避免 Backend 自身规范化/共享同步补字段造成永久冲突。

@@ -7,6 +7,7 @@ import {
     segmentPromptFailureLabel,
     segmentPromptWritebackRetry,
     assertCompleteH3SixSectionPrompt,
+    assertManualSaveSixSectionPrompt,
 } from "./studio-segment-prompt-writeback.js";
 // 白名单真值在 canvas-agent/schemas 导出（edit-validation 本身不单独成包入口）：用它锁「合法 patch 可写、basePrompt 被拒」。
 import { validateH3Edit } from "@basketikun/canvas-agent/schemas";
@@ -70,4 +71,24 @@ test("assertCompleteH3SixSectionPrompt：残稿（含 [detailed_description_plac
         "[detailed_description_placeholder]",
     ].join("\n\n");
     assert.throws(() => assertCompleteH3SixSectionPrompt(draft), /PROMPT_INCOMPLETE_H3_SIX_SECTION: 缺段\[detailed_description,overall_soundscape,non_diegetic_music\] 占位符\[\[detailed_description_placeholder\]\]/, "残稿必须点名缺段与占位符并拒写回，调用方保留原提示词可重试");
+});
+
+test("assertManualSaveSixSectionPrompt：当前正文是六段式时手动摘要被拒，草稿自由段不受影响", () => {
+    const complete = [
+        "subject_definitions:\n<Subject 1> is 甲 in <Picture 1>",
+        "summary:\n[Ref2VA] 甲撑伞。",
+        "retention_analysis:\n<Picture 1> (shots): fully_preserved",
+        "detailed_description:\n[Shot 1] 0.0-2.0s 甲撑伞",
+        "overall_soundscape:\n雨声",
+        "non_diegetic_music:\nN/A",
+    ].join("\n\n");
+    const summary309 = "雨夜官道，马车侧翻，众人惊呼，镜头缓推。".repeat(12).slice(0, 309);
+    assert.throws(
+        () => assertManualSaveSixSectionPrompt(complete, summary309),
+        (error: any) => error.code === "PROMPT_INCOMPLETE_H3_SIX_SECTION" && Array.isArray(error.missing) && error.missing.length > 0,
+        "六段式正式段手动存 309 字摘要必须被拒并带 code",
+    );
+    assert.equal(assertManualSaveSixSectionPrompt(complete, complete.replace("甲撑伞", "甲慢步撑伞")), complete.replace("甲撑伞", "甲慢步撑伞"), "六段完整新正文放行");
+    assert.equal(assertManualSaveSixSectionPrompt("草稿自由文本", summary309), summary309, "草稿自由段不受六段闸影响");
+    assert.equal(assertManualSaveSixSectionPrompt("", summary309), summary309, "当前无正文的段不受影响");
 });

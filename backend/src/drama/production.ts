@@ -16,6 +16,7 @@ import crypto from "node:crypto";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { DIRECTOR_SUBAGENT_KIND } from "@basketikun/canvas-agent/agent/delegation";
 import { currentCompilationArtifact, compilationScopeInput, preserveCompilationProvenance, preserveH3ArtifactsAfterShotDurationOnlyEdit, scopedCompilerInput, productionReviewHash } from "@basketikun/canvas-agent/drama/compilation-scope";
+import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -61,7 +62,34 @@ import { H3_RUNTIME_NODE_FIELDS, H3_RUNTIME_SEGMENT_FIELDS } from "@basketikun/c
 import { resolveAchengEngine } from "@basketikun/canvas-agent/skills/acheng";
 import { auditAchengContinuity, validateAchengSource, preflightCompilationDirector, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, applyDirectorSourcePatch, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
-import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
+import { selectSmartImageResult, compileReferenceSubmission, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
+
+/** 手写整段提示词写入前，按本段实际参考绑定把缺失的 <Picture N> 标签补进正文（权威编译边界）。
+ *  只补确实绑定的图片槽位（顺序=referenceOrder→绑定数组序→编译 ordinal）；已存在的标签原样保留，
+ *  重复写入不重复插入。无图片绑定或模式为 T2V 时不注入（T2V 本就不提交参考素材）。
+ *  补不齐（编译引用缺媒体等）时返回原样，交由体检/编译校验明确报错，不伪造标签指向不存在的绑定。 */
+export function ensurePictureTagsForBindings(prompt: string, references: CompiledReference[]): string {
+    const text = String(prompt || "");
+    const images = references.filter(reference => reference.mediaType === "image")
+        .sort((a, b) => a.ordinal - b.ordinal);
+    if (!images.length) return text;
+    const missing = images.filter(reference => !new RegExp(`<Picture\\s+${reference.ordinal}\\s*>`, "i").test(text));
+    if (!missing.length) return text;
+    const legend = missing.map(reference => `<Picture ${reference.ordinal}> ${String(reference.label || "").replace(/^\s*<Picture\s+\d+>\s*/, "").trim() || "参考图"}`).join("；");
+    const header = `参考图对应：${legend}。`;
+    return text.trim() ? `${header}\n${text}` : header;
+}
+
+export function withPictureTagsForSegment(project: Record<string, unknown>, segment: Record<string, unknown>, prompt: string): string {
+    const taskMode = String(segment.taskMode || segment.mode || "").toLowerCase();
+    if (taskMode === "t2v") return prompt;
+    try {
+        const compiled = compileReferenceSubmission(project, { ...segment, prompt });
+        return ensurePictureTagsForBindings(prompt, compiled.references);
+    } catch {
+        return prompt;
+    }
+}
 
 import { directorHash, projectDirector, validateDirectorMedia, directorMediaReadContext, assertDirectorEngine, withoutDirectorProjection, publicProductionRecord } from "./director.js";
 import { captureCanvasClipVideos, captureCanvasPromptReady, recordClipVideoVersions, readClipVideoVersions, countClipVideoVersions } from "./clip-video-versions.js";
@@ -315,10 +343,13 @@ function validateSharedAssetPlanSources(db: BackendDatabase, canvasId: string, d
             const assetId = String(plan.asset_id || plan.id || "");
             const asset = director.assets[assetId];
             const node = asset?.nodeId && (db.getCanvasProject(canvasId)?.nodes as Record<string, any>[] || []).find(item => String(item.id) === asset.nodeId);
+            // 共享画布自有资产（canvas_scope=shared、无 sharedSource）：源节点就在本画布，
+            // director.assets[assetId].nodeId 只需指向本画布真实节点即为已选来源，不再要求 sharedSource。
+            const sharedCanvasOwn = productionCanvasContext(db, canvasId).role === "shared-assets" && Boolean(node);
             const localPromotionCandidate = allowLocalPromotionCandidates && productionCanvasContext(db, canvasId).role === "episode"
                 && Boolean(node && asset?.storageKey && asset.sha256 && ["generated", "approved"].includes(asset.status)
                     && JSON.stringify(node).includes(String(asset.storageKey)));
-            if (!localPromotionCandidate) throw new Error(`共享素材 ${assetId} 尚未选择共享画布来源`);
+            if (!sharedCanvasOwn && !localPromotionCandidate) throw new Error(`共享素材 ${assetId} 尚未选择共享画布来源`);
         }
     }
 }
@@ -5468,9 +5499,30 @@ export class EpisodeProductionService {
             return;
         }
         if (op.type === "create_manual_director_asset") {
+            const isSharedCanvasAsset = this.ownerKind === "canvas" && this.isSharedAssetCanvas(episodeId)
+                && String(op.assetPlan?.canvas_scope || "") === "shared" && !op.assetPlan?.sharedSource;
+            // 共享画布尚无 production 行时（get 返回 revision 0 的空稿、无 director），
+            // 「新增设定进共享资产」必须在同一登记事务内自动初始化空导演稿，
+            // 而不是要求用户先去别处建稿。分集路径无稿仍明确拒绝，不在此放宽。
+            if (!draft.director && isSharedCanvasAsset) {
+                const drama = this.db.listCanvasFolders().find(folder => folder.sharedAssetCanvasId === episodeId && folder.isDrama);
+                this.initializeDirector(draft, drama ? `《${drama.name}》共享资产制作稿；以共享画布正式节点为唯一来源。` : "共享资产制作稿；以共享画布正式节点为唯一来源。");
+            }
             // 共享源登记只是把共享画布已有资产引用进来，不算新建底稿，不受选题门禁约束。
-            if (!op.assetPlan?.sharedSource) this.assertPlanningTopic(episodeId, "建资产");
+            // 共享画布自有登记（canvas_scope=shared、无 sharedSource）同样是全剧共享资产，
+            // 不挂靠任一分集选题：planningTopicMissing 按 episodeId 查分集，共享画布 id 查不到分集
+            // 会返回空而放行，但语义上应直接跳过，与分集登记共享源时一致。
+            if (!op.assetPlan?.sharedSource && !isSharedCanvasAsset) this.assertPlanningTopic(episodeId, "建资产");
             if (!draft.director) throw new Error("DIRECTOR_NOT_INITIALIZED: 没有正式制作稿");
+            if (isSharedCanvasAsset) {
+                // 幂等：同一 canonical 已登记过则直接复用，不建第二份正式实体（重复点击/重试后补登记）。
+                const existingPlan = clipRows(draft.director.source.asset_plan).find(item => String(item.id || item.asset_id || "") === String(op.assetPlan.id));
+                if (existingPlan) {
+                    if (!draft.director.assets[op.assetPlan.id]) draft.director.assets[op.assetPlan.id] = { version: op.assetPlan.version, status: "planned" };
+                    projectDirector(draft);
+                    return;
+                }
+            }
             const sharedSource = op.assetPlan.sharedSource;
             let assetOperation = op;
             if (sharedSource) {
@@ -5525,7 +5577,15 @@ export class EpisodeProductionService {
                 }
             }
             createManualDirectorAsset(draft.director, assetOperation, { kind: this.ownerKind, id: episodeId });
-            if (sharedSource) {
+            if (isSharedCanvasAsset) {
+                // 正式实体落到共享画布 canonical 节点：director.assets 指向本画布节点，
+                // 与分集登记共享源时（sharedSource 分支）写 nodeId 的口径一致，后续生成/校验只认这份映射。
+                const nodeId = `library-${assetOperation.assetPlan.id}`;
+                const node = (this.db.getCanvasProject(episodeId)?.nodes as Array<Record<string, any>> || []).find(item => String(item.id) === nodeId);
+                if (!node) throw new Error(`共享画布 canonical 节点不存在：${nodeId}`);
+                if (node.type !== assetOperation.assetPlan.kind) throw new Error("共享画布 canonical 节点类型与登记不一致");
+                draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned", nodeId };
+            } else if (sharedSource) {
                 draft.director.assets[assetOperation.assetPlan.id] = { version: assetOperation.assetPlan.version, status: "planned" };
                 const episodeCanvasId = this.db.getDramaEpisode(episodeId)?.canvasId;
                 if (episodeCanvasId) {
@@ -6351,6 +6411,25 @@ export class EpisodeProductionService {
                 }
                 resolvedPrompt = nextText;
                 // 事务内 CAS：expectedFields 锁正文基线，revision 已在上方比对（同事务内一致）。
+            }
+            // 已绑定参考图但手写正文无对应 <Picture N> 标签时，在权威写入边界按编译序补齐标签，
+            // 使正式提交提示词真实包含标签且与绑定顺序一致；已含标签则原样（重复写入幂等）。
+            resolvedPrompt = withPictureTagsForSegment(project as Record<string, unknown>, segment as Record<string, unknown>, resolvedPrompt);
+            // 六段完整性闸（写回点，与直写 ops 同判据 validateH3SixSectionPrompt）：
+            // 本路径是正式 Clip 人工回写（写入方非编译应用——编译应用走 clip-inputs 投影，不经此点），
+            // resolvedPrompt（含 replacements 原子补丁的结果）必须六段完整；失败拒写并透传 code，
+            // 段上正文保持不变。注：withPictureTagsForSegment 只在正文前补参考图图例行，不影响六段段名校验。
+            {
+                const sixSection = validateH3SixSectionPrompt(resolvedPrompt);
+                if (!sixSection.ok) {
+                    throw Object.assign(new Error(`${sixSection.error}；set_director_clip_prompt 拒绝写入正式 Clip（段 ${segmentId}）`), {
+                        code: "PROMPT_INCOMPLETE_H3_SIX_SECTION",
+                        nodeId, segmentId,
+                        targetId: String(projection.targetId),
+                        missing: sixSection.missing,
+                        placeholders: sixSection.placeholders,
+                    });
+                }
             }
             // runtimeWrite 提交不走 editorialBefore 脏标比较：已出片的 Clip 正文被改写时必须就地标
             // inputOutdated，段卡才会立即显示「视频需重新生成（输入已更改）」；无视频或正文未变则不动。

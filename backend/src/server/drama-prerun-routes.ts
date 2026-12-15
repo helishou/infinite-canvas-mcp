@@ -130,6 +130,8 @@ function buildVideoPrerunReport(
             segments.push({
                 nodeId: text(node.id),
                 segmentId: text(raw.id || `${text(node.id)}:${index}`),
+                clipId: text(raw.id) || undefined,
+                targetId: text(record(raw.productionClipProjection).targetId) || undefined,
                 title: text(raw.title || node.title) || `第 ${segments.length + 1} 段`,
                 prompt: text(raw.prompt || raw.promptText),
                 duration: Number(raw.duration || 0),

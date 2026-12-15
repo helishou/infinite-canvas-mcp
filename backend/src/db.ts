@@ -1038,6 +1038,14 @@ export class BackendDatabase {
             }) : undefined;
             const scriptBaseline = !context?.runtimeWrite && context?.source?.clientId !== "production:scripts" ? { nodes: structuredClone((Array.isArray(project.nodes) ? project.nodes as Record<string, any>[] : []).filter(node => node.metadata?.productionScriptId)) } : undefined;
             const entityBaseline = !["production:scripts", "production:layout"].includes(String(context?.source?.clientId || "")) ? { nodes: structuredClone((Array.isArray(project.nodes) ? project.nodes as Record<string, any>[] : []).filter(node => node.metadata?.productionEntity)) } : undefined;
+            // 六段完整性闸启用条件（堵摘要覆盖正式段的直写路径）：仅在非 runtimeWrite 的人工直写路径开启。
+            // 编译应用/系统写入 = runtimeWrite（布局/投影/set-clip-prompt/adopt/syncClips/任务收口等，
+            // clientId 含 production:*、episode-production、system:*、task:*），其提示词正文由投影侧保证，
+            // 且 set_director_clip_prompt 写回点另有同判据校验；这些路径不经此闸。
+            // 人工直写 = 无 runtimeWrite（前端手动保存、画布直写 ops、MCP、pipeline HTTP 自调用），
+            // 并在 applyCanvasProjectOperations 内按「旧正文六段式 ∨ 有投影 ∨ promptCustom」细分启用。
+            // 草稿自由文本段（无投影、旧正文非六段、未标 promptCustom）不受影响。
+            const sixSectionGate = !context?.runtimeWrite;
             // 方案二：画布与制作台对等维护 Clip。操作前保存 H3 节点段列表快照，供回写制作稿时对比增删重排。
             const segmentBaseline = !context?.runtimeWrite && !String(context?.source?.clientId || "").startsWith("production:")
                 ? { nodes: structuredClone((Array.isArray(project.nodes) ? project.nodes as Record<string, any>[] : []).filter(node => String((node as Record<string, any>).type || "").startsWith("minimax-h3:"))) } : undefined;
@@ -1167,7 +1175,7 @@ export class BackendDatabase {
                 else if (isText) operations[index] = this.applyCanvasTextOperation(id, project, operation);
                 if (!context?.runtimeWrite && operation.type !== "restore_h3_output") prepareClientCanvasOperation(project, operations[index]);
                 const derivedOperations: CanvasOperation[] = [];
-                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations });
+                const result = applyCanvasProjectOperations(project, [operations[index]], { derivedOperations, sixSectionGate });
                 committedOperations.push(operations[index], ...derivedOperations);
                 committedOperations.push(...captureAssetEdits(this, project, operations[index], { ...context, operationId, deferredCommits: dependentCommits }, previousNodeSnapshot));
                 if (!isText) {

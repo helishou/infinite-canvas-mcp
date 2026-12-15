@@ -37,7 +37,7 @@ import {
 import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, SEGMENT_VIDEO_PLATFORMS, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
-import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt } from "./studio-segment-prompt-writeback";
+import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt } from "./studio-segment-prompt-writeback";
 import { buildClipTaskIndex, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
 export type { StudioInboxItem };
 export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
@@ -1470,6 +1470,18 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         }
         if (!nodeId || !canvasSegmentId) throw new Error("该段尚未同步到画布 H3 节点，请先在画布中打开本集重新编译后再保存提示词");
         const node = (project.nodes as any[] || []).find((n) => String(n.id) === nodeId);
+        // 六段完整性闸（手动保存落点，与段卡入口同判据）：该段当前正文是六段式（或有投影）时，
+        // 新正文必须六段完整；不合规时抛错且不写画布，编辑框原文由调用方保留。
+        // LLM 撰写路径（custom=false）已在 writeSegmentPrompt 调 assertCompleteH3SixSectionPrompt，
+        // 此处对 custom=true 与写回重试同样生效，同判据不重复拦截合规正文。
+        {
+            const currentSegment = ((node?.metadata?.segments || []) as any[]).find((s: any) => String(s?.id || "") === canvasSegmentId);
+            const currentPrompt = String(currentSegment?.prompt || "");
+            const hasProjection = Boolean(currentSegment?.productionClipProjection?.targetId);
+            if (custom === true && (hasProjection || /^subject_definitions:/m.test(currentPrompt))) {
+                assertManualSaveSixSectionPrompt(hasProjection && !/^subject_definitions:/m.test(currentPrompt) ? "subject_definitions:\n" : currentPrompt, promptText);
+            }
+        }
         // 记录写入时的源稿哈希：之后镜头/台词再改，后端据此把提示词标成「已过期，需要重新撰写」。
         const sourceHashAtWrite = String((draft?.director as any)?.sourceHash || "");
         const patch = buildSegmentPromptPatch(promptText, custom, sourceHashAtWrite);

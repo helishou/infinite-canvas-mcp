@@ -1853,11 +1853,56 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         const plan = planAddCast({ kind: k, name, dramaId, sharedCanvasId: sharedAssetCanvasId, existingShared });
         if (plan.mode === "unavailable") return void message.warning(plan.reason);
         if (plan.mode === "existing-shared") {
-            message.success(`共享画布已有「${plan.name}」，已关联到资产库（不新建第二份档案）`);
-            setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
-            setSharedRefreshTick(tick => tick + 1);
-            onChanged();
-            setAdding(false);
+            // 本次或上次点击已在共享画布建过 canonical 节点、但正式实体还没登记：
+            // 不是“只关联就算成功”——必须在同一次保存里补登记，只复用已有节点、不新建资产。
+            // 只有节点已带 productionEntity 正式绑定时才直接关联完成。
+            const existingNode = sharedNodes.find(node => String(node.id) === plan.nodeId);
+            const alreadyRegistered = Boolean((existingNode?.metadata as Row | undefined)?.productionEntity);
+            // 共享稿无 director.source（revision 0 空稿）时，后端登记 op 会在同一事务内
+            // 自动初始化空导演稿；前端不能先在此拦截，否则永远到不了登记、且每次重试多建一份节点。
+            if (alreadyRegistered) {
+                message.success(`共享画布已有「${plan.name}」，已关联到资产库（不新建第二份档案）`);
+                setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
+                setSharedRefreshTick(tick => tick + 1);
+                onChanged();
+                setAdding(false);
+                return;
+            }
+            if (!sharedAssetCanvasId) return void message.warning("共享资产画布尚未就绪，无法登记正式实体");
+            const reusableAssetId = String((existingNode?.metadata as Row | undefined)?.sharedLibraryAssetId || String(plan.nodeId).replace(/^library-/, ""));
+            const reusableEntityId = k === "prop" ? undefined : `${k === "character" ? "CHAR" : "SCENE"}_MANUAL_${reusableAssetId.replace(/^MANUAL_(?:CHARACTER|SCENE|PROP)_/, "")}`;
+            setAddPending(true);
+            try {
+                const sharedProd = await fetchEpisodeProduction({ projectId: sharedAssetCanvasId });
+                const sharedDraft = sharedProd.production.draft as Row;
+                const sharedSource = ((sharedDraft?.director as Row | undefined)?.source as Record<string, unknown> | null) || {};
+                const built = createManualDirectorAsset(sharedSource, {
+                    id: reusableAssetId, ...(reusableEntityId ? { entityId: reusableEntityId } : {}), kind: k, name,
+                    description: addDraft.description.trim() || name,
+                    ...(addDraft.voice.trim() ? { voiceDescription: addDraft.voice.trim() } : {}),
+                    prompt: addDraft.description.trim() || name, purpose: "手工新增设定",
+                    canvasScope: "shared",
+                    registerSubject: false, ownerKind: "canvas", ownerId: sharedAssetCanvasId,
+                });
+                const operation = {
+                    type: "create_manual_director_asset" as const,
+                    assetPlan: built.assetPlan, assetCard: built.assetCard,
+                    ...(built.registryKind && built.registryEntity ? { registryKind: built.registryKind, registryEntity: built.registryEntity } : {}),
+                    ...(built.subject ? { subject: built.subject } : {}),
+                } as Extract<ProductionOperation, { type: "create_manual_director_asset" }>;
+                await editEpisodeProduction({ projectId: sharedAssetCanvasId }, sharedProd.production.revision, [operation]);
+                message.success(`已新增${addDraft.kind}「${name}」到共享资产`);
+                setAddDraft({ kind: "角色", name: "", description: "", voice: "" });
+                setSharedRefreshTick(tick => tick + 1);
+                onChanged();
+                setAdding(false);
+            } catch (error) {
+                const raw = (error as Error).message || "";
+                const guarded = raw.match(/CHARACTER_ALREADY_IN_(?:EPISODE|PRODUCTION):\s*(.+)$/s);
+                message.error(guarded ? `未新增：${guarded[1].trim()}` : `新增失败：${raw}`);
+            } finally {
+                setAddPending(false);
+            }
             return;
         }
         const stamp = Date.now().toString(36);
@@ -1878,8 +1923,10 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
             if (!sharedAssetCanvasId) throw new Error("共享资产画布尚未就绪，无法登记正式实体");
             const sharedProd = await fetchEpisodeProduction({ projectId: sharedAssetCanvasId });
             const sharedDraft = sharedProd.production.draft as Row;
-            const sharedSource = ((sharedDraft?.director as Row | undefined)?.source as Record<string, unknown> | null) || null;
-            if (!sharedSource) throw new Error("共享制作稿尚未就绪，无法登记正式实体");
+            // 共享画布尚无 production 行时 draft.director 为空：不能在此拦截。
+            // 后端 create_manual_director_asset 在同一事务内自动初始化空导演稿（canvas_scope=shared），
+            // 前端只用 {} 占位其 source 形状去构造 assetPlan/assetCard，不冒充已保存。
+            const sharedSource = ((sharedDraft?.director as Row | undefined)?.source as Record<string, unknown> | null) || {};
             const built = createManualDirectorAsset(sharedSource, {
                 id: assetId, ...(entityId ? { entityId } : {}), kind: k, name,
                 description: addDraft.description.trim() || name,

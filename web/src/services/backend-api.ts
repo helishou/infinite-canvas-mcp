@@ -230,6 +230,7 @@ export function fetchBackendAiConfig(signal?: AbortSignal) {
 /** 连接探测必须有上限：不可达端口在某些网络下会一直挂着不返回，30s 级等待全落在首屏体感上。 */
 const HEALTH_TIMEOUT_MS = 8000;
 const CONFIG_TIMEOUT_MS = 8000;
+
 const BUSINESS_PROBE_TIMEOUT_MS = 8000;
 
 export async function backendHealth(): Promise<{ ok: boolean; reloading?: boolean; protocolVersion?: number; node?: string; pid?: number }> {
@@ -872,6 +873,10 @@ export type VideoPrerunItem = {
     index: number;
     nodeId: string;
     segmentId: string;
+    clipId?: string;
+    targetId?: string;
+    episodeId?: string;
+    referenceCount?: number;
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];
