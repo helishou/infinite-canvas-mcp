@@ -204,7 +204,7 @@ description: Implemented changes that still need manual verification
 
 - Import a ComfyUI workflow with seed control widgets and verify that later sampler and other node parameters retain their original values. Previously imported workflows need to be synced or reimported to replace incorrectly converted values.
 
-- Task waiting: while a task reports progress through Backend events, let `canvas_wait_tasks` time out and verify that its receipt retains the latest observed progress and pending IDs; stale events must not move progress backwards. A caller can continue with the receipt without an immediate status query. Explicit cancellation still cancels only the wait, and completion/confirmation still use the authoritative task snapshot.
+- Task waiting: while a task reports progress through Backend events, let `canvas_wait_tasks` time out and verify that its receipt retains the latest observed progress and pending IDs; stale events must not move progress backwards. For waits shorter than the idle refresh interval, count only the initial and post-subscription reads. Emit a completion event during an idle refresh and verify that it is handled without waiting for another refresh. Explicit cancellation still cancels only the wait, and completion/confirmation still use the authoritative task snapshot.
 
 - Repeated blocked compilations: when a compiler reports only precisely located source-context blockers and exits without artifacts, verify that a new operation ID for the same inputs reuses the original blocked receipt while retaining the no-output diagnostic. Unknown or compiler-origin failures must still run independently. No media generation is needed.
 

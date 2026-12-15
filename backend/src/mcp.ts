@@ -2758,10 +2758,11 @@ async function waitForCanvasTasks(
     Math.min(1_800_000, Number(input.timeoutMs || DEFAULT_WAIT_TIMEOUT_MS)),
   );
   const pollMs = Math.max(250, Math.min(10_000, Number(input.pollMs || 2_000)));
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const deadlineAt = startedAt + timeoutMs;
   const deadlineController = new AbortController();
   const deadlineTimer = setTimeout(() => deadlineController.abort(new Error("MCP 等待期限已到")), timeoutMs);
+  const expired = () => deadlineController.signal.aborted || performance.now() >= deadlineAt;
   const waitSignal = signal ? AbortSignal.any([signal, deadlineController.signal]) : deadlineController.signal;
   const terminal = new Set(["succeeded", "failed", "cancelled", "completed", "missing", "awaiting_confirmation"]);
   let pollCount = 1;
@@ -2788,14 +2789,16 @@ async function waitForCanvasTasks(
       } else waitMode = "poll-fallback";
     }
   } catch (error) {
-    if (signal?.aborted) throw error;
-    if (!deadlineController.signal.aborted) throw error;
+    if (signal?.aborted || !deadlineController.signal.aborted) {
+      clearTimeout(deadlineTimer);
+      throw error;
+    }
     if (!tasks.length) tasks = taskIds.map(taskId => ({ taskId, status: "running", progress: 0, outputs: [] }));
   }
   try {
   for (;;) {
     throwIfMcpCancelled(signal);
-    if ((!tasks.length || !tasks.every((task) => terminal.has(String(task.status)))) && Date.now() < deadlineAt) {
+    if ((!tasks.length || !tasks.every((task) => terminal.has(String(task.status)))) && !expired()) {
       if (tasks.length) pollCount += 1;
       const result = await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }, waitSignal).catch(error => {
         if (deadlineController.signal.aborted && !signal?.aborted) return null;
@@ -2807,8 +2810,8 @@ async function waitForCanvasTasks(
       } else if (!tasks.length) tasks = taskIds.map(taskId => ({ taskId, status: "running", progress: 0, outputs: [] }));
     }
     const complete = taskIds.length > 0 && tasks.length === taskIds.length && tasks.every((task) => terminal.has(String(task.status)));
-    const elapsedMs = Date.now() - startedAt;
-    if (complete || elapsedMs >= timeoutMs) {
+    const elapsedMs = Math.floor(performance.now() - startedAt);
+    if (complete || expired()) {
       const pendingTaskIds = tasks
         .filter((task) => !terminal.has(String(task.status)))
         .map((task) => String(task.taskId || ""))
@@ -2954,29 +2957,38 @@ async function applyWaitFold(
 }
 
 async function waitForH3TaskEvents(
-  backend: ReturnType<typeof createBackendClient>, taskIds: string[], initial: Array<Record<string, unknown>>, deadlineAt: number, externalSignal?: AbortSignal, callerSignal?: AbortSignal,
+  backend: ReturnType<typeof createBackendClient>, taskIds: string[], initial: Array<Record<string, unknown>>, deadlineAt: number, externalSignal: AbortSignal, callerSignal?: AbortSignal,
 ) {
   const terminal = new Set(["succeeded", "failed", "cancelled", "completed", "missing", "awaiting_confirmation"]);
   const tasks = new Map(initial.map((task) => [String(task.taskId || ""), task]));
   if ([...tasks.values()].every((task) => terminal.has(String(task.status)))) return { tasks: taskIds.map((id) => tasks.get(id)!), connected: true, eventCount: 0, usedStream: false };
-  if (deadlineAt <= Date.now()) return { tasks: [], connected: false, eventCount: 0 };
+  if (deadlineAt <= performance.now()) return { tasks: [], connected: false, eventCount: 0 };
   const controller = new AbortController();
-  const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
+  const signal = AbortSignal.any([controller.signal, externalSignal]);
   let eventCount = 0;
   let cursor: string | undefined;
   let reconnects = 0;
   try {
     let stream = backend.streamEvents(signal);
-    const first = await withMcpTimeout(stream.next(), Math.min(Math.max(1, deadlineAt - Date.now()), 10_000));
+    const first = await withMcpTimeout(stream.next(), 10_000);
     if (!first || first.done || first.value.type !== "events.sync") throw new Error("SSE sync missing");
     // Subscribe first, then re-read exact task IDs to close the completion race.
     const fresh = (await listTasksFromBackend(backend, { taskIds }, signal)).tasks;
     for (const task of fresh) tasks.set(String(task.taskId || ""), task);
-    while (![...tasks.values()].every((task) => terminal.has(String(task.status))) && Date.now() < deadlineAt) {
+    const idleRefreshMs = 5_000;
+    let pending: ReturnType<typeof stream.next> | undefined;
+    while (![...tasks.values()].every((task) => terminal.has(String(task.status))) && performance.now() < deadlineAt) {
       throwIfMcpCancelled(externalSignal);
-      const next = await withMcpTimeout(stream.next().catch(() => ({ done: true as const, value: {} as Record<string, unknown> })), Math.min(5_000, Math.max(1, deadlineAt - Date.now())));
+      // 只在剩余窗口内能等满一次静默期时启动回查计时。最后一段由总截止信号中止，
+      // 避免两个计时器在截止点竞争，误发一次快照读取并覆盖刚收到的进度。
+      pending ??= stream.next().catch(() => ({ done: true as const, value: {} as Record<string, unknown> }));
+      const next = deadlineAt - performance.now() > idleRefreshMs
+        ? await withMcpTimeout(pending, idleRefreshMs)
+        : await pending;
+      if (signal.aborted) break;
       if (next === null) {
-        if (Date.now() >= deadlineAt) break;
+        if (performance.now() >= deadlineAt) break;
+        // Promise.race 不会取消 next()；回查后继续等同一次读取，否则会吞掉第一条事件。
         // 不在事件流覆盖范围内的任务（画布图片/视频子任务）不会推 `task.*` 事件。
         // 此处若不主动回查，会一直挂到 deadline，表现为「任务早已完成但等待等满窗口」。
         const snapshots = (await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }, signal).catch(() => null))?.tasks;
@@ -2984,11 +2996,11 @@ async function waitForH3TaskEvents(
         if ([...tasks.values()].every((task) => terminal.has(String(task.status)))) break;
         continue;
       }
+      pending = undefined;
       if (next.done) {
         if (reconnects++ > 0 || !cursor) throw new Error("SSE disconnected");
         stream = backend.streamEvents(signal, cursor);
-        const resumed = await withMcpTimeout(stream.next(), Math.max(1, deadlineAt - Date.now()));
-        if (!resumed) throw new Error("SSE replay timed out");
+        const resumed = await stream.next();
         if (resumed.done || resumed.value.type !== "events.sync") throw new Error("SSE replay failed");
         cursor = String(resumed.value.id || cursor);
         const recovered = (await listTasksFromBackend(backend, { taskIds }, signal)).tasks;
@@ -3017,7 +3029,7 @@ async function waitForH3TaskEvents(
   } catch (error) {
     controller.abort();
     if (callerSignal?.aborted) throw callerSignal.reason || error;
-    if (externalSignal?.aborted && Date.now() >= deadlineAt) return { tasks: taskIds.map(id => tasks.get(id)!), connected: true, eventCount, usedStream: true };
+    if (externalSignal.aborted) return { tasks: taskIds.map(id => tasks.get(id)!), connected: true, eventCount, usedStream: true };
     return { tasks: [], connected: false, eventCount };
   }
 }
