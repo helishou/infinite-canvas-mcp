@@ -78,7 +78,7 @@ try {
     });
     service.edit("ep", { operationId: "fixture", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director }] });
     const initial = saved();
-    server = await createServer({ root: path.resolve(import.meta.dirname, ".."), server: { port: 0, host: "127.0.0.1", hmr: false },
+    server = await createServer({ root: path.resolve(import.meta.dirname, ".."), server: { port: 0, host: "127.0.0.1", hmr: false, watch: null },
         optimizeDeps: { include: ["dayjs", "zustand/react/shallow"], entries: ["tests/studio-refresh.html"] } });
     await server.listen();
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
@@ -110,8 +110,9 @@ try {
     const references = page.locator('[data-studio-shot-references="S1"]');
     const open = async (board = false) => {
         await page.goto(origin + "/tests/studio-refresh.html?dramaId=drama&episodeId=ep&theme=" + (board ? "dark" : "light"));
-        await page.locator(board ? '[data-studio-workspace="shots"]' : '[data-studio-workspace="story"]').click();
+        await page.locator('[data-studio-script-shot="S1"]').waitFor({ timeout: 360000 });
         if (board) {
+            await page.getByRole("button", { name: "分镜", exact: true }).click();
             await page.locator("[data-studio-segment-shots] button").first().dblclick();
         } else await page.locator('[data-studio-script-shot="S1"]').click();
         await page.locator("[data-studio-shot-editor]").waitFor();

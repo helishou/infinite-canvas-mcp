@@ -67,14 +67,16 @@ test("studio navigation targets the episode workbench instead of the director pa
         action: "produce" as const, status: "ready" as const,
         targetKind: "segment", targetId: "segment-1", runId: "run-1",
     };
-    const path = productionPresentationPath(presentation, { id: "canvas-1", path: "/canvas/canvas-1?edit=1" }, { view: "studio" });
+    const path = productionPresentationPath(presentation, { id: "canvas-1", path: "/canvas/canvas-1?edit=1" }, { view: "studio", dramaId: "drama / 2" });
     const url = new URL(path, "http://localhost");
     assert.equal(url.pathname, "/drama-studio");
+    assert.equal(url.searchParams.get("dramaId"), "drama / 2");
     assert.equal(url.searchParams.get("episodeId"), "episode-1");
     assert.equal(url.searchParams.get("workspace"), "shots");
     assert.equal(url.searchParams.get("target"), "segment:segment-1");
     assert.equal(url.searchParams.get("runId"), "run-1");
-    assert.throws(() => productionPresentationPath({ ...presentation, owner: { kind: "canvas", id: "canvas-1" } }, undefined, { view: "studio" }), /只支持分集/);
+    assert.throws(() => productionPresentationPath(presentation, undefined, { view: "studio", dramaId: "" }), /所属剧目/);
+    assert.throws(() => productionPresentationPath({ ...presentation, owner: { kind: "canvas", id: "canvas-1" } }, undefined, { view: "studio", dramaId: "drama / 2" }), /只支持分集/);
     assert.match(productionPresentationPath(presentation, { id: "canvas-1", path: "/canvas/canvas-1?edit=1" }, { view: "director" }), /^\/canvas\/canvas-1\?/);
 });
 

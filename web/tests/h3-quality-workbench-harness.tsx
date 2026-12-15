@@ -22,10 +22,8 @@ const omni = "engine-local::全能视频模型V";
 const cloud = "engine-remote::Cloud";
 let saved: CanvasProject = await fetch(endpoint).then(result => result.json());
 let project = saved;
-let local: Record<string, unknown> = {};
 let pending = Promise.resolve();
 let version = 0;
-const listeners = new Set<() => void>();
 const empty = { items: [], pending: 0, error: "" };
 const prompt = { ready: true, pending: 0, blocked: false, error: "", text: "Synthetic prompt" };
 
@@ -40,16 +38,22 @@ const describe = async (model: string): Promise<CanvasVideoModelSchema> => {
         ] };
 };
 const ai = { listModels: () => [omni, cloud].map(value => ({ value, label: value })), defaultModel: () => omni, describeVideoModel: describe };
-const view = {
-    subscribe: (callback: () => void) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
-    getSnapshot: () => local,
-    update: (patch: Record<string, unknown>) => { local = { ...local, ...patch }; listeners.forEach(fn => fn()); },
-};
-function Harness() {
+function createView() {
+    let local: Record<string, unknown> = {};
+    const listeners = new Set<() => void>();
+    return {
+        subscribe: (callback: () => void) => { listeners.add(callback); return () => { listeners.delete(callback); }; },
+        getSnapshot: () => local,
+        update: (patch: Record<string, unknown>) => { local = { ...local, ...patch }; listeners.forEach(fn => fn()); },
+    };
+}
+function Harness({ nodeId }: { nodeId: string }) {
+    const [view] = React.useState(createView);
+    const activeNode = project.nodes.find(node => node.id === nodeId)!;
     const [, render] = useReducer(x => x + 1, 0);
     const updateMetadata = (patch: Record<string, unknown>) => {
         const before = project;
-        const optimistic = { ...before, nodes: before.nodes.map(node => ({ ...node, metadata: { ...node.metadata, ...patch } })) };
+        const optimistic = { ...before, nodes: before.nodes.map(node => node.id === nodeId ? { ...node, metadata: { ...node.metadata, ...patch } } : node) };
         const ops = diffCanvasProject(before, optimistic);
         if (!ops.length) return;
         const issued = ++version;
@@ -65,8 +69,8 @@ function Harness() {
         });
     };
     const ctx = {
-        node: project.nodes[0], projectId: project.id, theme: canvasThemes.light, scale: zoom, ai, view,
-        getNode: () => project.nodes[0], getNodes: () => project.nodes, getConnections: () => [], getUpstream: () => [], getDownstream: () => [],
+        node: activeNode, projectId: project.id, theme: canvasThemes.light, scale: zoom, ai, view,
+        getNode: (key: string) => project.nodes.find(node => node.id === key), getNodes: () => project.nodes, getConnections: () => [], getUpstream: () => [], getDownstream: () => [],
         updateMetadata, flush: () => pending, emit: () => {}, on: () => () => {},
         mediaUrl: () => "", references: { list: async () => [] }, h3Defaults: { get: async () => ({}) }, generationLogs: { list: async () => [] },
         storage: { get: async () => undefined, set: async () => {} },
@@ -74,9 +78,11 @@ function Harness() {
         textSuggestions: () => ({ getSnapshot: () => empty, subscribe: () => () => {} }),
         TextEditor: () => <textarea aria-label="Fixture Clip prompt" defaultValue="Synthetic prompt" />,
     } as unknown as CanvasNodeContext;
-    return <ConfigProvider theme={getAntThemeConfig(false)}><App>
+    return <div data-node-id={nodeId} style={{ height: 1100 * zoom + 40 }}>
         <button onClick={() => view.update({ selectedSegmentId: "b" })}>Fixture select B</button>
-        <div className="minimax-h3-node" style={{ width: project.nodes[0].width, height: 1100, transform: `scale(${zoom})`, transformOrigin: "top left" }}><H3ContentExact ctx={ctx} /></div>
-    </App></ConfigProvider>;
+        <div className="minimax-h3-node" style={{ width: activeNode.width, height: 1100, transform: `scale(${zoom})`, transformOrigin: "top left" }}><H3ContentExact ctx={ctx} /></div>
+    </div>;
 }
-createRoot(document.getElementById("root")!).render(<Harness />);
+createRoot(document.getElementById("root")!).render(<ConfigProvider theme={getAntThemeConfig(false)}><App>
+    {project.nodes.map(node => <Harness key={node.id} nodeId={node.id} />)}
+</App></ConfigProvider>);

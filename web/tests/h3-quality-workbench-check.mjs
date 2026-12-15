@@ -20,7 +20,10 @@ function create(id) {
         { id: "b", prompt: "Second", mode: "t2v", ...(id === "controls" ? { start: 5, duration: 9 } : { duration: 5 }), selectedVideoModel: id.startsWith("mixed") ? cloud : model, selectedVideoModelEnabled: true,
             h3ParameterPolicy: "defaults", h3ParameterOverrides: ["selectedVideoModel", "selectedVideoModelEnabled"],
             ...(id.startsWith("mixed") ? { selectedVideoModelFieldValues: { [bKey]: { w: 1280, h: 720 } } } : {}) },
-    ] } }] });
+    ] } }, ...(id === "controls" ? [{
+        id: "peer", type: "minimax-h3:video", width: 1250, height: 1100,
+        metadata: { segments: [{ id: "a", start: 0, prompt: "Other node", mode: "t2v", duration: 12 }] },
+    }] : [])] });
     return db.getCanvasProject(id);
 }
 const server = process.env.CANVAS_TEST_URL ? undefined : await createServer({
@@ -111,16 +114,19 @@ try {
     // H3 nodes without saved model flags must still allow an explicit choice.
     await page.setViewportSize({ width: 720, height: 740 });
     await go("controls");
-    const seconds = page.getByLabel("自定义秒数");
-    const model = page.locator(".nfh3-settings-model .ant-select");
-    const globalScope = page.locator(".nfh3-settings-scope-control button").last();
+    const node = page.locator('[data-node-id="h3"]');
+    const peer = page.locator('[data-node-id="peer"]');
+    const seconds = node.getByLabel("自定义秒数");
+    const model = node.locator(".nfh3-settings-model .ant-select");
+    const globalScope = node.locator(".nfh3-settings-scope-control button").last();
     const saved = async action => Promise.all([
         page.waitForResponse(response => response.url().endsWith("/controls/ops") && response.ok()),
         action(),
     ]);
     await model.waitFor();
     const original = clips("controls");
-    assert.equal(await page.locator(".minimax-video-model-label").textContent(), fallback);
+    const other = db.getCanvasProject("controls").nodes[1];
+    assert.equal(await node.locator(".minimax-video-model-label").textContent(), fallback);
     const opened = operations.length;
     await model.click();
     const option = page.locator(".ant-select-dropdown:visible").getByText(cloud, { exact: true });
@@ -141,6 +147,15 @@ try {
     assert.deepEqual(clips("controls")[0].selectedVideoModelFieldValues, original[0].selectedVideoModelFieldValues);
     await globalScope.click();
     const before = operations.length;
+    const peerCurrent = peer.locator(".nfh3-settings-scope-control button").first();
+    assert.equal(await peerCurrent.getAttribute("aria-pressed"), "true");
+    await model.click();
+    await option.waitFor();
+    await peerCurrent.click();
+    await option.waitFor({ state: "hidden" });
+    assert.equal(await globalScope.getAttribute("aria-pressed"), "true");
+    assert.equal(await peerCurrent.getAttribute("aria-pressed"), "true");
+    assert.equal(operations.length, before, "closing the model picker and moving to another node must be read-only");
     await seconds.click();
     await seconds.press("Tab");
     await seconds.fill("8");
@@ -154,10 +169,12 @@ try {
     await seconds.fill("7.5");
     await saved(() => seconds.press("Tab"));
     assert.deepEqual(clips("controls").map(clip => clip.duration), [7.5, 7.5]);
-    await saved(() => page.getByRole("button", { name: "10s", exact: true }).click());
+    await saved(() => node.getByRole("button", { name: "10s", exact: true }).click());
     await page.reload();
     await seconds.waitFor();
     assert.equal(await seconds.inputValue(), "10");
+    assert.equal(await peer.getByLabel("自定义秒数").inputValue(), "12");
+    assert.deepEqual(db.getCanvasProject("controls").nodes[1], other, "even a matching Clip id in a second node stays untouched");
     assert.deepEqual(clips("controls").map(clip => [clip.duration, clip.prompt, clip.selectedVideoModel]), [[10, "First", cloud], [10, "Second", omni]]);
     assert.deepEqual(errors, []);
     console.log("PASS: H3 Workbench, real SQLite ops, model-scoped dimensions, new Clip and refresh");

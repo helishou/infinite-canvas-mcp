@@ -28,10 +28,8 @@ export function ProductionFollowController() {
         if (!active || !active.kind || !active.id || !connected) return;
         const owner = { kind: active.kind, id: active.id } as const;
         const sequence = ++requestSequence.current;
-        const stillCurrent = () => {
-            const target = useProductionFollowStore.getState().target;
-            return Boolean(target && sequence === requestSequence.current && target.kind === active.kind && target.id === active.id && target.workId === active.workId && target.runId === active.runId);
-        };
+        // The same work can be reopened in a different view while the old read is still in flight.
+        const stillCurrent = () => sequence === requestSequence.current && useProductionFollowStore.getState().target === active;
         try {
             const { readiness } = await fetchProductionReadiness(productionTarget(owner), { runId: active.runId });
             if (!stillCurrent()) return;
@@ -52,14 +50,14 @@ export function ProductionFollowController() {
             const path = productionPresentationPath(presentation, canvas ? {
                 id: canvas.dataset.canvasProjectId || "",
                 path: productionLocationKey(location.pathname, location.search),
-            } : undefined);
+            } : undefined, active.destination);
             if (path.startsWith("/director/")) markProductionEntry();
             if (path !== productionLocationKey(location.pathname, location.search)) {
                 latest.expectPath(path);
                 navigate(path, { replace: true });
             } else {
                 const focusKey = `${presentation.workId}:${presentation.canvasId}:${presentation.nodeId}:${presentation.segmentId}`;
-                if (presentation.nodeId && (forceFocus.current || lastFocusKey.current !== focusKey)) window.dispatchEvent(new CustomEvent("production-focus", { detail: presentation }));
+                if (active.destination?.view !== "studio" && presentation.nodeId && (forceFocus.current || lastFocusKey.current !== focusKey)) window.dispatchEvent(new CustomEvent("production-focus", { detail: presentation }));
             }
             lastFocusKey.current = `${presentation.workId}:${presentation.canvasId}:${presentation.nodeId}:${presentation.segmentId}`;
             forceFocus.current = false;
@@ -111,7 +109,7 @@ export function ProductionFollowController() {
             window.removeEventListener("backend-connected", resume);
             window.removeEventListener("production-follow-resume", resume);
         };
-    }, [target?.id, target?.kind, target?.workId, target?.runId, connected, refreshPresentation]);
+    }, [target, connected, refreshPresentation]);
 
     useEffect(() => {
         const observed = new WeakSet<Element>();

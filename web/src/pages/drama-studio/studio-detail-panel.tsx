@@ -2382,7 +2382,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const ordinals = assigned.map(item => item.ordinal);
         const thumbnails = refs.map((r, ri) => {
             const rawLabel = str(r.label);
-            const bindingId = str(r.id || r.bindingId);
+            const bindingId = str(r.id || ("bindingId" in r ? r.bindingId : undefined));
             const sceneAlias = !!clip?.sceneReferenceAliases && Object.hasOwn(clip.sceneReferenceAliases, bindingId);
             const media = mediaTypes[ri];
             const ordinal = ordinals[ri];
