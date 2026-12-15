@@ -38,6 +38,7 @@ export type EngineModelInfo = {
     id: string;
     title?: string;
     fields: WorkflowField[];
+    standardParams?: { roles?: Array<{ role: string; field?: string | null; bound?: boolean }> };
     outputNodes: string[];
     runTarget: WorkflowConfig["runTarget"] | string;
     imageInput: { counts: number[]; fieldIds: string[] };
@@ -152,7 +153,7 @@ export class CanvasEngineClient {
 
     async modelInfo(name: string): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; fields?: WorkflowField[]; output_nodes?: string[];
+            id: string; title?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
             run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
         }>(`/v1/models/${encodeURIComponent(name)}`);
@@ -160,6 +161,7 @@ export class CanvasEngineClient {
             id: body.id,
             title: body.title,
             fields: body.fields ?? [],
+            standardParams: body.standard_params,
             outputNodes: body.output_nodes ?? [],
             runTarget: body.run_target ?? "local",
             imageInput: { counts: body.image_input?.counts ?? [], fieldIds: body.image_input?.field_ids ?? [] },

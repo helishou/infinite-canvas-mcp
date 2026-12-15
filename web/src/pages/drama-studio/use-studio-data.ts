@@ -6,6 +6,8 @@ import {
     fetchBackendDramaEpisode,
     fetchDramaStage,
     fetchEpisodeProduction,
+    fetchStudioClipVideoModels,
+    saveStudioClipVideoModels,
     fetchProductionBatches,
     fetchBackendAssets,
     fetchBackendGenerationLogs,
@@ -1807,58 +1809,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         await refreshAll();
     };
 
-    /**
-     * 读本集每段 H3 Clip 当前自选的视频模型，按制作稿 segment id（productionClipProjection.targetId）索引。
-     * 画布段的模型真值在 metadata.segments[].selectedVideoModel，制作稿 draft 里没有这份字段，
-     * 所以必须定向 fetch 画布 project 再按 targetId 对齐（与写回、日志查询共用同一映射）。
-     * 没选过模型的段不出现在结果里，界面回落显示全局默认（config.videoModel），全局也为空才用 H3 展开流。
-     */
-    const listSegmentVideoModels = async (episodeId: string): Promise<Record<string, string>> => {
-        const ep = rawEpisodes.find((item) => item.id === episodeId);
-        if (!ep?.canvasId) return {};
-        const projectRes = await fetchBackendProject(ep.canvasId);
-        const project = ((projectRes as any).project || projectRes) as Record<string, any>;
-        const out: Record<string, string> = {};
-        for (const n of (Array.isArray(project?.nodes) ? project.nodes : []) as any[]) {
-            if (!String(n?.type || "").includes("minimax-h3")) continue;
-            for (const cs of (Array.isArray(n?.metadata?.segments) ? n.metadata.segments : []) as any[]) {
-                const targetId = String(cs?.productionClipProjection?.targetId || "");
-                const model = String(cs?.selectedVideoModel || "").trim();
-                if (targetId && model) out[targetId] = model;
-            }
-        }
-        return out;
-    };
-
-    /**
-     * 切换单段的出片视频模型：写画布 H3 Clip 的 selectedVideoModel（段级真值，影响出片）。
-     * 同时写 selectedVideoModelEnabled:true —— 画布 H3 现在只保留「自选视频模型」一条链路，
-     * 缺这个标志 resolveH3Runtime 会退回原生 H3，表现为「切了不生效」。
-     */
-    /** options.refresh=false：批量提交时逐段写模型会重复全量刷新，交给调用方在最后刷新一次。 */
-    const setSegmentVideoModel = async (episodeId: string, segmentId: string, model: string, options?: { refresh?: boolean }) => {
-        const target = await resolveSegmentCanvasTarget(episodeId, segmentId);
-        await applyBackendCanvasOperations(target.canvasId, [{
-            type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.canvasSegmentId,
-            patch: { selectedVideoModel: model, selectedVideoModelEnabled: true },
-        }], Number(target.project.revision || 0));
-        if (options?.refresh !== false) await refreshAll();
-    };
-
-    /**
-     * 批量设视频模型：18 段各写一次整图（单次 ~400ms）会把后端占满，这里合成一次画布 ops 提交。
-     * targets 由段卡直接给出（段卡已有 nodeId），不再逐段解析制作稿→画布段。
-     */
-    const setSegmentVideoModels = async (canvasId: string, targets: Array<{ nodeId: string; segmentId: string }>, model: string) => {
-        if (!canvasId || !targets.length) return;
-        const res = await fetchBackendProject(canvasId);
-        const project = ((res as { project?: Record<string, unknown> }).project || res) as Record<string, unknown>;
-        await applyBackendCanvasOperations(canvasId, targets.map((target) => ({
-            type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.segmentId,
-            patch: { selectedVideoModel: model, selectedVideoModelEnabled: true },
-        })), Number(project.revision || 0));
-        await refreshAll();
-    };
     const toggleBatch = async (runId: string, action: "pause" | "resume") => {
         if (!episodeId) return;
         if (action === "pause") await pauseProductionBatch(episodeId, runId);
@@ -1911,6 +1861,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         error: episodesQuery.error || stageQuery.error || productionQuery.error || batchesQuery.error,
         connected,
         refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, saveSegmentPrompt, restoreSegmentPrompt, approveEpisodeVideo, saveFinalResource, renameEpisode, toggleBatch,
-        listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels, setSegmentVideoModel, setSegmentVideoModels,
+        listSegmentVideoVersions, setSegmentCurrentVideo, listSegmentVideoModels: fetchStudioClipVideoModels, setSegmentVideoModels: saveStudioClipVideoModels,
     };
 }

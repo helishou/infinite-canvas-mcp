@@ -733,6 +733,18 @@ const productionPath = (target: ProductionTarget) => typeof target === "string"
         ? `/drama/scenes/${encodeURIComponent(target.sceneId)}/production`
         : `/canvas/projects/${encodeURIComponent(target.projectId)}/production`;
 export function fetchEpisodeProduction(episodeId: ProductionTarget) { return sharedGet<{ ok: boolean; production: EpisodeProduction }>(productionPath(episodeId)); }
+export type StudioClipVideoModels = { models: Record<string, string>; explicit: Record<string, string> };
+export type StudioClipVideoModelReceipt = {
+    applied: Array<{ segmentId: string; binding: "canvas" | "draft" }>;
+    failures: Array<{ segmentId: string; reason: string }>;
+};
+export function fetchStudioClipVideoModels(episodeId: string) {
+    return request<{ ok: boolean } & StudioClipVideoModels>("GET", `${productionPath(episodeId)}/segment-video-models`);
+}
+export function saveStudioClipVideoModels(episodeId: string, segmentIds: string[], model: string | null, operationId = nanoid()) {
+    return request<{ ok: boolean; mediaSubmitted: false } & StudioClipVideoModelReceipt>("POST", `${productionPath(episodeId)}/segment-video-models`,
+        { operationId, segmentIds, model });
+}
 export function fetchProductionOperationReceipt(owner: ProductionTarget, operationId: string) { return request<{ ok: boolean; found: boolean; production?: EpisodeProduction }>("GET", `${productionPath(owner)}/operations/${encodeURIComponent(operationId)}/receipt`); }
 
 // ── 制作稿版本对比：全部字段由后端从 episode_production_versions.snapshot_json 真派生，前端只渲染 ──

@@ -3517,8 +3517,7 @@ function DramaStudioInner() {
                                     onListSegmentVersions={(segmentId) => data.listSegmentVideoVersions(current.id, segmentId)}
                                     onSetSegmentCurrentVideo={(segmentId, version) => data.setSegmentCurrentVideo(current.id, segmentId, version)}
                                     onListSegmentVideoModels={() => data.listSegmentVideoModels(current.id)}
-                                    onSetSegmentVideoModel={(segmentId, model, options) => data.setSegmentVideoModel(current.id, segmentId, model, options)}
-                                onSetSegmentVideoModels={(targets, model) => data.setSegmentVideoModels(String(current.canvasId || ""), targets, model)}
+                                    onSetSegmentVideoModels={(segmentIds, model) => data.setSegmentVideoModels(current.id, segmentIds, model)}
                                     onSwitchToAssets={(asset) => {
                                         // 影策 segment-parts.tsx:143-150：点未附图跳到该资产卡；本地落到资产库并聚焦，
                                         // 卡上「生成参考图/重新生成」按钮就在眼前，不再落到只读的按集核查页。

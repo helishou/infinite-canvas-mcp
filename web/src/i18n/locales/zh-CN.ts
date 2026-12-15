@@ -1626,6 +1626,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         "requestPrepared": "创作请求已放入右侧输入框，确认后即可发送。",
         "agentRequest": "请以 Acheng 主导这次制作。先读取下面目标的正式制作稿与已有资产，继续当前进度；不要重复创建已存在的项目。先做创作规划，只有我明确授权生成图片或视频时才提交媒体任务。我的需求：",
         studio: {
+            clipModel: {"followDefault": "跟随默认模型", "segment": "第 {{index}} 段", "saved": "已保存 {{count}} 段：{{label}}。", "failedTargets": "{{count}} 段未保存：{{details}}", "pendingHandoff": "其中 {{count}} 段会在首次同步到画布时应用。", "saveError": "设置视频模型失败：{{error}}", "hint": "设置本段下次生成使用的视频模型"},
             unlinkedShot: "未关联镜头", unlinkedClip: "历史片段",
             openShot: "查看镜头 {{number}}", structuredState: "结构状态已记录，可补充文字说明；完整状态见设置与历史",
             referenceImage: "参考画面",

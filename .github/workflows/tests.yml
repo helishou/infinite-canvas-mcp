@@ -63,6 +63,8 @@ jobs:
           node tests/canvas-drag-release.mjs --desktop
           node tests/canvas-touch.mjs --h3 --desktop
           node tests/h3-playback.mjs
+          node tests/studio-refresh.mjs --segment-models
+          node tests/h3-quality-presets-check.mjs
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent

@@ -390,14 +390,14 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         }
         patchSelectedSegment(ctx, { ...metadata, selectedSegmentId: selected.id }, patch);
     }, [commitSegmentChange, ctx, metadata, selected]);
-    const patchAllSettings = useCallback((patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>) => {
+    const patchAllSettings = useCallback((patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>, mergeSizeFields = false) => {
         const liveMetadata = ctx.getNode(ctx.node.id)?.metadata || ctx.node.metadata || metadata;
         const current = Array.isArray(liveMetadata.segments) && liveMetadata.segments.length ? liveMetadata.segments as H3Segment[] : segmentsFor(liveMetadata);
         const rememberedModel = String(liveMetadata.h3LastSelectedVideoModel || "").trim();
         const effectivePatch = patch.selectedVideoModelEnabled === true && !String(patch.selectedVideoModel || "").trim() && rememberedModel
             ? { ...patch, selectedVideoModel: rememberedModel }
             : patch;
-        const next = current.map((segment) => {
+        const next = mergeSizeFields ? current : current.map((segment) => {
             const updated = { ...segment, ...withH3ParameterEdits(segment as unknown as Record<string, unknown>, effectivePatch) } as H3Segment;
             if ((effectivePatch.duration !== undefined || effectivePatch.mode !== undefined || effectivePatch.taskMode !== undefined) && storyboardTrackItems(segment).length) {
                 const withRefs = withSegmentRefs(updated, refsForSegment(segment));
@@ -406,7 +406,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             }
             return updated;
         });
-        const update = patchAllH3Clips(liveMetadata, next, effectivePatch);
+        const update = patchAllH3Clips(liveMetadata, next, effectivePatch, mergeSizeFields);
         const selectedVideoModel = String(effectivePatch.selectedVideoModel || "").trim();
         if (selectedVideoModel) update.h3LastSelectedVideoModel = selectedVideoModel;
         if (formalBoundaryValues?.length) {

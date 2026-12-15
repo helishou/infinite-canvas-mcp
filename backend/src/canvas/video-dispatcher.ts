@@ -446,9 +446,16 @@ export class CanvasVideoDispatcher {
         // 宽高是标准字段：H3 运行链只下发 width/height，但引擎的画幅下拉选取与
         // megapixels.derive 都读顶层 size。缺了它，引擎会用工作流默认 0.8MP，
         // 画布选的 480p（864x480）就变成 1216x672。按标准字段语法补齐。
+        // The engine may expose different field IDs for the width/height roles. Read the
+        // saved workflow fields before the generic H3 estimate, or size-derived fields get stale dims.
+        const dimension = (role: "width" | "height") => {
+            const field = info.standardParams?.roles?.find(item => item.role === role && item.bound && item.field)?.field
+                || info.fields.find(item => item.input === role)?.id || role;
+            return Number(values[field] ?? values[role]);
+        };
+        const width = dimension("width"), height = dimension("height");
         const requestSize = plan.input.size
-            || (Number.isFinite(Number(values.width)) && Number.isFinite(Number(values.height)) && Number(values.width) > 0 && Number(values.height) > 0
-                ? `${Number(values.width)}x${Number(values.height)}` : undefined);
+            || (Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 ? `${width}x${height}` : undefined);
         const childId = `engine-video-child-${taskId}`;
         this.assertActive(taskId);
         this.track(taskId, childId);

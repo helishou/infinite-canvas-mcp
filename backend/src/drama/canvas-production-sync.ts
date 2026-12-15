@@ -3,6 +3,7 @@ import type { DirectorProduction, EpisodeProductionData } from "@basketikun/canv
 import type { BackendDatabase } from "../db.js";
 import type { CanvasCommandContext } from "../canvas/collaboration.js";
 import { directorHash, withoutDirectorProjection } from "./director.js";
+import { pruneUnboundClipVideoModels } from "./studio-clip-video-models.js";
 
 const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) : [];
 const record = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
@@ -100,6 +101,7 @@ export function syncH3SegmentStructureEdits(
     if (!changed) return [];
     // 只同步 source.segments 分组结构；不调用 projectDirector（它会从 source.shots 重建分组，冲掉本次画布改动）。
     (draft.director as DirectorProduction).sourceHash = directorHash(source);
+    if (owner.kind === "episode") pruneUnboundClipVideoModels(db, owner.id, source.segments);
     const revision = row.revision + 1;
     db.db.prepare(`UPDATE ${owner.table} SET revision=?, draft_json=?, updated_at=? WHERE ${owner.column}=?`)
         .run(revision, JSON.stringify(withoutDirectorProjection(draft)), new Date().toISOString(), owner.id);

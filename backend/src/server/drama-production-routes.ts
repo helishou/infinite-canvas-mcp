@@ -29,6 +29,7 @@ import type { BackendEventBus } from "../events.js";
 import { directorHash, publicProductionRecord } from "../drama/director.js";
 import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/production";
 import { createLogger } from "../logger.js";
+import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 
 const sceneCoordinators = new Map<string, SceneWorkCoordinator>();
 const logger = createLogger("drama-production-routes");
@@ -421,6 +422,22 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         return res.status(error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
             .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}) });
     };
+    if (base === "/drama/episodes/:episodeId/production") {
+        router.get<Record<string, string>>(`${base}/segment-video-models`, (req, res) => {
+            try { res.json({ ok: true, ...listStudioClipVideoModels(service, req.params.episodeId) }); }
+            catch (error) { handle(res, error); }
+        });
+        router.post<Record<string, string>>(`${base}/segment-video-models`, (req, res) => {
+            try {
+                const input = z.object({
+                    operationId: z.string().trim().min(1).max(128),
+                    segmentIds: z.array(z.string().trim().min(1).max(256)).min(1).max(1000),
+                    model: z.string().trim().min(1).max(1024).nullable(),
+                }).strict().parse(req.body);
+                res.json({ ok: true, ...saveStudioClipVideoModels(service, req.params.episodeId, input), mediaSubmitted: false });
+            } catch (error) { handle(res, error); }
+        });
+    }
     router.post<Record<string, string>>(`${base}/compile`, (req, res) => {
         try {
             const input = productionCompileSubmissionSchema.parse(req.body);

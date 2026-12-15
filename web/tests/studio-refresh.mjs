@@ -17,6 +17,7 @@ const checkMedia = process.argv.includes("--media-perf");
 const checkCovers = process.argv.includes("--covers");
 const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers");
 const checkEpisodes = process.argv.includes("--episodes");
+const checkSegmentModels = process.argv.includes("--segment-models");
 const layout = (checkEpisodes || process.argv.includes("--layout")) && await import("./studio-layout.mjs");
 const theme = process.argv.includes("--dark") ? "dark" : "light";
 const episodes = Array.from({ length: 24 }, (_, i) => ({
@@ -32,7 +33,7 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout && !checkMedia && !checkFinal && !checkCovers && !checkSettings && !checkInbox && !checkProfile) await page.clock.install();
+    if (!layout && !checkMedia && !checkFinal && !checkCovers && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
@@ -95,6 +96,10 @@ try {
         const { checkStudioSettings } = await import("./studio-settings.mjs");
         await checkStudioSettings(page, origin, theme, episodes.slice(0, 2));
         assert.deepEqual(writes, [], "no unrelated mutations or generation");
+        assert.deepEqual(errors, []);
+    } else if (checkSegmentModels) {
+        const { checkStudioClipModels } = await import("./studio-clip-models.mjs");
+        await checkStudioClipModels(page, origin, theme);
         assert.deepEqual(errors, []);
     } else if (checkCovers) {
         const { checkStudioCovers } = await import("./studio-covers.mjs");

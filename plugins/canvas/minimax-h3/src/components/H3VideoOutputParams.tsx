@@ -1,7 +1,7 @@
 import { useEffect, useState } from "@infinite-canvas/plugin-sdk";
+import { scaleH3ShortEdge, type H3OutputSize } from "../services/h3-output-size";
 
-// 视频输出参数的标准档位：与主项目「视频参数」面板（web/src/components/video-settings-panel.tsx）同源，
-// 保证画布 H3 节点与节点视频参数弹层给出同一套清晰度/尺寸/秒数档位。
+// 画布 H3 的预设候选；实际尺寸和可选范围由当前工作流决定。
 export const H3_STANDARD_SIZES = [
     { label: "横屏", w: 1280, h: 720 },
     { label: "竖屏", w: 720, h: 1280 },
@@ -10,7 +10,7 @@ export const H3_STANDARD_SIZES = [
     { label: "长图", w: 1024, h: 1792 },
 ];
 export const H3_PRESET_SECONDS = [6, 10, 12, 15];
-const H3_PRESET_QUALITIES = [720, 480];
+const H3_PRESET_QUALITIES = [480, 720, 900, 1080];
 const H3_SIZE_PREVIEW_EDGE = 26;
 
 type Props = {
@@ -20,11 +20,10 @@ type Props = {
     secondsMax?: number;
     showSize?: boolean;
     showSeconds?: boolean;
-    onSize: (width: number, height: number) => void;
+    resolveSize: (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => H3OutputSize | null;
+    onSize: (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => void;
     onSeconds: (seconds: number) => void;
 };
-
-const clampDimension = (value: number) => Math.max(1, Math.round(value));
 
 function H3SizePreview({ width, height }: { width: number; height: number }) {
     const longSide = Math.max(width, height);
@@ -35,7 +34,7 @@ function H3SizePreview({ width, height }: { width: number; height: number }) {
  * 标准化「视频参数」分组：清晰度 → 尺寸 → 秒数 → 精确尺寸（折叠）。
  * 顺序、分组标题、pill/尺寸卡片形态与主项目视频参数面板一致；H3 面板不再自造方角按钮。
  */
-export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, showSize = true, showSeconds = true, onSize, onSeconds }: Props) {
+export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, showSize = true, showSeconds = true, resolveSize, onSize, onSeconds }: Props) {
     const hasSize = showSize && Number(width) > 0 && Number(height) > 0;
     const sizeWidth = hasSize ? Number(width) : 1280;
     const sizeHeight = hasSize ? Number(height) : 720;
@@ -44,16 +43,27 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
     const [secondsDraft, setSecondsDraft] = useState(seconds == null ? "" : String(seconds));
     useEffect(() => { setQualityDraft(String(quality ?? "")); }, [quality]);
     useEffect(() => { setSecondsDraft(seconds == null ? "" : String(seconds)); }, [seconds]);
-    // 清晰度按短边缩放，保持当前宽高比；输入框失焦/回车才提交，避免打字过程中被反复取整。
-    const writeQuality = (value: number) => {
-        if (!hasSize) return;
-        const next = clampDimension(value);
-        const scale = next / Math.min(sizeWidth, sizeHeight);
-        onSize(clampDimension(sizeWidth * scale), clampDimension(sizeHeight * scale));
+    const [widthDraft, setWidthDraft] = useState(String(sizeWidth));
+    const [heightDraft, setHeightDraft] = useState(String(sizeHeight));
+    const [sizeError, setSizeError] = useState(false);
+    useEffect(() => { setWidthDraft(String(sizeWidth)); setHeightDraft(String(sizeHeight)); setSizeError(false); }, [sizeWidth, sizeHeight]);
+    const size = { width: sizeWidth, height: sizeHeight };
+    const sameSize = (other: H3OutputSize | null) => other?.width === sizeWidth && other.height === sizeHeight;
+    const scaled = (value: number) => scaleH3ShortEdge(size, value);
+    const tiers = H3_PRESET_QUALITIES.map(value => ({ value, size: resolveSize(scaled(value), "quality") }));
+    const selectedTier = tiers.find(tier => tier.value === quality && sameSize(tier.size)) ?? tiers.find(tier => sameSize(tier.size));
+    const commit = (requested: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
+        const resolved = resolveSize(requested, kind);
+        setSizeError(!resolved);
+        setQualityDraft(String(quality ?? ""));
+        setWidthDraft(String(sizeWidth));
+        setHeightDraft(String(sizeHeight));
+        if (resolved && !sameSize(resolved)) onSize(requested, kind);
     };
     const commitQualityDraft = () => {
         const next = Number(qualityDraft);
-        if (Number.isFinite(next) && next > 0) writeQuality(next);
+        if (qualityDraft === String(quality ?? "")) return;
+        if (hasSize && Number.isFinite(next) && next > 0) commit(scaled(next), "quality");
         else setQualityDraft(String(quality ?? ""));
     };
     const commitSecondsDraft = () => {
@@ -61,19 +71,21 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
         if (Number.isFinite(next) && next >= 1) onSeconds(Math.min(secondsMax, next));
         else setSecondsDraft(seconds == null ? "" : String(seconds));
     };
-    const writeEdge = (edge: "w" | "h", value: number) => {
-        const next = clampDimension(Number.isFinite(value) ? value : 0);
-        onSize(edge === "w" ? next : sizeWidth, edge === "h" ? next : sizeHeight);
+    const writeEdge = (edge: "w" | "h") => {
+        const value = Number(edge === "w" ? widthDraft : heightDraft);
+        const requested = edge === "w" ? { ...size, width: value } : { ...size, height: value };
+        if (!sameSize(requested)) commit(requested, "exact");
     };
     return <div className="nfh3-video-params">
         {showSize ? <div className="nfh3-video-group">
             <span className="nfh3-video-group-title">清晰度</span>
             <div className="nfh3-video-pills">
-                {H3_PRESET_QUALITIES.map((value) => <button
-                    key={`quality-${value}`} type="button" aria-pressed={quality === value}
-                    className={`nfh3-pill${quality === value ? " is-active" : ""}`}
+                {tiers.map(({ value, size: actual }) => <button
+                    key={`quality-${value}`} type="button" aria-pressed={selectedTier?.value === value} disabled={!actual}
+                    title={actual ? `${actual.width}×${actual.height}` : "当前工作流不支持此档位"}
+                    className={`nfh3-pill${selectedTier?.value === value ? " is-active" : ""}`}
                     onMouseDown={(event) => event.stopPropagation()}
-                    onClick={() => writeQuality(value)}
+                    onClick={() => commit(scaled(value), "quality")}
                 >{value}p</button>)}
                 <label className="nfh3-pill-input">
                     <input
@@ -82,23 +94,27 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
                         onMouseDown={(event) => event.stopPropagation()}
                         onChange={(event) => setQualityDraft(event.target.value)}
                         onBlur={commitQualityDraft}
-                        onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); commitQualityDraft(); } }}
+                        onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); } }}
                     />
                     <span>p</span>
                 </label>
             </div>
+            {sizeError ? <small role="alert">当前工作流不支持该尺寸</small> : null}
         </div> : null}
         {showSize ? <div className="nfh3-video-group">
             <span className="nfh3-video-group-title">尺寸</span>
             <div className="nfh3-video-sizes">
-                {H3_STANDARD_SIZES.map((size) => <button
-                    key={`size-${size.w}x${size.h}`} type="button"
-                    aria-pressed={sizeWidth === size.w && sizeHeight === size.h}
-                    title={`${size.w}×${size.h}`}
-                    className={`nfh3-size-card${sizeWidth === size.w && sizeHeight === size.h ? " is-active" : ""}`}
-                    onMouseDown={(event) => event.stopPropagation()}
-                    onClick={() => onSize(size.w, size.h)}
-                ><H3SizePreview width={size.w} height={size.h} /><span>{size.label}</span></button>)}
+                {H3_STANDARD_SIZES.map((option) => {
+                    const requested = scaleH3ShortEdge({ width: option.w, height: option.h }, selectedTier?.value ?? quality ?? 720);
+                    const actual = resolveSize(requested, "ratio");
+                    const active = sameSize(actual);
+                    return <button key={option.label} type="button" aria-pressed={active} disabled={!actual}
+                        title={actual ? `${actual.width}×${actual.height}` : "当前工作流不支持此尺寸"}
+                        className={`nfh3-size-card${active ? " is-active" : ""}`}
+                        onMouseDown={(event) => event.stopPropagation()}
+                        onClick={() => commit(requested, "ratio")}
+                    ><H3SizePreview width={option.w} height={option.h} /><span>{option.label}</span></button>;
+                })}
             </div>
         </div> : null}
         {showSeconds ? <div className="nfh3-video-group">
@@ -126,9 +142,9 @@ export function H3VideoOutputParams({ width, height, seconds, secondsMax = 15, s
         {showSize ? <details className="nfh3-video-precise">
             <summary onMouseDown={(event) => event.stopPropagation()}>精确尺寸<small>{sizeWidth}×{sizeHeight}</small></summary>
             <div className="nfh3-video-dims">
-                <label>W<input type="number" min={1} aria-label="宽度" value={sizeWidth} onMouseDown={(event) => event.stopPropagation()} onChange={(event) => writeEdge("w", Number(event.target.value))} /></label>
+                <label>W<input type="number" min={1} aria-label="宽度" value={widthDraft} onMouseDown={(event) => event.stopPropagation()} onChange={(event) => setWidthDraft(event.target.value)} onBlur={() => writeEdge("w")} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); } }} /></label>
                 <span>↔</span>
-                <label>H<input type="number" min={1} aria-label="高度" value={sizeHeight} onMouseDown={(event) => event.stopPropagation()} onChange={(event) => writeEdge("h", Number(event.target.value))} /></label>
+                <label>H<input type="number" min={1} aria-label="高度" value={heightDraft} onMouseDown={(event) => event.stopPropagation()} onChange={(event) => setHeightDraft(event.target.value)} onBlur={() => writeEdge("h")} onKeyDown={(event) => { if (event.key === "Enter") { event.preventDefault(); event.currentTarget.blur(); } }} /></label>
             </div>
         </details> : null}
     </div>;

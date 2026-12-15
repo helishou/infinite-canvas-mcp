@@ -1,6 +1,7 @@
 import type { H3Segment } from "../types";
 import { compactSegmentStarts } from "../hooks/useH3Segments";
-import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import { readDefaultParams } from "./h3-defaults";
+import { resolveH3Runtime, withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 
 // Null records a cleared field so a later Clip does not inherit its previous value.
 export function globalH3Settings(metadata: Record<string, unknown>): Record<string, unknown> {
@@ -27,9 +28,28 @@ export function patchH3GlobalSettings(metadata: Record<string, unknown>, patch: 
     return { h3GlobalSettings: { ...globalH3Settings(metadata), ...Object.fromEntries(Object.entries(patch).map(([key, value]) => [key, value === undefined ? null : value])) } };
 }
 
-export function patchAllH3Clips(metadata: Record<string, unknown>, segments: H3Segment[], patch: Partial<H3Segment>): Record<string, unknown> & { h3GlobalSettings: Record<string, unknown>; segments: H3Segment[]; h3LastSelectedVideoModel?: string } {
-    const { h3ParameterOverrides: _overrides, ...atomicPatch } = withH3ParameterEdits({}, patch);
-    return { ...patchH3GlobalSettings(metadata, atomicPatch as Partial<H3Segment>), segments: compactSegmentStarts(segments.map((segment) => ({ ...segment, ...withH3ParameterEdits(segment as unknown as Record<string, unknown>, patch) } as H3Segment))) };
+function mergeModelSizeFields(base: unknown, sizes: NonNullable<H3Segment["selectedVideoModelFieldValues"]>) {
+    const existing = base && typeof base === "object" && !Array.isArray(base) ? base as NonNullable<H3Segment["selectedVideoModelFieldValues"]> : {};
+    return { ...existing, ...Object.fromEntries(Object.entries(sizes).map(([key, value]) => {
+        const scope = key.lastIndexOf("::");
+        const prior = existing[key] ?? existing[key.slice(scope + 2)] ?? existing[key.slice(0, scope)];
+        return [key, { ...prior, ...value }];
+    })) };
+}
+
+export function patchAllH3Clips(metadata: Record<string, unknown>, segments: H3Segment[], patch: Partial<H3Segment>, mergeSizeFields = false): Record<string, unknown> & { h3GlobalSettings: Record<string, unknown>; segments: H3Segment[]; h3LastSelectedVideoModel?: string } {
+    const sizes = mergeSizeFields ? patch.selectedVideoModelFieldValues : undefined;
+    const applied = (base: unknown) => sizes ? { ...patch, selectedVideoModelFieldValues: mergeModelSizeFields(base, sizes) } : patch;
+    const { h3ParameterOverrides: _overrides, ...atomicPatch } = withH3ParameterEdits({}, applied(globalH3Settings(metadata).selectedVideoModelFieldValues));
+    return {
+        ...patchH3GlobalSettings(metadata, atomicPatch as Partial<H3Segment>),
+        segments: compactSegmentStarts(segments.map(segment => {
+            const saved = segment as unknown as Record<string, unknown>;
+            const effective = sizes ? resolveH3Runtime(saved, {}, metadata, readDefaultParams()).params.selectedVideoModelFieldValues : undefined;
+            const base = { ...segment.selectedVideoModelFieldValues, ...(effective as H3Segment["selectedVideoModelFieldValues"]) };
+            return { ...segment, ...withH3ParameterEdits(saved, applied(base)) } as H3Segment;
+        })),
+    };
 }
 
 /** Resolve a global boundary edit against formal Clip identities; the final Clip has no outgoing edge. */

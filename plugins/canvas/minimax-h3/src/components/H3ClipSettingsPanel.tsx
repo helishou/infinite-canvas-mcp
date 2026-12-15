@@ -18,7 +18,7 @@ import { formalContinuationBoundaryUpdates } from "../services/h3-global-setting
 import { H3_STYLE_TEMPLATES, type H3StyleTemplate } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import { resolveAvailableH3StyleTemplates } from "../services/h3-style-templates";
 
-type Props = { ctx: CanvasNodeContext; metadata: Record<string, unknown>; selected?: H3Segment; submitting?: boolean; patchSelected: (patch: Partial<H3Segment>) => void; patchAllSettings: (patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean }>) => void };
+type Props = { ctx: CanvasNodeContext; metadata: Record<string, unknown>; selected?: H3Segment; submitting?: boolean; patchSelected: (patch: Partial<H3Segment>) => void; patchAllSettings: (patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>, mergeSizeFields?: boolean) => void };
 
 function H3RunActionButtons({ ctx, selected, runtimeTaskId, busy, stuck, canCancel, canResetAndRun, locale }: { ctx: CanvasNodeContext; selected?: H3Segment; runtimeTaskId: string; busy: boolean; stuck: boolean; canCancel: boolean; canResetAndRun: boolean; locale: ReturnType<typeof useH3Locale> }) {
     const [cancelBusy, setCancelBusy] = useState(false);
@@ -52,7 +52,8 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
     const globalScope = metadata.h3SettingsScope === "global";
     const patchSettings = globalScope ? patchAllSettings : patchSelected;
     const continuationSaveInFlight = useRef(false);
-    const patchClipSettings = (patch: Partial<H3Segment>) => {
+    const patchClipSettings = (patch: Partial<H3Segment>, mergeSizeFields = false) => {
+        if (globalScope && mergeSizeFields) { patchAllSettings(patch, undefined, true); return; }
         const editsContinuation = Object.hasOwn(patch, "tailFrameContinuation") || Object.hasOwn(patch, "motionContextEnabled") || Object.hasOwn(patch, "videoContinuation");
         if (globalScope && editsContinuation) {
             if (continuationSaveInFlight.current) return;

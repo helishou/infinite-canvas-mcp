@@ -70,6 +70,7 @@ import { mergeAutoReferenceBindings, referenceBindingsChanged } from "./auto-ref
 import { diffSharedAssetMetadata, sharedNodeMetadataPatch } from "./shared-asset-metadata.js";
 import { compiledImageInput, assertImageReferenceCoverage, imageInputOperations, verifyImageInput } from "./image-inputs.js";
 import { buildPublishedProductionClip, claimableProductionClipNodes, applySegmentReferenceOverrides, clipInputHash, clipInputOperations, type ReferenceSync } from "./clip-inputs.js";
+import { pruneUnboundClipVideoModels } from "./studio-clip-video-models.js";
 import { structureEditTargetIds } from "./production-structure-targets.js";
 import { aiConfigMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { mediaReadable, planJianyingDraftPreview, JIANYING_ARCHIVE_MAX_BYTES, type JianyingPreflightSegmentInput, type DramaJianyingDraftPreview } from "./jianying-preflight.js";
@@ -3373,7 +3374,8 @@ export class EpisodeProductionService {
         return changed;
     }
 
-    private simulateEditedCandidate(episodeId: string, input: ProductionEdit, sceneRuntime = false, overwriteCompiledPromptTargets?: ReadonlySet<string>) {
+    private simulateEditedCandidate(episodeId: string, input: ProductionEdit, sceneRuntime = false, overwriteCompiledPromptTargets?: ReadonlySet<string>,
+        prepareCanvas?: (record: ProductionRecord, commits: CanvasCommit[]) => void) {
         const canvasCommits: CanvasCommit[] = [];
         this.db.db.exec("BEGIN IMMEDIATE");
         try {
@@ -3383,6 +3385,10 @@ export class EpisodeProductionService {
             assertSingleSourceStorage(current);
             const history = new SourceHistory(this.db.db, { kind: this.ownerKind, id: episodeId });
             history.ensureBaseline(current.revision, current.draft.director?.source);
+            // Preparation binds real nodes added by this same request. Validate against
+            // the planned canvas before looking up those nodes, then roll everything
+            // back (canvas ops, pending model handoff, receipts and deferred broadcasts).
+            prepareCanvas?.(current, canvasCommits);
             const candidate = this.editedCandidate(episodeId, current, input, canvasCommits, sceneRuntime, undefined, overwriteCompiledPromptTargets);
             this.db.db.exec("ROLLBACK");
             return candidate;
@@ -3803,7 +3809,7 @@ export class EpisodeProductionService {
         };
         if (!shouldValidateSource) return commitPrepared();
         if (this.replayOperationReceipt(episodeId, input.operationId, requestHash)) return commitPrepared();
-        const simulate = () => this.simulateEditedCandidate(episodeId, input, sceneRuntime, overwriteCompiledPromptTargets);
+        const simulate = () => this.simulateEditedCandidate(episodeId, input, sceneRuntime, overwriteCompiledPromptTargets, commitOptions.beforeMutation);
         let simulated: ReturnType<typeof simulate>;
         const simulateStartedAt = performance.now();
         try { simulated = simulate(); }
@@ -4142,6 +4148,9 @@ export class EpisodeProductionService {
             next.revision = current.revision + 1;
             if (this.ownerKind === "episode") {
                 invalidateEpisodePrompts(this.db, episodeId, current.draft.director?.source, next.draft.director?.source);
+                if (current.draft.director?.sourceHash !== next.draft.director?.sourceHash) {
+                    pruneUnboundClipVideoModels(this.db, episodeId, candidateSource?.segments);
+                }
             }
             const projectionOperationId = `production:${this.ownerKind}:${episodeId}:${operationId}:projection`;
             let canvasId = options.skipCanvasProjection ? null : this.episode(episodeId).canvasId;

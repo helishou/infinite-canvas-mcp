@@ -9,7 +9,7 @@ import {
     Trash2, AlertTriangle, CheckCircle2, MessageCircle, Volume2, VolumeX,
     PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
 } from "lucide-react";
-import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat } from "@/services/backend-api";
+import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
 import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
@@ -2457,7 +2457,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     return { shots, segments, cards, totalSec, promptReady, videoReady, fps };
 }
 
-function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot }: {
+function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
@@ -2479,10 +2479,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
     onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<void>;
-    onListSegmentVideoModels?: () => Promise<Record<string, string>>;
-    onSetSegmentVideoModel?: (segmentId: string, model: string, options?: { refresh?: boolean }) => Promise<void>;
-    /** 批量设模型：一次画布 ops 写入，不再逐段整图提交。 */
-    onSetSegmentVideoModels?: (targets: Array<{ nodeId: string; segmentId: string }>, model: string) => Promise<void>;
+    onListSegmentVideoModels?: () => Promise<StudioClipVideoModels>;
+    onSetSegmentVideoModels?: (segmentIds: string[], model: string | null) => Promise<StudioClipVideoModelReceipt>;
     onChanged?: () => void;
     /** 段弹窗「本段镜头 · 与小影讨论」：复用剧本页同一个讨论入口。 */
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
@@ -2570,14 +2568,18 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             .finally(() => { if (!cancelled) setVersionsLoading(false); });
         return () => { cancelled = true; };
     }, [editingSegmentId, versionReload]);
-    // 段视频模型映射：制作稿 draft 不存这个字段，真值在画布 H3 Clip，需定向读一次。
-    const [segmentVideoModels, setSegmentVideoModels] = useState<Record<string, string>>({});
+    // Backend 提供模型解析，制作段与画布 Clip 不互猜 ID。
+    const [{ models: segmentVideoModels, explicit: segmentModelOverrides }, setSegmentVideoModels] =
+        useState<StudioClipVideoModels>({ models: {}, explicit: {} });
+    const { t } = useTranslation();
+    const followDefaultModel = t("director.studio.clipModel.followDefault");
     /** 段模型映射读取态：初值 true，回包前不把默认模型当作本段真值展示。 */
     const [modelsLoading, setModelsLoading] = useState(true);
     const [modelReload, setModelReload] = useState(0);
     const [changingModel, setChangingModel] = useState<string | null>(null);
     // 影策批量出片：批选工具栏选视频模型 + 真提交 h3-run 的进度。
-    const [batchVideoModel, setBatchVideoModel] = useState("");
+    const selectedModels = new Set([...selected].map(id => segmentModelOverrides[id] || ""));
+    const batchVideoModel = selectedModels.size === 1 ? ([...selectedModels][0] || "") : "";
     /** 批选分辨率档位：""=本次请求不带标准尺寸参数，沿用各段与模型默认。 */
     const [batchVideoResolution, setBatchVideoResolution] = useState("");
     /** 正在把工具栏选中的模型写到各段（一次画布 ops），期间禁用下拉避免连点。 */
@@ -2603,9 +2605,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     useEffect(() => {
         let cancelled = false;
         setModelsLoading(true);
-        Promise.resolve(modelsLoaderRef.current?.() ?? {})
-            .then((map) => { if (!cancelled) setSegmentVideoModels(map); })
-            .catch(() => { if (!cancelled) setSegmentVideoModels({}); })
+        Promise.resolve(modelsLoaderRef.current?.() ?? { models: {}, explicit: {} })
+            .then((modelState) => { if (!cancelled) setSegmentVideoModels(modelState); })
+            .catch(() => { if (!cancelled) setSegmentVideoModels({ models: {}, explicit: {} }); })
             .finally(() => { if (!cancelled) setModelsLoading(false); });
         return () => { cancelled = true; };
     }, [ep.id, production?.revision, modelReload]);
@@ -2618,16 +2620,35 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     // 影策生成控制条「模型单次最长 N 秒」真值：与本段出片模型同源的能力字段，无声明则 null。
     const editingSegMaxSeconds = modelMaxVideoSeconds(modelVideoCapabilitiesOf(config, editingSegModel));
     const overModelLimit = isPromptOverModelLimit(editPrompt, promptMaxChars);
-    const handleChangeVideoModel = async (segmentId: string, model: string) => {
-        if (!onSetSegmentVideoModel) return void message.warning("模型切换入口尚未就绪");
+    const reportVideoModelSave = (receipt: StudioClipVideoModelReceipt, model: string | null) => {
+        const failures = receipt.failures.map(({ segmentId, reason }) => {
+            const card = cards.find(c => c.id === segmentId);
+            return `${card ? t("director.studio.clipModel.segment", { index: card.index + 1 }) : segmentId}：${reason}`;
+        });
+        const saved = receipt.applied.length;
+        const pending = receipt.applied.filter(item => item.binding === "draft").length;
+        if (saved) {
+            setModelReload(n => n + 1);
+            if (saved > pending) onChanged?.();
+        }
+        const label = model === null ? followDefaultModel : modelLabel(model);
+        const success = t("director.studio.clipModel.saved", { count: saved, label });
+        if (failures.length) {
+            const details = failures.slice(0, 3).join("；");
+            const failed = t("director.studio.clipModel.failedTargets", { count: failures.length, details });
+            if (saved) message.warning(`${success} ${failed}`);
+            else message.error(failed);
+        } else if (saved) {
+            message.success(model !== null && pending ? `${success} ${t("director.studio.clipModel.pendingHandoff", { count: pending })}` : success);
+        }
+    };
+    const handleChangeVideoModel = async (segmentId: string, model: string | null) => {
+        if (!onSetSegmentVideoModels || changingModel || batchModelBusy) return;
         setChangingModel(segmentId);
         try {
-            await onSetSegmentVideoModel(segmentId, model);
-            message.success(`本段出片模型已切换为「${modelLabel(model)}」`);
-            setModelReload((n) => n + 1);
-            onChanged?.();
+            reportVideoModelSave(await onSetSegmentVideoModels([segmentId], model), model);
         } catch (error) {
-            message.error(`切换失败：${(error as Error).message}`);
+            message.error(t("director.studio.clipModel.saveError", { error: (error as Error).message }));
         } finally { setChangingModel(null); }
     };
     // 影策 generatable：提示词已就绪且不在生成中的段才提交，其余跳过并计数（busy 真值与段卡共用模块级集合）。
@@ -2642,43 +2663,18 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy);
     const batchSkipped = selected.size - toGenerate.length;
     const prerunBannerView = prerunReport ? prerunBanner(prerunReport.failed, prerunReport.warnings, prerunReport.total) : null;
-    /**
-     * 工具栏「视频模型」一选就写到当前选中的段。
-     *
-     * 之前这个下拉只改本地 state，真正写盘发生在点「生成视频」里；用户选了模型却还没出片（或本次全部已完成、
-     * 提交提前返回）时，模型就没写进去，看起来像「我明明在这里改了」。现在选完立刻写，并回报改了几段。
-     */
-    const applyBatchVideoModel = async (model: string) => {
-        if (!model) return; // 「沿用各段已选模型」不写盘
-        const chosen = cards.filter((card) => selected.has(card.id));
-        if (!chosen.length) return void message.warning("先勾选要设置模型的段");
-        const targets: Array<{ nodeId: string; segmentId: string }> = [];
-        const unresolved: number[] = [];
-        for (const card of chosen) {
-            const nodeId = String((card as { nodeId?: string }).nodeId || "");
-            if (nodeId) targets.push({ nodeId, segmentId: card.id });
-            else {
-                try {
-                    const resolved = await resolveSegmentCanvasTargetForPanel(ep, card.id);
-                    targets.push({ nodeId: resolved.nodeId, segmentId: resolved.canvasSegmentId });
-                } catch { unresolved.push(card.index + 1); }
-            }
-        }
-        if (!targets.length) return void message.error("选中的段都还没有同步到画布 H3 节点，模型未写入");
+    // 选择模型只保存配置。生成按钮消费保存值，不再把此前工具栏的选择重新写回。
+    const applyBatchVideoModel = async (model: string | null) => {
+        if (!onSetSegmentVideoModels || batchModelBusy || changingModel || !selected.size) return;
         setBatchModelBusy(true);
         try {
-            if (onSetSegmentVideoModels) await onSetSegmentVideoModels(targets, model);
-            else if (onSetSegmentVideoModel) for (const target of targets) await onSetSegmentVideoModel(target.segmentId, model, { refresh: false });
-            else throw new Error("批量设模型入口尚未就绪");
-            message.success(`已把 ${targets.length} 段视频模型设为 ${modelLabel(model)}${unresolved.length ? `（${unresolved.length} 段未同步到画布，未写入）` : ""}`);
-            onChanged?.();
+            reportVideoModelSave(await onSetSegmentVideoModels([...selected], model), model);
         } catch (error) {
-            message.error(`设置视频模型失败：${(error as Error).message}`);
+            message.error(t("director.studio.clipModel.saveError", { error: (error as Error).message }));
         } finally { setBatchModelBusy(false); }
     };
-    /** 影策「生成视频 · N 段」：对每段真设模型 + 真提交 h3-run（skipCompleted 幂等，已完成段由后端跳过）。 */
     const handleBatchGenerate = async () => {
-        if (batchGenerating) return;
+        if (batchGenerating || batchModelBusy || changingModel) return;
         // 选中但被排除的段必须说清楚，否则用户以为 23 段都在跑，实际只提交了一部分。
         const selectedCards = cards.filter((card) => selected.has(card.id));
         const busySkipped = selectedCards.filter((card) => isVideoBusyCard(card)).length;
@@ -2692,7 +2688,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             message.info(`本次只提交 ${toGenerate.length} 段：${busySkipped ? `${busySkipped} 段正在生成` : ""}${busySkipped && promptMissing ? "、" : ""}${promptMissing ? `${promptMissing} 段还没有提示词` : ""}，已跳过`);
         }
         if (!ep.canvasId) return void message.warning("本集画布尚未就绪，请先在画布中打开本集");
-        if (batchVideoModel && !onSetSegmentVideoModel) return void message.warning("批量设模型入口尚未就绪");
         const resolution = batchVideoResolution ? batchResolutionParam(batchVideoResolution) : null;
         if (batchVideoResolution && !resolution) return void message.error("分辨率档位无法解析，请重新选择");
         // 影策语义：暂停不是硬闸门——点生成会自动把全局暂停转回运行（见暂停横幅文案）。
@@ -2751,18 +2746,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 return;
             }
             controller.signal.throwIfAborted();
-            // 模型只写一次（18 段各写一次整图是后端被占满的一半原因）；已等于目标模型的段不重复写。
-            const modelTargets = targets.filter((target) => {
-                const current = segmentVideoModels[target.segmentId];
-                return current === undefined || current !== batchVideoModel;
-            });
-            if (batchVideoModel && modelTargets.length && onSetSegmentVideoModels) {
-                setBatchPhase("写入段模型…");
-                await onSetSegmentVideoModels(modelTargets, batchVideoModel);
-            } else if (batchVideoModel && modelTargets.length && onSetSegmentVideoModel) {
-                setBatchPhase("写入段模型…");
-                for (const card of toGenerate) await onSetSegmentVideoModel(card.id, batchVideoModel, { refresh: false }).catch(() => undefined);
-            }
             setBatchPhase("提交中");
             setBatchProgress({ done: 0, total: targets.length });
             if (controller.signal.aborted) {
@@ -2778,7 +2761,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             });
             const freshTargets = targets.filter((target) => !staleTargets.includes(target));
             const submitBatch = async (batchTargets: typeof targets, command: Parameters<typeof startCanvasGenerationBatch>[0]) =>
-                startCanvasGenerationBatch(command, batchTargets, controller.signal);
+                startCanvasGenerationBatch(command, batchTargets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal);
             let result = { tasks: [] as Awaited<ReturnType<typeof startCanvasGenerationBatch>>["tasks"], failures: [] as Awaited<ReturnType<typeof startCanvasGenerationBatch>>["failures"] };
             if (freshTargets.length) {
                 const fresh = await submitBatch(freshTargets, {
@@ -2827,7 +2810,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 mode: "video", operation: "h3-run", projectId: canvasId,
                                 skipCompleted: false, forceRegenerate: true,
                                 ...(resolution ? { params: { resolution: resolution.resolution } } : {}),
-                            }, targets, controller.signal);
+                            }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal);
                             const forcedClips = forced.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
                             const summary = forcedBatchResult({ plannedClips: forcedClips, failures: forced.failures.length });
                             if (summary.tone === "success") {
@@ -3662,11 +3645,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             <span className="text-xs font-medium" data-studio-segment-batch-bar>已选 {selected.size} 段</span>
                             <Dropdown
                                 trigger={["click"]}
-                                disabled={!videoModelOptions.length || batchModelBusy}
+                                disabled={!onSetSegmentVideoModels || batchModelBusy || Boolean(changingModel) || batchGenerating}
                                 menu={{
-                                    selectedKeys: [batchVideoModel],
-                                    items: [{ key: "", label: "沿用各段已选模型" }, ...videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) }))],
-                                    onClick: ({ key }) => { setBatchVideoModel(key); void applyBatchVideoModel(key); },
+                                    selectedKeys: batchVideoModel ? [batchVideoModel] : [],
+                                    items: [{ key: "", label: followDefaultModel }, ...videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) }))],
+                                    onClick: ({ key }) => void applyBatchVideoModel(key || null),
                                 }}
                             >
                                 <button type="button" className="flex h-7 min-w-0 max-w-[40vw] items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-segment-batch-model>
@@ -4016,15 +3999,15 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             data-studio-segment-foot>
                             <Dropdown
                                 trigger={["click"]}
-                                disabled={!videoModelOptions.length || !onSetSegmentVideoModel}
+                                disabled={!onSetSegmentVideoModels || Boolean(changingModel) || batchModelBusy}
                                 menu={{
-                                    selectedKeys: [segmentVideoModels[c.id] || config.videoModel || DEFAULT_SEGMENT_VIDEO_MODEL],
-                                    items: videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) })),
-                                    onClick: ({ key }) => void handleChangeVideoModel(c.id, key),
+                                    selectedKeys: [segmentModelOverrides[c.id] || ""],
+                                    items: [{ key: "", label: followDefaultModel }, ...videoModelOptions.map((value) => ({ key: value, label: modelLabel(value) }))],
+                                    onClick: ({ key }) => void handleChangeVideoModel(c.id, key || null),
                                 } satisfies MenuProps}
                             >
                                 <button type="button" onClick={(e) => { e.stopPropagation(); setActive(c.id); }}
-                                    title="点击切换本段出片视频模型（写回画布 H3 段）"
+                                    title={t("director.studio.clipModel.hint")}
                                     style={{ fontSize: 11 }} className={cn("flex min-w-0 flex-1 cursor-pointer items-center gap-1 truncate rounded px-1 text-[11px] text-muted-foreground/80 transition hover:bg-foreground/5 hover:text-foreground", changingModel === c.id && "opacity-60")}
                                     data-studio-segment-video-model>
                                     <span className="truncate">{changingModel === c.id ? "切换中…" : modelsLoading ? "读取模型…" : modelLabel(segmentVideoModels[c.id] || config.videoModel || "")}</span>
@@ -4490,16 +4473,17 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     <span className="font-semibold text-muted-foreground">生成设置</span>
                                     {/* 影策 SegmentToolbar 的 DramaModelPicker：本段视频模型（只对本段生效）。 */}
                                     <span className="inline-flex h-8 items-center rounded-[8px] border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title={`本段视频模型（只对本段生效）：${editingSegModel}`}>
-                                        <select value={editingSegModel} aria-label="视频模型" data-studio-seg-model
-                                            disabled={!videoModelOptions.length || !onSetSegmentVideoModel || changingModel === c.id}
-                                            onChange={(e) => { const value = e.target.value; if (value && value !== editingSegModel) void handleChangeVideoModel(c.id, value); }}
+                                        <select value={segmentModelOverrides[c.id] || ""} aria-label="视频模型" data-studio-seg-model
+                                            disabled={!onSetSegmentVideoModels || Boolean(changingModel) || batchModelBusy}
+                                            onChange={(e) => void handleChangeVideoModel(c.id, e.target.value || null)}
                                             style={{ fontSize: 11 }} className="max-w-[220px] bg-transparent outline-none disabled:opacity-50">
-                                            {!videoModelOptions.includes(editingSegModel) ? <option value={editingSegModel}>{modelLabel(editingSegModel)}</option> : null}
+                                            <option value="">{followDefaultModel}</option>
+                                            {segmentModelOverrides[c.id] && !videoModelOptions.includes(segmentModelOverrides[c.id]) ? <option value={segmentModelOverrides[c.id]}>{modelLabel(segmentModelOverrides[c.id])}</option> : null}
                                             {videoModelOptions.map((value) => <option key={value} value={value}>{modelLabel(value)}</option>)}
                                         </select>
                                     </span>
                                     {/* 影策 SegmentToolbar 的「本段换模型」标记：只在段级模型真值与剧目级默认不同时出现。 */}
-                                    {segmentVideoModels[c.id] && segmentVideoModels[c.id] !== config.videoModel ? (
+                                    {segmentModelOverrides[c.id] ? (
                                         <span className="inline-flex h-[22px] items-center rounded border border-primary/30 bg-primary/10 px-2 text-[10px] font-semibold text-primary" title="已为这一段单独换模型，不影响其它段" data-studio-seg-model-override>本段换模型</span>
                                     ) : null}
                                     <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold tabular-nums text-muted-foreground" title={editingSegMaxSeconds ? `按本段镜头时长生成；模型单次最长 ${editingSegMaxSeconds} 秒` : "按本段镜头时长生成"}>{formatClipSec(c.sec)}</span>
@@ -5593,7 +5577,7 @@ export type DetailTab = "story" | "shots" | "clips";
 
 export type ScriptProcessJob = { id: string; label: string };
 
-export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModel, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: {
+export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, failure, onRescript, onCompose, onExportJianying, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onSwitchToAssets, onChanged, rescripting, composing, paused, onAutoResume, scriptProcessJob, onOpenScriptProcess, onDiscussShot }: {
     tab: DetailTab;
     inboxSegmentFocus?: InboxSegmentFocus | null;
     onInboxSegmentFocusHandled?: () => void;
@@ -5620,10 +5604,8 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
     onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<void>;
-    onListSegmentVideoModels?: () => Promise<Record<string, string>>;
-    onSetSegmentVideoModel?: (segmentId: string, model: string, options?: { refresh?: boolean }) => Promise<void>;
-    /** 批量设模型：一次画布 ops 写入，不再逐段整图提交。 */
-    onSetSegmentVideoModels?: (targets: Array<{ nodeId: string; segmentId: string }>, model: string) => Promise<void>;
+    onListSegmentVideoModels?: () => Promise<StudioClipVideoModels>;
+    onSetSegmentVideoModels?: (segmentIds: string[], model: string | null) => Promise<StudioClipVideoModelReceipt>;
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;
     onChanged?: () => void;
     /** 本集正在重新改编：按集独立，改编按钮各自显示 loading，不占用其它集。 */
@@ -5641,6 +5623,6 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     onDiscussShot?: (shot: { title?: string; visual?: string; camera?: unknown; duration_seconds?: number; dialogues?: unknown }) => void;
 }) {
     if (tab === "story") return <ScriptPanel ep={episode} production={production} dramaId={dramaId} failure={failure} onRescript={onRescript} onChanged={onChanged} rescripting={rescripting} scriptProcessJob={scriptProcessJob} onOpenScriptProcess={onOpenScriptProcess} onDiscussShot={onDiscussShot} />;
-    if (tab === "shots") return <ShotsPanel ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModel={onSetSegmentVideoModel} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} />;
+    if (tab === "shots") return <ShotsPanel ep={episode} production={production} inboxSegmentFocus={inboxSegmentFocus} onInboxSegmentFocusHandled={onInboxSegmentFocusHandled} clipMedia={clipMedia} clipFailureByTarget={clipFailureByTarget} legacyClipHistory={legacyClipHistory} dramaId={dramaId} assetNames={assetNames} onRescript={onRescript} onOpenCanvas={onOpenCanvas} onGenerateSegment={onGenerateSegment} generatingSegmentIds={generatingSegmentIds} onSwitchToScript={onSwitchToScript} onWriteSegmentPrompt={onWriteSegmentPrompt} onSaveSegmentPrompt={onSaveSegmentPrompt} onRestoreSegmentPrompt={onRestoreSegmentPrompt} onListSegmentVersions={onListSegmentVersions} onSetSegmentCurrentVideo={onSetSegmentCurrentVideo} onListSegmentVideoModels={onListSegmentVideoModels} onSetSegmentVideoModels={onSetSegmentVideoModels} onChanged={onChanged} onSwitchToAssets={onSwitchToAssets} paused={paused} onAutoResume={onAutoResume} onDiscussShot={onDiscussShot} />;
     return <FinalPanel ep={episode} production={production} clipMedia={clipMedia} onCompose={onCompose} onExportJianying={onExportJianying} onOpenCanvas={onOpenCanvas} composing={composing} dramaId={dramaId} onChanged={onChanged} />;
 }

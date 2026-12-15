@@ -1623,6 +1623,7 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         "requestPrepared": "Your request is in the chat input, ready for you to review and send.",
         "agentRequest": "Use Acheng to lead this production. Read the target production and existing assets below, and continue its current progress. Do not create duplicate projects. Start with creative planning; submit image or video tasks only when I explicitly authorize generation. My request:",
         studio: {
+            clipModel: {"followDefault": "Follow the default model", "segment": "Clip {{index}}", "saved": "Saved {{count}} clip(s): {{label}}.", "failedTargets": "Could not save {{count}} clip(s): {{details}}", "pendingHandoff": "{{count}} clip(s) will pick this up on their first canvas sync.", "saveError": "Could not save the video model: {{error}}", "hint": "Set the video model for this clip’s next generation"},
             unlinkedShot: "Unlinked shot", unlinkedClip: "Historical clip",
             openShot: "View shot {{number}}", structuredState: "Structured state is recorded. Add a prose description; full state is in Settings & history.",
             referenceImage: "Composition reference",

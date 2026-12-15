@@ -10,7 +10,7 @@ import { CanvasEngineClient } from "./engine-client.js";
 const MP4 = Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex");
 
 /** 假引擎：模型详情 + 异步视频任务 + 带鉴权的媒体下载。 */
-async function startFakeEngine(seen: Array<Record<string, unknown>>) {
+async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions: Record<string, unknown> = {}) {
     const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         const chunks: Buffer[] = [];
@@ -31,6 +31,7 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>) {
                         { id: "video1", node: "3", input: "file", name: "参考视频", type: "text" },
                     ],
                     output_nodes: ["9"],
+                    ...dimensions,
                     image_input: { counts: [0, 1], field_ids: ["image1"] },
                     media_inputs: { images: ["image1"], videos: ["video1"], audios: [] },
                 });
@@ -134,6 +135,35 @@ test("引擎视频分发：只有 width/height 时也按标准 size 下发，让
         assert.equal(seen.length, 1);
         assert.equal(seen[0].size, "864x480", "宽高转成标准 size，驱动引擎 size_option 与 megapixels.derive");
         assert.equal((seen[0].fields as Record<string, unknown>).width, 864, "原字段仍保留给有 width/height 字段的工作流");
+    } finally {
+        db.close();
+        await fake.close();
+    }
+});
+
+test("已保存的 H3 宽高使用引擎声明的字段，同时驱动标准 size（本地和远程渠道协议一致）", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, { standard_params: { roles: [
+        { role: "width", bound: true, field: "canvas_w" },
+        { role: "height", bound: true, field: "canvas_h" },
+    ] } });
+    const { db, dispatcher } = makeDispatcher(fake.url);
+    try {
+        for (const [channel, width, height] of [["engine-local", 1620, 900], ["engine-remote", 1080, 1920]] as const) {
+            const model = `${channel}::custom/pipe.json`;
+            const plan = {
+                kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "custom/pipe.json" },
+                input: { projectId: "p", nodeId: "n", model, prompt: "Synthetic",
+                    params: { width: 864, height: 480, selectedVideoModelFieldValues: {
+                        [`${model}::custom/pipe.json`]: { canvas_w: width, canvas_h: height },
+                    } },
+                },
+            };
+            await (dispatcher as unknown as { dispatchVideoViaEngine: (plan: unknown, id: string) => Promise<unknown> })
+                .dispatchVideoViaEngine(plan, "canvas-video-parent");
+            assert.equal(seen.at(-1)?.size, `${width}x${height}`);
+            assert.deepEqual([(seen.at(-1)?.fields as Record<string, unknown>).canvas_w, (seen.at(-1)?.fields as Record<string, unknown>).canvas_h], [width, height]);
+        }
     } finally {
         db.close();
         await fake.close();

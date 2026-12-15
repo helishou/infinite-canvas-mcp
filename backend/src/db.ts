@@ -31,6 +31,7 @@ import { syncImageReferenceEdits } from "./drama/image-inputs.js";
 import { productionLayoutPlanSchema, type ProductionLayoutPlan, type ProductionLayoutReceipt } from "@basketikun/canvas-agent/drama/production-contract";
 import { completedImageSlots, dropImageSlots, entityImageTarget, entityNodeImageUpdates, sharedEntityOutput, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
 import { applyCanvasProjectOperations, canonicalizeH3References, isH3CanvasNode, registerH3ReferenceAssets, type CanvasOperation, type CanvasOperationResult } from "./canvas/project-ops.js";
+import { handOffUnboundClipVideoModels } from "./drama/studio-clip-video-models.js";
 import { prepareClientCanvasOperation, stripCanvasLocalViewState } from "./canvas/operation-authority.js";
 import { addedNodeIds, clipRecreated, collaborationError, commandFingerprint, type CanvasCommandContext, type CanvasCommit } from "./canvas/collaboration.js";
 import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
@@ -1238,6 +1239,13 @@ export class BackendDatabase {
                 return result;
             });
             operationResults.unshift(...lifecycleResults);
+            if (context?.runtimeWrite && ["production:layout", "production:scripts", "episode-production"].includes(String(context.source?.clientId || ""))
+                && operations.some(op => ["add_node", "add_h3_segment", "update_node", "update_h3_segment", "replace_h3_segments"].includes(op.type))) {
+                for (const operation of handOffUnboundClipVideoModels(this, id, assetBefore, project)) {
+                    operationResults.push(...applyCanvasProjectOperations(project, [operation]));
+                    committedOperations.push(operation);
+                }
+            }
             if (editorialBefore) {
                 const defaults = this.canvasEditorDefaults(id);
                 const oldNodes = new Map((editorialBefore.nodes as any[]).map(node => [node.id, node]));

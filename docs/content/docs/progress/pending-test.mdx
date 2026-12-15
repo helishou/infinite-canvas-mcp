@@ -5,7 +5,11 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- H3 quality: choose 900p and 1080p with a width/height capable workflow; verify exact dimensions after reload, portrait and current/all Clip scope. A remote model with a 720p cap must not accept higher presets.
+
 - Studio storyboard: in a test episode where a separate Clip has a broken Picture reference, select only the healthy Clip. Verify that preflight and submission address the same Clip. Selecting the broken Clip or selecting both must still block. Check that an enabled tail-frame transition reports a missing predecessor video.
+
+- Studio Clip models: save a model on a Clip that has never been opened on the canvas, reload, and verify it appears at first sync. Change the model for a mixed selection of bound and unbound Clips, then restore the default. Verify that saving settings creates no media tasks, and use a stub provider to check that queued Clips retain their original model.
 
 
 - Studio inbox: with mocked services, open a historical prompt failure and a video failure from the same episode. Check the exact prompt editor and video card, including after a Clip ID mapping, with no retry or generation request. A deleted segment must not open another target; bulk retry is disabled when no actual job can be requeued.

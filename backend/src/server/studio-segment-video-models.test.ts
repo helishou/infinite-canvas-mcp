@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import test, { type TestContext } from "node:test";
+import express from "express";
+import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/production-contract";
+import { BackendDatabase } from "../db.js";
+import { createStores } from "../stores/index.js";
+import { EpisodeProductionService } from "../drama/production.js";
+import { EpisodeProductionRunner } from "../drama/production-runner.js";
+import type { CanvasGenerationService } from "../canvas/generation-service.js";
+import { directorHash, withoutDirectorProjection } from "../drama/director.js";
+import { registerDramaProductionRoutes } from "./drama-production-routes.js";
+
+async function fixture(t: TestContext, withCanvas = true) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-clip-model-"));
+    const db = new BackendDatabase(path.join(dir, "db.sqlite"));
+    const now = new Date().toISOString();
+    db.upsertCanvasFolder({ id: "drama", name: "Drama", isDrama: true, createdAt: now });
+    if (withCanvas) db.createCanvasProject({ id: "canvas", nodes: [
+        { id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", productionSceneId: "scene",
+            segments: [{ id: "physical-bound", taskMode: "t2v", prompt: "Keep this prompt.", duration: 5,
+                h3ParameterPolicy: "defaults", h3ParameterOverrides: ["aspectRatio"], aspectRatio: "9:16",
+                productionClipProjection: { targetId: "bound" } }] } },
+        { id: "foreign", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "other",
+            segments: [{ id: "physical-foreign", productionClipProjection: { targetId: "foreign" } }] } },
+    ], connections: [] });
+    db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Episode", synopsis: "", canvasId: withCanvas ? "canvas" : undefined });
+    const draft = emptyEpisodeProduction();
+    const source = {
+        version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1, background_music_enabled: false,
+        ledger: { contract_version: 2, facts: [], timelines: [{ id: "main", start_frame: 0 }], initial: [], events: [], requirements: [], coverage: [] },
+        script_scenes: [{ id: "scene", scene_id: "room", scene_name: "Room", text: "A scene", beat_ids: ["beat"] }],
+        asset_plan: [], character_registry: [], subject_registry: [], scene_registry: [{ id: "room", name: "Room" }],
+        shots: ["bound", "draft", "foreign"].map((id, index) => ({ id: `shot-${id}`, source_scene_id: "scene", scene_id: "room",
+            story_beat_ids: ["beat"], timeline_id: "main", story_order: index, duration_frames: 120, visual: "A person in a room",
+            camera: { framing: "MS", editorial_reason: "Hold the reaction", attention_subject_ids: [] }, subject_usages: [], keyframes: [], utterance_refs: [] })),
+        segments: ["bound", "draft", "foreign"].map(id => ({ id, timeline_id: "main", shot_ids: [`shot-${id}`], mode: "T2VA" })),
+    };
+    draft.director = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" },
+        source, executionAuthorized: false, sourceHash: directorHash(source), artifacts: [], modules: {}, unresolved: [], workflow: {}, boundaries: [], assets: {}, shotInputs: {} };
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at) VALUES ('ep',1,?,NULL,0,?)")
+        .run(JSON.stringify(withoutDirectorProjection(draft)), now);
+    const service = new EpisodeProductionService(db, undefined, dir);
+    const stores = createStores(db);
+    const runner = new EpisodeProductionRunner(service, stores, {} as CanvasGenerationService);
+    const app = express();
+    app.use(express.json());
+    registerDramaProductionRoutes(app, service, runner);
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => {
+        await new Promise<void>(resolve => server.close(() => resolve()));
+        db.close();
+        fs.rmSync(dir, { recursive: true, force: true });
+    });
+    const production = `http://127.0.0.1:${(server.address() as { port: number }).port}/drama/episodes/ep/production`;
+    const endpoint = `${production}/segment-video-models`;
+    const post = (operationId: string, segmentIds: string[], model: string | null) => fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ operationId, segmentIds, model }),
+    });
+    const models = async () => (await (await fetch(endpoint)).json() as any).models;
+    const clip = (targetId: string) => (db.getCanvasProject(db.getDramaEpisode("ep")?.canvasId || "")?.nodes as Array<Record<string, any>> || [])
+        .flatMap(node => node.metadata?.segments || []).find(segment => segment.productionClipProjection?.targetId === targetId);
+    return { db, post, models, clip, endpoint, service, runner, stores };
+}
+
+test("a formal segment without a canvas can save and clear its next video model", async t => {
+    const { db, post, models, runner, service, clip } = await fixture(t, false);
+    const saved = await post("set", ["draft"], "fixture::selected");
+    assert.equal(saved.status, 200, "saving a model must not require opening or compiling the canvas");
+    assert.deepEqual(await models(), { draft: "fixture::selected" });
+    assert.equal(db.getDramaEpisode("ep")?.canvasId, null);
+    assert.equal((await post("clear", ["draft"], null)).status, 200);
+    assert.deepEqual(await models(), {});
+    assert.equal((await post("set-again", ["draft"], "fixture::new")).status, 200);
+    await runner.prepareTargets("ep", service.get("ep").revision, ["segment:draft"], "first-canvas");
+    assert.equal(clip("draft")?.selectedVideoModel, "fixture::new");
+    assert.equal(db.getSetting("production:episode:ep:unbound-clip-video-models"), undefined);
+});
+
+test("one model action separates bound, draft and rejected targets; first real preparation transfers once", async t => {
+    const { db, post, models, clip, service, runner, stores } = await fixture(t);
+    const projectBefore = db.getCanvasProject("canvas")!;
+    const sourceBefore = service.getForRead("ep");
+    const response = await post("mixed", ["bound", "draft", "foreign", "foreign-segment", "draft"], "fixture::selected");
+    assert.equal(response.status, 200);
+    const receipt = await response.json() as any;
+    assert.deepEqual(receipt.applied, [{ segmentId: "bound", binding: "canvas" }, { segmentId: "draft", binding: "draft" }]);
+    assert.deepEqual(receipt.failures.map((failure: any) => failure.segmentId), ["foreign", "foreign-segment"]);
+    assert.equal(receipt.mediaSubmitted, false);
+    assert.equal(clip("foreign").selectedVideoModel, undefined);
+    assert.equal(clip("draft"), undefined, "model-only save must not materialize a H3 Clip");
+    assert.equal(db.getCanvasProject("canvas")?.revision, Number(projectBefore.revision) + 1, "one small batch for all bound writes");
+    assert.equal(clip("bound").selectedVideoModel, "fixture::selected");
+    assert.deepEqual(clip("bound").h3ParameterOverrides, ["aspectRatio", "selectedVideoModel", "selectedVideoModelEnabled"]);
+    assert.equal(clip("bound").prompt, "Keep this prompt.");
+    assert.equal(service.getForRead("ep").revision, sourceBefore.revision, "model save does not change the authored source or its revision");
+    assert.deepEqual(service.getForRead("ep").published, sourceBefore.published);
+    assert.equal(stores.tasks.list().length, 0);
+    assert.deepEqual(await models(), { bound: "fixture::selected", draft: "fixture::selected" });
+
+    const prepareRevision = service.get("ep").revision;
+    await runner.prepareTargets("ep", prepareRevision, ["segment:draft"], "prepare-draft");
+    assert.equal(clip("draft")?.selectedVideoModel, "fixture::selected", "first materialization must transfer the stored choice");
+    assert.equal(clip("draft")?.selectedVideoModelEnabled, true);
+    assert.equal(db.getSetting("production:episode:ep:unbound-clip-video-models"), undefined, "only the real H3 Clip now owns the value");
+    assert.equal(stores.tasks.list().length, 0);
+
+    const cleared = await post("clear", ["bound", "draft"], null);
+    assert.equal(cleared.status, 200);
+    for (const target of ["bound", "draft"]) {
+        assert.equal(clip(target).selectedVideoModel, undefined);
+        assert.equal(clip(target).selectedVideoModelEnabled, undefined);
+    }
+    assert.deepEqual(clip("bound").h3ParameterOverrides, ["aspectRatio"]);
+    assert.deepEqual((await (await post("mixed", ["bound", "draft", "foreign", "foreign-segment", "draft"], "fixture::selected")).json()), receipt);
+    assert.equal((await post("mixed", ["bound"], "fixture::different")).status, 400, "operation IDs are not reusable with another payload");
+    assert.equal((await runner.prepareTargets("ep", prepareRevision, ["segment:draft"], "prepare-draft")).replayed, true);
+    assert.equal(clip("draft").selectedVideoModel, undefined, "replaying first preparation must not restore a superseded model");
+});
+
+test("editing an already queued segment never replaces the frozen execution model or prior output", async t => {
+    const { post, clip, service, db } = await fixture(t);
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "physical-bound",
+        patch: { resultStorageKey: "previous", results: [{ storageKey: "previous" }] } }], { runtimeWrite: true });
+    assert.equal((await post("first", ["bound"], "fixture::first")).status, 200);
+    const batch = await service.startBatch("ep", { runId: "queued", idempotencyKey: "queued", expectedRevision: 1, targets: ["segment:bound"] });
+    assert.equal(batch.executionSnapshot?.targets[0].command.params?.selectedVideoModel, "fixture::first");
+    assert.equal((await post("change", ["bound"], "fixture::next")).status, 200);
+    assert.deepEqual(service.getBatch("ep", "queued")!.executionSnapshot, batch.executionSnapshot);
+    assert.equal(clip("bound").selectedVideoModel, "fixture::next");
+    assert.equal(clip("bound").resultStorageKey, "previous");
+    assert.equal(clip("bound").inputOutdated, true);
+});
+
+test("archive and missing owner are refused without touching any model", async t => {
+    const { db, post, endpoint, clip } = await fixture(t);
+    db.db.prepare("UPDATE episode_productions SET archived_at=? WHERE episode_id='ep'").run(new Date().toISOString());
+    const archived = await post("archived", ["bound", "draft"], "fixture::selected");
+    assert.equal(archived.status, 400);
+    assert.match((await archived.json() as any).error, /归档/);
+    assert.equal(clip("bound").selectedVideoModel, undefined);
+    const foreign = await fetch(endpoint.replace("/episodes/ep/", "/episodes/not-an-owner/"), { method: "POST",
+        headers: { "content-type": "application/json" }, body: JSON.stringify({ operationId: "invalid", segmentIds: ["bound"], model: "fixture::selected" }) });
+    assert.equal(foreign.status, 404);
+});
+
+test("failed first-sync commit leaves the saved model pending for retry", async t => {
+    const { db, post, clip, runner, service } = await fixture(t);
+    const revision = service.get("ep").revision;
+    assert.equal((await post("save-before-sync", ["draft"], "fixture::selected")).status, 200);
+    db.db.exec(`CREATE TRIGGER fixture_reject_prepare
+        BEFORE INSERT ON episode_production_operations WHEN NEW.operation_id = 'retry-sync'
+        BEGIN SELECT RAISE(ABORT, 'fixture: prepare receipt rejected'); END`);
+    await assert.rejects(() => runner.prepareTargets("ep", revision, ["segment:draft"], "retry-sync"), /fixture: prepare receipt rejected/);
+    assert.equal(clip("draft"), undefined);
+    assert.deepEqual(db.getSetting("production:episode:ep:unbound-clip-video-models"), { draft: "fixture::selected" });
+    db.db.exec("DROP TRIGGER fixture_reject_prepare");
+    await runner.prepareTargets("ep", revision, ["segment:draft"], "retry-sync");
+    assert.equal(clip("draft")?.selectedVideoModel, "fixture::selected");
+    assert.equal(db.getSetting("production:episode:ep:unbound-clip-video-models"), undefined);
+});
+
+test("deleting the formal draft segment drops only that segment’s unsynced choice", async t => {
+    const { db, post, models, service } = await fixture(t, false);
+    assert.equal((await post("models-before-delete", ["draft", "bound"], "fixture::selected")).status, 200);
+    await service.edit("ep", { operationId: "delete-draft", expectedRevision: 1, ops: [
+        { type: "delete_director_clip", segmentId: "draft", expectedCanvasRevision: 0, confirmed: true },
+    ] });
+    assert.deepEqual(await models(), { bound: "fixture::selected" });
+    assert.deepEqual(db.getSetting("production:episode:ep:unbound-clip-video-models"), { bound: "fixture::selected" });
+    const removed = await (await post("deleted", ["draft"], "fixture::obsolete")).json() as any;
+    assert.deepEqual(removed.applied, []);
+});
