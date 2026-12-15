@@ -82,14 +82,15 @@ try {
     await inbox.getByRole("button", { name: "重试已确认项", exact: true }).click();
     await dialog.getByText("后端另统计 1 项未列出身份，本次不会提交。", { exact: true }).waitFor();
     await dialog.getByRole("button", { name: "确认重新排队" }).click();
-    await dialog.locator(".ant-modal-confirm-title").filter({ hasText: "已确认重新排队 1 项 · 1 项未重新排队" }).waitFor();
-    await dialog.getByText("该项状态已变化", { exact: false }).waitFor();
+    const result = page.getByRole("dialog", { name: "已确认重新排队 1 项 · 1 项未重新排队", exact: true });
+    await result.locator(".ant-modal-confirm-title").waitFor();
+    await result.getByText("该项状态已变化", { exact: false }).waitFor();
     assert.deepEqual(writes, [
         { path: "/drama/demo/pipeline/retry-job", body: { jobId: "job-real-a" } },
         { path: "/drama/demo/pipeline/retry-job", body: { jobId: "job-real-b" } },
     ]);
-    await dialog.getByRole("button", { name: "OK", exact: true }).click();
-    await dialog.waitFor({ state: "hidden" });
+    await result.getByRole("button", { name: "OK", exact: true }).click();
+    await result.waitFor({ state: "hidden" });
     refuseB = false;
     await inbox.locator('[data-studio-retry-job="job-real-b"]').click();
     await dialog.getByRole("button", { name: "确认重试" }).click();

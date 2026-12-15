@@ -3,6 +3,7 @@ import { useTranslation } from "react-i18next";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { refreshStudioQueries, studioEpisodeCanvasQuery, studioSharedCanvasQuery } from "./studio-queries";
 import { useBackendStore } from "@/stores/use-backend-store";
+import { studioClipStopIntent, verifyStudioClipStopTarget } from "./studio-clip-cancel";
 import type { InboxSegmentFocus } from "./studio-inbox-failures";
 import { App, Modal, Input, Tooltip, Dropdown, Popconfirm, Popover, Checkbox, type MenuProps } from "antd";
 import {
@@ -2884,54 +2885,49 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             batchAbortRef.current = null;
         }
     };
-    /**
-     * 段卡「停止生成」：H3 一个任务顺序跑整批段，所以取消的是本集正在跑的父任务——
-     * 当前段立刻停（引擎任务一并取消），后续未开始的段不再排，已完成的段保留。
-     */
     const handleCancelSegmentGeneration = async (card: { id: string; index: number }) => {
         if (!ep.canvasId || cancellingSegment) return;
+        const intent = studioClipStopIntent(ep.canvasId, card.id, production?.draft?.clipGroups, clipMedia);
+        const unconfirmed = () => toastOnce("cancel-unconfirmed", "warning", "无法确认本段正在执行的任务。请刷新，或到画布任务中心核对后再停止");
+        if (!intent) { unconfirmed(); return; }
+        const verify = () => verifyStudioClipStopTarget(intent, async (taskId, summary) => {
+            if (useBackendStore.getState().url !== backendUrl) return [];
+            // A task-id lookup does not contact the live engine or reuse a pre-confirmation in-flight read.
+            return (await fetchBackendTasks({ taskId, summary }, new AbortController().signal)).tasks || [];
+        });
         setCancellingSegment(card.id);
+        let confirming = false;
         try {
-            // 只认后端真实 running 子任务/父任务：先查该段 canvas clip 的子任务，再落父任务。
-            const clipEntry = cards.find((item) => item.id === card.id);
-            const list = await fetchBackendTasks({ projectId: ep.canvasId, status: "running", limit: 50, summary: true });
-            const runningChildren = (list.tasks || []).filter((task) => String(task.status) === "running" && String(task.kind || "") !== "canvas-h3-run");
-            const runningParents = (list.tasks || []).filter((task) => String(task.status) === "running" && String(task.kind || "") === "canvas-h3-run");
-            // card.id 是制作稿段 id；子任务 segmentId 是 canvas clip id，靠 clipMedia.targetId 桥接（cards 已带 videoStatus，
-            // 但桥接真值在 clipMedia）：在 clipMedia 中按 targetId 找 canvas clipId。
-            const canvasClipId = String(clipMedia.find((clip) => clip.targetId === card.id)?.id || "");
-            const child = canvasClipId ? runningChildren.find((task) => String(task.segmentId || "") === canvasClipId) : undefined;
-            const parentId = child?.parentTaskId || (clipEntry ? String((clipEntry as { canvasTaskParentId?: string }).canvasTaskParentId || "") : "") || "";
-            let targetId = parentId && runningParents.some((task) => task.id === parentId) ? parentId : "";
-            if (!targetId && child) targetId = String(child.id);
-            if (!targetId) {
-                // 唯一在跑父任务时仍允许停（整批顺序跑，停父任务即停当前段）；多父任务时不猜。
-                if (runningParents.length === 1) targetId = String(runningParents[0].id);
-            }
-            if (!targetId) {
-                toastOnce("cancel-notfound", "warning", "没找到正在运行的生成任务，可能刚好结束，稍后刷新看看");
-                return;
-            }
-            const remainingPlans = runningParents.length ? 11 : 1;
+            const target = await verify();
+            if (!target) { unconfirmed(); onChanged?.(); return; }
             modal.confirm({
-                title: `停止第 ${card.index + 1} 段的生成？`,
-                content: remainingPlans > 1
-                    ? `本批任务顺序执行：停止会取消当前段和后续未开始的段，已完成的段保留。`
-                    : "停止会取消当前段正在执行的引擎任务，已完成的段保留。",
-                okText: "停止生成",
+                title: target.batch ? `停止第 ${ep.no} 集中第 ${card.index + 1} 段所属的整批生成？` : `停止第 ${ep.no} 集第 ${card.index + 1} 段的生成？`,
+                content: target.batch
+                    ? `${target.plannedClips ? `本批计划 ${target.plannedClips} 段。` : ""}会停止本批当前执行和后续未开始的段，已完成的段保留。`
+                    : "停止当前段的执行，已完成的视频保留，不影响其他段。",
+                okText: target.batch ? "停止整批" : "停止生成",
                 okButtonProps: { danger: true },
                 cancelText: "继续生成",
+                afterClose: () => setCancellingSegment(null),
                 onOk: async () => {
-                    await cancelBackendTask(targetId);
-                    toastOnce("cancel-success", "success", "已停止生成");
-                    setModelReload((n) => n + 1);
-                    onChanged?.();
+                    try {
+                        const current = await verify();
+                        if (!current || current.taskId !== target.taskId || current.batch !== target.batch
+                            || useBackendStore.getState().url !== backendUrl) { unconfirmed(); return; }
+                        const { task } = await cancelBackendTask(target.taskId);
+                        if (task?.id !== target.taskId || task.status !== "cancelled") throw new Error("后端未返回已停止确认");
+                        toastOnce("cancel-success", "success", target.batch ? "已停止本批生成" : "已停止本段生成");
+                        setModelReload((n) => n + 1);
+                    } catch (error) {
+                        toastOnce(`cancel-fail:${(error as Error).message}`, "error", `停止生成失败：${(error as Error).message}`);
+                    } finally { onChanged?.(); }
                 },
             });
+            confirming = true;
         } catch (error) {
             toastOnce(`cancel-fail:${(error as Error).message}`, "error", `停止生成失败：${(error as Error).message}`);
         } finally {
-            setCancellingSegment(null);
+            if (!confirming) setCancellingSegment(null);
         }
     };
     const handleSetCurrentVersion = async (version: StudioSegmentVersion) => {
@@ -4051,8 +4047,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 }
                                 onOpenCanvas(c.id);
                             }}
-                                disabled={submittingSegment || (!c.prompt && !videoBusy)}
-                                title={submittingSegment ? "正在提交生成请求…" : videoBusy ? `停止本段生成（会取消当前段和本批后续未开始的段）` : paused ? "已暂停：点击会先自动继续制作，再生成该段" : !c.prompt ? "先撰写或确认本段视频提示词" : c.hasVideo ? "重新调用视频模型生成本段，会产生新的费用" : "在画布中打开本段并按段生成视频（画布已定位到该段）"}
+                                disabled={submittingSegment || (videoBusy && Boolean(cancellingSegment)) || (!c.prompt && !videoBusy)}
+                                title={submittingSegment ? "正在提交生成请求…" : videoBusy ? "核对后停止；属于一批时会先确认是否停止整批" : paused ? "已暂停：点击会先自动继续制作，再生成该段" : !c.prompt ? "先撰写或确认本段视频提示词" : c.hasVideo ? "重新调用视频模型生成本段，会产生新的费用" : "在画布中打开本段并按段生成视频（画布已定位到该段）"}
                                 style={{ fontSize: 12, color: c.prompt && !c.hasVideo && !videoBusy && !submittingSegment ? "var(--background)" : undefined }} className={cn("flex h-[30px] shrink-0 cursor-pointer items-center gap-[7px] rounded-[8px] px-[7px] text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50",
                                     videoBusy
                                         ? "border border-rose-500/50 text-rose-500 hover:bg-rose-500/10"
