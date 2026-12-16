@@ -3,14 +3,20 @@ import test from "node:test";
 import { BackendDatabase } from "./db.js";
 
 function jobRow(db: BackendDatabase, id: string) {
-    return db.db.prepare("SELECT id, status, task_id, payload_json FROM drama_pipeline_jobs WHERE id=?").get(id) as any;
+    return db.db.prepare("SELECT id, status, task_id, payload_json, error FROM drama_pipeline_jobs WHERE id=?").get(id) as any;
 }
 
-test("制作台直写撰写任务入队统一 segment_prompt 作业行并随任务终态同步（segmentQueue 按 drama:episode:kind:index 取行）", () => {
+test("制作台直写复用统一段级作业行，文本完成不算保存，实际 Clip 提交才成功", () => {
     const db = new BackendDatabase(":memory:");
     try {
         db.upsertCanvasFolder({ id: "drama-write-queue", name: "剧目", createdAt: "2026-01-01", isDrama: true });
-        db.createCanvasProject({ id: "production-episode-write-queue", title: "画布", nodes: [], connections: [] } as never);
+        const projectId = "production-episode-write-queue";
+        const targetId = "clip-write-queue";
+        db.createCanvasProject({ id: projectId, title: "画布", nodes: [{
+            id: "h3", type: "minimax-h3", metadata: { segments: [
+                { id: "canvas-clip", prompt: "", productionClipProjection: { targetId } },
+            ] },
+        }], connections: [] } as never);
         db.upsertDramaEpisode({
             id: "episode-write-queue", dramaId: "drama-write-queue", episodeNumber: 2,
             title: "第二集", synopsis: "", canvasId: "production-episode-write-queue",
@@ -30,9 +36,26 @@ test("制作台直写撰写任务入队统一 segment_prompt 作业行并随任�
         assert.equal(jobRow(db, jobId).status, "running", "任务 running 时作业行必须同步为 running");
         assert.equal(db.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id='episode-write-queue' AND segment_id='clip-write-queue'").get()?.prompt_status, "running");
 
-        db.updateTask(task.id, { status: "succeeded", result: { texts: [{ content: "#### 【主体与运动】x" }] } });
-        assert.equal(jobRow(db, jobId).status, "succeeded", "任务成功时作业行必须同步为 succeeded，否则底部计数/运行列表永远停在 queued");
-        assert.equal(db.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id='episode-write-queue' AND segment_id='clip-write-queue'").get()?.prompt_status, "ready");
+        const text = ["subject_definitions:\n角色甲", "summary:\n角色甲在雨中等候", "retention_analysis:\nN/A", "detailed_description:\n中景，角色甲扶门", "overall_soundscape:\n雨声", "non_diegetic_music:\nN/A"].join("\n\n");
+        const candidate = db.updateTask(task.id, { status: "succeeded", result: { texts: [{ content: text }] } });
+        assert.equal(candidate.status, "succeeded", "模型的文本候选仍保留原任务成功状态");
+        assert.equal(jobRow(db, jobId).status, "failed", "只有文本候选不能放行下游出片，也不能永远卡排队");
+        assert.match(jobRow(db, jobId).error, /尚未写回画布/);
+        const promptState = () => db.db.prepare("SELECT prompt_status, prompt_error FROM episode_segment_prompt_states WHERE episode_id='episode-write-queue' AND segment_id=?").get(targetId);
+        assert.equal(promptState()?.prompt_status, "failed");
+
+        const operation = { type: "update_h3_segment", nodeId: "h3", segmentId: "canvas-clip",
+            promptWriteTaskId: task.id, patch: { prompt: text, promptCustom: false } };
+        const commit = db.applyCanvasProjectOperations(projectId, undefined, [operation], { operationId: "save-write-queue" });
+        assert.deepEqual(commit.operationResults[0].updatedSegmentIds, ["canvas-clip"]);
+        const [h3] = (commit.project.nodes || []) as Array<{ metadata: { segments: Array<{ prompt: string }> } }>;
+        assert.equal(h3.metadata.segments[0].prompt, text);
+        assert.equal(jobRow(db, jobId).task_id, task.id);
+        assert.equal(jobRow(db, jobId).status, "succeeded");
+        assert.equal(jobRow(db, jobId).error, null);
+        assert.equal(promptState()?.prompt_status, "ready");
+        assert.equal(promptState()?.prompt_error, null);
+        assert.equal(db.applyCanvasProjectOperations(projectId, undefined, [operation], { operationId: "save-write-queue" }).duplicated, true);
     } finally { db.close(); }
 });
 

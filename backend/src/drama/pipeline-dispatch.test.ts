@@ -107,31 +107,39 @@ test("大量上游未完成时，每轮派发和状态查询各读取一次队�
     assert.deepEqual(dispatch(), []);
 });
 
-test("直写接管：旧成功回包不能收敛新任务，回填后重放只记一次成功", async t => {
+test("直写接管：旧成功回包不能收敛新任务，回填后缺画布写回只收口一次", async t => {
     const { store, enqueue, dramaId, scheduler } = setup(t);
     enqueue("j", "segment_prompt");
     store.setJobRecovery("j", { directWrite: true, recoveryTaskId: "old" });
     let status = "running";
+    const read: string[] = [];
+    const text = ["subject_definitions:\n角色甲", "summary:\n角色甲在雨中等候", "retention_analysis:\nN/A", "detailed_description:\n中景，角色甲扶门", "overall_soundscape:\n雨声", "non_diegetic_music:\nN/A"].join("\n\n");
     scheduler.request = async (_, path) => {
         if (path.endsWith("/episodes")) return { episodes: [] };
+        read.push(path);
         if (path === "/tasks/old") {
             store.setJobRecovery("j", { recoveryTaskId: "new" });
-            return { task: { id: "old", status: "succeeded" } };
+            return { task: { id: "old", status: "succeeded", result: { texts: [{ content: text }] } } };
         }
         assert.equal(path, "/tasks/new");
-        return { task: { id: "new", status } };
+        return { task: { id: "new", status, result: { texts: [{ content: text }] } } };
     };
     await scheduler.reconcileRunningJobs(dramaId);
     assert.equal(store.job("j")!.status, "queued");
     assert.equal(store.job("j")!.attempts_json, "[]");
     await scheduler.reconcileRunningJobs(dramaId);
     assert.equal(store.job("j")!.task_id, "new");
+    assert.equal(store.job("j")!.status, "queued");
     status = "completed";
     await scheduler.reconcileRunningJobs(dramaId);
+    const closed = store.job("j")!;
+    assert.equal(closed.task_id, "new");
+    assert.equal(closed.status, "failed");
+    assert.match(closed.error || "", /尚未写回画布/);
+    assert.deepEqual(JSON.parse(closed.attempts_json).map((x: { error: unknown }) => x.error), [closed.error]);
     await scheduler.reconcileRunningJobs(dramaId);
-    assert.equal(store.job("j")!.status, "succeeded");
-    assert.deepEqual(JSON.parse(store.job("j")!.attempts_json).map((x: { result: unknown }) => x.result),
-        [{ recoveredFromTask: "new", directWriteReconciled: true }]);
+    assert.deepEqual(store.job("j"), closed, "对账重放不得添加第二条尝试或重新入队");
+    assert.deepEqual(read, ["/tasks/old", "/tasks/new", "/tasks/new"]);
 });
 
 test("重启对账：旧失败回包不能清掉已切换的真实任务号", async t => {
