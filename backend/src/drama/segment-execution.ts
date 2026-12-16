@@ -1,5 +1,5 @@
 import type { BackendDatabase } from "../db.js";
-import { isH3CanvasNode } from "../canvas/project-ops.js";
+import type { SegmentExecutionOwner, SegmentExecutionTarget } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { storedJsonText } from "../json-storage.js";
 
 const object = (value: unknown): Record<string, unknown> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -10,40 +10,8 @@ function parsed(value: unknown): unknown {
     try { return JSON.parse(storedJsonText(value)); } catch { return undefined; }
 }
 
-export type SegmentExecutionOwner = { kind: "episode" | "canvas"; id: string };
-export type SegmentExecutionTarget = { targetId: string; nodeId: string; segmentId: string; taskId: string; parentTaskId: string; nodeTaskId: string };
+export { isOwnedH3ExecutionNode, segmentExecutionIndex, segmentExecutionTargets, type SegmentExecutionOwner, type SegmentExecutionTarget } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 export type SegmentExecution = { taskId: string; parentTaskId?: string; runId?: string; status?: string; waitReason?: string; error?: string };
-
-/** The production owner and archive gate apply before resolving task or receipt identity. */
-export function isOwnedH3ExecutionNode(node: Record<string, unknown>, owner: SegmentExecutionOwner): boolean {
-    if (!isH3CanvasNode(node)) return false;
-    const metadata = object(node.metadata);
-    return !metadata.productionArchiveLabel && (!metadata.productionOwnerKind || metadata.productionOwnerKind === owner.kind)
-        && (!metadata.productionOwnerId || metadata.productionOwnerId === owner.id);
-}
-
-/** Resolve the Clip and its execution identity together: a later copy cannot supply
- * the prompt, references or media for another Clip's live task. Bare physical IDs
- * are only for legacy canvas summaries without a formal source. */
-export function segmentExecutionTargets(nodes: unknown, owner: SegmentExecutionOwner,
-    options: { targetIds?: ReadonlySet<string>; allowUnprojected?: boolean } = {}) {
-    const byTarget = new Map<string, SegmentExecutionTarget & { clip: Record<string, unknown> }>();
-    const ambiguous = new Set<string>();
-    for (const node of rows(nodes)) {
-        if (!isOwnedH3ExecutionNode(node, owner)) continue;
-        const metadata = object(node.metadata), nodeId = str(node.id);
-        if (!nodeId) continue;
-        for (const clip of rows(metadata.segments)) {
-            const segmentId = str(clip.id);
-            const targetId = str(object(clip.productionClipProjection).targetId) || (options.allowUnprojected ? segmentId : "");
-            if (!targetId || !segmentId || ambiguous.has(targetId) || (options.targetIds && !options.targetIds.has(targetId))) continue;
-            if (byTarget.has(targetId)) { byTarget.delete(targetId); ambiguous.add(targetId); continue; }
-            byTarget.set(targetId, { targetId, nodeId, segmentId, clip, taskId: str(clip.runtimeTaskId) || str(clip.runtimeRunId),
-                parentTaskId: str(clip.parentTaskId), nodeTaskId: str(metadata.runtimeTaskId) });
-        }
-    }
-    return byTarget;
-}
 
 type Task = { id: string; kind: string; status: string; error: string | null; node_id: string | null; segment_id: string | null; params_json: unknown; result_json: unknown };
 type RunBinding = { taskId: string; runId?: string; target: SegmentExecutionTarget };

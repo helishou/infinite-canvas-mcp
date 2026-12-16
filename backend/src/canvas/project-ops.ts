@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { isH3CanvasNode } from "@basketikun/canvas-agent/drama/segment-execution-targets";
+export { isH3CanvasNode };
 import { compactH3SegmentStarts } from "@basketikun/canvas-agent/runtime-fields";
 import { characterReferenceUpdates, h3CharacterSourceFromNode, referenceBindingsOf, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
 import { normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
@@ -43,15 +45,6 @@ export function promptIncompleteSixSectionError(detail: {
         missing: detail.missing,
         placeholders: detail.placeholders,
     });
-}
-
-// H3 节点类型前缀（与前端 isH3Node / node-definition.ts 保持一致）
-const H3_NODE_TYPE_PATTERN = /^minimax|^smart-minimax/;
-
-/** 识别 H3 节点（含历史 smart-minimax 变体）。 */
-export function isH3CanvasNode(node: Record<string, unknown> | null | undefined): boolean {
-    if (!node) return false;
-    return H3_NODE_TYPE_PATTERN.test(String(node.type || ""));
 }
 
 /** 从节点 metadata 中拿到 segments 数组（不修改原对象）。 */

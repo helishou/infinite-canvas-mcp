@@ -28,7 +28,7 @@ import type { StudioLegacyClipHistory } from "./studio-legacy-history";
 import { assignReferenceOrdinals, referenceMediaTypeOf, type ReferenceMediaType } from "./studio-reference-ordinals";
 import { batchForcePrompt, forcedBatchResult } from "./studio-batch-force";
 import { batchPrerunTargetKey, reviewStudioBatchPrerun, sameBatchPrerunTargets, type BatchPrerunTarget } from "./studio-batch-prerun";
-import { buildSegmentTargetIndex, findSegmentTarget } from "./studio-segment-targets";
+import { requireStudioLiveClip, studioLiveClipIndex, uniqueClipMediaByTarget } from "./studio-live-clips";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
 import { deriveFinalStale, SOURCE_LABEL } from "./use-studio-data";
@@ -731,16 +731,14 @@ type SegmentVoiceTruth = {
 };
 
 /** Pure selection from the same confirmed canvas and production that drive the storyboard. */
-function panelSegmentSnapshot(ep: StudioEpisode, segmentId: string, project: Row, clipGroups: unknown) {
+function panelSegmentSnapshot(ep: StudioEpisode, segmentId: string, project: Row, draft?: Record<string, unknown>) {
     if (!ep.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
     const nodes = (Array.isArray(project.nodes) ? project.nodes : []) as Row[];
-    const target = findSegmentTarget({ clipGroups, nodes }, segmentId, "panel");
-    const nodeId = target?.nodeId;
-    const canvasSegmentId = target?.segmentId;
-    if (!nodeId || !canvasSegmentId) throw new Error("该段尚未同步到画布 H3 节点，请先在画布中打开本集");
-    const node = nodes.find(n => str(n.id) === nodeId);
-    const seg = ((Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Row[]).find(s => str(s.id) === canvasSegmentId);
-    return { canvasId: ep.canvasId, nodeId, canvasSegmentId, revision: Number(project.revision || 0), nodes, node, seg };
+    const target = requireStudioLiveClip(studioLiveClipIndex(nodes, ep.id, draft), segmentId);
+    return {
+        canvasId: ep.canvasId, nodeId: target.nodeId, canvasSegmentId: target.segmentId,
+        revision: Number(project.revision || 0), nodes, node: target.node as Row, seg: target.clip as Row,
+    };
 }
 
 /** Before a write, keep reading its latest canvas/revision from the backend. */
@@ -748,9 +746,9 @@ async function loadPanelSegment(ep: StudioEpisode, segmentId: string) {
     if (!ep.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
     const [project, episode] = await Promise.all([
         fetchBackendProject(ep.canvasId),
-        fetchEpisodeProduction(ep.id).catch(() => null),
+        fetchEpisodeProduction(ep.id),
     ]);
-    return panelSegmentSnapshot(ep, segmentId, (project.project || project) as Row, episode?.production?.draft?.clipGroups);
+    return panelSegmentSnapshot(ep, segmentId, (project.project || project) as Row, episode.production?.draft as Record<string, unknown> | undefined);
 }
 
 function projectSegmentVoiceTruth(target: ReturnType<typeof panelSegmentSnapshot>): SegmentVoiceTruth {
@@ -798,19 +796,18 @@ function projectSegmentVoiceTruth(target: ReturnType<typeof panelSegmentSnapshot
  * 写回段级音色真值：整张 h3CharacterGroups 映射一起发送，绕过深合并歧义。
  * buildPatch 可同时改 audioReferenceMode 与逐组 voiceEnabled，保证模式与开关一次原子落盘。
  */
-async function applySegmentVoicePatch(truth: SegmentVoiceTruth, buildPatch: (groups: Record<string, Row>) => Record<string, unknown>): Promise<void> {
-    const projectRes = await fetchBackendProject(truth.canvasId);
-    const project = ((projectRes as any).project || projectRes) as Row;
-    const nodes = (Array.isArray(project?.nodes) ? project.nodes : []) as Row[];
-    const node = nodes.find(n => str(n.id) === truth.nodeId);
-    const seg = ((Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Row[]).find(s => str(s.id) === truth.canvasSegmentId);
-    if (!seg) throw new Error("段数据已变化，请刷新后重试");
+async function applySegmentVoicePatch(ep: StudioEpisode, targetId: string, truth: SegmentVoiceTruth, buildPatch: (groups: Record<string, Row>) => Record<string, unknown>): Promise<void> {
+    const current = await loadPanelSegment(ep, targetId);
+    if (current.canvasId !== truth.canvasId || current.nodeId !== truth.nodeId || current.canvasSegmentId !== truth.canvasSegmentId) {
+        throw new Error("段数据已变化，请刷新后重试");
+    }
+    const { seg } = current;
     const groups = { ...((seg.h3CharacterGroups || {}) as Record<string, Row>) };
     const patch = buildPatch(groups);
     await applyBackendCanvasOperations(truth.canvasId, [{
         type: "update_h3_segment", nodeId: truth.nodeId, segmentId: truth.canvasSegmentId,
         patch: { ...patch, h3CharacterGroups: groups },
-    }], Number(project?.revision || truth.revision || 0));
+    }], current.revision);
 }
 
 /** 段 → 画布 H3 Clip 目标解析（参考图策略 / 视频重跑共用；generation_logs.segmentId 用画布 Clip id）。 */
@@ -835,14 +832,11 @@ async function resolveSegmentCanvasTargetsForPanel(ep: StudioEpisode, segmentIds
     ]);
     const project = ((projectRes as any).project || projectRes) as Row;
     const draft = ((prodRes?.production?.draft || {}) as Record<string, unknown>);
-    const index = buildSegmentTargetIndex({
-        clipGroups: draft.clipGroups,
-        nodes: Array.isArray(project?.nodes) ? project.nodes : [],
-    });
+    const { byTarget } = studioLiveClipIndex(project.nodes, ep.id, draft);
     const resolved = new Map<string, { nodeId: string; segmentId: string }>();
     for (const id of segmentIds) {
-        const hit = index.get(id);
-        if (hit) resolved.set(id, hit);
+        const hit = byTarget.get(id);
+        if (hit) resolved.set(id, { nodeId: hit.nodeId, segmentId: hit.segmentId });
     }
     return resolved;
 }
@@ -2287,8 +2281,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     for (const a of artifacts) if (str(a.kind) === "h3" && str(a.targetId)) h3ByTarget.set(str(a.targetId), a);
     // 段卡片视频主视觉：clipMedia.targetId 是画布 H3 段的 draft 段 id（segId），按它关联真实产物。
     // 没匹配到就不填 URL——卡片显示占位，不拿别段视频冒充。
-    const clipByTarget = new Map<string, StudioClipMedia>();
-    for (const clip of clipMedia) if (clip.targetId && !clipByTarget.has(clip.targetId)) clipByTarget.set(clip.targetId, clip);
+    const clipByTarget = uniqueClipMediaByTarget(clipMedia);
     const shotById = new Map<string, Row>();
     const numberById = new Map<string, number>();
     const shotsBySegment = new Map<string, Row[]>();
@@ -2620,11 +2613,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const panelSnapshot = useMemo(() => {
         if (!editingSegmentId || !panelCanvas.data) return { target: null, error: "" };
         try {
-            return { target: panelSegmentSnapshot(ep, editingSegmentId, panelCanvas.data, production?.draft?.clipGroups), error: "" };
+            return { target: panelSegmentSnapshot(ep, editingSegmentId, panelCanvas.data, production?.draft as Record<string, unknown> | undefined), error: "" };
         } catch (error) {
             return { target: null, error: (error as Error).message };
         }
-    }, [editingSegmentId, ep.id, ep.canvasId, panelCanvas.data, production?.draft?.clipGroups]);
+    }, [editingSegmentId, ep.id, ep.canvasId, panelCanvas.data, production?.draft]);
     // A successful reorder updates the confirmed Clip and its Picture numbers
     // together. Only follow it in a clean editor still showing that same Clip.
     const lastConfirmed = useRef<{ nodeId: string; segmentId: string; revision: number; prompt: string } | null>(null);
@@ -3082,7 +3075,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         if (voiceTruth.audioReferenceMode === mode) return;
         setVoiceModeBusy(true);
         try {
-            await applySegmentVoicePatch(voiceTruth, (groups) => {
+            await applySegmentVoicePatch(ep, editingSegmentId!, voiceTruth, (groups) => {
                 if (mode === "auto") {
                     // 恢复自动：把编译期从台词派生的组重新写回 voiceEnabled，让下游派生链一致。
                     const autoIds = new Set(voiceTruth.autoVoiceGroupIds);
@@ -3108,7 +3101,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         }
         setVoiceBusy(groupId);
         try {
-            await applySegmentVoicePatch(voiceTruth, (groups) => {
+            await applySegmentVoicePatch(ep, editingSegmentId!, voiceTruth, (groups) => {
                 const current = groups[groupId];
                 if (!current) throw new Error("角色组已变化，请刷新后重试");
                 groups[groupId] = { ...current, voiceEnabled: enabled };

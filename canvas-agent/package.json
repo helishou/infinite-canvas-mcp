@@ -16,6 +16,7 @@
         "./drama/compilation-worker": "./dist/drama/compilation-worker.js",
         "./drama/compilation-scope": "./dist/drama/compilation-scope.js",
         "./drama/asset-card-contract": "./dist/drama/asset-card-contract.js",
+        "./drama/segment-execution-targets": "./dist/drama/segment-execution-targets.js",
         "./drama/clip-freshness": "./dist/drama/clip-freshness.js",
         "./drama/subject-assembly": "./dist/drama/subject-assembly.js",
         "./agent/delegation": "./dist/agent/delegation.js",

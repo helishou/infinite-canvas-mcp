@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 
 const source = {
-    shots: [{ id: "S1", duration_frames: 48, visual: "镜头一" }, { id: "S2", duration_frames: 48, visual: "镜头二" }],
-    segments: [{ id: "A1", shot_ids: ["S1"], title: "片段甲" }, { id: "A2", shot_ids: ["S2"], title: "片段乙" }],
+    shots: [{ id: "S1", duration_frames: 48, visual: "镜头一" }, { id: "S2", duration_frames: 48, visual: "镜头二" }, { id: "S3", duration_frames: 48, visual: "镜头三" }],
+    segments: [{ id: "A1", shot_ids: ["S1"], title: "片段甲" }, { id: "A2", shot_ids: ["S2"], title: "片段乙" }, { id: "A3", shot_ids: ["S3"], title: "片段丙" }],
 };
 const currentKey = id => "video:" + id;
 const nodes = ["A1", "A2"].map(id => ({
@@ -23,6 +23,16 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     const stored = "River <Picture 1> <Picture 2>, bell <Picture 3>.";
     const draft = "Draft " + stored;
     const compiledPrompt = "Draft River <Picture 1> <Picture 1>, bell <Picture 2>.";
+    const copy = (id, target, metadata = {}) => ({
+        id, type: "minimax-h3:video",
+        metadata: { ...metadata, segments: [{ id: "same-local-id", status: "success", duration: 2,
+            prompt: "wrong " + id, productionClipProjection: { targetId: target }, resultStorageKey: currentKey(id) }] },
+    });
+    const fixtureNodes = [
+        copy("archive-A1", "A1", { productionOwnerId: "ep0", productionArchiveLabel: "已归档" }),
+        copy("other-A1", "A1", { productionOwnerId: "other-ep" }),
+        ...nodes, copy("duplicate-A3-1", "A3"), copy("duplicate-A3-2", "A3"),
+    ];
     const secondClip = nodes[1].metadata.segments[0];
     secondClip.prompt = stored;
     secondClip.generationLogId = "log-A2";
@@ -51,7 +61,7 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         if (url.pathname.endsWith("/segment-video-models")) return route.fulfill({ json: { ok: true, models: {}, explicit: {} } });
         if (url.pathname === "/drama/episodes/ep0" || url.pathname === "/canvas/projects/canvas0") {
             reads.push(url.pathname);
-            return route.fulfill({ json: { ok: true, canvas: { nodes, revision: 7 }, project: { nodes, revision: 7 } } });
+            return route.fulfill({ json: { ok: true, canvas: { id: "canvas0", nodes: fixtureNodes, revision: 7 }, project: { id: "canvas0", nodes: fixtureNodes, revision: 7 } } });
         }
         if (url.pathname === "/drama/episodes/ep0/production") {
             reads.push(url.pathname);
@@ -106,7 +116,11 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     await page.getByText("复制提交全文失败：画布已变化").waitFor();
     assert.deepEqual(await page.evaluate(() => window.copied), [full, draft], "a rejected preview cannot fall back to raw or stale data");
     assert.equal(previews.length, 2);
-    await editor.press("Escape");
+    await editor.fill(stored);
+    await page.locator("[data-studio-seg-next]").click();
+    await page.locator("[data-studio-seg-refine]").click();
+    await page.locator(".ant-message-notice-title").getByText("本段关联了多个画布 Clip，无法安全定位。请先确认画布绑定", { exact: true }).waitFor();
+    assert.ok(await page.locator("[data-studio-seg-refine]").isVisible(), "refine must not leave the ambiguous Clip editor");
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0").length, 1);
     assert.equal(reads.filter(path => path === "/drama/episodes/ep0/production").length, 1);
     assert.equal(reads.filter(path => path === "/canvas/projects/canvas0").length, 0);
