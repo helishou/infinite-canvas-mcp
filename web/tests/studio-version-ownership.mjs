@@ -25,6 +25,11 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     const compiledPrompt = "Draft River <Picture 1> <Picture 1>, bell <Picture 2>.";
     const secondClip = nodes[1].metadata.segments[0];
     secondClip.prompt = stored;
+    secondClip.generationLogId = "log-A2";
+    secondClip.results = [
+        { storageKey: currentKey("A2"), generationLogId: "log-A2-later" },
+        { storageKey: currentKey("A2"), generationLogId: "log-A2" },
+    ];
     secondClip.referenceBindings = ["river", "same", "bell"].map((id, i) => ({
         id, assetId: id, storageKey: "image:" + id, label: id, order: i, mediaType: "image",
         role: id === "bell" ? "prop" : "scene", enabled: true, usage: "reference", tags: [],
@@ -33,7 +38,11 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
         window.copied = [];
         Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => window.copied.push(text) } });
     });
-    const logs = [log("A2", "2026-01-03T10:00:00Z"), log("A1", "2026-01-02T10:00:00Z")];
+    const logs = [
+        { ...log("A2", "2026-01-04T10:00:00Z"), id: "log-A2-later" },
+        log("A2", "2026-01-03T10:00:00Z"),
+        log("A1", "2026-01-02T10:00:00Z"),
+    ];
     await page.route("**/*", async route => {
         const url = new URL(route.request().url());
         if (url.pathname === "/drama/projects/demo/episodes") return route.fulfill({ json: { ok: true, episodes: [{
@@ -80,6 +89,9 @@ export async function checkStudioVersionOwnership(page, origin, theme) {
     const second = await open(2, "A2");
     assert.equal(await page.locator('[data-studio-version="log-A1"]').count(), 0);
     assert.ok((await second.innerText()).includes("4.5 秒"));
+    const later = page.locator('[data-studio-version="log-A2-later"]');
+    await later.getByRole("button", { name: "设为当前" }).waitFor();
+    assert.equal(await later.getByText("当前", { exact: true }).count(), 0);
     const editor = page.locator("[data-studio-seg-prompt-input]");
     await editor.fill(draft);
     const copySubmission = page.locator("[data-studio-seg-copy-submission]");

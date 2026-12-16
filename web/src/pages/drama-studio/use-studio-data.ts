@@ -321,9 +321,20 @@ export type StudioSegmentVersion = {
 export function markCurrentVideoTake(clip: Record<string, unknown>, rows: StudioSegmentVersion[], mediaUrl: (key: string) => string) {
     const selected = selectedH3Take(clip);
     const key = String(clip.resultStorageKey || "");
-    const logId = String(clip.generationLogId || selected?.generationLogId || "");
-    const known = new Set(rows.map(row => JSON.stringify([row.storageKey, row.id])));
+    let logId = String(clip.generationLogId || selected?.generationLogId || "");
+    const known = new Set(rows.filter(row => row.version !== null).map(row => JSON.stringify([row.storageKey, row.id])));
     const history: Record<string, unknown>[] = Array.isArray(clip.results) ? [...clip.results] : [];
+    // Older Clips store only the current file key. Recover the log identity only
+    // from one successful, already owner-scoped candidate with no competing receipt.
+    const anonymous = history.filter(item => item.storageKey === key && !item.generationLogId);
+    let recoveredLegacy = false;
+    if (key && !logId && anonymous.length <= 1 && !history.some(item => item.storageKey === key && item.generationLogId)) {
+        const candidates = rows.filter(row => row.storageKey === key && row.version !== null && row.id);
+        if (candidates.length === 1) {
+            logId = candidates[0].id;
+            recoveredLegacy = true;
+        }
+    }
     if (key && !history.some(item => item.storageKey === key && (item.generationLogId || "") === logId)) {
         history.push({ storageKey: key, generationLogId: logId });
     }
@@ -331,10 +342,10 @@ export function markCurrentVideoTake(clip: Record<string, unknown>, rows: Studio
     for (const item of history) {
         const storageKey = String(item.storageKey || ""), retainedLogId = String(item.generationLogId || "");
         const identity = JSON.stringify([storageKey, retainedLogId]);
-        if (!storageKey || known.has(identity)) continue;
+        if (!storageKey || known.has(identity) || (recoveredLegacy && storageKey === key && !retainedLogId)) continue;
         known.add(identity);
         kept.push({
-            id: `canvas:${identity}`, retainedLogId, version: null, startedAt: "", model: "", taskMode: "",
+            id: retainedLogId ? `canvas:${identity}` : `canvas:${storageKey}`, retainedLogId, version: null, startedAt: "", model: "", taskMode: "",
             status: "success", error: "", source: String(item.source || "canvas") as StudioVersionSource,
             storageKey, url: mediaUrl(storageKey), current: storageKey === key && retainedLogId === logId,
             durationSec: null, durationSource: null, canvasKept: true,

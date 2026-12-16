@@ -26,3 +26,19 @@ test("a missing selected log remains a separate canvas entry, not a same-byte su
         assert.deepEqual(marked.filter(row => row.current).map(row => [row.canvasKept, row.retainedLogId]), [[true, id]]);
     }
 });
+
+test("only one successful receipt can recover a legacy current file", () => {
+    const legacy = { resultStorageKey: key, results: [{ storageKey: key }] };
+    const failed = { ...versions[1], status: "failed", version: null };
+    const marked = markCurrentVideoTake(legacy, [versions[0], failed], url);
+    assert.deepEqual(marked.filter(row => row.current).map(row => row.id), ["one"]);
+    assert.equal(marked.length, 2);
+    assert.deepEqual(markCurrentVideoTake({ resultStorageKey: key }, [versions[0]], url).map(row => [row.id, row.current]), [["one", true]]);
+    for (const results of [
+        [{ storageKey: key }, { storageKey: key, generationLogId: "pruned" }],
+        [{ storageKey: key }, { storageKey: key }],
+    ]) {
+        const ambiguous = markCurrentVideoTake({ ...legacy, results }, [versions[0]], url);
+        assert.deepEqual(ambiguous.filter(row => row.current).map(row => row.id), [`canvas:${key}`]);
+    }
+});
