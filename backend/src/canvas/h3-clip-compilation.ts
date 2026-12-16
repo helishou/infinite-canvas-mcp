@@ -4,21 +4,25 @@ import { remapCompositePrompt, storyboardCompositeDirective, storyboardComposite
 import { recordOf, type H3Ref, type H3Segment } from "./h3-run-input.js";
 
 export function compileH3Submission(project: Record<string, unknown>, segment: H3Segment, taskMode: string,
-    sceneDigest?: (key: string) => string | undefined) {
+    sceneDigest?: (key: string) => string | undefined, legacyCompositeSlots = false) {
     const cleaned = withoutLegacyQuickStoryboard(segment);
     const composite = storyboardCompositePlan({ ...cleaned, taskMode });
     const source = { ...cleaned, taskMode };
-    const original = compileReferenceSubmission(project, source, { collapseSceneSlots: cleaned.storyboardCompositeEnabled !== true, sceneDigest });
+    // Remap the sheet from the full authored Picture space first. Only the final
+    // compilation may collapse ordinary scenes, otherwise later numbers shift twice.
+    const sceneOptions = { collapseSceneSlots: !legacyCompositeSlots, sceneDigest };
+    const original = compileReferenceSubmission(project, source, composite ? {} : sceneOptions);
     // Preserve both keys for snapshot verification even when one no longer occupies a model slot.
     const editableReferences = original.sceneReferenceAliases ? compileReferenceSubmission(project, source).references : original.references;
     if (!composite) return { compilation: original, composite: null, editableReferences };
     const effectiveSegment = { ...cleaned, taskMode, referenceBindings: composite.bindings };
-    const collapsed = compileReferenceSubmission(project, effectiveSegment);
-    const mappedPrompt = remapCompositePrompt(String(cleaned.prompt || ""), composite, original.references, collapsed.references);
+    const mappedPrompt = legacyCompositeSlots
+        ? remapCompositePrompt(String(cleaned.prompt || ""), composite, original.references, compileReferenceSubmission(project, effectiveSegment).references)
+        : composite.mappedPrompt;
     const prompt = mappedPrompt.includes("A single submitted image is a composite storyboard sheet")
         ? mappedPrompt
         : appendToSection(mappedPrompt, "detailed_description", storyboardCompositeDirective(composite));
-    return { compilation: compileReferenceSubmission(project, { ...effectiveSegment, prompt }), composite, editableReferences: original.references };
+    return { compilation: compileReferenceSubmission(project, { ...effectiveSegment, prompt }, sceneOptions), composite, editableReferences: original.references };
 }
 
 function withoutLegacyQuickStoryboard(segment: H3Segment): H3Segment {

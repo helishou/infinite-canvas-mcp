@@ -21,7 +21,7 @@ import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
 import { z } from "zod";
@@ -198,13 +198,14 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
                 const state = collectClipState(segment, bindings);
                 if (!queue && Array.isArray(segment.referenceBindings)
-                    && segment.referenceBindings.filter(binding => binding?.enabled !== false && binding?.role === "scene").length > 1
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
-                    && segment.storyboardCompositeEnabled !== true) {
+                    && (segment.storyboardCompositeEnabled === true
+                        || segment.referenceBindings.filter(binding => binding?.enabled !== false && binding?.role === "scene").length > 1)) {
                     try {
-                        const compilation = compileReferenceSubmission(project, segment, { collapseSceneSlots: true, sceneDigest });
-                        if (compilation.sceneReferenceAliases) state.sceneSubmission = {
-                            aliases: compilation.sceneReferenceAliases,
+                        const { compilation, composite } = compileH3Submission(project, segment, "ref2va", sceneDigest);
+                        if (compilation.sceneReferenceAliases || composite) state.sceneSubmission = {
+                            aliases: compilation.sceneReferenceAliases ?? {},
+                            ...(composite ? { sheet: { panelIds: composite.sourceBindingIds, columns: composite.columns } } : {}),
                             ordinals: Object.fromEntries(compilation.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])),
                         };
                     } catch { /* Leave editable bindings untouched if the submission cannot be resolved. */ }

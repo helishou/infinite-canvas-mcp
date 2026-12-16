@@ -54,8 +54,30 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     const note = canvas.locator('[data-node-id="note"]').first();
     const panel = canvas.locator("[data-canvas-node-panel]").first();
     const more = button("全部节点操作");
+    const finder = page.getByTestId("canvas-node-finder");
+    const find = page.getByTestId("canvas-node-finder-trigger");
+    const selectedNote = canvas.locator('[data-node-id="note"][data-touch-resize="true"]');
+    const findNote = async () => {
+        await find.tap();
+        await finder.getByRole("textbox").fill("备注");
+        await finder.getByTestId("canvas-node-finder-hit").tap();
+        await finder.waitFor({ state: "hidden" });
+    };
     for (const viewport of [{ width: 320, height: 568 }, { width: 390, height: 844 }]) {
         await page.setViewportSize(viewport);
+        await find.tap();
+        await finder.waitFor();
+        await back(finder);
+        assert.ok(await canvasLayer.isVisible(), "Back must dismiss Find before the canvas");
+        await findNote();
+        assert.deepEqual(await historyState(), initial, "Find left the workbench or added a history entry");
+        await selectedNote.waitFor();
+        await back(canvasLayer);
+        assert.equal(await draft.inputValue(), "未保存的制作草稿");
+        await button("展开画布").tap();
+        await note.waitFor();
+        console.log("PASS", theme, viewport.width, "Find: cancel, select, Back to preserved workbench draft");
+
         for (const [trigger, label] of [["添加", "文本"], ["画布操作", "清空画布"]]) {
             await button(trigger).tap();
             const item = page.getByRole("menuitem", { name: label, exact: true });
@@ -143,4 +165,17 @@ await checkCanvasSurface(project, async ({ page, canvas, theme }) => {
     await button("打开画布").waitFor();
     assert.equal(page.url(), initial[0], "a stale close handler swallowed Back after unmount");
     console.log("PASS", theme, "Back: modal, popover, menu, director, canvas, episode switch, prior route; forward retained; CloseWatcher:", nativeClose);
+
+    await page.goForward();
+    await page.getByRole("link", { name: "独立画布" }).tap();
+    await note.waitFor();
+    assert.ok((await canvas.boundingBox()).height > 500, "Standalone canvas needs a real viewport");
+    const standalone = await historyState();
+    await findNote();
+    await selectedNote.waitFor();
+    assert.equal(page.url(), standalone[0] + "?nodeId=note");
+    assert.equal((await historyState())[1], standalone[1] + 1);
+    await page.goBack();
+    assert.equal(page.url(), standalone[0]);
+    console.log("PASS", theme, "Standalone Find: deep link and Back");
 }, { director: true, hasTouch: true, isMobile: true, browserHistory: true, viewport: { width: 390, height: 844 } });

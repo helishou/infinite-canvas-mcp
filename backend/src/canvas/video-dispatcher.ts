@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
 
-import type { CanvasProject, RuntimeTask, WorkflowConfig, WorkflowField } from "../db.js";
+import type { CanvasProject, RuntimeTask, RuntimeTaskEvent, WorkflowConfig, WorkflowField } from "../db.js";
 import { findComfyuiEngineTarget, findEngineChannel, type EngineChannelTarget } from "./engine-channel.js";
 import { validateVideoTrimRange, type VideoConcatBackend } from "../engine-contract/video-concat.js";
 import type { Stores, TaskStore } from "../stores/types.js";
@@ -14,10 +14,13 @@ import { prepareCanvasGenerationTarget, prepareCanvasVideoTrimTarget } from "./g
 import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import { bridgeLocalWorkflowValues } from "./workflow-field-bridge.js";
 import { injectDurationTarget, parseWorkflowDurationTarget, readDurationSeconds, resolveDurationValue } from "../engine-contract/duration.js";
+import { holdUnknownSubmission, readSubmission } from "../engine-contract/submission-outcome.js";
 import { CanvasEngineClient, importEngineMedia } from "./engine-client.js";
 
 export const CANVAS_VIDEO_CONCAT_MODEL = "__local_video_concat__";
 export const CANVAS_VIDEO_TRIM_MODEL = "__local_video_trim__";
+
+const UNKNOWN_ENGINE_SUBMISSION = "引擎提交回执缺失、不完整或与任务不符。请先在原执行引擎的任务列表核对状态，避免重复生成";
 
 export type CanvasVideoReference = CanvasImageReference;
 export type CanvasVideoGenerationInput = {
@@ -157,11 +160,40 @@ export class CanvasVideoDispatcher {
 
     retry(task: RuntimeTask) {
         if (task.kind !== "canvas-video") throw new Error(`任务类型 ${task.kind} 不是画布视频任务`);
+        // 取消只停止本地等待，不能把未知提交变成“未发出”。明确未发出或普通终态仍可人工重试。
+        const events = this.stores.tasks.events(task.id);
+        const receipt = this.engineReceipt(task, events);
+        if (receipt?.incomplete || (!receipt && unresolvedSubmission(task, events))) throw new Error(UNKNOWN_ENGINE_SUBMISSION);
         const previous = task.input as CanvasVideoGenerationInput;
         const result = this.start({ ...previous, ...(previous.loopOutput || previous.model === CANVAS_VIDEO_TRIM_MODEL ? { nodeId: previous.sourceNodeId } : {}), clientTaskId: `canvas-video-retry-${crypto.randomUUID()}` });
         const retried = this.stores.tasks.get(result.taskId)!;
         this.stores.tasks.addEvent(retried.id, "retry", { parentTaskId: task.id });
         return retried;
+    }
+
+    /** 引擎任务号只在原地址的命名空间内有效。残缺回执也说明任务可能已发出。 */
+    private engineReceipt(task: RuntimeTask, events: RuntimeTaskEvent[]) {
+        const event = events.findLast(item => item.type === "engine_submitted");
+        if (!event) return null;
+        const { engineTaskId, baseUrl, model = task.input.model } = event.payload;
+        if (typeof engineTaskId !== "string" || !engineTaskId.trim() || typeof baseUrl !== "string" || !baseUrl.trim()
+            || typeof model !== "string" || !model.trim() || (task.input.model && task.input.model !== model)) {
+            return { incomplete: true } as const;
+        }
+        return { engineTaskId, baseUrl: baseUrl.trim().replace(/\/+$/, ""), model };
+    }
+
+    private recoveryTarget(task: RuntimeTask, events = this.stores.tasks.events(task.id)): { incomplete: true } | { incomplete?: false; engineTaskId: string; target: EngineChannelTarget } | null {
+        const receipt = this.engineReceipt(task, events);
+        if (!receipt || receipt.incomplete) return receipt;
+        const { model, baseUrl, engineTaskId } = receipt;
+        const config = this.stores.settings.get("ai.config");
+        const target = [findEngineChannel(config, model), findComfyuiEngineTarget(config, model)]
+            .find(item => item?.baseUrl === baseUrl);
+        if (!target) {
+            throw new Error("原引擎渠道已不在设置里或地址已更改，请还原原渠道地址后回捞");
+        }
+        return { engineTaskId, target };
     }
 
     /**
@@ -172,12 +204,10 @@ export class CanvasVideoDispatcher {
         const task = this.stores.tasks.get(id);
         if (!task || task.kind !== "canvas-video") throw new Error(`画布视频任务不存在：${id}`);
         if (!["failed", "cancelled"].includes(task.status)) throw new Error(`任务状态 ${task.status} 不可回捞`);
-        const submission = this.stores.tasks.events(id).find((event) => event.type === "engine_submitted")?.payload as { engineTaskId?: string; baseUrl?: string; model?: string } | undefined;
-        if (!submission?.engineTaskId || !submission.baseUrl) throw new Error("原任务没有记录引擎任务 id；只有新增的执行引擎任务支持回捞，请重新生成");
-        const config = this.stores.settings.get("ai.config");
-        const candidates = [findEngineChannel(config, submission.model || ""), findComfyuiEngineTarget(config, submission.model || "")].filter((item): item is EngineChannelTarget => Boolean(item));
-        const target = candidates.find((item) => item.baseUrl === submission.baseUrl) || candidates[0];
-        if (!target) throw new Error("原引擎渠道已不在设置里，请在原配置下回捞");
+        const submission = this.recoveryTarget(task);
+        if (!submission) throw new Error("原任务没有记录引擎任务 id，无法回捞，请核对原任务");
+        if (submission.incomplete) throw new Error(UNKNOWN_ENGINE_SUBMISSION);
+        const { target } = submission;
         const engine = new CanvasEngineClient(target.baseUrl, target.token);
         const outcome = await engine.reclaimTask(submission.engineTaskId);
         if (outcome.error) throw new Error(`执行引擎回捞失败：${outcome.error}`);
@@ -205,28 +235,32 @@ export class CanvasVideoDispatcher {
     resume(task: RuntimeTask) {
         if (task.kind !== "canvas-video" || !["queued", "running"].includes(task.status)) return;
         const input = task.input as CanvasVideoGenerationInput;
-        // 已提交到引擎的任务（有 engine_submitted 回执）不能再走 execute 重新 createVideo，
-        // 否则重启后同一段被提交两次、引擎里出现两个 prompt、重复出片。改为按原 engineTaskId
-        // 接回观察：复用 reclaim 的目标解析与 waitReclaimed 等待链，只是任务本就是 running。
-        const submission = this.stores.tasks.events(task.id).find((event) => event.type === "engine_submitted")?.payload as { engineTaskId?: string; baseUrl?: string; model?: string } | undefined;
-        if (submission?.engineTaskId && submission.baseUrl) {
-            try {
-                const config = this.stores.settings.get("ai.config");
-                const candidates = [findEngineChannel(config, submission.model || ""), findComfyuiEngineTarget(config, submission.model || "")].filter((item): item is EngineChannelTarget => Boolean(item));
-                const target = candidates.find((item) => item.baseUrl === submission.baseUrl) || candidates[0];
-                if (!target) throw new Error("原引擎渠道已不在设置里，请在原配置下回捞");
+        try {
+            const events = this.stores.tasks.events(task.id);
+            const submission = this.recoveryTarget(task, events);
+            if (submission?.incomplete) {
+                holdUnknownSubmission(this.stores.tasks, task.id, UNKNOWN_ENGINE_SUBMISSION);
+                return;
+            }
+            if (submission) {
+                const { target, engineTaskId } = submission;
                 const log = this.stores.logs.list({ runtimeTaskId: task.id, limit: 1 })[0];
                 const plan: Plan = { input, kind: "engine", engine: target };
-                void this.waitReclaimed(task, submission.engineTaskId, target, plan, log?.id || null)
+                void this.waitReclaimed(task, engineTaskId, target, plan, log?.id || null)
                     .catch((error) => this.fail(task, input, error, log?.id || null, Date.now()));
                 return;
-            } catch (error) { this.fail(task, input, error); return; }
-        }
-        try {
+            }
             const project = this.target(input);
             const node = project && (project.nodes as Array<Record<string, any>>).find((node) => node.id === input.nodeId);
             if (project && node?.metadata?.runtimeTaskId !== task.id) throw new Error("视频任务已失去节点绑定，不恢复旧任务");
             const plan = this.plan(input);
+            // execute 在向引擎提交之前已把任务改为 running。没有回执并不证明请求没有发出。
+            if (task.executor === "engine" || plan.kind === "engine") {
+                if (unresolvedSubmission(task, events, true)) {
+                    holdUnknownSubmission(this.stores.tasks, task.id, UNKNOWN_ENGINE_SUBMISSION);
+                    return;
+                }
+            }
             // 重启后子任务集合是内存态、必然为空；RunningHub 子任务要按 parentTaskId
             // 从存储里找回来并按远端 taskId 恢复观察，否则云端任务失去跟踪。
             for (const child of this.stores.tasks.list({ kind: "runninghub:workflow", limit: 200 })) {
@@ -263,7 +297,12 @@ export class CanvasVideoDispatcher {
                 task = this.stores.tasks.get(task.id) || { ...task, executor: plan.kind };
             }
         }
-        this.stores.tasks.update(task.id, { status: "running", progress: 0.02 });
+        // “未发出”只证明上次请求安全。重放时原子消费这一证据，防止再次断电后仍按旧结论重投。
+        const replay = plan.kind === "engine" && readSubmission(task)?.record.outcome === "not_submitted";
+        this.stores.tasks.update(task.id, {
+            status: "running", progress: 0.02,
+            ...(replay ? { result: { ...task.result, submission: undefined } } : {}),
+        });
         const media = await this.dispatch(plan, task.id);
         this.finish(task, plan, media, logId, startedAt);
     }
@@ -605,6 +644,15 @@ export class CanvasVideoDispatcher {
         if (log) this.stores.logs.update(log.id, { status: "failed", error: message, finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - (startedAt || Date.parse(log.startedAt))) });
         if (input.projectId && input.nodeId) this.stores.projects.markCanvasVideoTaskFailed(failed, input as Required<Pick<CanvasVideoGenerationInput, "projectId" | "nodeId">>, message);
     }
+}
+
+/** 只认提交记录和对应持久事件，不能仅凭可修改的任务状态把未知请求当作未发出。 */
+function unresolvedSubmission(task: RuntimeTask, events: RuntimeTaskEvent[], restarting = false) {
+    const outcome = readSubmission(task, events)?.record.outcome;
+    const latest = events.findLast(event => ["submission_unknown", "submission_intent", "submission_accepted", "submission_not_submitted", "h3_dispatching"].includes(event.type));
+    if (outcome === "not_submitted" && latest?.type === "submission_not_submitted") return false;
+    if (outcome || (latest && latest.type !== "submission_not_submitted")) return true;
+    return task.status === "running" && (restarting || task.executor === "engine");
 }
 
 function bindSource(project: CanvasProject, input: CanvasVideoGenerationInput, taskId: string) {

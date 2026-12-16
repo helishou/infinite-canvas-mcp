@@ -263,3 +263,30 @@ for (const flag of ["tailFrameContinuation", "videoContinuation"]) {
         assert.equal(stores.tasks.list().length, 0);
     });
 }
+
+test("missing sheet panel rejects full submission preview without inventing a sheet or sending a job", async t => {
+    const prompt = "[Shot 1] <Picture 1>\n[Shot 2] <Picture 2>";
+    const referenceBindings = ["a", "b"].map(id => ({
+        id, assetId: id, storageKey: "image:" + id, label: id, mediaType: "image", role: "storyboard",
+        enabled: true, usage: "reference", tags: [],
+    }));
+    const { stores, production } = await fixture(t, true, {
+        prompt, referenceBindings, taskMode: "ref2va", storyboardCompositeEnabled: true,
+    });
+    const before = stores.projects.get("canvas")!;
+    const input = { canvasId: "canvas", nodeId: "h3", segmentId: "physical-bound" };
+    const response = await fetch(production + "/segment-submission-preview", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ ...input, targetId: "bound", expectedCanvasRevision: before.revision, prompt }),
+    });
+    assert.equal(response.ok, false);
+    const body = await response.json() as Record<string, unknown>;
+    assert.match(String(body.error), /分镜图第 1 格/);
+    assert.equal(body.images, undefined);
+    const runner = new CanvasH3Runner(stores, new BackendEventBus());
+    const preview = runner.preview({ ...input, projectId: "canvas" });
+    assert.equal(preview.ready, false);
+    assert.ok(preview.diagnostics.some(d => d.message.includes("分镜图第 1 格")));
+    assert.deepEqual(stores.projects.get("canvas"), before);
+    assert.equal(stores.tasks.list().length, 0);
+});

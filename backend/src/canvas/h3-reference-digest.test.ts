@@ -8,6 +8,7 @@ import { archivedMediaDigest } from "./archived-media-digest.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
+import { projectH3Submission } from "./h3-child-submission.js";
 import { H3ChildMedia } from "./h3-child-media.js";
 import { compileH3Submission } from "./h3-clip-compilation.js";
 import { normalizeInput, type H3Segment } from "./h3-run-input.js";
@@ -69,4 +70,55 @@ test("an aliased live scene absent from the catalog snapshot stays protected by 
     assert.equal(sceneDigest("image:copy"), sha256, "a new run freezes its preview identity");
     fs.writeFileSync(path.join(dir, "copy.png"), "other");
     await assert.rejects(new H3ChildMedia(stores).verifyFrozenReferences({ ...input, runPlan }, editableReferences), /参考文件在提交前已变化：image:copy/);
+});
+
+test("queued sheet-enabled Clips retain their original slots; only new runs can merge their scenes", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const segment = {
+        id: "s", taskMode: "ref2va", storyboardCompositeEnabled: true, prompt: "River <Picture 1> <Picture 2>",
+        referenceBindings: ["a", "b"].map(id => ({
+            id, assetId: id, mediaType: "image", role: "scene", storageKey: "image:river", label: "River",
+            enabled: true, usage: "reference", tags: [],
+        })),
+    };
+    const project = { id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: { segments: [segment] } }], referenceCatalog: [] };
+    const input = { projectId: "p", nodeId: "n", segmentId: "s" };
+    const old = { nodeId: "n", segmentId: "s", segmentIndex: 0 };
+    const planner = new H3RunPlanner(stores);
+    for (const plan of [old, { ...old, sceneDigestKeys: [] }]) {
+        const clip = planner.clips.read({ ...input, runPlan: { version: 1, project, plans: [plan], defaults: {} } }, plan);
+        const submission = projectH3Submission(clip, { taskMode: "ref2va", styleTemplateId: null }, {});
+        assert.equal(submission.editableReferences.length, 2);
+        assert.equal(submission.selected.imageRefs.length, plan === old ? 2 : 1);
+        assert.equal(submission.promptFor(0), plan === old ? segment.prompt : "River <Picture 1> <Picture 1>");
+    }
+});
+
+test("all 120 authored orders preserve each Picture across sheet composition and scene deduplication", () => {
+    function* orders(ids: string[]): Generator<string[]> {
+        if (!ids.length) { yield []; return; }
+        for (const id of ids) for (const rest of orders(ids.filter(other => other !== id))) yield [id, ...rest];
+    }
+    for (const order of orders(["panel-a", "panel-b", "river", "copy", "layout"])) {
+        const referenceBindings = order.map(id => ({
+            id, assetId: id, label: id, storageKey: "image:" + id,
+            mediaType: "image", role: id.startsWith("panel") ? "storyboard" : id === "layout" ? "other" : "scene",
+            enabled: true, usage: "reference", tags: [],
+        }));
+        const token = (id: string) => `<Picture ${order.indexOf(id) + 1}>`;
+        const prompt = `[Shot 1] ${token("panel-a")}\n[Shot 2] ${token("panel-b")}\nRiver ${token("river")} ${token("copy")}, layout ${token("layout")}`;
+        const { compilation, composite, editableReferences } = compileH3Submission({}, {
+            prompt, storyboardCompositeEnabled: true, referenceBindings,
+        }, "ref2va", () => "a".repeat(64));
+        assert.deepEqual(composite?.sourceBindingIds, ["panel-a", "panel-b"]);
+        assert.equal(editableReferences.length, 5);
+        assert.equal(compilation.references.length, 3);
+        const ordinal = (role: string) => compilation.references.find(r => r.role === role)?.ordinal;
+        const river = `<Picture ${ordinal("scene")}>`;
+        assert.ok(compilation.compiledPrompt.startsWith(
+            `[Shot 1] <Picture 1>\n[Shot 2] <Picture 1>\nRiver ${river} ${river}, layout <Picture ${ordinal("other")}>`,
+        ), order.join(", "));
+    }
 });

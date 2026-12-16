@@ -41,10 +41,12 @@ function Workbench() {
         <WorkbenchCanvas key={owner}><Editor changeOwner={() => setOwner(value => value + 1)} /></WorkbenchCanvas>
     </>;
 }
+const CanvasPage = React.lazy(() => import("../src/pages/canvas/project"));
 const router = params.has("browserHistory") ? createBrowserRouter([
     { path: "/tests/workbench-canvas-fixture.html", element: <Link to="/drama-studio?dramaId=series&episodeId=fixture">打开制作台</Link> },
     { path: "/drama-studio", element: <Workbench /> },
-    { path: "/projects", element: <div>所有项目</div> },
+    { path: "/projects", element: <><div>所有项目</div><Link to="/canvas/overlay-test-main">独立画布</Link></> },
+    { path: "/canvas/:id", element: <React.Suspense fallback={null}><div className="h-dvh"><CanvasPage /></div></React.Suspense> },
 ]) : null;
 
 function Fixture() {

@@ -1,4 +1,5 @@
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { assertStoryboardPanelsAvailable } from "../canvas/storyboard-composite.js";
 import { projectH3Submission, resolveClipContinuation } from "../canvas/h3-child-submission.js";
 import { extractParams, recordOf, type H3Segment } from "../canvas/h3-run-input.js";
 import { limitH3Images } from "../canvas/h3-video-request.js";
@@ -32,10 +33,11 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     const segment = { ...target.clip, prompt: input.prompt };
     const defaults = planner.clips.defaults();
     const params = extractParams(segment, {}, metadata, defaults);
-    const { composite, selected, promptFor } = projectH3Submission({
+    const { composite, selected, promptFor, editableReferences } = projectH3Submission({
         project, segment, defaults, sceneDigest: key => stores.media.meta(key)?.sha256 || undefined,
     }, params, stores.settings.get("ai.config"));
 
+    if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, stores.media);
     const previous = segments[index - 1];
     const { useTailFrame, useVideoContinuation, needsPreviousVideo } = resolveClipContinuation(segment, previous, false, params);
     if ((useTailFrame || useVideoContinuation) && !previous?.result) {

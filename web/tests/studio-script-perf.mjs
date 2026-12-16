@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 // node tests/studio-refresh.mjs --script-perf [--dark]. Real Studio under StrictMode, isolated HTTP fixtures.
 // Log latency for comparison on the same machine. Assert the work performed rather than frame timings.
 export async function checkScriptEditing(page, origin, theme) {
+    await checkEpisodePriority(page, origin, theme);
     const shots = Array.from({ length: 360 }, (_, i) => ({
         id: "S" + i, scene_id: "scene-" + Math.floor(i / 12), duration_frames: 48, action: "低头看信 " + i,
         title: "雪院 " + i, camera: { framing: "CU", movement: "缓推" }, sourceQuote: "夜雪第" + i + "句",
@@ -145,4 +146,59 @@ export async function checkScriptEditing(page, origin, theme) {
     assert.equal(typed.length, 0, "typing in the chapter modal must leave the screenplay alone");
     assert.deepEqual(saved, ["S20"]);
     order.forEach((id, i) => assert.deepEqual(switched[i], ["S" + (order[i - 1] ?? 0), "S" + id]));
+}
+
+// Hold two other episode drafts. The requested script must be usable before either
+// arrives, while an explicit switch to a held draft must wait for that owner.
+async function checkEpisodePriority(page, origin, theme) {
+    const paths = /\/drama\/(?:projects\/demo\/(episodes|version-durations)|episodes\/(ep\d+)\/production)(?:\?|$)/;
+    const episodes = [21, 22, 23].map(i => ({
+        id: "ep" + i, canvasId: "canvas" + i, episodeNumber: i + 1, title: "Episode " + i, fullPlot: "A scene",
+    }));
+    const slow = Promise.withResolvers(), next = Promise.withResolvers();
+    const reads = [];
+    const handler = async route => {
+        const [, resource, id] = paths.exec(route.request().url());
+        if (resource === "episodes") return route.fulfill({ json: { ok: true, episodes } });
+        if (resource === "version-durations") return route.fulfill({ json: { ok: true, durations: {} } });
+        reads.push(id);
+        if (id === "ep21") await slow.promise;
+        if (id === "ep22") await next.promise;
+        const segments = id === "ep21" ? [{ id: "late", shot_ids: [id] }] : [];
+        const source = { shots: [{ id, scene_id: "scene", action: id, duration_frames: 48 }], segments };
+        await route.fulfill({ json: { ok: true, production: {
+            episodeId: id, revision: 1, publishedVersion: id === "ep21" ? 0 : 1, draft: { director: { source } },
+        } } });
+    };
+    await page.route(paths, handler);
+    try {
+        const shot = id => page.locator('[data-studio-script-shot="' + id + '"]');
+        const tab = name => page.getByRole("navigation", { name: "制作台视图" }).getByRole("button", { name, exact: true });
+        await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep23&theme=" + theme);
+        await shot("ep23").click();
+        assert.equal(await page.locator('[data-studio-shot-field="action"] textarea').inputValue(), "ep23");
+        assert.equal(await page.locator('[data-studio-status-grid]').getAttribute("aria-busy"), "true");
+        assert.equal(await page.locator('[data-studio-capsule]').count(), 0);
+        await page.getByRole("button", { name: /Episode 22/ }).click();
+        await page.waitForURL("**/*episodeId=ep22*");
+        await page.locator('section [role="status"][aria-busy="true"]').waitFor();
+        assert.equal(await shot("ep23").count(), 0);
+        next.resolve();
+        await shot("ep22").waitFor();
+        await tab("待处理").click();
+        await page.locator('[data-studio-inbox][aria-busy="true"]').waitFor();
+        assert.equal(await page.getByText("一切顺利", { exact: true }).count(), 0);
+        slow.resolve();
+        await page.locator('[data-studio-inbox]:not([aria-busy="true"])')
+            .getByText("第 22 集视频提示词待审阅", { exact: true }).waitFor();
+        await tab("制作").click();
+        await shot("ep22").waitFor();
+        await page.locator('[data-studio-status-grid][aria-busy="false"]').waitFor();
+        assert.equal(await shot("ep21").count(), 0);
+        for (const id of ["ep21", "ep22", "ep23"]) assert.equal(reads.filter(key => key === id).length, 1, id);
+    } finally {
+        slow.resolve();
+        next.resolve();
+        await page.unroute(paths, handler);
+    }
 }

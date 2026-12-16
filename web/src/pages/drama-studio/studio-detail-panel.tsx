@@ -1003,6 +1003,14 @@ type ManageImageItem = { key: string; storageKey: string; url: string; label: st
 /** 影策 ASSET_KINDS 的中文标签：参考图管理里给候选卡片打类型角标。 */
 const REF_MANAGE_KIND_LABEL: Record<string, string> = { character: "人物", scene: "场景", prop: "道具", image: "图片" };
 
+/** Display the input panels together, without pretending the first panel is the generated sheet. */
+function SubmissionSheet({ sheet }: { sheet: { columns: number; urls: string[] } }) {
+    return <span className="grid size-full overflow-hidden" style={{ gridTemplateColumns: `repeat(${sheet.columns}, minmax(0, 1fr))`, gridAutoRows: "1fr" }}
+        role="img" aria-label="合成分镜图" data-studio-submission-sheet>
+        {sheet.urls.map((url, i) => url ? <img key={i} src={url} className="size-full min-h-0 object-contain" alt="" /> : <span key={i} />)}
+    </span>;
+}
+
 /** Only the server can resolve scene content identity, effective model options and submitted numbering. */
 export function buildSegmentSubmissionHeader(refs: StudioSubmissionImage[]): string {
     const lines = refs.map(ref => {
@@ -2354,6 +2362,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const assigned = assignReferenceOrdinals(refs as Array<Record<string, unknown>>, clip?.sceneAuthoredOrdinals ?? clip?.submissionOrdinals ?? undefined);
         const mediaTypes = assigned.map(item => item.media);
         const ordinals = assigned.map(item => item.ordinal);
+        const sheet = segState?.sceneSubmission?.sheet;
         const thumbnails = refs.map((r, ri) => {
             const rawLabel = str(r.label);
             const bindingId = str(r.id || ("bindingId" in r ? r.bindingId : undefined));
@@ -2380,17 +2389,27 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
                 source: referenceSourceLabel({ assetId, nodeId, storageKey }),
                 ordinal,
                 roleKind: referenceKindOf(`${rawLabel} ${str(r.role)} ${str(r.name || "")}`),
-                sceneAlias,
+                bindingId, sceneAlias, sheet: null as { columns: number; urls: string[] } | null,
                 submitOrdinal: segState?.sceneSubmission?.ordinals[bindingId] ?? clip?.submissionOrdinals?.[bindingId] ?? ordinal,
                 sent: stateRef?.sent,
                 missingReason: str(stateRef?.missingReason),
             };
         });
         // 段卡、资产区、回执共用提交槽位；提示词编辑/校验继续使用原始绑定编号。
-        const submittedThumbnails = thumbnails.some(t => t.sceneAlias)
-            ? thumbnails.filter(t => !t.sceneAlias).map(t => t.ordinal === t.submitOrdinal ? t
-                : { ...t, ordinal: t.submitOrdinal, label: `图 ${t.submitOrdinal}` })
-            : thumbnails;
+        let submittedThumbnails = thumbnails;
+        if (sheet || thumbnails.some(t => t.sceneAlias)) {
+            const kept = thumbnails.filter(t => !t.sceneAlias && (!sheet || sheet.panelIds.indexOf(t.bindingId) < 1));
+            const pictures = kept.filter(t => t.media === "image").sort((a, b) => a.submitOrdinal - b.submitOrdinal);
+            let nextPicture = 0;
+            submittedThumbnails = kept.map(ref => {
+                if (ref.media !== "image") return ref;
+                const t = pictures[nextPicture++];
+                const item = t.ordinal === t.submitOrdinal ? t : { ...t, ordinal: t.submitOrdinal, label: `图 ${t.submitOrdinal}` };
+                if (!sheet || sheet.panelIds[0] !== t.bindingId) return item;
+                const urls = sheet.panelIds.map(id => thumbnails.find(row => row.bindingId === id)?.url || "");
+                return { ...item, sheet: { columns: sheet.columns, urls }, name: "合成分镜图", storageKey: "", url: "", assetId: "", nodeId: "" };
+            });
+        }
         // 视频真值只认画布 H3 段上真实关联到的 video: 产物（clip.storageKey → videoUrl）。
         // 编译回执 art.receipt 只证明「提示词编译过」，不代表这段出过片——之前拿它兜底，
         // 分镜重建后段 id 变了、媒体关联丢了，卡片却仍写「视频已生成」，点开却没有视频。
@@ -3945,7 +3964,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </div>
                         {/* 参考图 chips（影策 .drama-chip）：首帧单独黑底 chip，其余「图 N」；没有首帧真值不造。 */}
                         {(c.submittedThumbnails.length || c.firstFrame) ? (() => {
-                            const firstFrame = c.submittedThumbnails.find(t => /首帧|first[_ ]?frame|continuity_anchor|storyboard/i.test(`${t.label} ${t.role} ${t.name}`));
+                            const firstFrame = c.submittedThumbnails.find(t => !t.sheet && /首帧|first[_ ]?frame|continuity_anchor|storyboard/i.test(`${t.label} ${t.role} ${t.name}`));
                             const chips = [...(firstFrame ? [firstFrame] : []), ...c.submittedThumbnails.filter(t => t !== firstFrame)];
                             return (
                             <div className="flex flex-wrap items-start gap-1" data-studio-segment-refs
@@ -3974,7 +3993,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         const body = (
                                             <>
                                                 <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: isFirst ? 34 : 40, aspectRatio: isFirst ? "4 / 3" : "16 / 9" }} title={missingLabel || referenceHoverText(t)}>
-                                                    {t.media !== "image" ? <ReferenceMediaIcon media={t.media} /> : t.url
+                                                    {t.sheet ? <SubmissionSheet sheet={t.sheet} /> : t.media !== "image" ? <ReferenceMediaIcon media={t.media} /> : t.url
                                                         ? <BoardThumb storageKey={t.storageKey} url={t.url} label={chipLabel} dim={Boolean(missingLabel)} />
                                                         : <span className="grid size-full place-items-center text-[11px] text-muted-foreground">{isFirst ? "首帧" : chipLabel.replace("图 ", "")}</span>}
                                                     <em className="absolute bottom-0.5 left-0.5 rounded-[4px] bg-black/60 px-1 text-[11px] font-semibold not-italic leading-[12px] text-white">{chipLabel}</em>
@@ -4445,7 +4464,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </div>
                     );
                     // 影策 ReferenceBoard「本段资产」：抽成变量以便放在左主列（与影策左栏 资产 → 提示词 同构），渲染内容与内联时逐字一致。
-                    const imageCandidates = assetThumbnails.filter(t => t.media === "image" && !!(t.storageKey || t.url) && t.sent !== false).length;
+                    const imageCandidates = assetThumbnails.filter(t => t.media === "image" && !!(t.sheet || t.storageKey || t.url) && t.sent !== false).length;
                     const refsBoard = (
                         <div data-studio-segment-assets className="rounded-[8px] border border-border bg-card/60 p-3">
                             {/* 影策 ReferenceBoard 头部：左侧「本段资产 N 项 · 随请求发送 M 张」，右侧灰色说明取图规则。 */}
@@ -4491,7 +4510,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         const displayName = rawName && !/^<图\d+>$/.test(rawName) ? rawName : "";
                                         return (
                                         <div key={`${t.storageKey}:${ti}`} className="overflow-hidden rounded-[8px] border border-border bg-card p-1" title={referenceHoverText(t)}>
-                                            {t.media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={t.media} /></div>
+                                            {t.sheet ? <div className="aspect-[4/3] w-full"><SubmissionSheet sheet={t.sheet} /></div>
+                                                : t.media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={t.media} /></div>
                                                 : t.url ? <img src={t.url} alt={String(t.label || "参考图")} className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="flex aspect-[4/3] w-full items-center justify-center rounded-[8px] text-[10px] text-muted-foreground">—</div>}
                                             <div className="pb-1 pt-1">
                                                 {displayName ? <div className="truncate text-[11px] font-semibold text-foreground" data-studio-segment-ref-name>{displayName}</div> : null}

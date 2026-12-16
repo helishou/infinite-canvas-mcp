@@ -664,7 +664,7 @@ function DramaStudioInner() {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
         jobCounts, inbox: hookInbox, productionState, clipMedia, clipFailureByTarget, clipTaskIndex,
         sourceChapterTruth, bibleReady, firstSampleReady,
-        loading, detailLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
+        loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
     } = data;
 
     // 强一致分集游标：plan_done=true 后设置页的分集方式/结果一律锁写。
@@ -2937,7 +2937,7 @@ function DramaStudioInner() {
                         <div className="flex min-w-0 flex-wrap items-center gap-2 md:order-1 md:max-w-[34%] xl:max-w-[19%]">
                             {/* 影策 detail.tsx:420-430：等待媒体显示「剧本就绪 · 待生成视频」，否则制作状态。 */}
                             {/* 数据未就绪（URL 有剧目但 folders 还没到）时显示加载态，避免「制作中 0/0 集」的假状态闪烁 */}
-                            {urlDramaId && !currentFolder ? (
+                            {(urlDramaId && !currentFolder) || episodeListLoading ? (
                                 <span className="inline-flex h-6 items-center gap-1.5 rounded-full border border-border px-2 text-[11px] text-muted-foreground"><LoaderCircle className="size-3 animate-spin" /> 加载中…</span>
                             ) : (
                                 <>
@@ -3149,7 +3149,7 @@ function DramaStudioInner() {
                         </div>
                     ) : null}
 
-                    <div ref={episodeListRef} className={cn("min-h-0 flex-1 overflow-y-auto p-2", view === "grid" && "grid grid-cols-[repeat(auto-fill,minmax(40px,1fr))] content-start gap-1 lg:grid-cols-10")} data-studio-status-grid={view === "grid" ? "grid" : "list"}>
+                    <div ref={episodeListRef} className={cn("min-h-0 flex-1 overflow-y-auto p-2", view === "grid" && "grid grid-cols-[repeat(auto-fill,minmax(40px,1fr))] content-start gap-1 lg:grid-cols-10")} data-studio-status-grid={view === "grid" ? "grid" : "list"} aria-busy={loading || episodeListLoading}>
                         {loading ? (
                             <div className={cn("flex items-center justify-center gap-2 py-10 text-xs text-muted-foreground", view === "grid" && "col-span-full")}>
                                 <LoaderCircle className="size-4 animate-spin" /> 加载剧集…
@@ -3337,8 +3337,8 @@ function DramaStudioInner() {
                         </div>
                     </div> : null}
 
-                    {/* 待处理使用自己的读取状态，分集详情或素材未到时也可以先展示已知事项。 */}
-                    {topTab !== "待处理" && (loading || detailLoading) ? (
+                    {/* 制作详情只等当前集，项目资产与设置仍等全剧制作稿。待处理使用自己的读取状态。 */}
+                    {topTab !== "待处理" && (loading || detailLoading || (topTab !== "制作" && episodeListLoading)) ? (
                         <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-3 px-6" role="status" aria-busy="true">
                             <LoaderCircle className="size-5 animate-spin text-muted-foreground" />
                             <span className="text-xs text-muted-foreground">加载中…</span>
@@ -3420,11 +3420,7 @@ function DramaStudioInner() {
                                 </div>
                             ) : null}
 
-                            {detailLoading ? (
-                                <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-xs text-muted-foreground">
-                                    <LoaderCircle className="size-4 animate-spin" /> 加载制作稿…
-                                </div>
-                            ) : !current ? (
+                            {!current ? (
                                 // 影策 detail.tsx: !episodes.length → StudioGenesis；没有剧目时才退回空态兜底。
                                 dramaId ? (
                                     <Suspense fallback={<TabChunkFallback />}><StudioGenesis

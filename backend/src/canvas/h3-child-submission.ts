@@ -27,7 +27,7 @@ type RunHooks = {
 
 /** Pure projection shared by read-only Studio copy and dispatch. No media preparation or writes. */
 export function projectH3Submission(
-    { project, segment, defaults, sceneDigest }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest">,
+    { project, segment, defaults, sceneDigest, legacyCompositeSlots }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean },
     params: Record<string, unknown>, aiConfigForAudioLimit: unknown,
 ) {
     const taskMode = normalizeTaskMode(params.taskMode || params.mode || segment.taskMode || segment.mode);
@@ -37,7 +37,7 @@ export function projectH3Submission(
     const selectedVideoModelForLimit = String(params.selectedVideoModel || "").trim()
         || String(recordOf(aiConfigForAudioLimit).videoModel || "").trim()
         || H3_DEFAULT_SELECTED_VIDEO_MODEL;
-    const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest);
+    const { compilation, composite, editableReferences } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots);
     assertReferenceCompilation(compilation);
     const submittedCompilationReferences = compilation.references;
     const scenePrompt = h3ScenePrompt(project, segment, compilation);

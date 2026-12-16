@@ -6,6 +6,7 @@ import type { Stores } from "../stores/types.js";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
 import { compileH3Submission } from "./h3-clip-compilation.js";
+import { assertStoryboardPanelsAvailable } from "./storyboard-composite.js";
 import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
 import { H3_PARAM_KEYS, normalizeH3Params, randomH3Seed, estimateH3Dimensions, h3StoryboardIssues } from "./h3-params.js";
 import {
@@ -101,6 +102,8 @@ export class H3RunPlanner {
             let compilation: ReturnType<typeof compileReferenceSubmission> | undefined;
             // A fallback hash from digestFor protects file integrity only. It must not
             // silently collapse additional Picture slots after the user previews a Clip.
+            // Even a sheet without scene candidates uses the new authored-order mapping.
+            if (segment.storyboardCompositeEnabled === true) plan.sceneDigestKeys = [];
             const sceneDigestFor = (key: string) => {
                 plan.sceneDigestKeys ??= [];
                 const digest = this.stores.media.meta(key)?.sha256 || undefined;
@@ -111,7 +114,12 @@ export class H3RunPlanner {
                 }
                 return digest;
             };
-            try { compilation = compileH3Submission(project, segment, String(effective.params.taskMode), sceneDigestFor).compilation; assertReferenceCompilation(compilation); }
+            try {
+                const result = compileH3Submission(project, segment, String(effective.params.taskMode), sceneDigestFor);
+                if (result.composite) assertStoryboardPanelsAvailable(result.composite, result.editableReferences, this.stores.media);
+                compilation = result.compilation;
+                assertReferenceCompilation(compilation);
+            }
             catch (error) { issue('REFERENCE_INVALID', (error as Error).message); }
             if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
             const { params, sources, policy } = effective;

@@ -211,7 +211,7 @@ export type ClipFailureByTarget = Record<string, string>;
  */
 export type StudioSegmentState = {
     promptStatus?: "none" | "queued" | "running" | "ready" | "stale" | "failed";
-    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>> };
+    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
     promptError?: string;
     waitReason?: string;
     upstreamStage?: string;
@@ -462,7 +462,8 @@ function deriveEpisode(
     // 不应再显示已被后续成功结果取代的历史错误。
     // 视频就绪段数取画布真实产物（video: 前缀），用于状态与阶段进度，避免「publish 标记在、视频没有」冒充已完成。
     const readyCount = deriveVideoReady(truth) ?? 0;
-    const hasFinal = Number(deriveEpisodeDurationMs(truth) || 0) > 0;
+    const durationMs = deriveEpisodeDurationMs(truth);
+    const hasFinal = Number(durationMs || 0) > 0;
     // 对齐影策 done = finalResourceID && !finalStale：必须「有发布 + 有成片时长 + 当前段全出片」，
     // 不再因旧的 publishedVersion 标记或 0 段就判已完成（那正是「0 视频却 5/5 集成片」的来源）。
     const allVideoReady = prodDerive.segmentCount > 0 && readyCount >= prodDerive.segmentCount;
@@ -500,7 +501,7 @@ function deriveEpisode(
         videoReady: readyCount,
         promptReady: truth.promptReady ?? derivePromptReady(truth.source as Record<string, unknown> | undefined),
         finalStale,
-        durationMs: deriveEpisodeDurationMs(truth),
+        durationMs,
         archived: prodDerive.archived,
         productionRevision: prodDerive.revision,
     };
@@ -734,19 +735,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     const currentCanvasId = currentEpisode?.canvasId || null;
     const currentEpisodeId = currentEpisode?.id || null;
     const detailReady = enabled && Boolean(currentEpisodeId);
-    /**
-     * 每集制作稿的拉取开关。
-     * 曾经尝试「首屏只拉当前集」：hook 里拿不到页面真实的选中集（URL 常不带 episodeId，
-     * 选中态在页面层），按第一集猜会把首屏内容推迟到 6s 后才出来（实测 剧本 2.1s → 8.3s）。
-     * 所以保留全量并发，「只拉当前集」需要后端轻量投影才安全（见 report 的未做项）。
-     */
-    const productionQueries = useQueries({
-        queries: rawEpisodes.map((ep) => ({
-            ...studioProductionQuery(scope, ep.id),
-            enabled: connected && Boolean(ep.canvasId),
-        })),
-    });
-
     const productionQuery = useQuery({
         ...studioProductionQuery(scope, currentEpisodeId),
         enabled: detailReady,
@@ -785,6 +773,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         ...studioEpisodeCanvasQuery(scope, currentEpisodeId, currentCanvasId),
         enabled: detailReady && Boolean(currentCanvasId),
         select: selectStudioClipMedia,
+    });
+
+    // 先订阅当前集的制作稿、批次和画布，避免直达末集时排在整剧请求后面。
+    // 全剧状态仍并行读取；同一个 query key 复用当前集请求，不猜测 URL 尚未选中的集。
+    const productionQueries = useQueries({
+        queries: rawEpisodes.map((ep) => ({
+            ...studioProductionQuery(scope, ep.id),
+            enabled: connected && Boolean(ep.canvasId),
+        })),
     });
 
     // 用真实 generation_logs 给当前片段补产出时间；日志缺省时不编造时间戳。
@@ -1849,7 +1846,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      *  调用方用下面的 loading/detailLoading 做门控，不要把空数组当成「确认无数据」。 */
     const pendingWhenEnabled = (query: { isPending: boolean }, queryEnabled: boolean): boolean =>
         queryEnabled && query.isPending;
-    const anyPendingProduction = productionQueries.some(
+    const episodeListLoading = productionQueries.some(
         (q, i) => connected && Boolean(rawEpisodes[i]?.canvasId) && q.isPending,
     );
 
@@ -1861,12 +1858,12 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         || pendingWhenEnabled(assetsQuery, enabled)
         || pendingWhenEnabled(logsQuery, enabled)
         || pendingWhenEnabled(clipMediaQuery, detailReady && Boolean(currentCanvasId));
-    // 详情查询同理；clipMedia 与逐集 production 也计入，避免详情骨架先于内容消失。
+    // 只等当前集。未指定集时由页面根据进度选集，不提前挂载第一集的空编辑器。
     const detailPending =
         pendingWhenEnabled(productionQuery, detailReady)
         || pendingWhenEnabled(batchesQuery, detailReady)
         || pendingWhenEnabled(clipMediaQuery, detailReady && Boolean(currentCanvasId))
-        || anyPendingProduction;
+        || (enabled && !episodeId && rawEpisodes.length > 0);
 
     // 待处理只消费分集、制作稿、失败日志和 Clip 状态。不要让素材库、章节或批次详情挡住它。
     const inboxSources = [
@@ -1882,7 +1879,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
         jobCounts, inbox, productionState, clipMedia, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
         sourceChapterTruth, bibleReady, firstSampleReady,
-        loading: dataPending,
+        loading: dataPending, episodeListLoading,
         inboxLoading, inboxUnavailable,
         detailLoading: detailPending,
         error: episodesQuery.error || stageQuery.error || productionQuery.error || batchesQuery.error,

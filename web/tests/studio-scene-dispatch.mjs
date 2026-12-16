@@ -43,6 +43,8 @@ const ref = (id, label, role, media = id, usage = "reference") => ({
 });
 const scene1 = ref("scene-a", river, "scene");
 const duplicate = ref("scene-b", river, "scene");
+const composedPrompt = prompt.replace("人物 <Picture 1> 和 <Picture 2>。", "按分镜构图。")
+    .replace("水草随波摆动。", "[Shot 1] <Picture 1> 水草随波摆动。\n[Shot 2] <Picture 2> 波光。");
 const cases = [
     { id: "same", second: duplicate, collapsed: true },
     { id: "angle", second: ref("scene-b", river, "scene", "angle") },
@@ -50,9 +52,13 @@ const cases = [
     { id: "role", second: { ...duplicate, role: "blocking" } },
     { id: "legacy", second: ref("scene-b", river, "scene", "legacy") },
     { id: "legacy-same", first: ref("scene-a", river, "scene", "legacy"), second: ref("scene-b", river, "scene", "legacy"), collapsed: true },
+    { id: "switch-only", second: duplicate, compositeEnabled: true, collapsed: true },
+    { id: "sheet", second: duplicate, compositeEnabled: true, sheet: true, collapsed: true },
+    { id: "sheet-role", second: { ...duplicate, role: "blocking" }, compositeEnabled: true, sheet: true },
 ];
-const bindings = cases.map(({ first = scene1, second }) => [
-    ref("a", "人物甲", "character_identity"), ref("b", "人物乙", "character_identity"),
+const bindings = cases.map(({ first = scene1, second, sheet }) => [
+    ref("a", sheet ? "分镜 A" : "人物甲", sheet ? "storyboard" : "character_identity"),
+    ref("b", sheet ? "分镜 B" : "人物乙", sheet ? "storyboard" : "character_identity"),
     first, second, ref("layout", "构图参考", "other"),
 ]);
 const source = {
@@ -91,9 +97,11 @@ try {
     const h3 = db.getCanvasProject("canvas").nodes.find(node => node.type.includes("minimax"));
     db.applyCanvasProjectOperations("canvas", undefined, h3.metadata.segments.map((seg, i) => ({
         type: "update_h3_segment", nodeId: h3.id, segmentId: seg.id,
-        patch: { prompt, styleTemplateId: null, selectedVideoModelEnabled: true, selectedVideoModel: "local::test", referenceBindings: bindings[i] },
+        patch: { prompt: cases[i].sheet ? composedPrompt : prompt, storyboardCompositeEnabled: !!cases[i].compositeEnabled,
+            styleTemplateId: null, selectedVideoModelEnabled: true, selectedVideoModel: "local::test", referenceBindings: bindings[i] },
     })), { operationId: "clip-fixture", source: { kind: "user" } });
     const app = express(), submitted = [];
+    app.use(express.json());
     registerDramaProductionRoutes(app, service);
     const slots = ["picture1", "picture2", "picture3", "picture4", "picture5"];
     app.get("/v1/models/test", (_, res) => res.json({
@@ -117,11 +125,12 @@ try {
     const productionPath = "/drama/episodes/ep/production";
     const production = (await (await fetch(baseUrl + productionPath)).json()).production;
     const board = production.draft.director.source.segments;
-    assert.deepEqual(board.map(s => s.state.request.referencesSent), [4, 5, 5, 5, 5, 4]);
+    assert.deepEqual(board.map(s => s.state.request.referencesSent), [4, 5, 5, 5, 5, 4, 4, 3, 4]);
     assert.deepEqual(board[0].state.sceneSubmission?.aliases, { "scene-b": "scene-a" });
     assert.equal(board[0].state.sceneSubmission.ordinals.layout, 4);
-    for (const [i, { collapsed }] of cases.entries()) {
-        if (!collapsed) assert.equal(board[i].state.sceneSubmission, undefined);
+    for (const [i, { collapsed, sheet }] of cases.entries()) {
+        if (sheet) assert.deepEqual(board[i].state.sceneSubmission?.sheet, { panelIds: ["a", "b"], columns: 2 });
+        if (!collapsed && !sheet) assert.equal(board[i].state.sceneSubmission, undefined);
     }
 
     server = await createServer({ root: path.resolve(import.meta.dirname, ".."), server: { port: 0, host: "127.0.0.1", hmr: false, watch: null },
@@ -130,13 +139,25 @@ try {
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: { width: 1500, height: 950 }, serviceWorkers: "block" });
-    const errors = [];
+    const errors = [], copies = [];
+    await page.addInitScript(() => {
+        window.copied = [];
+        Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => window.copied.push(text) } });
+    });
     page.on("pageerror", error => { errors.push(error.message); console.error(error.message); });
     page.setDefaultTimeout(30000);
     await page.routeWebSocket("**/*", ws => ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
+        if (url.pathname === productionPath + "/segment-submission-preview") {
+            const preview = await fetch(baseUrl + url.pathname, {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: request.postData(),
+            });
+            const json = await preview.json();
+            copies.push(json);
+            return route.fulfill({ status: preview.status, json });
+        }
         if (url.pathname.startsWith("/media/")) {
             const key = decodeURIComponent(url.pathname.split("/")[2]);
             if (stores.media.meta(key)) return route.fulfill({ contentType: "image/png", body: await stores.media.read(key) });
@@ -157,19 +178,34 @@ try {
     await page.locator("[data-studio-open-segment-title]").first().click();
     const assets = page.locator("[data-studio-segment-assets]");
     await assets.waitFor();
-    for (const [i, { collapsed }] of cases.entries()) {
+    for (const [i, { collapsed, sheet }] of cases.entries()) {
         if (i) await page.getByRole("button", { name: "下一段", exact: true }).first().click();
-        const n = collapsed ? 4 : 5;
+        const n = 5 - Number(!!collapsed) - Number(!!sheet);
         await assets.getByText(n + " 项 · " + n + " 张可用参考图", { exact: true }).waitFor();
         assert.ok((await page.locator('[data-studio-receipt-row="references"]').innerText()).includes(n + "/" + n + " 张"));
         // Even after collapsing the read-only slots, editing must expose all five original numbers.
-        assert.deepEqual(await page.locator("[data-picture-token]").evaluateAll(tokens => tokens.map(t => t.dataset.pictureToken)), ["1", "2", "3", "4", "5"]);
+        assert.deepEqual(await page.locator("[data-picture-token]").evaluateAll(tokens => tokens.map(t => t.dataset.pictureToken)),
+            sheet ? ["3", "4", "5", "1", "2"] : ["1", "2", "3", "4", "5"]);
         assert.equal(await page.locator("[data-picture-stale]").count(), 0);
-        assert.equal(await assets.getByText(river, { exact: true }).count(), n - 3);
+        assert.equal(await assets.getByText(river, { exact: true }).count(), collapsed ? 1 : 2);
+        if (sheet) {
+            await assets.getByText("合成分镜图", { exact: true }).waitFor();
+            assert.equal(await assets.locator("[data-studio-submission-sheet] img").count(), 2);
+        }
+        await page.locator("[data-studio-seg-copy-submission]").click();
+        await page.waitForFunction(count => window.copied.length === count, i + 1);
+        const copied = await page.evaluate(() => window.copied.at(-1));
+        assert.equal(copies[i].mediaSubmitted, false);
+        assert.equal(copied.match(/^Picture \d+:/gm).length, n);
+        assert.ok(copied.endsWith("\n\n" + copies[i].compiledPrompt));
+        if (sheet) assert.match(copied, /Picture 1: 合成分镜图 · 暂无归档键/);
         assert.deepEqual(await assets.locator("[data-studio-segment-ref-ordinal]").allTextContents(), Array.from({ length: n }, (_, j) => "参考图 " + (j + 1)));
     }
     assert.deepEqual(errors, []);
+    assert.equal(submitted.length, 0, "copy does not start a model job");
     console.log("Studio read-only card, assets and receipt match; all five authored tokens editable.");
+    // Scope async sheet cleanup to this fixture so we can drain it before closing SQLite.
+    process.env.TMPDIR = process.env.TEMP = process.env.TMP = directory;
     const input = { projectId: "canvas", nodeId: h3.id, runFromCurrent: true, skipCompleted: false };
     const preview = runner.preview(input);
     assert.equal(preview.ready, true, JSON.stringify(preview.diagnostics));
@@ -178,21 +214,43 @@ try {
     while (Date.now() < deadline && ["running", "queued"].includes(stores.tasks.get(parent.id).status)) await pause(100);
     const task = stores.tasks.get(parent.id);
     assert.equal(task.status, "succeeded", task.error);
+    const hasSheetScratch = () => fs.readdirSync(directory).some(name => name.startsWith("infinite-canvas-h3-storyboard-"));
+    while (Date.now() < deadline && hasSheetScratch()) await pause(50);
+    assert.equal(hasSheetScratch(), false, "sheet inputs cleaned up when their model job finished");
     assert.equal(submitted.length, cases.length);
     assert.equal(task.input.runPlan.referenceDigests["image:scene-b"], stores.media.meta("image:scene-b").sha256);
     const saved = db.getCanvasProject("canvas").nodes.find(n => n.id === h3.id).metadata.segments;
-    for (const [i, { collapsed }] of cases.entries()) {
+    for (const [i, { collapsed, sheet }] of cases.entries()) {
         const request = submitted[i];
-        const keys = bindings[i].filter(b => !collapsed || b.id !== "scene-b").map(b => b.storageKey);
-        assert.deepEqual(slots.map(k => request.fields[k]).filter(Boolean), await Promise.all(keys.map(async k => "data:image/png;base64," + (await stores.media.read(k)).toString("base64"))));
+        const keys = bindings[i].filter(b => (!collapsed || b.id !== "scene-b") && (!sheet || b.id !== "b"))
+            .map(b => sheet && b.id === "a" ? "" : b.storageKey);
+        assert.deepEqual(copies[i].images.map(r => r.storageKey), keys);
+        assert.deepEqual(preview.clips[i].referenceMap.map(r => r.storageKey || ""), keys);
+        assert.equal(request.prompt, copies[i].compiledPrompt);
         assert.equal(request.fields.prompt, request.prompt);
-        assert.equal(request.prompt, collapsed ? prompt.replace("<Picture 4>", "<Picture 3>").replace("<Picture 5>", "<Picture 4>") : prompt);
-        assert.deepEqual(preview.clips[i].referenceMap.map(r => r.storageKey), keys);
-        assert.equal(saved[i].prompt, prompt);
+        const images = slots.map(k => request.fields[k]).filter(Boolean);
+        if (sheet) {
+            const png = Buffer.from(images[0].split(",")[1], "base64");
+            const { data, info } = await sharp(png).removeAlpha().raw().toBuffer({ resolveWithObject: true });
+            assert.deepEqual([info.width, info.height], [16, 8]);
+            assert.deepEqual([...data.subarray(0, 3), ...data.subarray(24, 27)], [255, 0, 0, 255, 165, 0]);
+            assert.deepEqual(request.prompt.match(/<Picture \d+>/g), collapsed
+                ? ["<Picture 2>", "<Picture 2>", "<Picture 3>", "<Picture 1>", "<Picture 1>"]
+                : ["<Picture 2>", "<Picture 3>", "<Picture 4>", "<Picture 1>", "<Picture 1>"]);
+        } else {
+            assert.equal(request.prompt, collapsed ? prompt.replace("<Picture 4>", "<Picture 3>").replace("<Picture 5>", "<Picture 4>") : prompt);
+        }
+        const offset = sheet ? 1 : 0;
+        assert.deepEqual(images.slice(offset), await Promise.all(keys.slice(offset).map(async k => "data:image/png;base64," + (await stores.media.read(k)).toString("base64"))));
+        assert.equal(saved[i].prompt, sheet ? composedPrompt : prompt);
         assert.equal(saved[i].referenceBindings.length, 5);
         const log = stores.logs.list({ projectId: "canvas", nodeId: h3.id, segmentId: saved[i].id }).find(l => l.platform === "selected-video-model");
         assert.equal(log.inputCounts.image, keys.length);
-        assert.deepEqual(log.references.map(r => r.storageKey), keys);
+        assert.deepEqual(log.references.slice(offset).map(r => r.storageKey), keys.slice(offset));
+        if (sheet) {
+            assert.deepEqual(log.params.submission.storyboardComposite.sourceBindingIds, ["a", "b"]);
+            assert.equal(images[0], "data:image/png;base64," + (await stores.media.read(log.references[0].storageKey)).toString("base64"));
+        }
         assert.equal(log.params.submission.editableReferences.length, 5);
         assert.equal(log.params.submission.compiledPrompt, request.prompt);
     }
