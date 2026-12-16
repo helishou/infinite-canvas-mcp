@@ -1,0 +1,177 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import test, { type TestContext } from "node:test";
+import { setImmediate as flush } from "node:timers/promises";
+import express from "express";
+import { CANVAS_GENERATION_PATH, canvasTaskActionPath, canvasTaskPath } from "@basketikun/canvas-agent/generation-api";
+import { BackendDatabase } from "../db.js";
+import { BackendEventBus } from "../events.js";
+import { createStores } from "../stores/index.js";
+import { CanvasAudioDispatcher } from "../canvas/audio-dispatcher.js";
+import { CanvasTextDispatcher } from "../canvas/text-dispatcher.js";
+import { CanvasVideoDispatcher } from "../canvas/video-dispatcher.js";
+import { channelConcurrency } from "../canvas/channel-concurrency.js";
+import { CanvasGenerationService } from "../canvas/generation-service.js";
+import { CanvasEngineClient } from "../canvas/engine-client.js";
+import { registerCanvasGenerationRoutes } from "./canvas-generation-routes.js";
+import { registerGenerationLogHttpRoutes } from "./generation-log-http-routes.js";
+import { registerTaskLifecycleHttpRoutes } from "./task-lifecycle-http-routes.js";
+
+async function fixture(t: TestContext) {
+    const db = new BackendDatabase(":memory:");
+    const stores = createStores(db);
+    const events = new BackendEventBus();
+    db.createCanvasProject({ id: "p", nodes: [{ id: "source", type: "config", position: { x: 0, y: 0 }, width: 320, height: 240, metadata: {} }], connections: [] });
+    stores.settings.set("ai.config", { channelConcurrency: 1, channels: [
+        { id: "local", kind: "comfyui", models: [{ name: "movie", workflowRouting: { text: "movie.json" } }] },
+        { id: "api", apiFormat: "openai", apiKey: "fixture", baseUrl: "http://127.0.0.1:0",
+            models: [{ name: "words", capability: "text" }, { name: "tts", capability: "audio" }] },
+    ] });
+    const calls: string[] = [];
+    const audio = new CanvasAudioDispatcher(stores, {
+        run(input: Record<string, unknown>, id: string, params: Record<string, unknown>) {
+            calls.push(id);
+            stores.tasks.create(id, "direct-audio", input, params);
+            const stored = stores.media.store(Buffer.from("ID3-audio-fixture"), { mimeType: "audio/mpeg", name: "voice.mp3", category: "output" });
+            const media = [{ url: stores.media.url(stored), storageKey: stored.storageKey, mimeType: stored.mimeType, bytes: stored.bytes }];
+            return stores.tasks.update(id, { status: "succeeded", result: { media } });
+        },
+    } as never);
+    const text = new CanvasTextDispatcher({ url: "http://127.0.0.1:0" } as never, stores, async () => { calls.push("text"); return "ok"; });
+    const video = new CanvasVideoDispatcher(stores, { getConfig: () => ({ fields: [] }) } as never, {} as never);
+    t.mock.method(CanvasEngineClient.prototype, "modelInfo", async () => ({ fields: [], mediaInputs: { images: [], videos: [], audios: [] } }));
+    t.mock.method(CanvasEngineClient.prototype, "createVideo", async () => { calls.push("video"); throw new Error("unexpected video submission"); });
+    const app = express();
+    app.use(express.json());
+    registerCanvasGenerationRoutes(app, new CanvasGenerationService({} as never, stores, events, text, video, undefined, audio));
+    registerGenerationLogHttpRoutes(app, { db, stores, events });
+    registerTaskLifecycleHttpRoutes(app, { db, stores, events, deps: {
+        cancelTask: task => task.kind === "canvas-video" ? video.cancel(task.id) : task.kind === "canvas-text" ? text.cancel(task.id) : audio.cancel(task.id),
+        retryTask: task => audio.retry(task),
+    } });
+    const server = app.listen(0, "127.0.0.1");
+    t.after(() => { server.close(); server.closeAllConnections(); db.close(); });
+    await once(server, "listening");
+    const address = server.address();
+    assert.ok(address && typeof address !== "string");
+    const baseUrl = "http://127.0.0.1:" + address.port;
+    async function request(path: string, body?: object, status = 200) {
+        const response = await fetch(baseUrl + path, body === undefined ? {} : {
+            method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+        });
+        const result = await response.json();
+        assert.equal(response.status, status, result.error);
+        return result;
+    }
+    return { db, stores, calls, request, video };
+}
+
+for (const [mode, model, bucket] of [
+    ["text", "api::words", "text:api"], ["audio", "api::tts", "audio:default"], ["video", "local::movie", "video:local"],
+] as const) {
+    test(mode + "：取消排队任务后再放行，任务、生成历史和画布保持取消，不能提交子任务", async t => {
+        const { db, calls, request } = await fixture(t);
+        const id = mode + "-cancel";
+        const release = channelConcurrency.tryAcquire(bucket, 1)!;
+        try {
+            const started = await request(CANVAS_GENERATION_PATH, { projectId: "p", nodeId: "source", mode, model, prompt: "test", clientTaskId: id }, 201);
+            assert.equal(started.task.status, "queued");
+            assert.equal(channelConcurrency.stats(bucket).waiting, 1);
+            const logsPath = "/generation-logs?runtimeTaskId=" + id;
+            const queued = (await request(logsPath)).logs[0];
+            const compact = (await request(logsPath + "&summary=true")).logs[0];
+            const cancelled = await request(canvasTaskActionPath(id, "cancel"), {});
+            assert.equal(cancelled.task.status, "cancelled");
+            const closed = (await request(logsPath)).logs[0];
+            const snapshot = db.getCanvasProject("p");
+            const events = db.listTaskEvents(id);
+            release();
+            await flush();
+            assert.deepEqual(calls, []);
+            assert.deepEqual(channelConcurrency.stats(bucket), { active: 0, waiting: 0 });
+            const after = await request(canvasTaskPath(id));
+            assert.equal(after.task.status, "cancelled");
+            assert.equal(queued.status, "queued");
+            assert.match(queued.waitReason, /渠道并发已满/);
+            assert.equal(compact.waitReason, started.task.params.waitReason);
+            assert.equal(compact.waitReason, queued.waitReason);
+            assert.deepEqual(compact.params, {});
+            assert.equal(cancelled.task.params.waitReason, "");
+            assert.deepEqual(after.task, cancelled.task);
+            assert.deepEqual(after.events, events);
+            assert.deepEqual(db.getCanvasProject("p"), snapshot);
+            const { logs } = await request(logsPath);
+            assert.deepEqual(logs, [closed]);
+            assert.deepEqual(logs.map((log: { status: string }) => log.status), ["cancelled"]);
+            assert.equal(logs[0].waitReason, undefined);
+            assert.equal((await request(canvasTaskActionPath(id, "cancel"), {}, 409)).code, "TASK_TERMINAL");
+        } finally { release(); await flush(); }
+    });
+}
+
+test("视频选路 await 中取消也不能复活或请求引擎", async t => {
+    const { db, calls, video } = await fixture(t);
+    const { taskId } = video.start({ projectId: "p", nodeId: "source", prompt: "movie", model: "local::movie" });
+    video.cancel(taskId);
+    await flush();
+    assert.deepEqual(calls, []);
+    assert.equal(db.getTask(taskId)?.status, "cancelled");
+    assert.equal(db.listGenerationLogs({ runtimeTaskId: taskId })[0].status, "cancelled");
+});
+
+test("同一音频幂等键在取消、重试、成功后只回放原任务；显式重试独立归档一次", async t => {
+    const { db, stores, calls, request } = await fixture(t);
+    const id = "audio-original";
+    const command = { projectId: "p", nodeId: "source", mode: "audio", model: "api::tts", prompt: "原文", params: { voice: "fixture" }, idempotencyKey: id };
+    const release = channelConcurrency.tryAcquire("audio:default", 1)!;
+    const submit = () => request(CANVAS_GENERATION_PATH, command, 201);
+    let retryId: string;
+    try {
+        const [first, replay] = await Promise.all([submit(), submit()]);
+        assert.equal(first.taskId, id);
+        assert.equal(replay.taskId, id);
+        await request(canvasTaskActionPath(id, "cancel"), {});
+        assert.equal((await submit()).task.status, "cancelled");
+        const retry = await request(canvasTaskActionPath(id, "retry"), {}, 201);
+        assert.equal(retry.parentTaskId, id);
+        retryId = retry.task.id;
+        assert.notEqual(retryId, id);
+        assert.equal(retry.task.status, "queued");
+        assert.deepEqual(calls, []);
+    } finally { release(); await flush(); }
+    assert.deepEqual(calls, ["audio-child-" + retryId]);
+    const retry = db.getTask(retryId)!;
+    assert.equal(retry.status, "succeeded");
+    assert.equal(stores.tasks.events(retryId).find(e => e.type === "retry")?.payload.parentTaskId, id);
+    const output = db.listGenerationLogs({ runtimeTaskId: retryId })[0];
+    assert.equal(output.status, "success");
+    assert.deepEqual(output.outputs, retry.result?.media);
+    const storageKey = String(output.outputs[0].storageKey);
+    assert.deepEqual(await stores.media.read(storageKey), Buffer.from("ID3-audio-fixture"));
+    const project = db.getCanvasProject("p")!;
+    const node = (project.nodes as Array<Record<string, any>>).find(n => n.id === retry.nodeId);
+    assert.equal(node?.metadata.storageKey, storageKey);
+    assert.equal(node?.metadata.generationTaskId, retryId);
+    assert.equal((await submit()).task.status, "cancelled");
+    assert.match((await request(CANVAS_GENERATION_PATH, { ...command, prompt: "改写" }, 400)).error, /幂等键/);
+    assert.equal(db.getTask(id)?.status, "cancelled");
+    assert.equal(db.listGenerationLogs({ runtimeTaskId: id })[0].status, "cancelled");
+    assert.deepEqual(db.getCanvasProject("p"), project);
+    assert.deepEqual(calls, ["audio-child-" + retryId]);
+});
+
+test("音频成功回执可重放，已清理任务 ID 和不匹配请求不能启动新执行", async t => {
+    const { db, request, calls } = await fixture(t);
+    const command = { mode: "audio", model: "api::tts", prompt: "test", idempotencyKey: "audio-key" };
+    const first = await request(CANVAS_GENERATION_PATH, command, 201);
+    assert.equal(first.task.status, "succeeded");
+    const repeated = await request(CANVAS_GENERATION_PATH, command, 201);
+    assert.equal(first.taskId, command.idempotencyKey);
+    assert.deepEqual(repeated.task, first.task);
+    const now = new Date().toISOString();
+    db.recordTaskTombstone("audio-pruned", "canvas-audio", "succeeded", now, now, 1);
+    const gone = await request(CANVAS_GENERATION_PATH, { ...command, idempotencyKey: "audio-pruned" }, 400);
+    assert.equal(gone.code, "TASK_HISTORY_PRUNED");
+    assert.equal(db.getTask("audio-pruned"), null);
+    assert.deepEqual(calls, ["audio-child-audio-key"]);
+});

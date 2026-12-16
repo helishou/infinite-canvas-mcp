@@ -50,7 +50,7 @@ function outputMediaKind(outputs: Array<Record<string, unknown>> | undefined): "
 }
 
 type SelectHistoryResult = (log: GenerationLog, output: Record<string, unknown>) => void;
-export function CanvasGenerationLogDialog({ open, projectId, projectIds, canvasLabels, nodeId, segmentId, objectTitle, currentStorageKey, onSelectResult, onClose, embedded = false, canvasLabel }: { open: boolean; projectId: string; projectIds?: string[]; canvasLabels?: Record<string, string>; nodeId?: string; segmentId?: string; objectTitle?: string; currentStorageKey?: string; onSelectResult?: SelectHistoryResult; onClose: () => void; embedded?: boolean; canvasLabel?: string }) {
+export function CanvasGenerationLogDialog({ open, projectId, projectIds, canvasLabels, nodeId, segmentId, objectTitle, currentStorageKey, currentGenerationLogId, onSelectResult, onClose, embedded = false, canvasLabel }: { open: boolean; projectId: string; projectIds?: string[]; canvasLabels?: Record<string, string>; nodeId?: string; segmentId?: string; objectTitle?: string; currentStorageKey?: string; currentGenerationLogId?: string; onSelectResult?: SelectHistoryResult; onClose: () => void; embedded?: boolean; canvasLabel?: string }) {
     const { t } = useTranslation();
     const scoped = Boolean(nodeId);
     const [logs, setLogs] = useState<GenerationLog[]>([]);
@@ -111,13 +111,13 @@ export function CanvasGenerationLogDialog({ open, projectId, projectIds, canvasL
             {scoped && <p className="text-sm text-muted-foreground">{t("productionCanvas.objectHistoryHint")}</p>}
         </div>
         {canvasLabel ? <div className="mb-2 text-xs text-muted-foreground">画布：{canvasLabel}</div> : null}
-        {loadError ? <Empty description={`读取生成日志失败：${loadError}`}><Button size="small" onClick={() => void load()}>重试</Button></Empty> : !logs.length ? <Empty description={loading ? t("productionCanvas.historyLoading") : scoped ? t("productionCanvas.noObjectHistory") : "暂无生成日志"} /> : visible.length ? <LogList logs={visible} compact={scoped} canvasLabels={canvasLabels} currentStorageKey={currentStorageKey} onSelectResult={onSelectResult} hasMore={hasMore} loadingMore={loadingMore} onLoadMore={() => void loadMore()} onDelete={scoped ? undefined : (id) => void remove(id)} /> : <Empty description="当前筛选下暂无日志">{hasMore ? <Button size="small" loading={loadingMore} onClick={() => void loadMore()}>继续加载更多</Button> : null}</Empty>}
+        {loadError ? <Empty description={`读取生成日志失败：${loadError}`}><Button size="small" onClick={() => void load()}>重试</Button></Empty> : !logs.length ? <Empty description={loading ? t("productionCanvas.historyLoading") : scoped ? t("productionCanvas.noObjectHistory") : "暂无生成日志"} /> : visible.length ? <LogList logs={visible} compact={scoped} canvasLabels={canvasLabels} currentStorageKey={currentStorageKey} currentGenerationLogId={currentGenerationLogId} onSelectResult={onSelectResult} hasMore={hasMore} loadingMore={loadingMore} onLoadMore={() => void loadMore()} onDelete={scoped ? undefined : (id) => void remove(id)} /> : <Empty description="当前筛选下暂无日志">{hasMore ? <Button size="small" loading={loadingMore} onClick={() => void loadMore()}>继续加载更多</Button> : null}</Empty>}
     </>;
     if (embedded) return <div className="min-h-40">{content}</div>;
     return <Modal title={scoped ? `${objectTitle || ""} · ${t("productionCanvas.objectHistory")}` : `生成日志${logs.length ? ` (${logs.length}${hasMore ? "+" : ""})` : ""}`} open={open} onCancel={onClose} footer={null} width={860} destroyOnHidden>{content}</Modal>;
 }
 
-function LogList({ logs, compact, canvasLabels, currentStorageKey, onSelectResult, hasMore, loadingMore, onLoadMore, onDelete }: { logs: GenerationLog[]; compact?: boolean; canvasLabels?: Record<string, string>; currentStorageKey?: string; onSelectResult?: SelectHistoryResult; hasMore: boolean; loadingMore: boolean; onLoadMore: () => void; onDelete?: (id: string) => void }) {
+function LogList({ logs, compact, canvasLabels, currentStorageKey, currentGenerationLogId, onSelectResult, hasMore, loadingMore, onLoadMore, onDelete }: { logs: GenerationLog[]; compact?: boolean; canvasLabels?: Record<string, string>; currentStorageKey?: string; currentGenerationLogId?: string; onSelectResult?: SelectHistoryResult; hasMore: boolean; loadingMore: boolean; onLoadMore: () => void; onDelete?: (id: string) => void }) {
     // 普通文档流渲染（每页 30 条，无需虚拟化）。之前的手写虚拟列表用 absolute+top 定位，
     // 行高靠 getBoundingClientRect 测量——antd Modal 打开动画（transform 缩放）期间测得
     // 偏小的行高且 ResizeObserver 事后不重报，导致条目相互重叠错位；删除/刷新后按索引
@@ -128,7 +128,7 @@ function LogList({ logs, compact, canvasLabels, currentStorageKey, onSelectResul
     };
     return <div onScroll={onScroll} className="max-h-[65vh] overflow-y-auto pr-1">
         <div className="flex flex-col gap-3">
-            {logs.map((log) => <LogCard key={log.id} log={log} compact={compact} canvasLabel={canvasLabels?.[log.projectId]} currentStorageKey={currentStorageKey} onSelectResult={onSelectResult} onDelete={onDelete ? () => onDelete(log.id) : undefined} />)}
+            {logs.map((log) => <LogCard key={log.id} log={log} compact={compact} canvasLabel={canvasLabels?.[log.projectId]} currentStorageKey={currentStorageKey} currentGenerationLogId={currentGenerationLogId} onSelectResult={onSelectResult} onDelete={onDelete ? () => onDelete(log.id) : undefined} />)}
         </div>
         {loadingMore ? <div className="py-2 text-center text-xs text-muted-foreground">加载更多…</div> : null}
     </div>;
@@ -255,11 +255,12 @@ function latentContinuationText(params: unknown) {
     ].join("\n");
 }
 
-function LogCard({ log, compact, canvasLabel, currentStorageKey, onSelectResult, onDelete }: { log: GenerationLog; compact?: boolean; canvasLabel?: string; currentStorageKey?: string; onSelectResult?: SelectHistoryResult; onDelete?: () => void }) {
+function LogCard({ log, compact, canvasLabel, currentStorageKey, currentGenerationLogId, onSelectResult, onDelete }: { log: GenerationLog; compact?: boolean; canvasLabel?: string; currentStorageKey?: string; currentGenerationLogId?: string; onSelectResult?: SelectHistoryResult; onDelete?: () => void }) {
     const { t } = useTranslation();
     const [expanded, setExpanded] = useState(false);
     const [preview, setPreview] = useState<{ url: string; video: boolean; name?: string } | null>(null);
     const copy = async (value: string) => { await navigator.clipboard?.writeText(value); message.success("已复制"); };
+    const currentLog = currentGenerationLogId === undefined || currentGenerationLogId === log.id;
     const statusColor = log.status === "success" ? "green" : log.status === "failed" ? "red" : log.status === "running" ? "processing" : "default";
     const references = collectReferences(log);
     const logParams = log.params && typeof log.params === "object" ? log.params as Record<string, unknown> : {};
@@ -297,7 +298,7 @@ function LogCard({ log, compact, canvasLabel, currentStorageKey, onSelectResult,
         </details>
         {log.error ? <ExpandableText label="错误" value={log.error} expanded={expanded} error onToggle={() => setExpanded((value) => !value)} onCopy={() => void copy(log.error || "")} /> : null}
         {log.outputs.length ? <div className="mt-3 grid grid-cols-4 gap-2">{log.outputs.map((output, index) => <Output key={`${log.id}-${index}`} output={output} onPreview={openPreview} />)}</div> : null}
-        {onSelectResult && log.outputs.filter(output => typeof output.storageKey === "string" && /^(image|video)\//.test(String(output.mimeType || ""))).map((output, index) => <Button key={`${log.id}:select:${index}`} className="mt-3 mr-2" size="small" disabled={log.status !== "success" || !log.runtimeTaskId || output.storageKey === currentStorageKey} onClick={() => onSelectResult(log, output)}>{t(output.storageKey === currentStorageKey ? "productionCanvas.currentResult" : "productionCanvas.selectResult")}{log.outputs.length > 1 ? ` ${index + 1}` : ""}</Button>)}
+        {onSelectResult && log.outputs.filter(output => typeof output.storageKey === "string" && /^(image|video)\//.test(String(output.mimeType || ""))).map((output, index) => <Button key={`${log.id}:select:${index}`} className="mt-3 mr-2" size="small" disabled={log.status !== "success" || !log.runtimeTaskId || (currentLog && output.storageKey === currentStorageKey)} onClick={() => onSelectResult(log, output)}>{t((currentLog && output.storageKey === currentStorageKey) ? "productionCanvas.currentResult" : "productionCanvas.selectResult")}{log.outputs.length > 1 ? ` ${index + 1}` : ""}</Button>)}
         <Modal open={!!preview} onCancel={() => setPreview(null)} footer={null} width="80%" destroyOnHidden title={preview?.name} centered>
             {preview?.video
                 ? <video src={preview.url} controls autoPlay playsInline style={{ width: "100%", maxHeight: "70vh", display: "block", background: "#000" }} />

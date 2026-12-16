@@ -32,6 +32,8 @@ import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/product
 import { createLogger } from "../logger.js";
 import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
+import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
+import { readStudioClipVideoResolution, saveStudioClipVideoResolution } from "../drama/studio-clip-video-resolution.js";
 
 const sceneCoordinators = new Map<string, SceneWorkCoordinator>();
 const logger = createLogger("drama-production-routes");
@@ -437,6 +439,22 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                     expectedCanvasRevision: z.number().int().nonnegative(), prompt: z.string().max(100_000, "本段过长，无法预览提交全文").trim().min(1),
                 }).strict().parse(req.body);
                 res.json({ ok: true, ...previewStudioSubmission(service, req.params.episodeId, input), mediaSubmitted: false });
+            } catch (error) { handle(res, error); }
+        });
+        router.get<Record<string, string>>(`${base}/segment-video-resolution`, async (req, res) => {
+            try {
+                const targetId = z.string().trim().min(1).max(256).parse(req.query.targetId);
+                res.json({ ok: true, ...await readStudioClipVideoResolution(service, req.params.episodeId, targetId) });
+            } catch (error) { handle(res, error); }
+        });
+        router.post<Record<string, string>>(`${base}/segment-video-resolution`, async (req, res) => {
+            try {
+                const input = z.object({
+                    targetId: z.string().trim().min(1).max(256), model: z.string().trim().min(1).max(1024),
+                    expectedCanvasRevision: z.number().int().nonnegative(), tier: z.enum(DRAMA_VIDEO_RESOLUTION_TIERS).nullable(),
+                    operationId: z.string().trim().min(1).max(128),
+                }).strict().parse(req.body);
+                res.json({ ok: true, ...await saveStudioClipVideoResolution(service, req.params.episodeId, input) });
             } catch (error) { handle(res, error); }
         });
         router.get<Record<string, string>>(`${base}/segment-video-models`, (req, res) => {

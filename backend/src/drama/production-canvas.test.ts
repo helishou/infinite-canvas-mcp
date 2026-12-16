@@ -37,6 +37,7 @@ import { once } from "node:events";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { registerBackendMcpHttpRoutes } from "../mcp.js";
+import { registerDramaVideoReprocessRoutes } from "../server/drama-video-reprocess-routes.js";
 import { registerDramaProductionRoutes } from "../server/drama-production-routes.js";
 
 function replaceStoredProject(db: BackendDatabase, project: Record<string, unknown>) {
@@ -820,13 +821,13 @@ async function historyFixture(t: test.TestContext) {
     const runner = new EpisodeProductionRunner(f.episode, f.stores, {} as CanvasGenerationService);
     await runner.prepareTargets("ep", f.episode.get("ep").revision, ["asset:ROLE", "frame:s1", "segment:seg1", "segment:seg2"], "history-prepare");
     const published = await publish(f.episode, "ep");
-    function result(kind: "asset" | "keyframe" | "segment", targetId: string, storageKey: string) {
+    function result(kind: "asset" | "keyframe" | "segment", targetId: string, storageKey: string, taskId = `history:${targetId}`) {
         const nodeId = kind === "segment" ? published.draft.clipGroups.find(group => group.id === targetId)!.nodeId! : kind === "keyframe" ? published.draft.director!.assets.FRAME.nodeId! : published.draft.director!.assets.ROLE.nodeId!;
         const segmentId = kind === "segment" ? published.draft.clipGroups.find(group => group.id === targetId)!.segmentId! : undefined;
         const mimeType = kind === "segment" ? "video/mp4" : "image/png";
         const filePath = path.join(f.directory, `${targetId}.media`); fs.writeFileSync(filePath, storageKey);
         f.db.upsertMediaFile({ storageKey, filePath, mimeType, bytes: storageKey.length, width: 8, height: 8, durationMs: kind === "segment" ? 5000 : null, createdAt: new Date().toISOString() });
-        const task = f.db.createTask(`history:${targetId}`, "fixture", { projectId, nodeId, segmentId }, {});
+        const task = f.db.createTask(taskId, "fixture", { projectId, nodeId, segmentId }, {});
         f.db.updateTask(task.id, { status: "succeeded", result: { media: [{ storageKey, mimeType }] } });
         f.db.db.prepare("INSERT INTO production_task_bindings(task_id,owner_kind,owner_id,version,source_hash,project_id,node_id,target_kind,target_id,targets_json,status) VALUES(?,?,?,?,?,?,?,?,?,?,?)")
             .run(task.id, "episode", "ep", published.publishedVersion, published.draft.director!.sourceHash, projectId, nodeId, kind, targetId, JSON.stringify([{ targetId, segmentId }]), "bound");
@@ -941,6 +942,55 @@ test("history selection restores the exact Clip without changing authored timing
     assert.equal(selected.draft.clipGroups[1].selectedResult?.generationLogId, op.generationLogId);
     // Canvas-level output restoration is allowed; authored source and continuity are verified above.
     f.db.applyCanvasProjectOperations(f.projectId, Number(f.db.getCanvasProject(f.projectId)!.revision), [{ type: "restore_h3_output", nodeId: op.nodeId, segmentId: before.draft.clipGroups[1].segmentId, generationLogId: op.generationLogId, storageKey: op.storageKey, settings: {} }]);
+});
+
+test("HTTP: selection, replay and publish follow the exact take even when several logs reuse the same bytes", async t => {
+    const f = await historyFixture(t), key = "video:shared";
+    const takes = ["a", "b", "c"].map(id => f.result("segment", "seg2", key, id));
+    f.db.updateGenerationLog(takes[0].generationLogId, { params: { submission: { authoredPrompt: "historical prompt" } } });
+    const logs = takes.map(take => f.db.getGenerationLog(take.generationLogId)!);
+    const before = f.episode.get("ep"), group = before.draft.clipGroups[1];
+    const app = express(); app.use(express.json());
+    registerDramaProductionRoutes(app, f.episode);
+    registerDramaVideoReprocessRoutes(app, f.db, f.stores);
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/drama/episodes/ep`;
+    const request = async (endpoint: string, body?: object) => {
+        const response = await fetch(url + endpoint, body ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) } : {});
+        const result = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(result).slice(0, 400));
+        return result;
+    };
+    const active = () => (f.db.getCanvasProject(f.projectId)!.nodes as any[]).find(node => node.id === group.nodeId)
+        .metadata.segments.find((clip: any) => clip.id === group.segmentId);
+    const initialPrompt = active().prompt;
+    const seen = new Set<string>();
+    // All ordered pairs including repeated selections; original receipts must survive A -> B -> A.
+    let frozenVersion = 0;
+    for (const index of [0, 0, 1, 1, 2, 2, 0, 2, 1, 0, 1]) {
+        const take = takes[index], log = logs[index];
+        const canvasRevision = Number(f.db.getCanvasProject(f.projectId)!.revision);
+        const body = { operationId: crypto.randomUUID(), expectedRevision: f.episode.get("ep").revision, ops: [{ ...take, canvasRevision }] };
+        await request("/production/ops", body);
+        const revision = f.db.getCanvasProject(f.projectId)!.revision;
+        await request("/production/ops", body);
+        assert.equal(f.db.getCanvasProject(f.projectId)!.revision, revision);
+        assert.equal((await request("/production/clip-videos/current")).clipVideos[0].generationLogId, log.id);
+        assert.equal((await request(`/segments/${group.segmentId}/reprocess-video`)).generationLogId, log.id);
+        assert.equal(active().prompt, initialPrompt);
+        assert.equal(active().generationLogId, log.id);
+        assert.equal(f.episode.get("ep").draft.clipGroups[1].selectedResult?.taskId, log.runtimeTaskId);
+        seen.add(log.id);
+        assert.deepEqual(active().results.map((item: any) => item.generationLogId).sort(), [...seen].sort());
+        if (!frozenVersion) frozenVersion = (await publish(f.episode, "ep")).publishedVersion;
+    }
+    const selected = f.episode.get("ep").draft.clipGroups[1].selectedResult!;
+    assert.equal(selected.generationLogId, logs[1].id);
+    assert.equal(selected.taskId, logs[1].runtimeTaskId);
+    assert.equal((await request(`/production/clip-videos/${frozenVersion}`)).clipVideos[0].generationLogId, logs[0].id);
+    assert.deepEqual(logs.map(log => f.db.getGenerationLog(log.id)), logs);
+    assert.deepEqual(f.episode.get("ep").draft.director!.source, before.draft.director!.source);
 });
 
 test("canvas snapshot history selects into an unpublished draft and preserves published history", async t => {
@@ -2433,6 +2483,33 @@ test("saving a formal boundary synchronizes its two outgoing flags onto the scen
     const segment = node.metadata.segments.find((item: any) => item.id === group.segmentId);
     assert.equal(segment.tailFrameContinuation, false);
     assert.equal(segment.motionContextEnabled, true);
+});
+
+test("tail frame toggle is stored on the predecessor and does not toggle the consumer or start a task", async t => {
+    const f = referenceClipFixture(t);
+    const readPair = () => {
+        const record = f.episode.get("ep");
+        const canvas = f.db.getCanvasProject(f.projectId)!;
+        return ["seg1", "seg2"].map(id => {
+            const group = record.draft.clipGroups.find(group => group.id === id)!;
+            const node = (canvas.nodes as any[]).find(item => item.id === group.nodeId);
+            return node.metadata.segments.find((item: any) => item.id === group.segmentId);
+        });
+    };
+    const taskCount = () => (f.db.db.prepare("SELECT COUNT(*) AS n FROM tasks").get() as { n: number }).n;
+    const beforeTaskCount = taskCount();
+    for (const enabled of [true, false]) {
+        const current = f.episode.get("ep");
+        await f.episode.edit("ep", { operationId: crypto.randomUUID(), expectedRevision: current.revision, ops: [{
+            type: "set_director_boundary",
+            boundary: { from: "seg1", to: "seg2", tailFrame: enabled, motionContext: false, videoContinuation: false, reason: "Toggle only this boundary" },
+        }] });
+        const [preceding, consuming] = readPair();
+        assert.equal(preceding.tailFrameContinuation, enabled);
+        assert.notEqual(consuming.tailFrameContinuation, true);
+        assert.equal(f.episode.get("ep").draft.director!.boundaries.find(edge => edge.from === "seg1")?.tailFrame, enabled);
+        assert.equal(taskCount(), beforeTaskCount);
+    }
 });
 
 test("removing a shared asset still used by Shots is rejected when its Subject is drama-owned", async t => {

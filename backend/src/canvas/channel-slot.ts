@@ -7,7 +7,21 @@
  */
 import { channelConcurrency, resolveChannelLimit, type ChannelKind } from "./channel-concurrency.js";
 import { decodeChannelModel } from "./model-workflow.js";
-import type { Stores } from "../stores/types.js";
+import type { RuntimeTask } from "../db.js";
+import type { Stores, TaskPatch } from "../stores/types.js";
+
+/**
+ * 渠道放行不代表任务仍可执行。等槽位、选路期间可能已取消，或另一条恢复路径
+ * 已接管同一 queued 任务。只在最后一次 await 之后同步核对并登记本次启动。
+ * 显式回捞和 H3 决议各有自己的状态转换，不在普通派发入口重开终态。
+ */
+export function beginChannelTask(tasks: Stores["tasks"], snapshot: RuntimeTask, patch: Pick<TaskPatch, "progress" | "executor" | "result">): boolean {
+    const current = tasks.get(snapshot.id);
+    if (!current || current.kind !== snapshot.kind || current.status !== snapshot.status
+        || (current.status !== "queued" && current.status !== "running")) return false;
+    tasks.update(current.id, { ...patch, status: "running" });
+    return true;
+}
 
 type SettingsLike = { settings: { get(key: string): unknown } };
 
@@ -37,11 +51,15 @@ export function recordWaitReason(
     try {
         if (taskId) {
             const task = stores.tasks.get(taskId);
-            if (task) stores.tasks.update(taskId, { params: { ...task.params, waitReason: reason } });
+            // 队列唤醒迟于取消时，连诊断时间戳也不应再次修改。
+            if (!task || ["succeeded", "failed", "cancelled", "awaiting_confirmation"].includes(task.status)) return;
+            stores.tasks.update(taskId, { params: { waitReason: reason } });
         }
         if (!logId) return;
         const log = stores.logs.get(logId);
-        if (log) stores.logs.update(logId, { params: { ...log.params, waitReason: reason } });
+        if (!log || ["success", "failed", "cancelled"].includes(log.status)) return;
+        if (taskId && log.runtimeTaskId && log.runtimeTaskId !== taskId) return;
+        stores.logs.update(logId, { status: reason ? "queued" : "running", params: { ...log.params, waitReason: reason } });
     } catch {
         // 等待原因是诊断信息：日志/任务写不进时按「没有原因」处理，不中断生成。
     }

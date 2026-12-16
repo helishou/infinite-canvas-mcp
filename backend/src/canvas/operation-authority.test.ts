@@ -26,6 +26,7 @@ test("客户端不能伪装 task/system 来源篡改运行字段，整批失败�
         { type: "update_node", id: "h3", metadataDelete: ["content"] },
         { type: "update_h3_segment", nodeId: "h3", segmentId: "s1", patch: { runtimeTaskId: "fake" } },
         { type: "update_h3_segment", nodeId: "h3", segmentId: "s1", patchDelete: ["result"] },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "s1", patch: { generationLogId: "fake" } },
         { type: "update_node", id: "h3", patch: { metadata: { segments: [] } } },
         { type: "update_node", id: "h3", patch: { id: "different" } },
         { type: "update_node", id: "h3", patch: { type: "text" } },
@@ -376,4 +377,31 @@ test("formal Clip duration is derived from source shots: canvas ops reject it, r
     const segs = (db.getCanvasProject("dur").nodes[0].metadata as any).segments;
     assert.equal(segs.find((s: any) => s.id === "formal").duration, 8);
     assert.equal(segs.find((s: any) => s.id === "manual").duration, 10);
+});
+
+test("failed, mismatched and outdated retries retain each receipt without selecting it or replacing the node preview", t => {
+    for (const legacy of [false, true]) {
+        const db = fixture(t);
+        const binding = { projectId: "p", nodeId: "h3", segmentId: "s1" };
+        const view = () => (db.getCanvasProject("p")!.nodes as Array<{ metadata: {
+            content: string; segments: Array<{ generationLogId: string; results: Array<{ generationLogId: string }> }>;
+        } }>)[0].metadata;
+        const history: string[] = [];
+        for (const id of ["original", "failure", "mismatch", "outdated", "retry"]) {
+            const patch = { runtimeTaskId: id, status: "loading", ...(legacy && id === "failure" ? { generationLogId: "" } : {}) };
+            db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "s1", patch }], { runtimeWrite: true });
+            const task = { id, status: id === "failure" ? "failed" : "succeeded", progress: 100,
+                input: { params: id === "outdated" ? { canvasControlHash: "old" } : {} },
+                result: { specification: { status: id === "mismatch" ? "mismatch" : "ok" } },
+            } as RuntimeTask;
+            const output = { storageKey: "video:shared", url: "/preview/" + id };
+            assert.ok(db.writeBackH3Task(task, { ...binding, generationLogId: id }, output));
+            history.push(id);
+            const active = id === "retry" ? id : "original";
+            const { content, segments: [clip] } = view();
+            assert.equal(clip.generationLogId, active);
+            assert.equal(content, "/preview/" + active);
+            assert.deepEqual(clip.results.map(item => item.generationLogId), history);
+        }
+    }
 });

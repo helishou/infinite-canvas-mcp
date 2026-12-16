@@ -4,6 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+import { createStores } from "../stores/index.js";
+import { EpisodeProductionRunner } from "./production-runner.js";
+import type { CanvasGenerationService } from "../canvas/generation-service.js";
+import { characterGroupBindings, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
 import { applySegmentReferenceOverrides } from "./clip-inputs.js";
@@ -288,4 +292,135 @@ test("auto 模式：无覆写时派生原样通过，手动删除后切回 auto 
     const manualPolicy = [{ id: "seg-1", referenceOverrides: { mode: "manual" as const, order: [], disabled: [], excluded: [scene] } }];
     assert.deepEqual(applySegmentReferenceOverrides(derived(), manualPolicy, "seg-1").referenceBindings, [], "manual+excluded 应排除");
     assert.deepEqual(applySegmentReferenceOverrides(derived(), autoPolicy, "seg-1").referenceBindings.map((b: any) => b.id), ["s1"], "切回 auto 后派生恢复");
+});
+
+const slot = (id: string, mediaType = "image", role = "other", enabled = true) => ({
+    id, assetId: "asset-" + id, label: id, role, storageKey: mediaType + ":" + id, mediaType, enabled, usage: "reference",
+});
+
+async function boundClip(t: test.TestContext, prompt: string) {
+    const { db } = fixture(t);
+    const service = new EpisodeProductionService(db, undefined, undefined, false, () => {});
+    await service.edit("episode", {
+        operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director: seededDirector() }],
+    });
+    const runner = new EpisodeProductionRunner(service, createStores(db), {} as CanvasGenerationService);
+    const revision = () => service.get("episode").revision;
+    const prepare = (operation: string) => runner.prepareTargets("episode", revision(), ["segment:seg-1"], operation);
+    await prepare("materialize");
+    const group = service.get("episode").draft.clipGroups[0];
+    const project = () => db.getCanvasProject("canvas")!;
+    const clip = () => (project().nodes as any[]).find(n => n.id === group.nodeId).metadata.segments.find((s: any) => s.id === group.segmentId);
+    const address = () => ({
+        projectId: "canvas", nodeId: group.nodeId!, segmentId: group.segmentId!, expectedCanvasRevision: Number(project().revision),
+    });
+    const referenceBindings = [slot("a"), slot("voice", "audio"), slot("off", "image", "other", false), slot("b")];
+    db.applyCanvasProjectOperations("canvas", address().expectedCanvasRevision, [{
+        type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!,
+        patch: { prompt, promptSourceHash: HASH, referenceBindings, referenceOrder: referenceBindings.map(ref => ref.id),
+            resultStorageKey: "video:prior", results: [{ storageKey: "video:prior", prompt, referenceBindings }] },
+    }], { operationId: "manual", runtimeWrite: true });
+    const request = (operationId: string, changes: Record<string, unknown> = {}) => ({
+        operationId, expectedRevision: revision(),
+        ops: [{ type: "set_segment_reference_policy", segmentId: "seg-1", mode: "manual",
+            order: ["b", "off", "voice", "a"], disabled: ["off"], ...changes }],
+    });
+    return { service, db, revision, project, clip, address, prepare, request };
+}
+
+test("Studio, legacy prepare and H3 preserve authored Picture identities in a single revision", async t => {
+    const prompt = "left <Picture 1>, right <picture  2>, again <Picture 1>. <Audio 1> <Subject 1>";
+    const swapped = "left <Picture 2>, right <picture  1>, again <Picture 2>. <Audio 1> <Subject 1>";
+    const f = await boundClip(t, prompt);
+    const history = f.clip().results;
+    const assertClip = (text: string, images: string[]) => {
+        const clip = f.clip();
+        assert.equal(clip.prompt, text);
+        assert.equal(clip.promptSourceHash, HASH);
+        assert.equal(clip.inputOutdated, true);
+        assert.deepEqual(clip.results, history);
+        assert.deepEqual(compileReferenceSubmission(f.project(), clip).references.filter(r => r.mediaType === "image").map(r => r.id), images);
+    };
+    const rev = f.address().expectedCanvasRevision;
+    const request = f.request("studio-swap", { canvasEdit: f.address() });
+    await f.service.edit("episode", request);
+    assertClip(swapped, ["b", "a"]);
+    assert.equal(f.address().expectedCanvasRevision, rev + 1);
+    await f.service.edit("episode", request);
+    assert.equal(f.address().expectedCanvasRevision, rev + 1, "replay never swaps twice");
+    await f.prepare("refresh");
+    assertClip(swapped, ["b", "a"]);
+    await f.service.edit("episode", f.request("legacy", { order: ["a", "voice", "off", "b"] }));
+    assertClip(prompt, ["a", "b"]);
+    await f.prepare("legacy-prepare");
+    assertClip(prompt, ["a", "b"]);
+    await f.service.edit("episode", f.request("h3", { canvasEdit: f.address(), additionsMode: "replace", additions: f.clip().referenceBindings }));
+    assertClip(swapped, ["b", "a"]);
+});
+
+test("removing a named Picture or losing either revision rolls back policy, prompt and history together", async t => {
+    const f = await boundClip(t, "keep <Picture 1>");
+    const before = f.project(), original = f.service.get("episode");
+    const rejected = async (request: ReturnType<typeof f.request>, pattern: RegExp) => {
+        await assert.rejects(async () => f.service.edit("episode", request), pattern);
+        assert.deepEqual(f.project(), before);
+        assert.deepEqual(f.service.get("episode").draft, original.draft);
+        assert.equal(f.revision(), original.revision);
+    };
+    await rejected(f.request("disable", { canvasEdit: f.address(), disabled: ["a", "off"] }), /CLIP_PICTURE_CONFLICT.*Picture 1.*a/);
+    await rejected(f.request("remove", { canvasEdit: f.address(), additionsMode: "replace", excluded: [slot("a")] }), /CLIP_PICTURE_CONFLICT/);
+    await rejected(f.request("canvas-revision", { canvasEdit: { ...f.address(), expectedCanvasRevision: 0 } }), /画布版本/);
+    await rejected({ ...f.request("draft-revision", { canvasEdit: f.address() }), expectedRevision: 0 }, /版本|revision/i);
+    await f.service.edit("episode", f.request("disable-other", { canvasEdit: f.address(), disabled: ["off", "b"] }));
+    assert.equal(f.clip().prompt, "keep <Picture 1>");
+    assert.deepEqual(compileReferenceSubmission(f.project(), f.clip()).references.map(r => r.id), ["voice", "a"]);
+});
+
+test("Studio preserves alias slots until dispatch and never renumbers Picture for non-image moves", async t => {
+    const f = await boundClip(t, "<Picture 1> A; <Picture 2> B");
+    await f.service.edit("episode", f.request("only-inactive", { canvasEdit: f.address(), order: ["off", "voice", "a", "b"] }));
+    assert.equal(f.clip().prompt, "<Picture 1> A; <Picture 2> B");
+    const bindings = [slot("a", "image", "scene"), slot("b", "image", "scene"), slot("prop")];
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [{
+        type: "update_h3_segment", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+        patch: { prompt: "A <Picture 1> B <Picture 2> C <Picture 3>", referenceBindings: bindings, referenceOrder: ["a", "b", "prop"] },
+    }], { operationId: "scene-setup", runtimeWrite: true });
+    await f.service.edit("episode", f.request("swap-scenes", { canvasEdit: f.address(), order: ["b", "prop", "a"], disabled: [] }));
+    assert.equal(f.clip().prompt, "A <Picture 3> B <Picture 1> C <Picture 2>");
+    const payload = compileReferenceSubmission(f.project(), f.clip(), { collapseSceneSlots: true, sceneDigest: () => HASH });
+    assert.deepEqual(payload.references.map(r => r.id), ["b", "prop"]);
+    assert.equal(payload.sceneReferenceAliases?.a, "b");
+    assert.equal(payload.compiledPrompt, "A <Picture 1> B <Picture 1> C <Picture 2>");
+    assert.equal(f.clip().prompt, "A <Picture 3> B <Picture 1> C <Picture 2>");
+});
+
+test("H3 and Studio persist live outfit slots through prepare without copying them into ordinary bindings", async t => {
+    const f = await boundClip(t, "hero <Picture 1> scene <Picture 2> prop <Picture 3>");
+    const outfit = { id: "day", name: "常服", role: "character_turnaround", storageKey: "image:day", url: "/media/image%3Aday", enabled: true };
+    const hero = { id: "g", characterNodeId: "hero", characterAssetId: "actor", characterName: "主角", outfits: [outfit], outfitEnabled: true };
+    const look = characterGroupBindings(hero)[0].id;
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [
+        { type: "add_node", id: "hero", nodeType: "character", position: { x: 0, y: 0 }, width: 250, height: 300, title: "主角",
+            metadata: { characterAssetId: "actor", characterImages: [outfit] } },
+        { type: "update_h3_segment", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+            patch: { referenceBindings: [slot("a"), slot("b")], referenceOrder: [look, "a", "b"], h3CharacterGroups: { g: hero } } },
+    ], { operationId: "live-look", runtimeWrite: true });
+    const check = (order: string[], prompt: string) => {
+        assert.deepEqual(f.clip().referenceOrder, order);
+        assert.deepEqual(f.clip().referenceBindings.map((item: any) => item.id), order.filter(id => id !== look));
+        assert.deepEqual(compileReferenceSubmission(f.project(), f.clip()).references.map(r => r.id), order);
+        assert.equal(f.clip().prompt, prompt);
+    };
+    const h3Order = ["b", look, "a"], studioOrder = ["a", look, "b"];
+    const h3Prompt = "hero <Picture 2> scene <Picture 3> prop <Picture 1>";
+    const studioPrompt = "hero <Picture 2> scene <Picture 1> prop <Picture 3>";
+    await f.service.edit("episode", f.request("h3-move", { canvasEdit: f.address(), order: [...h3Order, "unknown"], disabled: [],
+        additionsMode: "replace", additions: f.clip().referenceBindings }));
+    check(h3Order, h3Prompt);
+    await f.prepare("h3-reproject");
+    check(h3Order, h3Prompt);
+    await f.service.edit("episode", f.request("studio-move", { canvasEdit: f.address(), order: studioOrder, disabled: [] }));
+    check(studioOrder, studioPrompt);
+    await f.prepare("studio-reproject");
+    check(studioOrder, studioPrompt);
 });

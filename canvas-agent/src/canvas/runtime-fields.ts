@@ -15,7 +15,7 @@ export const H3_RUNTIME_NODE_FIELDS = [
     "cancelRequested", "errorDetails", "content", "storageKey",
 ] as const;
 export const H3_RUNTIME_SEGMENT_FIELDS = [
-    "status", "progress", "runtimeTaskId", "parentTaskId", "result", "resultStorageKey", "results", "errorDetails",
+    "status", "progress", "runtimeTaskId", "parentTaskId", "result", "resultStorageKey", "generationLogId", "results", "errorDetails",
     "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin",
 ] as const;
 export const H3_LOCAL_VIEW_FIELDS = [
@@ -30,3 +30,19 @@ export const H3_LOCAL_VIEW_FIELDS = [
 export const CANVAS_ACTIVE_TASK_NODE_FIELDS = [
     "status", "runProgress", "runtimeTaskId", "errorDetails", "generationTaskId",
 ] as const;
+
+/** A storage key identifies bytes, not a take. Older Clips without a receipt
+ * pointer may use a unique matching item, but not an arbitrary duplicate. */
+export function selectedH3Take(clip: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+    const key = clip?.resultStorageKey;
+    if (!clip || !key) return;
+    const logId = clip.generationLogId;
+    const rows = Array.isArray(clip.results) ? clip.results as Record<string, unknown>[] : [];
+    const matches = rows.filter(row => row?.storageKey === key && (!logId || row.generationLogId === logId));
+    const origin = clip.archivedResultOrigin as Record<string, unknown> | undefined;
+    if (origin?.storageKey === key && origin.generationLogId && (!logId || logId === origin.generationLogId)
+        && !matches.some(row => row.generationLogId && row.generationLogId !== origin.generationLogId)) {
+        return { ...matches[0], ...origin };
+    }
+    return matches.length === 1 ? matches[0] : undefined;
+}

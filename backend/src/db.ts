@@ -27,8 +27,7 @@ import { DB_FILE, MEDIA_DIR, ensureDataDirs } from "./config.js";
 import { prepareDatabaseUpgrade, DATABASE_SCHEMA_VERSION, MINIMUM_DATABASE_SCHEMA_VERSION } from "./database-upgrade.js";
 import { createDatabaseSnapshot } from "./database-snapshots.js";
 import { syncScriptNodeEdits } from "./drama/script-nodes.js";
-import { syncH3ModeEdits } from "./drama/h3-mode-sync.js";
-import { syncH3SegmentStructureEdits } from "./drama/canvas-production-sync.js";
+import { syncH3ProductionEdits } from "./drama/canvas-production-sync.js";
 import { syncImageReferenceEdits } from "./drama/image-inputs.js";
 import { productionLayoutPlanSchema, type ProductionLayoutPlan, type ProductionLayoutReceipt } from "@basketikun/canvas-agent/drama/production-contract";
 import { completedImageSlots, dropImageSlots, entityImageTarget, entityNodeImageUpdates, sharedEntityOutput, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
@@ -39,7 +38,8 @@ import { addedNodeIds, clipRecreated, collaborationError, commandFingerprint, ty
 import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import * as Y from "yjs";
 import { textSuggestionInputSchema, type CanvasTextSuggestion } from "@basketikun/canvas-agent/schemas";
-import { H3_RUNTIME_SEGMENT_FIELDS } from "@basketikun/canvas-agent/runtime-fields";
+import { h3ResultHistory, restoredH3Output } from "./canvas/h3-task-writeback.js";
+import { H3_RUNTIME_SEGMENT_FIELDS, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { editedTextTargets, loadTextDocument, readText, replaceText, textKey, textOperation, textTargetSchema, type CanvasTextTarget } from "./canvas/collaborative-text.js";
 import { reconstructCanvasHistory } from "./canvas/history-maintenance.js";
@@ -725,37 +725,29 @@ export class BackendDatabase {
         let storageKey = "";
         let mimeType = "video/mp4";
         let generationLogId = logUsable ? log!.id : "";
+        let taskId = logUsable ? log!.runtimeTaskId : undefined;
         if (logUsable) {
             const output = log!.outputs.find((item) => (!requestedKey || item.storageKey === requestedKey) && String(item.mimeType || "video/mp4").startsWith("video/"));
             storageKey = String(output?.storageKey || "");
             mimeType = String(output?.mimeType || "video/mp4");
         } else {
-            const kept = (Array.isArray(segment.results) ? segment.results as Array<Record<string, unknown>> : [])
-                .find((item) => String(item.storageKey || "") === requestedKey
+            const matches = (Array.isArray(segment.results) ? segment.results as Array<Record<string, unknown>> : [])
+                .filter((item) => String(item.storageKey || "") === requestedKey
+                    && (!operation.generationLogId || item.generationLogId === operation.generationLogId)
                     && (String(item.mimeType || "video/").startsWith("video/") || requestedKey.startsWith("video:")));
-            if (!kept) throw new Error("历史输出不属于当前 H3 节点");
+            if (matches.length !== 1) throw new Error("历史输出不属于当前 H3 节点，或缺少唯一版本凭证");
+            const [kept] = matches;
+            taskId = String(kept.taskId || "");
             storageKey = String(kept.storageKey);
             mimeType = String(kept.mimeType || "video/mp4");
             generationLogId = String(kept.generationLogId || "");
         }
         const media = storageKey ? this.getMediaFile(storageKey) : null;
         if (!media || !fs.existsSync(media.filePath)) throw new Error("历史输出媒体已丢失，不能还原");
-        const url = `/media/${encodeURIComponent(storageKey)}`;
-        // 保留 Clip 自己留存的其它历史结果，只把被选中的这一项标为 restore 并放到首位。
-        // 之前整体替换成单条会让只在 results[] 留存、日志已裁剪的版本永久消失，再次按 storageKey 还原会报「不属于当前节点」。
-        const priorResults = (Array.isArray(segment.results) ? segment.results as Array<Record<string, unknown>> : [])
-            .filter((item) => String(item.storageKey || "") !== storageKey)
-            .map((item) => ({ ...item }));
         return { type: "update_h3_segment", nodeId, segmentId, patch: {
             ...withH3ParameterEdits(segment, settings),
-            // restore 是真实写回：在当前结果条目上落来源标记 + 生成日志凭证，
-            // 段版本派生据此把「当前项」显示为 restore（切版本），其余历史版本仍读各自生成日志来源。
-            result: url, resultStorageKey: storageKey, results: [{
-                url, storageKey, mimeType,
-                ...(generationLogId ? { generationLogId } : {}), source: "restore",
-            }, ...priorResults],
-            status: "success", progress: 1, runtimeTaskId: "", cacheFingerprint: "",
-            firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "",
+            ...restoredH3Output(segment, { storageKey, mimeType,
+                ...(generationLogId ? { generationLogId } : {}), ...(taskId ? { taskId } : {}) }),
         } };
     }
 
@@ -1088,9 +1080,6 @@ export class BackendDatabase {
             // 并在 applyCanvasProjectOperations 内按「旧正文六段式 ∨ 有投影 ∨ promptCustom」细分启用。
             // 草稿自由文本段（无投影、旧正文非六段、未标 promptCustom）不受影响。
             const sixSectionGate = !context?.runtimeWrite;
-            // 方案二：画布与制作台对等维护 Clip。操作前保存 H3 节点段列表快照，供回写制作稿时对比增删重排。
-            const segmentBaseline = !context?.runtimeWrite && !String(context?.source?.clientId || "").startsWith("production:")
-                ? { nodes: structuredClone((Array.isArray(project.nodes) ? project.nodes as Record<string, any>[] : []).filter(node => String((node as Record<string, any>).type || "").startsWith("minimax-h3:"))) } : undefined;
             const checkpoint = this.db.prepare("SELECT 1 FROM canvas_collaboration_checkpoints WHERE project_id = ?").get(id);
             if (!checkpoint) {
                 this.db.prepare("INSERT INTO canvas_collaboration_checkpoints (project_id, revision, data_json) VALUES (?, ?, ?)").run(id, currentRevision, JSON.stringify(current));
@@ -1280,7 +1269,7 @@ export class BackendDatabase {
                 operationResults.push(...result);
             }
             const productionUpdates = [...(scriptBaseline ? syncScriptNodeEdits(this, id, scriptBaseline, project) : []), ...entitySync.updates,
-                ...syncH3ModeEdits(this, id, current, project, context), ...(segmentBaseline ? syncH3SegmentStructureEdits(this, id, segmentBaseline, project, context) : [])];
+                ...syncH3ProductionEdits(this, id, assetBefore, project, operationId, context)];
             if (imageInputBaseline) {
                 const synced = syncImageReferenceEdits(this, id, imageInputBaseline, project);
                 productionUpdates.push(...synced.updates);
@@ -1445,15 +1434,19 @@ export class BackendDatabase {
             ...(task.error ? { errorDetails: task.error } : {}),
         };
         if (output) {
-            if (!inputOutdated && (task.result?.specification as Record<string, unknown> | undefined)?.status !== 'mismatch') {
+            const select = task.status === "succeeded" && !inputOutdated &&
+                (task.result?.specification as Record<string, unknown> | undefined)?.status !== "mismatch";
+            if (select) {
                 segmentPatch.result = output.url;
                 segmentPatch.resultStorageKey = output.storageKey;
+                segmentPatch.generationLogId = binding.generationLogId || "";
+            } else if (!segments[index].generationLogId) {
+                // Preserve an unambiguous legacy selection before appending another same-byte attempt.
+                const prior = selectedH3Take(segments[index]);
+                if (prior?.generationLogId) segmentPatch.generationLogId = prior.generationLogId;
             }
-            const previousResults = Array.isArray(segments[index].results) ? segments[index].results as Array<Record<string, unknown>> : [];
-            segmentPatch.results = [
-                ...previousResults.filter((item) => String(item.url || "") !== String(output.url || "")),
-                { ...output, name: `Clip ${index + 1}`, taskId: task.id, ...(binding.generationLogId ? { generationLogId: binding.generationLogId } : {}), inputHash: frozenHash },
-            ];
+            segmentPatch.results = h3ResultHistory(segments[index], { ...output, name: `Clip ${index + 1}`,
+                taskId: task.id, ...(binding.generationLogId ? { generationLogId: binding.generationLogId } : {}), inputHash: frozenHash });
         }
         const operations: CanvasOperation[] = [{
             type: "update_h3_segment",
@@ -1471,7 +1464,7 @@ export class BackendDatabase {
             runProgress: Math.max(Number(active?.progress || 0), task.progress),
             runtimeTaskId: String(active?.parentTaskId || (active?.status === "awaiting_confirmation" ? active?.runtimeTaskId : "") || ""),
         };
-        if (output && !inputOutdated) {
+        if (output && segmentPatch.resultStorageKey) {
             nodeMetadataPatch.content = output.url;
             nodeMetadataPatch.storageKey = output.storageKey;
         }
@@ -3138,9 +3131,11 @@ export class BackendDatabase {
     updateTask(id: string, patch: { status?: RuntimeTaskStatus; progress?: number; result?: Record<string, unknown> | null; error?: string | null; executor?: string; params?: Record<string, unknown> }): RuntimeTask {
         const current = this.getTask(id);
         if (!current) throw new Error(`Task not found: ${id}`);
-        const nextParams = patch.params || patch.executor
+        const nextParams: Record<string, unknown> = patch.params || patch.executor
             ? { ...current.params, ...(patch.params || {}), ...(patch.executor ? { executor: patch.executor } : {}) }
             : current.params;
+        // 不依赖排队回调最终被唤醒；取消或终结即清除当前等待原因。
+        if (patch.status && patch.status !== "queued" && patch.status !== "running" && nextParams.waitReason) nextParams.waitReason = "";
         const next = {
             ...current,
             ...patch,

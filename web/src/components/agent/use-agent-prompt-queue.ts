@@ -146,9 +146,18 @@ export function useAgentPromptQueue(options: UseAgentPromptQueueOptions) {
         insertionStartRevisionRef.current = current.codexRuntime.revision;
         insertionAcknowledgedRef.current = false;
         current.updatePromptQueue((items) => moveAgentPromptToFront(items, id).map((candidate) => candidate.id === id ? { ...candidate, status: "interrupting", error: undefined } : candidate));
+        const stillInserting = () => {
+            if (insertionIdRef.current !== id) return false;
+            if (useAgentStore.getState().queuedPrompts.some(entry => entry.id === id && entry.status === "interrupting")) return true;
+            insertionIdRef.current = "";
+            setDispatchEpoch(epoch => epoch + 1);
+            return false;
+        };
         try {
             await flushAgentPromptQueue();
+            if (!stillInserting()) return;
             await interruptCodexTurn(endpoint, token, item.threadId);
+            if (!stillInserting()) return;
             const afterAck = useAgentStore.getState();
             if (afterAck.activeThreadId !== item.threadId || afterAck.conversation.conversationId !== item.conversationId) {
                 afterAck.updatePromptQueue((items) => updateAgentPrompt(items, id, "failed", i18n.t("agent.queue.conversationChanged")));
@@ -158,6 +167,7 @@ export function useAgentPromptQueue(options: UseAgentPromptQueueOptions) {
             insertionAcknowledgedRef.current = true;
             await reconcileRef.current();
         } catch (error) {
+            if (!stillInserting()) return;
             useAgentStore.getState().updatePromptQueue((items) => updateAgentPrompt(items, id, "failed", error instanceof Error ? error.message : "Interrupt failed"));
             insertionIdRef.current = "";
             insertionAcknowledgedRef.current = false;

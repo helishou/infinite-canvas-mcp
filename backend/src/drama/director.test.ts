@@ -491,6 +491,55 @@ test("production source tombstones restore stale edits and protect a revived gen
     assert.equal((service.get("ep").draft.director!.source.asset_plan as Array<Record<string, unknown>>).some(item => item.id === "PROP_LIFE"), false);
 });
 
+test("Studio ops reject a late patch against a reused source ID across the canvas and episode routes", async t => {
+    const { db, service, stores } = fixture(t);
+    const source = doc();
+    source.source.asset_plan = [{ id: "prop", asset_id: "prop", asset_name: "Original", kind: "prop", description: "first", depends_on: [] }];
+    source.sourceHash = directorHash(source.source);
+    await publish(service, source);
+    const initial = service.get("ep");
+    const app = express();
+    app.use(express.json());
+    registerDramaProductionRoutes(app, service);
+    registerDramaProductionRoutes(app, new EpisodeProductionService(db, undefined, undefined, true, () => {}), undefined, "/canvas/projects/:episodeId/production");
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    t.after(() => new Promise<void>(resolve => server.close(() => resolve())));
+    const post = (operationId: string, expectedRevision: number, ops: unknown[], alias = false) =>
+        fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/${alias ? "canvas/projects/canvas" : "drama/episodes/ep"}/production/ops`, {
+            method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ operationId, expectedRevision, ops }),
+        });
+    const patch = (description: string) => ({ type: "patch_director_source", entity: "asset", id: "prop", patch: { description } });
+    const original = [patch("acknowledged")];
+    assert.equal((await post("first", initial.revision, original)).status, 200);
+    const base = service.get("ep").revision;
+    assert.equal((await post("remove", base, [{ type: "delete_director_asset", id: "prop", confirmed: true }])).status, 200);
+    const removed = service.get("ep").revision;
+    assert.equal((await post("recreate", removed, [patch("replacement")], true)).status, 200);
+    const replacement = service.get("ep");
+    const canvas = db.getCanvasProject("canvas");
+    for (const [op, revision] of [["old", base], ["absent", removed]] as const) {
+        const response = await post(op, revision, [
+            { type: "patch_director_source", entity: "shot", id: "s0", patch: { visual: "must roll back" } },
+            patch("must never replace"),
+        ]);
+        assert.equal(response.status, 400, "a rejected source identity must not invite a blind 409 retry");
+        assert.equal((await response.json() as { code: string }).code, "BASE_HISTORY_UNAVAILABLE");
+        assert.equal(service.operationReceipt("ep", op), undefined);
+        assert.deepEqual(service.get("ep"), replacement);
+        assert.deepEqual(db.getCanvasProject("canvas"), canvas);
+    }
+    assert.equal((await post("first", initial.revision, original, true)).status, 200);
+    assert.deepEqual(service.get("ep"), replacement, "the original receipt can replay but never writes over a replacement");
+    assert.equal((await post("sibling", replacement.revision, [{ type: "patch_director_source", entity: "shot", id: "s0", patch: { visual: "independent" } }])).status, 200);
+    assert.equal((await post("same-generation", replacement.revision, [patch("accepted")])).status, 200);
+    const saved = service.get("ep");
+    assert.equal((saved.draft.director!.source.asset_plan as any[])[0].description, "accepted");
+    assert.equal((saved.draft.director!.source.shots as any[])[0].visual, "independent");
+    assert.deepEqual(saved.published, initial.published);
+    assert.equal(stores.tasks.list().length, 0);
+});
+
 test("multi-shot Segment is preserved, invalid windows remain saved but blocked, and legacy fixtures are rejected", async t => {
     const { service } = fixture(t); const d = doc(4);
     const segments = d.source.segments as any[];

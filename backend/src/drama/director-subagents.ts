@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import type { Router } from "express";
 import { DIRECTOR_SUBAGENT_KIND, directorSubagentSchema, type DirectorSubagentInput, type DirectorSubagentSummary } from "@basketikun/canvas-agent/agent/delegation";
 import type { ProductionAgentPool, ProductionAgentRequest } from "@basketikun/canvas-agent/agent/production";
@@ -76,12 +77,15 @@ export class DirectorSubagents {
             const commands = (task.result?.commands || {}) as Record<string, string>;
             const intent = input.continuationIntent || "automatic";
             const commandIdentity = input.action === "continue" ? `continue:${intent}` : "recover";
-            if (commands[input.operationId]) {
+            if (Object.hasOwn(commands, input.operationId)) {
                 if (commands[input.operationId] !== commandIdentity && commands[input.operationId] !== input.action) throw new Error("OPERATION_REUSE_MISMATCH");
                 return { ok: true, task: this.summary(task), replayed: true };
             }
             if (this.active.has(task.id) || ["queued", "running"].includes(task.status)) throw new Error("WORK_BUSY: 原任务仍在执行");
-            if (input.action === "continue" && (task.result?.status !== "partial" || !task.result?.cursor)) throw new Error("WORK_NOT_PARTIAL: 只能续写有游标的 partial 产物");
+            // The last successful artifact stays readable across a failed or cancelled continuation.
+            // Its cursor is history, not permission to start another turn.
+            if (input.action === "continue" && (task.status !== "succeeded" || task.result?.status !== "partial" || !task.result?.cursor))
+                throw new Error("WORK_NOT_PARTIAL: 只能续写最近一次执行成功且有游标的 partial 产物；失败后有原回合身份时可用 recover 读回");
             if (!task.result?.workerThreadId || input.action === "recover" && !task.result?.workerTurnId) throw new Error("AGENT_RECOVERY_REQUIRED: 缺少原线程/回合身份，未重跑");
             if (input.action === "recover" && task.status !== "failed") throw new Error("WORK_NOT_INTERRUPTED");
             if (input.action === "continue" && this.validity(task) === "stale") throw new Error("WORK_INPUT_CHANGED: 原输入已变化");
@@ -144,6 +148,19 @@ export class DirectorSubagents {
             if (tasks.length < 500) break;
         }
     }
+    private inFlight(attempt: RuntimeTask) {
+        const current = this.stores.tasks.get(attempt.id);
+        // Each accepted continue/recover appends one immutable receipt. A late worker
+        // can see the same task running again, but it no longer owns that command set.
+        if (!current || (current.status !== "queued" && current.status !== "running")
+            || !isDeepStrictEqual(current.result?.commands, attempt.result?.commands)) return;
+        return current;
+    }
+    private recordIdentity(attempt: RuntimeTask, key: "workerThreadId" | "workerTurnId", value: string) {
+        const current = this.inFlight(attempt);
+        if (current?.status !== "running" || current.result?.[key] || !value.trim()) return;
+        this.update(attempt.id, { result: { ...current.result, [key]: value } });
+    }
     private async run(task: RuntimeTask, recoverOutput = false, command = "spawn") {
         this.active.add(task.id);
         try {
@@ -152,24 +169,32 @@ export class DirectorSubagents {
             const professional = (input.professional || packet) as ReturnType<typeof professionalContract> | undefined;
             const loaded = professional ? loadWorkContract(professional) : undefined;
             const runtime = loaded?.runtime;
+            if (this.inFlight(task)?.status !== "queued") return;
             this.update(task.id, { status: "running" });
+            if (this.inFlight(task)?.status !== "running") return;
             const response = await this.agents.run({ workId: `${task.id}:${command}`, cwd: this.cwd, model: input.model as string | undefined, effort: input.effort as ProductionAgentRequest["effort"], review: input.role === "review", historyVisible: true, historyTitle: String(input.title), schema: outputSchema,
                 threadId: task.result?.workerThreadId as string | undefined, turnId: task.result?.workerTurnId as string | undefined, recoverOutput,
                 readRoots: runtime ? [runtime.path] : undefined,
                 prompt: `你是主导演的${input.role}子代理。返回严格 JSON（status、summary、content、unresolved、cursor）。只读专业文件，不写文件、业务数据，不生成、不再委派。必载专业文件已在下文预载，不重复读取；按固定合同执行，其他引用仅按需读取。正式工作包事实与冻结交付模式优先于补充说明和旧入口选择题。complete 返回完整建议，partial 必须给非空 cursor；证据不足返回 needs_human。不猜测审核通过。\n任务：${input.title}\n要求：${input.prompt}\n专业合同：${JSON.stringify(professional || {})}\n正式冻结工作包：${packet ? JSON.stringify(packet) : "unbound；只提供自由建议"}\n补充说明：${input.context}\n续写游标：${task.result?.cursor || "首次"}\n${loaded?.text || ""}`,
-                onThread: threadId => { const current = this.stores.tasks.get(task.id)!; this.update(task.id, { status: "running", result: { ...current.result, workerThreadId: threadId } }); },
-                onTurn: turnId => { const current = this.stores.tasks.get(task.id)!; this.update(task.id, { result: { ...current.result, workerTurnId: turnId } }); },
+                onThread: threadId => this.recordIdentity(task, "workerThreadId", threadId),
+                onTurn: turnId => this.recordIdentity(task, "workerTurnId", turnId),
             });
-            const output = response.output as Record<string, unknown>;
-            if (!output || !["complete", "partial", "needs_human"].includes(String(output.status)) || typeof output.summary !== "string" || typeof output.content !== "string" || !Array.isArray(output.unresolved) || output.unresolved.some(item => typeof item !== "string") || output.status === "partial" && (typeof output.cursor !== "string" || !output.cursor.trim())) throw new Error("子代理返回不符合交付合同");
-            const current = this.stores.tasks.get(task.id)!;
-            if (!["queued", "running"].includes(current.status)) return;
+            const current = this.inFlight(task);
+            if (current?.status !== "running") return;
+            if (!response.threadId?.trim() || current.result?.workerThreadId && current.result.workerThreadId !== response.threadId)
+                throw new Error("AGENT_THREAD_MISMATCH: 子代理结果不属于原线程");
+            // Only advice fields come from the worker. Receipts, adoption and recovery IDs belong to the backend.
+            const { status, summary, content, unresolved, cursor } = (response.output ?? {}) as Record<string, unknown>;
+            if (typeof status !== "string" || !outputSchema.properties.status.enum.includes(status)
+                || typeof summary !== "string" || typeof content !== "string" || !Array.isArray(unresolved)
+                || unresolved.some(item => typeof item !== "string") || cursor !== undefined && typeof cursor !== "string"
+                || status === "partial" && !cursor?.trim()) throw new Error("子代理返回不符合交付合同");
+            const output = { status, summary, content, unresolved, cursor };
             const artifact = directorArtifact(packet?.inputHash, professional?.runtimeId, output, professional?.contractHash);
             this.update(task.id, { status: "succeeded", progress: 1, result: { ...current.result, ...output, artifactHash: artifact.artifactHash,
                 artifacts: [...((current.result?.artifacts || []) as unknown[]), artifact], workerThreadId: response.threadId }, error: null });
         } catch (error) {
-            const current = this.stores.tasks.get(task.id);
-            if (current && ["queued", "running"].includes(current.status)) this.update(task.id, { status: "failed", error: error instanceof Error ? error.message : String(error) });
+            if (this.inFlight(task)) this.update(task.id, { status: "failed", error: error instanceof Error ? error.message : String(error) });
         } finally { this.active.delete(task.id); }
     }
 }

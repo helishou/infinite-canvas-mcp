@@ -22,13 +22,15 @@ import { useAssetStore } from "@/stores/use-asset-store";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { StudioShotReferences } from "./studio-shot-references";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
+import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/backend-api";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
+import { matchingSubmissionPlan, studioClipReferences } from "./studio-clip-references";
 import { assignReferenceOrdinals, referenceMediaTypeOf, type ReferenceMediaType } from "./studio-reference-ordinals";
 import { batchForcePrompt, forcedBatchResult } from "./studio-batch-force";
 import { batchPrerunTargetKey, reviewStudioBatchPrerun, sameBatchPrerunTargets, type BatchPrerunTarget } from "./studio-batch-prerun";
-import { buildSegmentTargetIndex, findSegmentTarget } from "./studio-segment-targets";
+import { requireStudioLiveClip, studioLiveClipIndex, uniqueClipMediaByTarget } from "./studio-live-clips";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
 import { deriveFinalStale, SOURCE_LABEL } from "./use-studio-data";
@@ -731,16 +733,14 @@ type SegmentVoiceTruth = {
 };
 
 /** Pure selection from the same confirmed canvas and production that drive the storyboard. */
-function panelSegmentSnapshot(ep: StudioEpisode, segmentId: string, project: Row, clipGroups: unknown) {
+function panelSegmentSnapshot(ep: StudioEpisode, segmentId: string, project: Row, draft?: Record<string, unknown>) {
     if (!ep.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
     const nodes = (Array.isArray(project.nodes) ? project.nodes : []) as Row[];
-    const target = findSegmentTarget({ clipGroups, nodes }, segmentId, "panel");
-    const nodeId = target?.nodeId;
-    const canvasSegmentId = target?.segmentId;
-    if (!nodeId || !canvasSegmentId) throw new Error("该段尚未同步到画布 H3 节点，请先在画布中打开本集");
-    const node = nodes.find(n => str(n.id) === nodeId);
-    const seg = ((Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Row[]).find(s => str(s.id) === canvasSegmentId);
-    return { canvasId: ep.canvasId, nodeId, canvasSegmentId, revision: Number(project.revision || 0), nodes, node, seg };
+    const target = requireStudioLiveClip(studioLiveClipIndex(nodes, ep.id, draft), segmentId);
+    return {
+        canvasId: ep.canvasId, nodeId: target.nodeId, canvasSegmentId: target.segmentId,
+        revision: Number(project.revision || 0), nodes, node: target.node as Row, seg: target.clip as Row, project,
+    };
 }
 
 /** Before a write, keep reading its latest canvas/revision from the backend. */
@@ -748,9 +748,9 @@ async function loadPanelSegment(ep: StudioEpisode, segmentId: string) {
     if (!ep.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
     const [project, episode] = await Promise.all([
         fetchBackendProject(ep.canvasId),
-        fetchEpisodeProduction(ep.id).catch(() => null),
+        fetchEpisodeProduction(ep.id),
     ]);
-    return panelSegmentSnapshot(ep, segmentId, (project.project || project) as Row, episode?.production?.draft?.clipGroups);
+    return panelSegmentSnapshot(ep, segmentId, (project.project || project) as Row, episode.production?.draft as Record<string, unknown> | undefined);
 }
 
 function projectSegmentVoiceTruth(target: ReturnType<typeof panelSegmentSnapshot>): SegmentVoiceTruth {
@@ -798,19 +798,18 @@ function projectSegmentVoiceTruth(target: ReturnType<typeof panelSegmentSnapshot
  * 写回段级音色真值：整张 h3CharacterGroups 映射一起发送，绕过深合并歧义。
  * buildPatch 可同时改 audioReferenceMode 与逐组 voiceEnabled，保证模式与开关一次原子落盘。
  */
-async function applySegmentVoicePatch(truth: SegmentVoiceTruth, buildPatch: (groups: Record<string, Row>) => Record<string, unknown>): Promise<void> {
-    const projectRes = await fetchBackendProject(truth.canvasId);
-    const project = ((projectRes as any).project || projectRes) as Row;
-    const nodes = (Array.isArray(project?.nodes) ? project.nodes : []) as Row[];
-    const node = nodes.find(n => str(n.id) === truth.nodeId);
-    const seg = ((Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []) as Row[]).find(s => str(s.id) === truth.canvasSegmentId);
-    if (!seg) throw new Error("段数据已变化，请刷新后重试");
+async function applySegmentVoicePatch(ep: StudioEpisode, targetId: string, truth: SegmentVoiceTruth, buildPatch: (groups: Record<string, Row>) => Record<string, unknown>): Promise<void> {
+    const current = await loadPanelSegment(ep, targetId);
+    if (current.canvasId !== truth.canvasId || current.nodeId !== truth.nodeId || current.canvasSegmentId !== truth.canvasSegmentId) {
+        throw new Error("段数据已变化，请刷新后重试");
+    }
+    const { seg } = current;
     const groups = { ...((seg.h3CharacterGroups || {}) as Record<string, Row>) };
     const patch = buildPatch(groups);
     await applyBackendCanvasOperations(truth.canvasId, [{
         type: "update_h3_segment", nodeId: truth.nodeId, segmentId: truth.canvasSegmentId,
         patch: { ...patch, h3CharacterGroups: groups },
-    }], Number(project?.revision || truth.revision || 0));
+    }], current.revision);
 }
 
 /** 段 → 画布 H3 Clip 目标解析（参考图策略 / 视频重跑共用；generation_logs.segmentId 用画布 Clip id）。 */
@@ -835,14 +834,11 @@ async function resolveSegmentCanvasTargetsForPanel(ep: StudioEpisode, segmentIds
     ]);
     const project = ((projectRes as any).project || projectRes) as Row;
     const draft = ((prodRes?.production?.draft || {}) as Record<string, unknown>);
-    const index = buildSegmentTargetIndex({
-        clipGroups: draft.clipGroups,
-        nodes: Array.isArray(project?.nodes) ? project.nodes : [],
-    });
+    const { byTarget } = studioLiveClipIndex(project.nodes, ep.id, draft);
     const resolved = new Map<string, { nodeId: string; segmentId: string }>();
     for (const id of segmentIds) {
-        const hit = index.get(id);
-        if (hit) resolved.set(id, hit);
+        const hit = byTarget.get(id);
+        if (hit) resolved.set(id, { nodeId: hit.nodeId, segmentId: hit.segmentId });
     }
     return resolved;
 }
@@ -881,22 +877,15 @@ async function projectSegmentReferenceTruth(
 ): Promise<SegmentReferenceTruth> {
     if (!target.seg) throw new Error("段数据已变化，请刷新后重试");
     const subjectRegistry = sourceOf(production)?.subject_registry;
-    // 段弹窗真值 = 画布存储段的 referenceBindings（prepare 时由源稿直接投影写入）。
-    // 不再读派生轨覆盖：源稿改动只有在 prepare 投影落画布后才可见，保证单一数据源。
-    const shownSeg = target.seg;
-    const raw = (Array.isArray(shownSeg.referenceBindings) ? shownSeg.referenceBindings : []) as Row[];
-    const compiledOrder = (Array.isArray(shownSeg.referenceOrder) ? shownSeg.referenceOrder : []).map(str).filter(Boolean);
-    // 展示顺序以画布当前生效顺序为准：referenceOrder 缺行时按数组顺序补齐。
-    const ids = compiledOrder.length
-        ? [...compiledOrder, ...raw.map(b => str(b.id)).filter(id => id && !compiledOrder.includes(id))]
-        : raw.map(b => str(b.id));
+    // The editor and the board share the same confirmed project, order and group expansion.
+    const raw: Row[] = studioClipReferences(target.project, target.seg).referenceBindings;
     const bindings: SegmentReferenceView[] = raw.map((b, i) => ({
         id: str(b.id),
         label: str(b.label || b.name || `参考 ${i + 1}`),
         role: str(b.role),
         storageKey: str(b.storageKey),
         url: str(b.storageKey) ? backendMediaUrl(str(b.storageKey)) : str(b.url),
-        ordinal: Number.isFinite(Number(b.order)) ? Number(b.order) + 1 : i + 1,
+        ordinal: b.enabled === false || referenceMediaTypeOf(b) !== "image" ? 0 : Number(b.ordinal) || 0,
         enabled: b.enabled !== false,
         mediaType: str(b.mediaType),
         groupId: str(b.groupId),
@@ -970,32 +959,16 @@ async function projectSegmentReferenceTruth(
         if (!subjectId || !looks.length) continue;
         characters.push({ subjectId, nodeId: str(node.id), name: str(node.title || node.metadata?.characterName) || str(node.id), looks });
     }
-    let mode: "auto" | "manual" = "auto";
-    let truthOrder: string[] = ids;
-    let disabled: string[] = [];
-    {
-        const draft = (production?.draft || {}) as Record<string, unknown>;
-        const director = (draft.director || {}) as Record<string, unknown>;
-        // v2 制作的 referenceOverrides 真值在 director.source.segments[]，draft 不带旧 segments 投影数组。
-        const segments = (Array.isArray(director.source && (director.source as Row).segments) ? (director.source as Row).segments : (Array.isArray(draft.segments) ? draft.segments : [])) as Row[];
-        const ov = segments.find(s => str(s.id) === segmentId)?.referenceOverrides as Row | undefined;
-        if (ov && str(ov.mode) === "manual") {
-            mode = "manual";
-            truthOrder = Array.isArray(ov.order) ? ov.order.map(str).filter(Boolean) : ids;
-            disabled = Array.isArray(ov.disabled) ? ov.disabled.map(str).filter(Boolean) : [];
-        }
-    }
-    // disabled 真值优先取源稿覆写；画布 binding 上已 disabled 的也纳入（兼容尚未重新编译的场景）。
-    const disabledSet = new Set([...disabled, ...bindings.filter(b => !b.enabled).map(b => b.id)]);
-    // UI 顺序必须立即反映用户写入的覆写真值，不能等异步重新编译把画布 referenceOrder 改过来。
-    // 未列入覆写 order 的绑定按当前生效顺序追加到末尾（与后端 applySegmentReferenceOverrides 一致）。
-    const displayOrder = mode === "manual" ? [...truthOrder, ...ids.filter(id => !truthOrder.includes(id))] : ids;
-    bindings.sort((a, b) => displayOrder.indexOf(a.id) - displayOrder.indexOf(b.id));
+    // Read-only group slots still occupy positions. Omitting them from a scene
+    // swap or toggle would move every live outfit to the end of the Clip.
+    const order = bindings.map(b => b.id).filter(Boolean);
+    // The source owns the policy; only show changes once actually projected into H3.
+    const policy = rows(sourceOf(production)?.segments).find(s => str(s.id) === segmentId)?.referenceOverrides;
+    const mode = policy?.mode === "manual" ? "manual" : "auto";
     return {
         canvasId: target.canvasId, nodeId: target.nodeId, canvasSegmentId: target.canvasSegmentId,
         revision: target.revision,
-        bindings: bindings.map(b => ({ ...b, enabled: !disabledSet.has(b.id) })),
-        mode, order: truthOrder, disabled: [...disabledSet], looksByNode, characters,
+        bindings, mode, order, disabled: bindings.filter(b => b.id && !b.groupId && !b.enabled).map(b => b.id), looksByNode, characters,
     };
 }
 
@@ -2287,8 +2260,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     for (const a of artifacts) if (str(a.kind) === "h3" && str(a.targetId)) h3ByTarget.set(str(a.targetId), a);
     // 段卡片视频主视觉：clipMedia.targetId 是画布 H3 段的 draft 段 id（segId），按它关联真实产物。
     // 没匹配到就不填 URL——卡片显示占位，不拿别段视频冒充。
-    const clipByTarget = new Map<string, StudioClipMedia>();
-    for (const clip of clipMedia) if (clip.targetId && !clipByTarget.has(clip.targetId)) clipByTarget.set(clip.targetId, clip);
+    const clipByTarget = uniqueClipMediaByTarget(clipMedia);
     const shotById = new Map<string, Row>();
     const numberById = new Map<string, number>();
     const shotsBySegment = new Map<string, Row[]>();
@@ -2343,13 +2315,13 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const videoDuration = Number(clip?.duration || 0) || sec;
         // 生成和编辑使用同一份画布正文。历史编译快照不能覆盖空画布段。
         const prompt = str(clip?.prompt).trim() ? str(clip?.prompt) : "";
-        const canvasRefs = Array.isArray(clip?.referenceBindings) ? clip!.referenceBindings! : [];
+        const canvasRefs = Array.isArray(clip?.referenceBindings) ? rows(clip.referenceBindings).filter(ref => ref.enabled !== false) : undefined;
         // 后端派生真值：draft segment.state 挂 promptStatus/wait/upstream/references；无 state 时全部缺省，不编造。
         const segState = seg.state && typeof seg.state === "object" && !Array.isArray(seg.state) ? seg.state as StudioSegmentState : undefined;
         const stateRefs: StudioSegmentState["references"] = Array.isArray(segState?.references) ? segState!.references! : [];
         // 影策语义：拆镜完成就有「参考图N」占位 chip。画布绑定优先，未写入时回退后端读时占位投影，
         // 再回退 artifact 编译快照；占位条目的 storageKey 为空，前端不伪造 URL。
-        const refs = canvasRefs.length ? rows(canvasRefs)
+        const refs = canvasRefs !== undefined ? canvasRefs
             : stateRefs.length ? stateRefs.map((ref) => ({
                 id: str(ref.assetId) || str(ref.label), label: str(ref.label),
                 storageKey: str(ref.storageKey), ordinal: ref.ordinal,
@@ -2360,26 +2332,30 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 编号真值见 studio-reference-ordinals：编译序号 > label 编号 > 最大号 +1，非图片不占号。
         // 之前用数组下标兜底，视频/音频绑定和没有编译条目的绑定会撞号（实测 445 段里 102 段出现
         // 「两个参考图 2」），正文 <Picture 3> 因此匹配不到引用条、灰显成「参考」。
-        const assigned = assignReferenceOrdinals(refs as Array<Record<string, unknown>>, clip?.sceneAuthoredOrdinals ?? clip?.submissionOrdinals ?? undefined);
+        const assigned = assignReferenceOrdinals(refs as Array<Record<string, unknown>>, clip?.authoredOrdinals);
         const mediaTypes = assigned.map(item => item.media);
         const ordinals = assigned.map(item => item.ordinal);
-        const sheet = segState?.sceneSubmission?.sheet;
+        const submission = matchingSubmissionPlan(clip, segState);
+        const sheet = submission?.sheet;
         const thumbnails = refs.map((r, ri) => {
             const rawLabel = str(r.label);
             const bindingId = str(r.id || ("bindingId" in r ? r.bindingId : undefined));
-            const sceneAliases = segState?.sceneSubmission?.aliases ?? clip?.sceneReferenceAliases;
+            const sceneAliases = submission?.aliases;
             const sceneAlias = !!sceneAliases && Object.hasOwn(sceneAliases, bindingId);
             const media = mediaTypes[ri];
-            const ordinal = ordinals[ri];
             const storageKey = str(r.storageKey);
+            const missing = canvasRefs !== undefined && !storageKey && !str(r.url);
+            const ordinal = missing ? 0 : clip?.authoredOrdinals?.[bindingId] ?? ordinals[ri];
             const assetId = str(r.assetId);
             const nodeId = str(r.nodeId || r.sourceNodeId);
-            // 按标号/文案把 state.references 的 sent/missingReason 对齐到同一张参考图；匹配不到就不带真值。
-            const stateRef = (ordinal > 0 ? stateRefs.find(sr => referenceOrdinalOf(sr?.label) > 0 && referenceOrdinalOf(sr?.label) === ordinal) : undefined)
-                || stateRefs.find(sr => str(sr?.label) === rawLabel);
+            // A Picture number is a position, not identity. Never pin stale errors to a new image.
+            const stateRef = canvasRefs !== undefined
+                ? stateRefs.find(sr => assetId && sr.assetId === assetId && str(sr.storageKey) === storageKey)
+                : stateRefs.find(sr => ordinal > 0 && referenceOrdinalOf(sr.label) === ordinal)
+                    || stateRefs.find(sr => str(sr.label) === rawLabel);
             const resolvedName = str(r.name || "") || resolveAssetName(assetId || nodeId, assetNames) || rawLabel.replace(/[<>]/g, "").trim();
             return {
-                label: media !== "image" ? MEDIA_LABEL[media] : ordinal > 0 ? `图 ${ordinal}` : rawLabel.replace(/[<>]/g, "").trim() || "参考图",
+                label: media !== "image" ? MEDIA_LABEL[media] : missing ? "待补图" : ordinal > 0 ? `图 ${ordinal}` : rawLabel.replace(/[<>]/g, "").trim() || "参考图",
                 media,
                 storageKey,
                 url: storageKey ? backendMediaUrl(storageKey) : str(r.url),
@@ -2391,20 +2367,17 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
                 ordinal,
                 roleKind: referenceKindOf(`${rawLabel} ${str(r.role)} ${str(r.name || "")}`),
                 bindingId, sceneAlias, sheet: null as { columns: number; urls: string[] } | null,
-                submitOrdinal: segState?.sceneSubmission?.ordinals[bindingId] ?? clip?.submissionOrdinals?.[bindingId] ?? ordinal,
-                sent: stateRef?.sent,
+                submitOrdinal: submission?.ordinals[bindingId] ?? ordinal,
+                sent: missing ? false : stateRef?.sent,
                 missingReason: str(stateRef?.missingReason),
             };
         });
-        // 段卡、资产区、回执共用提交槽位；提示词编辑/校验继续使用原始绑定编号。
+        // 段卡和提示词使用 H3 原始编号；提交预览与回执才合并同图场景和分镜拼图。
         let submittedThumbnails = thumbnails;
         if (sheet || thumbnails.some(t => t.sceneAlias)) {
             const kept = thumbnails.filter(t => !t.sceneAlias && (!sheet || sheet.panelIds.indexOf(t.bindingId) < 1));
-            const pictures = kept.filter(t => t.media === "image").sort((a, b) => a.submitOrdinal - b.submitOrdinal);
-            let nextPicture = 0;
-            submittedThumbnails = kept.map(ref => {
-                if (ref.media !== "image") return ref;
-                const t = pictures[nextPicture++];
+            submittedThumbnails = kept.map(t => {
+                if (t.media !== "image") return t;
                 const item = t.ordinal === t.submitOrdinal ? t : { ...t, ordinal: t.submitOrdinal, label: `图 ${t.submitOrdinal}` };
                 if (!sheet || sheet.panelIds[0] !== t.bindingId) return item;
                 const urls = sheet.panelIds.map(id => thumbnails.find(row => row.bindingId === id)?.url || "");
@@ -2468,7 +2441,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 影策 storyboard/segment-parts 的「首帧」格即此语义；本地不再按剧目设置推断，直接读画布。
         const prevSeg = idx > 0 ? segments[idx - 1] : undefined;
         const prevClip = prevSeg ? clipByTarget.get(str(prevSeg.id)) : undefined;
-        const tailFromPrev = prevClip?.tailFrameContinuation === true;
+        const physicalPredecessor = prevClip && clip?.nodeId && prevClip.nodeId === clip.nodeId && clip.previousClipId === prevClip.id ? prevClip : undefined;
+        const tailFromPrev = physicalPredecessor?.tailFrameContinuation === true;
         const tailAnchorKey = tailFromPrev ? str(prevClip?.tailFrameAnchorKey) : "";
         const firstFrame = tailFromPrev ? {
             fromSegment: idx,
@@ -2490,6 +2464,10 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
             videoUrl, videoInputOutdated, videoStatus, videoDuration,
             firstFrame,
+            tailBoundary: physicalPredecessor && prevSeg ? {
+                from: str(prevSeg.id), to: segId, enabled: tailFromPrev,
+                alternate: physicalPredecessor.videoContinuation ? "视频续写" : physicalPredecessor.motionContextEnabled ? "潜空间续写" : "",
+            } : undefined,
             tailFrameContinuation: clip?.tailFrameContinuation === true,
         };
     });
@@ -2620,11 +2598,25 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const panelSnapshot = useMemo(() => {
         if (!editingSegmentId || !panelCanvas.data) return { target: null, error: "" };
         try {
-            return { target: panelSegmentSnapshot(ep, editingSegmentId, panelCanvas.data, production?.draft?.clipGroups), error: "" };
+            return { target: panelSegmentSnapshot(ep, editingSegmentId, panelCanvas.data, production?.draft as Record<string, unknown> | undefined), error: "" };
         } catch (error) {
             return { target: null, error: (error as Error).message };
         }
-    }, [editingSegmentId, ep.id, ep.canvasId, panelCanvas.data, production?.draft?.clipGroups]);
+    }, [editingSegmentId, ep.id, ep.canvasId, panelCanvas.data, production?.draft]);
+    // A successful reorder updates the confirmed Clip and its Picture numbers
+    // together. Only follow it in a clean editor still showing that same Clip.
+    const lastConfirmed = useRef<{ nodeId: string; segmentId: string; revision: number; prompt: string } | null>(null);
+    useLayoutEffect(() => {
+        const target = panelSnapshot.target, prior = lastConfirmed.current;
+        const prompt = target?.seg?.prompt;
+        if (!target || typeof prompt !== "string") { lastConfirmed.current = null; return; }
+        lastConfirmed.current = { nodeId: target.nodeId, segmentId: target.canvasSegmentId, revision: target.revision, prompt };
+        if (!prior || target.nodeId !== prior.nodeId || target.canvasSegmentId !== prior.segmentId
+            || target.revision <= prior.revision || prior.prompt !== promptBaseline || prompt === prior.prompt
+            || editPrompt !== promptBaseline || savingPrompt) return;
+        setEditPrompt(prompt);
+        setPromptBaseline(prompt);
+    }, [panelSnapshot.target, promptBaseline, editPrompt, savingPrompt]);
     // A late preview must not overwrite a newer raw copy, draft or another Clip's clipboard.
     const pendingCopy = useRef<AbortController | null>(null);
     useLayoutEffect(() => () => pendingCopy.current?.abort(), [
@@ -2662,6 +2654,29 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         }
     };
     const refreshPanelSnapshot = () => refreshStudioQueries(studioClient, studioScope, { episodeId: ep.id, dramaResources: [] });
+    const [savingTailBoundary, setSavingTailBoundary] = useState(false);
+    const tailBoundaryPending = useRef(false);
+    const saveTailBoundary = async (boundary: NonNullable<(typeof cards)[number]["tailBoundary"]>, enabled: boolean) => {
+        if (!production || production.archivedAt || tailBoundaryPending.current || boundary.enabled === enabled || (enabled && boundary.alternate)) return;
+        tailBoundaryPending.current = true;
+        setSavingTailBoundary(true);
+        try {
+            const saved = await editEpisodeProduction(ep.id, production.revision, [{
+                type: "set_director_boundary",
+                boundary: { from: boundary.from, to: boundary.to, tailFrame: enabled,
+                    motionContext: !enabled && boundary.alternate === "潜空间续写",
+                    videoContinuation: !enabled && boundary.alternate === "视频续写",
+                    reason: "制作台调整本段的上一段尾帧参考" },
+            }]);
+            if (!saved.ok) throw new Error("设置未保存");
+            await refreshPanelSnapshot();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "保存尾帧设置失败");
+        } finally {
+            tailBoundaryPending.current = false;
+            setSavingTailBoundary(false);
+        }
+    };
     const historyTruth = editingSegmentId ? clipMedia.find((clip) => clip.targetId === editingSegmentId) : undefined;
     const versionOwner = JSON.stringify([ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id, historyTruth?.storageKey, historyTruth?.generationLogId, versionReload]);
     const activeVersionRead = versionRead?.owner === versionOwner ? versionRead : undefined;
@@ -3068,7 +3083,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         if (voiceTruth.audioReferenceMode === mode) return;
         setVoiceModeBusy(true);
         try {
-            await applySegmentVoicePatch(voiceTruth, (groups) => {
+            await applySegmentVoicePatch(ep, editingSegmentId!, voiceTruth, (groups) => {
                 if (mode === "auto") {
                     // 恢复自动：把编译期从台词派生的组重新写回 voiceEnabled，让下游派生链一致。
                     const autoIds = new Set(voiceTruth.autoVoiceGroupIds);
@@ -3094,7 +3109,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         }
         setVoiceBusy(groupId);
         try {
-            await applySegmentVoicePatch(voiceTruth, (groups) => {
+            await applySegmentVoicePatch(ep, editingSegmentId!, voiceTruth, (groups) => {
                 const current = groups[groupId];
                 if (!current) throw new Error("角色组已变化，请刷新后重试");
                 groups[groupId] = { ...current, voiceEnabled: enabled };
@@ -3132,20 +3147,26 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         return () => { cancelled = true; };
     }, [editingSegmentId, panelSnapshot, production, panelCanvas.error, studioClient, studioScope]);
 
+    // Commit the exact Clip and the production revision shown in this editor.
+    // Retrying the same stale order against freshly fetched revisions loses edits.
+    const saveReferenceOrder = async (truth: SegmentReferenceTruth, order: string[], disabled: string[]) => {
+        if (!production || !editingSegmentId) throw new Error("制作稿已变化，请刷新后重试");
+        if (promptDirty || savingPrompt) throw new Error("请先保存当前提示词，再调整参考图");
+        await editEpisodeProduction(ep.id as never, production.revision, [{
+            type: "set_segment_reference_policy", segmentId: editingSegmentId, mode: "manual", order, disabled,
+            canvasEdit: { projectId: truth.canvasId, nodeId: truth.nodeId, segmentId: truth.canvasSegmentId, expectedCanvasRevision: truth.revision },
+        }]);
+    };
     /** 组内上移/下移：改 order（稳定 binding id 数组），保留当前 disabled，写 mode=manual。 */
     const handleReferenceMove = async (index: number, delta: number) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
-        const ids = refTruth.bindings.map(b => b.id);
+        const ids = [...refTruth.order];
         const target = index + delta;
-        if (target < 0 || target >= ids.length) return;
+        if (index < 0 || index >= ids.length || target < 0 || target >= ids.length) return;
         [ids[index], ids[target]] = [ids[target], ids[index]];
         setRefBusy(`move:${index}`);
         try {
-            await commitProductionOps(ep.id as never, [{
-                type: "set_segment_reference_policy", segmentId: editingSegmentId,
-                mode: "manual", order: ids, disabled: refTruth.disabled,
-            }]);
-            await prepareSegmentReference(ep.id as never, editingSegmentId);
+            await saveReferenceOrder(refTruth, ids, refTruth.disabled);
             message.success(delta < 0 ? "参考图已上移，画布已按新顺序投影" : "参考图已下移，画布已按新顺序投影");
             onChanged?.();
         } catch (error) { message.error(`参考图排序失败：${(error as Error).message}`); }
@@ -3153,14 +3174,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     };
     const handleReferenceToggle = async (bindingId: string, enabled: boolean) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
+        if (!bindingId || !refTruth.bindings.some(b => b.id === bindingId && !b.groupId)) return;
         const disabled = enabled ? refTruth.disabled.filter(id => id !== bindingId) : [...new Set([...refTruth.disabled, bindingId])];
         setRefBusy(`toggle:${bindingId}`);
         try {
-            await commitProductionOps(ep.id as never, [{
-                type: "set_segment_reference_policy", segmentId: editingSegmentId,
-                mode: "manual", order: refTruth.order, disabled,
-            }]);
-            await prepareSegmentReference(ep.id as never, editingSegmentId);
+            await saveReferenceOrder(refTruth, refTruth.order, disabled);
             message.success(enabled ? "参考图已启用，画布已同步" : "参考图已禁用，不随本段视频请求发送");
             onChanged?.();
         } catch (error) { message.error(`参考图启停失败：${(error as Error).message}`); }
@@ -4030,10 +4048,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 return cap ? ` · 上限 ${cap}s` : c.mode ? ` · ${c.mode}` : "";
                             })()}</span>
                         </div>
-                        {/* 参考图 chips（影策 .drama-chip）：首帧单独黑底 chip，其余「图 N」；没有首帧真值不造。 */}
-                        {(c.submittedThumbnails.length || c.firstFrame) ? (() => {
-                            const firstFrame = c.submittedThumbnails.find(t => !t.sheet && /首帧|first[_ ]?frame|continuity_anchor|storyboard/i.test(`${t.label} ${t.role} ${t.name}`));
-                            const chips = [...(firstFrame ? [firstFrame] : []), ...c.submittedThumbnails.filter(t => t !== firstFrame)];
+                        {/* 画布参考按当前 Picture 顺序显示；分镜图不等于上一段尾帧。 */}
+                        {(c.thumbnails.length || c.firstFrame) ? (() => {
+                            const chips = c.thumbnails;
                             return (
                             <div className="flex flex-wrap items-start gap-1" data-studio-segment-refs
                                 onClick={(e) => {
@@ -4042,7 +4059,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     selectSurface(e);
                                 }}>
                                     {/* 影策首帧格：作为普通「首帧」chip 排在最前，与图 N 并排；真值来自画布上一段尾帧。 */}
-                                    {c.firstFrame && !firstFrame ? <Tooltip title={c.firstFrame.url ? `本段首帧 = 第 ${c.firstFrame.fromSegment} 段视频最后一帧` : `第 ${c.firstFrame.fromSegment} 段尚未截到尾帧`} mouseEnterDelay={0.3}>
+                                    {c.firstFrame ? <Tooltip title={c.firstFrame.url ? `本段首帧 = 第 ${c.firstFrame.fromSegment} 段视频最后一帧` : `第 ${c.firstFrame.fromSegment} 段尚未截到尾帧`} mouseEnterDelay={0.3}>
                                         <div className="inline-flex max-w-[140px] shrink-0 items-center gap-1 text-[11px]" aria-label="首帧" data-studio-card-first-frame data-studio-segment-ref-first-frame>
                                             <span className="relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border" style={{ width: 34, aspectRatio: "4 / 3" }}>
                                                 {c.firstFrame.url
@@ -4053,21 +4070,20 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         </div>
                                     </Tooltip> : null}
                                     {chips.map((t, ti) => {
-                                        const isFirst = Boolean(firstFrame && t === firstFrame);
-                                        const chipLabel = isFirst ? "首帧" : t.label;
-                                        const cls = cn("inline-flex max-w-[140px] shrink-0 items-center gap-1 text-[11px]", isFirst ? "" : "text-muted-foreground");
+                                        const chipLabel = t.label;
+                                        const cls = "inline-flex max-w-[140px] shrink-0 items-center gap-1 text-[11px] text-muted-foreground";
                                         // 只有后端 segment.state.references 真值 sent=false 才显示未附图；无 state 时为 null，原有展示不回归。
                                         const missingLabel = referenceMissingLabel(t);
                                         const body = (
                                             <>
-                                                <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: isFirst ? 34 : 40, aspectRatio: isFirst ? "4 / 3" : "16 / 9" }} title={missingLabel || referenceHoverText(t)}>
+                                                <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: 40, aspectRatio: "16 / 9" }} title={missingLabel || referenceHoverText(t)}>
                                                     {t.sheet ? <SubmissionSheet sheet={t.sheet} /> : t.media !== "image" ? <ReferenceMediaIcon media={t.media} /> : t.url
                                                         ? <BoardThumb storageKey={t.storageKey} url={t.url} label={chipLabel} dim={Boolean(missingLabel)} />
-                                                        : <span className="grid size-full place-items-center text-[11px] text-muted-foreground">{isFirst ? "首帧" : chipLabel.replace("图 ", "")}</span>}
+                                                        : <span className="grid size-full place-items-center text-[11px] text-muted-foreground">{chipLabel.replace("图 ", "")}</span>}
                                                     <em className="absolute bottom-0.5 left-0.5 rounded-[4px] bg-black/60 px-1 text-[11px] font-semibold not-italic leading-[12px] text-white">{chipLabel}</em>
                                                     {missingLabel ? <span className="absolute right-0.5 top-0.5 size-1.5 rounded-full bg-rose-500" title={missingLabel} data-studio-segment-ref-missing /> : null}
                                                 </span>
-                                                {matrix && !isFirst ? <span className="truncate text-[11px] text-foreground/45">{t.name}</span> : null}
+                                                {matrix ? <span className="truncate text-[11px] text-foreground/45">{t.name}</span> : null}
                                                 {/* 影策 SegmentInputs：原因写在缩略图 tooltip + 角标上，每个参考图仍是紧凑独立项；
                                                     不把长文案塞进 inline-flex chip，避免把后面的「图 2/图 3」挤到一边。 */}
                                                 {missingLabel ? <span className="sr-only" data-studio-segment-ref-reason title={missingLabel}>{missingLabel}</span> : null}
@@ -4089,7 +4105,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             else onSwitchToAssets?.();
                                         };
                                         return (
-                                            <Tooltip key={t.storageKey || ti} title={referenceHoverText(t)} mouseEnterDelay={0.3}>
+                                            <Tooltip key={t.bindingId || ti} title={referenceHoverText(t)} mouseEnterDelay={0.3}>
                                                 {linked ? (
                                                     <button type="button" data-studio-segment-ref-open={t.assetId || t.nodeId}
                                                         aria-label={chipLabel} onClick={openChip}
@@ -4100,6 +4116,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             </Tooltip>
                                         );
                                     })}
+                                    {c.submittedThumbnails.length < chips.length ? (
+                                        <span className="self-center text-[11px] text-muted-foreground" data-studio-submitted-count>
+                                            提交时合并为 {c.submittedThumbnails.filter(t => t.media === "image").length} 张图
+                                        </span>
+                                    ) : null}
                             </div>
                             );
                         })() : (
@@ -4299,17 +4320,17 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     // 影策 SegmentReceipt「生成依据回执」：常驻展开，每行只写本次生成实际读到的真值（state.references / 段模型能力 / 剧目设置）。
                     const receiptRows: Array<{ key: string; tone: "ok" | "warn" | "info"; label: string; value: string }> = (() => {
                         const out: Array<{ key: string; tone: "ok" | "warn" | "info"; label: string; value: string }> = [];
-                        const totalRefs = assetThumbnails.length;
-                        const sent = assetThumbnails.filter((t: any) => t.sent === true).length;
-                        const hasSentTruth = assetThumbnails.some((t: any) => typeof t.sent === "boolean");
+                        const images = assetThumbnails.filter(t => t.media === "image");
+                        const totalRefs = images.length;
+                        const sent = images.filter(t => t.sent === true).length;
+                        const hasSentTruth = images.every(t => typeof t.sent === "boolean");
                         if (totalRefs) {
                             // 影策 segment-dialog.tsx:412：有未附图时追加「（未附图的按文字设定生成）」。
                             out.push(hasSentTruth
                                 ? { key: "references", tone: sent === totalRefs ? "ok" : "warn", label: "参考图实发", value: `${sent}/${totalRefs} 张${totalRefs > sent ? "（未附图的按文字设定生成）" : ""}` }
                                 : { key: "references", tone: "info", label: "参考图", value: `${totalRefs} 张` });
                         }
-                        const parallel = studioGenSettings.continuationMode === "parallel";
-                        const prevCard = editIdx !== null && editIdx > 0 ? cards[editIdx - 1] : undefined;
+
                         if (editIdx === 0) {
                             out.push({ key: "firstFrame", tone: "info", label: "首帧", value: "无（第 1 段）" });
                             out.push({ key: "mode", tone: "info", label: "生成方式", value: totalRefs ? "图生参考（参考图 + 提示词）" : "文生视频（按提示词生成）" });
@@ -4323,23 +4344,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 out.push({ key: "firstFrame", tone: "warn", label: "首帧", value: `第 ${c.firstFrame.fromSegment} 段已开尾帧参考，但还没截到尾帧（等上一段出片或重跑）` });
                                 out.push({ key: "mode", tone: "info", label: "生成方式", value: "接上一段尾帧（待截帧）" });
                             }
-                        } else if (parallel) {
-                            out.push({ key: "firstFrame", tone: "info", label: "首帧", value: "无（各段独立生成，不接上一段尾帧）" });
-                            out.push({ key: "mode", tone: "info", label: "生成方式", value: "文生视频/图生参考（剧目设置各段独立）" });
-                        } else if (prevCard?.hasVideo) {
-                            out.push({ key: "firstFrame", tone: "ok", label: "首帧", value: `第 ${editIdx ?? 0} 段视频最后一帧` });
-                            out.push({ key: "mode", tone: "info", label: "生成方式", value: "图生视频（上一段尾帧作首帧）" });
                         } else {
-                            out.push({ key: "firstFrame", tone: "warn", label: "首帧", value: `第 ${editIdx ?? 0} 段还没有成片，暂无可接的尾帧` });
-                            out.push({ key: "mode", tone: "info", label: "生成方式", value: "接上一段尾帧（待上一段出片）" });
+                            out.push({ key: "firstFrame", tone: "info", label: "首帧", value: c.tailBoundary?.alternate
+                                ? `当前边界使用${c.tailBoundary.alternate}`
+                                : c.tailBoundary ? "未开启上一段尾帧" : "没有可接续的同节点上一段" });
                         }
                         out.push({ key: "duration", tone: "info", label: "时长", value: `${formatClipSec(c.sec)}${editingSegMaxSeconds ? `（模型单次最长 ${editingSegMaxSeconds} 秒）` : ""}` });
                         const ratio = studioGenSettings.videoAspectRatio;
-                        const resolution = studioGenSettings.videoResolution;
-                        if (ratio || resolution) {
-                            const aspectText = ratio && resolution ? `${ratio} · ${resolution}` : ratio || resolution;
-                            out.push({ key: "aspect", tone: "info", label: "下次生成设置", value: aspectText });
-                        }
+                        if (ratio) out.push({ key: "aspect", tone: "info", label: "作品画幅", value: ratio });
                         // 声音行：能力链默认「视频模型都能出声」，只有显式登记 generateAudio:false 才显示无声；模型未知时才不渲染。
                         const audio = modelVideoCapabilitiesOf(config, editingSegModel).generateAudio;
                         if (typeof audio === "boolean") {
@@ -4504,7 +4516,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             {/* 影策 ReferenceBoard 头部：左侧「本段资产 N 项 · 随请求发送 M 张」，右侧灰色说明取图规则。 */}
                             <div className="mb-2 flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
                                 <span className="flex flex-wrap items-center gap-1.5 text-[11px]">
-                                    <span className="font-semibold text-foreground">本段资产</span>
+                                    <span className="font-semibold text-foreground">本段资产 · 提交预览</span>
                                     <span className="inline-flex h-[22px] items-center rounded-full bg-muted px-2 text-[11px] font-semibold text-muted-foreground" data-studio-segment-assets-count>
                                         {assetThumbnails.length} 项 · {imageCandidates} 张可用参考图
                                     </span>
@@ -4574,10 +4586,10 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     const enabledVoiceCount = segmentVoices.filter((v) => v.enabled).length;
                     const atVoiceLimit = Boolean(voiceTruth && voiceTruth.audioLimit > 0 && enabledVoiceCount >= voiceTruth.audioLimit);
                     const voiceByGroupId = new Map(segmentVoices.map((v) => [v.groupId, v] as const));
-                    // 参考卡真名：绑定 label 常只是 <Picture N>，按 storageKey 合上本段 thumbnails 的资产真名（不编造）。
+                    // 同一媒体可以有不同职责，按当前 Clip 的绑定身份找名称。
                     const refNameOf = (binding: SegmentReferenceView) => {
                         const thumbs = Array.isArray(c.thumbnails) ? c.thumbnails as Array<Record<string, any>> : [];
-                        const thumb = thumbs.find((t) => Boolean(t?.storageKey) && String(t.storageKey) === binding.storageKey);
+                        const thumb = thumbs.find((t) => t.bindingId === binding.id);
                         const raw = String(thumb?.name || binding.name || "").trim();
                         return /^<图\d+>$/.test(raw) ? "" : raw;
                     };
@@ -4598,7 +4610,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         <div className="grid h-[min(780px,100vh-270px)] grid-cols-[minmax(0,1fr)_340px]">
                             <div className="thin-scrollbar min-h-0 space-y-3 overflow-y-auto pb-5 pl-5 pr-5 pt-4">
                                 {/* 生成控制条：段模型取画布 selectedVideoModel→全局→默认，时长取本段镜头 duration_frames/fps 求和，
-                                    画幅/分辨率取剧目级制作设置（标注来源，不冒充段级参数）。本地出片在画布，故不放假的生成按钮。 */}
+                                    画幅随作品设置，分辨率从实际 H3 Clip 读取并保存。 */}
                                 <div className="flex min-h-[62px] flex-wrap items-center gap-2 rounded-[8px] border border-border/60 bg-muted/20 px-3 py-3 text-[11px]" data-studio-seg-gen-bar>
                                     <span className="font-semibold text-muted-foreground">生成设置</span>
                                     {/* 影策 SegmentToolbar 的 DramaModelPicker：本段视频模型（只对本段生效）。 */}
@@ -4617,8 +4629,18 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         <span className="inline-flex h-[22px] items-center rounded border border-primary/30 bg-primary/10 px-2 text-[10px] font-semibold text-primary" title="已为这一段单独换模型，不影响其它段" data-studio-seg-model-override>本段换模型</span>
                                     ) : null}
                                     <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold tabular-nums text-muted-foreground" title={editingSegMaxSeconds ? `按本段镜头时长生成；模型单次最长 ${editingSegMaxSeconds} 秒` : "按本段镜头时长生成"}>{formatClipSec(c.sec)}</span>
+                                    <label className="inline-flex min-h-8 items-center gap-1.5 rounded border border-border bg-background px-2 text-muted-foreground"
+                                        title={editIdx === 0 ? "第一段没有上一段" : c.tailBoundary?.alternate ? `当前使用${c.tailBoundary.alternate}，到画布调整后可切换` : c.tailBoundary ? "仅影响本段下一次生成，不改已有成片" : "需要上一段和本段绑定同一 H3 节点上的相邻 Clip"}>
+                                        <input type="checkbox" aria-label="接上一段尾帧" data-studio-seg-tail-frame
+                                            checked={c.tailBoundary?.enabled ?? false}
+                                            disabled={!c.tailBoundary || Boolean(production?.archivedAt) || savingTailBoundary || Boolean(c.tailBoundary.alternate && !c.tailBoundary.enabled)}
+                                            onChange={event => { if (c.tailBoundary) void saveTailBoundary(c.tailBoundary, event.target.checked); }} />
+                                        接上一段尾帧
+                                    </label>
                                     {studioGenSettings.videoAspectRatio ? <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="画幅随作品设置，开工后不能修改（剧目级 videoAspectRatio）">{studioGenSettings.videoAspectRatio}</span> : null}
-                                    <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="本段下次生成的剧目分辨率设置，已有视频不会改变">{studioGenSettings.videoResolution || "模型默认"}</span>
+                                    <StudioSegmentResolution key={`${ep.id}:${c.id}`} backendUrl={backendUrl} episodeId={ep.id} targetId={c.id}
+                                        reloadKey={`${modelReload}:${panelSnapshot.target?.revision}:${production?.revision}:${editingSegModel}`} disabled={Boolean(changingModel) || batchModelBusy}
+                                        onSaved={() => { invalidateBatchApproval(); onChanged?.(); }} />
                                 </div>
                                 {refsBoard}
                                     <details className="mt-3 rounded-[8px] border border-border p-2" data-studio-segment-reference-policy aria-busy={refLoading || voicesLoading}>
@@ -4662,7 +4684,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                 <RotateCcw className="size-3" /> 恢复自动音色
                                             </button>
                                         </div>
-                                        <p className="mb-2 text-[11px] leading-relaxed text-muted-foreground">顺序自上而下发送给视频模型；未引用项不随请求发送。上/下移与引用开关写入制作稿，恢复自动则改回源稿派生。</p>
+                                        <p className="mb-2 text-[11px] leading-relaxed text-muted-foreground">图片编号与画布一致；实际合并结果见提交预览。上/下移与引用开关写入制作稿，恢复自动则改回源稿派生。</p>
                                         {refError ? <p className="mb-1 text-[10px] text-rose-500" role="alert">{refError}</p> : null}
                                         {voicesError ? <p className="mb-1 text-[10px] text-rose-500" role="alert">{voicesError}</p> : null}
                                         {refLoading ? (
@@ -4683,16 +4705,17 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                         ) : null}
                                                         <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
                                                             {group.items.map((b) => {
-                                                                const i = refTruth?.bindings.findIndex((x) => x.id === b.id) ?? -1;
+                                                                const i = refTruth?.order.indexOf(b.id) ?? -1;
                                                                 const kind = refBindingKind(b);
                                                                 const media = referenceMediaTypeOf(b);
+                                                                const badge = b.ordinal > 0 ? `参考图 ${b.ordinal}` : !b.enabled ? "未引用" : media === "image" ? "待补图" : MEDIA_LABEL[media];
                                                                 const voice = voiceOfCard(b);
                                                                 const localIdx = group.items.findIndex((x) => x.id === b.id);
                                                                 const prev = group.items[localIdx - 1];
                                                                 const next = group.items[localIdx + 1];
                                                                 // 组内排序：只与同类型相邻项交换（影策按类型分组后排序，不跨组乱序）。
-                                                                const prevGlobal = prev ? (refTruth?.bindings.findIndex((x) => x.id === prev.id) ?? -1) : -1;
-                                                                const nextGlobal = next ? (refTruth?.bindings.findIndex((x) => x.id === next.id) ?? -1) : -1;
+                                                                const prevGlobal = prev && !prev.groupId ? (refTruth?.order.indexOf(prev.id) ?? -1) : -1;
+                                                                const nextGlobal = next && !next.groupId ? (refTruth?.order.indexOf(next.id) ?? -1) : -1;
                                                                 const name = refNameOf(b);
                                                                 const showVoiceRow = kind === "character" && (!voice || !voiceSeen.has(voice.groupId));
                                                                 if (voice) voiceSeen.add(voice.groupId);
@@ -4710,12 +4733,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                     <div className="relative">
                                                                         {media !== "image" ? <div className="aspect-[4/3] w-full"><ReferenceMediaIcon media={media} /></div>
                                                                             : b.url ? <img src={b.url} alt="" className="aspect-[4/3] w-full rounded-[8px] object-cover" /> : <div className="grid aspect-[4/3] w-full place-items-center rounded-[8px] text-[10px] text-muted-foreground">无图</div>}
-                                                                        <span className="absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white" data-studio-ref-badge>参考图 {i + 1}</span>
+                                                                        <span className="absolute bottom-2 left-2 rounded bg-black/70 px-1.5 py-0.5 text-[11px] font-medium text-white" data-studio-ref-badge>{badge}</span>
                                                                         {media === "image" && b.url ? (
                                                                             <div className="absolute right-1.5 top-1.5">
                                                                                 <Popover trigger={["hover", "focus"]} mouseEnterDelay={0.2} placement="top"
-                                                                                    content={<figure className="m-0 w-56"><img src={b.url} alt={`参考图 ${i + 1}`} className="max-h-64 w-full rounded object-contain" /><figcaption className="mt-1 text-[10px] text-muted-foreground">{referenceHoverText({ ordinal: i + 1, roleKind: kind, name: refNameOf(b) }).replace(/\n/g, " ")}</figcaption></figure>}>
-                                                                                    <button type="button" aria-label={`放大查看参考图 ${i + 1}`} className="grid size-6 place-items-center rounded-full bg-black/60 text-white transition hover:bg-black/80"><ScanSearch className="size-3" /></button>
+                                                                                    content={<figure className="m-0 w-56"><img src={b.url} alt={badge} className="max-h-64 w-full rounded object-contain" /><figcaption className="mt-1 text-[10px] text-muted-foreground">{referenceHoverText({ ordinal: b.ordinal, roleKind: kind, name: refNameOf(b) }).replace(/\n/g, " ")}</figcaption></figure>}>
+                                                                                    <button type="button" aria-label={`放大查看${badge}`} className="grid size-6 place-items-center rounded-full bg-black/60 text-white transition hover:bg-black/80"><ScanSearch className="size-3" /></button>
                                                                                 </Popover>
                                                                             </div>
                                                                         ) : null}
@@ -4727,18 +4750,31 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                             <span className="text-[11px] text-muted-foreground">{b.enabled ? "随请求发送" : "不随请求发送"}</span>
                                                                         </div>
                                                                     </div>
-                                                                    <div className="mt-1 flex items-center justify-between gap-1">
-                                                                        <button type="button" aria-pressed={b.enabled} disabled={Boolean(refBusy)} onClick={() => void handleReferenceToggle(b.id, !b.enabled)}
-                                                                            title={b.enabled ? "点击后本段不再发送这张参考图" : "点击后重新随本段请求发送"}
-                                                                            className={cn("inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] transition disabled:opacity-50", b.enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500" : "border-border text-muted-foreground hover:bg-muted")}
-                                                                            data-studio-ref-toggle={b.id} data-studio-ref-cited={b.enabled ? "true" : "false"}>
-                                                                            {b.enabled ? <CheckCircle2 className="size-3" /> : null}{b.enabled ? "已引用" : "未引用"}
+                                                                    {b.groupId ? (
+                                                                        <button type="button" data-studio-ref-h3={b.id}
+                                                                            disabled={savingPrompt}
+                                                                            onClick={async () => {
+                                                                                if (promptDirty && !(await handleSavePrompt())) return;
+                                                                                setEditIdx(null);
+                                                                                onOpenCanvas(c.id);
+                                                                            }}
+                                                                            className="mt-1 rounded-full border border-border px-2 py-1 text-[11px] hover:bg-muted">
+                                                                            到画布 H3 管理角色图
                                                                         </button>
-                                                                        <div className="flex items-center gap-1">
-                                                                            <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内上移 ${b.label}`} disabled={prevGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, prevGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-up={i}><ArrowUp className="size-3" /></button>
-                                                                            <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内下移 ${b.label}`} disabled={nextGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, nextGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-down={i}><ArrowDown className="size-3" /></button>
+                                                                    ) : (
+                                                                        <div className="mt-1 flex items-center justify-between gap-1">
+                                                                            <button type="button" aria-pressed={b.enabled} disabled={Boolean(refBusy)} onClick={() => void handleReferenceToggle(b.id, !b.enabled)}
+                                                                                title={b.enabled ? "点击后本段不再发送这张参考图" : "点击后重新随本段请求发送"}
+                                                                                className={cn("inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] transition disabled:opacity-50", b.enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500" : "border-border text-muted-foreground hover:bg-muted")}
+                                                                                data-studio-ref-toggle={b.id} data-studio-ref-cited={b.enabled ? "true" : "false"}>
+                                                                                {b.enabled ? <CheckCircle2 className="size-3" /> : null}{b.enabled ? "已引用" : "未引用"}
+                                                                            </button>
+                                                                            <div className="flex items-center gap-1">
+                                                                                <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内上移 ${b.label}`} disabled={prevGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, prevGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-up={i}><ArrowUp className="size-3" /></button>
+                                                                                <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内下移 ${b.label}`} disabled={nextGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, nextGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-down={i}><ArrowDown className="size-3" /></button>
+                                                                            </div>
                                                                         </div>
-                                                                    </div>
+                                                                    )}
                                                                     {showLookRow ? (
                                                                         <div className="mt-1.5 flex items-center gap-1 border-t border-border/60 pt-1.5" data-studio-ref-look-row={b.id}>
                                                                             <span className="shrink-0 text-[10px] text-muted-foreground">造型</span>
@@ -4882,7 +4918,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         setEditPrompt(promptBaseline);
                                         message.info("已放弃本次提示词修改");
                                     }}
-                                    tokens={c.thumbnails.map((t: any) => ({ n: Number(t.ordinal) || 0, media: str(t.media) || "image", kind: str(t.roleKind) || referenceKindOf(`${refChipLabel(t)} ${String(t.label || "")}`), url: t.url, name: String(t.name || "").replace(/^<图\d+>$/, "") }))}
+                                    tokens={c.thumbnails.filter(t => t.media !== "image" || t.ordinal > 0).map((t: any) => ({ n: Number(t.ordinal) || 0, media: str(t.media) || "image", kind: str(t.roleKind) || referenceKindOf(`${refChipLabel(t)} ${String(t.label || "")}`), url: t.url, name: String(t.name || "").replace(/^<图\d+>$/, "") }))}
                                     originalText={c.shots.map((sh) => (sh as any).sourceQuote || "").filter(Boolean).join("\n")}
                                     placeholder="在这里手写本段完整视频提示词；点引用条插入参考图；失焦或 ⌘↵ 自动保存。"
                                 />
@@ -4946,13 +4982,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             <small className="text-[10px]">{formatClipSec(c.sec)} · 对白与音效由视频模型生成</small>
                                         </div>
                                     )}
-                                    {/* 影策 drama-sdx-facts：进入成片取本段真实产物时长。 */}
-                                    <dl className="mt-2 grid grid-cols-1 gap-2" data-studio-seg-facts>
-                                        <div className="rounded-[8px] border border-border bg-muted/30 px-2 py-1.5">
-                                            <dt className="text-[11px] text-muted-foreground">进入成片</dt>
-                                            <dd className="text-[11px] font-medium">{c.hasVideo ? formatClipSec(c.videoDuration) : "—"}</dd>
-                                        </div>
-                                    </dl>
                                 </div>
                                 {/* 影策 segment-dialog.tsx:240-261：右栏失败/等待原因块。local state.detail 已派生真值，
                                     后处理失败由下方 reprocessPreview 专门呈现，这里不重复。 */}
@@ -5044,7 +5073,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 <Eye className="size-3" /> 预览
                                                             </button>
                                                         ) : null}
-                                                        {v.storageKey && !v.current ? (
+                                                        {v.storageKey && !v.current && (v.canvasKept || v.version !== null) ? (
                                                             <Popconfirm
                                                                 title={`把 V${v.version ?? "?"} 设为本段当前视频？`}
                                                                 description="只改本段当前版本，成片会标记为需重新合成。不会重新生成，也不删除其它版本。"

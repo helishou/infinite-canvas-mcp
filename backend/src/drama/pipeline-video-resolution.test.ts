@@ -9,6 +9,8 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
     test = (await import("node:test")).default as unknown as TestFn;
 }
 import { DramaPipeline } from "./pipeline.js";
+import { H3_EXPLICIT_WORKFLOW_SIZE } from "@basketikun/canvas-agent/drama/video-resolution";
+import { h3VideoSettings } from "../canvas/h3-video-request.js";
 import { H3_PARAM_KEYS, resolveH3Runtime } from "../canvas/h3-params.js";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 
@@ -136,4 +138,27 @@ test("runVideo：900p 和 1080p 横竖屏随整集请求冻结，清除档位不
         const writes = calls.find(item => item.method === "POST" && item.path.endsWith("/ops"))?.body.operations;
         assert.ok(writes.every((op: any) => op.patch.megapixels === undefined));
     }
+});
+
+test("drama defaults neither write over an explicitly sized H3 Clip nor win at submission; an explicit batch tier still takes priority", async () => {
+    const { pipeline, calls } = makePipeline();
+    const n = h3Nodes()[0];
+    const model = "fixture::test";
+    const sized = {
+        ...n.metadata.segments[0], selectedVideoModel: model, selectedVideoModelEnabled: true,
+        aspectRatio: "9:16", megapixels: 0.4,
+        selectedVideoModelFieldValues: { "fixture::test::test": { width: 1088, height: 1920, [H3_EXPLICIT_WORKFLOW_SIZE]: true } },
+    };
+    const result = await (pipeline as any).applyVideoResolution("canvas-1", [{ ...n, metadata: { segments: [sized, n.metadata.segments[1]] } }], "480p", "9:16");
+    const writes = calls.find(call => call.method === "POST" && call.path.endsWith("/ops"))?.body.operations;
+    assert.deepEqual(writes.map((op: { segmentId: string }) => op.segmentId), ["s2"]);
+    assert.equal(result.size, "480x864");
+    const fallback = { size: "480x864", resolution: "480", dramaResolutionFallback: true };
+    const inherited = h3VideoSettings(n.metadata.segments[1], {}, { aspectRatio: "9:16", ...fallback }, "t2v").params;
+    const pinned = h3VideoSettings(sized, {}, { ...sized, ...fallback }, "t2v").params;
+    const batch = h3VideoSettings(sized, {}, { ...sized, resolution: "900p" }, "t2v").params;
+    assert.deepEqual([inherited.width, inherited.height, inherited.size], [480, 864, "480x864"]);
+    assert.equal(pinned.size, undefined, "executor follows the marked workflow width and height");
+    assert.deepEqual(pinned.selectedVideoModelFieldValues, sized.selectedVideoModelFieldValues);
+    assert.deepEqual([batch.width, batch.height, batch.size], [896, 1600, "896x1600"]);
 });

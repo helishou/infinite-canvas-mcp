@@ -6,8 +6,8 @@ import { useTranslation } from "react-i18next";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { summarizeCanvasAgentOps } from "@/lib/canvas/canvas-agent-ops";
 import { useAgentStore, type AgentChatItem, type AgentPendingApproval, type AgentPendingToolCall, type AgentTokenUsage } from "@/stores/use-agent-store";
-import { AgentApprovalCard, AgentChatMessage, AgentCommandGroup, AgentErrorGroup, AgentPendingToolCard, AgentToolRunGroup, AgentWorkingMessage } from "./agent-chat-message";
-import { agentMessageToChatMessage, isPlanMessage, toolCallDetail, toolName, workingActivity } from "./agent-event-formatters";
+import { AgentApprovalCard, AgentChatMessage, AgentCommandGroup, AgentErrorGroup, AgentPendingToolCard, AgentPromptTimeout, AgentToolRunGroup, AgentWorkingMessage } from "./agent-chat-message";
+import { agentMessageToChatMessage, isHermesPromptTimeout, isPlanMessage, toolCallDetail, toolName, workingActivity } from "./agent-event-formatters";
 import { AgentScrollToBottom } from "./agent-scroll-to-bottom";
 
 const SCROLL_BOTTOM_THRESHOLD = 48;
@@ -87,7 +87,9 @@ export function AgentChatTimeline({
                             ? <AgentErrorGroup key={entry.id} items={entry.items} theme={theme} />
                             : entry.type === "tools"
                                 ? <AgentToolRunGroup key={entry.id} items={entry.items} theme={theme} />
-                                : <AgentChatMessageRow key={entry.item.id} item={entry.item} theme={theme} />)}
+                                : entry.type === "timeout"
+                                    ? <AgentPromptTimeout key={entry.item.id} item={entry.item} original={entry.original} theme={theme} />
+                                    : <AgentChatMessageRow key={entry.item.id} item={entry.item} theme={theme} />)}
                     <AgentSubagents theme={theme} />
                     {pendingTool ? (
                         <AgentPendingToolCard
@@ -110,10 +112,12 @@ export function AgentChatTimeline({
 }
 
 const AgentChatMessageRow = memo(function AgentChatMessageRow({ item, theme }: { item: AgentChatItem; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
+    const { t } = useTranslation();
     const endpoint = useAgentStore((state) => state.url);
     const token = useAgentStore((state) => state.token);
     return (
         <div style={item.streamId ? undefined : historyMessageStyle}>
+            {item.incomplete && <p className="text-xs" style={{ color: theme.node.muted }}>{t("agent.timeout.incomplete")}</p>}
             <AgentChatMessage item={agentMessageToChatMessage(item, endpoint, token)} theme={theme} />
         </div>
     );
@@ -127,13 +131,14 @@ const AgentCommandGroupRow = memo(function AgentCommandGroupRow({ items, theme }
     );
 });
 
-type AgentTimelineEntry = { type: "message"; item: AgentChatItem } | { type: "commands"; id: string; items: AgentChatItem[] } | { type: "tools"; id: string; items: AgentChatItem[] } | { type: "errors"; id: string; items: AgentChatItem[] };
+type AgentTimelineEntry = { type: "message"; item: AgentChatItem } | { type: "timeout"; item: AgentChatItem; original?: AgentChatItem } | { type: "commands"; id: string; items: AgentChatItem[] } | { type: "tools"; id: string; items: AgentChatItem[] } | { type: "errors"; id: string; items: AgentChatItem[] };
 
 function groupTimelineMessages(messages: AgentChatItem[]) {
     const timeline: AgentTimelineEntry[] = [];
     let commands: AgentChatItem[] = [];
     let tools: AgentChatItem[] = [];
     let errors: AgentChatItem[] = [];
+    let lastUser: AgentChatItem | undefined;
     let commandScope = "";
     const flushCommands = () => {
         if (!commands.length) return;
@@ -154,6 +159,13 @@ function groupTimelineMessages(messages: AgentChatItem[]) {
     const flushAll = () => { flushCommands(); flushTools(); flushErrors(); };
     messages.forEach((item) => {
         if (isPlanMessage(item)) return;
+        if (item.role === "user") lastUser = item;
+        if (isHermesPromptTimeout(item)) {
+            flushAll();
+            const original = item.threadId && item.turnId && lastUser?.threadId === item.threadId && lastUser.turnId === item.turnId ? lastUser : undefined;
+            timeline.push({ type: "timeout", item, original });
+            return;
+        }
         if (isCommandMessage(item)) {
             flushTools(); flushErrors();
             const scope = item.threadId && item.turnId ? `${item.threadId}\0${item.turnId}` : item.id;

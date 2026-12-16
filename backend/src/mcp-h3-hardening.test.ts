@@ -147,6 +147,35 @@ test("real HTTP Clip result lookup rejects the other Clip's exact task or storag
     assert.equal(f.writes.length, 0);
 });
 
+test("HTTP MCP: two successful tasks with identical media are independently readable; only the selected task is current", async t => {
+    const f = await fixture(t), storageKey = "video:reused";
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "h3-takes-")), filePath = path.join(dir, "clip.mp4");
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    fs.writeFileSync(filePath, "reused video");
+    f.db.upsertMediaFile({ storageKey, filePath, mimeType: "video/mp4", bytes: fs.statSync(filePath).size,
+        width: 16, height: 9, durationMs: 4000, createdAt: new Date().toISOString() });
+    const logs = ["first", "second"].map(taskId => {
+        f.seedTask(taskId, "A", storageKey);
+        return f.db.createGenerationLog({ ...f.args, status: "success", platform: "h3", runtimeTaskId: taskId,
+            references: [], inputCounts: {}, startedAt: new Date().toISOString(), durationMs: 0,
+            outputs: [{ storageKey, mimeType: "video/mp4" }], params: {} });
+    });
+    for (const selected of logs) {
+        f.db.applyCanvasProjectOperations("hardening", undefined, [{ type: "restore_h3_output", nodeId: "h3", segmentId: "A",
+            generationLogId: selected.id, storageKey, settings: {} }]);
+        for (const requested of [undefined, ...logs]) {
+            const read = await f.client.callTool({ name: "h3_get_clip", arguments: { ...f.args, include: ["result"],
+                ...(requested ? { taskId: requested.runtimeTaskId, storageKey } : {}) } });
+            assert.notEqual(read.isError, true);
+            const result = payload(read).result;
+            assert.equal(result.available, true);
+            assert.equal(result.identity.taskId, (requested || selected).runtimeTaskId);
+            assert.equal(result.currentOutput, !requested || requested.id === selected.id);
+        }
+    }
+    assert.equal(f.writes.length, 0);
+});
+
 test("restored scene Clips read an archived video through its exact source task and keep history visible", async (t) => {
     const f = await fixture(t), sourceNodeId = "archive-h3", storageKey = "video:archived-scene-result";
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), "h3-archive-result-")), filePath = path.join(directory, "archived.mp4");

@@ -1,3 +1,4 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 /**
  * 逐clip成片真值链（只读画布 + 写 clip_video_versions）。
  *
@@ -61,7 +62,7 @@ export function captureCanvasClipSummary(db: BackendDatabase, owner: SegmentExec
             const storageKey = text(segment.resultStorageKey);
             if (!storageKey) continue;
             const media = duration.get(storageKey) as { duration_ms?: number | null } | undefined;
-            const chosen = Array.isArray(segment.results) ? segment.results.find(item => text(item?.storageKey) === storageKey) : null;
+            const chosen = selectedH3Take(segment);
             const generationLogId = text(chosen?.generationLogId);
             clipVideos.push({
                 clipId, segmentId, title: text(segment.title), storageKey,

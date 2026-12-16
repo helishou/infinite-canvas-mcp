@@ -1,3 +1,4 @@
+import { effectiveH3Runtime, h3Defaults, hasH3WorkflowOutputOverride } from "../canvas/h3-run-input.js";
 /**
  * 全自动流水线编排器（对齐影策 django drama_orchestrator.go 的七段机 + release worker）。
  *
@@ -2872,14 +2873,6 @@ export class DramaPipeline {
         const fps = this.fpsOf(source);
         const shots: Array<Record<string, any>> = Array.isArray(source.shots) ? source.shots : [];
         const segments: Array<Record<string, any>> = Array.isArray(source.segments) ? source.segments : [];
-        // 尾帧/潜空间续接开关的权威来源是源稿 boundaries：边界挂在「前段」上，由下一段运行时消费。
-        // 编译砍掉后投影层不再写画布段，prompts 是唯一直接写画布段的环节，必须把 boundary 的
-        // 续接开关一并写下去，否则制作台 h3-run 读画布段 tailFrameContinuation 永远为 false。
-        const incomingBoundaryByTo = new Map<string, Record<string, any>>(
-            (Array.isArray(source.boundaries) ? source.boundaries : [])
-                .filter((edge: any) => Boolean(edge) && typeof edge === "object")
-                .map((edge: Record<string, any>) => [String(edge.to || ""), edge]),
-        );
         // 段参考绑定优先取共享画布资产节点真图（权威源），避免分集缓存漂移导致绑错图/空图。
         const sharedStorage = await this.sharedAssetStorageMap(dramaId, source);
         // 分集实体节点同样带真图：compile/apply 会清空 director.assets，prompts 必须回退到节点上的图，
@@ -3180,7 +3173,6 @@ export class DramaPipeline {
             // 旧逻辑 noRefs 时降级 t2v，会让「场景图还没绑上」的段悄悄走纯文生视频，
             // 参考图彻底不进片。参考图缺失应当暴露出来补绑，而不是用 t2v 掩盖。
             const taskMode = canonicalH3TaskMode("ref2va");
-            const incomingBoundary = incomingBoundaryByTo.get(segmentId);
             const patch: Record<string, unknown> = {
                 prompt: cleaned,
                 // 写提示词时的源稿出处：与前端本地撰写同口径（use-studio-data.ts:1399）。
@@ -3192,11 +3184,8 @@ export class DramaPipeline {
                 // 会让每一段提示词写回都 400 INVALID_CLIP_FIELD（实测 ep1 五段全失败、段上永远缺图）。
                 // 投影侧已按「画布绑定优先、源稿派生补缺」判定，不再依赖该标记。
                 taskMode,
-                // 尾帧/续接开关从源稿 boundary 落到画布段：h3-run 只读画布段字段，
-                // 编译砍掉后这是让制作台真正走尾帧参考的唯一写入点。
-                tailFrameContinuation: incomingBoundary?.tailFrame === true,
-                motionContextEnabled: incomingBoundary?.motionContext === true,
-                videoContinuation: incomingBoundary?.videoContinuation === true,
+                // Continuation is projected by structural/boundary edits. A prompt
+                // write must not overwrite the user's newer boundary or flip its owner.
             };
             // expectedRevision 即时重读：并行/外部编辑后仍用当前 revision 做 CAS。
             const project = await this.getCanvasProject(canvas.id);
@@ -3358,11 +3347,12 @@ export class DramaPipeline {
         if (!targetAspect) return null;
         const project = await this.getCanvasProject(canvasId);
         const operations: Array<Record<string, unknown>> = [];
+        const defaults = this.settingsStore ? h3Defaults(this.settingsStore) : {};
         for (const node of h3Nodes) {
             const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments as Array<Record<string, any>> : [];
             for (const segment of segments) {
                 const id = String(segment?.id || "");
-                if (!id) continue;
+                if (!id || hasH3WorkflowOutputOverride(effectiveH3Runtime(segment, {}, node.metadata, defaults, true).params)) continue;
                 const patch: Record<string, unknown> = { aspectRatio: targetAspect };
                 if (effective) patch.megapixels = effective.megapixels;
                 // 画幅/像素量属于人工指定值：显式登记后不会被插件全局默认值覆盖。
@@ -3410,7 +3400,7 @@ export class DramaPipeline {
         const dims = applied.size ? dramaVideoPixels(applied.aspectRatio, applied.megapixels) : null;
         const footprint = "segments" in applied ? `，写入 ${applied.segments} 段` : "（仅本次请求）";
         this.store.log(dramaId, `剧目级画幅下发 ${applied.aspectRatio}${tier ? `/${tier}` : "（未设档位，像素量沿用各段）"}${dims ? ` → ${dims.width}×${dims.height}` : ""}${footprint}`);
-        return dims ? { ...dims, size: applied.size, resolution: applied.resolution } : {};
+        return dims ? { ...dims, size: applied.size, resolution: applied.resolution, dramaResolutionFallback: true } : {};
     }
 
     /**

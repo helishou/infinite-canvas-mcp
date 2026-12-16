@@ -4,7 +4,7 @@ import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { DirectAudioBackend, DirectAudioInput } from "../engine-contract/direct-audio.js";
 import type { Stores } from "../stores/types.js";
 import { prepareCanvasGenerationTarget } from "./generation-target.js";
-import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
+import { beginChannelTask, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import type { CanvasOperation } from "./project-ops.js";
 
@@ -57,13 +57,14 @@ export class CanvasAudioDispatcher {
             }
         }
         const startedAt = Date.now();
+        const { canvasCallerHash: _hash, canvasProductionTarget: _target, ...settings } = input.params || {};
         const logId = input.projectId ? this.stores.logs.create({
             projectId: input.projectId, nodeId: input.nodeId, status: "running", platform: "canvas-audio", model: input.model,
             taskMode: "tts", prompt: input.prompt,
             references: input.referenceAudio ? [{ type: "audio", name: "referenceAudio" }] : [],
             inputCounts: { audio: input.referenceAudio ? 1 : 0 }, runtimeTaskId: task.id,
             startedAt: new Date(startedAt).toISOString(), durationMs: 0, outputs: [],
-            params: { generationSettings: generationSettingsSnapshot(input.params, {
+            params: { generationSettings: generationSettingsSnapshot(settings, {
                 voice: input.voice ?? input.params?.voice ?? (executor === "direct-audio" ? "alloy" : undefined),
                 format: input.format ?? input.params?.format ?? (executor === "direct-audio" ? "mp3" : undefined),
                 speed: input.speed ?? input.params?.speed ?? (executor === "direct-audio" ? "1" : undefined),
@@ -109,7 +110,7 @@ export class CanvasAudioDispatcher {
     }
 
     private async execute(task: RuntimeTask, input: CanvasAudioGenerationInput, logId: string | null, startedAt: number) {
-        this.stores.tasks.update(task.id, { status: "running", progress: 0.05 });
+        if (!beginChannelTask(this.stores.tasks, task, { progress: 0.05 })) return;
         const childId = `audio-child-${task.id}`;
         this.children.set(task.id, childId);
         try {

@@ -1,0 +1,64 @@
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import type { StudioClipMedia, StudioSegmentState } from "./use-studio-data";
+
+type Row = Record<string, unknown>;
+
+/**
+ * The stored Clip array can omit every outfit. Use the compiler's ordered bindings
+ * (including disabled and missing rows) and join effective media by binding ID.
+ * Never read a take, artifact or another Clip to fill an empty current slot.
+ */
+export function studioClipReferences(project: Row, segment: Row) {
+    const stored: Row[] = Array.isArray(segment.referenceBindings) ? segment.referenceBindings : [];
+    // A bound Clip with no current bindings must not fall through to legacy refs/refItems.
+    const current = segment.productionClipProjection && !Array.isArray(segment.referenceBindings)
+        ? { ...segment, referenceBindings: stored } : segment;
+    try {
+        // Resolve before dispatch-only scene deduplication. Only the server can compare
+        // archive digests and calculate composite sheets for the chosen model.
+        const compiled = compileReferenceSubmission(project, current);
+        const media = new Map(compiled.references.map(ref => [ref.id, ref]));
+        const authoredOrdinals = Object.fromEntries(compiled.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal]));
+        const referenceBindings: Row[] = compiled.bindings.map(binding => {
+            const resolved = media.get(binding.id);
+            if (!resolved) return binding;
+            return { ...binding, mediaType: resolved.mediaType, storageKey: resolved.storageKey, url: resolved.url,
+                sourceNodeId: resolved.sourceNodeId, ordinal: authoredOrdinals[binding.id] };
+        });
+        // Pre-catalog display-only rows lack stable asset IDs. Do not revive obsolete group snapshots.
+        for (const row of stored) if (row && !row.assetId && !row.groupId) referenceBindings.push(row);
+        return { referenceBindings, authoredOrdinals };
+    } catch {
+        // One malformed Clip must not hide the whole board.
+        return { referenceBindings: stored };
+    }
+}
+
+/** Production state and the current canvas can arrive on different refreshes. Never
+ * apply a stale grouping to a slot whose media or ordering has since changed. */
+export function matchingSubmissionPlan(clip: StudioClipMedia | undefined, state: StudioSegmentState | undefined) {
+    const plan = state?.sceneSubmission;
+    if (!plan || !clip?.authoredOrdinals || !clip.referenceBindings) return;
+    const panels = plan.sheet?.panelIds ?? [];
+    const grouped = new Set([...Object.keys(plan.aliases), ...Object.values(plan.aliases), ...panels]);
+    const planned = new Set([...Object.keys(plan.ordinals), ...grouped]);
+    let ordinal = 0, panel = 0;
+    for (const ref of clip.referenceBindings) {
+        const id = String(ref.id || "");
+        if (!Object.hasOwn(clip.authoredOrdinals, id)) continue;
+        if (!planned.delete(id)) return;
+        if (grouped.has(id) && !state.references?.some(item =>
+            item.assetId === ref.assetId && !!item.storageKey && item.storageKey === ref.storageKey)) return;
+        if (Object.hasOwn(plan.aliases, id)) {
+            // The compiler retains the first occurrence, never a future image.
+            if (planned.has(plan.aliases[id])) return;
+            continue;
+        }
+        if (panels.includes(id)) {
+            if (panels[panel++] !== id) return;
+            if (panel > 1) continue;
+        }
+        if (plan.ordinals[id] !== ++ordinal) return;
+    }
+    if (!planned.size) return plan;
+}
