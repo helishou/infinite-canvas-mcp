@@ -27,6 +27,7 @@ import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
 import { assignReferenceOrdinals, referenceMediaTypeOf, type ReferenceMediaType } from "./studio-reference-ordinals";
 import { batchForcePrompt, forcedBatchResult } from "./studio-batch-force";
+import { batchPrerunTargetKey, reviewStudioBatchPrerun, sameBatchPrerunTargets, type BatchPrerunTarget } from "./studio-batch-prerun";
 import { buildSegmentTargetIndex, findSegmentTarget } from "./studio-segment-targets";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
@@ -826,11 +827,11 @@ async function resolveSegmentCanvasTargetForPanel(ep: StudioEpisode, segmentId: 
  * 23 段要发 46 次重请求，进度就卡在「提交中 1/23」。这里一次建索引，只有索引里真没有的段
  * 才回退单段解析，正常路径的请求数从 2N 降到 2。
  */
-async function resolveSegmentCanvasTargetsForPanel(ep: StudioEpisode, segmentIds: string[]) {
+async function resolveSegmentCanvasTargetsForPanel(ep: StudioEpisode, segmentIds: string[], signal?: AbortSignal) {
     if (!ep?.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
     const [projectRes, prodRes] = await Promise.all([
-        fetchBackendProject(ep.canvasId),
-        fetchEpisodeProduction(ep.id as never).catch(() => null),
+        fetchBackendProject(ep.canvasId, false, signal),
+        fetchEpisodeProduction(ep.id as never, signal),
     ]);
     const project = ((projectRes as any).project || projectRes) as Row;
     const draft = ((prodRes?.production?.draft || {}) as Record<string, unknown>);
@@ -2565,7 +2566,19 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const canAdjustBoundaries = segments.length > 1 && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
     const [selected, setSelected] = useState<Set<string>>(new Set());
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
-    const [prerunReport, setPrerunReport] = useState<VideoPrerunReport | null>(null);
+    const [batchReview, setBatchReview] = useState<{ owner: string; report: VideoPrerunReport } | null>(null);
+    type BatchApproval = { scope: string; targets: BatchPrerunTarget[]; force?: boolean };
+    const [batchApproval, setBatchApproval] = useState<BatchApproval | null>(null);
+    const [batchSettingsRevision, setBatchSettingsRevision] = useState(0);
+    const batchSettingsRevisionRef = useRef(0);
+    const invalidateBatchApproval = () => {
+        // Do not revive a prior approval if a control is changed back, or if
+        // a model save finishes before its refreshed model map is available.
+        batchSettingsRevisionRef.current += 1;
+        setBatchSettingsRevision(batchSettingsRevisionRef.current);
+        setBatchApproval(null);
+        setBatchReview(null);
+    };
     // 影策「段编辑弹窗」：点「打开剧情段」进这里，不再只跳画布
     const [editIdx, setEditIdx] = useState<number | null>(null);
     const [editPrompt, setEditPrompt] = useState("");
@@ -2748,6 +2761,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     };
     const handleChangeVideoModel = async (segmentId: string, model: string | null) => {
         if (!onSetSegmentVideoModels || changingModel || batchModelBusy) return;
+        invalidateBatchApproval();
         setChangingModel(segmentId);
         try {
             reportVideoModelSave(await onSetSegmentVideoModels([segmentId], model), model);
@@ -2766,10 +2780,26 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     // 影策 storyboard.tsx:60-62,260,401：批量重写只提交 writable 段（排除排队/撰写中），按钮计数同源。
     const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy);
     const batchSkipped = selected.size - toGenerate.length;
+    const batchOwner = JSON.stringify([backendUrl, dramaId, ep.id, ep.canvasId]);
+    const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, batchSettingsRevision, [...selected].sort()]);
+    const batchScope = JSON.stringify([batchIntent, production?.revision,
+        toGenerate.map(card => [card.id, segmentVideoModels[card.id]]), config.videoModel]);
+    const batchScopeRef = useRef(batchScope);
+    const batchIntentRef = useRef(batchIntent);
+    const batchPausedRef = useRef(Boolean(paused));
+    useLayoutEffect(() => {
+        batchScopeRef.current = batchScope;
+        batchIntentRef.current = batchIntent;
+        batchPausedRef.current = Boolean(paused);
+    }, [batchScope, batchIntent, paused]);
+    useLayoutEffect(() => () => batchAbortRef.current?.abort(), [batchOwner]);
+    const prerunReport = batchReview?.owner === batchOwner ? batchReview.report : null;
+    const approvalForBatch = batchApproval?.scope === batchScope ? batchApproval : null;
     const prerunBannerView = prerunReport ? prerunBanner(prerunReport.failed, prerunReport.warnings, prerunReport.total) : null;
     // 选择模型只保存配置。生成按钮消费保存值，不再把此前工具栏的选择重新写回。
     const applyBatchVideoModel = async (model: string | null) => {
         if (!onSetSegmentVideoModels || batchModelBusy || changingModel || !selected.size) return;
+        invalidateBatchApproval();
         setBatchModelBusy(true);
         try {
             reportVideoModelSave(await onSetSegmentVideoModels([...selected], model), model);
@@ -2777,79 +2807,76 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             message.error(t("director.studio.clipModel.saveError", { error: (error as Error).message }));
         } finally { setBatchModelBusy(false); }
     };
-    const handleBatchGenerate = async () => {
-        if (batchGenerating || batchModelBusy || changingModel) return;
-        // 选中但被排除的段必须说清楚，否则用户以为 23 段都在跑，实际只提交了一部分。
-        const selectedCards = cards.filter((card) => selected.has(card.id));
-        const busySkipped = selectedCards.filter((card) => isVideoBusyCard(card)).length;
-        const promptMissing = selectedCards.filter((card) => !isVideoBusyCard(card) && !card.prompt).length;
-        if (!toGenerate.length) {
-            return void message.warning(busySkipped || promptMissing
-                ? `选中的 ${selectedCards.length} 段暂时都不能提交（${busySkipped ? `${busySkipped} 段正在生成` : ""}${busySkipped && promptMissing ? "、" : ""}${promptMissing ? `${promptMissing} 段还没有提示词` : ""}）`
-                : "请先勾选要生成的段");
-        }
-        if (busySkipped || promptMissing) {
-            message.info(`本次只提交 ${toGenerate.length} 段：${busySkipped ? `${busySkipped} 段正在生成` : ""}${busySkipped && promptMissing ? "、" : ""}${promptMissing ? `${promptMissing} 段还没有提示词` : ""}，已跳过`);
-        }
+    const handleBatchGenerate = async (approval?: BatchApproval) => {
+        if (batchAbortRef.current || batchGenerating || batchModelBusy || changingModel) return;
+        if (!toGenerate.length) return void message.warning("选中的段尚无提示词或正在生成，请重新选择");
         if (!ep.canvasId) return void message.warning("本集画布尚未就绪，请先在画布中打开本集");
+        if (batchScopeRef.current !== batchScope || batchSettingsRevisionRef.current !== batchSettingsRevision
+            || (approval && approval.scope !== batchScope)) return void message.warning("所选段或设置已变化，请重新体检");
         const resolution = batchVideoResolution ? batchResolutionParam(batchVideoResolution) : null;
         if (batchVideoResolution && !resolution) return void message.error("分辨率档位无法解析，请重新选择");
-        // 影策语义：暂停不是硬闸门——点生成会自动把全局暂停转回运行（见暂停横幅文案）。
-        if (paused && onAutoResume) {
-            try { await onAutoResume(); } catch (error) { return void message.error(`恢复制作失败：${(error as Error).message}`); }
-        }
-        if (batchAbortRef.current) return;
-        setBatchGenerating(true);
-        setPrerunReport(null);
-        let ok = 0;
-        const errors: string[] = [];
-        // 逐段提交可能要几十秒：显示「提交中 第几段/共几段」并允许中止，避免一个请求卡住就永远停在「提交中…」。
+
         const controller = new AbortController();
         batchAbortRef.current = controller;
-        setBatchProgress({ done: 0, total: toGenerate.length });
+        setBatchGenerating(true);
+        setBatchApproval(null);
+        if (!approval) setBatchReview(null);
+        setBatchProgress(null);
         setBatchPhase("解析画布目标…");
-        try {
-            // 制作段 ID 与画布 Clip ID 不一定相同。体检、提交、重拍共用同一组精确画布目标。
-            const targetKey = (target: { nodeId: string; segmentId: string }) => JSON.stringify([target.nodeId, target.segmentId]);
-            const currentClips = new Map(clipMedia.filter(clip => clip.targetId && clip.nodeId).map(clip => [clip.targetId!, { nodeId: clip.nodeId!, segmentId: clip.id }]));
-            const missing = toGenerate.filter(card => !currentClips.has(card.id));
-            if (missing.length) {
-                for (const [id, target] of await resolveSegmentCanvasTargetsForPanel(ep, missing.map(card => card.id))) {
-                    currentClips.set(id, target);
-                }
+        const errors: string[] = [];
+        let confirmedPlans = 0;
+        const targetKey = batchPrerunTargetKey;
+        const assertIntentCurrent = () => {
+            controller.signal.throwIfAborted();
+            if (batchIntentRef.current !== batchIntent || batchSettingsRevisionRef.current !== batchSettingsRevision) {
+                throw new Error("所选段或设置已变化，请重新体检");
             }
-            const targets: Array<{ nodeId: string; segmentId: string }> = [];
+        };
+        const assertCurrent = () => {
+            assertIntentCurrent();
+            if (batchScopeRef.current !== batchScope) throw new Error("所选段或设置已变化，请重新体检");
+        };
+        try {
+            // Always resolve on the current production/Canvas snapshot. A previous
+            // selection or an old report cannot authorize a remapped target.
+            const chosen = approval ? new Set(approval.targets.map(target => target.targetId)) : null;
+            const requested = toGenerate.filter(card => !chosen || chosen.has(card.id));
+            const currentClips = await resolveSegmentCanvasTargetsForPanel(ep, requested.map(card => card.id), controller.signal);
+            assertCurrent();
+            const targetsForReview: BatchPrerunTarget[] = [];
             const cardByTarget = new Map<string, (typeof toGenerate)[number]>();
             const unresolved: number[] = [];
-            for (const card of toGenerate) {
+            for (const card of requested) {
                 const target = currentClips.get(card.id);
                 if (!target) { unresolved.push(card.index + 1); continue; }
-                targets.push(target);
+                targetsForReview.push({ ...target, targetId: card.id });
                 cardByTarget.set(targetKey(target), card);
             }
-            if (unresolved.length) {
-                message.error(`第 ${unresolved.join("、")} 段还没有同步到画布 H3 节点，本次未提交`);
+            if (unresolved.length) throw new Error(`第 ${unresolved.join("、")} 段还没有同步到画布 H3 节点，本次未提交`);
+            if (approval && !sameBatchPrerunTargets(targetsForReview, approval.targets)) {
+                throw new Error("所选段的画布目标已变化，请重新体检");
+            }
+            setBatchPhase(`体检中…（${targetsForReview.length} 段）`);
+            const review = await reviewStudioBatchPrerun(ep.id, targetsForReview,
+                targets => prerunEpisode(ep.id, { targets }, controller.signal), assertCurrent);
+            if (review.failures.length) {
+                setBatchReview({ owner: batchOwner, report: review.report });
+                if (review.eligible.length) {
+                    setBatchApproval({ scope: batchScope, targets: review.eligible, force: approval?.force });
+                    message.warning(`体检有 ${review.failures.length} 段未通过，尚未提交视频。可确认后只提交通过的 ${review.eligible.length} 段`);
+                } else {
+                    message.error(prerunBlockedMessage(ep.no ? `第${ep.no}集` : "", review.failures));
+                }
                 return;
             }
-            setBatchPhase(`体检中…（${targets.length} 段）`);
-            try {
-                const gate = await prerunEpisode(ep.id, { targets }, controller.signal);
-                const returned = new Set(gate.items.map(targetKey));
-                if (gate.items.length !== targets.length || returned.size !== targets.length || targets.some(target => !returned.has(targetKey(target)))) {
-                    throw new Error("后端没有返回所选段的体检结果，请更新后端并重试");
-                }
-                const failedItems = gate.items.filter(item => item.status === "error");
-                if (!gate.ok || gate.failed > 0 || failedItems.length) {
-                    const epLabel = ep.no ? `第${ep.no}集` : "";
-                    message.error(prerunBlockedMessage(epLabel, failedItems.length ? failedItems : gate.items));
-                    setPrerunReport(gate);
-                    return;
-                }
-            } catch (error) {
-                if (!controller.signal.aborted) message.error(`体检失败，已阻止生成：${(error as Error).message}`);
-                return;
+            const targets = review.eligible;
+            // Never turn a just-paused production back on based on an older click.
+            if (batchPausedRef.current !== Boolean(paused)) throw new Error("制作暂停状态已变化，请重新确认");
+            // Resuming the production queue is not part of read-only preflight.
+            if (paused && onAutoResume) {
+                try { await onAutoResume(); } catch (error) { throw new Error(`恢复制作失败：${(error as Error).message}`); }
             }
-            controller.signal.throwIfAborted();
+            assertCurrent();
             setBatchPhase("提交中");
             setBatchProgress({ done: 0, total: targets.length });
             if (controller.signal.aborted) {
@@ -2861,7 +2888,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             // 其余段保持 skipCompleted:true 幂等跳过，不整批强制重拍。
             const staleTargets = targets.filter((target) => {
                 const card = cardByTarget.get(targetKey(target));
-                return card?.state?.tone === "stale" || card?.videoInputOutdated === true || String(card?.videoStatus || "").toLowerCase() === "stale";
+                return approval?.force || card?.state?.tone === "stale" || card?.videoInputOutdated === true || String(card?.videoStatus || "").toLowerCase() === "stale";
             });
             const freshTargets = targets.filter((target) => !staleTargets.includes(target));
             const submitBatch = async (batchTargets: typeof targets, command: Parameters<typeof startCanvasGenerationBatch>[0]) =>
@@ -2875,8 +2902,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 });
                 result.tasks.push(...fresh.tasks);
                 result.failures.push(...fresh.failures);
+                confirmedPlans += fresh.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
             }
             if (staleTargets.length && !controller.signal.aborted) {
+                // In-flight accepted tasks are left alone; do not send the
+                // second group if the user has changed the pending intent.
+                assertIntentCurrent();
                 const stale = await submitBatch(staleTargets, {
                     mode: "video", operation: "h3-run", projectId: ep.canvasId, skipCompleted: false, forceRegenerate: true,
                     ...(resolution ? { params: { resolution: resolution.resolution } } : {}),
@@ -2884,70 +2915,51 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 result.tasks.push(...stale.tasks);
                 result.failures.push(...stale.failures);
             }
-            ok = result.tasks.length;
+            const ok = result.tasks.length;
             setBatchProgress({ done: targets.length, total: targets.length });
             const plannedClips = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
             for (const failure of result.failures) {
                 const card = cardByTarget.get(targetKey(failure));
                 errors.push(`第 ${card ? card.index + 1 : "?"} 段：${failure.error}`);
             }
-            const forcePrompt = controller.signal.aborted ? null : batchForcePrompt({ ok, plannedClips });
+            const forcePrompt = controller.signal.aborted || approval?.force || result.failures.length
+                ? null : batchForcePrompt({ ok: ok ? targets.length : 0, plannedClips });
             if (controller.signal.aborted) {
-                message.info(`已中止：本次提交了 ${ok}/${targets.length} 段，已提交的段照常执行`);
+                message.info(`已中止：已确认提交 ${plannedClips}/${targets.length} 段，已提交的段照常执行`);
             } else if (forcePrompt) {
                 // 全部已完成：任务建了但计划为空（skipCompleted）。用户点「生成视频」就是要出片，
                 // 所以在这里直接给强制重拍，不让人再去单段里找开关。
                 setModelReload((n) => n + 1);
                 onChanged?.();
-                const canvasId = ep.canvasId;
                 modal.confirm({
                     title: forcePrompt.title,
                     content: forcePrompt.content,
                     okText: forcePrompt.okText,
                     cancelText: "不用了",
-                    onOk: async () => {
-                        setBatchGenerating(true);
-                        setBatchPhase("强制重拍提交中");
-                        setBatchProgress({ done: 0, total: targets.length });
-                        try {
-                            const forced = await startCanvasGenerationBatch({
-                                mode: "video", operation: "h3-run", projectId: canvasId,
-                                skipCompleted: false, forceRegenerate: true,
-                                ...(resolution ? { params: { resolution: resolution.resolution } } : {}),
-                            }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal);
-                            const forcedClips = forced.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
-                            const summary = forcedBatchResult({ plannedClips: forcedClips, failures: forced.failures.length });
-                            if (summary.tone === "success") {
-                                message.success(summary.text);
-                                setSelected(new Set());
-                            } else {
-                                message.warning(summary.text);
-                            }
-                            if (forced.failures.length) {
-                                message.warning(`${forced.failures.length} 段提交失败：${forced.failures.slice(0, 3).map((item) => item.error).join("；")}`);
-                            }
-                            setModelReload((n) => n + 1);
-                            onChanged?.();
-                        } catch (error) {
-                            message.error(`强制重拍提交失败：${(error as Error).message}`);
-                        } finally {
-                            setBatchGenerating(false);
-                            setBatchProgress(null);
-                            setBatchPhase("");
-                        }
-                    },
+                    onOk: () => handleBatchGenerate({ scope: batchScope, targets, force: true }),
                 });
-            } else if (ok) {
-                // 计划数才是真排队的段数：ok 只是「建了几个任务」（本批恒为 1）。
-                const skipped = Math.max(0, targets.length - plannedClips);
+            } else if (approval?.force) {
+                const summary = forcedBatchResult({ plannedClips, failures: result.failures.length });
+                message[summary.tone](summary.text);
+                if (plannedClips) {
+                    const submittedIds = new Set(targets.map(target => target.targetId));
+                    setSelected(previous => new Set([...previous].filter(id => !submittedIds.has(id))));
+                    setModelReload(n => n + 1);
+                    onChanged?.();
+                }
+            } else if (plannedClips > 0) {
+                const skipped = Math.max(0, targets.length - plannedClips - result.failures.length);
                 message.success(`已提交 ${plannedClips} 段视频生成${skipped ? `，${skipped} 段已有最新成片已跳过` : ""}（画布 H3 执行）`);
-                setSelected(new Set());
+                const submittedIds = new Set(targets.map(target => target.targetId));
+                setSelected(previous => new Set([...previous].filter(id => !submittedIds.has(id))));
                 setModelReload((n) => n + 1);
                 onChanged?.();
             }
             if (errors.length) message.warning(`${errors.length} 段提交失败：${errors.slice(0, 3).join("；")}${errors.length > 3 ? "…" : ""}`);
         } catch (error) {
-            if (!controller.signal.aborted) message.error(`提交失败：${(error as Error).message}`);
+            if (!controller.signal.aborted) message.error(confirmedPlans
+                ? `已确认提交 ${confirmedPlans} 段；其余提交未确认：${(error as Error).message}`
+                : (error as Error).message);
         } finally {
             setBatchGenerating(false);
             setBatchProgress(null);
@@ -3755,7 +3767,10 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             { key: "", label: "沿用各段已保存 / 模型默认" },
                                             ...VIDEO_RESOLUTION_OPTIONS.filter(option => option.value).map(option => ({ key: option.value, label: option.label })),
                                         ],
-                                        onClick: ({ key }) => setBatchVideoResolution(key),
+                                        onClick: ({ key }) => {
+                                            if (key !== batchVideoResolution) invalidateBatchApproval();
+                                            setBatchVideoResolution(key);
+                                        },
                                     }}
                                 >
                                     <button type="button" className="flex h-7 min-w-0 max-w-[40vw] items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-segment-batch-resolution>
@@ -3769,7 +3784,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 </span>
                             ) : null}
                             <Tooltip title={batchSkipped ? `${batchSkipped} 段提示词未就绪或正在生成，会跳过` : undefined}>
-                                <button type="button" onClick={() => void handleBatchGenerate()} disabled={batchGenerating || !toGenerate.length}
+                                <button type="button" onClick={() => void handleBatchGenerate()} disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || Boolean(approvalForBatch) || !toGenerate.length}
                                     title={paused ? "已暂停：点击会先自动继续制作，再提交逐段出片" : "逐段真提交画布 H3 出片任务；已完成段由 skipCompleted 幂等跳过"}
                                     className="flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-[11px] font-medium text-background transition hover:opacity-85 disabled:opacity-50"
                                     data-studio-segment-batch-generate>
@@ -3846,6 +3861,56 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 影策快捷键提示是滚动内容的一部分（storyboard.tsx:460，滚到底才出现），
                 所以滚动容器放在外层，网格与提示同属滚动内容，不再是固定底栏。 */}
             <div className="min-h-0 flex-1 overflow-y-auto px-5 pb-1 pt-3" data-studio-board-list>
+                {prerunReport && prerunBannerView ? (
+                    <div className="mb-3 rounded-lg border border-border bg-card px-3 py-2" data-studio-prerun-report>
+                        <div className="flex items-center gap-2">
+                            <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium", PRERUN_TONE_CLASS[prerunBannerView.tone])}>{PRERUN_TONE_LABEL[prerunBannerView.tone]}</span>
+                            <span className="text-[11px] text-foreground" role="status">{approvalForBatch
+                                ? `${prerunReport.failed} 段未通过，${approvalForBatch.targets.length} 段可提交。本次尚未提交`
+                                : prerunBannerView.text}</span>
+                                <button type="button" onClick={() => { setBatchReview(null); setBatchApproval(null); }}
+                                    className="ml-auto text-muted-foreground hover:text-foreground" data-studio-prerun-close>关闭</button>
+                        </div>
+                        <div className="mt-1.5 max-h-44 space-y-1 overflow-auto">
+                            {prerunReport.items.map(item => {
+                                const tone = prerunTone(item.status);
+                                return (
+                                    <div key={batchPrerunTargetKey(item)} className={cn("rounded border px-2 py-1", PRERUN_TONE_CLASS[tone])} data-studio-prerun-item>
+                                        <div className="flex items-center gap-2">
+                                            <span className="font-medium">{prerunItemLabel(item)}</span>
+                                            {typeof item.referenceCount === "number" && item.referenceCount > 0 ? <span className="shrink-0 text-muted-foreground">已绑定 {item.referenceCount} 张参考图</span> : null}
+                                            <span className="ml-auto shrink-0">{PRERUN_TONE_LABEL[tone]}</span>
+                                            {tone === "error" && prerunCardId(item) ? (
+                                                <button type="button" className="shrink-0 underline underline-offset-2" data-studio-prerun-locate
+                                                    onClick={() => { const cardId = prerunCardId(item); setActive(cardId); setSelected(new Set([cardId])); }}
+                                                    title="定位到本段（段卡会滚动到可见处）">定位本段</button>
+                                            ) : null}
+                                        </div>
+                                        {item.issues?.length ? (
+                                            <ul className="mt-0.5 list-inside list-disc opacity-90">{item.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>
+                                        ) : null}
+                                    </div>
+                                );
+                            })}
+                        </div>
+                        {prerunReport.notes.length ? <div className="mt-1.5 text-[10px] text-muted-foreground">{prerunReport.notes.join("；")}</div> : null}
+                        <div className="mt-1 text-[10px] text-muted-foreground">{prerunReport.next}</div>
+                        {approvalForBatch ? (
+                            <div className="mt-2 flex flex-wrap items-center gap-2">
+                                <button type="button" onClick={() => void handleBatchGenerate(approvalForBatch)}
+                                    disabled={batchGenerating || batchModelBusy || Boolean(changingModel)}
+                                    className="rounded-md bg-foreground px-2.5 py-1 text-[11px] font-medium text-background disabled:opacity-50"
+                                    data-studio-prerun-submit-passed>
+                                    {paused && onAutoResume ? "继续制作并" : ""}仅{approvalForBatch.force ? "重拍" : "提交"}通过的 {approvalForBatch.targets.length} 段
+                                </button>
+                                {paused && onAutoResume ? <span className="text-[11px] text-muted-foreground">
+                                    继续制作可能恢复本剧目已有的队列；未通过的段不会加入本批。
+                                </span> : null}
+                            </div>
+                        ) : null}
+                    </div>
+                ) : null}
+
             <div ref={cardsRef} role="listbox" data-studio-segment-board aria-multiselectable aria-label="剧情段" style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${boardLandscape ? 400 : 320}px, 1fr))` }} className="grid content-start items-stretch gap-2" aria-busy={modelsLoading}>
                 {cards.map((c) => {
                     // 本段出片进行中：只认有效状态（子任务终态已覆盖画布残留），stale/blocked 不进 busy。
@@ -4145,40 +4210,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     );
                 })}
             </div>
-                {prerunReport && prerunBannerView ? (
-                    <div className="mt-2 rounded-lg border border-border bg-card px-3 py-2" data-studio-prerun-report>
-                        <div className="flex items-center gap-2">
-                            <span className={cn("rounded px-1.5 py-0.5 text-[10px] font-medium", PRERUN_TONE_CLASS[prerunBannerView.tone])}>{PRERUN_TONE_LABEL[prerunBannerView.tone]}</span>
-                            <span className="text-[11px] text-foreground">{prerunBannerView.text}</span>
-                            <button type="button" onClick={() => setPrerunReport(null)} className="ml-auto text-muted-foreground hover:text-foreground" data-studio-prerun-close>关闭</button>
-                        </div>
-                        <div className="mt-1.5 max-h-44 space-y-1 overflow-auto">
-                            {prerunReport.items.map(item => {
-                                const tone = prerunTone(item.status);
-                                return (
-                                    <div key={item.segmentId || item.index} className={cn("rounded border px-2 py-1", PRERUN_TONE_CLASS[tone])} data-studio-prerun-item>
-                                        <div className="flex items-center gap-2">
-                                            <span className="font-medium">{prerunItemLabel(item)}</span>
-                                            {typeof item.referenceCount === "number" && item.referenceCount > 0 ? <span className="shrink-0 text-muted-foreground">已绑定 {item.referenceCount} 张参考图</span> : null}
-                                            <span className="ml-auto shrink-0">{PRERUN_TONE_LABEL[tone]}</span>
-                                            {tone === "error" && prerunCardId(item) ? (
-                                                <button type="button" className="shrink-0 underline underline-offset-2" data-studio-prerun-locate
-                                                    onClick={() => { const cardId = prerunCardId(item); setActive(cardId); setSelected(new Set([cardId])); }}
-                                                    title="定位到本段（段卡会滚动到可见处）">定位本段</button>
-                                            ) : null}
-                                        </div>
-                                        {item.issues?.length ? (
-                                            <ul className="mt-0.5 list-inside list-disc opacity-90">{item.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>
-                                        ) : null}
-                                    </div>
-                                );
-                            })}
-                        </div>
-                        {prerunReport.notes.length ? <div className="mt-1.5 text-[10px] text-muted-foreground">{prerunReport.notes.join("；")}</div> : null}
-                        <div className="mt-1 text-[10px] text-muted-foreground">{prerunReport.next}</div>
-                    </div>
-                ) : null}
-
                 {/* 影策 .drama-kbd-hint（storyboard.tsx:460）：滚动内容末尾的一行快捷键提示，
                     只有滚到底才看到；键盘行为由 window keydown 监听承载，这里只是视觉提示。 */}
                 <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2 border-t border-border pt-3 text-[11px] text-muted-foreground" data-studio-kbd-hint>
