@@ -175,6 +175,37 @@ try {
     const card = page.locator("[data-studio-segment-refs]").first();
     await card.waitFor();
     assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4"]);
+    // Re-enter Studio after a bogus historical ready status and a real empty Clip.
+    // A compiled snapshot must not enable video submission for the missing write.
+    const firstClipId = h3.metadata.segments[0].id;
+    const isEpisodeDetail = url => url.pathname === "/drama/episodes/ep";
+    const overlay = async route => {
+        const canvas = structuredClone(db.getCanvasProject("canvas"));
+        const first = canvas.nodes.find(node => node.id === h3.id).metadata.segments.find(seg => seg.id === firstClipId);
+        first.prompt = "";
+        first.promptCustom = true;
+        await route.fulfill({ json: { ok: true, canvas } });
+    };
+    const oldState = board[0].state.promptStatus;
+    board[0].state.promptStatus = "ready";
+    const draftArtifacts = production.draft.director.artifacts;
+    production.draft.director.artifacts = [...draftArtifacts, { kind: "h3", targetId: cases[0].id, status: "ok", prompt: "不可当成写回的旧稿" }];
+    await page.route(isEpisodeDetail, overlay);
+    const studioUrl = page.url();
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    const missing = page.locator("[data-segment]").first();
+    await missing.waitFor();
+    assert.match(await missing.getAttribute("aria-label"), /第 1 段.*待撰写提示词/);
+    assert.equal(await missing.locator("[data-studio-segment-generate]").isDisabled(), true);
+    assert.equal(await page.locator("[data-studio-segment-generate]").nth(1).isEnabled(), true);
+    assert.equal(submitted.length, 0);
+    await page.unroute(isEpisodeDetail, overlay);
+    board[0].state.promptStatus = oldState;
+    production.draft.director.artifacts = draftArtifacts;
+    await page.goto(studioUrl);
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    console.log("Studio refuses video for an empty Clip despite a historical ready state and old compilation.");
     await page.locator("[data-studio-open-segment-title]").first().click();
     const assets = page.locator("[data-studio-segment-assets]");
     await assets.waitFor();

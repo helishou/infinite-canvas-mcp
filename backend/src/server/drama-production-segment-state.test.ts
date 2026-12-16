@@ -315,8 +315,8 @@ test("提示词已重写成功，缺画布仍读本集事件行，有画布也�
     for (const queue of [{ project: null }, undefined]) {
         const runtime = readSegmentStateRuntime(service, "ep", { draft } as any, queue);
         const state = withSegmentState({ draft }, runtime, "ep").draft.director.source.segments[0].state;
-        assert.equal(state.promptStatus, "ready");
-        assert.equal(state.promptError, undefined);
+        assert.equal(state.promptStatus, queue ? "ready" : "failed");
+        if (!queue) assert.match(state.promptError, /当前画布上的提示词为空或不完整/);
         assert.equal(runtime?.promptWriteTasks?.[id], undefined);
     }
     assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before);
@@ -581,4 +581,93 @@ test("detail, queue and live Clip summary resolve one active carrier, never a co
     db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(draft));
     assert.deepEqual(await (await fetch(url + "/clip-videos/current")).json(), { ok: true, clipVideos: [], promptReady: 0 });
     assert.equal(db.db.prepare("SELECT published_json FROM episode_productions WHERE episode_id='ep'").get()!.published_json, frozen);
+});
+
+const validPrompt = (name: string) => `subject_definitions:
+演员甲
+
+summary:
+${name}
+
+retention_analysis:
+N/A
+
+detailed_description:
+演员甲隔门等候。
+
+overall_soundscape:
+脚步声
+
+non_diegetic_music:
+N/A`;
+
+test("直写模型成功不等于正文已写入；空/残稿不推进，重试只写目标 Clip", t => {
+    const { db } = fixture(t);
+    const s1 = "E01-SEG01", s2 = "E01-SEG02";
+    const write = (id: string, prompt: string, promptWriteTaskId?: string, custom = false) => ({
+        type: "update_h3_segment", nodeId: "h3", segmentId: id,
+        ...(promptWriteTaskId ? { promptWriteTaskId } : {}),
+        patch: { prompt, promptCustom: custom },
+    });
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", "", undefined, true), write("clip-2", validPrompt("原有效正文"), undefined, true)]);
+    const promptRow = (id: string) => db.db.prepare("SELECT prompt_status, prompt_error, task_id FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id=?").get(id)!;
+    const jobRow = (id: string) => db.db.prepare("SELECT status, error FROM drama_pipeline_jobs WHERE task_id=?").get(id)!;
+    const submit = (target: string, taskId: string) => db.createTask(taskId, "canvas-text", { projectId: "canvas", segmentId: target }, {});
+    const done = (id: string, text: string) => db.updateTask(id, { status: "succeeded", result: { texts: [{ content: text }] } });
+
+    submit(s1, "empty");
+    done("empty", "  ");
+    assert.equal(clipOf(db, "clip-1").prompt, "");
+    assert.equal(promptRow(s1).prompt_status, "failed");
+    assert.match(String(promptRow(s1).prompt_error), /没有返回提示词/);
+    assert.equal(jobRow("empty").status, "failed");
+
+    submit(s2, "partial");
+    done("partial", "subject_definitions:\n演员甲\n\nsummary:\n未写完\n\n[detailed_description_placeholder]");
+    assert.equal(promptRow(s2).prompt_status, "failed");
+    assert.match(String(promptRow(s2).prompt_error), /PROMPT_INCOMPLETE_H3_SIX_SECTION/);
+    assert.equal(jobRow("partial").status, "failed");
+    assert.equal(clipOf(db, "clip-2").prompt, validPrompt("原有效正文"));
+
+    submit(s1, "old");
+    submit(s1, "fresh");
+    done("old", validPrompt("迟到旧稿"));
+    assert.equal(promptRow(s1).prompt_status, "queued");
+    assert.equal(promptRow(s1).task_id, "fresh");
+    done("fresh", validPrompt("新稿"));
+    assert.equal(promptRow(s1).prompt_status, "failed");
+    assert.match(String(promptRow(s1).prompt_error), /尚未写回/);
+    // A mixed batch cannot credit a write for another segment or leave a partial commit.
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [
+        write("clip-1", validPrompt("新稿"), "fresh"),
+        write("clip-2", validPrompt("错误归属"), "fresh"),
+    ]), { code: "PROMPT_WRITE_STALE" });
+    assert.equal(clipOf(db, "clip-1").prompt, "");
+    assert.equal(clipOf(db, "clip-2").prompt, validPrompt("原有效正文"));
+    assert.equal(jobRow("fresh").status, "failed");
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("迟到旧稿"), "old")]), { code: "PROMPT_WRITE_STALE" });
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", "", "fresh")]), { code: "PROMPT_INCOMPLETE_H3_SIX_SECTION" });
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("新稿"), "fresh")]);
+    assert.equal(promptRow(s1).prompt_status, "ready");
+    assert.equal(jobRow("fresh").status, "succeeded");
+    assert.equal(clipOf(db, "clip-1").prompt, validPrompt("新稿"));
+    assert.equal(clipOf(db, "clip-2").prompt, validPrompt("原有效正文"));
+    // Same operationId replay is handled by the receipt; a different
+    // operation ID must not let the same task rewrite completed content.
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [
+        write("clip-1", validPrompt("同任务迟到改稿"), "fresh"),
+    ]), { code: "PROMPT_WRITE_STALE" });
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("新稿"), "fresh")]);
+    submit(s1, "model-before-manual");
+    done("model-before-manual", validPrompt("旧模型稿"));
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("手动保存"), undefined, true)]);
+    assert.equal(promptRow(s1).task_id, null);
+    assert.equal(promptRow(s1).prompt_status, "ready");
+    for (const id of ["model-before-manual", undefined]) {
+        assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [
+            write("clip-1", validPrompt("旧模型稿"), id),
+        ]), { code: "PROMPT_WRITE_STALE" });
+    }
+    assert.equal(clipOf(db, "clip-1").prompt, validPrompt("手动保存"));
+    assert.equal(promptRow(s2).prompt_status, "failed");
 });

@@ -643,8 +643,8 @@ export function segmentCardState(input: {
     if (input.inputOutdated) return { tone: "stale", label: "视频需重新生成（输入已更改）", detail: "本段提示词或参考图已变更，当前视频为旧版。" };
     if (str(input.artStatus) === "stale") return { tone: "stale", label: "视频需重新生成" };
     if (input.hasVideo || ["ready", "success", "succeeded"].includes(videoStatus)) return { tone: "ready", label: "视频已生成" };
-    // 后端 state 未落地时的本地真值：没有提示词就是待撰写。
-    if (!input.prompt && !promptStatus) return { tone: "idle", label: "待撰写提示词" };
+    // 即使后端残留 ready 回执，没有已保存的正文也不能进入视频阶段。
+    if (!str(input.prompt).trim()) return { tone: "idle", label: "待撰写提示词" };
     return { tone: "idle", label: "待生成视频" };
 }
 
@@ -2340,8 +2340,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 画布 H3 节点级失败原因是本地真值，命名与 state.videoError 区分开，避免两处失败原因混淆。
         const clipError = str(clip?.errorDetails).trim() || str(clipFailureByTarget[segId]).trim();
         const videoDuration = Number(clip?.duration || 0) || sec;
-        // 创作真值优先取画布段（clip.prompt/referenceBindings），artifact 只是过时的编译快照，作兜底。
-        const prompt = str(clip?.prompt || "") || str(art?.prompt || "");
+        // 生成和编辑使用同一份画布正文。历史编译快照不能覆盖空画布段。
+        const prompt = str(clip?.prompt).trim() ? str(clip?.prompt) : "";
         const canvasRefs = Array.isArray(clip?.referenceBindings) ? clip!.referenceBindings! : [];
         // 后端派生真值：draft segment.state 挂 promptStatus/wait/upstream/references；无 state 时全部缺省，不编造。
         const segState = seg.state && typeof seg.state === "object" && !Array.isArray(seg.state) ? seg.state as StudioSegmentState : undefined;
@@ -2417,7 +2417,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 影策优先级真值来自 segment.state；画布 H3 段 status/errorDetails/inputOutdated 仍是本地真实字段，一并传入。
         // 画布段已成为创作真值（prompt/refs 优先取画布）：当画布段确有提示词且生成成功时，
         // artifact 的 stale 只是过时编译快照，不该再显示「提示词已过期」；仅画布无提示词时才沿用 artifact 状态派生。
-        const canvasHasPrompt = Boolean(clip?.prompt && str(clip!.prompt).trim());
+        const canvasHasPrompt = Boolean(prompt);
         const canvasOk = canvasHasPrompt && ["success", "ready", "succeeded"].includes(videoStatus);
         // 本次会话内正在撰写/排队的段优先于服务端 promptStatus：一点击段卡就进 busy/blocked，
         // 不再只把按钮置灰、段卡却仍显示「待撰写提示词」（影策 segment-parts.tsx:23-45 的逐段态）。
@@ -2441,6 +2441,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const effectivePromptStatus = localWriteError && !localWrite
             ? "failed"
             : (settledServerWrite || localWrite || (canvasHasPrompt && !writingStatus && serverPromptStatus !== "stale" ? undefined : segState?.promptStatus));
+        const promptDisplayStatus = str(effectivePromptStatus).toLowerCase();
         const state = segmentCardState({
             prompt, artStatus: canvasOk ? "ready" : str(art?.status), videoStatus, inputOutdated: videoInputOutdated, hasVideo, errorDetails: clipError,
             promptStatus: effectivePromptStatus,
@@ -2481,8 +2482,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             // 手写改写标记：模型稿无独立保存位置，这是唯一双轨信号。
             promptCustom: clip?.promptCustom === true,
             // 影策 segment-dialog.tsx:399 promptText 六态（custom 优先），facts 区显示，不再只有「已就绪/未就绪」。
-            promptStateText: clip?.promptCustom === true ? "已手动改写"
-                : ({ none: "未撰写", queued: "排队撰写", running: "撰写中", ready: "已就绪", stale: "已过期，需要重新撰写", failed: "撰写失败" } as Record<string, string>)[effectivePromptStatus || ""] || (prompt ? "已就绪" : "未撰写"),
+            promptStateText: clip?.promptCustom === true && canvasHasPrompt ? "已手动改写"
+                : ({ none: "未撰写", queued: "排队撰写", running: "撰写中", ready: "已就绪", stale: "已过期，需要重新撰写", failed: "撰写失败" } as Record<string, string>)[promptDisplayStatus === "ready" && !canvasHasPrompt ? "none" : promptDisplayStatus] || (prompt ? "已就绪" : "未撰写"),
             // 影策 storyboard.tsx:60-62 writable：排队/撰写中的段不可重复提交重写（双真值：本地实时 + 后端 promptStatus）。
             promptBusy: Boolean(localWrite) || serverPromptStatus === "queued" || serverPromptStatus === "running",
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
@@ -2495,6 +2496,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     const videoReady = cards.filter(c => c.hasVideo).length;
     return { shots, segments, cards, totalSec, promptReady, videoReady, fps };
 }
+
+type StudioPromptWrite = { promptWriteTaskId: string; sourceHash: string };
 
 function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHandled, clipMedia, clipFailureByTarget, legacyClipHistory, dramaId, assetNames, onRescript, onOpenCanvas, onGenerateSegment, generatingSegmentIds, onSwitchToScript, onWriteSegmentPrompt, onSaveSegmentPrompt, onRestoreSegmentPrompt, onSwitchToAssets, onListSegmentVersions, onSetSegmentCurrentVideo, onListSegmentVideoModels, onSetSegmentVideoModels, onChanged, paused, onAutoResume, onDiscussShot }: {
     ep: StudioEpisode; production: EpisodeProduction | undefined; clipMedia: StudioClipMedia[]; clipFailureByTarget?: Readonly<Record<string, string>>; legacyClipHistory?: StudioLegacyClipHistory[]; dramaId?: string | null;
@@ -2512,7 +2515,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     /** 把全局暂停转回运行（点生成/重试时调用）。 */
     onAutoResume?: () => Promise<void>;
     onWriteSegmentPrompt?: (segmentId: string) => Promise<{ text: string; warnings: string[] }>;
-    onSaveSegmentPrompt?: (segmentId: string, text: string) => Promise<void>;
+    onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     /** 未附图 chip 点击：带资产身份跳到资产库并聚焦该资产（影策 segment-parts.tsx:143-150 的 onOpenCast 同语义）。 */
     onSwitchToAssets?: (asset?: { assetId: string; name: string; kind: string; role?: string }) => void;
@@ -2545,7 +2548,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [promptWritingById, setPromptWritingById] = useState<Readonly<Record<string, PromptWritePhase>>>({});
     const [promptWriteErrorsById, setPromptWriteErrorsById] = useState<Readonly<Record<string, string>>>({});
     /** 写回失败留存的正文：模型已成功、仅画布 ops 被拒时保留，点「重试写回」直接走手动保存链，不重调模型。 */
-    const [promptWritebackRetryById, setPromptWritebackRetryById] = useState<Readonly<Record<string, string>>>({});
+    const [promptWritebackRetryById, setPromptWritebackRetryById] = useState<Readonly<Record<string, { promptText: string; write?: StudioPromptWrite }>>>({});
     // 阶段4本地态降级：服务端已落该段终态（failed/ready）时清本地 writing/error，以服务端为准；刷新后段卡仅服务端驱动。
     useEffect(() => {
         const segs = rows((production?.draft as any)?.director?.source?.segments);
@@ -3590,18 +3593,18 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     };
     const markWriteFailed = (segmentId: string, error: unknown) => {
         setPromptWriteErrorsById((prev) => ({ ...prev, [segmentId]: segmentPromptFailureLabel(error) }));
-        const retry = segmentPromptWritebackRetry(error, { segmentId, promptText: "" });
+        const retry = segmentPromptWritebackRetry(error, { segmentId, promptText: "", write: undefined as StudioPromptWrite | undefined });
         if (retry?.promptText.trim()) {
-            setPromptWritebackRetryById((prev) => ({ ...prev, [segmentId]: retry.promptText }));
+            setPromptWritebackRetryById((prev) => ({ ...prev, [segmentId]: retry }));
         }
     };
     /** 写回重试：只重走 saveSegmentPrompt（onSaveSegmentPrompt），不调模型；成功清错清留存。 */
     const handleRetryWriteback = async (segmentId: string) => {
-        const text = promptWritebackRetryById[segmentId];
-        if (!text || !onSaveSegmentPrompt) return void message.warning("没有可重试写回的提示词正文");
+        const retry = promptWritebackRetryById[segmentId];
+        if (!retry || !onSaveSegmentPrompt) return void message.warning("没有可重试写回的提示词正文");
         markWriting(segmentId, "running");
         try {
-            await onSaveSegmentPrompt(segmentId, text);
+            await onSaveSegmentPrompt(segmentId, retry.promptText, retry.write);
             setPromptWritebackRetryById((prev) => { const next = { ...prev }; delete next[segmentId]; return next; });
             message.success("提示词已写回画布");
         } catch (error) {
@@ -3615,7 +3618,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         try {
             const result = await onWriteSegmentPrompt(segmentId);
             // 写稿结果就地反馈即可：段弹窗内已有可改的「完整视频提示词」，不再弹只读副本。
-            if (result.warnings.length) message.warning(`提示词已写入，但有非法参考图引用：${result.warnings.join("、")}`);
+            if (result.warnings.length) message.warning(`提示词已写入，请检查：${result.warnings.join("、")}`);
             else message.success("提示词已撰写并写入画布，可直接生成视频");
         } catch (error) {
             markWriteFailed(segmentId, error);
@@ -5698,7 +5701,7 @@ export function StudioDetailPanel({ tab, episode, production, inboxSegmentFocus,
     generatingSegmentIds?: ReadonlySet<string>;
     onSwitchToScript: () => void;
     onWriteSegmentPrompt?: (segmentId: string) => Promise<{ text: string; warnings: string[] }>;
-    onSaveSegmentPrompt?: (segmentId: string, text: string) => Promise<void>;
+    onSaveSegmentPrompt?: (segmentId: string, text: string, write?: StudioPromptWrite) => Promise<void>;
     onRestoreSegmentPrompt?: (segmentId: string) => Promise<void>;
     onListSegmentVersions?: (segmentId: string) => Promise<StudioSegmentVersion[]>;
     onSetSegmentCurrentVideo?: (segmentId: string, version: StudioSegmentVersion) => Promise<void>;

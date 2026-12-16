@@ -89,7 +89,7 @@ function collectClipState(segment: any, bindings?: SegmentStateBinding[]): Segme
     if (bindings) state.referenceBindings = bindings;
     if (typeof segment?.segmentIndex === "number" && Number.isFinite(segment.segmentIndex)) state.segmentIndex = segment.segmentIndex;
     // 提示词真值与写入时的制作源哈希要一起下发：segment-state 判定 stale 需要两者同源，缺一不可。
-    if (typeof segment?.prompt === "string" && segment.prompt.trim()) state.prompt = segment.prompt;
+    state.prompt = typeof segment?.prompt === "string" ? segment.prompt : "";
     if (typeof segment?.promptSourceHash === "string" && segment.promptSourceHash) state.promptSourceHash = segment.promptSourceHash;
     return state;
 }

@@ -445,6 +445,8 @@ function headStageLabel(ep: StudioEpisode, hint?: { reviewing?: boolean; renderi
     // 「已完成」必须同时满足：已发布成片 + 每段都有真实视频（视频 0/47 却显示已完成是被 publish 标记骗了）。
     const allVideoReady = ep.segmentCount === 0 || (ep.videoReady ?? 0) >= ep.segmentCount;
     if (ep.publishedVersion > 0 && allVideoReady) return "已完成";
+    if (ep.segmentCount > 0 && typeof ep.promptReady === "number" && ep.promptReady < ep.segmentCount)
+        return "撰写段提示词";
     if (hint?.reviewing) return "等待审阅";
     if (hint?.rendering) return "合成成片";
     // 已拆镜未发布 = 影策 awaitingMedia：0 段视频时是「待生成画面」，已有视频产出并继续推进的是「生成视频」。
@@ -2273,7 +2275,7 @@ function DramaStudioInner() {
     const completed = counts["已完成"];
     const total = episodes.length;
     const progressPct = total ? Math.round((completed / total) * 100) : 0;
-    // 影策 detail.tsx:420-430 顶部状态胶囊：等待媒体时优先显示「剧本就绪 · 待生成视频」。
+    // 顶部状态胶囊：素材闸门仍卡在提示词阶段之前，不代表已经能生成视频。
     // 复用审批横幅同款 awaitingMedia 真实信号（studio-review-banner 派生，依赖运行中的流水线闸门），
     // 暂停态/全部完成不抢占，避免与「已暂停」「已完成」并列冲突。
     const capsuleAwaitingMedia = !paused && productionState.status !== "paused" && productionState.stage !== "done" && awaitingMedia;
@@ -2951,7 +2953,7 @@ function DramaStudioInner() {
                                                     ? "bg-sky-50 text-sky-600 dark:bg-sky-500/10 dark:text-sky-400"
                                                     : "bg-emerald-50 text-emerald-600 dark:bg-emerald-500/10 dark:text-emerald-400",
                                         )}
-                                        title={`制作阶段：${productionState.stage}${capsuleAwaitingMedia ? " · 剧本已就绪待生成视频" : ""}`}
+                                        title={`制作阶段：${productionState.stage}${capsuleAwaitingMedia ? " · 等待素材放行" : ""}`}
                                     >
                                         <span className={cn(
                                             "size-2 rounded-full",
@@ -2963,7 +2965,7 @@ function DramaStudioInner() {
                                         {paused || productionState.status === "paused"
                                             ? "已暂停"
                                             : capsuleAwaitingMedia
-                                                ? "剧本就绪 · 待生成视频"
+                                                ? "剧本就绪 · 待放行素材"
                                                 : showProductionControls ? "制作中" : "已完成"}
                                     </span>
                                     <div className="flex min-w-0 flex-wrap items-center gap-x-2 text-xs text-muted-foreground">
@@ -3372,7 +3374,7 @@ function DramaStudioInner() {
                                 <div data-studio-banner="awaiting-media" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-500/20 dark:bg-amber-500/10 dark:text-amber-200">
                                     <Clapperboard className="size-3.5 shrink-0" />
                                     <span className="font-medium">本集剧本与镜头已就绪，等待媒体放行</span>
-                                    <span className="text-amber-700/80 dark:text-amber-200/70">手动放行模式下参考图闸门还未放行；确认素材已就绪后放行，流水线继续生成本集视频。</span>
+                                    <span className="text-amber-700/80 dark:text-amber-200/70">手动放行模式下参考图闸门还未放行；确认素材已就绪后放行，放行后先准备素材和提示词，满足生成条件后才会出片。</span>
                                     <button
                                         type="button"
                                         disabled={bannerBusy !== null}
@@ -3381,7 +3383,7 @@ function DramaStudioInner() {
                                         className="ml-auto flex h-7 shrink-0 items-center gap-1.5 rounded-md bg-primary px-2.5 text-[11px] text-primary-foreground hover:opacity-90 disabled:opacity-50"
                                     >
                                         {bannerBusy === "release" ? <LoaderCircle className="size-3.5 animate-spin" /> : <Play className="size-3.5" />}
-                                        生成本集视频
+                                        放行媒体流程
                                     </button>
                                 </div>
                             ) : null}
@@ -3577,7 +3579,7 @@ function DramaStudioInner() {
                                             reasoningEffort: studioSettings.textThinking.prompt,
                                         });
                                     })()}
-                                    onSaveSegmentPrompt={(segmentId, text) => data.saveSegmentPrompt(current.id, segmentId, text, true)}
+                                    onSaveSegmentPrompt={(segmentId, text, write) => data.saveSegmentPrompt(current.id, segmentId, text, !write, write)}
                                     onRestoreSegmentPrompt={(segmentId) => data.restoreSegmentPrompt(current.id, segmentId)}
                                     legacyClipHistory={data.legacyClipHistory}
                                     onListSegmentVersions={(segmentId) => data.listSegmentVideoVersions(current.id, segmentId)}

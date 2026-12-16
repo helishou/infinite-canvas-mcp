@@ -1,8 +1,10 @@
+import { cleanWrittenPrompt, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
-import { markSegmentPromptRequested, completeSegmentPromptWrite, promptStatusAfterInputChange } from "./segment-prompt-events.js";
+import { markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
@@ -1292,6 +1294,7 @@ export class BackendDatabase {
                 committedOperations.push(operation);
                 operationResults.push(...result);
             }
+            if (!context?.runtimeWrite) this.syncCommittedClipPrompts(id, assetBefore, project, committedOperations);
             const revision = currentRevision + 1;
             project.revision = revision;
             project.updatedAt = new Date().toISOString();
@@ -2952,7 +2955,7 @@ export class BackendDatabase {
             }
             throw error;
         }
-        this.syncSegmentPromptStateOnCreate(id, kind, taskFields);
+        if (kind !== "canvas-browser-script" || input.mode === "text") this.syncSegmentPromptStateOnCreate(id, kind, taskFields);
         return this.getTask(id)!;
     }
 
@@ -3035,28 +3038,101 @@ export class BackendDatabase {
             else if (st === "failed" || st === "cancelled" || st === "error") this.db.prepare("UPDATE drama_pipeline_jobs SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?").run(error || "撰写失败", now, now, row.id);
         } catch { /* 作业行表缺失不阻断任务终态写入 */ }
     }
-    /** 任务终态→段状态：succeeded→ready（仅当仍为本次请求修订时，CAS 见 completeSegmentPromptWrite 的修订读取；此处任务即请求方，无显式 expectedRevision 时以当前修订为请求修订）；failed/cancelled→failed 带错误。running 同步。awaiting_confirmation→queued。 */
-    private syncSegmentPromptStateOnUpdate(taskId: string, status: string, error: string | null) {
-        this.syncSegmentPromptJobRow(taskId, status, error);
-        try {
-            const row = this.db.prepare("SELECT project_id, segment_id, kind FROM tasks WHERE id=?").get(taskId) as { project_id: string; segment_id: string; kind: string } | undefined;
-            if (!row || (row.kind !== "canvas-text" && row.kind !== "canvas-browser-script") || !row.project_id || !row.segment_id) return;
-            const ep = this.getDramaEpisodeByCanvasId(row.project_id);
-            if (!ep) return;
-            const st = status.toLowerCase();
-            const now = new Date().toISOString();
-            if (st === "running") {
-                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='running', updated_at=? WHERE episode_id=? AND segment_id=? AND prompt_status='queued'").run(now, ep.id, row.segment_id);
-            } else if (st === "awaiting_confirmation") {
-                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='queued', updated_at=? WHERE episode_id=? AND segment_id=?").run(now, ep.id, row.segment_id);
-            } else if (st === "succeeded" || st === "success") {
-                const cur = this.db.prepare("SELECT prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(ep.id, row.segment_id) as { prompt_revision: number } | undefined;
-                if (cur) completeSegmentPromptWrite(this.db, ep.id, row.segment_id, { expectedRevision: Number(cur.prompt_revision), ok: true, taskId, now });
-            } else if (st === "failed" || st === "cancelled" || st === "error") {
-                const cur = this.db.prepare("SELECT prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(ep.id, row.segment_id) as { prompt_revision: number } | undefined;
-                if (cur) completeSegmentPromptWrite(this.db, ep.id, row.segment_id, { expectedRevision: Number(cur.prompt_revision), ok: false, error: error || "撰写失败", taskId, now });
+    /** Only the current attempt may update prompt/queue state, and a terminal
+     * text task is never a durable Clip write. The status change below reports
+     * the actual missing output or the pending canvas commit after a reload. */
+    private syncSegmentPromptStateOnUpdate(task: RuntimeTask) {
+        if (task.kind !== "canvas-text" && !(task.kind === "canvas-browser-script" && task.input.mode === "text")) return;
+        if (!task.projectId || !task.segmentId) return;
+        const ep = this.getDramaEpisodeByCanvasId(task.projectId);
+        if (!ep) return;
+        const now = new Date().toISOString();
+        if (task.status === "running" || task.status === "awaiting_confirmation") {
+            const next = task.status === "running" ? "running" : "queued";
+            const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
+                .run(next, now, ep.id, task.segmentId, task.id);
+            if (changed.changes) this.syncSegmentPromptJobRow(task.id, task.status, null);
+        } else if (["succeeded", "failed", "cancelled"].includes(task.status)) {
+            const error = task.status === "succeeded" ? uncommittedSegmentPromptError(task.result) : task.error || "撰写失败";
+            const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='failed', prompt_error=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
+                .run(error, now, ep.id, task.segmentId, task.id);
+            if (changed.changes) this.syncSegmentPromptJobRow(task.id, "failed", error);
+        }
+    }
+
+    private syncCommittedClipPrompts(projectId: string, previous: CanvasProject, project: CanvasProject, ops: CanvasOperation[]) {
+        const writes = ops.filter(op => op.type === "update_h3_segment" && (op.promptWriteTaskId !== undefined
+            || Object.hasOwn(recordOf(op.patch), "prompt") || (Array.isArray(op.patchDelete) && op.patchDelete.includes("prompt"))));
+        if (!writes.length) return;
+        const ep = this.getDramaEpisodeByCanvasId(projectId);
+        if (!ep) {
+            if (writes.some(op => op.promptWriteTaskId !== undefined)) throw collaborationError("PROMPT_WRITE_STALE", "提示词任务不属于当前分集画布");
+            return;
+        }
+        const owner = { kind: "episode" as const, id: ep.id };
+        const byLocation = new Map([...segmentExecutionTargets(project.nodes, owner).values()]
+            .map(item => [JSON.stringify([item.nodeId, item.segmentId]), item]));
+        const previousTargets = segmentExecutionTargets(previous.nodes, owner);
+        const draftRow = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(ep.id);
+        const director = recordOf(recordOf(parseJsonObject(draftRow?.draft_json)).director);
+        const sourceIds = Array.isArray(recordOf(director.source).segments)
+            ? new Set((recordOf(director.source).segments as Array<Record<string, unknown>>).map(segment => String(segment.id))) : null;
+        for (const op of writes) {
+            const target = byLocation.get(JSON.stringify([op.nodeId, op.segmentId]));
+            const taskId = op.promptWriteTaskId;
+            const patch = recordOf(op.patch);
+            delete op.promptWriteTaskId; // Transaction-only proof; do not broadcast or replay it.
+            if (!target || (sourceIds && !sourceIds.has(target.targetId))) {
+                if (taskId !== undefined) throw collaborationError("PROMPT_WRITE_STALE", "提示词任务的 Clip 已不存在或不属于当前分集");
+                continue;
             }
-        } catch { /* 状态表未建时不阻断任务终态写入 */ }
+            const row = this.db.prepare("SELECT task_id, prompt_status, prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?")
+                .get(ep.id, target.targetId) as { task_id: string | null; prompt_status: string; prompt_revision: number } | undefined;
+            const text = String(target.clip.prompt || "");
+            const check = validateH3SixSectionPrompt(text);
+            let receiptTaskId: string | undefined;
+            if (taskId !== undefined) {
+                const task = typeof taskId === "string" && taskId === row?.task_id ? this.getTask(taskId) : null;
+                if (!task || task.projectId !== projectId || task.segmentId !== target.targetId || task.status !== "succeeded"
+                    || (task.kind !== "canvas-text" && !(task.kind === "canvas-browser-script" && task.input.mode === "text"))
+                    || row?.prompt_status === "none" || row?.prompt_status === "stale"
+                    || (director.sourceHash && director.sourceHash !== patch.promptSourceHash)) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "本段提示词任务或制作稿已更新，请重新读取本段后撰写或保存");
+                }
+                if (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "这次撰写任务已经写回；更改现稿请在编辑器中保存");
+                }
+                if (!Object.hasOwn(patch, "prompt") || patch.prompt !== text || !check.ok) {
+                    throw collaborationError("PROMPT_INCOMPLETE_H3_SIX_SECTION", check.ok ? "缺少本轮实际写入的段正文" : check.error);
+                }
+                receiptTaskId = task.id;
+            } else if (patch.promptCustom === false) {
+                // Compatibility for existing clients: only exact output from
+                // the current task can finish a write without its explicit ID.
+                const task = row?.task_id ? this.getTask(row.task_id) : null;
+                const output = Array.isArray(task?.result?.texts) ? task.result.texts.map(item => recordOf(item).content || "").join("\n") : "";
+                if (task?.status !== "succeeded" || !check.ok || cleanWrittenPrompt(output) !== text
+                    || row?.prompt_status === "none" || row?.prompt_status === "stale"
+                    || (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text)) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "无法核对本轮提示词任务，请刷新制作台后重新保存");
+                }
+                receiptTaskId = task.id;
+            }
+            if (!text.trim()) {
+                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='none', prompt_error=NULL, task_id=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
+                    .run(new Date().toISOString(), ep.id, target.targetId);
+                if (row?.task_id) this.syncSegmentPromptJobRow(row.task_id, "failed", "画布没有本段提示词");
+            } else if (check.ok || patch.promptCustom === true) {
+                if (receiptTaskId) {
+                    completeSegmentPromptWrite(this.db, ep.id, target.targetId, { expectedRevision: row!.prompt_revision, ok: true, taskId: receiptTaskId });
+                    this.syncSegmentPromptJobRow(receiptTaskId, "succeeded", null);
+                } else {
+                    // Manual/canonical writes have their own authority. Do not
+                    // link them to (or let them be revived by) an older task.
+                    completeAuthorizedPromptWrite(this.db, ep.id, target.targetId);
+                }
+            }
+        }
     }
 
     updateTask(id: string, patch: { status?: RuntimeTaskStatus; progress?: number; result?: Record<string, unknown> | null; error?: string | null; executor?: string; params?: Record<string, unknown> }): RuntimeTask {
@@ -3085,7 +3161,7 @@ export class BackendDatabase {
         // 任务终态由多个入口写入（dispatcher、孤儿回收、运维清理）。在这里集中把仍挂在
         // running/queued 的生成日志收敛到同一终态，避免制作台队列一直显示假「运行中」。
         if (patch.status && next.status !== current.status) this.syncTerminalGenerationLogs(next);
-        if (patch.status && next.status !== current.status) this.syncSegmentPromptStateOnUpdate(id, next.status, next.error || null);
+        if (patch.status && next.status !== current.status) this.syncSegmentPromptStateOnUpdate(next);
         return this.getTask(id)!;
     }
 

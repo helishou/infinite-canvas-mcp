@@ -495,6 +495,9 @@ export function sanitizeNoReferencePrompt(text: string): string {
 export function segmentVideoPreflight(segment: Record<string, any> | null | undefined): { code: string; message: string } | null {
     const prompt = typeof segment?.prompt === "string" ? segment.prompt.trim() : "";
     if (!prompt) return { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词为空，等提示词阶段写回后再出片" };
+    if (segment?.productionClipProjection?.targetId && /^subject_definitions:/mi.test(prompt) && !isH3Prompt(prompt)) {
+        return { code: "SEGMENT_PROMPT_EMPTY", message: "本段视频提示词尚未写完整，等提示词阶段写回后再出片" };
+    }
     const bindings = Array.isArray(segment?.referenceBindings) ? segment.referenceBindings as Array<Record<string, any>> : [];
     const unknown = bindings.filter(binding => {
         if (!binding || binding.enabled === false) return false;

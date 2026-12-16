@@ -249,7 +249,7 @@ test("boardData 透传 segment.state.custom / videoReprocessable 到卡片状态
         },
     } as any;
     // 手写段 stale 的用例同样需要真实 video: 产物，否则「视频已生成」是无真值编造。
-    const readyClip = [{ id: "c0", targetId: "seg1", title: "镜1", storageKey: "video:real", duration: 1, status: "success", inputOutdated: false }] as any;
+    const readyClip = [{ id: "c0", targetId: "seg1", title: "镜1", prompt: "真实手写正文", storageKey: "video:real", duration: 1, status: "success", inputOutdated: false }] as any;
     // custom=true + stale：手写提示词不被判过期，有视频产物 → 视频已生成。
     const customProd = structuredClone(base);
     customProd.draft.director.source.segments[0].state = { promptStatus: "stale", custom: true };
@@ -468,4 +468,26 @@ test("本地逐段撰写进度进段卡：排队/进行中实时显示，不占�
     assert.equal(boardData(refreshed).cards[0].state.label, "撰写提示词中", "刷新后撰写进行中段卡仍忙碌");
     refreshed.draft.director.source.segments[0].state = { promptStatus: "queued" };
     assert.equal(boardData(refreshed).cards[0].state.label, "排队撰写中", "刷新后撰写排队中段卡显示排队");
+});
+
+test("空画布正文不能被成功状态或历史编译快照冒充为可生成", () => {
+    for (const raw of ["", "  \n", undefined]) {
+        assert.equal(segmentCardState({ prompt: raw ?? "", promptStatus: "ready" }).label, "待撰写提示词");
+        const production = { draft: { director: {
+            source: { shots: [], segments: [
+                { id: "empty", state: { promptStatus: "ready" } },
+                { id: "saved", state: { promptStatus: "ready" } },
+            ] },
+            artifacts: [{ kind: "h3", targetId: "empty", status: "ok", prompt: "仅编译过的旧正文" }],
+        } } } as any;
+        const board = boardData(production, [
+            { id: "c1", targetId: "empty", prompt: raw, promptCustom: true },
+            { id: "c2", targetId: "saved", prompt: "已写回画布的正文" },
+        ] as any);
+        assert.equal(board.promptReady, 1);
+        assert.equal(board.cards[0].prompt, "");
+        assert.equal(board.cards[0].state.label, "待撰写提示词");
+        assert.equal(board.cards[0].promptStateText, "未撰写");
+        assert.equal(board.cards[1].state.label, "待生成视频");
+    }
 });

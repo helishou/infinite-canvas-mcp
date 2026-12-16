@@ -40,7 +40,7 @@ import {
 import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
-import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt } from "./studio-segment-prompt-writeback";
+import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt, selectCondensedSegmentPrompt, type SegmentPromptWrite } from "./studio-segment-prompt-writeback";
 import { buildClipTaskIndex, findLatestClipTask, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
 export type { StudioInboxItem };
 export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
@@ -1393,7 +1393,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 把一段的完整视频提示词写回画布 H3 clip.prompt（视频生成真正读取的字段）。
      * 供「段编辑弹窗」手动保存与 writeSegmentPrompt 的 LLM 撰写共用同一条真实写回链路。
      */
-    const saveSegmentPrompt = async (episodeId: string, segmentId: string, promptText: string, custom: boolean) => {
+    const saveSegmentPrompt = async (episodeId: string, segmentId: string, promptText: string, custom: boolean, write?: SegmentPromptWrite) => {
         const { canvasId, nodeId, canvasSegmentId, project, draft } = await resolveSegmentCanvasTarget(episodeId, segmentId, "保存提示词");
         const node = (project.nodes as any[] || []).find((n) => String(n.id) === nodeId);
         // 六段完整性闸（手动保存落点，与段卡入口同判据）：该段当前正文是六段式（或有投影）时，
@@ -1410,13 +1410,19 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         }
         // 记录写入时的源稿哈希：之后镜头/台词再改，后端据此把提示词标成「已过期，需要重新撰写」。
         const sourceHashAtWrite = String((draft?.director as any)?.sourceHash || "");
-        const patch = buildSegmentPromptPatch(promptText, custom, sourceHashAtWrite);
+        const patch = buildSegmentPromptPatch(promptText, custom, write?.sourceHash ?? sourceHashAtWrite);
         try {
-            await applyBackendCanvasOperations(canvasId, [{
+            const receipt = await applyBackendCanvasOperations(canvasId, [{
                 type: "update_h3_segment", nodeId, segmentId: canvasSegmentId, patch,
+                ...(write ? { promptWriteTaskId: write.promptWriteTaskId } : {}),
             }], Number(project.revision || 0));
+            const applied = (receipt.operationResults || []).some(value => {
+                const item = value as { ok?: boolean; skipped?: boolean; updatedSegmentIds?: string[] };
+                return item.ok === true && !item.skipped && item.updatedSegmentIds?.includes(canvasSegmentId);
+            });
+            if (!applied) throw new Error("后端没有确认本段提示词已写入");
         } catch (error) {
-            throw new SegmentPromptWritebackError(error, promptText);
+            throw new SegmentPromptWritebackError(error, promptText, write);
         }
         await refreshEpisode(episodeId);
     };
@@ -1596,13 +1602,12 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             await new Promise((r) => setTimeout(r, 1500));
         }
         if (!raw) throw new Error("模型没有返回提示词");
-        // 六段式成稿超视频模型上限时按六段式精简（保留段名/<d>对白/Picture 编号）；不设上限则直通。
-        let promptText = cleanWrittenPrompt(raw);
+        // 先拦残稿，再精简。精简是主撰写任务的辅助调用，不抢占该 Clip 的写入归属。
+        let promptText = assertCompleteH3SixSectionPrompt(cleanWrittenPrompt(raw));
         const maxChars = Number(options?.maxChars || 0);
         if (maxChars > 0 && Array.from(promptText).length > maxChars) {
-            const condensed = cleanWrittenPrompt(await startCanvasGeneration({
-                mode: "text", model,
-                projectId: ep.canvasId, segmentId,
+            const condensed = await startCanvasGeneration({
+                mode: "text", model, projectId: ep.canvasId,
                 prompt: buildH3SixSectionCondensePrompt(promptText, maxChars), count: 1,
                 ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
             }).then(async (startedCondense) => {
@@ -1614,18 +1619,18 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                     if (Date.now() > deadline) throw new Error("精简超时");
                     await new Promise((r) => setTimeout(r, 1500));
                 }
-            }));
-            if (condensed && Array.from(condensed).length < Array.from(promptText).length) promptText = condensed;
+            }).catch(() => "");
+            promptText = selectCondensedSegmentPrompt(promptText, cleanWrittenPrompt(condensed));
         }
-        // 写回前六段完整性闸（单点判据 validateH3SixSectionPrompt）：模型提前收尾吐出
-        // [detailed_description_placeholder] 或缺后三段的残稿在此抛错、保留原段提示词，禁止当成功写回。
-        assertCompleteH3SixSectionPrompt(promptText);
         const warnings = unknownReferenceTokens(promptText, refNums.length);
+        if (maxChars > 0 && Array.from(promptText).length > maxChars) warnings.push(`提示词仍超过当前模型的 ${maxChars} 字上限，已保留完整正文，请出片前精简`);
         // 实际所用模型可见性：导演引擎模型被能力校验拒绝回落后，在告警里点名，禁止静默。
         if (picked.rejected.length) warnings.push(`撰写模型回落：${picked.rejected.join("、")} 未登记为文本能力，实际使用 ${model}`);
 
         // 写回画布 H3 clip.prompt（与手动保存共用同一条真实链路）；LLM 撰写不是手写，custom=false。
-        await saveSegmentPrompt(episodeId, segmentId, promptText, false);
+        await saveSegmentPrompt(episodeId, segmentId, promptText, false, {
+            promptWriteTaskId: started.taskId, sourceHash: String(dir.sourceHash || ""),
+        });
         return { text: promptText, warnings };
     };
 

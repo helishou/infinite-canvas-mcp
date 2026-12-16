@@ -157,7 +157,7 @@ test("segmentQueue 补出已重拆孤儿真作业行：计数有的 running/fail
     } finally { pipeline.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("直写 queued 僵尸经 tick 对账收敛：task 已成功 → 行 succeeded 且计数/列表同步", async () => {
+test("直写 queued 僵尸经 tick 对账收敛：文本 task 成功但无写回凭证 → 作业失败", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-direct-reconcile-"));
     const file = path.join(dir, "runtime.sqlite");
     const seed = new DatabaseSync(file);
@@ -180,10 +180,11 @@ test("直写 queued 僵尸经 tick 对账收敛：task 已成功 → 行 succeed
         };
         assert.equal(store.job("d1:ep1:segment_prompt:0")!.status, "queued");
         await (pipeline as any).reconcileRunningJobs("d1");
-        assert.equal(store.job("d1:ep1:segment_prompt:0")!.status, "succeeded", "僵尸 queued 须经对账收敛为 succeeded，不得直写清行");
+        assert.equal(store.job("d1:ep1:segment_prompt:0")!.status, "failed");
+        assert.match(store.job("d1:ep1:segment_prompt:0")!.error || "", /没有返回提示词/);
         const status = pipeline.status("d1");
         assert.equal((status.jobCounts as any).queued, 0, "收敛后 queued 计数同步下降");
-        assert.equal((status.jobCounts as any).succeeded, 1);
+        assert.equal((status.jobCounts as any).succeeded, 0);
     } finally { pipeline.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 

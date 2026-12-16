@@ -110,6 +110,7 @@ description: 当前版本已实现但仍需人工验证的变更项
 - 连续性账本写回必须把 applicable coverage 事实投影到镜头：每条 explicit_hold/explicit_change 要么挂到对应主体 usage 的 continuityFactIds，要么在本镜 continuity_facts（没有对应主体时），并同步补齐 requirements。只写账本不勾选必须报 `CONTINUITY_FACT_NOT_SELECTED` 并阻断编译。
 
 - 视频恢复：更换引擎渠道的主机或路径后，手动回捞和重启恢复都不应向新地址发送旧任务号。模拟提交中断、回执缺失或不完整，确认仅提示核对原执行引擎，不重新生成；正常排队或确认未发出的任务仍可提交一次。还原原渠道后，有效回执应只接回原任务号。
+- Studio 两段测试：模拟模型空稿、六段残稿以及拿到正文后中断写回；只有合规正文落到当前 Clip 才完成撰写。用保留的完整正文重试写回，确认不再调用模型且相邻段原稿不变。
 - 画布侧回捞引擎视频任务：对一条新提交的片段，让 ComfyUI 继续跑但画布任务判失败（例如 WS 断开），用画布任务 id 调 `h3_reclaim_task {taskId}`；任务应回到 `running`，真实视频被归档并回写节点，且引擎侧不会出现第二次 `/prompt`。已成功的任务、以及 `engineTaskId` 开始记录之前的老失败任务，应明确拒绝，不能偷偷重投。
 
 - 引擎扛得住 ComfyUI 重启：片段生成过程中重启 ComfyUI 进程（或断网 90 秒以内），确认任务不会被立刻判失败——引擎按 clientId 继续观察，任务事件依次出现 `comfy_offline` 与 `comfy_reclaimed`，片段最终仍拿到真实视频；若 ComfyUI 回来时队列已空，任务以「ComfyUI 已重启，队列与 history 中都找不到本任务」失败，而不是笼统报错。再对「ComfyUI 里还在跑、引擎已判失败」的任务调 `POST /api/tasks/{id}/reclaim`，应回到 running 并归档产物（窗口默认 90 秒，可用 `COMFY_OFFLINE_GRACE_MS` 调小；`/health` 里有 `comfy_offline_grace_ms` 可核对）；已成功的任务返回 `noop`。

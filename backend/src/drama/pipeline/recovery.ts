@@ -1,3 +1,4 @@
+import { uncommittedSegmentPromptError } from "../../segment-prompt-events.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, TaskObservationPending } from "./execution.js";
 import { MAX_ATTEMPTS } from "./stages.js";
@@ -55,7 +56,12 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
     if ((job.kind === "segment_video" || job.kind === "render") && observation.state === "failed" && isLegacyTaskObservationError(observation.task.error))
         return { action: "ignore" };
     if (observation.state === "succeeded") {
-        if (payload.directWrite || job.kind === "segment_video") return { action: "succeed" };
+        if (payload.directWrite) {
+            // Direct writes close in the canvas transaction, never by polling
+            // a model task. Historical orphan rows without a commit stay failed.
+            return { action: "fail", message: uncommittedSegmentPromptError(observation.task.result), retry: false };
+        }
+        if (job.kind === "segment_video") return { action: "succeed" };
         if (payload.recoveryTaskId === taskId) {
             return job.kind === "segment_prompt" || job.kind === "render" ? { action: "succeed", repair: observation.task } : { action: "succeed" };
         }

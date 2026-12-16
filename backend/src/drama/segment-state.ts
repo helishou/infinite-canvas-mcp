@@ -1,3 +1,4 @@
+import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import type { SegmentExecution } from "./segment-execution.js";
 import type { SegmentPromptStatus } from "../segment-prompt-events.js";
 
@@ -410,6 +411,15 @@ export function deriveSegmentState(
     const stateTable = runtime?.promptStates?.[segmentId];
     const status = segmentPromptStatus(stateTable?.status);
     if (status) {
+        // Existing DBs may contain ready rows written by the old task-terminal
+        // shortcut. An empty or incomplete current Clip overrides that old
+        // row, but an unavailable canvas is not proof that a write was lost.
+        if (status === "ready" && typeof clip?.prompt === "string"
+            && (!clip.prompt.trim() || (stateTable?.taskId && !validateH3SixSectionPrompt(clip.prompt).ok))) {
+            base.promptStatus = "failed";
+            base.promptError = "当前画布上的提示词为空或不完整，请重试写回或重新撰写";
+            return base;
+        }
         base.promptStatus = status;
         const reason = status === "failed" ? firstText(stateTable?.error) : status === "stale" ? staleReason : undefined;
         if (reason) base.promptError = reason;
