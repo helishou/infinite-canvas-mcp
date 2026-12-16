@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { compactH3SegmentStarts } from "@basketikun/canvas-agent/runtime-fields";
 import { characterReferenceUpdates, h3CharacterSourceFromNode, referenceBindingsOf, syncH3CharacterGroupSource } from "@basketikun/canvas-agent/reference-contract";
-import { normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
+import { entityImageField, ENTITY_IMAGE_PROJECTION_FIELDS, normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
 import { canvasNodeDefaultSize } from "@basketikun/canvas-agent/canvas/node-sizes";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
@@ -122,12 +122,12 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             operation.id = id;
             if (lookup.node(id)) throw new Error(`节点已存在：${id}`);
             const entityType = String(operation.nodeType || "text");
-            if (["character", "scene", "prop"].includes(entityType)) {
+            if (entityImageField(entityType)) {
                 const metadata = recordOf(operation.metadata);
-                const hasCanonicalImage = entityType === "character"
-                    ? Array.isArray(metadata.characterImages) && metadata.characterImages.length > 0
-                    : Boolean(metadata[entityType === "scene" ? "sceneImage" : "propImage"]);
-                operation.metadata = normalizeEntityPrimaryMedia(entityType, metadata, hasCanonicalImage ? entityType === "character" ? "gallery" : "nested" : "legacy");
+                // Promotion of an image-only result supplies a verified file but no matching outfit.
+                const promotedImage = entityType === "character" && metadata.storageKey
+                    && recordOf(metadata.sharedPromotionOrigin).sourceStorageKey === metadata.storageKey;
+                operation.metadata = normalizeEntityPrimaryMedia(entityType, metadata, promotedImage ? "legacy" : "snapshot");
             }
             const defaultSize = canvasNodeDefaultSize(entityType);
             const width = Number(operation.width || defaultSize.width);
@@ -167,9 +167,11 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
             const previousGroupId = String(recordOf(node.metadata).groupId || "");
             Object.assign(node, operation.patch || {});
             if (String(node.id) !== id) lookup.resetNodes();
-            if (operation.metadata && typeof operation.metadata === "object" && !Array.isArray(operation.metadata)) {
+            // The browser omits metadata entirely when the only edit is removing an image.
+            if (operation.metadata && typeof operation.metadata === "object" && !Array.isArray(operation.metadata)
+                || Array.isArray(operation.metadataDelete) && operation.metadataDelete.length && entityImageField(String(node.type))) {
                 const metadata = recordOf(node.metadata);
-                let metadataPatch = operation.metadata as Record<string, unknown>;
+                let metadataPatch = recordOf(operation.metadata);
                 if (Object.hasOwn(metadataPatch, "smartImageReferenceSelection")) {
                     const policy = recordOf(metadataPatch.smartImageReferenceSelection);
                     const images = Array.isArray(metadata.images) ? metadata.images as Array<Record<string, unknown>> : [];
@@ -191,33 +193,37 @@ export function applyCanvasProjectOperations(project: Record<string, unknown>, o
                     assertFullSegmentsReplacement(node, incomingSegments);
                     metadataPatch = { ...metadataPatch, segments: incomingSegments };
                 }
-                if (["character", "scene", "prop"].includes(String(node.type))) {
+                const imageField = entityImageField(String(node.type));
+                if (imageField) {
                     const deleted = new Set((Array.isArray(operation.metadataDelete) ? operation.metadataDelete : []).map(String));
-                    const imageField = node.type === "character" ? "characterImages" : node.type === "scene" ? "sceneImage" : "propImage";
-                    const galleryTouched = Object.hasOwn(metadataPatch, imageField)
-                        || node.type === "character" && Object.hasOwn(metadataPatch, "characterPrimaryIndex")
-                        || deleted.has(imageField) || node.type === "character" && deleted.has("characterPrimaryIndex");
-                    const previewTouched = ["content", "storageKey", "naturalWidth", "naturalHeight", "bytes", "mimeType"]
-                        .some(field => Object.hasOwn(metadataPatch, field) || deleted.has(field));
-                    const source = galleryTouched ? node.type === "character" ? "gallery" : "nested" : previewTouched ? "preview" : "legacy";
-                    const candidate = { ...metadata, ...metadataPatch };
-                    for (const field of deleted) delete candidate[field];
-                    const normalized = normalizeEntityPrimaryMedia(String(node.type), candidate, source);
-                    metadataPatch = { ...metadataPatch };
-                    const syncedFields = node.type === "character"
-                        ? ["characterImages", "characterPrimaryIndex", "content", "storageKey", "naturalWidth", "naturalHeight", "bytes", "mimeType"]
-                        : [imageField, "content", "storageKey", "naturalWidth", "naturalHeight", "bytes", "mimeType"];
-                    for (const field of syncedFields) {
-                        if (Object.hasOwn(normalized, field)) {
-                            metadataPatch[field] = normalized[field];
-                            deleted.delete(field);
-                        } else {
-                            delete metadataPatch[field];
-                            if (Object.hasOwn(metadata, field)) deleted.add(field);
+                    const touched = (key: string) => Object.hasOwn(metadataPatch, key) || deleted.has(key);
+                    const ownerTouched = touched(imageField) || node.type === "character" && touched("characterPrimaryIndex");
+                    const previewTouched = ENTITY_IMAGE_PROJECTION_FIELDS.some(touched);
+                    if (ownerTouched || previewTouched) {
+                        const candidate = { ...metadata, ...metadataPatch };
+                        for (const key of deleted) delete candidate[key];
+                        // Only the fields supplied by an old client may flow back into the owner.
+                        if (!ownerTouched) for (const key of ENTITY_IMAGE_PROJECTION_FIELDS) {
+                            if (deleted.has(key)) candidate[key] = undefined;
+                            else if (!Object.hasOwn(metadataPatch, key)) delete candidate[key];
                         }
+                        const normalized = normalizeEntityPrimaryMedia(String(node.type), candidate, ownerTouched ? "nested" : "preview");
+                        const syncedFields: string[] = [imageField, ...ENTITY_IMAGE_PROJECTION_FIELDS];
+                        if (node.type === "character") syncedFields.push("characterPrimaryIndex");
+                        if (node.type === "scene" && !Object.hasOwn(normalized, "sceneImages")) syncedFields.push("sceneImages");
+                        metadataPatch = { ...metadataPatch };
+                        for (const key of syncedFields) {
+                            if (Object.hasOwn(normalized, key)) {
+                                metadataPatch[key] = normalized[key];
+                                deleted.delete(key);
+                            } else {
+                                delete metadataPatch[key];
+                                if (Object.hasOwn(metadata, key)) deleted.add(key);
+                            }
+                        }
+                        operation.metadataDelete = [...deleted];
+                        operation.metadata = metadataPatch;
                     }
-                    operation.metadataDelete = [...deleted];
-                    operation.metadata = metadataPatch;
                 }
                 node.metadata = { ...metadata, ...metadataPatch };
             }

@@ -27,8 +27,7 @@ import { DB_FILE, MEDIA_DIR, ensureDataDirs } from "./config.js";
 import { prepareDatabaseUpgrade, DATABASE_SCHEMA_VERSION, MINIMUM_DATABASE_SCHEMA_VERSION } from "./database-upgrade.js";
 import { createDatabaseSnapshot } from "./database-snapshots.js";
 import { syncScriptNodeEdits } from "./drama/script-nodes.js";
-import { syncH3ModeEdits } from "./drama/h3-mode-sync.js";
-import { syncH3SegmentStructureEdits } from "./drama/canvas-production-sync.js";
+import { syncH3ProductionEdits } from "./drama/canvas-production-sync.js";
 import { syncImageReferenceEdits } from "./drama/image-inputs.js";
 import { productionLayoutPlanSchema, type ProductionLayoutPlan, type ProductionLayoutReceipt } from "@basketikun/canvas-agent/drama/production-contract";
 import { completedImageSlots, dropImageSlots, entityImageTarget, entityNodeImageUpdates, sharedEntityOutput, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
@@ -1088,9 +1087,6 @@ export class BackendDatabase {
             // 并在 applyCanvasProjectOperations 内按「旧正文六段式 ∨ 有投影 ∨ promptCustom」细分启用。
             // 草稿自由文本段（无投影、旧正文非六段、未标 promptCustom）不受影响。
             const sixSectionGate = !context?.runtimeWrite;
-            // 方案二：画布与制作台对等维护 Clip。操作前保存 H3 节点段列表快照，供回写制作稿时对比增删重排。
-            const segmentBaseline = !context?.runtimeWrite && !String(context?.source?.clientId || "").startsWith("production:")
-                ? { nodes: structuredClone((Array.isArray(project.nodes) ? project.nodes as Record<string, any>[] : []).filter(node => String((node as Record<string, any>).type || "").startsWith("minimax-h3:"))) } : undefined;
             const checkpoint = this.db.prepare("SELECT 1 FROM canvas_collaboration_checkpoints WHERE project_id = ?").get(id);
             if (!checkpoint) {
                 this.db.prepare("INSERT INTO canvas_collaboration_checkpoints (project_id, revision, data_json) VALUES (?, ?, ?)").run(id, currentRevision, JSON.stringify(current));
@@ -1280,7 +1276,7 @@ export class BackendDatabase {
                 operationResults.push(...result);
             }
             const productionUpdates = [...(scriptBaseline ? syncScriptNodeEdits(this, id, scriptBaseline, project) : []), ...entitySync.updates,
-                ...syncH3ModeEdits(this, id, current, project, context), ...(segmentBaseline ? syncH3SegmentStructureEdits(this, id, segmentBaseline, project, context) : [])];
+                ...syncH3ProductionEdits(this, id, assetBefore, project, operationId, context)];
             if (imageInputBaseline) {
                 const synced = syncImageReferenceEdits(this, id, imageInputBaseline, project);
                 productionUpdates.push(...synced.updates);
@@ -3138,9 +3134,11 @@ export class BackendDatabase {
     updateTask(id: string, patch: { status?: RuntimeTaskStatus; progress?: number; result?: Record<string, unknown> | null; error?: string | null; executor?: string; params?: Record<string, unknown> }): RuntimeTask {
         const current = this.getTask(id);
         if (!current) throw new Error(`Task not found: ${id}`);
-        const nextParams = patch.params || patch.executor
+        const nextParams: Record<string, unknown> = patch.params || patch.executor
             ? { ...current.params, ...(patch.params || {}), ...(patch.executor ? { executor: patch.executor } : {}) }
             : current.params;
+        // 不依赖排队回调最终被唤醒；取消或终结即清除当前等待原因。
+        if (patch.status && patch.status !== "queued" && patch.status !== "running" && nextParams.waitReason) nextParams.waitReason = "";
         const next = {
             ...current,
             ...patch,

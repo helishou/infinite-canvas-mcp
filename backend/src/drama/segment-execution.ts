@@ -25,7 +25,7 @@ export function isOwnedH3ExecutionNode(node: Record<string, unknown>, owner: Seg
 /** Resolve the Clip and its execution identity together: a later copy cannot supply
  * the prompt, references or media for another Clip's live task. Bare physical IDs
  * are only for legacy canvas summaries without a formal source. */
-export function segmentExecutionTargets(nodes: unknown, owner: SegmentExecutionOwner,
+export function segmentExecutionIndex(nodes: unknown, owner: SegmentExecutionOwner,
     options: { targetIds?: ReadonlySet<string>; allowUnprojected?: boolean } = {}) {
     const byTarget = new Map<string, SegmentExecutionTarget & { clip: Record<string, unknown> }>();
     const ambiguous = new Set<string>();
@@ -42,7 +42,12 @@ export function segmentExecutionTargets(nodes: unknown, owner: SegmentExecutionO
                 parentTaskId: str(clip.parentTaskId), nodeTaskId: str(metadata.runtimeTaskId) });
         }
     }
-    return byTarget;
+    return { byTarget, ambiguous };
+}
+
+export function segmentExecutionTargets(nodes: unknown, owner: SegmentExecutionOwner,
+    options?: Parameters<typeof segmentExecutionIndex>[2]) {
+    return segmentExecutionIndex(nodes, owner, options).byTarget;
 }
 
 type Task = { id: string; kind: string; status: string; error: string | null; node_id: string | null; segment_id: string | null; params_json: unknown; result_json: unknown };

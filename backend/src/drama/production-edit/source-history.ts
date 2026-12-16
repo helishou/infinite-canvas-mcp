@@ -92,19 +92,21 @@ export class SourceHistory {
         return base.state === "deleted" || !latest || latest.state === "deleted" || latest.generation !== base.generation;
     }
 
-    /** Restore the last saved contents only when the caller's original edit can be verified. */
+    /** A live ID can be a replacement. Check the incarnation even when no restoration is needed. */
     restoreMissing(director: Pick<DirectorProduction, "source">, entity: Entity, { baseRevision, currentRevision }: RevisionPair) {
         const collection = collections[entity.type];
         if (!collection) return;
         const source = director.source;
         const items = Array.isArray(source[collection]) ? source[collection] as Array<Record<string, unknown>> : [];
-        if (items.some(item => entityId(item) === entity.id)) return;
         const floor = this.floor(), base = this.event(entity, baseRevision);
-        // A tombstone alone does not prove the requester ever saw this ID. Even when
-        // a base exists it may belong to a different incarnation of the same ID.
         const latest = this.event(entity);
         if (floor === undefined || baseRevision < floor || base?.state !== "alive" ||
-            latest?.generation !== base.generation || !latest.snapshot_json) {
+            latest?.generation !== base.generation) {
+            unavailable(entity, currentRevision, "已被替换或无法核对原对象，请重新读取后核对修改");
+        }
+        // An earlier operation in this batch may already have restored the same generation.
+        if (items.some(item => entityId(item) === entity.id)) return;
+        if (!latest.snapshot_json) {
             unavailable(entity, currentRevision, "已删除，且请求基线无法恢复；本地草稿已保留");
         }
         items.push(JSON.parse(latest.snapshot_json));

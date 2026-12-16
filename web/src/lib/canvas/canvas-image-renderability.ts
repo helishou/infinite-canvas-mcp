@@ -1,3 +1,4 @@
+import { normalizeEntityPrimaryMedia } from "@basketikun/canvas-agent/shared-asset-reference";
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
 import { CanvasNodeType, type CanvasEntityType, type CanvasNodeData, type CanvasNodeImage } from "@/types/canvas";
 
@@ -89,38 +90,8 @@ export function hasRenderableCanvasImage(node: CanvasNodeData) {
  * resolveSharedAssetNode 填入，故与普通实体节点走同一条读取路径。
  */
 export function canvasEntityNodeImage(node: CanvasNodeData) {
-    const metadata = node.metadata as Record<string, any> | undefined;
-    if (!metadata) return null;
-    const fromNested = (image: any) => {
-        if (!image || typeof image !== "object" || Array.isArray(image)) return null;
-        const content = String(image.url || image.dataUrl || image.content || "");
-        const storageKey = image.storageKey as string | undefined;
-        if (!content && !storageKey) return null;
-        return {
-            content,
-            storageKey,
-            naturalWidth: image.width ?? image.naturalWidth ?? 0,
-            naturalHeight: image.height ?? image.naturalHeight ?? 0,
-            bytes: image.bytes || 0,
-            mimeType: image.mimeType || metadata.mimeType || "image/png",
-        };
-    };
-    if (node.type === CanvasNodeType.Scene) {
-        const nested = fromNested(metadata.sceneImage) || fromNested(
-            Array.isArray(metadata.sceneImages) && metadata.sceneImages.length === 1 ? metadata.sceneImages[0] : null,
-        );
-        if (nested) return nested;
-    } else if (node.type === CanvasNodeType.Prop) {
-        const nested = fromNested(metadata.propImage);
-        if (nested) return nested;
-    } else if (node.type === CanvasNodeType.Character) {
-        const gallery = Array.isArray(metadata.characterImages) ? metadata.characterImages : [];
-        const primaryIndex = Number(metadata.characterPrimaryIndex || 0);
-        const nested = fromNested(gallery[primaryIndex] && typeof gallery[primaryIndex] === "object" ? gallery[primaryIndex] : gallery.find((item: any) => item?.url || item?.storageKey));
-        if (nested) return nested;
-    } else {
-        return null;
-    }
+    if (!node.metadata || !isEntityAssetNode(node)) return null;
+    const metadata = normalizeEntityPrimaryMedia(node.type, node.metadata);
     if (!metadata.content && !metadata.storageKey) return null;
     return {
         content: String(metadata.content || ""),

@@ -8,7 +8,7 @@ import { validateVideoTrimRange, type VideoConcatBackend } from "../engine-contr
 import type { Stores, TaskStore } from "../stores/types.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import { builtinWorkflowName, decodeChannelModel, findChannelModel, modelOptionName, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "./model-workflow.js";
-import { channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
+import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { CanvasImageReference } from "./image-dispatcher.js";
 import { DirectVideoBackend } from "../engine-contract/direct-video.js";
 import { prepareCanvasGenerationTarget, prepareCanvasVideoTrimTarget } from "./generation-target.js";
@@ -292,19 +292,14 @@ export class CanvasVideoDispatcher {
     }
 
     private async execute(plan: Plan, task: RuntimeTask, logId: string | null, startedAt: number, selectHybridProvider = false) {
-        if (selectHybridProvider) {
-            plan = await this.selectHybridProvider(plan, task.id);
-            if (plan.kind !== task.executor) {
-                this.stores.tasks.update(task.id, { executor: plan.kind });
-                task = this.stores.tasks.get(task.id) || { ...task, executor: plan.kind };
-            }
-        }
+        if (selectHybridProvider) plan = await this.selectHybridProvider(plan, task.id);
         // “未发出”只证明上次请求安全。重放时原子消费这一证据，防止再次断电后仍按旧结论重投。
         const replay = plan.kind === "engine" && readSubmission(task)?.record.outcome === "not_submitted";
-        this.stores.tasks.update(task.id, {
-            status: "running", progress: 0.02,
+        if (!beginChannelTask(this.stores.tasks, task, {
+            progress: 0.02,
+            ...(selectHybridProvider && plan.kind !== task.executor ? { executor: plan.kind } : {}),
             ...(replay ? { result: { ...task.result, submission: undefined } } : {}),
-        });
+        })) return;
         const media = await this.dispatch(plan, task.id);
         this.finish(task, plan, media, logId, startedAt);
     }

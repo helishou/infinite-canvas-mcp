@@ -9,6 +9,8 @@ import os from "node:os";
 import path from "node:path";
 import test, { type TestContext } from "node:test";
 import express from "express";
+import { createLogger } from "../logger.js";
+import { registerCanvasProjectHttpRoutes } from "./canvas-project-http-routes.js";
 import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
@@ -53,6 +55,7 @@ async function fixture(t: TestContext, withCanvas = true, clipFields: Record<str
     const app = express();
     app.use(express.json());
     registerDramaProductionRoutes(app, service, runner);
+    registerCanvasProjectHttpRoutes(app, { db, stores, events: new BackendEventBus(), getSelectionRealtime: () => undefined, logger: createLogger("studio-clip-test") });
     const server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
     t.after(async () => {
@@ -289,4 +292,71 @@ test("missing sheet panel rejects full submission preview without inventing a sh
     assert.ok(preview.diagnostics.some(d => d.message.includes("分镜图第 1 格")));
     assert.deepEqual(stores.projects.get("canvas"), before);
     assert.equal(stores.tasks.list().length, 0);
+});
+
+const canvasModeOp = (taskMode: string) => ({ type: "update_h3_segment", nodeId: "h3", segmentId: "physical-bound", patch: { taskMode } });
+const postCanvas = (production: string, operationId: string, expectedRevision: number, operations: unknown[]) =>
+    fetch(new URL("/canvas/projects/canvas/ops?response=delta", production), {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ operationId, expectedRevision, source: { kind: "browser", clientId: "mode-editor" }, operations }),
+    });
+
+for (const mixed of [false, true]) test(`H3 mode edit reaches the Studio draft exactly once; with reorder=${mixed}`, async t => {
+    const { db, service, clip, production, stores } = await fixture(t, true,
+        { resultStorageKey: "video:history", results: [{ storageKey: "video:history" }] },
+        [{ id: "physical-draft", taskMode: "t2v", productionClipProjection: { targetId: "draft" } }]);
+    if (mixed) db.applyCanvasProjectOperations("canvas", undefined,
+        [{ type: "move_h3_segment", nodeId: "h3", segmentId: "physical-bound", beforeSegmentId: "physical-draft" }],
+        { operationId: "align", runtimeWrite: true });
+    const notices: unknown[] = [];
+    db.onCanvasCommit(commit => notices.push(...commit.productionUpdates || []));
+    const get = async () => (await (await fetch(production)).json() as any).production;
+    const initial = await get();
+    if (mixed) assert.deepEqual((db.getCanvasProject("canvas")!.nodes as any[])[0].metadata.segments.map((s: any) => s.id), ["physical-bound", "physical-draft"]);
+    const revision = db.getCanvasProjectRevision("canvas")!;
+    const operations = [
+        canvasModeOp("i2v"),
+        ...(mixed ? [{ type: "move_h3_segment", nodeId: "h3", segmentId: "physical-draft", beforeSegmentId: "physical-bound" }] : []),
+    ];
+    const send = () => postCanvas(production, "edit-mode", revision, operations);
+    const response = await send();
+    assert.equal(response.status, 200, await response.text());
+    assert.equal(clip("bound").taskMode, "i2v");
+    if (mixed) assert.deepEqual((db.getCanvasProject("canvas")!.nodes as any[])[0].metadata.segments.map((s: any) => s.id), ["physical-draft", "physical-bound"]);
+    const saved = await get();
+    const source = saved.draft.director.source;
+    assert.deepEqual(source.segments.map((s: any) => s.id), mixed ? ["draft", "bound", "foreign"] : ["bound", "draft", "foreign"]);
+    const segment = source.segments.find((s: any) => s.id === "bound");
+    assert.equal(segment.mode, "I2VA", "the canvas and Studio must agree immediately, without a subsequent source edit");
+    assert.equal(segment.mode_lock, "I2VA");
+    assert.equal(source.segments.find((s: any) => s.id === "draft").mode, "T2VA");
+    assert.equal(saved.revision, initial.revision + 1);
+    assert.equal(saved.draft.director.sourceHash, directorHash(service.getForRead("ep").draft.director!.source));
+    assert.notEqual(saved.draft.director.sourceHash, initial.draft.director.sourceHash);
+    assert.equal(db.getCanvasProjectRevision("canvas"), revision + 1);
+    assert.deepEqual(clip("bound").results, [{ storageKey: "video:history" }]);
+    assert.equal(clip("bound").resultStorageKey, "video:history");
+    assert.equal((await (await send()).json() as any).duplicated, true);
+    assert.equal((await postCanvas(production, "same-mode", revision + 1, [canvasModeOp("i2v")])).status, 200);
+    assert.equal((await get()).revision, saved.revision);
+    assert.deepEqual(notices, [{ entityId: "ep", revision: saved.revision }]);
+    assert.equal(stores.tasks.list().length, 0);
+});
+
+test("ambiguous formal H3 mode edits roll back without selecting a Clip by order", async t => {
+    const { db, service, production } = await fixture(t, true, {}, [
+        { id: "duplicate", taskMode: "fl2v", productionClipProjection: { targetId: "bound" } },
+    ]);
+    const before = db.getCanvasProject("canvas")!;
+    const saved = service.getForRead("ep");
+    const response = await postCanvas(production, "ambiguous-mode", Number(before.revision), [canvasModeOp("i2v")]);
+    assert.equal(response.status, 400);
+    assert.match(await response.text(), /绑定不唯一/);
+    assert.deepEqual(db.getCanvasProject("canvas"), before);
+    assert.deepEqual(service.getForRead("ep"), saved);
+    const other = await postCanvas(production, "not-a-mode", Number(before.revision), [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "physical-bound", patch: { aspectRatio: "16:9" } },
+    ]);
+    assert.equal(other.status, 200);
+    assert.deepEqual(service.getForRead("ep"), saved);
 });

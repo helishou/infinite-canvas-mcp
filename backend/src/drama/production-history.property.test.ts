@@ -17,7 +17,7 @@ test("property: every five-revision presence history protects a new generation a
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     const length = 5;
-    let deletes = 0, restores = 0;
+    let deletes = 0, restores = 0, livePatches = 0;
     for (let mask = 0; mask < 2 ** length; mask++) {
         // Colliding owner IDs, different owner kinds, opposite histories. Entity IDs collide too.
         for (const kind of ["episode", "canvas"] as const) {
@@ -42,7 +42,15 @@ test("property: every five-revision presence history protects a new generation a
                     if (!known) assert.throws(skip, { code: "BASE_HISTORY_UNAVAILABLE" }, witness);
                     else assert.equal(skip(), !live.slice(base).every(Boolean), witness);
                     deletes++;
-                    if (live.at(-1)) continue;
+                    if (live.at(-1)) {
+                        const target = { source: structuredClone(snapshots.at(-1)!) };
+                        const prepare = () => history.restoreMissing(target, { type, id: "x" }, revisions);
+                        if (live.slice(base).every(Boolean)) prepare();
+                        else assert.throws(prepare, { code: "BASE_HISTORY_UNAVAILABLE" }, witness);
+                        assert.deepEqual(target.source, snapshots.at(-1), witness);
+                        livePatches++;
+                        continue;
+                    }
                     const target = { source: { [collection]: [] } };
                     const restore = () => history.restoreMissing(target, { type, id: "x" }, revisions);
                     const last = live.lastIndexOf(true);
@@ -59,7 +67,7 @@ test("property: every five-revision presence history protects a new generation a
             }
         }
     }
-    assert.deepEqual({ deletes, restores }, { deletes: 1024, restores: 512 });
+    assert.deepEqual({ deletes, restores, livePatches }, { deletes: 1024, restores: 512, livePatches: 512 });
 });
 
 test("property: deleting the base evidence never grants recovery from a later tombstone", t => {
