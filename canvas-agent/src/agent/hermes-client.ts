@@ -25,7 +25,8 @@ export const isHermesThread = (id: string) => id.startsWith(HERMES_THREAD_PREFIX
 /** Hermes 侧模型 id 形如 `provider/model`（ACP `session/set_model` 的 modelId）。 */
 export type HermesModelRow = { id: string; model: string; displayName: string; isDefault?: boolean; supportedReasoningEfforts: Array<{ reasoningEffort: string }> };
 
-type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout };
+type RpcId = number | string | null;
+type Pending = { turn?: TurnState; resolve: (value: any) => void; reject: (error: Error) => void; timer?: NodeJS.Timeout };
 
 /** JSON-RPC 错误的画布侧载体：message 已含 code/details，code 供回合收尾恢复判据用。 */
 export class AcpRpcError extends Error {
@@ -40,15 +41,17 @@ const ACP_PROTOCOL_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 30_000;
 /** session 建/载要把 Hermes 的 agent 全套构造起来（配置、memory、SessionDB、MCP），冷启动常在一分钟以上。 */
 const START_TIMEOUT_MS = Number(process.env.HERMES_ACP_START_TIMEOUT_MS || 180_000);
-/**
- * 单轮 prompt 的看门狗。此前 session/prompt 被显式设为 24 小时，Hermes 网关偶发不回包时
- * 该轮永远 running，占住 canvas-text 并发槽和 Hermes 串行队列，拖垮整个改编拆镜队列
- * （后续集一直「排队中」）。超时后 request reject → finishTurn 清理 turns → 上层任务失败、
- * 走正常重试；不再无限挂死。默认 15 分钟：部分文本模型写完整集分场需要超过 5 分钟，
- * 旧默认值会被误判成「未按 JSON 回复」并连续重试，反而拖慢整条改编拆镜队列。
- * 可用环境变量 HERMES_ACP_PROMPT_TIMEOUT_MS 覆盖；多轮创作每轮独立计时。
- */
-const PROMPT_TIMEOUT_MS = Number(process.env.HERMES_ACP_PROMPT_TIMEOUT_MS || 15 * 60_000);
+/** 同会话的有效输出可以延长等待，最多两个窗口。无进展仍按原阈值取消，避免耗尽文本池。 */
+const configuredPromptMs = Number(process.env.HERMES_ACP_PROMPT_TIMEOUT_MS);
+const PROMPT_TIMEOUT_MS = Number.isInteger(configuredPromptMs) && configuredPromptMs > 0 && configuredPromptMs <= 2_147_483_647
+    ? configuredPromptMs : 15 * 60_000;
+
+export class AcpPromptTimeoutError extends Error {
+    constructor(reason: string) {
+        super(`Hermes ACP 请求超时：session/prompt（${reason}，已请求取消，执行结果待核对）`);
+        this.name = "AcpPromptTimeoutError";
+    }
+}
 
 export function hermesCommand() {
     const configured = String(process.env.HERMES_ACP_COMMAND || process.env.HERMES_BIN || "").trim();
@@ -102,10 +105,12 @@ class AcpConnection {
     private buffer = "";
     private nextId = 1;
     private readonly pending = new Map<number, Pending>();
+    // session/update 不携带 RPC id。过期只留 session 与原 RPC 的关联，不保留消息、计时器或回调。
+    private readonly awaitingTerminal = new Map<number, string>();
     private closed = false;
     private stderrTail = "";
 
-    constructor(private readonly onRequest: (method: string, params: JsonRecord, id: number) => boolean, private readonly onNotification: (method: string, params: JsonRecord) => void, private readonly onExit: (reason: string) => void) {}
+    constructor(private readonly onRequest: (method: string, params: JsonRecord, id: RpcId) => boolean, private readonly onNotification: (method: string, params: JsonRecord) => void, private readonly onExit: (reason: string) => void) {}
 
     async start() {
         if (this.child) return;
@@ -115,6 +120,7 @@ class AcpConnection {
         const child = spawn(command, ["--profile", HERMES_CANVAS_PROFILE, "acp"], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: { ...process.env, NO_PROXY: [process.env.NO_PROXY, "127.0.0.1,localhost,::1"].filter(Boolean).join(",") } });
         this.child = child;
         child.stdin?.setDefaultEncoding("utf8");
+        child.stdin?.on("error", (error) => this.disconnect(error));
         child.stdout?.setEncoding("utf8");
         child.stdout?.on("data", (chunk: string) => this.read(chunk));
         child.stderr?.setEncoding("utf8");
@@ -125,11 +131,10 @@ class AcpConnection {
             this.stderrTail = `${this.stderrTail}\n${text}`.slice(-200000);
             logger.debug("Hermes ACP stderr", { text });
         });
-        child.on("error", (error) => { this.failAll(error); this.onExit(errorMessage(error)); });
+        child.on("error", (error) => this.disconnect(error));
         child.on("exit", (code) => {
             const reason = this.stderrTail.trim().split("\n").slice(-3).join(" · ") || `exit ${code ?? 0}`;
-            this.failAll(new Error(`Hermes ACP exited: ${code ?? 0}`));
-            this.onExit(reason);
+            this.disconnect(new Error(`Hermes ACP exited: ${code ?? 0}`), reason);
         });
         await new Promise<void>((resolve, reject) => {
             const timer = setTimeout(() => reject(new Error(`Hermes ACP 启动超时（${command} acp）`)), START_TIMEOUT_MS);
@@ -156,13 +161,37 @@ class AcpConnection {
         return this.stderrTail.trim().split("\n").filter(Boolean).slice(-40).join(" | ");
     }
 
-    async request<T = JsonRecord>(method: string, params: JsonRecord = {}, timeoutMs = REQUEST_TIMEOUT_MS): Promise<T> {
+    assertSessionReady(sessionId: string) {
+        if (this.closed) throw new Error("Hermes ACP 未连接");
+        for (const waiting of this.awaitingTerminal.values()) {
+            if (waiting === sessionId) throw new Error("Hermes 上一轮尚未返回终态，执行结果待核对。请等待本轮结束或新建对话");
+        }
+    }
+
+    async request<T = JsonRecord>(method: string, params: JsonRecord = {}, timeoutMs = REQUEST_TIMEOUT_MS, turn?: TurnState): Promise<T> {
         if (!this.child || this.closed) throw new Error("Hermes ACP 未连接");
         const id = this.nextId++;
         this.write({ jsonrpc: "2.0", id, method, params });
         return await new Promise<T>((resolve, reject) => {
-            const entry: Pending = { resolve, reject };
-            entry.timer = setTimeout(() => { this.pending.delete(id); reject(new Error(`Hermes ACP 请求超时：${method}`)); }, timeoutMs);
+            const entry: Pending = { resolve, reject, turn };
+            const limit = Date.now() + 2 * timeoutMs;
+            // 流式 token 只更新时间戳；到点再计算余量，避免每个 token 重建计时器。
+            const expire = () => {
+                if (turn) {
+                    const now = Date.now();
+                    const remaining = Math.min(limit, turn.lastProgressAt + timeoutMs) - now;
+                    if (remaining > 0) {
+                        entry.timer = setTimeout(expire, remaining);
+                        entry.timer.unref?.();
+                        return;
+                    }
+                    this.awaitingTerminal.set(id, String(params.sessionId));
+                    const reason = turn.approvals.size ? "等待工具审批" : now >= limit ? "达到总时限" : "长时间无进展";
+                    reject(new AcpPromptTimeoutError(reason));
+                } else reject(new Error(`Hermes ACP 请求超时：${method}`));
+                this.pending.delete(id);
+            };
+            entry.timer = setTimeout(expire, timeoutMs);
             entry.timer.unref?.();
             this.pending.set(id, entry);
         });
@@ -173,15 +202,20 @@ class AcpConnection {
         this.write({ jsonrpc: "2.0", method, params });
     }
 
-    respond(id: number, result: unknown) { this.write({ jsonrpc: "2.0", id, result }); }
+    respond(id: RpcId, result: unknown) { this.write({ jsonrpc: "2.0", id, result }); }
 
-    respondError(id: number, code: number, message: string) { this.write({ jsonrpc: "2.0", id, error: { code, message } }); }
+    respondError(id: RpcId, code: number, message: string) { this.write({ jsonrpc: "2.0", id, error: { code, message } }); }
 
-    close() {
+    close() { this.disconnect(new Error("Hermes ACP 已关闭")); }
+
+    private disconnect(error: Error, reason = errorMessage(error)) {
+        if (this.closed) return;
         this.closed = true;
         try { this.child?.kill(); } catch { /* 已退出 */ }
         this.child = undefined;
-        this.failAll(new Error("Hermes ACP 已关闭"));
+        this.awaitingTerminal.clear();
+        this.failAll(error);
+        this.onExit(reason);
     }
 
     private write(value: unknown) { this.child?.stdin?.write(`${JSON.stringify(value)}\n`); }
@@ -200,13 +234,18 @@ class AcpConnection {
     }
 
     private dispatch(message: JsonRecord) {
-        const id = typeof message.id === "number" ? message.id : undefined;
+        const id = typeof message.id === "number" || typeof message.id === "string" || message.id === null ? message.id : undefined;
         const method = typeof message.method === "string" ? message.method : "";
-        if (id !== undefined && !method) {
+        if (typeof id === "number" && !method) {
             const entry = this.pending.get(id);
-            if (!entry) return;
+            if (!entry) {
+                if (message.error || typeof field(message.result, "stopReason") === "string") this.awaitingTerminal.delete(id);
+                return;
+            }
             this.pending.delete(id);
             if (entry.timer) clearTimeout(entry.timer);
+            // 同一个 stdout 块中后续帧会早于 await 的 finally 分发，终态后不能再允许审批或写入增量。
+            if (entry.turn) entry.turn.terminal = true;
             if (message.error) entry.reject(acpRpcError(message.error));
             else entry.resolve(message.result as JsonRecord);
             return;
@@ -236,8 +275,11 @@ type TurnState = {
     reasoningItemId: string;
     reasoningText: string;
     tools: Map<string, JsonRecord>;
-    resolve: (value: { status: string; text: string; usage?: JsonRecord }) => void;
-    reject: (error: Error) => void;
+    lastProgressAt: number;
+    cancelling: boolean;
+    terminal?: boolean;
+    permissionMode: AgentPermissionMode;
+    approvals: Map<string, { rpcId: RpcId; allow: string; reject: string }>;
 };
 
 export type HermesTurnResult = { turnId: string; threadId: string; status: "completed" | "failed" | "interrupted"; text: string; usage?: JsonRecord };
@@ -249,7 +291,6 @@ export type HermesTurnResult = { turnId: string; threadId: string; status: "comp
 export class HermesAcpClient {
     private connection: AcpConnection;
     private ready?: Promise<void>;
-    private readonly approvals = new Map<string, { optionId: string; sessionId: string; rpcId: number; options: unknown[] }>();
     private readonly turns = new Map<string, TurnState>();
     private readonly sessionModels = new Map<string, string>();
     private readonly sessionEditMode = new Map<string, string>();
@@ -261,7 +302,8 @@ export class HermesAcpClient {
 
     static async start(emit: AgentEmit, permissionMode: () => AgentPermissionMode, onExit: () => void) {
         const client = new HermesAcpClient(emit, permissionMode, onExit);
-        await client.ensure();
+        try { await client.ensure(); }
+        catch (error) { client.close(); throw error; }
         return client;
     }
 
@@ -332,6 +374,7 @@ export class HermesAcpClient {
      */
     async loadSession(sessionId: string, cwd: string, mcpServers: JsonRecord[] = []) {
         await this.ensure();
+        this.assertSessionReady(sessionId);
         await this.connection.request("session/load", { sessionId, cwd, mcpServers }, START_TIMEOUT_MS);
         return sessionId;
     }
@@ -345,6 +388,7 @@ export class HermesAcpClient {
 
     async setModel(sessionId: string, model: string) {
         await this.ensure();
+        this.assertSessionReady(sessionId);
         await this.connection.request("session/set_model", { sessionId, modelId: model }, 120_000);
         this.sessionModels.set(sessionId, model);
     }
@@ -367,10 +411,19 @@ export class HermesAcpClient {
 
     currentModel(sessionId: string) { return this.sessionModels.get(sessionId) || ""; }
 
+    private assertSessionReady(sessionId: string) {
+        this.connection.assertSessionReady(sessionId);
+        if (this.turns.has(sessionId)) throw new Error("当前 Hermes 会话已有运行中的任务");
+    }
+
     /** 发一轮 prompt，流式映射到 agent_event，结束返回最终文本。 */
-    async prompt(sessionId: string, prompt: string, images: string[] = [], canvasThreadId?: string, canvasTurnId?: string): Promise<HermesTurnResult> {
+    async prompt(sessionId: string, prompt: string, images: string[] = [], canvasThreadId?: string, canvasTurnId?: string, signal?: AbortSignal, permissionMode = this.permissionMode()): Promise<HermesTurnResult> {
+        signal?.throwIfAborted();
         await this.ensure();
+        this.assertSessionReady(sessionId);
         await this.ensureEditMode(sessionId);
+        signal?.throwIfAborted();
+        this.assertSessionReady(sessionId);
         // turn_id 必须用画布侧的 turn id：持久化后的历史消息 id 是 <thread>:<turn>:<item>，
         // 事件若带另一个 turn id，同一段推理/正文会在「实时块」和「历史块」各出现一次（看起来是两条推理）。
         const turnId = canvasTurnId || `hermes-turn-${randomUUID()}`;
@@ -379,31 +432,33 @@ export class HermesAcpClient {
         const threadId = canvasThreadId || `${HERMES_THREAD_PREFIX}${sessionId}`;
         const blocks: JsonRecord[] = [{ type: "text", text: prompt }];
         for (const image of images) blocks.push(acpImageBlock(image));
-        this.emit("agent_event", { agent: "hermes", type: "turn.started", thread_id: threadId, turn_id: turnId });
-        const finished = new Promise<{ status: string; text: string; usage?: JsonRecord }>((resolve, reject) => {
-            const state: TurnState = { turnId, threadId, sequence: 0, messageItemId: "", messageText: "", reasoningItemId: "", reasoningText: "", tools: new Map(), resolve, reject };
-            this.turns.set(sessionId, state);
-        });
-        void this.connection.request("session/prompt", { sessionId, prompt: blocks }, PROMPT_TIMEOUT_MS).then((result) => {
-            this.finishTurn(sessionId, { status: String(field(result, "stopReason") || "end_turn"), usage: field(result, "usage") as JsonRecord | undefined });
-        }).catch((error) => {
-            const state = this.turns.get(sessionId);
-            // Hermes 收尾段抛成 -32603 时，模型已 stop、最终文本常已流式到达：文本完整且工具
-            // 全部终态就别把整轮标失败（上游 _finish_turn 异常只剩一句 Internal error）。
-            // 判据宁缺毋滥：必须是 -32603、末段正文非空、且没有 pending 的工具调用；
-            // 原始 code/details 仍落日志供追责上游，usage 取不到就不补（绝不编 0）。
-            if (isRecoverableFinishError(error) && state && turnTextRecoverable(state)) {
-                logger.warn("Hermes session/prompt 收尾失败但文本完整，按成功收敛回合", {
-                    sessionId, threadId, turnId, error: errorMessage(error),
-                    textChars: state.messageText.trim().length,
+        const state: TurnState = {
+            turnId, threadId, sequence: 0, messageItemId: "", messageText: "", reasoningItemId: "", reasoningText: "",
+            tools: new Map(), approvals: new Map(), cancelling: false, lastProgressAt: Date.now(), permissionMode,
+        };
+        this.turns.set(sessionId, state);
+        const onAbort = () => this.cancelTurn(sessionId, state);
+        let outcome: { status: string; text: string; usage?: JsonRecord };
+        try {
+            this.emit("agent_event", { agent: "hermes", type: "turn.started", thread_id: threadId, turn_id: turnId });
+            signal?.throwIfAborted();
+            signal?.addEventListener("abort", onAbort, { once: true });
+            const result = await this.connection.request("session/prompt", { sessionId, prompt: blocks }, PROMPT_TIMEOUT_MS, state)
+                .catch((error: unknown) => {
+                    if (error instanceof AcpPromptTimeoutError) this.cancelTurn(sessionId, state);
+                    // 仅在收尾 -32603 且正文完整、工具全部终态时恢复。取消、超时、断连都不得用残片冒充成功。
+                    if (state.cancelling || state.approvals.size || !isRecoverableFinishError(error) || !turnTextRecoverable(state)) throw error;
+                    logger.warn("Hermes session/prompt 收尾失败但文本完整，按成功收敛回合", {
+                        sessionId, threadId, turnId, error: errorMessage(error), textChars: state.messageText.trim().length,
+                    });
+                    return { stopReason: "end_turn" };
                 });
-                this.finishTurn(sessionId, { status: "end_turn" });
-                return;
-            }
+            outcome = this.finishTurn(state, { status: String(field(result, "stopReason") || "end_turn"), usage: field(result, "usage") as JsonRecord | undefined });
+        } finally {
+            signal?.removeEventListener("abort", onAbort);
             this.turns.delete(sessionId);
-            state?.reject(error instanceof Error ? error : new Error(String(error)));
-        });
-        const outcome = await finished;
+            this.cancelApprovals(state);
+        }
         // ACP 回包是 camelCase（inputTokens/cachedReadTokens）；落盘和 agent_done 都要换成
         // 画布字段名，否则历史里读出来的缓存/输出永远是 0。
         const usage = promptUsage(outcome.usage);
@@ -423,58 +478,91 @@ export class HermesAcpClient {
     }
 
     async cancel(sessionId: string) {
-        await this.ensure();
-        this.connection.notify("session/cancel", { sessionId });
+        const state = this.turns.get(sessionId);
+        if (!state) return false;
+        this.cancelTurn(sessionId, state);
         return true;
     }
 
-    close() { this.connection.close(); }
+    private cancelTurn(sessionId: string, state: TurnState) {
+        if (state.cancelling || state.terminal) return;
+        state.cancelling = true;
+        this.connection.notify("session/cancel", { sessionId });
+        this.cancelApprovals(state);
+    }
 
-    private finishTurn(sessionId: string, outcome: { status: string; usage?: JsonRecord }) {
-        const state = this.turns.get(sessionId);
-        if (!state) return;
+    close() {
+        for (const [sessionId, state] of this.turns) this.cancelTurn(sessionId, state);
+        this.connection.close();
+    }
+
+    private finishTurn(state: TurnState, outcome: { status: string; usage?: JsonRecord }) {
         // 回合结束才有真实计数（PromptResponse.usage：input/output/total/cached_read/thought）。
         const finalUsage = promptUsage(outcome.usage);
         if (finalUsage) this.emit("agent_event", { agent: "hermes", type: "usage.updated", usage: finalUsage, thread_id: state.threadId, turn_id: state.turnId });
-        this.turns.delete(sessionId);
-        const text = state.messageText.trim();
-        this.flushMessage(state, true);
-        this.flushReasoning(state, true);
         const cancelled = outcome.status === "cancelled";
+        const text = state.messageText.trim();
+        if (!cancelled) this.flushMessage(state, true);
+        this.flushReasoning(state, true);
         this.emit("agent_event", { agent: "hermes", type: "turn.completed", status: cancelled ? "interrupted" : outcome.status === "refusal" ? "failed" : "completed", thread_id: state.threadId, turn_id: state.turnId, ...(outcome.usage ? { usage: outcome.usage } : {}) });
-        state.resolve({ status: outcome.status, text, ...(outcome.usage ? { usage: outcome.usage } : {}) });
+        return { ...outcome, text };
     }
 
-    private handleRequest(method: string, params: JsonRecord, id: number) {
+    private handleRequest(method: string, params: JsonRecord, id: RpcId) {
         if (method !== "session/request_permission") return false;
         const sessionId = String(field(params, "sessionId") || "");
-        const options = (field(params, "options") as unknown[]) || [];
-        const pick = (kinds: string[]) => options.find((option) => kinds.includes(String(field(option, "kind") || "")));
-        const mode = this.permissionMode();
-        const toolCall = (field(params, "toolCall") as JsonRecord) || {};
-        const summary = String(field(toolCall, "title") || field(toolCall, "kind") || "工具调用");
-        const allow = pick(["allow_once", "allow_always"]) || options[0];
-        const optionId = String(field(allow, "optionId") || "");
-        if (mode === "full" && optionId) {
-            this.connection.respond(id, { outcome: { outcome: "selected", optionId } });
+        const state = this.turns.get(sessionId);
+        if (!state || state.terminal || state.cancelling) {
+            this.connection.respond(id, { outcome: { outcome: "cancelled" } });
             return true;
         }
+        state.lastProgressAt = Date.now();
+        const options = Array.isArray(params.options) ? params.options : [];
+        const option = (kind: string) => {
+            const value = field(options.find(row => field(row, "kind") === kind), "optionId");
+            return typeof value === "string" && value.trim() ? value : "";
+        };
+        // 画布的单次/本会话批准不等于永久授权，不能用 allow_always 或列表首项代替。
+        const allow = option("allow_once");
+        if (state.permissionMode === "full" && allow) {
+            this.connection.respond(id, { outcome: { outcome: "selected", optionId: allow } });
+            return true;
+        }
+        if (!allow) {
+            this.connection.respond(id, { outcome: { outcome: "cancelled" } });
+            return true;
+        }
+        const toolCall = (field(params, "toolCall") as JsonRecord) || {};
+        const summary = String(field(toolCall, "title") || field(toolCall, "kind") || "工具调用");
         const requestId = `hermes-approval-${randomUUID()}`;
-        this.approvals.set(requestId, { optionId, sessionId, rpcId: id, options });
-        this.emit("codex_approval", { agent: "hermes", requestId, method, summary, options, sessionId, threadId: `${HERMES_THREAD_PREFIX}${sessionId}` });
+        state.approvals.set(requestId, { rpcId: id, allow, reject: option("reject_once") });
+        this.emit("codex_approval", { agent: "hermes", requestId, method, summary, reason: summary, options, sessionId, threadId: state.threadId, turnId: state.turnId });
         return true;
     }
 
-    /** 网页端审批回执；decision 沿用 canvas 现有词表 accept / acceptForSession / decline / cancel。 */
-    resolveApproval(requestId: string, decision: string) {
-        const entry = this.approvals.get(requestId);
+    private settleApproval(state: TurnState, requestId: string, decision: string) {
+        const entry = state.approvals.get(requestId);
         if (!entry) return false;
-        this.approvals.delete(requestId);
+        state.approvals.delete(requestId);
         const accepted = decision === "accept" || decision === "acceptForSession";
-        const rejected = entry.options.find((option) => ["reject_once", "reject_always"].includes(String(field(option, "kind") || "")));
-        const optionId = accepted ? entry.optionId : String(field(rejected, "optionId") || "");
-        this.connection.respond(entry.rpcId, optionId ? { outcome: { outcome: "selected", optionId } } : { outcome: { outcome: "cancelled" } });
+        const optionId = accepted ? entry.allow : decision === "decline" ? entry.reject : "";
+        this.connection.respond(entry.rpcId, { outcome: optionId ? { outcome: "selected", optionId } : { outcome: "cancelled" } });
+        this.emit("codex_approval_resolved", { agent: "hermes", requestId, decision, threadId: state.threadId, turnId: state.turnId });
         return true;
+    }
+
+    private cancelApprovals(state: TurnState) {
+        for (const requestId of state.approvals.keys()) this.settleApproval(state, requestId, "cancel");
+    }
+
+    resolveApproval(requestId: string, decision: string) {
+        for (const state of this.turns.values()) {
+            if (!state.cancelling && !state.terminal && state.approvals.has(requestId)) {
+                state.lastProgressAt = Date.now();
+                return this.settleApproval(state, requestId, decision);
+            }
+        }
+        return false;
     }
 
     private handleNotification(method: string, params: JsonRecord) {
@@ -482,11 +570,13 @@ export class HermesAcpClient {
         const sessionId = String(field(params, "sessionId") || "");
         const update = (field(params, "update") as SessionUpdate) || {};
         const state = this.turns.get(sessionId);
-        if (!state) return;
+        if (!state || state.terminal) return;
         const kind = String(update.sessionUpdate || "");
+        if (state.cancelling && kind !== "tool_call_update") return;
         if (kind === "agent_message_chunk") {
             const text = chunkText(update);
             if (!text) return;
+            state.lastProgressAt = Date.now();
             // 正文一旦开始，把这段思考收尾，后续思考另起一段。
             this.flushReasoning(state, true);
             const messageId = String(field(update, "messageId") || "") || state.messageItemId || this.nextItemId(state, "msg");
@@ -499,6 +589,7 @@ export class HermesAcpClient {
         if (kind === "agent_thought_chunk") {
             const text = chunkText(update);
             if (!text) return;
+            state.lastProgressAt = Date.now();
             state.reasoningItemId ||= this.nextItemId(state, "reasoning");
             state.reasoningText += text;
             this.emit("agent_event", { agent: "hermes", type: "item.updated", item: { id: state.reasoningItemId, type: "reasoning", delta: text }, thread_id: state.threadId, turn_id: state.turnId });
@@ -511,6 +602,7 @@ export class HermesAcpClient {
             // 增量更新常常只带 status、不带 title；这时必须沿用首帧的工具名，
             // 否则界面会把「h3 get clip」覆盖回原始 call_id（看起来就是不显示工具名）。
             const previous = state.tools.get(toolCallId);
+            if (!state.cancelling && (!previous || previous.status !== status || update.rawOutput || update.content)) state.lastProgressAt = Date.now();
             const rawInput = field(update, "rawInput") as JsonRecord | undefined;
             const title = String(field(update, "title") || "");
             const toolName = title
@@ -536,7 +628,8 @@ export class HermesAcpClient {
             return;
         }
         if (kind === "plan") {
-            const entries = (field(update, "entries") as unknown[]) || [];
+            const entries = Array.isArray(update.entries) ? update.entries : [];
+            if (entries.length) state.lastProgressAt = Date.now();
             const text = entries.map((entry) => `${field(entry, "status") === "completed" ? "✔" : "•"} ${field(entry, "content")}`).join("\n");
             this.emit("agent_event", { agent: "hermes", type: "item.completed", item: { id: this.nextItemId(state, "plan"), type: "plan", text }, thread_id: state.threadId, turn_id: state.turnId });
             return;

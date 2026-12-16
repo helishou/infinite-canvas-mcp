@@ -52,6 +52,7 @@ export class SqliteGenerationHistory {
         const terminal = new Set<GenerationLogStatus>(["success", "failed", "cancelled"]);
         if (terminal.has(current.status) && patch.status && !terminal.has(patch.status)) return current;
         const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
+        if (terminal.has(next.status) && next.params?.waitReason) next.params = { ...next.params, waitReason: "" };
         this.db.prepare(`
             UPDATE generation_logs SET
                 node_id=?, segment_id=?, status=?, platform=?, source=?, workflow=?, model=?, task_mode=?, prompt=?,
@@ -219,8 +220,10 @@ export class SqliteGenerationHistory {
 }
 
 function generationLogFromRow(row: Record<string, unknown>, summary = false): GenerationLog {
-    // summary 模式：调用方（列表轮询）会丢弃 references/inputCounts/params，这里跳过三大列的解码。
-    // params_json 是 Brotli 压缩的 Uint8Array，逐行解压是列表轮询的主要开销；跳过它可大幅提速且响应不变。
+    // 摘要只为活动行提取等待原因。已结束的历史不解压大参数列，也不暴露旧等待提示。
+    const active = row.status === "queued" || row.status === "running";
+    const params = !summary || active ? parseJsonObject(row.params_json) : {};
+    const waitReason = active && typeof params.waitReason === "string" ? params.waitReason.trim() : "";
     return {
         id: String(row.id),
         projectId: String(row.project_id),
@@ -242,7 +245,8 @@ function generationLogFromRow(row: Record<string, unknown>, summary = false): Ge
         durationMs: Number(row.duration_ms || 0),
         outputs: parseJsonArray(row.outputs_json) as Array<Record<string, unknown>>,
         error: row.error ? String(row.error) : undefined,
-        params: summary ? {} : parseJsonObject(row.params_json),
+        params: summary ? {} : params,
+        ...(waitReason ? { waitReason } : {}),
         createdAt: String(row.created_at),
         updatedAt: String(row.updated_at),
     };

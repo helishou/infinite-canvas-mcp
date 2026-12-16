@@ -8,16 +8,15 @@ import matter from "gray-matter";
 
 import { AGENT_PROMPT } from "../config.js";
 import { logger } from "../utils/logger.js";
-import { ensureCanvasProfile, HERMES_CANVAS_PROFILE, hermesCommand } from "./hermes-client.js";
 import { errorMessage, field, type JsonRecord } from "../utils/value.js";
 import { configuredAgentChannels, type AgentChannelModel } from "./agent-channels.js";
-import { HERMES_THREAD_PREFIX, HermesAcpClient, isHermesThread } from "./hermes-client.js";
+import { AcpPromptTimeoutError, ensureCanvasProfile, HERMES_CANVAS_PROFILE, hermesCommand, HERMES_THREAD_PREFIX, HermesAcpClient, isHermesThread } from "./hermes-client.js";
 import type { AgentAttachment, AgentEmit, AgentPermissionMode } from "./types.js";
 
 export { isHermesThread, HERMES_THREAD_PREFIX };
 
 export type HermesSettings = { get(key: string): unknown; set(key: string, value: unknown): void };
-type ChatMessage = { id: string; itemId: string; threadId: string; turnId: string; role: "user" | "assistant" | "tool" | "error"; title?: string; text: string; detail?: unknown };
+type ChatMessage = { id: string; itemId: string; threadId: string; turnId: string; role: "user" | "assistant" | "tool" | "error"; title?: string; text: string; detail?: unknown; incomplete?: boolean };
 type HermesTurn = { id: string; status: "running" | "completed" | "failed" | "interrupted"; prompt: string; display: ChatMessage[]; error?: string; usage?: JsonRecord; resultText?: string };
 type HermesThread = { version: 1; id: string; sessionId: string; cwd: string; model: string; preview: string; createdAt: number; updatedAt: number; archived?: boolean; silent?: boolean; turns: HermesTurn[] };
 
@@ -39,12 +38,12 @@ type HermesSession = { sessionId: string; model: string; instructionsSent?: bool
 
 export class HermesAgent {
     private client?: Promise<HermesAcpClient>;
-    private permissionMode: () => AgentPermissionMode = () => "request";
     private spare: { sessionId: string; cwd: string } | null = null;
     private disabledCache: { names: Set<string>; at: number } | null = null;
     private spareTask: Promise<void> | null = null;
     private readonly sessions = new Map<string, HermesSession>;
-    private active?: { thread: HermesThread; turn: HermesTurn; emit: AgentEmit; messageText: string; itemId: string };
+    // 结构化任务可以与导演对话共用进程，审批、增量和取消只能作用于原画布回合。
+    private readonly active = new Map<string, { thread: HermesThread; turn: HermesTurn; emit: AgentEmit; messageText: string; itemId: string; controller: AbortController }>();
     /** 最近一次收到 ACP 事件的时间戳；池守卫用它判断回合是否还有进展。 */
     lastActivityAt = 0;
 
@@ -139,29 +138,41 @@ export class HermesAgent {
     private async connection(): Promise<HermesAcpClient> {
         if (!this.client) {
             // 失败必须清掉缓存的 Promise：否则首次初始化失败会被永久重放，之后每次调用都只拿到同一条旧错误。
-            this.client = HermesAcpClient.start((type, payload) => this.dispatch(type, payload), () => this.permissionMode(), () => { this.client = undefined; this.sessions.clear(); })
-                .catch((error) => { this.client = undefined; this.sessions.clear(); throw error; });
+            const reset = () => {
+                if (this.client !== pending) return;
+                this.client = undefined;
+                this.sessions.clear();
+                this.spare = null;
+            };
+            const pending = HermesAcpClient.start((type, payload) => this.dispatch(type, payload), () => "request", reset)
+                .catch((error) => { reset(); throw error; });
+            this.client = pending;
         }
         return await this.client;
     }
 
     /** 单一事件出口：转发给当前回合的网页，同时把「展示用消息」累积进线程历史。 */
     private dispatch(type: string, payload: unknown) {
-        // 进展心跳：只要 ACP 还在推事件就说明回合活着。上层据此区分「模型慢但在跑」与「真卡死」，
-        // 不能用总时长一刀切（实测正常改编回合会跑到 9 分钟以上，按墙钟杀会误杀好回合）。
-        this.lastActivityAt = Date.now();
-        const active = this.active;
-        if (!active) return;
+        // 只由 run 的 finally 在保存历史后发一次 agent_done。
+        if (type === "agent_done") return;
         const value = isRecord(payload) ? payload : {};
+        const active = this.active.get(String(value.thread_id || value.threadId || ""));
+        if (!active || active.turn.id !== (value.turn_id || value.turnId)) return;
+        this.lastActivityAt = Date.now();
         if (type === "agent_event") {
             const item = (isRecord(value.item) ? (isRecord((value.item as JsonRecord).item) ? (value.item as JsonRecord).item : value.item) : {}) as JsonRecord;
             const kind = String(item.type || "");
             if (kind === "agent_message") {
                 const delta = String(item.delta ?? "");
                 const text = String(item.text ?? "");
-                if (delta) active.messageText += delta;
+                if (delta) {
+                    const itemId = String(item.id || active.itemId);
+                    if (active.itemId !== itemId) active.messageText = "";
+                    active.itemId = itemId;
+                    active.messageText += delta;
+                }
                 if (value.type === "item.completed" && text.trim()) {
-                    // 静默结构化回合的完成帧只落到自己的静默线程，绝不写进被顶掉的主会话历史。
+                    active.messageText = "";
                     active.turn.display.push(this.display(active.thread.id, active.turn.id, String(item.id || active.itemId), "assistant", text.trim()));
                     // 文本已完整：立即落盘会话消息。Hermes 是独立进程，先流式吐完文本、
                     // 再返回 session/prompt 响应；若 backend 在等待响应期间重载，响应丢失，
@@ -212,7 +223,13 @@ export class HermesAgent {
     read(id: string, cwd?: string) {
         const thread = this.load(id, cwd);
         let changed = false;
-        for (const turn of thread.turns) if (turn.status === "running") {
+        for (const turn of thread.turns) {
+            // 旧记录的提问缺少 turnId，网页合并历史时会整行丢弃。读取时按所属回合还原。
+            for (const row of turn.display) if (row.role === "user" && !row.turnId && row.itemId === "synthetic:user") {
+                row.turnId = turn.id;
+                row.id = `${thread.id}:${turn.id}:${row.itemId}`;
+            }
+            if (turn.status !== "running" || this.active.get(id)?.turn.id === turn.id) continue;
             turn.status = "interrupted";
             turn.error = "Agent 进程在中途被中断，本轮未完成；工具可能已执行，请核对回执和任务后再继续，未自动重跑";
             turn.display.push(this.display(thread.id, turn.id, "interruption", "tool", turn.error, "进程中断"));
@@ -268,10 +285,11 @@ export class HermesAgent {
      * 刚同步进去的 provider 必须换一个 ACP 进程才会出现在 availableModels 里。
      */
     async restart() {
-        if (this.active) throw new Error("导演对话正在进行，等本轮结束或中断后再试");
+        if (this.active.size) throw new Error("导演对话正在进行，等本轮结束或中断后再试");
         const pending = this.client;
         this.client = undefined;
         this.sessions.clear();
+        this.spare = null;
         if (!pending) return;
         try {
             const client = await pending;
@@ -282,20 +300,20 @@ export class HermesAgent {
     }
 
     interrupt(id?: string) {
-        const targets = id ? [id] : [...this.sessions.keys()];
+        const targets = id ? [id] : this.active.keys();
         let cancelled = false;
         for (const threadId of targets) {
-            const session = this.sessions.get(threadId);
-            if (!session) continue;
-            void this.client?.then((client) => client.cancel(session.sessionId)).catch((error) => logger.warn("Failed to cancel Hermes turn", { threadId, error: errorMessage(error) }));
+            const active = this.active.get(threadId);
+            if (!active || active.controller.signal.aborted) continue;
+            active.controller.abort();
             cancelled = true;
         }
         return cancelled;
     }
 
-    resolveApproval(requestId: string, decision: string) {
-        void this.client?.then((client) => client.resolveApproval(requestId, decision)).catch(() => undefined);
-        return true;
+    async resolveApproval(requestId: string, decision: string) {
+        const client = await this.client;
+        return client?.resolveApproval(requestId, decision) ?? false;
     }
 
     private canvasMcpServers() {
@@ -316,7 +334,7 @@ export class HermesAgent {
         if (existing) return existing;
         const mcpServers = this.canvasMcpServers();
         // 备用会话命中：cwd 一致就直接认领，跳过 3.8 秒的 session/new，然后后台再补一个。
-        if (this.spare && this.spare.cwd === thread.cwd) {
+        if (!thread.sessionId && this.spare && this.spare.cwd === thread.cwd) {
             const spare = this.spare;
             this.spare = null;
             thread.sessionId = spare.sessionId;
@@ -359,12 +377,9 @@ export class HermesAgent {
         const emit = options.appEmit || lifecycleEmit;
         const threadId = options.threadId || "";
         const thread = this.load(threadId, options.cwd);
+        if (this.active.has(threadId)) throw new Error("当前 Agent 对话已有运行中的任务");
         const lastTurn = thread.turns.at(-1);
         if (lastTurn?.status === "running") {
-            // 本进程内确实有活跃 run 在用这个 thread：ACP 单飞，不能并发，保持拒绝。
-            if (this.active && this.active.thread.id === thread.id && this.active.turn.id === lastTurn.id) {
-                throw new Error("当前 Agent 对话已有运行中的任务");
-            }
             // 否则是跨进程残留：Backend 重启/任务取消/会话挂起后，持久化的 turn 还停在 running，
             // 但对应的 ACP 请求已随旧进程消失，永远不会被 finishTurn 收尾。若不放行，这条 thread
             // 此后每一次 run 都被这个幽灵 turn 拒绝（实测改编拆镜反复 session busy 的根因）。
@@ -373,20 +388,26 @@ export class HermesAgent {
             lastTurn.error = "上一轮被中断（Backend 重启或任务取消），已自动恢复";
             this.save(thread);
         }
-        this.permissionMode = () => options.permissionMode || "request";
         const provider = this.provider(options.model || thread.model);
         if (!provider || provider.kind !== "hermes") throw new Error("该对话不是 Hermes 渠道，请新建对话");
         if (provider.id !== thread.model) thread.model = provider.id;
-        const turn: HermesTurn = { id: crypto.randomUUID(), status: "running", prompt: options.messageText || prompt, display: [this.display(thread.id, "", "synthetic:user", "user", options.messageText || prompt)] };
+        const turnId = crypto.randomUUID();
+        const turn: HermesTurn = { id: turnId, status: "running", prompt: options.messageText || prompt, display: [this.display(thread.id, turnId, "synthetic:user", "user", options.messageText || prompt)] };
         thread.turns.push(turn);
         thread.preview ||= options.messageText || prompt;
         this.save(thread);
-        options.onStart?.();
-        options.onThread?.(thread.id);
-        options.onTurn?.(turn.id);
-        const itemId = crypto.randomUUID();
-        this.active = { thread, turn, emit: (type, payload) => lifecycleEmit(type, payload), messageText: "", itemId };
+        // 审批要进可重连的 pendingApprovals；仅转发普通流事件会在下一次心跳把审批卡片刷掉。
+        const dispatch: AgentEmit = (type, payload) => {
+            if (type === "codex_approval" || type === "codex_approval_resolved") emit(type, payload);
+            else lifecycleEmit(type, payload);
+        };
+        const active = { thread, turn, emit: dispatch, messageText: "", itemId: crypto.randomUUID(), controller: new AbortController() };
+        this.active.set(threadId, active);
         try {
+            options.onStart?.();
+            options.onThread?.(thread.id);
+            options.onTurn?.(turn.id);
+            active.controller.signal.throwIfAborted();
             const client = await this.connection();
             const session = await this.ensureSession(client, thread, (reason) => {
                 // 旧会话接不回来、已经换成新会话继续：必须留下可见痕迹，
@@ -409,24 +430,29 @@ export class HermesAgent {
             const contextText = String(options.contextText || "").trim();
             const contextBlock = contextText && contextText !== session.contextHash ? `${contextText}\n\n---\n用户请求：` : "";
             const skillText = options.skill ? `\n\n本轮用户调用的 Skill：\n${await fs.readFile(options.skill.path, "utf8")}` : "";
-            const result = await client.prompt(session.sessionId, `${instructions}\n\n${contextBlock}${prompt}${skillText}`, attachmentDataUrls(attachments), thread.id, turn.id);
+            const result = await client.prompt(session.sessionId, `${instructions}\n\n${contextBlock}${prompt}${skillText}`, attachmentDataUrls(attachments), thread.id, turn.id, active.controller.signal, options.permissionMode);
             session.instructionsSent = true;
             if (contextText) session.contextHash = contextText;
             turn.status = result.status === "interrupted" ? "interrupted" : "completed";
             if (result.usage) turn.usage = result.usage;
             if (!turn.display.some((message) => message.role === "assistant")) {
-                const text = result.text || this.active.messageText;
-                if (text.trim()) turn.display.push(this.display(thread.id, turn.id, itemId, "assistant", text.trim()));
+                const text = result.text || active.messageText;
+                if (text.trim()) turn.display.push({ ...this.display(thread.id, turn.id, active.itemId, "assistant", text.trim()),
+                    ...(result.status === "interrupted" ? { incomplete: true } : {}) });
             }
             return result;
         } catch (error) {
-            turn.status = "failed";
+            turn.status = active.controller.signal.aborted && !(error instanceof AcpPromptTimeoutError) ? "interrupted" : "failed";
             turn.error = errorMessage(error);
+            if (error instanceof AcpPromptTimeoutError && active.messageText.trim()) {
+                // 仅供查看，不能发 item.completed 或作为结构化结果恢复。
+                turn.display.push({ ...this.display(thread.id, turn.id, active.itemId, "assistant", active.messageText), incomplete: true });
+            }
             turn.display.push(this.display(thread.id, turn.id, "synthetic:error", "error", turn.error));
             emit("agent_error", { message: turn.error, threadId: thread.id, turnId: turn.id });
             throw error;
         } finally {
-            this.active = undefined;
+            this.active.delete(threadId);
             this.save(thread);
             emit("agent_done", { agent: "hermes", threadId: thread.id, turnId: turn.id, status: turn.status, ...(turn.usage ? { usage: turn.usage } : {}) });
             options.onFinish?.();
@@ -435,9 +461,11 @@ export class HermesAgent {
 
     /** 结构化产出（子代理 / 技能草稿）：同一个 ACP 会话里要求严格 JSON 并校验。 */
     async structured(request: { cwd: string; prompt: string; schema: JsonRecord; model?: string; effort?: string; threadId?: string; turnId?: string; recoverOutput?: boolean; historyVisible?: boolean; historyTitle?: string; images?: string[]; readRoots?: string[]; onThread: (id: string) => void; onTurn?: (id: string) => void; permissionMode?: AgentPermissionMode; signal?: AbortSignal; allowRawText?: boolean }) {
+        request.signal?.throwIfAborted();
         const validate = new Ajv({ strict: false, allErrors: true }).compile(request.schema);
         const threadId = request.threadId || this.startThread(request.cwd, request.model, !request.historyVisible).id;
         const thread = this.load(threadId, request.cwd);
+        if (!request.recoverOutput && this.active.has(threadId)) throw new Error("当前 Agent 对话已有运行中的任务");
         if (request.historyVisible) {
             let changed = false;
             if (thread.silent) { thread.silent = false; changed = true; }
@@ -452,28 +480,26 @@ export class HermesAgent {
             // 断连时回合可能卡在 running/interrupted，但 Hermes 独立进程往往已把完整文本
             // 流式吐出并落盘（resultText 或 display 末条 assistant）。有完整文本即可恢复，
             // 不再死认 status=completed —— 这正是重载后不重跑的关键。
-            const last = turn.resultText || turn.display.filter((message) => message.role === "assistant").at(-1)?.text;
+            if (turn.error?.includes("Hermes ACP 请求超时：session/prompt")) throw new Error("AGENT_RECOVERY_REQUIRED: Hermes 回合超时，未确认完整结果，未自动重跑");
+            const last = turn.resultText || turn.display.filter((message) => message.role === "assistant" && !message.incomplete).at(-1)?.text;
             if (!last || !String(last).trim()) throw new Error("AGENT_RECOVERY_REQUIRED: 原 Hermes 回合没有可恢复的完整文本，未自动重跑");
             return { threadId, output: parseValidated(last, validate) };
         }
-        this.permissionMode = () => request.permissionMode || "request";
         const turn: HermesTurn = { id: crypto.randomUUID(), status: "running", prompt: request.prompt, display: [] };
         thread.turns.push(turn);
         this.save(thread);
-        request.onTurn?.(turn.id);
         const itemId = crypto.randomUUID();
-        // 结构化回合与正在运行的主回合必须隔离 active：dispatch 按 thread/turn 路由帧到各自线程，
-        // 结构化回合用新建静默线程 + 独立 session，绝不能顶掉主会话的 active 或写进其历史。
-        const previousActive = this.active;
-        this.active = { thread, turn, emit: () => undefined, messageText: "", itemId };
+        const controller = new AbortController();
+        const signal = request.signal ? AbortSignal.any([controller.signal, request.signal]) : controller.signal;
+        // 静默结构化任务没有可交互的审批界面，禁止默许，也不能一直挂起等待无人可见的审批。
+        const emit: AgentEmit = (type, payload) => {
+            if (type === "codex_approval") void this.resolveApproval(String(field(payload, "requestId")), "cancel");
+        };
+        this.active.set(threadId, { thread, turn, emit, messageText: "", itemId, controller });
         this.lastActivityAt = Date.now();
-        // 若主回合正在运行（轮末提炼在 onFinish 后触发，正常情况下主回合已结束），
-        // 结构化回合的 ACP 帧必须按 thread_id 路由到静默线程，绝不能写进主会话：
-        // dispatch 只落 active.turn（即本静默线程），且完成后恢复 previousActive。
-        // 取消信号贯通到 ACP：abort 时立即 session/cancel，中止后台回合并让 prompt 返回，
-        // 否则回合挂到看门狗超时才释放池槽，后续任务全报 HERMES_POOL_BUSY。
-        let cancelOnAbort: (() => void) | undefined;
         try {
+            request.onTurn?.(turn.id);
+            signal.throwIfAborted();
             const client = await this.connection();
             const instruction = `严格只输出一个 JSON（不要代码块、不要解释），必须符合 JSON Schema：\n${JSON.stringify(request.schema)}`;
             const images = await Promise.all((request.images || []).map((file) => fileDataUrl(file)));
@@ -481,14 +507,12 @@ export class HermesAgent {
             // 坏会话重建会把一次失败拖成两轮 15 分钟看门狗，表现为改编拆镜长期「运行中」。
             // 失败直接抛出，交给调用方的错误归一化与作业退避处理。
             const session = await this.ensureSession(client, thread);
-            if (request.signal) {
-                cancelOnAbort = () => { void client.cancel(session.sessionId).catch(() => undefined); };
-                if (request.signal.aborted) cancelOnAbort();
-                else request.signal.addEventListener("abort", cancelOnAbort, { once: true });
-            }
+            signal.throwIfAborted();
             const wanted = this.acpModel(thread.model);
             if (wanted && session.model !== thread.model) { await client.setModel(session.sessionId, wanted); session.model = thread.model; }
-            const result = await client.prompt(session.sessionId, `${request.prompt}\n\n${instruction}`, images);
+            const result = await client.prompt(session.sessionId, `${request.prompt}\n\n${instruction}`, images, threadId, turn.id, signal, request.permissionMode);
+            signal.throwIfAborted();
+            if (result.status === "interrupted") throw new Error("Hermes 回合已取消");
             let output: unknown;
             try {
                 output = parseValidated(result.text, validate);
@@ -499,20 +523,16 @@ export class HermesAgent {
                 if (!request.allowRawText || !String(result.text || "").trim()) throw error;
                 output = { text: String(result.text).trim(), rawTextFallback: true };
             }
-            turn.display.push(this.display(thread.id, turn.id, itemId, "assistant", result.text));
+            if (!turn.resultText) turn.display.push(this.display(thread.id, turn.id, itemId, "assistant", result.text));
             turn.status = "completed";
             return { threadId, output };
         } catch (error) {
-            turn.status = "failed";
+            turn.status = signal.aborted && !(error instanceof AcpPromptTimeoutError) ? "interrupted" : "failed";
             turn.error = errorMessage(error);
-            this.save(thread);
             throw error;
         } finally {
-            if (cancelOnAbort) request.signal?.removeEventListener("abort", cancelOnAbort);
-            // 恢复被结构化回合临时顶掉的主回合 active；没有主回合则保持 undefined。
-            this.active = previousActive;
+            this.active.delete(threadId);
             this.save(thread);
-            if (previousActive) this.save(previousActive.thread);
         }
     }
 

@@ -11,7 +11,7 @@ import { ACHENG_DIRECTOR_SKILL_NAME, findProjectAchengDirectorSkill, creativeLau
 import { selectAvailableAgentModel } from "@/lib/agent/agent-model-selection";
 import { engineMismatch, modelEngine, rememberModelByEngine, rememberedModelForEngine, type AgentEngine } from "@/lib/agent/agent-engine-memory";
 import { subscribeUseMarketSkill } from "@/lib/market-skill-bus";
-import { enqueueAgentPrompt } from "@/lib/agent/agent-prompt-queue";
+import { enqueueAgentPrompt, updateAgentPrompt } from "@/lib/agent/agent-prompt-queue";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { resizeDataUrl } from "@/lib/canvas/canvas-image-data";
 import { imageMetadata } from "@/lib/canvas/canvas-node-factory";
@@ -57,7 +57,9 @@ import {
     isCanvasWriteTool,
     isConnectionErrorMessage,
     isCurrentThreadEvent,
+    isHermesPromptTimeout,
     isReasoningSummary,
+    markTimedOutTurns,
     mergeAgentMessages,
     mergeStreamText,
     mergeUsage,
@@ -109,6 +111,21 @@ type AgentClientGlobal = typeof globalThis & { __infiniteCanvasAgentClientIdProm
 
 function authoritativeHistoryTurnKeys(threadId: string, settledTurnIds: string[]) {
     return new Set(settledTurnIds.map((turnId) => `${threadId}\0${turnId}`));
+}
+
+// A queued follow-up may rely on writes from the missing reply. Only pause that
+// conversation, and never let an old error in history block a newer turn.
+function pauseQueueOnPromptTimeout(threadId: string, turnId: string) {
+    const state = useAgentStore.getState();
+    const conversationId = state.conversation.conversationId;
+    if (state.activeThreadId !== threadId || !turnId || state.activeTurnId && state.activeTurnId !== turnId) return;
+    const scoped = state.queuedPrompts.filter(item => item.threadId === threadId && item.conversationId === conversationId);
+    const inserting = scoped.find(item => item.status === "interrupting");
+    if (!inserting && !scoped.some(item => item.status === "queued")) return;
+    state.setPromptQueuePaused(threadId, conversationId, true);
+    // An insert is still unsent until both interrupt ACK and idle. A late ACK
+    // must not release the pause or leave this item stuck as "interrupting".
+    if (inserting) state.updatePromptQueue(items => updateAgentPrompt(items, inserting.id, "queued"));
 }
 
 function agentErrorState(error: unknown) {
@@ -304,8 +321,11 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             if (latest.activeTurnId && !activeTurnSettled) liveTurnKeysRef.current.add(`${threadId}\0${latest.activeTurnId}`);
             authoritativeHistoryTurnsRef.current = historyTurns;
             const messages = mergeAgentMessages(history, latest.messages, threadId, liveTurnKeysRef.current);
+            const settledTurnId = expectedTurnId || latest.activeTurnId || (latest.codexRuntime.threadId === threadId ? latest.codexRuntime.turnId : "");
+            const timeout = settledTurnId && history.some(item => item.threadId === threadId && item.turnId === settledTurnId && isHermesPromptTimeout(item));
+            if (timeout) pauseQueueOnPromptTimeout(threadId, settledTurnId);
             threadMessagesRef.current.set(threadId, messages);
-            setAgentState({ messages, connectError: "", ...(activeTurnSettled ? { waiting: false, sending: false, activeTurnId: "", pendingTool: null, pendingApprovals: [], activity: history.some(item => item.turnId === latest.activeTurnId && item.role === "error") ? rt("processingFailed") : rt("completed") } : {}) });
+            setAgentState({ messages, connectError: "", ...(activeTurnSettled ? { waiting: false, sending: false, activeTurnId: "", pendingTool: null, pendingApprovals: [], activity: timeout ? i18n.t("agent.timeout.title") : history.some(item => item.turnId === latest.activeTurnId && item.role === "error") ? rt("processingFailed") : rt("completed") } : {}) });
             const coveredTurnIds = [...historyTurns].map((key) => key.slice(threadId.length + 1));
             if (coveredTurnIds.length) void acknowledgeCodexHistory(endpoint, token, threadId, coveredTurnIds).catch(() => undefined);
             if (hasExpectedTurn && (thread.historyReady !== false || Boolean(expectedTurnId))) return true;
@@ -1102,7 +1122,10 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             addEventLog(rt("stopTask"), rt("taskStopped"));
             void reconcileRuntimeState();
         } catch (error) {
-            if (!queueWasPaused) useAgentStore.getState().setPromptQueuePaused(current.activeThreadId, current.conversation.conversationId, false);
+            const latest = useAgentStore.getState();
+            const turnId = current.activeTurnId || current.codexRuntime.turnId;
+            const timedOut = turnId && latest.messages.some(item => item.threadId === current.activeThreadId && item.turnId === turnId && isHermesPromptTimeout(item));
+            if (!queueWasPaused && !timedOut) latest.setPromptQueuePaused(current.activeThreadId, current.conversation.conversationId, false);
             setAgentState({ activity: rt("stopFailed") });
             addEventLog(rt("stopFailed"), error);
         }
@@ -1851,9 +1874,17 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
         const state = useAgentStore.getState();
         const current = state.messages.find((message) => message.id === item.id);
         if (current && !normalizeText(value)) return;
-        upsertActivityMessage(item);
-        setAgentState({ activity: rt("processingFailed"), pendingApprovals: [] });
-        if (log) addEventLog(rt("processingFailed"), error.text, value);
+        if (item.threadId && item.turnId && isHermesPromptTimeout(item)) {
+            const messages = markTimedOutTurns(upsertAgentMessage(state.messages, item), item.threadId, new Set([item.turnId]));
+            const isCurrent = item.turnId === (state.activeTurnId || state.codexRuntime.turnId);
+            if (isCurrent) pauseQueueOnPromptTimeout(item.threadId, item.turnId);
+            setAgentState({ messages, ...(isCurrent ? { activity: error.title, pendingApprovals: [] } : {}) });
+            if (log) addEventLog(error.title, error.text, value);
+        } else {
+            upsertActivityMessage(item);
+            setAgentState({ activity: rt("processingFailed"), pendingApprovals: [] });
+            if (log) addEventLog(rt("processingFailed"), error.text, value);
+        }
     };
 
     const handleAgentEvent = async (event: AgentEventPayload) => {

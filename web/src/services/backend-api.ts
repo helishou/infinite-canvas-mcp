@@ -743,6 +743,21 @@ export function previewStudioSubmission(episodeId: string, input: {
     return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string }>(
         "POST", `${productionPath(episodeId)}/segment-submission-preview`, input, { signal });
 }
+type StudioResolutionTier = import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier;
+type StudioResolutionDimensions = { width: number; height: number };
+export type StudioClipVideoResolution = {
+    revision: number | null; model: string; aspectRatio: string; explicit: boolean; tier: StudioResolutionTier | null;
+    effective: StudioResolutionDimensions | null; options: Array<StudioResolutionDimensions & { tier: StudioResolutionTier }>; reason?: string;
+};
+const studioResolutionPath = (episodeId: string) => `${productionPath(episodeId)}/segment-video-resolution`;
+export function fetchStudioClipVideoResolution(episodeId: string, targetId: string, signal?: AbortSignal) {
+    return request<{ ok: boolean } & StudioClipVideoResolution>("GET", `${studioResolutionPath(episodeId)}?targetId=${encodeURIComponent(targetId)}`, undefined, { signal });
+}
+export function saveStudioClipVideoResolution(episodeId: string, input: {
+    targetId: string; model: string; expectedCanvasRevision: number; tier: StudioResolutionTier | null;
+}) {
+    return request<{ ok: boolean; mediaSubmitted: false }>("POST", studioResolutionPath(episodeId), { ...input, operationId: nanoid() });
+}
 export type StudioClipVideoModels = { models: Record<string, string>; explicit: Record<string, string> };
 export type StudioClipVideoModelReceipt = {
     applied: Array<{ segmentId: string; binding: "canvas" | "draft" }>;

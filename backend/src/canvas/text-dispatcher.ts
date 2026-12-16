@@ -8,7 +8,7 @@ import type { ResolvedConfig } from "../config.js";
 import type { GenerationLog, RuntimeTask } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import { decodeChannelModel, modelOptionName } from "./model-workflow.js";
-import { channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
+import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import { resolveCanvasExecutor } from "./executor-registry.js";
 import { prepareCanvasGenerationTarget } from "./generation-target.js";
 import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
@@ -261,7 +261,7 @@ export class CanvasTextDispatcher {
     }
 
     private async execute(input: CanvasTextGenerationInput, provider: TextProvider, task: RuntimeTask, controller: AbortController, logId: string | null = null, startedAt = Date.now()) {
-        this.stores.tasks.update(task.id, { status: "running", progress: 0.05 });
+        if (!beginChannelTask(this.stores.tasks, task, { progress: 0.05 })) return;
         // 参考图在进入模型前统一归一化（EXIF 转正、限边、限体积），与 Agent 侧共用同一实现。
         const imageDataUrls = await Promise.all((input.references || []).map(async (reference) => normalizeImageDataUrl(await this.referenceDataUrl(reference))));
         if (imageDataUrls.length) await ensureImageSupport(provider, controller.signal);

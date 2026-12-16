@@ -508,3 +508,135 @@ test("共享画布 production 为空时登记正式实体自动初始化且重�
         assert.equal(episodeService.get("episode-a").archivedAt, archived.archivedAt, "第1集归档不变");
     } finally { db.close(); }
 });
+
+for (const kind of ["prop", "scene", "character"]) {
+    test(`${kind} image removal: delete-only browser delta clears the cover, including after replay and unrelated edits`, () => {
+        const { db, asset } = fixture();
+        try {
+            const image = { url: "/media/old", storageKey: "image:old", width: 32, height: 48, bytes: 128, mimeType: "image/png" };
+            const data = kind === "character" ? { images: [image], voiceStorageKey: "audio:voice" } : { image };
+            const source = sourceOf(db.upsertAsset({ ...asset, kind, data }))!;
+            db.applyCanvasProjectOperations("b", undefined, [{ type: "add_node", id: "linked", nodeType: kind, metadata: { sharedAssetReference: source } }]);
+            const { sourceProjectId: id, sourceNodeId } = source;
+            const original = db.getCanvasProject(id)!;
+            const field = kind === "character" ? "characterImages" : kind + "Image";
+            const operations = [{ type: "update_node", id: sourceNodeId, patch: {}, metadataDelete: [field] }];
+            const submit = () => db.applyCanvasProjectOperations(id, Number(original.revision), operations, {
+                operationId: "clear-image", source: { clientId: "editor", kind: "browser" },
+            });
+            const cleared = submit();
+            const replay = submit();
+            assert.equal(replay.duplicated, true);
+            const projection = ["content", "storageKey", "naturalWidth", "naturalHeight", "bytes", "mimeType"];
+            for (const key of projection) assert.ok((cleared.operations[0].metadataDelete as string[]).includes(key), `stale ${key} in live delta`);
+            db.applyCanvasProjectOperations(id, cleared.revision, [{ type: "update_node", id: sourceNodeId, metadata: { [kind + "Description"]: "改说明" } }]);
+            for (const [project, nodeId] of [[cleared.project, sourceNodeId], [replay.project, sourceNodeId], [db.getCanvasProject(id)!, sourceNodeId], [db.getCanvasProject("b")!, "linked"]] as const) {
+                const m = (project.nodes as any[]).find(n => n.id === nodeId).metadata;
+                for (const key of projection) assert.equal(m[key], undefined, key);
+                assert.deepEqual(m[field], kind === "character" ? [] : undefined);
+                if (kind === "character") assert.equal(m.characterVoiceStorageKey, "audio:voice");
+            }
+            assert.equal(db.getAsset(asset.id)!.coverUrl, "");
+            assert.equal((original.nodes as any[])[0].metadata.storageKey, "image:old");
+        } finally { db.close(); }
+    });
+}
+
+test("legacy scene image survives a read and a description change but cannot reappear after explicit clear", () => {
+    const { db, asset } = fixture();
+    try {
+        const image = { url: "/media/scene", storageKey: "image:scene" };
+        const source = { dramaId: "drama", assetId: asset.id, sourceProjectId: "imported", sourceNodeId: "room" };
+        db.createCanvasProject({ id: "imported", nodes: [
+            { id: "room", type: "scene", metadata: { sceneImages: [image] } },
+            { id: "lantern", type: "prop", metadata: { storageKey: "image:prop", content: "/media/prop" } },
+        ], connections: [] });
+        db.upsertAssetRecord({ ...asset, kind: "scene", data: {}, metadata: { sharedAssetSource: source } });
+        const original = rawProject(db, "imported");
+        const metadata = (id: string, nodeId: string) => (db.getCanvasProject(id)!.nodes as any[]).find(node => node.id === nodeId).metadata;
+        assert.equal(metadata("imported", "lantern").propImage.storageKey, "image:prop");
+        assert.equal(metadata("imported", "room").sceneImage.storageKey, image.storageKey);
+        assert.equal(db.getAsset(asset.id)!.coverUrl, image.url);
+        db.applyCanvasProjectOperations("b", undefined, [{ type: "add_node", nodeType: "scene", id: "linked", metadata: { sharedAssetReference: source } }]);
+        assert.equal(metadata("b", "linked").storageKey, image.storageKey);
+        assert.deepEqual(rawProject(db, "imported"), original, "read-only projection");
+        db.applyCanvasProjectOperations("imported", undefined, [{ type: "update_node", id: "room", metadata: { sceneDescription: "描述" } }]);
+        assert.equal(metadata("imported", "room").storageKey, image.storageKey);
+        db.applyCanvasProjectOperations("imported", undefined, [{ type: "update_node", id: "room", metadataDelete: ["sceneImage"] }]);
+        db.applyCanvasProjectOperations("imported", undefined, [{ type: "update_node", id: "room", metadata: { sceneDescription: "再改描述" } }]);
+        assert.equal(metadata("imported", "room").sceneImage, undefined);
+        assert.equal(metadata("b", "linked").storageKey, undefined);
+        assert.equal(db.getAsset(asset.id)!.coverUrl, "");
+    } finally { db.close(); }
+});
+
+test("clearing a local prop stays local until a write-through consumer clears the shared source", () => {
+    const { db, asset } = fixture();
+    try {
+        const image = { url: "/media/a", storageKey: "image:a" };
+        const source = sourceOf(db.upsertAsset({ ...asset, kind: "prop", data: { image } }))!;
+        for (const id of ["a", "b"]) db.applyCanvasProjectOperations(id, undefined, [{
+            type: "add_node", id: "lantern", nodeType: "prop", metadata: { sharedAssetReference: { ...source, writeThrough: id === "b" } },
+        }], { runtimeWrite: true });
+        const read = (id: string) => (db.getCanvasProject(id)!.nodes as any[]).find(n => n.id === "lantern").metadata;
+        const remove = (id: string) => db.applyCanvasProjectOperations(id, undefined, [{ type: "update_node", id: "lantern", metadataDelete: ["propImage"] }]);
+        remove("a");
+        db.applyCanvasProjectOperations("a", undefined, [{ type: "update_node", id: "lantern", metadata: { propDescription: "local" } }]);
+        assert.equal(read("a").storageKey, undefined);
+        assert.equal(read("a").sharedAssetReference.edits["metadata.propImage"].deleted, true);
+        assert.equal(read("b").storageKey, image.storageKey);
+        assert.equal(db.getAsset(asset.id)!.coverUrl, image.url);
+        remove("b");
+        assert.equal(read("b").storageKey, undefined);
+        assert.equal(db.getAsset(asset.id)!.coverUrl, "");
+        assert.equal(read("a").propDescription, "local");
+        assert.equal((rawProject(db, "b")!.nodes as any[]).find(n => n.id === "lantern").metadata.propImage, undefined);
+    } finally { db.close(); }
+});
+
+test("partial cover edits replace only the selected outfit file and cannot mix identities or resurrect its previous URL", () => {
+    const { db, asset } = fixture();
+    try {
+        const first = { id: "day", outfit: "常服", storageKey: "image:day", url: "/day" };
+        const slot = { id: "night", outfit: "夜行衣", history: [{ storageKey: "image:past" }] };
+        const next = { ...slot, storageKey: "image:night", url: "/night", width: 720, height: 480, sha256: "old", generationTaskId: "old" };
+        const source = sourceOf(db.upsertAsset({ ...asset, data: { images: [first, next], primaryIndex: 1, voiceStorageKey: "voice" } }))!;
+        const id = source.sourceProjectId;
+        const update = (patch: Record<string, unknown>) => db.applyCanvasProjectOperations(id, undefined,
+            [{ type: "update_node", id: source.sourceNodeId, ...patch }]);
+        const read = () => (db.getCanvasProject(id)!.nodes as any[])[0].metadata;
+        update({ metadata: { storageKey: "image:new" } });
+        assert.deepEqual(read().characterImages, [first, { ...slot, storageKey: "image:new" }]);
+        assert.equal(read().storageKey, "image:new");
+        assert.equal(db.getAsset(asset.id)!.coverUrl, "");
+        update({ metadata: { content: "/new", naturalWidth: 600 } });
+        assert.equal(read().characterImages[1].storageKey, "image:new");
+        assert.equal(db.getAsset(asset.id)!.coverUrl, "/new");
+        update({ metadataDelete: ["storageKey", "content"] });
+        const result = update({ metadata: { characterDescription: "不改图" } });
+        assert.deepEqual(result.operations[0].metadata, { characterDescription: "不改图" });
+        assert.deepEqual(read().characterImages, [first, slot]);
+        assert.equal(read().characterPrimaryIndex, 1);
+        assert.equal(read().characterVoiceStorageKey, "voice");
+        assert.equal(read().content, undefined);
+        assert.equal(read().storageKey, undefined);
+        assert.equal(db.getAsset(asset.id)!.coverUrl, "");
+    } finally { db.close(); }
+});
+
+test("adding an empty gallery ignores stale previews; legacy and promoted image-only nodes remain readable", () => {
+    const { db } = fixture();
+    try {
+        const preview = { content: "/old", storageKey: "image:old" };
+        const metadata = [preview, { ...preview, characterImages: [] },
+            { ...preview, characterImages: [], sharedPromotionOrigin: { sourceStorageKey: preview.storageKey } }];
+        db.applyCanvasProjectOperations("a", undefined, metadata.map((m, i) => ({
+            type: "add_node", id: "c" + i, nodeType: "character", metadata: m,
+        })), { runtimeWrite: true });
+        const [legacy, cleared, promoted] = (db.getCanvasProject("a")!.nodes as any[]).slice(-3).map(n => n.metadata);
+        assert.equal(legacy.characterImages[0].storageKey, preview.storageKey);
+        assert.deepEqual(cleared.characterImages, []);
+        assert.equal(cleared.storageKey, undefined);
+        assert.equal(promoted.characterImages[0].storageKey, preview.storageKey);
+    } finally { db.close(); }
+});

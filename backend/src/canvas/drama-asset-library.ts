@@ -14,7 +14,7 @@ import { iterateRawProjects, readRawProject, readOrderedNodes, readProjectHeader
 import type { EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
 import { productionNodePosition } from "../drama/production-layout-geometry.js";
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
-import { libraryAssetNode, assetField, sameAssetValue, setAssetField, sharedAssetFields, resolveSharedAssetNode, stripSharedAssetContent, type AssetNode, type SharedAssetReference, type SharedAssetSource } from "@basketikun/canvas-agent/shared-asset-reference";
+import { entityImageField, ENTITY_IMAGE_PROJECTION_FIELDS, normalizeEntityPrimaryMedia, libraryAssetNode, assetField, sameAssetValue, setAssetField, sharedAssetFields, resolveSharedAssetNode, stripSharedAssetContent, type AssetNode, type SharedAssetReference, type SharedAssetSource } from "@basketikun/canvas-agent/shared-asset-reference";
 
 export type AssetWriteCommand = {
     operationId?: string;
@@ -149,6 +149,9 @@ export function canonicalSharedAssetIds(db: BackendDatabase, entries: Array<{ id
 }
 
 function effectiveSourceNode(node: AssetNode, kind: string): AssetNode {
+    if (entityImageField(node.type) && node.metadata) {
+        return { ...node, metadata: normalizeEntityPrimaryMedia(node.type, node.metadata) };
+    }
     if (node.type !== "config" || node.metadata?.smart !== true || kind !== "image") return node;
     const selected = selectSmartImageResult(node.metadata, { mode: "node_selection" });
     const metadata = node.metadata || {};
@@ -203,7 +206,7 @@ export function projectAsset(db: BackendDatabase, asset: Asset): Asset {
     else if (asset.kind === "prop") data = { name: m.propName || node.title, description: m.propDescription || "", image: m.propImage || { url: "", storageKey: "", name: node.title || "", width: 0, height: 0, bytes: 0, mimeType: "" } };
     else if (asset.kind === "text") data = { content: m.content || "" };
     else data = { ...(asset.kind === "image" ? { dataUrl: m.content || "" } : { url: m.content || "" }), storageKey: m.storageKey, width: m.naturalWidth, height: m.naturalHeight, bytes: m.bytes, mimeType: m.mimeType, durationMs: m.durationMs };
-    const coverUrl = asset.kind === "prop" ? String(m.propImage?.url || m.propImage?.content || "") : ["image", "character", "scene"].includes(asset.kind) ? String(m.content || "") : asset.coverUrl;
+    const coverUrl = ["image", "character", "scene", "prop"].includes(asset.kind) ? String(m.content || "") : asset.coverUrl;
     return { ...asset, title: node.title || "", data, coverUrl };
 }
 export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject): CanvasProject {
@@ -224,7 +227,15 @@ export function resolveProjectAssets(db: BackendDatabase, project: CanvasProject
     }
     return { ...project, nodes: nodes(project).map(node => {
         const ref = node.metadata?.sharedAssetReference as SharedAssetReference | undefined;
-        if (!ref) return node;
+        if (!ref) {
+            const field = entityImageField(node.type);
+            const m = node.metadata;
+            // Keep empty, uninitialized cards unchanged. Only project stored media.
+            if (field && m && (m[field] || m.content || m.storageKey || node.type === "scene" && m.sceneImages?.length === 1)) {
+                return effectiveSourceNode(node, node.type);
+            }
+            return node;
+        }
         const source = sources.get(ref.sourceProjectId)?.get(ref.sourceNodeId);
         return source ? resolveSharedAssetNode(node, effectiveSourceNode(source, node.type)) : { ...node, metadata: { ...node.metadata, sharedAssetMissing: true } };
     }) };
@@ -371,7 +382,7 @@ export function captureAssetEdits(db: BackendDatabase, project: CanvasProject, o
                     || !storageKey || !outputs.some(output => String(output.storageKey || "") === storageKey)) return [];
             }
         }
-        const sourceNode = rawSource;
+        const sourceNode = source;
         const before = previousNode || node;
         const changes = sharedAssetFields(node.type).filter(field => touched.has(field) && !sameAssetValue(assetField(before, field), assetField(node, field)));
         const conflicts = changes.filter(field => !sameAssetValue(assetField(sourceNode, field), assetField(before, field)) && !sameAssetValue(assetField(sourceNode, field), assetField(node, field)));
@@ -391,9 +402,10 @@ export function captureAssetEdits(db: BackendDatabase, project: CanvasProject, o
         if (sameAssetValue(value, shared)) delete edits[field];
         else edits[field] = { base: edits[field] ? edits[field].base : shared, ...(value === undefined ? { deleted: true } : { value }) };
     }
-    const canonicalImageFields = node.type === "character" ? ["metadata.characterImages", "metadata.characterPrimaryIndex"]
-        : node.type === "scene" ? ["metadata.sceneImage"] : node.type === "prop" ? ["metadata.propImage"] : [];
-    if (canonicalImageFields.some(field => touched.has(field))) for (const field of ["metadata.content", "metadata.storageKey", "metadata.naturalWidth", "metadata.naturalHeight", "metadata.bytes", "metadata.mimeType"]) delete edits[field];
+    const imageField = entityImageField(node.type);
+    if (imageField && (touched.has("metadata." + imageField) || node.type === "character" && touched.has("metadata.characterPrimaryIndex"))) {
+        for (const key of ENTITY_IMAGE_PROJECTION_FIELDS) delete edits["metadata." + key];
+    }
     const updated = { ...ref, ...(Object.keys(edits).length ? { edits } : {}) };
     if (!Object.keys(edits).length) delete updated.edits;
     node.metadata!.sharedAssetReference = updated;

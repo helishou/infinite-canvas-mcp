@@ -25,6 +25,7 @@ const { directorHash } = await import("../../backend/src/drama/director.ts");
 const { registerDramaProductionRoutes } = await import("../../backend/src/server/drama-production-routes.ts");
 const { CanvasH3Runner } = await import("../../backend/src/canvas/h3-runner.ts");
 const { CanvasVideoDispatcher } = await import("../../backend/src/canvas/video-dispatcher.ts");
+const { H3_EXPLICIT_WORKFLOW_SIZE } = await import("@basketikun/canvas-agent/drama/video-resolution");
 const db = new BackendDatabase(path.join(directory, "fixture.sqlite"));
 const stores = createStores(db), events = new BackendEventBus();
 const service = new EpisodeProductionService(db, events, directory, false, () => {});
@@ -99,14 +100,23 @@ try {
     db.applyCanvasProjectOperations("canvas", undefined, h3.metadata.segments.map((seg, i) => ({
         type: "update_h3_segment", nodeId: h3.id, segmentId: seg.id,
         patch: { prompt: cases[i].sheet ? composedPrompt : prompt, storyboardCompositeEnabled: !!cases[i].compositeEnabled,
-            styleTemplateId: null, selectedVideoModelEnabled: true, selectedVideoModel: "local::test", referenceBindings: bindings[i] },
+            styleTemplateId: null, selectedVideoModelEnabled: true, selectedVideoModel: "local::test", referenceBindings: bindings[i],
+            aspectRatio: "9:16",
+            selectedVideoModelFieldValues: { "local::test::test": { video_w: 480, video_h: 864, step_count: 22 } } },
     })), { operationId: "clip-fixture", source: { kind: "user" } });
     const app = express(), submitted = [];
     app.use(express.json());
     registerDramaProductionRoutes(app, service);
     const slots = ["picture1", "picture2", "picture3", "picture4", "picture5"];
     app.get("/v1/models/test", (_, res) => res.json({
-        id: "test", fields: [{ id: "prompt", type: "text", isPrompt: true }], media_inputs: { images: slots },
+        id: "test", fields: [
+            { id: "prompt", type: "text", isPrompt: true },
+            { id: "video_w", type: "number", min: 0, max: 2048, step: 32, default: 480 },
+            { id: "video_h", type: "number", min: 0, max: 2048, step: 32, default: 864 },
+            { id: "step_count", type: "number", default: 18 },
+        ], standard_params: { roles: [
+            { role: "width", field: "video_w", bound: true }, { role: "height", field: "video_h", bound: true },
+        ] }, media_inputs: { images: slots },
     }));
     app.post("/v1/videos", express.json(), (req, res) => {
         submitted.push(req.body);
@@ -122,8 +132,16 @@ try {
     stores.settings.set("ai.config", { videoModel: "local::test", channels: [
         { id: "local", kind: "openai", apiFormat: "openai", baseUrl, apiKey: "fixture", models: [{ name: "test", capability: "video" }] },
     ] });
+    stores.settings.set("drama.pipeline.options.drama", { videoResolution: "480p", videoAspectRatio: "9:16" });
     const runner = new CanvasH3Runner(stores, events, new CanvasVideoDispatcher(stores, {}, {}));
     const productionPath = "/drama/episodes/ep/production";
+    const resolutionPath = productionPath + "/segment-video-resolution";
+    const resolutionRead = (targetId = cases[0].id) => fetch(baseUrl + resolutionPath + "?targetId=" + targetId).then(response => response.json());
+    const resolutionWrite = (revision, tier, targetId = cases[0].id) => fetch(baseUrl + resolutionPath, {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+            targetId, tier, model: "local::test", expectedCanvasRevision: revision, operationId: "proof-" + tier,
+        }),
+    });
     const production = (await (await fetch(baseUrl + productionPath)).json()).production;
     const board = production.draft.director.source.segments;
     assert.deepEqual(board.map(s => s.state.request.referencesSent), [4, 5, 5, 5, 5, 4, 4, 3, 4]);
@@ -141,6 +159,7 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: { width: 1500, height: 950 }, serviceWorkers: "block" });
     const errors = [], copies = [];
+    let resolutionWrites = 0;
     await page.addInitScript(() => {
         window.copied = [];
         Object.defineProperty(navigator, "clipboard", { value: { writeText: async text => window.copied.push(text) } });
@@ -151,6 +170,13 @@ try {
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
+        if (url.pathname === resolutionPath) {
+            const response = await fetch(baseUrl + url.pathname + url.search, request.method() === "GET" ? {} : {
+                method: "POST", headers: { "Content-Type": "application/json" }, body: request.postData(),
+            });
+            if (request.method() === "POST" && response.ok) resolutionWrites++;
+            return route.fulfill({ status: response.status, json: await response.json() });
+        }
         if (url.pathname === productionPath + "/segment-submission-preview") {
             const preview = await fetch(baseUrl + url.pathname, {
                 method: "POST", headers: { "Content-Type": "application/json" }, body: request.postData(),
@@ -290,6 +316,32 @@ try {
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     console.log("Studio refuses video for an empty Clip despite a historical ready state and old compilation.");
     await page.locator("[data-studio-open-segment-title]").first().click();
+    const resolution = page.getByRole("combobox", { name: "本段分辨率" });
+    await resolution.waitFor({ timeout: 10000 });
+    await resolution.locator("option", { hasText: "1080p · 1088 × 1920" }).waitFor({ state: "attached" });
+    const oldSize = await resolutionRead();
+    assert.deepEqual(oldSize.effective, { width: 480, height: 864 });
+    const updated = page.waitForResponse(response => response.url().includes(resolutionPath) && response.request().method() === "POST");
+    await resolution.selectOption("1080p");
+    assert.equal((await updated).status(), 200);
+    await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "1080p");
+    assert.equal(resolutionWrites, 1);
+    assert.equal(submitted.length, 0, "changing settings never starts a model job");
+    const newSize = await resolutionRead();
+    assert.deepEqual(newSize.effective, { width: 1088, height: 1920 });
+    assert.equal(newSize.explicit, true);
+    const physical = db.getCanvasProject("canvas").nodes.find(node => node.id === h3.id).metadata.segments[0];
+    assert.deepEqual(physical.selectedVideoModelFieldValues["local::test::test"], {
+        video_w: 1088, video_h: 1920, step_count: 22, [H3_EXPLICIT_WORKFLOW_SIZE]: true,
+    });
+    assert.deepEqual((await resolutionRead(cases[1].id)).effective, { width: 480, height: 864 });
+    const stale = await resolutionWrite(oldSize.revision, "720p");
+    assert.equal(stale.status, 409);
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.locator("[data-studio-open-segment-title]").first().click();
+    await page.waitForFunction(() => document.querySelector('[aria-label="本段分辨率"]')?.value === "1080p");
+    console.log("Studio 1080p selection saves to the real H3 width/height fields and survives a reload; neighboring Clip stays at 480.");
     const assets = page.locator("[data-studio-segment-assets]");
     await assets.waitFor();
     for (const [i, { collapsed, sheet }] of cases.entries()) {
@@ -320,7 +372,8 @@ try {
     console.log("Studio display keeps five authored numbers; submission preview and receipt match the model slots.");
     // Scope async sheet cleanup to this fixture so we can drain it before closing SQLite.
     process.env.TMPDIR = process.env.TEMP = process.env.TMP = directory;
-    const input = { projectId: "canvas", nodeId: h3.id, runFromCurrent: true, skipCompleted: false };
+    const input = { projectId: "canvas", nodeId: h3.id, runFromCurrent: true, skipCompleted: false,
+        params: { size: "480x864", resolution: "480", dramaResolutionFallback: true } };
     const preview = runner.preview(input);
     assert.equal(preview.ready, true, JSON.stringify(preview.diagnostics));
     const parent = runner.start({ ...input, expectedPlanHash: preview.planHash }, "scene-run");
@@ -332,6 +385,9 @@ try {
     while (Date.now() < deadline && hasSheetScratch()) await pause(50);
     assert.equal(hasSheetScratch(), false, "sheet inputs cleaned up when their model job finished");
     assert.equal(submitted.length, cases.length);
+    assert.deepEqual([submitted[0].size, submitted[0].fields.video_w, submitted[0].fields.video_h], ["1088x1920", 1088, 1920]);
+    assert.equal(submitted[0].fields[H3_EXPLICIT_WORKFLOW_SIZE], undefined);
+    assert.deepEqual([submitted[1].size, submitted[1].fields.video_w, submitted[1].fields.video_h], ["480x864", 480, 864]);
     assert.equal(task.input.runPlan.referenceDigests["image:scene-b"], stores.media.meta("image:scene-b").sha256);
     const saved = db.getCanvasProject("canvas").nodes.find(n => n.id === h3.id).metadata.segments;
     for (const [i, { collapsed, sheet }] of cases.entries()) {

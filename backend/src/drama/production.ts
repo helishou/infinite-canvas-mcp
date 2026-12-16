@@ -81,7 +81,7 @@ import { listArchivedDirectorScenes } from "./production-scene-archive.js";
 import { continuityTargetBlockers, ProductionContinuityReports } from "./continuity-reports.js";
 import { auditContinuityFactBindings } from "./continuity-binding.js";
 import { isArchivedStoryboardKeyframeBinding } from "./storyboard-media.js";
-import { productionModeFromH3TaskMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
+import { productionClipModes, projectClipMode, synchronizeDirectorModesFromH3 } from "./h3-mode-sync.js";
 import { dedupReceipt, resolveReceiptDedup, assertPublicReceipt } from "./receipt-dedup.js";
 import { decodeReceipt, encodeReceipt, type StoredReceipt } from "./receipt-storage.js";
 import type { NativeProductionTarget } from "./native-generation.js";
@@ -264,7 +264,7 @@ const PRODUCTION_TABLES = {
  */
 export type SubjectPictureResolutionContext = {
     canvasProjects?: Map<string, ReturnType<BackendDatabase["getCanvasProject"]>>;
-    h3ModesByTarget?: Map<string, string>;
+    h3Modes?: { canvas: ReturnType<BackendDatabase["getCanvasProject"]>; index: ReturnType<typeof productionClipModes> };
 };
 
 /** 写时按共享画布身份回填：把 db / dramaId 绑定到 entityNodeOperations 的 resolver 形状。 */
@@ -416,37 +416,21 @@ export class EpisodeProductionService {
         const assetPlans = clipRows(director.source.asset_plan), subjects = clipRows(director.source.subject_registry);
         const shotsById = new Map(clipRows(director.source.shots).map(shot => [String(shot.id), shot]));
         const canvas = this.cachedCanvasProject(productionCanvasId, shared?.canvasProjects);
-        const h3ModesByTarget = shared?.h3ModesByTarget ?? new Map<string, string>();
-        for (const node of clipRows(canvas?.nodes)) {
-            if (!isH3NodeType(String(node.type || ""))) continue;
-            const metadata = record(node.metadata);
-            if (metadata.productionArchiveLabel) continue;
-            if (metadata.productionOwnerId && String(metadata.productionOwnerId) !== id) continue;
-            if (metadata.productionOwnerKind && String(metadata.productionOwnerKind) !== this.ownerKind) continue;
-            for (const clip of clipRows(metadata.segments)) {
-                const targetId = String(record(clip.productionClipProjection).targetId || "");
-                const mode = productionModeFromH3TaskMode(clip.taskMode ?? clip.mode);
-                if (targetId && mode) h3ModesByTarget.set(targetId, mode);
-            }
-        }
-        if (shared && !shared.h3ModesByTarget) shared.h3ModesByTarget = h3ModesByTarget;
+        const index = shared?.h3Modes && shared.h3Modes.canvas === canvas ? shared.h3Modes.index
+            : productionClipModes(canvas?.nodes, { kind: this.ownerKind, id });
+        if (shared) shared.h3Modes = { canvas, index };
         let sourceModeChanged = false;
         for (const segment of clipRows(director.source.segments)) {
             const segmentId = String(segment.id || "");
             if (!segmentId || targetIds && !targetIds.includes(segmentId)) continue;
-            const h3Mode = h3ModesByTarget.get(segmentId);
+            if (index.ambiguous.has(segmentId)) {
+                if (forCompilation) throw new ProductionValidationError([{ code: "CLIP_BINDING_AMBIGUOUS", targetId: segmentId,
+                    path: "source.segments", message: `制作段 ${segmentId} 的 H3 Clip 绑定不唯一，请先核对画布`, severity: "error" }]);
+                continue;
+            }
+            const h3Mode = index.modes.get(segmentId);
             if (h3Mode) {
-                // A read/preflight must not invalidate a matching artifact by
-                // manufacturing a new lock/reason solely because its Clip now exists.
-                // Compilation still freezes the authoritative canvas mode.
-                if (segment.mode === h3Mode && (segment.mode_lock === h3Mode || !forCompilation && !segment.mode_lock)) continue;
-                const reason = "Synchronized from the authoritative H3 Clip taskMode.";
-                if (segment.mode !== h3Mode || segment.mode_lock !== h3Mode || segment.mode_selection_reason !== reason) {
-                    segment.mode = h3Mode;
-                    segment.mode_lock = h3Mode;
-                    segment.mode_selection_reason = reason;
-                    sourceModeChanged = true;
-                }
+                if (projectClipMode(segment, h3Mode, forCompilation)) sourceModeChanged = true;
                 continue;
             }
             if (!forCompilation || segment.mode_lock) continue;
@@ -4213,7 +4197,7 @@ export class EpisodeProductionService {
                 canvasId = ensureProductionCanvas(this.db, "episode", episodeId, undefined, true).project.id;
             }
             const canvas = canvasId && this.db.getCanvasProject(canvasId);
-            if (canvas && next.draft.director && synchronizeDirectorModesFromH3(next.draft.director, canvas, undefined, { kind: this.ownerKind, id: episodeId })) projectDirector(next.draft);
+            if (canvas && next.draft.director && synchronizeDirectorModesFromH3(next.draft.director, canvas, { kind: this.ownerKind, id: episodeId })) projectDirector(next.draft);
             history.recordChanges(current.draft.director?.source, next.draft.director?.source, next.revision, operationId);
             if (canvas) {
                 if (next.draft.director) {

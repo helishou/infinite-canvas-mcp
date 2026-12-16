@@ -22,7 +22,7 @@ const server = await createServer({
     root: path.join(root, "web"),
     configFile: path.join(root, "web/vite.config.ts"),
     cacheDir: cache,
-    optimizeDeps: { entries: ["tests/agent-prompt-queue-harness.html"] },
+    optimizeDeps: { entries: ["tests/agent-prompt-queue-harness.html", "tests/agent-hermes-timeout.html"] },
     server: { port: testPort, strictPort: true, host: "127.0.0.1" },
 });
 let browser;
@@ -175,6 +175,60 @@ try {
     await page.getByRole("textbox").first().waitFor();
     assert.equal((await snapshot()).queue.length, 0, "confirmed sends remain removed after reload");
     console.log("PASS: queue ordering, interrupts, refresh with images and pause state, duplicated-tab isolation, and no replay after confirmed send.");
+    for (const scenario of ["live", "missed", "inserting", "stopping"]) {
+        const page = await browser.newPage();
+        page.on("pageerror", (error) => errors.push(error.message));
+        const composer = page.locator('[role="textbox"][contenteditable="true"]');
+        await page.goto(`http://127.0.0.1:${testPort}/tests/agent-hermes-timeout.html`);
+        const original = "提交第二场的生成任务";
+        await composer.fill(original);
+        await composer.press("Enter");
+        await page.getByText("已读到第二场", { exact: true }).first().waitFor();
+        await composer.fill("根据结果继续第三场");
+        await page.getByRole("button", { name: "加入队列", exact: true }).click();
+        await page.getByTestId("agent-queued-prompt").waitFor();
+        const delayedInterrupt = scenario === "inserting" || scenario === "stopping";
+        if (delayedInterrupt) {
+            await page.getByRole("button", { name: scenario === "inserting" ? "插入并引导" : "停止", exact: true }).click();
+            await page.waitForFunction(() => window.__hermesTest.state().interruptPending);
+        }
+        await composer.fill("保留我正在编辑的下一条");
+        await page.evaluate((missed) => window.__hermesTest.timeout(missed), scenario === "missed");
+        await page.waitForFunction(() => {
+            const { messages, loading, busy } = window.__hermesTest.state();
+            return !busy && !loading && messages.some(m => m.role === "error");
+        });
+        if (delayedInterrupt) {
+            await page.evaluate(status => window.__hermesTest.finishInterrupt(status), scenario === "inserting" ? 200 : 409);
+            await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        }
+        const after = await page.evaluate(() => window.__hermesTest.state());
+        assert.equal(after.paused, 1, "an uncertain prompt must pause dependent queued instructions");
+        assert.deepEqual(after.queue, ["queued"]);
+        assert.equal(after.prompt, "保留我正在编辑的下一条");
+        assert.deepEqual(after.messages.map(m => m.role), ["user", "assistant", "error"]);
+        assert.equal(after.messages[1].streamId, undefined);
+        assert.equal(after.messages[1].incomplete, true);
+        await page.getByText("Hermes 响应超时，执行结果待核对").waitFor();
+        await page.getByText("已读到第二场", { exact: true }).first().waitFor();
+        await page.getByRole("button", { name: "复制原指令文字" }).waitFor();
+        await composer.fill("");
+        await page.getByRole("button", { name: "将原指令文字填回输入框" }).click();
+        assert.equal(await composer.textContent(), original);
+        assert.deepEqual(await page.evaluate(() => window.__hermesTest.submissions), [original]);
+        await page.setViewportSize({ width: 390, height: 760 });
+        await page.evaluate(() => window.__hermesTest.englishLight());
+        await page.getByText("Hermes timed out. Check the outcome.").waitFor();
+        await page.getByText("Technical details").click();
+        await page.getByText("Hermes ACP 请求超时：session/prompt", { exact: true }).waitFor();
+        await composer.fill("只核对第二场，先别提交");
+        await composer.press("Enter");
+        await page.waitForFunction(() => window.__hermesTest.submissions.length === 2);
+        assert.deepEqual(await page.evaluate(() => window.__hermesTest.submissions), [original, "只核对第二场，先别提交"]);
+        await page.close();
+    }
+    assert.deepEqual(errors, []);
+    console.log("PASS: live and missed Hermes timeout, partial reply, explicit draft recovery, paused queue and manual follow-up.");
 } finally {
     await browser?.close();
     await server.close();

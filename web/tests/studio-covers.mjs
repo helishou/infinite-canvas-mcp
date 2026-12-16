@@ -21,7 +21,8 @@ export async function checkStudioCovers(page, origin, theme) {
         resultStorageKey: "video:clip" + n, status: "success", prompt: "已准备好",
     }));
     const requests = [];
-    let modelResponse = "complete";
+    let modelResponse = "complete", revision = 1, tailEnabled = false;
+    const tailWrites = [];
     await page.route("**/*", async route => {
         const url = new URL(route.request().url());
         if (url.pathname === "/drama/episodes/ep0/production/segment-video-models") {
@@ -29,11 +30,20 @@ export async function checkStudioCovers(page, origin, theme) {
             if (modelResponse === "unsupported") return route.fulfill({ status: 404, json: { error: "not supported" } });
             return route.fulfill({ json: { ok: true, models: {}, explicit: {} } });
         }
+        if (url.pathname === "/drama/episodes/ep0/production/ops" && route.request().method() === "POST") {
+            const body = route.request().postDataJSON();
+            assert.equal(body.expectedRevision, revision);
+            tailWrites.push(body.ops);
+            tailEnabled = body.ops[0].boundary.tailFrame;
+            revision++;
+            return route.fulfill({ json: { ok: true, production: { revision } } });
+        }
         if (url.pathname === "/drama/episodes/ep0") return route.fulfill({ json: {
-            ok: true, canvas: { nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments: clips } }] },
+            ok: true, canvas: { nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { productionOwnerKind: "episode", productionOwnerId: "ep0",
+                segments: clips.map((clip, i) => ({ ...clip, tailFrameContinuation: i === 0 && tailEnabled })) } }] },
         } });
         if (url.pathname === "/drama/episodes/ep0/production") return route.fulfill({ json: { ok: true, production: {
-            episodeId: "ep0", revision: 1, draft: { director: { source } },
+            episodeId: "ep0", revision, draft: { director: { source } },
         } } });
         if (url.pathname.startsWith("/media/")) {
             const key = decodeURIComponent(url.pathname.slice(7));
@@ -62,7 +72,26 @@ export async function checkStudioCovers(page, origin, theme) {
     // Even when the optional poster fails, clicking the same card must play its real video.
     await card(2).click();
     await page.waitForFunction(() => document.querySelector("video[data-studio-seg-player]")?.readyState >= 2);
+    // The player already presents duration; keep video versions directly below it.
+    await page.locator("[data-studio-segment-versions]").waitFor();
+    assert.equal(await page.locator("[data-studio-seg-facts]").count(), 0);
     assert.ok(requests.some(x => !x.poster && x.key === "video:clip2"));
+    const tailToggle = page.getByRole("checkbox", { name: "接上一段尾帧" });
+    for (const enabled of [true, false]) {
+        const [saved] = await Promise.all([
+            page.waitForResponse(res => new URL(res.url()).pathname.endsWith("/production/ops")),
+            tailToggle.click({ timeout: 8_000 }),
+        ]);
+        assert.equal(saved.status(), 200);
+        await page.waitForFunction(checked => {
+            const box = document.querySelector("[data-studio-seg-tail-frame]");
+            return box?.checked === checked && !box.disabled;
+        }, enabled);
+        assert.deepEqual(tailWrites.at(-1).map(({ type, boundary: { from, to, tailFrame } }) => ({ type, from, to, tailFrame })),
+            [{ type: "set_director_boundary", from: "A1", to: "A2", tailFrame: enabled }]);
+    }
+    await page.locator("[data-studio-seg-prev]").click();
+    assert.equal(await tailToggle.isDisabled(), true, "the first Clip has no predecessor");
     console.log(theme, { coverRequestsBeforeClick: beforeClick, videoRequestsBeforeClick: 0, posterBytes: image.length, videoBytes: media.length });
     for (const variant of ["missing", "unsupported"]) {
         modelResponse = variant;

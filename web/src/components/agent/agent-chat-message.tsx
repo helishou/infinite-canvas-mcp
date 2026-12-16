@@ -8,7 +8,7 @@ import { useTranslation } from "react-i18next";
 import i18n from "@/i18n";
 import { useCopyText } from "@/hooks/use-copy-text";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { useAgentStore, type AgentCanvasReference, type AgentPendingApproval, type AgentSkillReference } from "@/stores/use-agent-store";
+import { useAgentStore, type AgentCanvasReference, type AgentChatItem, type AgentPendingApproval, type AgentSkillReference } from "@/stores/use-agent-store";
 import { useMediaPreviewStore } from "@/stores/use-media-preview-store";
 import { resolveAgentMessageAssetUrl, revealAgentLocalFile } from "@/services/api/canvas-agent";
 import { AgentCanvasReferencePreview, canvasReferenceIcon, canvasReferenceKindLabel } from "./agent-canvas-reference-preview";
@@ -110,6 +110,38 @@ export type AgentChatMessageItem = {
     /** Present while the message is actively streaming; cleared on completion. */
     streamId?: string;
 };
+
+function composerOccupied(state: ReturnType<typeof useAgentStore.getState>) {
+    return Boolean(state.prompt.trim() || state.attachments.length || state.canvasReferences.length || state.creativeLaunch || state.scopedTask);
+}
+
+export function AgentPromptTimeout({ item, original, theme }: { item: AgentChatItem; original?: AgentChatItem; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
+    const { t } = useTranslation();
+    const copy = useCopyText();
+    const hasDraft = useAgentStore(composerOccupied);
+    const recover = () => {
+        const state = useAgentStore.getState();
+        if (!original?.text || state.activeThreadId !== item.threadId) return;
+        if (hasDraft || composerOccupied(state)) {
+            void copy(original.text);
+        } else {
+            state.setAgentState({ prompt: original.text });
+        }
+    };
+    return (
+        <div data-agent-status-row="timeout" className="min-w-0 rounded-xl border border-amber-500/40 bg-amber-500/5 px-3 py-2 text-sm" style={{ color: theme.node.text }}>
+            <div role="status">
+                <p className="flex items-start gap-2 font-medium"><CircleAlert aria-hidden className="mt-0.5 size-4 shrink-0 text-amber-600" />{t("agent.timeout.title")}</p>
+                <p className="mt-1 text-[13px] leading-5" style={{ color: theme.node.muted }}>{t("agent.timeout.guidance")}</p>
+            </div>
+            {original?.text && <Button type="link" size="small" className="mt-1 !px-0" onClick={recover}>{t(hasDraft ? "agent.timeout.copy" : "agent.timeout.recover")}</Button>}
+            <details className="mt-1 text-xs" style={{ color: theme.node.muted }}>
+                <summary className="cursor-pointer py-1">{t("agent.timeout.details")}</summary>
+                <p className="whitespace-pre-wrap break-words leading-5">{item.text}</p>
+            </details>
+        </div>
+    );
+}
 
 /** 连续工具调用合成一条可展开活动行；影策式默认折叠，流式中的目标仍单独显示。 */
 export function AgentToolRunGroup({ items, theme }: { items: Array<{ id: string; title?: string; text?: string; detail?: unknown; streamId?: string }>; theme: (typeof canvasThemes)[keyof typeof canvasThemes] }) {
@@ -638,6 +670,7 @@ function toolCardState(title: string, text: string, detail?: unknown) {
     const status = String(objectField(detail, "status") || "").toLowerCase();
     // A completed query may describe failed media tasks (including "失败 0").
     // Structured tool status is authoritative; text is only a legacy fallback.
+    if (status === "unconfirmed") return { label: i18n.t("agent.timeout.unconfirmed"), color: "#d97706", icon: <CircleAlert className="size-4" />, isError: false };
     if (["failed", "error"].includes(status)) return { label: tr("failed"), color: "#dc2626", icon: <XCircle className="size-4" />, isError: true };
     if (["declined", "rejected", "cancelled", "canceled"].includes(status)) return { label: tr("canceled"), color: "#dc2626", icon: <XCircle className="size-4" />, isError: true };
     if (status === "noop") return { label: tr("noEffect"), color: "#d97706", icon: <CircleAlert className="size-4" />, isError: false };

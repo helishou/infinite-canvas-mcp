@@ -34,8 +34,7 @@ export function registerGenerationLogHttpRoutes(app: Express, { db, stores, even
         status,
         limit,
         offset: Number(req.query.offset || 0),
-        // summary=true 时下游会丢弃 references/inputCounts/params，让存储层直接跳过这三列的解码
-        // （params 是 Brotli 压缩，逐行解压是列表轮询的主要开销）。响应形状不变。
+        // 存储层负责轻量投影，等待原因在移除参数前提取。
         summary: req.query.summary === "true",
         segmentId:
           typeof req.query.segmentId === "string"
@@ -67,18 +66,7 @@ export function registerGenerationLogHttpRoutes(app: Express, { db, stores, even
             return typeof media?.durationMs === "number" ? { ...output, durationMs: media.durationMs } : output;
         }) : log.outputs }
         : log;
-    // waitReason：真实排队原因写在 params.waitReason（不新增列）；顶层补一份给队列行直接读，没有就不带字段。
-    // 必须在 summary 裁 params 之前提取，否则 summary=true 的列表调用拿不到等待原因。
-    const withWaitReason = (log: GenerationLog): GenerationLog => {
-      const reason = typeof log.params?.waitReason === "string" ? log.params.waitReason.trim() : "";
-      return reason ? { ...log, waitReason: reason } : log;
-    };
-    const responseLogs = logs
-      .map(withWaitReason)
-      .map((log) => req.query.summary === "true"
-        ? { ...log, references: [], inputCounts: {}, params: {} }
-        : log)
-      .map(withMediaDuration);
+    const responseLogs = logs.map(withMediaDuration);
     res.json({ ok: true, logs: responseLogs });
   });
   app.post("/generation-logs", (req, res) => {

@@ -1,3 +1,5 @@
+import { H3_EXPLICIT_WORKFLOW_SIZE } from "@basketikun/canvas-agent/drama/video-resolution";
+import { modelOptionName } from "./model-workflow.js";
 import type { RuntimeTask } from "../db.js";
 import type { H3ProductionRequirements, Stores } from "../stores/types.js";
 import { resolveH3Runtime } from "./h3-params.js";
@@ -130,4 +132,13 @@ export function withPlannedSeed(input: H3RunInput, plan: H3Plan, override: Recor
     const segment = segments?.find((item) => item.id === plan.segmentId);
     if (!segment) throw new Error("H3 运行快照缺少目标 Clip");
     return { ...override, seed: segment.seed, noiseSeed: segment.noiseSeed, noiseSeedMode: segment.noiseSeedMode };
+}
+
+/** The same per-workflow override written by the canvas output-size control. */
+export function hasH3WorkflowOutputOverride(params: Record<string, unknown>) {
+    const model = typeof params.selectedVideoModel === "string" ? params.selectedVideoModel : "";
+    if (!model) return false;
+    const workflow = modelOptionName(model);
+    const values = recordOf(params.selectedVideoModelFieldValues);
+    return recordOf(values[`${model}::${workflow}`] ?? values[workflow] ?? values[model])[H3_EXPLICIT_WORKFLOW_SIZE] === true;
 }

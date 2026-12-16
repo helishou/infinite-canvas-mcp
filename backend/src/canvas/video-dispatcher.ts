@@ -8,7 +8,7 @@ import { validateVideoTrimRange, type VideoConcatBackend } from "../engine-contr
 import type { Stores, TaskStore } from "../stores/types.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import { builtinWorkflowName, decodeChannelModel, findChannelModel, modelOptionName, resolveWorkflowBindingForModel, usesWorkflowExecutor, workflowResolutionMessage } from "./model-workflow.js";
-import { channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
+import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { CanvasImageReference } from "./image-dispatcher.js";
 import { DirectVideoBackend } from "../engine-contract/direct-video.js";
 import { prepareCanvasGenerationTarget, prepareCanvasVideoTrimTarget } from "./generation-target.js";
@@ -292,19 +292,14 @@ export class CanvasVideoDispatcher {
     }
 
     private async execute(plan: Plan, task: RuntimeTask, logId: string | null, startedAt: number, selectHybridProvider = false) {
-        if (selectHybridProvider) {
-            plan = await this.selectHybridProvider(plan, task.id);
-            if (plan.kind !== task.executor) {
-                this.stores.tasks.update(task.id, { executor: plan.kind });
-                task = this.stores.tasks.get(task.id) || { ...task, executor: plan.kind };
-            }
-        }
+        if (selectHybridProvider) plan = await this.selectHybridProvider(plan, task.id);
         // “未发出”只证明上次请求安全。重放时原子消费这一证据，防止再次断电后仍按旧结论重投。
         const replay = plan.kind === "engine" && readSubmission(task)?.record.outcome === "not_submitted";
-        this.stores.tasks.update(task.id, {
-            status: "running", progress: 0.02,
+        if (!beginChannelTask(this.stores.tasks, task, {
+            progress: 0.02,
+            ...(selectHybridProvider && plan.kind !== task.executor ? { executor: plan.kind } : {}),
             ...(replay ? { result: { ...task.result, submission: undefined } } : {}),
-        });
+        })) return;
         const media = await this.dispatch(plan, task.id);
         this.finish(task, plan, media, logId, startedAt);
     }
@@ -675,18 +670,20 @@ function emptyWorkflowConfig(name: string): WorkflowConfig { return { title: nam
 function recordOf(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 /** 字段值查找：UI 持久化用 `model::workflow`（旧数据用裸 workflow）；H3 运行时的续写注入
  *  在用户从未自定义过字段时只能写裸 model 键（注入点解析不到路由后的工作流名），一并兜底。 */
-function selectedWorkflowFieldValues(configured: Record<string, unknown>, model: string, workflow: string) {
+export function selectedWorkflowFieldValues(configured: Record<string, unknown>, model: string, workflow: string) {
     return recordOf(configured[`${model}::${workflow}`] ?? configured[workflow] ?? configured[model]);
 }
+export function engineVideoFieldIds(info: EngineModelInfo, role: string) {
+    const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
+    const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
+    return [...new Set([...declared, ...fields])];
+}
+
 /** Workflow fields are applied after OpenAI size by the engine. Resolve
  * geometry once so an H3 tier cannot be overwritten by stale field values.
  * Ordinary video generation keeps its explicitly configured field precedence. */
 function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean) {
-    const fieldIds = (role: string) => {
-        const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
-        const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
-        return [...new Set([...declared, ...fields])];
-    };
+    const fieldIds = (role: string) => engineVideoFieldIds(info, role);
     const widths = fieldIds("width"), heights = fieldIds("height");
     const width = Number(values[widths[0]] ?? values.width), height = Number(values[heights[0]] ?? values.height);
     const mapped = Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 ? { width, height } : null;

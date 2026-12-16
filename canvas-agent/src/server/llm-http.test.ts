@@ -74,4 +74,51 @@ test("混合渠道下拉不启动 Codex，且不允许跨引擎复用线程", as
     const nativeDeadline = Date.now() + 5000;
     while (agent.session.codexBusy && Date.now() < nativeDeadline) await new Promise(resolve => setTimeout(resolve, 10));
     assert.equal(cliModel, "native"); assert.equal(agent.session.codexBusy, false);
+    // An accepted Hermes request may reject before onTurn/onFinish. The route
+    // must report it on its event stream and release the UI for another turn.
+    const originalPrepare = HermesAgent.prototype.prepare;
+    const originalRun = HermesAgent.prototype.run;
+    HermesAgent.prototype.prepare = async (id, cwd, emit) => {
+        emit("agent_bootstrap", { type: "mcp.complete", phase: "preheat", threadId: id, services: [{ name: "infinite-canvas", authStatus: "session" }] });
+        return { id, cwd } as Awaited<ReturnType<typeof originalPrepare>>;
+    };
+    const timeout = "Hermes ACP 请求超时：session/prompt";
+    HermesAgent.prototype.run = async () => { throw new Error(timeout); };
+    t.after(() => { HermesAgent.prototype.prepare = originalPrepare; HermesAgent.prototype.run = originalRun; });
+    const hermesReset = await json("/codex/threads/reset", { clientId: "fixture-client", model: "hermes-local::qwen" });
+    const hermesId = hermesReset.workspace.activeThreadId;
+    const accepted = await json("/codex/turn", { clientId: "fixture-client", threadId: hermesId, prompt: "fixture", model: "hermes-local::qwen" });
+    assert.equal(accepted.ok, true);
+    assert.equal(accepted.threadId, hermesId);
+    const ownedApproval = "hermes-approval-fixture";
+    const originalResolve = HermesAgent.prototype.resolveApproval;
+    const decisions: string[] = [];
+    HermesAgent.prototype.resolveApproval = (async (id: string, decision: string) => {
+        if (id !== ownedApproval || decisions.length) return false;
+        decisions.push(decision);
+        return true;
+    }) as typeof originalResolve;
+    t.after(() => { HermesAgent.prototype.resolveApproval = originalResolve; });
+    assert.equal((await json("/codex/approval", { requestId: ownedApproval, decision: "decline" })).ok, true);
+    const stale = await fetch(`${url}/agent/codex/approval`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: ownedApproval, decision: "accept" }) });
+    assert.equal(stale.status, 409);
+    assert.deepEqual(decisions, ["decline"]);
+    const reader = stream.body!.getReader();
+    const stopReading = setTimeout(() => events.abort(), 4000);
+    try {
+        assert.equal(agent.session.codexBusy, false);
+        const decoder = new TextDecoder();
+        let buffered = "";
+        while (!buffered.includes(timeout)) {
+            const next = await reader.read();
+            assert.equal(next.done, false, "event stream closed before the error arrived");
+            buffered += decoder.decode(next.value, { stream: true });
+        }
+        const packet = buffered.split(/\r?\n\r?\n/).find(event => event.includes(timeout))!;
+        assert.match(packet, /agent_error/);
+        assert.ok(packet.includes(hermesId));
+    } finally {
+        clearTimeout(stopReading);
+        await reader.cancel();
+    }
 });

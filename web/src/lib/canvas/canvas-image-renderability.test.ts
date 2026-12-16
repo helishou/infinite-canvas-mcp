@@ -134,3 +134,11 @@ test("实体节点主图：场景读 sceneImage、道具读 propImage、角色�
     assert.equal(canvasEntityNodeImage(entity(CanvasNodeType.Scene, {})), null);
     assert.equal(canvasEntityNodeImage(imageNode({ storageKey: "image:plain" })), null);
 });
+
+test("entity previews honor an explicit empty owner instead of falling through to a stale cover", () => {
+    const stale = { content: "/media/old", storageKey: "image:old" };
+    assert.equal(canvasEntityNodeImage({ ...imageNode({ ...stale, characterImages: [] }), type: CanvasNodeType.Character }), null);
+    assert.equal(canvasEntityNodeImage({ ...imageNode({ ...stale, sceneImage: undefined }), type: CanvasNodeType.Scene }), null);
+    assert.equal(canvasEntityNodeImage({ ...imageNode({ ...stale, propImage: undefined }), type: CanvasNodeType.Prop }), null);
+    assert.equal(canvasEntityNodeImage({ ...imageNode(stale), type: CanvasNodeType.Prop })?.storageKey, stale.storageKey);
+});

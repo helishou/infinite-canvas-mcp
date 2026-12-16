@@ -1,6 +1,51 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { humanizeToolFailure, mergeUsage, normalizeToolName, productionResultSummary, toolName } from "./agent-event-formatters";
+import { agentErrorView, humanizeToolFailure, isHermesPromptTimeout, markTimedOutTurns, mergeAgentMessages, mergeUsage, normalizeHistoryMessages, normalizeToolName, productionResultSummary, scopeChatItem, toolName } from "./agent-event-formatters";
+
+const timeout = "Hermes ACP 请求超时：session/prompt";
+
+test("only the exact timed-out ACP prompt, never a quoted prompt or setup RPC, needs recovery", () => {
+    for (const text of [timeout, timeout + "（无进展，已请求取消，执行结果待核对）", "Hermes ACP 请求超时: session/prompt"]) {
+        assert.equal(isHermesPromptTimeout({ role: "error", text }), true);
+        assert.equal(isHermesPromptTimeout({ role: "user", text }), false);
+        assert.deepEqual(agentErrorView(text), { title: "Hermes 响应超时，执行结果待核对", text });
+    }
+    for (const text of ["Hermes ACP 请求超时：session/new", timeout + "s", "工具错误：" + timeout]) {
+        assert.equal(isHermesPromptTimeout({ role: "error", text }), false);
+    }
+});
+
+test("timeout ends streaming only for that turn, keeping settled receipts and leaving incomplete tools unconfirmed", () => {
+    const message = scopeChatItem({ id: "m", role: "assistant", text: "已读到第二场", streamId: "m" }, "hermes-a", "t");
+    const pending = scopeChatItem({ id: "p", role: "tool", text: "正在写入", title: "编辑制作稿", detail: { kind: "tool", status: "inProgress", rows: [1] } }, "hermes-a", "t");
+    const completed = { ...pending, id: "done", detail: { status: "completed" } };
+    const anotherThread = { ...message, threadId: "hermes-b" };
+    const anotherTurn = { ...message, turnId: "t2" };
+    const after = markTimedOutTurns([message, pending, completed, anotherThread, anotherTurn], "hermes-a", new Set(["t"]));
+    assert.equal(after[0].incomplete, true);
+    assert.equal(after[0].streamId, undefined);
+    assert.deepEqual(after[1].detail, { kind: "tool", status: "unconfirmed", rows: [1] });
+    assert.equal(after[1].text, "编辑制作稿");
+    assert.deepEqual(after.slice(2), [completed, anotherThread, anotherTurn]);
+});
+
+test("repeated reconciliation of a timed-out turn preserves its local text until authoritative data replaces it", () => {
+    const user = scopeChatItem({ id: "u", role: "user", text: "提交生成" }, "hermes-a", "t");
+    const reply = scopeChatItem({ id: "r", role: "assistant", text: "局部回复", streamId: "r" }, "hermes-a", "t");
+    const error = scopeChatItem({ id: "synthetic:error", role: "error", text: timeout }, "hermes-a", "t");
+    const snapshot = normalizeHistoryMessages([{ ...user, turnId: "" }, error]);
+    const current = [user, reply, { ...reply, id: "other", turnId: "other" }];
+    const merged = mergeAgentMessages(snapshot, current, "hermes-a", new Set());
+    assert.deepEqual(merged.map(item => item.text), ["提交生成", "局部回复", timeout]);
+    assert.equal(merged[1].incomplete, true);
+    assert.equal(merged[1].streamId, undefined);
+    const repeat = mergeAgentMessages(snapshot, merged, "hermes-a", new Set());
+    assert.deepEqual(repeat.map(({ id, text, incomplete }) => [id, text, incomplete]), merged.map(({ id, text, incomplete }) => [id, text, incomplete]));
+    const persisted = normalizeHistoryMessages([user, { ...reply, text: "已落盘的片段", incomplete: true }, error]);
+    assert.deepEqual(mergeAgentMessages(persisted, merged, "hermes-a", new Set()).map(item => item.text), ["提交生成", "已落盘的片段", timeout]);
+    const success = normalizeHistoryMessages([user, { ...reply, text: "完整回复" }]);
+    assert.deepEqual(mergeAgentMessages(success, merged, "hermes-a", new Set()).map(item => [item.text, item.incomplete]), [["提交生成", undefined], ["完整回复", undefined]]);
+});
 
 test("partial usage.updated keeps the last real cached/output counts", () => {
     // Hermes 的 ACP usage_update 只带上下文输入量；缺的字段不能补成 0。

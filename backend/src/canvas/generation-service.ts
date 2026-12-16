@@ -94,7 +94,9 @@ export class CanvasGenerationService {
             return { task: existing, taskId: existing.id, executor: 'canvas' };
         }
         const prepared = options?.productionManaged ? { command } : this.productionObserver?.prepare(command) || { command };
-        if (prepared.context || prepared.command.params?.canvasInputHash || options?.executionProject) prepared.command = { ...prepared.command, params: { ...prepared.command.params, canvasCallerHash: callerHash, canvasProductionTarget: prepared.context || null } };
+        if (prepared.context || prepared.command.params?.canvasInputHash || options?.executionProject || (key && prepared.command.mode === "audio")) {
+            prepared.command = { ...prepared.command, params: { ...prepared.command.params, canvasCallerHash: callerHash, canvasProductionTarget: prepared.context || null } };
+        }
         if (prepared.command.mode === "image" && prepared.command.projectId && prepared.command.nodeId && !prepared.command.loopOutput) {
             const active = this.stores.tasks.list({ projectId: prepared.command.projectId, nodeIds: [prepared.command.nodeId] }).find(task => ["queued", "running", "awaiting_confirmation"].includes(task.status) && (task.kind === "canvas-image" || task.input.mode === "image") && (!prepared.command.imageIds?.length || !(task.input.imageIds as string[] | undefined)?.length || prepared.command.imageIds.some(id => (task.input.imageIds as string[]).includes(id))));
             if (active) throw Object.assign(new Error(`图片目标正在由任务 ${active.id} 生成，请使用原任务入口`), { code: "TARGET_OCCUPIED", taskId: active.id });
@@ -378,6 +380,7 @@ export class CanvasGenerationService {
         // Drama3 用已保存的音色 session，不需要参考音频；IndexTTS 走克隆，必须给参考音频
         const needsReferenceAudio = !/drama3/i.test(String(command.model || ""));
         if (isComfy && needsReferenceAudio && !referenceAudio) throw new Error("IndexTTS 2.5 需要连接一条已保存的参考音频");
+        const clientTaskId = command.idempotencyKey || command.clientTaskId;
         const result = this.audio.start({
             projectId: command.projectId,
             nodeId: command.nodeId,
@@ -389,7 +392,10 @@ export class CanvasGenerationService {
             speed: String(command.params?.speed || ""),
             instructions: String(command.params?.instructions || ""),
             ...(isComfy ? { executor: "comfyui" as const, referenceAudio, params: command.params || {} } : {}),
-            ...(command.clientTaskId ? { clientTaskId: command.clientTaskId } : {}),
+            ...(!isComfy && command.params?.canvasCallerHash ? { params: {
+                canvasCallerHash: command.params.canvasCallerHash, canvasProductionTarget: command.params.canvasProductionTarget,
+            } } : {}),
+            ...(clientTaskId ? { clientTaskId } : {}),
         });
         return { ...result, task: this.stores.tasks.get(result.taskId) || undefined };
     }

@@ -5,7 +5,7 @@ import type { ResolvedConfig } from "../config.js";
 import type { RuntimeTask } from "../db.js";
 import type { DirectImageBackend } from "../engine-contract/chatgpt-image.js";
 import type { GenerationLogStore, Stores } from "../stores/types.js";
-import { channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
+import { beginChannelTask, channelIdOfModel, waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { WorkflowCatalog } from "../engine-contract/workflow-catalog.js";
 import type { BackendEventBus } from "../events.js";
 import { prepareCanvasGenerationTarget } from "./generation-target.js";
@@ -319,9 +319,7 @@ export class CanvasImageDispatcher {
     logId: string | null = null,
     startedAt = Date.now(),
   ) {
-    // A queued task can be cancelled before the channel slot becomes available.
-    if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
-    this.stores.tasks.update(task.id, { status: "running", progress: 0.02 });
+    if (!beginChannelTask(this.stores.tasks, task, { progress: 0.02 })) return;
     const result = await this.dispatch(plan, task.id);
     if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
     // 引擎回传的实际 seed 写进任务结果与日志 actualSubmission（沿用 db.writeBackH3Task 的回写范式），

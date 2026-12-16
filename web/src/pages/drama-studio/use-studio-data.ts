@@ -190,6 +190,9 @@ export type StudioClipMedia = {
     taskMode?: string;
     /** 画布段真值：本段开启「尾帧参考」时，运行时会把本段最后一帧截成图片交给下一段当首帧。 */
     tailFrameContinuation?: boolean;
+    motionContextEnabled?: boolean;
+    videoContinuation?: boolean;
+    previousClipId?: string;
     /** 画布段真值：已截取的本段尾帧图片 storageKey（tailFrameAnchor.storageKey），没有就为空。 */
     tailFrameAnchorKey?: string;
     /** 该 canvas clip 最新子任务的终态/活动态（单一派生源，见 studio-clip-task-state）。 */
@@ -663,8 +666,18 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
     const errorsByTarget: ClipFailureByTarget = {};
     const h3Segments = studioClipHistoryRows(canvas?.nodes, episodeId);
     const { byTarget, ambiguous } = studioLiveClipIndex(canvas?.nodes, episodeId, draft);
+    const previousByNode = new Map<Record<string, unknown>, Map<unknown, string>>();
     for (const { node, clip: s, nodeId, segmentId, targetId } of byTarget.values()) {
         const meta = (node.metadata || {}) as Record<string, unknown>;
+        let previousByClip = previousByNode.get(node);
+        if (!previousByClip) {
+            previousByClip = new Map();
+            const segments = Array.isArray(meta.segments) ? meta.segments : [];
+            segments.forEach((segment, index) => {
+                if (index > 0) previousByClip!.set(segment, String(segments[index - 1]?.id || ""));
+            });
+            previousByNode.set(node, previousByClip);
+        }
         const nodeError = String(meta.errorDetails || "").trim();
         // 失败原因优先取段自己的 errorDetails：节点级 errorDetails 只是最后一段的汇总，
         // 之前把它贴给节点下每个段，导致一个失败被展示成 7 项且原因张冠李戴。
@@ -697,7 +710,11 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             taskMode: String(s.taskMode || ""),
             // 尾帧参考与尾帧截图都是画布段真值：制作台只读透传，不改写。
             tailFrameContinuation: s.tailFrameContinuation === true,
-            tailFrameAnchorKey: String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.storageKey || ""),
+            motionContextEnabled: s.motionContextEnabled === true,
+            videoContinuation: s.videoContinuation === true,
+            previousClipId: previousByClip.get(s),
+            tailFrameAnchorKey: key && key === String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.sourceStorageKey || "")
+                ? String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.storageKey || "") : "",
         });
     }
     return { clips: out, errorsByTarget, h3Segments, ambiguous, physicalIdCounts: studioPhysicalClipIdCounts(canvas?.nodes) };

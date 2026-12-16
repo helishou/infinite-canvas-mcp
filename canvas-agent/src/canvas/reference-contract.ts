@@ -234,11 +234,12 @@ export function characterGroupBindings(group: Record<string, unknown>): Referenc
 }
 
 /** Refresh group snapshots in their saved slots so existing Picture/Audio numbers keep their meaning. */
-export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segment: Record<string, unknown>) {
+function resolveCharacterGroupSlots(bindings: ReferenceBinding[], segment: Record<string, unknown>) {
     const groups = recordOf(segment.h3CharacterGroups);
     const derived = Object.values(groups).flatMap((raw) => characterGroupBindings(recordOf(raw)));
     const derivedIds = new Set(derived.map((binding) => binding.id));
     const used = new Set<string>();
+    const orderAliases = new Map<string, string>();
     const ordered = bindings.flatMap((binding) => {
         const mediaType = binding.mediaType || inferReferenceMediaType(binding);
         if (!binding.groupId) {
@@ -251,6 +252,7 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
                 const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot);
                 if (twin) {
                     used.add(twin.id);
+                    orderAliases.set(binding.id, twin.id);
                     // 身份归角色组，展示字段（label/Picture 编号、pictureBindingId）沿用制作稿给出的那份。
                     const authored = binding as ReferenceBinding & { order?: number };
                     return [{
@@ -269,16 +271,26 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
             && item.mediaType === mediaType);
         if (!current || used.has(current.id)) return [];
         used.add(current.id);
+        orderAliases.set(binding.id, current.id);
         return [current];
     });
-    return applyReferenceOrder([...ordered, ...derived.filter((binding) => !used.has(binding.id))], segment.referenceOrder,
-        (binding) => binding.id);
+    // Saved slot IDs can differ from freshly derived IDs (e.g. disabling an
+    // earlier outfit changes the derived index). Keep the saved slot position.
+    const referenceOrder = Array.isArray(segment.referenceOrder)
+        ? [...new Set(segment.referenceOrder.map(id => orderAliases.get(String(id)) ?? id))]
+        : segment.referenceOrder;
+    return { bindings: applyReferenceOrder([...ordered, ...derived.filter((binding) => !used.has(binding.id))], referenceOrder,
+        (binding) => binding.id), referenceOrder };
+}
+
+export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segment: Record<string, unknown>) {
+    return resolveCharacterGroupSlots(bindings, segment).bindings;
 }
 
 export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean; sceneDigest?: (storageKey: string) => string | undefined } = {}): ReferenceCompilation {
     const catalog = new Map(referenceCatalogOf(project).map((asset) => [asset.id, asset]));
     const { bindings: rawBindings, migratedLegacyRefs } = referenceBindingsOf(segment);
-    const originalBindings = resolveCharacterGroupBindings(rawBindings, segment);
+    const { bindings: originalBindings, referenceOrder } = resolveCharacterGroupSlots(rawBindings, segment);
     const shotIds = (Array.isArray(segment.storyboardShots) ? segment.storyboardShots : [])
         .map((shot) => String(recordOf(shot).referenceBindingId || "")).filter(Boolean);
     const bindings = orderReferencesForSubmission(originalBindings, shotIds,
@@ -287,7 +299,7 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         (binding) => binding.enabled
         && binding.role !== "storyboard"
         && (binding.mediaType || inferReferenceMediaType(binding)) === "image"
-        && Boolean(binding.subjectId || binding.groupId), segment.referenceOrder);
+        && Boolean(binding.subjectId || binding.groupId), referenceOrder);
     const issues: ReferenceIssue[] = [...validateH3CharacterGroups(project, { ...segment, referenceBindings: bindings })];
     const counters: Record<ReferenceMediaType, number> = { image: 0, video: 0, audio: 0 };
     const references = bindings.filter((binding) => binding.enabled).flatMap((binding): CompiledReference[] => {

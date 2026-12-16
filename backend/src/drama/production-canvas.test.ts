@@ -2485,6 +2485,33 @@ test("saving a formal boundary synchronizes its two outgoing flags onto the scen
     assert.equal(segment.motionContextEnabled, true);
 });
 
+test("tail frame toggle is stored on the predecessor and does not toggle the consumer or start a task", async t => {
+    const f = referenceClipFixture(t);
+    const readPair = () => {
+        const record = f.episode.get("ep");
+        const canvas = f.db.getCanvasProject(f.projectId)!;
+        return ["seg1", "seg2"].map(id => {
+            const group = record.draft.clipGroups.find(group => group.id === id)!;
+            const node = (canvas.nodes as any[]).find(item => item.id === group.nodeId);
+            return node.metadata.segments.find((item: any) => item.id === group.segmentId);
+        });
+    };
+    const taskCount = () => (f.db.db.prepare("SELECT COUNT(*) AS n FROM tasks").get() as { n: number }).n;
+    const beforeTaskCount = taskCount();
+    for (const enabled of [true, false]) {
+        const current = f.episode.get("ep");
+        await f.episode.edit("ep", { operationId: crypto.randomUUID(), expectedRevision: current.revision, ops: [{
+            type: "set_director_boundary",
+            boundary: { from: "seg1", to: "seg2", tailFrame: enabled, motionContext: false, videoContinuation: false, reason: "Toggle only this boundary" },
+        }] });
+        const [preceding, consuming] = readPair();
+        assert.equal(preceding.tailFrameContinuation, enabled);
+        assert.notEqual(consuming.tailFrameContinuation, true);
+        assert.equal(f.episode.get("ep").draft.director!.boundaries.find(edge => edge.from === "seg1")?.tailFrame, enabled);
+        assert.equal(taskCount(), beforeTaskCount);
+    }
+});
+
 test("removing a shared asset still used by Shots is rejected when its Subject is drama-owned", async t => {
     // Shared assets adopted from the drama canvas register their Subject against `drama`/`canvas`
     // instead of the episode. Matching the removal guard on the owner kind let those registrations
