@@ -7,7 +7,7 @@ import test from "node:test";
 import { createStores } from "../stores/index.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
 import { applySegmentReferenceOverrides } from "./clip-inputs.js";
@@ -392,4 +392,35 @@ test("Studio preserves alias slots until dispatch and never renumbers Picture fo
     assert.equal(payload.sceneReferenceAliases?.a, "b");
     assert.equal(payload.compiledPrompt, "A <Picture 1> B <Picture 1> C <Picture 2>");
     assert.equal(f.clip().prompt, "A <Picture 3> B <Picture 1> C <Picture 2>");
+});
+
+test("H3 and Studio persist live outfit slots through prepare without copying them into ordinary bindings", async t => {
+    const f = await boundClip(t, "hero <Picture 1> scene <Picture 2> prop <Picture 3>");
+    const outfit = { id: "day", name: "常服", role: "character_turnaround", storageKey: "image:day", url: "/media/image%3Aday", enabled: true };
+    const hero = { id: "g", characterNodeId: "hero", characterAssetId: "actor", characterName: "主角", outfits: [outfit], outfitEnabled: true };
+    const look = characterGroupBindings(hero)[0].id;
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [
+        { type: "add_node", id: "hero", nodeType: "character", position: { x: 0, y: 0 }, width: 250, height: 300, title: "主角",
+            metadata: { characterAssetId: "actor", characterImages: [outfit] } },
+        { type: "update_h3_segment", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+            patch: { referenceBindings: [slot("a"), slot("b")], referenceOrder: [look, "a", "b"], h3CharacterGroups: { g: hero } } },
+    ], { operationId: "live-look", runtimeWrite: true });
+    const check = (order: string[], prompt: string) => {
+        assert.deepEqual(f.clip().referenceOrder, order);
+        assert.deepEqual(f.clip().referenceBindings.map((item: any) => item.id), order.filter(id => id !== look));
+        assert.deepEqual(compileReferenceSubmission(f.project(), f.clip()).references.map(r => r.id), order);
+        assert.equal(f.clip().prompt, prompt);
+    };
+    const h3Order = ["b", look, "a"], studioOrder = ["a", look, "b"];
+    const h3Prompt = "hero <Picture 2> scene <Picture 3> prop <Picture 1>";
+    const studioPrompt = "hero <Picture 2> scene <Picture 1> prop <Picture 3>";
+    await f.service.edit("episode", f.request("h3-move", { canvasEdit: f.address(), order: [...h3Order, "unknown"], disabled: [],
+        additionsMode: "replace", additions: f.clip().referenceBindings }));
+    check(h3Order, h3Prompt);
+    await f.prepare("h3-reproject");
+    check(h3Order, h3Prompt);
+    await f.service.edit("episode", f.request("studio-move", { canvasEdit: f.address(), order: studioOrder, disabled: [] }));
+    check(studioOrder, studioPrompt);
+    await f.prepare("studio-reproject");
+    check(studioOrder, studioPrompt);
 });
