@@ -148,7 +148,7 @@ test("assertPublicReceipt: 含标记 → 抛错；无标记 → 通过", () => {
     assert.doesNotThrow(() => assertPublicReceipt(makeRecord()));
 });
 
-test("集成：commit 幂等重放 + operationReceipt 返回完整 ProductionRecord", (t) => {
+test("集成：commit 幂等重放 + operationReceipt 返回完整 ProductionRecord", async (t) => {
     const dir = mkdtempSync(join(tmpdir(), "receipt-dedup-int-"));
     const file = join(dir, "production.sqlite");
     const db = new BackendDatabase(file);
@@ -159,18 +159,18 @@ test("集成：commit 幂等重放 + operationReceipt 返回完整 ProductionRec
     t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
 
     // 写入一个 >10KB 的 shot，然后 publish，使 draft 和 published 的 shots 相同
-    const bigShot = { id: "shot-big", sceneId: "scene-a", title: "big", duration: 5, visual: "v", camera: "c", openingState: "a", endingState: "b", sound: "s", assetNodeIds: [], keyframePolicy: "new" as const };
+    const bigShot = { id: "shot-big", sceneId: "scene-a", title: "big", duration: 5, visual: "v".repeat(12000), camera: "c", openingState: "a", endingState: "b", sound: "s", assetNodeIds: [], keyframePolicy: "new" as const };
     // 先建 scene
-    service.edit("episode", { operationId: "op-scene", expectedRevision: 0, ops: [{ type: "upsert_scene", scene: { id: "scene-a", heading: "内景", location: "客厅", timeOfDay: "夜", blocks: [{ id: "act", kind: "action", text: "x" }] } }] });
+    await service.edit("episode", { operationId: "op-scene", expectedRevision: 0, ops: [{ type: "upsert_scene", scene: { id: "scene-a", heading: "内景", location: "客厅", timeOfDay: "夜", blocks: [{ id: "act", kind: "action", text: "x" }] } }] });
     // 先 publish script（shots 发布依赖 script 已发布）
-    service.publish("episode", { operationId: "op-pub-script", expectedRevision: 1, stage: "script" });
-    const withShot = service.edit("episode", { operationId: "op-shot", expectedRevision: 2, ops: [{ type: "upsert_shot", shot: bigShot }] });
+    await service.publish("episode", { operationId: "op-pub-script", expectedRevision: 1, stage: "script" });
+    const withShot = await service.edit("episode", { operationId: "op-shot", expectedRevision: 2, ops: [{ type: "upsert_shot", shot: bigShot }] });
     assert.ok(withShot.draft.shots.length === 1);
     // publish shots：published.shots 将与 draft.shots 相同
-    const published = service.publish("episode", { operationId: "op-pub", expectedRevision: 3, stage: "shots" });
+    const published = await service.publish("episode", { operationId: "op-pub", expectedRevision: 3, stage: "shots" });
     assert.equal(published.replayed, false);
     // 幂等重放：返回完整对象，published.shots 已展开
-    const replayed = service.publish("episode", { operationId: "op-pub", expectedRevision: 3, stage: "shots" });
+    const replayed = await service.publish("episode", { operationId: "op-pub", expectedRevision: 3, stage: "shots" });
     assert.equal(replayed.replayed, true);
     assert.ok(Array.isArray(replayed.published?.shots), "重放后 published.shots 应是数组（已展开）");
     assert.equal(replayed.published?.shots?.length, 1);

@@ -81,7 +81,7 @@ export function verifyRuntime(directory) {
 }
 export function runtimePatchVersion(upstream) {
   // Test-only edits do not change the installed runtime or compiler behavior.
-  const files = ['compat.py', 'canvas_subject_prompt_v2.py', 'character-layout.py', 'h3-prompt-policy.py', 'model-contract.py', 'prompt-diagnostics.py', 'shot-diagnostics.py', 'verify.py', 'contracts.json', 'restore-source-bytes.py', 'source-contract.py', 'canvas-kickoff.md'];
+  const files = ['compat.py', 'canvas_subject_prompt_v2.py', 'character-layout.py', 'h3-prompt-policy.py', 'model-contract.py', 'prompt-diagnostics.py', 'shot-diagnostics.py', 'verify.py', 'contracts.json', 'restore-source-bytes.py', 'source-contract.py', 'framing-balance.py', 'spatial-lint.py', 'canvas-kickoff.md'];
   return sha(Buffer.concat([Buffer.from(upstream + '\n'), fs.readFileSync(path.join(scripts, 'acheng-engine.mjs')), ...files.map(file => fs.readFileSync(path.join(scripts, 'acheng', file)))])).slice(0, 16);
 }
 export class AchengEngine {
@@ -192,6 +192,12 @@ export class AchengEngine {
       // intentionally different density expectations from new Canvas production.
       runPython(['-B', '-X', 'utf8', '-m', 'unittest', 'discover', '-s', 'scripts', '-p', 'test_*.py'], directory);
       if (!upstreamFixed) runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'compat.py'), directory], directory);
+      // Package the Canvas checks with their runtime; the upstream source is untouched.
+      const checksDirectory = path.join(directory, 'scripts', 'acheng');
+      fs.mkdirSync(checksDirectory, { recursive: true });
+      for (const file of ['framing-balance.py', 'spatial-lint.py']) {
+        fs.copyFileSync(path.join(scripts, 'acheng', file), path.join(checksDirectory, file));
+      }
       runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'verify.py'), directory], directory);
       runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'model-contract.test.py'), directory], directory);
       runPython(['-B', '-X', 'utf8', path.join(scripts, 'acheng', 'framing-balance.test.py'), directory], directory);

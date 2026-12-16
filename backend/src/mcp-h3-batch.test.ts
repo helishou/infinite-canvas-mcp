@@ -39,7 +39,7 @@ async function fixture(t: TestContext) {
             operations[operations.length - 1].patch.status = "running";
         }
         try {
-            const result = db.applyCanvasProjectOperations(req.params.id, req.body.expectedRevision, operations, { baseRevision: req.body.baseRevision, operationId: req.body.operationId, ...(req.body.mcpCommand ? { mcpCommand: req.body.mcpCommand } : {}) });
+            const result = db.applyCanvasProjectOperations(req.params.id, req.body.expectedRevision, operations, { baseRevision: req.body.baseRevision, strictRevision: req.body.strictRevision === true, operationId: req.body.operationId, ...(req.body.mcpCommand ? { mcpCommand: req.body.mcpCommand } : {}) });
             res.json({ ok: true, ...result });
         } catch (error) {
             const value = error as Error & { code?: string };
@@ -92,6 +92,7 @@ test("actual MCP HTTP boundary commits six updates in one strict-revision transa
     assert.equal(data.count, 6);
     assert.equal(data.revision, 1);
     assert.equal(f.writeBodies.length, 1);
+    assert.equal(f.writeBodies[0].strictRevision, true);
     assert.equal(f.writeBodies[0].expectedRevision, 0);
     assert.equal("baseRevision" in f.writeBodies[0], false);
     assert.equal(f.commits.length, 1);
@@ -120,6 +121,7 @@ test("concurrent unrelated edit cannot rebase a batch validated against old refe
     f.race();
     const result = await f.invoke();
     assert.equal(result.isError, true);
+    assert.equal(f.writeBodies[0].strictRevision, true);
     assert.equal(f.writeBodies[0].expectedRevision, 0);
     assert.equal(f.commits.length, 1); // only the independently injected actor edit
     assert.equal(f.segments()[0].title, "old-1");

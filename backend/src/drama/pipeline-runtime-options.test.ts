@@ -27,7 +27,14 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
 const EP = "ep-runtime-options";
 const DRAMA = "d-runtime-options";
 const CANVAS = "canvas-runtime-options";
-const NEW_PROMPT = "按设置重写后的段提示词-X9Y8Z7";
+const rooftopPrompt = (seconds: number, line: string) => [
+    "subject_definitions:\n<Subject 1> is 甲 on the rooftop.",
+    "summary:\n[Ref2VA] A figure turns in the rain.",
+    "retention_analysis:\nNo reference pictures are bound.",
+    `detailed_description:\n[Shot 1] 0–${seconds}s <Subject 1> turns and says with <voice>: <d>[Chinese] ${line}</d>`,
+    "overall_soundscape:\nRain hits the tiles.",
+    "non_diegetic_music:\nN/A",
+].join("\n\n");
 const SHOT_VISUAL = "雨夜天台，主角回身";
 
 type Handler = (req: http.IncomingMessage, url: string, body: string, send: (data: unknown, status?: number) => void) => void;
@@ -90,7 +97,7 @@ test("runPrompts: performance/cameraDynamics/textSkills.prompt 注入 SegmentWri
     let generationPrompt = "";
     let generationParams: Record<string, unknown> | undefined;
     let taskNo = 0;
-    let ops = 0;
+    const writes: Array<{ segmentId: string; patch: { prompt: string } }> = [];
     await withPipeline((req, url, body, send) => {
         if (req.method === "GET" && url === `/drama/episodes/${EP}`) {
             return send({ ok: true, episode: { id: EP, dramaId: DRAMA, title: "第1集" }, canvas: { id: CANVAS, nodes: [{ id: "node-1", type: "h3", metadata: { segments: [{ id: "cs-1", prompt: "", productionClipProjection: { targetId: "seg-1" } }] } }] } });
@@ -111,10 +118,10 @@ test("runPrompts: performance/cameraDynamics/textSkills.prompt 注入 SegmentWri
             return send({ ok: true, taskId: `task-${taskNo}` });
         }
         if (req.method === "GET" && /^\/tasks\/task-\d+$/.test(url)) {
-            return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content: NEW_PROMPT }] } } });
+            return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content: rooftopPrompt(2, "我等你") }] } } });
         }
         if (req.method === "GET" && url === `/canvas/projects/${CANVAS}`) return send({ ok: true, project: { id: CANVAS, revision: 7 } });
-        if (req.method === "POST" && url === `/canvas/projects/${CANVAS}/ops`) { ops += 1; return send({ ok: true }); }
+        if (req.method === "POST" && url === `/canvas/projects/${CANVAS}/ops`) { writes.push(...JSON.parse(body).operations); return send({ ok: true }); }
         return send({ ok: false, error: `unexpected ${req.method} ${url}` }, 404);
     }, async (p) => {
         (p as any).runOptions.set(DRAMA, {
@@ -133,7 +140,9 @@ test("runPrompts: performance/cameraDynamics/textSkills.prompt 注入 SegmentWri
         });
         const result = await (p as any).runPrompts(EP, DRAMA);
         assert.equal(result.written, 1, "真写回一段");
-        assert.equal(ops, 1);
+        assert.equal(writes.length, 1);
+        assert.equal(writes[0].segmentId, "cs-1");
+        assert.equal(writes[0].patch.prompt, rooftopPrompt(2, "我等你"));
     });
 
     assert.match(generationPrompt, /表演强烈张力，情绪大幅起伏/, "performance=10 → 第5档表演文字进入 style");
@@ -150,13 +159,13 @@ test("runPrompts: 前端设置项原名 performanceIntensity 作为兼容别名�
         if (req.method === "GET" && url === `/drama/episodes/${EP}`) return send({ ok: true, episode: { id: EP }, canvas: { id: CANVAS, nodes: [{ id: "node-1", metadata: { segments: [{ id: "cs-1", prompt: "", productionClipProjection: { targetId: "seg-1" } }] } }] } });
         if (req.method === "GET" && url === `/drama/episodes/${EP}/production`) return send({ ok: true, production: { revision: 1, draft: { director: { source: { fps_num: 24, fps_den: 1, segments: [{ id: "seg-1", shot_ids: ["shot-1"] }], shots: [{ id: "shot-1", visual: SHOT_VISUAL, duration_frames: 24 }], utterances: [{ text: "走", start: { shotId: "shot-1" } }] } } } } });
         if (req.method === "POST" && url === "/canvas/generation") { generationPrompt = String(JSON.parse(body).prompt || ""); return send({ ok: true, taskId: "task-1" }); }
-        if (req.method === "GET" && url === "/tasks/task-1") return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content: NEW_PROMPT }] } } });
+        if (req.method === "GET" && url === "/tasks/task-1") return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content: rooftopPrompt(1, "走") }] } } });
         if (req.method === "GET" && url === `/canvas/projects/${CANVAS}`) return send({ ok: true, project: { id: CANVAS, revision: 1 } });
         if (req.method === "POST" && url === `/canvas/projects/${CANVAS}/ops`) return send({ ok: true });
         return send({ ok: false, error: `unexpected ${req.method} ${url}` }, 404);
     }, async (p) => {
         (p as any).runOptions.set(DRAMA, { performanceIntensity: 2, cameraDynamics: 3 });
-        await (p as any).runPrompts(EP, DRAMA);
+        assert.equal((await (p as any).runPrompts(EP, DRAMA)).written, 1);
     });
     assert.match(generationPrompt, /表演克制内敛/, "performanceIntensity=2 → 第1档表演文字");
     assert.match(generationPrompt, /运镜克制，仅缓慢推拉/, "cameraDynamics=3 → 第2档运镜文字");

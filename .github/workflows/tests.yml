@@ -13,8 +13,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          submodules: true
+      # Main-repo checks consume the pinned public compiler, not the private,
+      # separately deployed ComfyUI engine. Keep private credentials out of PR jobs.
+      - name: Fetch pinned Acheng test source
+        run: git submodule update --init --depth=1 -- .agents/skills/acheng-director
       - uses: pnpm/action-setup@v4
         with:
           run_install: false
@@ -33,22 +35,68 @@ jobs:
       - run: pnpm --filter @basketikun/canvas-agent run build
       - name: Build pinned Acheng test runtime
         run: pnpm run acheng:vendor
+      - run: pnpm --filter @basketikun/media-engine run build
+      - name: Test Media Engine
+        run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/media-engine run test
       - run: pnpm --filter infinite-canvas run typecheck
       - run: pnpm --filter @helishou/infinite-canvas-backend run build
       - name: Build Web
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run build
       - run: pnpm --filter canvas-plugin-minimax-h3 run typecheck
       - run: pnpm --filter canvas-plugin-minimax-h3 run test
+      - name: Install browser for tests
+        id: browser
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Verify Studio previews and canvas drag release
+        working-directory: web
+        run: |
+          node tests/studio-refresh.mjs --covers
+          node tests/studio-refresh.mjs --final-covers
+          node tests/studio-refresh.mjs --final-covers --dark
+          node tests/studio-refresh.mjs --settings
+          node tests/studio-refresh.mjs --settings --dark
+          node tests/studio-refresh.mjs --script-perf
+          node tests/canvas-minimap-performance.mjs
+          CANVAS_TEST_VITE_CACHE="$RUNNER_TEMP/canvas-workbench-back-vite" node tests/workbench-back.mjs
+          node tests/studio-refresh.mjs --inbox
+          node tests/studio-inbox-recovery.mjs
+          node tests/studio-inbox-retry.mjs
+          node tests/director-studio-navigation.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-scene-dispatch.mjs
+          node tests/continuity-workbench-check.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/continuity-sqlite-check.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-shot-references.mjs
+          node tests/studio-owner-cache.mjs
+          node tests/studio-refresh.mjs --version-ownership
+          node tests/studio-selected-prerun.mjs
+          node tests/studio-exact-cancel.mjs
+          node tests/web-entrypoints.mjs
+          node tests/canvas-task-result-query.mjs
+          node tests/canvas-drag-release.mjs
+          node tests/canvas-drag-release.mjs --desktop
+          node tests/canvas-touch.mjs --h3 --desktop
+          node tests/h3-playback.mjs
+          node tests/studio-refresh.mjs --segment-models
+          node tests/studio-clip-boundary.mjs
+          node tests/h3-quality-presets-check.mjs
+          node tests/h3-storyboard-boundary.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-production-reference-drop.mjs --surface=standalone
+          node --import ../backend/node_modules/tsx/dist/loader.mjs tests/h3-quality-workbench-check.mjs
       - name: Test Backend
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @helishou/infinite-canvas-backend run test
       - name: Test Canvas Agent
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter @basketikun/canvas-agent run test
       - name: Test Web
+        if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: bash .github/scripts/check-with-diagnostics.sh pnpm --filter infinite-canvas run test
-      - run: pnpm exec playwright install --with-deps chromium
-      - run: node scripts/run-canvas-browser-tests.mjs collaboration
-      - run: node scripts/run-canvas-browser-tests.mjs usability
-      - run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs collaboration
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs usability
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

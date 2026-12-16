@@ -5,6 +5,76 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Open a late Studio episode while two earlier drafts are still loading. Edit a shot, then switch to one of those episodes. Only its own draft should appear when ready. The inbox must wait for the remaining draft before reporting no issues, and its late response must not switch the selected episode.
+- Use two tabs on one continuity item. Save from the first, then confirm the stale write from the second and verify a visible conflict, no partial write, and no second receipt. Hold an older follow response while navigating to a new scene in the same episode. Check the resulting scene and tool receipt, including the first canvas binding. A mismatched canvas owner must still block navigation. Verify exact Director asset navigation on repeated names, and that unsaved edits suspend automatic following.
+- Compare Studio asset, preflight, and receipt picture counts for identical archived scene data under different keys; retain original editor slots and preserve frame/role differences. Test both a sheet toggle with no panels and two panels combined into a single sheet: identical ordinary scenes still occupy one slot, and later numbers follow the submitted order. Verify Copy full submission uses the same reference order and prompt numbering as the mock H3 request, while Copy prompt retains the editor text. Neither action saves or generates anything.
+
+- Drag a Studio cut across neighboring Clips with mouse, touch and keyboard. Refresh to verify the H3 durations, moved references, original transition setting and historical video. Verify publication must reflect the new grouping before composition.
+- On 320/390 px Studio settings, emulate a visual keyboard, save once and reload. For long scripts and a 1,200-node canvas, check unchanged rows and minimap markers stay stable while edits, viewport motion and collaboration remain functional.
+
+- H3 storyboard boundaries and covers: drag a cut within a Clip at 50%, 100%, and 125% zoom; verify the two durations, 0.5s minimum, release vs click, and reload. In lists validate thumbnails before original media, video only on hover, and graceful missing-cover fallback.
+- Episode render: disconnect after a test concat starts, restart and verify one task, one final version and subtitles. Repeat after editing, regrouping Clips or selecting a newer final; the old render must not become current.
+- Production ownership: add archived and foreign-episode copies of a live H3 Clip and verify detail, queue, current video, and history. A standalone canvas cannot use a same-ID episode; a take/release key collision preserves the older record and logs a warning.
+
+- H3 workbench layout: open an existing node at desktop and narrow widths, confirm the preview, current Clip and settings do not overlap, and keep model and style selectors reachable. Resize the settings pane and reload, then drag the selected node at low zoom without opening another editor.
+
+- Studio data after save: hold a pre-save production GET, save an asset, and confirm that the new production revision and Clip summary appear before releasing the older response. Switch dramas during another save; the new drama must not be refreshed by the old write. Confirm that storyboards, project assets and looks share one canvas read.
+
+- H3 quality: with a width/height-capable mock workflow, choose 900p and 1080p in Studio and in H3 Current/All Clips. In both orientations compare the accepted request, width/height fields and retry to the selected dimensions even after changing settings. Existing videos and older task history must not change. A model capped at 720p must not receive the larger request.
+
+- Studio storyboard: in a test episode where a separate Clip has a broken Picture reference, select only the healthy Clip. Verify that preflight and submission address the same Clip. Selecting only the broken Clip must show the reason and no submit action. Selecting both shows “Submit passing Clips only” without submitting; confirm to recheck and submit the healthy Clip only. Missing predecessor media and stale/unknown target receipts must still block.
+
+- Studio Clip models: save a model on a Clip that has never been opened on the canvas, reload, and verify it appears at first sync. Change the model for a mixed selection of bound and unbound Clips, then restore the default. Verify that saving settings creates no media tasks, and use a stub provider to check that queued Clips retain their original model.
+
+
+- Studio inbox: with mocked services, open a historical prompt failure and a video failure from the same episode. Check the exact prompt editor and video card, including after a Clip ID mapping, with no retry or generation request. A deleted segment must not open another target; bulk retry is disabled when no actual job can be requeued.
+- Studio retries across two tabs: retry and fail the same job again in one tab; its stale confirmation in the other tab must not requeue the newer failure. Confirm shared reference-image parent jobs are submitted only once.
+- Long storyboard dialogue: after editing a Clip prompt, verify shot-local dialogue, cross-shot references, and episode-wide numbering. The same source snapshot must not repeatedly scan registries.
+
+- Studio episode list: check an episode with an H3 Clip and no failed logs, then one where the same operation succeeded after a failure. Neither the list nor the inbox should report a failure. Keep review prompts visible and verify that successful prompt writing does not dismiss a video failure.
+
+- H3 system model: with a stub provider, queue a Clip that follows model A, switch to B, and resume. Verify a single dispatch to A, history-only writeback, and a new batch using B. Check that a legacy batch with a saved Clip model can resume, and an unsent batch with no model record prompts for confirmation.
+
+- Connection settings: on a Backend that returns `localH3Direct: false`, open Connection and Directories. Check that host controls remain usable and the ComfyUI card points to the execution engine; on a legacy Backend with a directory object, verify the existing controls still appear.
+
+- Skills: with both imported and catalog entries, select the created-by-me scope. Only Markdown and ZIP imports should be shown; clear filters and check the count. Return to all skills to inspect catalog details and slot mapping.
+
+- Studio settings: apply the automatic reference layout to a test project. Check portraits, empty scenes and prop sheets across episodes, then select the turnaround layout and verify only characters change. Expand the manual reference actions and check that each opens the intended asset type without starting generation. A video model without an audio declaration should still default to sound; explicitly silent models must remain silent.
+
+- Storyboard references: open a large episode with images, audio and video. Scroll through the cards and return from Final. Only nearby covers and small images should load. In the segment prompt bar, click video and audio references to open their players, close each preview and double-click an image to see the original.
+
+- Final review: play a long episode, confirm that the highlighted shot follows the timecode, and type a note. Return to Final and verify the note, keyboard focus, up/down shot navigation and left/right three-second seeks.
+
+- Studio media previews: open Storyboard and confirm cards load still covers without requesting Clip video until opened. In Final, only the main player should request video. Scroll to load more shot thumbnails, click a shot to verify the seek, and check on a production-sized episode after deploying both web and backend.
+
+- H3 batches: use a stub video provider. Queue two Clips, edit one prompt before dispatch and verify both use the queued inputs. Only the unchanged Clip should switch to the new result. Repeat after changing the H3 default model and check history for both Clips.
+
+- With an unsaved workbench draft, open a canvas that offers Find. Check that Back closes only the search dialog. Reopen it and tap a result: the target node should be selected without changing the workbench URL. Back should return to the draft. In a standalone canvas, the same action should still produce a shareable `nodeId` link.
+
+- On a phone, open the canvas from the workbench. Back should dismiss Add or Canvas actions without collapsing the canvas, and cancel Clear without deleting nodes. Select a text node and open More. Successive Back presses should close More, the editor beneath the node, then the canvas, preserving the workbench draft.
+
+- Canvas: in both themes, verify node editors and anchored pop-ups, Clip drops, clipboard ownership, result batches and asset writes. Browser fixtures cover mocked services; test file import and mobile gestures on a physical device separately.
+
+- Touch resizing: select a node and drag a blue square. Check that the opposite corner stays put, images keep their aspect ratio by default, and tapping Undo immediately after a drag restores the original size. Check that Redo applies the change only once and both buttons also work with Enter. Add a second finger mid-drag to zoom the canvas without saving a resize. If the handles are hidden at low zoom, pinch out first.
+
+- Canvas drag: on touch and desktop, release immediately after a fast move. Check the final position and undo once. Locked groups should reject incoming members and prevent members leaving; a locked ordered group should still allow swaps within it. Unlock to check cross-group replacement.
+
+- Production and media: exercise stale task recovery, approval gates, atomic rollback, active reloading and cancellation during file/channel waits. A superseded task must not overwrite its replacement or leave a held budget. Use stubbed providers before trying real generation.
+- MCP node reads: call `canvas_get_state` with `nodeIds` for a Clip node with past results. With `projection` omitted, toggling `includeConnections` should change only the edges, preserving current prompts and history counts. Request `projection: full` for complete history; the existing output limit still applies.
+
+
+- Legacy compilation: a generation-only diagnostic must not block compilation. If one target succeeds while a sibling is blocked, the usable target can be applied. Recovery must keep the same receipt or mark an interrupted run accurately.
+
+- Canvas entity editing: open a character, scene, and prop in both themes; select a compatible image or cancel with Escape. Verify draft values survive cancellation, the scene color card keeps its own slot, and choosing a reference does not replace a character’s primary look.
+
+- Local engine development: several saves during an active job should coalesce into one rebuild/restart after idle; if task status cannot be read, keep the running process. This launcher check does not replace end-to-end testing against the separate comfyui2api checkout.
+
+- Canvas H3 playback: play two Clips in sequence with the second already buffered, then with a slow response. Missing video files must stop at the affected Clip and show a load error. Changing Clips or closing the H3 surface while loading must not start a video in the background.
+
+- Studio playback follow: scroll away from the active shot, turn Follow playback back on, and check that the highlighted row returns beneath the header. Seek far ahead and verify that follow stays on. Manual scrolling should still pause follow.
+
+- Studio final preview: use a two-segment draft with only the second video and an obsolete video on the canvas. Expect 1/2 ready, the second segment’s shots in the player and manual composition disabled. Add a review note, then finish the first segment. Manual composition should submit only the two current videos in script order, even with reversed canvas order. Check that the note stays on its original shot.
+
 - Batch reference generation for props: with several props whose display names differ from asset-card names, generation must resolve the exact production-entity node by asset ID instead of failing with REGEN_NODE_NOT_FOUND or writing to another prop. If the entity node is genuinely missing, the existing prepareTargets path must materialize it idempotently before generation.
 
 - Single reference-image generation: clicking 生成参考图 on any character/prop/scene must no longer produce `HTTP 400 unrecognized_key: entity_id` or the asset_card/asset_name rejection. It must actually create a canvas-image task, archive media, and refresh derived status. Shared-canvas entries must generate on the canonical node and propagate to consuming episodes.
@@ -41,6 +111,8 @@ description: Implemented changes that still need manual verification
 
 - Continuity ledger write-back must project applicable coverage facts onto shots: for each explicit_hold/explicit_change row, bind the fact to the matching subject usage (or shot-level continuity_facts when no matching usage) and keep requirements in sync. A declared-but-unselected fact must produce `CONTINUITY_FACT_NOT_SELECTED` and hold compilation; verify a ledger-only write is rejected.
 
+- Video recovery: switch an engine channel to another host or path and verify no reclaim or poll goes to the new destination. Restart during submission with a missing or partial receipt: the task must request verification without creating another video. A queued or confirmed unsent task may submit once. With the original channel restored, a valid receipt must use the original engine task ID.
+- In Studio, write prompts for two Clips and simulate blank output, partial output, and interrupted writeback. Only a validated prompt saved to the current Clip enables the prompt step. Retry saving a complete draft without generating it again and verify the adjacent Clip keeps its existing text.
 - Canvas-side reclaim for engine video tasks: on a newly submitted Clip that fails while ComfyUI keeps running (for example a WS drop), call `h3_reclaim_task {taskId}` with the canvas task id. It must return to `running`, archive the real video, and write it back to the node without a second `/prompt` (verify the engine task shows exactly one submission). A task that was already `succeeded` or an older failure recorded before `engineTaskId` was persisted must be rejected with a clear message, not silently resubmitted.
 
 - Engine survives a ComfyUI restart: while a Clip is generating, restart the ComfyUI process (or unplug its network for under 90 seconds) and verify the task is not marked failed immediately — the engine keeps observing by clientId, the task logs `comfy_offline` then `comfy_reclaimed`, and the Clip still receives its real video. If ComfyUI comes back with an empty queue, the task fails with 「ComfyUI 已重启，队列与 history 中都找不到本任务」 instead of a generic error. Then try `POST /api/tasks/{id}/reclaim` on a failed task whose run is still in ComfyUI: it returns to running and archives the media (the window defaults to 90s and can be shortened with `COMFY_OFFLINE_GRACE_MS`; `/health` reports `comfy_offline_grace_ms`), while an already-succeeded task returns `reclaim: {status: "noop"}`.
@@ -151,7 +223,7 @@ description: Implemented changes that still need manual verification
 
 - Import a ComfyUI workflow with seed control widgets and verify that later sampler and other node parameters retain their original values. Previously imported workflows need to be synced or reimported to replace incorrectly converted values.
 
-- Task waiting: while a task reports progress through Backend events, let `canvas_wait_tasks` time out and verify that its receipt retains the latest observed progress and pending IDs; stale events must not move progress backwards. A caller can continue with the receipt without an immediate status query. Explicit cancellation still cancels only the wait, and completion/confirmation still use the authoritative task snapshot.
+- Task waiting: while a task reports progress through Backend events, let `canvas_wait_tasks` time out and verify that its receipt retains the latest observed progress and pending IDs; stale events must not move progress backwards. For waits shorter than the idle refresh interval, count only the initial and post-subscription reads. Emit a completion event during an idle refresh and verify that it is handled without waiting for another refresh. Explicit cancellation still cancels only the wait, and completion/confirmation still use the authoritative task snapshot.
 
 - Repeated blocked compilations: when a compiler reports only precisely located source-context blockers and exits without artifacts, verify that a new operation ID for the same inputs reuses the original blocked receipt while retaining the no-output diagnostic. Unknown or compiler-origin failures must still run independently. No media generation is needed.
 

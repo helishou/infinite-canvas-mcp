@@ -1,3 +1,5 @@
+import { videoDispatcher, legacyProfile } from "../../tests/h3-video-dispatcher.js";
+import { H3RunPlanner } from "./h3-run-planner.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CanvasH3Runner } from "./h3-runner.js";
@@ -6,8 +8,8 @@ import { createStores } from "../stores/index.js";
 import { BackendEventBus } from "../events.js";
 
 function plans(segments: Record<string, unknown>[], defaults: Record<string, unknown> = {}, options: Record<string, unknown> = {}) {
-    const runner = new CanvasH3Runner({ settings: { get: () => defaults } } as never, {} as never, {} as never, {} as never);
-    return (runner as unknown as { planNode(node: unknown, input: unknown): Array<{ segmentId: string; continuation?: { index: number } }> }).planNode(
+    const planner = new H3RunPlanner({ settings: { get: () => ({ ...legacyProfile, ...defaults }) } } as never);
+    return planner.planNode(
         { id: "h3", metadata: { segments } },
         { projectId: "p", segmentId: "b", ...options },
     );
@@ -78,6 +80,7 @@ test("single-Clip command executes the group sequentially in one parent and rege
         { id: 'outside', mode: 't2v', prompt: 'Outside', motionContextEnabled: false },
     ] } }], connections: [] });
     const stores = createStores(db);
+    stores.settings.set("plugin:minimax-h3:defaults:v1", legacyProfile);
     const submissions: Array<{ segmentId: unknown; run: string; index: number; group: string }> = [];
     const comfy = {
         async run(_preset: string, input: Record<string, unknown>, params: Record<string, unknown>, _url?: string, id?: string, onCreated?: (task: ReturnType<typeof stores.tasks.create>) => void) {
@@ -88,8 +91,8 @@ test("single-Clip command executes the group sequentially in one parent and rege
             return stores.tasks.update(child.id, { status: 'succeeded', progress: 1, result: { media: [{ url: stores.media.url(media), storageKey: media.storageKey, mimeType: 'video/mp4' }] } });
         },
     };
-    const hub = { ready: () => false, queue: { select: () => 'local', unreserve() {} } };
-    const runner = new CanvasH3Runner(stores, new BackendEventBus(), comfy as never, hub as never);
+
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), videoDispatcher(stores, comfy));
     for (const id of ['auto-first', 'auto-again']) {
         const input = { projectId: 'auto-group', nodeId: 'h3', segmentId: 'a', runFromCurrent: false };
         assert.deepEqual(runner.preview(input).clips.map(clip => clip.segmentId), ['a', 'b', 'c']);
@@ -113,7 +116,8 @@ test("preview detects the same missing predecessor latent task as submission, th
         { id: 'b', mode: 't2v', duration: 5, prompt: 'Another bell.', tailFrameContinuation: false, motionContextEnabled: false },
     ] } }], connections: [] });
     const stores = createStores(db);
-    const runner = new CanvasH3Runner(stores, new BackendEventBus(), {} as never, {} as never);
+    stores.settings.set("plugin:minimax-h3:defaults:v1", legacyProfile);
+    const runner = new CanvasH3Runner(stores, new BackendEventBus(), {} as never);
     const input = { projectId: 'p', nodeId: 'h3', segmentId: 'b' };
     const before = runner.preview(input);
     assert.equal(before.ready, false);

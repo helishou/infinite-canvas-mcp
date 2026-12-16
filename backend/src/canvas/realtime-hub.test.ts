@@ -74,3 +74,42 @@ test("LAN WebSocket accepts a tokenless private peer forwarded by the trusted de
         db.close();
     }
 });
+
+
+test("deployed canvas WebSocket still requires a token from a private peer", { timeout: 10_000 }, async () => {
+    const db = new BackendDatabase(":memory:"), events = new BackendEventBus();
+    db.createCanvasProject({ id: "p", nodes: [], connections: [] });
+    const server = createServer();
+    const origin = "http://localhost:3000";
+    const hub = new CanvasRealtimeHub({
+        url: origin, port: 0, token: "test", origins: [origin],
+        listenHost: "0.0.0.0", requireNetworkToken: true,
+    }, db, events, true);
+    hub.attach(server);
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `ws://127.0.0.1:${(server.address() as AddressInfo).port}/canvas/realtime?projectId=p&clientId=browser`;
+    const headers = { Origin: origin, "x-forwarded-for": "192.168.1.44" };
+    const sockets: WebSocket[] = [];
+    try {
+        const anonymous = new WebSocket(url, { headers });
+        sockets.push(anonymous);
+        const [error] = await once(anonymous, "error") as [Error];
+        assert.match(error.message, /401/);
+        const accepted = new WebSocket(url + "&token=test", { headers });
+        sockets.push(accepted);
+        const sync = new Promise<void>((resolve, reject) => {
+            accepted.once("error", reject);
+            accepted.on("message", (message) => {
+                if (JSON.parse(message.toString()).type === "canvas.sync") resolve();
+            });
+        });
+        accepted.once("open", () => accepted.send(JSON.stringify({ type: "subscribe", afterRevision: 0 })));
+        await sync;
+    } finally {
+        sockets.forEach((socket) => socket.terminate());
+        hub.close();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        db.close();
+    }
+});

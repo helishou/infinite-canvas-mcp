@@ -148,7 +148,18 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
     const pendingScrollIdRef = useRef<string | null>(null);
     const restoredRef = useRef(false);
     const [storyboardResize, setStoryboardResize] = useState<{ segmentId: string; index: number; leftDuration: number } | null>(null);
-    const storyboardResizeRef = useRef<{ segmentId: string; index: number; leftDuration: number; startX: number; startDuration: number; pairDuration: number } | null>(null);
+    const storyboardResizeRef = useRef<{
+        pointerId: number;
+        segmentId: string;
+        index: number;
+        startDuration: number;
+        durationAt: (clientX: number) => number;
+    } | null>(null);
+    const clearStoryboardResize = (event: React.PointerEvent<HTMLDivElement>) => {
+        if (storyboardResizeRef.current?.pointerId !== event.pointerId) return;
+        storyboardResizeRef.current = null;
+        setStoryboardResize(null);
+    };
     // 时间轴右键菜单（两种 kind）：
     // - storyboard：右键参考行的分镜轨/分镜卡片，afterId 有值表示点在某张分镜上（可"其后插入/移除"）。
     // - clip：右键视频行的 Clip 卡片，提供「在左边/右边添加 Clip」「删除 Clip」。
@@ -420,7 +431,7 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
     }, [persistScroll]);
     const selectTimelineClip = (segment: H3Segment) => {
         window.dispatchEvent(new CustomEvent("minimax-h3-select-clip", { detail: { projectId: ctx.projectId, nodeId: ctx.node.id, segmentId: segment.id } }));
-        ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0) });
+        ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0), h3PlaybackAll: false });
         scrollTimelineToSegment(segment);
     };
     const focusRequest = Number(ctx.node.metadata?.h3FocusRequest || 0);
@@ -583,8 +594,11 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
                 if (String(payload.type || payload.kind || "").toLowerCase() === "character") return;
             } catch { /* ordinary media drops continue below */ }
         }
-        const ref = sourceSegment?.id === target.id && sourceIndex >= 0
-            ? refsForSegment(sourceSegment)[sourceIndex]
+        const sourceRef = sourceSegment && sourceIndex >= 0 ? refsForSegment(sourceSegment)[sourceIndex] : undefined;
+        // Internal drops already have the authoritative binding, including its
+        // role and storage key. Parsing the external payload used to lose both
+        // storage-only references and explicit roles such as "blocking".
+        const ref = sourceRef ? (sourceSegment!.id === target.id ? sourceRef : { ...sourceRef, bindingId: undefined })
             : normalizeDroppedH3Ref(event);
         if (!ref) return;
         if (mode !== "ref2va" && ref.type !== "image") return;
@@ -597,9 +611,9 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
         // ref2va 的槽位不设数量上限（图片可无限增加）；i2v / fl2v 的图片槽位是固定语义（首帧 / 首尾帧）才受限。
         const maxImages = mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Number.POSITIVE_INFINITY;
         // 同 Clip 的普通素材仍按 move 处理；两张分镜图落到彼此槽位时交换图片、分镜记录和时长。
-        if (sourceSegment && sourceSegment.id === target.id && sourceIndex >= 0 && sourceIndex < targetRefs.length) {
-            const sourceRef = storedTargetRefs[sourceIndex];
+        if (sourceSegment?.id === target.id && sourceRef) {
             const orderedSourceIndex = targetRefs.findIndex((item) => item.bindingId === sourceRef.bindingId);
+            if (orderedSourceIndex < 0 || orderedSourceIndex === targetIndex) return;
             const targetRef = targetIndex >= 0 ? targetRefs[targetIndex] : undefined;
             if (orderedSourceIndex !== targetIndex && sourceRef?.type === "image" && targetRef?.type === "image"
                 && inferReferenceRole(sourceRef) === "storyboard" && inferReferenceRole(targetRef) === "storyboard"
@@ -613,17 +627,24 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
             const [moved] = targetRefs.splice(orderedSourceIndex, 1);
             const insertAt = targetIndex >= 0 && targetIndex <= targetRefs.length ? targetIndex : targetRefs.length;
             targetRefs.splice(insertAt, 0, moved);
-            const updated = reorderStoryboardShotsWithReferences(withSegmentRefs(target, targetRefs), targetRefs);
+            const updated = withSegmentRefs(target, targetRefs);
             updated.referenceOrder = targetRefs.flatMap((item) => item.bindingId ? [item.bindingId] : []);
-            onSegmentChange(updated);
+            onSegmentChange(inferReferenceRole(sourceRef) === "storyboard"
+                ? reorderStoryboardShotsWithReferences(updated, targetRefs) : updated);
             return;
         }
         // 跨 clip / 外部拖入：copy 语义。
         const sameTypeCount = targetRefs.filter((item) => item.type === ref.type).length;
-        if (sameTypeCount >= (ref.type === "image" ? maxImages : 3) || targetRefs.some((item) => item.url === ref.url)) return;
+        const duplicated = targetRefs.some(item => (ref.storageKey ? item.storageKey === ref.storageKey : Boolean(ref.url) && item.url === ref.url)
+            && inferReferenceRole(item) === inferReferenceRole(ref) && (item.usage || "reference") === (ref.usage || "reference"));
+        if (sameTypeCount >= (ref.type === "image" ? maxImages : 3) || duplicated) return;
         const insertAt = targetIndex >= 0 && targetIndex <= targetRefs.length ? targetIndex : targetRefs.length;
         targetRefs.splice(insertAt, 0, ref);
-        onSegmentChange(withSegmentRefs(target, targetRefs), true);
+        const updated = withSegmentRefs(target, targetRefs);
+        const inserted = updated.referenceBindings?.find(item => !targetRefs.some(previous => previous.bindingId === item.id)
+            && (ref.storageKey ? item.storageKey === ref.storageKey : item.url === ref.url) && item.role === inferReferenceRole(ref));
+        updated.referenceOrder = targetRefs.flatMap(item => item.bindingId || (item === ref ? inserted?.id : undefined) || []);
+        onSegmentChange(updated, true);
     };
     // 拖动结束 / 取消：清掉高亮（drop 没走到 addRef 的情况，比如拖出 ref-row 范围外松开）
     useEffect(() => {
@@ -728,7 +749,7 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
                 draggable={ref ? true : undefined}
                 onClick={ref ? undefined : (event) => {
                     event.stopPropagation();
-                    ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0) });
+                    ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0), h3PlaybackAll: false });
                     onRequestPickRef(segment.id, refIndex);
                 }}
                 onDoubleClick={(event) => {
@@ -752,7 +773,8 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
         const items = storyboardTrackItems(segment);
         const hasStoryboards = items.length > 0;
         const left = Number(segment.start || 0) * 100;
-        const width = Math.max(50, Number(segment.duration || 1) * 100);
+        const clipDuration = Math.max(0.5, Number(segment.duration || 1));
+        const width = clipDuration * 100;
         const projected = items.map((item, index) => ({ ...item, duration: storyboardResize?.segmentId === segment.id && storyboardResize.index === index ? storyboardResize.leftDuration : storyboardResize?.segmentId === segment.id && storyboardResize.index + 1 === index ? items[index - 1].duration + items[index].duration - storyboardResize.leftDuration : item.duration }));
         let cursor = 0;
         return <>
@@ -838,28 +860,41 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
                             aria-label="调整相邻分镜时长"
                             title={pairDuration >= H3_STORYBOARD_MIN_DURATION * 2 ? "拖动调整这两张分镜的时长" : "两张分镜总时长不足 1 秒，不能手动调整"}
                             onPointerDown={(event) => {
-                                if (pairDuration < H3_STORYBOARD_MIN_DURATION * 2) return;
+                                if (event.button !== 0 || !event.isPrimary || storyboardResizeRef.current || pairDuration < H3_STORYBOARD_MIN_DURATION * 2) return;
+                                // 以按下时整条 Clip 的屏幕宽度换算秒数，避免画布缩放和分镜预览宽度影响落点。
+                                const laneWidth = event.currentTarget.closest(".minimax-storyboard-lane")?.getBoundingClientRect().width;
+                                if (!laneWidth) return;
                                 event.preventDefault();
                                 event.stopPropagation();
-                                event.currentTarget.setPointerCapture(event.pointerId);
-                                storyboardResizeRef.current = { segmentId: segment.id, index, leftDuration: item.duration, startX: event.clientX, startDuration: item.duration, pairDuration };
+                                const { pointerId, clientX: startX } = event;
+                                const startDuration = item.duration;
+                                const secondsPerPixel = clipDuration / laneWidth;
+                                event.currentTarget.setPointerCapture(pointerId);
+                                storyboardResizeRef.current = {
+                                    pointerId, segmentId: segment.id, index, startDuration,
+                                    durationAt: x => {
+                                        if (x === startX) return startDuration;
+                                        const next = startDuration + (x - startX) * secondsPerPixel;
+                                        return Math.max(H3_STORYBOARD_MIN_DURATION, Math.min(pairDuration - H3_STORYBOARD_MIN_DURATION, next));
+                                    },
+                                };
                             }}
                             onPointerMove={(event) => {
                                 const drag = storyboardResizeRef.current;
-                                if (!drag || drag.segmentId !== segment.id || drag.index !== index) return;
-                                const value = Math.max(H3_STORYBOARD_MIN_DURATION, Math.min(drag.pairDuration - H3_STORYBOARD_MIN_DURATION, drag.startDuration + (event.clientX - drag.startX) / 100));
-                                drag.leftDuration = value;
-                                setStoryboardResize({ segmentId: segment.id, index, leftDuration: value });
+                                if (!drag || drag.pointerId !== event.pointerId || drag.segmentId !== segment.id || drag.index !== index) return;
+                                setStoryboardResize({ segmentId: segment.id, index, leftDuration: drag.durationAt(event.clientX) });
                             }}
                             onPointerUp={(event) => {
                                 const drag = storyboardResizeRef.current;
-                                if (!drag || drag.segmentId !== segment.id || drag.index !== index) return;
+                                if (!drag || drag.pointerId !== event.pointerId || drag.segmentId !== segment.id || drag.index !== index) return;
                                 event.stopPropagation();
-                                storyboardResizeRef.current = null;
-                                setStoryboardResize(null);
-                                onSegmentChange(setStoryboardBoundary(segment, index, drag.leftDuration));
+                                clearStoryboardResize(event);
+                                const leftDuration = drag.durationAt(event.clientX);
+                                if (leftDuration !== drag.startDuration) onSegmentChange(setStoryboardBoundary(segment, index, leftDuration));
                             }}
-                            onPointerCancel={() => { storyboardResizeRef.current = null; setStoryboardResize(null); }}
+                            onPointerCancel={clearStoryboardResize}
+                            onLostPointerCapture={clearStoryboardResize}
+                            onClick={(event) => event.stopPropagation()}
                             onDoubleClick={(event) => event.stopPropagation()}
                         /> : null}
                     </div>;

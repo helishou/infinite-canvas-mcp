@@ -2,8 +2,8 @@ import { Button, Empty, Input, Modal, Tooltip } from "antd";
 import { Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router-dom";
 
+import { useCanvasRoute } from "@/lib/canvas/canvas-host";
 import { canvasNodeFocusHref, searchCanvasNodes } from "@/lib/canvas/canvas-node-search";
 import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 
@@ -17,7 +17,7 @@ const EMPTY_NODES: never[] = [];
  */
 export function CanvasNodeFinder({ projectId }: { projectId: string }) {
     const { t } = useTranslation();
-    const navigate = useNavigate();
+    const { navigate } = useCanvasRoute();
     const nodes = useCanvasStore(state => state.projects.find(project => project.id === projectId)?.nodes || EMPTY_NODES);
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState("");

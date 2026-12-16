@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { continuityLocalFrame } from './continuity-timeline-model';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import ts from 'typescript';
@@ -17,13 +18,13 @@ const shots = [{id:'S',timeline_id:'T',story_order:1,duration_frames:72,start_fr
 const fixture = () => ({contract_version:2,facts:[{id:'F',allowed_values:['a','b']}],timelines:[{id:'T'}],initial:[{timeline_id:'T',fact_id:'F',value:'a'}],events:[] as any[],requirements:[] as any[],coverage:[] as any[]});
 function harness() {
  let sequence=0; const writes:any[]=[], notices:any[]=[];
- const c:any={shots, timelineId:'T',shotId:'S',factId:'F',sourceBlockId:'B',exemptionReason:'Documented review reason',reviewRef:'review',subjectAssembly:true,
+ const c:any={shots, continuityLocalFrame, timelineId:'T',shotId:'S',factId:'F',sourceBlockId:'B',exemptionReason:'Documented review reason',reviewRef:'review',subjectAssembly:true,
  source:{shots,script_scenes:[{id:'scene',blocks:[{id:'B'}]}]},blocksForShot:[{id:'B',sceneId:'scene',sourceBlock:{id:'B'}}],
  activeEditContext:{current:{key:'source',alive:true,editable:true,busy:false}},latestLedger:{current:fixture()},
  appendContinuityHold,appendContinuityExemption,analyzeContinuityDeletion,applyContinuityDeletion,continuityLedgerEntryId,continuityLedgerFactDescriptions,restoreContinuityDeletion,
  id:()=>`new${++sequence}`,sourceDigest:async()=> 'digest',setLedger:(value:any)=>{writes.push(value);c.latestLedger.current=value;},setLastDeletion:(value:any)=>{c.lastDeletion=value;},
  message:{warning:(s:any)=>notices.push(s),error:(s:any)=>notices.push(s)},t:(s:string)=>s,records:(value:any)=>Array.isArray(value)?value:[],stable:JSON.stringify,
- React:{createElement: (...args:any[])=>args},Button:'button', display:{fact:(s:string)=>s,timeline:(s:string)=>s,target:(s:string)=>s,source:(s:string)=>s},
+ React:{createElement: (...args:any[])=>args},Button:'button', display:{value:(_id:string, value:string)=>value,fact:(s:string)=>s,timeline:(s:string)=>s,target:(s:string)=>s,source:(s:string)=>s},
  modal:{confirm:(options:any)=>{c.dialog=options;return {destroy(){}};},info:(options:any)=>{c.blocked=options;return {destroy(){}};}},
  ledger:fixture(),editable:true,ledgerUnsupported:false,changeDraft:undefined,snapshotLoading:false,busy:false,sourceConflict:false,invalidLedgerDraft:false,invalidEventPositions:[],onSave:async()=>true};
  return {c,writes,notices};
@@ -56,7 +57,7 @@ test('exemptions require eight Unicode codepoints; allowed values trim, dedupe, 
 function eventHarness(){const h=harness();h.c.latestLedger.current.events=[{id:'E',timeline_id:'T',shot_id:'S',fact_id:'F',local_frame:36,before:'a',after:'b',source_anchor:{block_id:'B'}}];return h;}
 test('actual delete confirmation rechecks changed references, owner and permissions before mutating',()=>{
  for(const mutate of [(c:any)=>c.latestLedger.current.requirements.push({id:'shared',event_ids:['E','other']}),(c:any)=>c.activeEditContext.current.key='changed',(c:any)=>c.activeEditContext.current.editable=false]){
-  const {c,writes,notices}=eventHarness();handler('removeEntry',c)('events',c.latestLedger.current.events[0]);assert.ok(c.dialog);mutate(c);c.dialog.onOk();assert.equal(writes.length,0);assert.equal(notices.length,1);
+  const {c,writes,notices}=eventHarness();handler('removeEntry',c)('events',c.latestLedger.current.events[0]);assert.ok(c.dialog);assert.equal(c.dialog.focusable.autoFocusButton,"cancel");mutate(c);c.dialog.onOk();assert.equal(writes.length,0);assert.equal(notices.length,1);
  }
 });
 test('actual delete and undo preserve unrelated edits and remove only the confirmed stable IDs',()=>{

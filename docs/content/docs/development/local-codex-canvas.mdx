@@ -1,54 +1,34 @@
 ---
-title: How Local Codex Connects to the Canvas
-description: Interaction between Canvas Agent, MCP, SSE, and browser canvas state
+title: How Canvas Agent and MCP Connect
+description: Understand the web director, external MCP clients, and how canvas changes are saved
 ---
 
-# How Local Codex Connects to the Canvas
+# How Canvas Agent and MCP Connect
 
-Codex does not control the browser DOM or simulate mouse actions. A local `Canvas Agent` bridges Codex tools and the React state that owns the canvas.
+Backend is the source of truth for canvas documents. React displays state and submits edits. Codex does not simulate clicks or scrape canvas nodes from the DOM. A fresh installation uses one Backend (default `http://127.0.0.1:17370`) with two entry points:
 
-```text
-Codex or browser side panel
-        ↓
-Local Canvas Agent
-        ↓
-Browser canvas React state
-```
+| Starting point | Request path | Purpose |
+| --- | --- | --- |
+| Web director panel | Web → Backend `/agent` → selected runtime | Conversation, threads, and streamed progress. The Codex runtime uses the local Codex app-server when needed |
+| Codex App, CLI, or another MCP client | Client → Backend `/mcp` (Streamable HTTP) | Read canvases, apply edits, or submit generation tasks |
 
-## Two entry points
+Both paths use the same Backend data and operations. A static website cannot replace Backend. The legacy `17371` command only forwards requests; it does not have a separate database, MCP server, or generation runtime.
 
-From a local Codex conversation, the `infinite-canvas` MCP tools call Canvas Agent's `/api/tools` endpoint. Common tools read canvas state and selection, create smart generation nodes, update nodes, connect nodes, and start generation. MCP does not expose creation tools for ordinary text, image, video, or audio nodes.
+## Verify your first connection
 
-From the browser side panel, the browser sends a turn to `/agent/codex/turn`. Canvas Agent starts or reuses `codex app-server --stdio` and provides the same MCP tools to that conversation. Canvas writes still follow the same path: `Codex → MCP → Canvas Agent → browser`.
+1. Follow [Local development](./local-development). Enter the Backend base URL and instance key in the web connection settings. For external MCP clients, use the URL ending in `/mcp`; start Backend before using the [Codex App plugin](../overview/codex-app-plugin) as well.
+2. On the Backend machine, check `GET /health`. It confirms that Backend responds; it does not test model login or the execution engine. In your MCP client, call the read-only `canvas_list_projects` tool, then check a known canvas with `canvas_get_state` and its `projectId`.
+3. Stop there if you are testing connectivity. Generation tools can incur costs.
 
-## Browser connection and state
+## How changes are synchronized
 
-Canvas Agent listens on `http://127.0.0.1:17371` by default and generates a connection token. The browser opens an authenticated SSE connection:
+- **Saved canvas content:** Backend handles both reads and writes. MCP can use the currently focused browser canvas; specify `projectId` when no browser is open or several windows are in use. Browser selection is collaboration state; zoom and pan belong to the browser view.
+- **Canvas edits:** `canvas_apply_ops` submits operations to Backend, and open pages synchronize the resulting changes. No browser needs to execute the tool in React and post it back to `/canvas/result`.
+- **Generation:** Backend creates, dispatches, and archives tasks and writes results to the canvas. The target canvas can be closed, and open pages reflect updates as they arrive. A working connection does not guarantee successful generation.
+- **Approval and recovery:** The director panel follows the runtime and selected permission mode. External MCP clients have their own approval settings. Do not assume direct tool calls always show a browser confirmation. If the outcome is unknown, check the original operation receipt or task ID before submitting again.
 
-```text
-GET /events?token=xxx&clientId=xxx
-```
+## Connection boundaries
 
-The browser pushes snapshots to:
-
-```text
-POST /canvas/state?token=xxx&clientId=xxx
-```
-
-Snapshots contain the canvas ID and title, nodes, edges, and selected node IDs. The browser viewport is local UI state: it is neither included in MCP snapshots nor changed by MCP. Canvas Agent keeps the latest snapshot in memory, so tools read structured state rather than the DOM.
-
-## Applying operations
-
-For a smart node creation, Codex calls an MCP tool, Canvas Agent converts it to `canvas_apply_ops`, sends an SSE `tool_call`, and the browser applies content operations such as `add_node`, `update_node`, `delete_node`, `connect_nodes`, and `select_nodes`. The browser posts the result to `/canvas/result`, which completes the MCP call. MCP rejects ordinary text, image, video, and audio node creation, including through generic `canvas_apply_ops`. Viewport center and zoom remain browser-local.
-
-Writes are automatically confirmed by default. Switch the side panel to manual confirmation to approve each write. The frontend also stores the snapshot before the latest Agent operation so it can be undone.
-
-## Security boundary
-
-- Canvas Agent binds to `127.0.0.1` by default.
-- Browser connections require the generated token and are bound to the first accepted origin.
-- Codex does not directly access the DOM or own the canvas state.
-- The hosted website does not store the local Codex login, API keys, or local file permissions.
-- The browser remains responsible for executing writes, approvals, undo, and permission controls.
-
-In short, reads flow from browser snapshots through Canvas Agent and MCP to Codex; writes flow from Codex through MCP and SSE back to browser React state.
+- By default, Backend can exempt genuinely local `/mcp` requests after checking the loopback connection, Host, and Origin. Requiring a network token disables this exception. A remote server address is not interchangeable with `127.0.0.1`.
+- Configure the browser for the intended Backend instance. Do not put its token in example URLs, screenshots, or shared logs, and do not assume automatic discovery is available. The default Backend data directory is `~/.infinite-canvas`; use the effective directory for custom deployments.
+- CLI sign-in and local file access belong to the environment in which Backend runs. Connecting a browser does not carry credentials or permissions across machines.

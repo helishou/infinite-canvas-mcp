@@ -229,12 +229,12 @@ test("RunningHub 绑定解析出 profileId，且不当作本地工作流", () =>
         kind: "comfyui",
         models: [
           {
-            name: "云端生视频",
-            capability: "video",
-            workflows: ["custom/h3-local-t2va.json"],
+            name: "云端生图",
+            capability: "image",
+            workflows: ["custom/image-local.json"],
             workflowBindings: {
               text: { provider: "runninghub", profileId: RH_PROFILE_ID },
-              single: { provider: "comfyui", workflow: "custom/h3-local-t2va.json" },
+              single: { provider: "comfyui", workflow: "custom/image-local.json" },
             },
             workflowParams: { text: { seed: 7 } },
           },
@@ -242,28 +242,28 @@ test("RunningHub 绑定解析出 profileId，且不当作本地工作流", () =>
       },
     ],
   };
-  const text = resolveWorkflowBindingForModel(rhConfig, "云端生视频", 0);
+  const text = resolveWorkflowBindingForModel(rhConfig, "云端生图", 0);
   assert.deepEqual(text.ok && text.binding, {
     provider: "runninghub",
     profileId: RH_PROFILE_ID,
   });
   assert.deepEqual(text.ok && text.params, { seed: 7 });
 
-  const single = resolveWorkflowBindingForModel(rhConfig, "云端生视频", 1);
+  const single = resolveWorkflowBindingForModel(rhConfig, "云端生图", 1);
   assert.deepEqual(single.ok && single.binding, {
     provider: "comfyui",
-    workflow: "custom/h3-local-t2va.json",
+    workflow: "custom/image-local.json",
   });
 
   // 未显式绑定的 multi 场景回落到旧 workflows[0]，仍是 comfyui。
-  const multi = resolveWorkflowBindingForModel(rhConfig, "云端生视频", 2);
+  const multi = resolveWorkflowBindingForModel(rhConfig, "云端生图", 2);
   assert.deepEqual(multi.ok && multi.binding, {
     provider: "comfyui",
-    workflow: "custom/h3-local-t2va.json",
+    workflow: "custom/image-local.json",
   });
 
-  assert.equal(usesRunningHubBinding(rhConfig, "云端生视频", 0), true);
-  assert.equal(usesRunningHubBinding(rhConfig, "云端生视频", 1), false);
+  assert.equal(usesRunningHubBinding(rhConfig, "云端生图", 0), true);
+  assert.equal(usesRunningHubBinding(rhConfig, "云端生图", 1), false);
 });
 
 test("绑定的 provider 缺失或为空时忽略，不产生半成品绑定", () => {

@@ -63,13 +63,14 @@ function compareRow(nodeId: string, segment: Record<string, unknown>, required: 
 export function diagnoseH3Clips(stores: Stores, input: { projectId: string; nodeId?: string; nodeIds?: string[]; offset?: number; pageSize?: number }): H3ClipDiagnosis {
     const project = stores.projects.get(input.projectId);
     if (!project) throw new Error(`画布不存在: ${input.projectId}`);
-    const published = stores.projects.getH3ProductionRequirements?.(input.projectId) || null;
-    const draft = stores.projects.getH3DraftRequirements?.(input.projectId) || null;
+    const published = stores.projects.getH3ProductionRequirements?.(input.projectId, project) || null;
     // A published version is the historical baseline when it has compiled text. Before
     // the first release it does not exist, so the current draft artifact is the only
     // meaningful baseline; reporting "not comparable" there hid real drift.
     const hasText = (value: typeof published) => Boolean(value?.clips.some(clip => clip.promptContentHash));
-    const baseline: H3ClipBaseline | null = hasText(published) ? "published" : hasText(draft) ? "draft" : null;
+    const publishedReady = hasText(published);
+    const draft = publishedReady ? null : stores.projects.getH3DraftRequirements?.(input.projectId, project) || null;
+    const baseline: H3ClipBaseline | null = publishedReady ? "published" : hasText(draft) ? "draft" : null;
     const requirements = baseline === "draft" ? draft : published;
     const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
     const rows: H3ClipDiagnosisRow[] = [];

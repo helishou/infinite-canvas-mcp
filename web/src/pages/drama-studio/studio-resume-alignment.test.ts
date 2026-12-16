@@ -15,11 +15,21 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
     // 产出类动作（重新改编、全部放行、媒体放行、审批、重试）都先走 resumeIfPaused。
     for (const [name, re] of [
         ["rescript", /await resumeIfPaused\(\);[\s\S]{0,120}rewriteDramaEpisodeScript/],
-        ["release all", /await resumeIfPaused\(\);[\s\S]{0,120}startDramaPipeline/],
         ["release media", /await resumeIfPaused\(\);[\s\S]{0,120}releaseDramaPipelineMedia/],
         ["approve", /await resumeIfPaused\(\);[\s\S]{0,120}approveEpisodeVideo/],
-        ["retry all", /await resumeIfPaused\(\);[\s\S]{0,200}retryFailedDramaPipeline/],
+
     ] as const) assert.match(source, re, `缺少自动恢复调用：${name}`);
+
+    const retry = source.match(/^    const handleRetryJobs = [\s\S]*?^    \};/m)?.[0] || "";
+    assert.ok(retry.indexOf("await resumeIfPaused();") !== -1
+        && retry.indexOf("await retryDramaPipelineJob(") > retry.indexOf("await resumeIfPaused();"),
+        "重试的精确作业必须先恢复");
+    assert.doesNotMatch(retry, /retryFailedDramaPipeline/, "不以隐式全剧重排替代用户确认的作业集合");
+
+    // 按回调边界核对，不能让其他入口中的恢复调用或新增的分集过滤逻辑影响断言。
+    const releaseAll = source.match(/^    const confirmReleaseAll = [\s\S]*?^    \};/m)?.[0] || "";
+    const resume = releaseAll.indexOf("await resumeIfPaused();");
+    assert.ok(resume !== -1 && releaseAll.indexOf("await startDramaPipeline(") > resume, "全部放行必须先完成恢复");
 
     // 这些按钮不再因暂停而禁用（影策允许点后立即恢复）。
     assert.doesNotMatch(source, /disabled=\{paused \|\| bannerBusy/);
@@ -52,7 +62,7 @@ test("严格对齐：三态文案、剩余产出入口、后端 requestDramaWork
     for (const [name, re] of [
         ["approve", /审批放行[\s\S]{0,400}this\.requestDramaWork\(dramaId\)/],
         ["release", /媒体放行 target=\$\{target\}[\s\S]{0,200}this\.requestDramaWork\(dramaId\)/],
-        ["retry all", /失败作业分级重试[\s\S]{0,200}this\.requestDramaWork\(dramaId\)/],
+        ["retry all", /^    retryFailed\(dramaId: string\)(?:(?!^    \})[\s\S])*this\.requestDramaWork\(dramaId\)/m],
         ["retry job", /人工重试[\s\S]{0,300}this\.requestDramaWork\(dramaId\)/],
         ["rewrite prompts", /RequestDramaSegmentPrompts[\s\S]{0,300}this\.requestDramaWork\(dramaId\)/],
     ] as const) assert.match(pipeline, re, `后端缺少恢复调用：${name}`);

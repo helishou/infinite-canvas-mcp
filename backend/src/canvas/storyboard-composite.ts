@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
+import { statSync } from "node:fs";
+import type { MediaStore } from "../stores/types.js";
+import { mediaStorageKey } from "./h3-run-input.js";
 import os from "node:os";
 import path from "node:path";
 import sharp from "sharp";
 import { inferReferenceMediaType, referenceBindingsOf, type ReferenceBinding } from "@basketikun/canvas-agent/reference-contract";
 
 export type StoryboardCompositePanel = { bindingId: string; index: number; row: number; column: number; shotNumbers: number[] };
-export type StoryboardCompositePlan = { representativeBindingId: string; sourceBindingIds: string[]; panels: StoryboardCompositePanel[]; rows: number; columns: number; fingerprint: string; bindings: ReferenceBinding[] };
+export type StoryboardCompositePlan = { representativeBindingId: string; sourceBindingIds: string[]; panels: StoryboardCompositePanel[]; rows: number; columns: number; fingerprint: string; bindings: ReferenceBinding[]; mappedPrompt: string };
 
 const LAYOUTS: Record<number, { rows: number; columns: number }> = {
     2: { rows: 1, columns: 2 }, 3: { rows: 1, columns: 3 }, 4: { rows: 2, columns: 2 },
@@ -18,7 +21,9 @@ export function storyboardCompositePlan(segment: Record<string, unknown>): Story
     if (segment.storyboardCompositeEnabled !== true || String(segment.taskMode || segment.mode || "ref2va").toLowerCase() !== "ref2va") return null;
     const bindings = referenceBindingsOf(segment).bindings;
     const available = new Map(bindings.filter((binding) => binding.enabled && (binding.mediaType || inferReferenceMediaType(binding)) === "image" && binding.role === "storyboard" && (binding.storageKey || binding.url)).map((binding) => [binding.id, binding]));
-    const pictureBindings = bindings.filter((binding) => binding.enabled && (binding.mediaType || inferReferenceMediaType(binding)) === "image" && (binding.storageKey || binding.url));
+    const pictures = (items: ReferenceBinding[]) => items.filter((binding) => binding.enabled
+        && (binding.mediaType || inferReferenceMediaType(binding)) === "image" && (binding.storageKey || binding.url));
+    const pictureBindings = pictures(bindings);
     const uses = new Map<string, number[]>();
     const prompt = String(segment.prompt || "");
     const shotMatches = [...prompt.matchAll(/\[Shot\s+(\d+)\]([\s\S]*?)(?=\[Shot\s+\d+\]|$)/giu)];
@@ -57,7 +62,26 @@ export function storyboardCompositePlan(segment: Record<string, unknown>): Story
         if (!sourceBindings.has(binding.id)) return [binding];
         return index === firstRefIndex ? [compositeBinding] : [];
     });
-    return { representativeBindingId, sourceBindingIds, panels, ...layout, fingerprint, bindings: nextBindings };
+    // Shot markers above were read in authored order. Map in that same space;
+    // the reference compiler will put the sheet first exactly once afterwards.
+    const ordinals = (items: ReferenceBinding[]) => items.map(({ id }, index) => ({ id, ordinal: index + 1, mediaType: "image" }));
+    const mappedPrompt = remapCompositePrompt(prompt, { representativeBindingId, sourceBindingIds },
+        ordinals(pictureBindings), ordinals(pictures(nextBindings)));
+    return { representativeBindingId, sourceBindingIds, panels, ...layout, fingerprint, bindings: nextBindings, mappedPrompt };
+}
+
+/** The virtual sheet hides its source images from final binding validation.
+ * Check local archives on explicit preview only, never fetch remote media or compose on read. */
+export function assertStoryboardPanelsAvailable(plan: StoryboardCompositePlan,
+    references: Array<{ id: string; storageKey?: string; url?: string }>, media: Pick<MediaStore, "meta">) {
+    for (const panel of plan.panels) {
+        const ref = references.find(item => item.id === panel.bindingId);
+        const key = ref?.storageKey || mediaStorageKey(ref?.url || "");
+        if (!key && ref?.url) continue;
+        const file = key ? media.meta(key)?.filePath : undefined;
+        const info = file ? statSync(file, { throwIfNoEntry: false }) : undefined;
+        if (!info?.isFile() || !info.size) throw new Error(`合成分镜图第 ${panel.index} 格缺少可用图片，请重新绑定后再试`);
+    }
 }
 
 export async function createStoryboardComposite(plan: StoryboardCompositePlan, sourcePaths: string[]) {
@@ -106,7 +130,7 @@ export function storyboardCompositeDirective(plan: StoryboardCompositePlan) {
     return `A single submitted image is a composite storyboard sheet arranged in a ${plan.rows}-row by ${plan.columns}-column grid, numbered from left to right and top to bottom. ${positions}`;
 }
 
-export function remapCompositePrompt(prompt: string, plan: StoryboardCompositePlan, beforeReferences: Array<{ id: string; ordinal: number; mediaType: string }>, afterReferences: Array<{ id: string; ordinal: number; mediaType: string }>) {
+export function remapCompositePrompt(prompt: string, plan: Pick<StoryboardCompositePlan, "representativeBindingId" | "sourceBindingIds">, beforeReferences: Array<{ id: string; ordinal: number; mediaType: string }>, afterReferences: Array<{ id: string; ordinal: number; mediaType: string }>) {
     const sourceIds = new Set(plan.sourceBindingIds);
     const pictureOrdinals = new Map<number, number>();
     const finalOrdinalById = new Map(afterReferences.filter((reference) => reference.mediaType === "image").map((reference) => [reference.id, reference.ordinal]));

@@ -16,7 +16,7 @@ import { WorkspaceViewSwitcher } from "@/components/production/workspace-view-sw
 import { cn } from "@/lib/utils";
 import { CreativeLaunchPad } from "./creative-launch-pad";
 import { CreativeGenerationFeed } from "./creative-generation-feed";
-import { CreativeRecentCanvases } from "./creative-recent-canvases";
+import { CreativeRecentCanvases, RECENT_CANVAS_LIMIT } from "./creative-recent-canvases";
 import {
     appendConversationLaunch,
     collectOutputs,
@@ -383,10 +383,12 @@ function HomeWorkbench() {
         if (requestId === openDestinationRequest.current) openProject(projectId, nodeId);
     };
     // 仍为「最近画布」与「继续编辑」卡提供真实封面，但不再依赖已下线的筛选/分页状态。
-    const coverProjects = sorted.slice(0, 4);
-    const extraCover = useProjectCoverResults(coverProjects.filter((p) => !projectCover(p, outputs, folderFor(p))).map((p) => [p.id, p.updatedAt]));
+    const threadOverlayOpen = threadActive && Boolean(activeConversation) && activeLaunches.length > 0;
+    const coverProjects = sorted.slice(0, threadOverlayOpen ? 1 : RECENT_CANVAS_LIMIT)
+        .map(p => ({ project: p, media: projectCover(p, outputs, folderFor(p)) }));
+    const extraCover = useProjectCoverResults(coverProjects.filter(item => !item.media).map(({ project }) => [project.id, project.updatedAt]));
     const coverKey = (p: CanvasProject) => JSON.stringify([data.backendUrl, p.id, p.updatedAt]);
-    const stableCovers = useStableProjectCovers(coverProjects.map((p) => ({ key: coverKey(p), media: projectCover(p, outputs, folderFor(p)) || extraCover(p.id, p.updatedAt) })));
+    const stableCovers = useStableProjectCovers(coverProjects.map(({ project, media }) => ({ key: coverKey(project), media: media || extraCover(project.id, project.updatedAt) })));
     const cover = (p: CanvasProject) => stableCovers[coverKey(p)] || null;
     const hasWork = Boolean(latest || folders.some((folder) => folder.isDrama));
     const latestCover = latest ? cover(latest) : null;
@@ -426,7 +428,6 @@ function HomeWorkbench() {
 
     // 对齐影策：对话形态是全屏页（fixed 覆盖层），有活动会话且已有消息时接管整个视口；
     // 「返回」或「新对话」（空会话）退出覆盖层，回到创作台。
-    const threadOverlayOpen = threadActive && Boolean(activeConversation) && activeLaunches.length > 0;
     useEffect(() => {
         if (!threadOverlayOpen) return;
         const previous = document.body.style.overflow;

@@ -1,4 +1,16 @@
 import type { DatabaseSync } from "node:sqlite";
+import { cleanWrittenPrompt, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+
+export function uncommittedSegmentPromptError(result: unknown): string {
+    // The provider task owns a candidate only; editable Clip and workflow state
+    // are finalized by a separate canvas commit.
+    const texts = (result as { texts?: unknown[] } | null)?.texts;
+    const prompt = cleanWrittenPrompt(Array.isArray(texts) ? texts.map(item => typeof item === "string" ? item
+        : (item as { content?: string } | null)?.content || "").join("\n") : "");
+    if (!prompt) return "模型没有返回提示词，未写回画布";
+    const check = validateH3SixSectionPrompt(prompt);
+    return check.ok ? "提示词已生成但尚未写回画布；请保存正文或重试写回" : check.error;
+}
 
 /**
  * 段提示词状态事件落库（阶段2：状态表升为现行判据）。
@@ -64,8 +76,8 @@ export function completeSegmentPromptWrite(
         .get(episodeId, segmentId) as { prompt_revision: number } | undefined;
     if (!row) return false;
     if (Number(row.prompt_revision) !== opts.expectedRevision) return false;
-    db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=?, task_id=COALESCE(?, task_id), updated_at=? WHERE episode_id=? AND segment_id=? AND prompt_revision=?")
-        .run(opts.ok ? "ready" : "failed", opts.ok ? null : (opts.error || null), opts.taskId ?? null, now, episodeId, segmentId, opts.expectedRevision);
+    db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=?, task_id=CASE WHEN ? THEN ? ELSE task_id END, updated_at=? WHERE episode_id=? AND segment_id=? AND prompt_revision=?")
+        .run(opts.ok ? "ready" : "failed", opts.ok ? null : (opts.error || null), opts.taskId !== undefined ? 1 : 0, opts.taskId ?? null, now, episodeId, segmentId, opts.expectedRevision);
     return true;
 }
 
@@ -77,7 +89,15 @@ export function completeSegmentPromptWrite(
 export function completeAuthorizedPromptWrite(db: DatabaseSync, episodeId: string, segmentId: string, now = new Date().toISOString()): boolean {
     if (!episodeId || !segmentId) return false;
     const row = ensureRow(db, episodeId, segmentId, now);
-    return completeSegmentPromptWrite(db, episodeId, segmentId, { expectedRevision: Number(row.prompt_revision || 0), ok: true, now });
+    const completed = completeSegmentPromptWrite(db, episodeId, segmentId, { expectedRevision: Number(row.prompt_revision || 0), ok: true, taskId: null, now });
+    if (completed && row.task_id) {
+        // Authoritative manual text satisfies the workflow step, but never
+        // changes the previous provider task's terminal status or output.
+        db.prepare(`UPDATE drama_pipeline_jobs SET status='succeeded', error=NULL, finished_at=?, updated_at=?, task_id=NULL
+            WHERE episode_id=? AND kind='segment_prompt' AND task_id=? AND json_valid(payload_json)
+            AND json_extract(payload_json, '$.directWrite')=1`).run(now, now, episodeId, row.task_id);
+    }
+    return completed;
 }
 /** 串行级联调用方需在同事务取消后续段 queued segment_prompt 作业行（见 production.ts 级联段）。视频维 ready/running→stale 由既有 clip-inputs inputOutdated 投影负责，状态表无视频列不重复落库。 */
 export function cascadeSerialSegmentInvalidation(

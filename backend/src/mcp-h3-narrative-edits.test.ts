@@ -47,7 +47,7 @@ async function fixture(t: TestContext) {
         const operations = structuredClone(req.body.operations);
         if (failLate) { failLate = false; operations.at(-1).patch.status = "queued"; }
         try {
-            const result = db.applyCanvasProjectOperations(req.params.id, req.body.expectedRevision, operations, { baseRevision: req.body.baseRevision, operationId: req.body.operationId, ...(req.body.mcpCommand ? { mcpCommand: req.body.mcpCommand } : {}) });
+            const result = db.applyCanvasProjectOperations(req.params.id, req.body.expectedRevision, operations, { baseRevision: req.body.baseRevision, strictRevision: req.body.strictRevision === true, operationId: req.body.operationId, ...(req.body.mcpCommand ? { mcpCommand: req.body.mcpCommand } : {}) });
             res.json({ ok: true, ...result });
         } catch (error) { const value = error as Error & { code?: string }; if (req.body.mcpCommand) db.rejectMcpCommand(req.body.operationId, value.code || "MCP_COMMAND_REJECTED", value.message); res.status(409).json({ ok: false, code: value.code, error: value.message }); }
     });

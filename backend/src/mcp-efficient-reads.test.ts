@@ -64,6 +64,66 @@ test("HTTP MCP lightweight reads preserve media identity, selection and batch sn
     assert.deepEqual(context.selection.map((node: any) => node.id), ["h3"]);
     assert.equal(context.capabilities, undefined);
     assert.equal(context.nodes, undefined);
+    // The REST hop of canvas_get_selection must exclude edges even in full mode;
+    // only the selected nodes are part of this MCP tool's response contract.
+    const selectedTitle = "甲".repeat(241);
+    const edgeFixture = Array.from({ length: 500 }, (_, i) => ({
+        id: `selection-edge-${i}`,
+        fromNodeId: "focus", toNodeId: `target-${i}`, metadata: { note: "edge".repeat(30) },
+    }));
+    db.createCanvasProject({ id: "selection", title: "Selection fixture", nodes: [
+        { id: "focus", type: "image", title: selectedTitle, metadata: { prompt: "preserve exact node", tasks: [{ id: "prior" }] } },
+        ...edgeFixture.map((_, i) => ({ id: `target-${i}`, type: "image", metadata: {} })),
+    ], selectedNodeIds: ["focus"], connections: edgeFixture });
+    const oldRest = await (await fetch(url + "/canvas/projects/selection?view=selection&token=fixture")).json() as any;
+    assert.equal(oldRest.project.connections.length, edgeFixture.length);
+    const readSnapshot = db.getCanvasProjectNodeSnapshot.bind(db);
+    const snapshots: Array<Record<string, unknown>> = [];
+    db.getCanvasProjectNodeSnapshot = (...args) => {
+        const snapshot = readSnapshot(...args);
+        if (snapshot && args[0] === "selection") snapshots.push(snapshot);
+        return snapshot;
+    };
+    const selection = value(await call("canvas_get_selection", { projectId: "selection" }));
+    assert.equal(snapshots.length, 1, "selection summary must resolve selected nodes only once");
+    assert.deepEqual(selection.nodes, [{ id: "focus", type: "image", title: selectedTitle.slice(0, 240), titleLength: 241, titleTruncated: true }]);
+    assert.deepEqual(selection.nextRead.input, { projectId: "selection", nodeIds: ["focus"] });
+    assert.deepEqual(value(await call("canvas_get_selection", { projectId: "selection", view: "full" })).nodes, oldRest.project.nodes);
+    assert.equal(snapshots.length, 2, "full selection must use one fresh snapshot, too");
+    const selectedContext = value(await call("canvas_inspect", { projectId: "selection", view: "context" }));
+    assert.deepEqual(selectedContext.selection, [{ id: "focus", type: "image", title: selectedTitle.slice(0, 239) + "…" }]);
+    assert.equal(snapshots.length, 3, "context must not reread the persisted selection");
+    assert.ok(snapshots.every(read => !Array.isArray(read.connections) || read.connections.length === 0));
+    const bytes = (item: unknown) => Buffer.byteLength(JSON.stringify(item));
+    console.log(JSON.stringify({ selectionPreviousSnapshotBytes: bytes(oldRest.project), selectionIndexedSnapshotBytes: bytes(snapshots.at(-1)) }));
+    const focus = { projectId: "selection", nodeIds: ["focus"] };
+    const unprojected = await (await fetch(url + "/canvas/projects/selection?view=nodes&nodeIds=%5B%22focus%22%5D&includeConnections=false&token=fixture")).json() as any;
+    assert.deepEqual(unprojected.project.nodes, oldRest.project.nodes, "REST callers still get the untrimmed node");
+    assert.deepEqual(value(await call("canvas_get_state", { ...focus, projection: "full", includeConnections: false })).nodes, oldRest.project.nodes);
+
+    const results = Array.from({ length: 12 }, (_, i) => ({ id: String(i), prompt: largeText }));
+    db.createCanvasProject({ id: "history", title: "Clip history", nodes: [
+        { id: "source", type: "image", metadata: {} },
+        { id: "clip", type: "minimax-h3:video", metadata: {
+            tasks: [{ id: "old" }], styleTemplates: [{ id: "rain" }],
+            segments: [{ id: "first", prompt: "撑伞", results }],
+        } },
+    ], connections: [{ id: "ref", fromNodeId: "source", toNodeId: "clip" }] });
+    const target = { projectId: "history", nodeIds: ["clip", "absent"] };
+    const regular = value(await call("canvas_get_state", target));
+    assert.deepEqual(regular.nodes[0].metadata.segments, [{ id: "first", prompt: "撑伞", resultsCount: results.length }]);
+    for (const includeConnections of [false, true]) {
+        const request = { ...target, includeConnections };
+        const read = value(await call("canvas_get_state", request));
+        assert.equal(read.projection, "trim");
+        assert.equal(read.metadataTrimmed, true);
+        assert.match(read.hint, /full/);
+        assert.deepEqual(read.nodes, regular.nodes);
+        assert.deepEqual(read.connections, includeConnections ? regular.connections : undefined);
+        assert.deepEqual(read.missingNodeIds, ["absent"]);
+        const repeated = value(await call("canvas_get_state", { ...request, ifChanged: read.contentFingerprint }));
+        assert.equal(repeated.unchanged, true);
+    }
     db.createCanvasProject({ id: "oversized", title: "Full read fixture", revision: 0, nodes: [{ id: "large", type: "image", metadata: { prompt: "中文".repeat(150000) } }], connections: [] });
     const overflow: any = await call("canvas_get_state", { projectId: "oversized", nodeIds: ["large"], projection: "full" });
     assert.equal(overflow.isError, true);
@@ -122,4 +182,61 @@ test("artifact recovery preserves owner identity and produces valid next-tool in
     assert.equal(next.tool, "production_get_artifact_index");
     assert.deepEqual(next.input, { kind: "episode", id: "e", snapshot: "published" });
     toolInputSchemas.production_get_artifact_index.parse(next.input);
+});
+
+test("HTTP MCP models_list reads the workflow catalog only for a page with local bindings", async t => {
+    const app = express();
+    app.use(express.json());
+    app.get("/plugins/mcp", (_req, res) => res.json({ declarations: [] }));
+    app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
+    app.get("/settings/ai-config", (_req, res) => res.json({ config: { channels: [{ id: "demo", models: [
+        { name: "remote", capability: "text" },
+        { name: "local", capability: "image", workflows: ["shared.json"] },
+        { name: "routed", capability: "image", workflowRouting: { single: "shared.json" } },
+    ] }] } }));
+    const reads: string[] = [];
+    let catalogAvailable = true;
+    app.get("/api/workflows", (_req, res) => {
+        reads.push("catalog");
+        if (!catalogAvailable) return void res.status(503).json({ error: "unavailable" });
+        res.json({ workflows: [{ name: "shared.json", fieldCount: 2 }] });
+    });
+    app.get("/api/workflows/:name", (req, res) => {
+        reads.push(req.params.name);
+        res.json({ config: { fields: [{ id: "seed", type: "number", default: 0 }] } });
+    });
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const routes = registerBackendMcpHttpRoutes(app, { url, token: "fixture", port: 0, origins: [] });
+    const client = new Client({ name: "model-reads", version: "1" });
+    t.after(async () => { await client.close(); await routes.closeAll(); server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp")));
+    assert.ok((await client.listTools()).tools.some(tool => tool.name === "models_list"));
+    const list = async (args: Record<string, unknown>) => value(await client.callTool({ name: "models_list", arguments: args }));
+
+    const page = await list({ pageSize: 1 });
+    assert.equal(page.total, 3);
+    assert.deepEqual(page.models, [{ id: "demo::remote", name: "remote", capability: "text", paramCount: 0 }]);
+    const remote = await list({ model: "demo::remote", detail: "params" });
+    assert.deepEqual(remote.models[0].params, []);
+    assert.ok(remote.models[0].paramsNote);
+    assert.deepEqual((await list({ page: 2, detail: "params" })).models, []);
+    assert.deepEqual(reads, [], "off-page workflows must not trigger a catalog read");
+
+    const mixed = await list({});
+    assert.deepEqual(mixed.models.map((model: any) => model.paramCount), [0, 2, 2]);
+    assert.equal(mixed.models[2].inputScenario, "single image");
+    assert.deepEqual(reads.splice(0), ["catalog"]);
+
+    for (const available of [true, false]) {
+        catalogAvailable = available;
+        const local = await list({ capability: "image", detail: "params" });
+        assert.deepEqual(reads.splice(0), ["catalog", "shared.json"], "one lookup per source, even on catalog failure");
+        assert.equal(local.models.length, 2);
+        for (const model of local.models) {
+            assert.equal(model.paramCount, available ? 2 : 1, "prefer catalog count; fall back to detail length");
+            assert.deepEqual(model.params, [{ id: "seed", label: "seed", type: "number", default: 0 }]);
+        }
+    }
 });

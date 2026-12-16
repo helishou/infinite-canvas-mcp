@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { App, Modal, Input } from "antd";
 import { Package, History, CheckCircle2, CircleAlert, RotateCcw, ArrowLeftRight, ClipboardList, AlertCircle, Check, ArrowUpRight, ZoomIn, Clapperboard, ChevronDown, UsersRound, MapPin, Image as ImageIcon, Search, LoaderCircle } from "lucide-react";
 
@@ -6,14 +8,15 @@ import {
     fetchEpisodeProductionVersions,
     restoreEpisodeProduction,
     fetchProductionSharedAssets,
-    fetchBackendDramaEpisode,
     request,
     backendMediaUrl,
-    type ProductionTarget,
+    type EpisodeProduction,
     type ApprovedSharedAsset,
 } from "@/services/backend-api";
 import { cn } from "@/lib/utils";
-import type { StudioEpisode } from "./use-studio-data";
+import { useBackendStore } from "@/stores/use-backend-store";
+import { useStableQueryData, useStudioPoll, type StudioEpisode } from "./use-studio-data";
+import { studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, type StudioScope } from "./studio-queries";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { StudioCastPanel, type AssetProduction, type CastSource, type CastKind, type AssetsFocus } from "./studio-cast-panel";
 import {
@@ -55,13 +58,6 @@ export type { AssetProduction };
  */
 
 type SubView = "library" | "audit" | "versions";
-
-type VersionRow = {
-    version: number;
-    stage: string;
-    createdAt: string;
-    impact: Record<string, unknown>;
-};
 
 function impactSummary(impact: Record<string, unknown>): string[] {
     const parts: string[] = [];
@@ -139,13 +135,13 @@ function AuditAssetRowView({ asset, onOpenCast, onPreview }: {
                     </>
                 ) : <Icon className="size-6 opacity-40" aria-hidden />}
             </button>
-            <div className="flex flex-col gap-2 px-2 pb-2 pt-3">
+            <div className="flex flex-col gap-1 px-1 pb-1 pt-2 md:gap-2 md:px-2">
                 <div className="flex min-w-0 items-center justify-between gap-1">
-                    <span title={asset.name} className="line-clamp-2 min-w-0 flex-1 text-[13px] font-semibold leading-snug text-foreground">{asset.name}</span>
+                    <span title={asset.name} className="line-clamp-2 min-w-0 flex-1 [overflow-wrap:anywhere] text-[13px] font-semibold leading-snug text-foreground">{asset.name}</span>
                     <button type="button" data-audit-open-cast aria-label={`打开${asset.name}的资产设定`}
                         title="打开资产设定"
                         onClick={() => onOpenCast({ assetId: asset.castId || asset.assetId, name: asset.name, kind: asset.kind })}
-                        className="shrink-0 rounded p-0.5 text-muted-foreground transition hover:bg-muted hover:text-foreground">
+                        className="grid size-10 shrink-0 place-items-center rounded-md text-muted-foreground transition hover:bg-muted hover:text-foreground md:size-7">
                         <ArrowUpRight className="size-3.5" />
                     </button>
                 </div>
@@ -173,14 +169,14 @@ function AuditShotsView({ shots, onOpenCast }: {
     return (
         <div data-audit-shots className="mt-2 flex flex-col gap-2">
             {shots.map((shot) => (
-                <div key={shot.id} data-audit-shot className="grid grid-cols-[64px_minmax(0,1fr)_minmax(160px,1fr)] items-start gap-3 rounded-lg bg-muted/40 p-3">
+                <div key={shot.id} data-audit-shot className="grid min-w-0 grid-cols-1 items-start gap-2 md:grid-cols-[64px_minmax(0,1fr)_minmax(160px,1fr)] md:gap-3 rounded-lg bg-muted/40 p-3">
                     <span data-audit-shot-number className="text-[11px] tabular-nums text-muted-foreground">镜头 {shot.position + 1}</span>
                     <div data-audit-shot-description className="min-w-0">
                         <p className="line-clamp-2 text-[13px] leading-relaxed text-foreground">{shot.description || "尚未填写镜头内容"}</p>
                         {/* 景别/机位在本地 AuditShotRow 中没有真值字段，留空不编造；时长是真字段。 */}
                         {shot.durationLabel ? <span className="mt-1 block text-[11px] text-muted-foreground">{shot.durationLabel}</span> : null}
                     </div>
-                    <div data-audit-shot-assets className="flex flex-wrap gap-1">
+                    <div data-audit-shot-assets className="flex min-w-0 flex-wrap gap-1">
                         {shot.chips.map((chip) => {
                             const Icon = AUDIT_KIND_ICON[chip.kind];
                             return (
@@ -189,9 +185,9 @@ function AuditShotsView({ shots, onOpenCast }: {
                                     title={chip.issue ? `${chip.name} · ${AUDIT_ISSUE_LABEL[chip.issue]}` : chip.name}
                                     onClick={() => onOpenCast({ assetId: chip.assetId, name: chip.name, kind: chip.kind })}
                                     data-asset-kind={auditKindAttr(chip.kind)}
-                                    className="studio-asset-badge inline-flex items-center gap-1 rounded px-1 py-0.5 text-[11px] font-medium">
-                                    <Icon className="size-3" />
-                                    {chip.name}
+                                    className="studio-asset-badge inline-flex min-h-10 max-w-full items-center gap-1 rounded px-2 py-1 text-xs font-medium md:min-h-7">
+                                    <Icon className="size-3 shrink-0" />
+                                    <span className="truncate">{chip.name}</span>
                                     {chip.issue ? <AlertCircle className="size-3" aria-label={AUDIT_ISSUE_LABEL[chip.issue]} /> : null}
                                 </button>
                             );
@@ -217,6 +213,7 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
     onOpenSegment: (episodeId: string, segmentId: string) => void;
     onOpenCast: (asset: { assetId: string; name: string; kind: AuditKind }) => void;
 }) {
+    const { t } = useTranslation();
     const [query, setQuery] = useState("");
     const [kindFilter, setKindFilter] = useState<"all" | AuditKind>("all");
     const [onlyPending, setOnlyPending] = useState(false);
@@ -250,69 +247,70 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
     );
 
     return (
-        <div data-audit-root className="flex min-h-0 flex-1 flex-col gap-4 px-6 py-5" aria-busy={loading}>
-            {/* 影策 .drama-audit-intro：标题 + 说明在左，集数说明右对齐同一行。 */}
-            <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                <div className="min-w-0">
-                    <h2 className="text-base leading-tight text-foreground"><span className="font-semibold">分集资产配置</span></h2>
-                    <p className="mt-2 text-[13px] leading-relaxed text-muted-foreground">逐段核对人物、环境与道具，查看镜头配置和当前请求使用的参考图。</p>
-                </div>
-                <span data-audit-intro-note className="text-[11px] text-muted-foreground">选择一集读取配置 · 共 {episodes.length} 集</span>
+        <div data-audit-root className="thin-scrollbar flex min-h-0 flex-1 flex-col gap-3 px-3 py-3 max-md:overflow-y-auto md:px-5" aria-busy={loading}>
+            <div className="flex min-w-0 shrink-0 flex-wrap items-center gap-x-3 gap-y-1">
+                <h2 className="text-sm font-semibold">分集资产配置</h2>
+                <span data-audit-intro-note className="text-xs text-muted-foreground">共 {episodes.length} 集</span>
             </div>
 
             {episodes.length > 0 && (
-                <nav aria-label="选择核查的集" className="thin-scrollbar -m-1 flex shrink-0 gap-2 overflow-x-auto p-1">
-                    {episodes.map((ep) => {
-                        const active = ep.id === auditEp;
-                        return (
-                            <button key={ep.id} type="button" data-audit-episode aria-pressed={active} onClick={() => { setAuditEp(ep.id); setPreview(null); }}
-                                className={cn("flex w-[180px] shrink-0 flex-col gap-1 rounded-[12px] bg-muted/50 p-3 text-left transition-colors hover:bg-muted/70",
-                                    active && "ring-1 ring-inset ring-foreground/20")}>
-                                <span className="text-[11px] leading-relaxed text-muted-foreground">第 {ep.no} 集</span>
-                                <span className="truncate text-[13px] font-semibold text-foreground">{ep.title || "未命名"}</span>
-                                <span className="text-[11px] leading-relaxed text-muted-foreground">{ep.shotCount} 个镜头{active ? " · 当前核查" : " · 点击查看"}</span>
-                            </button>
-                        );
-                    })}
-                </nav>
+                <>
+                    <select aria-label={t("studioLayout.episode")} value={auditEp} onChange={e => { setAuditEp(e.target.value); setPreview(null); }}
+                        className="h-10 w-full min-w-0 shrink-0 truncate rounded-lg border border-border bg-card px-2 text-sm md:hidden">
+                        {episodes.map(ep => <option key={ep.id} value={ep.id}>第 {ep.no} 集 · {ep.title} · {ep.shotCount} 个镜头</option>)}
+                    </select>
+                    <nav aria-label={t("studioLayout.episode")} className="thin-scrollbar -m-1 hidden shrink-0 gap-2 overflow-x-auto p-1 md:flex">
+                        {episodes.map((ep) => {
+                            const active = ep.id === auditEp;
+                            return (
+                                <button key={ep.id} type="button" data-audit-episode aria-pressed={active} onClick={() => { setAuditEp(ep.id); setPreview(null); }}
+                                    className={cn("flex w-[170px] shrink-0 flex-col gap-1 rounded-lg border px-3 py-2 text-left transition-colors",
+                                        active ? "border-primary/50 bg-accent text-accent-foreground" : "border-border bg-card hover:bg-muted")}>
+                                    <span className="flex items-center justify-between text-xs text-muted-foreground">第 {ep.no} 集<span>{ep.shotCount} 个镜头</span></span>
+                                    <span className="truncate text-[13px] font-semibold" title={ep.title}>{ep.title || "未命名"}</span>
+                                </button>
+                            );
+                        })}
+                    </nav>
+                </>
             )}
 
             {!episodes.length ? (
                 <AuditStateView icon={ClipboardList} title="还没有可核查的分集" description="完成分集与分镜后，可在这里核对每一段的资产配置。" />
             ) : error && !usage ? (
                 <AuditStateView icon={CircleAlert} title="本集资产配置读取失败" description={error || undefined} action={stateAction("重试", onRefresh)} />
-            ) : !usage || (loading && !usage) ? (
+            ) : !usage ? (
                 <AuditStateView icon={LoaderCircle} title={`正在读取第 ${selected?.no ?? "—"} 集的资产配置`} description="尚未读取的集不会记为零资产。" loading />
             ) : (
                 <>
-                    <div className="flex shrink-0 flex-wrap items-center gap-3">
-                        <div className="w-[220px] max-w-full shrink-0 [&_.ant-input-affix-wrapper]:h-[34px]">
+                    <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        <div className="min-w-0 flex-1 md:max-w-[220px] md:min-w-[180px] [&_.ant-input-affix-wrapper]:h-10 md:[&_.ant-input-affix-wrapper]:h-[34px]">
                             <Input value={query} onChange={(e) => setQuery(e.target.value)} aria-label="搜索本集资产" placeholder="搜索本集资产"
                                 prefix={<Search className="size-4 text-muted-foreground" />} allowClear />
                         </div>
                         {/* 影策 .drama-audit-filters：分类分片组包在浅底圆角容器里，选中项用更亮的 surface。 */}
-                        <div className="flex flex-wrap items-center gap-1 rounded-md bg-muted/60 p-1" role="group" aria-label="资产类型">
+                        <div className="flex flex-wrap items-center justify-between gap-1 rounded-lg bg-muted/60 p-1 max-md:order-last max-md:w-full" role="group" aria-label="资产类型">
                             {filters.map((f) => (
                                 <button key={f.key} type="button" aria-pressed={kindFilter === f.key} onClick={() => setKindFilter(f.key)}
-                                    className={cn("inline-flex h-[26px] items-center gap-2 rounded px-2 font-medium transition-colors",
+                                    className={cn("inline-flex h-10 flex-auto items-center justify-center gap-1 rounded-md px-1 font-medium transition-colors md:h-[26px] md:px-2",
                                         kindFilter === f.key ? "bg-card text-foreground shadow-sm" : "text-muted-foreground hover:text-foreground")}>
                                     <span className="text-[11px]">{f.label}</span>
-                                    <span className="text-[11px] tabular-nums text-muted-foreground/70">{f.count}</span>
+                                    <span className="text-[11px] tabular-nums text-muted-foreground">{f.count}</span>
                                 </button>
                             ))}
                         </div>
                         <button type="button" data-audit-issues-only aria-pressed={onlyPending} onClick={() => setOnlyPending((v) => !v)}
-                            className={cn("flex h-[34px] items-center gap-1.5 rounded-md border px-3 transition-colors",
+                            className={cn("flex h-10 items-center gap-1 rounded-lg border px-2 transition-colors md:h-[34px]",
                                 onlyPending ? "border-amber-500/50 bg-amber-500/10 text-amber-600" : "border-border text-muted-foreground hover:bg-muted/60")}>
                             <AlertCircle className="size-4" /> <span className="text-[13px] font-medium">只看待核查</span>
                         </button>
                         <button type="button" data-audit-refresh onClick={onRefresh} disabled={loading}
-                            className="ml-auto flex h-[34px] items-center gap-1.5 rounded-md border border-border px-2.5 text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50">
-                            <RotateCcw className="size-3.5" /> <span className="text-[11px]">刷新</span>
+                            className="ml-auto flex h-10 min-w-10 items-center justify-center gap-1.5 rounded-lg border border-border px-2 md:h-[34px] text-muted-foreground transition hover:bg-muted/60 disabled:opacity-50">
+                            <RotateCcw className="size-4" /> <span className="text-xs max-md:sr-only">刷新</span>
                         </button>
                     </div>
 
-                    <div data-audit-content className="thin-scrollbar -m-1 flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto p-1 [scrollbar-gutter:stable]" aria-busy={loading}>
+                    <div data-audit-content className="thin-scrollbar -m-1 flex flex-col gap-4 p-1 md:min-h-0 md:flex-1 md:overflow-y-auto md:[scrollbar-gutter:stable]" aria-busy={loading}>
                         {notice ? (
                             <div data-audit-notice role="alert" className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-600">
                                 <AlertCircle className="size-4 shrink-0" />
@@ -342,12 +340,12 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                                     </div>
                                     <button type="button" data-audit-open-segment
                                         onClick={() => onOpenSegment(auditEp, seg.id)}
-                                        className="flex h-[34px] shrink-0 items-center gap-1.5 rounded-md border border-border px-3 text-foreground transition hover:bg-muted/60">
+                                        className="flex h-10 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 md:h-[34px] md:px-3 text-foreground transition hover:bg-muted/60">
                                         <ArrowUpRight className="size-4" /> <span className="text-[13px] font-medium">进入剧情段</span>
                                     </button>
                                 </header>
                                 {seg.visibleAssets.length ? (
-                                    <div data-audit-assets className="grid grid-cols-[repeat(auto-fill,minmax(min(156px,100%),1fr))] gap-3">
+                                    <div data-audit-assets className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(166px,1fr))] sm:gap-3">
                                         {seg.visibleAssets.map((a) => <AuditAssetRowView key={`${seg.id}:${a.assetId}`} asset={a} onOpenCast={onOpenCast} onPreview={setPreview} />)}
                                     </div>
                                 ) : (
@@ -377,7 +375,7 @@ function EpisodeAuditView({ episodes, auditEp, setAuditEp, usage, loading, error
                                         <span className="block text-[11px] leading-relaxed text-muted-foreground">已建档并登记在本集资产计划中，但当前镜头还没有引用它们；状态按参考图真值显示。</span>
                                     </div>
                                 </header>
-                                <div data-audit-assets className="grid grid-cols-[repeat(auto-fill,minmax(min(156px,100%),1fr))] gap-3">
+                                <div data-audit-assets className="grid grid-cols-2 gap-2 sm:grid-cols-[repeat(auto-fill,minmax(166px,1fr))] sm:gap-3">
                                     {visibleUnassigned.map((a) => <AuditAssetRowView key={`unassigned:${a.assetId}`} asset={a} onOpenCast={onOpenCast} onPreview={setPreview} />)}
                                 </div>
                             </section>
@@ -552,7 +550,89 @@ function AssetVersionCompare({ versions, loading = false, onAdopted }: { version
     );
 }
 
-export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episodes, loading, onOpenCanvas, onOpenSharedCanvas, onChanged, productionOf, onExtractAssets, initialSub, initialKind, voiceProfiles, onOpenSegment, onOpenCast, focusAsset, onAutoResume }: {
+function assetProduction(production: EpisodeProduction): AssetProduction {
+    const director = (production.draft?.director || {}) as Record<string, unknown>;
+    const source = director.source as Record<string, unknown> | undefined;
+    return {
+        source: source || null,
+        revision: production.revision ?? 0,
+        assets: (director.assets && typeof director.assets === "object" ? director.assets : {}) as Record<string, unknown>,
+        assetCards: Array.isArray(source?.asset_cards) ? source.asset_cards : [],
+        artifacts: Array.isArray(director.artifacts) ? director.artifacts : [],
+        archived: Boolean(production.archivedAt),
+    };
+}
+
+function auditOf(production: EpisodeProduction) {
+    const { source, assets, artifacts } = assetProduction(production);
+    return buildAuditUsage(source, assets, artifacts);
+}
+
+const BUSY = new Set(["queued", "running", "generating", "pending"]);
+function generating(prod: AssetProduction | undefined) {
+    const busy = (value: unknown) => BUSY.has(String(value || "").toLowerCase());
+    return !!prod && (Object.values(prod.assets).some(a => busy((a as Record<string, unknown>)?.status))
+        || prod.assetCards.some(c => busy((c as Record<string, unknown>)?.generation_status)));
+}
+
+// 资产列表只看共享画布查询中的角色图投影；实体与资产映射随制作稿更新。
+function selectCharacterImages(canvas: Record<string, unknown> | null) {
+    const nodes = (canvas?.nodes || []) as Array<Record<string, any>>;
+    return nodes.flatMap(node => {
+        if (node.type !== "character") return [];
+        const md = node.metadata || {};
+        const keys = (Array.isArray(md.characterImages) ? md.characterImages : [])
+            .map((im: Record<string, unknown>) => String(im?.storageKey || "")).filter(Boolean);
+        return keys.length ? [{ entityId: String(md.productionEntity?.entityId || ""), assetId: String(md.characterAssetId || ""), keys }] : [];
+    });
+}
+
+function useCastSources(scope: StudioScope, episodes: StudioEpisode[], connected: boolean) {
+    const productions = useQueries({
+        queries: episodes.map(ep => ({
+            ...studioProductionQuery(scope, ep.id),
+            enabled: connected,
+            staleTime: 0,
+            select: assetProduction,
+        })),
+    });
+    const data = useStableQueryData(productions);
+    const images = useQueries({
+        queries: episodes.map(ep => ({
+            ...studioEpisodeCanvasQuery(scope, ep.id, ep.canvasId),
+            enabled: connected && Boolean(ep.canvasId),
+            select: selectCharacterImages,
+        })),
+    });
+    const imagesData = useStableQueryData(images);
+    const sources = useMemo<CastSource[]>(() => episodes.map((ep, i) => {
+        const prod = data[i];
+        const entityImages: Record<string, string[]> = {};
+        const plans = (prod?.source?.asset_plan || []) as Array<Record<string, unknown>>;
+        for (const { entityId, assetId, keys } of imagesData[i] || []) {
+            const plan = entityId ? plans.find(p => String(p.entity_id || p.id) === entityId) : undefined;
+            const id = String(plan?.id || plan?.asset_id || assetId);
+            if (id) entityImages[id] = keys;
+        }
+        return {
+            episodeNo: ep.no, episodeId: ep.id, revision: prod?.revision ?? 0, source: prod?.source || null,
+            assets: prod?.assets || {}, assetCards: prod?.assetCards || [], canvasId: ep.canvasId || undefined,
+            entityImages, archived: Boolean(prod?.archived),
+        };
+    }), [episodes, data, imagesData]);
+
+    // 只轮询正在出图的集；同一 tick 一起读图和稿，不能在终态时漏掉最后一次读图。
+    useStudioPoll(data.some(generating), poll => {
+        data.forEach((prod, i) => {
+            if (!connected || !generating(prod)) return;
+            void productions[i].refetch(poll);
+            if (episodes[i].canvasId) void images[i].refetch(poll);
+        });
+    });
+    return { sources, pending: connected && (productions.some(q => q.isPending) || images.some((q, i) => Boolean(episodes[i].canvasId) && q.isPending)) };
+}
+
+export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episodes, loading, onOpenCanvas, onOpenSharedCanvas, onChanged, onExtractAssets, initialSub, initialKind, voiceProfiles, onOpenSegment, onOpenCast, focusAsset, onAutoResume }: {
     dramaId: string | null;
     sharedAssetCanvasId: string | null;
     artStyle: string;
@@ -566,8 +646,6 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     onChanged: () => void;
     /** 制作设置音色库，透传给角色声音选择（真实绑定 character.voice）。 */
     voiceProfiles?: Array<{ id: string; name: string; description: string; sampleRef: string }>;
-    /** 读某集制作稿（source + revision），由页面传入，复用已有 query 缓存思路。 */
-    productionOf: (episodeId: string) => Promise<AssetProduction | null>;
     /** 影策资产段：从本集剧本提取设定并建档，返回新建数量。 */
     onExtractAssets?: (episodeId: string) => Promise<number>;
     /** 外部指定初始子视图（段编辑弹窗「按集核查」直达 audit）。 */
@@ -582,217 +660,73 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     focusAsset?: AssetsFocus | null;
 }) {
     const { message, modal } = App.useApp();
+    const { t } = useTranslation();
+    const [toolsOpen, setToolsOpen] = useState(false);
     const [sub, setSub] = useState<SubView>(initialSub || "library");
-    useEffect(() => { if (initialSub) setSub(initialSub); }, [initialSub]);
+    // Only reset the editor for a new Director object. Keep the episode query observers mounted.
+    const directorAssetKey = focusAsset && "episodeId" in focusAsset ? JSON.stringify(focusAsset) : undefined;
+    useEffect(() => { if (initialSub) setSub(initialSub); }, [initialSub, directorAssetKey]);
     const [extractEp, setExtractEp] = useState("");
     const [extracting, setExtracting] = useState(false);
-    const [auditEp, setAuditEp] = useState<string>("");
-    const [auditSource, setAuditSource] = useState<Record<string, unknown> | null>(null);
-    const [auditAssets, setAuditAssets] = useState<Record<string, unknown>>({});
-    const [auditArtifacts, setAuditArtifacts] = useState<Array<Record<string, unknown>>>([]);
-    const [auditLoading, setAuditLoading] = useState(false);
-    const [auditLoaded, setAuditLoaded] = useState(false);
-    const [auditHasData, setAuditHasData] = useState(false);
-    const [auditError, setAuditError] = useState<string | null>(null);
-    const [reloadTick, setReloadTick] = useState(0);
-    const [verEp, setVerEp] = useState<string>("");
-    const [versions, setVersions] = useState<VersionRow[]>([]);
-    const [assetVersions, setAssetVersions] = useState<ApprovedSharedAsset[]>([]);
-    const [assetVerLoading, setAssetVerLoading] = useState(false);
-    const [verLeft, setVerLeft] = useState<number | null>(null);
-    const [verRight, setVerRight] = useState<number | null>(null);
-    const [verLoading, setVerLoading] = useState(false);
-    const [adoptedVersionTick, setAdoptedVersionTick] = useState(0);
+    const [auditEp, setAuditEp] = useState("");
+    const [verEp, setVerEp] = useState("");
+    const [left, setVerLeft] = useState<number | null>(null);
+    const [right, setVerRight] = useState<number | null>(null);
     const [restoring, setRestoring] = useState(false);
-    // 影策资产库：汇总各集制作稿里的角色/场景/道具（带 episodeId + revision 供写回）
-    const [castSources, setCastSources] = useState<CastSource[]>([]);
+    const backendUrl = useBackendStore(state => state.url);
+    const connected = useBackendStore(state => state.connected);
+    const scope: StudioScope = [backendUrl, dramaId];
 
-    useEffect(() => {
-        let disposed = false;
-        void Promise.all(episodes.map(async (ep) => {
-            const [prod, epRes] = await Promise.all([
-                productionOf(ep.id),
-                fetchBackendDramaEpisode(ep.id).catch(() => null),
-            ]);
-            // 造型真值取分集实体节点上真实归档的图；制作稿残留的 storageKey 不算造型。
-            const entityImages: Record<string, string[]> = {};
-            const nodes = ((epRes?.canvas?.nodes || []) as Array<Record<string, any>>);
-            const planRows = ((prod?.source?.asset_plan || []) as Array<Record<string, any>>);
-            for (const node of nodes) {
-                if (node.type !== "character") continue;
-                const md = (node.metadata || {}) as Record<string, any>;
-                const entityId = String(md?.productionEntity?.entityId || "");
-                const plan = planRows.find(p => String(p.entity_id || p.id) === entityId && entityId);
-                const aid = String(plan?.id || plan?.asset_id || md.characterAssetId || "");
-                const keys = ((Array.isArray(md.characterImages) ? md.characterImages : []) as Array<Record<string, any>>)
-                    .map(im => String(im?.storageKey || "")).filter(Boolean);
-                if (aid && keys.length) entityImages[aid] = keys;
-            }
-            return {
-                episodeNo: ep.no, episodeId: ep.id, revision: prod?.revision ?? 0, source: prod?.source || null,
-                assets: prod?.assets || {}, assetCards: prod?.assetCards || [], canvasId: ep.canvasId || undefined,
-                entityImages, archived: Boolean(prod?.archived),
-            } as CastSource;
-        }))
-            .then(list => { if (!disposed) setCastSources(list); });
-        return () => { disposed = true; };
-    }, [episodes, productionOf, reloadTick]);
-
-    // 出图进行中自动刷新：任一角色/道具/场景/造型卡处于 queued/running/generating 时每 4s 重读制作稿，
-    // 出图成功或失败后 busy 归零即停表。资产卡的遮罩由 StudioCastPanel 的 genStatus 真实派生。
-    const castGenerating = useMemo(() => {
-        const BUSY = new Set(["queued", "running", "generating", "pending"]);
-        return castSources.some(src => {
-            const assets = (src.assets || {}) as Record<string, unknown>;
-            const assetBusy = Object.values(assets).some(a => BUSY.has(String((a as Record<string, unknown>)?.status || "").toLowerCase()));
-            const cardBusy = (src.assetCards || []).some(c => BUSY.has(String((c as Record<string, unknown>)?.generation_status || "").toLowerCase()));
-            return assetBusy || cardBusy;
-        });
-    }, [castSources]);
-    useEffect(() => {
-        if (!castGenerating) return;
-        const timer = window.setInterval(() => setReloadTick(v => v + 1), 4_000);
-        return () => window.clearInterval(timer);
-    }, [castGenerating]);
-
-    // 跟随制作台当前选集：URL episodeId 变化时两个子视图一起切过去；
-    // 用户在子视图里手动点集（只改本地 state、不改 URL）不会被拉回，仍可独立查看其它集。
+    // URL 切集时同步两个子视图；用户在子视图内独立切集不会被其他数据刷新拉回。
     const urlEpisodeId = urlSelectedEpisodeId();
     const lastSyncedUrlEp = useRef<string | null>(null);
-
-    // 切集当帧清空上一集派生数据，避免旧 usage / versions 配新集标题闪一帧。
-    // handler 先清再切；layout effect 在浏览器绘制前跑，兜住 URL 驱动的切集。
-    const resetAuditData = useCallback(() => {
-        setAuditHasData(false);
-        setAuditLoaded(false);
-        setAuditError(null);
-        setAuditSource(null);
-        setAuditAssets({});
-        setAuditArtifacts([]);
-    }, []);
-    const resetVersionData = useCallback(() => {
-        setVersions([]);
-        setAssetVersions([]);
-        setVerLeft(null);
-        setVerRight(null);
-        // 没有可拉取的集时不要挂住 spinner（首帧 episodes 为空 / verEp 尚未同步）。
-        if (verEp) {
-            setVerLoading(true);
-            setAssetVerLoading(true);
-        }
-    }, [verEp]);
-    const selectAuditEp = useCallback((id: string) => {
-        if (id === auditEp) return;
-        resetAuditData();
-        setAuditEp(id);
-    }, [auditEp, resetAuditData]);
-    const selectVerEp = useCallback((id: string) => {
-        if (id === verEp) return;
-        resetVersionData();
-        setVerEp(id);
-    }, [verEp, resetVersionData]);
-
-    useEffect(() => {
-        if (!episodes.length) return;
-        if (lastSyncedUrlEp.current === urlEpisodeId) return;
-        lastSyncedUrlEp.current = urlEpisodeId;
-        const selected = episodes.find((ep) => ep.id === urlEpisodeId);
-        const nextEp = selected ? selected.id : episodes[0].id;
-        if (nextEp !== auditEp) resetAuditData();
-        if (nextEp !== verEp) resetVersionData();
-        setAuditEp(nextEp);
-        setVerEp(nextEp);
-    }, [urlEpisodeId, episodes, auditEp, verEp, resetAuditData, resetVersionData]);
-
-    // 切换剧集/子视图时在绘制前清掉「已读到真值」标记；刷新 tick 不会触发，失败时仍保留上次数据。
     useLayoutEffect(() => {
-        resetAuditData();
-        resetVersionData();
-    }, [auditEp, verEp, sub, resetAuditData, resetVersionData]);
+        if (!episodes.length) return;
+        const next = episodes.find(ep => ep.id === urlEpisodeId)?.id || episodes[0].id;
+        const changed = lastSyncedUrlEp.current !== urlEpisodeId;
+        lastSyncedUrlEp.current = urlEpisodeId;
+        if (changed || !episodes.some(ep => ep.id === auditEp)) setAuditEp(next);
+        if (changed || !episodes.some(ep => ep.id === verEp)) setVerEp(next);
+    }, [urlEpisodeId, episodes, auditEp, verEp]);
 
-    // 按集核查：拉该集制作稿 source + assets + artifacts（artifacts 是该段真实附图请求，用于 issue 判定）。
-    useEffect(() => {
-        let disposed = false;
-        if (sub !== "audit" || !auditEp) return;
-        setAuditLoading(true);
-        void productionOf(auditEp).then((prod) => {
-            if (disposed) return;
-            if (!prod) {
-                setAuditHasData(false);
-                setAuditError("请重试，当前无法判断本集使用了哪些资产。");
-                return;
-            }
-            setAuditSource(prod.source || null);
-            setAuditAssets(prod.assets || {});
-            setAuditArtifacts(prod.artifacts || []);
-            setAuditHasData(true);
-            setAuditError(null);
-        }).catch((error: unknown) => {
-            if (!disposed) setAuditError(error instanceof Error ? error.message : "请重试，当前无法判断本集使用了哪些资产。");
-        }).finally(() => {
-            if (!disposed) { setAuditLoading(false); setAuditLoaded(true); }
-        });
-        return () => { disposed = true; };
-    }, [sub, auditEp, productionOf, reloadTick]);
+    // 只有资产库需要全剧的造型图。按集核查独立订阅所选集的制作稿，不带动全剧读图。
+    const cast = useCastSources(scope, sub === "library" ? episodes : [], connected);
+    const audit = sub === "audit" ? episodes.find(ep => ep.id === auditEp) : undefined;
+    const auditQuery = useQuery({
+        ...studioProductionQuery(scope, audit?.id ?? null),
+        enabled: connected && !!audit,
+        staleTime: 0,
+        select: auditOf,
+        refetchInterval: audit && audit.stage !== "draft" ? 4_000 : false,
+    });
+    const auditError = auditQuery.isError ? "请重试，当前无法判断本集使用了哪些资产。" : null;
 
-    // 影策 refetchInterval：本地等价的「生成中」阶段每 4s 重读当前集制作稿。
-    // 本地 stage：script=剧本、assets=参考图、shots=分镜/提示词、video=成片。
-    const auditStage = episodes.find((ep) => ep.id === auditEp)?.stage;
-    const auditGenerating = sub === "audit" && ["script", "assets", "shots", "video"].includes(auditStage || "");
-    useEffect(() => {
-        if (!auditGenerating) return;
-        const timer = window.setInterval(() => { if (!document.hidden) setReloadTick((v) => v + 1); }, 4_000);
-        return () => window.clearInterval(timer);
-    }, [auditGenerating]);
-
-    const auditUsage = useMemo(
-        () => (auditLoaded && auditHasData ? buildAuditUsage(auditSource, auditAssets, auditArtifacts) : null),
-        [auditLoaded, auditHasData, auditSource, auditAssets, auditArtifacts],
-    );
-
-    const onRefreshAudit = useCallback(() => setReloadTick((v) => v + 1), []);
-
-    // 版本列表
-    useEffect(() => {
-        let disposed = false;
-        if (sub !== "versions" || !verEp) return;
-        setVerLoading(true);
-        void fetchEpisodeProductionVersions(verEp as ProductionTarget)
-            .then((r) => {
-                if (disposed) return;
-                setVersions((r.versions || []) as VersionRow[]);
-                const nums = (r.versions || []).map((v) => v.version);
-                setVerRight(nums[0] ?? null);
-                setVerLeft(nums[1] ?? nums[0] ?? null);
-            })
-            .catch(() => { if (!disposed) setVersions([]); })
-            .finally(() => { if (!disposed) setVerLoading(false); });
-        return () => { disposed = true; };
-    }, [sub, verEp]);
-
-    // 单资产版本记录（真实表 drama_asset_versions，经 /production/shared-assets 暴露）
-    useEffect(() => {
-        let disposed = false;
-        if (sub !== "versions" || !verEp) return;
-        setAssetVerLoading(true);
-        void fetchProductionSharedAssets(verEp as ProductionTarget)
-            .then((r) => { if (!disposed) setAssetVersions(r.versions || []); })
-            .catch(() => { if (!disposed) setAssetVersions([]); })
-            .finally(() => { if (!disposed) setAssetVerLoading(false); });
-        return () => { disposed = true; };
-    }, [sub, verEp, adoptedVersionTick]);
-
-    /** 版本采纳成功后：重读单资产版本列表 + 当前资产图（制作稿来源），保持真值一致。 */
-    const handleAssetAdopted = useCallback(() => {
-        setAdoptedVersionTick((v) => v + 1);
-        setReloadTick((v) => v + 1);
+    const versionId = sub === "versions" && episodes.some(ep => ep.id === verEp) ? verEp : "";
+    const versionQuery = useQuery({
+        queryKey: studioEpisodeKey(scope, versionId, "versions"),
+        enabled: connected && !!versionId,
+        staleTime: 0,
+        queryFn: async ({ signal }) => (await fetchEpisodeProductionVersions(versionId, signal)).versions || [],
+    });
+    const assetVersionQuery = useQuery({
+        queryKey: studioEpisodeKey(scope, versionId, "asset-versions"),
+        enabled: connected && !!versionId,
+        staleTime: 0,
+        queryFn: async ({ signal }) => (await fetchProductionSharedAssets(versionId, signal)).versions || [],
+    });
+    useLayoutEffect(() => { setVerLeft(null); setVerRight(null); }, [versionId]);
+    const versions = versionQuery.isError ? [] : versionQuery.data || [];
+    const assetVersions = assetVersionQuery.isError ? [] : assetVersionQuery.data || [];
+    const verRight = right ?? versions[0]?.version ?? null;
+    const verLeft = left ?? versions[1]?.version ?? versions[0]?.version ?? null;
+    const handleAssetAdopted = () => {
         onChanged();
-    }, [onChanged]);
+    };
 
     const handleRestore = async (version: number) => {
         setRestoring(true);
         try {
-            await restoreEpisodeProduction(verEp as ProductionTarget, 0, version);
+            await restoreEpisodeProduction(verEp, 0, version);
             message.success(`已回滚到第 ${version} 版`);
             onChanged();
         } catch (error) {
@@ -821,12 +755,10 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
         try {
             const n = await onExtractAssets(extractEp);
             message.success(n > 0 ? `已从剧本建档 ${n} 项设定，可为其生成参考图` : "没有新设定需要建档（可能已建过或剧本为空）");
-            onChanged();
         } catch (error) { message.error(`提取失败：${(error as Error).message}`); }
         finally { setExtracting(false); }
     };
 
-    // 影策实测：子 tab 纯文字、28px 高、8px 圆角、13px/500、12px 左右内边距、8px 间距。
     const tabs: Array<{ key: SubView; label: string }> = [
         { key: "library", label: "资产库" },
         { key: "audit", label: "按集核查" },
@@ -834,24 +766,28 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     ];
 
     return (
-        <div className="flex min-h-0 flex-1 flex-col">
-            <div className="flex items-center gap-2 border-b border-border px-5 py-3.5">
-                {tabs.map((tab) => (
-                    <button key={tab.key} type="button" onClick={() => setSub(tab.key)}
-                        className={cn("flex h-7 items-center gap-2 rounded-lg px-3 text-[13px] font-medium leading-5 transition",
-                            sub === tab.key ? "bg-accent text-foreground" : "text-muted-foreground hover:bg-muted/60")}
-                        // 影策子 tab 实测 13px/21px、8px 圆角；全局 button 重置会压掉工具类，这里内联固定。
-                        style={{ fontSize: 13, lineHeight: "21px", borderRadius: 8 }}>
-                        {tab.label}
+        <div className="group/assets relative flex min-h-0 flex-1 flex-col max-md:has-[[data-mobile-editor]]:invisible" data-studio-assets data-tools={toolsOpen}>
+            <div className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-3 md:px-5 max-md:group-data-[tools=true]/assets:pb-2">
+                <div className="flex w-full items-center justify-between gap-1 md:w-auto md:gap-4">
+                    {tabs.map(tab => (
+                        <button key={tab.key} type="button" aria-pressed={sub === tab.key} onClick={() => { setSub(tab.key); setToolsOpen(false); }}
+                            className={cn("flex h-11 items-center whitespace-nowrap border-b-2 px-1 text-xs font-medium transition-colors md:h-12 md:text-sm",
+                                sub === tab.key ? "border-primary text-primary" : "border-transparent text-muted-foreground hover:text-foreground")}>
+                            {tab.label}
+                        </button>
+                    ))}
+                    <button type="button" data-asset-tools-toggle aria-expanded={toolsOpen} onClick={() => setToolsOpen(open => !open)}
+                        className="flex h-10 min-w-10 items-center justify-center gap-1 rounded-lg px-1 text-xs font-medium text-primary hover:bg-muted md:hidden">
+                        {t("studioLayout.assetTools")} <ChevronDown className={cn("size-3.5", toolsOpen && "rotate-180")} />
                     </button>
-                ))}
+                </div>
                 {onExtractAssets ? (
-                    <span className="ml-auto flex items-center gap-1.5" data-studio-asset-extract>
+                    <span className="ml-auto flex min-w-0 flex-1 items-center gap-1.5 md:max-w-[320px] max-md:group-data-[tools=false]/assets:hidden" data-studio-asset-extract>
                         <select
                             aria-label="提取设定的剧集"
                             value={extractEp}
                             onChange={(e) => setExtractEp(e.target.value)}
-                            className="h-7 rounded border border-border bg-transparent px-1.5 text-[11px] text-muted-foreground"
+                            className="h-10 min-w-0 flex-1 truncate rounded-lg border border-border bg-card px-1.5 text-xs text-muted-foreground md:h-8"
                         >
                             <option value="">选择剧集</option>
                             {episodes.map((ep) => <option key={ep.id} value={ep.id}>第 {ep.no} 集 · {ep.title}</option>)}
@@ -861,70 +797,69 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                             onClick={() => void handleExtract()}
                             disabled={extracting}
                             title="从本集分场剧本提取角色/场景/道具并建档（影策资产段）"
-                            className="flex h-7 cursor-pointer items-center gap-1 rounded border border-primary/40 bg-primary/5 px-2 text-[11px] text-primary transition hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-50"
+                            className="flex h-10 shrink-0 cursor-pointer items-center gap-1 whitespace-nowrap rounded-lg border border-border bg-card px-2 text-xs text-primary md:h-8 transition hover:bg-primary/10 disabled:cursor-not-allowed disabled:opacity-50"
                         >
                             {extracting ? "提取中…" : "从剧本提取设定"}
                         </button>
                     </span>
                 ) : null}
-                {/* 影策同名入口「在画布中精修」是 34px 高、8px 圆角、0 12px 内距、13px 字的按钮；本行原来是无内距的
-                    纯文本链接（101×22，看着点不到），这里只对齐高度/内距/圆角/字号，保留本页 muted 文字色与 hover 底色。
-                    字号走 inline：未分层的 button 前置重置（shadcn preflight）压过 Tailwind 的 text-[13px]。 */}
-                <button type="button" onClick={() => onOpenCanvas(sharedAssetCanvasId ? { projectId: sharedAssetCanvasId } : undefined)} data-studio-open-canvas style={{ fontSize: 13 }}
-                    className={cn("flex h-[34px] shrink-0 cursor-pointer items-center rounded-[8px] px-3 font-medium text-muted-foreground transition hover:bg-muted/60 hover:text-foreground", onExtractAssets ? "" : "ml-auto")}>在画布中精修 →</button>
+                <button type="button" onClick={() => onOpenCanvas(sharedAssetCanvasId ? { projectId: sharedAssetCanvasId } : undefined)} data-studio-open-canvas
+                    className={cn("flex h-10 min-w-10 shrink-0 items-center justify-center gap-1 rounded-lg border border-border bg-card px-2 text-xs font-medium max-md:group-data-[tools=false]/assets:hidden text-muted-foreground transition hover:bg-muted hover:text-foreground md:h-8", !onExtractAssets && "ml-auto")}>
+                    <span className="max-[374px]:sr-only">在画布中精修</span><ArrowUpRight className="size-4" />
+                </button>
             </div>
 
             {sub === "library" ? (
-                <StudioCastPanel dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={castSources} artStyle={artStyle} loading={loading} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} initialKind={initialKind} focusAsset={focusAsset} />
+                <StudioCastPanel key={directorAssetKey} dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={cast.sources} artStyle={artStyle} loading={loading || cast.pending} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} initialKind={initialKind} focusAsset={focusAsset} />
             ) : sub === "audit" ? (
                 <EpisodeAuditView
                     episodes={episodes}
                     auditEp={auditEp}
-                    setAuditEp={selectAuditEp}
-                    usage={auditUsage}
-                    loading={auditLoading}
-                    error={auditHasData ? null : auditError}
-                    notice={auditHasData ? auditError : null}
-                    onRefresh={onRefreshAudit}
+                    setAuditEp={setAuditEp}
+                    usage={auditQuery.data ?? null}
+                    loading={auditQuery.isFetching}
+                    error={auditQuery.data ? null : auditError}
+                    notice={auditQuery.data ? auditError : null}
+                    onRefresh={() => { void auditQuery.refetch(); }}
                     onOpenSegment={(episodeId, segmentId) => onOpenSegment?.(episodeId, segmentId)}
-                    onOpenCast={(asset) => onOpenCast?.(asset)}
+                    onOpenCast={(asset) => { setSub("library"); onOpenCast?.(asset); }}
                 />
             ) : (
-                <div className="min-h-0 flex-1 overflow-y-auto px-6 py-4">
-                    <div className="mb-3 flex items-center gap-2 text-xs">
+                <div className="min-h-0 flex-1 overflow-y-auto px-3 py-4 md:px-5">
+                    <div className="mb-3 flex flex-wrap items-center gap-2 text-xs">
                         <span className="text-muted-foreground">剧集</span>
-                        <select value={verEp} onChange={(e) => selectVerEp(e.target.value)}
-                            className="h-8 rounded-md border border-border bg-background px-2 text-xs outline-none">
+                        <select aria-label={t("studioLayout.versionEpisode")} value={verEp} onChange={(e) => setVerEp(e.target.value)}
+                            className="h-10 min-w-0 flex-1 truncate rounded-lg border border-border bg-card px-2 text-xs md:h-8 md:max-w-[320px]">
                             {episodes.map((ep) => <option key={ep.id} value={ep.id}>第 {ep.no} 集 · {ep.title}</option>)}
                         </select>
-                        <span className="ml-auto text-[11px] text-muted-foreground">发布/回滚会写制作稿 revision</span>
+                        <span className="ml-auto text-[11px] text-muted-foreground max-md:w-full">发布/回滚会写制作稿 revision</span>
                     </div>
-                    {verLoading ? (
+                    {versionQuery.isFetching ? (
                         <AuditStateView icon={LoaderCircle} title="读取版本记录…" description="正在读取本集制作稿版本与单资产版本。" loading />
-                    ) : versions.length || assetVersions.length || assetVerLoading ? (
+                    ) : versions.length || assetVersions.length || assetVersionQuery.isFetching ? (
                         <>
                             {versions.length ? (
                                 <>
-                                    <div className="mb-3 flex items-center gap-2 rounded-lg border border-border bg-card/40 p-3 text-xs">
-                                        <ArrowLeftRight className="size-4 text-muted-foreground" />
-                                        <span className="text-muted-foreground">对比</span>
-                                        <select value={verLeft ?? ""} onChange={(e) => setVerLeft(Number(e.target.value))} className="h-7 rounded border border-border bg-background px-2 text-xs">
+                                    <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-card p-3 text-xs">
+                                        <ArrowLeftRight className="hidden size-4 text-muted-foreground md:block" />
+                                        <span className="text-muted-foreground max-md:sr-only">对比</span>
+                                        <select aria-label={t("studioLayout.versionLeft")} value={verLeft ?? ""} onChange={(e) => setVerLeft(Number(e.target.value))} className="h-10 min-w-0 max-w-full max-md:flex-1 truncate rounded-md border border-border bg-background px-2 text-xs md:h-8">
                                             {versions.map((v) => <option key={v.version} value={v.version}>v{v.version} · {v.stage}</option>)}
                                         </select>
                                         <span className="text-muted-foreground">vs</span>
-                                        <select value={verRight ?? ""} onChange={(e) => setVerRight(Number(e.target.value))} className="h-7 rounded border border-border bg-background px-2 text-xs">
+                                        <select aria-label={t("studioLayout.versionRight")} value={verRight ?? ""} onChange={(e) => setVerRight(Number(e.target.value))} className="h-10 min-w-0 max-w-full max-md:flex-1 truncate rounded-md border border-border bg-background px-2 text-xs md:h-8">
                                             {versions.map((v) => <option key={v.version} value={v.version}>v{v.version} · {v.stage}</option>)}
                                         </select>
                                     </div>
-                                    <div className="grid grid-cols-2 gap-3">
+                                    <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                                         {[verLeft, verRight].map((ver, idx) => {
                                             const v = versions.find((x) => x.version === ver);
                                             return (
-                                                <div key={idx} className="rounded-lg border border-border bg-card/40 p-3">
+                                                <div key={idx} className="min-w-0 rounded-lg border border-border bg-card p-3 [overflow-wrap:anywhere]">
                                                     <div className="mb-2 flex items-center justify-between">
                                                         <span className="text-sm font-semibold">v{v?.version ?? "—"} · {v?.stage || "—"}</span>
                                                         {v ? <button type="button" disabled={restoring} onClick={() => confirmRestore(v.version)}
-                                                            className="flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground disabled:opacity-50">
+                                                            className="flex h-10 shrink-0 items-center gap-1 text-xs text-muted-foreground hover:text-foreground disabled:opacity-50 md:h-7">
                                                             <RotateCcw className="size-3" /> 回滚
                                                         </button> : null}
                                                     </div>
@@ -941,7 +876,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                                     </div>
                                 </>
                             ) : null}
-                            {assetVersions.length || assetVerLoading ? <AssetVersionCompare versions={assetVersions} loading={assetVerLoading} onAdopted={handleAssetAdopted} /> : null}
+                            {assetVersions.length || assetVersionQuery.isFetching ? <AssetVersionCompare versions={assetVersions} loading={assetVersionQuery.isFetching} onAdopted={handleAssetAdopted} /> : null}
                         </>
                     ) : (
                         <AuditStateView icon={History} title="本集还没有发布版本" description="在分镜改编里点「写稿」发布后会出现版本记录。" />

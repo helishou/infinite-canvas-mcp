@@ -1,3 +1,4 @@
+import type { CanvasGraphIndex } from "./canvas-graph-index";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 
 export type OrderedGroupSlot = string | null;
@@ -59,7 +60,7 @@ export function orderedGroupDisplaySlots(slots: OrderedGroupSlot[], columns = CO
     return [...occupied, ...Array.from({ length: emptyCount }, () => null)];
 }
 
-export function orderedGroupLayout(group: CanvasNodeData, slotCount: number): OrderedGroupLayout[] {
+function orderedGroupGrid(group: CanvasNodeData, slotCount: number) {
     const columns = orderedGroupColumnCount(group);
     const rows = Math.ceil(Math.max(slotCount, 1) / columns);
     // 槽位必须始终留在组框内；固定的 80px 下限会在缩小组框后把末列/末行画到框外。
@@ -69,23 +70,32 @@ export function orderedGroupLayout(group: CanvasNodeData, slotCount: number): Or
     const gapY = rows > 1 ? Math.min(GAP, Math.max(0, (availableHeight - rows) / (rows - 1))) : 0;
     const width = Math.max(0, (availableWidth - gapX * (columns - 1)) / columns);
     const height = Math.max(0, (availableHeight - gapY * (rows - 1)) / rows);
-    return Array.from({ length: slotCount }, (_, index) => ({
+    return { columns, width, height, stepX: width + gapX, stepY: height + gapY };
+}
+
+function orderedGroupCell(grid: ReturnType<typeof orderedGroupGrid>, index: number): OrderedGroupLayout {
+    return {
         index,
-        x: PADDING.left + (index % columns) * (width + gapX),
-        y: PADDING.top + Math.floor(index / columns) * (height + gapY),
-        width,
-        height,
-    }));
+        x: PADDING.left + (index % grid.columns) * grid.stepX,
+        y: PADDING.top + Math.floor(index / grid.columns) * grid.stepY,
+        width: grid.width,
+        height: grid.height,
+    };
+}
+
+export function orderedGroupLayout(group: CanvasNodeData, slotCount: number): OrderedGroupLayout[] {
+    const grid = orderedGroupGrid(group, slotCount);
+    return Array.from({ length: slotCount }, (_, index) => orderedGroupCell(grid, index));
 }
 
 export function orderedGroupDropTarget(group: CanvasNodeData, slotCount: number, point: { x: number; y: number }, slotAreas?: OrderedGroupDropArea[]) {
-    const layouts = orderedGroupLayout(group, slotCount);
+    const layouts = slotAreas ? undefined : orderedGroupLayout(group, slotCount);
     const columns = orderedGroupColumnCount(group);
     const localX = point.x - group.position.x;
     const localY = point.y - group.position.y;
     const inside =
         slotAreas?.find((area) => point.x >= area.x && point.x <= area.x + area.width && point.y >= area.y && point.y <= area.y + area.height) ??
-        (!slotAreas ? layouts.find((cell) => localX >= cell.x && localX <= cell.x + cell.width && localY >= cell.y && localY <= cell.y + cell.height) : undefined);
+        layouts?.find((cell) => localX >= cell.x && localX <= cell.x + cell.width && localY >= cell.y && localY <= cell.y + cell.height);
     if (inside) {
         // 留出成员左右两侧作为宽阔的插入区；中央仍可交换组内成员或替换组外成员。
         // 这样无需精确命中仅有 GAP 宽度的列间空隙。
@@ -95,12 +105,13 @@ export function orderedGroupDropTarget(group: CanvasNodeData, slotCount: number,
         return { kind: "slot" as const, index: inside.index };
     }
     if (localX < PADDING.left || localX > group.width - PADDING.right || localY < PADDING.top || localY > group.height - PADDING.bottom) return null;
-    const first = layouts[0];
+    const cells = layouts ?? orderedGroupLayout(group, slotCount);
+    const first = cells[0];
     if (first && slotCount % columns !== 0) {
         const gapX = columns > 1 ? Math.min(GAP, Math.max(0, (group.width - PADDING.left - PADDING.right - columns) / (columns - 1))) : 0;
         const endCell = {
             x: PADDING.left + (slotCount % columns) * (first.width + gapX),
-            y: layouts[layouts.length - 1].y,
+            y: cells[cells.length - 1].y,
             width: first.width,
             height: first.height,
         };
@@ -108,7 +119,7 @@ export function orderedGroupDropTarget(group: CanvasNodeData, slotCount: number,
     }
     let nearest = 0;
     let distance = Number.POSITIVE_INFINITY;
-    layouts.forEach((cell) => {
+    cells.forEach((cell) => {
         const centerX = cell.x + cell.width / 2;
         const centerY = cell.y + cell.height / 2;
         const next = (localX - centerX) ** 2 + (localY - centerY) ** 2;
@@ -117,7 +128,7 @@ export function orderedGroupDropTarget(group: CanvasNodeData, slotCount: number,
             nearest = cell.index;
         }
     });
-    const target = layouts[nearest];
+    const target = cells[nearest];
     if (!target) return { kind: "gap" as const, index: 0 };
     const centerX = target.x + target.width / 2;
     const centerY = target.y + target.height / 2;
@@ -126,33 +137,35 @@ export function orderedGroupDropTarget(group: CanvasNodeData, slotCount: number,
     return { kind: "gap" as const, index: before ? nearest : nearest + 1 };
 }
 
-export function orderedGroupMemberPosition(group: CanvasNodeData, slotIndex: number, node: CanvasNodeData, slotCount: number) {
-    const cell = orderedGroupLayout(group, slotCount)[slotIndex];
-    if (!cell) return node.position;
-    const size = orderedGroupMemberSize(group, slotIndex, node, slotCount);
+/** Geometry of a single slot is independent of its neighbours once grid metrics are known. */
+export function orderedGroupMemberBounds(group: CanvasNodeData, slotIndex: number, node: CanvasNodeData, slotCount: number): OrderedGroupResizeBounds {
+    if (!Number.isInteger(slotIndex) || slotIndex < 0 || !(slotIndex < Math.floor(slotCount))) {
+        return { position: node.position, width: node.width, height: node.height };
+    }
+    const cell = orderedGroupCell(orderedGroupGrid(group, slotCount), slotIndex);
+    const scale = Math.min(1, cell.width / Math.max(node.width, 1), cell.height / Math.max(node.height, 1));
+    const width = node.width * scale, height = node.height * scale;
     return {
-        x: group.position.x + cell.x + (cell.width - size.width) / 2,
-        y: group.position.y + cell.y + (cell.height - size.height) / 2,
+        position: {
+            x: group.position.x + cell.x + (cell.width - width) / 2,
+            y: group.position.y + cell.y + (cell.height - height) / 2,
+        },
+        width,
+        height,
     };
 }
 
-export function orderedGroupMemberSize(group: CanvasNodeData, slotIndex: number, node: CanvasNodeData, slotCount: number) {
-    const cell = orderedGroupLayout(group, slotCount)[slotIndex];
-    if (!cell) return { width: node.width, height: node.height };
-    const scale = Math.min(1, cell.width / Math.max(node.width, 1), cell.height / Math.max(node.height, 1));
-    return { width: node.width * scale, height: node.height * scale };
-}
-
-export function orderedGroupResizeLayout(group: CanvasNodeData, bounds: OrderedGroupResizeBounds, nodes: CanvasNodeData[]) {
+export function orderedGroupResizeLayout(group: CanvasNodeData, bounds: OrderedGroupResizeBounds, nodes: CanvasNodeData[], graph?: CanvasGraphIndex) {
     const resizedGroup = { ...group, ...bounds };
-    const slots = orderedGroupSlots(resizedGroup, nodes);
+    const slots = orderedGroupSlots(resizedGroup, nodes, graph);
+    const nodeById = graph?.nodeById ?? new Map(nodes.map(node => [node.id, node]));
     const displaySlots = orderedGroupDisplaySlots(slots, orderedGroupColumnCount(group));
     const previousCells = orderedGroupLayout(group, displaySlots.length);
     const nextCells = orderedGroupLayout(resizedGroup, displaySlots.length);
     const result = new Map<string, OrderedGroupResizeBounds>();
     slots.forEach((nodeId, slotIndex) => {
         if (!nodeId) return;
-        const node = nodes.find((item) => item.id === nodeId);
+        const node = nodeById.get(nodeId);
         const previousCell = previousCells[slotIndex];
         const cell = nextCells[slotIndex];
         if (!node || !previousCell || !cell) return;
@@ -254,9 +267,7 @@ export function syncOrderedGroupMembership(nodes: CanvasNodeData[], nodeId: stri
         nextNodes = nextNodes.map((node) => {
             const slotIndex = indices.get(node.id);
             if (slotIndex === undefined) return node;
-            const position = orderedGroupMemberPosition(groupWithSlots, slotIndex, node, displayCount);
-            const size = orderedGroupMemberSize(groupWithSlots, slotIndex, node, displayCount);
-            return { ...node, position, ...size };
+            return { ...node, ...orderedGroupMemberBounds(groupWithSlots, slotIndex, node, displayCount) };
         });
     });
     return nextNodes;

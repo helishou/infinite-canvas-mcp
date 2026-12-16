@@ -34,6 +34,34 @@ import { productionImageInput } from "@basketikun/canvas-agent/reference-contrac
  * 适配，不再给每个入口各写一套分支。
  */
 import { CanvasH3Runner } from "./h3-runner.js";
+import type { H3DraftSnapshot } from "./h3-clip-inputs.js";
+
+type H3BatchTarget = { nodeId: string; segmentId: string };
+
+function assertH3BatchTargets(command: CanvasGenerationCommand, project: CanvasProject | null | undefined, targets: readonly H3BatchTarget[]) {
+    const key = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
+    const wanted = new Set(targets.map(target => key(target.nodeId, target.segmentId)));
+    const nodes = new Set(command.nodeIds);
+    const clips = new Set(command.segmentIds);
+    const found = new Set<string>();
+    for (const node of (project?.nodes || []) as Array<Record<string, any>>) {
+        const nodeId = String(node.id || "");
+        if (!nodes.has(nodeId) || !String(node.type || "").includes("minimax")) continue;
+        const segments = Array.isArray(node.metadata?.segments) ? node.metadata.segments : [];
+        for (const segment of segments) {
+            const segmentId = String(segment?.id || "");
+            if (!clips.has(segmentId)) continue;
+            const pair = key(nodeId, segmentId);
+            if (!wanted.has(pair) || found.has(pair)) {
+                throw Object.assign(new Error("不同 Clip 的身份重复，无法精确批量提交。请按节点分别提交"), { code: "H3_BATCH_SCOPE_MISMATCH" });
+            }
+            found.add(pair);
+        }
+    }
+    if (found.size !== wanted.size) {
+        throw Object.assign(new Error("所选 Clip 已不再存在或已改变归属，请刷新画布再提交"), { code: "H3_BATCH_SCOPE_MISMATCH" });
+    }
+}
 
 export class CanvasGenerationService {
     private productionObserver?: {
@@ -55,7 +83,7 @@ export class CanvasGenerationService {
         private readonly db?: BackendDatabase,
     ) {}
 
-    async start(command: CanvasGenerationCommand, options?: { productionManaged: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown> }) {
+    async start(command: CanvasGenerationCommand, options?: { productionManaged?: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown>; h3BatchTargets?: readonly H3BatchTarget[] }) {
         const key = command.idempotencyKey || command.clientTaskId;
         const callerHash = inputHash(command);
         const existing = key ? this.stores.tasks.get(key) : null;
@@ -71,8 +99,10 @@ export class CanvasGenerationService {
             const active = this.stores.tasks.list({ projectId: prepared.command.projectId, nodeIds: [prepared.command.nodeId] }).find(task => ["queued", "running", "awaiting_confirmation"].includes(task.status) && (task.kind === "canvas-image" || task.input.mode === "image") && (!prepared.command.imageIds?.length || !(task.input.imageIds as string[] | undefined)?.length || prepared.command.imageIds.some(id => (task.input.imageIds as string[]).includes(id))));
             if (active) throw Object.assign(new Error(`图片目标正在由任务 ${active.id} 生成，请使用原任务入口`), { code: "TARGET_OCCUPIED", taskId: active.id });
         }
-        const executionProject = options?.executionProject || (prepared as any).executionProject;
-        const result = (await this.dispatch(prepared.command)) as { task?: { id: string }; taskId?: string } | undefined;
+        // Only the backend can supply a snapshot. Never trust a command flag to select its draft.
+        const source = options?.executionProject ? options : prepared;
+        const frozen = source.executionProject ? { project: source.executionProject, defaults: source.executionDefaults ?? {} } : undefined;
+        const result = (await this.dispatch(prepared.command, frozen, options?.h3BatchTargets)) as { task?: { id: string }; taskId?: string } | undefined;
         if (!result) throw new Error("画布生成没有返回任务");
         const taskId = result.taskId ?? result.task?.id;
         if (!taskId) throw new Error("画布生成没有返回任务 ID");
@@ -80,7 +110,7 @@ export class CanvasGenerationService {
         return { ...result, taskId };
     }
 
-    private async dispatch(command: CanvasGenerationCommand) {
+    private async dispatch(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot, h3BatchTargets?: readonly H3BatchTarget[]) {
         const project = command.projectId ? this.stores.projects?.get?.(command.projectId) : undefined;
         const node = (project?.nodes as Array<Record<string, any>> || []).find(item => item.id === command.nodeId);
         if (node?.metadata?.sharedAssetOrigin && command.params?.writeBackToTarget) throw new Error("共享引用不能原位生成，请到源资产画布编辑");
@@ -100,7 +130,11 @@ export class CanvasGenerationService {
             if (!latest || latest.metadata.approvedId !== origin.approvedId) throw Object.assign(new Error("共享引用正在等待素材版本更新"), { code: "SHARED_ASSET_UPDATE" });
         }
         // H3 uses its own runner validation and does not participate in generic loop slots.
-        if (operation === "h3-run") return this.startH3(command);
+        if (operation === "h3-run") {
+            // Recheck the concrete pair scope against the execution snapshot, even if the canvas changed after preflight.
+            if (h3BatchTargets) assertH3BatchTargets(command, frozen?.project || project, h3BatchTargets);
+            return this.startH3(command, frozen);
+        }
         validateLoopGenerationCommand(command, command.projectId ? this.stores.projects.get(command.projectId) : null);
         const script = command.model ? resolveModelScript(this.stores.settings?.get?.("ai.config"), command.model) : "";
         if (script) {
@@ -131,10 +165,10 @@ export class CanvasGenerationService {
         return this.h3.preview(command as Parameters<CanvasH3Runner["preview"]>[0]);
     }
 
-    private startH3(command: CanvasGenerationCommand) {
+    private startH3(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot) {
         if (!this.h3) throw new Error("H3 执行器未初始化");
         if (!command.projectId || (!command.nodeId && !command.nodeIds?.length)) throw new Error("H3 生成缺少 projectId 或节点 ID");
-        const task = this.h3.start({
+        const input = {
             projectId: command.projectId,
             ...(command.nodeId ? { nodeId: command.nodeId } : {}),
             ...(command.nodeIds?.length ? { nodeIds: command.nodeIds } : {}),
@@ -147,7 +181,9 @@ export class CanvasGenerationService {
             ...(command.forceRegenerate !== undefined ? { forceRegenerate: command.forceRegenerate } : {}),
             ...(command.expectedPlanHash ? { expectedPlanHash: command.expectedPlanHash } : {}),
             ...(command.params ? { params: command.params } : {}),
-        }, command.idempotencyKey || command.clientTaskId);
+        };
+        const key = command.idempotencyKey || command.clientTaskId;
+        const task = frozen ? this.h3.startFrozen(input, key, frozen.project, frozen.defaults) : this.h3.start(input, key);
         return { task, taskId: task.id, executor: "h3" as const };
     }
 

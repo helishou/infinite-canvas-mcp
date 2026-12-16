@@ -219,6 +219,18 @@ async function promptsFixture(utterances: UtteranceLike[], shots: ShotLike[]) {
     raw.close();
     const store = new PipelineStore(file);
     const state = { prompts: [] as string[], ops: [] as Array<Record<string, any>>, revision: 4 };
+    const writerReply = [
+        "subject_definitions:\n<Subject 1> is 沈砚. <Subject 2> is 赵孟坚.",
+        "summary:\n[Ref2VA] A letter reveals an old secret.",
+        "retention_analysis:\nNo reference pictures are bound.",
+        "detailed_description:\n" + shots.map((shot, index) => {
+            const lines = utterances.filter(u => u.start?.shotId === shot.id).map(u =>
+                `<Subject ${u.speakerName === "赵孟坚" ? 2 : 1}> (S1) says with <voice>: <d>[Chinese] ${u.text}</d>`);
+            return `[Shot ${index + 1}] ${index * 4}–${(index + 1) * 4}s ${shot.visual} ${lines.join(" ")}`;
+        }).join("\n"),
+        "overall_soundscape:\nPaper rustles.",
+        "non_diegetic_music:\nN/A",
+    ].join("\n\n");
     const canvasNodes = [{
         id: "h3-node-1", type: "h3",
         metadata: { segments: [{ id: "cs-1", prompt: "", productionClipProjection: { targetId: "seg-1" } }] },
@@ -246,7 +258,7 @@ async function promptsFixture(utterances: UtteranceLike[], shots: ShotLike[]) {
                 return send({ ok: true, taskId: `task-${state.prompts.length}` });
             }
             if (req.method === "GET" && /^\/tasks\/task-\d+$/.test(url)) {
-                return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content: "重写后的完整提示词" }] } } });
+                return send({ ok: true, task: { status: "succeeded", result: { texts: [{ content: writerReply }] } } });
             }
             if (req.method === "GET" && url === "/canvas/projects/canvas-backfill-dialogue") {
                 return send({ ok: true, project: { id: "canvas-backfill-dialogue", revision: state.revision } });
@@ -288,6 +300,10 @@ test("runPrompts 能读到 backfill 产出的逐字台词并写进提示词", as
         assert.match(prompt, /台词：(?:赵孟坚：)?“寒波寺那晚，是我把他骗去的。”/, "后段台词进入素材稿（可带说话人名）");
         assert.doesNotMatch(prompt, /绝对无台词.*寒波寺那晚/, "不再是零台词素材稿");
         assert.equal(f.state.ops.length, 1, "写回画布段");
+        assert.equal(f.state.ops[0].segmentId, "cs-1");
+        for (const line of backfilled.utterances) {
+            assert.ok(f.state.ops[0].patch.prompt.includes(`<d>[Chinese] ${line.text}</d>`), "写回时保留逐字台词");
+        }
     } finally { await f.close(); }
 });
 

@@ -1,5 +1,6 @@
 import { create } from "zustand";
 
+import type { ProductionDestination } from "@/lib/production-navigation";
 import type { ProductionPresentation } from "@/services/backend-api";
 
 export type ProductionFollowTarget = {
@@ -9,6 +10,7 @@ export type ProductionFollowTarget = {
     runId?: string;
     threadId?: string;
     mode?: "asset" | "drama";
+    destination?: ProductionDestination;
 };
 
 type StoredState = { target?: ProductionFollowTarget; following: boolean; pauseReason: string; lastPath: string; tabOrigin: number };

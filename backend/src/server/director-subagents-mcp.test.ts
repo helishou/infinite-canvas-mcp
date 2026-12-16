@@ -21,9 +21,9 @@ test("HTTP MCP binds a formal draft, continues partial on the same thread, adopt
     const db = new BackendDatabase(path.join(root, "fixture.sqlite")), stores = createStores(db), events = new BackendEventBus();
     db.createCanvasProject({ id: "canvas", title: "roundtrip", nodes: [], connections: [] });
     const production = new EpisodeProductionService(db, events, root, true, () => {});
-    const source = { brief: "two scenes", script_scenes: [{ id: "A" }, { id: "B" }], shots: [{ id: "SA", source_scene_id: "A", scene_id: "A", title: "old", start_frame: 0, end_frame: 120 }, { id: "SB", source_scene_id: "B", scene_id: "B", start_frame: 120, end_frame: 240 }], segments: [], asset_plan: [], asset_cards: [] };
+    const source = { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 }, subject_registry: [], brief: "two scenes", script_scenes: [{ id: "A" }, { id: "B" }], shots: [{ id: "SA", source_scene_id: "A", scene_id: "A", title: "old", duration_frames: 120, story_order: 0, timeline_id: "main" }, { id: "SB", source_scene_id: "B", scene_id: "B", duration_frames: 120, story_order: 1, timeline_id: "main" }], segments: [{ id: "clip-a", shot_ids: ["SA"], mode: "T2VA" }, { id: "clip-b", shot_ids: ["SB"], mode: "T2VA" }], asset_plan: [], asset_cards: [] };
     const director: DirectorProduction = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" }, source, sourceHash: compilationHash(source), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], workflow: { contentDeliveryMode: "interactive_segment" }, unresolved: [], executionAuthorized: false };
-    production.edit("canvas", { operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    await production.edit("canvas", { operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
     let turns = 0, settle: (() => void) | undefined;
     const service = new DirectorSubagents(stores, { run: request => {
         turns++; if (turns > 1) assert.equal(request.threadId, "same-worker");
@@ -33,7 +33,7 @@ test("HTTP MCP binds a formal draft, continues partial on the same thread, adopt
     const app = express(); app.use(express.json());
     app.get("/plugins/mcp", (_req, res) => res.json({ declarations: [] })); app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
     app.get("/tasks", (req, res) => { res.json({ tasks: String(req.query.taskIds).split(",").map(id => stores.tasks.get(id)) }); if (settle) { const finish = settle; settle = undefined; setImmediate(finish); } });
-    app.post("/canvas/projects/:id/production/ops", (req, res) => { try { res.json({ production: production.edit(req.params.id, req.body) }); } catch (error) { res.status(400).json({ error: String(error) }); } });
+    app.post("/canvas/projects/:id/production/ops", async (req, res) => { try { res.json({ production: await production.edit(req.params.id, req.body) }); } catch (error) { res.status(400).json({ error: String(error) }); } });
     registerDirectorSubagentRoutes(app, service);
     const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
     const config = { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "fixture", port: 0, origins: [] };

@@ -7,8 +7,9 @@ import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
+import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 import { CanvasH3Runner } from "./h3-runner.js";
-const localProvider = () => ({ ready: () => false, queue: { select: () => "local", unreserve() {} } });
+
 
 type RunInput = Parameters<CanvasH3Runner["start"]>[0];
 
@@ -24,21 +25,19 @@ function fixture(t: TestContext) {
         { id: "clip-b", prompt: "Another bell.", mode: "t2v", duration: 4 },
         { id: "clip-c", prompt: "Third bell.", mode: "t2v", duration: 4 },
     ] } }], connections: [] });
-    // 外部执行边界：不真正生成，挂起等待释放；记录每次提交的子任务。
-    const comfy = {
-        async run(_preset: string, input: Record<string, unknown>, params: Record<string, unknown>, _url?: string, id?: string) {
-            const child = stores.tasks.create(id!, "comfyui:minimax-h3", input, params);
+    const dispatcher = {
+        generationSettings: () => ({}),
+        start(input: CanvasVideoGenerationInput, bind?: (task: ReturnType<typeof stores.tasks.create>) => void) {
+            const child = stores.tasks.create(input.clientTaskId!, "canvas-video", input, input.params || {});
             submitted.push(child.id);
-            await new Promise<void>((resolve) => { (comfy as any)._release = resolve; });
-            return stores.tasks.update(child.id, { status: "failed", error: "isolated" });
+            bind?.(child);
+            stores.tasks.update(child.id, { status: "failed", error: "isolated" });
+            return { taskId: child.id };
         },
-        resume() {},
-        cancel() {},
-        settle() { const r = (comfy as any)._release; if (r) { (comfy as any)._release = null; r(); } },
     };
-    const runner = () => new CanvasH3Runner(stores, events, comfy as never, localProvider() as never);
-    t.after(() => { comfy.settle(); db.close(); rmSync(directory, { recursive: true, force: true }); });
-    return { stores, events, runner, submitted, comfy };
+    const runner = () => new CanvasH3Runner(stores, events, dispatcher as never);
+    t.after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+    return { stores, runner, submitted };
 }
 
 /**
@@ -61,6 +60,10 @@ test("在跑任务 plans 覆盖了失败段但该段未实际锁定时，允许�
     const created = f.runner().start({ projectId: "p", nodeId: "n", segmentId: "clip-b" } as RunInput, "retry-clip-b");
     assert.equal(created.kind, "canvas-h3-run");
     assert.notEqual(created.id, parent.id, "应为重试创建新任务，而非返回占用它的父任务");
+    for (let i = 0; i < 100 && f.stores.tasks.get(created.id)?.status !== "failed"; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(f.stores.tasks.get(created.id)?.status, "failed");
+    assert.equal(f.submitted.length, 1);
+    assert.equal(f.stores.tasks.get(parent.id)?.status, "running");
 });
 
 /**

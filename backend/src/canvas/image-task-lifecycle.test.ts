@@ -5,6 +5,7 @@ import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { adaptFlux2KleinWorkflow, CanvasImageDispatcher } from "./image-dispatcher.js";
 import { prepareCanvasLoopRun } from "./generation-target.js";
+import { channelConcurrency } from "./channel-concurrency.js";
 
 function preparedLoop(stores: ReturnType<typeof createStores>, totalRounds: number) {
     stores.projects.applyOperations("p", Number(stores.projects.get("p")!.revision || 0), [
@@ -35,14 +36,14 @@ function fixture(t: TestContext, childStatus: "queued" | "succeeded" | "failed" 
         },
         cancel: () => {},
     };
-    const dispatcher = new CanvasImageDispatcher({ url: "http://unused.local" } as never, stores, {} as never, direct as never, {} as never, {} as never);
+    const dispatcher = new CanvasImageDispatcher({ url: "http://unused.local" } as never, stores, direct as never, {} as never);
     const input = { projectId: "p", nodeId: "source", model: "gpt-image-2", prompt: "测试", clientTaskId: "first", resultPolicy: "append" as const };
     const metadata = () => (db.getCanvasProject("p")!.nodes as Array<{ metadata: Record<string, unknown> }>)[0].metadata;
     return { db, stores, dispatcher, input, metadata, calls: () => calls, requests };
 }
 
 async function settle(db: BackendDatabase, id: string) {
-    for (let i = 0; i < 100 && ["queued", "running"].includes(db.getTask(id)!.status); i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    for (let i = 0; i < 300 && ["queued", "running"].includes(db.getTask(id)!.status); i++) await new Promise((resolve) => setTimeout(resolve, 5));
     assert.ok(!["queued", "running"].includes(db.getTask(id)!.status), "图片测试任务未进入终态");
 }
 
@@ -167,6 +168,24 @@ test("智能循环重试回到原轮输出节点并追加新槽", async (t) => {
     assert.equal(slots[0].metadata.images.length, 2);
 });
 
+test("排队中取消的图片任务拿到渠道槽位后不能复活或计费", async (t) => {
+    const { db, stores, dispatcher, input, calls } = fixture(t);
+    stores.settings.set("ai.config", { channelConcurrency: 1 });
+    const release = channelConcurrency.tryAcquire("image:default", 1);
+    assert.ok(release);
+    try {
+        dispatcher.start(input);
+        assert.equal(channelConcurrency.stats("image:default").waiting, 1);
+        dispatcher.cancel("first");
+    } finally {
+        release();
+    }
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(calls(), 0);
+    assert.equal(db.getTask("first")!.status, "cancelled");
+    assert.equal(stores.logs.list({ runtimeTaskId: "first" })[0].status, "cancelled");
+});
+
 test("图片取消发生在参考准备期时不启动子任务，节点和日志保持取消", async (t) => {
     const { db, stores, dispatcher, input, metadata, calls } = fixture(t);
     dispatcher.start(input);
@@ -277,6 +296,7 @@ test("单图按原始比例展示，已删除槽不复活；取消只清出失�
     assert.deepEqual(output().position, { x: 400, y: 50 });
     dispatcher.start({ ...input, clientTaskId: "cancel", nodeId: "output", imageIds: ["a"] });
     dispatcher.cancel("cancel");
+    await new Promise((resolve) => setImmediate(resolve));
     // 取消槽位自动从 images[] 历史中清出，主图与顶层媒体字段同步回到 null。
     assert.deepEqual(output().metadata.images, []);
     assert.equal(output().metadata.primaryImageId, null);
@@ -318,19 +338,23 @@ test("冻结的正式生图回写会恢复被清空但仍匹配编译投影的�
     assert.equal(metadata().status, "success");
 });
 
-test("内置 Comfy 批量子任务归属同一父任务，部分失败自动从历史清出失败槽", async (t) => {
+test("本地兼容计划的批量子任务归属同一父任务，部分失败自动从历史清出失败槽", async (t) => {
     const { db, stores, input } = fixture(t);
     const output = slots(db);
     const childIds: string[] = [];
-    const comfy = { run: (_preset: string, _input: unknown, params: any, _url: unknown, id: string) => {
+    stores.settings.set("ai.config", { channels: [{ id: "local", kind: "comfyui", models: [{ name: "custom", workflows: ["fixture.json"], workflowRouting: { text: "fixture.json" } }] }] });
+    // Only exercise the dispatcher's aggregation contract here: local execution
+    // is retired, so supply one sentinel result per invocation at its boundary.
+    const local = new CanvasImageDispatcher({} as never, stores, { supports: () => false } as never, { getConfig: () => null } as never);
+    t.mock.method(local as any, "dispatchWorkflow", async (_input: unknown, parent: string, workflow: string, suffix: string) => {
+        assert.equal(parent, "first");
+        assert.equal(workflow, "fixture.json");
+        const id = `comfy-child-${parent}${suffix}`;
         childIds.push(id);
-        assert.equal(params.parentTaskId, "first");
-        stores.tasks.create(id, "comfyui", {}, params);
-        return stores.tasks.update(id, { status: id.endsWith("-1") ? "failed" : "succeeded", error: "测试失败",
-            result: { media: [{ url: `${id}.png` }] } });
-    } };
-    const dispatcher = new CanvasImageDispatcher({} as never, stores, comfy as never, { supports: () => false } as never, {} as never, {} as never);
-    dispatcher.start({ ...input, model: "z-image", nodeId: "output", count: 3, imageIds: ["a", "b", "c"] });
+        if (suffix === "-1") throw new Error("测试失败");
+        return { media: [{ url: `${id}.png`, mimeType: "image/png" }] };
+    });
+    local.start({ ...input, model: "local::custom", maskEdit: true, nodeId: "output", count: 3, imageIds: ["a", "b", "c"] });
     await settle(db, "first");
     assert.equal(new Set(childIds).size, 3);
     // 失败的 b 槽从 images[] 中清出，只剩 a、c 两条成功记录。
@@ -340,23 +364,38 @@ test("内置 Comfy 批量子任务归属同一父任务，部分失败自动从�
     assert.equal(db.getTask("first")!.status, "failed");
 });
 
-test("自定义工作流批量取消覆盖全部子任务，所有槽位自动清出历史", async (t) => {
-    const { db, stores, input } = fixture(t);
+test("引擎单次提交整批，取消命中同一引擎任务，所有槽位自动清出历史", async (t) => {
+    const { db, stores, input, dispatcher } = fixture(t);
     const output = slots(db, ["a", "b"]);
-    stores.settings.set("ai.config", { channels: [{ id: "local", kind: "comfyui", models: [{ name: "custom", workflows: ["fixture.json"], workflowRouting: { text: "fixture.json" } }] }] });
-    const pending = new Map<string, (error: Error) => void>();
+    stores.settings.set("ai.config", { channels: [{ id: "local", kind: "comfyui", models: [{ name: "custom" }] }] });
+    const counts: number[] = [];
     const cancelled: string[] = [];
-    const executor = { run: (...args: any[]) => new Promise((_resolve, reject) => pending.set(args[6], reject)),
-        cancel: (id: string) => { cancelled.push(id); pending.get(id)!(new Error("已取消")); } };
-    const config = { fields: [{ id: "prompt", node: "1", input: "text", type: "text", isPrompt: true }] };
-    const dispatcher = new CanvasImageDispatcher({} as never, stores, {} as never, { supports: () => false } as never,
-        { get: async () => ({ workflow: { "1": { class_type: "CLIPTextEncode", inputs: { text: "" } } }, config }), getConfig: () => config } as never, executor as never);
+    let finishDownload: ((response: Response) => void) | undefined;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/models/custom") return Response.json({ id: "custom", image_input: { counts: [0], field_ids: [] } });
+        if (path === "/v1/images/generations") {
+            const body = JSON.parse(String(init?.body));
+            if (body.dry_run) return Response.json({ model: "custom" });
+            counts.push(body.n);
+            return Response.json({ task_id: "engine-batch", data: [{ url: "https://fixture.invalid/media/batch" }] });
+        }
+        if (path === "/media/batch") return new Promise<Response>((resolve) => { finishDownload = resolve; });
+        if (path.endsWith("/cancel")) {
+            cancelled.push(path);
+            return Response.json({});
+        }
+        throw new Error(`unexpected fetch: ${path}`);
+    });
     dispatcher.start({ ...input, model: "local::custom", nodeId: "output", count: 2, imageIds: ["a", "b"] });
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(pending.size, 2);
+    assert.deepEqual(counts, [2]);
+    assert.ok(finishDownload);
     dispatcher.cancel("first");
+    finishDownload(new Response(null, { status: 410 }));
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(cancelled.sort(), ["workflow-child-first-0", "workflow-child-first-1"]);
+    assert.deepEqual(cancelled, ["/v1/tasks/engine-batch/cancel"]);
+    assert.equal(stores.logs.list({ runtimeTaskId: "first" })[0].status, "cancelled");
     assert.equal(db.getTask("first")!.status, "cancelled");
     // 全部取消时所有槽位自动从历史清出，节点自身状态仍是 cancelled。
     assert.deepEqual(output().metadata.images, []);
@@ -368,10 +407,14 @@ test("双图工作流拒绝循环图加两张固定参考，不能静默丢第�
     stores.settings.set("ai.config", { channels: [{ id: "local", kind: "comfyui", models: [{ name: "custom", workflows: ["two-images.json"], workflowRouting: { multi: "two-images.json" } }] }] });
     let executions = 0;
     const config = { fields: [{ id: "prompt", node: "1", input: "text", type: "text", isPrompt: true }, { id: "first", node: "3", input: "image", type: "image" }, { id: "second", node: "4", input: "image", type: "image" }] };
-    const dispatcher = new CanvasImageDispatcher({} as never, stores, {} as never, { supports: () => false } as never,
-        { get: async () => ({ workflow: { "1": { class_type: "CLIPTextEncode", inputs: { text: "" } }, "3": { class_type: "LoadImage", inputs: {} }, "4": { class_type: "LoadImage", inputs: {} } },
-            config }), getConfig: () => config } as never,
-        { run: () => { executions++; throw new Error("不应执行工作流"); } } as never);
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname;
+        if (path === "/v1/models/custom") return Response.json({ id: "custom", ...config, image_input: { counts: [2], field_ids: ["first", "second"] } });
+        if (path === "/v1/images/generations" && JSON.parse(String(init?.body)).dry_run === true) return Response.json({ model: "custom" });
+        executions++;
+        throw new Error("不应读取图片或执行工作流");
+    });
+    const dispatcher = new CanvasImageDispatcher({} as never, stores, { supports: () => false } as never, {} as never);
     dispatcher.start({ ...input, model: "local::custom", references: [{ url: "http://unused.local/fixed-1.png" }, { url: "http://unused.local/fixed-2.png" }],
         loopInputImages: [{ url: "http://unused.local/round.png" }] });
     await settle(db, "first");

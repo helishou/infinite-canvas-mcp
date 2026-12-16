@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { H3Segment } from "../types";
 import { applyH3GlobalSettings, formalContinuationBoundaryUpdates, patchAllH3Clips } from "./h3-global-settings";
+import { readDefaultParams, setDefaultParamsCache } from "./h3-defaults";
 import { resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 
 test("global H3 edits update every Clip and remain available to new Clips", () => {
@@ -72,4 +73,25 @@ test("global continuation edits target every formal outgoing boundary and keep t
         ...result.boundaries,
         { segmentId: "c", tailFrameContinuation: false, motionContextEnabled: false, videoContinuation: false },
     ]);
+});
+
+test("global resolution preserves unrelated workflow inputs, legacy keys and inherited values", () => {
+    const key = "local::test::flow";
+    const clips: H3Segment[] = [
+        { id: "a", selectedVideoModel: "local::test", selectedVideoModelEnabled: true, selectedVideoModelFieldValues: { flow: { seed: 17 }, discarded: { seed: 99 } } },
+        { id: "b", selectedVideoModel: "local::test", h3ParameterPolicy: "defaults" },
+    ];
+    const metadata = { h3GlobalSettings: { selectedVideoModelFieldValues: { previous: { mode: "saved" } } } };
+    const patch = { selectedVideoModelFieldValues: { [key]: { width: 1620, height: 900 } } };
+    const previous = readDefaultParams();
+    try {
+        setDefaultParamsCache({ selectedVideoModelFieldValues: { [key]: { seed: 88 } } });
+        const result = patchAllH3Clips(metadata, clips, patch, true);
+        assert.deepEqual(result.segments[0].selectedVideoModelFieldValues, { ...clips[0].selectedVideoModelFieldValues, [key]: { seed: 17, width: 1620, height: 900 } });
+        assert.deepEqual(result.segments[1].selectedVideoModelFieldValues, { [key]: { seed: 88, width: 1620, height: 900 } });
+        assert.deepEqual(applyH3GlobalSettings({ id: "new" }, result).selectedVideoModelFieldValues,
+            { previous: { mode: "saved" }, ...patch.selectedVideoModelFieldValues });
+    } finally {
+        setDefaultParamsCache(previous);
+    }
 });

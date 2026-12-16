@@ -55,8 +55,8 @@ test("后端解析器与弹窗判定一致：不支持优先于绑定", () => {
                 kind: "comfyui",
                 models: [
                     {
-                        name: "云端生视频",
-                        capability: "video",
+                        name: "云端生图",
+                        capability: "image",
                         workflows: [],
                         workflowRouting: { multi: WORKFLOW_ROUTE_UNSUPPORTED },
                         workflowBindings: { multi: { provider: "runninghub", profileId: PROFILE_ID } },
@@ -66,7 +66,7 @@ test("后端解析器与弹窗判定一致：不支持优先于绑定", () => {
         ],
     };
     // 2 张参考 = multi 场景：必须是不支持，而不是云端档案。
-    const resolved = resolveWorkflowBindingForModel(config, "云端生视频", 2);
+    const resolved = resolveWorkflowBindingForModel(config, "云端生图", 2);
     assert.equal(resolved.ok, false);
     assert.equal(!resolved.ok && resolved.reason, "unsupported");
 });

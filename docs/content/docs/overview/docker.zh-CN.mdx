@@ -12,13 +12,13 @@ description: 自托管前端、Backend、持久数据与可选制作能力
 宿主只需 Git、Docker Engine/Desktop 与 Docker Compose v2，不需要先装 Node、pnpm、Python 或 FFmpeg；旧兼容入口的 include 需要 Compose 2.20+。
 
 ```bash
-git clone --depth 1 --recurse-submodules https://github.com/helishou/infinite-canvas-mcp.git
+git clone --depth 1 https://github.com/helishou/infinite-canvas-mcp.git
 cd infinite-canvas-mcp
 cp .env.example .env
 docker compose up -d --build
 ```
 
-PowerShell 使用 `Copy-Item .env.example .env`。默认访问 `http://localhost:3000`。在「连接与协作」填写 `http://localhost:3000/api` 和 Backend 密钥，验证后连接。
+PowerShell 使用 `Copy-Item .env.example .env`。默认访问 `http://localhost:3000`。在「配置 → 连接与目录」填写 `http://localhost:3000/api` 和 Backend 密钥，验证后连接。
 
 留空 `INFINITE_CANVAS_BACKEND_TOKEN` 会在首次启动生成并保存密钥。请在自己的终端读取，不将它写入网页运行期配置或分享日志：
 
@@ -29,6 +29,8 @@ docker compose exec backend node -e 'const fs=require("node:fs"); console.log(JS
 此前在同一浏览器连接过其他 Backend 时，窗口会保留旧地址以保护草稿；在连接设置显式切换到新的 `/api` 地址。网页和 API 共用一个来源，媒体、SSE、WebSocket 和 MCP 都经过网关，后台无需单独暴露 17370 端口。MCP 地址为 `http://localhost:3000/api/mcp`，使用 Bearer 密钥鉴权。
 
 `docker-compose.local.yml` 是同一部署的兼容入口：`docker compose -f docker-compose.local.yml up -d --build`。
+
+不需要递归拉取子模块。基础镜像不包含独立执行引擎；公开的 Acheng 源码和私有 comfyui2api 分别按需准备。
 
 ## 配置入口
 
@@ -41,14 +43,14 @@ Compose 自动读取根 `.env`；原生 Node 启动不会自动读取它，需�
 | APP_ORIGIN | http://localhost:3000；浏览器实际访问的完整来源，不含路径 |
 | INFINITE_CANVAS_BACKEND_TOKEN | 留空自动生成持久密钥，也可由部署者提供 |
 | BACKEND_IMAGE_TARGET | backend；可选 backend-codex 安装侧边栏所需 CLI |
-| COMFYUI_URL | http://host.docker.internal:8188；Backend 可访问的 ComfyUI 地址 |
+| 执行引擎渠道 | 在画布配置 Backend 能访问的 comfyui2api 服务及其密钥；直接填写 ComfyUI 地址不能代替引擎渠道 |
 | CHATGPT_IMAGE_API_URL / CHATGPT_IMAGE_AUTH_KEY | 可选 GPT Image provider 的服务地址与认证配置 |
 | ANALYTICS_GA4_ID / ANALYTICS_BAIDU_ID | 留空关闭统计；配置后启动时生成公开的统计 ID |
 | VITE_BACKEND_URL | 静态 Vercel/Render 构建可设公开的 Backend 地址；密钥在网页填写 |
 
 局域网示例：`APP_BIND_ADDRESS=0.0.0.0`、`APP_PORT=3000`、`APP_ORIGIN=http://192.168.1.10:3000`，修改后重新运行 `docker compose up -d`。域名代理使用实际 HTTPS origin，例如 `https://canvas.example.com`，并转发到本机 3000，保留 Origin、WebSocket Upgrade 与流式响应。来源名单不接受通配符。
 
-这是一个共享密钥的可信工作台，尚无账号、租户或项目权限隔离。持有密钥可以访问整个 Backend，包括模型配置；远程部署需由部署者提供 HTTPS 与访问控制。代理不会向匿名访问者自动发送密钥。
+这是一个共享密钥的可信工作台，尚无账号、租户或项目权限隔离。持有密钥可以访问整个 Backend，包括模型配置；远程部署需由部署者提供 HTTPS 与访问控制。容器绑定所有接口是为了供网关访问；Backend 镜像仍要求显式密钥访问项目、MCP 与画布实时连接，即使请求来自内网代理。媒体读取规则不变。
 
 ## 持久化与升级
 
@@ -62,7 +64,7 @@ Compose 自动读取根 `.env`；原生 Node 启动不会自动读取它，需�
 | /data/codex | 可选 Codex 登录与会话 |
 | /data/acheng-runtime | 项目固定的 Acheng 运行版本与激活记录 |
 
-`stop`、普通 `down`、容器重建都保留卷。`down --volumes` 会删除数据，不用于升级。升级前等待任务、Agent 回合及编译空闲，正常停止 Backend 并备份整个卷；SQLite 迁移快照仅覆盖数据库，不能替代媒体和工作空间备份。当前 schema 53 仅直接接受 schema 52；更早备份先用上一版 Backend 升级到 52。浏览器未确认编辑与冲突草稿也须保留。继续使用相同 Compose 项目名与卷，避免误连一套空数据。
+`stop`、普通 `down`、容器重建都保留卷。`down --volumes` 会删除数据，不用于升级。升级前等待任务、Agent 回合及编译空闲，正常停止 Backend 并备份整个卷；SQLite 迁移快照仅覆盖数据库，不能替代媒体和工作空间备份。当前 schema 54 支持直接从 schema 52 或 53 升级；更早备份先用上一版 Backend 升级到 52。浏览器未确认编辑与冲突草稿也须保留。继续使用相同 Compose 项目名与卷，避免误连一套空数据。
 
 ```bash
 git pull
@@ -87,7 +89,7 @@ Backend 镜像包含 Node、FFmpeg/FFprobe、Python 3、Pillow 与 Git，不包�
 
 - API 渠道在网页设置中配置自己的地址、Key 和模型；Key 保存于 Backend SQLite，实际调用位置依执行器而定。自定义浏览器脚本需要网页在线。
 - 宿主 ComfyUI 可使用 host.docker.internal；Compose 为 Linux 也配置了 host-gateway。ComfyUI 需监听容器能访问的接口并允许该连接；宿主的 loopback 服务不保证能从容器访问。另一台机器用实际 IP/域名，同网络容器可使用服务名。
-- H3 模型、LoRA、TRT、DLSS 和自定义节点必须自行安装。通常输入通过 HTTP 上传；本地缓存复制和已有潜变量续跑还需要共享文件系统。仓库提供可选的 `docker-compose.comfyui.yml`：将 `COMFYUI_HOST_PATH` 设为宿主安装目录后，与主 Compose 文件一起启动。Backend 容器会在 `/opt/ComfyUI` 看到同一目录，在设置中填写此容器路径。输入/输出缓存需要可写，画布媒体库必须独立于 ComfyUI。单纯填写 URL 不会获得远端文件系统能力。
+- H3 模型、LoRA、TRT、DLSS 和自定义节点必须自行安装。通常输入通过 HTTP 上传；本地缓存复制和已有潜变量续跑还需要共享文件系统。仓库提供可选的 `docker-compose.comfyui.yml`：将 `COMFYUI_HOST_PATH` 设为宿主安装目录后，与主 Compose 文件一起启动。Backend 容器会在 `/opt/ComfyUI` 看到目录；这个挂载不会自动传给独立引擎。请在引擎「实例」页面配置引擎所在主机或容器实际可访问的路径。输入/输出缓存需要可写，画布媒体库必须独立于 ComfyUI。单纯填写 URL 不会获得远端文件系统能力。
 
 ```bash
 COMFYUI_HOST_PATH=/srv/ComfyUI docker compose -f docker-compose.yml -f docker-compose.comfyui.yml up -d --build
@@ -105,6 +107,7 @@ PowerShell：`$env:COMFYUI_HOST_PATH = 'C:/ComfyUI'`，然后运行相同的 `do
 ```bash
 corepack pnpm install --frozen-lockfile
 corepack pnpm --filter @basketikun/canvas-agent run build
+corepack pnpm --filter @basketikun/media-engine run build
 corepack pnpm run build:plugins
 corepack pnpm --filter @helishou/infinite-canvas-backend run build
 corepack pnpm --filter infinite-canvas run build
@@ -117,6 +120,7 @@ corepack pnpm --filter @helishou/infinite-canvas-backend run start
 | --- | --- |
 | PORT | 覆盖后台端口，并同步内部 Agent 回连地址 |
 | INFINITE_CANVAS_LISTEN_HOST | 127.0.0.1 或 0.0.0.0；默认仅本机 |
+| INFINITE_CANVAS_REQUIRE_NETWORK_TOKEN | 设为 1 时，项目 API、MCP 和实时画布要求密钥；Backend 镜像默认启用 |
 | INFINITE_CANVAS_ORIGINS | 逗号分隔的完整 HTTP(S) origins，覆盖文件/SQLite 来源配置 |
 | INFINITE_CANVAS_BACKEND_TOKEN | 覆盖连接密钥；否则使用持久配置或首次生成 |
 | INFINITE_CANVAS_DATA_DIR / INFINITE_CANVAS_MEDIA_DIR | 自行选择的数据/媒体位置 |

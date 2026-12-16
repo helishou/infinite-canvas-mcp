@@ -31,7 +31,6 @@ function productionFinal(draft: unknown): FinalResource | undefined {
 /**
  * 成片是否过期（与 web/src/pages/drama-studio/use-studio-data.ts deriveFinalStale 完全一致）：
  * - 没有成片产物就不谈过期；
- * - 任一段被按输入 hash 标成 inputOutdated → 旧版；
  * - 任一段视频的产生时刻晚于 finalResource.at（+1s 容差）→ 旧版。
  * finalResource.stale 只在合成当时写 false，全仓没有翻 true 的链路，不作为真值。
  */
@@ -51,69 +50,72 @@ export function isFinalStale(final: FinalResource | undefined, segments: readonl
     });
 }
 
-/** 与 pipeline.runRender 共用的段视频收集：每段只取当前有效产物，results[] 只作审计历史。
- *  重试/换模型后一段会有多个 storageKey；若把历史全送进 concat，同一段会在成片里重复出现。 */
-export function collectFinalVideos(canvas: Record<string, any> | null | undefined): string[] {
-    return collectFinalClips(canvas).map((clip) => clip.storageKey);
+type RenderRecord = Record<string, any>;
+type RenderManifest = { groups: readonly RenderRecord[]; sources: readonly RenderRecord[] };
+
+/** 已发布的分组优先；没有正式分组字段时才退回旧画布历史。 */
+export function productionRenderManifest(production: { draft?: unknown; published?: unknown }): RenderManifest | undefined {
+    const published = production.published as RenderRecord | undefined;
+    const draft = production.draft as RenderRecord | undefined;
+    const revision = [published, draft].find((item) => Array.isArray(item?.clipGroups));
+    if (!revision) return undefined;
+    const sources = revision.director?.source?.segments;
+    return { groups: revision.clipGroups, sources: Array.isArray(sources) ? sources : [] };
 }
 
-/**
- * 段视频 + 该段的声明时长（秒）。时长用于合成时按段裁齐：
- * 模型实际出片普遍比声明长 0.2–0.7s，不裁的话成片总时长会多出几秒、分镜时间码从中间开始漂移。
- */
-export function collectFinalClips(canvas: Record<string, any> | null | undefined): Array<{ storageKey: string; duration: number }> {
-    const nodes = Array.isArray(canvas?.nodes) ? canvas!.nodes as Array<Record<string, any>> : [];
-    const clips: Array<{ storageKey: string; duration: number }> = [];
-    for (const node of nodes) {
-        const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments as Array<Record<string, any>> : [];
-        for (const segment of segments) {
-            const duration = Math.max(0, Number(segment?.duration) || 0);
-            const current = String(segment?.resultStorageKey || "");
-            if (current) { clips.push({ storageKey: current, duration }); continue; }
-            // 无当前产物时才从历史里取最后一个有效项，且只取一个。
-            const history = Array.isArray(segment?.results) ? segment.results as Array<Record<string, any>> : [];
-            const last = [...history].reverse().find((result) => String(result?.storageKey || ""));
-            const key = String(last?.storageKey || "");
-            if (key) clips.push({ storageKey: key, duration });
-        }
-    }
-    const seen = new Set<string>();
-    return clips.filter((clip) => {
-        if (!clip.storageKey || seen.has(clip.storageKey)) return false;
-        seen.add(clip.storageKey);
-        return true;
+function canvasRenderSegments(canvas: RenderRecord | null | undefined, manifest?: RenderManifest): Array<RenderRecord | undefined> {
+    const nodes: RenderRecord[] = Array.isArray(canvas?.nodes) ? canvas.nodes : [];
+    const segments = (node: RenderRecord | undefined): RenderRecord[] =>
+        Array.isArray(node?.metadata?.segments) ? node.metadata.segments : [];
+    if (!manifest) return nodes.flatMap(segments);
+    const nodeSegments = new Map(nodes.map((node) => [String(node.id ?? ""), new Map(segments(node).map((segment) => [String(segment.id ?? ""), segment]))]));
+    return manifest.groups.map((group) => {
+        if (!group.nodeId || !group.segmentId) return undefined;
+        const segment = nodeSegments.get(String(group.nodeId))?.get(String(group.segmentId));
+        const target = segment?.productionClipProjection?.targetId;
+        return target && group.id && target !== group.id ? undefined : segment;
     });
 }
 
-/**
- * render 准入（影策：整集所有段视频就绪才合成）。
- * 只看每段是否有当前/历史产物；inputOutdated 是段级「需重新生成」标记，
- * 不挡手动/流水线合成——成片过期由 isFinalStale 的时间对账判定（当前段视频晚于合成时间）。
- * 锁定的段跳过。missing 大于 0 时不应合成，否则会产出半成品成片。
- */
+function currentVideo(segment: RenderRecord | undefined): string {
+    if (!segment) return "";
+    if (segment.resultStorageKey) return String(segment.resultStorageKey);
+    if (segment.inputOutdated) return ""; // A repartition retired this selection; results are history only.
+    const history: RenderRecord[] = Array.isArray(segment.results) ? segment.results : [];
+    return String(history.findLast((result) => Boolean(result?.storageKey))?.storageKey ?? "");
+}
+
+/** 已有正式分组时，只按当前剧本顺序拼接；同一媒体可在不同 Clip 重复使用。 */
+export function collectFinalClips(canvas: RenderRecord | null | undefined, manifest?: RenderManifest): Array<{ storageKey: string; duration: number }> {
+    const seen = new Set<string>();
+    return canvasRenderSegments(canvas, manifest).flatMap((segment) => {
+        const storageKey = currentVideo(segment);
+        if (!storageKey || (!manifest && seen.has(storageKey))) return [];
+        seen.add(storageKey);
+        return [{ storageKey, duration: Math.max(0, Number(segment?.duration) || 0) }];
+    });
+}
+
+export function collectFinalVideos(canvas: RenderRecord | null | undefined): string[] {
+    return collectFinalClips(canvas).map((clip) => clip.storageKey);
+}
+
+/** 过期但有产物的段只计数；没有视频的锁定段不阻止合成。 */
 export function renderReadiness(
-    canvas: Record<string, any> | null | undefined,
-    groups: readonly Record<string, unknown>[],
-    sources: readonly Record<string, unknown>[],
+    canvas: RenderRecord | null | undefined,
+    groups: readonly RenderRecord[],
+    sources: readonly RenderRecord[],
 ): { total: number; missing: number; stale: number } {
-    const nodes = Array.isArray(canvas?.nodes) ? canvas!.nodes as Array<Record<string, any>> : [];
-    const locked = new Set(sources.filter((segment) => segment?.locked === true).map((segment) => String(segment.id || "")));
+    const locked = new Set(sources.filter((item) => item?.locked === true).map((item) => String(item.id ?? "")));
+    const required = groups.filter((group) => !locked.has(String(group.id ?? "")));
+    const segments = canvasRenderSegments(canvas, { groups: required, sources });
     let missing = 0;
     let stale = 0;
-    let total = 0;
-    for (const group of groups) {
-        if (locked.has(String(group.id || ""))) continue;
-        total += 1;
-        const node = nodes.find((item) => item.id === group.nodeId);
-        const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments as Array<Record<string, any>> : [];
-        const segment = segments.find((item) => String(item.id || "") === String(group.segmentId || ""));
-        const results = Array.isArray(segment?.results) ? segment.results as Array<Record<string, any>> : [];
-        const hasVideo = Boolean(segment?.resultStorageKey || results.some((item) => Boolean(item?.storageKey)));
-        if (!hasVideo) missing += 1;
-        // inputOutdated 不再计入准入：它是段级需重生成信号，不是「无产物」；stale 作为观测计数保留。
+    for (const segment of segments) {
+        if (!currentVideo(segment)) missing += 1;
         else if (segment?.inputOutdated === true) stale += 1;
     }
-    return { total, missing, stale };
+    return { total: segments.length, missing, stale };
 }
 
 export type DbLike = {
@@ -123,7 +125,7 @@ export type DbLike = {
 };
 
 export type ProductionLike = {
-    get(id: string): { revision: number; draft?: unknown };
+    get(id: string): { revision: number; draft?: unknown; published?: unknown };
     edit(id: string, raw: unknown): unknown | Promise<unknown>;
 };
 
@@ -144,7 +146,7 @@ export type RecomposeDeps = {
 
 export type RecomposeResult =
     | { status: "composed"; episodeId: string; storageKey: string; at: string; videos: number }
-    | { status: "skipped"; episodeId: string; reason: "no-episode" | "no-final" | "no-videos" | "not-stale" }
+    | { status: "skipped"; episodeId: string; reason: "no-episode" | "no-final" | "no-videos" | "not-stale" | "missing-clips" }
     | { status: "busy"; episodeId: string }
     | { status: "failed"; episodeId: string; error: string };
 
@@ -152,29 +154,26 @@ export type RecomposeResult =
  * 从画布真实产物派生「段时间」并判断成片是否过期。
  * 时间只取 generation_logs 的 finishedAt/startedAt，查不到就不参与（不猜）。
  */
-export function segmentArtifacts(canvas: Record<string, any> | null | undefined, db: DbLike): SegmentVideoArtifact[] {
-    const nodes = Array.isArray(canvas?.nodes) ? canvas!.nodes as Array<Record<string, any>> : [];
+export function segmentArtifacts(canvas: Record<string, any> | null | undefined, db: DbLike, manifest?: RenderManifest): SegmentVideoArtifact[] {
     const artifacts: SegmentVideoArtifact[] = [];
-    for (const node of nodes) {
-        const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments as Array<Record<string, any>> : [];
-        for (const segment of segments) {
-            const key = String(segment?.resultStorageKey || "");
-            // 只认当前产物的日志时间：results[] 是按时间累加的历史，取首个命中会拿到旧版本的时间、
-            // 漏掉「当前段视频在合成后重新生成」（第4集实证）。按 storageKey 对齐当前产物再查日志。
-            let generatedAt = "";
-            const results = Array.isArray(segment?.results) ? segment.results : [];
-            const current = key ? results.find((result) => String((result as Record<string, any>)?.storageKey || "") === key) : undefined;
-            const logId = String((current as Record<string, any>)?.generationLogId || "");
-            if (logId) {
-                const log = db.getGenerationLog(logId);
-                generatedAt = String(log?.finishedAt || log?.startedAt || "");
-            }
-            artifacts.push({
-                ...(key ? { storageKey: key } : {}),
-                inputOutdated: segment?.inputOutdated === true,
-                ...(generatedAt ? { generatedAt } : {}),
-            });
+    for (const segment of canvasRenderSegments(canvas, manifest)) {
+        if (!segment) continue;
+        const key = currentVideo(segment);
+        // 只认当前产物的日志时间：results[] 是按时间累加的历史，取首个命中会拿到旧版本的时间、
+        // 漏掉「当前段视频在合成后重新生成」（第4集实证）。按 storageKey 对齐当前产物再查日志。
+        let generatedAt = "";
+        const results = Array.isArray(segment?.results) ? segment.results : [];
+        const current = key ? results.find((result) => String((result as Record<string, any>)?.storageKey || "") === key) : undefined;
+        const logId = String((current as Record<string, any>)?.generationLogId || "");
+        if (logId) {
+            const log = db.getGenerationLog(logId);
+            generatedAt = String(log?.finishedAt || log?.startedAt || "");
         }
+        artifacts.push({
+            ...(key ? { storageKey: key } : {}),
+            inputOutdated: segment?.inputOutdated === true,
+            ...(generatedAt ? { generatedAt } : {}),
+        });
     }
     return artifacts;
 }
@@ -230,11 +229,15 @@ export class FinalComposer {
         if (!final?.storageKey) return { status: "skipped", episodeId, reason: "no-final" };
 
         const canvas = this.deps.db.getCanvasProject(episode.canvasId);
-        const clips = collectFinalClips(canvas);
+        const manifest = productionRenderManifest(production);
+        if (manifest && renderReadiness(canvas, manifest.groups, manifest.sources).missing) {
+            return { status: "skipped", episodeId, reason: "missing-clips" };
+        }
+        const clips = collectFinalClips(canvas, manifest);
         const videos = clips.map((clip) => clip.storageKey);
         if (!videos.length) return { status: "skipped", episodeId, reason: "no-videos" };
 
-        if (!opts?.force && !isFinalStale(final, segmentArtifacts(canvas, this.deps.db))) {
+        if (!opts?.force && !isFinalStale(final, segmentArtifacts(canvas, this.deps.db, manifest))) {
             return { status: "skipped", episodeId, reason: "not-stale" };
         }
 

@@ -9,6 +9,7 @@ import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService } from "./production.js";
 import { directorHash, promptHash } from "./director.js";
+import { h3Prompt } from "../../tests/h3-prompt.js";
 import { ClipRefreshCoordinator } from "./clip-refresh.js";
 import { productionLayoutStableId } from "./production-layout-geometry.js";
 
@@ -56,8 +57,18 @@ function directorV2(): DirectorProduction {
     return director;
 }
 
-test("Subject, Shot and Clip workbenches read one V2 source and Clip edits register only the selected refresh", t => {
-    const service = fixture(t), director = directorV2();
+const promptWrite = (shotId: string, body: string) => ({
+    type: "set_director_clip_prompt", shotId, prompt: h3Prompt(body), confirmed: true,
+    allowDirectClipEdit: true, reason: "Fixture author approved the complete Clip prompt.",
+});
+function stateRows(db: BackendDatabase) {
+    return db.db.prepare("SELECT segment_id, prompt_status FROM episode_segment_prompt_states WHERE episode_id='ep' ORDER BY segment_id")
+        .all().map(row => [row.segment_id, row.prompt_status]);
+}
+
+test("Subject, Shot and Clip workbenches read one V2 source and write only the selected Clip", t => {
+    let database!: BackendDatabase;
+    const service = fixture(t, true, db => { database = db; }), director = directorV2();
     const created = service.get("ep");
     const saved = service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
     assert.equal(saved.revision, created.revision + 1);
@@ -82,18 +93,19 @@ test("Subject, Shot and Clip workbenches read one V2 source and Clip edits regis
     const current = service.get("ep");
     const edited = service.edit("ep", { operationId: "edit-shot-refresh", expectedRevision: current.revision, ops: [
         { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The character leans toward the window, listening." } },
-        { type: "request_director_clip_refresh", segmentId: "C1" },
+        promptWrite("S1", "The character leans toward the window, listening."),
     ] });
     assert.equal(edited.revision, current.revision + 1);
-    const jobs = service.clipRefreshStore("ep").byEditAll("edit-shot-refresh");
-    assert.equal(jobs.length, 1);
-    assert.equal(jobs[0].segmentId, "C1");
-    assert.equal(jobs[0].status, "queued");
-    assert.equal(service.clipRefreshStore("ep").pending().length, 1);
+    // The canvas write succeeds, then the same-batch source diff conservatively invalidates its prompt.
+    const target = edited.draft.clipGroups.find(group => group.id === "C1")!;
+    const config = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.id === target.nodeId);
+    assert.equal(config.metadata.segments.find((clip: any) => clip.id === target.segmentId).prompt, h3Prompt("The character leans toward the window, listening."));
+    assert.deepEqual(stateRows(database), [["C1", "stale"]]);
+    assert.equal(service.clipRefreshStore("ep").pending().length, 0);
     const receipt = productionWriteReceipt({ ok: true, production: edited }, { tool: "production_edit", input: { operationId: "edit-shot-refresh" } });
-    console.log(JSON.stringify({ scenario: "single-shot edit and Clip refresh intent", nonStatusCalls: 2, targetWorkbenchBytes: targetBytes,
+    console.log(JSON.stringify({ scenario: "single-shot edit and Clip prompt write", nonStatusCalls: 2, targetWorkbenchBytes: targetBytes,
         fullProductionBytes: fullBytes, targetReadRatio: Number((targetBytes / fullBytes).toFixed(3)), writeReceiptBytes: Buffer.byteLength(JSON.stringify(receipt)),
-        clipWorkbenchElapsedMs: Number(clipReadElapsedMs.toFixed(2)), selectedTargets: jobs.map(job => job.segmentId), mediaSubmitted: (receipt as any).production?.clipRefresh?.mediaSubmitted ?? (receipt as any).mediaSubmitted }));
+        clipWorkbenchElapsedMs: Number(clipReadElapsedMs.toFixed(2)), selectedTargets: stateRows(database).map(row => row[0]), mediaSubmitted: (receipt as any).production?.clipRefresh?.mediaSubmitted ?? (receipt as any).mediaSubmitted }));
 });
 
 test("saving visible Shot text is allowed while its required identity image is still missing", t => {
@@ -112,8 +124,12 @@ test("saving visible Shot text is allowed while its required identity image is s
     assert.equal(saved.revision, current.revision + 1);
 });
 
-test("ordinary Shot saves queue one Clip refresh and replay the saved intent without unrelated blockers", t => {
-    const service = fixture(t, true), director = directorV2();
+test("independent Shot saves invalidate exactly one prompt and replay the saved intent without unrelated blockers", t => {
+    let database!: BackendDatabase;
+    const service = fixture(t, true, db => {
+        database = db;
+        db.setSetting("drama.pipeline.options.drama", { independent: true });
+    }), director = directorV2();
     (director.source.shots as any[]).push({ ...(director.source.shots as any[])[0], id: "S2", story_order: 1,
         subject_usages: [], visual: "An unrelated empty doorway." });
     (director.source.segments as any[]).push({ id: "C2", shot_ids: ["S2"], mode: "T2VA" });
@@ -121,24 +137,23 @@ test("ordinary Shot saves queue one Clip refresh and replay the saved intent wit
     director.sourceHash = directorHash(director.source);
     const initial = service.edit("ep", { operationId: "auto-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
-    const input = { operationId: "auto-shot-save", expectedRevision: initial.revision,
+    const seeded = service.edit("ep", { operationId: "seed-prompts", expectedRevision: initial.revision,
+        ops: [promptWrite("S1", "Look outside."), promptWrite("S2", "An unrelated empty doorway.")] });
+    assert.deepEqual(stateRows(database), [["C1", "ready"], ["C2", "ready"]]);
+    const input = { operationId: "auto-shot-save", expectedRevision: seeded.revision,
         ops: [{ type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The character turns toward a sound." } }] };
     const saved = service.edit("ep", input) as any;
-    const jobs = service.clipRefreshStore("ep").byEditAll(input.operationId);
-    assert.deepEqual(jobs.map(job => [job.segmentId, job.status]), [["C1", "queued"]]);
-    assert.equal(saved.clipRefresh.sourceSaved, true);
-    assert.equal(saved.clipRefresh.mediaSubmitted, false);
-    assert.deepEqual(saved.referenceSync || [], [], "queued compilation must not report a missing-artifact failure");
+    assert.deepEqual(stateRows(database), [["C1", "stale"], ["C2", "ready"]]);
+    assert.deepEqual(service.clipRefreshStore("ep").byEditAll(input.operationId), []);
     const restored = service.operationReceipt("ep", input.operationId) as any;
-    assert.equal(restored.clipRefresh.operationId, jobs[0].operationId, "lost-response recovery keeps the original refresh identity");
-    assert.deepEqual(restored.referenceSync || [], []);
+    assert.equal(restored.revision, saved.revision, "lost-response recovery keeps the original edit revision");
     const replayed = service.edit("ep", input) as any;
     assert.equal(replayed.replayed, true);
     assert.equal(replayed.revision, saved.revision);
-    assert.equal(service.clipRefreshStore("ep").byEditAll(input.operationId).length, 1);
+    assert.deepEqual(stateRows(database), [["C1", "stale"], ["C2", "ready"]]);
     const receipt = productionWriteReceipt({ ok: true, production: saved }, { tool: "production_edit", input });
-    assert.equal((receipt as any).clipRefreshSummary.running, 1);
-    assert.equal((receipt as any).clipRefreshSummary.blocked, 0);
+    assert.equal(receipt.production.revision, saved.revision);
+    assert.equal(database.db.prepare("SELECT count(*) AS n FROM drama_pipeline_jobs WHERE episode_id='ep'").get()!.n, 0);
 });
 
 test("locked Clip saves do not enqueue doomed automatic or explicit refresh jobs", t => {
@@ -146,23 +161,31 @@ test("locked Clip saves do not enqueue doomed automatic or explicit refresh jobs
     (director.source.segments as any[])[0].locked = true;
     const initial = service.edit("ep", { operationId: "locked-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
+    assert.throws(() => service.edit("ep", { operationId: "locked-refresh", expectedRevision: initial.revision,
+        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] }), /已下线/);
+    assert.equal(service.get("ep").revision, initial.revision);
     const saved = service.edit("ep", { operationId: "locked-save", expectedRevision: initial.revision, ops: [
         { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "A new camera composition." } },
-        { type: "request_director_clip_refresh", segmentId: "C1" },
     ] });
     assert.equal((saved.draft.director!.source.shots as any[])[0].visual, "A new camera composition.");
     assert.deepEqual(service.clipRefreshStore("ep").byEditAll("locked-save"), []);
 });
 
-test("an explicit refresh repairs an unchanged Clip with no current artifact", t => {
-    const service = fixture(t, true), director = directorV2();
+test("explicit Clip repair uses a complete direct prompt; retired refresh cannot write or enqueue", t => {
+    let database!: BackendDatabase;
+    const service = fixture(t, true, db => { database = db; }), director = directorV2();
     const initial = service.edit("ep", { operationId: "refresh-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
-    const saved = service.edit("ep", { operationId: "refresh-missing", expectedRevision: initial.revision,
-        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] }) as any;
-    assert.equal(saved.clipRefresh.status, "queued");
-    assert.deepEqual(saved.referenceSync || [], []);
-    assert.equal(service.clipRefreshStore("ep").byEditAll("refresh-missing").length, 1);
+    assert.throws(() => service.edit("ep", { operationId: "legacy-refresh", expectedRevision: initial.revision,
+        ops: [{ type: "request_director_clip_refresh", segmentId: "C1" }] }), /已下线.*set_director_clip_prompt/);
+    assert.equal(service.get("ep").revision, initial.revision);
+    const write = promptWrite("S1", "The visitor waits outside.");
+    const saved = service.edit("ep", { operationId: "refresh-missing", expectedRevision: initial.revision, ops: [write] });
+    const group = saved.draft.clipGroups.find(group => group.id === "C1")!;
+    const node = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(item => item.id === group.nodeId);
+    assert.equal(node.metadata.segments.find((clip: any) => clip.id === group.segmentId).prompt, write.prompt);
+    assert.deepEqual(stateRows(database), [["C1", "ready"]]);
+    assert.deepEqual(service.clipRefreshStore("ep").pending(), []);
 });
 
 test("saving unchanged Shot content neither recompiles nor reports existing missing artifacts", t => {
@@ -175,7 +198,7 @@ test("saving unchanged Shot content neither recompiles nor reports existing miss
     assert.deepEqual(saved.referenceSync || [], []);
 });
 
-test("an automatically registered refresh applies compiled input once without submitting media", async t => {
+test("a persisted legacy refresh recovers and applies compiled input once without submitting media", async t => {
     let database!: BackendDatabase;
     const service = fixture(t, true, db => { database = db; }), director = directorV2();
     director.source.subject_registry = [];
@@ -191,6 +214,9 @@ test("an automatically registered refresh applies compiled input once without su
         ops: [{ type: "set_director_production", director }] });
     const saved = service.edit("ep", { operationId: "pipeline-edit", expectedRevision: initial.revision,
         ops: [{ type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The door opens slowly." } }] }) as any;
+    assert.equal(saved.clipRefresh, undefined, "new edits do not queue retired compiler jobs");
+    const frozen = service.resolveSubjectPictureInputs("ep", saved.draft.director, ["C1"], true);
+    const archived = service.clipRefreshStore("ep").register("pipeline-edit", saved.revision, initial.draft.director!, frozen, "C1");
     let enqueues = 0, applications = 0;
     const prompt = "integrated_multimodal_description:\n[Shot 1] The door opens slowly.\n\noverall_soundscape:\nRoom tone.\n\nnon_diegetic_music:\nNone.\n";
     const compilations = {
@@ -211,7 +237,7 @@ test("an automatically registered refresh applies compiled input once without su
     const coordinator = new ClipRefreshCoordinator(service, compilations as any, "fixture");
     coordinator.wake("ep");
     await new Promise<void>(resolve => setImmediate(resolve));
-    const job = service.clipRefreshStore("ep").get(saved.clipRefresh.operationId)!;
+    const job = service.clipRefreshStore("ep").get(archived.operationId)!;
     assert.equal(job.status, "succeeded");
     assert.deepEqual([enqueues, applications], [1, 1]);
     assert.deepEqual(job.application.referenceSync.map((item: any) => [item.targetId, item.status]), [["C1", "ready"]]);
@@ -220,7 +246,7 @@ test("an automatically registered refresh applies compiled input once without su
     assert.equal(service.clipRefreshStore("ep").byEditAll("pipeline-apply").length, 0, "applying compiled input must not queue another compile");
     coordinator.wake("ep");
     assert.deepEqual([enqueues, applications], [1, 1]);
-    assert.equal((productionWriteReceipt({ ok: true, production: saved }, { tool: "production_edit", input: { operationId: "pipeline-edit" } }) as any).mediaSubmitted, false);
+    assert.equal((productionWriteReceipt({ ok: true, production: { ...saved, clipRefreshes: [job] } }, { tool: "production_edit", input: { operationId: "pipeline-edit" } }) as any).mediaSubmitted, false);
 });
 
 test("a visible Subject image dependency keeps its Segment blocked until the archived asset is available", t => {
@@ -264,12 +290,13 @@ test("Clip compilation infers text mode for offscreen voices instead of stale re
     const resolved = service.resolveSubjectPictureInputs("ep", saved.draft.director!, ["C1"], true);
     const segment = (resolved.source.segments as any[]).find(item => item.id === "C1");
     assert.equal(segment.mode, "T2VA");
-    assert.equal(segment.mode_lock, undefined);
+    assert.equal(segment.mode_lock, "T2VA", "the bound Clip owns its selected mode");
     assert.equal(resolved.sourceHash, directorHash(resolved.source));
 });
 
 test("explicitly clearing pictures is saveable and permits Ref2VA compile with advisory diagnostics", t => {
-    const service = fixture(t, true), director = directorV2();
+    let database!: BackendDatabase;
+    const service = fixture(t, true, db => { database = db; }), director = directorV2();
     const usage = (director.source.shots as any[])[0].subject_usages[0];
     usage.pictureBindingMode = "explicit";
     usage.pictureBindingIds = [];
@@ -287,6 +314,8 @@ test("explicitly clearing pictures is saveable and permits Ref2VA compile with a
     assert.equal((noImageCompiled.source.segments as any[])[0].mode, "Ref2VA");
     assert.equal(noImageCompiled.assets.A1.storageKey, undefined);
 
+    const group = seeded.draft.clipGroups[0];
+    database.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { taskMode: "t2v" } }], { runtimeWrite: true });
     const textMode = structuredClone(service.get("ep").draft.director!);
     const segment = (textMode.source.segments as any[])[0];
     segment.mode = segment.mode_lock = "T2VA";
@@ -299,8 +328,10 @@ test("explicitly clearing pictures is saveable and permits Ref2VA compile with a
 });
 
 test("Clip mode inference retains Ref2VA when a visible Subject has a verified image", t => {
+    let database!: BackendDatabase;
     const storageKey = "image:visible-subject", bytes = Buffer.from("visible-image");
     const service = fixture(t, true, (db, directory) => {
+        database = db;
         const filePath = path.join(directory, "visible-subject.png");
         fs.writeFileSync(filePath, bytes);
         db.upsertMediaFile({ storageKey, filePath, mimeType: "image/png", bytes: bytes.length, width: 8, height: 8, durationMs: null, createdAt: new Date().toISOString() });
@@ -315,6 +346,9 @@ test("Clip mode inference retains Ref2VA when a visible Subject has a verified i
     const current = service.get("ep");
     service.edit("ep", { operationId: "seed-visible-subject-mode", expectedRevision: current.revision, ops: [{ type: "set_director_production", director }] });
 
+    // Inference applies only before a formal H3 Clip owns the mode.
+    const group = service.get("ep").draft.clipGroups[0];
+    database.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "delete_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId! }], { runtimeWrite: true });
     const resolved = service.resolveSubjectPictureInputs("ep", service.get("ep").draft.director!, ["C1"], true);
     assert.equal((resolved.source.segments as any[])[0].mode, "Ref2VA");
     assert.equal(resolved.assets.A1.storageKey, storageKey);
@@ -491,14 +525,14 @@ test("Prompt reverse sync maps a physical canvas Clip to a different source Segm
     source.shots[0].subject_usages[0].pictureBindingIds = [];
     source.segments[0].mode = source.segments[0].mode_lock = "T2VA";
     d.sourceHash = directorHash(source);
-    const visual = String(source.shots[0].visual), prompt = "integrated_multimodal_description:\n" + visual;
+    const visual = String(source.shots[0].visual), prompt = h3Prompt(visual);
     const sha256 = crypto.createHash("sha256").update(prompt).digest("hex");
     d.artifacts = [{ id: "ART_C1", kind: "h3", targetId: "C1", prompt, sha256, sourceHash: d.sourceHash, status: "ready", references: [],
         receipt: { sourceHash: d.sourceHash, promptHash: sha256, engineRuntimeId: d.engine.runtimeId, validator: "fixture", sourceMap: { version: 1, offsetUnit: "utf16", segmentId: "C1", sourceHash: d.sourceHash, promptHash: sha256,
-            entries: [{ start: prompt.indexOf(visual), end: prompt.length, sourceKind: "shot", sourceId: "S1", field: "visual", sourceText: visual, sourceValue: visual, sourceStart: 0, sourceEnd: visual.length }] } } }];
+            entries: [{ start: prompt.indexOf(visual), end: prompt.indexOf(visual) + visual.length, sourceKind: "shot", sourceId: "S1", field: "visual", sourceText: visual, sourceValue: visual, sourceStart: 0, sourceEnd: visual.length }] } } }];
     service.edit("ep", { operationId: "save-reverse-baseline", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director: d }] });
     database.applyCanvasProjectOperations("CANVAS_EP", undefined, [{ type: "add_node", id: "VIDEO", nodeType: "minimax-h3:video", title: "Clip", position: { x: 0, y: 0 }, width: 500, height: 400,
-        metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", productionSceneId: "SCENE", segments: [{ id: "PHYSICAL_C1", prompt, duration: 2, productionClipProjection: { targetId: "C1" } }] } }], { runtimeWrite: true });
+        metadata: { productionOwnerKind: "episode", productionOwnerId: "ep", productionSceneId: "SCENE", segments: [{ id: "PHYSICAL_C1", taskMode: "t2v", prompt, duration: 2, productionClipProjection: { targetId: "C1" } }] } }], { runtimeWrite: true });
     service.edit("ep", { operationId: "bind-reverse-target", expectedRevision: service.get("ep").revision, ops: [{ type: "bind_director_segment", targetId: "C1", nodeId: "VIDEO", segmentId: "PHYSICAL_C1" }] });
     const editedPrompt = prompt.replace("looks toward", "listens beside");
     const canvas = database.applyCanvasProjectOperations("CANVAS_EP", Number(database.getCanvasProject("CANVAS_EP")!.revision), [{ type: "update_h3_segment", nodeId: "VIDEO", segmentId: "PHYSICAL_C1", patch: { prompt: editedPrompt } }], { operationId: "manual-prompt" });

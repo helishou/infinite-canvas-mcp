@@ -1,4 +1,5 @@
 import { CanvasNodeType, type CanvasNodeData, type Position } from "@/types/canvas";
+import { buildCanvasGraphIndex, type CanvasGraphIndex } from "./canvas-graph-index";
 import { orderedGroupSlots } from "@/lib/canvas/ordered-group";
 
 export type CanvasReferenceRole = "character_turnaround" | "storyboard" | "scene" | "motion_reference" | "audio_reference";
@@ -77,31 +78,56 @@ function canvasReferenceRole(node: CanvasNodeData): CanvasReferenceRole | undefi
     return undefined;
 }
 
-export type CanvasNodeDragSelection = {
-    movedIds: Set<string>;
-    initialSelectedNodes: Map<string, Position>;
-    hasMovedGroup: boolean;
-    movingNodes: CanvasNodeData[];
-    groupDropCandidates: CanvasNodeData[];
-};
+// Reuse the mounted graph's lookup tables. Only a document change during a
+// gesture may invalidate these candidates, not each pointer move or preview.
+export function buildCanvasDragTargets(nodes: CanvasNodeData[], movedIds: Set<string>, graph: CanvasGraphIndex = buildCanvasGraphIndex(nodes, [])) {
+    const orderedSlots = new Map<string, string[]>();
+    const orderedParents = new Map<string, CanvasNodeData>();
+    const lockedParents = new Map<string, CanvasNodeData>();
+    const groupDropCandidates: CanvasNodeData[] = [];
+    for (const group of nodes) {
+        if (group.type !== CanvasNodeType.Group) continue;
+        if (!group.metadata?.groupLocked && !movedIds.has(group.id)) groupDropCandidates.push(group);
+        if (!group.metadata?.orderedGroup) continue;
+        const slots = orderedGroupSlots(group, nodes, graph);
+        orderedSlots.set(group.id, slots);
+        for (const id of slots) {
+            if (movedIds.has(id) && !orderedParents.has(id)) orderedParents.set(id, group);
+        }
+    }
+    const movingNodes: CanvasNodeData[] = [];
+    let hasMovedGroup = false;
+    for (const id of movedIds) {
+        const node = graph.nodeById.get(id);
+        if (!node) continue;
+        if (node.type === CanvasNodeType.Group) { hasMovedGroup = true; continue; }
+        movingNodes.push(node);
+        // Explicit ordered slots win over old or absent groupId values.
+        const parent = node.metadata?.groupId ? graph.nodeById.get(node.metadata.groupId) : undefined;
+        const owner = orderedParents.get(id) ?? (parent?.type === CanvasNodeType.Group && !parent.metadata?.orderedGroup ? parent : undefined);
+        if (owner?.metadata?.groupLocked) lockedParents.set(id, owner);
+    }
+    return { nodes, movedIds, graph, hasMovedGroup, movingNodes, groupDropCandidates, orderedSlots, orderedParents, lockedParents };
+}
 
-export function buildCanvasNodeDragSelection(nodes: CanvasNodeData[], selectedNodeIds: ReadonlySet<string>): CanvasNodeDragSelection {
+export type CanvasDragTargets = ReturnType<typeof buildCanvasDragTargets>;
+
+export function buildCanvasNodeDragSelection(nodes: CanvasNodeData[], selectedNodeIds: ReadonlySet<string>, graph: CanvasGraphIndex = buildCanvasGraphIndex(nodes, [])) {
     const movedIds = new Set(selectedNodeIds);
-    nodes.forEach((node) => {
-        if (!selectedNodeIds.has(node.id) || node.type !== CanvasNodeType.Group) return;
-        const childIds = node.metadata?.orderedGroup
-            ? orderedGroupSlots(node, nodes)
-            : nodes.filter((child) => child.metadata?.groupId === node.id).map((child) => child.id);
-        childIds.forEach((childId) => movedIds.add(childId));
-    });
-    const movedNodes = nodes.filter((node) => movedIds.has(node.id));
-    return {
-        movedIds,
-        initialSelectedNodes: new Map(movedNodes.map((node) => [node.id, node.position])),
-        hasMovedGroup: movedNodes.some((node) => node.type === CanvasNodeType.Group),
-        movingNodes: movedNodes.filter((node) => node.type !== CanvasNodeType.Group),
-        groupDropCandidates: nodes.filter((node) => node.type === CanvasNodeType.Group && !movedIds.has(node.id) && !node.metadata?.groupLocked),
-    };
+    for (const id of selectedNodeIds) {
+        const group = graph.nodeById.get(id);
+        if (group?.type !== CanvasNodeType.Group) continue;
+        const childIds = group.metadata?.orderedGroup
+            ? orderedGroupSlots(group, nodes, graph)
+            : (graph.groupChildrenById.get(id) || []).map(child => child.id);
+        childIds.forEach(childId => movedIds.add(childId));
+    }
+    const initialSelectedNodes = new Map<string, Position>();
+    for (const id of movedIds) {
+        const node = graph.nodeById.get(id);
+        if (node) initialSelectedNodes.set(id, node.position);
+    }
+    return { ...buildCanvasDragTargets(nodes, movedIds, graph), initialSelectedNodes };
 }
 
 export function canvasNodeDragOffset(start: Position, pointer: Position, zoom: number): Position {

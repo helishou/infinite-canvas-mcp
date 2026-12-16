@@ -26,8 +26,8 @@ import { useShallow } from "zustand/react/shallow";
 import { flushAgentPromptQueue, hydrateAgentPromptQueue, useAgentStore, type AgentAttachment, type AgentBootstrapStatus, type AgentCanvasContext, type AgentCanvasReference, type AgentChatItem, type AgentConversationState, type AgentCreativeLaunch, type AgentModel, type AgentPendingApproval, type AgentPendingToolCall, type AgentPermissionMode, type AgentQueuedPrompt, type AgentQueuedPromptPayload, type AgentReasoningEffort, type AgentScopedTask, type AgentThreadSummary } from "@/stores/use-agent-store";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useConfigStore } from "@/stores/use-config-store";
-import { discoverBackendToken, editEpisodeProduction, fetchEpisodeProduction, fetchProductionReadiness, type BackendTokenResponse } from "@/services/backend-api";
-import { markProductionEntry, productionPresentationPath, productionTarget } from "@/lib/production-navigation";
+import { discoverBackendToken, editEpisodeProduction, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionReadiness, type BackendTokenResponse } from "@/services/backend-api";
+import { markProductionEntry, productionPresentationPath, productionTarget, type ProductionDestination } from "@/lib/production-navigation";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { productionObjectForPresentation, productionObjectPath, productionObjectPrompt } from "@/lib/production-object";
@@ -1278,24 +1278,44 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     if (view === "studio" && kind !== "episode") throw new Error("剧目制作台只支持分集对象");
                     const owner = { kind, id } as const;
                     const productionOwner = productionTarget(owner);
-                    const [{ readiness }, { production }] = await Promise.all([fetchProductionReadiness(productionOwner, { runId }), fetchEpisodeProduction(productionOwner)]);
+                    // A background follow read can predate this tool call and the episode's first canvas binding.
+                    const [{ readiness }, { production }] = await Promise.all([
+                        fetchProductionReadiness(productionOwner, { runId, refreshKey: workId }),
+                        fetchEpisodeProduction(productionOwner),
+                    ]);
                     const presentation = readiness.presentation;
                     if (!presentation || presentation.owner.kind !== kind || presentation.owner.id !== id || presentation.workId !== workId) {
                         throw new Error("Backend 当前制作目标与导航请求不一致；请回读正式工作状态后再导航");
                     }
-                    const follow = useProductionFollowStore.getState();
+                    // Studio defaults to the most recent drama if the episode's parent is omitted.
+                    // Resolve it once, without downloading the entire bound canvas on every follow event.
+                    let destination: ProductionDestination | undefined;
+                    if (view === "studio") {
+                        let dramaId: string | undefined;
+                        if (presentation.canvasId) {
+                            const { context } = await fetchProductionCanvasContext(presentation.canvasId);
+                            if (context?.role === "episode" && context.canvasId === presentation.canvasId && context.episodeId === id
+                                && context.owner?.kind === "episode" && context.owner.id === id) dramaId = context.dramaId;
+                        } else {
+                            const { episode } = await fetchBackendDramaEpisode(id);
+                            if (episode?.id === id) dramaId = episode.dramaId;
+                        }
+                        if (!dramaId) throw new Error(t("director.atomic.episodeOutsideDrama"));
+                        destination = { view, dramaId };
+                    }
                     const activeThreadId = useAgentStore.getState().activeThreadId;
                     if (activeThreadId && production.draft.director?.workflow.agentThreadId !== activeThreadId) {
                         try { await editEpisodeProduction(productionOwner, production.revision, [{ type: "set_director_workflow", patch: { agentThreadId: activeThreadId } }], randomId()); }
                         catch { /* Navigation remains useful if session association raced with a newer edit. */ }
                     }
-                    follow.setTarget({ ...owner, workId, runId: presentation.runId || runId, threadId: activeThreadId });
+                    const follow = useProductionFollowStore.getState();
+                    follow.setTarget({ ...owner, workId, runId: presentation.runId || runId, threadId: activeThreadId, destination });
                     follow.setPresentation(presentation);
-                    const path = productionPresentationPath(presentation, undefined, { view });
+                    const path = productionPresentationPath(presentation, undefined, destination);
                     if (path.startsWith("/director/")) markProductionEntry();
                     if (follow.guardReason) follow.setPendingPresentation(presentation);
                     else {
-                        if (presentation.canvasId) {
+                        if (presentation.canvasId && view !== "studio") {
                             const workspace = useProductionWorkspaceStore.getState();
                             workspace.setSelectedObject(productionObjectForPresentation(presentation, production));
                             workspace.setPanelTab("object");

@@ -43,6 +43,7 @@ function fixture(t: test.TestContext) {
     const activate = (runtime: typeof old) => fs.writeFileSync(path.join(base, "active.json"), JSON.stringify({ active: runtime }));
     process.env.INFINITE_CANVAS_ACHENG_HOME = home; activate(next);
     const source = JSON.parse(fs.readFileSync(path.join(installed.path, "templates", "style-anchor-stage.json"), "utf8"));
+    source.version = 2; source.ledger = { contract_version: 2 }; source.prompt_assembly = { version: 2 }; source.subject_registry = [];
     const director: DirectorProduction = { schemaVersion: 1, engine: { commit: old.commit, patchVersion: old.patchVersion, runtimeId: old.runtimeId, version: old.version },
         source, sourceHash: hash(canonicalProduction(source)), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], workflow: {}, unresolved: [], executionAuthorized: false };
     return { home, old, next, activate, director };
@@ -54,8 +55,9 @@ test("old production contracts, preflight, compilation and continuity follow the
     assert.equal(contract.engine.runtimeId, f.next.runtimeId);
     assert.match(contract.notice!, /deprecated/);
     // 合同身份随「引擎 + 查询范围」稳定，并明确告知可复用；分块读取不冒充「已完整读过」。
-    assert.match(contract.contractHash, /^[a-f0-9]{64}$/);
+    assert.equal(contract.contractHash, undefined, "the unscoped guide does not claim to return a full contract");
     const brief = getProductionContract(undefined, "set_director_brief");
+    assert.match(brief.contractHash, /^[a-f0-9]{64}$/);
     assert.equal(brief.contractHash, getProductionContract(undefined, "set_director_brief").contractHash);
     assert.equal((brief as any).contractReuse.sameHashReusable, true);
     assert.notEqual(brief.contractHash, getProductionContract(undefined, "set_settings").contractHash);
@@ -115,6 +117,9 @@ test("offline export ignores a mapping's historical engine path and records the 
     const script = fileURLToPath(new URL("../../../scripts/acheng/export-canvas.mjs", import.meta.url));
     execFileSync(process.execPath, [script, source, mapping, output], { windowsHide: true, stdio: "pipe" });
     const exported = JSON.parse(fs.readFileSync(path.join(output, "director.json"), "utf8"));
-    assert.deepEqual(exported.engine, achengEngineIdentity(resolveAchengEngine()));
+    const active = achengEngineIdentity(resolveAchengEngine());
+    const { runtimeId, commit, patchVersion, version } = active;
+    assert.deepEqual(exported.engine, { runtimeId, commit, patchVersion, version });
+    assert.ok(exported.artifacts.length > 0);
     assert.ok(exported.artifacts.every((artifact: any) => artifact.receipt.engineRuntimeId === f.next.runtimeId));
 });

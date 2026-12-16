@@ -1,3 +1,4 @@
+import { H3_WORKBENCH_PANE_DEFAULTS as pane } from "../h3-workbench-layout";
 import { h3ClipNumber } from "../services/h3-data";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { useEffect, useRef, useState, useCallback, useMemo } from "@infinite-canvas/plugin-sdk";
@@ -14,7 +15,7 @@ import { patchSelectedSegment } from "../services/h3-segment-utils";
 import { patchAllH3Clips } from "../services/h3-global-settings";
 import { clipRuntimeState } from "../services/h3-clip-runtime";
 import { h3ThemeVars } from "../h3-theme";
-import { alignStoryboardReferenceOrder, assignStoryboardShotRef, assignStoryboardShotRefs, dropUnboundStoryboardReferences, isStoryboardModeEnabled, rebindStoryboardShot, removeStoryboardImageReference, storyboardRefsForSegment, storyboardTrackItems, syncStoryboardPictureOrder, syncStoryboardPrompt } from "../services/h3-storyboard-track";
+import { alignStoryboardReferenceOrder, assignStoryboardShotRef, assignStoryboardShotRefs, dropUnboundStoryboardReferences, isStoryboardModeEnabled, rebindStoryboardShot, removeStoryboardImageReference, storyboardRefsForSegment, storyboardTrackItems, syncStoryboardPrompt } from "../services/h3-storyboard-track";
 import { H3PaneHandles, H3PreviewPlayer, H3RulerScrubber, H3StatusBadge, H3_TIMELINE_MIN, h3SolveRows, requestH3Run } from "./H3WorkbenchPrimitives";
 import { SmartStoryboardModal } from "./SmartStoryboardModal";
 import { H3CurrentClipPanel } from "./H3CurrentClipPanel";
@@ -150,15 +151,15 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
     const imageRefs = selectedRefs.filter((item) => item.type === "image");
     const videoRefs = selectedRefs.filter((item) => item.type === "video");
     const audioRefs = selectedRefs.filter((item) => item.type === "audio");
-    const previewH = Math.max(130, Math.min(2000, Number(metadata.minimaxPreviewH || 220)));
-    const promptW = Math.max(220, Math.min(900, Number(metadata.minimaxPromptW || 480)));
-    const previewW = Math.max(280, Math.min(1400, Number(metadata.minimaxPreviewW || 960)));
+    const previewH = Math.max(130, Math.min(2000, Number(metadata.minimaxPreviewH || pane.previewH)));
+    const promptW = Math.max(220, Math.min(900, Number(metadata.minimaxPromptW || pane.promptW)));
+    const previewW = Math.max(280, Math.min(1400, Number(metadata.minimaxPreviewW || pane.previewW)));
     // 行高模型：行1(预览+当前Clip) 与 行2(时间轴) 固定 px，行3(Output 素材库) 吃剩余高度；
     // Refs 行高可独立调节；时间轴面板高度下限联动 Refs 行高：
     // 面板内部固定需求 = controls 44 + 刻度尺 28 + Video 行最低 ~110；
     // 时间轴收缩时 Refs 行可压到最小高度，避免高 Refs 默认值锁死 Output。
-    const refLaneRaw = Math.max(60, Math.min(900, Number(metadata.minimaxRefLaneH || 150)));
-    const timelineH = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH || 320)));
+    const refLaneRaw = Math.max(60, Math.min(900, Number(metadata.minimaxRefLaneH || pane.refLaneH)));
+    const timelineH = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH || pane.timelineH)));
     const refLaneH = Math.min(refLaneRaw, timelineH - 190);
     // 行高预算：节点被画布手动压小、行1+行2+Output 装不下时连续收敛
     //（预览先让到 130 → 时间轴再让到 max(250, 190+Refs) 下限，Output 始终保底 80）。
@@ -353,10 +354,6 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         }
         if (formalStoryboardChanged) {
             if (!ctx.production) return false;
-            if (!await syncStoryboardPictureOrder(ctx, previous, updated)) {
-                message.error("提示词尚未同步，无法保持 Picture 引用对应关系。");
-                return false;
-            }
             try {
                 const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: updated.id, segment: updated as unknown as Record<string, unknown> });
                 if (!result.sourceSaved) { message.error("制作台未保存分镜更改"); return false; }
@@ -368,7 +365,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             }
         }
         ctx.updateMetadata({ ...(select ? { selectedSegmentId: updated.id } : {}), segments: current.map((item) => item.id === updated.id ? updated : item) });
-        void syncStoryboardPrompt(ctx, updated, previous);
+        if (!isFormalClip) void syncStoryboardPrompt(ctx, updated, previous);
         return true;
     }, [ctx, metadata, message]);
     const patchSelected = useCallback((patch: Partial<H3Segment>) => {
@@ -390,14 +387,14 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         }
         patchSelectedSegment(ctx, { ...metadata, selectedSegmentId: selected.id }, patch);
     }, [commitSegmentChange, ctx, metadata, selected]);
-    const patchAllSettings = useCallback((patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>) => {
+    const patchAllSettings = useCallback((patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>, mergeSizeFields = false) => {
         const liveMetadata = ctx.getNode(ctx.node.id)?.metadata || ctx.node.metadata || metadata;
         const current = Array.isArray(liveMetadata.segments) && liveMetadata.segments.length ? liveMetadata.segments as H3Segment[] : segmentsFor(liveMetadata);
         const rememberedModel = String(liveMetadata.h3LastSelectedVideoModel || "").trim();
         const effectivePatch = patch.selectedVideoModelEnabled === true && !String(patch.selectedVideoModel || "").trim() && rememberedModel
             ? { ...patch, selectedVideoModel: rememberedModel }
             : patch;
-        const next = current.map((segment) => {
+        const next = mergeSizeFields ? current : current.map((segment) => {
             const updated = { ...segment, ...withH3ParameterEdits(segment as unknown as Record<string, unknown>, effectivePatch) } as H3Segment;
             if ((effectivePatch.duration !== undefined || effectivePatch.mode !== undefined || effectivePatch.taskMode !== undefined) && storyboardTrackItems(segment).length) {
                 const withRefs = withSegmentRefs(updated, refsForSegment(segment));
@@ -406,7 +403,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             }
             return updated;
         });
-        const update = patchAllH3Clips(liveMetadata, next, effectivePatch);
+        const update = patchAllH3Clips(liveMetadata, next, effectivePatch, mergeSizeFields);
         const selectedVideoModel = String(effectivePatch.selectedVideoModel || "").trim();
         if (selectedVideoModel) update.h3LastSelectedVideoModel = selectedVideoModel;
         if (formalBoundaryValues?.length) {
@@ -767,10 +764,14 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         const segStart = Number(seg.start || 0);
         const segEnd = segStart + Math.max(0.5, Number(seg.duration || 1));
         return playhead >= segStart && playhead < segEnd && resultUrl(seg.result);
-    }) || segments.find((item) => Boolean(resultUrl(item.result))) || segments[0];
+    }) || segments.find((item) => Boolean(resultUrl(item.result)));
 
     const playAll = () => {
         const fromSegment = startSegment;
+        if (!fromSegment) {
+            message.warning("没有可播放的 Clip，请先生成或导入视频。");
+            return;
+        }
         // 保留 playhead 在当前 clip 内的相对位置
         const localPlayhead = Math.max(0, playhead - Number(fromSegment.start || 0));
         setPlayToken((token) => token + 1);

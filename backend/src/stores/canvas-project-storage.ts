@@ -30,7 +30,8 @@ function splitProject(project: Record<string, unknown>) {
     return { id, header, nodes: nodes as Record<string, unknown>[], connections, nodesPresent, connectionsPresent };
 }
 
-function transaction<T>(db: ProjectDb, fn: () => T): T {
+/** Keep header, requested nodes and their projections in the caller’s SQLite snapshot. */
+export function withProjectRead<T>(db: ProjectDb, fn: () => T): T {
     const owned = !db.isTransaction;
     if (owned) db.exec("BEGIN");
     try { const result = fn(); if (owned) db.exec("COMMIT"); return result; }
@@ -54,7 +55,7 @@ function parseNode(json: string, projectId: string, nodeId: string) {
 }
 
 export function readStoredProjectRows(db: ProjectDb, id: string): StoredProjectRows | null {
-    return transaction(db, () => {
+    return withProjectRead(db, () => {
         const p = db.prepare("SELECT id,data_json,updated_at,node_count,connection_count,nodes_present,connections_present FROM canvas_projects WHERE id=?").get(id) as any;
         if (!p) return null;
         const nodeRows = db.prepare("SELECT node_id AS nodeId,ordinal,node_json AS nodeJson FROM canvas_nodes WHERE project_id=? ORDER BY ordinal").all(id) as StoredNodeRow[];
@@ -90,9 +91,19 @@ export function readProjectHeader(db: ProjectDb, id: string) {
     return parseHeader(p.data_json, id);
 }
 export function readOrderedNodes(db: ProjectDb, id: string, nodeIds?: readonly string[]) {
-    const result = nodeIds ? db.prepare("SELECT node_id,node_json FROM canvas_nodes WHERE project_id=? AND node_id IN (SELECT value FROM json_each(?)) ORDER BY ordinal").all(id, JSON.stringify(nodeIds)) : db.prepare("SELECT node_id,node_json FROM canvas_nodes WHERE project_id=? ORDER BY ordinal").all(id);
-    return (result as Array<{ node_id: string; node_json: string }>).map(row => parseNode(row.node_json, id, row.node_id));
+    if (!nodeIds) {
+        const rows = db.prepare("SELECT node_id,node_json FROM canvas_nodes WHERE project_id=? ORDER BY ordinal").all(id);
+        return rows.map(row => parseNode(String(row.node_json), id, String(row.node_id)));
+    }
+    if (!nodeIds.length) return [];
+    // ORDER BY ordinal nudges SQLite to scan the whole project's ordinal index.
+    // Seek by (project_id,node_id) and order only the matches. IN deduplicates IDs.
+    const rows = nodeIds.length === 1
+        ? db.prepare("SELECT node_id,node_json,ordinal FROM canvas_nodes WHERE project_id=? AND node_id=?").all(id, nodeIds[0])
+        : db.prepare("SELECT node_id,node_json,ordinal FROM canvas_nodes WHERE project_id=? AND node_id IN (SELECT value FROM json_each(?))").all(id, JSON.stringify(nodeIds));
+    return rows.sort((a, b) => Number(a.ordinal) - Number(b.ordinal)).map(row => parseNode(String(row.node_json), id, String(row.node_id)));
 }
+
 export function readOrderedConnections(db: ProjectDb, id: string, relatedNodeIds?: readonly string[]) {
     const sql = relatedNodeIds ? "SELECT connection_json FROM canvas_connections WHERE project_id=? AND (json_extract(connection_json,'$.fromNodeId') IN (SELECT value FROM json_each(?)) OR json_extract(connection_json,'$.toNodeId') IN (SELECT value FROM json_each(?))) ORDER BY ordinal" : "SELECT connection_json FROM canvas_connections WHERE project_id=? ORDER BY ordinal";
     const encoded = relatedNodeIds ? JSON.stringify(relatedNodeIds) : undefined;

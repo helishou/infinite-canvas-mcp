@@ -9,6 +9,7 @@ import { createHash } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 import { DB_FILE } from "../config.js";
 import { storedJsonText } from "../json-storage.js";
+import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
 
 /** 存储 JSON（TEXT 或 Brotli BLOB）→ 值；坏行回退 fallback，不抛。 */
 function parseStoredJson(value: unknown, fallback: unknown): unknown {
@@ -75,6 +76,21 @@ const parseJson = (value: unknown, fallback: unknown) => {
         return parsed ?? fallback;
     } catch { return fallback; }
 };
+
+// 一个快照仅对应一次执行或一次直写接管；不能仅比较精度为毫秒的时间戳。
+const snapshotWhere = "drama_id=? AND episode_id IS ? AND kind=? AND stage=? AND attempt=? AND task_id IS ? AND updated_at=? AND payload_json=?";
+const snapshotValues = (job: JobRow) => [job.drama_id, job.episode_id, job.kind, job.stage, job.attempt,
+    job.task_id, job.updated_at, job.payload_json];
+
+// A retry resets attempt, so a later failure can have the very same attempt and timestamp.
+// Project and compare the same evidence, including the attempt history and frozen input.
+const retryWhere = `id=? AND status=? AND ${snapshotWhere} AND created_at=? AND attempts_json=? AND error IS ? AND dedupe_key=? AND finished_at IS ?`;
+const retryValues = (job: JobRow) => [job.id, job.status, ...snapshotValues(job), job.created_at,
+    job.attempts_json, job.error, job.dedupe_key, job.finished_at];
+
+export function retryVersion(job: JobRow, target = job) {
+    return createHash("sha256").update(JSON.stringify([retryValues(job), target === job ? null : retryValues(target)])).digest("hex");
+}
 
 export class PipelineStore {
     private db: DatabaseSync;
@@ -200,38 +216,60 @@ export class PipelineStore {
     /** 原子领取一条 queued job（集号 ASC、priority DESC、created_at ASC）。领取即清掉暂停留下的 error。 */
     claim(dramaId: string): JobRow | undefined {
         const row = this.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE drama_id=? AND status='queued' ORDER BY COALESCE(json_extract(payload_json, '$.episodeNumber'), 999999) ASC, priority DESC, created_at ASC LIMIT 1").get(dramaId) as JobRow | undefined;
-        if (!row) return undefined;
-        const now = new Date().toISOString();
-        const changed = this.db.prepare("UPDATE drama_pipeline_jobs SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=? WHERE id=? AND status='queued'").run(now, now, row.id);
-        if (changed.changes !== 1) return undefined;
-        return { ...row, status: "running", attempt: row.attempt + 1, error: null };
+        return row ? this.claimById(row.id, row) : undefined;
     }
 
-    /** 原子领取指定 id 的 queued job（dispatch 选定具体 job 后用）。领取即清掉暂停留下的 error。 */
-    claimById(id: string): JobRow | undefined {
-        const row = this.db.prepare("SELECT * FROM drama_pipeline_jobs WHERE id=? AND status='queued'").get(id) as JobRow | undefined;
-        if (!row) return undefined;
+    /**
+     * 原子领取。调度期间有人换了恢复凭证、改成 directWrite 或重建作业时，
+     * 不得按旧快照放行。updated_at 只有毫秒精度，不能代替任务、载荷和归属校验。
+     */
+    claimById(id: string, observed?: JobRow): JobRow | undefined {
+        if (observed && (observed.id !== id || observed.status !== "queued")) return;
         const now = new Date().toISOString();
-        const changed = this.db.prepare("UPDATE drama_pipeline_jobs SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=? WHERE id=? AND status='queued'").run(now, now, id);
-        if (changed.changes !== 1) return undefined;
-        return { ...row, status: "running", attempt: row.attempt + 1, error: null };
+        const guard = observed ? " AND " + snapshotWhere : "";
+        const args = observed ? snapshotValues(observed) : [];
+        return this.db.prepare(`UPDATE drama_pipeline_jobs
+            SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=?
+            WHERE id=? AND status='queued'${guard} RETURNING *`).get(now, now, id, ...args) as JobRow | undefined;
     }
 
-    /** 记录作业当前任务号；已暂停（status 不再是 running）时不复活作业状态。 */
-    markRunning(id: string, taskId: string | null) {
-        this.db.prepare("UPDATE drama_pipeline_jobs SET status='running', task_id=?, updated_at=? WHERE id=? AND status='running'").run(taskId, new Date().toISOString(), id);
-        // 影策式付费结果回收凭证：拿到 provider taskId 就落恢复点。进程重载后 reconcileRunningJobs
-        // 凭 taskId + 指纹直接收敛，不再重跑已成功且产物已写回权威位置的作业（不重复扣费）。
-        if (taskId) {
-            const row = this.db.prepare("SELECT stage, kind, payload_json, status FROM drama_pipeline_jobs WHERE id=?").get(id) as
-                | { stage: string; kind: string; payload_json: string; status: string } | undefined;
-            if (row?.status === "running") {
-                const fingerprint = createHash("sha256")
-                    .update(JSON.stringify({ stage: row.stage, kind: row.kind, payload: parseJson(row.payload_json, {}) }))
-                    .digest("hex");
-                this.setJobRecovery(id, { recoveryTaskId: String(taskId), recoveryStage: row.stage, recoveryFingerprint: fingerprint });
-            }
+    isCurrentJob(observed: JobRow): boolean {
+        return Boolean(this.db.prepare(`SELECT 1 FROM drama_pipeline_jobs WHERE id=? AND status=? AND ${snapshotWhere}`)
+            .get(observed.id, observed.status, ...snapshotValues(observed)));
+    }
+
+    /**
+     * HTTP 对账返回后再加写锁。只允许同步写入，状态、重试时间、attempt 记录与事件共同提交。
+     * 一旦换任务、撤回、暂停或直写已收敛，旧结果整批丢弃。
+     */
+    commitCurrentJob(observed: JobRow, apply: () => boolean): boolean {
+        this.db.exec("BEGIN IMMEDIATE");
+        try {
+            const accepted = this.isCurrentJob(observed) && apply();
+            this.db.exec(accepted ? "COMMIT" : "ROLLBACK");
+            return accepted;
+        } catch (error) {
+            this.db.exec("ROLLBACK");
+            throw error;
         }
+    }
+
+    /** 任务号与回收凭证同时写入；暂停或被直写接管的行不再归本地执行所有。 */
+    markRunning(id: string, taskId: string | null) {
+        const row = this.job(id);
+        if (!row || row.status !== "running") return;
+        const payload = this.jobPayload(row);
+        if (payload.directWrite) return;
+        let encoded = row.payload_json;
+        if (taskId) {
+            const recoveryFingerprint = createHash("sha256")
+                .update(JSON.stringify({ stage: row.stage, kind: row.kind, payload }))
+                .digest("hex");
+            encoded = JSON.stringify({ ...payload, recoveryTaskId: taskId, recoveryStage: row.stage, recoveryFingerprint });
+        }
+        this.db.prepare(`UPDATE drama_pipeline_jobs SET task_id=?, payload_json=?, updated_at=?
+            WHERE id=? AND status='running' AND ${snapshotWhere}`)
+            .run(taskId, encoded, new Date().toISOString(), id, ...snapshotValues(row));
     }
 
     /**
@@ -240,11 +278,12 @@ export class PipelineStore {
      */
     setSegmentJobState(id: string, status: "running" | "succeeded" | "failed", error: string | null, taskId: string | null, at: string) {
         const existing = this.job(id);
-        if (!existing) return;
-        const started = status === "running" ? (existing.started_at || at) : (existing.started_at || at);
+        if (!existing || this.jobPayload(existing).directWrite) return;
+        const started = existing.started_at || at;
         const finished = status === "running" ? null : at;
-        this.db.prepare("UPDATE drama_pipeline_jobs SET status=?, error=?, task_id=?, started_at=?, finished_at=?, updated_at=? WHERE id=?")
-            .run(status, error, taskId ?? existing.task_id, started, finished, at, id);
+        this.db.prepare(`UPDATE drama_pipeline_jobs SET status=?, error=?, task_id=?, started_at=?, finished_at=?, updated_at=?
+            WHERE id=? AND status=? AND ${snapshotWhere}`)
+            .run(status, error, taskId ?? existing.task_id, started, finished, at, id, existing.status, ...snapshotValues(existing));
     }
 
     /**
@@ -270,13 +309,11 @@ export class PipelineStore {
      *  段重拆后旧行（旧 index 键）与新行（当前 index 键）可并存且 segmentId 相同；
      *  孤儿收敛必须避开已被新行接管的旧行队列位，避免把活段的排队当孤儿作废。 */
     hasNewerSegmentPeer(dramaId: string, episodeId: string, kind: string, segmentId: string, excludeId: string, afterUpdatedAt: string): boolean {
-        const peer = this.listJobs(dramaId)
-            .filter(item => item.id !== excludeId && item.episode_id === episodeId && item.kind === kind
-                && String(this.jobPayload(item).segmentId || "") === segmentId
-                && String(item.updated_at || "") > afterUpdatedAt
-                && ["queued", "running", "succeeded", "failed"].includes(String(item.status || "")))
-            .sort((a, b) => String(b.updated_at || "").localeCompare(String(a.updated_at || "")))[0];
-        return Boolean(peer);
+        return Boolean(this.db.prepare(`SELECT 1 FROM drama_pipeline_jobs
+            WHERE drama_id=? AND episode_id=? AND kind=? AND id<>? AND updated_at>?
+            AND status IN ('queued','running','succeeded','failed')
+            AND CAST(json_extract(payload_json, '$.segmentId') AS TEXT)=? LIMIT 1`)
+            .get(dramaId, episodeId, kind, excludeId, afterUpdatedAt, segmentId));
     }
 
     /** 追加尝试留痕（对账作废等）：复用 succeed/fail 的 attempts_json 格式，仅追加一条 error 记录。 */
@@ -355,9 +392,16 @@ export class PipelineStore {
     }
 
     /** 手动/分级重试：退回 queued 且重置 attempt，让重跑从干净计数开始（避免历史 attempt 累加触发硬上限死循环）。 */
-    requeueForRetry(id: string) {        const now = new Date().toISOString();
-        this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE id=?")
-            .run(now, now, id);
+    requeueForRetry(target: string | JobRow, cast?: JobRow): boolean {
+        const now = new Date().toISOString();
+        // Explicit generation/reset commands still use IDs. Failed retries must compare both
+        // the executor and (for a reference image) its display row in the same UPDATE.
+        const where = typeof target === "string" ? "id=?" : retryWhere;
+        const args = typeof target === "string" ? [target] : retryValues(target);
+        const display = cast ? ` AND EXISTS (SELECT 1 FROM drama_pipeline_jobs WHERE ${retryWhere})` : "";
+        return this.db.prepare(`UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0,
+            task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE ${where}${display}`)
+            .run(now, now, ...args, ...(cast ? retryValues(cast) : [])).changes === 1;
     }
 
     /**
@@ -388,16 +432,18 @@ export class PipelineStore {
     /**
      * 进程重启后，内存中的执行 Promise 随之消失，但数据库里的 job 仍是 running，
      * 后续阶段因前置依赖未 succeeded 永远无法入队（队列整体卡死）。
-     * 这里把 started_at 超过 TTL 的 running 作业退回 queued，让调度器重新执行。
+     * 只回收超过 TTL 且没有正式任务号的 running 作业。已派发作业必须等同一任务对账。
      * TTL 取 30 分钟，大于正常单作业耗时，避免误伤真正在跑的长任务。
      */
     recoverStaleRunning(dramaId: string, ttlMs: number): number {
         const cutoff = new Date(Date.now() - ttlMs).toISOString();
-        const rows = this.db.prepare("SELECT id FROM drama_pipeline_jobs WHERE drama_id=? AND status='running' AND (started_at IS NULL OR started_at < ?)").all(dramaId, cutoff) as Array<{ id: string }>;
-        const now = new Date().toISOString();
-        const update = this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, task_id=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=? WHERE id=?");
-        for (const row of rows) update.run(now, now, row.id);
-        return rows.length;
+        const at = new Date().toISOString();
+        const changed = this.db.prepare(`UPDATE drama_pipeline_jobs
+            SET status='queued', error=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=?
+            WHERE drama_id=? AND status='running' AND COALESCE(task_id,'')=''
+                AND (kind <> 'render' OR COALESCE(json_extract(payload_json, '$.renderSubmissionPending'), 0) = 0)
+                AND (started_at IS NULL OR started_at < ?)`).run(at, at, dramaId, cutoff);
+        return Number(changed.changes);
     }
 
     cancelQueued(dramaId: string) {
@@ -425,11 +471,26 @@ export class PipelineStore {
         // 若留在作业里，队列详情会把它们当当前错误反复列出，看起来像「猛猛报错」。
         const update = this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, attempts_json='[]', payload_json=?, created_at=?, updated_at=? WHERE id=?");
         for (const job of rows) {
-            const base = this.jobPayload(job);
-            const payload = scriptPatch && job.stage === "script" ? { ...base, ...scriptPatch } : base;
+            const payload = this.resetPayload(job, scriptPatch);
             update.run(JSON.stringify(payload), now, now, job.id);
         }
         return rows.length;
+    }
+
+    /** 显式重拆/重排产生新输入，与失败后仅重试原成片写回不同。 */
+    private resetPayload(job: JobRow, scriptPatch?: Record<string, unknown>) {
+        const payload = this.jobPayload(job);
+        if (job.kind === "render") {
+            delete payload.renderSubmissionPending;
+            delete payload.renderInput;
+            delete payload.renderRecoveryTaskId;
+            delete payload.renderRecoveryStorageKey;
+            delete payload.recoveryTaskId;
+            delete payload.recoveryStage;
+            delete payload.recoveryFingerprint;
+            delete payload.awaitingObservationForTaskId;
+        }
+        return scriptPatch && job.stage === "script" ? { ...payload, ...scriptPatch } : payload;
     }
 
     /**
@@ -444,8 +505,7 @@ export class PipelineStore {
         // 与 resetJobsForEpisode 同口径：重排后的阶段作业从干净尝试记录开始。
         const update = this.db.prepare("UPDATE drama_pipeline_jobs SET status='queued', error=NULL, attempt=0, task_id=NULL, started_at=NULL, finished_at=NULL, attempts_json='[]', payload_json=?, created_at=?, updated_at=? WHERE id=?");
         for (const job of rows) {
-            const base = this.jobPayload(job);
-            const payload = scriptPatch && job.stage === "script" ? { ...base, ...scriptPatch } : base;
+            const payload = this.resetPayload(job, scriptPatch);
             update.run(JSON.stringify(payload), now, now, job.id);
         }
         return rows.length;
@@ -499,6 +559,14 @@ export class PipelineStore {
             return this.db.prepare(`SELECT * FROM drama_pipeline_jobs WHERE drama_id=? AND status IN (${ph}) ${order}`).all(dramaId, ...statuses) as JobRow[];
         }
         return this.db.prepare(`SELECT * FROM drama_pipeline_jobs WHERE drama_id=? ${order}`).all(dramaId) as JobRow[];
+    }
+
+    /** Same ordering as listJobs, but load only a single episode's workbench segment rows. */
+    listEpisodeSegmentJobs(dramaId: string, episodeId: string): JobRow[] {
+        return this.db.prepare(`SELECT * FROM drama_pipeline_jobs
+            WHERE drama_id=? AND episode_id=? AND kind IN ('segment_prompt', 'segment_video')
+            ORDER BY COALESCE(json_extract(payload_json, '$.episodeNumber'), 999999) ASC, priority DESC, created_at ASC`)
+            .all(dramaId, episodeId) as JobRow[];
     }
 
     /**
@@ -562,10 +630,14 @@ export class PipelineStore {
     latestGenerationLogsBySegment(projectId: string): Array<Record<string, unknown>> {
         if (!projectId) return [];
         return this.db.prepare(
-            `SELECT segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at, duration_ms, error, created_at
-             FROM generation_logs
-             WHERE project_id=? AND segment_id IS NOT NULL AND segment_id<>''
-             ORDER BY segment_id, started_at DESC, created_at DESC`
+            `WITH candidates AS (
+                SELECT id, ROW_NUMBER() OVER (PARTITION BY node_id, segment_id ORDER BY started_at DESC, created_at DESC, id DESC) AS rank
+                FROM generation_logs WHERE project_id=? AND segment_id IS NOT NULL AND segment_id<>''
+                    AND platform NOT IN ('canvas-text','canvas-browser-script')
+             )
+             SELECT l.node_id, l.segment_id, l.status, l.workflow, l.model, l.task_mode, l.prompt, l.runtime_task_id,
+                    l.started_at, l.finished_at, l.duration_ms, l.error, l.created_at
+             FROM candidates JOIN generation_logs l ON l.id=candidates.id WHERE candidates.rank=1`
         ).all(projectId) as Array<Record<string, unknown>>;
     }
 
@@ -576,28 +648,25 @@ export class PipelineStore {
      * references/outputs 只投影展示必要字段（名称/类型/引用/storageKey/mimeType），
      * 不把完整输入文件内容或 params/workflowJson 带进队列响应。
      */
-    generationLogsForTask(taskId: string): Array<Record<string, unknown>> {
-        if (!taskId) return [];
-        const rows = this.db.prepare(
-            `SELECT id, segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at, duration_ms, error, created_at, references_json, outputs_json, input_counts_json, params_json
-             FROM generation_logs
-             WHERE runtime_task_id=? OR runtime_task_id IN (
-               SELECT id FROM tasks WHERE params_json LIKE ? AND CASE WHEN json_valid(stored_json_text(params_json)) THEN json_extract(stored_json_text(params_json), '$.parentTaskId') END=?
-             )
-             ORDER BY started_at DESC, created_at DESC
-             LIMIT 20`
-        ).all(taskId, `%${taskId}%`, taskId) as Array<Record<string, unknown>>;
-        return rows.map((row) => ({
+    generationLogForTask(taskId: string, target: { projectId: string; nodeId?: string; segmentId: string }): Record<string, unknown> | undefined {
+        if (!taskId || !target.projectId || !target.segmentId) return;
+        const id = latestClipVideoReceiptId(this.db, { ...target, taskId });
+        if (!id) return;
+        const row = this.db.prepare(
+            `SELECT id, segment_id, status, workflow, model, task_mode, prompt, runtime_task_id, started_at, finished_at,
+                    duration_ms, error, created_at, references_json, outputs_json, input_counts_json
+             FROM generation_logs WHERE id=?`,
+        ).get(id) as Record<string, unknown> | undefined;
+        if (!row) return;
+        return {
             ...row,
             references: slimMediaRefs(row.references_json),
             outputs: slimMediaRefs(row.outputs_json),
             inputCounts: parseStoredJson(row.input_counts_json, {}) as Record<string, unknown>,
-            params: parseStoredJson(row.params_json, {}) as Record<string, unknown>,
             references_json: undefined,
             outputs_json: undefined,
             input_counts_json: undefined,
-            params_json: undefined,
-        }));
+        };
     }
 
     /** 阶段游标：存 director.workflow.pipelineStages，但队列状态用本表 job.stage 聚合即可。 */

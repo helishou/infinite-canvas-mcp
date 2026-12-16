@@ -8,7 +8,9 @@ import { readSegmentStateRuntime } from "./server/drama-production-routes.js";
 import type { EpisodeProductionService } from "./drama/production.js";
 import { compressStoredJsonText } from "./json-storage.js";
 
-function fixture(t: { after: (fn: () => void) => void }) {
+const savedSixSections = ["subject_definitions:\n角色甲", "summary:\n角色甲在雨中等候", "retention_analysis:\nN/A", "detailed_description:\n中景，角色甲扶门", "overall_soundscape:\n雨声", "non_diegetic_music:\nN/A"].join("\n\n");
+
+function fixture(t: { after: (fn: () => void) => void }, savedPrompt = savedSixSections) {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     const now = new Date().toISOString();
@@ -18,7 +20,7 @@ function fixture(t: { after: (fn: () => void) => void }) {
         id: "canvas",
         nodes: [{ id: "h3", type: "minimax-h3", metadata: { segments: [
             { id: "clip-fail", prompt: "旧稿失败段", productionClipProjection: { targetId: "SEG-FAIL" }, promptSourceHash: "src-old" },
-            { id: "clip-ok", prompt: "成功段正文", productionClipProjection: { targetId: "SEG-OK" }, promptSourceHash: "src-cur" },
+            { id: "clip-ok", prompt: savedPrompt, productionClipProjection: { targetId: "SEG-OK" }, promptSourceHash: "src-cur" },
             { id: "clip-fail2", prompt: "哈希一致失败段", productionClipProjection: { targetId: "SEG-FAIL2" }, promptSourceHash: "src-cur" },
             { id: "clip-stale", prompt: "无任务正文", productionClipProjection: { targetId: "SEG-STALE" } },
             { id: "clip-none", productionClipProjection: { targetId: "SEG-NONE" } },
@@ -125,4 +127,16 @@ test("阶段2裁决(a)：状态表为现行判据——撰写failed优先于出�
     const out2 = withSegmentState(production, runtime2, "ep");
     const ok = (out2.draft.director.source.segments as Array<Record<string, any>>).find((x) => x.id === "SEG-OK")!;
     assert.equal(ok.state._promptStateFallback, true, "缺行回退标记");
+});
+
+test("旧库回填的 ready 行不能盖过当前画布上实际残缺的正文", t => {
+    const { db, service, draft, now } = fixture(t, "subject_definitions:\n角色甲\n\nsummary:\n[detailed_description_placeholder]");
+    backfillSegmentPromptStates(db.db, now);
+    assert.equal(stateOf(db, "SEG-OK").prompt_status, "ready", "复刻旧库误标的事件行");
+    const runtime = readSegmentStateRuntime(service, "ep");
+    const out = withSegmentState({ draft }, runtime, "ep");
+    const state = (out.draft.director.source.segments as Array<Record<string, any>>).find(x => x.id === "SEG-OK")!.state;
+    assert.equal(state.promptStatus, "failed");
+    assert.match(state.promptError, /当前画布上的提示词为空或不完整/);
+    assert.equal(state._promptStateFallback, undefined, "不能回退到旧编译或旧任务来报成功");
 });

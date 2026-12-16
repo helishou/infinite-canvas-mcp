@@ -9,7 +9,7 @@ import test from 'node:test';
 import { createStableBackendProxy } from './dev-backend-proxy.mjs';
 import { readLockStatus } from './dev-backend-watch.mjs';
 
-const WebSocket = createRequire(import.meta.url)('ws');
+const WebSocket = createRequire(new URL('../backend/package.json', import.meta.url))('ws');
 
 async function listen(server) {
     server.listen(0, '127.0.0.1');

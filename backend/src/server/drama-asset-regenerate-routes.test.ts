@@ -88,12 +88,13 @@ function fixture(options: { taskStatus?: string; failStart?: string; withCard?: 
       getDramaIdByCanvasId: () => DRAMA,
       listCanvasFolders: () => [{ productionPlan: { topic: { artStyle: "国风水墨", language: "zh" } } }],
       getCanvasProject: (id: string) => id === CANVAS ? { id, revision: 3, nodes } : null,
+      getCanvasProjectRevision: (id: string) => fixture.db.getCanvasProject(id)?.revision ?? null,
       listCanvasProjects: () => [{ id: CANVAS, revision: 3, nodes }],
       getMediaFile: (key: string) => key === STORAGE_KEY
         ? { storageKey: key, filePath: mediaPath, mimeType: "image/png", width: 1536, height: 864, bytes: 15 }
         : null,
-      applyCanvasProjectOperations: (_canvasId: string, _revision: any, ops: any[]) => {
-        fixture.operations.push(...ops);
+      applyCanvasProjectOperations: (canvasId: string, _revision: unknown, ops: any[]) => {
+        fixture.operations.push(...ops.map(op => ({ ...op, canvasId })));
         return { revision: 4 };
       },
       // restyle 依赖的只读真值：仅指定用例需要一个引用该资产的成功 H3 段。
@@ -189,12 +190,14 @@ test("批量真出图：共享资产在共享画布源节点生成并 adopt 回�
     } }, res);
 
     assert.equal(res.statusCode, 200);
-    assert.equal(res.body.succeeded, 1, "共享资产生成成功");
+    assert.equal(res.body.succeeded, 1, JSON.stringify(res.body.results));
     assert.equal(res.body.results[0].scope, "shared");
     assert.equal(res.body.results[0].storageKey, STORAGE_KEY);
     assert.equal(f.commands.length, 1);
     assert.equal(f.commands[0].projectId, SHARED_CANVAS, "提交目标是共享资产画布，不是分集画布");
-    assert.ok(f.operations.some(op => op.type === "update_node" && op.id === NODE), "adopt 写回共享源节点");
+    const imageWrites = f.operations.filter(op => op.type === "update_node" && op.metadata?.storageKey === STORAGE_KEY);
+    assert.deepEqual(imageWrites.map(op => [op.canvasId, op.id]), [[SHARED_CANVAS, NODE]],
+        "引用节点与源节点同 ID 时，图片也只写回共享源画布");
 });
 
 test("按当前方案一键重做：默认 2.1/16:9、真实写回并标脏引用段", async () => {
@@ -397,7 +400,10 @@ test("已接共享来源的资产，重做落到共享画布 canonical 节点而
     assert.equal(res.body.storageKey, STORAGE_KEY);
 
     // 提示词回写 canonical 节点：写的是资产卡设定本体，不把画风后缀叠进设定文本。
-    const descOp = f.operations.find((op: any) => op.type === "update_node" && op.id === SHARED_NODE && op.metadata?.characterDescription);
+    const imageWrites = f.operations.filter(op => op.type === "update_node" && op.metadata?.storageKey === STORAGE_KEY);
+    assert.deepEqual(imageWrites.map(op => [op.canvasId, op.id]), [[SHARED_CANVAS, SHARED_NODE]]);
+    const descOp = f.operations.find(op => op.type === "update_node" && op.canvasId === SHARED_CANVAS
+        && op.id === SHARED_NODE && op.metadata?.characterDescription);
     assert.ok(descOp, "应把设定文本回写共享节点");
     assert.ok(String(descOp.metadata.characterDescription).includes("二十出头的绝美女子"));
     assert.doesNotMatch(String(descOp.metadata.characterDescription), /全片统一画风|Art style \(whole series/);

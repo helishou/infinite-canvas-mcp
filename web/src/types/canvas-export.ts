@@ -3,6 +3,7 @@ import type { CanvasFolder, CanvasProject } from "@/stores/canvas/use-canvas-sto
 export type CanvasExportFile = {
     app: "infinite-canvas";
     version: 3 | 4;
+    assetSnapshot?: "portable-v1";
     exportedAt: string;
     projects: CanvasProjectExportItem[];
     folders?: CanvasFolder[];

@@ -34,7 +34,7 @@ async function fixture(t: TestContext, audio = false) {
     db.createCanvasProject({ id: "p", nodes: [{ id: "source", type: "video", position: { x: 0, y: 0 }, width: 340, height: 190,
         metadata: { content: stores.media.url(stored), storageKey: stored.storageKey, status: "success" } }], connections: [] });
     const backend = new VideoConcatBackend(stores.tasks, ffmpeg, undefined, stores.media);
-    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never, {} as never, backend);
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, backend);
     const input = { projectId: "p", model: CANVAS_VIDEO_TRIM_MODEL, prompt: "裁剪片段", videoReferences: [{ storageKey: stored.storageKey }], params: { start: 0.5, end: 2.5 }, clientTaskId: "trim-parent" };
     const node = (id: string) => (db.getCanvasProject("p")!.nodes as Array<Record<string, any>>).find((node) => node.id === id);
     return { directory, db, stores, backend, dispatcher, input, node, original: await stores.media.read(stored.storageKey) };

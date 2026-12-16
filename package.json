@@ -35,6 +35,9 @@
     "dev:engine": "node scripts/dev-engine.mjs",
     "build:engine": "node scripts/dev-engine.mjs --build"
   },
+  "dependencies": {
+    "@basketikun/canvas-agent": "workspace:^"
+  },
   "devDependencies": {
     "@infinite-canvas/plugin-sdk": "workspace:*",
     "concurrently": "^9.1.0",

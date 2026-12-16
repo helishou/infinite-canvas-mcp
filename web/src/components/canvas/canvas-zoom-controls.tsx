@@ -63,10 +63,10 @@ export function CanvasZoomControls({ scale, onScaleChange, onReset, onFitAll, is
                         aria-label={t("canvas.zoom")}
                     />
                 </Tooltip>
-                <span className="w-10 text-right text-xs tabular-nums" style={{ color: theme.node.muted }}>
+                <span data-canvas-zoom-percent className="w-10 text-right text-xs tabular-nums" style={{ color: theme.node.muted }}>
                     {Math.round(scale * 100)}%
                 </span>
-                <Popover destroyOnHidden open={appearanceOpen} onOpenChange={setAppearanceOpen} trigger="click" placement="topLeft" content={<CanvasAppearancePanel {...{backgroundMode, showImageInfo, onBackgroundModeChange, onShowImageInfoChange}} />}><Button type="text" aria-label={t("canvas.toolbar.appearance")} icon={<Palette className="size-4" />} /></Popover>
+                <Popover destroyOnHidden open={appearanceOpen} onOpenChange={setAppearanceOpen} trigger="click" placement="topLeft" content={<CanvasAppearancePanel {...{backgroundMode, showImageInfo, onBackgroundModeChange, onShowImageInfoChange}} />}><Button type="text" className="!h-8 !w-8 !min-w-8 !p-0" style={appearanceOpen ? activeStyle : { color: theme.toolbar.item }} aria-label={t("canvas.toolbar.appearance")} icon={<Palette className="size-4" />} /></Popover>
                 <Tooltip title={t("canvas.shortcuts")}>
                     <Button type="text" className="!h-8 !w-8 !min-w-8 !p-0" style={shortcutsOpen ? activeStyle : { color: theme.toolbar.item }} icon={<HelpCircle className="size-4" />} onClick={() => setShortcutsOpen(true)} aria-label={t("canvas.shortcuts")} />
                 </Tooltip>

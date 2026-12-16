@@ -1,7 +1,8 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityInlineReturnFocus, continuityRowInsertTarget } from "./continuity-workbench-interaction";
 import { ContinuityEventFields } from "./continuity-event-fields";
-import { continuityChangeFormInput, type ContinuityChangeInput } from "./continuity-event-draft";
-import { continuityEventAnchor, continuityEventPositionPatch } from "./continuity-event-anchor";
+import { continuityChangeFormInput, continuityChangePosition, type ContinuityChangeInput } from "./continuity-event-draft";
+import { continuityEventPositionPatch } from "./continuity-event-anchor";
 import { continuityFactStateValue } from "./continuity-ledger-mutations";
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type Dispatch, type SetStateAction, type CSSProperties } from "react";
 import { Button, Popover, Select } from "antd";
@@ -18,6 +19,7 @@ import "./continuity-timeline.css";
 type Selection = { shotId: string; factId: string; eventId?: string; frame?: number };
 type InlinePoint = { shotId: string; factId: string; frame: number };
 type Props = {
+    focusShotId?: string;
     recordContext?: { shotId: string; factId: string; visibleStart: number; eventId?: string }; onRecordContext: (context: { shotId: string; factId: string; visibleStart: number; eventId?: string } | undefined) => void; changeDraft?: ContinuityChangeInput; onChangeDraft: (value: ContinuityChangeInput | undefined) => void; focusEventId?: string; source: Row; ledger: Row; savedLedger: Row; shots: Row[]; display: ReturnType<typeof continuityPresentation>; sourceBlocks: Row[];
     subjectAssembly: boolean; disabled: boolean; editable: boolean; dirty: boolean; busy: boolean; saveBlocked: boolean;
     actions: { update: Dispatch<SetStateAction<Row>>;
@@ -25,7 +27,7 @@ type Props = {
 };
 
 /** One presentation of the parent's ledger draft; no business state or storage copy. */
-export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, busy, saveBlocked, actions }: Props) {
+export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, busy, saveBlocked, actions }: Props) {
     const { t } = useTranslation();
     const label = (key: string, values?: Record<string, unknown>) => t(`director.workspace.continuity.subjectTimeline.${key}`, values);
     const workbenchRoot = useRef<HTMLElement>(null);
@@ -76,11 +78,26 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const [selection, setSelection] = useState<Selection | undefined>(() => focusedEvent ? { shotId: String(focusedEvent.shot_id), factId: String(focusedEvent.fact_id), eventId: String(focusedEvent.id) } : recordContext ? { shotId: recordContext.shotId, factId: recordContext.factId, eventId: recordContext.eventId } : undefined);
     const timelines = records(ledger.timelines), facts = records(ledger.facts), subjects = records(source.subject_registry);
     const adaptedShots = useMemo(() => continuityTimelineShots(source, ledger, shots), [source, ledger, shots]);
+    // Follow a new Director target once. A readback must not steal an editor's selection.
+    const focusTimeline = adaptedShots.find(shot => shot.id === focusShotId)?.timeline_id;
+    const followedShot = useRef<string>(undefined);
+    useEffect(() => {
+        if (!focusShotId) { followedShot.current = undefined; return; }
+        if (!focusTimeline || changeDraft || creating || inlinePoint || followedShot.current === focusShotId) return;
+        followedShot.current = focusShotId;
+        setTimelineFilter(String(focusTimeline));
+        setSceneFilter("all");
+        setSelection({ shotId: focusShotId, factId: "" });
+    }, [focusShotId, focusTimeline, changeDraft, creating, inlinePoint]);
     const timelineId = changeDraft ? String(adaptedShots.find(row => row.id === changeDraft.shotId)?.timeline_id || "") : timelines.some(row => row.id === timelineFilter) ? timelineFilter : String(timelines[0]?.id || adaptedShots[0]?.timeline_id || "");
     const fullShots = orderedContinuityShots(adaptedShots, timelineId);
     const scenes = productionSceneEntries({ ...source, shots: adaptedShots });
     const occurrence = scenes.find(scene => scene.id === sceneFilter);
     const visibleShots = fullShots.filter(shot => sceneFilter === "all" || occurrence?.shotIds.includes(String(shot.id)));
+    const focusedColumn = focusShotId && selection?.shotId === focusShotId && visibleShots.some(shot => shot.id === focusShotId) ? focusShotId : undefined;
+    useEffect(() => {
+        if (focusedColumn) workbenchRoot.current?.querySelector<HTMLElement>(`[data-continuity-shot-id="${CSS.escape(focusedColumn)}"]`)?.scrollIntoView({ block: "nearest", inline: "center" });
+    }, [focusedColumn]);
     const tracks = useMemo(() => new Map(facts.map(fact => [String(fact.id), replayContinuityFact(ledger, adaptedShots, timelineId, String(fact.id))])), [ledger, adaptedShots, timelineId]);
     const owner = new Map(facts.map(fact => [String(fact.id), subjects.find(subject => continuityEntityKey(subject.entityRef?.kind, subject.entityRef?.id) === continuityEntityKey(fact.object_kind, fact.object_id))]));
     // People read positions in seconds; the exact frame stays next to it.
@@ -102,7 +119,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const explicitFact = facts.find(fact => fact.id === (changeDraft?.factId || explicitEvent?.fact_id)), explicitShot = (changeDraft ? fullShots : visibleShots).find(shot => shot.id === (changeDraft?.shotId || explicitEvent?.shot_id));
     const explicitView = explicitFact && explicitShot ? viewFor(String(explicitFact.id), String(explicitShot.id)) : undefined;
     const explicitSelection = explicitFact && explicitShot && explicitView ? { fact: explicitFact, shot: explicitShot, view: explicitView } : undefined;
-    const selected = explicitSelection || candidates.find(item => item.fact.id === selection?.factId && item.shot.id === selection?.shotId) || candidates.find(item => item.shot.id === selection?.shotId) || (!selection ? candidates.find(item => expanded.has(String(owner.get(String(item.fact.id))?.id)) && item.view.markers.length) : undefined) || candidates.find(item => item.view.markers.length) || candidates[0];
+    const selected = explicitSelection || candidates.find(item => item.fact.id === selection?.factId && item.shot.id === selection?.shotId) || candidates.find(item => item.shot.id === selection?.shotId) || (focusedColumn ? undefined : (!selection ? candidates.find(item => expanded.has(String(owner.get(String(item.fact.id))?.id)) && item.view.markers.length) : undefined) || candidates.find(item => item.view.markers.length) || candidates[0]);
     const selectedEvent = selected && selection?.eventId ? records(ledger.events).find(row => row.id === selection.eventId && row.fact_id === selected.fact.id && row.shot_id === selected.shot.id && row.timeline_id === timelineId) : undefined;
     const event = selectedEvent || (!selection ? selected?.view.markers[0]?.event : undefined);
     useEffect(() => { if (inspectorBody.current) inspectorBody.current.scrollTop = 0; }, [Boolean(changeDraft), event?.id, selected?.shot.id, selected?.fact.id]);
@@ -115,6 +132,10 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
         ? label("unregisteredSubject", { id: subject.legacyObjectId || subject.display_name })
         : subjectDisplayName(source, String(subject.id));
     const markerText = (factId: string, marker: ContinuityMarker) => marker.conflict ? label("conflictToUnknown") : `${display.value(factId, marker.event.before)} → ${display.value(factId, marker.event.after)}`;
+    const transition = (factId: string, marker: ContinuityMarker) => marker.conflict ? label("conflictToUnknown") : <span className="continuity-transition">
+        <span>{display.value(factId, marker.event.before)}</span>
+        <span>→ {display.value(factId, marker.event.after)}</span>
+    </span>;
     const frameText = (marker: ContinuityMarker, track: ContinuityTrack) => label("framePosition", { frame: marker.frame, duration: track.shot.duration_frames });
     const selectMarker = (factId: string, shotId: string, eventId: string, trigger?: HTMLElement) => { if (changeDraft || creating) return; const marker = trackFor(factId, shotId)?.markers.find(marker => marker.event.id === eventId); if (marker) { setInlinePoint({ factId, shotId, frame: marker.frame }); triggerElement.current = trigger || null; } select(factId, shotId, eventId, marker?.frame); const subject = owner.get(factId); if (subject) setExpanded(previous => new Set(previous).add(String(subject.id))); };
     const updateEvent = (patch: Row) => !disabled && event && actions.update(current => ({ ...current, events: records(current.events).map(row => row.id === event.id ? { ...row, ...patch } : row) }));
@@ -136,11 +157,18 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const selectedFrame = selected ? selection?.frame ?? (selected.view.timelineWindows.at(-1)?.end ?? 1) - 1 : 0;
     const selectedState = selected?.view.segments.find(segment => selectedFrame >= segment.start && selectedFrame < segment.end)?.value;
     const inlineOpen = Boolean(inlinePoint && selected?.fact.id === inlinePoint.factId && selected?.shot.id === inlinePoint.shotId && visibleShots.some(shot => shot.id === inlinePoint.shotId) && groups.some(group => expanded.has(String(group.subject.id)) && group.facts.some(fact => fact.id === inlinePoint.factId)));
+    useMobileBack(inlineOpen, () => closeInline(true));
+    const focusInlineOnOpen = () => {
+        const editor = inlineBody.current;
+        // The popup can finish opening after the user has already focused a field.
+        if (!editor || editor.contains(editor.ownerDocument.activeElement)) return;
+        (changeDraft ? editor.querySelector<HTMLElement>("[data-continuity-frame-slider]") : editor)?.focus({ preventScroll: true });
+    };
     useEffect(() => {
         if (!inlineOpen) return;
         const frame = requestAnimationFrame(() => {
             inlinePopover.current?.forceAlign();
-            (changeDraft ? inlineBody.current?.querySelector<HTMLElement>("[data-continuity-frame-slider]") : inlineBody.current)?.focus({ preventScroll: true });
+            focusInlineOnOpen();
         });
         return () => cancelAnimationFrame(frame);
     }, [inlineOpen]);
@@ -154,8 +182,18 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
         : track.markers.filter(marker => track.shot.id !== selected.shot.id || marker.frame <= selectedFrame).map(marker => ({ event: marker.event, invalid: false }))).at(-1);
     const inheritedEvent = inheritedOrigin?.event;
     const context = selected && scenes.find(scene => scene.shotIds.includes(String(selected.shot.id)));
-    let draftBefore: string | undefined, draftError = "";
-    if (changeDraft) { try { if (!changeDraft.frame.trim()) throw new Error("INVALID_EVENT_FRAME"); draftBefore = continuityEventAnchor(ledger, adaptedShots, changeDraft.shotId, changeDraft.factId, Number(changeDraft.frame), true).before; } catch (error) { draftError = t("director.atomic.eventError." + (error instanceof Error ? error.message : "INVALID_EVENT_FRAME")); } }
+    let draftBefore: string | undefined, draftError = "", needsInitial = false;
+    if (changeDraft) {
+        try {
+            const position = continuityChangePosition(ledger, adaptedShots, changeDraft, true);
+            draftBefore = position.state.before;
+            needsInitial = Boolean(position.initial);
+        } catch (error) {
+            const code = error instanceof Error ? error.message : "INVALID_EVENT_FRAME";
+            needsInitial = code === "EVENT_INITIAL_STATE_MISSING";
+            draftError = needsInitial ? t("director.workspace.continuity.initialMissing") : t("director.atomic.eventError." + code);
+        }
+    }
     const inputHint = continuityChangeInputHint(changeDraft, draftError);
     const draftHintText = inputHint?.text || (inputHint ? label(inputHint.key, inputHint.count === undefined ? undefined : { count: inputHint.count }) : label("formUnsaved"));
     const draftHintId = useId();
@@ -224,7 +262,16 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const renderEditor = (inline: boolean) => <>
                     {!selected ? <p className="text-sm text-muted-foreground">{label("empty")}</p> : <>
                         {!changeDraft && selected.view.markers.length > 1 && <label className="continuity-field"><span>{label("eventsInShot")}</span><Select size="small" aria-label={label("eventsInShot")} value={event?.id} placeholder={label("state")} options={selected.view.markers.map(marker => ({ value: String(marker.event.id), label: `f${marker.frame} · ${markerText(String(selected.fact.id), marker)}` }))} onChange={eventId => selectMarker(String(selected.fact.id), String(selected.shot.id), eventId, triggerElement.current || undefined)} /></label>}
-                        {changeDraft ? <><div className="continuity-before-after is-from-only" title={draftOrigin ? label("inheritedFrom", { shot: display.target(String(draftOrigin.shot.id)), frame: draftOrigin.marker.frame }) : label("fromInitial", { timeline: display.timeline(timelineId) })}><div><span>{t("director.workspace.continuity.beforeChange")}</span><strong>{display.value(selected.fact.id, draftBefore)}</strong><small>{label("autoBeforeShort")}</small></div></div>{draftError && <p role="alert" className="continuity-local-warning">{draftError}</p>}<ContinuityEventFields value={changeDraft} onChange={patch => { if (!disabled && !creating) onChangeDraft({ ...changeDraft, ...patch }); }} onAddValue={addFactStateValue} shot={selected.shot} fact={selected.fact} blocks={continuityBlocksForShot(source, sourceBlocks, selected.shot)} display={display} fps={fps} disabled={disabled || creating} compact={inline} /></> : event ? <>
+                        {changeDraft ? <>
+                            {needsInitial ? <label className="continuity-field">
+                                <span>{t("director.workspace.continuity.beforeChange")} · {t("director.workspace.continuity.initialValue")} *</span>
+                                <Select aria-label={t("director.workspace.continuity.initialValue")} disabled={disabled || creating}
+                                    placeholder={t("director.workspace.continuity.initialMissing")} value={draftBefore}
+                                    options={initialValues.map(value => ({ value, label: display.value(selected.fact.id, value) }))}
+                                    onChange={initialValue => onChangeDraft({ ...changeDraft, initialValue })} />
+                                <small>{label("initialScope")}</small>
+                            </label> : <div className="continuity-before-after is-from-only" title={draftOrigin ? label("inheritedFrom", { shot: display.target(String(draftOrigin.shot.id)), frame: draftOrigin.marker.frame }) : label("fromInitial", { timeline: display.timeline(timelineId) })}><div><span>{t("director.workspace.continuity.beforeChange")}</span><strong>{display.value(selected.fact.id, draftBefore)}</strong><small>{label("autoBeforeShort")}</small></div></div>}
+                            {draftError && !needsInitial && <p role="alert" className="continuity-local-warning">{draftError}</p>}<ContinuityEventFields value={changeDraft} onChange={patch => { if (!disabled && !creating) onChangeDraft({ ...changeDraft, ...patch }); }} onAddValue={addFactStateValue} shot={selected.shot} fact={selected.fact} blocks={continuityBlocksForShot(source, sourceBlocks, selected.shot)} display={display} fps={fps} disabled={disabled || creating} compact={inline} /></> : event ? <>
                             {!selected.view.markers.some(marker => marker.event.id === event.id) && <p className="continuity-local-warning">{label("outsideVisible")}</p>}
                             {selectedMarker?.conflict && <p className="continuity-local-warning">{label("beforeConflict", { value: display.value(selected.fact.id, selectedMarker.prior) })}</p>}
                             {selectedMarker?.duplicate && <p className="continuity-local-warning">{label("duplicate")}</p>}
@@ -252,7 +299,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
     const inlinePosition = selected ? Math.min(Number(selected.shot.duration_frames) - 1, Math.max(0, inlineFrame)) / Number(selected.shot.duration_frames) : 0;
     const renderInline = (fact: Row, shot: Row) => {
         if (!inlinePoint || !inlineOpen || inlinePoint.factId !== fact.id || inlinePoint.shotId !== shot.id) return null;
-        return <Popover ref={inlinePopover} open trigger={[]} placement="right" align={{ offset: [0, 0] }} autoAdjustOverflow classNames={{ root: "continuity-inline-popover" }} afterOpenChange={open => { if (open) (changeDraft ? inlineBody.current?.querySelector<HTMLElement>("[data-continuity-frame-slider]") : inlineBody.current)?.focus({ preventScroll: true }); }} content={
+        return <Popover ref={inlinePopover} open trigger={[]} placement="right" align={{ offset: [0, 0] }} autoAdjustOverflow classNames={{ root: "continuity-inline-popover" }} afterOpenChange={open => { if (open) focusInlineOnOpen(); }} content={
             <div ref={inlineBody} className="continuity-inline-editor" data-continuity-inline-editor role="dialog" aria-modal="false" aria-label={label("inlineTitle")} tabIndex={-1} onKeyDown={key => { if (key.key === "Escape" && !key.defaultPrevented && (key.target as HTMLElement).getAttribute("aria-expanded") !== "true") { key.stopPropagation(); closeInline(true); } }}>
                 <header><div><strong>{display.fact(String(fact.id))}</strong><small>{display.target(String(shot.id))} · {label("localFrameOnly", { frame: changeDraft ? changeDraft.frame : event && Number.isFinite(eventFrame) ? eventFrame : inlinePoint.frame })}</small></div>
                     {event && !changeDraft && editable && <Button danger type="text" size="small" disabled={disabled} title={t("director.workspace.continuity.removeEntry")} aria-label={t("director.workspace.continuity.removeEntry")} icon={<Trash2 size={14} />} onClick={deleteSelectedEvent} />}
@@ -267,7 +314,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
         const view = viewFor(String(fact.id), String(shot.id));
         if (!view?.timelineWindows.length) return <div key={shot.id} className="continuity-track-cell continuity-track-empty" data-continuity-empty={`${fact.id}:${shot.id}`} />;
         const lanes = continuityMarkerLanes(view.markers), extra = Math.max(0, ...lanes) * 20;
-        return <div key={shot.id} className={`continuity-track-cell ${view.contextOnly ? "is-context-only" : ""} ${selected?.fact.id === fact.id && selected?.shot.id === shot.id ? "is-selected" : ""}`}>
+        return <div key={shot.id} style={{ "--continuity-marker-space": (29 + extra) + "px" } as CSSProperties} className={`continuity-track-cell ${view.contextOnly ? "is-context-only" : ""} ${selected?.fact.id === fact.id && selected?.shot.id === shot.id ? "is-selected" : ""}`}>
             <button type="button" data-continuity-inline-trigger data-continuity-track={`${fact.id}:${shot.id}`} className="continuity-track-hit" disabled={Boolean(changeDraft) || creating} onClick={click => { const box = click.currentTarget.getBoundingClientRect(); openTrack(String(fact.id), String(shot.id), click.currentTarget, click.detail === 0 ? undefined : (click.clientX - box.left) / box.width); }} aria-label={`${display.fact(fact.id)} · ${display.target(shot.id)} · ${display.value(fact.id, view.segments[0]?.value)}${view.contextOnly ? ` · ${label("appearanceUnregistered")}` : ""}`}>
                 {view.segments.map((segment, index) => <span key={`${segment.start}:${index}`} className={`continuity-state-line ${segment.value === "unknown" ? "is-unknown" : ""}`} style={{ left: `${segment.start / view.duration * 100}%`, width: `${(segment.end - segment.start) / view.duration * 100}%` }} title={`${display.value(fact.id, segment.value)} · ${segment.start}–${segment.end - 1}`} />)}
                 {view.segments.filter(segment => segment.start === segment.windowStart && (segment.start > 0 || !view.continuous)).map((segment, index) => <span key={index} className="continuity-origin" style={{ left: `${segment.start / view.duration * 100}%` }} title={display.value(fact.id, segment.value)}>{!view.markers.length ? display.value(fact.id, segment.value) : ""}</span>)}
@@ -277,7 +324,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
             {renderInline(fact, shot)}
             {view.markers.map((marker, index) => <Fragment key={marker.event.id}>
                 <button type="button" className={`continuity-event-pin ${marker.conflict || marker.duplicate ? "is-conflict" : ""}`} style={{ left: `${marker.position * 100}%`, top: 9 + lanes[index] * 20 } as CSSProperties} title={`${display.target(shot.id)} · ${frameText(marker, view)} · ${markerText(fact.id, marker)}`} aria-label={`${display.target(shot.id)} · ${frameText(marker, view)} · ${markerText(fact.id, marker)}`} data-continuity-event={marker.event.id} data-continuity-inline-trigger disabled={Boolean(changeDraft) || creating} onClick={click => selectMarker(String(fact.id), String(shot.id), String(marker.event.id), click.currentTarget)}><span /></button>
-                <button type="button" className={`continuity-event-label ${event?.id === marker.event.id ? "is-selected" : ""} ${marker.conflict || marker.duplicate ? "is-conflict" : ""}`} style={{ top: 29 + extra + index * 34 }} data-continuity-inline-trigger disabled={Boolean(changeDraft) || creating} onClick={click => selectMarker(String(fact.id), String(shot.id), String(marker.event.id), click.currentTarget)} title={`${markerText(fact.id, marker)} · ${label("clickToEdit")}`}><span>{markerText(fact.id, marker)}</span><small>{frameText(marker, view)}{marker.duplicate ? ` · ${label("duplicate")}` : ""}</small></button>
+                <button type="button" className={`continuity-event-label ${event?.id === marker.event.id ? "is-selected" : ""} ${marker.conflict || marker.duplicate ? "is-conflict" : ""}`} data-continuity-inline-trigger disabled={Boolean(changeDraft) || creating} onClick={click => selectMarker(String(fact.id), String(shot.id), String(marker.event.id), click.currentTarget)} title={`${markerText(fact.id, marker)} · ${label("clickToEdit")}`}><span>{transition(fact.id, marker)}</span><small>{frameText(marker, view)}{marker.duplicate ? ` · ${label("duplicate")}` : ""}</small></button>
             </Fragment>)}
         </div>;
     };
@@ -296,7 +343,7 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
                     <div className="continuity-grid-row continuity-ruler"><div className="continuity-label-cell">{label("subjectProperty")}</div>{visibleShots.map(shot => {
                         const clips = records(source.segments), clipIndex = clips.findIndex(clip => (clip.shot_ids || []).includes(shot.id)), clip = clips[clipIndex], nextClip = clips[clipIndex + 1];
                         const boundary = showClips && clip && nextClip && clip.shot_ids?.at(-1) === shot.id;
-                        return <div key={shot.id} className="relative min-w-0"><button type="button" disabled={Boolean(changeDraft) || creating} className={`continuity-shot-head h-full w-full ${selected?.shot.id === shot.id ? "is-selected" : ""}`} onClick={() => setSelection({ shotId: String(shot.id), factId: String(selected?.fact.id || "") })}><small className="pr-5">{showClips && clip ? display.clip(String(clip.id)) : ""}</small><strong title={display.target(shot.id)}>{display.target(shot.id)}</strong><span>{label("duration", { frames: shot.duration_frames })}</span><span className="continuity-axis"><i>0</i><i>{shot.duration_frames}</i></span></button>{boundary && <button type="button" className="absolute right-1 top-1 flex size-6 items-center justify-center rounded hover:bg-muted" title={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} aria-label={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} onClick={() => actions.openBoundary(String(clip.id))}><ChevronRight className="size-3.5" /></button>}</div>;
+                        return <div key={shot.id} className="relative min-w-0"><button type="button" disabled={Boolean(changeDraft) || creating} data-continuity-shot-id={shot.id} className={`continuity-shot-head h-full w-full ${(focusedColumn || selected?.shot.id) === shot.id ? "is-selected" : ""}`} onClick={() => setSelection({ shotId: String(shot.id), factId: String(selected?.fact.id || "") })}><small className="pr-5">{showClips && clip ? display.clip(String(clip.id)) : ""}</small><strong title={display.target(shot.id)}>{display.target(shot.id)}</strong><span>{label("duration", { frames: shot.duration_frames })}</span><span className="continuity-axis"><i>0</i><i>{shot.duration_frames}</i></span></button>{boundary && <button type="button" className="absolute right-1 top-1 flex size-6 items-center justify-center rounded hover:bg-muted" title={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} aria-label={`${display.clip(String(clip.id))} → ${display.clip(String(nextClip.id))} · ${t("director.workspace.continuity.crud.clipContext")}`} onClick={() => actions.openBoundary(String(clip.id))}><ChevronRight className="size-3.5" /></button>}</div>;
                     })}</div>
                     {groups.map(({ subject, facts: subjectFacts }) => {
                         const open = expanded.has(String(subject.id));
@@ -308,11 +355,10 @@ export function ContinuityTimelineWorkbench({ recordContext, onRecordContext, ch
                             if (!usage.usages.length) return <div key={shot.id} className="continuity-presence-cell continuity-track-empty" />;
                             if (usage.contextual.length) return <div key={shot.id} className="continuity-presence-cell continuity-context-cell" title={label("appearanceUnregistered")}><span className="continuity-presence-label">{label("appearanceUnregistered")}</span>{events.length > 0 && <span className="continuity-change-count">{label("changeCount", { count: events.length })}</span>}</div>;
                             if (!usage.windows.length) return <div key={shot.id} className="continuity-presence-cell continuity-light-usage">{usage.light.map(kind => label(kind)).join(" · ")}</div>;
-                            return <div key={shot.id} className="continuity-presence-cell"><span className="continuity-presence-label">{label("visible")}</span>{open ? events.length > 0 && <span className="continuity-change-count">{label("changeCount", { count: events.length })}</span> : events.length ? events.map(({ marker, fact }, index) => <button key={marker.event.id} className="continuity-collapsed-event" style={{ top: 13 + index * 26 }} type="button" data-continuity-inline-trigger disabled={Boolean(changeDraft) || creating} onClick={click => selectMarker(String(fact.id), String(shot.id), String(marker.event.id), click.currentTarget)} title={`${display.fact(fact.id)} · ${markerText(fact.id, marker)}`}><span>{markerText(fact.id, marker)}</span><small>f{marker.frame}</small><i style={{ left: `${marker.position * 100}%` }} /></button>) : <span className="continuity-collapsed-state" title={subjectFacts.map(fact => display.value(fact.id, viewFor(String(fact.id), String(shot.id))?.segments.at(-1)?.value)).join(" · ")}>{showOrigin ? subjectFacts.map(fact => display.value(fact.id, viewFor(String(fact.id), String(shot.id))?.segments.at(-1)?.value)).join(" · ") : "―"}</span>}</div>;
+                            return <div key={shot.id} className="continuity-presence-cell"><span className="continuity-presence-label">{label("visible")}</span>{open ? events.length > 0 && <span className="continuity-change-count">{label("changeCount", { count: events.length })}</span> : events.length ? events.map(({ marker, fact }, index) => <button key={marker.event.id} className="continuity-collapsed-event" style={{ top: 13 + index * 26 }} type="button" data-continuity-inline-trigger disabled={Boolean(changeDraft) || creating} onClick={click => selectMarker(String(fact.id), String(shot.id), String(marker.event.id), click.currentTarget)} title={`${display.fact(fact.id)} · ${markerText(fact.id, marker)}`}><span>{transition(fact.id, marker)}</span><small>f{marker.frame}</small><i style={{ left: `${marker.position * 100}%` }} /></button>) : <span className="continuity-collapsed-state" title={subjectFacts.map(fact => display.value(fact.id, viewFor(String(fact.id), String(shot.id))?.segments.at(-1)?.value)).join(" · ")}>{showOrigin ? subjectFacts.map(fact => display.value(fact.id, viewFor(String(fact.id), String(shot.id))?.segments.at(-1)?.value)).join(" · ") : "―"}</span>}</div>;
                         })}</div>{open && subjectFacts.map(fact => {
-                            const height = Math.max(52, ...visibleShots.map(shot => { const markers = viewFor(String(fact.id), String(shot.id))?.markers || []; return markers.length ? 65 + (markers.length - 1) * 34 + Math.max(0, ...continuityMarkerLanes(markers)) * 20 : 52; }));
                             const target = rowInsertTarget(String(fact.id));
-                            return <div key={fact.id} className="continuity-grid-row" style={{ height }}><div className="continuity-label-cell continuity-fact-label" title={display.fact(String(fact.id))}><span className="continuity-fact-name">{shortFact(fact)}</span>{editable && <button type="button" data-continuity-row-add className="continuity-row-add" disabled={disabled || Boolean(changeDraft) || creating || !target} title={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} aria-label={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} onClick={() => target && beginInlineChange(String(fact.id), target.shotId, target.frame)}><Plus size={12} /></button>}</div>{visibleShots.map(shot => renderTrack(fact, shot))}</div>;
+                            return <div key={fact.id} className="continuity-grid-row continuity-fact-row"><div className="continuity-label-cell continuity-fact-label" title={display.fact(String(fact.id))}><span className="continuity-fact-name">{shortFact(fact)}</span>{editable && <button type="button" data-continuity-row-add className="continuity-row-add" disabled={disabled || Boolean(changeDraft) || creating || !target} title={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} aria-label={target ? label("addChangeRowAt", { shot: display.target(target.shotId), frame: target.frame }) : label("addChangeRowFull")} onClick={click => target && beginInlineChange(String(fact.id), target.shotId, target.frame, click.currentTarget)}><Plus size={12} /></button>}</div>{visibleShots.map(shot => renderTrack(fact, shot))}</div>;
                         })}</Fragment>;
                     })}
                     {!groups.length && <p className="continuity-empty">{label("empty")}</p>}

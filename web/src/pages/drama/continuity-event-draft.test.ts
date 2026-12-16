@@ -48,3 +48,35 @@ test('record-change task preserves the selected Shot/fact and starts inside its 
  assert.deepEqual(form, { shotId: 'S', factId: 'F', frame: '13', after: '', reason: '', sourceBlockId: '' });
  assert.equal(ledger.events.length, 1);
 });
+
+test('first in-cell change pairs an explicit timeline initial with the event and evidence, never a guessed value', () => {
+ const ledger = fixture(); ledger.initial = [{ timeline_id: 'other', fact_id: 'F', value: 'b' }];
+ const original = structuredClone(ledger);
+ for (const initialValue of [undefined, '', 'not-allowed']) {
+  assert.throws(() => appendContinuityChange(ledger, shots, { ...input, initialValue }, 'digest', id, true), /EVENT_INITIAL_STATE_MISSING/);
+ }
+ for (const initialValue of ['a', 'unknown']) {
+  const next = appendContinuityChange(ledger, shots, { ...input, initialValue }, 'digest', id, true);
+  assert.deepEqual(next.ledger.initial, [...original.initial, { timeline_id: 'T', fact_id: 'F', value: initialValue }]);
+  assert.equal(next.ledger.events[0].before, initialValue);
+  assert.equal(next.ledger.events[0].local_frame, 36);
+  assert.equal('initialValue' in next.ledger.events[0], false);
+  assert.deepEqual(next.ledger.requirements[0].event_ids, [next.eventId]);
+  assert.deepEqual(next.ledger.coverage[0].event_ids, [next.eventId]);
+ }
+ assert.deepEqual(ledger, original);
+});
+
+test('first-change input never overwrites an existing baseline, a prior event or a blocked anchor', () => {
+ const ledger = fixture(), selected = { ...input, initialValue: 'b' };
+ const first = appendContinuityChange(ledger, shots, selected, 'digest', id, true);
+ assert.deepEqual(first.ledger.initial, ledger.initial);
+ assert.equal(first.ledger.events[0].before, 'a');
+ const noInitial = { ...first.ledger, initial: [] };
+ const second = appendContinuityChange(noInitial, shots, { ...input, frame: '40', initialValue: 'a', after: 'a' }, 'digest', id, true);
+ assert.equal(second.ledger.events[1].before, 'unknown');
+ assert.deepEqual(second.ledger.initial, []);
+ assert.throws(() => appendContinuityChange(noInitial, shots, selected, 'digest', id, true), /EVENT_ANCHOR_OCCUPIED/);
+ assert.throws(() => appendContinuityChange(noInitial, shots, { ...selected, frame: '12' }, 'stale', id, true), /EVENT_COVERAGE_REVIEW_REQUIRED/);
+ assert.deepEqual(noInitial.initial, []);
+});

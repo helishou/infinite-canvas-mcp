@@ -3,11 +3,11 @@ import { useTranslation } from "react-i18next";
 import { memo, useCallback, useMemo, useRef, useState } from "react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
-import { getNodeDefinition } from "@/lib/canvas/node-registry";
+import { getNodeDefinition, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { type CanvasNodeData, type ViewportTransform } from "@/types/canvas";
+import { type CanvasNodeData, type Position, type ViewportTransform } from "@/types/canvas";
 
-export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, onViewportChange, onClose }: { nodes: CanvasNodeData[]; viewport: ViewportTransform; viewportSize: { width: number; height: number }; onViewportChange: (viewport: ViewportTransform) => void; onClose: () => void }) {
+export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, onNavigate, onClose }: { nodes: CanvasNodeData[]; viewport: ViewportTransform; viewportSize: { width: number; height: number }; onNavigate: (center: Position) => void; onClose: () => void }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const containerRef = useRef<HTMLDivElement>(null);
@@ -50,15 +50,6 @@ export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, on
         };
     }, [nodes]);
 
-    const minimapNodes = useMemo(() => nodes.map((node) => ({
-        id: node.id,
-        x: node.position.x,
-        y: node.position.y,
-        width: node.width,
-        height: node.height,
-        color: getNodeDefinition(node.type)?.minimapColor || theme.node.muted,
-    })), [nodes, theme.node.muted]);
-
     const toMinimap = useCallback(
         (worldX: number, worldY: number) => {
             return {
@@ -99,12 +90,7 @@ export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, on
         const rect = containerRef.current?.getBoundingClientRect();
         if (!rect) return;
 
-        const world = toWorld(event.clientX - rect.left, event.clientY - rect.top);
-        onViewportChange({
-            x: viewportSize.width / 2 - world.x * viewport.k,
-            y: viewportSize.height / 2 - world.y * viewport.k,
-            k: viewport.k,
-        });
+        onNavigate(toWorld(event.clientX - rect.left, event.clientY - rect.top));
     };
 
     return (
@@ -125,25 +111,37 @@ export const Minimap = memo(function Minimap({ nodes, viewport, viewportSize, on
                 onPointerUp={() => setIsDragging(false)}
                 onPointerLeave={() => setIsDragging(false)}
             >
-                {minimapNodes.map((node) => {
-                    const pos = toMinimap(node.x, node.y);
-                    return (
-                        <div
-                            key={node.id}
-                            className="absolute rounded-[1px]"
-                            style={{
-                                left: pos.x,
-                                top: pos.y,
-                                width: Math.max(node.width * scale, 2),
-                                height: Math.max(node.height * scale, 2),
-                                backgroundColor: node.color,
-                                opacity: 0.8,
-                            }}
-                        />
-                    );
-                })}
+                <MinimapMarkers nodes={nodes} toMinimap={toMinimap} scale={scale} fallbackColor={theme.node.muted} />
                 <div className="pointer-events-none absolute border" style={{ left: viewportRect.x, top: viewportRect.y, width: viewportRect.w, height: viewportRect.h, borderColor: theme.node.activeStroke, background: `${theme.node.activeStroke}18` }} />
             </div>
         </div>
     );
+});
+
+// The viewport moves independently of the world map. Keep the marker subtree
+// out of pointer and viewport updates, including nodes outside the main view.
+const MinimapMarkers = memo(function MinimapMarkers({ nodes, toMinimap, scale, fallbackColor }: {
+    nodes: CanvasNodeData[];
+    toMinimap: (x: number, y: number) => { x: number; y: number };
+    scale: number;
+    fallbackColor: string;
+}) {
+    useNodeRegistryVersion();
+    return nodes.map((node) => {
+        const pos = toMinimap(node.position.x, node.position.y);
+        return (
+            <div
+                key={node.id}
+                className="absolute rounded-[1px]"
+                style={{
+                    left: pos.x,
+                    top: pos.y,
+                    width: Math.max(node.width * scale, 2),
+                    height: Math.max(node.height * scale, 2),
+                    backgroundColor: getNodeDefinition(node.type)?.minimapColor || fallbackColor,
+                    opacity: 0.8,
+                }}
+            />
+        );
+    });
 });

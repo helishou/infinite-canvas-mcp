@@ -50,7 +50,8 @@ test("standalone, setup, and embedded production share the real global settings 
 
 test("global app preferences remain reachable on mobile and desktop", () => {
     const actions = read("../../components/layout/user-status-actions.tsx");
-    const button = actions.match(/\{showConfig && variant !== "canvas" \? \(([\s\S]*?)\) : null\}/)?.[1];
+    assert.match(actions, /const isCanvas = props\.variant === "canvas";/);
+    const button = actions.match(/\{showConfig && !isCanvas \? \(([\s\S]*?)\) : null\}/)?.[1];
     assert.ok(button, "Global configuration action must remain present");
     assert.match(button, /openConfigDialog\(false\)/);
     assert.match(button, /aria-label=\{t\("workspaceNavigation.settings"\)\}/);

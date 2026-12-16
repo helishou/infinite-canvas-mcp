@@ -1,7 +1,9 @@
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { Group, ImageIcon, List, ListRestart, Music2, Package, Settings2, Video, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { useCanvasTouchButtons } from "./use-canvas-touch-buttons";
+import { useCanvasTransientEscape } from "@/lib/canvas/canvas-host";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { listNodeDefinitions, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
@@ -14,30 +16,45 @@ export type PendingConnectionCreate = {
     position: Position;
 };
 
+// Keep menus in screen coordinates; moving the popup must not move the new node.
+function menuPosition(anchor: Position) {
+    return {
+        left: `clamp(8px, ${anchor.x}px, 100% - 248px)`,
+        top: `clamp(56px, ${anchor.y}px, 100% - var(--menu-height) - var(--menu-inset))`,
+    };
+}
+
 export function ConnectionCreateMenu({
     pending,
+    anchor,
     onCreate,
     onClose,
 }: {
     pending: PendingConnectionCreate;
+    anchor: Position;
     onCreate: (type: CanvasNodeType.Image | CanvasNodeType.Text | CanvasNodeType.Config | CanvasNodeType.Video | CanvasNodeType.Audio | CanvasNodeType.Loop | CanvasNodeType.Prop | CanvasNodeType.Group) => void;
     onClose: () => void;
 }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
+    useCanvasTransientEscape(true, onClose);
+    const menuRef = useCanvasTouchButtons();
     return (
         <div
-            className="absolute z-[120] w-[240px] rounded-2xl border p-2 shadow-2xl backdrop-blur"
+            className="canvas-create-popover absolute z-[120] w-[240px] overflow-y-auto overscroll-contain rounded-2xl border p-2 shadow-2xl backdrop-blur"
+            ref={menuRef}
+            data-canvas-transient-tool
             data-connection-create-menu
-            style={{ left: pending.position.x, top: pending.position.y, background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.text }}
+            data-canvas-no-zoom
+            style={{ ...menuPosition(anchor), background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.text }}
             onMouseDown={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
         >
-            <div className="mb-1.5 flex items-center justify-between px-1">
+            <div className="sticky top-0 z-10 mb-1.5 flex items-center justify-between px-1" style={{ background: theme.node.panel }}>
                 <span className="text-sm font-medium" style={{ color: theme.node.muted }}>
                     {t(pending.connection ? "canvas.createMenu.fromNode" : "canvas.createMenu.blank")}
                 </span>
-                <button type="button" className="grid size-7 place-items-center rounded-lg text-base opacity-55 transition hover:bg-white/10 hover:opacity-100" onClick={onClose} aria-label={t("canvas.createMenu.close")}>
+                <button type="button" className="grid size-7 touch-none place-items-center rounded-lg text-base opacity-55 transition hover:bg-white/10 hover:opacity-100" onClick={onClose} aria-label={t("canvas.createMenu.close")}>
                     ×
                 </button>
             </div>
@@ -48,7 +65,7 @@ export function ConnectionCreateMenu({
                 <ConnectionCreateOption theme={theme} icon={<ImageIcon className="size-4" />} title={t("canvas.createMenu.image")} onClick={() => onCreate(CanvasNodeType.Image)} />
                 <ConnectionCreateOption theme={theme} icon={<Video className="size-4" />} title={t("canvas.createMenu.video")} onClick={() => onCreate(CanvasNodeType.Video)} />
                 <ConnectionCreateOption theme={theme} icon={<Music2 className="size-4" />} title={t("canvas.createMenu.audio")} onClick={() => onCreate(CanvasNodeType.Audio)} />
-                <ConnectionCreateOption theme={theme} icon={<Package className="size-4" />} title={t("canvas.createMenu.prop")} onClick={() => onCreate(CanvasNodeType.Prop)} />
+                <ConnectionCreateOption theme={theme} icon={<Package className="size-4" />} title={t("canvas.nodeTypes.prop")} onClick={() => onCreate(CanvasNodeType.Prop)} />
                 <ConnectionCreateOption theme={theme} icon={<Group className="size-4" />} title={t("canvas.createMenu.group")} description={t(pending.connection ? "canvas.createMenu.groupDescription" : "canvas.createMenu.groupEmptyDescription")} onClick={() => onCreate(CanvasNodeType.Group)} />
             </div>
         </div>
@@ -83,8 +100,9 @@ export function ConnectionCreateOption({ theme, icon, title, description, onClic
 export function NodeCreateMenu({ position, onCreate, onClose }: { position: Position; onCreate: (type: string) => void; onClose: () => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
+    useCanvasTransientEscape(true, onClose);
     useNodeRegistryVersion();
-    const menuRef = useRef<HTMLDivElement>(null);
+    const menuRef = useCanvasTouchButtons();
     const definitions = listNodeDefinitions().filter((def) => def.showInCreateMenu !== false);
     // Close automatically when clicking outside the menu.
     useEffect(() => {
@@ -97,9 +115,9 @@ export function NodeCreateMenu({ position, onCreate, onClose }: { position: Posi
     return (
         <div
             ref={menuRef}
-            className="absolute z-[120] max-h-[70vh] w-[240px] overflow-y-auto rounded-2xl border p-2 shadow-2xl backdrop-blur thin-scrollbar"
+            className="canvas-create-popover absolute z-[120] w-[240px] overflow-y-auto overscroll-contain rounded-2xl border p-2 shadow-2xl backdrop-blur thin-scrollbar"
             data-canvas-no-zoom
-            style={{ left: position.x, top: position.y, background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.text }}
+            style={{ ...menuPosition(position), background: theme.node.panel, borderColor: theme.node.stroke, color: theme.node.text }}
             onPointerDown={(event) => event.stopPropagation()}
         >
             <div className="mb-1.5 flex items-center justify-between px-1">

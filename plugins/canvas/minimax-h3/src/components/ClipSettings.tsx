@@ -1,5 +1,6 @@
-import { resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
-import { H3_VIDEO_MEGAPIXELS, H3_VIDEO_RATIOS, h3VideoDimensions } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
+import { H3_EXPLICIT_WORKFLOW_SIZE, isH3AlternateOutputSizeField } from "@basketikun/canvas-agent/drama/video-resolution";
+import { estimateH3Dimensions, resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import { H3_VIDEO_RATIOS, h3AspectRatioOption } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { useDefaultParams } from "../services/h3-defaults";
 import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import type { CanvasNodeContext, CanvasVideoModelField, CanvasVideoModelSchema } from "@infinite-canvas/plugin-sdk";
@@ -9,11 +10,14 @@ import { H3_STYLE_TEMPLATES, styleTemplateFromPrompt } from "@basketikun/canvas-
 import { resolveAvailableH3StyleTemplates } from "../services/h3-style-templates";
 import type { H3Segment } from "../types";
 import { H3VideoOutputParams } from "./H3VideoOutputParams";
+import { effectiveH3VideoModel } from "../services/h3-global-settings";
+import { H3_DEFAULT_SELECTED_VIDEO_MODEL, segmentsFor } from "../hooks/useH3Segments";
+import { h3ModelDimensionFields, h3ModelMayUseOutputSizeFallback, resolveH3FallbackSize, resolveH3WorkflowSizes, scaleH3ShortEdge, type H3OutputSize } from "../services/h3-output-size";
 import { h3Label, useH3Locale } from "../h3-locale";
 
 // 画布 H3 只保留「自选视频模型」一条链路：参数全部来自所选模型的工作流字段，
 // 原生参数墙（模型/编码器/采样/SLA/二采/修脸/RTX/LoRA/显存/音频驱动）已随链路一起下线。
-type Props = { ctx: CanvasNodeContext; metadata: Record<string, unknown>; segment?: H3Segment; patch: (value: Partial<H3Segment>) => void; onManageStyleTemplates?: () => void };
+type Props = { ctx: CanvasNodeContext; metadata: Record<string, unknown>; segment?: H3Segment; patch: (value: Partial<H3Segment>, mergeSizeFields?: boolean) => void; onManageStyleTemplates?: () => void };
 type SectionKey = "continuation";
 const modeLabels = { t2v: "文生视频", i2v: "图生视频", fl2v: "首尾帧", ref2va: "多参考" } as const;
 const NO_STYLE_TEMPLATE_OPTION = "__h3_no_style_template__";
@@ -38,35 +42,40 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     const defaults = useDefaultParams();
     const styleTemplates = resolveAvailableH3StyleTemplates(defaults);
     const resolved = resolveH3Runtime(raw as Record<string, unknown>, {}, metadata, defaults);
-    const segment = inputSegment ? { ...inputSegment, ...resolved.params, videoSteps: resolved.params.steps } as H3Segment : undefined;
+    const model = inputSegment ? effectiveH3VideoModel(raw as H3Segment, metadata, defaults) : "";
+    const segment = inputSegment ? { ...inputSegment, ...resolved.params, videoSteps: resolved.params.steps, selectedVideoModel: model, selectedVideoModelEnabled: true } as H3Segment : undefined;
     // 制作台绑定的正式 Clip：时长由制作稿 Shot 时长求和派生，不是可编辑配置（canvas-contracts.md:96）。
     // 画布侧禁止手改 duration，避免与源稿分叉；普通手工 Clip 不受限制。
     const projection = (segment?.productionClipProjection || raw.productionClipProjection) as Record<string, unknown> | undefined;
     const durationLocked = typeof projection?.targetId === "string" && Boolean(projection.targetId);
-    const selectedVideoReferenceCount = selectedVideoWorkflowReferenceCount(segment);
     const patch = savePatch;
-    const [selectedVideoModelSchema, setSelectedVideoModelSchema] = useState<CanvasVideoModelSchema | null>(null);
-    const [selectedVideoModelLoading, setSelectedVideoModelLoading] = useState(false);
-    const [selectedVideoModelError, setSelectedVideoModelError] = useState("");
+    const preferredCount = selectedVideoWorkflowReferenceCount(segment);
+    const savedClips = new Map((Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : []).map(clip => [clip.id, clip]));
+    const targets = metadata.h3SettingsScope === "global" ? segmentsFor(metadata).map(clip => {
+        const saved = savedClips.get(clip.id) || clip;
+        return { model: effectiveH3VideoModel(saved, metadata, defaults), references: selectedVideoWorkflowReferenceCount(clip) };
+    }) : [];
+    const queries = [[model, preferredCount], ...targets.map(target => [target.model, target.references])];
+    const modelQuery = segment?.selectedVideoModelEnabled !== true || !model ? "" : JSON.stringify(
+        [...new Map(queries.map(entry => [JSON.stringify(entry), entry])).values()]);
+
+    const [modelDetails, setModelDetails] = useState<{ query: string; schemas: Array<CanvasVideoModelSchema | undefined>; error?: string }>();
     const locale = useH3Locale();
     useEffect(() => {
-        const model = String(segment?.selectedVideoModel || "").trim();
-        if (segment?.selectedVideoModelEnabled !== true || !model) {
-            setSelectedVideoModelSchema(null);
-            setSelectedVideoModelError("");
-            setSelectedVideoModelLoading(false);
-            return;
-        }
+        if (!modelQuery) return;
         let active = true;
-        setSelectedVideoModelSchema(null);
-        setSelectedVideoModelError("");
-        setSelectedVideoModelLoading(true);
-        void ctx.ai.describeVideoModel(model, selectedVideoReferenceCount)
-            .then((schema) => { if (active) setSelectedVideoModelSchema(schema); })
-            .catch((error) => { if (active) setSelectedVideoModelError(error instanceof Error ? error.message : String(error)); })
-            .finally(() => { if (active) setSelectedVideoModelLoading(false); });
+        const queries = JSON.parse(modelQuery) as Array<[string, number]>;
+        void Promise.allSettled(queries.map(([name, count]) => ctx.ai.describeVideoModel(name, count))).then(results => {
+            if (!active) return;
+            setModelDetails({ query: modelQuery, schemas: results.map(result => result.status === "fulfilled" ? result.value : undefined),
+                ...(results[0]?.status === "rejected" ? { error: String(results[0].reason) } : {}) });
+        });
         return () => { active = false; };
-    }, [ctx.ai, segment?.id, segment?.selectedVideoModelEnabled, segment?.selectedVideoModel, selectedVideoReferenceCount]);
+    }, [ctx.ai, modelQuery]);
+    const modelDetailsCurrent = modelDetails?.query === modelQuery ? modelDetails : undefined;
+    const selectedVideoModelSchema = modelDetailsCurrent?.schemas[0];
+    const selectedVideoModelLoading = Boolean(modelQuery && !modelDetailsCurrent);
+    const selectedVideoModelError = modelDetailsCurrent?.error;
     if (!segment) return null;
     const mode = (segment.taskMode || segment.mode || "ref2va") as keyof typeof modeLabels;
     const styleTemplateId = segment.styleTemplateId === undefined
@@ -91,7 +100,9 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
         ? `direct:${String(segment.selectedVideoModel || "")}`
         : selectedVideoModelSchema?.workflow ? `${String(segment.selectedVideoModel || "")}::${selectedVideoModelSchema.workflow}` : "";
     const allSelectedModelValues = segment.selectedVideoModelFieldValues || {};
-    const selectedModelValues = selectedModelSchemaKey ? allSelectedModelValues[selectedModelSchemaKey] || {} : {};
+    const selectedModelValues = selectedModelSchemaKey
+        ? allSelectedModelValues[selectedModelSchemaKey] ?? allSelectedModelValues[String(selectedVideoModelSchema?.workflow || "")] ?? allSelectedModelValues[model] ?? {}
+        : {};
     const selectedModelFields = (selectedVideoModelSchema?.fields || []).filter((item) =>
         !item.isPrompt && item.id.toLowerCase() !== "prompt" && !["image", "video", "audio"].includes(item.type));
     const defaultSelectedModelFieldValue = (item: CanvasVideoModelField) => {
@@ -102,6 +113,7 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     };
     const patchSelectedModelField = (item: CanvasVideoModelField, value: unknown) => {
         const next = { ...selectedModelValues, [item.id]: value };
+        if (isH3AlternateOutputSizeField(item)) delete next[H3_EXPLICIT_WORKFLOW_SIZE];
         patch({
             selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: next },
             ...(!durationLocked && ["duration", "seconds"].includes(item.id) && Number.isFinite(Number(value)) ? { duration: Number(value) } : {}),
@@ -116,65 +128,76 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
         if (item.type === "dropdown" && item.options?.length) return control(label, <H3Dropdown values={item.options} value={value === undefined || value === null ? undefined : String(value)} onChange={(next) => patchSelectedModelField(item, String(next))} allowClear placeholder={label} searchable disabled={durationFieldLocked} />);
         return control(label, <Input disabled={durationFieldLocked} value={value === undefined || value === null ? "" : String(value)} placeholder={item.default === undefined ? label : String(item.default)} onChange={(event) => patchSelectedModelField(item, event.target.value)} />);
     };
-    // 标准视频参数（清晰度/尺寸/秒数）固定呈现：有宽/高/秒工作流字段就写字段，
-    // 没有就退回节点级 aspectRatio/megapixels/duration（H3 真正的出片参数），不让控件变成摆设。
-    const presetIds = selectedVideoModelSchema?.presetFieldIds;
-    const widthField = presetIds?.width ? selectedModelFields.find((item) => item.id === presetIds.width) : undefined;
-    const heightField = presetIds?.height ? selectedModelFields.find((item) => item.id === presetIds.height) : undefined;
-    const secondsField = presetIds?.seconds ? selectedModelFields.find((item) => item.id === presetIds.seconds) : undefined;
-    // 已被标准控件接管的字段不再平铺，避免两个入口改同一个值。
-    const advancedModelFields = selectedModelFields.filter((item) => item.id !== widthField?.id && item.id !== heightField?.id && item.id !== secondsField?.id);
-    // 一次写入多个字段，避免连续 patchSelectedModelField 时后者读到旧闭包覆盖前者。
-    const patchPresetFields = (updates: Record<string, unknown>) => {
-        const next = { ...selectedModelValues, ...updates };
-        patch({ selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: next } });
-    };
+    // Prefer the selected workflow's real fields. A provider-owned enum stays in its own field;
+    // pretending it accepts arbitrary dimensions can submit a size it cannot generate.
+    const dimensionFields = h3ModelDimensionFields(selectedVideoModelSchema);
+    const secondsField = selectedModelFields.find(item => item.id === selectedVideoModelSchema?.presetFieldIds?.seconds);
+    const advancedModelFields = selectedModelFields.filter(item => item.id !== dimensionFields?.width.id && item.id !== dimensionFields?.height.id && item.id !== secondsField?.id);
     const numFieldValue = (item?: CanvasVideoModelField) => {
         if (!item) return undefined;
         const value = defaultSelectedModelFieldValue(item);
         return value !== undefined && value !== null && value !== "" && Number.isFinite(Number(value)) ? Number(value) : undefined;
     };
-    // 无预设字段时，从节点级 aspectRatio + megapixels 还原像素尺寸，给标准尺寸控件一个真实当前值。
-    const nodeAspect = String(segment.aspectRatio || "16:9 (Widescreen)");
-    const nodeMegapixels = Number(segment.megapixels) > 0 ? Number(segment.megapixels) : 0.8;
-    const nodeSize = h3VideoDimensions(nodeAspect, nodeMegapixels);
-    const presetWidth = numFieldValue(widthField) ?? nodeSize.width;
-    const presetHeight = numFieldValue(heightField) ?? nodeSize.height;
-    const writePresetSize = (width: number, height: number) => {
-        const w = Math.max(1, Math.round(width));
-        const h = Math.max(1, Math.round(height));
-        const fieldUpdates: Record<string, unknown> = {};
-        if (widthField) fieldUpdates[widthField.id] = w;
-        if (heightField) fieldUpdates[heightField.id] = h;
-        if (Object.keys(fieldUpdates).length) {
-            patchPresetFields(fieldUpdates);
-            return;
+    const nodeAspect = h3AspectRatioOption(segment.aspectRatio);
+    const nodeSize = estimateH3Dimensions({ aspectRatio: nodeAspect, megapixels: segment.megapixels });
+    const mayFallback = h3ModelMayUseOutputSizeFallback(selectedVideoModelSchema, H3_DEFAULT_SELECTED_VIDEO_MODEL);
+    const sizeEditable = Boolean(dimensionFields || (mayFallback && nodeSize));
+    const sameFallbackModel = (schema?: CanvasVideoModelSchema) => h3ModelMayUseOutputSizeFallback(schema, H3_DEFAULT_SELECTED_VIDEO_MODEL);
+    const schemas = modelDetailsCurrent?.schemas || [];
+    const compatibleBatch = schemas.length > 0 && (dimensionFields
+        ? schemas.every(schema => h3ModelDimensionFields(schema) && schema?.workflow)
+        : schemas.every(sameFallbackModel));
+    const presetWidth = numFieldValue(dimensionFields?.width) ?? nodeSize?.width;
+    const presetHeight = numFieldValue(dimensionFields?.height) ?? nodeSize?.height;
+
+    const planSize = (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
+        if (!compatibleBatch || !sizeEditable) return null;
+        if (dimensionFields) {
+            const current = presetWidth && presetHeight ? { width: presetWidth, height: presetHeight } : undefined;
+            return resolveH3WorkflowSizes(schemas, size, current, nodeAspect, kind);
         }
-        // 没有宽/高工作流字段（如武戏只声明画面比例）：写节点级出片参数。
-        // 宽高先折成最接近的 H3 画幅档与百万像素档，和原生 H3 的取值空间一致。
-        const ratio = w / h;
-        const hit = Object.keys(H3_VIDEO_RATIOS).reduce((best, name) => {
-            const error = (key: string) => Math.abs(Math.log(ratio / (H3_VIDEO_RATIOS[key][0] / H3_VIDEO_RATIOS[key][1])));
+        if (!Number.isSafeInteger(size.width) || !Number.isSafeInteger(size.height) || size.width < 1 || size.height < 1) return null;
+        const requestedRatio = size.width / size.height;
+        const aspect = kind === "quality" && nodeAspect ? nodeAspect : Object.keys(H3_VIDEO_RATIOS).reduce((best, name) => {
+            const error = (key: string) => Math.abs(Math.log(requestedRatio / (H3_VIDEO_RATIOS[key][0] / H3_VIDEO_RATIOS[key][1])));
             return error(name) < error(best) ? name : best;
-        }, "16:9 (Widescreen)");
-        const targetMp = w * h / 1_000_000;
-        const megapixels = H3_VIDEO_MEGAPIXELS.reduce((best, value) => Math.abs(value - targetMp) < Math.abs(best - targetMp) ? value : best, 0.8);
-        patch({ aspectRatio: hit, megapixels });
+        });
+        const [rw, rh] = H3_VIDEO_RATIOS[aspect];
+        // Scale by the saved aspect, not an already grid-rounded example of that aspect.
+        const desired = kind === "exact" ? size : scaleH3ShortEdge({ width: rw, height: rh }, Math.min(size.width, size.height));
+        const actual = resolveH3FallbackSize(desired, aspect);
+        return actual ? { actual, fallback: { aspectRatio: actual.aspectRatio, megapixels: actual.megapixels } } : null;
+    };
+    const writePresetSize = async (size: H3OutputSize, kind: "quality" | "ratio" | "exact") => {
+        const plan = planSize(size, kind);
+        if (!plan) throw new Error("当前工作流不支持该尺寸");
+        if ("fallback" in plan) patch(plan.fallback);
+        else {
+            if (metadata.h3SettingsScope === "global") patch({ selectedVideoModelFieldValues: plan.modelFields }, true);
+            else patch({
+                ...(!resolved.params.selectedVideoModel || !resolved.params.selectedVideoModelEnabled ? { selectedVideoModel: model, selectedVideoModelEnabled: true } : {}),
+                selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: { ...selectedModelValues, ...plan.modelFields[selectedModelSchemaKey] } },
+            });
+        }
+        await ctx.flush?.();
     };
     // 秒数：标准 seconds 经引擎 durationTarget 注入帧；H3 段的权威时长是 segment.duration。
     // 帧数字段是派生落点（引擎会从 seconds 重算并摘掉它），不写入，避免把秒数误当帧数存进去。
     const presetSeconds = segment.duration != null && Number(segment.duration) > 0 ? Number(segment.duration) : (numFieldValue(secondsField) ?? 6);
     const writePresetSeconds = (seconds: number) => { if (!durationLocked) patch({ duration: seconds }); };
-    // 标准控件无条件渲染。模型没声明标准角色时，宽度/秒数落在节点级出片参数上，不是摆设。
+    // 秒数独立渲染；清晰度只显示真实模型路径。
     // 制作台绑定的正式 Clip 时长由源稿派生，隐藏秒数入口，避免与源稿分叉。
     const standardPresetsPanel = <H3VideoOutputParams
+        key={`${segment.id}:${model}`}
         width={presetWidth}
         height={presetHeight}
         seconds={presetSeconds}
         secondsMax={15}
-        showSize
+        showSize={sizeEditable && compatibleBatch}
+        applyCurrentToAll={metadata.h3SettingsScope === "global"}
+        resolveSize={(size, kind) => planSize(size, kind)?.actual ?? null}
         showSeconds={!durationLocked}
-        onSize={(width, height) => writePresetSize(width, height)}
+        onSize={writePresetSize}
         onSeconds={(seconds) => writePresetSeconds(seconds)}
     />;
     const selectedVideoModelPanel = <section className="nfh3-section nfh3-selected-model-parameters" data-section="selected-model-parameters">
@@ -187,6 +210,8 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
                 {control("视觉风格模板", <H3Dropdown values={styleTemplateOptions} value={styleTemplateValue} onChange={selectStyleTemplate} format={styleTemplateLabel} placeholder="选择模板" searchable />, true)}
             </div>
             {!selectedVideoModelLoading && !selectedVideoModelError && selectedVideoModelSchema && !selectedModelFields.length ? <div className="nfh3-hint">{h3Label(locale, "selectedVideoModelNoFields")}</div> : null}
+            {sizeEditable && !compatibleBatch && !selectedVideoModelLoading ? <div className="nfh3-hint" role="status">{locale === "en-US" ? "Some Clips use a different size control. Set their output sizes in Current Clip mode." : "部分 Clip 使用不同的尺寸参数，请切换到当前 Clip 分别设置。"}</div> : null}
+            {mayFallback && sizeEditable && compatibleBatch ? <div className="nfh3-hint">{locale === "en-US" ? "H3 aligns these presets to its output grid. Exact size shows the aligned output request." : "回退模式按 H3 网格对齐，精确尺寸显示对齐后的请求宽高。"}</div> : null}
             {standardPresetsPanel}
             {advancedModelFields.length ? <div className="nfh3-control-grid">{advancedModelFields.map((item) => <div key={item.id} className="nfh3-dynamic-model-field">{renderSelectedModelField(item)}</div>)}</div> : null}
         </div>

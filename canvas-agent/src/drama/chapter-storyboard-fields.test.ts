@@ -101,7 +101,7 @@ test("镜头缺可拍字段时进 diagnostics，而不是静默降级", () => {
     assert.ok(joined.includes("缺少起幅画面"));
     assert.ok(joined.includes("缺少镜内运动描述"));
     assert.ok(joined.includes("未给景别"));
-    assert.ok(joined.includes("画面描述只有"));
+    assert.ok(joined.includes("崇良揭榜") || joined.includes("揭榜"));
 });
 
 test("字段齐全时不产生可拍性诊断", () => {

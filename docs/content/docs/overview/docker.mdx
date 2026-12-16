@@ -12,7 +12,7 @@ The root Compose configuration builds a Web gateway and Backend from this reposi
 The host needs Git, Docker Engine/Desktop and Compose v2, without installing Node, pnpm, Python or FFmpeg locally. The legacy include entrypoint requires Compose 2.20+.
 
 ```bash
-git clone --depth 1 --recurse-submodules https://github.com/helishou/infinite-canvas-mcp.git
+git clone --depth 1 https://github.com/helishou/infinite-canvas-mcp.git
 cd infinite-canvas-mcp
 cp .env.example .env
 docker compose up -d --build
@@ -30,6 +30,8 @@ A browser that previously connected to another Backend retains its existing conn
 
 The legacy docker-compose.local.yml uses the same deployment: docker compose -f docker-compose.local.yml up -d --build.
 
+The base image does not bundle the execution engine. No recursive checkout is required: prepare the public Acheng source and private comfyui2api separately, only when needed.
+
 ## Configuration
 
 Compose reads the root .env automatically. Native Node processes require exported variables in the shell or service manager.
@@ -41,14 +43,14 @@ Compose reads the root .env automatically. Native Node processes require exporte
 | APP_ORIGIN | http://localhost:3000; actual browser origin without a path |
 | INFINITE_CANVAS_BACKEND_TOKEN | Empty generates a persistent key; optionally supply your own |
 | BACKEND_IMAGE_TARGET | backend; backend-codex adds the optional sidebar CLI |
-| COMFYUI_URL | http://host.docker.internal:8188; reachable from the Backend container |
+| Execution-engine channel | Configure the comfyui2api URL and key in Canvas. A direct ComfyUI URL does not replace the engine channel. |
 | CHATGPT_IMAGE_API_URL / CHATGPT_IMAGE_AUTH_KEY | Optional GPT Image provider URL and authentication |
 | ANALYTICS_GA4_ID / ANALYTICS_BAIDU_ID | Empty disables analytics; configured public IDs are generated at startup |
 | VITE_BACKEND_URL | Optional public Backend URL for static Vercel/Render builds; enter the key in the UI |
 
 For LAN access, set APP_BIND_ADDRESS=0.0.0.0, APP_PORT=3000, and APP_ORIGIN=http://192.168.1.10:3000, then run docker compose up -d. For a domain proxy, use its actual HTTPS origin, such as https://canvas.example.com, and proxy to local port 3000 while preserving Origin, WebSocket Upgrade and streamed responses. Wildcard origins are rejected.
 
-This is a shared-key workspace without accounts, tenant isolation or per-project permissions. Key holders can access the entire Backend, including model configuration. Supply HTTPS and access controls for remote hosting. The proxy does not disclose keys to anonymous visitors.
+This is a shared-key workspace without accounts, tenant isolation or per-project permissions. Key holders can access the entire Backend, including model configuration. Supply HTTPS and access controls for remote hosting. The Backend image requires explicit authentication for project APIs, MCP and realtime canvas even behind a private-network proxy. Existing media read rules are unchanged.
 
 ## Persistence and upgrades
 
@@ -62,7 +64,7 @@ The canvas-data named volume mounts at /data; its actual name includes the Compo
 | /data/codex | Optional Codex authentication and sessions |
 | /data/acheng-runtime | Project-pinned Acheng runtime versions and activation state |
 
-Stopping, normal down and container recreation preserve this volume. down --volumes deletes data and is not an upgrade command. Before upgrading, wait until tasks, Agent turns and compilation are idle, stop Backend normally, and back up the entire volume. SQLite migration snapshots exclude media and workspaces. Schema 53 directly upgrades only schema 52; older backups must first use the previous Backend to reach 52. Preserve browser pending edits and conflict drafts too. Keep the same Compose project name and volume to avoid selecting a new empty dataset.
+Stopping, normal down and container recreation preserve this volume. down --volumes deletes data and is not an upgrade command. Before upgrading, wait until tasks, Agent turns and compilation are idle, stop Backend normally, and back up the entire volume. SQLite migration snapshots exclude media and workspaces. Schema 54 accepts schemas 52 and 53; older backups must first use the previous Backend to reach 52. Preserve browser pending edits and conflict drafts too. Keep the same Compose project name and volume to avoid selecting a new empty dataset.
 
 ```bash
 git pull
@@ -93,7 +95,7 @@ The Backend image includes Node, FFmpeg/FFprobe, Python 3, Pillow, Git and no GP
 COMFYUI_HOST_PATH=/srv/ComfyUI docker compose -f docker-compose.yml -f docker-compose.comfyui.yml up -d --build
 ```
 
-In PowerShell set `$env:COMFYUI_HOST_PATH = 'C:/ComfyUI'` and run the same docker compose command. Backend sees the installation at /opt/ComfyUI; configure that container path in the UI. Input/output caches need write access and canvas media must remain separate. A URL alone does not provide remote filesystem access.
+In PowerShell set `$env:COMFYUI_HOST_PATH = 'C:/ComfyUI'` and run the same docker compose command. Backend sees the installation at /opt/ComfyUI; the mount does not reach a separate engine automatically. Configure the actual path visible to the engine in its Instances page. Input/output caches need write access and canvas media must remain separate. A URL alone does not provide remote filesystem access.
 
 - Install and validate Acheng with docker compose exec backend node scripts/acheng-engine.mjs update; use status and rollback to inspect or revert. The explicit ACHENG_SOURCE setting selects a writable fork checkout in the persistent volume. Runtime versions are project-owned and persist at /data/acheng-runtime, independently of CODEX_HOME. Startup does not download an engine automatically. Missing-engine warnings do not prevent other Backend functions.
 - For sidebar Codex chat set BACKEND_IMAGE_TARGET=backend-codex, rebuild, and run docker compose exec backend codex login --device-auth. The container uses its own /data/codex state. External CLIs such as Claude Code need their own installation and configuration.
@@ -105,6 +107,7 @@ Without Docker, install and build from the repository root, run the Backend, and
 ```bash
 corepack pnpm install --frozen-lockfile
 corepack pnpm --filter @basketikun/canvas-agent run build
+corepack pnpm --filter @basketikun/media-engine run build
 corepack pnpm run build:plugins
 corepack pnpm --filter @helishou/infinite-canvas-backend run build
 corepack pnpm --filter infinite-canvas run build
@@ -117,6 +120,7 @@ The build includes the local official-plugin registry. For another Backend, set 
 | --- | --- |
 | PORT | Override the port and internal Agent connection URL |
 | INFINITE_CANVAS_LISTEN_HOST | 127.0.0.1 or 0.0.0.0; local only by default |
+| INFINITE_CANVAS_REQUIRE_NETWORK_TOKEN | 1 forces explicit credentials for project APIs, MCP and realtime canvas; enabled by default in the Backend image |
 | INFINITE_CANVAS_ORIGINS | Comma-separated HTTP(S) origins overriding file/SQLite settings |
 | INFINITE_CANVAS_BACKEND_TOKEN | Override the key; otherwise use persistent configuration or generate once |
 | INFINITE_CANVAS_DATA_DIR / INFINITE_CANVAS_MEDIA_DIR | Data and media locations |

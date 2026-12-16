@@ -6,6 +6,7 @@
  */
 import fs from "node:fs";
 import { type Request, type Response, type Router } from "express";
+import { z } from "zod";
 
 import type { EpisodeProductionService } from "../drama/production.js";
 import {
@@ -16,7 +17,14 @@ import {
     type PrerunSegment,
 } from "../drama/video-prerun.js";
 
-type CanvasNode = Record<string, any>;
+const explicitTargetsSchema = z.array(z.object({
+    nodeId: z.string().min(1),
+    segmentId: z.string().min(1),
+}).strict()).min(1).max(200);
+type PrerunTarget = z.infer<typeof explicitTargetsSchema>[number];
+type PrerunOptions = { model?: string; includeAll?: boolean; targets?: PrerunTarget[] };
+
+const clipKey = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
 
 const record = (value: unknown): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, any> : {};
 const list = (value: unknown): Record<string, any>[] => Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) as Record<string, any>[] : [];
@@ -49,27 +57,11 @@ function mediaState(storageKey: string, assetStatus: string, mediaOf: (storageKe
     };
 }
 
-/** 读取制作稿 director.assets（仅 SELECT，绝不写库），用于 assetId 兜底解析 storageKey。 */
-function directorAssetsOf(db: { db: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }, episodeId: string): Record<string, any> {
-    try {
-        const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json?: string } | undefined;
-        const draft = row?.draft_json ? JSON.parse(row.draft_json) as Record<string, any> : {};
-        return record(record(draft.director).assets);
-    } catch {
-        return {};
-    }
-}
-
-/** 读取制作稿 draft.settings.videoAspectRatio（仅 SELECT，绝不写库）：剧目级交付画幅单一来源。 */
-function directorAspectOf(db: { db: { prepare: (sql: string) => { get: (...args: unknown[]) => unknown } } }, episodeId: string): string {
-    try {
-        const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json?: string } | undefined;
-        const draft = row?.draft_json ? JSON.parse(row.draft_json) as Record<string, any> : {};
-        // 真值在 draft.settings（顶层），不在 director.settings：set_settings 写的就是顶层。
-        return text(record(draft.settings).videoAspectRatio);
-    } catch {
-        return "";
-    }
+/** Read once: director asset metadata, episode ordering, and delivery aspect share the draft. */
+function readPrerunDraft(db: ReturnType<EpisodeProductionService["storageDatabase"]>, episodeId: string): Record<string, any> {
+    const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as { draft_json?: string } | undefined;
+    try { return record(row?.draft_json ? JSON.parse(row.draft_json) : undefined); }
+    catch { return {}; }
 }
 
 /**
@@ -79,7 +71,7 @@ function directorAspectOf(db: { db: { prepare: (sql: string) => { get: (...args:
 export function collectVideoPrerunReport(
     service: EpisodeProductionService,
     episodeId: string,
-    options: { model?: string; includeAll?: boolean; mediaOf?: (storageKey: string) => unknown } = {},
+    options: PrerunOptions & { mediaOf?: (storageKey: string) => unknown } = {},
 ): PrerunReport {
     const resolveMedia = options.mediaOf || ((storageKey: string) => service.storageDatabase().getMediaFile(storageKey));
     return buildVideoPrerunReport(service, episodeId, options, resolveMedia);
@@ -88,7 +80,7 @@ export function collectVideoPrerunReport(
 function buildVideoPrerunReport(
     service: EpisodeProductionService,
     episodeId: string,
-    options: { model?: string; includeAll?: boolean },
+    options: PrerunOptions,
     resolveMedia: (storageKey: string) => unknown,
 ): PrerunReport {
     const info = service.episodeInfo(episodeId);
@@ -99,16 +91,55 @@ function buildVideoPrerunReport(
     if (!project) throw new Error(`PRERUN_CANVAS_MISSING: 画布不存在 ${canvasId}`);
 
     const catalog = list((project as any).referenceCatalog);
-    const assets = directorAssetsOf(db as any, episodeId);
+    const draft = readPrerunDraft(db, episodeId);
+    const director = record(draft.director);
+    const assets = record(director.assets);
+    const order = new Map(list(record(director.source).segments).map((segment, index) => [text(segment.id), index]));
+    const targets = options.targets && new Set(options.targets.map(target => clipKey(target.nodeId, target.segmentId)));
+    if (targets && (!targets.size || targets.size !== options.targets!.length)) {
+        throw new Error("PRERUN_TARGETS_INVALID: 请选择至少一个 Clip，且不能重复");
+    }
+    const requestedNodes = new Set(options.targets?.map(target => target.nodeId));
+    const requestedClips = new Set(options.targets?.map(target => target.segmentId));
+    const checked = new Set<string>();
     const segments: PrerunSegment[] = [];
     let skipped = 0;
+    let episodeIndex = 0;
 
-    for (const node of list(project.nodes) as CanvasNode[]) {
+    for (const node of list(project.nodes)) {
         const type = text(node.type);
+        const nodeId = text(node.id);
         const metadata = record(node.metadata);
         if (!(type === "minimax-h3:video" || (type.startsWith("minimax-h3:") && text(metadata.generationMode) === "video"))) continue;
-        for (const [index, raw] of list(metadata.segments).entries()) {
-            if (!options.includeAll && !needsPrerun(raw)) { skipped++; continue; }
+        const clips = list(metadata.segments);
+        for (const [index, raw] of clips.entries()) {
+            const originalIndex = episodeIndex++;
+            const segmentId = text(raw.id);
+            const targetId = text(record(raw.productionClipProjection).targetId) || undefined;
+            const key = clipKey(nodeId, segmentId);
+            if (targets && !targets.has(key)) {
+                // The existing H3 batch command takes nodeIds and segmentIds separately.
+                // Across nodes a reused Clip ID could otherwise add an unrequested Clip.
+                if (requestedNodes.has(nodeId) && requestedClips.has(segmentId)) {
+                    throw new Error("PRERUN_TARGETS_INVALID: 不同节点有同名 Clip，无法精确批量提交。请按节点分别提交");
+                }
+                continue;
+            }
+            if (!targets && !options.includeAll && !needsPrerun(raw)) { skipped++; continue; }
+            if (targets && checked.has(key)) throw new Error("PRERUN_TARGETS_INVALID: 所选 Clip 在画布中有重复身份，请刷新画布后重试");
+            checked.add(key);
+            let dependencyIssue: string | undefined;
+            const previous = clips[index - 1];
+            if (targets && previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true)) {
+                const previousSelected = targets.has(clipKey(nodeId, text(previous.id)));
+                // Tail-frame execution already waits on that exact predecessor in a live task.
+                const waitingForTail = previous.tailFrameContinuation === true && Boolean(previous.parentTaskId)
+                    && ["queued", "loading"].includes(text(previous.status).toLowerCase());
+                if (!previousSelected && !waitingForTail && !text(previous.result).trim()) {
+                    const predecessorName = text(previous.title || previous.id);
+                    dependencyIssue = `本段启用了${previous.tailFrameContinuation === true ? "尾帧" : "视频"}续接，依赖上一段「${predecessorName}」的已归档视频。请先生成上一段，或核对衔接设置`;
+                }
+            }
             const references: PrerunReference[] = [];
             for (const binding of list(raw.referenceBindings)) {
                 const assetId = text(binding.assetId);
@@ -128,11 +159,13 @@ function buildVideoPrerunReport(
                 });
             }
             segments.push({
-                nodeId: text(node.id),
-                segmentId: text(raw.id || `${text(node.id)}:${index}`),
-                clipId: text(raw.id) || undefined,
-                targetId: text(record(raw.productionClipProjection).targetId) || undefined,
-                title: text(raw.title || node.title) || `第 ${segments.length + 1} 段`,
+                nodeId,
+                segmentId: segmentId || `${nodeId}:${index}`,
+                clipId: segmentId || undefined,
+                targetId,
+                episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
+                dependencyIssue,
+                title: text(raw.title || node.title),
                 prompt: text(raw.prompt || raw.promptText),
                 duration: Number(raw.duration || 0),
                 model: text(raw.modelName || raw.model) || undefined,
@@ -140,6 +173,10 @@ function buildVideoPrerunReport(
                 references,
             });
         }
+    }
+
+    if (targets && checked.size !== targets.size) {
+        throw new Error("PRERUN_TARGETS_INVALID: 所选 Clip 已移除、改变归属或未同步，请刷新制作台后重试");
     }
 
     // 本集资产页是否有可用参考图：任一资产有 storageKey 且媒体就绪。
@@ -159,7 +196,7 @@ function buildVideoPrerunReport(
         // 本地没有计价/准入试算实现；显式标注跳过，绝不伪造报价或创建任务。
         pricingSkipped: true,
         hasAvailableAssets,
-        aspectRatio: directorAspectOf(db as any, episodeId) || undefined,
+        aspectRatio: text(record(draft.settings).videoAspectRatio) || undefined,
     });
     if (skipped > 0) report.notes.push(`${skipped} 段已有成功结果，按 skipCompleted 口径跳过体检`);
     return report;
@@ -167,6 +204,10 @@ function buildVideoPrerunReport(
 
 function handlePrerunError(res: Response, error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
+    if (message.startsWith("PRERUN_TARGETS_INVALID:")) {
+        res.status(400).json({ ok: false, code: "PRERUN_TARGETS_INVALID", error: message.replace(/^PRERUN_TARGETS_INVALID:\s*/, "") });
+        return;
+    }
     if (message.includes("PRERUN_CANVAS_MISSING")) {
         res.status(400).json({ ok: false, code: "PRERUN_CANVAS_MISSING", error: message.replace(/^PRERUN_CANVAS_MISSING:\s*/, "") });
         return;
@@ -184,7 +225,11 @@ export function registerDramaPrerunRoutes(router: Router, service: EpisodeProduc
             const source = req.method === "GET" ? record(req.query) : record(req.body);
             const model = text(source.model).slice(0, 200);
             const includeAll = source.includeAll === true || source.includeAll === "1" || source.includeAll === "true";
-            res.json(collectVideoPrerunReport(service, String(req.params.episodeId || ""), { model: model || undefined, includeAll }));
+            const selection = source.targets === undefined ? undefined : explicitTargetsSchema.safeParse(source.targets);
+            if (selection?.success === false) throw new Error("PRERUN_TARGETS_INVALID: 请选择有效的画布节点和 Clip");
+            res.json(collectVideoPrerunReport(service, String(req.params.episodeId || ""), {
+                model: model || undefined, includeAll, targets: selection?.data,
+            }));
         } catch (error) {
             handlePrerunError(res, error);
         }

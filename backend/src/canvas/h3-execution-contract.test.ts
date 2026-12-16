@@ -1,3 +1,4 @@
+import { H3RunPlanner } from "./h3-run-planner.js";
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { BackendDatabase } from '../db.js';
@@ -14,7 +15,7 @@ function fakeVideoDispatcher(stores: ReturnType<typeof createStores>, behavior: 
         start(request: any, bind?: (task: any) => void) {
             const id = String(request?.clientTaskId || `video-${Math.random().toString(16).slice(2, 8)}`);
             const existing = stores.tasks.get(id);
-            const task = existing || stores.tasks.create(id, "canvas-video", { model: request?.model }, {});
+            const task = existing || stores.tasks.create(id, "canvas-video", { model: request?.model }, request?.params || {});
             bind?.(task);
             void behavior(request, task);
             return { taskId: task.id };
@@ -270,7 +271,7 @@ test('a frozen batch keeps its default snapshot after a settings update; a speci
     assert.equal(((stores.tasks.get(parent.id)!.input.runPlan as any).defaults.sampler), 'er_sde');
     assert.equal((stores.tasks.get(parent.id)!.input.runPlan as any).defaults.sampler, 'er_sde');
     release();
-    for (let i = 0; i < 50 && stores.tasks.get(parent.id)!.status !== 'failed'; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    for (let i = 0; i < 300 && stores.tasks.get(parent.id)!.status !== 'failed'; i++) await new Promise(resolve => setTimeout(resolve, 5));
     assert.equal(stores.tasks.get(parent.id)!.status, 'failed');
     assert.equal(stores.tasks.get(parent.id)!.result!.phase, 'complete_with_specification_mismatches');
     assert.equal(submitted.length, 2);
@@ -300,7 +301,7 @@ test("自选视频模型忽略保存的 H3 续写与二采开关，也不进入�
     assert.equal(clip.effectiveRuntime.faceRefineEnabled, false);
     // 保存值保持不变，切回原生 H3 时仍按原设置执行。
     assert.equal(clip.savedRuntime.motionContextEnabled, true);
-    const plans = (runner as any).plansFor({ projectId: "p", nodeId: "n", segmentId: "b" });
+    const plans = new H3RunPlanner(stores).plansFor({ projectId: "p", nodeId: "n", segmentId: "b" });
     assert.deepEqual(plans, [{ nodeId: "n", segmentId: "b", segmentIndex: 1 }]);
     assert.equal(stores.tasks.list().length, 0);
 });

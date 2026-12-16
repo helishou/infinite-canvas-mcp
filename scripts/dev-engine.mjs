@@ -33,21 +33,23 @@ function portOpen(target) {
     });
 }
 
-function newestSourceTime(directory = engineDir) {
-    let newest = 0;
-    const visit = (dir) => {
-        for (const name of fs.readdirSync(dir, { withFileTypes: true })) {
-            if (name.name === 'node_modules' || name.name === 'dist' || name.name === '.git') continue;
-            const full = path.join(dir, name.name);
-            if (name.isDirectory()) visit(full);
-            else if (/\.(ts|tsx|mts|cts|json)$/.test(name.name)) newest = Math.max(newest, fs.statSync(full).mtimeMs);
-        }
-    };
-    for (const dir of ['src', 'web/src']) {
-        const full = path.join(directory, dir);
-        if (fs.existsSync(full)) visit(full);
-    }
-    return newest;
+function sourceDirectories() {
+    return ['src', 'web/src'].map((dir) => path.join(engineDir, dir)).filter(fs.existsSync);
+}
+
+function isEngineSource(name) {
+    return /\.(ts|tsx|mts|cts|js|mjs|cjs|json)$/.test(name) && !/\.test\.|\.d\.ts$/.test(name);
+}
+
+function needsBuild() {
+    if (!fs.existsSync(entry)) return true;
+    const builtAt = fs.statSync(entry).mtimeMs;
+    const changed = (dir) => fs.readdirSync(dir, { withFileTypes: true }).some((file) => {
+        if (['node_modules', 'dist', '.git'].includes(file.name)) return false;
+        const full = path.join(dir, file.name);
+        return file.isDirectory() ? changed(full) : isEngineSource(file.name) && fs.statSync(full).mtimeMs > builtAt;
+    });
+    return sourceDirectories().some(changed);
 }
 
 function run(command, args, cwd) {
@@ -93,17 +95,28 @@ async function ensureProxyEnv() {
     log(`已挂本地代理 ${candidate}（beam-free 需要）`);
 }
 
+const ACTIVE_ENGINE_TASK_STATES = ['running', 'queued'];
+
 async function defaultIsBusy() {
-    // 不打断在途生成：引擎自己的任务表才是在跑的真值，ComfyUI 队列只是下游。
-    try {
-        const response = await fetch(`http://127.0.0.1:${port}/api/tasks`, { signal: AbortSignal.timeout(2000) });
-        if (!response.ok) return false;
-        const body = await response.json();
-        const tasks = Array.isArray(body?.data) ? body.data : [];
-        return tasks.some((task) => ["running", "queued"].includes(String(task?.status || "").toLowerCase()));
-    } catch {
-        return false; // 查不到任务状态时按空闲处理，不能让热更新永久卡住
-    }
+    // Ask for active states directly: a page of recent terminal jobs can hide
+    // an older running job. An unreadable result is not evidence of idleness.
+    const statuses = await Promise.all(ACTIVE_ENGINE_TASK_STATES.map(async (status) => {
+        try {
+            const query = new URLSearchParams({ status, limit: '1' });
+            const response = await fetch(`http://127.0.0.1:${port}/api/tasks?${query}`, { signal: AbortSignal.timeout(2000) });
+            if (!response.ok) {
+                await response.body?.cancel();
+                return null;
+            }
+            const tasks = (await response.json())?.data;
+            if (!Array.isArray(tasks) || tasks.some(task => task?.status !== status)) return null;
+            return tasks.length > 0;
+        } catch {
+            return null;
+        }
+    }));
+    if (statuses.includes(true)) return true;
+    return statuses.every(status => status === false) ? false : null;
 }
 
 /**
@@ -115,62 +128,79 @@ export function startEngineWatch({
     spawnChild = defaultSpawnChild,
     isBusy = defaultIsBusy,
     log: emit = log,
-    directories = ['src', 'web/src'].map((dir) => path.join(engineDir, dir)).filter(fs.existsSync),
+    directories = sourceDirectories(),
     debounceMs = 500,
     retryMs = 2000,
 } = {}) {
-    let child, stopped = false, restarting = false, reloading = false, pending = false, debounce, retry, busyReported = false;
+    let child, pending, timer, waitMessage;
+    let stopped = false, restarting = false, checking = false;
     const watchers = [];
+
+    // 防抖和等待空闲共用一个唤醒点。新保存会替代旧轮询，不会再触发第二次重启。
+    function schedule(delay) {
+        clearTimeout(timer);
+        timer = setTimeout(() => { timer = undefined; void reload(); }, delay);
+    }
 
     function startChild() {
         child = spawnChild();
         child.once('exit', (code) => {
             if (stopped) return;
-            if (restarting) {
-                restarting = false;
-                reloading = false;
-                startChild();
-                if (pending) { pending = false; void reload(); }
-                return;
-            }
-            reloading = false;
-            process.exit(code ?? 0);
+            if (!restarting) return process.exit(code ?? 0);
+            restarting = false;
+            startChild();
+            void reload(); // 退出期间可能又保存了源码。
         });
     }
 
     async function reload() {
-        if (stopped || reloading || !child) return;
-        if (await isBusy()) {
-            if (!busyReported) { emit('引擎有在途生成任务，推迟热更新；等待任务完成后重启'); busyReported = true; }
-            clearTimeout(retry);
-            retry = setTimeout(() => { retry = undefined; void reload(); }, retryMs);
-            return;
+        if (checking || restarting) return;
+        while (!stopped && pending && !timer) {
+            // 先占住检查，再等待响应；期间的保存只更新 pending。
+            checking = true;
+            let busy;
+            try { busy = await isBusy(); }
+            catch { busy = null; }
+            finally { checking = false; }
+            if (stopped || timer) return;
+            if (busy !== false) {
+                const message = busy
+                    ? '引擎有在途生成任务，推迟热更新；等待任务完成后重启'
+                    : '无法确认引擎空闲，推迟热更新；请检查 /api/tasks';
+                if (message !== waitMessage) emit(message);
+                waitMessage = message;
+                schedule(retryMs);
+                return;
+            }
+            waitMessage = undefined;
+            const action = pending;
+            pending = undefined;
+            if (action === 'restart') {
+                emit('重启引擎以加载新构建...');
+                restarting = true;
+                try { child.kill(); }
+                catch (error) {
+                    restarting = false;
+                    emit(`引擎重启失败：${error instanceof Error ? error.message : String(error)}`);
+                }
+                return;
+            }
+            emit('源码变化：重建 dist（tsc + vite build）...');
+            try { build(); }
+            catch (error) {
+                emit(`构建失败，保留当前引擎：${error instanceof Error ? error.message : String(error)}`);
+                return;
+            }
+            // 构建时旧进程仍可接单。重启前再核对一次，等待期间复用产物。
+            pending = 'restart';
         }
-        busyReported = false;
-        pending = false; // 消费触发本轮的变化；构建期间若有新变化，watch 会重新置位
-        reloading = true;
-        const target = child;
-        emit('源码变化：重建 dist（tsc + vite build）...');
-        try { build(); }
-        catch (error) {
-            emit(`构建失败，保留当前引擎：${error instanceof Error ? error.message : String(error)}`);
-            reloading = false;
-            return;
-        }
-        if (stopped) { reloading = false; return; }
-        emit('重启引擎以加载新构建...');
-        restarting = true;
-        try { target.kill(); } catch { /* 已退出 */ }
     }
 
     for (const directory of directories) {
         watchers.push(fs.watch(directory, { recursive: true }, (_event, name) => {
-            const relative = String(name || '');
-            if (!/\.(ts|tsx|mts|cts|js|mjs|cjs|json)$/.test(relative)) return;
-            if (/\.test\./.test(relative) || /\.d\.ts$/.test(relative)) return;
-            pending = true;
-            clearTimeout(debounce);
-            debounce = setTimeout(() => { debounce = undefined; void reload(); }, debounceMs);
+            if (stopped || !isEngineSource(String(name || ''))) return;
+            pending = 'build';
+            schedule(debounceMs);
         }));
     }
 
@@ -180,8 +210,7 @@ export function startEngineWatch({
         stop(signal = 'SIGTERM') {
             if (stopped) return;
             stopped = true;
-            clearTimeout(debounce);
-            clearTimeout(retry);
+            clearTimeout(timer);
             for (const watcher of watchers) watcher.close();
             if (child) {
                 try { child.kill(signal); } catch { /* 已退出 */ }
@@ -192,22 +221,21 @@ export function startEngineWatch({
 
 async function main() {
     const buildOnly = process.argv.includes('--build');
-    if (!fs.existsSync(engineDir)) {
-        log(`找不到引擎目录 ${engineDir}：先执行 git submodule update --init`);
-        process.exit(1);
-    }
     if (!buildOnly && await portOpen(port)) {
         log(`端口 ${port} 已在监听，复用已运行的引擎`);
         return;
+    }
+    // 未初始化的 Git 子模块也有空目录，不能在这里调用 npm 而误用父仓库。
+    if (!fs.existsSync(path.join(engineDir, 'package.json'))) {
+        throw new Error('缺少 comfyui2api/package.json：先执行 git submodule update --init -- comfyui2api');
     }
     if (!fs.existsSync(path.join(engineDir, 'node_modules'))) {
         log('安装引擎依赖（首次启动）...');
         run('npm', ['install', '--no-audit', '--no-fund'], engineDir);
     }
-    const stale = !fs.existsSync(entry) || newestSourceTime() > fs.statSync(entry).mtimeMs;
-    if (stale) {
+    if (needsBuild()) {
         log('引擎源码有更新，构建 dist（tsc + 控制台 vite build）...');
-        run('npm', ['run', 'build'], engineDir);
+        defaultBuild();
     }
     if (buildOnly) {
         log('构建完成（--build）');

@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { formalClipOrderOperations } from "./clip-order.js";
-import { inputHash, type CanvasExecutionTarget } from "./canvas-inputs.js";
+import { effectiveTargetInput, inputHash, type CanvasExecutionTarget } from "./canvas-inputs.js";
 import { createH3NodeMetadata } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { H3_DEFAULTS_KEY } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
@@ -900,6 +900,13 @@ export class EpisodeProductionRunner {
                     // Recheck immediately before submission so a pause requested while
                     // queued cannot leak into the next Segment.
                     this.checkPause(run);
+                    // Already submitted tasks resume from their own plan. Older unsent batches
+                    // predate system model capture; only run if the saved Clip, node or H3 defaults identify it.
+                    for (const member of chain) {
+                        if (!member.segmentId || member.command.model) continue;
+                        const { params } = effectiveTargetInput(snapshot.project, member.nodeId, member.segmentId, snapshot.defaults);
+                        if (!String(params.selectedVideoModel || "").trim()) throw new Error("旧批次未记录当时的视频模型，请确认模型后重新创建批次");
+                    }
                     const started = await this.generation.start(command, { productionManaged: true, executionProject: snapshot.project, executionDefaults: snapshot.defaults });
                     task = this.stores.tasks.get(started.taskId);
                 }

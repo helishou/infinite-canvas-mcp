@@ -39,9 +39,9 @@ function BoundaryContinuityRow({ from, to, fromLabel, toLabel, boundary, disable
   </article>;
 }
 
-export function ContinuityPanel({ ledger: savedLedger, source, sourceHash, subjectAssembly = false, draftValue, onDraftChange, scenes, locations = [], shots, segments, boundaries, characters, assets, report, workId, busy, snapshotLoading = false, titleAlreadyVisible = false, editable, onSave, onCheck, onLocate, onAskDirector, onBoundary, onSnapshot }: {
+export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sourceHash, subjectAssembly = false, draftValue, onDraftChange, scenes, locations = [], shots, segments, boundaries, characters, assets, report, workId, busy, snapshotLoading = false, titleAlreadyVisible = false, editable, onSave, onCheck, onLocate, onAskDirector, onBoundary, onSnapshot }: {
   source?: Row; ledger?: Row; sourceHash: string; scenes: Row[]; locations?: Row[]; shots: Row[]; segments: Row[]; boundaries: Row[]; characters: Row[]; assets: Row[]; report?: ProductionContinuity;
-  workId?: string;
+  workId?: string; focusShotId?: string;
   subjectAssembly?: boolean;
   draftValue?: string; onDraftChange?: (value: string | undefined) => void;
   snapshotLoading?: boolean; titleAlreadyVisible?: boolean; busy: boolean; editable: boolean; onSave: (ledger: Row) => Promise<boolean>; onCheck: () => Promise<void>; onLocate: (kind: string, id: string) => void; onAskDirector?: (scope: { workspace: "continuity"; targetId?: string; workId?: string; instruction: string; autoSend?: boolean }) => void; onBoundary: (value: Row) => void; onSnapshot?: (value: "draft" | "published") => void;
@@ -157,6 +157,13 @@ export function ContinuityPanel({ ledger: savedLedger, source, sourceHash, subje
       if (group === "facts") return display.fact(identity);
       if (group === "timelines") return display.timeline(identity);
       if (group === "shots") return display.target(identity);
+      if (group === "events" && item) {
+        const shot = shots.find(row => row.id === item.shot_id);
+        const frame = shot && continuityLocalFrame(item, shot);
+        const position = Number.isFinite(frame) ? t("director.workspace.continuity.subjectTimeline.localFrameOnly", { frame }) : "";
+        const change = display.value(item.fact_id, item.before) + " → " + display.value(item.fact_id, item.after);
+        return [display.fact(item.fact_id), display.target(item.shot_id), position, change, display.timeline(item.timeline_id), item.source_anchor?.block_id && display.source(item.source_anchor.block_id)].filter(Boolean).join(" · ");
+      }
       if (item) return [item.fact_id ? display.fact(item.fact_id) : "", item.shot_id ? display.target(item.shot_id) : "", item.timeline_id ? display.timeline(item.timeline_id) : "", item.source_anchor?.block_id ? display.source(item.source_anchor.block_id) : ""].filter(Boolean).join(" · ") || t(`director.workspace.continuity.entryType.${group}`);
       return t("director.workspace.continuity.crud.deleteReferences");
     };
@@ -169,7 +176,7 @@ export function ContinuityPanel({ ledger: savedLedger, source, sourceHash, subje
       {["events", "initial"].includes(collection) && <p>{t("director.workspace.continuity.crud.deleteDownstream")}</p>}
     </div>;
     if (!plan.allowed) { dialog = modal.info({ title: t("director.workspace.continuity.crud.deleteBlocked"), content }); return; }
-    dialog = modal.confirm({ title: t("director.workspace.continuity.crud.deleteTitle"), content, okText: t("director.workspace.continuity.removeEntry"), cancelText: t("common.cancel"), okButtonProps: { danger: true }, onOk: () => {
+    dialog = modal.confirm({ focusable: { autoFocusButton: "cancel" }, title: t("director.workspace.continuity.crud.deleteTitle"), content, okText: t("director.workspace.continuity.removeEntry"), cancelText: t("common.cancel"), okButtonProps: { danger: true }, onOk: () => {
       if (!activeEditContext.current.alive || !activeEditContext.current.editable || activeEditContext.current.busy || activeEditContext.current.key !== sourceKey) { message.warning(t("director.workspace.continuity.crud.deleteChanged")); return; }
       const current = latestLedger.current, nextPlan = analyzeContinuityDeletion(source, current, collection, entryId);
       const rows = nextPlan.removals.flatMap(removal => records(current[removal.collection]).flatMap((item, index) => continuityLedgerEntryId(removal.collection, item) === removal.id ? [{ collection: removal.collection, row: structuredClone(item), index }] : []));
@@ -366,8 +373,10 @@ export function ContinuityPanel({ ledger: savedLedger, source, sourceHash, subje
         {report?.report?.semanticDiscovery === "not_performed" && <span className="text-xs text-muted-foreground" title={t("director.workspace.continuity.registeredCoverageOnly")}>{t("director.workspace.continuity.subjectTimeline.registeredOnlyBrief")}</span>}
         {checkBlockReason && <span className="text-xs text-muted-foreground" role="status" data-continuity-check-blocked>{t(`director.workspace.continuity.subjectTimeline.${checkBlockReason}`)}</span>}
         {ledgerDirty && <Button data-continuity-save-action type="primary" loading={busy} disabled={busy || snapshotLoading || sourceConflict || invalidLedgerDraft || invalidEventPositions.length > 0 || Boolean(changeDraft)} onClick={saveLedger}>{t("director.workspace.continuity.subjectTimeline.saveEdits")}</Button>}
-        <Button data-continuity-check-action loading={busy} disabled={checkBlocked} onClick={() => void checkSavedLedger()}>{t("director.workspace.continuity.subjectTimeline.checkSaved")}</Button>
-        <Popover trigger="click" title={t("director.workspace.tab.continuity")} content={<div className="max-w-[min(28rem,75vw)] space-y-2 text-sm leading-6"><p>{t("director.workspace.continuity.semanticLimit")}</p>{report?.report?.semanticDiscovery === "not_performed" && <p>{t("director.workspace.continuity.registeredCoverageOnly")}</p>}<p>{t("director.workspace.continuity.lastChecked")}: {report?.checkedAt ? new Date(report.checkedAt).toLocaleString() : t("director.workspace.continuity.neverChecked")} · {t("director.workspace.continuity.scopeCount", { count: report?.report?.selectedTargets?.length || 0 })}</p></div>}><Button type="text" size="small" aria-label={`${t("director.workspace.tab.continuity")} · ${t("common.details")}`} icon={<CircleHelp className="size-4" />} /></Popover>
+        <div className="flex items-center gap-1">
+          <Button data-continuity-check-action loading={busy} disabled={checkBlocked} onClick={() => void checkSavedLedger()}>{t("director.workspace.continuity.subjectTimeline.checkSaved")}</Button>
+          <Popover trigger="click" title={t("director.workspace.tab.continuity")} content={<div className="max-w-[min(28rem,75vw)] space-y-2 text-sm leading-6"><p>{t("director.workspace.continuity.semanticLimit")}</p>{report?.report?.semanticDiscovery === "not_performed" && <p>{t("director.workspace.continuity.registeredCoverageOnly")}</p>}<p>{t("director.workspace.continuity.lastChecked")}: {report?.checkedAt ? new Date(report.checkedAt).toLocaleString() : t("director.workspace.continuity.neverChecked")} · {t("director.workspace.continuity.scopeCount", { count: report?.report?.selectedTargets?.length || 0 })}</p></div>}><Button type="text" size="small" aria-label={`${t("director.workspace.tab.continuity")} · ${t("common.details")}`} icon={<CircleHelp className="size-4" />} /></Popover>
+        </div>
       </div>
     </header>
     {leaveBlocker.state === "blocked" && <Alert type="warning" message={t("director.workspace.continuity.subjectTimeline.leaveDraft")} action={<div className="flex gap-2"><Button size="small" onClick={() => leaveBlocker.reset()}>{t("director.workspace.continuity.subjectTimeline.keepEditing")}</Button><Button size="small" onClick={() => { setChangeDraft(undefined); leaveBlocker.proceed(); }}>{t("director.workspace.continuity.subjectTimeline.discardLeave")}</Button></div>} />}
@@ -379,7 +388,7 @@ export function ContinuityPanel({ ledger: savedLedger, source, sourceHash, subje
     {invalidLedgerDraft && <Alert type="warning" showIcon message={t("director.atomic.invalidDraft")} description={<details><summary>{t("director.atomic.reviewDraft")}</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap text-xs">{draftValue}</pre><Button disabled={busy} size="small" onClick={() => { baselineLedger.current = structuredClone(formalLedger); setLedger(structuredClone(formalLedger)); setInvalidLedgerDraft(false); setSourceConflict(false); onDraftChange?.(undefined); }}>{t("director.atomic.resetDraft")}</Button></details>} />}
     {!editable && <Alert type="info" showIcon message={t("director.workspace.continuity.publishedReadOnly")} />}
     {activeView !== "workbench" && report?.report?.semanticDiscovery === "not_performed" && <p className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">{t("director.workspace.continuity.registeredCoverageOnly")}</p>}
-    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} busy={busy} saveBlocked={invalidEventPositions.length > 0} actions={{
+    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench focusShotId={focusShotId} recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} busy={busy} saveBlocked={invalidEventPositions.length > 0} actions={{
       update: setLedger,
       openEntry: (collection, row) => { setActiveView("ledger"); setLedgerCategory(collection); if (row) setEntryFocus(`${collection}:${row.id || records(ledger[collection]).indexOf(row)}`); },
       openBoundary: from => { setEntryFocus(`boundary:${from}`); setActiveView("boundaries"); },

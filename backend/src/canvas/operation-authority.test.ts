@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import * as Y from "yjs";
+import { h3Prompt } from "../../tests/h3-prompt.js";
 import { BackendDatabase, type RuntimeTask } from "../db.js";
 
 function fixture(t: TestContext) {
@@ -199,23 +200,33 @@ test("拒绝输出修改时，同批合法文本增量与条件替换也完整�
 test("正式 Clip 可手动编辑正文，协作增量、条件替换与幂等回放保留编译基线和历史输出", (t) => {
     const db = fixture(t);
     const projection = { targetId: "formal-1", sourceHash: "compiled-source", inputHash: "compiled-input", fieldHashes: { prompt: "compiled-prompt" } };
-    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "s1", patch: { productionClipProjection: projection, directorSourceHash: "compiled-source" } }], { runtimeWrite: true });
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "s1", patch: { prompt: h3Prompt("一"), productionClipProjection: projection, directorSourceHash: "compiled-source" } }], { runtimeWrite: true });
     const target = { nodeId: "h3", segmentId: "s1", field: "prompt" };
     const state = db.getCanvasText("p", target);
     const doc = new Y.Doc();
     t.after(() => doc.destroy());
     Y.applyUpdate(doc, Buffer.from(state.state, "base64"));
     const vector = Y.encodeStateVector(doc);
-    doc.getText("text").insert(0, "手动编辑：");
+    const edited = h3Prompt("手动编辑：一"), replacement = h3Prompt("手动替换正文");
+    assert.equal(state.text, h3Prompt("一"));
+    doc.getText("text").insert(state.text.indexOf("一"), "手动编辑：");
     const operations = [{ type: "text_update", target, documentId: state.documentId, update: Buffer.from(Y.encodeStateAsUpdate(doc, vector)).toString("base64") }];
     const revision = Number(db.getCanvasProject("p")!.revision);
     const receipt = db.applyCanvasProjectOperations("p", revision, operations, { operationId: "formal-text-edit" });
-    assert.equal(db.getCanvasText("p", target).text, "手动编辑：一");
+    assert.equal(db.getCanvasText("p", target).text, edited);
     assert.equal(db.applyCanvasProjectOperations("p", revision, operations, { operationId: "formal-text-edit" }).duplicated, true);
     assert.equal(db.getCanvasProject("p")!.revision, receipt.revision);
-    db.applyCanvasProjectOperations("p", undefined, [{ type: "text_replace", target, documentId: state.documentId, expectedText: "手动编辑：一", text: "手动替换正文" }]);
+    const afterEdit = db.getCanvasText("p", target);
+    const replace = (text: string) => db.applyCanvasProjectOperations("p", receipt.revision, [
+        { type: "text_replace", target, documentId: state.documentId, expectedText: edited, text },
+    ]);
+    assert.throws(() => replace("手动替换正文"), { code: "PROMPT_INCOMPLETE_H3_SIX_SECTION" });
+    assert.deepEqual(db.getCanvasText("p", target), afterEdit);
+    assert.equal(db.getCanvasProject("p")!.revision, receipt.revision);
+    replace(replacement);
+    assert.equal(db.getCanvasText("p", target).text, replacement);
     const clip = (db.getCanvasProject("p")!.nodes as any[])[0].metadata.segments[0];
-    assert.equal(clip.prompt, "手动替换正文");
+    assert.equal(clip.prompt, replacement);
     assert.deepEqual(clip.productionClipProjection, projection);
     assert.equal(clip.directorSourceHash, "compiled-source");
     assert.equal(clip.result, "one.mp4");

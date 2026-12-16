@@ -79,3 +79,51 @@ test("formal Clip continuation switches survive global editing, Backend delta an
         }
     }
 });
+
+test("all-Clip output changes save only the owning workflow scope and rehydrate it for the next Clip", async (t) => {
+    const fixturePath = "../../../../backend/src/db.ts";
+    const { BackendDatabase } = await import(fixturePath);
+    const { applyH3GlobalSettings } = await import("../../../../plugins/canvas/minimax-h3/src/services/h3-global-settings");
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const omni = "engine-local::全能视频模型V";
+    const other = "engine-remote::Cloud";
+    const a = `${omni}::全能视频模型V`, b = `${other}::Portrait`;
+    db.createCanvasProject({ id: "quality", nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments: [
+        { id: "a", duration: 5, prompt: "A", selectedVideoModelEnabled: true, selectedVideoModel: omni,
+            selectedVideoModelFieldValues: { [a]: { width: 864, height: 480, seed: 7 }, old: { denoise: 0.4 } } },
+        { id: "b", duration: 5, prompt: "B", selectedVideoModelEnabled: true, selectedVideoModel: omni, h3ParameterPolicy: "defaults",
+            h3ParameterOverrides: ["selectedVideoModelEnabled", "selectedVideoModel"] },
+        { id: "c", duration: 5, prompt: "C", selectedVideoModelEnabled: true, selectedVideoModel: other,
+            selectedVideoModelFieldValues: { [b]: { w: 864, h: 480, seed: 11 } } },
+    ] } }], connections: [] });
+    const save = (base: CanvasProject, nextMetadata: Record<string, unknown>, edit: string) => {
+        const optimistic = { ...base, nodes: base.nodes.map(node => ({ ...node, metadata: { ...node.metadata, ...nextMetadata } })) } as CanvasProject;
+        const ops = diffCanvasProject(base, optimistic);
+        assert.ok(ops.length);
+        const receipt = db.applyCanvasProjectOperations("quality", Number(base.revision), ops, { operationId: edit });
+        const fresh = db.getCanvasProject("quality") as unknown as CanvasProject;
+        assert.deepEqual(applyBackendCanvasDelta(base, receipt.operations, receipt.revision).nodes, fresh.nodes);
+        return fresh;
+    };
+    const base = db.getCanvasProject("quality") as unknown as CanvasProject;
+    const metadata = base.nodes[0].metadata!;
+    const edited = patchAllH3Clips({ ...metadata, selectedSegmentId: "a" }, metadata.segments as never, { selectedVideoModelFieldValues: {
+        [a]: { width: 1920, height: 1088 },
+        [b]: { w: 1920, h: 1080 },
+    } }, true);
+    const saved = save(base, edited, "batch-quality");
+    const savedMeta = saved.nodes[0].metadata!;
+    const stored = savedMeta.segments as Record<string, any>[];
+    assert.deepEqual(stored[0].selectedVideoModelFieldValues, { [a]: { width: 1920, height: 1088, seed: 7 }, old: { denoise: 0.4 } });
+    assert.deepEqual(stored[1].selectedVideoModelFieldValues, { [a]: { width: 1920, height: 1088 } });
+    assert.deepEqual(resolveH3Runtime(stored[1], {}, savedMeta, {}).params.selectedVideoModelFieldValues, stored[1].selectedVideoModelFieldValues);
+    assert.deepEqual(stored[2].selectedVideoModelFieldValues, { [b]: { w: 1920, h: 1080, seed: 11 } });
+    const newClip = applyH3GlobalSettings({ id: "new", prompt: "New", duration: 5 }, savedMeta);
+    assert.deepEqual(newClip.selectedVideoModelFieldValues, { [a]: { width: 1920, height: 1088 } });
+    assert.equal(newClip.selectedVideoModel, omni);
+    assert.equal(newClip.selectedVideoModelEnabled, true);
+    assert.equal((savedMeta as Record<string, unknown>).h3LastSelectedVideoModel, omni);
+    const after = save(saved, { segments: [...stored, newClip] }, "new-clip");
+    assert.deepEqual((after.nodes[0].metadata!.segments!.at(-1) as Record<string, unknown>).selectedVideoModelFieldValues, newClip.selectedVideoModelFieldValues);
+});

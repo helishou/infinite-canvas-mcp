@@ -1,4 +1,11 @@
+import { H3RunPlanner } from "./h3-run-planner.js";
+import { CanvasGenerationService } from "./generation-service.js";
+import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import express from "express";
+import { CANVAS_GENERATION_BATCH_PATH } from "@basketikun/canvas-agent/generation-api";
+import { registerCanvasGenerationRoutes } from "../server/canvas-generation-routes.js";
 import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
@@ -179,7 +186,7 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
         start(request: any, bind?: (task: any) => void) {
             const id = String(request?.clientTaskId || `video-${submitted.length + 1}`);
             submitted.push(String(request?.params?.canvasBinding?.segmentId || id));
-            const child = stores.tasks.create(id, "canvas-video", { model: request?.model }, request?.params || {});
+            const child = stores.tasks.create(id, "canvas-video", request, request?.params || {});
             bind?.(child);
             stores.media.store(Buffer.from("fake-video"), { name: `${id}.mp4`, storageKey: id, mimeType: "video/mp4", category: "output" });
             stores.tasks.update(id, { status: "succeeded", progress: 1, result: { media: [{ url: `/media/${id}`, storageKey: id, mimeType: "video/mp4" }] } });
@@ -207,6 +214,85 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
 const completedClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", result: `/media/${id}.mp4`, resultStorageKey: `video:${id}` });
 const keyOnlyClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", resultStorageKey: `video:${id}` });
 const pendingClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 待生成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults" });
+
+async function postH3Batch(t: TestContext, f: ReturnType<typeof skipFixture>) {
+    const app = express();
+    app.use(express.json());
+    registerCanvasGenerationRoutes(app, new CanvasGenerationService({} as never, f.stores, f.events, undefined, undefined, f.runner));
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}${CANVAS_GENERATION_BATCH_PATH}`;
+    return async (selection: string | Array<{ nodeId: string; segmentId: string }>, skipCompleted = true) => {
+        const targets = typeof selection === "string" ? [{ nodeId: "n", segmentId: selection }] : selection;
+        const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ command: { projectId: "p", mode: "video", operation: "h3-run", skipCompleted },
+                targets }) });
+        return { status: response.status, body: await response.json() as any };
+    };
+}
+
+test("H3 batch skipCompleted ignores a broken unselected Clip; forced run keeps the selected Clip", async t => {
+    const f = skipFixture(t, [
+        { ...pendingClip("other"), taskMode: "ref2va", prompt: "坏引用 <Picture 4>", referenceBindings: [] },
+        completedClip("selected"),
+    ]);
+    const submit = await postH3Batch(t, f);
+    const skipped = await submit("selected");
+    assert.equal(skipped.status, 201, JSON.stringify(skipped.body));
+    assert.equal(skipped.body.tasks[0].plans, 0);
+    await f.settle(skipped.body.tasks[0].taskId);
+    assert.deepEqual(f.submitted, []);
+    const forced = await submit("selected", false);
+    assert.equal(forced.status, 201, JSON.stringify(forced.body));
+    assert.equal((await f.settle(forced.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["selected"]);
+    const failed = await submit("other");
+    assert.equal(failed.status, 400, JSON.stringify(failed.body));
+    assert.match(failed.body.failures[0].error, /Picture 4/);
+    assert.equal(failed.body.tasks.length, 0);
+    assert.deepEqual(f.submitted, ["selected"]);
+});
+
+test("H3 batch occupancy guard uses the selected Clip instead of the first pending Clip", async t => {
+    const f = skipFixture(t, [pendingClip("active-a"), pendingClip("free"), pendingClip("active-b")]);
+    for (const segmentId of ["active-a", "active-b"]) {
+        const task = f.stores.tasks.create(`task-${segmentId}`, "canvas-h3-run", { projectId: "p", nodeId: "n", segmentId }, {});
+        f.stores.tasks.update(task.id, { status: "running", result: { plans: [{ nodeId: "n", segmentId }] } });
+    }
+    const submit = await postH3Batch(t, f);
+    const free = await submit("free");
+    assert.equal(free.status, 201, JSON.stringify(free.body));
+    assert.equal(free.body.tasks[0].plans, 1);
+    assert.equal((await f.settle(free.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["free"]);
+    const occupied = await submit("active-b");
+    assert.equal(occupied.status, 400);
+    assert.equal(occupied.body.failures[0].code, "H3_CLIP_OCCUPIED");
+    assert.match(occupied.body.failures[0].error, /task-active-b/);
+    assert.deepEqual(f.submitted, ["free"]);
+});
+
+test("H3 batch rejects cross-node ambiguity and removed targets before dispatch", async t => {
+    const f = skipFixture(t, [pendingClip("reused"), pendingClip("still-present")]);
+    const project = f.stores.projects.get("p")!;
+    f.stores.projects.applyOperations("p", Number(project.revision || 0), [{
+        type: "add_node", id: "n2", nodeType: "minimax-h3:video", title: "other", position: { x: 300, y: 0 }, width: 300, height: 200,
+        metadata: { segments: [pendingClip("reused"), pendingClip("other")] },
+    }]);
+    const other = (f.stores.projects.get("p")!.nodes as Array<{ id: string; metadata: { segments: Array<{ id: string }> } }>).find(node => node.id === "n2");
+    assert.deepEqual(other?.metadata.segments.map(clip => clip.id), ["reused", "other"]);
+    const submit = await postH3Batch(t, f);
+    const selected = { nodeId: "n", segmentId: "reused" };
+    const ambiguous = await submit([selected, { nodeId: "n2", segmentId: "other" }]);
+    assert.equal(ambiguous.status, 400, JSON.stringify(ambiguous.body));
+    assert.match(ambiguous.body.failures[0].error, /分别提交/);
+    const missing = await submit([selected, { nodeId: "n", segmentId: "removed" }]);
+    assert.equal(missing.status, 400, JSON.stringify(missing.body));
+    assert.match(missing.body.failures[0].error, /不再存在/);
+    assert.deepEqual(f.submitted, []);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
 
 test("skipCompleted 全完成：成功空跑，任务 succeeded 且不生成任何 Clip", async (t) => {
     const f = skipFixture(t, [completedClip("s1"), completedClip("s2")]);
@@ -279,7 +365,7 @@ test("显式 segmentId 找不到：仍按原逻辑报错，不当成全完成空
 test("blockedPlans 非空：即使目标全完成也不算成功空跑", (t) => {
     const f = skipFixture(t, [completedClip("s1")]);
     const input = { projectId: "p", nodeId: "n", runFromCurrent: true, skipCompleted: true } as any;
-    assert.throws(() => (f.runner as any).buildRunPlan(input, [{ nodeId: "n", segmentId: "s1", clipNumber: 1, reason: "参考素材不完整" }]), /没有可运行的 H3 Clip/);
+    assert.throws(() => new H3RunPlanner(f.stores).buildRunPlan(input, [{ nodeId: "n", segmentId: "s1", clipNumber: 1, reason: "参考素材不完整" }]), /没有可运行的 H3 Clip/);
 });
 
 test("skipCompleted：有结果、未标过期但输入指纹已变（手工改提示词漏标）仍进计划", async (t) => {
@@ -482,4 +568,63 @@ test("waitForTerminal 子任务无进展超时：抛错后父任务 failed 收�
     assert.match(String(finished.error || ""), /不重复提交生成/);
     assert.equal(submitted.length, 1, "看门狗触发后不得重复提交第二次生成");
     assert.ok(String(f.segment("s1").errorDetails || "").length > 0);
+});
+
+test("frozen preview and start use a private draft; seed normalization never edits the caller or live Clip", async t => {
+    const f = skipFixture(t, [{ id: "a", mode: "t2v", prompt: "Live prompt" }]);
+    const draft = f.stores.projects.get("p")!;
+    const segment = (draft.nodes as Array<{ metadata: { segments: Record<string, unknown>[] } }>)[0].metadata.segments[0];
+    Object.assign(segment, { prompt: "Frozen prompt", noiseSeedMode: "fixed", seed: 23 });
+    const before = structuredClone(draft);
+    const defaults = { selectedVideoModel: "fixture::frozen", selectedVideoModelEnabled: true };
+    const input = { projectId: "p", nodeId: "n", segmentId: "a" };
+    const preview = f.runner.previewFrozen(input, draft, defaults);
+    assert.equal(preview.ready, true);
+    assert.equal(preview.clips[0].effectiveRuntime.selectedVideoModel, "fixture::frozen");
+    assert.notEqual(preview.planHash, f.runner.preview(input).planHash);
+    assert.throws(() => f.runner.startFrozen({ ...input, expectedPlanHash: "stale" }, "reject", draft, defaults), /已变化/);
+    assert.equal(f.stores.tasks.list().length, 0);
+    const task = f.runner.startFrozen({ ...input, expectedPlanHash: preview.planHash }, "frozen", draft, defaults);
+    const finished = await f.settle(task.id);
+    assert.equal(finished.status, "succeeded", finished.error || "no video returned");
+    assert.deepEqual(draft, before);
+    const frozen = (finished.input.runPlan as { project: { nodes: typeof before.nodes } }).project;
+    const saved = (frozen.nodes as Array<{ metadata: { segments: Record<string, unknown>[] } }>)[0].metadata.segments[0];
+    assert.equal(saved.prompt, "Frozen prompt");
+    assert.equal(saved.noiseSeed, 23);
+    assert.equal(f.segment("a").prompt, "Live prompt");
+    assert.notEqual(f.segment("a").noiseSeed, 23);
+    assert.deepEqual(f.submitted, ["a"]);
+});
+
+test("frozen selection dispatches only selected Clips with distinct input hashes, while ordinary generation still uses live input", async t => {
+    const f = skipFixture(t, ["a", "b", "c"].map(id => ({ id, mode: "t2v", prompt: "Live " + id })));
+    const service = new CanvasGenerationService({} as never, f.stores, f.events, undefined, undefined, f.runner);
+    const defaults = { selectedVideoModel: "fixture::saved", selectedVideoModelEnabled: true };
+    f.stores.settings.set("plugin:minimax-h3:defaults:v1", defaults);
+    const draft = f.stores.projects.get("p")!;
+    const clips = (draft.nodes as Array<{ metadata: { segments: Record<string, unknown>[] } }>)[0].metadata.segments;
+    clips[0].prompt = "Saved a";
+    const frozen = await service.start({
+        mode: "video", operation: "h3-run", projectId: "p", nodeId: "n", segmentIds: ["a", "c"], forceRegenerate: true,
+    }, { productionManaged: true, executionProject: draft, executionDefaults: defaults });
+    const finished = await f.settle(frozen.taskId);
+    assert.equal(finished.status, "succeeded", finished.error);
+    assert.deepEqual(f.submitted, ["a", "c"]);
+    const children = f.stores.tasks.list({ kind: "canvas-video" });
+    assert.equal(children.length, 2);
+    for (const id of ["a", "c"]) {
+        const task = children.find(child => (child.params.canvasBinding as { segmentId: string }).segmentId === id)!;
+        assert.equal(task.input.prompt, id === "a" ? "Saved a" : "Live c");
+        assert.equal(task.params.canvasInputHash, inputHash(effectiveTargetInput(draft, "n", id, defaults)));
+        assert.equal(f.segment(id).inputOutdated, id === "a");
+        assert.equal(f.segment(id).resultStorageKey, id === "a" ? undefined : task.id);
+    }
+    const live = await service.start({ mode: "video", operation: "h3-run", projectId: "p", nodeId: "n", segmentId: "a",
+        params: { canvasFrozenInput: true, canvasInputDefaults: { selectedVideoModel: "fixture::ignored" } } });
+    assert.equal((await f.settle(live.taskId)).status, "succeeded");
+    const child = f.stores.tasks.list({ kind: "canvas-video" }).find(task => task.params.parentTaskId === live.taskId)!;
+    assert.equal(child.input.prompt, "Live a");
+    assert.equal(child.input.model, "fixture::saved");
+    assert.deepEqual(f.submitted, ["a", "c", "a"]);
 });

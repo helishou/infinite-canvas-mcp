@@ -1337,21 +1337,21 @@ export function H3PromptSection({
       const trackChanged = shotOrder.length !== previousTrack.length || shotOrder.some((shot, index) =>
         shot.id !== previousTrack[index]?.id || shot.referenceBindingId !== previousTrack[index]?.referenceBindingId || shot.duration !== previousTrack[index]?.duration);
       if (orderChanged || trackChanged) {
-        const activeDocument = ctx.textDocument(textTarget);
-        await activeDocument.flush();
-        const snapshot = activeDocument.getSnapshot();
-        if (!snapshot.ready || snapshot.blocked) throw new Error(snapshot.error || "提示词尚未同步，无法对齐分镜图顺序。");
-        const nextPrompt = orderChanged ? remapPictureTags(snapshot.text, previousRefs, orderedRefs,
-          (ref) => ref.bindingId, (ref) => ref.type === "image") : snapshot.text;
-        if (nextPrompt !== snapshot.text && !await ctx.replaceText(textTarget, activeDocument.getDocumentId(), snapshot.text, nextPrompt)) {
-          throw new Error("分镜图顺序更新时提示词发生并发修改，请重试。");
-        }
         const updated = withSegmentRefs({ ...latestSegment, ...(trackChanged ? { storyboardShots: shotOrder } : {}) }, orderedRefs);
         if (latestSegment.productionClipProjection?.targetId || ctx.node.metadata?.productionOwnerKind && ctx.node.metadata?.productionOwnerId || ctx.node.metadata?.productionSceneId) {
-          if (!ctx.production) throw new Error("正式制作 Clip 的分镜需要制作台 Shot 操作接收；当前工作台未连接。");
+          if (!ctx.production) throw new Error("正式制作 Clip 的分镜编辑服务尚未连接。");
           const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: updated.id, segment: updated as unknown as Record<string, unknown> });
           if (!result.sourceSaved) throw new Error("制作台未保存分镜参考顺序。");
         } else {
+          const activeDocument = ctx.textDocument(textTarget);
+          await activeDocument.flush();
+          const snapshot = activeDocument.getSnapshot();
+          if (!snapshot.ready || snapshot.blocked) throw new Error(snapshot.error || "提示词尚未同步，无法对齐分镜图顺序。");
+          const nextPrompt = orderChanged ? remapPictureTags(snapshot.text, previousRefs, orderedRefs,
+            (ref) => ref.bindingId, (ref) => ref.type === "image") : snapshot.text;
+          if (nextPrompt !== snapshot.text && !await ctx.replaceText(textTarget, activeDocument.getDocumentId(), snapshot.text, nextPrompt)) {
+            throw new Error("分镜图顺序更新时提示词发生并发修改，请重试。");
+          }
           ctx.updateMetadata({ segments: segmentsFor(ctx.getNode(ctx.node.id)?.metadata || latestMetadata).map((item) => item.id === latestSegment.id ? updated : item) });
         }
       }

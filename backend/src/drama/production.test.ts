@@ -231,19 +231,50 @@ test("does not seed an empty-looking Director shell while scene work is active",
     assert.equal((service.get("episode").draft.director!.source.script_scenes as any[]).length, 0);
 });
 
-test("current Director source version edits continuity when the full v2 envelope is present", async (t) => {
-    const { service } = fixture(t);
-    const director = {
+function continuityDirector() {
+    return {
         schemaVersion: 1 as const,
         engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
         source: { version: 2, prompt_assembly: { version: 2 }, subject_registry: [{ id: "SUB_CHAR_1", kind: "character", entityRef: { ownerKind: "episode", ownerId: "episode", kind: "character", id: "CHAR_1" }, pictureBindings: [] }], character_registry: [{ id: "CHAR_1", name: "Character" }], shots: [], segments: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } },
         sourceHash: "b".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {},
     };
+}
+
+test("current Director source version edits continuity when the full v2 envelope is present", async (t) => {
+    const { service } = fixture(t);
+    const director = continuityDirector();
     await service.edit("episode", { operationId: "current-source", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
     const fact = { id: "FACT_1", object_kind: "character", object_id: "CHAR_1", allowed_values: ["outside"], value_descriptions: { outside: "The character stays outside." } };
     const saved = await service.edit("episode", { operationId: "current-ledger-edit", expectedRevision: 1, ops: [{ type: "edit_director_continuity", changes: [{ collection: "facts", action: "upsert", id: fact.id, value: fact }] }] });
     assert.equal(saved.revision, 2);
     assert.deepEqual((saved.draft.director!.source.ledger as any).facts, [fact]);
+});
+
+test("delayed continuity edits reconcile by field and cannot delete or resurrect a concurrently edited row", async t => {
+    const { service, db } = fixture(t);
+    const director = continuityDirector();
+    await service.edit("episode", { operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    const fact = { id: "FACT_1", object_kind: "character", object_id: "CHAR_1", display_name: "Position",
+        allowed_values: ["inside", "outside"], value_descriptions: { inside: "Inside.", outside: "Outside." } };
+    const change = async (operationId: string, expectedRevision: number, value?: typeof fact) => service.edit("episode", {
+        operationId, expectedRevision, ops: [{ type: "edit_director_continuity",
+            changes: [{ collection: "facts", action: value ? "upsert" : "delete", id: fact.id, value }] }],
+    });
+    await change("add", 1, fact);
+    const live = { ...fact, value_descriptions: { ...fact.value_descriptions, inside: "At the window." } };
+    await change("edit", 2, live);
+    await assert.rejects(change("stale-delete", 2), ProductionConflictError);
+    await assert.rejects(change("collision", 2, { ...fact, value_descriptions: { ...fact.value_descriptions, inside: "At the door." } }), ProductionConflictError);
+    assert.equal(service.get("episode").revision, 3);
+    const merged = await change("unrelated", 2, { ...fact, value_descriptions: { ...fact.value_descriptions, outside: "In the garden." } });
+    assert.deepEqual((merged.draft.director!.source.ledger as any).facts, [{ ...live, value_descriptions: { ...live.value_descriptions, outside: "In the garden." } }]);
+    await change("remove", 4);
+    await assert.rejects(change("resurrect", 4, live), ProductionConflictError);
+    assert.equal((await change("add", 1, fact)).replayed, true);
+    assert.deepEqual((service.get("episode").draft.director!.source.ledger as any).facts, []);
+    db.db.prepare("DELETE FROM episode_production_operations WHERE episode_id=? AND operation_id=?").run("episode", "seed");
+    await assert.rejects(change("missing-receipt", 1, fact), ProductionConflictError);
+    assert.equal(service.get("episode").revision, 5);
 });
 
 test("edit, publication, replay, conflict, impact and version restore retain identities", async (t) => {

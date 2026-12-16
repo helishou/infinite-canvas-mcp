@@ -1,18 +1,24 @@
-import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta  , type StoredProjectRows } from "./stores/canvas-project-storage.js";
+import { cleanWrittenPrompt, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { segmentExecutionTargets } from "./drama/segment-execution.js";
+import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
-import { markSegmentPromptRequested, completeSegmentPromptWrite, promptStatusAfterInputChange } from "./segment-prompt-events.js";
+import { markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
 import { resolveSharedAssetNode, type AssetNode } from "@basketikun/canvas-agent/shared-asset-reference";
 import { effectiveTargetInput, inputHash } from "./drama/canvas-inputs.js";
+import { h3Defaults } from "./canvas/h3-run-input.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync, type StatementSync } from "node:sqlite";
-import { mcpEfficiencyReport } from "./mcp-efficiency-report.js";
+import { SqliteMediaCatalog } from "./stores/sqlite-media-catalog.js";
+import { SqliteGenerationHistory } from "./stores/sqlite-generation-history.js";
+import { SqliteMcpObservability } from "./stores/sqlite-mcp-observability.js";
+import { parseJsonObject, parseJsonArray } from "./stores/sqlite-json-rows.js";
 import { decodeStoredJson, encodeStoredJson, encodeStoredJsonText, storedJsonText, type StoredJson } from "./json-storage.js";
 import { analyzeNovelChapters, MAX_CHAPTER_CHARS } from "@basketikun/canvas-agent/drama/novel-chapters";
 import { productionImageModel, dramaProductionPlanSchema, type DramaProductionPlan } from "@basketikun/canvas-agent/drama/production-contract";
@@ -25,17 +31,17 @@ import { syncH3ModeEdits } from "./drama/h3-mode-sync.js";
 import { syncH3SegmentStructureEdits } from "./drama/canvas-production-sync.js";
 import { syncImageReferenceEdits } from "./drama/image-inputs.js";
 import { productionLayoutPlanSchema, type ProductionLayoutPlan, type ProductionLayoutReceipt } from "@basketikun/canvas-agent/drama/production-contract";
-import { completedImageSlots, dropImageSlots, entityNodeImageUpdates, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
+import { completedImageSlots, dropImageSlots, entityImageTarget, entityNodeImageUpdates, sharedEntityOutput, imageSourceStatus, linkedCharacterImageUpdates } from "./canvas/image-result-slots.js";
 import { applyCanvasProjectOperations, canonicalizeH3References, isH3CanvasNode, registerH3ReferenceAssets, type CanvasOperation, type CanvasOperationResult } from "./canvas/project-ops.js";
+import { handOffUnboundClipVideoModels } from "./drama/studio-clip-video-models.js";
 import { prepareClientCanvasOperation, stripCanvasLocalViewState } from "./canvas/operation-authority.js";
-import { collaborationError, commandFingerprint, type CanvasCommandContext, type CanvasCommit } from "./canvas/collaboration.js";
+import { addedNodeIds, clipRecreated, collaborationError, commandFingerprint, type CanvasCommandContext, type CanvasCommit } from "./canvas/collaboration.js";
 import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import * as Y from "yjs";
 import { textSuggestionInputSchema, type CanvasTextSuggestion } from "@basketikun/canvas-agent/schemas";
 import { H3_RUNTIME_SEGMENT_FIELDS } from "@basketikun/canvas-agent/runtime-fields";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { editedTextTargets, loadTextDocument, readText, replaceText, textKey, textOperation, textTargetSchema, type CanvasTextTarget } from "./canvas/collaborative-text.js";
-import type { McpObservabilityReportOptions } from "./stores/types.js";
 import { reconstructCanvasHistory } from "./canvas/history-maintenance.js";
 import { canonicalSharedAssetIds, captureAssetEdits, deleteDramaAsset, normalizeAssetInsertion, projectAsset, propagateAssetChanges, purgeOrphanedSharedAssets, resolveProjectAssets, stripProjectAssets, syncSharedCanvasAssetRecords, validateAssetOperation, writeDramaAsset, type AssetWriteCommand } from "./canvas/drama-asset-library.js";
 import type { RuntimeTask, RuntimeTaskStatus, RuntimeTaskEvent, GenerationLog, GenerationLogStatus, MediaFile, WorkflowFieldType, WorkflowField, WorkflowConfig, WorkflowRunTarget, WorkflowConfigRow } from "./engine-contract/contracts.js";
@@ -181,13 +187,12 @@ export type PluginDeclaration = {
 
 export class BackendDatabase {
     readonly db: DatabaseSync;
+    private readonly mediaCatalog: SqliteMediaCatalog;
+    private readonly generationHistory: SqliteGenerationHistory;
+    private readonly mcpObservability: SqliteMcpObservability;
     private readonly filePath: string;
     private canvasCommitListener?: (commit: CanvasCommit) => void;
-    /**
-     * 解析后的画布快照缓存：一次 H3 提交要反复读同一张画布（预览/校验/计划/投影各一次），
-     * 每次 readRawProject 都要解压+解析 99 个节点（实测单次 ~400ms），是「提交卡半天」的主因。
-     * 只按「头版本 + 节点数 + 连线数」判活；命中时深拷贝给调用方，避免缓存对象被就地改写。
-     */
+    /** Cache only the local snapshot. Shared sources may change independently of this revision. */
     private projectReadCache = new Map<string, { signature: string; json: string }>();
 
     onCanvasCommit(listener: (commit: CanvasCommit) => void) { this.canvasCommitListener = listener; }
@@ -210,6 +215,9 @@ export class BackendDatabase {
         ensureDataDirs();
         fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
         this.db = new DatabaseSync(file);
+        this.mediaCatalog = new SqliteMediaCatalog(this.db);
+        this.generationHistory = new SqliteGenerationHistory(this.db, (id, nodeId) => this.canvasPointView(id, nodeId), key => this.getMediaFile(key));
+        this.mcpObservability = new SqliteMcpObservability(this.db, { get: key => this.getSetting(key), set: (key, value) => this.setSetting(key, value) });
         // SQL routing queries still see ordinary JSON, including for compressed inputs.
         this.db.function("stored_json_text", { deterministic: true }, storedJsonText);
         // WAL 只允许一个写者：并发写（另一个 Backend 实例、备份脚本、维护命令）时默认会立刻抛
@@ -468,21 +476,22 @@ export class BackendDatabase {
     }
 
     getCanvasProjectNodeSnapshot(id: string, nodeIds?: string[], selection = false, options: { includeConnections?: boolean } = {}): Record<string, unknown> | null {
-        this.db.exec("BEGIN DEFERRED");
-        try {
+        return withProjectRead(this.db, () => {
             const header = this.db.prepare("SELECT id, updated_at AS updatedAt, json_extract(data_json, '$.title') AS title, COALESCE(json_extract(data_json, '$.revision'),0) AS revision, json_extract(data_json, '$.selectedNodeIds') AS selectedNodeIds, node_count AS nodeCount, connection_count AS connectionCount FROM canvas_projects WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-            if (!header) { this.db.exec("COMMIT"); return null; }
-            const ids = selection
-                ? (Array.isArray(JSON.parse(String(header.selectedNodeIds || "[]"))) ? JSON.parse(String(header.selectedNodeIds || "[]")) as unknown[] : []).map(String)
-                : [...new Set((nodeIds || []).map(String).filter(Boolean))];
-            const idJson = JSON.stringify(ids);
-            const nodes = ids.length ? this.db.prepare("SELECT n.node_json AS value FROM canvas_nodes n WHERE n.project_id = ? AND n.node_id IN (SELECT value FROM json_each(?)) ORDER BY n.ordinal").all(id, idJson) as Array<{ value: string }> : [];
-            const connections = ids.length && options.includeConnections !== false ? this.db.prepare("SELECT c.connection_json AS value FROM canvas_connections c WHERE c.project_id = ? AND (json_extract(c.connection_json, '$.fromNodeId') IN (SELECT value FROM json_each(?)) OR json_extract(c.connection_json, '$.toNodeId') IN (SELECT value FROM json_each(?))) ORDER BY c.ordinal").all(id, idJson, idJson) as Array<{ value: string }> : [];
-            const nodeValues = nodes.map(row => JSON.parse(row.value));
-            const connectionValues = connections.map(row => JSON.parse(row.value));
-            this.db.exec("COMMIT");
-            return { id, title: String(header.title || ""), updatedAt: String(header.updatedAt || ""), revision: Number(header.revision || 0), nodeCount: Number(header.nodeCount || 0), connectionCount: Number(header.connectionCount || 0), nodes: resolveProjectAssets(this, { id, nodes: nodeValues }).nodes, connections: connectionValues };
-        } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+            if (!header) return null;
+            const selected = selection ? JSON.parse(String(header.selectedNodeIds || "[]")) : undefined;
+            // 选区模式下 nodeIds 是实时选区，与持久选区在同一快照内合并后只读取、解析一次。
+            const requested = (nodeIds || []).map(String).filter(Boolean);
+            const ids = [...new Set(Array.isArray(selected) ? [...selected.map(String), ...requested] : requested)];
+            const nodes = readOrderedNodes(this.db, id, ids);
+            let edgeIds = options.includeConnections === false ? [] : ids;
+            if (selection && edgeIds.length > nodes.length && (nodes.length || nodeIds?.length)) {
+                // 保持原始 REST 连线范围：有效持久节点和实时 ID；两者全空时保留原持久选区。
+                edgeIds = [...new Set([...nodes.map(node => String(node.id)), ...requested])];
+            }
+            const connections = edgeIds.length ? readOrderedConnections(this.db, id, edgeIds) : [];
+            return { id, title: String(header.title || ""), updatedAt: String(header.updatedAt || ""), revision: Number(header.revision || 0), nodeCount: Number(header.nodeCount || 0), connectionCount: Number(header.connectionCount || 0), nodes: resolveProjectAssets(this, { id, nodes }).nodes, connections };
+        });
     }
 
     getCanvasH3NodeSummary(id: string, nodeId: string): Record<string, unknown> | null {
@@ -502,13 +511,11 @@ export class BackendDatabase {
     }
 
     getCanvasProjectH3Context(id: string, nodeId: string, segmentId?: string, requestedDependencies: { sourceNodeIds?: string[]; assetIds?: string[]; segmentIds?: string[]; savedOnly?: boolean } = {}): Record<string, unknown> | null {
-        this.db.exec("BEGIN DEFERRED");
-        try {
+        return withProjectRead(this.db, () => {
             const header = this.db.prepare("SELECT id, updated_at AS updatedAt, json_extract(data_json, '$.title') AS title, COALESCE(json_extract(data_json, '$.revision'),0) AS revision FROM canvas_projects WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-            if (!header) { this.db.exec("COMMIT"); return null; }
-            const targetRow = this.db.prepare("SELECT n.node_json AS value FROM canvas_nodes n WHERE n.project_id = ? AND n.node_id = ?").get(id, nodeId) as { value: string } | undefined;
-            if (!targetRow) { this.db.exec("COMMIT"); return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: [], referenceCatalog: [] }; }
-            const target = JSON.parse(targetRow.value) as Record<string, unknown>;
+            if (!header) return null;
+            const [target] = readOrderedNodes(this.db, id, [nodeId]);
+            if (!target) return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: [], referenceCatalog: [] };
             const metadata = target.metadata && typeof target.metadata === "object" ? target.metadata as Record<string, unknown> : {};
             const allSegments = Array.isArray(metadata.segments) ? metadata.segments as Array<Record<string, unknown>> : [];
             const requested = requestedDependencies.segmentIds ? new Set(requestedDependencies.segmentIds) : undefined;
@@ -523,7 +530,6 @@ export class BackendDatabase {
                     : allSegments)
                 : requested ? allSegments.filter(segment => requested.has(segmentIdOf(segment)) || (Boolean(targetIdOf(segment)) && requested.has(targetIdOf(segment)))) : allSegments;
             if (requestedDependencies.savedOnly) {
-                this.db.exec("COMMIT");
                 return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: [{ id: target.id, type: target.type, title: target.title, metadata: { segments } }] };
             }
             const assetIds = new Set((requestedDependencies.assetIds || []).map(String).map(value => value.trim()).filter(Boolean));
@@ -551,13 +557,11 @@ export class BackendDatabase {
             const assets = assetList.length ? this.db.prepare("SELECT r.value AS value FROM canvas_projects p, json_each(p.data_json, '$.referenceCatalog') r WHERE p.id = ? AND json_extract(r.value, '$.id') IN (SELECT value FROM json_each(?))").all(id, JSON.stringify(assetList)) as Array<{ value: string }> : [];
             for (const row of assets) { const source = (JSON.parse(row.value) as Record<string, unknown>).sourceNodeId; if (source) sourceNodeIds.add(String(source)); }
             const sourceIds = [...sourceNodeIds].filter(value => value !== nodeId);
-            const sources = sourceIds.length ? this.db.prepare("SELECT n.node_json AS value FROM canvas_nodes n WHERE n.project_id = ? AND n.node_id IN (SELECT value FROM json_each(?)) ORDER BY n.ordinal").all(id, JSON.stringify(sourceIds)) as Array<{ value: string }> : [];
             const referenceAssets = assets.map(row => JSON.parse(row.value));
-            const referenceNodes = sources.map(row => JSON.parse(row.value));
+            const referenceNodes = readOrderedNodes(this.db, id, sourceIds);
             if (segmentId) metadata.segments = segments;
-            this.db.exec("COMMIT");
             return { id, title: String(header.title || ""), revision: Number(header.revision || 0), updatedAt: String(header.updatedAt || ""), nodes: resolveProjectAssets(this, { id, nodes: [target, ...referenceNodes] }).nodes, referenceCatalog: referenceAssets };
-        } catch (error) { this.db.exec("ROLLBACK"); throw error; }
+        });
     }
 
     createCanvasProject(input: CanvasProject, withinTransaction = false) {
@@ -608,9 +612,19 @@ export class BackendDatabase {
         }
     }
 
+    /** Text and archived Clip origins need a projected node, never the surrounding graph. */
+    private canvasPointView(id: string, nodeId?: string): CanvasProject | null {
+        return withProjectRead(this.db, () => {
+            const header = readProjectHeader(this.db, id);
+            if (!header) return null;
+            const nodes = nodeId ? readOrderedNodes(this.db, id, [nodeId]) : [];
+            return this.canvasProjectView({ ...header, nodes });
+        });
+    }
+
     getCanvasText(id: string, input: unknown) {
         const target = textTargetSchema.parse(input);
-        const project = this.getCanvasProject(id);
+        const project = this.canvasPointView(id, target.nodeId);
         if (!project) throw new Error(`画布不存在: ${id}`);
         const text = readText(project, target);
         const row = this.db.prepare("SELECT state FROM canvas_text_documents WHERE project_id = ? AND target_key = ?").get(id, textKey(target)) as { state: Uint8Array } | undefined;
@@ -652,7 +666,7 @@ export class BackendDatabase {
     }
 
     listCanvasTextSuggestions(id: string, input?: unknown): CanvasTextSuggestion[] {
-        if (!this.getCanvasProject(id)) throw new Error(`画布不存在: ${id}`);
+        if (this.getCanvasProjectRevision(id) === null) throw new Error(`画布不存在: ${id}`);
         const target = input === undefined ? undefined : textTargetSchema.parse(input);
         const rows = (target
             ? this.db.prepare("SELECT data_json FROM canvas_text_suggestions WHERE project_id = ? AND target_key = ?").all(id, textKey(target))
@@ -746,14 +760,23 @@ export class BackendDatabase {
     }
 
     readCanvasChanges(id: string, afterRevision: number) {
-        const project = this.getCanvasProject(id);
-        if (!project) throw new Error(`画布不存在: ${id}`);
+        return withProjectRead(this.db, () => {
+            const revision = this.getCanvasProjectRevision(id);
+            if (revision === null) throw new Error(`画布不存在: ${id}`);
+            const commits = this.canvasCommitsSince(id, afterRevision, revision);
+            if (commits) return { projectId: id, revision, reset: false, commits };
+            const project = this.getCanvasProject(id);
+            if (!project) throw new Error(`画布不存在: ${id}`);
+            return { projectId: id, revision, reset: true, commits: [], project };
+        });
+    }
+
+    /** null is a gap, [] means caught up. Only public reset responses need a snapshot. */
+    private canvasCommitsSince(id: string, afterRevision: number, revision: number): CanvasCommit[] | null {
         if (!Number.isSafeInteger(afterRevision) || afterRevision < 0) throw new Error("afterRevision 必须为非负整数");
-        const revision = Number(project.revision || 0);
         const rows = this.db.prepare("SELECT * FROM canvas_operation_batches WHERE project_id = ? AND revision > ? ORDER BY revision").all(id, afterRevision) as Array<Record<string, unknown>>;
-        const commits: CanvasCommit[] = rows.map((row) => ({ projectId: id, operationId: String(row.operation_id), baseRevision: Number(row.base_revision), revision: Number(row.revision), source: JSON.parse(String(row.source_json)), operations: decodeStoredJson(row.operations_json), operationResults: decodeStoredJson(row.results_json), updatedAt: String(row.created_at) }));
-        const complete = afterRevision <= revision && commits.length === revision - afterRevision && commits.every((commit, index) => commit.baseRevision === afterRevision + index && commit.revision === afterRevision + index + 1);
-        return { projectId: id, revision, reset: !complete, commits: complete ? commits : [], ...(!complete ? { project } : {}) };
+        if (rows.length !== revision - afterRevision || rows.some((row, i) => Number(row.base_revision) !== afterRevision + i || Number(row.revision) !== afterRevision + i + 1)) return null;
+        return rows.map((row) => ({ projectId: id, operationId: String(row.operation_id), baseRevision: Number(row.base_revision), revision: Number(row.revision), source: JSON.parse(String(row.source_json)), operations: decodeStoredJson(row.operations_json), operationResults: decodeStoredJson(row.results_json), updatedAt: String(row.created_at) }));
     }
 
     private canvasProjectAt(id: string, revision: number): CanvasProject {
@@ -949,13 +972,12 @@ export class BackendDatabase {
         }
     }
 
-    applyCanvasProjectOperations(id: string, expectedRevision: number | undefined, inputOperations: CanvasOperation[], context?: CanvasCommandContext) {
+    applyCanvasProjectOperations(id: string, expectedRevision: number | undefined, inputOperations: CanvasOperation[], context?: CanvasCommandContext, response: "full" | "delta" = "full") {
         const beginSql = context?.withinTransaction ? "SAVEPOINT production_canvas_ops" : "BEGIN IMMEDIATE";
         const commitSql = context?.withinTransaction ? "RELEASE SAVEPOINT production_canvas_ops" : "COMMIT";
         const rollbackSql = context?.withinTransaction ? "ROLLBACK TO SAVEPOINT production_canvas_ops; RELEASE SAVEPOINT production_canvas_ops" : "ROLLBACK";
         const operationId = context?.operationId || crypto.randomUUID();
         const fingerprint = commandFingerprint({ id, expectedRevision, baseRevision: context?.baseRevision, operations: inputOperations });
-        const operations = structuredClone(inputOperations);
         let commit: CanvasCommit;
         let derivedSyncError: string | undefined;
         const dependentCommits: CanvasCommit[] = [];
@@ -974,14 +996,6 @@ export class BackendDatabase {
                     if (typeof frozenRevision === "number" && typeof submittedRevision === "number" && frozenRevision !== submittedRevision) throw collaborationError("MCP_COMMAND_MISMATCH", "提交版本与 Backend 冻结版本不一致");
                 }
             }
-            const previousRows = this.readCanvasRows(id);
-            let current = this.canvasProjectView(previousRows ? rawProjectFromStoredRows(previousRows) : null);
-            if (!current) throw new Error(`画布不存在: ${id}`);
-            if (context?.referenceSourceBefore) {
-                const before = context.referenceSourceBefore;
-                current = { ...current, nodes: (current.nodes as AssetNode[]).map(node => node.metadata?.sharedAssetReference?.sourceProjectId === before.sourceProjectId && node.metadata.sharedAssetReference.sourceNodeId === before.sourceNodeId ? resolveSharedAssetNode(node, before.node) : node) };
-            }
-            const currentRevision = Number(current.revision || 0);
             {
                 const existing = this.db.prepare("SELECT r.project_id AS projectId, r.committed_revision AS revision, b.operations_json AS operationsJson, b.results_json AS resultsJson, r.request_hash AS requestHash FROM canvas_command_receipts r LEFT JOIN canvas_operation_batches b ON b.operation_id = r.operation_id WHERE r.operation_id = ?").get(operationId) as { projectId: string; revision: number; operationsJson: StoredJson | null; resultsJson: StoredJson | null; requestHash?: string } | undefined;
                 if (existing) {
@@ -992,13 +1006,33 @@ export class BackendDatabase {
                     }
                     if (existing.projectId !== id || existing.requestHash !== fingerprint) throw collaborationError("OPERATION_ID_REUSED", "operationId 已用于不同请求，请勿修改重试请求内容");
                     if (existing.operationsJson === null || existing.resultsJson === null) throw Object.assign(collaborationError("RECEIPT_UNAVAILABLE", "操作已提交，历史快照已清理；请读取最新画布确认同步"), { committed: true, revision: Number(existing.revision), snapshotAvailable: false });
-                    const project = this.canvasProjectAt(id, Number(existing.revision));
+                    // Recovery still checks the checkpoint and contiguous history. The
+                    // timestamp must come from the original commit, not the current head.
+                    const snapshot = this.canvasProjectAt(id, Number(existing.revision));
+                    const project: CanvasProject = response === "delta" ? { id, updatedAt: snapshot.updatedAt } : snapshot;
                     this.db.exec(commitSql);
                     return { project, revision: Number(existing.revision), operationId, operationResults: decodeStoredJson<CanvasOperationResult[]>(existing.resultsJson), operations: decodeStoredJson<CanvasOperation[]>(existing.operationsJson), duplicated: true };
                 }
                 // Legacy batches without a request hash must never be executed again.
                 if (this.db.prepare("SELECT 1 FROM canvas_operation_batches WHERE operation_id = ?").get(operationId)) throw collaborationError("OPERATION_ID_REUSED", "历史 operationId 缺少可核验的请求指纹，拒绝重新执行");
             }
+            // A successful write invalidates the before-image immediately. Never
+            // reuse a failed attempt's mutable nested header (e.g. referenceCatalog).
+            const previousRows = readStoredProjectRows(this.db, id);
+            let current = this.canvasProjectView(previousRows ? rawProjectFromStoredRows(previousRows) : null);
+            if (!current) throw new Error(`画布不存在: ${id}`);
+            if (context?.referenceSourceBefore) {
+                const before = context.referenceSourceBefore;
+                current = { ...current, nodes: (current.nodes as AssetNode[]).map(node => node.metadata?.sharedAssetReference?.sourceProjectId === before.sourceProjectId && node.metadata.sharedAssetReference.sourceNodeId === before.sourceNodeId ? resolveSharedAssetNode(node, before.node) : node) };
+            }
+            const currentRevision = Number(current.revision || 0);
+            // Check only explicitly frozen plans, and only after a matching receipt
+            // had the chance to replay. A preflight read alone cannot protect the
+            // interval between preparing Clip edits and starting this transaction.
+            if ((context?.strictRevision || context?.mcpCommand?.tool === "h3_update_clips") && expectedRevision !== currentRevision) {
+                throw Object.assign(collaborationError("REVISION_CONFLICT", `画布版本冲突：期望 ${expectedRevision}，当前 ${currentRevision}`), { revision: currentRevision });
+            }
+            const operations = structuredClone(inputOperations);
             // Archiving freezes the episode's canvas for user-facing编辑; runtime write-backs
             // (task results, production projections) still land so in-flight work can finish.
             if (!context?.runtimeWrite) {
@@ -1009,27 +1043,35 @@ export class BackendDatabase {
             // baseRevision is a cursor for recovering the caller's intended base, not a
             // global lock. Patch operations are applied to the transaction's latest snapshot
             // so independent paths merge and same-path writes resolve by commit order.
-            let intervening: CanvasCommit[] = [];
-            let baseProject: CanvasProject | undefined;
-            let baseHistoryUnavailable = false;
-            if (context?.baseRevision !== undefined) {
-                if (context.baseRevision > currentRevision) throw collaborationError("BASE_REVISION_AHEAD", "请求基线版本晚于当前画布版本");
-                const history = this.readCanvasChanges(id, context.baseRevision);
-                if (!history.reset) {
-                    intervening = history.commits;
-                    try { baseProject = this.canvasProjectAt(id, context.baseRevision); }
-                    catch { /* Only operations that need a historical object image require this snapshot. */ }
-                } else baseHistoryUnavailable = context.baseRevision < currentRevision;
+            const baseRevision = context?.baseRevision;
+            if (baseRevision !== undefined && baseRevision > currentRevision) throw collaborationError("BASE_REVISION_AHEAD", "请求基线版本晚于当前画布版本");
+            if (baseRevision !== undefined && (!Number.isSafeInteger(baseRevision) || baseRevision < 0)) throw new Error("afterRevision 必须为非负整数");
+            // A move, title change or other live patch needs neither the old graph
+            // nor every large compressed edit since its baseline. Load history
+            // once, only when an entity is missing or a deletion needs fencing.
+            let history: CanvasCommit[] | null | undefined;
+            const commitsSinceBase = () => {
+                if (history === undefined) history = baseRevision === undefined || baseRevision === currentRevision
+                    ? [] : this.canvasCommitsSince(id, baseRevision, currentRevision);
+                return history;
+            };
+            // Browser rename conflicts have an explicit keep/adopt UI. A request already
+            // in flight must not overwrite a competing rename before that decision.
+            if (context?.source?.kind === "browser" && baseRevision !== undefined && baseRevision < currentRevision
+                && operations.some(operation => operation.type === "update_project" && Object.hasOwn(operation.patch ?? {}, "title"))) {
+                const changes = commitsSinceBase();
+                if (!changes || changes.some(commit => commit.source.clientId !== context.source?.clientId
+                    && commit.operations.some(operation => operation.type === "update_project" && Object.hasOwn(operation.patch ?? {}, "title")))) {
+                    throw Object.assign(collaborationError("FIELD_CONFLICT", "画布标题已被其他窗口修改，请选择保留本地或采用远端标题"),
+                        { project: current, revision: currentRevision, conflictTargets: ["project/title"] });
+                }
             }
-            // 乐观锁放行（last-write-wins）：客户端传的 expectedRevision 不再与 currentRevision 比对拦截，
-            // 画布版本号仍照常自增；事务内读到的快照即本次写入基线（SQLite 单写者保证一致性）。
-            // expectedRevision 仍参与命令指纹，同载荷重试的回放匹配不受影响。
-            // getCanvasProject parses a fresh snapshot for this transaction; it has no shared owner.
+            let addedSinceBase: Set<string> | undefined;
             const project = current as CanvasProject;
             const assetBefore = structuredClone(current);
             const sourceAssetsBefore = this.listSharedAssetRecordsForProject(id);
             const editorialCheck = operations.some(operation => ["connect_nodes", "disconnect_nodes", "delete_connections", "delete_node", "update_h3_segment", "replace_h3_segments"].includes(operation.type) || operation.type === "update_node" && (operation.metadata || operation.metadataDelete));
-            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? structuredClone(current) : null;
+            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? assetBefore : null;
             const formalImageNodes = !context?.runtimeWrite ? (project.nodes as Record<string, any>[] || []).filter(node => node.metadata?.productionImageInput) : [];
             const formalSourceIds = new Set(formalImageNodes.map(node => node.metadata.productionImageInput.sourceNodeId));
             const imageInputBaseline = formalImageNodes.length ? structuredClone({
@@ -1049,16 +1091,29 @@ export class BackendDatabase {
             // 方案二：画布与制作台对等维护 Clip。操作前保存 H3 节点段列表快照，供回写制作稿时对比增删重排。
             const segmentBaseline = !context?.runtimeWrite && !String(context?.source?.clientId || "").startsWith("production:")
                 ? { nodes: structuredClone((Array.isArray(project.nodes) ? project.nodes as Record<string, any>[] : []).filter(node => String((node as Record<string, any>).type || "").startsWith("minimax-h3:"))) } : undefined;
-            if (!this.db.prepare("SELECT 1 FROM canvas_collaboration_checkpoints WHERE project_id = ?").get(id)) {
+            const checkpoint = this.db.prepare("SELECT 1 FROM canvas_collaboration_checkpoints WHERE project_id = ?").get(id);
+            if (!checkpoint) {
                 this.db.prepare("INSERT INTO canvas_collaboration_checkpoints (project_id, revision, data_json) VALUES (?, ?, ?)").run(id, currentRevision, JSON.stringify(current));
             }
             const committedOperations: CanvasOperation[] = [];
             const lifecycleResults: CanvasOperationResult[] = [];
-            const historicalNodes = Array.isArray(baseProject?.nodes) ? baseProject!.nodes as AssetNode[] : [];
+            // A live patch needs no old object image. A missing target (even after
+            // a delete in this same batch) or a stale delete needs the exact base.
+            let baseNodes: AssetNode[] | undefined;
+            const historicalNodes = (): AssetNode[] => {
+                if (baseNodes) return baseNodes;
+                if (checkpoint && baseRevision !== undefined && commitsSinceBase()) {
+                    try {
+                        const nodes = this.canvasProjectAt(id, baseRevision).nodes;
+                        if (Array.isArray(nodes)) return baseNodes = nodes as AssetNode[];
+                    } catch { /* Report unavailable history only if an object image is required. */ }
+                }
+                return baseNodes = [];
+            };
             const operationResults = operations.flatMap((operation, index) => {
                 if (!context?.runtimeWrite) operations[index] = operation = normalizeEntityNodeOperation(project, operation);
                 if (operation.type === "update_node" && !(project.nodes as AssetNode[]).some(node => node.id === operation.id)) {
-                    const historical = historicalNodes.find(node => node.id === operation.id);
+                    const historical = historicalNodes().find(node => node.id === operation.id);
                     if (!historical) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", `节点 ${operation.id} 已删除，且无法从请求基线恢复；本地草稿已保留`), { project: current, revision: currentRevision, conflictTargets: [String(operation.id)] });
                     // A stale edit after a delete is an explicit later write. Restore only
                     // the deleted object image; its former connections remain separately deleted.
@@ -1073,7 +1128,7 @@ export class BackendDatabase {
                     const nodeId = String(operation.nodeId || ""), segmentId = String(operation.segmentId || "");
                     let liveNode = (project.nodes as AssetNode[]).find(node => node.id === nodeId);
                     if (!liveNode) {
-                        const historicalNode = historicalNodes.find(node => node.id === nodeId);
+                        const historicalNode = historicalNodes().find(node => node.id === nodeId);
                         if (!historicalNode) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", `H3 节点 ${nodeId} 已删除，且无法从请求基线恢复；本地草稿已保留`), { project: current, revision: currentRevision, conflictTargets: [nodeId] });
                         const restore: CanvasOperation = { type: "add_node", id: historicalNode.id, nodeType: historicalNode.type, title: historicalNode.title,
                             position: structuredClone(historicalNode.position), width: historicalNode.width, height: historicalNode.height,
@@ -1084,7 +1139,7 @@ export class BackendDatabase {
                     }
                     const liveSegments = Array.isArray(liveNode?.metadata?.segments) ? liveNode!.metadata!.segments as Array<Record<string, unknown>> : [];
                     if (!liveSegments.some(segment => String(segment.id || "") === segmentId)) {
-                        const oldNode = historicalNodes.find(node => node.id === nodeId);
+                        const oldNode = historicalNodes().find(node => node.id === nodeId);
                         const oldSegments = Array.isArray(oldNode?.metadata?.segments) ? oldNode!.metadata!.segments as Array<Record<string, unknown>> : [];
                         const historicalIndex = oldSegments.findIndex(segment => String(segment.id || "") === segmentId);
                         const historical = oldSegments[historicalIndex];
@@ -1105,37 +1160,24 @@ export class BackendDatabase {
                         committedOperations.push(restore);
                     }
                 }
-                if (operation.type === "delete_node" && context?.baseRevision !== undefined) {
-                    if (baseHistoryUnavailable) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", "删除目标的生命周期历史已压缩；请保留草稿并读取当前目标后重试"), { project: current, revision: currentRevision });
-                    const ids = Array.isArray(operation.ids) ? operation.ids.map(String) : [String(operation.id || "")];
-                    const staleDelete = ids.some(nodeId => {
-                        if (!historicalNodes.some(node => node.id === nodeId)) return false;
-                        let deleted = false;
-                        for (const commit of intervening) for (const prior of commit.operations) {
-                            if (prior.type === "delete_node" && ((prior.ids as unknown[] | undefined) || [prior.id]).map(String).includes(nodeId)) deleted = true;
-                            if (prior.type === "add_node" && String(prior.id || "") === nodeId && deleted) return true;
+                if ((operation.type === "delete_node" || operation.type === "delete_h3_segment") && baseRevision !== undefined && baseRevision < currentRevision) {
+                    const intervening = commitsSinceBase();
+                    if (!intervening) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", "删除目标的生命周期历史已压缩；请保留草稿并读取当前目标后重试"), { project: current, revision: currentRevision });
+                    addedSinceBase ??= addedNodeIds(intervening);
+                    if (operation.type === "delete_node") {
+                        // Preserve independently valid deletes, and persist/broadcast
+                        // only the filtered operation so replay cannot touch new nodes.
+                        const ids = Array.isArray(operation.ids) ? operation.ids.map(String) : [String(operation.id || "")];
+                        const remaining = ids.filter(nodeId => !addedSinceBase!.has(nodeId));
+                        if (remaining.length !== ids.length) {
+                            if (!remaining.length) return [];
+                            operation.ids = remaining;
+                            delete operation.id;
                         }
-                        return false;
-                    });
-                    if (staleDelete) {
-                        // This delete belongs to an older lifecycle generation. It must not
-                        // remove an object recreated after the caller's base revision.
-                        return [];
+                    } else {
+                        const nodeId = String(operation.nodeId || ""), segmentId = String(operation.segmentId || "");
+                        if (addedSinceBase.has(nodeId) || clipRecreated(intervening, nodeId, segmentId)) return [];
                     }
-                }
-                if (operation.type === "delete_h3_segment" && context?.baseRevision !== undefined) {
-                    if (baseHistoryUnavailable) throw Object.assign(collaborationError("BASE_HISTORY_UNAVAILABLE", "Clip 生命周期历史已压缩；请保留草稿并读取当前目标后重试"), { project: current, revision: currentRevision });
-                    const nodeId = String(operation.nodeId || ""), segmentId = String(operation.segmentId || "");
-                    let deleted = false, recreated = false;
-                    for (const entry of intervening) for (const prior of entry.operations) {
-                        if (prior.type === "delete_h3_segment" && prior.nodeId === nodeId && prior.segmentId === segmentId) deleted = true;
-                        if (prior.type === "add_h3_segment" && prior.nodeId === nodeId && String((prior.segment as Record<string, unknown> | undefined)?.id || "") === segmentId && deleted) recreated = true;
-                        if (prior.type === "replace_h3_segments" && prior.nodeId === nodeId) {
-                            const includes = Array.isArray(prior.segments) && prior.segments.some(item => String((item as Record<string, unknown>).id || "") === segmentId);
-                            if (deleted && includes) recreated = true;
-                        }
-                    }
-                    if (recreated) return [];
                 }
                 const previousNode = (project.nodes as AssetNode[]).find(node => node.id === String(operation.id || operation.nodeId || ""));
                 const previousNodeSnapshot = previousNode ? structuredClone(previousNode) : undefined;
@@ -1204,12 +1246,19 @@ export class BackendDatabase {
                 return result;
             });
             operationResults.unshift(...lifecycleResults);
+            if (context?.runtimeWrite && ["production:layout", "production:scripts", "episode-production"].includes(String(context.source?.clientId || ""))
+                && operations.some(op => ["add_node", "add_h3_segment", "update_node", "update_h3_segment", "replace_h3_segments"].includes(op.type))) {
+                for (const operation of handOffUnboundClipVideoModels(this, id, assetBefore, project)) {
+                    operationResults.push(...applyCanvasProjectOperations(project, [operation]));
+                    committedOperations.push(operation);
+                }
+            }
             if (editorialBefore) {
                 const defaults = this.canvasEditorDefaults(id);
-                const oldNodes = editorialBefore.nodes as any[];
+                const oldNodes = new Map((editorialBefore.nodes as any[]).map(node => [node.id, node]));
                 const stale: CanvasOperation[] = [];
                 for (const node of project.nodes as any[]) {
-                    const old = oldNodes.find(old => old.id === node.id);
+                    const old = oldNodes.get(node.id);
                     if (!old) continue;
                     for (const segment of node.metadata?.segments || []) {
                         const previous = old.metadata?.segments?.find((previous: any) => previous.id === segment.id);
@@ -1245,6 +1294,7 @@ export class BackendDatabase {
                 committedOperations.push(operation);
                 operationResults.push(...result);
             }
+            if (!context?.runtimeWrite) this.syncCommittedClipPrompts(id, assetBefore, project, committedOperations);
             const revision = currentRevision + 1;
             project.revision = revision;
             project.updatedAt = new Date().toISOString();
@@ -1309,7 +1359,10 @@ export class BackendDatabase {
         }
         // 已提交的数据不能因为通知失败而被报告成事务失败，更不能尝试 ROLLBACK。
         if (context?.withinTransaction) context.deferredCommits?.push(commit, ...dependentCommits); else { this.notifyCanvasCommit(commit); for (const dependent of dependentCommits) this.notifyCanvasCommit(dependent); }
-        return { project: this.getCanvasProject(id)!, revision: commit.revision, operationId, operationResults: commit.operationResults, operations: commit.operations, duplicated: false,
+        // A delta only exposes commit identity. Full callers retain an independent,
+        // freshly projected project including any write-through source changes.
+        const project: CanvasProject = response === "delta" ? { id, updatedAt: commit.updatedAt } : this.getCanvasProject(id)!;
+        return { project, revision: commit.revision, operationId, operationResults: commit.operationResults, operations: commit.operations, duplicated: false,
             ...(commit.productionUpdates?.length ? { productionUpdates: commit.productionUpdates } : {}),
             ...(commit.derivedSyncError ? { derivedSyncError: commit.derivedSyncError } : {}) };
     }
@@ -1318,8 +1371,14 @@ export class BackendDatabase {
         try { this.canvasCommitListener?.(commit); } catch (error) { console.error("画布提交成功，但实时通知失败", error); }
     }
 
+    h3ExecutionDefaults(targetIds?: readonly string[]) {
+        // Image-only preflight hashes must not depend on the system video model.
+        if (targetIds && !targetIds.some(id => id.startsWith("segment:"))) return recordOf(this.getSetting("plugin:minimax-h3:defaults:v1"));
+        return h3Defaults({ get: key => this.getSetting(key) });
+    }
+
     canvasEditorDefaults(projectId: string): Record<string, unknown> {
-        const defaults = recordOf(this.getSetting("plugin:minimax-h3:defaults:v1"));
+        const defaults = this.h3ExecutionDefaults();
         const episode = this.getDramaEpisodeByCanvasId(projectId);
         const row = episode
             ? this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episode.id)
@@ -1376,7 +1435,7 @@ export class BackendDatabase {
         const terminalStatus = task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
         const active = segments.find((segment) => ["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || "")) && String(segment.id || "") !== binding.segmentId);
         const segmentPatch: Record<string, unknown> = {
-            ...(completion?.cacheFingerprint !== undefined ? { cacheFingerprint: completion.cacheFingerprint } : {}),
+            ...(!inputOutdated && completion?.cacheFingerprint !== undefined ? { cacheFingerprint: completion.cacheFingerprint } : {}),
             ...(completion?.firstPassReady !== undefined ? { firstPassReady: completion.firstPassReady } : {}),
             inputOutdated,
             status: terminalStatus,
@@ -1478,18 +1537,20 @@ export class BackendDatabase {
             if (frozenHash) {
                 try { changed = frozenHash !== inputHash(effectiveTargetInput(project, input.nodeId, undefined, this.canvasEditorDefaults(input.projectId))); } catch { changed = true; }
             }
-            if (changed) {
+            const target = entityImageTarget(source);
+            const partial = target && task.status === "failed";
+            if (changed || partial || (task.params?.entityImageTarget && task.params.entityImageTarget !== target)) {
                 const history = Array.isArray(sourceMetadata.generatedImageHistory) ? sourceMetadata.generatedImageHistory as unknown[] : [];
                 const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata: {
-                    inputOutdated: true, generatedImageHistory: [...history, ...media.map(output => ({ ...output, taskId: task.id, inputHash: frozenHash }))],
-                    status: "success", runProgress: 1,
-                } }];
-                const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "保留旧输入生成历史" } });
+                    generatedImageHistory: [...history, ...media.map(output => ({ ...output, taskId: task.id, inputHash: frozenHash }))],
+                    ...(partial ? { status: "error", errorDetails: task.error } : { inputOutdated: true, status: "success", runProgress: 1 }),
+                }, ...(runtimeTaskId === task.id ? { metadataDelete: ["runtimeTaskId"] } : {}) }];
+                const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations, { runtimeWrite: true, source: { clientId: `task:${task.id}`, kind: "task", label: "保留生成历史" } });
                 return { project: result.project, operations: result.operations };
             }
             if (recordOf(recordOf(task.input).params).writeBackToTarget === true) {
-                const output = media[0];
-                if (!output) throw new Error("生成完成但没有返回图片");
+                const output = target ? media.findLast(item => item.storageKey) : media[0];
+                if (!output) throw new Error(target ? "实体生成结果缺少归档媒体" : "生成完成但没有返回图片");
                 const taskParams = recordOf(recordOf(task.input).params);
                 const productionInput = recordOf(sourceMetadata.productionImageInput);
                 const projection = recordOf(sourceMetadata.productionImageProjection);
@@ -1501,9 +1562,16 @@ export class BackendDatabase {
                     && productionInput.promptHash === crypto.createHash("sha256").update(input.prompt).digest("hex")
                     && productionInput.stale !== true
                     && !(Array.isArray(projection.conflicts) && projection.conflicts.includes("prompt"));
+                // Commit the authoritative slot once. A preceding legacy preview write would also
+                // replace the cover and briefly invalidate unrelated consumers' explicit selections.
+                const shared = target && recordOf(sourceMetadata.sharedAssetReference).writeThrough === true
+                    ? sharedEntityOutput(task, output, this.getMediaFile(String(output.storageKey))) : undefined;
+                const entity = target ? entityNodeImageUpdates(project, input.nodeId, [shared || output])[0] : undefined;
                 const metadata = {
-                    content: output.url, url: output.url, storageKey: output.storageKey || "", mimeType: output.mimeType || "image/png",
-                    bytes: output.bytes, naturalWidth: output.width, naturalHeight: output.height,
+                    ...(entity ? recordOf(entity.metadata) : {
+                        content: output.url, url: output.url, storageKey: output.storageKey || "", mimeType: output.mimeType || "image/png",
+                        bytes: output.bytes, naturalWidth: output.width, naturalHeight: output.height,
+                    }),
                     // 提示词与 composerContent 成对写入：画布输入框和用户回看都以 composerContent 为准，
                     // 只写 prompt 会让生成节点打开后显示为空（共享资产画布的生图节点曾踩此坑）。
                     ...(!taskParams.canvasFrozenInput || restoreFrozenProductionPrompt
@@ -1513,11 +1581,11 @@ export class BackendDatabase {
                     status: "success", runProgress: 1, generationTaskId: task.id, inputOutdated: false, generatedImageHistory: [...(Array.isArray(sourceMetadata.generatedImageHistory) ? sourceMetadata.generatedImageHistory : []), ...media.map(output => ({ ...output, taskId: task.id, inputHash: frozenHash }))],
                 };
                 const operations: CanvasOperation[] = [{ type: "update_node", id: input.nodeId, metadata,
-                    metadataDelete: ["runtimeTaskId", "errorDetails"] },
-                    ...entityNodeImageUpdates(project, input.nodeId, media),
+                    metadataDelete: ["runtimeTaskId", "errorDetails", ...(entity?.metadataDelete as string[] || [])] },
                     ...linkedCharacterImageUpdates(project, input.nodeId, media)];
                 const result = this.applyCanvasProjectOperations(input.projectId, Number(project.revision || 0), operations,
-                    { runtimeWrite: true, operationId: `image-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "图片生成任务" } });
+                    { runtimeWrite: true, operationId: `image-task-result:${task.id}`, source: { clientId: `task:${task.id}`, kind: "task", label: "图片生成任务" },
+                        imageCompletion: shared ? { taskId: task.id, nodeId: input.nodeId, storageKey: shared.storageKey } : undefined });
                 return { project: result.project, operations: result.operations };
             }
             if (input.imageIds) {
@@ -2187,6 +2255,14 @@ export class BackendDatabase {
         return rows.map((row) => this.mapDramaEpisodeRow(row));
     }
 
+    /** Status needs ownership and archive state only, never the draft JSON or Shot counts. */
+    activeEpisodeIds(dramaId: string): Set<string> {
+        const rows = this.db.prepare(`SELECT e.id FROM drama_episodes e
+            LEFT JOIN episode_productions p ON p.episode_id=e.id
+            WHERE e.drama_id=? AND (p.archived_at IS NULL OR p.archived_at='')`).all(dramaId);
+        return new Set(rows.map(row => String(row.id)));
+    }
+
     /**
      * 分集制作稿摘要：全剧自动编排用。老剧目从影策迁移过来时没有流水线作业历史，
      * 若只看 jobs 就会被当成「缺改编拆镜」整集重跑，把已有成片覆盖掉。
@@ -2464,20 +2540,21 @@ export class BackendDatabase {
     }
 
     getCanvasProject(id: string): CanvasProject | null {
-        const signature = this.projectReadSignature(id);
-        const cached = this.projectReadCache.get(id);
-        // 缓存存 JSON 文本而不是对象：字符串不可变，命中时解析回来就给调用方独立副本，
-        // 既不会被就地改写污染，也比 structuredClone 一份 538KB 的对象便宜。
-        if (cached && signature && cached.signature === signature) return JSON.parse(cached.json) as CanvasProject;
-        const project = this.canvasProjectView(readRawProject(this.db, id));
-        if (project && signature) {
-            if (this.projectReadCache.size >= 4) {
-                const oldest = this.projectReadCache.keys().next().value;
-                if (oldest !== undefined) this.projectReadCache.delete(oldest);
+        return withProjectRead(this.db, () => {
+            const signature = this.projectReadSignature(id);
+            const cached = this.projectReadCache.get(id);
+            if (cached && signature && cached.signature === signature) return this.canvasProjectView(JSON.parse(cached.json));
+            const raw = readRawProject(this.db, id);
+            const project = this.canvasProjectView(raw);
+            if (project && signature) {
+                if (this.projectReadCache.size >= 4) {
+                    const oldest = this.projectReadCache.keys().next().value;
+                    if (oldest !== undefined) this.projectReadCache.delete(oldest);
+                }
+                this.projectReadCache.set(id, { signature, json: JSON.stringify(raw) });
             }
-            this.projectReadCache.set(id, { signature, json: JSON.stringify(project) });
-        }
-        return project;
+            return project;
+        });
     }
 
     /** 画布读取缓存的判活签名：头数据里的 revision/updatedAt 加节点与连线数量。 */
@@ -2491,38 +2568,7 @@ export class BackendDatabase {
     }
 
     /** 写画布后立刻失效缓存，避免同一请求里读到提交前的快照。 */
-    private invalidateProjectReadCache(id: string) { this.projectReadCache.delete(id); this.projectRowsCache.delete(id); }
-
-    /**
-     * 写路径的原始行快照缓存（`readStoredProjectRows` 要解压并解析整张画布的所有节点，
-     * 单次 ~400ms，是每次 Clip 投影写入的主要成本）。命中时深拷贝，因为
-     * `rawProjectFromStoredRows` 会把节点对象直接交给调用方改写。
-     */
-    private projectRowsCache = new Map<string, { signature: string; rows: StoredProjectRows }>();
-    private readCanvasRows(id: string): StoredProjectRows | null {
-        const signature = this.projectReadSignature(id);
-        const cached = this.projectRowsCache.get(id);
-        if (cached && signature && cached.signature === signature) return this.materializeRows(cached.rows);
-        const rows = readStoredProjectRows(this.db, id);
-        if (rows && signature) {
-            if (this.projectRowsCache.size >= 2) {
-                const oldest = this.projectRowsCache.keys().next().value;
-                if (oldest !== undefined) this.projectRowsCache.delete(oldest);
-            }
-            // 只缓存原始字符串行，节点对象按需重新解析：字符串不可变，不会被调用方就地改写污染。
-            this.projectRowsCache.set(id, { signature, rows: { ...rows, nodes: [], connections: [] } });
-        }
-        return rows;
-    }
-
-    /** 从缓存的原始行重建节点/连线对象（纯 JSON.parse，不再解压整张画布）。 */
-    private materializeRows(stored: StoredProjectRows): StoredProjectRows {
-        return {
-            ...stored,
-            nodes: stored.nodeRows.map(row => JSON.parse(String(row.nodeJson)) as Record<string, unknown>),
-            connections: stored.connectionRows.map(row => JSON.parse(String(row.connectionJson)) as Record<string, unknown>),
-        };
-    }
+    private invalidateProjectReadCache(id: string) { this.projectReadCache.delete(id); }
 
     getProductionLayoutPlan(projectId: string): ProductionLayoutPlan | null {
         const row = this.db.prepare("SELECT plan_json FROM production_layout_plans WHERE project_id=?").get(projectId) as { plan_json: string } | undefined;
@@ -2810,638 +2856,28 @@ export class BackendDatabase {
 
     // ── media_files ───────────────────────────────────────────────────────
 
-    upsertMediaFile(media: MediaFile) {
-        this.db.prepare(`
-            INSERT INTO media_files (storage_key, file_path, mime_type, file_size, width, height, duration_ms, created_at, sha256)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(storage_key) DO UPDATE SET
-                file_path = excluded.file_path, mime_type = excluded.mime_type,
-                file_size = excluded.file_size, width = excluded.width,
-                height = excluded.height, duration_ms = excluded.duration_ms, sha256 = COALESCE(excluded.sha256, media_files.sha256)
-        `).run(
-            media.storageKey, media.filePath, media.mimeType, media.bytes,
-            media.width, media.height, media.durationMs, media.createdAt, media.sha256 ?? null,
-        );
-    }
+    upsertMediaFile(...args: Parameters<SqliteMediaCatalog["upsertMediaFile"]>) { return this.mediaCatalog.upsertMediaFile(...args); }
+    getMediaFile(...args: Parameters<SqliteMediaCatalog["getMediaFile"]>) { return this.mediaCatalog.getMediaFile(...args); }
+    getMediaFileByDigest(...args: Parameters<SqliteMediaCatalog["getMediaFileByDigest"]>) { return this.mediaCatalog.getMediaFileByDigest(...args); }
+    countMediaFileSharers(...args: Parameters<SqliteMediaCatalog["countMediaFileSharers"]>) { return this.mediaCatalog.countMediaFileSharers(...args); }
+    listMediaFiles(...args: Parameters<SqliteMediaCatalog["listMediaFiles"]>) { return this.mediaCatalog.listMediaFiles(...args); }
+    rebaseMediaFiles(...args: Parameters<SqliteMediaCatalog["rebaseMediaFiles"]>) { return this.mediaCatalog.rebaseMediaFiles(...args); }
+    deleteMediaFile(...args: Parameters<SqliteMediaCatalog["deleteMediaFile"]>) { return this.mediaCatalog.deleteMediaFile(...args); }
 
-    getMediaFile(storageKey: string): MediaFile | null {
-        const row = this.db.prepare("SELECT * FROM media_files WHERE storage_key = ?").get(storageKey) as Record<string, unknown> | undefined;
-        return row ? mediaFromRow(row) : null;
-    }
+    createGenerationLog(...args: Parameters<SqliteGenerationHistory["createGenerationLog"]>) { return this.generationHistory.createGenerationLog(...args); }
+    updateGenerationLog(...args: Parameters<SqliteGenerationHistory["updateGenerationLog"]>) { return this.generationHistory.updateGenerationLog(...args); }
+    reconcileStaleGenerationLogs(...args: Parameters<SqliteGenerationHistory["reconcileStaleGenerationLogs"]>) { return this.generationHistory.reconcileStaleGenerationLogs(...args); }
+    getGenerationLog(...args: Parameters<SqliteGenerationHistory["getGenerationLog"]>) { return this.generationHistory.getGenerationLog(...args); }
+    listGenerationLogs(...args: Parameters<SqliteGenerationHistory["listGenerationLogs"]>) { return this.generationHistory.listGenerationLogs(...args); }
+    deleteGenerationLogs(...args: Parameters<SqliteGenerationHistory["deleteGenerationLogs"]>) { return this.generationHistory.deleteGenerationLogs(...args); }
+    getH3NodeMaterials(...args: Parameters<SqliteGenerationHistory["getH3NodeMaterials"]>) { return this.generationHistory.getH3NodeMaterials(...args); }
 
-    /** 内容寻址：按 sha256 找最早归档的那一份，用于复用同一物理文件。 */
-    getMediaFileByDigest(sha256: string): MediaFile | null {
-        const row = this.db.prepare("SELECT * FROM media_files WHERE sha256 = ? ORDER BY created_at ASC, storage_key ASC LIMIT 1").get(sha256) as Record<string, unknown> | undefined;
-        return row ? mediaFromRow(row) : null;
-    }
-
-    /** 同一份文件被多少条其它 storage_key 共享（删除时不能把共享文件删掉）。 */
-    countMediaFileSharers(filePath: string, storageKey: string): number {
-        const row = this.db.prepare("SELECT COUNT(*) AS n FROM media_files WHERE file_path = ? AND storage_key <> ?").get(filePath, storageKey) as { n: number };
-        return Number(row.n);
-    }
-
-    listMediaFiles(): MediaFile[] {
-        const rows = this.db.prepare("SELECT * FROM media_files ORDER BY created_at DESC").all() as Array<Record<string, unknown>>;
-        return rows.map(mediaFromRow);
-    }
-
-    rebaseMediaFiles(fromDir: string, toDir: string): number {
-        let changed = 0;
-        const update = this.db.prepare("UPDATE media_files SET file_path = ? WHERE storage_key = ?");
-        for (const media of this.listMediaFiles()) {
-            const relative = path.relative(fromDir, media.filePath);
-            if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) continue;
-            changed += Number(update.run(path.join(toDir, relative), media.storageKey).changes);
-        }
-        return changed;
-    }
-
-    deleteMediaFile(storageKey: string): number {
-        return Number(this.db.prepare("DELETE FROM media_files WHERE storage_key = ?").run(storageKey).changes);
-    }
-
-    // ── generation_logs ───────────────────────────────────────────────────
-
-    createGenerationLog(input: Omit<GenerationLog, "id" | "createdAt" | "updatedAt">): GenerationLog {
-        const legacyId = typeof input.params?.legacyLogId === "string" ? input.params.legacyLogId : "";
-        if (legacyId) {
-            const existing = this.db.prepare(
-                "SELECT id FROM generation_logs WHERE project_id = ? AND json_extract(stored_json_text(params_json), '$.legacyLogId') = ? LIMIT 1"
-            ).get(input.projectId, legacyId) as { id?: string } | undefined;
-            if (existing?.id) return this.getGenerationLog(existing.id)!;
-        }
-        const id = crypto.randomUUID();
-        const now = new Date().toISOString();
-        this.db.prepare(`
-            INSERT INTO generation_logs
-                (id, project_id, node_id, segment_id, status, platform, source, workflow, model, task_mode, prompt,
-                 references_json, input_counts_json, runtime_task_id, prompt_id, started_at, finished_at,
-                 duration_ms, outputs_json, error, params_json, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-            id, input.projectId, input.nodeId || null, input.segmentId || null, input.status, input.platform,
-            input.source || "pipeline", input.workflow || null, input.model || null, input.taskMode || null, input.prompt || null,
-            JSON.stringify(input.references || []), JSON.stringify(input.inputCounts || {}),
-            input.runtimeTaskId || null, input.promptId || null,
-            input.startedAt || now, input.finishedAt || null, input.durationMs || 0,
-            JSON.stringify(input.outputs || []), input.error || null,
-            encodeStoredJson(input.params || {}), now, now,
-        );
-        // 原「每项目保留最近 500 条」写入时自动 DELETE 已移除（capacity-optimization-plan v3 §1.5）：
-        // 该删除无保护条件，会删掉被正式绑定/活动节点/恢复依赖引用的日志。
-        // 数量整理改由手动 CLI `prune-runtime-history --log-count-policy=existing-500` 执行，
-        // 受保护、非终态、关联任务未到期的记录允许超过目标。
-        return this.getGenerationLog(id)!;
-    }
-
-    updateGenerationLog(id: string, patch: Partial<Omit<GenerationLog, "id" | "projectId" | "createdAt">>): GenerationLog {
-        const current = this.getGenerationLog(id);
-        if (!current) throw new Error(`Generation log not found: ${id}`);
-        const terminal = new Set<GenerationLogStatus>(["success", "failed", "cancelled"]);
-        if (terminal.has(current.status) && patch.status && !terminal.has(patch.status)) return current;
-        const next = { ...current, ...patch, updatedAt: new Date().toISOString() };
-        this.db.prepare(`
-            UPDATE generation_logs SET
-                node_id=?, segment_id=?, status=?, platform=?, source=?, workflow=?, model=?, task_mode=?, prompt=?,
-                references_json=?, input_counts_json=?, runtime_task_id=?, prompt_id=?,
-                started_at=?, finished_at=?, duration_ms=?, outputs_json=?, error=?, params_json=?, updated_at=?
-            WHERE id=?
-        `).run(
-            next.nodeId || null, next.segmentId || null, next.status, next.platform,
-            next.source || "pipeline", next.workflow || null, next.model || null, next.taskMode || null, next.prompt || null,
-            JSON.stringify(next.references || []), JSON.stringify(next.inputCounts || {}),
-            next.runtimeTaskId || null, next.promptId || null,
-            next.startedAt, next.finishedAt || null, next.durationMs || 0,
-            JSON.stringify(next.outputs || []), next.error || null,
-            encodeStoredJson(next.params || {}), next.updatedAt, id,
-        );
-        return this.getGenerationLog(id)!;
-    }
-
-    /**
-     * 孤儿生成日志：停在 queued/running，但绑定的任务已不存在或已到终态（进程在派发中途被打断常见）。
-     * 不清理会永久把队列统计顶成「运行中 1」，而队列列表又没有对应行。
-     * graceMinutes 给正常派发留「日志先建、任务 ID 后补」的窗口。
-     */
-    reconcileStaleGenerationLogs(graceMinutes = 10): number {
-        const cutoff = new Date(Date.now() - graceMinutes * 60_000).toISOString();
-        const now = new Date().toISOString();
-        const result = this.db.prepare(`
-            UPDATE generation_logs SET
-                status = 'cancelled',
-                error = COALESCE(error, '调度孤儿：日志停在排队/运行，但任务已不存在或已到终态，自动关闭'),
-                finished_at = COALESCE(finished_at, updated_at),
-                updated_at = ?
-            WHERE status IN ('queued', 'running')
-                AND COALESCE(created_at, started_at) < ?
-                AND (runtime_task_id IS NULL OR NOT EXISTS (
-                    SELECT 1 FROM tasks WHERE tasks.id = generation_logs.runtime_task_id
-                        AND tasks.status IN ('running', 'queued', 'awaiting_confirmation')
-                ))
-        `).run(now, cutoff);
-        return Number(result.changes);
-    }
-
-    getGenerationLog(id: string): GenerationLog | null {
-        const row = this.db.prepare("SELECT * FROM generation_logs WHERE id = ?").get(id) as Record<string, unknown> | undefined;
-        return row ? generationLogFromRow(row) : null;
-    }
-
-    listGenerationLogs(options: { projectId?: string; projectIds?: string[]; nodeId?: string; segmentId?: string; runtimeTaskId?: string; platform?: string; model?: string; status?: GenerationLogStatus; from?: string; to?: string; limit?: number; offset?: number; summary?: boolean } = {}): GenerationLog[] {
-        const clauses: string[] = [];
-        const values: Array<string | number> = [];
-        if (options.projectId) { clauses.push("project_id = ?"); values.push(options.projectId); }
-        if (options.projectIds?.length) { clauses.push(`project_id IN (${options.projectIds.map(() => "?").join(",")})`); values.push(...options.projectIds); }
-        if (options.nodeId) { clauses.push("node_id = ?"); values.push(options.nodeId); }
-        if (options.segmentId) { clauses.push("segment_id = ?"); values.push(options.segmentId); }
-        if (options.runtimeTaskId) { clauses.push("runtime_task_id = ?"); values.push(options.runtimeTaskId); }
-        if (options.platform) { clauses.push("platform = ?"); values.push(options.platform); }
-        if (options.model) { clauses.push("model = ?"); values.push(options.model); }
-        if (options.status) { clauses.push("status = ?"); values.push(options.status); }
-        if (options.from) { clauses.push("created_at >= ?"); values.push(options.from); }
-        if (options.to) { clauses.push("created_at <= ?"); values.push(options.to); }
-        const limit = Math.max(1, Math.min(500, Number(options.limit || 500)));
-        const offset = Math.max(0, Number(options.offset || 0));
-        const rows = this.db.prepare(
-            `SELECT * FROM generation_logs ${clauses.length ? `WHERE ${clauses.join(" AND ")}` : ""} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`
-        ).all(...values, limit, offset) as Array<Record<string, unknown>>;
-        return rows.map((row) => this.withLegacyTailFrameMedia(generationLogFromRow(row, options.summary === true)));
-    }
-
-    /** Older H3 logs saved a captured tail's file path without its media key. Resolve it for display without rewriting the historical log. */
-    private withLegacyTailFrameMedia(log: GenerationLog): GenerationLog {
-        if (!log.references.some((reference) => reference.runtime === true && String(reference.id || "").startsWith("runtime-tail-") && !reference.storageKey && !reference.url && typeof reference.resolved === "string")) return log;
-        const findMedia = this.db.prepare("SELECT storage_key, mime_type FROM media_files WHERE file_path = ? LIMIT 1");
-        let changed = false;
-        const references = log.references.map((reference) => {
-            if (reference.runtime !== true || !String(reference.id || "").startsWith("runtime-tail-") || reference.storageKey || reference.url || typeof reference.resolved !== "string") return reference;
-            const media = findMedia.get(reference.resolved) as { storage_key?: string; mime_type?: string } | undefined;
-            if (!media?.storage_key || !String(media.mime_type || "").startsWith("image/")) return reference;
-            changed = true;
-            return { ...reference, storageKey: media.storage_key, mimeType: media.mime_type };
-        });
-        return changed ? { ...log, references } : log;
-    }
-
-    deleteGenerationLogs(options: { id?: string; projectId?: string; nodeId?: string }): number {
-        const clauses: string[] = [];
-        const values: Array<string> = [];
-        if (options.id) { clauses.push("id = ?"); values.push(options.id); }
-        if (options.projectId) { clauses.push("project_id = ?"); values.push(options.projectId); }
-        if (options.nodeId) { clauses.push("node_id = ?"); values.push(options.nodeId); }
-        if (!clauses.length) throw new Error("Generation log delete requires a scope");
-        return Number(this.db.prepare(`DELETE FROM generation_logs WHERE ${clauses.join(" AND ")}`).run(...values).changes);
-    }
-
-    /**
-     * 取一个 H3 节点的运行历史产物（按时间倒序、按 url 去重）。
-     * 不返回 sourcePrompt——体积大、用途窄；要看 prompt 用 listGenerationLogs({ nodeId })。
-     * 替代老的 metadata.materials 数组（迁移 v4 起停摆）。
-     *
-     * @param segmentId 可选；仅返回该片段的历史。
-     */
-    getH3NodeMaterials(projectId: string, nodeId: string, limit = 200, segmentId?: string): Array<{ url: string; storageKey?: string; mimeType?: string; width?: number | null; height?: number | null; name?: string; segmentId?: string; createdAt: string }> {
-        const clauses = ["project_id = ?", "node_id = ?"];
-        const values: Array<string | number> = [projectId, nodeId];
-        if (segmentId) { clauses.push("segment_id = ?"); values.push(segmentId); }
-        const safeLimit = Math.max(1, Math.min(500, limit));
-        const rows = this.db.prepare(
-            `SELECT segment_id, outputs_json, created_at
-             FROM generation_logs
-             WHERE ${clauses.join(" AND ")}
-             ORDER BY created_at DESC
-             LIMIT ?`
-        ).all(...values, safeLimit) as Array<{ segment_id: string | null; outputs_json: string; created_at: string }>;
-        const seen = new Set<string>();
-        const out: Array<{ url: string; storageKey?: string; mimeType?: string; width?: number | null; height?: number | null; name?: string; segmentId?: string; createdAt: string }> = [];
-        for (const row of rows) {
-            let outputs: unknown;
-            try { outputs = JSON.parse(row.outputs_json); } catch { continue; }
-            if (!Array.isArray(outputs)) continue;
-            for (const item of outputs) {
-                if (!item || typeof item !== "object") continue;
-                const o = item as Record<string, unknown>;
-                const url = String(o.url || o.video_url || "");
-                if (!url || seen.has(url)) continue;
-                seen.add(url);
-                out.push({
-                    url,
-                    storageKey: o.storageKey ? String(o.storageKey) : undefined,
-                    mimeType: o.mimeType ? String(o.mimeType) : undefined,
-                    width: o.width != null ? Number(o.width) : null,
-                    height: o.height != null ? Number(o.height) : null,
-                    name: o.name ? String(o.name) : undefined,
-                    segmentId: row.segment_id || undefined,
-                    createdAt: row.created_at,
-                });
-            }
-        }
-        const project = this.getCanvasProject(projectId);
-        const node = (project?.nodes as Array<Record<string, any>> | undefined)?.find(item => String(item.id) === nodeId);
-        const segments = Array.isArray(node?.metadata?.segments) ? node!.metadata.segments as Array<Record<string, any>> : [];
-        for (const segment of segments) {
-            const targetSegmentId = String(segment.id || "");
-            if (segmentId && targetSegmentId !== segmentId) continue;
-            const origin = segment.archivedResultOrigin && typeof segment.archivedResultOrigin === "object" && !Array.isArray(segment.archivedResultOrigin)
-                ? segment.archivedResultOrigin as Record<string, unknown> : undefined;
-            if (!origin) continue;
-            const sourceNodeId = String(origin.sourceNodeId || ""), sourceSegmentId = String(origin.sourceSegmentId || "");
-            const storageKey = String(origin.storageKey || ""), logId = String(origin.generationLogId || "");
-            if (!sourceNodeId || !sourceSegmentId || !storageKey || !logId) continue;
-            const log = this.getGenerationLog(logId);
-            if (!log || log.projectId !== projectId || log.nodeId !== sourceNodeId || log.segmentId !== sourceSegmentId || log.status !== "success") continue;
-            const output = log.outputs.find(item => item.storageKey === storageKey && String(item.mimeType || "video/mp4").startsWith("video/"));
-            const media = this.getMediaFile(storageKey);
-            if (!output || !media || !fs.existsSync(media.filePath)) continue;
-            const url = String(output.url || output.video_url || `/media/${encodeURIComponent(storageKey)}`);
-            if (seen.has(url)) continue;
-            seen.add(url);
-            out.push({ url, storageKey, mimeType: String(output.mimeType || media.mimeType), width: media.width || 0, height: media.height || 0,
-                name: String(output.name || output.filename || ""), segmentId: targetSegmentId, createdAt: log.finishedAt || log.startedAt });
-        }
-        out.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
-        return out.slice(0, safeLimit);
-    }
-
-    // ── MCP observability ─────────────────────────────────────────────────
-
-    createMcpObservabilityEvent(input: McpObservabilityEventInput): McpObservabilityEvent {
-        const event: McpObservabilityEvent = { ...input, id: crypto.randomUUID(), createdAt: new Date().toISOString() };
-        this.db.prepare(`
-            INSERT INTO mcp_observability_events (
-                id, session_id, trace_id, event, tool, project_id, node_id, operation_id, task_id,
-                duration_ms, error_code, recoverable, suggested_tool, input_summary_json, output_summary_json, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).run(
-            event.id, event.sessionId, event.traceId, event.event, event.tool,
-            event.projectId || null, event.nodeId || null, event.operationId || null, event.taskId || null,
-            event.durationMs == null ? null : Math.max(0, Math.round(event.durationMs)), event.errorCode || null,
-            event.recoverable == null ? null : event.recoverable ? 1 : 0, event.suggestedTool || null,
-            JSON.stringify(event.inputSummary || {}), JSON.stringify(event.outputSummary || {}), event.createdAt,
-        );
-        return event;
-    }
-
-    listMcpObservabilityEvents(traceId: string): McpObservabilityEvent[] {
-        const rows = this.db.prepare("SELECT * FROM mcp_observability_events WHERE trace_id = ? ORDER BY created_at, id").all(traceId) as Array<Record<string, unknown>>;
-        return rows.map(mcpObservabilityEventFromRow);
-    }
-
-    listMcpOptimizationMarkers() {
-        const value = this.getSetting("mcp.optimizationMarkers");
-        return Array.isArray(value) ? value : [];
-    }
-
-    saveMcpOptimizationMarker(input: { at?: string; label?: string }) {
-        const at = new Date(input.at || Date.now());
-        if (!Number.isFinite(at.getTime())) throw new Error("优化标记时间无效");
-        const label = String(input.label || "").trim() || "MCP 优化";
-        const current = this.listMcpOptimizationMarkers().filter((item) => item && typeof item === "object") as Array<Record<string, unknown>>;
-        const marker = { id: crypto.randomUUID(), at: at.toISOString(), label: label.slice(0, 120), createdAt: new Date().toISOString() };
-        this.setSetting("mcp.optimizationMarkers", [...current, marker].sort((left, right) => String(left.at).localeCompare(String(right.at))));
-        return marker;
-    }
-
-    deleteMcpOptimizationMarker(id: string) {
-        const existing = this.listMcpOptimizationMarkers();
-        const current = existing.filter((item) => item && typeof item === "object" && (item as Record<string, unknown>).id !== id) as unknown[];
-        if (current.length === existing.length) return false;
-        this.setSetting("mcp.optimizationMarkers", current);
-        return true;
-    }
-
-    getMcpObservabilityReport(options: McpObservabilityReportOptions = {}) {
-        const dateFilter = mcpObservabilityDateFilter(options);
-        const totals = this.db.prepare(`
-            SELECT
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') THEN json_extract(input_summary_json,'$.inputBytes') END) AS total_input_bytes,
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') THEN json_extract(output_summary_json,'$.outputBytes') END) AS total_output_bytes,
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') AND json_extract(input_summary_json,'$.inputBytes') IS NOT NULL THEN 1 ELSE 0 END) AS input_byte_sized_calls,
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') AND json_extract(output_summary_json,'$.outputBytes') IS NOT NULL THEN 1 ELSE 0 END) AS output_byte_sized_calls,
-                SUM(CASE WHEN event = 'tool.started' THEN 1 ELSE 0 END) AS started,
-                SUM(CASE WHEN event IN ('tool.succeeded', 'tool.failed') THEN 1 ELSE 0 END) AS completed,
-                SUM(CASE WHEN event = 'tool.succeeded' THEN 1 ELSE 0 END) AS succeeded,
-                SUM(CASE WHEN event = 'tool.failed' THEN 1 ELSE 0 END) AS failed,
-                AVG(CASE WHEN event IN ('tool.succeeded', 'tool.failed') THEN duration_ms END) AS average_duration_ms,
-                MAX(CASE WHEN event IN ('tool.succeeded', 'tool.failed') THEN duration_ms END) AS max_duration_ms,
-                SUM(CASE WHEN event IN ('tool.succeeded', 'tool.failed') THEN json_extract(output_summary_json, '$.outputChars') ELSE 0 END) AS total_output_chars,
-                MAX(CASE WHEN event IN ('tool.succeeded', 'tool.failed') THEN json_extract(output_summary_json, '$.outputChars') END) AS max_output_chars,
-                SUM(CASE WHEN event IN ('tool.succeeded', 'tool.failed') THEN json_extract(input_summary_json, '$.inputChars') ELSE 0 END) AS total_input_chars,
-                MAX(CASE WHEN event IN ('tool.succeeded', 'tool.failed') THEN json_extract(input_summary_json, '$.inputChars') END) AS max_input_chars,
-                SUM(CASE WHEN event IN ('tool.succeeded', 'tool.failed') AND json_extract(output_summary_json, '$.outputChars') IS NOT NULL THEN 1 ELSE 0 END) AS output_sized_calls,
-                SUM(CASE WHEN event IN ('tool.succeeded', 'tool.failed') AND json_extract(input_summary_json, '$.inputChars') IS NOT NULL THEN 1 ELSE 0 END) AS input_sized_calls,
-                SUM(CASE WHEN event IN ('tool.succeeded', 'tool.failed') AND json_extract(output_summary_json, '$.outputChars') >= 100000 THEN 1 ELSE 0 END) AS oversized_calls
-            FROM mcp_observability_events
-            ${dateFilter.whereWhere}
-        `).get(...dateFilter.params) as Record<string, unknown>;
-        const byTool = this.db.prepare(`
-            WITH terminal AS (
-                SELECT *,
-                    ROW_NUMBER() OVER (PARTITION BY tool ORDER BY duration_ms) AS duration_rank,
-                    COUNT(*) OVER (PARTITION BY tool) AS tool_count
-                FROM mcp_observability_events
-                WHERE event IN ('tool.succeeded', 'tool.failed')
-                  ${dateFilter.where}
-            )
-            SELECT tool,
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') THEN json_extract(input_summary_json,'$.inputBytes') END) AS total_input_bytes,
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') THEN json_extract(output_summary_json,'$.outputBytes') END) AS total_output_bytes,
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') AND json_extract(input_summary_json,'$.inputBytes') IS NOT NULL THEN 1 ELSE 0 END) AS input_byte_sized_calls,
-                SUM(CASE WHEN event IN ('tool.succeeded','tool.failed') AND json_extract(output_summary_json,'$.outputBytes') IS NOT NULL THEN 1 ELSE 0 END) AS output_byte_sized_calls,
-                COUNT(*) AS calls,
-                SUM(CASE WHEN event = 'tool.succeeded' THEN 1 ELSE 0 END) AS succeeded,
-                SUM(CASE WHEN event = 'tool.failed' THEN 1 ELSE 0 END) AS failed,
-                AVG(duration_ms) AS average_duration_ms,
-                MAX(duration_ms) AS max_duration_ms,
-                MAX(CASE WHEN duration_rank = CAST((tool_count * 95 + 99) / 100 AS INTEGER) THEN duration_ms END) AS p95_duration_ms,
-                SUM(CASE WHEN json_extract(input_summary_json, '$.inputChars') IS NOT NULL OR json_extract(output_summary_json, '$.outputChars') IS NOT NULL THEN 1 ELSE 0 END) AS sized_calls,
-                SUM(CASE WHEN json_extract(output_summary_json, '$.outputChars') IS NOT NULL THEN 1 ELSE 0 END) AS output_sized_calls,
-                SUM(CASE WHEN json_extract(input_summary_json, '$.inputChars') IS NOT NULL THEN 1 ELSE 0 END) AS input_sized_calls,
-                MAX(json_extract(output_summary_json, '$.outputChars')) AS max_output_chars,
-                SUM(json_extract(output_summary_json, '$.outputChars')) AS total_output_chars,
-                MAX(json_extract(input_summary_json, '$.inputChars')) AS max_input_chars,
-                SUM(json_extract(input_summary_json, '$.inputChars')) AS total_input_chars
-            FROM terminal
-            GROUP BY tool ORDER BY calls DESC, tool
-        `).all(...dateFilter.params) as Array<Record<string, unknown>>;
-        const errors = this.db.prepare(`
-            SELECT error_code AS code, COUNT(*) AS count
-            FROM mcp_observability_events
-            WHERE event = 'tool.failed' AND error_code IS NOT NULL
-              ${dateFilter.where}
-            GROUP BY error_code ORDER BY count DESC, error_code
-        `).all(...dateFilter.params) as Array<Record<string, unknown>>;
-        const taskObservationEvents = this.db.prepare(`
-            SELECT tool, task_id, event, output_summary_json, created_at, id
-            FROM mcp_observability_events
-            WHERE event IN ('tool.succeeded', 'tool.failed')
-              AND (task_id IS NOT NULL OR output_summary_json != '{}')
-              ${dateFilter.where}
-            ORDER BY created_at, id
-        `).all(...dateFilter.params) as Array<Record<string, unknown>>;
-        const observedTasks = collectObservedTaskLinks(taskObservationEvents);
-        const taskStatusQuery = this.db.prepare("SELECT status, error FROM tasks WHERE id = ?");
-        const taskStatusesByStatus = new Map<string, number>();
-        const taskOutcomesByToolMap = new Map<string, number>();
-        const taskFailureCategories = new Map<string, number>();
-        for (const link of observedTasks.links) {
-            const row = taskStatusQuery.get(link.taskId) as { status?: unknown; error?: unknown } | undefined;
-            const status = String(row?.status || "missing");
-            taskStatusesByStatus.set(status, (taskStatusesByStatus.get(status) || 0) + 1);
-            const key = `${link.tool}\u0000${status}`;
-            taskOutcomesByToolMap.set(key, (taskOutcomesByToolMap.get(key) || 0) + 1);
-            if (["failed", "cancelled", "missing"].includes(status)) {
-                const category = status === "missing" ? "TASK_MISSING" : status === "cancelled" ? "TASK_CANCELLED" : structuredTaskErrorCode(row?.error) || "TASK_FAILED_UNCLASSIFIED";
-                const failureKey = `${link.tool}\u0000${category}`;
-                taskFailureCategories.set(failureKey, (taskFailureCategories.get(failureKey) || 0) + 1);
-            }
-        }
-        const recovery = this.db.prepare(`
-            WITH terminal AS (
-                SELECT session_id, event, tool, suggested_tool, created_at, id,
-                    LEAD(event) OVER (PARTITION BY session_id ORDER BY created_at, id) AS next_event,
-                    LEAD(tool) OVER (PARTITION BY session_id ORDER BY created_at, id) AS next_tool
-                FROM mcp_observability_events
-                WHERE event IN ('tool.succeeded', 'tool.failed')
-                  ${dateFilter.where}
-            )
-            SELECT COUNT(*) AS suggested,
-                SUM(CASE WHEN next_tool = suggested_tool THEN 1 ELSE 0 END) AS followed,
-                SUM(CASE WHEN next_event = 'tool.succeeded' AND next_tool = suggested_tool THEN 1 ELSE 0 END) AS succeeded
-            FROM terminal WHERE event = 'tool.failed' AND suggested_tool IS NOT NULL
-        `).get(...dateFilter.params) as Record<string, unknown>;
-        const sessions = this.db.prepare(`
-            SELECT COUNT(*) AS total, AVG(calls) AS average_calls, MAX(calls) AS max_calls
-            FROM (
-                SELECT session_id, COUNT(*) AS calls
-                FROM mcp_observability_events
-                WHERE event IN ('tool.succeeded', 'tool.failed')
-                  ${dateFilter.where}
-                GROUP BY session_id
-            )
-        `).get(...dateFilter.params) as Record<string, unknown>;
-        const terminalDurationRows = this.db.prepare(`
-            SELECT tool, duration_ms, output_summary_json
-            FROM mcp_observability_events
-            WHERE event IN ('tool.succeeded', 'tool.failed') AND duration_ms IS NOT NULL
-              ${dateFilter.where}
-        `).all(...dateFilter.params) as Array<Record<string, unknown>>;
-        const allLatency = summarizeDurations(terminalDurationRows);
-        const ordinaryLatency = summarizeDurations(terminalDurationRows.filter((row) => !waitsForTasks(row.output_summary_json, row.tool)));
-        const waitingLatency = summarizeDurations(terminalDurationRows.filter((row) => waitsForTasks(row.output_summary_json, row.tool)));
-        const ordinaryByTool = new Map<string, Array<Record<string, unknown>>>();
-        for (const row of terminalDurationRows) {
-            if (waitsForTasks(row.output_summary_json, row.tool)) continue;
-            const tool = String(row.tool || "");
-            const rows = ordinaryByTool.get(tool) || [];
-            rows.push(row);
-            ordinaryByTool.set(tool, rows);
-        }
-        const daily = this.db.prepare(`
-            SELECT date(created_at, 'localtime') AS date,
-                COUNT(*) AS calls,
-                SUM(CASE WHEN event = 'tool.succeeded' THEN 1 ELSE 0 END) AS succeeded,
-                SUM(CASE WHEN event = 'tool.failed' THEN 1 ELSE 0 END) AS failed,
-                AVG(duration_ms) AS average_duration_ms,
-                AVG(CASE WHEN json_extract(output_summary_json, '$.outputChars') IS NOT NULL THEN json_extract(output_summary_json, '$.outputChars') END) AS average_output_chars
-            FROM mcp_observability_events
-            WHERE event IN ('tool.succeeded', 'tool.failed')
-              ${dateFilter.where}
-            GROUP BY date(created_at, 'localtime') ORDER BY date
-        `).all(...dateFilter.params) as Array<Record<string, unknown>>;
-        const dailyByTool = this.db.prepare(`
-            SELECT date(created_at, 'localtime') AS date, tool,
-                COUNT(*) AS calls,
-                SUM(CASE WHEN event = 'tool.succeeded' THEN 1 ELSE 0 END) AS succeeded,
-                SUM(CASE WHEN event = 'tool.failed' THEN 1 ELSE 0 END) AS failed,
-                AVG(duration_ms) AS average_duration_ms,
-                AVG(CASE WHEN json_extract(output_summary_json, '$.outputChars') IS NOT NULL THEN json_extract(output_summary_json, '$.outputChars') END) AS average_output_chars
-            FROM mcp_observability_events
-            WHERE event IN ('tool.succeeded', 'tool.failed')
-              ${dateFilter.where}
-            GROUP BY date(created_at, 'localtime'), tool
-            ORDER BY date, tool
-        `).all(...dateFilter.params) as Array<Record<string, unknown>>;
-        const failuresByTool = this.db.prepare(`
-            SELECT tool, COALESCE(error_code, 'UNKNOWN') AS code, COUNT(*) AS count,
-                (
-                    SELECT latest.trace_id
-                    FROM mcp_observability_events AS latest
-                    WHERE latest.event = 'tool.failed'
-                      AND latest.tool = events.tool
-                      AND COALESCE(latest.error_code, 'UNKNOWN') = COALESCE(events.error_code, 'UNKNOWN')
-                      ${dateFilter.where}
-                    ORDER BY latest.created_at DESC, latest.id DESC
-                    LIMIT 1
-                ) AS latest_trace_id
-            FROM mcp_observability_events AS events
-            WHERE event = 'tool.failed'
-              ${dateFilter.where}
-            GROUP BY tool, COALESCE(error_code, 'UNKNOWN')
-            ORDER BY count DESC, tool, code
-        `).all(...dateFilter.params, ...dateFilter.params) as Array<Record<string, unknown>>;
-        const transitions = this.db.prepare(`
-            WITH terminal AS (
-                SELECT session_id, tool,
-                    LEAD(tool) OVER (PARTITION BY session_id ORDER BY created_at, id) AS next_tool
-                FROM mcp_observability_events
-                WHERE event IN ('tool.succeeded', 'tool.failed')
-                  ${dateFilter.where}
-            )
-            SELECT tool AS from_tool, next_tool AS to_tool, COUNT(*) AS count
-            FROM terminal
-            WHERE next_tool IS NOT NULL
-            GROUP BY tool, next_tool
-            ORDER BY count DESC, from_tool, to_tool
-        `).all(...dateFilter.params) as Array<Record<string, unknown>>;
-        const taskOutcomesByTool = [...taskOutcomesByToolMap.entries()]
-            .map(([key, count]) => {
-                const [tool, status] = key.split("\u0000");
-                return { tool, status, count };
-            })
-            .sort((left, right) => right.count - left.count || left.tool.localeCompare(right.tool) || left.status.localeCompare(right.status));
-        const started = Number(totals.started || 0);
-        const completed = Number(totals.completed || 0);
-        const succeeded = Number(totals.succeeded || 0);
-        const recoverySuggested = Number(recovery.suggested || 0);
-        const recoveryFollowed = Number(recovery.followed || 0);
-        const recoverySucceeded = Number(recovery.succeeded || 0);
-        const toolMetrics = byTool.map((row) => metricRow({
-            ...row,
-            ordinary_p95_duration_ms: ordinaryByTool.has(String(row.tool || ""))
-                ? summarizeDurations(ordinaryByTool.get(String(row.tool || "")) || []).p95DurationMs
-                : null,
-        }));
-        const dailyByToolMetrics = dailyByTool.map((row) => {
-            const calls = Number(row.calls || 0);
-            const succeeded = Number(row.succeeded || 0);
-            return {
-                date: String(row.date || ""),
-                tool: String(row.tool || ""),
-                calls,
-                succeeded,
-                failed: Number(row.failed || 0),
-                successRate: calls ? succeeded / calls : null,
-                averageDurationMs: row.average_duration_ms == null ? null : Math.round(Number(row.average_duration_ms)),
-                averageOutputChars: row.average_output_chars == null ? null : Math.round(Number(row.average_output_chars)),
-            };
-        });
-        const taskOutcomeMetrics = taskOutcomesByTool.map((row) => ({ tool: String(row.tool || ""), status: String(row.status || "unknown"), count: Number(row.count || 0) }));
-        // 单次返回体超过该字符数即视为「会显著占用模型上下文」。实测 canvas_get_state 单次
-        // 可达 2.2M 字符（≈55 万 tokens），阈值取 100k 字符以覆盖严重情形而不误报普通工具。
-        const payloadWarnChars = 100_000;
-        const oversizedCalls = Number(totals.oversized_calls || 0);
-        const payloadTotals = {
-            outputSizedCalls: Number(totals.output_sized_calls || 0),
-            inputSizedCalls: Number(totals.input_sized_calls || 0),
-            totalInputChars: Number(totals.total_input_chars || 0),
-            totalOutputChars: Number(totals.total_output_chars || 0),
-            maxOutputChars: totals.max_output_chars == null ? null : Number(totals.max_output_chars),
-            maxInputChars: totals.max_input_chars == null ? null : Number(totals.max_input_chars),
-        };
-        const diagnostics = buildMcpObservabilityDiagnostics({
-            started,
-            completed,
-            succeeded,
-            failed: Number(totals.failed || 0),
-            p95DurationMs: allLatency.p95DurationMs,
-            recoverySuggested,
-            recoveryFollowed,
-            recoverySucceeded,
-            tools: toolMetrics,
-            taskOutcomes: taskOutcomeMetrics,
-            payloadWarnChars,
-            oversizedCalls,
-        });
-        return {
-            generatedAt: new Date().toISOString(),
-            efficiency: mcpEfficiencyReport(this.db, dateFilter, options.view === "full"),
-            calls: {
-                started,
-                completed,
-                incomplete: Math.max(0, started - completed),
-                succeeded,
-                failed: Number(totals.failed || 0),
-                successRate: completed ? succeeded / completed : null,
-                averageDurationMs: totals.average_duration_ms == null ? null : Math.round(Number(totals.average_duration_ms)),
-                maxDurationMs: totals.max_duration_ms == null ? null : Number(totals.max_duration_ms),
-                p95DurationMs: allLatency.p95DurationMs,
-            },
-            sessions: {
-                total: Number(sessions.total || 0),
-                averageCalls: sessions.average_calls == null ? null : Number(Number(sessions.average_calls).toFixed(1)),
-                maxCalls: Number(sessions.max_calls || 0),
-            },
-            recovery: {
-                suggested: recoverySuggested,
-                followed: recoveryFollowed,
-                succeeded: recoverySucceeded,
-                followRate: recoverySuggested ? recoveryFollowed / recoverySuggested : null,
-                successRate: recoverySuggested ? recoverySucceeded / recoverySuggested : null,
-                followedSuccessRate: recoveryFollowed ? recoverySucceeded / recoveryFollowed : null,
-                observation: "same_session_adjacent_terminal_call",
-            },
-            byTool: toolMetrics,
-            errors: errors.map((row) => ({ code: String(row.code || "UNKNOWN"), count: Number(row.count || 0) })),
-            failuresByTool: failuresByTool.map((row) => ({ tool: String(row.tool || ""), code: String(row.code || "UNKNOWN"), count: Number(row.count || 0), latestTraceId: row.latest_trace_id ? String(row.latest_trace_id) : undefined })),
-            taskStatuses: [...taskStatusesByStatus.entries()].map(([status, count]) => ({ status, count })).sort((left, right) => right.count - left.count || left.status.localeCompare(right.status)),
-            taskOutcomesByTool: taskOutcomeMetrics,
-            taskFailureCategories: [...taskFailureCategories.entries()].map(([key, count]) => { const [tool, category] = key.split("\u0000"); return { tool, category, count }; }).sort((left, right) => right.count - left.count || left.tool.localeCompare(right.tool) || left.category.localeCompare(right.category)),
-            taskAssociation: {
-                incomplete: observedTasks.incomplete,
-                note: observedTasks.incomplete
-                    ? "部分历史事件只保存了任务数量，未保存全部 taskId；相关任务统计可能不完整。"
-                    : "当前任务统计按创建工具和去重后的 taskId 计算。",
-            },
-            latency: {
-                ordinary: ordinaryLatency,
-                waiting: waitingLatency,
-            },
-            // MCP 输入/输出大小统计：字符数为序列化后的长度，token 为 4 字符≈1 token 的粗估。
-            payload: {
-                outputSizedCalls: payloadTotals.outputSizedCalls,
-                inputSizedCalls: payloadTotals.inputSizedCalls,
-                totalInputChars: payloadTotals.totalInputChars,
-                totalOutputChars: payloadTotals.totalOutputChars,
-                totalInputBytes: totals.total_input_bytes == null ? null : Number(totals.total_input_bytes),
-                totalOutputBytes: totals.total_output_bytes == null ? null : Number(totals.total_output_bytes),
-                inputByteSizedCalls: Number(totals.input_byte_sized_calls || 0),
-                outputByteSizedCalls: Number(totals.output_byte_sized_calls || 0),
-                estimatedTotalInputTokens: Math.round(payloadTotals.totalInputChars / 4),
-                estimatedTotalOutputTokens: Math.round(payloadTotals.totalOutputChars / 4),
-                averageOutputChars: payloadTotals.outputSizedCalls ? Math.round(payloadTotals.totalOutputChars / payloadTotals.outputSizedCalls) : null,
-                maxOutputChars: payloadTotals.maxOutputChars,
-                maxOutputTokens: payloadTotals.maxOutputChars == null ? null : Math.round(payloadTotals.maxOutputChars / 4),
-                maxInputChars: payloadTotals.maxInputChars,
-                warnThresholdChars: payloadWarnChars,
-                oversizedCalls,
-                note: "仅统计已记录 inputSummary/outputSummary 的调用；早期事件缺少尺寸字段时不参与均值计算。",
-            },
-            ...(options.view === "full" ? { transitions: transitions.map((row) => ({ fromTool: String(row.from_tool || ""), toTool: String(row.to_tool || ""), count: Number(row.count || 0) })) } : {}),
-            ...(options.view === "full" ? { daily: daily.map((row) => {
-                const calls = Number(row.calls || 0);
-                const dailySucceeded = Number(row.succeeded || 0);
-                return {
-                    date: String(row.date || ""),
-                    calls,
-                    succeeded: dailySucceeded,
-                    failed: Number(row.failed || 0),
-                    successRate: calls ? dailySucceeded / calls : null,
-                    averageDurationMs: row.average_duration_ms == null ? null : Math.round(Number(row.average_duration_ms)),
-                    averageOutputChars: row.average_output_chars == null ? null : Math.round(Number(row.average_output_chars)),
-                };
-            }) } : {}),
-            ...(options.view === "full" ? { dailyByTool: dailyByToolMetrics } : {}),
-            filters: {
-                from: options.from || null,
-                to: options.to || null,
-                tool: options.tool || null,
-                view: options.view || "summary",
-            },
-            diagnostics,
-        };
-    }
+    createMcpObservabilityEvent(...args: Parameters<SqliteMcpObservability["createMcpObservabilityEvent"]>) { return this.mcpObservability.createMcpObservabilityEvent(...args); }
+    listMcpObservabilityEvents(...args: Parameters<SqliteMcpObservability["listMcpObservabilityEvents"]>) { return this.mcpObservability.listMcpObservabilityEvents(...args); }
+    listMcpOptimizationMarkers(...args: Parameters<SqliteMcpObservability["listMcpOptimizationMarkers"]>) { return this.mcpObservability.listMcpOptimizationMarkers(...args); }
+    saveMcpOptimizationMarker(...args: Parameters<SqliteMcpObservability["saveMcpOptimizationMarker"]>) { return this.mcpObservability.saveMcpOptimizationMarker(...args); }
+    deleteMcpOptimizationMarker(...args: Parameters<SqliteMcpObservability["deleteMcpOptimizationMarker"]>) { return this.mcpObservability.deleteMcpOptimizationMarker(...args); }
+    getMcpObservabilityReport(...args: Parameters<SqliteMcpObservability["getMcpObservabilityReport"]>) { return this.mcpObservability.getMcpObservabilityReport(...args); }
 
     // ── task history tombstones ───────────────────────────────────────────
 
@@ -3519,7 +2955,7 @@ export class BackendDatabase {
             }
             throw error;
         }
-        this.syncSegmentPromptStateOnCreate(id, kind, taskFields);
+        if (kind !== "canvas-browser-script" || input.mode === "text") this.syncSegmentPromptStateOnCreate(id, kind, taskFields);
         return this.getTask(id)!;
     }
 
@@ -3602,28 +3038,101 @@ export class BackendDatabase {
             else if (st === "failed" || st === "cancelled" || st === "error") this.db.prepare("UPDATE drama_pipeline_jobs SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?").run(error || "撰写失败", now, now, row.id);
         } catch { /* 作业行表缺失不阻断任务终态写入 */ }
     }
-    /** 任务终态→段状态：succeeded→ready（仅当仍为本次请求修订时，CAS 见 completeSegmentPromptWrite 的修订读取；此处任务即请求方，无显式 expectedRevision 时以当前修订为请求修订）；failed/cancelled→failed 带错误。running 同步。awaiting_confirmation→queued。 */
-    private syncSegmentPromptStateOnUpdate(taskId: string, status: string, error: string | null) {
-        this.syncSegmentPromptJobRow(taskId, status, error);
-        try {
-            const row = this.db.prepare("SELECT project_id, segment_id, kind FROM tasks WHERE id=?").get(taskId) as { project_id: string; segment_id: string; kind: string } | undefined;
-            if (!row || (row.kind !== "canvas-text" && row.kind !== "canvas-browser-script") || !row.project_id || !row.segment_id) return;
-            const ep = this.getDramaEpisodeByCanvasId(row.project_id);
-            if (!ep) return;
-            const st = status.toLowerCase();
-            const now = new Date().toISOString();
-            if (st === "running") {
-                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='running', updated_at=? WHERE episode_id=? AND segment_id=? AND prompt_status='queued'").run(now, ep.id, row.segment_id);
-            } else if (st === "awaiting_confirmation") {
-                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='queued', updated_at=? WHERE episode_id=? AND segment_id=?").run(now, ep.id, row.segment_id);
-            } else if (st === "succeeded" || st === "success") {
-                const cur = this.db.prepare("SELECT prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(ep.id, row.segment_id) as { prompt_revision: number } | undefined;
-                if (cur) completeSegmentPromptWrite(this.db, ep.id, row.segment_id, { expectedRevision: Number(cur.prompt_revision), ok: true, taskId, now });
-            } else if (st === "failed" || st === "cancelled" || st === "error") {
-                const cur = this.db.prepare("SELECT prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?").get(ep.id, row.segment_id) as { prompt_revision: number } | undefined;
-                if (cur) completeSegmentPromptWrite(this.db, ep.id, row.segment_id, { expectedRevision: Number(cur.prompt_revision), ok: false, error: error || "撰写失败", taskId, now });
+    /** Only the current attempt may update prompt/queue state, and a terminal
+     * text task is never a durable Clip write. The status change below reports
+     * the actual missing output or the pending canvas commit after a reload. */
+    private syncSegmentPromptStateOnUpdate(task: RuntimeTask) {
+        if (task.kind !== "canvas-text" && !(task.kind === "canvas-browser-script" && task.input.mode === "text")) return;
+        if (!task.projectId || !task.segmentId) return;
+        const ep = this.getDramaEpisodeByCanvasId(task.projectId);
+        if (!ep) return;
+        const now = new Date().toISOString();
+        if (task.status === "running" || task.status === "awaiting_confirmation") {
+            const next = task.status === "running" ? "running" : "queued";
+            const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
+                .run(next, now, ep.id, task.segmentId, task.id);
+            if (changed.changes) this.syncSegmentPromptJobRow(task.id, task.status, null);
+        } else if (["succeeded", "failed", "cancelled"].includes(task.status)) {
+            const error = task.status === "succeeded" ? uncommittedSegmentPromptError(task.result) : task.error || "撰写失败";
+            const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='failed', prompt_error=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
+                .run(error, now, ep.id, task.segmentId, task.id);
+            if (changed.changes) this.syncSegmentPromptJobRow(task.id, "failed", error);
+        }
+    }
+
+    private syncCommittedClipPrompts(projectId: string, previous: CanvasProject, project: CanvasProject, ops: CanvasOperation[]) {
+        const writes = ops.filter(op => op.type === "update_h3_segment" && (op.promptWriteTaskId !== undefined
+            || Object.hasOwn(recordOf(op.patch), "prompt") || (Array.isArray(op.patchDelete) && op.patchDelete.includes("prompt"))));
+        if (!writes.length) return;
+        const ep = this.getDramaEpisodeByCanvasId(projectId);
+        if (!ep) {
+            if (writes.some(op => op.promptWriteTaskId !== undefined)) throw collaborationError("PROMPT_WRITE_STALE", "提示词任务不属于当前分集画布");
+            return;
+        }
+        const owner = { kind: "episode" as const, id: ep.id };
+        const byLocation = new Map([...segmentExecutionTargets(project.nodes, owner).values()]
+            .map(item => [JSON.stringify([item.nodeId, item.segmentId]), item]));
+        const previousTargets = segmentExecutionTargets(previous.nodes, owner);
+        const draftRow = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(ep.id);
+        const director = recordOf(recordOf(parseJsonObject(draftRow?.draft_json)).director);
+        const sourceIds = Array.isArray(recordOf(director.source).segments)
+            ? new Set((recordOf(director.source).segments as Array<Record<string, unknown>>).map(segment => String(segment.id))) : null;
+        for (const op of writes) {
+            const target = byLocation.get(JSON.stringify([op.nodeId, op.segmentId]));
+            const taskId = op.promptWriteTaskId;
+            const patch = recordOf(op.patch);
+            delete op.promptWriteTaskId; // Transaction-only proof; do not broadcast or replay it.
+            if (!target || (sourceIds && !sourceIds.has(target.targetId))) {
+                if (taskId !== undefined) throw collaborationError("PROMPT_WRITE_STALE", "提示词任务的 Clip 已不存在或不属于当前分集");
+                continue;
             }
-        } catch { /* 状态表未建时不阻断任务终态写入 */ }
+            const row = this.db.prepare("SELECT task_id, prompt_status, prompt_revision FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?")
+                .get(ep.id, target.targetId) as { task_id: string | null; prompt_status: string; prompt_revision: number } | undefined;
+            const text = String(target.clip.prompt || "");
+            const check = validateH3SixSectionPrompt(text);
+            let receiptTaskId: string | undefined;
+            if (taskId !== undefined) {
+                const task = typeof taskId === "string" && taskId === row?.task_id ? this.getTask(taskId) : null;
+                if (!task || task.projectId !== projectId || task.segmentId !== target.targetId || task.status !== "succeeded"
+                    || (task.kind !== "canvas-text" && !(task.kind === "canvas-browser-script" && task.input.mode === "text"))
+                    || row?.prompt_status === "none" || row?.prompt_status === "stale"
+                    || (director.sourceHash && director.sourceHash !== patch.promptSourceHash)) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "本段提示词任务或制作稿已更新，请重新读取本段后撰写或保存");
+                }
+                if (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "这次撰写任务已经写回；更改现稿请在编辑器中保存");
+                }
+                if (!Object.hasOwn(patch, "prompt") || patch.prompt !== text || !check.ok) {
+                    throw collaborationError("PROMPT_INCOMPLETE_H3_SIX_SECTION", check.ok ? "缺少本轮实际写入的段正文" : check.error);
+                }
+                receiptTaskId = task.id;
+            } else if (patch.promptCustom === false) {
+                // Compatibility for existing clients: only exact output from
+                // the current task can finish a write without its explicit ID.
+                const task = row?.task_id ? this.getTask(row.task_id) : null;
+                const output = Array.isArray(task?.result?.texts) ? task.result.texts.map(item => recordOf(item).content || "").join("\n") : "";
+                if (task?.status !== "succeeded" || !check.ok || cleanWrittenPrompt(output) !== text
+                    || row?.prompt_status === "none" || row?.prompt_status === "stale"
+                    || (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text)) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "无法核对本轮提示词任务，请刷新制作台后重新保存");
+                }
+                receiptTaskId = task.id;
+            }
+            if (!text.trim()) {
+                this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='none', prompt_error=NULL, task_id=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
+                    .run(new Date().toISOString(), ep.id, target.targetId);
+                if (row?.task_id) this.syncSegmentPromptJobRow(row.task_id, "failed", "画布没有本段提示词");
+            } else if (check.ok || patch.promptCustom === true) {
+                if (receiptTaskId) {
+                    completeSegmentPromptWrite(this.db, ep.id, target.targetId, { expectedRevision: row!.prompt_revision, ok: true, taskId: receiptTaskId });
+                    this.syncSegmentPromptJobRow(receiptTaskId, "succeeded", null);
+                } else {
+                    // Manual/canonical writes have their own authority. Do not
+                    // link them to (or let them be revived by) an older task.
+                    completeAuthorizedPromptWrite(this.db, ep.id, target.targetId);
+                }
+            }
+        }
     }
 
     updateTask(id: string, patch: { status?: RuntimeTaskStatus; progress?: number; result?: Record<string, unknown> | null; error?: string | null; executor?: string; params?: Record<string, unknown> }): RuntimeTask {
@@ -3652,7 +3161,7 @@ export class BackendDatabase {
         // 任务终态由多个入口写入（dispatcher、孤儿回收、运维清理）。在这里集中把仍挂在
         // running/queued 的生成日志收敛到同一终态，避免制作台队列一直显示假「运行中」。
         if (patch.status && next.status !== current.status) this.syncTerminalGenerationLogs(next);
-        if (patch.status && next.status !== current.status) this.syncSegmentPromptStateOnUpdate(id, next.status, next.error || null);
+        if (patch.status && next.status !== current.status) this.syncSegmentPromptStateOnUpdate(next);
         return this.getTask(id)!;
     }
 
@@ -3797,20 +3306,25 @@ export class BackendDatabase {
      * 供首页、全局任务按钮、制作工作台等纯展示场景用；导出、任务中心和单任务详情仍走 list()。
      * 返回值在结构上就是合法的 RuntimeTask（重字段均为可选），可直接复用前端类型。
      */
-    listTaskSummaries(filter: { status?: RuntimeTaskStatus; kind?: string; model?: string; scope?: "all" | "canvas" | "image" | "video"; projectId?: string; parentThreadId?: string; nodeIds?: string[]; segmentIds?: string[]; limit?: number; offset?: number } = {}): RuntimeTask[] {
+    listTaskSummaries(filter: { taskIds?: string[]; status?: RuntimeTaskStatus; kind?: string; model?: string; scope?: "all" | "canvas" | "image" | "video"; projectId?: string; parentThreadId?: string; nodeIds?: string[]; segmentIds?: string[]; limit?: number; offset?: number } = {}): RuntimeTask[] {
         const { where, values, limit, offset } = this.taskListWhere(filter);
-        // Page before decoding. Extract routing fields in SQLite so large workflow snapshots
-        // never become JavaScript object graphs during task-list polling.
-        const rows = this.db.prepare(`WITH page AS MATERIALIZED (
-            SELECT id, kind, status, progress, error, created_at, updated_at, project_id, node_id, segment_id, model,
-            CASE WHEN json_valid(stored_json_text(params_json)) THEN json_extract(stored_json_text(params_json), '$.parentTaskId') END AS parent_task_id,
-            input_json, result_json FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
-        ) SELECT id, kind, status, progress, error, created_at, updated_at, project_id, node_id, segment_id, model,
-            parent_task_id, result_json,
+        // Materialize only IDs. Decoding inside the ordered SELECT can touch
+        // every matching row even when LIMIT returns just a handful of tasks.
+        // Exact-ID reads retain the caller's ordering and repetitions.
+        const exact = filter.taskIds;
+        const page = exact
+            ? "SELECT value AS task_id, key AS ord FROM json_each(?)"
+            : `SELECT id AS task_id FROM tasks ${where} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`;
+        const rows = this.db.prepare(`WITH page AS MATERIALIZED (${page})
+            SELECT id, kind, status, progress, error, created_at, updated_at, project_id, node_id, segment_id, model, result_json,
+            CASE WHEN typeof(params_json) = 'blob' THEN json_extract(stored_json_text(params_json), '$.parentTaskId')
+                WHEN json_valid(params_json) THEN json_extract(params_json, '$.parentTaskId') END AS parent_task_id,
             CASE WHEN typeof(input_json) = 'blob' THEN json_extract(stored_json_text(input_json), '$.projectId', '$.scope')
                 WHEN json_valid(input_json) THEN json_extract(input_json, '$.projectId', '$.scope')
                 ELSE '[null,null]' END AS input_summary_json
-            FROM page ORDER BY created_at DESC, id DESC`).all(...values, limit, offset) as Array<Record<string, unknown>>;
+            FROM page JOIN tasks ON tasks.id = page.task_id
+            ORDER BY ${exact ? "page.ord" : "created_at DESC, id DESC"}`)
+            .all(...(exact ? [JSON.stringify(exact)] : [...values, limit, offset])) as Array<Record<string, unknown>>;
         return rows.map((row) => {
             const [projectId, scope] = JSON.parse(String(row.input_summary_json)) as unknown[];
             const inputScope = typeof scope === "string" && scope ? scope : undefined;
@@ -3977,27 +3491,6 @@ export class BackendDatabase {
     }
 }
 
-function mcpObservabilityDateFilter(options: McpObservabilityReportOptions) {
-    const clauses: string[] = [];
-    const params: string[] = [];
-    if (options.from) {
-        clauses.push("date(created_at, 'localtime') >= ?");
-        params.push(options.from);
-    }
-    if (options.to) {
-        clauses.push("date(created_at, 'localtime') <= ?");
-        params.push(options.to);
-    }
-    if (options.tool) {
-        clauses.push("tool = ?");
-        params.push(options.tool);
-    }
-    return {
-        where: clauses.length ? `AND ${clauses.join(" AND ")}` : "",
-        whereWhere: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "",
-        params,
-    };
-}
 
 function redactJsonColumn(value: unknown) {
     const json = value instanceof Uint8Array ? storedJsonText(value) : String(value ?? "");
@@ -4049,239 +3542,4 @@ function assetFromRow(row: Record<string, unknown>): Asset {
         createdAt: String(row.created_at),
         updatedAt: String(row.updated_at),
     };
-}
-
-function mediaFromRow(row: Record<string, unknown>): MediaFile {
-    return {
-        storageKey: String(row.storage_key),
-        filePath: String(row.file_path),
-        mimeType: String(row.mime_type),
-        bytes: Number(row.file_size),
-        width: row.width != null ? Number(row.width) : null,
-        height: row.height != null ? Number(row.height) : null,
-        durationMs: row.duration_ms != null ? Number(row.duration_ms) : null,
-        createdAt: String(row.created_at),
-        ...(typeof row.sha256 === "string" ? { sha256: row.sha256 } : {}),
-    };
-}
-
-function generationLogFromRow(row: Record<string, unknown>, summary = false): GenerationLog {
-    // summary 模式：调用方（列表轮询）会丢弃 references/inputCounts/params，这里跳过三大列的解码。
-    // params_json 是 Brotli 压缩的 Uint8Array，逐行解压是列表轮询的主要开销；跳过它可大幅提速且响应不变。
-    return {
-        id: String(row.id),
-        projectId: String(row.project_id),
-        nodeId: row.node_id ? String(row.node_id) : undefined,
-        segmentId: row.segment_id ? String(row.segment_id) : undefined,
-        status: String(row.status) as GenerationLogStatus,
-        platform: String(row.platform),
-        source: (row.source ? String(row.source) : "pipeline") as GenerationLog["source"],
-        workflow: row.workflow ? String(row.workflow) : undefined,
-        model: row.model ? String(row.model) : undefined,
-        taskMode: row.task_mode ? String(row.task_mode) : undefined,
-        prompt: row.prompt ? String(row.prompt) : undefined,
-        references: summary ? [] : parseJsonArray(row.references_json) as Array<Record<string, unknown>>,
-        inputCounts: summary ? {} : Object.fromEntries(Object.entries(parseJsonObject(row.input_counts_json)).map(([key, value]) => [key, Number(value) || 0])),
-        runtimeTaskId: row.runtime_task_id ? String(row.runtime_task_id) : undefined,
-        promptId: row.prompt_id ? String(row.prompt_id) : undefined,
-        startedAt: String(row.started_at),
-        finishedAt: row.finished_at ? String(row.finished_at) : undefined,
-        durationMs: Number(row.duration_ms || 0),
-        outputs: parseJsonArray(row.outputs_json) as Array<Record<string, unknown>>,
-        error: row.error ? String(row.error) : undefined,
-        params: summary ? {} : parseJsonObject(row.params_json),
-        createdAt: String(row.created_at),
-        updatedAt: String(row.updated_at),
-    };
-}
-
-function mcpObservabilityEventFromRow(row: Record<string, unknown>): McpObservabilityEvent {
-    return {
-        id: String(row.id),
-        sessionId: String(row.session_id),
-        traceId: String(row.trace_id),
-        event: String(row.event) as McpObservabilityEvent["event"],
-        tool: String(row.tool),
-        projectId: row.project_id ? String(row.project_id) : undefined,
-        nodeId: row.node_id ? String(row.node_id) : undefined,
-        operationId: row.operation_id ? String(row.operation_id) : undefined,
-        taskId: row.task_id ? String(row.task_id) : undefined,
-        durationMs: row.duration_ms == null ? undefined : Number(row.duration_ms),
-        errorCode: row.error_code ? String(row.error_code) : undefined,
-        recoverable: row.recoverable == null ? undefined : Number(row.recoverable) === 1,
-        suggestedTool: row.suggested_tool ? String(row.suggested_tool) : undefined,
-        inputSummary: parseJsonObject(row.input_summary_json),
-        outputSummary: parseJsonObject(row.output_summary_json),
-        createdAt: String(row.created_at),
-    };
-}
-
-function waitsForTasks(value: unknown, tool?: unknown) {
-    return String(tool || "") === "canvas_wait_tasks" || parseJsonObject(value).waitsForTasks === true;
-}
-
-function summarizeDurations(rows: Array<Record<string, unknown>>) {
-    const values = rows
-        .map((row) => Number(row.duration_ms))
-        .filter((value) => Number.isFinite(value))
-        .sort((left, right) => left - right);
-    if (!values.length)
-        return {
-            calls: 0,
-            averageDurationMs: null as number | null,
-            maxDurationMs: null as number | null,
-            p95DurationMs: null as number | null,
-        };
-    return {
-        calls: values.length,
-        averageDurationMs: Math.round(values.reduce((sum, value) => sum + value, 0) / values.length),
-        maxDurationMs: values[values.length - 1],
-        p95DurationMs: values[Math.max(0, Math.ceil(values.length * 0.95) - 1)],
-    };
-}
-
-function collectObservedTaskLinks(rows: Array<Record<string, unknown>>) {
-    const links = new Map<string, { taskId: string; tool: string }>();
-    let incomplete = false;
-    for (const row of rows) {
-        const output = parseJsonObject(row.output_summary_json);
-        const createdTaskIds = isTaskCreationTool(String(row.tool || "")) && Array.isArray(output.createdTaskIds)
-            ? [...new Set(output.createdTaskIds.map(String).filter(Boolean))]
-            : [];
-        const scalarTaskId = isTaskCreationTool(String(row.tool || "")) && row.task_id ? String(row.task_id) : "";
-        const taskIds = [...new Set([...createdTaskIds, ...(scalarTaskId ? [scalarTaskId] : [])])];
-        const declaredCount = typeof output.taskCount === "number" ? output.taskCount : undefined;
-        if (isTaskCreationTool(String(row.tool || "")) && declaredCount != null && declaredCount > taskIds.length)
-            incomplete = true;
-        for (const taskId of taskIds) {
-            if (!links.has(taskId)) links.set(taskId, { taskId, tool: String(row.tool || "unknown") });
-        }
-    }
-    return { links: [...links.values()], incomplete };
-}
-
-function isTaskCreationTool(tool: string) {
-    return new Set(["canvas_generate_text", "canvas_generate_image", "canvas_generate_video", "canvas_generate_audio", "canvas_generate_image_batch", "canvas_run_generation"]).has(tool);
-}
-
-function structuredTaskErrorCode(error: unknown): string | undefined {
-    if (typeof error !== "string" || !error) return undefined;
-    try {
-        const parsed = JSON.parse(error);
-        const code = parsed && typeof parsed.code === "string" ? parsed.code : parsed && typeof parsed.errorCode === "string" ? parsed.errorCode : "";
-        return /^[A-Z][A-Z0-9_]{1,63}$/.test(code) ? code : undefined;
-    } catch { return undefined; }
-}
-
-function metricRow(row: Record<string, unknown>) {
-    const calls = Number(row.calls || 0);
-    const succeeded = Number(row.succeeded || 0);
-    const maxOutputChars = row.max_output_chars == null ? null : Number(row.max_output_chars);
-    const totalOutputChars = row.total_output_chars == null ? null : Number(row.total_output_chars);
-    const maxInputChars = row.max_input_chars == null ? null : Number(row.max_input_chars);
-    const totalInputChars = row.total_input_chars == null ? null : Number(row.total_input_chars);
-    const sizedCalls = Number(row.sized_calls || 0);
-    // 输出/入参均值各自用自己的分母：某次调用只记录了入参时，不应拉低返回体均值。
-    const outputSizedCalls = Number(row.output_sized_calls || 0);
-    const inputSizedCalls = Number(row.input_sized_calls || 0);
-    return {
-        tool: String(row.tool || ""),
-        calls,
-        succeeded,
-        failed: Number(row.failed || 0),
-        successRate: calls ? succeeded / calls : null,
-        averageDurationMs: row.average_duration_ms == null ? null : Math.round(Number(row.average_duration_ms)),
-        maxDurationMs: row.max_duration_ms == null ? null : Number(row.max_duration_ms),
-        p95DurationMs: row.p95_duration_ms == null ? null : Number(row.p95_duration_ms),
-        ordinaryP95DurationMs: row.ordinary_p95_duration_ms == null ? null : Number(row.ordinary_p95_duration_ms),
-        // 载荷口径：均值只对已记录尺寸的调用求平均；历史事件缺 summary 时不参与，避免把均值算低。
-        sizedCalls,
-        averageOutputChars: outputSizedCalls && totalOutputChars != null ? Math.round(totalOutputChars / outputSizedCalls) : null,
-        maxOutputChars,
-        estimatedOutputTokens: maxOutputChars == null ? null : Math.round(maxOutputChars / 4),
-        estimatedMaxOutputTokens: maxOutputChars == null ? null : Math.round(maxOutputChars / 4),
-        estimatedTotalOutputTokens: totalOutputChars == null ? null : Math.round(totalOutputChars / 4),
-        totalInputBytes: row.total_input_bytes == null ? null : Number(row.total_input_bytes),
-        totalOutputBytes: row.total_output_bytes == null ? null : Number(row.total_output_bytes),
-        inputByteSizedCalls: Number(row.input_byte_sized_calls || 0),
-        outputByteSizedCalls: Number(row.output_byte_sized_calls || 0),
-        averageInputChars: inputSizedCalls && totalInputChars != null ? Math.round(totalInputChars / inputSizedCalls) : null,
-        maxInputChars,
-    };
-}
-
-function buildMcpObservabilityDiagnostics(input: {
-    started: number;
-    completed: number;
-    succeeded: number;
-    failed: number;
-    p95DurationMs: number | null;
-    recoverySuggested: number;
-    recoveryFollowed: number;
-    recoverySucceeded: number;
-    tools: Array<ReturnType<typeof metricRow>>;
-    taskOutcomes: Array<{ tool: string; status: string; count: number }>;
-    /** 单次返回体字符数阈值：超过即认为会显著占用模型上下文。 */
-    payloadWarnChars: number;
-    oversizedCalls: number;
-}) {
-    const diagnostics: Array<{ severity: "success" | "info" | "warning" | "error"; code: string; title: string; detail: string; tool?: string }> = [];
-    const incomplete = Math.max(0, input.started - input.completed);
-    if (!input.completed) {
-        diagnostics.push({ severity: "info", code: "NO_DATA", title: "等待真实调用数据", detail: "完成几次 MCP 画布操作后，这里会自动给出针对性的优化建议。" });
-        return diagnostics;
-    }
-    if (incomplete) diagnostics.push({ severity: "error", code: "INCOMPLETE_CALLS", title: "存在未闭合调用", detail: `${incomplete} 次调用只有 started 事件，优先检查进程中断、连接断开或未捕获异常。` });
-    const successRate = input.succeeded / input.completed;
-    if (successRate < 0.9) diagnostics.push({ severity: "warning", code: "LOW_SUCCESS_RATE", title: "整体成功率偏低", detail: `当前成功率 ${(successRate * 100).toFixed(1)}%，建议先处理数量最多的错误代码和失败工具。` });
-    for (const tool of input.tools) {
-        if (tool.calls >= 5 && tool.failed / tool.calls >= 0.2) diagnostics.push({ severity: "warning", code: "TOOL_FAILURE_HOTSPOT", title: `${tool.tool} 失败率偏高`, detail: `${tool.calls} 次调用中失败 ${tool.failed} 次，优先检查参数说明、前置状态与错误恢复建议。`, tool: tool.tool });
-        if (tool.calls >= 5 && tool.ordinaryP95DurationMs != null && tool.ordinaryP95DurationMs > 5000) diagnostics.push({ severity: "warning", code: "TOOL_LATENCY_HOTSPOT", title: `${tool.tool} 尾延迟偏高`, detail: `普通调用 P95 为 ${tool.ordinaryP95DurationMs} ms，已排除任务等待耗时；建议检查远端读取或重复调用路径。`, tool: tool.tool });
-        // 返回体过大会直接挤占模型上下文：给出「最大返回体」实证，而不是泛泛提示省 token。
-        if (tool.maxOutputChars != null && tool.maxOutputChars >= input.payloadWarnChars) diagnostics.push({
-            severity: "warning",
-            code: "TOOL_PAYLOAD_HOTSPOT",
-            title: `${tool.tool} 返回体过大`,
-            detail: `最大一次返回约 ${tool.maxOutputChars.toLocaleString("en-US")} 字符（≈${Math.round(tool.maxOutputChars / 4).toLocaleString("en-US")} tokens，估算），均值约 ${(tool.averageOutputChars ?? 0).toLocaleString("en-US")} 字符。单次调用即可挤占可观的模型上下文，建议改用更小的返回体或摘要型工具。`,
-            tool: tool.tool,
-        });
-    }
-    if (input.oversizedCalls > 0) diagnostics.push({
-        severity: input.oversizedCalls >= 10 ? "error" : "warning",
-        code: "OVERSIZED_PAYLOAD_CALLS",
-        title: "存在超大 MCP 返回体",
-        detail: `累计 ${input.oversizedCalls} 次调用返回超过 ${input.payloadWarnChars.toLocaleString("en-US")} 字符；这类工具一次调用就可能挤爆模型上下文，优先改用摘要型替代工具。`,
-    });
-    const taskOutcomes = new Map<string, { total: number; failed: number }>();
-    for (const outcome of input.taskOutcomes) {
-        const metric = taskOutcomes.get(outcome.tool) || { total: 0, failed: 0 };
-        if (!["queued", "running"].includes(outcome.status)) metric.total += outcome.count;
-        if (["failed", "cancelled", "missing"].includes(outcome.status)) metric.failed += outcome.count;
-        taskOutcomes.set(outcome.tool, metric);
-    }
-    for (const [tool, metric] of taskOutcomes) {
-        if (metric.total >= 3 && metric.failed / metric.total >= 0.2) diagnostics.push({ severity: "warning", code: "TASK_OUTCOME_HOTSPOT", title: `${tool} 后续任务失败率偏高`, detail: `${metric.total} 个已结束任务中有 ${metric.failed} 个失败、取消或丢失；工具调用成功不代表生成结果成功，应优先检查执行器和任务回写。`, tool });
-    }
-    if (input.recoverySuggested >= 3 && input.recoveryFollowed === 0) diagnostics.push({ severity: "warning", code: "LOW_RECOVERY_RATE", title: "没有观察到恢复建议被采纳", detail: `${input.recoverySuggested} 次恢复建议在同一会话的相邻终态调用中没有采纳样本；请检查调用指引、会话连续性或客户端是否中断。` });
-    else if (input.recoveryFollowed >= 3 && input.recoverySucceeded / input.recoveryFollowed < 0.5) diagnostics.push({ severity: "warning", code: "LOW_RECOVERY_RATE", title: "已采纳恢复建议成功率偏低", detail: `${input.recoveryFollowed} 次被采纳的恢复建议中仅 ${input.recoverySucceeded} 次成功，应调整 suggestedAction 或工具参数说明。` });
-    if (!diagnostics.length) diagnostics.push({ severity: "success", code: "HEALTHY", title: "当前 MCP 调用健康", detail: `已完成 ${input.completed} 次调用，未发现明显失败热点、未闭合调用或高尾延迟。` });
-    return diagnostics;
-}
-
-function parseJsonObject(value: unknown): Record<string, unknown> {
-    if (value instanceof Uint8Array) {
-        const parsed = decodeStoredJson<unknown>(value);
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-    }
-    try {
-        const parsed = typeof value === "string" ? JSON.parse(value) : value;
-        return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
-    } catch { return {}; }
-}
-
-function parseJsonArray(value: unknown): unknown[] {
-    try {
-        const parsed = typeof value === "string" ? JSON.parse(value) : value;
-        return Array.isArray(parsed) ? parsed : [];
-    } catch { return []; }
 }

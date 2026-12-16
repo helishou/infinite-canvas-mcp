@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapPromptPicturesByBinding, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
+import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
 import { refsForSegment } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
@@ -344,7 +344,9 @@ const characterGroup = (outfitId: string) => ({
     },
 });
 
-const authoredFields = { sourceShotId: "SH-A", title: "推门入雨", duration: 4, taskMode: "ref2va", prompt: "compiled", referenceBindings: [],
+// The obsolete Shot must not overlap SH-A: current timeline re-partitioning
+// intentionally reclaims matching rows before the orphan sweep.
+const authoredFields = { sourceShotId: "SH-GONE", title: "推门入雨", duration: 4, taskMode: "ref2va", prompt: "compiled", referenceBindings: [],
     tailFrameContinuation: false, motionContextEnabled: false, directorEngine: { runtimeId: "runtime" }, directorSourceHash: "h",
     styleTemplateId: null, storyboardShots: [], aspectRatio: "16:9", modelName: "model" };
 
@@ -503,4 +505,19 @@ test("claimable Clip nodes resolve a migration copy through the layout assignmen
     assert.deepEqual(claim.ownershipOperations, [], "an already-owned node must not be rewritten");
     const unassigned = claimableProductionClipNodes({ nodes: [stale, live] } as any, data as any, OWNER);
     assert.equal(unassigned.nodeByTarget.has("CLIP_A"), false, "without a layout assignment the duplicate stays unresolved instead of guessing");
+});
+
+test("committed reference permutations rebase Picture tags by authored binding, not by media or role", () => {
+    const ids = ["environment", "blocking", "prop"];
+    const permute = (values: string[]): string[][] => values.length < 2 ? [values]
+        : values.flatMap((item, index) => permute(values.filter((_, i) => i !== index)).map(rest => [item, ...rest]));
+    const refs = ids.map((id, i) => ({
+        id, assetId: id, label: id, role: ["scene", "blocking", "prop"][i], mediaType: "image", storageKey: i < 2 ? "image:same" : "image:prop", enabled: true,
+    }));
+    const segment = { prompt: "<Picture 1> 环境 / <Picture 2> 站位 / <Picture 3> 道具", referenceBindings: refs, referenceOrder: ids };
+    for (const referenceOrder of permute(ids)) {
+        const expected = ids.map(id => referenceOrder.indexOf(id) + 1);
+        assert.equal(remapEditedClipPictureTags({}, segment, { ...segment, referenceOrder }),
+            "<Picture " + expected[0] + "> 环境 / <Picture " + expected[1] + "> 站位 / <Picture " + expected[2] + "> 道具");
+    }
 });

@@ -1,5 +1,6 @@
-/* Reading-first Clip production sheets, scoped to the authoring cards. */
-[data-clip-source-list] { display: grid; gap: 24px; width: min(100%, 1240px); margin-inline: auto; padding-top: 8px; }
+/* Align controls and content to the same reading column. */
+[data-storyboard-view="clips"]:has([data-clip-source-list]) { width: min(100%, 1240px); margin-inline: auto; }
+[data-clip-source-list] { display: grid; gap: 20px; padding-top: 8px; }
 [data-clip-source-list] > .storyboard-clip-group { border-radius: 12px; }
 [data-clip-source-list] .storyboard-clip-heading { padding: 18px 24px; gap: 12px 24px; background: color-mix(in srgb, var(--muted) 18%, var(--card)); }
 .clip-sheet-title { display: flex; align-items: baseline; flex-wrap: wrap; gap: 8px 16px; min-width: 0; }
@@ -36,7 +37,7 @@
 .clip-requirement-heading { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .clip-requirement-heading > .clip-content-heading { margin: 0; }
 .clip-requirement-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 18px 28px; margin: 0; }
-.clip-requirement-item { min-width: 0; }
+.clip-requirement-item { min-width: 0; overflow-wrap: anywhere; }
 .clip-requirement-item > dt { margin-bottom: 5px; color: var(--muted-foreground); font-size: 12px; line-height: 18px; }
 .clip-requirement-item > dd { margin: 0; color: var(--foreground); font-size: 13px; line-height: 1.75; }
 .clip-value-text { white-space: pre-wrap; overflow-wrap: anywhere; }
@@ -48,7 +49,8 @@
 .clip-value-editor-array { display: grid; gap: 12px; }
 .clip-mode-note { margin: 22px 0 0; color: var(--muted-foreground); font-size: 11px; }
 @container (min-width: 660px) {
-  .clip-requirement-grid,.clip-value-editor-grid { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  /* Only the outer group has the full card width; nested values stay legible in their column. */
+  .clip-requirement-section > :is(.clip-requirement-grid,.clip-value-editor-grid) { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 }
 @container (min-width: 860px) {
   .clip-content-layout { grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr); gap: 32px; }
@@ -56,9 +58,19 @@
 }
 @media (max-width: 640px) {
   [data-clip-source-list] { gap: 18px; }
-  [data-clip-source-list] .storyboard-clip-heading { padding: 16px; }
   .clip-source-fields { padding: 14px 16px 20px; }
   .clip-content-toolbar { align-items: flex-start; margin-bottom: 20px; }
-  .clip-sheet-actions { justify-content: flex-start; }
+  .clip-batch-actions { gap: 4px; }
+  .clip-batch-actions > span { flex-basis: 100%; }
+  .clip-batch-actions .ant-btn { flex: 1 0 auto; font-size: 12px; padding-inline: 5px; min-height: 38px; }
+  .clip-sheet-actions { width: 100%; justify-content: flex-start; gap: 2px; }
+  .clip-sheet-actions > .clip-sheet-actions { display: contents; }
+  .clip-sheet-actions .ant-tag .invisible { display: none; }
+  .clip-sheet-actions .ant-btn { min-height: 40px; min-width: 36px; padding-inline: 6px; }
+  .clip-content-settings [data-production-clip-style] .ant-select { flex: 1; width: auto; min-width: 0; }
+  .clip-content-settings, .clip-content-settings [data-production-clip-style] { width: 100%; }
+  .clip-requirement-heading { flex-wrap: wrap; }
+  .clip-content-heading { overflow-wrap: anywhere; }
+  [data-clip-source-list] .storyboard-clip-heading { gap: 6px; padding: 12px 10px 6px; }
   .clip-sheet-title > button { font-size: 17px; }
 }

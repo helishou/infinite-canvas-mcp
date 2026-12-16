@@ -1,8 +1,8 @@
-import { productionEntities } from "@basketikun/canvas-agent/drama/production-contract";
+import { diagnosticTouches, mergeScopedCompilationDiagnostics, orderedCompilationDiagnostics, targetCompileReasons } from "./compilation-diagnostics";
 import { matchesProductionAssetNode } from "./production-asset-identity";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, App, Button, Input, Select, Tag } from "antd";
 import { ArrowLeft } from "lucide-react";
 import { WorkspaceViewSwitcher } from "@/components/production/workspace-view-switcher";
@@ -11,7 +11,7 @@ import { nanoid } from "nanoid";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useParams, useSearchParams, createSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
-import { diagnosticBlocksAction, isSubjectPromptAssembly, productionSceneEntries, type ProductionBlockingAction, type ProductionDiagnostic, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { blocksCompilationDiagnostic, isSubjectPromptAssembly, productionEntities, productionSceneEntries, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { backendConnection } from "@/lib/backend-connection";
 import { ensureCanvasDraftLease, getCanvasDraftSessionId } from "@/lib/canvas/canvas-draft-session";
 import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
@@ -52,7 +52,7 @@ import { DirectorPanel, type DirectorWorkspace } from "./director-panel";
 import { type CanvasAssetEditPayload } from "./canvas-asset-edit-modal";
 import { SeriesWorkspaceBody } from "./series-workspace-body";
 import "./production.css";
-import { registerProductionPromptEditor, registerProductionStoryboardEditor, registerProductionBoundaryEditor, registerProductionClipMembershipEditor, sourceSegmentForCanvasClip, buildDirectorClipStoryboardOperation } from "@/lib/canvas/production-editing";
+import { registerProductionPromptEditor, registerProductionBoundaryEditor, registerProductionClipMembershipEditor, sourceSegmentForCanvasClip } from "@/lib/canvas/production-editing";
 import { dramaWorkbenchEpisode, dramaWorkbenchPath } from "./workbench-entry";
 import { commandNeedsRecovery, commandFailureRecord, normalizeCommandRecovery, commandErrorSummary } from "./production-command-recovery";
 import { productionNavigationGroups, productionTargetTitle, productionWorkspaceQuery, productionWorkspaces, seriesPlanningOption, seriesWorkspaceView, type SeriesWorkspaceView, type ProductionWorkspaceScope } from "./production-workspace";
@@ -86,29 +86,6 @@ function sourceDraftDiffersFromSaved(key: string, value: string, director: NonNu
     return !scene || String(scene.text || "") !== value;
   }
   return true;
-}
-function blocksCompilationDiagnostic(item: ProductionCompilationDiagnostic) {
-  const severity = item.severity === "error" || item.severity === "unverified" ? item.severity : "warning";
-  return diagnosticBlocksAction({
-    code: item.code || "UNKNOWN_COMPILATION_DIAGNOSTIC",
-    path: item.path || "compile",
-    message: item.message || "",
-    severity,
-    ...(item.targetId ? { targetId: item.targetId } : {}),
-    ...(Array.isArray(item.blockingActions) ? { blockingActions: item.blockingActions as ProductionBlockingAction[] } : {}),
-    ...(typeof item.blocksCompilation === "boolean" ? { blocksCompilation: item.blocksCompilation } : {}),
-  } as ProductionDiagnostic, "compile");
-}
-function mergeScopedCompilationDiagnostics(previous: ProductionCompilationDiagnostic[], current: ProductionCompilationDiagnostic[], touchedTargets: Set<string>, replaceAll: boolean) {
-  if (replaceAll) return current;
-  const retained = previous.flatMap(item => {
-    const directHit = [item.targetId, item.shotId].some(id => id && touchedTargets.has(String(id)));
-    const affected = item.affectedTargets || [], remainingAffected = affected.filter(id => !touchedTargets.has(String(id)));
-    if (!directHit && remainingAffected.length === affected.length) return [item];
-    if (!remainingAffected.length && (directHit || affected.length)) return [];
-    return [{ ...item, ...(directHit ? { targetId: undefined } : {}), ...(affected.length ? { affectedTargets: remainingAffected } : {}) }];
-  });
-  return [...retained, ...current];
 }
 // 制作工作台以数据库为唯一数据源，不再有本机草稿存储；进入页面时一次性清理旧版本遗留的「unfinished」记录。
 const legacyDraftPurge = (() => { let purged = false; return () => { if (purged) return; purged = true; void localforage.createInstance({ name: "episode-production-drafts", storeName: "unfinished" }).clear().catch(() => undefined); }; })();
@@ -344,6 +321,12 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   const pending = (value: PendingCommand | null) => { value = value ? normalizeCommandRecovery(value) : null; commandNoticeRef.current = value; pendingCommandRef.current = commandNeedsRecovery(value) ? value : null; setPendingCommand(value); };
   const setPendingRun = (value: PendingRunStart | null) => { pendingRunStartRef.current = value; setPendingRunStart(value); };
   const editorRootRef = useRef<HTMLElement>(null);
+  const workspaceContentRef = useRef<HTMLElement>(null);
+  // The content slot is shared. Do not inherit a previous workspace's scroll offset.
+  // Explicit deep links are positioned by the target effect after the workspace renders.
+  useLayoutEffect(() => {
+    if (!embedded && workspaceContentRef.current) workspaceContentRef.current.scrollTop = 0;
+  }, [embedded, workspace]);
   const routeWorkspace = searchParams.get("workspace") as DirectorWorkspace | null;
   const seriesView = seriesWorkspaceView(searchParams.get("seriesView"));
   // 旧链接 ?seriesView=adapt：小说改编已并入原剧本页签，落到那里。
@@ -751,11 +734,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
         for (const shotId of Array.isArray(segment.shot_ids) ? segment.shot_ids : []) failedCompileScopeIds.add(String(shotId));
       }
       const diagnosticsForView = mergeScopedCompilationDiagnostics(compileDiagnostics, diagnostics, touchedCompileScopeIds, !pending.scope);
-      const orderedDiagnostics = diagnosticsForView.map((item, index) => {
-        const relatedToNotReady = [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && failedCompileScopeIds.has(String(id)));
-        const blocksCompile = item.blocksCompilation === true || item.severity === "error" || item.severity === "unverified" || item.blockingActions?.includes("compile");
-        return { item, index, relatedToNotReady, priority: relatedToNotReady ? 0 : blocksCompile ? 1 : 2 };
-      }).sort((left, right) => left.priority - right.priority || left.index - right.index).map(entry => entry.item);
+      const orderedDiagnostics = orderedCompilationDiagnostics(diagnosticsForView, failedCompileScopeIds);
       setCompileDiagnostics(orderedDiagnostics);
       const recordSyncedTargets = (referenceSync?: Array<{ targetId: string; status: string }>) => {
         if (!status.sourceHash) return;
@@ -818,7 +797,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       };
       const groupedDiagnostics = new Map<string, ProductionCompilationDiagnostic[]>();
       for (const item of orderedDiagnostics) {
-        const relatedToNotReady = [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && failedCompileScopeIds.has(String(id)));
+        const relatedToNotReady = diagnosticTouches(item, failedCompileScopeIds);
         const scope = relatedToNotReady ? "not-ready:" : "other:";
         const key = item.code === "CONTINUITY_COVERAGE_MISSING" || item.code === "PROMPT_SOURCE_MAP_INVALID"
           ? scope + item.code
@@ -840,9 +819,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
         for (const shotId of sourceSegment?.shot_ids || []) scopeIds.add(String(shotId));
         const segment = productionSegments(compileSource).find(item => String(item.id) === targetId);
         for (const shotId of segmentShotIds(segment || {})) scopeIds.add(String(shotId));
-        const related = orderedDiagnostics.filter(item => [item.targetId, item.shotId, ...(item.affectedTargets || [])].some(id => id && scopeIds.has(String(id))));
-        const blockers = related.filter(blocksCompilationDiagnostic);
-        const reasons = [...new Set((blockers.length ? blockers : related).map(item => describe(item)).filter(Boolean))];
+        const reasons = targetCompileReasons(orderedDiagnostics, scopeIds);
         const label = clipContext([targetItem]);
         return `${label}：${reasons.length ? reasons.join("；") : t("director.atomic.compileTargetNoReason", { status: targetItem.status })}`;
       });
@@ -2222,16 +2199,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
 
   useEffect(() => {
     if (!production?.draft.director || !canvasId) return;
-    return registerProductionStoryboardEditor(canvasId, async (input, previousSegment) => {
-      const groupId = sourceSegmentForCanvasClip(canvasNodes as any, production.draft.director!.source as Record<string, any>, input.nodeId, input.segmentId);
-      const operation = buildDirectorClipStoryboardOperation(production.draft.director!, groupId, input, previousSegment, canvasId);
-      const sourceSaved = await edit([operation, ...clipRefreshOps([groupId])]);
-      return { sourceSaved };
-    });
-  }, [production, canvasId, edit]);
-
-  useEffect(() => {
-    if (!production?.draft.director || !canvasId) return;
     return registerProductionBoundaryEditor(canvasId, async input => {
       const director = production.draft.director!;
       const segments = Array.isArray(director.source.segments) ? director.source.segments as Array<Record<string, any>> : [];
@@ -2405,21 +2372,22 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     ...(objectTitle ? [{ id: "object", label: objectTitle }] : []),
   ];
 
+  const viewSwitcher = <WorkspaceViewSwitcher inline={!embedded && !canvasHost?.visible} mode={canvasHost?.visible ? "canvas" : "production"} onSelect={next => {
+    if (next === "canvas") void openWorkspaceCanvas();
+    else {
+      canvasHost?.collapse?.();
+      const query = new URLSearchParams({ dramaId: dramaId || series?.id || "" });
+      if (episodeId) query.set("episodeId", episodeId);
+      navigate(`/drama-studio?${query}`);
+    }
+  }} />;
   return <main ref={editorRootRef} data-production-inspector={embedded && !dialog || undefined} data-production-dialog={dialog || undefined} data-director-workspace data-production-workspace-shell={!embedded || undefined} data-shot-workspace-shell={!embedded && workspace === "shots" || undefined} className={embedded ? "min-h-full bg-background p-3 text-foreground" : "min-h-full bg-background px-4 py-5 text-foreground sm:px-6 lg:px-10 lg:py-7"}>
       {loadError && <div className="mx-auto w-full max-w-[1440px]"><Alert className="mb-5" type="warning" showIcon message={t("director.loadFailed")} description={loadError} /></div>}
       {notice && <div className="mx-auto w-full max-w-[1440px]">{notice}</div>}
-      <WorkspaceViewSwitcher mode={canvasHost?.visible ? "canvas" : "production"} onSelect={next => {
-        if (next === "canvas") void openWorkspaceCanvas();
-        else {
-          canvasHost?.collapse?.();
-          const query = new URLSearchParams({ dramaId: dramaId || series?.id || "" });
-          if (episodeId) query.set("episodeId", episodeId);
-          navigate(`/drama-studio?${query}`);
-        }
-      }} />
+      {embedded && !hideWorkspaceNavigation && viewSwitcher}
     <div className="mx-auto max-w-[1440px]">
-      <ProductionWorkspaceBreadcrumb items={breadcrumbs} />
-      {episode && production && workspace !== "series" && (
+      {!hideWorkspaceNavigation && <ProductionWorkspaceBreadcrumb items={breadcrumbs} />}
+      {!hideWorkspaceNavigation && episode && production && workspace !== "series" && (
         <DirectorPackBar episode={episode} production={production as unknown as { revision: number; draft?: { director?: { source?: Record<string, unknown> } } }} onImported={() => void load(() => true, true).catch(fail)} />
       )}
       {!embedded && <div data-production-workspace-heading className="mb-7 flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
@@ -2446,7 +2414,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
             navigate(`${next.pathname}${next.search}`);
           } catch (error) { message.error(error instanceof Error ? error.message : String(error)); }
         }} />}</div>
-        <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto"><Tag data-production-save-state={saveState} color={saveState === "saved" ? undefined : saveState === "dirty" ? "orange" : "red"} title={saveStateDetail}>{t(`drama.production.saveState.${saveState}`)}</Tag>{production.publishedVersion > 0 && <Tag>{t("director.studio.published", { number: production.publishedVersion })}</Tag>}</div>
+        <div className="flex shrink-0 flex-wrap items-center gap-3"><Tag data-production-save-state={saveState} color={saveState === "saved" ? undefined : saveState === "dirty" ? "orange" : "red"} title={saveStateDetail}>{t(`drama.production.saveState.${saveState}`)}</Tag>{production.publishedVersion > 0 && <Tag>{t("director.studio.published", { number: production.publishedVersion })}</Tag>}{viewSwitcher}</div>
       </div>}
       {agentError && <Alert className="mb-4" type="warning" showIcon message={agentError} closable onClose={() => setAgentError("")} />}
       {production.storageFormat === "v2-projection-migration-required" && <Alert className="mb-4" type="warning" showIcon message={t("director.generation.sourceStorageMigration")} />}
@@ -2456,7 +2424,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       {pendingRunNotice}
       <div data-production-workspace-layout className={embedded ? "min-w-0" : "grid min-w-0 items-start gap-5 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-8"}>
         {!hideWorkspaceNavigation && <ProductionWorkspaceNavigation groups={navigationGroupsWithSeriesSubtabs} selectedId={selectedNavigationId} compact={embedded} horizontal={!embedded} onSelect={item => navigateWorkspace(item.workspace, undefined, item.seriesView)} />}
-        <section data-production-workspace-content={!embedded || undefined} aria-label={workspaceLabel} className="min-w-0">
+        <section ref={workspaceContentRef} data-production-workspace-content={!embedded || undefined} aria-label={workspaceLabel} className="min-w-0">
           {workspace === "series" && series ? <SeriesWorkspaceBody navigationTitleVisible={!embedded} dramaId={series.id} view={seriesView || "planning"} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /> : <>
             {embedded && workspace === "assets" && <p className="mb-5 text-xs leading-5 text-muted-foreground" data-production-asset-scope={scope}>{t(`director.workspaceHierarchy.${scope === "episode" ? "episodeAssetsHint" : scope === "shared-assets" ? "sharedAssetsHint" : "projectAssetsHint"}`)}</p>}
             {embedded && workspace === "assets" && (!/^(asset|frame):/.test(routeTarget) || productionContext?.role === "shared-assets") && <SharedAssetsPicker />}

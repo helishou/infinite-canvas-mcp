@@ -1,5 +1,5 @@
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
-import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage } from "@/types/canvas";
+import { CanvasNodeType, type CanvasEntityType, type CanvasNodeData, type CanvasNodeImage } from "@/types/canvas";
 
 /**
  * 智能图片节点被引用的图片跟随当前主图；显式的节点引用策略可以锁定历史结果或跟随最新。
@@ -24,10 +24,18 @@ function resolveSmartImageReference(metadata: CanvasNodeData["metadata"]) {
     };
 }
 
+/** 实体资产节点的主图保存在各自的权威图字段。 */
+export function isEntityAssetNode(node?: CanvasNodeData | null): node is CanvasNodeData & { type: CanvasEntityType } {
+    return Boolean(node && (node.type === CanvasNodeType.Character || node.type === CanvasNodeType.Scene || node.type === CanvasNodeType.Prop));
+}
+
+export function isCanvasImageNode(node: CanvasNodeData) {
+    return node.type === CanvasNodeType.Image || (node.type === CanvasNodeType.Config && node.metadata?.smart === true && (node.metadata.generationMode || "image") === "image");
+}
+
 /** The image shown by an image node or an image-mode smart node. */
 export function canvasNodeImage(node: CanvasNodeData) {
-    const isSmartImage = node.type === CanvasNodeType.Config && node.metadata?.smart === true && (node.metadata.generationMode || "image") === "image";
-    if (node.type !== CanvasNodeType.Image && !isSmartImage) return null;
+    if (!isCanvasImageNode(node)) return null;
     const metadata = node.metadata;
     // 有归档结果集合时（智能节点，或带 images[] 的图片节点）：由共享策略解析当前主图。
     if (node.metadata?.images?.length) {
@@ -49,10 +57,10 @@ export function canvasNodeImage(node: CanvasNodeData) {
 /** The image node's visible primary result, for actions that save the image currently shown to the user. */
 export function canvasNodePrimaryImage(node: CanvasNodeData) {
     const metadata = node.metadata;
-    const isSmartImage = node.type === CanvasNodeType.Config && metadata?.smart === true && (metadata.generationMode || "image") === "image";
+    if (!isCanvasImageNode(node)) return null;
     const isImageNode = node.type === CanvasNodeType.Image;
     const images = metadata?.images || [];
-    if ((isSmartImage || isImageNode) && images.length) {
+    if (images.length) {
         // Match ImageContent exactly: a missing or stale primaryImageId displays images[0].
         const primary = images.find(image => image.id === metadata?.primaryImageId) || images[0];
         if (primary && (isImageNode || primary.status === "success" || primary.status === undefined) && (primary.content || primary.storageKey)) {

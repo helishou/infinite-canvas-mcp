@@ -1,3 +1,4 @@
+import type { PropEdit } from "@/lib/canvas/entity-node-edit";
 import { useEffect, useState } from "react";
 import { App, Image as AntImage, Button, Input, Modal } from "antd";
 import { ImagePlus } from "lucide-react";
@@ -16,7 +17,7 @@ type Props = {
     node: CanvasNodeData | null;
     onClose: () => void;
     onPickCanvasImage: () => void;
-    onSave: (patch: { title: string; propName: string; propDescription: string; propImage?: PropImage }) => void | Promise<void>;
+    onSave: (patch: PropEdit) => void | Promise<void>;
 };
 
 export function PropNodeEditModal({ open, selectingCanvasImage, canvasImagePick, node, onClose, onPickCanvasImage, onSave }: Props) {

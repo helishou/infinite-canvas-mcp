@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { buildDirectorClipStoryboardOperation, createProductionEditing, registerProductionBoundaryEditor, registerProductionPromptEditor, registerProductionStoryboardEditor, sourceSegmentForCanvasClip } from "./production-editing";
-import { applyProductionCompilation } from "@/services/backend-api";
+import { buildDirectorClipStoryboardOperation, createProductionEditing, registerProductionBoundaryEditor, registerProductionPromptEditor, sourceSegmentForCanvasClip } from "./production-editing";
+import { applyProductionCompilation, BackendApiError } from "@/services/backend-api";
+import i18n from "@/i18n";
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { CanvasNodeData } from "@/types/canvas";
 const input = { nodeId: "H3", segmentId: "canvas-clip", prompt: "A changed action.", artifactId: "ART", sourceHash: "source", basePromptHash: "prompt" };
@@ -143,17 +144,103 @@ test("a stale apply response recompiles once against the current revision", asyn
     assert.equal(compileRequests[1]?.expectedRevision, 8);
     assert.notEqual(compileRequests[0]?.operationId, compileRequests[1]?.operationId);
 });
-test("production storyboard writeback routes only a verified formal Clip and waits for the source editor", async () => {
-    const order: string[] = [];
-    // replaceStoryboardTrack 会用从 Backend 校验过的完整 projection 覆盖调用方携带的摘要。
-    const request = { nodeId: "H3", segmentId: "canvas-clip", segment: { id: "canvas-clip", productionClipProjection: node().metadata!.segments![0].productionClipProjection }, storyboardShots: [{ id: "s1", duration: 1 }] };
-    const remove = registerProductionStoryboardEditor("canvas", async input => { order.push("edit"); assert.deepEqual(input, request); return { sourceSaved: true }; });
-    try {
-        const service = createProductionEditing("canvas", () => node(), async () => { order.push("flush"); });
-        assert.deepEqual(await service.replaceStoryboardTrack(request), { sourceSaved: true });
-        assert.deepEqual(order, ["flush", "edit"]);
-        await assert.rejects(service.replaceStoryboardTrack({ ...request, segment: { ...request.segment, productionClipProjection: { targetId: "OTHER" } } }), /PROJECTION_MISMATCH/);
-    } finally { remove(); }
+test("storyboard writeback resolves its exact production owner without a mounted editor", async t => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const live = node();
+    const projection = live.metadata!.segments![0].productionClipProjection;
+    const request = { nodeId: "H3", segmentId: "canvas-clip", segment: {
+        id: "canvas-clip", productionClipProjection: projection,
+        storyboardShots: [{ id: "s1", duration: .5 }, { id: "s2", duration: .5 }],
+    } };
+    let owner: Record<string, string> | undefined = { kind: "episode", id: "ep" };
+    const writes: Array<{ path: string; body: any }> = [];
+    globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner } });
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ ok: true, project: { revision: 3, nodes: [live] } });
+        if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) {
+            writes.push({ path, body: JSON.parse(String(init?.body)) });
+            return Response.json({ ok: true, production: {} });
+        }
+        throw new Error("unexpected path " + path);
+    };
+    const service = createProductionEditing("canvas", () => live, async () => {});
+    assert.equal((await service.replaceStoryboardTrack(request)).sourceSaved, true);
+    assert.equal(writes[0].path, "/drama/episodes/ep/production/ops");
+    assert.equal(writes[0].body.expectedRevision, 7);
+    assert.deepEqual(writes[0].body.ops[0].canvasEdit, { projectId: "canvas", nodeId: "H3", segmentId: "canvas-clip", expectedCanvasRevision: 3 });
+    owner = { kind: "canvas", id: "canvas" };
+    assert.equal((await service.replaceStoryboardTrack(request)).sourceSaved, true);
+    assert.equal(writes[1].path, "/canvas/projects/canvas/production/ops");
+    owner = undefined;
+    await assert.rejects(service.replaceStoryboardTrack(request), /PRODUCTION_CANVAS_OWNER_MISSING/);
+    await assert.rejects(service.replaceStoryboardTrack({ ...request, segment: { ...request.segment, productionClipProjection: { targetId: "OTHER" } } }), /PROJECTION_MISMATCH/);
+    assert.equal(writes.length, 2);
+});
+
+test("H3 owner edit translates only the exact old canvasEdit validator rejection, without retrying", async t => {
+    const originalFetch = globalThis.fetch;
+    const originalLanguage = i18n.language;
+    t.after(async () => { globalThis.fetch = originalFetch; await i18n.changeLanguage(originalLanguage); });
+    const live = node();
+    const service = createProductionEditing("canvas", () => live, async () => {});
+    const calls: Array<{ path: string; method: string | undefined; payload: any }> = [];
+    const issue = { code: "unrecognized_keys", path: ["ops", 0], keys: ["canvasEdit"],
+        message: "Unrecognized key(s) in object: 'canvasEdit'" };
+    let responseStatus = 400, responseBody: unknown;
+    globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        calls.push({ path, method: init?.method, payload: init?.body ? JSON.parse(String(init.body)) : null });
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ ok: true, project: { revision: 3, nodes: [live] } });
+        if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) return Response.json(responseBody, { status: responseStatus });
+        throw new Error("unexpected path " + path);
+    };
+    const referenceRequest = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4", order: ["r1"], additions: [{ id: "r1" }] };
+    const storyboardRequest = { nodeId: "H3", segmentId: "canvas-clip", segment: {
+        id: "canvas-clip", productionClipProjection: live.metadata!.segments![0].productionClipProjection,
+        storyboardShots: [{ id: "s1", duration: .5 }, { id: "s2", duration: .5 }],
+    } };
+    const entries = [
+        { lang: "zh-CN", body: { error: JSON.stringify([issue]) }, method: () => service.setSegmentReferencePolicy!(referenceRequest), text: /前后端版本不一致/ },
+        { lang: "en-US", body: { diagnostics: [{ ...issue, code: "INVALID_SCHEMA", path: "ops.0" }] }, method: () => service.replaceStoryboardTrack(storyboardRequest), text: /frontend and Backend versions do not match/ },
+    ];
+    for (const { lang, body, method, text } of entries) {
+        await i18n.changeLanguage(lang);
+        responseBody = body;
+        calls.length = 0;
+        const before = structuredClone(live);
+        await assert.rejects(method, error => {
+            assert.ok(error instanceof Error);
+            assert.match(error.message, text);
+            assert.ok(error.cause instanceof BackendApiError);
+            assert.equal(error.cause.status, 400);
+            assert.equal(error.cause.details.path, "/drama/episodes/ep/production/ops");
+            return true;
+        });
+        assert.deepEqual(live, before);
+        const posts = calls.filter(call => call.method === "POST");
+        assert.equal(posts.length, 1);
+        assert.equal(posts[0].payload.expectedRevision, 7);
+        assert.deepEqual(posts[0].payload.ops[0].canvasEdit, { projectId: "canvas", nodeId: "H3", segmentId: "canvas-clip", expectedCanvasRevision: 3 });
+    }
+    for (const [status, issues] of [
+        [403, [issue]], [409, [issue]],
+        [400, [{ ...issue, path: ["ops", 1] }]],
+        [400, [{ ...issue, path: ["ops", 0, "canvasEdit"] }]],
+        [400, [{ ...issue, keys: ["canvasEdit", "other"] }]],
+        [400, [issue, { code: "invalid_type", path: ["ops", 0, "segmentId"] }]],
+        [400, [{ code: "invalid_type", path: ["ops", 0, "canvasEdit"] }]],
+    ] as const) {
+        responseStatus = status;
+        responseBody = { error: JSON.stringify(issues) };
+        calls.length = 0;
+        await assert.rejects(() => service.setSegmentReferencePolicy!(referenceRequest), error => error instanceof BackendApiError && error.status === status);
+        assert.equal(calls.filter(call => call.method === "POST").length, 1);
+    }
 });
 
 test("H3 continuation settings reverse-sync through the production boundary editor", async () => {

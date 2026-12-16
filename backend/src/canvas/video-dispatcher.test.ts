@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { CanvasEngineClient } from "./engine-client.js";
 import { prepareCanvasLoopRun } from "./generation-target.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
@@ -17,18 +18,27 @@ function fixture(t: TestContext, pending = false) {
     let calls = 0;
     let lastValues: Record<string, unknown> = {};
     const rejects = new Map<string, (error: Error) => void>();
-    const executor = {
-        run: (...args: any[]) => {
-            calls++;
-            lastValues = args[2];
-            const id = args[6];
-            stores.tasks.create(id, "workflow", {}, { parentTaskId: args[9] });
-            if (pending) return new Promise((_resolve, reject) => rejects.set(id, reject));
-            stores.tasks.update(id, { status: "succeeded", result: { media: [{ url: "video.mp4", storageKey: "video:key", mimeType: "video/mp4", width: 1280, height: 720 }] } });
-            return Promise.resolve({ taskId: id, media: [{ url: "video.mp4", storageKey: "video:key", mimeType: "video/mp4", width: 1280, height: 720 }] });
-        },
-        cancel: (id: string) => { stores.tasks.cancel(id); rejects.get(id)?.(new Error("已取消")); },
-    };
+    // ComfyUI channels now run on the independent engine. Keep scheduling,
+    // task receipts, archive import and canvas writes real; fake only its I/O.
+    t.mock.method(CanvasEngineClient.prototype, "modelInfo", async (id: string) => ({
+        id, fields: [], mediaInputs: { images: [], videos: [], audios: [] },
+    }));
+    t.mock.method(CanvasEngineClient.prototype, "createVideo", async (request: { fields: Record<string, unknown> }) => {
+        lastValues = request.fields;
+        return { taskId: `video-${++calls}` };
+    });
+    t.mock.method(CanvasEngineClient.prototype, "waitVideo", async (id: string) => {
+        if (pending) return new Promise((_resolve, reject) => rejects.set(id, reject));
+        return { status: "succeeded", media: [{ url: "video.mp4", mime_type: "video/mp4", filename: "video.mp4" }] };
+    });
+    t.mock.method(CanvasEngineClient.prototype, "fetchMedia", async (url: string) => {
+        assert.equal(url, "video.mp4");
+        return new Response(Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex"), { headers: { "content-type": "video/mp4" } });
+    });
+    t.mock.method(CanvasEngineClient.prototype, "cancel", async (id: string) => {
+        rejects.get(id)?.(new Error("已取消"));
+        rejects.delete(id);
+    });
     // start() 会读 getConfig 取字段名，用于把实际提交参数记进生成日志；
     // 与 get 返回同一份配置，避免两处对工作流元数据的认知不一致。
     const workflowConfig = { title: "movie", backend: "", operation: "", description: "", fields: [] };
@@ -36,18 +46,19 @@ function fixture(t: TestContext, pending = false) {
         get: async () => ({ workflow: {}, config: workflowConfig }),
         getConfig: () => workflowConfig,
     };
-    const dispatcher = new CanvasVideoDispatcher(stores, { cancel: () => {} } as never, workflows as never, executor as never, { cancel: () => {} } as never);
+    const dispatcher = new CanvasVideoDispatcher(stores, workflows as never, { cancel: () => {} } as never);
     const input = { projectId: "p", nodeId: "video", sourceNodeId: "source", model: "local::movie", prompt: "电影", size: "1920x1080", seconds: "8", resolution: "1080p", params: { ratio: "16:9", generateAudio: true, watermark: false }, clientTaskId: "outer" };
     const node = (id: string) => (db.getCanvasProject("p")!.nodes as Array<Record<string, any>>).find((item) => item.id === id)!;
     return { db, stores, dispatcher, input, node, calls: () => calls, lastValues: () => lastValues };
 }
 
 async function settle(db: BackendDatabase, id = "outer") {
-    for (let index = 0; index < 100 && ["queued", "running"].includes(db.getTask(id)!.status); index++) await new Promise((resolve) => setTimeout(resolve, 5));
+    for (let index = 0; index < 500 && ["queued", "running"].includes(db.getTask(id)!.status); index++) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.ok(!["queued", "running"].includes(db.getTask(id)!.status), `video task ${id} did not settle`);
 }
 
 test("普通 Comfy 视频绑定父任务，结果经 ops 原地回写并保留运行中布局", async (t) => {
-    const { db, dispatcher, input, node, calls } = fixture(t);
+    const { db, stores, dispatcher, input, node, calls } = fixture(t);
     dispatcher.start(input);
     assert.equal(node("video").metadata.runtimeTaskId, "outer");
     assert.equal(node("source").metadata.runtimeTaskId, "outer");
@@ -55,8 +66,10 @@ test("普通 Comfy 视频绑定父任务，结果经 ops 原地回写并保留�
     await settle(db);
     assert.equal(calls(), 1);
     assert.equal(db.getTask("outer")!.status, "succeeded");
-    assert.deepEqual(db.listGenerationLogs({ runtimeTaskId: "outer" })[0]?.params.generationSettings, { ratio: "16:9", generateAudio: true, watermark: false, size: "1920x1080", seconds: "8", resolution: "1080p", executor: "workflow" });
-    assert.equal(node("video").metadata.content, "video.mp4");
+    assert.deepEqual(db.listGenerationLogs({ runtimeTaskId: "outer" })[0]?.params.generationSettings, { ratio: "16:9", generateAudio: true, watermark: false, size: "1920x1080", seconds: "8", resolution: "1080p", executor: "engine" });
+    const stored = stores.media.meta(node("video").metadata.storageKey)!;
+    assert.equal(stored.mimeType, "video/mp4");
+    assert.equal(node("video").metadata.content, stores.media.url(stored));
     assert.deepEqual(node("video").position, { x: 900, y: 500 });
     assert.equal(node("video").width, 777);
     assert.equal(node("source").metadata.status, "success");
@@ -74,7 +87,7 @@ test("H3 续写注入的裸 model 键字段值必须合并进执行器输入（�
     assert.equal(lastValues().latent_prev_task, "prev-run");
     assert.equal(lastValues().prev_video, "/media/prev.mp4");
     // UI 持久化的 `model::workflow` 键优先级高于裸 model 兜底键。
-    const ui = { ...input, params: { ...input.params, selectedVideoModelFieldValues: { "local::movie": injected, "local::movie::movie.json": { latent_save: false } } } };
+    const ui = { ...input, params: { ...input.params, selectedVideoModelFieldValues: { "local::movie": injected, "local::movie::movie": { latent_save: false } } } };
     assert.equal(dispatcher.generationSettings(ui).latent_save, false);
 });
 
@@ -97,7 +110,8 @@ test("普通视频取消覆盖子任务，迟到失败不覆盖取消；重试�
 
 test("视频恢复只认原绑定；已成功子任务直接采用，不二次运行工作流", async (t) => {
     const { db, stores, dispatcher, input, node, calls } = fixture(t);
-    const task = stores.tasks.create("resume", "canvas-video", { ...input, clientTaskId: undefined }, {});
+    // Archived direct-workflow jobs keep their original routing hint.
+    const task = stores.tasks.create("resume", "canvas-video", { ...input, comfyUrl: "http://legacy.invalid", clientTaskId: undefined }, {});
     stores.tasks.create("video-workflow-child-resume", "workflow", {}, {});
     stores.tasks.update("video-workflow-child-resume", { status: "succeeded", result: { media: [{ url: "resumed.mp4", mimeType: "video/mp4" }] } });
     db.applyCanvasProjectOperations("p", undefined, [{ type: "update_node", id: "video", metadata: { runtimeTaskId: "resume", status: "loading" } }], { runtimeWrite: true });
@@ -120,7 +134,7 @@ test("视频拼接也使用 canvas-video 父任务和固定子任务 ID", async 
         childId = id; stores.tasks.create(id, "video-concat", {}, { parentTaskId: parent });
         return stores.tasks.update(id, { status: "succeeded", result: { media: { url: "joined.mp4", mimeType: "video/mp4" } } });
     }, cancel: () => {} };
-    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never, {} as never, concat as never);
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, concat as never);
     dispatcher.start({ ...input, model: CANVAS_VIDEO_CONCAT_MODEL, videoReferences: [{ storageKey: media.storageKey }] });
     await settle(db);
     assert.equal(childId, "video-concat-child-outer");
@@ -136,7 +150,7 @@ test("从 MCP 配置节点触发视频时先创建唯一结果节点再绑定任
     const output = nodes.find((node) => node.id === "video-config-video");
     assert.equal(output?.type, "video");
     assert.equal(output?.metadata?.status, "success");
-    assert.equal(output?.metadata?.content, "video.mp4");
+    assert.equal(output?.metadata?.content, stores.media.url(stores.media.meta(output!.metadata.storageKey)!));
     assert.equal(nodes.length, 3);
     assert.ok(stores.tasks.get("config-video"));
 });

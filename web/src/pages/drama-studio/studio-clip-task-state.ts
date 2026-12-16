@@ -17,6 +17,7 @@ export type CanvasTaskLite = {
     kind?: string;
     status?: string;
     segmentId?: string;
+    nodeId?: string;
     parentTaskId?: string;
     updatedAt?: string;
     createdAt?: string;
@@ -32,8 +33,9 @@ export type ClipTaskEntry = {
 };
 
 export type ClipTaskIndex = {
-    /** canvas clip id → 最新子任务（canvas-video 等非父任务）。 */
-    latestBySegment: Map<string, ClipTaskEntry>;
+    /** (node, canvas Clip) → 最新子任务。旧无 nodeId 行只在本画布内可唯一识别时使用。 */
+    latestByLocation: Map<string, ClipTaskEntry>;
+    latestWithoutNode: Map<string, ClipTaskEntry>;
     runningChildren: ClipTaskEntry[];
     queuedChildren: ClipTaskEntry[];
     runningParentIds: string[];
@@ -47,7 +49,8 @@ function taskTime(task: CanvasTaskLite): string {
 
 /** 父任务 canvas-h3-run 本身不绑单段语义（只做 running 计数兜底），不进逐段最新态。 */
 export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIndex {
-    const latestBySegment = new Map<string, ClipTaskEntry>();
+    const latestByLocation = new Map<string, ClipTaskEntry>();
+    const latestWithoutNode = new Map<string, ClipTaskEntry>();
     const runningChildren: ClipTaskEntry[] = [];
     const queuedChildren: ClipTaskEntry[] = [];
     const runningParentIds: string[] = [];
@@ -66,16 +69,24 @@ export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIn
             parentTaskId: task.parentTaskId ? String(task.parentTaskId) : undefined,
             updatedAt: taskTime(task),
         };
-        const prev = latestBySegment.get(segmentId);
+        const nodeId = String(task.nodeId || "").trim();
+        const index = nodeId ? latestByLocation : latestWithoutNode;
+        const key = nodeId ? JSON.stringify([nodeId, segmentId]) : segmentId;
+        const prev = index.get(key);
         // 最新一条为准；同时间戳优先活动态（刚派发未落 updatedAt 的子任务不能被终态旧条盖掉）。
         if (!prev || entry.updatedAt > prev.updatedAt
             || (entry.updatedAt === prev.updatedAt && ACTIVE_CHILD.has(entry.status) && !ACTIVE_CHILD.has(prev.status))) {
-            latestBySegment.set(segmentId, entry);
+            index.set(key, entry);
         }
         if (status === "running" || status === "awaiting_confirmation") runningChildren.push(entry);
         else if (status === "queued" || status === "pending") queuedChildren.push(entry);
     }
-    return { latestBySegment, runningChildren, queuedChildren, runningParentIds };
+    return { latestByLocation, latestWithoutNode, runningChildren, queuedChildren, runningParentIds };
+}
+
+export function findLatestClipTask(index: ClipTaskIndex | null, nodeId: string | undefined, segmentId: string, unique: boolean) {
+    const exact = nodeId ? index?.latestByLocation.get(JSON.stringify([nodeId, segmentId])) : undefined;
+    return exact ?? (unique ? index?.latestWithoutNode.get(segmentId) : undefined);
 }
 
 export const BUSY_CLIP_STATUSES = new Set(["queued", "running", "loading", "awaiting_confirmation", "pending", "generating"]);

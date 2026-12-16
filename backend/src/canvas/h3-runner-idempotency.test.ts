@@ -7,8 +7,9 @@ import test, { type TestContext } from "node:test";
 import { BackendDatabase, type RuntimeTask } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
+import type { CanvasVideoGenerationInput } from "./video-dispatcher.js";
 import { CanvasH3Runner } from "./h3-runner.js";
-const localProvider = () => ({ ready: () => false, queue: { select: () => "local", unreserve() {} } });
+
 
 type RunInput = Parameters<CanvasH3Runner["start"]>[0];
 const request: RunInput = { projectId: "p", nodeId: "n", segmentId: "clip-a" };
@@ -36,19 +37,21 @@ function fixture(t: TestContext) {
     ] } })), connections: [] });
     // Only the external execution boundary is replaced. Planning, task/log
     // persistence, binding, events and runner failure handling are all real.
-    const comfy = {
-        async run(_preset: string, input: Record<string, unknown>, params: Record<string, unknown>, _url?: string, id?: string, onCreated?: (task: RuntimeTask) => void) {
-            const child = stores.tasks.create(id!, "comfyui:minimax-h3", input, params);
+    const dispatcher = {
+        generationSettings: () => ({}),
+        start(input: CanvasVideoGenerationInput, onCreated?: (task: ReturnType<typeof stores.tasks.create>) => void) {
+            const params = input.params!;
+            const child = stores.tasks.create(input.clientTaskId!, "canvas-video", input, params);
             submitted.push(child.id);
             runningParents.add(String(params.parentTaskId));
             onCreated?.(child);
-            await new Promise<void>((resolve) => releases.push(resolve));
-            return stores.tasks.update(child.id, { status: "failed", error: "isolated execution boundary: no generation" });
+            releases.push(() => stores.tasks.update(child.id, { status: "failed", error: "isolated execution boundary: no generation" }));
+            return { taskId: child.id };
         },
         resume() { assert.fail("an idempotent start must not resume external execution"); },
         cancel() { assert.fail("an idempotent start must not cancel external execution"); },
     };
-    const runner = () => new CanvasH3Runner(stores, events, comfy as never, localProvider() as never);
+    const runner = () => new CanvasH3Runner(stores, events, dispatcher as never);
     const settle = async () => {
         releases.splice(0).forEach((release) => release());
         for (const id of runningParents) await waitFor(() => stores.tasks.get(id)?.status === "failed", `parent ${id} did not settle`);
@@ -124,7 +127,7 @@ test("same key is at-most-once across runners and recovers frozen history after 
     assert.deepEqual(f.stores.tasks.get(original.id)!.input, frozen);
     assert.equal(f.submitted.length, 1);
     assert.equal(f.stores.tasks.list({ kind: "canvas-h3-run" }).length, 1);
-    assert.equal(f.stores.tasks.list({ kind: "comfyui:minimax-h3" }).length, 1);
+    assert.equal(f.stores.tasks.list({ kind: "canvas-video" }).length, 1);
 });
 
 test("same key returns history even when its project no longer exists", async (t) => {

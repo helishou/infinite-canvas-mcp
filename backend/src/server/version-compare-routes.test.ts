@@ -9,6 +9,9 @@ import express from "express";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "../drama/production.js";
 import { registerDramaProductionRoutes } from "./drama-production-routes.js";
+import { registerDramaManagementHttpRoutes } from "./drama-management-http-routes.js";
+import { BackendEventBus } from "../events.js";
+import { createStores } from "../stores/index.js";
 
 type FixtureVersion = { version: number; stage: string; createdAt: string; snapshotJson: string; impactJson: string };
 const fixture = JSON.parse(readFileSync(new URL("./fixtures/version-compare-real.json", import.meta.url), "utf8")) as {
@@ -20,7 +23,10 @@ test("版本对比 HTTP API：真数据副本上列表/正确 diff/相同版本�
     const directory = mkdtempSync(path.join(tmpdir(), "version-compare-http-"));
     const db = new BackendDatabase(path.join(directory, "runtime.sqlite"));
     db.upsertCanvasFolder({ id: "drama-vc", name: "版本对比真数据", isDrama: true, createdAt: new Date().toISOString() });
-    db.upsertDramaEpisode({ id: fixture.episodeId, dramaId: "drama-vc", episodeNumber: 1, title: "真数据副本", synopsis: "" });
+    for (const id of ["canvas-fixture", "canvas-external", "canvas-empty", "canvas-frames"]) {
+        db.createCanvasProject({ id, title: id, nodes: [], connections: [], updatedAt: new Date().toISOString() });
+    }
+    db.upsertDramaEpisode({ id: fixture.episodeId, dramaId: "drama-vc", episodeNumber: 1, title: "真数据副本", synopsis: "", canvasId: "canvas-fixture" });
     for (const item of fixture.versions) {
         db.db.prepare("INSERT INTO episode_production_versions (episode_id, version, stage, snapshot_json, impact_json, created_at) VALUES (?,?,?,?,?,?)")
             .run(fixture.episodeId, item.version, item.stage, item.snapshotJson, item.impactJson, item.createdAt);
@@ -31,9 +37,18 @@ test("版本对比 HTTP API：真数据副本上列表/正确 diff/相同版本�
         filePath: path.join(directory, "final.mp4"), mimeType: "video/mp4", bytes: 4467551,
         width: null, height: null, durationMs: 26375, createdAt: new Date().toISOString(), sha256: null,
     });
+    db.upsertCanvasFolder({ id: "other-drama", name: "外部剧目", isDrama: true, createdAt: new Date().toISOString() });
+    db.upsertDramaEpisode({ id: "external-episode", dramaId: "other-drama", episodeNumber: 1, title: "外部剧目", synopsis: "", canvasId: "canvas-external" });
+    db.upsertDramaEpisode({ id: "empty-episode", dramaId: "drama-vc", episodeNumber: 2, title: "无发布版本", synopsis: "", canvasId: "canvas-empty" });
+    db.db.prepare("INSERT INTO episode_production_versions (episode_id, version, stage, snapshot_json, impact_json, created_at) VALUES (?,?,?,?,?,?)")
+        .run("external-episode", 50, "director", fixture.versions[0].snapshotJson, "{}", new Date().toISOString());
+    db.upsertDramaEpisode({ id: "frame-episode", dramaId: "drama-vc", episodeNumber: 3, title: "还没有成片", synopsis: "", canvasId: "canvas-frames" });
+    db.db.prepare("INSERT INTO episode_production_versions (episode_id, version, stage, snapshot_json, impact_json, created_at) VALUES (?,?,?,?,?,?)")
+        .run("frame-episode", 2, "director", fixture.versions.find(v => v.version === 2)!.snapshotJson, "{}", new Date().toISOString());
     const app = express();
     app.use(express.json());
     registerDramaProductionRoutes(app, new EpisodeProductionService(db, undefined, directory));
+    registerDramaManagementHttpRoutes(app, { db, stores: createStores(db), events: new BackendEventBus(), renameEpisodeTitle: undefined });
     const server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
     t.after(async () => {
@@ -46,6 +61,11 @@ test("版本对比 HTTP API：真数据副本上列表/正确 diff/相同版本�
         const response = await fetch(base + url);
         return { status: response.status, body: await response.json() as Record<string, any> };
     };
+
+    const durationsUrl = new URL("/drama/projects/drama-vc/version-durations", base);
+    const durations = await (await fetch(durationsUrl)).json();
+    assert.deepEqual(durations, { ok: true, durations: { [fixture.episodeId]: { durationMs: 26375, durationSource: "media-file" }, "frame-episode": { durationMs: 27000, durationSource: "shots-frames" } } });
+    assert.equal((await fetch(new URL("/drama/projects/missing/version-durations", base))).status, 404);
 
     const legacy = await get("/versions");
     assert.equal(legacy.status, 200);

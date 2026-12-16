@@ -16,6 +16,10 @@ const CATEGORIES: SkillCategory[] = ["drama", "ecommerce", "creative", "social",
 type Scope = "all" | "mine" | "created" | "favorites";
 type Sort = "popular" | "newest" | "updated";
 
+function isCreatedSkill(skill: MarketSkill) {
+    return skill.source === "markdown" || skill.source === "zip";
+}
+
 const categoryTone: Record<SkillCategory, string> = {
     drama: "blue", ecommerce: "gold", creative: "purple", social: "green", others: "default",
 };
@@ -302,7 +306,7 @@ export function SkillMarket() {
     const counts = useMemo(() => ({
         all: skills.length,
         mine: skills.filter(skill => skill.added).length,
-        created: skills.filter(skill => skill.source === "markdown" || skill.source === "zip").length,
+        created: skills.filter(isCreatedSkill).length,
         favorites: skills.filter(skill => skill.liked).length,
     }), [skills]);
 
@@ -310,7 +314,7 @@ export function SkillMarket() {
         const keyword = query.trim().toLocaleLowerCase();
         const filtered = skills.filter(skill => {
             if (scope === "mine" && !skill.added) return false;
-            if (scope === "created" && skill.source === "builtin") return false;
+            if (scope === "created" && !isCreatedSkill(skill)) return false;
             if (scope === "favorites" && !skill.liked) return false;
             if (category !== "all" && skill.tag !== category) return false;
             return !keyword || `${skill.title} ${skill.description} ${skill.name}`.toLocaleLowerCase().includes(keyword);

@@ -34,3 +34,25 @@ test("ordinary nodes retain body dragging while controls stay protected", () => 
     assert.equal(shouldStartCanvasNodeDrag(targetWith(), false), true);
     assert.equal(shouldStartCanvasNodeDrag(targetWith("textarea"), false), false);
 });
+
+test("compact H3 allows dragging from blank reference lane, never its children or scrollbar", () => {
+    function target(className: string, size = 90) {
+        const node = { getBoundingClientRect: () => ({ width: size, height: size }) };
+        return {
+            matches: (selector: string) => selector === className,
+            closest(selector: string) {
+                if (selector === ".node-element") return node;
+                const ancestors = className === ".minimax-timeline-scrollbar" ? [className] : [className, ".minimax-tracks-scroll", ".minimax-ref-row", ".minimax-ref-content"];
+                return selector.split(", ").some(part => ancestors.includes(part)) ? {} : null;
+            },
+        } as Element;
+    }
+
+    const press = { clientY: 60, button: 0 };
+    assert.equal(shouldStartCanvasNodeDrag(target(".minimax-ref-content"), true, press), true);
+    assert.equal(shouldStartCanvasNodeDrag(target(".minimax-ref-content", 101), true, press), false);
+    assert.equal(shouldStartCanvasNodeDrag(target(".minimax-ref-content"), true, { ...press, button: 2 }), false);
+    for (const selector of [".minimax-timeline-scrollbar", ".minimax-storyboard-boundary", ".minimax-ref-cell", ".minimax-tl-clip"]) {
+        assert.equal(shouldStartCanvasNodeDrag(target(selector), true, press), false, selector);
+    }
+});

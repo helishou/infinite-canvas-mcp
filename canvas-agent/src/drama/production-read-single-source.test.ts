@@ -21,8 +21,8 @@ test("v2 Shot source reads include the current Segment mapping for only the retu
 });
 
 test("v2 source reads refuse legacy storyboard aliases", () => {
-    assert.throws(() => projectProductionRead(production, { view: "source", sourceSection: "production_shots" }), /source\.shots/);
-    assert.throws(() => projectProductionRead(production, { view: "source", sourceSection: "clip_groups" }), /source\.segments/);
+    assert.throws(() => projectProductionRead(production, { view: "source", sourceSection: "production_shots" }), /Invalid enum value.*shots/);
+    assert.throws(() => projectProductionRead(production, { view: "source", sourceSection: "clip_groups" }), /Invalid enum value.*segments/);
 });
 
 test("ordinary production edits reject old root-level Director wrappers", () => {

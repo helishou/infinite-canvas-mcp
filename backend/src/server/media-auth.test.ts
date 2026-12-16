@@ -46,6 +46,10 @@ test("媒体 GET/HEAD 免 token，但上传和删除仍要求 token", async (t) 
       body: JSON.stringify({ dataUrl: "data:text/plain;base64,aGVsbG8=", name: "y.txt" }),
     });
     assert.equal(upload.status, 401);
+    const archivePreflight = await fetch(`${url}/media/archive/preflight`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ files: [] }),
+    });
+    assert.equal(archivePreflight.status, 401);
     const del = await fetch(`${url}/media/missing`, { method: "DELETE" });
     assert.equal(del.status, 401);
   } finally {

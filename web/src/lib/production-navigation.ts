@@ -8,11 +8,13 @@ export function productionTarget(owner: ProductionPresentation["owner"]): Produc
 
 const STUDIO_WORKSPACES = new Set(["story", "shots", "clips", "overview", "assets", "continuity", "production", "advanced"]);
 
-export function productionPresentationPath(presentation: ProductionPresentation, mountedCanvas?: { id: string; path: string }, options?: { view?: "director" | "studio" }) {
+export type ProductionDestination = { view: "director" } | { view: "studio"; dramaId: string };
+
+export function productionPresentationPath(presentation: ProductionPresentation, mountedCanvas?: { id: string; path: string }, options?: ProductionDestination) {
     if (options?.view === "studio") {
         if (presentation.owner.kind !== "episode") throw new Error("剧目制作台只支持分集对象");
-        const query = new URLSearchParams();
-        query.set("episodeId", presentation.owner.id);
+        if (!options.dramaId) throw new Error("剧目制作台需要分集所属剧目");
+        const query = new URLSearchParams({ dramaId: options.dramaId, episodeId: presentation.owner.id });
         if (STUDIO_WORKSPACES.has(presentation.workspace)) query.set("workspace", presentation.workspace);
         if (presentation.targetKind && presentation.targetId) query.set("target", `${presentation.targetKind}:${presentation.targetId}`);
         if (presentation.runId) query.set("runId", presentation.runId);

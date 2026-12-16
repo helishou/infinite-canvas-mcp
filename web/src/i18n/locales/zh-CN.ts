@@ -9,6 +9,7 @@ export default {
         details: "详细堆栈",
     },
     canvasRecovery: {
+        h3ProductionVersionMismatch: "前后端版本不一致，这次 H3 修改未保存。请把前端和 Backend 更新到同一版本，重新构建并重启 Backend，然后刷新页面再试。",
         suggestions: "改写候选", localDrafts: "本机草稿", loading: "正在读取…",
         summary: "{{pending}} 条待确认 · {{count}} 条记录", refresh: "刷新", empty: "当前画布没有改写候选",
         legacyTarget: "旧画布文本（功能已移除）", targetDeleted: "目标已删除", featureRemoved: "功能已移除",
@@ -1254,6 +1255,16 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
             click: "点击",
         },
     },
+    studioLayout: {
+        assetTargetUnavailable: "无法在本集中唯一定位该资产，请从资产库选择设定。",
+        queueClip: "定位到本段", queuePrompt: "查看本段提示词", queueEpisode: "查看本集分镜",
+        queueClipUnavailable: "当前制作稿中无法唯一定位该段，只能查看本集分镜。",
+        episodes: "选集", backToEpisode: "返回本集", backToScript: "返回剧本",
+        versionEpisode: "选择对比的集", versionLeft: "对比版本一", versionRight: "对比版本二",
+        assetTools: "工具",
+        controls: "操作", backToList: "返回列表", episode: "选择核查的集",
+        pending: "还有设定缺少参考图", review: "请先核对名称和外观描述。生成后会自动锁定，供剧情段视频使用。",
+    },
     workspaceViewSwitcher: {
         group: "制作台与画布视图切换",
         canvas: "画布视图",
@@ -1548,8 +1559,8 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
             title: "分镜工作台", sourceEditing: "制作源稿", subtitle: "维护镜头与人物关系，保存后自动生成片段提示词。",
             counts: "{{shots}} 个镜头 · {{clips}} 个 Clip · {{seconds}} 秒", subjects: "主体与图片", ledger: "连续性台账", views: "分镜工作区",
             view: { shots: "镜头设计", clips: "Clip 组合" }, automaticAssembly: "保存 → 校验 → 编译 → 同步", packagingHint: "调整相邻镜头之间的边界来组合 Clip，镜头内容与对白保持各自的来源。",
-            clipBoundarySplit: "在此处分割 Clip", clipBoundarySplitHint: "点击此处将当前 Clip 分成两个 Clip。",
-            clipBoundary: "Clip 分割块", clipBoundaryHint: "拖动调整相邻 Clip 的分镜归属；右键可并入相邻片段或合并。每个 Clip 至少保留 1 个镜头。", clipTransitionLabel: "相邻 Clip 衔接方式", clipTransitionTailFrame: "尾帧参考", clipTransitionVideoContinuation: "视频续写", clipTransitionMotionContext: "续写上下文", clipTransitionNone: "无", clipBoundaryToLeft: "把右片段首个镜头并入「片段 {{clip}}」", clipBoundaryToRight: "把左片段末个镜头并入「片段 {{clip}}」", clipBoundaryMerge: "合并这两个片段", clipBoundaryMinOne: "每个片段至少要保留 1 个镜头。", clipBoundaryWindow: "「片段 {{clip}}」为 {{duration}} 秒，已在 4–15 秒生成窗之外。", clipBoundarySaved: "片段边界已更新，受影响的 Clip 将自动刷新。", clipBoundaryProfileInherited: "两个片段的执行配置不同：「片段 {{clip}}」沿用自身配置，移入的镜头按它生成。", clipBoundaryBadge: "{{left}} 镜 · {{leftSeconds}}s ｜ {{right}} 镜 · {{rightSeconds}}s", clipBoundaryBusy: "正在编译或生成中，Clip 边界暂时锁住，结束后即可拖动", clipBoundaryFiltered: "边界上的部分镜头被搜索/场景筛选隐藏，拖拽吸附暂不可用；清除筛选后恢复", clipBoundaryLegacy: "旧版源稿未启用 Subject 工作流，无法调整 Clip 边界", clipBoundaryMergeTitle: "合并「片段 {{left}}」与「片段 {{right}}」？", clipBoundaryMergeBody: "合并后 {{shots}} 个镜头 · {{duration}} 秒；原边界与连续性设置会清除并需重新决定。", clipBoundaryMergeOk: "合并片段", clipBoundaryProfile: "两个片段的执行配置不同，合并后沿用：", timeline: "镜头与 Clip 时间线", shotList: "选择镜头", shotListCount: "{{visible}} / {{total}} 个镜头", noSubjects: "尚未关联主体", dialogue: "有对白", stateIssue: "状态待核对",
+            boundaryDrag: "拖动分割线或按方向键移动完整镜头，Esc 取消拖动。每段须保留 4–15 秒。", clipBoundarySplit: "在此处分割 Clip", clipBoundarySplitHint: "点击此处将当前 Clip 分成两个 Clip。",
+            clipBoundary: "Clip 分割块", clipBoundaryHint: "拖动调整相邻 Clip 的分镜归属；右键可并入相邻片段或合并。每个 Clip 至少保留 1 个镜头。", clipTransitionLabel: "相邻 Clip 衔接方式", clipTransitionTailFrame: "尾帧参考", clipTransitionVideoContinuation: "视频续写", clipTransitionMotionContext: "续写上下文", clipTransitionNone: "无", clipBoundaryToLeft: "把右片段首个镜头并入「片段 {{clip}}」", clipBoundaryToRight: "把左片段末个镜头并入「片段 {{clip}}」", clipBoundaryMerge: "合并这两个片段", clipBoundaryMinOne: "每个片段至少要保留 1 个镜头。", clipBoundaryWindow: "「片段 {{clip}}」为 {{duration}} 秒，已在 4–15 秒生成窗之外。", clipBoundarySaved: "Clip 边界已保存。请核对提示词和参考图，原视频可在版本历史中查看。", clipBoundaryProfileInherited: "两个片段的执行配置不同：「片段 {{clip}}」沿用自身配置，移入的镜头按它生成。", clipBoundaryBadge: "{{left}} 镜 · {{leftSeconds}}s ｜ {{right}} 镜 · {{rightSeconds}}s", clipBoundaryBusy: "正在编译或生成中，Clip 边界暂时锁住，结束后即可拖动", clipBoundaryFiltered: "边界上的部分镜头被搜索/场景筛选隐藏，拖拽吸附暂不可用；清除筛选后恢复", clipBoundaryLegacy: "旧版源稿未启用 Subject 工作流，无法调整 Clip 边界", clipBoundaryMergeTitle: "合并「片段 {{left}}」与「片段 {{right}}」？", clipBoundaryMergeBody: "合并后 {{shots}} 个镜头 · {{duration}} 秒；原边界与连续性设置会清除并需重新决定。", clipBoundaryMergeOk: "合并片段", clipBoundaryProfile: "两个片段的执行配置不同，合并后沿用：", timeline: "镜头与 Clip 时间线", shotList: "选择镜头", shotListCount: "{{visible}} / {{total}} 个镜头", noSubjects: "尚未关联主体", dialogue: "有对白", stateIssue: "状态待核对",
             compiled: "编译有效", statePending: "未编译", stateCompiling: "编译中", stateReady: "可生成", stateBlocked: "需处理", clipNodeUnbound: "节点未绑定", clipNodeUnboundReason: "编译产物已就绪，但画布上没有承载该 Clip 的 H3 节点，提示词无法写入。请确认场次节点未被删除或替换为其它分集的节点，然后重新编译。", clipPromptNotSynced: "未同步", clipPromptNotSyncedReason: "编译产物已就绪，但画布上的提示词仍是旧版本（投影未落地）。重新编译一次即可写入。", pendingCompile: "待编译", compileStale: "需重新编译", compileStatus: "Clip 编译状态", lockClip: "锁定{{clip}}", unlockClip: "解锁{{clip}}", clipLocked: "已锁定，自动跳过", noUnlockedClips: "当前范围没有需要编译的 Clip", lockAllClips: "全部锁定", unlockAllClips: "全部解锁", lockAllClipsHint: "待锁定 {{count}} 个 Clip", unlockAllClipsHint: "待解锁 {{count}} 个 Clip", compileSummary: "已编译 {{ready}} · 待编译 {{pending}} · 需重编 {{stale}}", compileAction: "校验并编译", compileSceneAction: "编译当前场次", compileUnassignedHint: "未归属场次的镜头不能按正式场次编译。", clipPartitionScopeHint: "本场镜头与其他场次交错或共享 Clip，单独调整本场组合暂不可用。", compileInFlight: "正在编译 Clip…", compileFailed: "编译未完成", compileBlocked: "编译未通过（{{status}}）", compileTargetError: "编译报错", compileOneClip: "单独编译{{clip}}", generateOneClip: "生成{{clip}}", compileDone: "已完成校验并编译 {{count}} 个 Clip", compileDoneWithOtherTargets: "已完成校验并编译 {{clips}} 个 Clip，另有 {{other}} 个非 Clip 目标", compileDoneTargets: "已完成校验并编译 {{count}} 个制作目标", compilePartial: "编译流程已完成，但只有 {{ready}}/{{total}} 个目标可同步；{{notReady}} 个目标未就绪（{{clips}}），对应 H3 提示词没有更新。请根据下方目标诊断处理后重新编译。", compileWarnings: "附带 {{count}} 条诊断", compileViewDiagnostics: "展开查看 {{count}} 条诊断明细", compileTargetCauseTitle: "未就绪目标的关联原因", compileTargetNoReason: "没有找到与目标直接关联的诊断（状态：{{status}}），请展开明细核对。", compileAskDirector: "让导演解决诊断", compileAffectedCount: "涉及 {{count}} 个 Clip", compileFrameLocation: "{{clip}} / {{shot}}：Clip 内 {{start}}–{{end}}，第 {{firstFrame}}–{{lastFrame}} 帧", compileFrameRangeHint: "需检查的镜头范围：{{locations}}。若提示指出转换帧尚未核定，表示具体单帧还没有登记。", compileHintContinuity: "{{count}}（{{clips}}）：{{evidence}}。若要消除此提示，到「连续性台账」为该剧本块登记状态变化或持续事实，并关联相关镜头，再重新校验。这条是台账提示；是否同步以目标就绪状态为准。", compileHintSourceMap: "{{count}}（{{clips}}）：编译器没有提供有效的“提示词位置→分镜源稿”映射，相关产物被保留为草稿，没有同步到 H3。这是编译器输出问题，不能靠补连续性台账或手工改提示词解决；修复映射生成后再编译。", compileHintOther: "具体诊断见下方可展开的明细。", compileRunning: "处理中 {{running}}", clipRefreshPhase: { queued: "等待校验", checking: "连续性检查中", compiling: "Prompt 编译中", applying: "同步画布中", blocked: "返修阻塞", failed: "返修失败", superseded: "输入已变化", interrupted: "执行中断" }, references: "本镜图片参考", referencesHint: "由已绑定的智能节点解析当前有效结果。", noResolvedReferences: "镜头暂无已解析图片", pictureBindingEditorMoved: "本镜的图片绑定在「主体引用」页签维护和查看。", viewReference: "查看素材", loading: "正在读取镜头工作包…", changedRead: "镜头源稿已更新，请重新读取。",
             viewCompiledPrompt: "查看编译提示词",
             state: "连续性状态", derivedState: "初态与尾态由同一台账推导，在台账中修改来源。", editContinuityFacts: "选择提示词连续性", continuityFactSelection: "本镜头纳入提示词的连续性事实", continuityFactSelectionHint: "按主体选择要写入本镜头提示词的事实；下方只显示已选事实，其状态值仍按完整账本推演。", noContinuityFacts: "该主体暂无已登记的连续性事实", noContinuityFactSubjects: "请先在主体引用中添加本镜头涉及的主体。", unsavedContinuityFacts: "选择尚未保存", savedContinuityFacts: "选择已保存", saveContinuityFacts: "保存选择", statePhase: { start: "镜头开始", end: "镜头结束" }, noState: "暂无相关登记事实",
@@ -1619,6 +1630,7 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         "requestPrepared": "创作请求已放入右侧输入框，确认后即可发送。",
         "agentRequest": "请以 Acheng 主导这次制作。先读取下面目标的正式制作稿与已有资产，继续当前进度；不要重复创建已存在的项目。先做创作规划，只有我明确授权生成图片或视频时才提交媒体任务。我的需求：",
         studio: {
+            clipModel: {"followDefault": "跟随默认模型", "segment": "第 {{index}} 段", "saved": "已保存 {{count}} 段：{{label}}。", "failedTargets": "{{count}} 段未保存：{{details}}", "pendingHandoff": "其中 {{count}} 段会在首次同步到画布时应用。", "saveError": "设置视频模型失败：{{error}}", "hint": "设置本段下次生成使用的视频模型"},
             unlinkedShot: "未关联镜头", unlinkedClip: "历史片段",
             openShot: "查看镜头 {{number}}", structuredState: "结构状态已记录，可补充文字说明；完整状态见设置与历史",
             referenceImage: "参考画面",

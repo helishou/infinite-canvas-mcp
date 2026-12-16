@@ -1,0 +1,65 @@
+import type { BackendRuntimeTask } from "@/services/backend-api";
+import type { StudioClipMedia } from "./use-studio-data";
+import { findSegmentTarget } from "./studio-segment-targets";
+
+const active = (task: BackendRuntimeTask) => task.status === "running" || task.status === "queued";
+type OwnerField = "projectId" | "nodeId" | "segmentId" | "parentTaskId";
+
+function taskOwnerClaims(task: BackendRuntimeTask, field: OwnerField) {
+    const values = [task[field], task.input?.[field], task.params?.[field]];
+    return new Set(values.filter((value): value is string => typeof value === "string" && Boolean(value)));
+}
+function taskOwnerField(task: BackendRuntimeTask, field: OwnerField) {
+    const claims = taskOwnerClaims(task, field);
+    return claims.size === 1 ? [...claims][0] : "";
+}
+
+export type StudioClipStopIntent = {
+    projectId: string;
+    nodeId: string;
+    segmentId: string;
+    childTaskId: string;
+};
+export type StudioClipStopTarget = { taskId: string; batch: boolean; plannedClips?: number };
+
+export function studioClipStopIntent(
+    projectId: string, productionSegmentId: string, clipGroups: unknown, clips: readonly StudioClipMedia[],
+): StudioClipStopIntent | undefined {
+    const formal = findSegmentTarget({ clipGroups }, productionSegmentId, "panel");
+    const matches = formal
+        ? clips.filter(clip => clip.nodeId === formal.nodeId && clip.id === formal.segmentId)
+        : clips.filter(clip => clip.targetId === productionSegmentId);
+    if (!projectId || matches.length !== 1) return;
+    const clip = matches[0];
+    if (!clip.nodeId || !clip.id || !clip.canvasTaskId) return;
+    return { projectId, nodeId: clip.nodeId, segmentId: clip.id, childTaskId: clip.canvasTaskId };
+}
+
+type ReadTasks = (taskId: string, summary: boolean) => Promise<readonly BackendRuntimeTask[]>;
+
+/** Revalidate the selected Clip's runtime identity. Never replace it with another active task. */
+export async function verifyStudioClipStopTarget(intent: StudioClipStopIntent, readTasks: ReadTasks): Promise<StudioClipStopTarget | undefined> {
+    const children = await readTasks(intent.childTaskId, true);
+    if (children.length !== 1) return;
+    const child = children[0];
+    if (child.id !== intent.childTaskId || child.kind !== "canvas-video" || !active(child)
+        || taskOwnerField(child, "projectId") !== intent.projectId
+        || taskOwnerField(child, "nodeId") !== intent.nodeId || taskOwnerField(child, "segmentId") !== intent.segmentId) return;
+
+    const parentId = taskOwnerField(child, "parentTaskId");
+    if (!parentId) {
+        // Contradictory parent claims must not silently turn a batch task into a single task.
+        if (taskOwnerClaims(child, "parentTaskId").size) return;
+        return { taskId: child.id, batch: false };
+    }
+    const parents = await readTasks(parentId, false);
+    if (parents.length !== 1) return;
+    const parent = parents[0];
+    if (parent.id !== parentId || parent.kind !== "canvas-h3-run" || !active(parent)
+        || taskOwnerField(parent, "projectId") !== intent.projectId) return;
+    const runPlan = parent.input?.runPlan as { plans?: unknown } | undefined;
+    const result = parent.result as { plans?: unknown } | null | undefined;
+    const plans = Array.isArray(runPlan?.plans) ? runPlan.plans : Array.isArray(result?.plans) ? result.plans : undefined;
+    if (plans && !plans.some(plan => plan?.nodeId === intent.nodeId && plan?.segmentId === intent.segmentId)) return;
+    return { taskId: parent.id, batch: !plans || plans.length > 1, plannedClips: plans?.length };
+}

@@ -79,11 +79,22 @@ export function CanvasNodePanelFrame({ children, isSmartGenerationNode, screenSi
                 const nodeRect = node.getBoundingClientRect();
                 const frameRect = frame.getBoundingClientRect();
                 const viewportRect = surface.getBoundingClientRect();
+                // In a compact canvas the two dock rows occupy almost its entire width.
+                // Leave both rows reachable without reserving space on desktop.
+                const compact = viewportRect.width <= 600;
+                const top = viewportRect.top + (compact ? 48 : 0);
+                const bottom = viewportRect.bottom - (compact ? 104 : 0);
                 const layout = canvasNodePanelLayout(
-                    { x: nodeRect.left + nodeRect.width / 2, y: nodeRect.bottom, top: nodeRect.top },
+                    { x: nodeRect.left + nodeRect.width / 2, y: nodeRect.bottom, top: nodeRect.top - (compact ? 54 : 0) },
                     { left: frameRect.left, top: frameRect.top, right: frameRect.right, bottom: frameRect.bottom, width: frameRect.width, height: frame.scrollHeight },
-                    { left: viewportRect.left, top: viewportRect.top, right: viewportRect.right, bottom: viewportRect.bottom, width: viewportRect.width, height: viewportRect.height },
+                    { left: viewportRect.left, top, right: viewportRect.right, bottom, width: viewportRect.width, height: bottom - top },
                 );
+                // A zoomed-in node can fill the entire phone. Give its editor
+                // a scrollable bottom sheet instead of a zero-height anchor.
+                if (compact && layout.maxHeight < Math.min(frame.scrollHeight, 96)) {
+                    layout.maxHeight = Math.max(0, Math.min(frame.scrollHeight, (bottom - top) * 0.6));
+                    layout.shiftY = bottom - 12 - layout.maxHeight - nodeRect.bottom;
+                }
                 frame.style.width = `${layout.width}px`;
                 frame.style.marginLeft = `${-layout.width / 2}px`;
                 frame.style.maxHeight = `${layout.maxHeight}px`;

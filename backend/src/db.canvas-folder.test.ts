@@ -6,9 +6,8 @@ import path from "node:path";
 import test from "node:test";
 
 import { BackendDatabase } from "./db.js";
-import { DATABASE_SCHEMA_VERSION } from "./database-upgrade.js";
 
-test("v7 迁移：把 v6 的 folder_id 搬到 drama_episodes，并给所有 drama 建 episode 1", (context) => {
+test("低于支持版本的 v6 库明确拒绝升级且不搬动画布归属", (context) => {
     const directory = mkdtempSync(path.join(tmpdir(), "infinite-canvas-folder-v7-"));
     context.after(() => rmSync(directory, { recursive: true, force: true }));
     const file = path.join(directory, "runtime.sqlite");
@@ -48,54 +47,12 @@ test("v7 迁移：把 v6 的 folder_id 搬到 drama_episodes，并给所有 dram
     `);
     legacy.close();
 
-    const db = new BackendDatabase(file);
+    assert.throws(() => new BackendDatabase(file), /Unsupported database schema version 6.*previous Backend/);
+    const preserved = new DatabaseSync(file, { readOnly: true });
     try {
-        // 1. v7 表已建
-        const tables = db["db"].prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='drama_episodes'").all() as Array<{ name: string }>;
-        assert.equal(tables.length, 1, "drama_episodes 表应存在");
-
-        // 2. canvas_projects.folder_id 已删
-        const cols = db["db"].prepare("PRAGMA table_info(canvas_projects)").all() as Array<{ name: string }>;
-        assert.ok(!cols.some((c) => c.name === "folder_id"), "canvas_projects.folder_id 应已删");
-
-        // 3. drama_episodes 自动建好
-        const eps1 = db.listDramaEpisodes("folder-1");
-        assert.equal(eps1.length, 1, "folder-1 应有 1 个 episode");
-        assert.equal(eps1[0].episodeNumber, 1);
-        assert.equal(eps1[0].canvasId, "project-1", "v6 的 canvas 自动挂到 episode 1");
-        assert.equal(Object.prototype.hasOwnProperty.call(db.getCanvasProject("project-1"), "folderId"), false, "旧 data_json.folderId 应清理");
-
-        const eps2 = db.listDramaEpisodes("folder-2");
-        assert.equal(eps2.length, 1, "folder-2 即使没画布也应有占位 episode");
-        assert.equal(eps2[0].canvasId, null);
-        assert.equal(db.listDramaEpisodes("folder-3").length, 0, "普通画布文件夹不应生成分集");
-
-        // 4. 查画布归属走 episode.canvasId
-        const epByCanvas = db.getDramaEpisodeByCanvasId("project-1");
-        assert.equal(epByCanvas?.dramaId, "folder-1");
-
-        // 5. listCanvasProjectsByDrama 返回 [{episode, canvas}]
-        const items = db.listCanvasProjectsByDrama("folder-1");
-        assert.equal(items.length, 1);
-        assert.equal(items[0].episode.id, eps1[0].id);
-        assert.equal(items[0].canvas?.id, "project-1");
-
-        // 固定制作画布不能从画布库删除
-        assert.throws(() => db.deleteCanvasProject("project-1"), /仍绑定制作对象/);
-        assert.equal(db.getDramaEpisode(eps1[0].id)?.canvasId, "project-1");
-
-        // 6. drama_episodes CRUD
-        const newEp = db.upsertDramaEpisode({ dramaId: "folder-1", episodeNumber: 2, title: "第二集", synopsis: "她离开", fullPlot: "她离开王府后查明旧案。", canvasId: null });
-        assert.equal(newEp.title, "第二集");
-        assert.equal(newEp.fullPlot, "她离开王府后查明旧案。");
-        assert.equal(db.listDramaEpisodes("folder-1").length, 2);
-        assert.equal(db.deleteDramaEpisode(newEp.id), 1);
-        assert.equal(db.listDramaEpisodes("folder-1").length, 1);
-
-        // 7. 后续迁移同样完整执行
-        const versions = db["db"].prepare("SELECT version FROM schema_migrations ORDER BY version").all() as Array<{ version: number }>;
-        assert.deepEqual(versions.map((v) => v.version), Array.from({ length: DATABASE_SCHEMA_VERSION - 5 }, (_, index) => index + 6).filter(version => version !== 18 && version !== 19));
-    } finally {
-        db.close();
-    }
+        assert.equal((preserved.prepare("SELECT MAX(version) AS version FROM schema_migrations").get() as { version: number }).version, 6);
+        assert.equal(preserved.prepare("SELECT name FROM sqlite_master WHERE name='drama_episodes'").get(), undefined);
+        assert.equal((preserved.prepare("SELECT folder_id FROM canvas_projects WHERE id='project-1'").get() as { folder_id: string }).folder_id, "folder-1");
+        assert.equal((preserved.prepare("SELECT COUNT(*) AS count FROM drama_projects").get() as { count: number }).count, 2);
+    } finally { preserved.close(); }
 });

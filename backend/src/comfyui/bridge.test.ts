@@ -191,9 +191,10 @@ test("H3 audit summary reads the submitted API graph instead of raw UI fields", 
     assert.equal(graph.nf_v15.inputs.DLSS_video_output_detail_strength, 1.5);
     assert.equal(graph.nf_v15.inputs.SageAttention, "auto");
     assert.equal(graph.nf_v15.inputs["H3专用注意力"], "H3专用Sage加速");
+    assert.equal(graph.nf_v15.inputs["时长秒"], 6);
     const summary = summarizeH3Workflow(graph, promptA);
     assert.deepEqual(summary, {
-        promptId: promptA, seed: 272289703718811, seedMode: "fixed", frames: 141, width: 960, height: 544,
+        promptId: promptA, seed: 272289703718811, seedMode: "fixed", frames: 158, width: 960, height: 544,
         steps: 3, sampler: "res_multistep", scheduler: "simple",
         loras: [{ name: "minimax/turbo.safetensors", strength: 1 }, { name: "minimax/cinematic.safetensors", strength: 0.7 }],
         attention: "H3专用Sage加速", sigma: "手动：1.0, 0.8, 0.5, 0.0",

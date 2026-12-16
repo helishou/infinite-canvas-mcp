@@ -53,7 +53,7 @@ interface Fixture {
     close: () => Promise<void>;
 }
 
-async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }]): Promise<Fixture> {
+async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "甲", start: { shotId: "shot-1" } }], imageModel = "fixture-image"): Promise<Fixture> {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-force-rewrite-"));
     const file = path.join(dir, "runtime.sqlite");
     const raw = new DatabaseSync(file);
@@ -155,7 +155,7 @@ async function fixture(utterances: unknown[] = [{ text: "我等你", speaker: "�
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const addr = server.address();
     const port = typeof addr === "object" && addr ? addr.port : 0;
-    const p = new DramaPipeline({ store, token: "t", baseUrl: `http://127.0.0.1:${port}`, resolveTextModel: () => "test-text-model" });
+    const p = new DramaPipeline({ store, token: "t", baseUrl: `http://127.0.0.1:${port}`, resolveTextModel: () => "test-text-model", resolveImageModel: () => imageModel });
 
     return {
         p, state,
@@ -318,7 +318,20 @@ test("rewritePrompts 选段：onlyIndexes 只写指定段，其余不动", async
     } finally { await f.close(); }
 });
 
-test("rewritePrompts：暂停态下可重写，但保持 status/pause_reason 一致、不唤醒出片作业", async () => {
+test("rewritePrompts：恢复前缺少必要模型时保留暂停和原任务，不向文本服务提交", async () => {
+    const f = await fixture(undefined, "");
+    try {
+        f.p.pause(DRAMA, "manual");
+        f.p.store.enqueue({ id: "j-assets", dramaId: DRAMA, episodeId: EP, kind: "assets", stage: "assets", dedupeKey: "dk-assets" });
+        await assert.rejects(f.p.rewritePrompts(EP), /PIPELINE_MODEL_MISSING.*图片/);
+        assert.equal(f.p.store.get(DRAMA)?.status, "paused");
+        assert.equal((f.p.store as any).db.prepare("SELECT pause_reason FROM drama_pipelines WHERE drama_id=?").get(DRAMA).pause_reason, "manual");
+        assert.equal(f.state.generationCalls, 0);
+        assert.equal(f.state.ops.length, 0);
+    } finally { await f.close(); }
+});
+
+test("rewritePrompts：显式重写通过模型门禁后同步恢复状态，不重置已失败的出片作业", async () => {
     const f = await fixture();
     try {
         // 模拟「手动暂停」+ 带旧提示词生成的下游作业（video/render 已 failed、script/assets 已 succeeded）
@@ -335,13 +348,13 @@ test("rewritePrompts：暂停态下可重写，但保持 status/pause_reason 一
 
         const result = await f.p.rewritePrompts(EP);
         assert.equal(result.written, 1, "即使处于暂停态，显式重写也能完成");
-        // 关键回归：重写后必须保持一致的暂停态，不能出现「pause_reason=manual 但 status=running」
+        // requestDramaWork 是显式恢复，不能出现「pause_reason=manual 但 status=running」
         // 那种界面显示暂停、调度器仍在派发出片的分裂状态。
-        assert.equal(f.p.store.get(DRAMA)?.status, "paused", "重写不把流水线改成 running");
+        assert.equal(f.p.store.get(DRAMA)?.status, "running");
         const pausedRow = (f.p.store as any).db.prepare("SELECT pause_reason FROM drama_pipelines WHERE drama_id=?").get(DRAMA);
-        assert.equal(pausedRow?.pause_reason, "manual", "pause_reason 保持 manual，与 status 一致");
+        assert.equal(pausedRow?.pause_reason, null, "恢复必须清理暂停原因");
         const byId = (id: string) => f.p.store.job(id)!;
-        assert.equal(byId("j-video").status, "failed", "暂停态下重写不重排出片作业，不触发出片");
+        assert.equal(byId("j-video").status, "failed", "重写不重置失败的出片作业");
         assert.equal(byId("j-video").attempt, 5, "视频作业 attempt 不被重置");
         assert.equal(byId("j-render").status, "failed", "渲染作业同样不被唤醒");
     } finally { await f.close(); }

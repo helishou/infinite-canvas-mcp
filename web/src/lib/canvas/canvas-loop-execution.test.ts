@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { loopForGenerationCommand, resolveLoopInputPlan, runLoopGenerationRounds, singleLoopOutputBinding, upstreamLoopForGeneration } from "./canvas-loop-execution";
+import { loopForGenerationCommand, loopInputIssue, resolveLoopInputPlan, runLoopGenerationRounds, singleLoopOutputBinding, upstreamLoopForGeneration } from "./canvas-loop-execution";
 import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
 
 function node(id: string, type: CanvasNodeData["type"], metadata: CanvasNodeData["metadata"] = {}): CanvasNodeData {
@@ -83,4 +83,23 @@ test("并行轮次有上限，失败取消时已领取任务各自收尾", async
     release();
     await running;
     assert.deepEqual(started, [0, 1, 2]);
+});
+
+test("循环预检先拒绝混合媒体，再检查类型与起始槽；文字和自身输入无需图片", () => {
+    const image = { type: "image" } as const;
+    const video = { type: "video" } as const;
+    const audio = { type: "audio" } as const;
+    const empty = resolveLoopInputPlan({}, 0, 0);
+    const images = resolveLoopInputPlan({}, 1, 0);
+    assert.equal(loopInputIssue({}, "video", [video, image], images), "canvas.loopNode.mixedMedia");
+    assert.equal(loopInputIssue({}, "audio", [image], images), "canvas.loopNode.mediaMismatch");
+    assert.equal(loopInputIssue({}, "image", [audio], resolveLoopInputPlan({}, 0, 0, 1)), "canvas.loopNode.mediaMismatch");
+    assert.equal(loopInputIssue({}, "video", [video], images), "canvas.loopNode.mediaMismatch");
+    assert.equal(loopInputIssue({}, "text", [image], images), undefined);
+    assert.equal(loopInputIssue({}, "video", [image], images), undefined);
+    assert.equal(loopInputIssue({}, "image", [image], resolveLoopInputPlan({ loopStart: 2 }, 1, 0)), "canvas.loopNode.noMediaAtStart");
+    assert.equal(loopInputIssue({}, "image", [], empty), "canvas.loopNode.noInput");
+    assert.equal(loopInputIssue({ model: "fixture" }, "image", [], empty), undefined);
+    assert.equal(loopInputIssue({ loopPromptEnabled: true, loopPrompt: "legacy", loopPrompts: [] }, "image", [], empty), "canvas.loopNode.noInput");
+    assert.equal(loopInputIssue({}, "text", [{ type: "text" }], empty), undefined);
 });

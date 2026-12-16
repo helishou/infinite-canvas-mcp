@@ -109,10 +109,15 @@ function safeJson(value: string) {
     }
 }
 
+export class WorkflowCatalogError extends Error {
+    constructor(readonly status: number, message: string) { super(message); }
+}
+
 export class WorkflowCatalog {
     private readonly cache = new Map<string, WorkflowConfig | null>();
     private refreshedAt = 0;
-    private refreshing: Promise<void> | null = null;
+    private listing: { result: Promise<WorkflowListItem[]>; pending: boolean } | null = null;
+    private resolving: Promise<EngineTarget | null> | null = null;
     private picked: { target: EngineTarget; at: number } | null = null;
 
     constructor(private readonly candidates: () => EngineTarget[]) {}
@@ -120,14 +125,19 @@ export class WorkflowCatalog {
     /** 探测候选渠道，选第一个 /health 有响应的；结果缓存 60 秒。 */
     private async resolve(): Promise<EngineTarget | null> {
         if (this.picked && Date.now() - this.picked.at < 60_000) return this.picked.target;
-        const target = await probeEngineTarget(this.candidates());
-        this.picked = target ? { target, at: Date.now() } : null;
-        return target;
+        if (this.resolving) return this.resolving;
+        this.resolving = probeEngineTarget(this.candidates()).then((target) => {
+            this.picked = target ? { target, at: Date.now() } : null;
+            return target;
+        }).finally(() => {
+            this.resolving = null;
+        });
+        return this.resolving;
     }
 
     private async request<T>(path: string, init?: { method?: string; body?: unknown }): Promise<T> {
         const target = await this.resolve();
-        if (!target) throw new Error("找不到可用的执行引擎渠道，无法访问工作流");
+        if (!target) throw new WorkflowCatalogError(503, "找不到可用的执行引擎渠道，无法访问工作流");
         const response = await fetch(`${target.baseUrl}${path}`, {
             method: init?.method ?? "GET",
             headers: {
@@ -147,29 +157,14 @@ export class WorkflowCatalog {
                     : raw && typeof raw === "object" && typeof (raw as { message?: unknown }).message === "string"
                       ? String((raw as { message: string }).message)
                       : `${response.status} ${response.statusText}`;
-            throw new Error(message);
+            throw new WorkflowCatalogError(response.status, message);
         }
         return (payload ?? {}) as T;
     }
 
     /** 重新拉一次工作流列表，刷新 `getConfig` 用的同步快照。 */
     async refresh(): Promise<void> {
-        // 还没配引擎渠道时不算错误：启动阶段目录为空，配好渠道后自动填上。
-        if (!(await this.resolve())) return;
-        if (this.refreshing) return this.refreshing;
-        this.refreshing = (async () => {
-            try {
-                const list = await this.request<{ data?: WorkflowListItem[] }>("/api/workflows");
-                this.cache.clear();
-                for (const item of list.data ?? []) {
-                    this.cache.set(item.name, item.config ?? null);
-                }
-                this.refreshedAt = Date.now();
-            } finally {
-                this.refreshing = null;
-            }
-        })();
-        return this.refreshing;
+        await this.list();
     }
 
     private maybeRefresh() {
@@ -196,11 +191,26 @@ export class WorkflowCatalog {
     }
 
     async list(): Promise<WorkflowListItem[]> {
-        if (!(await this.resolve())) return [];
+        if (this.listing?.pending) return this.listing.result;
+        const result: Promise<WorkflowListItem[]> = this.loadList().then((items) => {
+            // 写入确认后，旧读者跟随写后的那一批（即使新请求先返回），不能用迟到的列表回滚字段、输出或渠道。
+            if (this.listing?.result !== result) return this.listing?.result ?? this.list();
+            if (!items) return [];
+            this.cache.clear();
+            for (const item of items) this.cache.set(item.name, item.config ?? null);
+            this.refreshedAt = Date.now();
+            return items;
+        }).finally(() => {
+            if (this.listing?.result === result) this.listing.pending = false;
+        });
+        this.listing = { result, pending: true };
+        return result;
+    }
+
+    private async loadList(): Promise<WorkflowListItem[] | null> {
+        // 还没配引擎渠道时不算错误；此时保留最后一次成功的同步快照。
+        if (!(await this.resolve())) return null;
         const list = await this.request<{ data?: WorkflowListItem[] }>("/api/workflows");
-        this.cache.clear();
-        for (const item of list.data ?? []) this.cache.set(item.name, item.config ?? null);
-        this.refreshedAt = Date.now();
         return list.data ?? [];
     }
 
@@ -209,11 +219,18 @@ export class WorkflowCatalog {
     }
 
     async upload(name: string, workflow: Record<string, unknown>): Promise<{ name: string }> {
-        return this.request<{ name: string }>("/api/workflows", { method: "POST", body: { name, workflow } });
+        const uploaded = await this.request<{ name: string }>("/api/workflows", { method: "POST", body: { name, workflow } });
+        this.listing = null;
+        return uploaded;
     }
 
     async importPackage(fallbackName: string, value: unknown): Promise<{ name: string }> {
-        return this.request<{ name: string }>("/api/workflows/import", { method: "POST", body: { fallbackName, package: value } });
+        const imported = await this.request<{ name: string }>("/api/workflows/import", { method: "POST", body: { fallbackName, package: value } });
+        // 导入时引擎可能继承同档案的字段，不能直接拿包内配置替换快照。
+        this.listing = null;
+        this.cache.delete(imported.name);
+        this.refreshedAt = 0;
+        return imported;
     }
 
     async exportPackage(name: string): Promise<WorkflowPackage> {
@@ -221,14 +238,21 @@ export class WorkflowCatalog {
     }
 
     async delete(name: string): Promise<{ ok: true }> {
-        return this.request<{ ok: true }>(`/api/workflows/${encodeURIComponent(name)}`, { method: "DELETE" });
+        const deleted = await this.request<{ ok: true }>(`/api/workflows/${encodeURIComponent(name)}`, { method: "DELETE" });
+        this.listing = null;
+        this.cache.delete(name);
+        return deleted;
     }
 
     async renameTitle(name: string, title: string): Promise<{ name: string; title: string }> {
-        return this.request<{ name: string; title: string }>(`/api/workflows/${encodeURIComponent(name)}/title`, {
+        const renamed = await this.request<{ name: string; title: string }>(`/api/workflows/${encodeURIComponent(name)}/title`, {
             method: "PUT",
             body: { title },
         });
+        this.listing = null;
+        const config = this.cache.get(name);
+        if (config) this.cache.set(name, { ...config, title: renamed.title });
+        return renamed;
     }
 
     async saveWorkflow(name: string, workflow: Record<string, unknown>): Promise<{ workflow: Record<string, unknown> }> {
@@ -243,6 +267,7 @@ export class WorkflowCatalog {
             method: "PUT",
             body: { config },
         });
+        this.listing = null;
         this.cache.set(name, saved.config ?? null);
         return saved;
     }
@@ -253,6 +278,13 @@ export class WorkflowCatalog {
             method: "POST",
             body: { fields, ...(clientTaskId ? { clientTaskId } : {}) },
         });
+    }
+
+    async getTask(id: string): Promise<{
+        status: string; error?: string | null;
+        media?: Array<{ url: string; storage_key?: string; mime_type?: string; filename?: string }>;
+    }> {
+        return this.request(`/api/tasks/${encodeURIComponent(id)}`);
     }
 
     async getComboOptions(name: string): Promise<Record<string, Record<string, string[]>>> {

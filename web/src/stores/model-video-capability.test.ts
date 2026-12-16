@@ -26,7 +26,7 @@ function configWith(models: Array<Record<string, unknown>>): AiConfig {
     } as unknown as AiConfig;
 }
 
-test("设置页读取视频能力：有登记就读真值，没登记绝不脑补默认值", () => {
+test("有效视频能力：仅已知视频模型默认有声，显式无声优先，未知模型保持空值", () => {
     const config = configWith([
         {
             name: "H3 首尾帧", capability: "video",
@@ -41,9 +41,22 @@ test("设置页读取视频能力：有登记就读真值，没登记绝不脑�
     });
     assert.deepEqual(modelVideoCapabilitiesOf(config, "H3 首尾帧"), modelVideoCapabilitiesOf(config, "engine-local::H3 首尾帧"));
     assert.deepEqual(modelVideoCapabilitiesOf(config, "engine-local::无声模型"), { generateAudio: false, tailFrameChain: false });
-    assert.deepEqual(modelVideoCapabilitiesOf(config, "engine-local::未知模型"), {});
+    assert.deepEqual(modelVideoCapabilitiesOf(config, "engine-local::未知模型"), { generateAudio: true });
+    assert.equal(Object.hasOwn(config.channels[0].models[2], "generateAudio"), false, "读取有效能力不得改写模型登记");
     assert.deepEqual(modelVideoCapabilitiesOf(config, "engine-local::不存在"), {});
     assert.deepEqual(normalizeModelVideoCapabilities({ videoRatios: ["16:9 (Widescreen)", "原图比例"] }), { videoRatios: ["16:9"] });
+});
+
+test("持久化不会给未声明的模型写入声音能力，非视频模型在读取时也不推断", () => {
+    const models = normalizeChannelModels([
+        { name: "图片", capability: "image" }, { name: "文本", capability: "text" },
+        { name: "声音", capability: "audio" }, { name: "视频", capability: "video" },
+    ]);
+    const config = configWith(models);
+    for (const model of models) {
+        assert.equal(Object.hasOwn(model, "generateAudio"), false);
+        assert.deepEqual(modelVideoCapabilitiesOf(config, model.name), model.capability === "video" ? { generateAudio: true } : {});
+    }
 });
 
 test("normalizeConfig 持久化往返不吞掉能力字段，非法值被丢弃", () => {

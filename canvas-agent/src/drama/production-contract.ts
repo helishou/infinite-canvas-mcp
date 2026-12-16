@@ -2,7 +2,7 @@ import { z } from "zod";
 import { isH3StyleTemplateId } from "../plugins/minimax-h3/style-templates.js";
 export { productionSceneEntries, productionScriptGroups } from "./production-directory.js";
 export { productionEntities, productionEntityBinding, productionEntityDescriptionField, productionEntityText, type ProductionEntityBinding } from "./production-entities.js";
-export { productionWorkspaceSchemas, productionWorkspaceDescriptions, productionWorkspaceToolNames, productionWorkspaceRequest } from "./production-workspace-contract.js";
+export { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionWorkspaceDescriptions, productionWorkspaceToolNames, productionWorkspaceRequest } from "./production-workspace-contract.js";
 export { productionToolPreflightRequest, productionToolPreflight } from "./production-tool-preflight.js";
 
 const id = z.string().trim().min(1);
@@ -633,12 +633,7 @@ export { productionReadSchema, productionReadQuery, projectProductionRead, proje
 export { productionNumbering, resolveProductionTarget, type ProductionNumbering } from "./production-numbering.js";
 export { assertProductionSourceFields, validateProductionSourceFields } from "./production-source-fields.js";
 
-/** Stable wire hashing input shared by offline adapters and Backend. */
-export function canonicalProduction(value: unknown): string {
-    if (Array.isArray(value)) return `[${value.map(canonicalProduction).join(",")}]`;
-    if (value && typeof value === "object") return `{${Object.entries(value).filter(([, v]) => v !== undefined).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([k, v]) => `${JSON.stringify(k)}:${canonicalProduction(v)}`).join(",")}}`;
-    return JSON.stringify(value);
-}
+export { canonicalProduction } from "./production-canonical.js";
 
 export const scriptBlockSchema = z.object({
     id,
@@ -881,6 +876,7 @@ export const episodeProductionDataSchema = z.object({
 /** Historical published/revision snapshots can be read, but the current draft and every write use v2. */
 export const episodeProductionHistoryDataSchema = episodeProductionDataSchema.extend({ director: directorProductionHistorySchema.optional() });
 
+const canvasClipEditTargetSchema = z.object({ projectId: id, nodeId: id, segmentId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict();
 export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
@@ -911,7 +907,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("repartition_director_clips"), shotIds: z.array(id).min(1), segments: z.array(z.record(z.unknown())).min(1) }).strict(),
     z.object({ type: z.literal("reverse_sync_director_prompt"), segmentId: id, artifactId: id, sourceHash: hash, basePromptHash: hash, prompt: z.string(), canvasRevision: z.number().int().nonnegative() }).strict(),
     z.object({ type: z.literal("edit_director_continuity"), changes: z.array(z.object({ collection: z.enum(["facts", "timelines", "initial", "events", "requirements", "coverage"]), action: z.enum(["upsert", "delete"]), id, value: z.record(z.unknown()).optional() }).strict()).min(1) }).strict(),
-    z.object({ type: z.literal("replace_director_clip_storyboard"), segmentId: id, segment: z.record(z.unknown()).optional(), patch: z.boolean().optional(), shots: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()).optional(), keyframeBindings: z.array(z.object({ shotId: id, assetId: id, bindingId: id, nodeId: id.optional(), containerNodeId: id.optional(), clearNodeId: z.boolean().optional(), storageKey: id.optional(), label: z.string().optional() }).strict()).optional(), removedStoryboardBindingIds: z.array(id).optional() }).strict(),
+    z.object({ type: z.literal("replace_director_clip_storyboard"), segmentId: id, segment: z.record(z.unknown()).optional(), patch: z.boolean().optional(), shots: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()).optional(), keyframeBindings: z.array(z.object({ shotId: id, assetId: id, bindingId: id, nodeId: id.optional(), containerNodeId: id.optional(), clearNodeId: z.boolean().optional(), storageKey: id.optional(), label: z.string().optional() }).strict()).optional(), removedStoryboardBindingIds: z.array(id).optional(), canvasEdit: canvasClipEditTargetSchema.optional() }).strict(),
     z.object({ type: z.literal("request_director_clip_refresh"), segmentId: id }).strict(),
     z.object({ type: z.literal("request_director_shot_refresh"), shotIds: z.array(id).min(1).refine(values => new Set(values).size === values.length, "Shot ID 不能重复") }).strict(),
     /**
@@ -936,7 +932,8 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
      * 投影层按该覆写重排并启停 H3 Clip 的 referenceBindings；mode=auto 清除覆写恢复自动派生。
      * order/disabled 都是 H3 Clip 上稳定的 binding ID（见 segment.referenceBindings[].id）。
      */
-    z.object({ type: z.literal("set_segment_reference_policy"), segmentId: id, mode: z.enum(["auto", "manual"]).optional(), order: z.array(id).optional(), disabled: z.array(id).optional(), additions: z.array(z.record(z.unknown())).optional(), additionsMode: z.enum(["append", "replace"]).optional(), excluded: z.array(z.record(z.unknown())).optional() }).strict(),
+    z.object({ type: z.literal("set_segment_reference_policy"), segmentId: id, mode: z.enum(["auto", "manual"]).optional(), order: z.array(id).optional(), disabled: z.array(id).optional(), additions: z.array(z.record(z.unknown())).optional(), additionsMode: z.enum(["append", "replace"]).optional(), excluded: z.array(z.record(z.unknown())).optional(),
+        canvasEdit: canvasClipEditTargetSchema.optional() }).strict(),
     /**
      * 段级换造型：把本段所有镜头对该角色的参考切到指定造型图（storageKey 来自角色节点 characterImages）。
      * 造型用 subject_registry 的 selected_result 服装绑定承载，绑定按 (主体, 图片) 幂等复用；
@@ -975,6 +972,18 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
 ]);
 
 const productionOperationInputSchema = productionOperationSchema.superRefine((operation, context) => {
+    if (operation.type === "set_director_clip_prompt") {
+        // Reject mixed addresses before the writer can silently ignore one of two conflicting targets.
+        const shotOnly = operation.shotId && !operation.nodeId && !operation.segmentId;
+        const clipOnly = !operation.shotId && operation.nodeId && operation.segmentId;
+        if (!shotOnly && !clipOnly) context.addIssue({
+            code: z.ZodIssueCode.custom, message: "请只传 shotId，或只传完整的 nodeId + segmentId",
+        });
+        if ((typeof operation.prompt === "string" && !operation.prompt.trim()) || (operation.prompt === undefined) === (operation.replacements === undefined)) context.addIssue({
+            code: z.ZodIssueCode.custom, path: ["prompt"], message: "请二选一：非空 prompt 或 replacements",
+        });
+        return;
+    }
     if (operation.type !== "patch_director_source") return;
     const allowed = new Set<string>(directorPatchFields[operation.entity as keyof typeof directorPatchFields] as readonly string[]);
     for (const field of Object.keys(operation.patch)) if (!allowed.has(field)) {
@@ -1038,8 +1047,30 @@ export type ProductionDiagnosticDetails = {
 export type ProductionDiagnostic = { code: string; path: string; targetId?: string; shotId?: string; origin?: "source" | "compiler"; matchedText?: string; blockingActions?: ProductionBlockingAction[]; blocksCompilation?: boolean; message: string; severity: "error" | "warning" | "unverified"; example?: unknown; details?: ProductionDiagnosticDetails; blockingRun?: { runId: string; status: string; taskIds: string[] }; nextAction?: ProductionNextAction;
     /** 写操作校验失败时定位到具体操作与字段，供调用方一次改对后重提。 */
     opIndex?: number; opType?: string; fieldPath?: string; unexpectedKeys?: string[]; allowedFields?: string[] };
-export const diagnosticBlocksAction = (diagnostic: ProductionDiagnostic, action: ProductionBlockingAction) =>
-    diagnostic.blockingActions ? diagnostic.blockingActions.includes(action) : diagnostic.severity === "error" && (action !== "compile" || diagnostic.blocksCompilation !== false);
+// Worker messages, stored receipts and compact Web diagnostics do not all carry
+// the complete diagnostic. Policy only depends on these fields, not the text.
+type DiagnosticActionFields = { severity?: string; blockingActions?: readonly string[]; blocksCompilation?: boolean };
+export function diagnosticBlocksAction(diagnostic: ProductionDiagnostic | DiagnosticActionFields, action: ProductionBlockingAction) {
+    // An explicit empty array means advisory, even for an error.
+    if (Array.isArray(diagnostic.blockingActions)) return diagnostic.blockingActions.includes(action);
+    return diagnostic.severity === "error" && (action !== "compile" || diagnostic.blocksCompilation !== false);
+}
+
+/** Old compiler records with no recognized severity were treated as errors. */
+export function blocksCompilationDiagnostic(item: DiagnosticActionFields) {
+    const severity = item.severity === "warning" || item.severity === "unverified" ? item.severity : "error";
+    return diagnosticBlocksAction({ severity, blockingActions: item.blockingActions, blocksCompilation: item.blocksCompilation }, "compile");
+}
+
+// A missing target alone does not turn a quality issue into a global rejection.
+const globalCompilationFailures = new Set([
+    "COMPILE_STAGE_NOT_READY", "COMPILE_HISTORICAL_FIXTURE", "COMPILE_PREFLIGHT_UNAVAILABLE",
+    "ENGINE_UNAVAILABLE", "ENGINE_MISMATCH", "INVALID_SCHEMA", "SOURCE_HASH_MISMATCH",
+]);
+export function isGlobalCompilationBlocker(item: DiagnosticActionFields & { code?: string; targetId?: string }) {
+    return !item.targetId && globalCompilationFailures.has(item.code || "") && blocksCompilationDiagnostic(item);
+}
+
 export type ProductionPreflight = { readyTargets?: string[]; blockedTargets?: Array<{ targetId: string; code: string; message: string }>; warnings?: Array<{ targetId: string; code: string; message: string }>; planHash?: string; canvasRevision?: number; valid: boolean; contractVersion: string; engine: DirectorProduction["engine"] | null; revision: number | null; diagnostics: ProductionDiagnostic[]; generationReady: boolean; compileReady?: boolean; replayed?: boolean; nextActions?: ProductionNextAction[] };
 export type DirectorRunStart = z.infer<typeof directorRunStartSchema>;
 

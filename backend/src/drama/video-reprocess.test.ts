@@ -139,3 +139,60 @@ test("HTTP 端点接线：POST /drama/episodes/:id/segments/:segId/reprocess-vid
     assert.equal(missing.status, 409);
     assert.equal((await missing.json() as Record<string, unknown>).code, "NO_GENERATED_VIDEO");
 });
+
+test("a newer same-Clip attempt without video does not offer recovery of an older failure", (t) => {
+    const f = fixture(t);
+    f.db.createGenerationLog({ projectId: "canvas", nodeId: "h3", segmentId: "clip-1", status: "failed", platform: "h3",
+        runtimeTaskId: "new-no-output", startedAt: "2099-01-01T00:00:00.000Z", outputs: [] });
+    assert.throws(() => findReprocessableVideo(f.deps, "ep", "clip-1"), /本段最近一次视频尝试没有/);
+});
+
+test("an archived carrier reusing the Clip ID cannot supply active recovery", (t) => {
+    const f = fixture(t);
+    const project = f.db.getCanvasProject("canvas")!;
+    f.db.applyCanvasProjectOperations("canvas", project.revision, [{ type: "add_node", node: {
+        id: "archived-h3", type: "minimax-h3", position: { x: 0, y: 0 }, metadata: {
+            productionArchiveLabel: "已归档", segments: [{ id: "clip-1", status: "error" }],
+        },
+    } }], { runtimeWrite: true });
+    f.db.createGenerationLog({ projectId: "canvas", nodeId: "archived-h3", segmentId: "clip-1", status: "failed", platform: "h3",
+        runtimeTaskId: "archived-video", startedAt: "2099-01-01T00:00:00.000Z", outputs: f.log.outputs });
+    assert.equal(findReprocessableVideo(f.deps, "ep", "clip-1").log.id, f.log.id);
+});
+
+test("reprocessing cannot overwrite a newer task during asynchronous verification", async (t) => {
+    const f = fixture(t);
+    const checking = reprocessSegmentVideo(f.deps, "ep", "clip-1");
+    f.stores.tasks.create("new-task", "canvas-video", { projectId: "canvas", nodeId: "h3", segmentId: "clip-1" }, {});
+    f.stores.tasks.update("new-task", { status: "running" });
+    f.db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { runtimeTaskId: "new-task", status: "loading" } }], { runtimeWrite: true });
+    await assert.rejects(checking, /仍在运行/);
+    assert.equal(segmentOf(f).runtimeTaskId, "new-task");
+    assert.equal(f.db.getGenerationLog(f.log.id)?.status, "failed");
+});
+
+test("a receipt linked to a task on another node is not recovery authority", (t) => {
+    const f = fixture(t);
+    f.stores.tasks.create("task-1", "canvas-video", { projectId: "canvas", nodeId: "other-node", segmentId: "clip-1" }, {});
+    f.stores.tasks.update("task-1", { status: "failed" });
+    assert.throws(() => findReprocessableVideo(f.deps, "ep", "clip-1"), /画布绑定不一致/);
+});
+
+test("an input edit during verification survives and prevents old writeback", async (t) => {
+    const f = fixture(t);
+    const checking = reprocessSegmentVideo(f.deps, "ep", "clip-1");
+    f.db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { prompt: "updated prompt while checking" } }], { runtimeWrite: true });
+    await assert.rejects(checking, /期间本段输入或回执已变化/);
+    assert.equal(segmentOf(f).prompt, "updated prompt while checking");
+    assert.equal(f.db.getGenerationLog(f.log.id)?.status, "failed");
+});
+
+test("a receipt write error rolls back the canvas and its history together", async (t) => {
+    const f = fixture(t);
+    t.mock.method(f.db, "updateGenerationLog", () => { throw new Error("injected write error"); });
+    await assert.rejects(reprocessSegmentVideo(f.deps, "ep", "clip-1"), /injected write error/);
+    assert.equal(segmentOf(f).resultStorageKey, "");
+    assert.equal(f.db.getGenerationLog(f.log.id)?.status, "failed");
+});

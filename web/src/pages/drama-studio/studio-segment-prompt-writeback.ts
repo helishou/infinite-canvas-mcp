@@ -40,12 +40,20 @@ export function assertManualSaveSixSectionPrompt(currentPromptText: string, next
     return nextPromptText;
 }
 
+export type SegmentPromptWrite = { promptWriteTaskId: string; sourceHash: string };
+
+/** A failed, incomplete or longer optional condensation does not replace the validated draft. */
+export function selectCondensedSegmentPrompt(original: string, candidate: string): string {
+    return Array.from(candidate).length < Array.from(original).length && validateH3SixSectionPrompt(candidate).ok
+        ? candidate : original;
+}
+
 /** 写回失败的阶段标记：模型已成功、正文已拿到，仅画布 ops 被拒。错误文案点明阶段，正文可直接重试写回。 */
 export class SegmentPromptWritebackError extends Error {
     readonly stage = "writeback" as const;
     /** 已撰写成功的正文：写回失败时不丢弃，调用方可据此重试写回而不必重调模型。 */
     readonly promptText: string;
-    constructor(cause: unknown, promptText = "") {
+    constructor(cause: unknown, promptText = "", readonly write?: SegmentPromptWrite) {
         super(`提示词已撰写成功，但写回画布失败：${cause instanceof Error ? cause.message : String(cause || "")}（正文未丢失，可直接重试写回，无需重新调用模型）`);
         this.name = "SegmentPromptWritebackError";
         this.promptText = promptText;
@@ -68,7 +76,7 @@ export function segmentPromptFailureLabel(error: unknown): string {
  * 写回失败时正文的留存策略：能拿到正文就返回 {segmentId, promptText} 供「重试写回」，
  * 拿不到（手动保存失败由编辑框保留原文）返回 null。重试写回不重新调用模型。
  */
-export function segmentPromptWritebackRetry<T extends { segmentId: string; promptText: string }>(error: unknown, fallback?: T): T | null {
+export function segmentPromptWritebackRetry<T extends { segmentId: string; promptText: string }>(error: unknown, fallback?: T): (T & { write?: SegmentPromptWrite }) | null {
     if (isSegmentPromptWritebackError(error) && error.promptText.trim()) {
         return { ...fallback, segmentId: fallback?.segmentId || "", promptText: error.promptText } as T;
     }

@@ -1,6 +1,7 @@
 import type { CanvasConnection, CanvasNodeContext, CanvasNodeData } from "@infinite-canvas/plugin-sdk";
 import type { H3Ref } from "../types";
 import { sameRef } from "./h3-compatibility";
+import { REFERENCE_ROLES } from "../../../../../canvas-agent/src/canvas/reference-contract";
 
 // H3 参考素材的运行上限（与 ComfyUI 侧 NanFengH3MultiReferenceGeneratorV15 的输入数一致：
 // 图片1..图片9、视频1..视频3、音频1..音频3）。ref 槽位本身不限数量，超过上限的素材提交时会被拒绝。
@@ -212,15 +213,16 @@ export function normalizeDroppedH3Ref(event: React.DragEvent<HTMLElement>): H3Re
     let value: Record<string, unknown> = {};
     try { value = JSON.parse(encoded || fallback) as Record<string, unknown>; } catch { value = { url: fallback }; }
     const url = String(value.url || value.dataUrl || value.localUrl || value.originalLocalUrl || value.sourceUrl || value.path || "").trim();
-    if (!url) return null;
-    const kind = String(value.kind || value.type || "image").toLowerCase();
+    const storageKey = storageKeyOf(value);
+    if (!url && !storageKey) return null;
+    const kind = String(value.kind || value.type || storageKey?.split(":", 1)[0] || "image").toLowerCase();
     if (value.origin === "h3-output" && kind.startsWith("video")) return null;
     const role = referenceRoleOf(value.role);
     return {
         url,
         name: String(value.name || url.split(/[\\/]/).pop() || "Ref"),
         type: kind.startsWith("video") ? "video" : kind.startsWith("audio") ? "audio" : "image",
-        storageKey: storageKeyOf(value),
+        storageKey,
         mimeType: String(value.mimeType || "") || undefined,
         ...(role ? { role } : {}),
         ...(value.subjectId ? { subjectId: String(value.subjectId) } : {}),
@@ -240,7 +242,7 @@ export function isH3OutputVideoDrop(event: { dataTransfer: { getData: (mime: str
 }
 
 function referenceRoleOf(value: unknown): H3Ref["role"] | undefined {
-    return value === "character_turnaround" || value === "storyboard" || value === "scene" || value === "motion_reference" || value === "audio_reference" ? value : undefined;
+    return REFERENCE_ROLES.find(role => role === value);
 }
 
 // 解析拖拽事件：如果是角色资产 / 角色节点 payload，返回每张 outfit 拆出的 image ref 列表；否则返回空。

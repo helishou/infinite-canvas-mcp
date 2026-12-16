@@ -5,16 +5,24 @@ import { createZip } from "@/lib/zip";
 import { readAllPages } from "@/lib/read-all-pages";
 import { getMediaBlob } from "@/services/file-storage";
 import { getImageBlob } from "@/services/image-storage";
-import { fetchBackendGenerationLogs, fetchBackendTasks } from "@/services/backend-api";
+import { fetchBackendGenerationLogs, fetchBackendProject, fetchBackendTasks } from "@/services/backend-api";
 import type { CanvasExportAsset, CanvasExportFile } from "@/types/canvas-export";
-import { ensureCanvasProjectLoaded, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { flushCanvasProjectBeforeGeneration, useCanvasStore, type CanvasProject } from "@/stores/canvas/use-canvas-store";
+import { canvasArchiveMediaKeys, canvasArchiveSha256, portableCanvasArchiveProject, rebaseCanvasArchiveMedia } from "./canvas-archive";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 
 export async function exportCanvasProjects(projects: CanvasProject[], fileName = i18n.t("canvas.export.defaultProjectName")) {
     async function* archiveFiles() {
         const exportedProjects: CanvasExportFile["projects"] = [];
         for (const item of projects) {
-            const project = item.summary ? await ensureCanvasProjectLoaded(item.id) : item;
+            // A cached consumer may still display yesterday's shared source. Export the saved
+            // backend view (already hydrated with the canonical source), not the window's mirror.
+            if (!item.summary) await flushCanvasProjectBeforeGeneration(item.id, "export");
+            const remote = (await fetchBackendProject(item.id)).project as unknown as CanvasProject;
+            if (remote.nodes.some(node => node.metadata?.sharedAssetReference && (node.metadata as Record<string, unknown>).sharedAssetMissing === true)) {
+                throw new Error("共享来源已不存在，无法导出完整快照；请恢复来源或在画布中确认已保存的独立素材");
+            }
+            const project = portableCanvasArchiveProject({ ...remote, folderId: item.folderId ?? remote.folderId });
             const [logs, tasks] = await Promise.all([
                 readAllPages(async (offset) => {
                     const response = await fetchBackendGenerationLogs({ projectId: project.id, limit: 500, offset });
@@ -30,27 +38,24 @@ export async function exportCanvasProjects(projects: CanvasProject[], fileName =
             const taskSummaries = tasks.filter((task) => ["succeeded", "failed", "cancelled"].includes(task.status));
             const files: CanvasExportAsset[] = [];
             const folder = useCanvasStore.getState().folders.find((item) => item.id === project.folderId);
-            for (const storageKey of collectStorageKeys({ project, logs, taskSummaries, folder })) {
+            const archive = { project, logs: logs as Array<Record<string, unknown>>, taskSummaries: taskSummaries as Array<Record<string, unknown>> };
+            const keys = new Set(canvasArchiveMediaKeys({ ...archive, folder }));
+            for (const storageKey of keys) {
                 const blob = storageKey.startsWith("image:") ? await getImageBlob(storageKey) : await getMediaBlob(storageKey);
                 if (!blob) throw new Error(`导出失败：媒体 ${storageKey} 缺失`);
-                const path = `projects/${project.id}/files/${safeFileName(storageKey)}.${fileExtension(blob.type, storageKey)}`;
-                files.push({ storageKey, path, mimeType: blob.type || "application/octet-stream", bytes: blob.size, sha256: await sha256(blob) });
+                const path = `projects/${project.id}/files/${encodeURIComponent(storageKey)}.${fileExtension(blob.type, storageKey)}`;
+                files.push({ storageKey, path, mimeType: blob.type || "application/octet-stream", bytes: blob.size, sha256: await canvasArchiveSha256(blob) });
                 yield { name: path, data: blob };
             }
-            exportedProjects.push({ project, files, logs: logs as Array<Record<string, unknown>>, taskSummaries: taskSummaries as Array<Record<string, unknown>> });
+            exportedProjects.push({ ...rebaseCanvasArchiveMedia(archive, keys, key => `/media/${encodeURIComponent(key)}`), files });
         }
         const folderIds = new Set(projects.map((project) => project.folderId).filter((id): id is string => Boolean(id)));
         const folders = useCanvasStore.getState().folders.filter((folder) => folderIds.has(folder.id));
-        const data: CanvasExportFile = { app: "infinite-canvas", version: 3, exportedAt: new Date().toISOString(), projects: exportedProjects, folders };
+        const data: CanvasExportFile = { app: "infinite-canvas", version: 3, assetSnapshot: "portable-v1", exportedAt: new Date().toISOString(), projects: exportedProjects, folders };
         yield { name: "projects.json", data: JSON.stringify(data, null, 2) };
     }
     const zip = await createZip(archiveFiles());
     saveAs(zip, `${safeFileName(fileName)}.zip`);
-}
-
-async function sha256(blob: Blob) {
-    const digest = await crypto.subtle.digest("SHA-256", await blob.arrayBuffer());
-    return [...new Uint8Array(digest)].map((value) => value.toString(16).padStart(2, "0")).join("");
 }
 
 /** 批量导出结果：成功写进 ZIP 的节点数、跳过（媒体缺失/读取失败）的节点数、是否被取消。 */
@@ -115,19 +120,6 @@ export async function exportCanvasNodes(
     const aborted = Boolean(signal?.aborted);
     if (!aborted && success > 0) saveAs(zip, `${safeFileName(fileName)}.zip`);
     return { success, failed, aborted };
-}
-
-function collectStorageKeys(value: unknown) {
-    const keys = new Set<string>();
-    const visit = (value: unknown) => {
-        if (!value || typeof value !== "object") return;
-        for (const [key, item] of Object.entries(value)) {
-            if ((key === "storageKey" || key.endsWith("StorageKey")) && typeof item === "string" && item.includes(":")) keys.add(item);
-            else visit(item);
-        }
-    };
-    visit(value);
-    return [...keys];
 }
 
 function safeFileName(value: string) {

@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "@infinite-canvas/plugin-sdk";
+import { H3_WORKBENCH_PANE_DEFAULTS as H3_PANE_DEFAULTS } from "../h3-workbench-layout";
+import { useEffect, useMemo, useRef, useState } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { message } from "antd";
 import { resultUrl } from "../services/h3-data";
@@ -94,7 +95,6 @@ const H3_PANE_META: Record<H3PaneKey, { metadataKey: string; axis: "x" | "y"; si
     refLaneH: { metadataKey: "minimaxRefLaneH", axis: "y", sign: -1 },   // Refs 行上边缘：上拉 Refs 增高（Video 行让位）
 };
 const H3_PANE_BOUNDS: Record<H3PaneKey, [number, number]> = { previewH: [130, 2000], previewW: [280, 1400], promptW: [220, 900], timelineH: [250, 2000], refLaneH: [60, 900] };
-const H3_PANE_DEFAULTS: Record<H3PaneKey, number> = { previewH: 220, previewW: 960, promptW: 480, timelineH: 320, refLaneH: 150 };
 
 // 从节点 metadata 解析当前各模块区域的实际宽高（钳到 bounds，缺失/非法用内置默认），
 // 供「设为默认参数」把布局快照持久化，让新建节点恢复同一套工作台布局。
@@ -163,9 +163,9 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
             lastBodyHRef.current = bodyH;
             if (drag.current) return;
             const metadata = ctxRef.current.node.metadata || {};
-            const r = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || 150));
-            const p = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || 220));
-            const t = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || 320));
+            const r = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || H3_PANE_DEFAULTS.refLaneH));
+            const p = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || H3_PANE_DEFAULTS.previewH));
+            const t = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || H3_PANE_DEFAULTS.timelineH));
             let next: { p: number; t: number; r: number };
             if (prev > 36 && bodyH > 36 && prev !== bodyH) {
                 // 节点高度变化：以上一次的实际视觉行高为基准等比缩放（Output 是余量，随总空间自然同比）
@@ -236,9 +236,9 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
             const host = hostRef.current?.parentElement;
             // 快照直接取 metadata 真值（钳制与 bounds 一致）。历史 bug 源：这里曾钳到 900，
             // 而行高/节点早已允许 2000，超 900 的节点一抓手就先跳回 900。
-            const refLaneStored = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || 150));
-            const p0 = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || 220));
-            const t0 = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || 320));
+            const refLaneStored = Math.max(H3_REF_MIN, Math.min(900, Number(metadata.minimaxRefLaneH) || H3_PANE_DEFAULTS.refLaneH));
+            const p0 = Math.max(H3_PREVIEW_MIN, Math.min(2000, Number(metadata.minimaxPreviewH) || H3_PANE_DEFAULTS.previewH));
+            const t0 = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadata.minimaxTimelineH) || H3_PANE_DEFAULTS.timelineH));
             const refLane0 = Math.max(H3_REF_MIN, Math.min(refLaneStored, t0 - H3_TIMELINE_CHROME));
             const bodyH = host?.querySelector<HTMLElement>(".minimax-wb-body")?.clientHeight || 0;
             const library = host?.querySelector<HTMLElement>(".minimax-library");
@@ -266,7 +266,7 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
         // 时间轴面板内部固定需求 = controls 44 + 刻度尺 28 + Video 行最低 ~110；
         // Refs 行在时间轴收缩时可压到 H3_REF_MIN，两把行高手柄互相约束下限/上限。
         const metadataNow = ctx.node.metadata || {};
-        const timelineNow = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadataNow.minimaxTimelineH) || 320));
+        const timelineNow = Math.max(H3_TIMELINE_MIN, Math.min(2000, Number(metadataNow.minimaxTimelineH) || H3_PANE_DEFAULTS.timelineH));
         if (state.key === "timelineH") min = H3_TIMELINE_MIN;
         if (state.key === "refLaneH") max = Math.min(max, timelineNow - H3_TIMELINE_CHROME);
         const factor = scale();
@@ -319,7 +319,7 @@ export function H3PaneHandles({ ctx }: { ctx: CanvasNodeContext }) {
         solveRef.current(); // 松手后补一次挤压归位（拖动期间跳过的回写）
         try { event.currentTarget.releasePointerCapture(event.pointerId); } catch { /* 同上 */ }
     };
-    return <div ref={hostRef} style={{ display: "contents" }}>{bars.map((bar) => <span key={bar.key} className={`minimax-pane-handle minimax-pane-handle-${bar.dir}`} style={bar.dir === "ns" ? { left: bar.x, top: bar.y - 3, width: bar.w, height: 7 } : { left: bar.x - 3, top: bar.y, width: 7, height: bar.h }} onPointerDown={onPointerDown(bar.key)} onPointerMove={onPointerMove} onPointerUp={release} onPointerCancel={release} />)}</div>;
+    return <div ref={hostRef} style={{ display: "contents" }}>{bars.map((bar) => <span key={bar.key} data-h3-pane-handle={bar.key} className={`minimax-pane-handle minimax-pane-handle-${bar.dir}`} style={bar.dir === "ns" ? { left: bar.x, top: bar.y - 3, width: bar.w, height: 7 } : { left: bar.x - 3, top: bar.y, width: 7, height: bar.h }} onPointerDown={onPointerDown(bar.key)} onPointerMove={onPointerMove} onPointerUp={release} onPointerCancel={release} />)}</div>;
 }
 
 export function H3RulerScrubber({ ctx, segments, total, previewH }: { ctx: CanvasNodeContext; segments: H3Segment[]; total: number; previewH: number }) {
@@ -379,6 +379,10 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
     // 双槽交叉淡入续播：当前段在 active 槽播放，下一段提前预载进另一槽；
     // 当前段 ended 时直接切换到已就绪的 buffer 槽播放，消除「换 src 重载」造成的卡顿。
     const videosRef = useRef<[HTMLMediaElement | null, HTMLMediaElement | null]>([null, null]);
+    const bindVideoSlots = useMemo(() => ([0, 1] as const).map(slot => (video: HTMLVideoElement | null) => {
+        if (!video && !livePreview) videosRef.current[slot]?.pause();
+        videosRef.current[slot] = video;
+    }), [livePreview]);
     const loadedUrlRef = useRef<[string | null, string | null]>([null, null]);
     const activeRef = useRef(0);
     const [active, setActive] = useState(0);
@@ -576,7 +580,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
                     return;
                 }
             }
-            const continuous = ctx.node.metadata?.h3PlaybackAll === true;
+            const continuous = playbackAllRef.current;
             const next = nextUrlRef.current;
             const i = activeRef.current === 0 ? 1 : 0;
             const buf = videosRef.current[i];
@@ -601,14 +605,14 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
             if (continuous && next && buf && loadedUrlRef.current[i] === next) {
                 // 交叉淡入续播：buffer 槽直接接手播放。传 true 告知父组件「已经在播了」，
                 // 父组件据此不再递增 playRequest（否则下面那个 toggle 会把刚起播的下一段暂停）。
-                onEndedRef.current?.(true);
                 activeRef.current = i;
                 setActive(i);
+                onEndedRef.current?.(true);
                 try { buf.currentTime = 0; } catch { /* 尚未可 seek */ }
-                void buf.play().catch(() => {
-                    // 自动播放被浏览器策略拦截（如已取消静音）：回退到常规换段路径，
-                    // 由父组件递增 playRequest 重新起播，避免永远停在首帧。
-                    onEndedRef.current?.();
+                void buf.play().catch((error) => {
+                    if (error?.name === "AbortError" || !playbackAllRef.current || videosRef.current[activeRef.current] !== buf) return;
+                    ctx.updateMetadata({ h3PlaybackAll: false });
+                    if (error?.name === "NotAllowedError") message.warning("浏览器阻止自动续播，请点击播放器继续。");
                 });
             } else {
                 onEndedRef.current?.();
@@ -670,6 +674,8 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
         const a = activeRef.current;
         const i = a === 0 ? 1 : 0;
         if (loadedUrlRef.current[a] === url) return;
+        // 手动切源时停掉旧槽（包括还在等数据的播放请求）。
+        if (!livePreview) videosRef.current[a]?.pause();
         if (loadedUrlRef.current[i] === url) {
             activeRef.current = i;
             setActive(i);
@@ -677,7 +683,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
         }
         loadedUrlRef.current[a] = url;
         setSlotSrc((cur) => { const next = [...cur] as [string, string]; next[a] = url; return next; });
-    }, [url]);
+    }, [url, livePreview]);
     // 预载下一段进 inactive 槽：播放当前段时后台暖缓存+解码，换段即可即时续播
     useEffect(() => {
         if (livePreview) return;
@@ -789,8 +795,9 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
             {[0, 1].map((slot) => (
                 <video
                     key={slot}
-                    ref={(node) => { videosRef.current[slot] = node; }}
-                    src={slotSrc[slot] && (slot === active || livePreview || preloadNext && Boolean(nextUrl) || preloadIntentUrl === slotSrc[slot]) ? videoSource(slotSrc[slot], retryNonce[slot]) : undefined}
+                    ref={bindVideoSlots[slot]}
+                    // 连播交接先切换当前 Clip，活动槽尚未提交时也不能拿掉该 Clip 的 src。
+                    src={slotSrc[slot] && (slot === active || slotSrc[slot] === url || livePreview || preloadNext && Boolean(nextUrl) || preloadIntentUrl === slotSrc[slot]) ? videoSource(slotSrc[slot], retryNonce[slot]) : undefined}
                     controls={active === slot}
                     // 只有生成中的实时视频自动循环；普通成片仍由用户起播，播完停帧或续播下一段。
                     autoPlay={livePreview && active === slot}
@@ -843,6 +850,7 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
                                 return next;
                             });
                         } else {
+                            if (slot === activeRef.current && playbackAllRef.current) ctx.updateMetadata({ h3PlaybackAll: false });
                             setLoadFailed((current) => {
                                 if (current[slot]) return current;
                                 const next = [...current] as [boolean, boolean];
@@ -854,6 +862,8 @@ export function H3PreviewPlayer({ ctx, url, kind, aspectRatio = "16:9", storageK
                     onPause={(event) => {
                         if (livePreview || slot !== activeRef.current) return;
                         const m = event.currentTarget;
+                        const expected = videoSource(url, retryNonce[slot]);
+                        if (expected && m.currentSrc && m.currentSrc !== new URL(expected, document.baseURI).href) return;
                         // 自然播完也会触发 pause，不算「用户暂停」；只有未到末尾的 pause 才冻结换段。
                         if (!m.ended) userPausedRef.current = true;
                         const localTime = Math.max(0, Math.min(Number(m.currentTime || 0), Number(m.duration || Infinity)));

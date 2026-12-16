@@ -4,13 +4,14 @@ import {
     orderedGroupColumnCount,
     orderedGroupDisplaySlots,
     orderedGroupDropTarget,
-    orderedGroupMemberPosition,
-    orderedGroupMemberSize,
-    orderedGroupSlots,
+    orderedGroupMemberBounds,
+    orderedGroupLayout,
+    orderedGroupDraggedCenter,
     replaceOrderedGroupSlot,
     swapOrderedGroupSlot,
 } from "@/lib/canvas/ordered-group";
-import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
+import type { CanvasNodeData, Position } from "@/types/canvas";
+import { buildCanvasDragTargets, type CanvasDragTargets } from "./canvas-node-drag";
 
 export type CanvasOrderedGroupDrop = NonNullable<ReturnType<typeof orderedGroupDropTarget>>;
 
@@ -19,18 +20,49 @@ export type CanvasOrderedGroupDragCommit = {
     inheritedOutputSourceId?: string;
 };
 
+/** Hit-test the node center, including during release before the last frame has painted. */
+export function findOrderedGroupDrop(targets: CanvasDragTargets, positions: ReadonlyMap<string, Position>) {
+    if (targets.hasMovedGroup || targets.movedIds.size !== 1) return null;
+    const dragged = targets.movingNodes[0];
+    const position = dragged && positions.get(dragged.id);
+    if (!position) return null;
+    const point = orderedGroupDraggedCenter(position, { x: 0, y: 0 }, dragged);
+    const locked = targets.lockedParents.get(dragged.id);
+    // A locked ordered group still permits its own members to swap slots.
+    let group = locked;
+    for (let i = targets.groupDropCandidates.length - 1; !group && i >= 0; i--) {
+        const candidate = targets.groupDropCandidates[i];
+        if (candidate.metadata?.orderedGroup && point.x >= candidate.position.x && point.x <= candidate.position.x + candidate.width &&
+            point.y >= candidate.position.y && point.y <= candidate.position.y + candidate.height) group = candidate;
+    }
+    if (!group?.metadata?.orderedGroup) return null;
+    const slots = targets.orderedSlots.get(group.id)!;
+    const displaySlots = orderedGroupDisplaySlots(slots, orderedGroupColumnCount(group));
+    const areas = orderedGroupLayout(group, displaySlots.length).map((cell, index) => {
+        const id = displaySlots[index];
+        const member = id && targets.graph.nodeById.get(id);
+        return member
+            ? { index, x: member.position.x, y: member.position.y, width: member.width, height: member.height }
+            : { ...cell, x: group.position.x + cell.x, y: group.position.y + cell.y };
+    });
+    const drop = orderedGroupDropTarget(group, displaySlots.length, point, areas);
+    return drop ? { group, dragged, drop } : null;
+}
+
 /** Purely calculate an ordered-group drop; callers own node and connection persistence. */
 export function buildOrderedGroupDragCommit(
     previous: CanvasNodeData[],
     dragged: CanvasNodeData,
     targetGroupId: string,
     drop: CanvasOrderedGroupDrop,
+    targets = buildCanvasDragTargets(previous, new Set([dragged.id])),
 ): CanvasOrderedGroupDragCommit {
-    const sourceGroup = previous.find((item) => item.type === CanvasNodeType.Group && item.metadata?.orderedGroup && orderedGroupSlots(item, previous).includes(dragged.id));
-    const target = previous.find((item) => item.id === targetGroupId);
-    if (!target) return { nodes: previous };
-    const sourceSlots = sourceGroup ? orderedGroupSlots(sourceGroup, previous) : null;
-    const targetSlots = orderedGroupSlots(target, previous);
+    const sourceGroup = targets.orderedParents.get(dragged.id);
+    const target = targets.graph.nodeById.get(targetGroupId);
+    const targetSlots = targets.orderedSlots.get(targetGroupId);
+    if (!target || !targetSlots) return { nodes: previous };
+    if (target !== sourceGroup && (target.metadata?.groupLocked || targets.lockedParents.has(dragged.id))) return { nodes: previous };
+    const sourceSlots = sourceGroup ? targets.orderedSlots.get(sourceGroup.id) : undefined;
     const sourceIndex = sourceSlots?.indexOf(dragged.id) ?? -1;
     const targetIndex = Math.max(0, Math.min(drop.index, targetSlots.length));
     let nextTargetSlots = [...targetSlots];
@@ -64,8 +96,7 @@ export function buildOrderedGroupDragCommit(
         if (item.id === target.id) return { ...item, metadata: { ...item.metadata, orderedGroup: true, groupSlots: nextTargetSlots } };
         if (sourceGroup && item.id === sourceGroup.id && sourceGroup.id !== target.id) return { ...item, metadata: { ...item.metadata, groupSlots: nextSourceSlots || [] } };
         if (item.id === dragged.id) {
-            const size = orderedGroupMemberSize(target, targetSlotIndex, item, targetDisplayCount);
-            return { ...item, metadata: { ...item.metadata, groupId: target.id }, position: orderedGroupMemberPosition(target, targetSlotIndex, item, targetDisplayCount), width: size.width, height: size.height };
+            return { ...item, metadata: { ...item.metadata, groupId: target.id }, ...orderedGroupMemberBounds(target, targetSlotIndex, item, targetDisplayCount) };
         }
         if (item.id === displacedId && !sourceGroup) {
             const { groupId: _groupId, ...metadata } = item.metadata || {};
@@ -73,13 +104,11 @@ export function buildOrderedGroupDragCommit(
         }
         const targetSlot = targetSlotMap.get(item.id);
         if (targetSlot !== undefined) {
-            const size = orderedGroupMemberSize(target, targetSlot, item, targetDisplayCount);
-            return { ...item, metadata: { ...item.metadata, groupId: target.id }, position: orderedGroupMemberPosition(target, targetSlot, item, targetDisplayCount), width: size.width, height: size.height };
+            return { ...item, metadata: { ...item.metadata, groupId: target.id }, ...orderedGroupMemberBounds(target, targetSlot, item, targetDisplayCount) };
         }
         const sourceSlot = sourceSlotMap.get(item.id);
         if (sourceGroup && sourceGroup.id !== target.id && sourceSlot !== undefined) {
-            const size = orderedGroupMemberSize(sourceGroup, sourceSlot, item, sourceDisplayCount);
-            return { ...item, metadata: { ...item.metadata, groupId: sourceGroup.id }, position: orderedGroupMemberPosition(sourceGroup, sourceSlot, item, sourceDisplayCount), width: size.width, height: size.height };
+            return { ...item, metadata: { ...item.metadata, groupId: sourceGroup.id }, ...orderedGroupMemberBounds(sourceGroup, sourceSlot, item, sourceDisplayCount) };
         }
         return item;
     });

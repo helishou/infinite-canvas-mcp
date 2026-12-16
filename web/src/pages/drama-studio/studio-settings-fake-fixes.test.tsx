@@ -22,7 +22,7 @@ function render(override: Partial<StudioProductionSettings> = {}) {
     })));
 }
 
-test("参考图默认方案：可选真实 AssetSchemeId，方案卡片可写，并真写回资产卡", () => {
+test("参考图默认方案：自动和具体方案都可选，默认选中自动且允许应用", () => {
     const html = render();
     const group = html.match(/<div[^>]*data-studio-reference-layout[^>]*>/)?.[0] || "";
     assert.ok(group, "必须渲染设定版式选择区（影策资产方案卡片）");
@@ -32,30 +32,38 @@ test("参考图默认方案：可选真实 AssetSchemeId，方案卡片可写，
     assert.match(html, /data-studio-reference-layout-option="turnaround"/, "三视图设定板是真实方案 id");
     assert.match(html, /data-studio-reference-layout-apply/);
     assert.match(html, /应用到本剧全部设定/);
-    assert.match(html, /view_layout/, "说明真实写回的字段");
+    const auto = html.match(/<button[^>]*data-studio-reference-layout-option="auto"[^>]*>/)?.[0] || "";
+    assert.match(auto, /aria-checked="true"/);
+    assert.doesNotMatch(auto, /\sdisabled(?:=|\s|>)/);
+    const apply = html.match(/<button[^>]*data-studio-reference-layout-apply[^>]*>/)?.[0] || "";
+    assert.ok(apply && !/\sdisabled(?:=|\s|>)/.test(apply), "自动方案下也应允许批量应用");
+    // 真实 /ops 载荷与角色、场景、道具的 view_layout 映射由 studio-refresh.mjs --settings 点击验证。
 });
 
-test("重做参考图：既有到资产库手动重做的入口，也有真出图真写回的一键重做", () => {
+test("重做参考图：高级操作默认折叠，入口可发现且不误触生成", () => {
     const html = render();
-    assert.match(html, /前往画布手动重做角色参考图/);
-    assert.match(html, /前往画布手动重做道具参考图/);
-    assert.match(html, /前往画布手动重做场景参考图/);
-    assert.doesNotMatch(html, />重做(角色|道具|场景)参考图</, "不能出现假装一键重做的按钮文案");
-    // 一键重做参考图能力已落地（commit bdeeaf82）：真出图 + 真写回，不再是降级话术。
-    assert.match(html, /data-studio-regen-one-click="true"/);
-    assert.match(html, /一键按当前方案重做（真出图 · 真写回）/);
+    const toggle = html.match(/<button[^>]*data-studio-redo-toggle[^>]*>[^<]*<\/button>/)?.[0] || "";
+    assert.match(toggle, /aria-expanded="false"/);
+    assert.match(toggle, /展开/);
+    assert.doesNotMatch(html, /data-studio-regen-one-click|data-studio-redo-refs/);
+    // 展开后入口与手动定位不调用生成的断言在 studio-refresh.mjs --settings。
 });
 
 test("transitionMs / episodeSeconds 明确标注软约束，影响拆镜提示词", () => {
     const html = render();
     const episodeHint = html.match(/<p[^>]*data-studio-soft-hint="episode-seconds"[^>]*>[\s\S]*?<\/p>/)?.[0] || "";
     const transitionHint = html.match(/<p[^>]*data-studio-soft-hint="transition-ms"[^>]*>[\s\S]*?<\/p>/)?.[0] || "";
-    for (const hint of [episodeHint, transitionHint]) {
-        assert.ok(hint, "两个软约束提示都要出现");
-        assert.match(hint, /软约束，影响拆镜提示词/);
+    assert.match(episodeHint, /软约束[^<]*拆镜[^<]*时长[^<]*不[^<]*成片剪辑/);
+    assert.match(transitionHint, /软约束[^<]*拆镜[^<]*转场[^<]*不[^<]*成片剪辑/);
+    assert.doesNotMatch(render({ transitionMode: "hard" }), /data-studio-soft-hint="transition-ms"|data-studio-transition-ms/);
+    // 字段归属验证实际下发的 storyboardRules，不要求界面展示内部 JSON 路径。
+    const source = readFileSync(new URL("./index.tsx", import.meta.url), "utf8");
+    const rules = source.match(/storyboardRules:\s*\{[\s\S]*?\n\s*\},/g) || [];
+    assert.ok(rules.length >= 2, "流水线启动与手动改编都应带上拆镜规则");
+    for (const rule of rules) {
+        assert.match(rule, /episodeSeconds:\s*studioSettings\.episodeSeconds/);
+        assert.match(rule, /transitionMs:\s*studioSettings\.transitionMs/);
     }
-    assert.match(episodeHint, /storyboardRules\.episodeSeconds/);
-    assert.match(transitionHint, /storyboardRules\.transitionMs/);
     assert.match(html, /data-studio-episode-seconds/);
     assert.match(html, /data-studio-transition-ms/);
 });

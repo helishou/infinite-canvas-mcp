@@ -74,6 +74,9 @@ export type ReferenceCompilation = {
     /** 逻辑编号 → 稳定身份。可选以保持历史调用方与 fixture 兼容；编译期始终产出。 */
     labelMap?: ReferenceLabelMap;
     labelMapHash?: string;
+    /** Editor binding IDs coalesced into a canonical submitted scene binding. */
+    sceneReferenceAliases?: Readonly<Record<string, string>>;
+    sceneAuthoredOrdinals?: Readonly<Record<string, number>>;
 };
 
 export function normalizeReferenceRole(value: unknown, fallback: ReferenceRole = "other"): ReferenceRole {
@@ -272,7 +275,7 @@ export function resolveCharacterGroupBindings(bindings: ReferenceBinding[], segm
         (binding) => binding.id);
 }
 
-export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>): ReferenceCompilation {
+export function compileReferenceSubmission(project: Record<string, unknown>, segment: Record<string, unknown>, options: { collapseSceneSlots?: boolean; sceneDigest?: (storageKey: string) => string | undefined } = {}): ReferenceCompilation {
     const catalog = new Map(referenceCatalogOf(project).map((asset) => [asset.id, asset]));
     const { bindings: rawBindings, migratedLegacyRefs } = referenceBindingsOf(segment);
     const originalBindings = resolveCharacterGroupBindings(rawBindings, segment);
@@ -397,12 +400,65 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         .replace(/(<Subject\s+\d+>)(?=[\p{L}\p{N}(])/gu, "$1 ");
     const promptWithBoundSubjects = bindLiteralSubjectsToPictures(compiledPrompt, references, bySubjectId);
     const promptWithBoundOutfits = bindOutfitReferenceDetails(promptWithBoundSubjects, project, segment, references, bySubjectId);
-    validateLimits(segment, semanticPrompt, references, issues);
+    const sceneProjection = !options.collapseSceneSlots
+        ? { references, prompt: promptWithBoundOutfits, aliases: {} }
+        : collapseDuplicateScenePictures(segment, references, promptWithBoundOutfits, options.sceneDigest);
+    if (sceneProjection.references !== references) {
+        for (let i = issues.length - 1; i >= 0; i--) {
+            const issue = issues[i];
+            if (issue.bindingId && Object.hasOwn(sceneProjection.aliases, issue.bindingId)
+                && ["duplicate_reference_media", "shared_reference_media"].includes(issue.code)) issues.splice(i, 1);
+        }
+    }
+    validateLimits(segment, semanticPrompt, sceneProjection.references, issues);
     // 逻辑编号 ↔ 稳定身份：只读校验，只追加 warning，不改正文、不阻断生成。
     // assertReferenceCompilation 只过滤 severity==="error"，issues 由 h3_get_clip_references 原样透传。
     const labelMap = buildLabelMap(references);
     issues.push(...validateReferenceIdentity(semanticPrompt, labelMap));
-    return { semanticPrompt, compiledPrompt: promptWithBoundOutfits, bindings, references, issues, migratedLegacyRefs, labelMap, labelMapHash: labelMapHash(labelMap) };
+    const submissionLabelMap = sceneProjection.references === references ? labelMap : buildLabelMap(sceneProjection.references);
+    return { semanticPrompt, compiledPrompt: sceneProjection.prompt, bindings, references: sceneProjection.references, issues, migratedLegacyRefs, labelMap: submissionLabelMap, labelMapHash: labelMapHash(submissionLabelMap),
+        ...(Object.keys(sceneProjection.aliases).length ? { sceneReferenceAliases: sceneProjection.aliases,
+            sceneAuthoredOrdinals: Object.fromEntries(references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) } : {}) };
+}
+
+/** Only ordinary archived scene images are interchangeable. Never merge first/last frames, look slots or by title. */
+function collapseDuplicateScenePictures(segment: Record<string, unknown>, references: CompiledReference[], prompt: string,
+    sceneDigest?: (storageKey: string) => string | undefined) {
+    const aliases: Record<string, string> = Object.create(null);
+    const mode = String(segment.taskMode || segment.mode || "ref2va").toLowerCase();
+    if (mode !== "ref2va") return { references, prompt, aliases };
+    const seen = new Map<string, CompiledReference>();
+    const mapping = new Map<number, number>();
+    const kept: CompiledReference[] = [];
+    let picture = 0;
+    const candidateCount = references.filter(isOrdinaryScenePicture).length;
+    if (candidateCount < 2) return { references, prompt, aliases };
+    const digestByKey = new Map<string, string | undefined>();
+    for (const ref of references) {
+        if (ref.mediaType !== "image") { kept.push(ref); continue; }
+        const storageKey = isOrdinaryScenePicture(ref) ? ref.storageKey! : "";
+        if (storageKey && !digestByKey.has(storageKey)) digestByKey.set(storageKey, sceneDigest?.(storageKey));
+        const digest = storageKey ? digestByKey.get(storageKey) : undefined;
+        const key = storageKey
+            ? JSON.stringify([digest && /^[0-9a-f]{64}$/i.test(digest) ? `sha256:${digest.toLowerCase()}` : `key:${storageKey}`, ref.subjectId || "", ref.retentionLevel || "",
+                [...new Set(ref.picturePurpose || [])].sort()])
+            : "";
+        const prior = key ? seen.get(key) : undefined;
+        if (prior) { aliases[ref.id] = prior.id; mapping.set(ref.ordinal, prior.ordinal); continue; }
+        const ordinal = ++picture;
+        const next = ordinal === ref.ordinal ? ref : { ...ref, ordinal, token: `<Picture ${ordinal}>` };
+        if (key) seen.set(key, next);
+        mapping.set(ref.ordinal, ordinal);
+        kept.push(next);
+    }
+    if (!Object.keys(aliases).length) return { references, prompt, aliases };
+    return { references: kept, aliases, prompt: prompt.replace(/<Picture\s+(\d+)>/giu,
+        (tag, ordinal: string) => mapping.has(Number(ordinal)) ? `<Picture ${mapping.get(Number(ordinal))}>` : tag) };
+}
+
+function isOrdinaryScenePicture(ref: CompiledReference) {
+    return ref.mediaType === "image" && ref.role === "scene" && ref.usage === "reference"
+        && !!ref.storageKey && !ref.groupId && !ref.outfitId;
 }
 
 function promptUsesSubmissionPictureOrder(

@@ -27,7 +27,7 @@ type Fixture = {
         final: Record<string, unknown> | undefined;
         revision: number;
         logs: Record<string, { finishedAt?: string; startedAt?: string }>;
-        runCalls: Array<{ videos: string[]; clientTaskId?: string }>;
+        runCalls: Array<{ videos: string[]; clientTaskId?: string; durations?: number[] }>;
         edits: Array<Record<string, any>>;
         events: Array<Record<string, any>>;
         tasks: Record<string, any>;
@@ -35,9 +35,9 @@ type Fixture = {
     release?: (value?: unknown) => void;
 };
 
-function fixture(options: { noFinal?: boolean; generatedAt?: string; inputOutdated?: boolean; holdRun?: boolean; failRun?: boolean } = {}): Fixture {
+function fixture(options: { noFinal?: boolean; generatedAt?: string; inputOutdated?: boolean; holdRun?: boolean; failRun?: boolean; graph?: Record<string, unknown>; groups?: Array<Record<string, unknown>>; sources?: Array<Record<string, unknown>> } = {}): Fixture {
     const generatedAt = options.generatedAt ?? "2026-01-01T00:10:00Z";
-    const graph = canvas(generatedAt, options.inputOutdated ?? false);
+    const graph = options.graph ?? canvas(generatedAt, options.inputOutdated ?? false);
     const final = options.noFinal
         ? undefined
         : { storageKey: "video:old-final", at: FINAL_AT, stale: false };
@@ -54,7 +54,8 @@ function fixture(options: { noFinal?: boolean; generatedAt?: string; inputOutdat
             getGenerationLog: (id) => state.logs[id] || null,
         },
         production: {
-            get: () => ({ revision: state.revision, draft: { director: { workflow: { finalResource: state.final } } } }),
+            get: () => ({ revision: state.revision, draft: { director: { workflow: { finalResource: state.final } } },
+                ...(options.groups ? { published: { clipGroups: options.groups, director: { source: { segments: options.sources } } } } : {}) }),
             edit: (_id, raw) => {
                 const body = raw as Record<string, any>;
                 state.edits.push(body);
@@ -65,8 +66,8 @@ function fixture(options: { noFinal?: boolean; generatedAt?: string; inputOutdat
             },
         },
         videoConcat: {
-            run: async (videos, _output, _longEdge, clientTaskId) => {
-                state.runCalls.push({ videos: [...videos], clientTaskId });
+            run: async (videos, _output, _longEdge, clientTaskId, _parentTaskId, _layout, durations) => {
+                state.runCalls.push({ videos: [...videos], clientTaskId, durations });
                 const task = { id: "concat-1", status: "running", result: null, error: null };
                 state.tasks["concat-1"] = task;
                 const settle = () => {
@@ -203,4 +204,49 @@ test("render 准入：未出片/过期的段不允许合成，锁定段跳过", 
 
     const halfDone = renderReadiness({ nodes: [{ id: "h3", metadata: { segments: [segments[0], { id: "seg-b", resultStorageKey: "" }] } }] }, groups, source);
     assert.deepEqual(halfDone, { total: 2, missing: 1, stale: 0 }, "只出一段视频不能合成整集");
+});
+
+test("automatic composition follows the current ordered Clip bindings instead of canvas node order", async () => {
+    const groups = [
+        { id: "clip-first", nodeId: "h3-b", segmentId: "b" },
+        { id: "clip-second", nodeId: "h3-a", segmentId: "a" },
+        { id: "clip-reuse", nodeId: "h3-b", segmentId: "reuse" },
+        { id: "clip-locked", nodeId: "h3-a", segmentId: "locked" },
+    ];
+    const f = fixture({
+        groups,
+        sources: [{ id: "clip-locked", locked: true }],
+        graph: { nodes: [
+            { id: "h3-a", metadata: { segments: [
+                { id: "a", resultStorageKey: "video:a", duration: 3 },
+                { id: "locked", resultStorageKey: "video:locked", duration: 4 },
+            ] } },
+            { id: "h3-b", metadata: { segments: [
+                { id: "reuse", resultStorageKey: "video:b", duration: 2 },
+                { id: "b", resultStorageKey: "video:b", duration: 6, results: [{ storageKey: "video:b", generationLogId: "log1" }] },
+                { id: "orphan", resultStorageKey: "video:orphan", duration: 9 },
+            ] } },
+        ] },
+    });
+    assert.equal((await new FinalComposer(f.deps).recomposeIfStale("ep")).status, "composed");
+    assert.deepEqual(f.state.runCalls[0].videos, ["video:b", "video:a", "video:b", "video:locked"]);
+    assert.deepEqual(f.state.runCalls[0].durations, [6, 3, 2, 4]);
+});
+
+test("missing current Clip keeps the previous final even when an unrelated canvas video is ready", async () => {
+    const f = fixture({ groups: [
+        { id: "rendered", nodeId: "h3", segmentId: "seg1" },
+        { id: "unrendered", nodeId: "h3", segmentId: "seg2" },
+    ] });
+    assert.deepEqual(await new FinalComposer(f.deps).recomposeIfStale("ep", { force: true }),
+        { status: "skipped", episodeId: "ep", reason: "missing-clips" });
+    assert.deepEqual(f.state.runCalls, []);
+    assert.equal(f.state.final?.storageKey, "video:old-final");
+});
+
+test("an empty formal sequence does not fall back to older canvas videos", async () => {
+    const f = fixture({ groups: [] });
+    assert.deepEqual(await new FinalComposer(f.deps).recomposeIfStale("ep", { force: true }),
+        { status: "skipped", episodeId: "ep", reason: "no-videos" });
+    assert.deepEqual(f.state.runCalls, []);
 });

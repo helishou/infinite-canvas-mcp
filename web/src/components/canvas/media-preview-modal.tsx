@@ -50,6 +50,7 @@ export function MediaPreviewModal({ item: request, onClose, projectId }: { item:
     const beforeUrl = item?.beforeUrl || "";
     const type = item?.type || "image";
     const open = Boolean(url);
+    const autoPlayPreview = cursor?.request !== request;
     // 对比模式的统一显示尺寸（两张图取较大自然高度对齐）
     const [compareSize, setCompareSize] = useState<Size | null>(null);
     const [resolution, setResolution] = useState<{ before?: Size; after?: Size } | null>(null);
@@ -308,7 +309,7 @@ export function MediaPreviewModal({ item: request, onClose, projectId }: { item:
             styles={{ body: { padding: 0, display: "flex", justifyContent: "center", alignItems: type === "video" ? "flex-start" : "center", maxHeight: "80vh", overflowY: "auto" } }}
         >
             {type === "audio" ? (
-                <audio key={url} ref={audioRef} src={url} controls autoPlay style={{ width: "min(640px, 92vw)", margin: 24 }} />
+                <audio key={url} ref={audioRef} src={url} controls autoPlay={autoPlayPreview} style={{ width: "min(640px, 92vw)", margin: 24 }} />
             ) : type === "video" ? (
                 <CanvasVideoTrimPreview
                     key={`${projectId}:${url}`}
@@ -316,7 +317,7 @@ export function MediaPreviewModal({ item: request, onClose, projectId }: { item:
                     url={url}
                     name={item?.name || "video"}
                     projectId={projectId}
-                    autoPlay
+                    autoPlay={autoPlayPreview}
                     onContextMenu={(event) => {
                         event.preventDefault();
                         event.stopPropagation();

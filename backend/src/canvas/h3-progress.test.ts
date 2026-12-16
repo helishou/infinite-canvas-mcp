@@ -1,3 +1,4 @@
+import { videoDispatcher, legacyProfile } from "../../tests/h3-video-dispatcher.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { CanvasH3Runner } from "./h3-runner.js";
@@ -13,7 +14,7 @@ function fixture(progress = 0, status = "running") {
     const runner = new CanvasH3Runner({ tasks: {
         get: (id: string) => id === "parent" ? parent : child,
         update: (_id: string, patch: object) => (parent = { ...parent, ...patch }),
-    } } as never, { publish: (event: unknown) => updates.push(event) } as never, {} as never, {} as never);
+    } } as never, { publish: (event: unknown) => updates.push(event) } as never, {} as never);
     const wait = (base: number, weight: number) => (runner as unknown as {
         waitForTerminal(parent: string, child: string, base: number, weight: number): Promise<unknown>;
     }).waitForTerminal("parent", "child", base, weight);
@@ -62,6 +63,7 @@ test("execute derives ordinary/face/latent weights, persists progress and publis
     ] as const) {
         const db = new BackendDatabase(":memory:");
         const stores = createStores(db);
+        stores.settings.set("plugin:minimax-h3:defaults:v1", legacyProfile);
         db.createCanvasProject({ id: "p", nodes: [{ id: "n", type: "minimax-h3", metadata: {
             segments: [{ id: "s", mode: "t2v", prompt: "video", ...settings }],
         } }], connections: [] });
@@ -80,8 +82,8 @@ test("execute derives ordinary/face/latent weights, persists progress and publis
             },
             cancel(id: string) { return stores.tasks.update(id, { status: "cancelled" }); },
         };
-        const localProvider = { ready: () => false, queue: { select: () => "local", unreserve() {} } };
-        const runner = new CanvasH3Runner(stores, events, comfy as never, localProvider as never);
+
+        const runner = new CanvasH3Runner(stores, events, videoDispatcher(stores, comfy));
         try {
             runner.start({ projectId: "p", nodeId: "n" }, "parent");
             for (let i = 0; i < 100 && db.getTask("parent")?.progress !== expected; i++) await new Promise((resolve) => setTimeout(resolve, 5));

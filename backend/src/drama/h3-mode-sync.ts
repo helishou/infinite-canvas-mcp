@@ -40,7 +40,9 @@ export function synchronizeDirectorModesFromH3(director: DirectorProduction, pro
         const mode = h3ModeByTarget.get(String(segment.id || ""));
         if (!mode) continue;
         const reason = "Synchronized from the authoritative H3 Clip taskMode.";
-        if (segment.mode === mode && segment.mode_lock === mode && segment.mode_selection_reason === reason) continue;
+        // Do not invalidate an already-matching source hash by inventing
+        // mode metadata just because a Clip was materialized during publish.
+        if (segment.mode === mode && (!segment.mode_lock || segment.mode_lock === mode || segment.mode_lock === true)) continue;
         segment.mode = mode;
         segment.mode_lock = mode;
         segment.mode_selection_reason = reason;

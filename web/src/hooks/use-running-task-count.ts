@@ -1,19 +1,14 @@
-import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useMemo, useState } from "react";
 
-import { fetchBackendGenerationLogs, fetchBackendTasks, type BackendGenerationLog, type BackendRuntimeTask } from "@/services/backend-api";
+import { type BackendGenerationLog, type BackendRuntimeTask } from "@/services/backend-api";
+import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { CANVAS_ACTIVE_TASK_STATUSES, CANVAS_TASK_POLL_MS, canvasTaskPageQuery, canvasTimingLogsQuery, subscribeCanvasTaskEvents } from "@/lib/canvas/canvas-task-queries";
 import { frameInterpolationTiming, isFrameInterpolationTask, taskProgress } from "@/lib/canvas/task-progress";
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useTaskConfirmationStore } from "@/stores/use-task-confirmation-store";
 import { taskConfirmationReminders } from "@/lib/confirmation-reminders";
 
-const POLL_INTERVAL_MS = 15000;
-
-type ActiveTaskStatus = "running" | "queued" | "awaiting_confirmation";
 type ActiveTaskGroup = { parent: BackendRuntimeTask; children: BackendRuntimeTask[] };
-
-function isActiveStatus(status: BackendRuntimeTask["status"]): status is ActiveTaskStatus {
-    return status === "running" || status === "queued" || status === "awaiting_confirmation";
-}
 
 /** 父任务和子任务只组成一个角标任务，状态与总进度均按父任务展示。 */
 export function groupActiveTasks(tasks: BackendRuntimeTask[]): ActiveTaskGroup[] {
@@ -29,64 +24,35 @@ export function groupActiveTasks(tasks: BackendRuntimeTask[]): ActiveTaskGroup[]
     return [...groups.values()];
 }
 
-/**
- * 画布顶栏「任务中心」角标数据：当前项目下按父任务聚合运行中 / 排队中的任务。
- * - 轮询任务列表做全量校准：后端 listTasks 只支持单状态过滤，因此 running 与 queued 各查一次；
- * - 叠加 backend-event 的 task.* 事件做即时增减，避免「任务已结束但角标还挂着」或「新任务要等 15s 才出现」。
- * 只统计当前 projectId，画布外的任务（生图/生视频页面）不会算进来。
- */
-export function useRunningTaskCount(projectId: string) {
-    const connected = useBackendStore((state) => state.connected);
-    const [active, setActive] = useState<Map<string, BackendRuntimeTask>>(() => new Map());
-    const activeRef = useRef(active);
-    const [progressHistory, setProgressHistory] = useState<Record<string, number>>({});
-    useEffect(() => () => useTaskConfirmationStore.getState().clear(projectId), [projectId]);
+/** 同一画布的运行状态查询同时供角标、节点计时和任务中心状态筛选。 */
+function useCanvasActiveTasks(projectId: string) {
+    const client = useQueryClient();
+    const backendUrl = useBackendStore(state => state.url);
+    const connected = useBackendStore(state => state.connected);
+    useEffect(() => connected ? subscribeCanvasTaskEvents(client, backendUrl) : undefined, [client, backendUrl, connected]);
+    const pages = useQueries({
+        queries: CANVAS_ACTIVE_TASK_STATUSES.map((status) => ({
+            ...canvasTaskPageQuery(backendUrl, projectId, status),
+            enabled: connected && Boolean(projectId),
+            refetchInterval: CANVAS_TASK_POLL_MS,
+        })),
+        combine: (queries) => queries.map((query) => query.data),
+    });
+    return useMemo(() => {
+        const active = new Map<string, BackendRuntimeTask>();
+        if (connected && projectId) for (const page of pages) for (const task of page || []) active.set(task.id, task);
+        return active;
+    }, [connected, projectId, pages]);
+}
 
+/** 画布顶栏角标按父任务显示；实时任务与定期对账均由共享查询处理。 */
+export function useRunningTaskCount(projectId: string) {
+    const active = useCanvasActiveTasks(projectId);
+    const [progressHistory, setProgressHistory] = useState<Record<string, number>>({});
     useEffect(() => {
-        if (!connected || !projectId) {
-            activeRef.current = new Map();
-            setActive(new Map());
-            return undefined;
-        }
-        let cancelled = false;
-        const sync = async () => {
-            try {
-                const [running, queued, awaiting] = await Promise.all([
-                    fetchBackendTasks({ projectId, status: "running", limit: 100, offset: 0 }),
-                    fetchBackendTasks({ projectId, status: "queued", limit: 100, offset: 0 }),
-                    fetchBackendTasks({ projectId, status: "awaiting_confirmation", limit: 100, offset: 0 }),
-                ]);
-                if (cancelled) return;
-                const next = new Map<string, BackendRuntimeTask>();
-                for (const task of running.tasks || []) next.set(task.id, task);
-                for (const task of queued.tasks || []) next.set(task.id, task);
-                for (const task of awaiting.tasks || []) next.set(task.id, task);
-                activeRef.current = next;
-                setActive(next);
-                useTaskConfirmationStore.getState().setSnapshot(projectId, taskConfirmationReminders([...next.values()], projectId));
-            } catch {
-                // 轮询失败保留上一次结果，避免网络抖动让角标闪烁归零
-            }
-        };
-        void sync();
-        const timer = window.setInterval(() => void sync(), POLL_INTERVAL_MS);
-        const onEvent = (event: Event) => {
-            const detail = (event as CustomEvent).detail as { type?: string; entityId?: string; payload?: BackendRuntimeTask } | undefined;
-            const payload = detail?.payload;
-            if (!detail?.type?.startsWith("task.") || !detail.entityId || !payload || payload.projectId !== projectId) return;
-            const next = new Map(activeRef.current);
-            if (isActiveStatus(payload.status)) next.set(payload.id, payload);
-            else next.delete(payload.id);
-            activeRef.current = next; setActive(next);
-            useTaskConfirmationStore.getState().setSnapshot(projectId, taskConfirmationReminders([...next.values()], projectId));
-        };
-        window.addEventListener("backend-event", onEvent);
-        return () => {
-            cancelled = true;
-            window.clearInterval(timer);
-            window.removeEventListener("backend-event", onEvent);
-        };
-    }, [connected, projectId]);
+        useTaskConfirmationStore.getState().setSnapshot(projectId, taskConfirmationReminders([...active.values()], projectId));
+    }, [active, projectId]);
+    useEffect(() => () => useTaskConfirmationStore.getState().clear(projectId), [projectId]);
 
     const groups = useMemo(() => groupActiveTasks([...active.values()]), [active]);
 
@@ -135,103 +101,19 @@ export function useRunningTaskCount(projectId: string) {
     return { running, queued, awaiting, active: running + queued, runningProgresses };
 }
 
-// ── 生成计时（画布总计时 / 卡片计时 / 列表行耗时）──────────────────────────
-// 真值：tasks.created_at（跨刷新稳定）作为计时锚；generation_logs.duration_ms/finished_at 终态直接读。
-// 单一 per-project 外部存储 + 15s 轮询 + task.* SSE，多个订阅组件共享一次拉取，按 task.id 独立维护。
+// 计时锚取 tasks.created_at；实际终态生成耗时取 generation_logs.duration_ms/finished_at。
+const EMPTY_LOGS: BackendGenerationLog[] = [];
 
-type TimingSnapshot = { active: Map<string, BackendRuntimeTask>; logs: BackendGenerationLog[] };
-const EMPTY_TIMING: TimingSnapshot = { active: new Map(), logs: [] };
-const timingStores = new Map<string, ReturnType<typeof createTimingStore>>();
-
-function createTimingStore(projectId: string) {
-    const listeners = new Set<() => void>();
-    let snapshot: TimingSnapshot = EMPTY_TIMING;
-    let refCount = 0;
-    let timer: number | undefined;
-    let removeConnection: (() => void) | undefined;
-    let syncing = false;
-
-    const emit = () => listeners.forEach((listener) => listener());
-
-    const sync = async () => {
-        if (!projectId || syncing || !useBackendStore.getState().connected) return;
-        syncing = true;
-        try {
-            const [running, queued, awaiting, logPage] = await Promise.all([
-                fetchBackendTasks({ projectId, status: "running", limit: 100, offset: 0 }),
-                fetchBackendTasks({ projectId, status: "queued", limit: 100, offset: 0 }),
-                fetchBackendTasks({ projectId, status: "awaiting_confirmation", limit: 100, offset: 0 }),
-                fetchBackendGenerationLogs({ projectId, limit: 200, offset: 0 }),
-            ]);
-            const active = new Map<string, BackendRuntimeTask>();
-            for (const task of running.tasks || []) active.set(task.id, task);
-            for (const task of queued.tasks || []) active.set(task.id, task);
-            for (const task of awaiting.tasks || []) active.set(task.id, task);
-            snapshot = { active, logs: logPage.logs || [] };
-            emit();
-        } catch {
-            // 轮询失败保留上一次快照，避免计时闪烁归零
-        } finally {
-            syncing = false;
-        }
-    };
-
-    const onEvent = (event: Event) => {
-        const detail = (event as CustomEvent).detail as { type?: string; entityId?: string; payload?: BackendRuntimeTask } | undefined;
-        const payload = detail?.payload;
-        if (!detail?.type?.startsWith("task.") || !payload || payload.projectId !== projectId) return;
-        const next = new Map(snapshot.active);
-        if (isActiveStatus(payload.status)) next.set(payload.id, payload);
-        else next.delete(payload.id);
-        snapshot = { ...snapshot, active: next };
-        emit();
-        // 终态（完成/取消/失败）已从 active 移除并停表；补一次日志刷新以拿到 duration_ms 真值。
-        if (!isActiveStatus(payload.status)) {
-            void fetchBackendGenerationLogs({ projectId, limit: 200, offset: 0 })
-                .then((page) => { snapshot = { ...snapshot, logs: page.logs || [] }; emit(); })
-                .catch(() => {});
-        }
-    };
-
-    const start = () => {
-        if (timer !== undefined) return;
-        void sync();
-        timer = window.setInterval(() => void sync(), POLL_INTERVAL_MS);
-        window.addEventListener("backend-event", onEvent);
-        removeConnection = useBackendStore.subscribe((state, previous) => {
-            if (state.connected && !previous.connected) void sync();
-            if (!state.connected && previous.connected) { snapshot = EMPTY_TIMING; emit(); }
-        });
-    };
-    const stop = () => {
-        if (timer !== undefined) window.clearInterval(timer);
-        timer = undefined;
-        window.removeEventListener("backend-event", onEvent);
-        removeConnection?.();
-        removeConnection = undefined;
-        snapshot = EMPTY_TIMING;
-    };
-
-    return {
-        subscribe(listener: () => void) {
-            listeners.add(listener);
-            refCount += 1;
-            if (refCount === 1) start();
-            return () => {
-                listeners.delete(listener);
-                refCount -= 1;
-                if (refCount <= 0) { stop(); timingStores.delete(projectId); }
-            };
-        },
-        getSnapshot: () => snapshot,
-    };
-}
-
-/** 当前项目的活跃任务 + 生成日志快照；多个组件共享同一轮询/SSE，不额外起定时器。 */
-export function useCanvasTaskTiming(projectId: string): TimingSnapshot {
-    let store = timingStores.get(projectId);
-    if (!store) { store = createTimingStore(projectId); timingStores.set(projectId, store); }
-    return useSyncExternalStore(store.subscribe, store.getSnapshot, () => EMPTY_TIMING);
+export function useCanvasTaskTiming(projectId: string): { active: Map<string, BackendRuntimeTask>; logs: BackendGenerationLog[] } {
+    const active = useCanvasActiveTasks(projectId);
+    const backendUrl = useBackendStore(state => state.url);
+    const connected = useBackendStore(state => state.connected);
+    const logPage = useQuery({
+        ...canvasTimingLogsQuery(backendUrl, projectId),
+        enabled: connected && Boolean(projectId),
+        refetchInterval: CANVAS_TASK_POLL_MS,
+    });
+    return { active, logs: connected && projectId ? logPage.data ?? EMPTY_LOGS : EMPTY_LOGS };
 }
 
 /** 活跃任务中最早的创建时间：总计时从第一个任务创建起算（排队时间计入）。 */

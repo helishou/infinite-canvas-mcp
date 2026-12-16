@@ -41,16 +41,19 @@ test("local ComfyUI import preserves the authoritative source and compiles it at
     const prepareExecutor = new WorkflowExecutor(bridgeStub as never, { create: () => ({ id: "test-task" }) } as never, {} as never);
     let received: unknown;
     let prepared: any;
-    const executor = { runBackground: async (workflow: unknown, config: unknown, fields: unknown, client: unknown) => {
-      received = workflow;
-      // Stop at preparation: no ComfyUI connection, queue submission or GPU work.
-      prepared = (await (prepareExecutor as any).prepareRun(workflow, config, fields, client, "http://localhost:8188")).prepared;
-      return { taskId: "test-task" };
-    } } as never;
+    // Simulate only the delegated engine method: reopen from disk, then run the real preparation.
+    const catalog = Object.assign(store, {
+      async run(name: string, fields: unknown, clientTaskId: string) {
+        const record = await new WorkflowStore(db).get(name);
+        received = record.workflow;
+        prepared = (await (prepareExecutor as any).prepareRun(record.workflow, record.config ?? { fields: [] }, fields, clientTaskId, "http://localhost:8188")).prepared;
+        return { taskId: clientTaskId };
+      },
+    });
     const app = express();
     app.use(express.json({ limit: "10mb" }));
     const autoModels: string[] = [];
-    registerWorkflowRoutes(app, store, executor, undefined, async name => { autoModels.push(name); });
+    registerWorkflowRoutes(app, catalog as never, async name => { autoModels.push(name); });
     server = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => server!.once("listening", resolve));
     const address = server.address() as { port: number };

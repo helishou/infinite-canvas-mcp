@@ -25,7 +25,7 @@ export function useProjectCoverResults(projectVersions: Array<[string, string]>)
             queryKey: ["project-cover", backendUrl, id, version],
             enabled: connected,
             queryFn: async () => {
-                const logs = (await fetchBackendGenerationLogs({ projectId: id, status: "success", limit: 1 })).logs || [];
+                const logs = (await fetchBackendGenerationLogs({ projectId: id, status: "success", limit: 1, summary: true })).logs || [];
                 return collectOutputs(logs).find((output) => output.kind !== "audio") || null;
             },
         })),

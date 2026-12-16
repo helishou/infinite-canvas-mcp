@@ -55,13 +55,22 @@ try {
     browser = await chromium.launch({
         ...(process.env.CANVAS_BROWSER_CHANNEL ? { channel: process.env.CANVAS_BROWSER_CHANNEL } : {}),
         headless: true,
+        ...(process.env.CHROMIUM_PATH ? { executablePath: process.env.CHROMIUM_PATH } : {}),
         // 新版 Chromium 即使已 grant local-network-access，自动化上下文仍可能在导航前拦截 loopback。
         // 仅测试进程关闭该检查；生产页面的连接与 CORS 校验不受影响。
         args: ["--disable-features=LocalNetworkAccessChecks"],
     });
     const contexts = await Promise.all([browser.newContext(), browser.newContext()]);
+    const backendAlias = new URL(backend);
+    backendAlias.hostname = backendAlias.hostname === "localhost" ? "127.0.0.1" : "localhost";
     const pages = await Promise.all(contexts.map(async (context) => {
         await context.grantPermissions(["local-network-access"], { origin: web });
+        await context.route("**/*", (route) => {
+            const { origin, pathname } = new URL(route.request().url());
+            if (origin !== backend && origin !== web && origin !== backendAlias.origin) return route.abort();
+            if (/^\/(?:agent\/)?(?:codex|hermes)\//.test(pathname)) return route.fulfill({ json: { ok: true, data: [], nextCursor: null } });
+            return route.continue();
+        });
         await context.addInitScript(({ token, backend }) => { if (!localStorage.getItem("backend-url")) { localStorage.setItem("backend-token", token); localStorage.setItem("backend-url", backend); } }, { token: config.token, backend });
         await context.route("**/__canvas_text_test__?*", (route) => route.fulfill({ contentType: "text/html", body: '<html><body><div id="root"></div><script type="module">import RefreshRuntime from "/@react-refresh"; RefreshRuntime.injectIntoGlobalHook(window); window.$RefreshReg$=()=>{}; window.$RefreshSig$=()=>type=>type; window.__vite_plugin_react_preamble_installed__=true; await (await import("/src/lib/canvas/canvas-draft-session.ts")).initializeCanvasDraftSession(); await import("/tests/canvas-text-harness.tsx");</script></body></html>' }));
         const page = await context.newPage();
@@ -208,8 +217,9 @@ try {
     await api("POST", "/agent/api/tools", { name: "canvas_replace_text", input: { projectId, operationId: randomUUID(), target: { nodeId: "live-text", field: "content" }, documentId: agentRead.result.documentId, expectedText: agentRead.result.text, text: "Agent统一协议回写" } });
     await a.getByText("Agent统一协议回写", { exact: true }).first().waitFor();
     console.log("PASS: Agent 无面板连接也可读取和条件替换，画布实时显示");
-    const { Client } = require("@modelcontextprotocol/sdk/client/index.js");
-    const { StreamableHTTPClientTransport } = require("@modelcontextprotocol/sdk/client/streamableHttp.js");
+    const agentRequire = createRequire(new URL("../canvas-agent/package.json", import.meta.url));
+    const { Client } = agentRequire("@modelcontextprotocol/sdk/client/index.js");
+    const { StreamableHTTPClientTransport } = agentRequire("@modelcontextprotocol/sdk/client/streamableHttp.js");
     mcp = new Client({ name: "canvas-collaboration-test", version: "1.0.0" });
     mcpTransport = new StreamableHTTPClientTransport(new URL(backend + "/mcp"), { requestInit: { headers: { authorization: "Bearer " + config.token } } });
     await mcp.connect(mcpTransport);
@@ -366,7 +376,8 @@ try {
             remoteRequests.push({ operationId: input.operationId, baseRevision: input.baseRevision, operations: input.operations, status: response.status(), code: output.code, conflictTargets: output.conflictTargets, revision: output.revision });
             await route.fulfill({ response });
         });
-        const baselineTitle = (await api("GET", "/canvas/projects/" + projectId)).project.title;
+        const baseline = (await api("GET", "/canvas/projects/" + projectId)).project;
+        const baselineTitle = baseline.title;
         await Promise.all(pages.map((page) => page.waitForFunction(async ({ id, title }) => {
             const { useCanvasStore } = await import("/tests/canvas-command-harness.ts");
             const state = useCanvasStore.getState();
@@ -408,10 +419,14 @@ try {
         await editCanvas(a, { kind: "flush" });
         const settled = (await api("GET", "/canvas/projects/" + projectId)).project;
         assert.equal(settled.title, decision === "keep" ? "keep：我的标题" : "remote：远端标题");
-        if (decision === "keep") {
-            assert.equal(requests.length, 2, JSON.stringify(requests.map(({ operationId, operations, baseRevision }) => ({ operationId, operations, baseRevision }))));
-            assert.notEqual(requests[0].operationId, requests[1].operationId);
-        } else assert.equal(requests.length, 1);
+        // A worker or page may send through different transports. Verify durable commits,
+        // not whether Playwright's page-level interception saw every retry.
+        const { reset, commits } = await api("GET", `/canvas/projects/${projectId}/changes?afterRevision=${baseline.revision}`);
+        assert.equal(reset, false);
+        const titleCommits = commits.filter(commit => commit.operations.some(op => op.type === "update_project" && typeof op.patch?.title === "string"));
+        assert.equal(titleCommits.length, decision === "keep" ? 2 : 1);
+        assert.ok(titleCommits.every(commit => commit.operationId !== requests[0].operationId), "the rejected operation must never be committed");
+        if (decision === "keep") assert.ok(titleCommits[1].operations.some(op => op.patch?.title === "keep：我的标题"));
         await a.unroute(opsRoute);
         await b.unroute(opsRoute);
     }
@@ -654,38 +669,43 @@ try {
     assert.deepEqual(importedRequest.source, importedCommand.source);
     console.log("PASS: 内存备份文件预览后显式导入；中断刷新保留完整档案且不重放半份，继续导入后恢复原 ID/基线/来源");
     // 连接界面验证只读测试、确认取消、切换窗口隔离；绝不保存真实主机开放设置。
+    const connectionPage = await copied.context().newPage();
+    await connectionPage.goto(web + "/canvas");
+    await waitForCanvasApp(connectionPage);
     const networkBefore = await api("GET", "/connection");
-    await copied.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).useConfigStore.getState().openConfigDialog(false, "connection"));
-    await copied.getByRole("tab", { name: "连接与目录", exact: true }).click();
-    const connectionDialog = copied.getByRole("dialog").filter({ has: copied.getByLabel("后台地址", { exact: true }) });
+    await connectionPage.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).useConfigStore.getState().openConfigDialog(false, "connection"));
+    // openConfigDialog already selects this tab; wait for its loaded controls.
+    const connectionDialog = connectionPage.getByRole("dialog").filter({ has: connectionPage.getByLabel("后台地址", { exact: true }) });
     await connectionDialog.getByLabel("允许局域网连接", { exact: true }).waitFor();
+    await connectionDialog.getByText("ComfyUI 的目录与释放策略已迁移到执行引擎", { exact: false }).waitFor();
     await connectionDialog.getByLabel("连接密钥", { exact: true }).fill("intentionally-wrong");
     await connectionDialog.getByRole("button", { name: "测试连接", exact: true }).click();
     await connectionDialog.getByRole("alert").filter({ hasText: "连接密钥不正确" }).waitFor();
     await connectionDialog.getByLabel("连接密钥", { exact: true }).fill(config.token);
     await connectionDialog.getByRole("button", { name: "测试连接", exact: true }).click();
     await connectionDialog.getByRole("status").filter({ hasText: "验证通过" }).waitFor();
-    if (process.env.CANVAS_CONNECTION_SCREENSHOT) await copied.screenshot({ path: process.env.CANVAS_CONNECTION_SCREENSHOT, animations: "disabled" });
+    if (process.env.CANVAS_CONNECTION_SCREENSHOT) await connectionPage.screenshot({ path: process.env.CANVAS_CONNECTION_SCREENSHOT, animations: "disabled" });
     await connectionDialog.getByRole("button", { name: "保存主机设置", exact: true }).click();
-    await copied.getByRole("dialog").filter({ hasText: /保存.*设置？/ }).getByRole("button", { name: /^取\s*消$/ }).click();
+    await connectionPage.getByRole("dialog").filter({ hasText: /保存.*设置？/ }).getByRole("button", { name: /^取\s*消$/ }).click();
     assert.deepEqual(await api("GET", "/connection"), networkBefore);
-    const connectionPeer = await copied.context().newPage();
+    const connectionPeer = await connectionPage.context().newPage();
     await connectionPeer.goto(web + "/canvas");
     await waitForCanvasApp(connectionPeer);
     const otherConnectionBefore = await connectionPeer.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl());
-    const alias = new URL(backend); alias.hostname = alias.hostname === "localhost" ? "127.0.0.1" : "localhost";
+    const alias = backendAlias;
     await connectionDialog.getByLabel("后台地址", { exact: true }).fill(alias.origin);
     await connectionDialog.getByRole("button", { name: "连接并重新加载", exact: true }).click();
-    await copied.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click();
-    await copied.waitForURL(web + "/canvas");
-    await waitForCanvasApp(copied);
-    assert.equal(await copied.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), alias.origin);
+    await connectionPage.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click();
+    await connectionPage.waitForURL(web + "/canvas");
+    await waitForCanvasApp(connectionPage);
+    assert.equal(await connectionPage.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), alias.origin);
     assert.equal(await connectionPeer.evaluate(() => localStorage.getItem("backend-url")), alias.origin);
     assert.equal(await connectionPeer.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), otherConnectionBefore);
     await connectionPeer.reload();
     await waitForCanvasApp(connectionPeer);
     assert.equal(await connectionPeer.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), otherConnectionBefore);
     await connectionPeer.close();
+    await connectionPage.close();
     console.log("PASS: 连接设置验证密钥、取消不改监听配置；切换只影响本窗口，另一窗口刷新仍保留原后台");
 
     const disconnected = await browser.newPage();

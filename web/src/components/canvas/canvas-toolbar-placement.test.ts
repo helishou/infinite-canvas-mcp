@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { overlapsNode, placeProductionCard } from "./canvas-toolbar-placement";
+import { canvasToolbarBottom, overlapsNode, placeProductionCard } from "./canvas-toolbar-placement";
 
 const CARD = { width: 280, height: 96 };
 const CANVAS = { width: 1600, height: 900 };
@@ -47,4 +47,17 @@ test("结果取整，避免亚像素抖动", () => {
     const { left, top } = placeProductionCard({ node, card: CARD, canvas: CANVAS });
     assert.equal(Number.isInteger(left), true);
     assert.equal(Number.isInteger(top), true);
+});
+
+test("缩到 31% 的 H3 节点靠顶时，工具条不能压住参数区或底部操作栏", () => {
+    const phone = { width: 390, height: 844 };
+    const top = 270 * 0.31;
+    const height = 1080 * 0.31;
+    const bottom = canvasToolbarBottom(top, phone, height);
+    assert.ok(bottom - 48 > top + height);
+    assert.ok(bottom <= phone.height - 112);
+    assert.equal(canvasToolbarBottom(350, phone, height), 336, "上方有空间时仍放在上方");
+    assert.equal(canvasToolbarBottom(top, phone), 156, "其他节点仍保留原来的位置");
+    assert.equal(canvasToolbarBottom(top, phone, 1000), 156, "两侧均放不下时不把工具条挤出画面");
+    assert.equal(canvasToolbarBottom(12, CANVAS, 400), 474);
 });

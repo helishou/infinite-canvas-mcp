@@ -2,7 +2,10 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import sharp from "sharp";
 import crypto from "node:crypto";
-import { injectParams } from "@basketikun/media-engine/workflows/executor";
+import { imageWorkflowFieldValues } from "./image-engine-fields.js";
+import { CanvasImagePlanner } from "./image-execution-plan.js";
+import { ImageInputMedia } from "./image-input-media.js";
+import { ImageProviders } from "./image-providers.js";
 
 import { CanvasImageDispatcher, type CanvasImageReference } from "./image-dispatcher.js";
 
@@ -23,18 +26,19 @@ test("中转站 gpt-image 模型落到 direct-image，不被误判成引擎（�
             models: [{ name: "gpt-image-2.6-1k", capability: "image" }],
         }],
     };
-    const dispatcher = dispatcherWith({
-        settings: { get: () => thirdPartyConfig } as never,
-        directImage: { supports: (m: string) => /(^|::)gpt-image/i.test(m) } as never,
-    });
-    const plan = (dispatcher as any).plan({
+    const planner = new CanvasImagePlanner(
+        { settings: { get: () => thirdPartyConfig } } as never,
+        { supports: (m: string) => /(^|::)gpt-image/i.test(m) } as never,
+        {} as never,
+    );
+    const plan = planner.plan({
         model: "gUIhQvjmKncb3eo3am204::gpt-image-2.6-1k",
         prompt: "一只猫",
         references: [{ storageKey: "image:ref" }],
         loopInputImages: [],
     });
     assert.equal(plan.executor, "direct-image");
-    assert.equal(plan.engine, undefined);
+    assert.equal("engine" in plan, false);
 });
 
 function task(id: string, input: Record<string, unknown>, status: "queued" | "running" | "succeeded" = "queued") {
@@ -166,37 +170,20 @@ test("同一源节点的不同提示词不能复用运行中任务", () => {
     assert.equal(created, 1);
 });
 
-test("canvas workflow maps 16:9 into the submitted graph and auto-corrects a mismatched saved 1:1 choice", async () => {
+test("canvas engine fields map 16:9 and auto-correct a mismatched saved 1:1 choice", () => {
     const aspect = { id: "f_1790686390394_nzk9", node: "11", input: "aspect_ratio", name: "Aspect ratio", type: "dropdown", default: "9:16 (Portrait Widescreen)", options: ["1:1 (Square)", "9:16 (Portrait Widescreen)", "16:9 (Widescreen)"] };
     const prompt = { id: "prompt", node: "11", input: "prompt", name: "Prompt", type: "text", isPrompt: true };
-    const values: Array<Record<string, unknown>> = [];
-    const workflow = { "11": { class_type: "EmptyLatentImage", inputs: { aspect_ratio: "9:16 (Portrait Widescreen)" } } };
-    const dispatcher = new CanvasImageDispatcher(
-        { url: "http://127.0.0.1:17370" } as never,
-        { tasks: { get: () => null } } as never,
-        {} as never,
-        {} as never,
-        { get: async () => ({
-            workflow,
-            config: { title: "2.1文生图", backend: "comfyui", operation: "image", description: "", fields: [prompt, aspect] },
-        }) } as never,
-        { run: async (_workflow: unknown, _config: unknown, fields: Record<string, unknown>) => { values.push(fields); return { media: [] }; } } as never,
-    );
-    const run = (params?: Record<string, unknown>) => (dispatcher as unknown as { dispatchWorkflow: (input: Record<string, unknown>, taskId: string, workflowName: string) => Promise<unknown> }).dispatchWorkflow(
-        { model: "qwen_image_2_1", prompt: "test", width: 1824, height: 1024, params }, "task", "custom/2.1文生图.json",
-    );
-    await run();
-    await run({ [aspect.id]: "16:9" });
-    await run({ [aspect.id]: "1:1 (Square)" });
-    assert.equal(values[0][aspect.id], "16:9 (Widescreen)");
-    assert.equal(values[1][aspect.id], "16:9 (Widescreen)");
-    assert.equal(values[2][aspect.id], "16:9 (Widescreen)");
-    assert.equal(values.length, 3);
-    const submitted = injectParams(workflow, { "11": { aspect_ratio: values[0][aspect.id] } });
-    assert.equal((submitted["11"] as { inputs: { aspect_ratio: string } }).inputs.aspect_ratio, "16:9 (Widescreen)");
+    for (const params of [{}, { [aspect.id]: "16:9" }, { [aspect.id]: "1:1 (Square)" }]) {
+        const { fieldValues } = imageWorkflowFieldValues(
+            { model: "qwen_image_2_1", prompt: "test", width: 1824, height: 1024 },
+            [prompt, aspect] as never, params,
+        );
+        assert.equal(fieldValues[aspect.id], "16:9 (Widescreen)");
+        assert.equal(fieldValues[prompt.id], "test");
+    }
 });
 
-test("Canvas ComfyUI generation uses and logs custom params persisted on its source node", async () => {
+test("Legacy local mask plans merge source-node defaults with explicit fields and redact credentials in logs", async () => {
     const fields = [
         { id: "f_prompt", node: "1", input: "prompt", name: "Prompt", type: "text", isPrompt: true },
         { id: "f_style", node: "1", input: "style", name: "Style", type: "dropdown", default: "default", options: ["default", "cinematic"] },
@@ -224,10 +211,6 @@ test("Canvas ComfyUI generation uses and logs custom params persisted on its sou
     };
     const taskRecords = new Map<string, Record<string, any>>();
     let createdLog: Record<string, any> | undefined;
-    let executedFields: Record<string, unknown> | undefined;
-    const workflow = {
-        "1": { class_type: "TestNode", inputs: { prompt: "", style: "default", strength: 0.25, api_key: "" } },
-    };
     const dispatcher = new CanvasImageDispatcher(
         { url: "http://127.0.0.1:17370" } as never,
         {
@@ -250,21 +233,14 @@ test("Canvas ComfyUI generation uses and logs custom params persisted on its sou
             },
             projects: { get: () => project, applyOperations: () => ({}) },
         } as never,
-        {} as never,
         { supports: () => false } as never,
-        {
-            getConfig: () => ({ fields }),
-            get: async () => ({ workflow, config: { title: "test", fields } }),
-        } as never,
-        {
-            run: async (_workflow: unknown, _config: unknown, values: Record<string, unknown>) => {
-                executedFields = values;
-                return { media: [] };
-            },
-        } as never,
+        { getConfig: () => ({ fields }) } as never,
     );
 
-    dispatcher.start({
+    // Only the legacy mask-edit fallback resolves local catalog defaults. Normal
+    // Comfy channels use the engine's own definitions and never run a local graph.
+    const plan = dispatcher.start({
+        maskEdit: true,
         projectId: "project-test",
         nodeId: "source-node",
         model: "test-channel::test-image",
@@ -273,34 +249,33 @@ test("Canvas ComfyUI generation uses and logs custom params persisted on its sou
         params: { writeBackToTarget: true, f_strength: 0.9 },
     }, { onCompleted: () => {}, onFailed: () => {} });
 
+    assert.equal(plan.executor, "comfy-workflow");
     const settings = (createdLog?.params as Record<string, any>)?.generationSettings as Record<string, any>;
     assert.deepEqual(settings, { workflowParameters: { Style: "cinematic", Strength: 0.9 } });
     assert.equal(JSON.stringify(createdLog?.params).includes("do-not-log"), false);
     await new Promise<void>((resolve) => setImmediate(resolve));
-    assert.equal(executedFields?.f_style, "cinematic");
-    assert.equal(executedFields?.f_strength, 0.9);
-    assert.equal(executedFields?.f_api, "do-not-log");
+    const task = taskRecords.get("task-test")!;
+    assert.equal(task.status, "failed");
+    assert.match(task.error, /本地工作流模型已下线/);
+    const plannedFields = task.input.params;
+    assert.equal(plannedFields?.f_style, "cinematic");
+    assert.equal(plannedFields?.f_strength, 0.9);
+    assert.equal(plannedFields?.f_api, "do-not-log");
 });
 
-test("workflow 使用真实节点输入名映射 width/height 并拒绝旧尺寸", async () => {
+test("workflow 使用真实节点输入名映射 width/height 并拒绝旧尺寸", () => {
     const prompt = { id: "prompt", node: "7", input: "prompt", name: "Prompt", type: "text", isPrompt: true };
     const fields = [
         prompt,
         { id: "field-width", node: "7", input: "width", name: "宽度", type: "number" },
         { id: "field-height", node: "7", input: "height", name: "高度", type: "number" },
     ];
-    const values: Array<Record<string, unknown>> = [];
-    const dispatcher = new CanvasImageDispatcher(
-        { url: "http://127.0.0.1:17370" } as never, { tasks: { get: () => null } } as never,
-        {} as never, {} as never,
-        { get: async () => ({ workflow: { "7": { class_type: "EmptyLatentImage", inputs: { width: 1024, height: 1024 } } }, config: { fields } }) } as never,
-        { run: async (_workflow: unknown, _config: unknown, input: Record<string, unknown>) => { values.push(input); return { media: [] }; } } as never,
+    const run = (params: Record<string, unknown> = {}) => imageWorkflowFieldValues(
+        { model: "qwen_image_2_1", prompt: "test", width: 1024, height: 576, size: "16:9" }, fields as never, params,
     );
-    const run = (params?: Record<string, unknown>) => (dispatcher as any).dispatchWorkflow({ model: "qwen_image_2_1", prompt: "test", width: 1024, height: 576, size: "16:9", params }, "task", "qwen.json");
-    await run();
-    assert.deepEqual([values[0]["field-width"], values[0]["field-height"]], [1024, 576]);
-    await assert.rejects(run({ "field-height": 1024 }), /与目标尺寸冲突/);
-    assert.equal(values.length, 1);
+    const { fieldValues } = run();
+    assert.deepEqual([fieldValues["field-width"], fieldValues["field-height"]], [1024, 576]);
+    assert.throws(() => run({ "field-height": 1024 }), /与目标尺寸冲突/);
 });
 
 test("workflow 自定画幅结果按真实像素归档并回写，不因请求比例不同而失败", async () => {
@@ -344,7 +319,7 @@ test("SVG 参考保留原件并以确定性 PNG 句柄送入模型", async () =>
     const media = new Map<string, { storageKey: string; mimeType: string; filePath: string }>([["image:source-svg", { storageKey: "image:source-svg", mimeType: "image/svg+xml", filePath: "source.svg" }]]);
     const stored = new Map<string, Buffer>();
     const events: Array<Record<string, unknown>> = [];
-    const dispatcher = dispatcherWith({
+    const inputs = new ImageInputMedia({ url: "http://unused.local" } as never, {
         tasks: { addEvent: (_id: string, _type: string, event: Record<string, unknown>) => { events.push(event); } },
         media: {
             meta: (key: string) => media.get(key) || null,
@@ -352,14 +327,37 @@ test("SVG 参考保留原件并以确定性 PNG 句柄送入模型", async () =>
             store: (data: Buffer, options: { storageKey: string }) => { stored.set(options.storageKey, data); const entry = { storageKey: options.storageKey, mimeType: "image/png", filePath: "derived.png" }; media.set(entry.storageKey, entry); return entry; },
             url: (entry: { storageKey: string }) => `/media/${entry.storageKey}`,
         },
-    });
+    } as never);
     const reference = { storageKey: "image:source-svg", mimeType: "image/svg+xml", name: "diagram.svg" };
-    const first = await (dispatcher as any).modelReference(reference, "task-svg");
-    const again = await (dispatcher as any).modelReference(reference, "task-svg");
+    const first = await inputs.modelReference(reference, "task-svg");
+    const again = await inputs.modelReference(reference, "task-svg");
     assert.equal(first.storageKey, again.storageKey);
     assert.equal(stored.size, 1);
     assert.equal(first.mimeType, "image/png");
     const dimensions = await sharp(stored.get(first.storageKey)!).metadata();
     assert.deepEqual([dimensions.width, dimensions.height], [64, 36]);
     assert.deepEqual(events[0], { sourceStorageKey: "image:source-svg", sourceName: "diagram.svg", submittedStorageKey: first.storageKey, mimeType: "image/png" });
+});
+
+test("OpenAI image children are released on both early return and HTTP failure", async (t) => {
+    const input = { model: "gpt-image-2", prompt: "test" };
+    const channel = { id: "api", kind: "api", apiFormat: "openai", baseUrl: "https://fixture.invalid", models: [{ name: input.model }] };
+    const stores = {
+        settings: { get: () => ({ channels: [channel] }) },
+        tasks: { get: () => ({ status: "running" }) },
+        media: { store: () => ({ storageKey: "image:output" }), url: () => "/media/output" },
+    } as never;
+    const providers = new ImageProviders(stores, {} as never, new ImageInputMedia({} as never, stores));
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async (url: string) => {
+        assert.equal(url, "https://fixture.invalid/v1/images/generations");
+        calls++;
+        if (calls === 2) return new Response("failed", { status: 502 });
+        return Response.json({ data: [{ b64_json: "aGVsbG8=" }] });
+    });
+    assert.equal((await providers.dispatchDirect(input, "one")).media[0].storageKey, "image:output");
+    assert.deepEqual(providers.cancelChildren("one"), []);
+    await assert.rejects(providers.dispatchDirect(input, "two"), /502/);
+    assert.deepEqual(providers.cancelChildren("two"), []);
+    assert.equal(calls, 2);
 });

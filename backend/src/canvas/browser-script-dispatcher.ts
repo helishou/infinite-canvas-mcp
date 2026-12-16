@@ -47,6 +47,7 @@ export class CanvasBrowserScriptDispatcher {
             executor,
             model: input.model,
             mode: input.mode,
+            entityImageTarget: prepared.entityImageTarget,
             ...(targetSize && input.mode === "image" ? { imageTargetSize: targetSize } : {}),
             ...(targetSize && input.mode === "video" ? { videoTargetSize: targetSize } : {}),
         });
@@ -112,6 +113,9 @@ export class CanvasBrowserScriptDispatcher {
             if (!texts.length) throw new Error("浏览器文本执行器没有返回内容");
             const written = alreadyWritten || this.text.writeBackExternal(task.id, input as CanvasTextGenerationInput, texts);
             if (!written) throw new Error("文本任务已失去节点绑定，放弃迟到结果");
+            // Task finalization closes any running log using media outputs. Persist
+            // text first, while the log is still writable, as native text does.
+            this.text.completeExternalLog(id, texts);
             normalized = { texts: texts.map((content, index) => ({ index, content })) };
         } else {
             const media = normalizeMedia(this.stores, result.media);
@@ -120,7 +124,6 @@ export class CanvasBrowserScriptDispatcher {
             normalized = { media };
         }
         const completed = this.update(id, { status: "succeeded", progress: 1, result: { ...recordOf(task.result), ...normalized }, error: null });
-        if (input.mode === "text") this.text.completeExternalLog(id, normalizeTexts(normalized.texts));
         this.claims.delete(id);
         this.stores.tasks.addEvent(id, "result", normalized);
         return completed;

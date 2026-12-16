@@ -1,11 +1,12 @@
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { App, Button, Input, Tag } from "antd";
 import { ArrowUpRight, Clapperboard, Plus, Search, Trash2 } from "lucide-react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { useTranslation } from "react-i18next";
 
 import type { DramaEpisode } from "@/services/backend-api";
-import { resolveImageUrl } from "@/services/image-storage";
+import { WorkbenchMediaPreview } from "@/pages/home/workbench-media";
+import { useBackendStore } from "@/stores/use-backend-store";
 import { useCanvasStore, type CanvasFolder } from "@/stores/canvas/use-canvas-store";
 import { PageSectionHeader } from "@/components/layout/page-header";
 import { cn } from "@/lib/utils";
@@ -84,19 +85,12 @@ export default function DramaPage({ searchQuery, compactEmpty = false, headingHi
 function DramaCard({ folder, episodes, onOpen, t }: { folder: CanvasFolder; episodes: DramaEpisode[] | undefined; onOpen: () => void; t: import("i18next").TFunction }) {
     const deleteDramaProject = useCanvasStore((state) => state.deleteDramaProject);
     const { modal, message } = App.useApp();
-    const [coverUrl, setCoverUrl] = useState("");
-    useEffect(() => {
-        let disposed = false;
-        setCoverUrl("");
-        if (!folder.coverStorageKey) return;
-        void resolveImageUrl(folder.coverStorageKey).then((url) => { if (!disposed) setCoverUrl(url); });
-        return () => { disposed = true; };
-    }, [folder.coverStorageKey]);
+    const connected = useBackendStore(state => state.connected);
     const boundCanvases = episodes?.filter((episode) => episode.canvasId).length;
     return <div role="button" tabIndex={0} className="group flex h-full flex-col overflow-hidden rounded-xl border border-border bg-card text-left transition-colors hover:border-primary/40 focus-visible:outline-primary" onClick={onOpen}>
-        {coverUrl ? (
+        {connected && folder.coverStorageKey ? (
             <div className="relative aspect-[16/9] w-full overflow-hidden border-b border-border bg-muted/50">
-                <img src={coverUrl} alt={folder.name} className="h-full w-full object-cover" loading="lazy" />
+                <WorkbenchMediaPreview media={{ kind: "image", storageKey: folder.coverStorageKey }} label={folder.name} />
                 <span className="absolute bottom-3 left-4 rounded-md border border-border/50 bg-card/95 px-2 py-1 text-[11px] font-medium text-foreground">{episodes ? t("drama.episodeCount", { count: episodes.length }) : t("projects.episodesUnavailable")}</span>
             </div>
         ) : (

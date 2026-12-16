@@ -9,10 +9,11 @@ import test, { type TestContext } from "node:test";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { EpisodeProductionService } from "../drama/production.js";
-import { withSegmentState } from "../drama/segment-state.js";
+import { withSegmentState, type SegmentState } from "../drama/segment-state.js";
 import { ensureProductionCanvas } from "../drama/production-canvas.js";
-import { readSegmentStateRuntime, registerDramaProductionRoutes } from "../server/drama-production-routes.js";
+import { readSegmentStateRuntime, registerDramaProductionRoutes, studioSegmentQueueReader } from "../server/drama-production-routes.js";
 import { compressStoredJsonText } from "../json-storage.js";
+import { completeSegmentPromptWrite, markSegmentPromptRequested } from "../segment-prompt-events.js";
 import { emptyEpisodeProduction } from "@basketikun/canvas-agent/drama/production-contract";
 
 /** 真值 fixture：剧集绑定画布，两个 H3 Clip 分别对应两个 draft 段。 */
@@ -60,6 +61,22 @@ function fixture(t: TestContext) {
         episodeInfo: (id: string) => ({ id, canvasId: id === "ep" ? "canvas" : null }),
     } as unknown as EpisodeProductionService;
     return { db, stores, media1, media2, service };
+}
+
+async function serveProduction(t: TestContext, db: BackendDatabase) {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-state-route-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const app = express();
+    app.use(express.json());
+    const prodService = new EpisodeProductionService(db, undefined, dir);
+    registerDramaProductionRoutes(app, prodService);
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const port = (server.address() as { port: number }).port;
+
+    const url = `http://127.0.0.1:${port}/drama/episodes/ep/production`;
+    return { service: prodService, url };
 }
 
 const clipOf = (db: BackendDatabase, id: string) =>
@@ -134,7 +151,7 @@ test("readSegmentStateRuntime 采集画布段 clipStates 真值（status/errorDe
     assert.equal(bare.clipStates, undefined, "无画布 → 不编造 clipStates");
 });
 
-test("readSegmentStateRuntime 接上 tasks/generation_logs 的 params.waitReason（JSON 与 ICBR1 压缩）", (t) => {
+test("current task wait and exact legacy log compatibility (TEXT and ICBR1)", (t) => {
     const { db, service } = fixture(t);
     const now = new Date().toISOString();
     // tasks.params_json：明文 JSON，按 Clip id 关联；空 waitReason 是拿到槽位后的真实清空态，不得回填。
@@ -142,15 +159,24 @@ test("readSegmentStateRuntime 接上 tasks/generation_logs 的 params.waitReason
         .run("task-wait-1", "canvas-video", "queued", "{}", JSON.stringify({ waitReason: "渠道并发已满（视频 · 并发 1，前面还有 1 个）" }), now, now, "canvas", "h3", "clip-1");
     db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, node_id, segment_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
         .run("task-cleared-1", "canvas-video", "succeeded", "{}", JSON.stringify({ waitReason: "" }), now, now, "canvas", "h3", "clip-1");
-    // generation_logs.params_json：ICBR1 Brotli BLOB，按 Clip id 关联（fixture 已有 clip-2 的日志）。
-    db.db.prepare("UPDATE generation_logs SET params_json=? WHERE segment_id=?")
-        .run(compressStoredJsonText(JSON.stringify({ waitReason: "渠道并发已满（图片 · 并发 2，前面还有 3 个）" })), "clip-2");
+    // Legacy logs may fill the absent field for the exact still-queued task only.
+    db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, node_id, segment_id) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run("task-2", "canvas-video", "queued", "{}", "{}", now, now, "canvas", "h3", "clip-2");
+    db.db.prepare("UPDATE generation_logs SET status='queued', params_json=? WHERE segment_id=?")
+        .run(compressStoredJsonText(JSON.stringify({ waitReason: "渠道并发已满（视频 · 并发 2，前面还有 3 个）" })), "clip-2");
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1", patch: { status: "loading", runtimeTaskId: "task-wait-1" } },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-2", patch: { status: "loading", runtimeTaskId: "task-2" } },
+    ], { runtimeWrite: true });
 
     const runtime = readSegmentStateRuntime(service, "ep") as any;
     assert.equal(runtime.clipStates["E01-SEG01"].waitReason, "渠道并发已满（视频 · 并发 1，前面还有 1 个）", "tasks 明文 waitReason 真值");
-    assert.equal(runtime.clipStates["E01-SEG02"].waitReason, "渠道并发已满（图片 · 并发 2，前面还有 3 个）", "generation_logs ICBR1 waitReason 真值");
+    assert.equal(runtime.clipStates["E01-SEG02"].waitReason, "渠道并发已满（视频 · 并发 2，前面还有 3 个）", "generation_logs ICBR1 waitReason 真值");
     assert.equal(runtime.customSegments["E01-SEG01"], true, "新增真值不破坏 custom");
-    assert.equal(runtime.reprocessableSegments["E01-SEG01"], true, "新增真值不破坏 videoReprocessable");
+    db.updateTask("task-2", { params: { waitReason: "" } });
+    assert.equal(readSegmentStateRuntime(service, "ep")?.clipStates?.["E01-SEG02"].waitReason, undefined, "explicit clear suppresses the exact historical mirror");
+    assert.equal(db.getGenerationLog((db.db.prepare("SELECT id FROM generation_logs WHERE segment_id='clip-2'").get() as { id: string }).id)?.params?.waitReason,
+        "渠道并发已满（视频 · 并发 2，前面还有 3 个）", "read projection must not change retained evidence");
 });
 
 test("readSegmentStateRuntime 在画布段无绑定时从源段派生占位参考图（拆镜完成即挂图）", (t) => {
@@ -177,7 +203,7 @@ test("readSegmentStateRuntime 在画布段无绑定时从源段派生占位参�
     assert.ok(refs.some((ref: any) => ref.assetId === "asset-char" && ref.label === "<Picture 2>"));
 });
 
-test("readSegmentStateRuntime 读共享画布 canonical 图，不被分集缓存旧 key 带偏", (t) => {
+test("制作稿 GET 和后台队列都展示共享画布当前图，不被分集缓存旧 key 带偏", async (t) => {
     const db = new BackendDatabase(":memory:");
     t.after(() => db.close());
     const now = new Date().toISOString();
@@ -187,28 +213,113 @@ test("readSegmentStateRuntime 读共享画布 canonical 图，不被分集缓存
     db.applyCanvasProjectOperations(shared.id, undefined, [{ type: "add_node", id: "shared-char", nodeType: "character", title: "崇良",
         position: { x: 0, y: 0 }, metadata: { productionAssetId: "AC-CHAR", storageKey: "image:shared-canonical" } }], { runtimeWrite: true });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "E", synopsis: "", canvasId: "canvas", createdAt: now, updatedAt: now });
-    const draft = { director: { source: { segments: [{ id: "SEG", shot_ids: ["s1"], mode: "ref2va" }],
+    const draft = { ...emptyEpisodeProduction(), director: {
+        schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
+        sourceHash: "f".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
+        source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+        segments: [{ id: "SEG", shot_ids: ["s1"], mode: "ref2va", referenceOverrides: {
+            mode: "manual", order: [], disabled: [],
+            additions: [{ id: "added", assetId: "AC-CHAR", label: "<Picture 3>", storageKey: "image:manual" }],
+        } }],
         shots: [{ id: "s1", characters: [{ id: "char-a" }], scene_id: "" }],
         asset_plan: [{ id: "AC-CHAR", entity_id: "char-a", kind: "character", asset_name: "崇良",
             sharedSource: { dramaId: "drama", assetId: "AC-CHAR", sourceProjectId: shared.id, sourceNodeId: "shared-char" } }] },
-        assets: { "AC-CHAR": { storageKey: "image:stale-cache" } }, artifacts: [] } } as Record<string, any>;
+        assets: { "AC-CHAR": { version: "v1", status: "generated", storageKey: "image:stale-cache" } }, artifacts: [] } } as Record<string, any>;
     db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,updated_at) VALUES (?,?,?,NULL,?)")
-        .run("ep", 1, compressStoredJsonText(JSON.stringify(draft)), now);
-    const service = { storageDatabase: () => db, episodeInfo: (id: string) => ({ id, canvasId: "canvas", dramaId: "drama" }), get: () => ({ draft }) } as unknown as EpisodeProductionService;
-    const runtime = readSegmentStateRuntime(service, "ep") as any;
+        .run("ep", 1, JSON.stringify(draft), now);
+    const { service, url } = await serveProduction(t, db);
+    const runtime = readSegmentStateRuntime(service, "ep", service.getForRead("ep")) as any;
     const refs = runtime.bindingsBySegment?.["SEG"] || [];
-    assert.equal(refs.length, 1);
+    assert.equal(refs.length, 2);
+    assert.equal(refs[1].storageKey, "image:manual");
     assert.equal(refs[0].storageKey, "image:shared-canonical", "段卡缩略图取共享画布真图");
     assert.notEqual(refs[0].storageKey, "image:stale-cache");
 
     // 画布段已有旧绑定时同样要被共享 canonical 图覆盖（段卡与提交都认同一真值）。
     db.applyCanvasProjectOperations("canvas", undefined, [{ type: "add_node", id: "h3", nodeType: "minimax-h3", title: "H3",
         position: { x: 0, y: 0 }, metadata: { segments: [{ id: "clip", productionClipProjection: { targetId: "SEG" },
-            referenceBindings: [{ id: "rb", assetId: "AC-CHAR", label: "<Picture 1>", storageKey: "image:stale-cache" }] }] } }], { runtimeWrite: true });
-    const runtime2 = readSegmentStateRuntime(service, "ep") as any;
-    const refs2 = runtime2.bindingsBySegment?.["SEG"] || [];
-    assert.equal(refs2.length, 1);
-    assert.equal(refs2[0].storageKey, "image:shared-canonical", "已有画布绑定也取共享真图");
+            referenceBindings: [
+                { id: "rb", assetId: "AC-CHAR", label: "<Picture 1>", storageKey: "image:stale-cache" },
+                { id: "look", assetId: "AC-CHAR", label: "<Picture 2>", storageKey: "image:outfit", pictureBindingId: "look-b" },
+                { id: "added", assetId: "AC-CHAR", label: "<Picture 3>", storageKey: "image:manual" },
+                { id: "pinned", assetId: "AC-CHAR", label: "<Picture 4>", storageKey: "image:pinned",
+                    resultSelectionPolicy: { mode: "selected_result", resultId: "second" } },
+            ] }] } }], { runtimeWrite: true });
+    const before = db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const response = await fetch(url);
+    assert.equal(response.status, 200);
+    const body = await response.json() as any;
+    const state = body.production.draft.director.source.segments[0].state;
+    const saved = clipOf(db, "clip").referenceBindings;
+    assert.deepEqual(state.references, saved.map((row: any, index: number) => ({
+        label: row.label, assetId: row.assetId, storageKey: index ? row.storageKey : "image:shared-canonical", sent: true,
+    })), "自动槽跟随共享主图，保留画布登记的独立素材 ID 和选图");
+    assert.deepEqual(state.references.map((row: any) => row.storageKey),
+        ["image:shared-canonical", "image:outfit", "image:manual", "image:pinned"]);
+    const queued = studioSegmentQueueReader(service).readEpisode("ep").segments[0];
+    assert.deepEqual((queued.state as SegmentState).references, state.references);
+    const runtime2 = readSegmentStateRuntime(service, "ep", service.getForRead("ep"));
+    assert.equal(runtime2?.bindingsBySegment?.SEG?.[0].storageKey, "image:shared-canonical");
+    assert.equal(runtime2?.clipStates?.SEG?.referenceBindings, runtime2?.bindingsBySegment?.SEG);
+
+    // 旧快照不同槽位可能共用同一素材 ID；不能借取共享主图覆盖用户手选。
+    const project = db.getCanvasProject("canvas")!;
+    const clip = (project.nodes[0].metadata as any).segments[0];
+    for (const binding of clip.referenceBindings) binding.assetId = "AC-CHAR";
+    const legacy = readSegmentStateRuntime(service, "ep", service.getForRead("ep"), { project });
+    assert.deepEqual(legacy?.bindingsBySegment?.SEG?.map(row => row.storageKey),
+        ["image:shared-canonical", "image:outfit", "image:manual", "image:pinned"]);
+    const unrelated = service.getForRead("ep");
+    (unrelated.draft.director!.source.asset_plan as any[])[0].sharedSource.sourceNodeId = "different-node";
+    const unmatched = readSegmentStateRuntime(service, "ep", unrelated, { project });
+    assert.equal(unmatched?.bindingsBySegment?.SEG?.[0].storageKey, "image:stale-cache", "来源身份不符时不能按素材 ID 猜图");
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before, "只读展示不能重写源稿、画布和历史");
+});
+
+test("空 Clip 的拆镜占位也要遵守本段删图、手选和禁用，不复活已删的参考图", t => {
+    const { service } = fixture(t);
+    const source = {
+        segments: [{ id: "E01-SEG02", shot_ids: ["s"], mode: "ref2va", referenceOverrides: {
+            mode: "manual", order: ["manual"], disabled: ["manual"],
+            excluded: [{ storageKey: "image:removed" }],
+            additions: [{ id: "manual", label: "<Picture 1>", assetId: "added", storageKey: "image:added" }],
+        } }],
+        shots: [{ id: "s", characters: ["P"] }], asset_plan: [{ id: "A", entity_id: "P", kind: "character" }],
+    };
+    const draft = { director: { source, assets: { A: { storageKey: "image:removed" } } } };
+    const runtime = readSegmentStateRuntime(service, "ep", { draft } as any);
+    const state = withSegmentState({ draft }, runtime, "ep").draft.director.source.segments[0].state;
+    assert.deepEqual(state.references, [
+        { label: "<Picture 1>", assetId: "added", sent: false, missingReason: "参考图已禁用" },
+    ]);
+    assert.equal(state.request.referencesSent, 0);
+
+    source.segments[0].referenceOverrides.additions = [];
+    const noSelection = { director: { ...draft.director, artifacts: [
+        { targetId: "E01-SEG02", references: [{ storageKey: "image:old-artifact" }] },
+    ] } };
+    const empty = readSegmentStateRuntime(service, "ep", { draft: noSelection } as any);
+    assert.deepEqual(empty?.bindingsBySegment?.["E01-SEG02"], []);
+    assert.deepEqual(withSegmentState({ draft: noSelection }, empty, "ep").draft.director.source.segments[0].state.references, []);
+});
+
+test("提示词已重写成功，缺画布仍读本集事件行，有画布也不再混入旧撰写任务", t => {
+    const { db, service } = fixture(t);
+    const id = "E01-SEG01";
+    const revision = markSegmentPromptRequested(db.db, "ep", id, "current");
+    assert.equal(completeSegmentPromptWrite(db.db, "ep", id, { expectedRevision: revision, ok: true }), true);
+    db.db.prepare("INSERT INTO tasks (id, kind, status, input_json, params_json, created_at, updated_at, project_id, segment_id, error) VALUES (?,?,?,?,?,?,?,?,?,?)")
+        .run("old", "canvas-text", "failed", "{}", "{}", "2026-01-01", "2026-01-01", "canvas", id, "旧错误");
+    const before = db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const draft = { director: { source: { segments: [{ id }] }, artifacts: [{ targetId: id, promptError: "旧编译失败" }] } };
+    for (const queue of [{ project: null }, undefined]) {
+        const runtime = readSegmentStateRuntime(service, "ep", { draft } as any, queue);
+        const state = withSegmentState({ draft }, runtime, "ep").draft.director.source.segments[0].state;
+        assert.equal(state.promptStatus, queue ? "ready" : "failed");
+        if (!queue) assert.match(state.promptError, /当前画布上的提示词为空或不完整/);
+        assert.equal(runtime?.promptWriteTasks?.[id], undefined);
+    }
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, before);
 });
 
 test("route 派生 runtime 经 withSegmentState 下发到每段 state", (t) => {
@@ -229,8 +340,6 @@ test("route 派生 runtime 经 withSegmentState 下发到每段 state", (t) => {
 
 test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessable 真值", async (t) => {
     const { db } = fixture(t);
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-state-route-"));
-    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
     const director = {
         schemaVersion: 1,
         engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
@@ -246,23 +355,37 @@ test("HTTP 端到端：GET 制作稿的每段 state 带 custom/videoReprocessabl
     db.db.prepare("INSERT INTO episode_productions (episode_id, revision, draft_json, published_json, published_version, updated_at) VALUES (?,?,?,?,?,?)")
         .run("ep", 1, JSON.stringify(draft), JSON.stringify(draft), 1, now);
 
-    const app = express();
-    app.use(express.json());
-    registerDramaProductionRoutes(app, new EpisodeProductionService(db, undefined, dir));
-    const server = app.listen(0, "127.0.0.1");
-    await once(server, "listening");
-    t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-    const port = (server.address() as { port: number }).port;
-
-    const response = await fetch(`http://127.0.0.1:${port}/drama/episodes/ep/production`);
+    const { service: prodService, url } = await serveProduction(t, db);
+    const reads = t.mock.method(db, "getCanvasProject");
+    const summary = await fetch(url + "?view=summary");
+    assert.equal(summary.status, 200);
+    await summary.json();
+    assert.equal(reads.mock.callCount(), 0, "摘要没有段状态，不读取整张画布");
+    const response = await fetch(url);
     assert.equal(response.status, 200);
     const body = await response.json() as Record<string, any>;
     assert.equal(body.ok, true);
+    assert.equal(reads.mock.callCount(), 1, "运行状态与逐段后处理资格必须共用一次画布读取");
     const segs = body.production.draft.director.source.segments as Array<Record<string, any>>;
     assert.deepEqual(segs.map((s) => ({ id: s.id, custom: s.state?.custom, videoReprocessable: s.state?.videoReprocessable })), [
         { id: "E01-SEG01", custom: true, videoReprocessable: true },
         { id: "E01-SEG02", custom: false, videoReprocessable: false },
     ], "GET 响应必须把两门控真值下发到每段 state");
+    const changesBefore = db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const worker = studioSegmentQueueReader(prodService);
+    const queueRow = (segment: Record<string, any>) => ({
+        id: segment.id, promptStatus: segment.state.promptStatus, promptError: segment.state.promptError,
+        videoStatus: segment.state.videoStatus, videoError: segment.state.videoError, waitReason: segment.state.waitReason,
+    });
+    const inputs = worker.readEpisode("ep");
+    assert.deepEqual(inputs.segments.map(queueRow), segs.map(queueRow));
+    assert.deepEqual([...inputs.canvasSegmentIds], [["E01-SEG01", "clip-1"], ["E01-SEG02", "clip-2"]]);
+    assert.deepEqual(worker.listEpisodes("drama"), [{ id: "ep", episodeNumber: 1, canvasId: "canvas" }]);
+    assert.throws(() => worker.readEpisode("missing"), /分集不存在/);
+    assert.throws(() => worker.listEpisodes("missing"), /剧目不存在/);
+    assert.equal(db.db.prepare("SELECT total_changes() AS n").get()!.n, changesBefore, "内部只读队列不得建任务或推进 revision");
+    assert.equal(reads.mock.callCount(), 2, "内部队列也只读一次画布");
+
 });
 
 test("readSegmentStateRuntime 按段消费 canvas-text 撰写任务：failed/running 派生段 promptStatus 且不被 artifact 覆盖", (t) => {
@@ -295,4 +418,256 @@ test("readSegmentStateRuntime 按段消费 canvas-text 撰写任务：failed/run
     assert.equal(segs[0].state.promptStatus, "failed", "撰写失败派生段 failed，刷新后不回落 artifact ready");
     assert.match(segs[0].state.promptError, /local is not ready/, "段 state 必须带真实失败原因供段卡显示");
     assert.equal(segs[1].state.promptStatus, "running", "撰写进行中派生段 running，段卡忙碌与底部计数同源");
+});
+
+test("current child and explicit channel-slot clearing beat cancelled attempts and historic logs", (t) => {
+    const { db, service } = fixture(t);
+    const task = (id: string, status: string, params: Record<string, unknown>) => db.db.prepare(
+        "INSERT INTO tasks (id,kind,status,input_json,params_json,created_at,updated_at,project_id,node_id,segment_id) VALUES (?, 'canvas-video', ?, '{}', ?, ?, ?, 'canvas','h3','clip-1')",
+    ).run(id, status, compressStoredJsonText(JSON.stringify(params)), "2026-01-01", "2026-01-01");
+    task("abandoned", "cancelled", { waitReason: "old attempt still has a wait" });
+    task("current-child", "queued", { waitReason: "current channel slot" });
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { status: "loading", runtimeTaskId: "current-child" }, patchDelete: ["errorDetails"] }], { runtimeWrite: true });
+    const live = () => readSegmentStateRuntime(service, "ep")!.clipStates!["E01-SEG01"];
+    assert.equal(live().waitReason, "current channel slot");
+    db.updateTask("current-child", { status: "running", params: { waitReason: "" } });
+    db.db.prepare("UPDATE generation_logs SET params_json=? WHERE segment_id='clip-1'").run(JSON.stringify({ waitReason: "late history must not come back" }));
+    assert.equal(live().waitReason, undefined);
+    db.updateTask("current-child", { status: "cancelled", params: { waitReason: "not cleared on cancellation" } });
+    assert.equal(live().waitReason, undefined);
+    assert.equal(live().status, "cancelled", "a late loading projection is not the task’s terminal truth");
+});
+
+test("queued multi-Clip parent uses only its frozen plans and ignores a late child of a cancelled run", (t) => {
+    const { db, service } = fixture(t);
+    const plan = [{ nodeId: "h3", segmentId: "clip-1" }];
+    const task = db.createTask("parent-current", "canvas-h3-run", { projectId: "canvas", nodeIds: ["h3"], runPlan: { plans: plan } }, { waitReason: "parent slot" });
+    db.updateTask(task.id, { result: { plans: plan } });
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_node", id: "h3", metadata: { runtimeTaskId: task.id } },
+    ], { runtimeWrite: true });
+    const view = () => readSegmentStateRuntime(service, "ep")!.clipStates!;
+    assert.equal(view()["E01-SEG01"].execution?.status, "queued");
+    assert.equal(view()["E01-SEG01"].waitReason, "parent slot");
+    assert.equal(view()["E01-SEG02"].execution, undefined);
+    assert.equal(view()["E01-SEG02"].waitReason, undefined);
+
+    db.createTask("late-child", "canvas-video", { projectId: "canvas" }, {
+        parentTaskId: task.id, canvasBinding: { projectId: "canvas", nodeId: "h3", segmentId: "clip-1" }, waitReason: "late wait",
+    });
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { status: "loading", runtimeTaskId: "late-child", parentTaskId: task.id } }], { runtimeWrite: true });
+    db.updateTask(task.id, { status: "cancelled" });
+    db.updateTask("late-child", { status: "running" });
+    assert.equal(view()["E01-SEG01"].execution?.taskId, task.id);
+    assert.equal(view()["E01-SEG01"].execution?.status, "cancelled");
+    assert.equal(view()["E01-SEG01"].waitReason, undefined);
+});
+
+test("formal batch receipt recovers an exact waiting target without node runtime hints", (t) => {
+    const { db, service } = fixture(t);
+    const parent = db.createTask("submitted-run-task", "canvas-h3-run", { projectId: "canvas", nodeId: "h3" }, { waitReason: "submitted queue" });
+    db.updateTask(parent.id, { result: { plans: [{ nodeId: "h3", segmentId: "clip-1" }, { nodeId: "h3", segmentId: "clip-2" }] } });
+    db.db.prepare(`INSERT INTO episode_production_batches
+        (run_id,episode_id,idempotency_key,request_hash,version,source_revision,status,targets_json,plan_json,settings_json,submitted_json,created_at,updated_at)
+        VALUES ('formal-run','ep','op','hash',1,0,'running','["segment:E01-SEG02"]','{}','{}',?,'2026-01-01','2026-01-01')`)
+        .run(JSON.stringify([{ kind: "h3", id: "segment:E01-SEG02", taskId: parent.id, projectId: "canvas", nodeId: "h3", segmentId: "clip-2" }]));
+    const view = () => readSegmentStateRuntime(service, "ep")!.clipStates!;
+    assert.equal(view()["E01-SEG01"].execution, undefined, "run submission cannot carry another planned target");
+    assert.deepEqual(view()["E01-SEG02"].execution, { taskId: parent.id, parentTaskId: parent.id, runId: "formal-run", status: "queued", waitReason: "submitted queue" });
+    db.db.prepare("UPDATE episode_production_batches SET status='retired' WHERE run_id='formal-run'").run();
+    assert.equal(view()["E01-SEG02"].execution, undefined, "retained run receipts must not stand in for the current run");
+    assert.match(String(db.db.prepare("SELECT submitted_json FROM episode_production_batches WHERE run_id='formal-run'").get()?.submitted_json), /submitted-run-task/);
+});
+
+test("production detail and its in-process queue share one live execution; published stays historical", async (t) => {
+    const { db } = fixture(t);
+    const draft = {
+        ...emptyEpisodeProduction(),
+        director: {
+            schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" },
+            sourceHash: "f".repeat(64), modules: {}, boundaries: [], shotInputs: {}, executionAuthorized: false, unresolved: [], workflow: {},
+            source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 }, shots: [],
+                segments: [{ id: "E01-SEG01", shot_ids: ["s1"], mode: "T2VA" }, { id: "E01-SEG02", shot_ids: ["s2"], mode: "T2VA" }] },
+            assets: {}, artifacts: [],
+        },
+    };
+    const frozen = JSON.stringify(draft);
+    db.db.prepare(`INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at)
+        VALUES ('ep',1,?,?,1,'2026-01-01')`).run(frozen, frozen);
+    db.createTask("actual-clip", "canvas-video", { projectId: "canvas", nodeId: "h3", segmentId: "clip-1" }, { waitReason: "exact channel slot" });
+    db.createTask("foreign-clip", "canvas-video", { projectId: "other-canvas", nodeId: "h3", segmentId: "clip-2" }, { waitReason: "same clip ID, other canvas" });
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1", patch: { status: "loading", runtimeTaskId: "actual-clip" } },
+        { type: "update_h3_segment", nodeId: "h3", segmentId: "clip-2", patch: { status: "loading", runtimeTaskId: "foreign-clip" } },
+    ], { runtimeWrite: true });
+    const { service, url } = await serveProduction(t, db);
+    const read = async () => {
+        const response = await fetch(url);
+        assert.equal(response.status, 200);
+        const { production } = await response.json() as any;
+        const segments = production.draft.director.source.segments;
+        const execution = ({ videoTaskId, videoStatus, waitReason }: any) => ({ videoTaskId, videoStatus, waitReason });
+        assert.deepEqual(segments.map((segment: any) => execution(segment.state)),
+            studioSegmentQueueReader(service).readEpisode("ep").segments.map(segment => execution(segment.state)));
+        assert.equal(segments[1].state.waitReason, undefined);
+        assert.equal(segments[1].state.videoTaskId, undefined);
+        assert.equal(segments[1].state.videoStatus, undefined, "foreign task ID cannot keep a ghost active projection");
+        const published = production.published.director.source.segments[0].state;
+        assert.equal(published.videoTaskId, undefined);
+        assert.equal(published.waitReason, undefined);
+        return segments[0].state;
+    };
+    const waiting = await read();
+    assert.equal(waiting.videoTaskId, "actual-clip");
+    assert.equal(waiting.videoStatus, "queued");
+    assert.equal(waiting.waitReason, "exact channel slot");
+    db.updateTask("actual-clip", { status: "cancelled", params: { waitReason: "retained cancelled wait" } });
+    const cancelled = await read();
+    assert.equal(cancelled.videoStatus, "cancelled");
+    assert.equal(cancelled.waitReason, undefined);
+    assert.deepEqual({ ...(db.db.prepare("SELECT draft_json, published_json FROM episode_productions WHERE episode_id='ep'").get() || {}) },
+        { draft_json: frozen, published_json: frozen });
+});
+
+test("detail, queue and live Clip summary resolve one active carrier, never a copy from another owner or archive", async t => {
+    const { db, media2 } = fixture(t);
+    const draft = { ...emptyEpisodeProduction(), director: {
+        schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "p", runtimeId: "r", version: "4.3.9" },
+        source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+            segments: [{ id: "E01-SEG01", shot_ids: ["S1"], mode: "Ref2VA" }, { id: "E01-SEG02", shot_ids: ["S2"], mode: "T2VA" }] },
+        sourceHash: "f".repeat(64), artifacts: [], assets: {}, modules: {}, boundaries: [], shotInputs: {},
+        executionAuthorized: false, unresolved: [], workflow: {},
+    } };
+    const frozen = JSON.stringify(draft);
+    db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at) VALUES ('ep',1,?,?,1,'2026-01-01')")
+        .run(frozen, frozen);
+    const copy = (id: string, targetId: string, metadata: Record<string, unknown>) => ({
+        type: "add_node" as const, id, nodeType: "minimax-h3", title: id, position: { x: 0, y: 0 },
+        metadata: { ...metadata, segments: [{ id: id + "-clip", productionClipProjection: { targetId }, prompt: id,
+            promptCustom: true, status: "error", errorDetails: id, resultStorageKey: "video:" + id,
+            referenceBindings: [{ label: id, storageKey: "image:" + id }] }] },
+    });
+    const owner = { productionOwnerKind: "episode", productionOwnerId: "ep" };
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        copy("archive", "E01-SEG02", { ...owner, productionArchiveLabel: "原视频归档" }),
+        copy("wrong-kind", "E01-SEG02", { ...owner, productionOwnerKind: "canvas" }),
+        copy("previous-episode", "E01-SEG02", { ...owner, productionOwnerId: "elsewhere" }),
+        copy("contested", "E01-SEG01", owner),
+        copy("deleted", "E01-SEG99", owner),
+    ], { runtimeWrite: true });
+    const { service, url } = await serveProduction(t, db);
+    const changes = () => db.db.prepare("SELECT total_changes() AS n").get()!.n;
+    const before = changes();
+    const detail = await (await fetch(url)).json() as any;
+    const queue = studioSegmentQueueReader(service).readEpisode("ep");
+    for (const segments of [detail.production.draft.director.source.segments, queue.segments]) {
+        const [contested, live] = segments.map((segment: any) => segment.state);
+        assert.equal(live.videoStatus, "ready");
+        assert.equal(live.videoError, undefined);
+        assert.equal(live.custom, false);
+        assert.deepEqual(live.references, []);
+        assert.equal(contested.videoStatus, undefined);
+        assert.equal(contested.custom, undefined);
+        assert.deepEqual(contested.references, []);
+    }
+    assert.deepEqual([...queue.canvasSegmentIds], [["E01-SEG02", "clip-2"]]);
+    const summary = await (await fetch(url + "/clip-videos/current")).json() as any;
+    assert.equal(summary.promptReady, 1);
+    assert.deepEqual(summary.clipVideos.map((row: any) => [row.clipId, row.storageKey]), [["E01-SEG02", media2.storageKey]]);
+    assert.equal(changes(), before, "no write to archived nodes, draft or historical snapshot");
+    draft.director.source.segments = [];
+    db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(draft));
+    assert.deepEqual(await (await fetch(url + "/clip-videos/current")).json(), { ok: true, clipVideos: [], promptReady: 0 });
+    assert.equal(db.db.prepare("SELECT published_json FROM episode_productions WHERE episode_id='ep'").get()!.published_json, frozen);
+});
+
+const validPrompt = (name: string) => `subject_definitions:
+演员甲
+
+summary:
+${name}
+
+retention_analysis:
+N/A
+
+detailed_description:
+演员甲隔门等候。
+
+overall_soundscape:
+脚步声
+
+non_diegetic_music:
+N/A`;
+
+test("直写模型成功不等于正文已写入；空/残稿不推进，重试只写目标 Clip", t => {
+    const { db } = fixture(t);
+    const s1 = "E01-SEG01", s2 = "E01-SEG02";
+    const write = (id: string, prompt: string, promptWriteTaskId?: string, custom = false) => ({
+        type: "update_h3_segment", nodeId: "h3", segmentId: id,
+        ...(promptWriteTaskId ? { promptWriteTaskId } : {}),
+        patch: { prompt, promptCustom: custom },
+    });
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", "", undefined, true), write("clip-2", validPrompt("原有效正文"), undefined, true)]);
+    const promptRow = (id: string) => db.db.prepare("SELECT prompt_status, prompt_error, task_id FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id=?").get(id)!;
+    const jobRow = (id: string) => db.db.prepare("SELECT status, error FROM drama_pipeline_jobs WHERE task_id=?").get(id)!;
+    const submit = (target: string, taskId: string) => db.createTask(taskId, "canvas-text", { projectId: "canvas", segmentId: target }, {});
+    const done = (id: string, text: string) => db.updateTask(id, { status: "succeeded", result: { texts: [{ content: text }] } });
+
+    submit(s1, "empty");
+    done("empty", "  ");
+    assert.equal(clipOf(db, "clip-1").prompt, "");
+    assert.equal(promptRow(s1).prompt_status, "failed");
+    assert.match(String(promptRow(s1).prompt_error), /没有返回提示词/);
+    assert.equal(jobRow("empty").status, "failed");
+
+    submit(s2, "partial");
+    done("partial", "subject_definitions:\n演员甲\n\nsummary:\n未写完\n\n[detailed_description_placeholder]");
+    assert.equal(promptRow(s2).prompt_status, "failed");
+    assert.match(String(promptRow(s2).prompt_error), /PROMPT_INCOMPLETE_H3_SIX_SECTION/);
+    assert.equal(jobRow("partial").status, "failed");
+    assert.equal(clipOf(db, "clip-2").prompt, validPrompt("原有效正文"));
+
+    submit(s1, "old");
+    submit(s1, "fresh");
+    done("old", validPrompt("迟到旧稿"));
+    assert.equal(promptRow(s1).prompt_status, "queued");
+    assert.equal(promptRow(s1).task_id, "fresh");
+    done("fresh", validPrompt("新稿"));
+    assert.equal(promptRow(s1).prompt_status, "failed");
+    assert.match(String(promptRow(s1).prompt_error), /尚未写回/);
+    // A mixed batch cannot credit a write for another segment or leave a partial commit.
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [
+        write("clip-1", validPrompt("新稿"), "fresh"),
+        write("clip-2", validPrompt("错误归属"), "fresh"),
+    ]), { code: "PROMPT_WRITE_STALE" });
+    assert.equal(clipOf(db, "clip-1").prompt, "");
+    assert.equal(clipOf(db, "clip-2").prompt, validPrompt("原有效正文"));
+    assert.equal(jobRow("fresh").status, "failed");
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("迟到旧稿"), "old")]), { code: "PROMPT_WRITE_STALE" });
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", "", "fresh")]), { code: "PROMPT_INCOMPLETE_H3_SIX_SECTION" });
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("新稿"), "fresh")]);
+    assert.equal(promptRow(s1).prompt_status, "ready");
+    assert.equal(jobRow("fresh").status, "succeeded");
+    assert.equal(clipOf(db, "clip-1").prompt, validPrompt("新稿"));
+    assert.equal(clipOf(db, "clip-2").prompt, validPrompt("原有效正文"));
+    // Same operationId replay is handled by the receipt; a different
+    // operation ID must not let the same task rewrite completed content.
+    assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [
+        write("clip-1", validPrompt("同任务迟到改稿"), "fresh"),
+    ]), { code: "PROMPT_WRITE_STALE" });
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("新稿"), "fresh")]);
+    submit(s1, "model-before-manual");
+    done("model-before-manual", validPrompt("旧模型稿"));
+    db.applyCanvasProjectOperations("canvas", undefined, [write("clip-1", validPrompt("手动保存"), undefined, true)]);
+    assert.equal(promptRow(s1).task_id, null);
+    assert.equal(promptRow(s1).prompt_status, "ready");
+    for (const id of ["model-before-manual", undefined]) {
+        assert.throws(() => db.applyCanvasProjectOperations("canvas", undefined, [
+            write("clip-1", validPrompt("旧模型稿"), id),
+        ]), { code: "PROMPT_WRITE_STALE" });
+    }
+    assert.equal(clipOf(db, "clip-1").prompt, validPrompt("手动保存"));
+    assert.equal(promptRow(s2).prompt_status, "failed");
 });

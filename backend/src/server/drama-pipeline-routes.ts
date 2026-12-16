@@ -2,8 +2,10 @@
  * 全自动流水线 HTTP 路由（对齐影策 /api/dramas/:id/start、/pause、approve、release、retry-failed）。
  * 由 index.ts 注入已 startLoop 的 DramaPipeline 实例。
  */
+import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { Router } from "express";
 import { z } from "zod";
+import { StaleRetryError } from "../drama/pipeline/execution.js";
 import type { DramaPipeline } from "../drama/pipeline.js";
 import type { BackendDatabase } from "../db.js";
 import { adoptSharedAssetImage, bindPipelineAssetImage, restoreAssetsFromCanvas } from "../drama/pipeline-asset-image.js";
@@ -30,7 +32,7 @@ export const pipelineOptionsSchema = z.object({
     scriptModel: z.string().optional(),
     imageResolution: z.enum(["1k", "2k", "4k"]).optional(),
     // 剧目级段视频分辨率档位（影策 videoResolution）：短边像素档 + 画幅，联动写进 H3 段真实出片参数。
-    videoResolution: z.enum(["480p", "720p", "1080p", ""]).optional(),
+    videoResolution: z.enum([...DRAMA_VIDEO_RESOLUTION_TIERS, ""]).optional(),
     videoAspectRatio: z.enum(["16:9", "9:16"]).optional(),
     sampleMode: z.boolean().optional(),
     textThinking: z.object({ plan: z.string().optional(), storyboard: z.string().optional(), extract: z.string().optional(), prompt: z.string().optional() }).optional(),
@@ -91,7 +93,8 @@ const rewriteScriptSchema = z.object({
 }).strict();
 
 const approveSchema = z.object({ episodeId: z.string().min(1) }).strict();
-const manualRetrySchema = z.object({ jobId: z.string().min(1) }).strict();
+const jobIdSchema = z.object({ jobId: z.string().min(1) }).strict();
+const manualRetrySchema = jobIdSchema.extend({ retryVersion: z.string().regex(/^[a-f0-9]{64}$/).optional() });
 const releaseSchema = z.object({ target: z.enum(["assets", "episodes", "all"]).default("all") }).strict();
 const bindAssetImageSchema = z.object({
     episodeId: z.string().min(1),
@@ -176,34 +179,16 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
         try {
             const history = String(req.query.history || "") === "1";
             const dramaId = String(req.params.dramaId);
-            // 手动归档集按「已完成」对待：其历史失败作业不再计入待处理、待重试与队列数字。
-            const archivedEpisodeIds = new Set<string>();
-            if (db) {
-                try {
-                    for (const [episodeId, summary] of Object.entries(db.listEpisodeProductionSummaries(dramaId))) {
-                        if (summary.archived) archivedEpisodeIds.add(episodeId);
-                    }
-                } catch { /* 摘要查询失败不影响状态主体 */ }
-            }
-            const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, excludeEpisodeIds: archivedEpisodeIds });
+            // A single owner-scoped snapshot filters live jobs and the previous async projection.
+            const activeEpisodeIds = db?.activeEpisodeIds(dramaId);
+            const result = pipeline.status(dramaId, { excludeMissingEpisodes: true, activeEpisodeIds });
             // 段级可视化：对齐影策每集每段的「提示词 / 视频」记录，只读派生、不进作业表。
             // 段级明细实测可达 182 条 / 1.08 MB（占整个响应的 94%），是 MCP 单次返回超限的主因：
             // 网页默认仍需明细，非网页读取可传 segmentJobs=0 换成同口径摘要，需要明细时再显式读取。
             const segmentJobsDetail = String(req.query.segmentJobs ?? "1") !== "0";
-            // 详细段队列派生每集串行请求 production+logs+canvas（600s 自调用超时，单进程下
-            // 并发轮询会互相 terminated 且整份 status 长时间不返回——前端拿不到 jobCounts 时
-            // 回退 generation_logs 求和「已完成160/待重试5」，与底部计数双源不一致）。
-            // 主体先返回，段队列在响应后仍异步填充缓存：本次先带缓存行（无则空），下轮轮询即齐。
-            // 注意：底部计数 jobCounts 已在主体中同源返回，不再被段派生阻塞。
-            let segmentQueue: Array<Record<string, unknown>> = [];
-            try {
-                const cached = (pipeline as any).peekSegmentQueueCache?.(dramaId) as Array<Record<string, unknown>> | undefined;
-                segmentQueue = cached ? [...cached] : [];
-            } catch { segmentQueue = []; }
-            if (archivedEpisodeIds.size) {
-                segmentQueue = segmentQueue
-                    .filter(row => !row.episodeId || !archivedEpisodeIds.has(String(row.episodeId)));
-            }
+            // Never block this response on expensive per-episode derivation. A cached row
+            // may already have been archived or removed since the last refresh.
+            const segmentQueue = pipeline.peekSegmentQueueCache?.(dramaId) ?? [];
             // status().segmentJobs 是与 jobCounts 同源同过滤的段真作业行（路由过滤口径一致）：
             // 派生缓存为空时用它兜底，保证进行中/失败列表第一轮就与计数对齐；缓存齐后以派生行（含日志时间）为准。
             // 两源并集去重（按行 id）：派生行带日志真值（模型/taskId/时间/prompt），真作业行带
@@ -211,7 +196,15 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
             const statusSegmentJobs = (result as any).segmentJobs as Array<Record<string, unknown>> | undefined;
             const byRowId = new Map<string, Record<string, unknown>>();
             for (const row of statusSegmentJobs || []) byRowId.set(String(row.id || ""), row);
-            for (const row of segmentQueue) byRowId.set(String(row.id || ""), row);
+            for (const row of segmentQueue) {
+                if (activeEpisodeIds && row.episodeId && !activeEpisodeIds.has(String(row.episodeId))) continue;
+                const id = String(row.id || "");
+                const live = byRowId.get(id);
+                // A cached failure or an older task must never replace a live retry identity.
+                if ((live?.status === "failed" || (row.jobId && row.status === "failed"))
+                    && (!live || live.jobId !== row.jobId || live.retryVersion !== row.retryVersion)) continue;
+                byRowId.set(id, row);
+            }
             const mergedSegmentJobs = [...byRowId.values()];
             result.segmentJobs = segmentJobsDetail ? mergedSegmentJobs as never : undefined;
             if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(mergedSegmentJobs) as never;
@@ -290,13 +283,13 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
     // 人工单作业重试：只有用户点击才绕过熔断上限，重置 attempt 后重新入队。
     router.post("/drama/:dramaId/pipeline/retry-job", (req, res) => {
         const parsed = manualRetrySchema.safeParse(req.body || {});
-        if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
-        try { res.json(pipeline.retryJobManually(String(req.params.dramaId), parsed.data.jobId)); }
-        catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
+        if (!parsed.success) return void res.status(400).json({ ok: false, error: "作业 ID 或失败记录标识无效" });
+        try { res.json(pipeline.retryJobManually(String(req.params.dramaId), parsed.data.jobId, parsed.data.retryVersion)); }
+        catch (error) { res.status(error instanceof StaleRetryError ? 409 : 400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }
     });
     // 人工取消单条作业：只作用于该剧目这一条，不暂停整条流水线，也不触碰其它集。
     router.post("/drama/:dramaId/pipeline/cancel-job", (req, res) => {
-        const parsed = manualRetrySchema.safeParse(req.body || {});
+        const parsed = jobIdSchema.safeParse(req.body || {});
         if (!parsed.success) return void res.status(400).json({ ok: false, error: "jobId 必填" });
         try { res.json(pipeline.cancelJobManually(String(req.params.dramaId), parsed.data.jobId)); }
         catch (error) { res.status(400).json({ ok: false, error: error instanceof Error ? error.message : String(error) }); }

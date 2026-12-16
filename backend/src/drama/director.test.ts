@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { h3Prompt } from "../../tests/h3-prompt.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
@@ -147,7 +148,9 @@ test("independent successful Clips remain complete in a failed batch without par
     const project = db.getCanvasProject("canvas")!;
     const node = (project.nodes as any[]).find(node => node.id === group.nodeId);
     const clip = node.metadata.segments.find((clip: any) => clip.id === group.segmentId);
-    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: clip.prompt + " Changed saved input." } }]);
+    const changedPrompt = h3Prompt("The visitor turns away from the door.");
+    assert.notEqual(clip.prompt, changedPrompt);
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: changedPrompt } }]);
     assert.deepEqual(states(), ["ready", "complete"], "historical success cannot complete a changed current input");
 });
 
@@ -163,7 +166,7 @@ for (const edited of [false, true]) test(`fresh compilation owns the prepared Cl
     const clip = () => (db.getCanvasProject("canvas")!.nodes as any[]).find(node => node.id === group.nodeId).metadata.segments.find((clip: any) => clip.id === group.segmentId);
     assert.equal(clip().prompt, "");
     assert.equal(clip().productionClipProjection.targetId, "seg0");
-    if (edited) db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: "User authored replacement" } }]);
+    if (edited) db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: h3Prompt("User authored replacement") } }]);
     const applied = await service.edit("ep", { operationId: "apply-compiled-prompt", expectedRevision: service.get("ep").revision, ops: [{ type: "set_director_production", director }] }, undefined, false, undefined, undefined, new Set(["seg0"]));
     assert.equal(clip().prompt, director.artifacts[0].prompt);
     assert.ok(applied.referenceSync?.some(item => item.targetId === "seg0" && item.status === "ready"));

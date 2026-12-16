@@ -4,6 +4,10 @@ import type { BackendDatabase, CanvasProject } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { GenerationLog } from "../engine-contract/contracts.js";
 import type { Stores } from "../stores/types.js";
+import type { CanvasCommit } from "../canvas/collaboration.js";
+import { effectiveTargetInput, inputHash } from "./canvas-inputs.js";
+import { latestClipVideoReceiptId } from "./clip-generation-receipt.js";
+import { isOwnedH3ExecutionNode, readSegmentExecutions, type SegmentExecution, type SegmentExecutionOwner } from "./segment-execution.js";
 
 /**
  * 影策 `ReprocessDramaSegmentVideo` 的本地对应：视频已由模型生成并归档，
@@ -47,15 +51,46 @@ function videoOutput(log: GenerationLog): Record<string, unknown> | null {
     ) || null;
 }
 
-function segmentOf(project: CanvasProject, nodeId: string, segmentId: string) {
-    const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item) => String(item.id) === nodeId);
-    if (!node) return null;
-    const segments = record(node.metadata).segments;
-    const list = Array.isArray(segments) ? segments : [];
-    return list.find((item) => String(record(item).id || "") === segmentId) as Record<string, unknown> | undefined;
+const running = new Set(["queued", "running", "loading", "generating", "awaiting_confirmation"]);
+
+function clipOf(project: CanvasProject, scope: { owner: SegmentExecutionOwner; segmentId: string; nodeId?: string }) {
+    const candidates = (Array.isArray(project.nodes) ? project.nodes : []).flatMap((raw) => {
+        const node = record(raw);
+        if (!isOwnedH3ExecutionNode(node, scope.owner) || (scope.nodeId && scope.nodeId !== node.id)) return [];
+        const metadata = record(node.metadata);
+        return (Array.isArray(metadata.segments) ? metadata.segments : []).flatMap((item, index) => {
+            const clip = record(item);
+            return clip.id === scope.segmentId ? [{ clip, index, nodeId: String(node.id || ""), nodeTaskId: String(metadata.runtimeTaskId || "") }] : [];
+        });
+    }).filter(candidate => candidate.nodeId);
+    if (candidates.length > 1) throw new VideoReprocessFailure("SEGMENT_AMBIGUOUS", "同一 Clip ID 对应多个活动节点，无法安全重处理", 409);
+    return candidates[0];
 }
 
-/** 只读定位「已生成但后处理失败」的 Clip；没有该失败态就明确拒绝，不造端点结果。 */
+function scopedReceipt(log: GenerationLog | null, projectId: string, nodeId: string, segmentId: string): log is GenerationLog {
+    return log?.projectId === projectId && log.nodeId === nodeId && log.segmentId === segmentId;
+}
+
+function receiptTask(db: BackendDatabase, log: GenerationLog) {
+    const task = log.runtimeTaskId ? db.getTask(log.runtimeTaskId) : null;
+    if (!task) return null; // A finished legacy receipt can outlive its task row.
+    const binding = record(task.params.canvasBinding);
+    for (const [key, expected] of [["projectId", log.projectId], ["nodeId", log.nodeId], ["segmentId", log.segmentId]] as const) {
+        if ((task[key] && task[key] !== expected) || (binding[key] && binding[key] !== expected))
+            throw new VideoReprocessFailure("REPROCESS_RECEIPT_MISMATCH", "历史回执与本次生成任务的画布绑定不一致", 409);
+    }
+    if (binding.generationLogId && binding.generationLogId !== log.id)
+        throw new VideoReprocessFailure("REPROCESS_RECEIPT_MISMATCH", "历史回执不属于本次生成任务", 409);
+    return task;
+}
+
+function noVideo(segmentId: string): never {
+    throw new VideoReprocessFailure("NO_GENERATED_VIDEO", "本段最近一次视频尝试没有已生成并归档的视频，请重新生成", 409, { segmentId });
+}
+
+type Scope = { owner: SegmentExecutionOwner; nodeId?: string; execution?: SegmentExecution };
+
+/** The public segment ID is a physical Clip ID, never a guess based on time or title. */
 export function findReprocessableVideo(deps: VideoReprocessDeps, episodeId: string, segmentId: string): VideoReprocessCandidate {
     const { db } = deps;
     const episode = db.getDramaEpisode(episodeId);
@@ -64,40 +99,68 @@ export function findReprocessableVideo(deps: VideoReprocessDeps, episodeId: stri
     if (!projectId) throw new VideoReprocessFailure("EPISODE_CANVAS_MISSING", "剧集尚未绑定画布，没有可重处理的视频", 409);
     const project = db.getCanvasProject(projectId);
     if (!project) throw new VideoReprocessFailure("CANVAS_MISSING", "剧集画布不存在", 404);
+    return findReprocessableVideoOnCanvas(db, project, segmentId, { owner: { kind: "episode", id: episodeId } });
+}
 
-    // 只认有已归档视频输出的日志；没有输出说明模型就没产出视频，重处理无从谈起。
-    const logs = db.listGenerationLogs({ projectId, segmentId, limit: 50 });
-    const log = logs.find((item) => Boolean(item.nodeId && videoOutput(item)));
-    if (!log) throw new VideoReprocessFailure(
-        "NO_GENERATED_VIDEO",
-        "本段没有已生成并归档的视频，请重新生成",
-        409,
-        { segmentId },
+/** The draft projection can also supply the already resolved node/execution. */
+export function findReprocessableVideoOnCanvas(db: BackendDatabase, project: CanvasProject, segmentId: string, scope: Scope): VideoReprocessCandidate {
+    const projectId = project.id;
+    const target = clipOf(project, { ...scope, segmentId });
+    if (!target) return noVideo(segmentId);
+    const { nodeId, clip, nodeTaskId } = target;
+    const taskId = String(clip.runtimeTaskId || clip.runtimeRunId || "");
+    const parentTaskId = String(clip.parentTaskId || "");
+    const targetId = String(record(clip.productionClipProjection).targetId || segmentId);
+    const execution = Object.hasOwn(scope, "execution") ? scope.execution : readSegmentExecutions(db, scope.owner, projectId,
+        new Map([[targetId, { targetId, nodeId, segmentId, taskId, parentTaskId, nodeTaskId }]])).get(targetId);
+    if (running.has(String(execution?.status || "")) || running.has(String(clip.status || ""))) throw new VideoReprocessFailure(
+        "GENERATION_IN_FLIGHT", "本段视频任务仍在运行，请等待终态后再处理", 409, { taskId: execution?.taskId || taskId || parentTaskId },
     );
-    if (["queued", "running"].includes(log.status)) throw new VideoReprocessFailure(
-        "GENERATION_IN_FLIGHT",
-        "本段视频任务仍在运行，请等待终态后再处理",
-        409,
-        { taskId: log.runtimeTaskId },
+    if ((taskId || parentTaskId) && !execution) throw new VideoReprocessFailure(
+        "REPROCESS_RECEIPT_MISMATCH", "无法核验本段当前任务归属，不能用旧日志恢复", 409,
     );
 
-    const output = videoOutput(log)!;
+    const activeKey = String(clip.resultStorageKey || "");
+    const ready = String(clip.status || "") === "success" && !!activeKey;
+    const activeLogId = ready ? String((Array.isArray(clip.results) ? clip.results : []).map(record)
+        .findLast(item => item.storageKey === activeKey)?.generationLogId || "") : "";
+    const id = activeLogId || latestClipVideoReceiptId(db.db, { projectId, nodeId, segmentId, taskId: execution?.taskId }, "attempt");
+    const log = id ? db.getGenerationLog(id) : null;
+    if (!scopedReceipt(log, projectId, nodeId, segmentId)) return noVideo(segmentId);
+    const task = receiptTask(db, log);
+    if (running.has(log.status) || running.has(task?.status || "")) throw new VideoReprocessFailure(
+        "GENERATION_IN_FLIGHT", "本段视频任务仍在运行，请等待终态后再处理", 409, { taskId: task?.id || log.runtimeTaskId },
+    );
+    const output = videoOutput(log);
+    if (!output) return noVideo(segmentId);
     const storageKey = String(output.storageKey || "");
-    const nodeId = String(log.nodeId || "");
-    const segment = segmentOf(project, nodeId, segmentId);
-    if (!segment) throw new VideoReprocessFailure("SEGMENT_NOT_FOUND", "Clip 已不存在，无法重处理", 409);
-
-    const alreadyReady = log.status === "success"
-        && String(segment.resultStorageKey || "") === storageKey
-        && String(segment.status || "") === "success";
-    if (alreadyReady) return { projectId, nodeId, segmentId, log, output, storageKey, alreadyReady: true };
-    if (!["failed", "cancelled"].includes(log.status)) throw new VideoReprocessFailure(
-        "NOT_POSTPROCESS_FAILURE",
-        `本段视频状态为 ${log.status}，不是「已生成但后处理失败」，无需重处理`,
-        409,
+    if (ready && storageKey === activeKey && log.status === "success") return { projectId, nodeId, segmentId, log, output, storageKey, alreadyReady: true };
+    if (ready || !["failed", "cancelled"].includes(log.status)) throw new VideoReprocessFailure(
+        "NOT_POSTPROCESS_FAILURE", "当前视频不是可恢复的后处理失败；如需采用旧视频，请在历史中明确选择", 409,
     );
 
+    if (scope.owner.kind === "episode") assertNotArchived(db, scope.owner.id);
     return { projectId, nodeId, segmentId, log, output, storageKey, alreadyReady: false };
+}
+
+function selectedInput(db: BackendDatabase, candidate: VideoReprocessCandidate, project?: CanvasProject | null) {
+    project ??= db.getCanvasProject(candidate.projectId);
+    if (!project) throw new VideoReprocessFailure("CANVAS_MISSING", "剧集画布不存在", 404);
+    try {
+        return inputHash(effectiveTargetInput(project, candidate.nodeId, candidate.segmentId, db.canvasEditorDefaults(project.id)));
+    } catch {
+        throw new VideoReprocessFailure("REPROCESS_TARGET_CHANGED", "本段输入无法核验，请先刷新并核对 Clip", 409);
+    }
+}
+
+function alreadyReady(db: BackendDatabase, candidate: VideoReprocessCandidate) {
+    return { ok: true as const, reprocessed: false, alreadyReady: true as const, code: "ALREADY_READY", message: "视频已经是当前结果，无需重处理",
+        storageKey: candidate.storageKey, revision: Number(db.getCanvasProject(candidate.projectId)?.revision || 0) };
+}
+
+function assertNotArchived(db: BackendDatabase, episodeId: string) {
+    if (db.db.prepare("SELECT 1 FROM episode_productions WHERE episode_id=? AND archived_at IS NOT NULL").get(episodeId))
+        throw new VideoReprocessFailure("PRODUCTION_ARCHIVED", "该分集已归档，不能替换视频结果", 409);
 }
 
 /**
@@ -109,16 +172,16 @@ export async function reprocessSegmentVideo(deps: VideoReprocessDeps, episodeId:
     const candidate = findReprocessableVideo(deps, episodeId, segmentId);
     const { projectId, nodeId, log, output, storageKey } = candidate;
 
-    if (candidate.alreadyReady) {
-        return { ok: true as const, reprocessed: false, alreadyReady: true as const, code: "ALREADY_READY", message: "视频已经是当前结果，无需重处理", storageKey, revision: Number(db.getCanvasProject(projectId)?.revision || 0) };
-    }
+    if (candidate.alreadyReady) return alreadyReady(db, candidate);
+    const baseline = selectedInput(db, candidate);
 
     const media = stores.media.meta(storageKey);
     if (!media) throw new VideoReprocessFailure("MEDIA_MISSING", "已生成的视频媒体已丢失，无法只重跑后处理，请重新生成", 409, { storageKey });
+    if (!media.mimeType.startsWith("video/")) throw new VideoReprocessFailure("REPROCESS_RECEIPT_MISMATCH", "历史回执未指向归档视频", 409);
 
     // 用生成时冻结的参数重新核验。没有 h3ExecutionContract 的日志本就没有规格门槛，
     // inspectH3Result 直接原样返回，等于只重放结果回写。
-    const task = log.runtimeTaskId ? stores.tasks.get(log.runtimeTaskId) : null;
+    const task = receiptTask(db, log);
     const params = task?.params && Object.keys(record(task.params)).length ? task.params : log.params;
     const checked = await inspectH3Result({ media: [output] }, params, stores.media);
     const specification = record(record(checked).specification);
@@ -135,47 +198,45 @@ export async function reprocessSegmentVideo(deps: VideoReprocessDeps, episodeId:
         { storageKey, issues: specification.issues },
     );
 
-    const project = db.getCanvasProject(projectId)!;
-    const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item) => String(item.id) === nodeId);
-    const segments = record(node && (node as Record<string, unknown>).metadata).segments;
-    const allSegments = Array.isArray(segments) ? segments : [];
-    const index = allSegments.findIndex((item) => String(record(item).id || "") === segmentId);
-    const previousResults = Array.isArray(record(allSegments[index]).results) ? record(allSegments[index]).results as Array<Record<string, unknown>> : [];
-    const results = [
-        ...previousResults.filter((item) => String(item.storageKey || "") !== storageKey),
-        { ...output, name: `Clip ${index + 1}`, ...(log.runtimeTaskId ? { taskId: log.runtimeTaskId } : {}), generationLogId: log.id },
-    ];
-    // Backend 权威写：runtimeWrite 允许改 status/result 等运行字段；保留历史 results 与 fingerprint，
-    // 不让一次「只重跑后处理」抹掉该 Clip 过往产物和缓存身份。
-    const committed = db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{
-        type: "update_h3_segment",
-        nodeId,
-        segmentId,
-        patch: {
-            result: `/media/${encodeURIComponent(storageKey)}`,
-            resultStorageKey: storageKey,
-            results,
-            status: "success",
-            progress: 1,
-            runtimeTaskId: "",
-            parentTaskId: "",
-            errorDetails: "",
-            firstPassReady: false,
-        },
-    }], {
-        runtimeWrite: true,
-        operationId: `reprocess-video:${crypto.randomUUID()}`,
-        source: { kind: "system", label: "video-reprocess", episodeId, segmentId },
-    });
-
-    db.updateGenerationLog(log.id, {
-        status: "success",
-        error: "",
-        outputs: [{ ...output, ...(Object.keys(specification).length ? { specification } : {}) }],
-        finishedAt: new Date().toISOString(),
-    });
-    const updatedLog = db.getGenerationLog(log.id);
-    if (updatedLog && events) events.publish({ type: "generation-log.updated", entityId: updatedLog.id, payload: updatedLog });
+    const commits: CanvasCommit[] = [];
+    let revision: number;
+    let updatedLog: GenerationLog;
+    db.db.exec("BEGIN IMMEDIATE");
+    try {
+        // Re-resolve the original attempt under the same lock as both writes.
+        const current = findReprocessableVideo(deps, episodeId, segmentId);
+        if (current.log.id !== log.id || current.log.runtimeTaskId !== log.runtimeTaskId || current.storageKey !== storageKey
+            || current.nodeId !== nodeId || current.projectId !== projectId)
+            throw new VideoReprocessFailure("REPROCESS_TARGET_CHANGED", "视频尝试已变化，请刷新后再操作", 409);
+        if (current.alreadyReady) {
+            const response = alreadyReady(db, current);
+            db.db.exec("COMMIT");
+            return response;
+        }
+        const project = db.getCanvasProject(projectId)!;
+        if (current.log.updatedAt !== log.updatedAt || selectedInput(db, current, project) !== baseline)
+            throw new VideoReprocessFailure("REPROCESS_TARGET_CHANGED", "核验期间本段输入或回执已变化，未替换当前视频", 409);
+        const target = clipOf(project, { owner: { kind: "episode", id: episodeId }, segmentId, nodeId })!;
+        const previousResults = Array.isArray(target.clip.results) ? target.clip.results.map(record) : [];
+        const existing = previousResults.find(item => item.generationLogId === log.id && item.storageKey === storageKey);
+        const result = { name: `Clip ${target.index + 1}`, ...existing, ...output,
+            ...(log.runtimeTaskId ? { taskId: log.runtimeTaskId } : {}), generationLogId: log.id };
+        const results = [...previousResults.filter(item => !(item.generationLogId === log.id && item.storageKey === storageKey)), result];
+        const committed = db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{
+            type: "update_h3_segment", nodeId, segmentId,
+            patch: { result: `/media/${encodeURIComponent(storageKey)}`, resultStorageKey: storageKey, results,
+                status: "success", progress: 1, runtimeTaskId: "", parentTaskId: "", errorDetails: "", firstPassReady: false },
+        }], {
+            runtimeWrite: true, withinTransaction: true, deferredCommits: commits, strictRevision: true,
+            operationId: `reprocess-video:${crypto.randomUUID()}`, source: { kind: "system", label: "video-reprocess", episodeId, segmentId },
+        });
+        updatedLog = db.updateGenerationLog(log.id, { status: "success", error: "",
+            outputs: log.outputs.map(item => item === output && Object.keys(specification).length ? { ...item, specification } : item) });
+        revision = Number(committed.revision);
+        db.db.exec("COMMIT");
+    } catch (error) { db.db.exec("ROLLBACK"); throw error; }
+    commits.forEach(commit => db.notifyCanvasCommit(commit));
+    events?.publish({ type: "generation-log.updated", entityId: updatedLog.id, payload: updatedLog });
 
     return {
         ok: true as const,
@@ -186,7 +247,7 @@ export async function reprocessSegmentVideo(deps: VideoReprocessDeps, episodeId:
         episodeId, segmentId, projectId, nodeId,
         storageKey,
         generationLogId: log.id,
-        revision: Number(committed?.revision ?? db.getCanvasProject(projectId)?.revision ?? 0),
+        revision,
         ...(Object.keys(specification).length ? { specification } : {}),
     };
 }

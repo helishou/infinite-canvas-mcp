@@ -13,7 +13,9 @@ const require = createRequire(new URL("../../../sdk/package.json", import.meta.u
 const { build } = require("esbuild");
 const result = await build({
     stdin: { contents: 'export { storyboardGenerationContext } from "./H3PromptSection";', resolveDir: here, loader: "ts" },
-    bundle: true, write: false, platform: "node", format: "cjs", packages: "external",
+    bundle: true, write: false, platform: "node", format: "cjs",
+    // Resolve bundled Agent sources' dependencies from their own workspace under pnpm.
+    external: ["antd", "lucide-react", "@infinite-canvas/plugin-sdk"],
     plugins: [{
         name: "editor-context-test",
         setup(builder: any) {

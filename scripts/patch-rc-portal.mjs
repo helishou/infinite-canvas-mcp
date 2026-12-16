@@ -1,4 +1,5 @@
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, renameSync, realpathSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -7,7 +8,24 @@ const packageRoots = [
     join(root, "web", "node_modules", "@rc-component", "portal"),
     join(root, "node_modules", "@rc-component", "portal"),
 ];
-const sourceFiles = packageRoots.flatMap((packageRoot) => [join(packageRoot, "es", "Portal.js"), join(packageRoot, "lib", "Portal.js")]);
+// pnpm's isolated layout does not expose Ant Design's transitive dependencies
+// from the project root. Resolve from the package that consumes the portal.
+const webRequire = createRequire(join(root, "web", "package.json"));
+try {
+    const antdRequire = createRequire(webRequire.resolve("antd/package.json"));
+    for (const consumer of ["@rc-component/dialog", "@rc-component/drawer"]) {
+        try {
+            const consumerRequire = createRequire(antdRequire.resolve(consumer + "/package.json"));
+            packageRoots.push(dirname(consumerRequire.resolve("@rc-component/portal/package.json")));
+        } catch (error) {
+            if (error?.code !== "MODULE_NOT_FOUND") throw error;
+        }
+    }
+} catch (error) {
+    if (error?.code !== "MODULE_NOT_FOUND") throw error;
+}
+const installedRoots = new Set(packageRoots.filter(existsSync).map((directory) => realpathSync(directory)));
+const sourceFiles = [...installedRoots].flatMap((packageRoot) => [join(packageRoot, "es", "Portal.js"), join(packageRoot, "lib", "Portal.js")]);
 const viteDeps = join(root, "web", "node_modules", ".vite", "deps");
 const files = [...sourceFiles];
 
@@ -34,7 +52,10 @@ for (const file of files) {
     const close = block.lastIndexOf("});");
     if (close < 0) throw new Error(`Cannot find rc-component Portal container effect close in ${file}`);
     const nextBlock = `${block.slice(0, close)}}, [getContainer]);${block.slice(close + 3)}`;
-    writeFileSync(file, `${source.slice(0, start)}${nextBlock}${source.slice(end)}`);
+    // Replace the workspace copy rather than mutating pnpm's hard-linked store.
+    const temporary = `${file}.${process.pid}.patching`;
+    writeFileSync(temporary, `${source.slice(0, start)}${nextBlock}${source.slice(end)}`);
+    renameSync(temporary, file);
     patched += 1;
 }
 

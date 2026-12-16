@@ -4,12 +4,14 @@ import type { CanvasGenerationCommand, CanvasLoopPrepare } from "@basketikun/can
 import type { CanvasProject } from "../db.js";
 import type { Stores } from "../stores/types.js";
 import type { CanvasOperation } from "./project-ops.js";
+import { entityImageTarget } from "./image-result-slots.js";
 
 export type PreparedCanvasGenerationTarget = {
     command: CanvasGenerationCommand;
     project: CanvasProject | null;
     createOperations: CanvasOperation[];
     targetSize?: { width: number; height: number };
+    entityImageTarget?: string;
 };
 
 export type PreparedCanvasLoopRun = { runId: string; outputGroupId: string; slotNodeIds: string[]; totalRounds: number };
@@ -367,6 +369,7 @@ function prepareImage(stores: Stores, project: CanvasProject, source: Record<str
         ];
         return {
             command: writeBackToTarget ? command : { ...command, imageIds },
+            entityImageTarget: writeBackToTarget ? entityImageTarget(source) : undefined,
             project,
             createOperations,
             targetSize: { width: Number(source.width || 340), height: Number(source.height || 240) },

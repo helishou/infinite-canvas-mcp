@@ -1,7 +1,7 @@
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
 import { executeDirectorSubagentTool } from "@basketikun/canvas-agent/agent/delegation";
 import { productionToolNames, executeProductionTool } from "@basketikun/canvas-agent/drama/production-tools";
-import { studioToolNames, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
+import { studioToolNames, studioToolSchemas, studioToolDescriptions, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
 import { deriveLegacyClipHistory } from "@basketikun/canvas-agent/drama/legacy-history";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -22,7 +22,7 @@ import {
   executeCollaborationTool,
   isCollaborationTool,
 } from "@basketikun/canvas-agent/collaboration-tools";
-import { CanvasStateOverflowError, summarizeCanvasState, validateCanvasStateInput } from "@basketikun/canvas-agent/state-summary";
+import { CanvasStateOverflowError, canvasStateProjection, summarizeCanvasState, validateCanvasStateInput } from "@basketikun/canvas-agent/state-summary";
 import { nanoid } from "nanoid";
 import type { Express, Request, Response } from "express";
 
@@ -808,9 +808,20 @@ async function executeDirectCanvasTool(
       ? matched.slice(0, 1)
       : matched.slice((page - 1) * pageSize, page * pageSize);
     const withParams = String(input.detail || "compact") === "params";
-    // 一次列表请求拿到 name → 字段数，避免按模型逐个回源判断工作流是否存在。
+    const resolvedPage = pageModels.map((model) => {
+      // 同一模型在不同输入场景下可能绑定不同工作流；按 text/单图/多图 依次解析并去重。
+      const bindings: { scenario: string; workflow: string }[] = [];
+      for (const [referenceCount, scenario] of [[0, "text"], [1, "single image"], [2, "multi image"]] as const) {
+        const resolved = resolveWorkflowForModel(config, model.id, referenceCount);
+        if (!resolved.ok || !resolved.workflow) continue;
+        if (bindings.some((binding) => binding.workflow === resolved.workflow)) continue;
+        bindings.push({ scenario, workflow: resolved.workflow });
+      }
+      return { model, bindings };
+    });
+    // 仅当前页绑定了本地工作流时才读取一次目录；纯远端模型和空页不需要字段数。
     let fieldCounts: Map<string, number> | null = null;
-    if (withParams || pageModels.length) {
+    if (resolvedPage.some(({ bindings }) => bindings.length > 0)) {
       try {
         const listing = await backendApi.get<{ workflows?: { name?: unknown; fieldCount?: unknown }[] }>("/api/workflows");
         fieldCounts = new Map(
@@ -836,15 +847,7 @@ async function executeDirectCanvasTool(
       return params;
     };
     const described: Record<string, unknown>[] = [];
-    for (const model of pageModels) {
-      // 同一模型在不同输入场景下可能绑定不同工作流；按 text/单图/多图 依次解析并去重。
-      const bindings: { scenario: string; workflow: string }[] = [];
-      for (const [referenceCount, scenario] of [[0, "text"], [1, "single image"], [2, "multi image"]] as const) {
-        const resolved = resolveWorkflowForModel(config, model.id, referenceCount);
-        if (!resolved.ok || !resolved.workflow) continue;
-        if (bindings.some((binding) => binding.workflow === resolved.workflow)) continue;
-        bindings.push({ scenario, workflow: resolved.workflow });
-      }
+    for (const { model, bindings } of resolvedPage) {
       const primary = bindings[0];
       const paramCount = primary
         ? (fieldCounts?.get(primary.workflow) ?? (withParams ? (await loadParams(primary.workflow))?.length : 0) ?? 0)
@@ -1024,16 +1027,17 @@ async function executeDirectCanvasTool(
   }
   if (name === "canvas_get_state") {
     validateCanvasStateInput(input);
+    const projection = canvasStateProjection(input);
     const nodeIds = Array.isArray(input.nodeIds) ? input.nodeIds.map(String) : undefined;
     const project = nodeIds || input.view === "graph"
-      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds, input) : await fetchCurrentCanvasProject(config, projectId)
+      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds, { ...input, projection }) : await fetchCurrentCanvasProject(config, projectId)
       : await fetchCanvasProjectIndex(config, projectId, input.ifRevision as number | undefined);
     // Older remote Backends may ignore additive query parameters. Never expose their full snapshot as a lightweight view.
-    return (input.projection !== undefined || input.includeConnections !== undefined) && (project as Record<string, unknown>).projection === (input.projection || "full")
+    return projection !== undefined && (project as Record<string, unknown>).projection === projection
       ? project : compactProjectSummary(project as Record<string, unknown>, input);
   }
   if (name === "canvas_get_selection") {
-    const project = await fetchCanvasProjectSelection(config, projectId);
+    const project = await fetchCanvasProjectSelection(config, projectId, "nodes");
     const nodes = nodesOf(project as Record<string, unknown>);
     if (input.view === "full") return { nodes };
     const selected = nodes.map((node) => ({
@@ -2092,8 +2096,8 @@ function registerBackendCanvasTools(
     return { history, binding: { ...binding, episodeId } };
   }
   // 工具表按名字容错取值：共享层的工具集合会随弃用名单收缩，这里不能把推导类型当作固定形状。
-  const descriptionOf = (name: string) => (toolDescriptions as Record<string, string | undefined>)[name];
-  const schemaOf = (name: string) => (toolInputSchemas as Record<string, { parse: (value: unknown) => unknown }>)[name];
+  const descriptionOf = (name: (typeof studioToolNames)[number]) => studioToolDescriptions[name];
+  const schemaOf = (name: (typeof studioToolNames)[number]) => studioToolSchemas[name];
   /**
    * MCP SDK 调用 handler 时会把 RequestHandlerExtra（signal / sessionId / _meta / authInfo…）一起带进来，
    * 而共享层这些工具用 zod `.strict()` 校验业务入参——于是每条调用都会先被判成
@@ -2757,10 +2761,11 @@ async function waitForCanvasTasks(
     Math.min(1_800_000, Number(input.timeoutMs || DEFAULT_WAIT_TIMEOUT_MS)),
   );
   const pollMs = Math.max(250, Math.min(10_000, Number(input.pollMs || 2_000)));
-  const startedAt = Date.now();
+  const startedAt = performance.now();
   const deadlineAt = startedAt + timeoutMs;
   const deadlineController = new AbortController();
   const deadlineTimer = setTimeout(() => deadlineController.abort(new Error("MCP 等待期限已到")), timeoutMs);
+  const expired = () => deadlineController.signal.aborted || performance.now() >= deadlineAt;
   const waitSignal = signal ? AbortSignal.any([signal, deadlineController.signal]) : deadlineController.signal;
   const terminal = new Set(["succeeded", "failed", "cancelled", "completed", "missing", "awaiting_confirmation"]);
   let pollCount = 1;
@@ -2787,14 +2792,16 @@ async function waitForCanvasTasks(
       } else waitMode = "poll-fallback";
     }
   } catch (error) {
-    if (signal?.aborted) throw error;
-    if (!deadlineController.signal.aborted) throw error;
+    if (signal?.aborted || !deadlineController.signal.aborted) {
+      clearTimeout(deadlineTimer);
+      throw error;
+    }
     if (!tasks.length) tasks = taskIds.map(taskId => ({ taskId, status: "running", progress: 0, outputs: [] }));
   }
   try {
   for (;;) {
     throwIfMcpCancelled(signal);
-    if ((!tasks.length || !tasks.every((task) => terminal.has(String(task.status)))) && Date.now() < deadlineAt) {
+    if ((!tasks.length || !tasks.every((task) => terminal.has(String(task.status)))) && !expired()) {
       if (tasks.length) pollCount += 1;
       const result = await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }, waitSignal).catch(error => {
         if (deadlineController.signal.aborted && !signal?.aborted) return null;
@@ -2806,8 +2813,8 @@ async function waitForCanvasTasks(
       } else if (!tasks.length) tasks = taskIds.map(taskId => ({ taskId, status: "running", progress: 0, outputs: [] }));
     }
     const complete = taskIds.length > 0 && tasks.length === taskIds.length && tasks.every((task) => terminal.has(String(task.status)));
-    const elapsedMs = Date.now() - startedAt;
-    if (complete || elapsedMs >= timeoutMs) {
+    const elapsedMs = Math.floor(performance.now() - startedAt);
+    if (complete || expired()) {
       const pendingTaskIds = tasks
         .filter((task) => !terminal.has(String(task.status)))
         .map((task) => String(task.taskId || ""))
@@ -2953,29 +2960,38 @@ async function applyWaitFold(
 }
 
 async function waitForH3TaskEvents(
-  backend: ReturnType<typeof createBackendClient>, taskIds: string[], initial: Array<Record<string, unknown>>, deadlineAt: number, externalSignal?: AbortSignal, callerSignal?: AbortSignal,
+  backend: ReturnType<typeof createBackendClient>, taskIds: string[], initial: Array<Record<string, unknown>>, deadlineAt: number, externalSignal: AbortSignal, callerSignal?: AbortSignal,
 ) {
   const terminal = new Set(["succeeded", "failed", "cancelled", "completed", "missing", "awaiting_confirmation"]);
   const tasks = new Map(initial.map((task) => [String(task.taskId || ""), task]));
   if ([...tasks.values()].every((task) => terminal.has(String(task.status)))) return { tasks: taskIds.map((id) => tasks.get(id)!), connected: true, eventCount: 0, usedStream: false };
-  if (deadlineAt <= Date.now()) return { tasks: [], connected: false, eventCount: 0 };
+  if (deadlineAt <= performance.now()) return { tasks: [], connected: false, eventCount: 0 };
   const controller = new AbortController();
-  const signal = externalSignal ? AbortSignal.any([controller.signal, externalSignal]) : controller.signal;
+  const signal = AbortSignal.any([controller.signal, externalSignal]);
   let eventCount = 0;
   let cursor: string | undefined;
   let reconnects = 0;
   try {
     let stream = backend.streamEvents(signal);
-    const first = await withMcpTimeout(stream.next(), Math.min(Math.max(1, deadlineAt - Date.now()), 10_000));
+    const first = await withMcpTimeout(stream.next(), 10_000);
     if (!first || first.done || first.value.type !== "events.sync") throw new Error("SSE sync missing");
     // Subscribe first, then re-read exact task IDs to close the completion race.
     const fresh = (await listTasksFromBackend(backend, { taskIds }, signal)).tasks;
     for (const task of fresh) tasks.set(String(task.taskId || ""), task);
-    while (![...tasks.values()].every((task) => terminal.has(String(task.status))) && Date.now() < deadlineAt) {
+    const idleRefreshMs = 5_000;
+    let pending: ReturnType<typeof stream.next> | undefined;
+    while (![...tasks.values()].every((task) => terminal.has(String(task.status))) && performance.now() < deadlineAt) {
       throwIfMcpCancelled(externalSignal);
-      const next = await withMcpTimeout(stream.next().catch(() => ({ done: true as const, value: {} as Record<string, unknown> })), Math.min(5_000, Math.max(1, deadlineAt - Date.now())));
+      // 只在剩余窗口内能等满一次静默期时启动回查计时。最后一段由总截止信号中止，
+      // 避免两个计时器在截止点竞争，误发一次快照读取并覆盖刚收到的进度。
+      pending ??= stream.next().catch(() => ({ done: true as const, value: {} as Record<string, unknown> }));
+      const next = deadlineAt - performance.now() > idleRefreshMs
+        ? await withMcpTimeout(pending, idleRefreshMs)
+        : await pending;
+      if (signal.aborted) break;
       if (next === null) {
-        if (Date.now() >= deadlineAt) break;
+        if (performance.now() >= deadlineAt) break;
+        // Promise.race 不会取消 next()；回查后继续等同一次读取，否则会吞掉第一条事件。
         // 不在事件流覆盖范围内的任务（画布图片/视频子任务）不会推 `task.*` 事件。
         // 此处若不主动回查，会一直挂到 deadline，表现为「任务早已完成但等待等满窗口」。
         const snapshots = (await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }, signal).catch(() => null))?.tasks;
@@ -2983,11 +2999,11 @@ async function waitForH3TaskEvents(
         if ([...tasks.values()].every((task) => terminal.has(String(task.status)))) break;
         continue;
       }
+      pending = undefined;
       if (next.done) {
         if (reconnects++ > 0 || !cursor) throw new Error("SSE disconnected");
         stream = backend.streamEvents(signal, cursor);
-        const resumed = await withMcpTimeout(stream.next(), Math.max(1, deadlineAt - Date.now()));
-        if (!resumed) throw new Error("SSE replay timed out");
+        const resumed = await stream.next();
         if (resumed.done || resumed.value.type !== "events.sync") throw new Error("SSE replay failed");
         cursor = String(resumed.value.id || cursor);
         const recovered = (await listTasksFromBackend(backend, { taskIds }, signal)).tasks;
@@ -3016,7 +3032,7 @@ async function waitForH3TaskEvents(
   } catch (error) {
     controller.abort();
     if (callerSignal?.aborted) throw callerSignal.reason || error;
-    if (externalSignal?.aborted && Date.now() >= deadlineAt) return { tasks: taskIds.map(id => tasks.get(id)!), connected: true, eventCount, usedStream: true };
+    if (externalSignal.aborted) return { tasks: taskIds.map(id => tasks.get(id)!), connected: true, eventCount, usedStream: true };
     return { tasks: [], connected: false, eventCount };
   }
 }
@@ -3315,7 +3331,7 @@ async function inspectCanvasContext(
     state.activeProjectSource = "automatic";
   }
   if (input.view === "context") {
-    const selection = await fetchCanvasProjectSelection(config, project.id, false);
+    const selection = await fetchCanvasProjectSelection(config, project.id, "summary");
     return { ok: true, ready: true, view: "context", revision: selection.revision,
       currentState: { activeProjectId: state.activeProjectId, targetProjectId: project.id, source: requestedId ? "explicit-input" : target.source, project: projectSummary(project) },
       selection: nodesOf(selection as Record<string, unknown>).map(node => ({ id: String(node.id || ""), type: String(node.type || ""), title: String(node.title || "").slice(0, 240) })) };
@@ -3750,8 +3766,10 @@ async function fetchCanvasProjectNodes(config: ReturnType<typeof loadConfig>, pr
   return fetchCanvasProjectById(config, projectId, `&${query}`);
 }
 
-async function fetchCanvasProjectSelection(config: ReturnType<typeof loadConfig>, projectId: string, full = true) {
-  return fetchCanvasProjectById(config, projectId, full ? "&view=selection" : "&view=selection&projection=summary&includeConnections=false");
+async function fetchCanvasProjectSelection(config: ReturnType<typeof loadConfig>, projectId: string, mode: "nodes" | "summary") {
+  // Both tools return only nodes. Keep full node fields for the selection tool,
+  // including its exact 240-character title contract, but never fetch edges.
+  return fetchCanvasProjectById(config, projectId, `&view=selection&includeConnections=false${mode === "summary" ? "&projection=summary" : ""}`);
 }
 
 /**
@@ -3887,7 +3905,12 @@ function preflightExistingCanvasState(
 function buildCanvasImageInputManifest(project: CanvasProject, input: Record<string, unknown>) {
   const nodeId = String(input.nodeId || "");
   const nodes = nodesOf(project as Record<string, unknown>);
-  const target = nodes.find((node) => String(node.id || "") === nodeId);
+  const nodeById = new Map<string, Record<string, unknown>>();
+  for (const node of nodes) {
+    const id = String(node.id || "");
+    if (!nodeById.has(id)) nodeById.set(id, node);
+  }
+  const target = nodeById.get(nodeId);
   if (!target) throw new Error(`找不到图片生成节点:${nodeId}`);
   const mode = String(input.mode || recordOf(target.metadata).generationMode || (target.type === "image" ? "image" : ""));
   if (mode !== "image") throw new Error(`节点 ${nodeId} 不是图片生成节点`);
@@ -3896,16 +3919,17 @@ function buildCanvasImageInputManifest(project: CanvasProject, input: Record<str
     .filter((edge) => String(edge.toNodeId || "") === nodeId)
     .sort((a, b) => Number(a.order ?? Number.MAX_SAFE_INTEGER) - Number(b.order ?? Number.MAX_SAFE_INTEGER))
     .map((edge) => String(edge.fromNodeId || ""))
-    .filter((id) => nodes.find((node) => String(node.id || "") === id)?.type !== "text");
+    .filter((id) => nodeById.get(id)?.type !== "text");
+  const sourceIdSet = new Set(sourceIds);
   const metadata = recordOf(target.metadata);
   const selections = { ...recordOf(metadata.characterReferences) };
   const supplied = recordOf(input.characterImageKeys);
   for (const [id, imageKeys] of Object.entries(supplied))
     selections[id] = { ...recordOf(selections[id]), imageKeys };
   const issues: string[] = [];
-  for (const id of Object.keys(supplied)) if (!sourceIds.includes(id)) issues.push(`characterImageKeys 包含未连接的角色节点:${id}`);
+  for (const id of Object.keys(supplied)) if (!sourceIdSet.has(id)) issues.push(`characterImageKeys 包含未连接的角色节点:${id}`);
   for (const id of sourceIds) {
-    const source = nodes.find((node) => String(node.id || "") === id);
+    const source = nodeById.get(id);
     if (!source) { issues.push(`参考节点不存在:${id}`); continue; }
     if (source.type !== "character") continue;
     const images = Array.isArray(recordOf(source.metadata).characterImages) ? recordOf(source.metadata).characterImages as Array<Record<string, unknown>> : [];
@@ -4975,7 +4999,7 @@ async function applyBackendCanvasOperations(
       headers: { "content-type": "application/json" },
       signal,
       body: JSON.stringify({
-        ...(strictRevision ? { expectedRevision } : { baseRevision: expectedRevision }),
+        ...(strictRevision ? { expectedRevision, strictRevision: true } : { baseRevision: expectedRevision }),
         operations,
         operationId,
         source: { clientId, kind: "mcp", label: "MCP" },

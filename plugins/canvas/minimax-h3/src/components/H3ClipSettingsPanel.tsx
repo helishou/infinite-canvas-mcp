@@ -1,7 +1,7 @@
 import { h3ClipNumber } from "../services/h3-data";
 import { useRef, useState } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
-import { Button, Input, message, Modal, Radio, Select, Switch } from "antd";
+import { Button, Input, message, Modal, Radio, Select } from "antd";
 import type { H3Segment } from "../types";
 import { createH3Id } from "../services/h3-id";
 import { exportH3Settings, importH3Settings } from "../services/h3-segment-utils";
@@ -11,6 +11,7 @@ import { clipRuntimeState } from "../services/h3-clip-runtime";
 import { cancelActiveH3Task } from "../services/h3-run-control";
 import type { H3DefaultLayout } from "../services/h3-defaults";
 import { ClipSettings } from "./ClipSettings";
+import { useH3DropdownOpen } from "../hooks/useH3DropdownOpen";
 import { H3Icon } from "./H3Icon";
 import { requestH3Run, resolveH3PaneSizes } from "./H3WorkbenchPrimitives";
 import { h3Label, useH3Locale } from "../h3-locale";
@@ -18,7 +19,7 @@ import { formalContinuationBoundaryUpdates } from "../services/h3-global-setting
 import { H3_STYLE_TEMPLATES, type H3StyleTemplate } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import { resolveAvailableH3StyleTemplates } from "../services/h3-style-templates";
 
-type Props = { ctx: CanvasNodeContext; metadata: Record<string, unknown>; selected?: H3Segment; submitting?: boolean; patchSelected: (patch: Partial<H3Segment>) => void; patchAllSettings: (patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean }>) => void };
+type Props = { ctx: CanvasNodeContext; metadata: Record<string, unknown>; selected?: H3Segment; submitting?: boolean; patchSelected: (patch: Partial<H3Segment>) => void; patchAllSettings: (patch: Partial<H3Segment>, formalBoundaryValues?: Array<{ segmentId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>, mergeSizeFields?: boolean) => void };
 
 function H3RunActionButtons({ ctx, selected, runtimeTaskId, busy, stuck, canCancel, canResetAndRun, locale }: { ctx: CanvasNodeContext; selected?: H3Segment; runtimeTaskId: string; busy: boolean; stuck: boolean; canCancel: boolean; canResetAndRun: boolean; locale: ReturnType<typeof useH3Locale> }) {
     const [cancelBusy, setCancelBusy] = useState(false);
@@ -52,7 +53,8 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
     const globalScope = metadata.h3SettingsScope === "global";
     const patchSettings = globalScope ? patchAllSettings : patchSelected;
     const continuationSaveInFlight = useRef(false);
-    const patchClipSettings = (patch: Partial<H3Segment>) => {
+    const patchClipSettings = (patch: Partial<H3Segment>, mergeSizeFields = false) => {
+        if (globalScope && mergeSizeFields) { patchAllSettings(patch, undefined, true); return; }
         const editsContinuation = Object.hasOwn(patch, "tailFrameContinuation") || Object.hasOwn(patch, "motionContextEnabled") || Object.hasOwn(patch, "videoContinuation");
         if (globalScope && editsContinuation) {
             if (continuationSaveInFlight.current) return;
@@ -108,7 +110,7 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
     const selectedVideoModelEnabled = effectiveVideoModel.selectedVideoModelEnabled === true;
     const selectedVideoModel = String(effectiveVideoModel.selectedVideoModel || "");
     const executionMode = ["auto", "local", "runninghub"].includes(String(effectiveVideoModel.minimaxEngine)) ? String(effectiveVideoModel.minimaxEngine) : "local";
-    const patchVideoModelSettings = patchSettings;
+    const modelDropdown = useH3DropdownOpen();
     // 按钮 busy 只反映 H3 生成（ComfyUI 任务）状态：必须同时满足
     // 「runtimeTaskId 存在」且「status 处于运行态(queued/loading)」。
     // 仅看 runtimeTaskId 不够：任务成功后 runtimeTaskId 若未及时清空（历史节点、
@@ -226,26 +228,55 @@ export function H3ClipSettingsPanel({ ctx, metadata, selected, submitting = fals
         }
     };
     return <div className="minimax-clip-parameters">
-        <div key="settings-header" className="minimax-section-label"><H3Icon name="sliders" /> <span>{h3Label(locale, "settings")}</span><span title={h3Label(locale, "selectedVideoModelHint")} style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 16, fontWeight: 600, whiteSpace: "nowrap" }}><Switch size="small" checked disabled title="H3 只通过自选视频模型执行（默认 H3 展开流）" /><span>{h3Label(locale, "selectedVideoModel")}</span></span>{selectedVideoModelEnabled ? <Select size="small" value={selectedVideoModel || undefined} options={videoModels} allowClear placeholder={h3Label(locale, videoModels.length ? "chooseVideoModel" : "noVideoModels")} onChange={(value) => patchVideoModelSettings({ selectedVideoModel: String(value || "") })} style={{ width: 220, flexShrink: 0 }} /> : null}<span className="nfh3-settings-transfer"><button type="button" title="导入参数设置" onClick={() => fileRef.current?.click()}><H3Icon name="restore" /></button><button type="button" title="导出参数设置" onClick={downloadSettings}><H3Icon name="download" /></button><button type="button" title="设为默认参数（新建 H3 节点将自动携带当前参数）" onClick={saveAsDefault}><H3Icon name="database" /></button><input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void readSettings(file); event.currentTarget.value = ""; }} /></span><small className="nfh3-transfer-message">{transferMessage}</small><small className="nfh3-panel-status">{status === "awaiting_confirmation" ? "待确认" : busy ? "运行中" : "就绪"}</small></div>
-        <div className="nfh3-execution-mode" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
-            <strong>{h3Label(locale, "executionMode")}</strong>
-            {selectedVideoModelEnabled ? <Radio.Group size="small" optionType="button" value={executionMode}
-                onChange={(event) => patchClipSettings({ minimaxEngine: event.target.value as "auto" | "local" | "runninghub" })}
-                options={[
-                    { label: h3Label(locale, "executionLocal"), value: "local" },
-                    { label: h3Label(locale, "executionRunningHub"), value: "runninghub" },
-                    { label: h3Label(locale, "executionHybrid"), value: "auto" },
-                ]}
-            /> : <span>{h3Label(locale, "executionLocal")}</span>}
-            <small style={{ flexBasis: "100%", opacity: 0.7 }}>{h3Label(locale, executionMode === "local" ? "executionLocalHint" : executionMode === "runninghub" ? "executionRunningHubHint" : "executionHybridHint")}</small>
+        <header className="minimax-section-label nfh3-settings-header">
+            <span className="nfh3-settings-title"><H3Icon name="sliders" /> {h3Label(locale, "settings")}</span>
+            <small className="nfh3-panel-status">{status === "awaiting_confirmation" ? "待确认" : busy ? "运行中" : "就绪"}</small>
+            <div className="nfh3-settings-transfer">
+                <button type="button" title="导入参数设置" onClick={() => fileRef.current?.click()}><H3Icon name="restore" /></button>
+                <button type="button" title="导出参数设置" onClick={downloadSettings}><H3Icon name="download" /></button>
+                <button type="button" title="设为默认参数（新建 H3 节点将自动携带当前参数）" onClick={saveAsDefault}><H3Icon name="database" /></button>
+                <input ref={fileRef} type="file" accept="application/json,.json" hidden onChange={(event) => { const file = event.target.files?.[0]; if (file) void readSettings(file); event.currentTarget.value = ""; }} />
+            </div>
+            {transferMessage ? <small className="nfh3-transfer-message" role="status">{transferMessage}</small> : null}
+        </header>
+        <div className="nfh3-settings-scroll">
+            <div className={`nfh3-settings-scope${globalScope ? " is-global" : ""}`}>
+                <div className="nfh3-settings-scope-control"><strong>{h3Label(locale, "settingsScope")}</strong><button type="button" className={!globalScope ? "active" : ""} aria-pressed={!globalScope} onClick={() => ctx.updateMetadata({ h3SettingsScope: "clip" })}>{h3Label(locale, "currentClip")}</button><button type="button" className={globalScope ? "active" : ""} aria-pressed={globalScope} onClick={() => ctx.updateMetadata({ h3SettingsScope: "global" })}>{h3Label(locale, "globalSettings")}</button></div>
+                <p role="status">{h3Label(locale, globalScope ? "globalScopeNotice" : "clipScopeNotice")}</p>
+            </div>
+            <div className="nfh3-settings-model">
+                <span className="nfh3-settings-model-label" title={h3Label(locale, "selectedVideoModelHint")}>{h3Label(locale, "selectedVideoModel")}</span>
+                <span ref={modelDropdown.rootRef} style={{ minWidth: 0 }}>
+                    <Select
+                        aria-label={h3Label(locale, "selectedVideoModel")} size="middle" allowClear
+                        value={selectedVideoModel || undefined} options={videoModels}
+                        placeholder={h3Label(locale, videoModels.length ? "chooseVideoModel" : "noVideoModels")}
+                        notFoundContent={h3Label(locale, "noVideoModels")}
+                        popupMatchSelectWidth={false}
+                        styles={{ popup: { root: { maxWidth: "calc(100vw - 16px)" } } }}
+                        open={modelDropdown.open} onOpenChange={modelDropdown.onOpenChange}
+                        onChange={(value) => patchSettings(value
+                            ? { selectedVideoModel: value, selectedVideoModelEnabled: true }
+                            : { selectedVideoModel: "" })}
+                    />
+                </span>
+            </div>
+            <div className="nfh3-execution-mode" style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 10 }}>
+                <strong>{h3Label(locale, "executionMode")}</strong>
+                {selectedVideoModelEnabled ? <Radio.Group size="small" optionType="button" value={executionMode}
+                    onChange={(event) => patchClipSettings({ minimaxEngine: event.target.value as "auto" | "local" | "runninghub" })}
+                    options={[
+                        { label: h3Label(locale, "executionLocal"), value: "local" },
+                        { label: h3Label(locale, "executionRunningHub"), value: "runninghub" },
+                        { label: h3Label(locale, "executionHybrid"), value: "auto" },
+                    ]}
+                /> : <span>{h3Label(locale, "executionLocal")}</span>}
+                <small style={{ flexBasis: "100%", opacity: 0.7 }}>{h3Label(locale, executionMode === "local" ? "executionLocalHint" : executionMode === "runninghub" ? "executionRunningHubHint" : "executionHybridHint")}</small>
+            </div>
+            <p className="nfh3-hint">{h3Label(locale, "parameterPolicy")}：{h3Label(locale, resolved?.policy === "defaults" ? "inheritDefaults" : "explicitOverrides")} · {h3Label(locale, "effectiveParameters")}</p>
+            {motionGroup ? <p className="nfh3-hint" role="status">{locale === "en-US" ? `Motion group: Clip ${h3ClipNumber(ctx, clips[motionGroup.head], motionGroup.head)}–${h3ClipNumber(ctx, clips[motionGroup.tail], motionGroup.tail)}. Generate current Clip from the group head to run the entire group in order.` : `接续组：Clip ${h3ClipNumber(ctx, clips[motionGroup.head], motionGroup.head)}–${h3ClipNumber(ctx, clips[motionGroup.tail], motionGroup.tail)}。从组首点击「生成当前 Clip」会依次运行全组。`}</p> : null}
+            <ClipSettings key="clip-settings" ctx={ctx} metadata={metadata} segment={selected} patch={patchClipSettings} onManageStyleTemplates={() => setStylesOpen(true)} />
         </div>
-        <div className={`nfh3-settings-scope${globalScope ? " is-global" : ""}`}>
-            <div className="nfh3-settings-scope-control"><strong>{h3Label(locale, "settingsScope")}</strong><button type="button" className={!globalScope ? "active" : ""} aria-pressed={!globalScope} onClick={() => ctx.updateMetadata({ h3SettingsScope: "clip" })}>{h3Label(locale, "currentClip")}</button><button type="button" className={globalScope ? "active" : ""} aria-pressed={globalScope} onClick={() => ctx.updateMetadata({ h3SettingsScope: "global" })}>{h3Label(locale, "globalSettings")}</button></div>
-            <p role="status">{h3Label(locale, globalScope ? "globalScopeNotice" : "clipScopeNotice")}</p>
-        </div>
-        <p className="nfh3-hint">{h3Label(locale, "parameterPolicy")}：{h3Label(locale, resolved?.policy === "defaults" ? "inheritDefaults" : "explicitOverrides")} · {h3Label(locale, "effectiveParameters")}</p>
-        {motionGroup ? <p className="nfh3-hint" role="status">{locale === "en-US" ? `Motion group: Clip ${h3ClipNumber(ctx, clips[motionGroup.head], motionGroup.head)}–${h3ClipNumber(ctx, clips[motionGroup.tail], motionGroup.tail)}. Generate current Clip from the group head to run the entire group in order.` : `接续组：Clip ${h3ClipNumber(ctx, clips[motionGroup.head], motionGroup.head)}–${h3ClipNumber(ctx, clips[motionGroup.tail], motionGroup.tail)}。从组首点击「生成当前 Clip」会依次运行全组。`}</p> : null}
-        <ClipSettings key="clip-settings" ctx={ctx} metadata={metadata} segment={selected} patch={patchClipSettings} onManageStyleTemplates={() => setStylesOpen(true)} />
         <Modal title="管理视觉风格模板" open={stylesOpen} onCancel={() => { setStylesOpen(false); setStyleDraft(null); }} footer={null} width={720}>
             <div style={{ display: "grid", gap: 10, maxHeight: "55vh", overflow: "auto", marginBottom: 16 }}>
                 {styleTemplates.map(template => <div key={template.id} style={{ display: "flex", alignItems: "center", gap: 10 }}><strong style={{ flex: 1 }}>{template.label}</strong><Button size="small" onClick={() => editStyle(template)}>编辑</Button><Button size="small" danger onClick={() => void removeStyle(template.id)}>删除</Button></div>)}

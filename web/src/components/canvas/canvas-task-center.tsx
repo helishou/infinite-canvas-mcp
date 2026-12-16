@@ -1,15 +1,18 @@
 import { useTranslation } from "react-i18next";
 import { abortCanvasBrowserTask, isCanvasBrowserTaskPaused, resumeCanvasBrowserTask } from "@/services/api/canvas-browser-task";
 import { browserTaskRecoveryAction } from "./browser-task-recovery-view";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Button, Empty, Modal, Progress, Segmented, Select, Tag, Tooltip, message } from "antd";
 import { ChevronDown, ChevronRight, FileText, ListChecks, RefreshCw, Square } from "lucide-react";
-import { backendMediaUrl, cancelBackendTask, fetchBackendCanvasFolders, fetchBackendDramaEpisodes, fetchBackendProject, fetchBackendTasks, resolveBackendH3Confirmation, retryBackendTask, type BackendRuntimeTask } from "@/services/backend-api";
+import { backendMediaUrl, cancelBackendTask, fetchBackendCanvasFolders, fetchBackendDramaEpisodes, fetchBackendProject, resolveBackendH3Confirmation, retryBackendTask, type BackendRuntimeTask } from "@/services/backend-api";
 import { useElapsedSeconds, useRunningTaskCount } from "@/hooks/use-running-task-count";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { frameInterpolationTiming, isFrameInterpolationTask, taskProgress } from "@/lib/canvas/task-progress";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasGenerationLogDialog } from "./canvas-generation-log-dialog";
+import { useQueries, useQueryClient } from "@tanstack/react-query";
+import { canvasTaskPageQuery, refreshCanvasTasks, sortCanvasTasks, subscribeCanvasTaskEvents } from "@/lib/canvas/canvas-task-queries";
+import { useBackendStore } from "@/stores/use-backend-store";
 
 type TaskGroup = {
     parent: BackendRuntimeTask;
@@ -73,20 +76,20 @@ function buildLabelMaps(nodes: Array<Record<string, unknown>>): TaskLabelMaps {
         const metadata = (node.metadata || {}) as { segments?: Array<{ id?: unknown }> };
         const segments = Array.isArray(metadata.segments) ? metadata.segments : [];
         segments.forEach((segment, index) => {
-            if (segment && typeof segment.id === "string") clipIndexes.set(segment.id, index + 1);
+            if (segment && typeof segment.id === "string") clipIndexes.set(JSON.stringify([node.id, segment.id]), index + 1);
         });
     }
     return { nodeTitles, clipIndexes };
 }
 
-function nodeLabel(task: { nodeId?: string | null }, labels: TaskLabelMaps): string {
+function nodeLabel(task: BackendRuntimeTask, labels: Map<string, TaskLabelMaps>): string {
     if (!task.nodeId) return "-";
-    return labels.nodeTitles.get(task.nodeId) || task.nodeId;
+    return labels.get(task.projectId || "")?.nodeTitles.get(task.nodeId) || task.nodeId;
 }
 
-function clipLabel(task: { nodeId?: string | null; segmentId?: string | null }, labels: TaskLabelMaps): string {
+function clipLabel(task: BackendRuntimeTask, labels: Map<string, TaskLabelMaps>): string {
     if (!task.segmentId) return "-";
-    const index = labels.clipIndexes.get(task.segmentId);
+    const index = labels.get(task.projectId || "")?.clipIndexes.get(JSON.stringify([task.nodeId, task.segmentId]));
     if (index) return `Clip ${index}`;
     return task.segmentId;
 }
@@ -134,11 +137,11 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
     const recoveryAction = (task: BackendRuntimeTask) => browserTaskRecoveryAction({ ...task, locallyPaused: locallyPaused.has(task.id) || isCanvasBrowserTaskPaused(task.id) });
     const retryingRef = useRef(new Set<string>());
     const [retryingIds, setRetryingIds] = useState(new Set<string>());
-    const [tasks, setTasks] = useState<BackendRuntimeTask[]>([]);
+    const client = useQueryClient();
+    const backendUrl = useBackendStore(state => state.url);
+    const connected = useBackendStore(state => state.connected);
     const [status, setStatus] = useState<string>("");
-    const [loading, setLoading] = useState(false);
     const [progressHistory, setProgressHistory] = useState<Record<string, number>>({});
-    const [labels, setLabels] = useState<TaskLabelMaps>({ nodeTitles: new Map(), clipIndexes: new Map() });
     // expanded 记录当前展开的父任务 id；userCollapsed 记录用户主动折叠的父任务 id，
     // 自动展开规则会跳过它们，避免用户折叠后被自动逻辑重新撑开
     const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -164,50 +167,37 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
             setCanvases(choices);
         }).catch(error => { if (active) message.error(String(error)); });
         return () => { active = false; };
-    }, [dramaId, projectId]);
+    }, [backendUrl, dramaId, projectId]);
 
     const selectedCanvas = canvases.find(canvas => canvas.id === canvasFilter) || canvases[0];
     const selectedProjectIds = useMemo(() => canvasFilter === ALL_CANVASES ? canvases.map(canvas => canvas.id) : [canvasFilter], [canvasFilter, canvases]);
 
-    const load = useCallback(async () => {
-        if (!open || !projectId) return;
-        setLoading(true);
-        try {
-            const results = await Promise.all(selectedProjectIds.map(async id => {
-                const [taskResult, projectResult] = await Promise.all([
-                    fetchBackendTasks({ projectId: id, status: status || undefined, limit: 100, offset: 0 }),
-                    fetchBackendProject(id).catch(() => null),
-                ]);
-                return { id, tasks: taskResult.tasks || [], project: projectResult?.project };
-            }));
-            setTasks(results.flatMap(result => result.tasks).sort((a, b) => Date.parse(b.createdAt || "") - Date.parse(a.createdAt || "")));
-            const nodeTitles = new Map<string, string>(), clipIndexes = new Map<string, number>();
-            for (const result of results) {
-                if (!result.project) continue;
-                const names = buildLabelMaps(Array.isArray(result.project.nodes) ? result.project.nodes as Array<Record<string, unknown>> : []);
-                names.nodeTitles.forEach((value, key) => nodeTitles.set(key, value));
-                names.clipIndexes.forEach((value, key) => clipIndexes.set(key, value));
-            }
-            setLabels({ nodeTitles, clipIndexes });
-        } catch (error) { message.error(error instanceof Error ? error.message : String(error)); }
-        finally { setLoading(false); }
-    }, [open, canvasFilter, status, projectId, dramaId, selectedProjectIds]);
-
-    useEffect(() => { void load(); }, [load]);
-
-    useEffect(() => {
-        if (!open) return;
-        const onEvent = (event: Event) => {
-            const detail = (event as CustomEvent).detail as { type?: string; entityId?: string; payload?: BackendRuntimeTask } | undefined;
-            if (!detail?.entityId || !detail.type?.startsWith("task.") || !detail.payload?.projectId || !selectedProjectIds.includes(detail.payload.projectId)) return;
-            setTasks((current) => {
-                const next = current.filter((task) => task.id !== detail.entityId);
-                return detail.payload && (!status || detail.payload.status === status) ? [detail.payload, ...next] : next;
-            });
-        };
-        window.addEventListener("backend-event", onEvent);
-        return () => window.removeEventListener("backend-event", onEvent);
-    }, [open, selectedProjectIds, status]);
+    const enabled = connected && open && view === "tasks";
+    useEffect(() => connected ? subscribeCanvasTaskEvents(client, backendUrl) : undefined, [client, backendUrl, connected]);
+    const taskPages = useQueries({
+        queries: selectedProjectIds.map((id) => ({ ...canvasTaskPageQuery(backendUrl, id, status), enabled: enabled && Boolean(id) })),
+        combine: (queries) => ({
+            pages: queries.map((query) => query.data),
+            fetching: queries.some((query) => query.isFetching),
+            error: queries.find((query) => query.isError)?.error,
+        }),
+    });
+    const labelPages = useQueries({
+        queries: selectedProjectIds.map((id) => ({
+            queryKey: ["canvas-task-labels", backendUrl, id],
+            enabled: enabled && Boolean(id),
+            queryFn: async ({ signal }) => (await fetchBackendProject(id, false, signal)).project?.nodes || [],
+        })),
+        combine: (queries) => queries.map((query) => query.data),
+    });
+    const tasks = useMemo(() => sortCanvasTasks(taskPages.pages.flatMap((page) => page || [])), [taskPages.pages]);
+    const labels = useMemo(() => new Map(selectedProjectIds.map((id, index) => [
+        id, buildLabelMaps((labelPages[index] || []) as Array<Record<string, unknown>>),
+    ])), [selectedProjectIds, labelPages]);
+    const load = () => Promise.all(selectedProjectIds.flatMap((id) => [
+        refreshCanvasTasks(client, backendUrl, id),
+        client.invalidateQueries({ queryKey: ["canvas-task-labels", backendUrl, id], exact: true }),
+    ]));
 
     const groups = useMemo(() => groupTasks(tasks), [tasks]);
 
@@ -267,9 +257,9 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
         }
     };
 
-    const cancel = async (id: string) => { try { setLocallyPaused(current => new Set(current).add(id)); abortCanvasBrowserTask(id); await cancelBackendTask(id); await load(); } catch (error) { message.error(error instanceof Error ? error.message : String(error)); } };
+    const cancel = async (task: BackendRuntimeTask) => { const id = task.id; try { setLocallyPaused(current => new Set(current).add(id)); abortCanvasBrowserTask(id); await cancelBackendTask(id); if (task.projectId) await refreshCanvasTasks(client, backendUrl, task.projectId); } catch (error) { message.error(error instanceof Error ? error.message : String(error)); } };
     const resumeLocal = (id: string) => { setLocallyPaused(current => { const next=new Set(current);next.delete(id);return next; }); resumeCanvasBrowserTask(id); };
-    const retry = async (id: string) => { if (retryingRef.current.has(id)) return; retryingRef.current.add(id); setRetryingIds(new Set(retryingRef.current)); try { const response = await retryBackendTask(id); if (response.task?.id === id) resumeLocal(id); await load(); message.success(response.task?.id === id ? t("browserRecovery.resumed") : t("browserRecovery.created")); } catch (error) { message.error(error instanceof Error ? error.message : String(error)); } finally { retryingRef.current.delete(id); setRetryingIds(new Set(retryingRef.current)); } };
+    const retry = async (task: BackendRuntimeTask) => { const id = task.id; if (retryingRef.current.has(id)) return; retryingRef.current.add(id); setRetryingIds(new Set(retryingRef.current)); try { const response = await retryBackendTask(id); if (response.task?.id === id) resumeLocal(id); if (task.projectId) await refreshCanvasTasks(client, backendUrl, task.projectId); message.success(response.task?.id === id ? t("browserRecovery.resumed") : t("browserRecovery.created")); } catch (error) { message.error(error instanceof Error ? error.message : String(error)); } finally { retryingRef.current.delete(id); setRetryingIds(new Set(retryingRef.current)); } };
     const resolve = async (task: BackendRuntimeTask, action: "confirm" | "keep_first_pass" | "discard") => {
         const pending = task.result?.confirmation?.pending?.[0];
         if (!pending) { message.error("找不到待确认 Clip，请刷新任务"); return; }
@@ -285,7 +275,7 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                 if (!postpassParams) throw new Error("找不到当前 Clip 设置，请刷新任务");
             }
             await resolveBackendH3Confirmation(task.id, { action, segmentId: pending.segmentId, expectedRevision: Number(task.result?.confirmation?.revision || 0), ...(postpassParams ? { postpassParams } : {}) });
-            await load();
+            if (task.projectId) await refreshCanvasTasks(client, backendUrl, task.projectId);
         } catch (error) { message.error(error instanceof Error ? error.message : String(error)); }
     };
 
@@ -296,10 +286,11 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                 <Select value={canvasFilter} onChange={setCanvasFilter} className="min-w-48 max-w-72" options={[...(dramaId ? [{ value: ALL_CANVASES, label: "全部画布" }] : []), ...canvases.map(canvas => ({ value: canvas.id, label: canvas.label }))]} />
                 {view === "tasks" ? <Select value={status} onChange={setStatus} className="w-36" options={[{ value: "", label: "全部状态" }, { value: "queued", label: "排队中" }, { value: "running", label: "运行中" }, { value: "awaiting_confirmation", label: "待确认" }, { value: "succeeded", label: "已完成" }, { value: "failed", label: "失败" }, { value: "cancelled", label: "已取消" }]} /> : null}
             </div>
-            <Button icon={<RefreshCw className="size-3.5" />} onClick={() => view === "logs" ? setLogRefreshKey(value => value + 1) : void load()} loading={view === "tasks" && loading}>刷新</Button>
+            <Button icon={<RefreshCw className="size-3.5" />} onClick={() => view === "logs" ? setLogRefreshKey(value => value + 1) : void load()} loading={view === "tasks" && taskPages.fetching}>刷新</Button>
         </div>
         {view === "logs" ? <CanvasGenerationLogDialog key={`logs:${canvasFilter}:${logRefreshKey}`} open projectId={canvasFilter === ALL_CANVASES ? "" : canvasFilter} projectIds={canvasFilter === ALL_CANVASES ? selectedProjectIds : undefined} onClose={onClose} embedded canvasLabel={canvasFilter === ALL_CANVASES ? "全部画布" : selectedCanvas?.label || canvasFilter} canvasLabels={Object.fromEntries(canvases.map(canvas => [canvas.id, canvas.label]))} /> : <>
-        {!groups.length ? <Empty description={loading ? "加载中…" : "暂无任务"} /> : <div className="max-h-[62vh] space-y-2 overflow-y-auto">
+        {taskPages.error ? <p className="mb-2 break-words text-xs text-destructive" role="alert">{String(taskPages.error)}</p> : null}
+        {!groups.length ? <Empty description={taskPages.fetching ? "加载中…" : taskPages.error ? "任务读取失败" : "暂无任务"} /> : <div className="max-h-[62vh] space-y-2 overflow-y-auto">
             {groups.map((group) => {
                 const { parent, children } = group;
                 const hasChildren = children.length > 0;
@@ -323,9 +314,9 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                                 <span className="truncate text-xs text-muted-foreground">{parent.id}</span>
                             </div>
                             <div className="flex shrink-0 gap-1">
-                                {recoveryAction(parent) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(parent) ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(parent) === "check" ? resumeLocal(parent.id) : void retry(parent.id)}>{t(`browserRecovery.${recoveryAction(parent)}`)}</Button> : terminal && parent.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} title={parent.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(parent.id)}>{parent.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
+                                {recoveryAction(parent) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(parent) ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(parent) === "check" ? resumeLocal(parent.id) : void retry(parent)}>{t(`browserRecovery.${recoveryAction(parent)}`)}</Button> : terminal && parent.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(parent.id)} icon={<RefreshCw className="size-3.5" />} title={parent.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(parent)}>{parent.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
                                 {parent.status === "awaiting_confirmation" && parent.kind === "canvas-h3-run" ? <><Button type="text" size="small" onClick={() => void resolve(parent, "confirm")}>确认二采</Button><Button type="text" size="small" onClick={() => void resolve(parent, "keep_first_pass")}>保留一采</Button><Button danger type="text" size="small" onClick={() => void resolve(parent, "discard")}>放弃</Button></> : null}
-                                {!terminal && parent.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(parent.id)}>取消</Button> : null}
+                                {!terminal && parent.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(parent)}>取消</Button> : null}
                             </div>
                         </div>
                         <Progress percent={Math.round(progress * 100)} size="small" status={progressStatus(parent.status)} />
@@ -356,8 +347,8 @@ export function CanvasTaskCenter({ open, projectId, dramaId, onClose }: { open: 
                                         <span className="truncate text-xs text-muted-foreground">{child.id}</span>
                                     </div>
                                     <div className="flex shrink-0 gap-1">
-                                        {recoveryAction(child) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(child) ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(child) === "check" ? resumeLocal(child.id) : void retry(child.id)}>{t(`browserRecovery.${recoveryAction(child)}`)}</Button> : childTerminal && child.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} title={child.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(child.id)}>{child.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
-                                        {!childTerminal && child.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(child.id)}>取消</Button> : null}
+                                        {recoveryAction(child) === "blocked" ? <span className="max-w-52 text-xs text-muted-foreground">{t("browserRecovery.checkProvider")}</span> : recoveryAction(child) ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} onClick={() => recoveryAction(child) === "check" ? resumeLocal(child.id) : void retry(child)}>{t(`browserRecovery.${recoveryAction(child)}`)}</Button> : childTerminal && child.status !== "succeeded" ? <Button type="text" size="small" loading={retryingIds.has(child.id)} icon={<RefreshCw className="size-3.5" />} title={child.canRecoverMedia ? "作品已生成但保存未完成：只重试保存，不会重新生成或扣费" : undefined} onClick={() => void retry(child)}>{child.canRecoverMedia ? "重试保存" : "重试"}</Button> : null}
+                                        {!childTerminal && child.status !== "awaiting_confirmation" ? <Button danger type="text" size="small" icon={<Square className="size-3.5" />} onClick={() => void cancel(child)}>取消</Button> : null}
                                     </div>
                                 </div>
                                 <Progress percent={Math.round(taskProgress(child, [], progressHistory[child.id], timing) * 100)} size="small" status={progressStatus(child.status)} />
@@ -402,6 +393,6 @@ export function CanvasTaskCenterButton({ projectId, dramaId }: { projectId: stri
                 </span> : null}
             </button>
         </Tooltip>
-        <CanvasTaskCenter open={open} projectId={projectId} dramaId={dramaId} onClose={() => setOpen(false)} />
+        <CanvasTaskCenter key={JSON.stringify([projectId, dramaId])} open={open} projectId={projectId} dramaId={dramaId} onClose={() => setOpen(false)} />
     </>;
 }

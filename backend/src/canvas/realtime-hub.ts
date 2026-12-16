@@ -92,7 +92,7 @@ export class CanvasRealtimeHub {
         const clientId = url.searchParams.get("clientId") || "";
         const denied = request.headers.origin && !this.config.origins.includes(request.headers.origin);
         const clientAddress = effectiveClientAddress(socket.remoteAddress, request.headers["x-forwarded-for"], this.trustLocalProxy);
-        const tokenRequired = !isLanAuthBypassed(clientAddress, this.config.listenHost);
+        const tokenRequired = !isLanAuthBypassed(clientAddress, this.config.listenHost, this.config.requireNetworkToken);
         const status = denied ? 403 : tokenRequired && url.searchParams.get("token") !== this.config.token ? 401 : !projectId || !clientId ? 400 : this.db.getCanvasProjectRevision(projectId) === null ? 404 : 0;
         if (status) {
             socket.end(`HTTP/1.1 ${status} Rejected\r\nConnection: close\r\n\r\n`);

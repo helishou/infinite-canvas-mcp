@@ -52,7 +52,7 @@ export function backendComfyUi(client: BackendClient, presets: () => ComfyPreset
             const params = new URLSearchParams();
             for (const [key, value] of Object.entries(input)) if (value !== undefined) params.set(key, Array.isArray(value) ? value.join(",") : String(value));
             if (!params.has("view")) params.set("view", "summary");
-            return client.get<{ data: unknown }>(`/comfy/models?${params}`).then(result => result.data);
+            return client.get<{ data: unknown }>(`/comfy/engine-models?${params}`).then(result => result.data);
         },
         presets,
         run: (preset, input, params, baseUrl, clientTaskId) => client.comfyRun(preset, input, params, baseUrl, clientTaskId),

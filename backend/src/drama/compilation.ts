@@ -4,10 +4,12 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { Worker } from "node:worker_threads";
+import type { CompilationWorkerInputs, CompilationWorkerReply, CompilationWorkerResults } from "@basketikun/canvas-agent/drama/compilation-worker";
 import { compileAchengDirector, resolveAchengEngine, achengEngineIdentity } from "@basketikun/canvas-agent/skills/acheng";
-import { canonicalProduction, diagnosticBlocksAction, directorProductionSchema, isSubjectPromptAssembly, type DirectorProduction, type ProductionBlockingAction, type ProductionDiagnostic } from "@basketikun/canvas-agent/drama/production-contract";
+import { blocksCompilationDiagnostic, canonicalProduction, directorProductionSchema, isGlobalCompilationBlocker, isSubjectPromptAssembly, type DirectorProduction, type ProductionDiagnostic } from "@basketikun/canvas-agent/drama/production-contract";
 import { EpisodeProductionService, ProductionConflictError } from "./production.js";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
+import { applyTargetCompileBlocks, compilationOutcome, hasBlockingArtifactDiagnostics, type CompilationOutput } from "./compilation-outcome.js";
 import { continuityTargetBlockers } from "./continuity-reports.js";
 import { WorkPool } from "@basketikun/canvas-agent/agent/production";
 import { compilationScopeInput, currentCompilationArtifact, preserveCompilationProvenance, scopedCompilerInput, type CompilationScope } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -35,7 +37,7 @@ export function compilationInputsUnchanged(
 }
 type Compiler = typeof compileAchengDirector;
 type MaterialItem = { digest: string; file: string };
-type CompilationJob = { operationId: string; owner: string; id: string; expectedRevision: number; requestHash: string; requestFingerprint?: string; baselineHash: string; preparedId: string; director: DirectorProduction; references: Record<string, string>; referenceDigests?: Record<string, string>; scope?: CompilationScope; scopeHash?: string; compilerInputFingerprint?: string; reusedFromOperationId?: string; status: "queued" | "running" | "succeeded" | "blocked" | "failed" | "interrupted"; diagnostics: any[]; result?: any; continuityReceipt?: any; application?: any; applyOnSuccess?: boolean; applyStatus?: "pending" | "applied" | "failed"; timingsMs?: Record<string, number>; createdAt: string };
+type CompilationJob = { operationId: string; owner: string; id: string; expectedRevision: number; requestHash: string; requestFingerprint?: string; baselineHash: string; preparedId: string; director: DirectorProduction; references: Record<string, string>; referenceDigests?: Record<string, string>; scope?: CompilationScope; scopeHash?: string; compilerInputFingerprint?: string; reusedFromOperationId?: string; status: "queued" | "running" | "succeeded" | "blocked" | "failed" | "interrupted"; diagnostics: ProductionDiagnostic[]; result?: any; continuityReceipt?: any; application?: any; applyOnSuccess?: boolean; applyStatus?: "pending" | "applied" | "failed"; timingsMs?: Record<string, number>; createdAt: string };
 /**
  * 编译并发：一次编辑会为每个受影响 Clip 排一个编译任务，串行 3 路时 18 段要排 6 轮。
  * 编译跑在独立 worker 线程里（CPU 密集，主线程不受影响），按核数放开到 6 路；
@@ -49,100 +51,12 @@ const compilerConcurrency = (() => {
     return Math.max(3, Math.min(6, cores - 2));
 })();
 const compilerPool = new WorkPool(compilerConcurrency);
-type DiagnosticLike = Partial<ProductionDiagnostic> & { severity?: string; blockingActions?: string[] };
-// Only these known source/engine failures invalidate the whole compilation request.
-// A missing targetId is not evidence that an otherwise valid diagnostic is global.
-const GLOBAL_COMPILE_BLOCKER_CODES = [
-    "COMPILE_STAGE_NOT_READY",
-    "COMPILE_HISTORICAL_FIXTURE",
-    "COMPILE_PREFLIGHT_UNAVAILABLE",
-    "ENGINE_UNAVAILABLE",
-    "ENGINE_MISMATCH",
-    "INVALID_SCHEMA",
-    "SOURCE_HASH_MISMATCH",
-] as const;
-const diagnosticForAction = (item: DiagnosticLike, action: ProductionBlockingAction) => diagnosticBlocksAction({
-    code: String(item.code || "UNKNOWN_COMPILATION_DIAGNOSTIC"),
-    path: String(item.path || "compile"),
-    message: String(item.message || ""),
-    severity: item.severity === "warning" || item.severity === "unverified" ? item.severity : "error",
-    ...(item.targetId ? { targetId: String(item.targetId) } : {}),
-    ...(Array.isArray(item.blockingActions) ? { blockingActions: item.blockingActions as ProductionBlockingAction[] } : {}),
-    ...(typeof item.blocksCompilation === "boolean" ? { blocksCompilation: item.blocksCompilation } : {}),
-}, action);
-const isGlobalCompilationBlocker = (item: DiagnosticLike) =>
-    !item.targetId && diagnosticForAction(item, "compile") && GLOBAL_COMPILE_BLOCKER_CODES.includes(item.code as typeof GLOBAL_COMPILE_BLOCKER_CODES[number]);
-const unusableCompilerResultDiagnostic = (exitCode: number, artifacts: unknown, scope?: CompilationScope, diagnostics: DiagnosticLike[] = []): DiagnosticLike | undefined => {
-    const rows = Array.isArray(artifacts) ? artifacts as Array<Record<string, unknown>> : [];
-    if (exitCode !== 0 && rows.length === 0) return {
-        code: "COMPILER_EXITED_WITHOUT_OUTPUT", path: "compile.output", severity: "error", blocksCompilation: true, blockingActions: ["compile"],
-        message: `编译器以退出码 ${exitCode} 结束，且没有生成任何目标产物。请查看编译器错误日志后修复原因再编译。`,
-    };
-    const targetIds = scope?.targetIds?.map(String).filter(Boolean);
-    if (!targetIds?.length) return undefined;
-    const scoped = rows.filter(item => targetIds.includes(String(item.targetId || "")));
-    // A scoped run may partially succeed, but a packet with no ready output in its
-    // requested range cannot be presented as an applicable compilation.
-    if (scoped.some(item => item.status === "ready")) return undefined;
-    const statuses = targetIds.map(targetId => {
-        const targetArtifacts = scoped.filter(item => String(item.targetId || "") === targetId);
-        if (!targetArtifacts.length) return `${targetId}：没有产物`;
-        const causes = new Set<string>();
-        for (const artifact of targetArtifacts) {
-            if (artifact.status === "draft") causes.add("产物处于草稿状态");
-            const receipt = artifact.receipt && typeof artifact.receipt === "object" ? artifact.receipt as Record<string, any> : {};
-            const resultDiagnostics = receipt.diagnostics && typeof receipt.diagnostics === "object" ? receipt.diagnostics as Record<string, unknown> : {};
-            if (resultDiagnostics.accepted === false) causes.add("提示词验收未通过");
-            if (resultDiagnostics.formatPass && resultDiagnostics.formatPass !== "PASSED") causes.add(`格式校验未通过（${String(resultDiagnostics.formatPass)}）`);
-            if (Array.isArray(resultDiagnostics.blockers)) for (const blocker of resultDiagnostics.blockers) if (String(blocker).trim()) causes.add(String(blocker).trim());
-        }
-        for (const diagnostic of diagnostics) {
-            if (String(diagnostic.targetId || "") === targetId && diagnostic.message?.trim()) causes.add(diagnostic.message.trim());
-        }
-        const summary = [...causes].slice(0, 5).join("；") || "编译器未返回具体拒绝原因";
-        return `${targetId}：${[...new Set(targetArtifacts.map(item => String(item.status || "未知状态")))].join("/")}；原因：${summary}`;
-    });
-    return {
-        code: "SCOPED_COMPILATION_HAS_NO_READY_OUTPUT", path: "compile.output", severity: "error", blocksCompilation: true, blockingActions: ["compile"],
-        message: `本次编译范围内没有可用产物（${statuses.join("；")}）。请根据各目标诊断修正输入后重新编译。`,
-    };
-};
-const hasBlockingArtifactDiagnostics = (value: unknown) => {
-    if (Array.isArray(value)) return value.some(item => item && typeof item === "object" && diagnosticForAction(item as DiagnosticLike, "compile"));
-    if (!value || typeof value !== "object") return false;
-    const report = value as Record<string, unknown>;
-    if (Array.isArray(report.blockers)) return report.blockers.length > 0;
-    return false;
-};
-function resolveCompilerSourceFiles(source: any, boundFiles: Record<string, string | undefined>) {
-    const walk = (node: any, assetId?: string): any => {
-        if (Array.isArray(node)) return node.map(item => walk(item, assetId));
-        if (node && typeof node === "object") {
-            const out: Record<string, any> = {};
-            const currentAssetId = (typeof node._compiler_source_asset_id === "string" ? node._compiler_source_asset_id : undefined)
-                || (typeof node.id === "string" ? node.id : undefined) || assetId;
-            for (const [key, value] of Object.entries(node)) {
-                if ((key === "file" || key === "approved_file") && typeof value === "string" && !path.isAbsolute(value) && currentAssetId) {
-                    out[key] = boundFiles[`${currentAssetId}\0asset`] ?? value;
-                } else out[key] = walk(value, currentAssetId);
-            }
-            return out;
-        }
-        return node;
-    };
-    return walk(source);
-}
-function resolveCompilerDirectorFiles(director: DirectorProduction, boundFiles: Record<string, string | undefined>): DirectorProduction {
-    const source = resolveCompilerSourceFiles(director.source, boundFiles);
-    return { ...director, source, sourceHash: hash(source) };
-}
-function schedule(work: () => Promise<void>, _createdAt: string) {
+function schedule(work: () => Promise<void>) {
     void compilerPool.submit(work).catch(error => console.error("COMPILATION_RECEIPT_WRITE_FAILED", error instanceof Error ? error.name : "Error"));
 }
 const activeJobs = new Set<string>();
 let activeApplyValidations = 0;
 export const productionCompilationBusy = () => activeJobs.size > 0 || activeApplyValidations > 0;
-const hasFatalCompilationError = (diagnostics: DiagnosticLike[]) => diagnostics.some(isGlobalCompilationBlocker);
 type CompilationAlias = { operationId: string; owner: string; id: string; expectedRevision: number; requestHash: string; requestFingerprint?: string; compilerInputFingerprint: string; reusedFromOperationId: string; createdAt: string };
 
 function sha256File(file: string): Promise<string> {
@@ -186,44 +100,8 @@ async function sha256FileCached(file: string): Promise<string> {
     return task;
 }
 
-const MANIFEST_WORKER_SOURCE = `const { parentPort, workerData } = require("node:worker_threads");
-const crypto = require("node:crypto");
-const path = require("node:path");
-(async () => {
-    const contract = await import(workerData.contractModule);
-    const resolveSource = (source, boundFiles) => {
-        const walk = (node, assetId) => {
-            if (Array.isArray(node)) return node.map(item => walk(item, assetId));
-            if (node && typeof node === "object") {
-                const out = {};
-                const currentAssetId = (typeof node._compiler_source_asset_id === "string" ? node._compiler_source_asset_id : undefined)
-                    || (typeof node.id === "string" ? node.id : undefined) || assetId;
-                for (const [key, value] of Object.entries(node)) {
-                    if ((key === "file" || key === "approved_file") && typeof value === "string" && !path.isAbsolute(value) && currentAssetId)
-                        out[key] = boundFiles[currentAssetId + "\\0asset"] ?? value;
-                    else out[key] = walk(value, currentAssetId);
-                }
-                return out;
-            }
-            return node;
-        };
-        return walk(source);
-    };
-    const inputSource = resolveSource(JSON.parse(JSON.stringify(workerData.input.source)), workerData.boundFiles);
-    const ownerSource = workerData.includeResolvedSources ? resolveSource(JSON.parse(JSON.stringify(workerData.director.source)), workerData.boundFiles) : undefined;
-    const digestByFile = new Map(Object.entries(workerData.digests));
-    const normalizedSource = JSON.parse(JSON.stringify(inputSource), (_key, value) => {
-        if (typeof value !== "string" || !path.isAbsolute(value)) return value;
-        const digest = digestByFile.get(path.resolve(value));
-        return digest ? "sha256:" + digest : value;
-    });
-    const digest = value => crypto.createHash("sha256").update(contract.canonicalProduction(value)).digest("hex");
-    const fingerprint = digest({ version: 2, owner: workerData.owner, id: workerData.id, source: normalizedSource,
-        assets: workerData.input.assets, shotInputs: workerData.input.shotInputs, boundaries: workerData.input.boundaries,
-        engine: workerData.director.engine, scope: workerData.scope || null, targets: workerData.targets,
-        reusable: workerData.reusable, references: workerData.references });
-    parentPort.postMessage({ fingerprint, ...(workerData.includeResolvedSources ? { ownerSource, inputSource, resolvedInputSourceHash: digest(inputSource) } : {}) });
-})().catch(error => parentPort.postMessage({ error: error.message }));`;
+const workerUrl = new URL(import.meta.resolve("@basketikun/canvas-agent/drama/compilation-worker"));
+const workerNames = { manifest: "输入清单", preflight: "预检", compile: "编译" };
 
 /** SQLite holds frozen compiler packets; only the existing ops transaction edits production. */
 export class ProductionCompilationService {
@@ -416,6 +294,8 @@ export class ProductionCompilationService {
         const { packetHash, ...packet } = JSON.parse(fs.readFileSync(this.file(preparedId), "utf8"));
         if (hash(packet) !== packetHash) throw new Error("Frozen compilation bytes changed");
         if (!packet.director || hash(packet.director) !== packet.resultHash) throw new Error("Frozen compilation bytes changed");
+        if (owner && packet.owner !== owner) throw new Error("Compilation belongs to a different production");
+        if (id && packet.id !== id) throw new Error("编译包不存在或不属于当前制作对象");
         return packet;
     }
     private packetJob(preparedId: string) {
@@ -442,7 +322,7 @@ export class ProductionCompilationService {
         this.saveJob(compact, undefined, true);
     }
     private reusableBlock(job: CompilationJob) {
-        const errors = job.diagnostics.filter((item: DiagnosticLike) => diagnosticForAction(item, "compile"));
+        const errors = job.diagnostics.filter(blocksCompilationDiagnostic);
         // A nonzero compiler exit with no artifacts also adds a generic no-output
         // diagnostic. Keep it in the receipt, but do not let that consequence
         // obscure otherwise fully located, deterministic source blockers.
@@ -475,34 +355,43 @@ export class ProductionCompilationService {
         const projection = scope ? compilationScopeInput(director, scope) : undefined;
         const targetIds = projection?.targetIds || this.compilationTargets(director);
         const reusable = this.reusableArtifacts(id, director, targetIds);
-        const pending = targetIds.filter(id => !reusable.some(artifact => artifact.targetId === id));
+        const reusedIds = new Set(reusable.map(artifact => artifact.targetId));
+        const pending = targetIds.filter(id => !reusedIds.has(id));
         // A full request still publishes all targets, but only stale outputs need
         // compiler work. Keep the request scope separate from this input projection.
         const incremental = pending.length > 0 && reusable.length > 0;
         const compileScope = incremental ? { ...scope, targetIds: pending, output: "selected" as const } : scope;
         const compileProjection = compileScope === scope ? projection : compileScope ? compilationScopeInput(director, compileScope) : undefined;
-        return { targetIds, reusable, incremental, input: compileProjection && compileScope ? scopedCompilerInput(compileProjection.director, compileScope) : director };
+        return { projection, targetIds, reusable, reusedIds, incremental, cached: targetIds.length > 0 && !pending.length, input: compileProjection && compileScope ? scopedCompilerInput(compileProjection.director, compileScope) : director };
     }
-    private async manifestFingerprint(id: string, owner: string, director: DirectorProduction, scope: CompilationScope | undefined,
+    private async runWorker<K extends keyof CompilationWorkerInputs>(kind: K, data: CompilationWorkerInputs[K], key?: string) {
+        const worker = new Worker(workerUrl, { workerData: { kind, data } });
+        if (key) this.workers.set(key, worker);
+        try {
+            return await new Promise<CompilationWorkerResults[K]>((resolve, reject) => {
+                worker.once("message", (reply: CompilationWorkerReply<K>) => {
+                    if ("error" in reply) reject(new Error(reply.error));
+                    else if ("blocked" in reply) reject(new ProductionValidationError(reply.blocked));
+                    else resolve(reply.result);
+                });
+                worker.once("error", reject);
+                // A settled promise ignores exit after delivery; termination without
+                // a reply must also settle the job (including superseded workers).
+                worker.once("exit", code => reject(new Error(`${workerNames[kind]}执行单元退出 (${code})`)));
+            });
+        } finally {
+            if (key && this.workers.get(key) === worker) this.workers.delete(key);
+        }
+    }
+
+    private manifestFingerprint(id: string, owner: string, director: DirectorProduction, scope: CompilationScope | undefined,
         effective: ReturnType<ProductionCompilationService["effectiveInput"]>, boundFiles: Record<string, string | undefined>, material: Map<string, MaterialItem>, workerKey?: string, includeResolvedSources = true) {
         const references = [...material].map(([identity, item]) => ({ identity, sha256: item.digest })).sort((a, b) => a.identity.localeCompare(b.identity));
         const digests = Object.fromEntries([...material.values()].map(item => [path.resolve(item.file), item.digest]));
-        const worker = new Worker(MANIFEST_WORKER_SOURCE, { eval: true, workerData: {
-            contractModule: import.meta.resolve("@basketikun/canvas-agent/drama/production-contract"), owner, id,
-            director, input: effective.input, boundFiles, digests, scope: scope || null, targets: effective.targetIds,
+        return this.runWorker("manifest", {
+            owner, id, director, input: effective.input, boundFiles, digests, scope: scope || null, targets: effective.targetIds,
             reusable: effective.reusable.map(item => ({ targetId: item.targetId, sha256: item.sha256 })), references, includeResolvedSources,
-        } });
-        if (workerKey) this.workers.set(workerKey, worker);
-        let delivered = false;
-        try {
-            return await new Promise<{ fingerprint: string; ownerSource?: Record<string, any>; inputSource?: Record<string, any>; resolvedInputSourceHash?: string }>((resolve, reject) => {
-                worker.once("message", message => { delivered = true; message.error ? reject(new Error(message.error)) : resolve(message); });
-                worker.once("error", reject);
-                worker.once("exit", code => { if (!delivered) reject(new Error(`输入清单执行单元退出 (${code})`)); });
-            });
-        } finally {
-            if (workerKey && this.workers.get(workerKey) === worker) this.workers.delete(workerKey);
-        }
+        }, workerKey);
     }
     private async inputManifestFingerprint(id: string, owner: string, director: DirectorProduction, scope?: CompilationScope, workerKey?: string, inCompilerPool = false) {
         const calculate = async () => {
@@ -520,16 +409,16 @@ export class ProductionCompilationService {
         const kind = owner.includes("/canvas/") || owner === "canvas" ? "canvas" : owner.includes("/scenes/") || owner === "scene" ? "scene" : "episode";
         const application = job.application || this.applicationReceipt(job);
         const diagnostics = [...job.diagnostics];
-        const genericScopedBlock = diagnostics.findIndex((item: DiagnosticLike) => item.code === "SCOPED_COMPILATION_HAS_NO_READY_OUTPUT" && !item.message?.includes("原因："));
+        const genericScopedBlock = diagnostics.findIndex(item => item.code === "SCOPED_COMPILATION_HAS_NO_READY_OUTPUT" && !item.message?.includes("原因："));
         if (job.status === "blocked" && genericScopedBlock >= 0) {
             const packet = this.tryLoadPacket(job.preparedId, owner, id);
-            const detail = packet && unusableCompilerResultDiagnostic(packet.exitCode, packet.director?.artifacts, job.scope, packet.diagnostics || []);
+            const detail = packet && compilationOutcome(packet, job.scope).unusable;
             if (detail) diagnostics[genericScopedBlock] = detail;
         }
-        const blocking = diagnostics.find((item: DiagnosticLike) => diagnosticForAction(item, "compile"))
+        const blocking = diagnostics.find(blocksCompilationDiagnostic)
             // Keep a useful explanation in the status response even when a compiler
             // failure was detected from its exit/artifact result rather than a diagnostic.
-            || (job.status === "blocked" ? diagnostics.find((item: DiagnosticLike) => item.message?.trim()) : undefined);
+            || (job.status === "blocked" ? diagnostics.find(item => item.message?.trim()) : undefined);
         const blockingDiagnostic = blocking ? { code: blocking.code, path: blocking.path, targetId: blocking.targetId, shotId: blocking.shotId,
             origin: blocking.origin, matchedText: blocking.matchedText, blocksCompilation: blocking.blocksCompilation, message: blocking.message, nextAction: blocking.nextAction } : undefined;
         const statusDiagnostic = job.status === "blocked" && !blockingDiagnostic ? {
@@ -575,15 +464,37 @@ export class ProductionCompilationService {
     }
 
     private assertUnlockedTargets(director: DirectorProduction, scope?: CompilationScope) {
-        const requested = scope?.targetIds ? new Set(scope.targetIds.map(String)) : undefined;
-        const locked = (Array.isArray(director.source.segments) ? director.source.segments : [])
-            .filter(segment => segment.locked === true && (!requested || requested.has(String(segment.id || ""))));
+        const segments = Array.isArray(director.source.segments) ? director.source.segments : [];
+        if (!segments.some(segment => segment.locked === true)) return;
+        // Resolve scene and Shot selectors to their actual outputs; a sibling's
+        // lock must not block this request, nor can a Shot bypass its Clip lock.
+        const requested = scope && new Set(compilationScopeInput(director, scope).targetIds);
+        const locked = segments.filter(segment => segment.locked === true && (!requested || requested.has(String(segment.id || ""))));
         if (!locked.length) return;
         throw new ProductionValidationError(locked.map(segment => {
             const targetId = String(segment.id || "");
             return { code: "CLIP_LOCKED", path: `director.source.segments.${targetId}.locked`, targetId,
                 message: `Clip ${targetId} 已锁定，Backend 拒绝编译。`, severity: "error" };
         }));
+    }
+
+    /** Read-only, shared by preflight and enqueue. Replay is resolved before
+     * this check: an old operation's receipt must survive subsequent edits. */
+    private compilationRequest(id: string, expectedRevision: number, candidate?: DirectorProduction, requested?: CompilationScope) {
+        const current = this.service.get(id);
+        if (expectedRevision > current.revision) throw new ProductionConflictError(current);
+        const baseline = current.draft.director;
+        if (!baseline) throw new Error("COMPILE_STAGE_NOT_READY: 请先保存正式导演源稿");
+        if (candidate && current.revision !== expectedRevision && hash(candidate) !== hash(baseline)) throw new ProductionConflictError(current);
+        const source = candidate || baseline;
+        const scope = this.authoredScope(source, requested);
+        this.assertUnlockedTargets(baseline, scope);
+        if (candidate) this.assertUnlockedTargets(candidate, scope);
+        const diagnostics: ProductionDiagnostic[] = [];
+        const director = this.bindCanvasStyleAnchor(id, this.service.resolveSubjectPictureInputs(
+            id, this.compilationDirector(source), scope?.targetIds, true, undefined, diagnostics));
+        if (scope && this.compiler === compileAchengDirector && !resolveAchengEngine().sourceContract?.scopedCompilation) throw new Error("SCOPED_COMPILATION_UNSUPPORTED: 当前激活引擎不支持按场次编译，请更新本机引擎");
+        return { revision: current.revision, baseline, director, scope, diagnostics };
     }
 
     enqueue(id: string, owner: string, operationId: string, expectedRevision: number, candidate?: DirectorProduction, scope?: CompilationScope, applyOnSuccess = false) {
@@ -598,25 +509,16 @@ export class ProductionCompilationService {
             if (!sameRequest) throw new Error("IDEMPOTENCY_CONFLICT: operationId 已用于不同编译请求");
             return { ...this.getCompilation(id, owner, operationId), replayed: true };
         }
-        const current = this.service.get(id);
-        if (expectedRevision > current.revision) throw new ProductionConflictError(current);
-        if (!current.draft.director) throw new Error("缺少正式导演源稿");
-        if (candidate && current.revision !== expectedRevision && hash(candidate) !== hash(current.draft.director)) throw new ProductionConflictError(current);
-        const snapshotRevision = current.revision;
-        scope = this.authoredScope(candidate || current.draft.director, scope);
-        this.assertUnlockedTargets(candidate || current.draft.director, scope);
-        const requestHash = requestFingerprint;
-        const compileInputDiagnostics: ProductionDiagnostic[] = [];
-        const director = this.bindCanvasStyleAnchor(id, this.service.resolveSubjectPictureInputs(id, this.compilationDirector(candidate || current.draft.director), scope?.targetIds, true, undefined, compileInputDiagnostics));
-        this.assertUnlockedTargets(director, scope);
-        if (scope && this.compiler === compileAchengDirector && !resolveAchengEngine().sourceContract?.scopedCompilation) throw new Error("SCOPED_COMPILATION_UNSUPPORTED: 当前激活引擎不支持按场次编译，请更新本机引擎");
+        const request = this.compilationRequest(id, expectedRevision, candidate, scope);
+        const { director, diagnostics, baseline, revision } = request;
+        scope = request.scope;
         const effective = this.effectiveInput(id, director, scope);
         const boundFiles = this.service.compilationReferenceFiles(id, effective.input);
         const referenceDigests = this.captureReferenceDigests(boundFiles, effective.input, director);
         const preparedId = crypto.randomUUID();
-        const job: CompilationJob = { operationId, owner, id, expectedRevision: snapshotRevision, requestHash, requestFingerprint,
-            baselineHash: hash(current.draft.director), preparedId, director: structuredClone(director), references: {}, referenceDigests, scope,
-            status: "queued", diagnostics: compileInputDiagnostics,
+        const job: CompilationJob = { operationId, owner, id, expectedRevision: revision, requestHash: requestFingerprint, requestFingerprint,
+            baselineHash: hash(baseline), preparedId, director: structuredClone(director), references: {}, referenceDigests, scope,
+            status: "queued", diagnostics,
             ...(applyOnSuccess ? { applyOnSuccess: true } : {}),
             timingsMs: { enqueuePrepareMs: performance.now() - started }, createdAt: new Date().toISOString() };
         this.saveJob(job); this.scheduleJob(job);
@@ -626,7 +528,7 @@ export class ProductionCompilationService {
     /** Stop an obsolete queued or running compile while preserving its durable receipt. */
     cancel(id: string, owner: string, operationId: string) {
         const job = this.loadJob(operationId, owner);
-        if (!job || job.id !== id || !["queued", "running"].includes(job.status)) return false;
+        if (!job || job.owner !== owner || job.id !== id || !["queued", "running"].includes(job.status)) return false;
         const key = this.jobKey(owner, operationId);
         this.cancelledJobs.add(key);
         this.workers.get(key)?.terminate();
@@ -635,129 +537,86 @@ export class ProductionCompilationService {
         this.saveJob(job);
         return true;
     }
-    async preflight(id: string, expectedRevision: number, candidate?: DirectorProduction, scope?: CompilationScope) {
-        const current = this.service.get(id);
-        if (expectedRevision > current.revision) throw new ProductionConflictError(current);
-        if (!current.draft.director) throw new Error("COMPILE_STAGE_NOT_READY: 请先保存正式导演源稿");
-        if (candidate && current.revision !== expectedRevision && hash(candidate) !== hash(current.draft.director)) throw new ProductionConflictError(current);
-        const snapshotRevision = current.revision;
-        const compileInputDiagnostics: ProductionDiagnostic[] = [];
-        const director = this.bindCanvasStyleAnchor(id, this.service.resolveSubjectPictureInputs(id, this.compilationDirector(candidate || current.draft.director), scope?.targetIds, true, undefined, compileInputDiagnostics));
-        this.assertUnlockedTargets(director, scope);
-        const scoped = scope ? compilationScopeInput(director, scope) : undefined;
-        const references = this.service.compilationReferenceFiles(id, scoped?.director || director);
-        const compileInputBase = scope ? scopedCompilerInput(scoped!.director, scope) : director;
-        const compileInput = resolveCompilerDirectorFiles(compileInputBase, references);
-        const result = await new Promise<any>((resolve, reject) => {
-            const worker = new Worker(`const { parentPort, workerData } = require("node:worker_threads");
-                (async () => { const engine = await import(workerData.module); parentPort.postMessage(await engine.preflightCompilationDirector(workerData.director, (id, label) => workerData.references[id + "\\0" + label])); })().catch(error => parentPort.postMessage({ error: error.message }));`, { eval: true, workerData: { module: import.meta.resolve("@basketikun/canvas-agent/skills/acheng"), director: compileInput, references } });
-            let delivered = false;
-            worker.once("message", message => { delivered = true; message.error ? reject(new Error(message.error)) : resolve(message); }); worker.once("error", reject);
-            worker.once("exit", code => { if (!delivered) reject(new Error(`预检执行单元退出 (${code})`)); });
-        });
+    async preflight(id: string, expectedRevision: number, candidate?: DirectorProduction, requested?: CompilationScope) {
+        const { director, baseline, diagnostics, scope, revision } = this.compilationRequest(id, expectedRevision, candidate, requested);
+        const projection = scope && compilationScopeInput(director, scope);
+        const input = projection && scope ? scopedCompilerInput(projection.director, scope) : director;
+        const references = this.service.compilationReferenceFiles(id, input);
+        const result = await this.runWorker("preflight", { director: input, references });
         const latest = this.service.get(id);
-        const latestDirector = latest.draft.director;
-        if (!latestDirector || latestDirector.engine.runtimeId !== director.engine.runtimeId
-            || (scope ? compilationScopeInput(latestDirector, scope).inputHash !== compilationScopeInput(director, scope).inputHash
-                : hash(latestDirector) !== hash(current.draft.director))) throw new ProductionConflictError(latest);
-        return { ...result, diagnostics: [...compileInputDiagnostics, ...result.diagnostics], revision: snapshotRevision, scope };
+        const saved = latest.draft.director;
+        if (!saved) throw new ProductionConflictError(latest);
+        const active = this.compilationDirector(saved);
+        if (active.engine.runtimeId !== director.engine.runtimeId) throw new ProductionConflictError(latest);
+        if (scope && projection) {
+            const resolved = this.bindCanvasStyleAnchor(id, this.service.resolveSubjectPictureInputs(id, active, scope.targetIds, true, undefined, []));
+            if (compilationScopeInput(resolved, scope).inputHash !== projection.inputHash) throw new ProductionConflictError(latest);
+        } else if (hash(saved) !== hash(baseline)) throw new ProductionConflictError(latest);
+        return { ...result, diagnostics: [...diagnostics, ...result.diagnostics], revision, scope: requested };
     }
-    recover(owner: string) {
+    private *unfinishedJobs(owner: string): Iterable<CompilationJob | CompilationAlias> {
         const db = this.database();
         if (db) {
-            const rows = db.db.prepare("SELECT job_gzip FROM production_compilation_jobs WHERE owner=? ORDER BY created_at").all(owner) as Array<{ job_gzip: Uint8Array }>;
-            for (const row of rows) {
-                const job = this.mapPersistentMediaPaths(this.decode<CompilationJob | CompilationAlias>(row.job_gzip), "load");
-                if (!("director" in job) || activeJobs.has(this.jobKey(owner, job.operationId))) continue;
-                if (job.status === "queued") this.scheduleJob(job);
-                else if (job.status === "running") {
-                    const packet = this.tryLoadPacket(job.preparedId, owner, job.id);
-                    if (packet) {
-                        job.result = this.shortResult(job.preparedId, packet);
-                        job.diagnostics = packet.diagnostics;
-                        job.continuityReceipt = packet.continuityReceipt;
-                        const unusable = unusableCompilerResultDiagnostic(packet.exitCode, packet.director?.artifacts, job.scope, job.diagnostics);
-                        if (unusable) job.diagnostics.push(unusable);
-                        job.status = hasFatalCompilationError(job.diagnostics) || Boolean(unusable) ? "blocked" : "succeeded";
-                    } else {
-                        job.status = "interrupted";
-                        job.diagnostics = [{ code: "COMPILATION_INTERRUPTED", severity: "error", message: "服务重启中断编译；已确认未完成，不自动重跑" }];
-                    }
-                    this.saveJob(job);
-                    fs.rmSync(this.workingDirectory(job.preparedId), { recursive: true, force: true });
-                }
-            }
+            // Completed packets may be large and are never candidates for recovery.
+            const rows = db.db.prepare("SELECT job_gzip FROM production_compilation_jobs WHERE owner=? AND status IN ('queued','running') ORDER BY created_at").all(owner) as Array<{ job_gzip: Uint8Array }>;
+            for (const row of rows) yield this.mapPersistentMediaPaths(this.decode<CompilationJob | CompilationAlias>(row.job_gzip), "load");
             return;
         }
         const directory = path.join(this.root, "operations");
         if (!fs.existsSync(directory)) return;
-        for (const name of fs.readdirSync(directory).filter(name => name.endsWith(".json"))) {
-            const job: CompilationJob = JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
-            if (job.owner !== owner || activeJobs.has(this.jobFile(job.operationId))) continue;
-            if (job.status === "queued") this.scheduleJob(job);
-            else if (job.status === "running") {
-                if (fs.existsSync(this.file(job.preparedId))) {
-                    const { packetHash, ...packet } = JSON.parse(fs.readFileSync(this.file(job.preparedId), "utf8"));
-                    if (hash(packet) === packetHash && packet.owner === owner && packet.id === job.id) {
-                        job.result = this.shortResult(job.preparedId, packet); job.diagnostics = packet.diagnostics; job.continuityReceipt = packet.continuityReceipt;
-                        const unusable = unusableCompilerResultDiagnostic(packet.exitCode, packet.director?.artifacts, job.scope, job.diagnostics);
-                        if (unusable) job.diagnostics.push(unusable);
-                        job.status = hasFatalCompilationError(job.diagnostics) || Boolean(unusable) ? "blocked" : "succeeded";
-                    } else { job.status = "interrupted"; job.diagnostics = [{ code: "INVALID_COMPILATION_PACKET", severity: "error", message: "恢复的编译包完整性校验失败" }]; }
-                } else { job.status = "interrupted"; job.diagnostics = [{ code: "COMPILATION_INTERRUPTED", severity: "error", message: "服务重启中断编译；已确认未完成，不自动重跑" }]; }
-                this.saveJob(job);
+        for (const name of fs.readdirSync(directory)) {
+            if (name.endsWith(".json")) yield JSON.parse(fs.readFileSync(path.join(directory, name), "utf8"));
+        }
+    }
+
+    recover(owner: string) {
+        for (const job of this.unfinishedJobs(owner)) {
+            if (!("director" in job) || job.owner !== owner || activeJobs.has(this.jobKey(owner, job.operationId))) continue;
+            if (job.status === "queued") { this.scheduleJob(job); continue; }
+            if (job.status !== "running") continue;
+            const packet = this.tryLoadPacket(job.preparedId, owner, job.id);
+            if (packet) this.finishPacket(job, packet);
+            else {
+                const invalid = !this.database() && fs.existsSync(this.file(job.preparedId));
+                job.status = "interrupted";
+                job.diagnostics = [invalid
+                    ? { code: "INVALID_COMPILATION_PACKET", path: "compile", severity: "error", message: "恢复的编译包完整性校验失败" }
+                    : { code: "COMPILATION_INTERRUPTED", path: "compile", severity: "error", message: "服务重启中断编译；已确认未完成，不自动重跑" }];
             }
+            this.saveJob(job);
+            if (this.database()) fs.rmSync(this.workingDirectory(job.preparedId), { recursive: true, force: true });
         }
     }
     private tryLoadPacket(preparedId: string, owner: string, id: string) {
         try { return this.loadPacket(preparedId, owner, id); } catch { return undefined; }
     }
-    private shortResult(preparedId: string, packet: any) {
-        return { preparedId, sourceHash: packet.director.sourceHash, targets: packet.director.artifacts.filter((a: any) => !packet.targetIds || packet.targetIds.includes(a.targetId)).map((a: any) => ({ id: a.id, targetId: a.targetId, kind: a.kind, status: a.status, sha256: a.sha256, referenceCount: a.references.length })) };
+    private finishPacket(job: CompilationJob, packet: CompilationOutput) {
+        const { status, diagnostics, artifacts } = compilationOutcome(packet, job.scope);
+        job.result = { preparedId: job.preparedId, sourceHash: packet.director.sourceHash,
+            targets: artifacts.map(({ id, targetId, kind, status, sha256, references }) => ({
+                id, targetId, kind, status, sha256, referenceCount: references.length,
+            })) };
+        job.status = status;
+        job.diagnostics = diagnostics;
+        job.continuityReceipt = packet.continuityReceipt;
+        return status;
     }
-    private applyTargetCompileBlocks(director: DirectorProduction, diagnostics: DiagnosticLike[]) {
-        const blocked = new Map<string, string[]>();
-        for (const item of diagnostics) {
-            if (!item.targetId || !diagnosticForAction(item, "compile")) continue;
-            const messages = blocked.get(item.targetId) || [];
-            messages.push(String(item.message || item.code || "目标编译受阻"));
-            blocked.set(item.targetId, messages);
-        }
-        for (const [targetId, messages] of blocked) {
-            const artifact = director.artifacts.find(item => item.targetId === targetId);
-            if (!artifact) continue;
-            const receiptDiagnostics = artifact.receipt.diagnostics && typeof artifact.receipt.diagnostics === "object"
-                ? artifact.receipt.diagnostics as Record<string, unknown> : {};
-            const prior = Array.isArray(receiptDiagnostics.blockers) ? receiptDiagnostics.blockers.map(String) : [];
-            artifact.status = "draft";
-            artifact.receipt = { ...artifact.receipt, diagnostics: { ...receiptDiagnostics, blockers: [...new Set([...prior, ...messages])] } };
-        }
-    }
-    private async applyContinuityGate(id: string, director: DirectorProduction, diagnostics: any[], targetIds?: string[]) {
+    private addContinuityWarnings(id: string, director: DirectorProduction, diagnostics: ProductionDiagnostic[], targetIds?: string[]) {
         if ((director.source.ledger as any)?.contract_version !== 2 || typeof (this.service as any).continuityForDirector !== "function") return undefined;
         const artifacts = director.artifacts.filter(item => item.kind === "h3" && item.status === "ready" && (!targetIds || targetIds.includes(item.targetId)));
-        let continuity = this.service.continuityForDirector(id, director);
-        let autoChecked = false;
-        if (artifacts.length && continuityTargetBlockers(continuity, [artifacts[0].targetId]).some(blocker => blocker.code === "CONTINUITY_REPORT_REQUIRED")) {
-            // 编译前没有有效回执：自动执行一次正式连续性检查生成回执，再用新回执评估门禁；
-            // 检查本身失败时回退为原有告警行为，不阻塞编译。
-            try {
-                continuity = await this.service.autoRecordContinuityForDirector(id, director);
-                autoChecked = true;
-            } catch (error) {
-                console.warn("COMPILATION_CONTINUITY_AUTO_CHECK_FAILED", error instanceof Error ? `${error.name}: ${error.message}` : String(error));
-            }
-        }
+        // Missing and stale reports are intentionally silent. Only an existing
+        // report covering the same source and runtime can supply warnings.
+        const continuity = this.service.continuityForDirector(id, director);
         for (const artifact of artifacts) {
             const blockers = continuityTargetBlockers(continuity, [artifact.targetId]);
             if (!blockers.length) continue;
             artifact.receipt = { ...artifact.receipt, continuityDiagnostics: blockers };
             diagnostics.push(...blockers.map(blocker => ({ code: blocker.code, path: `artifacts.${artifact.targetId}.continuity`, targetId: artifact.targetId,
-                message: blocker.message, severity: "warning", blockingActions: [] })));
+                message: blocker.message, severity: "warning" as const, blockingActions: [] })));
         }
         return { sourceHash: director.sourceHash, runtimeId: director.engine.runtimeId, reportSourceHash: continuity.report?.sourceHash || null,
             reportRuntimeId: continuity.report?.runtimeId || null, reportOperationId: continuity.report?.operationId || null,
-            checkedAt: continuity.report?.checkedAt || null, status: continuity.status, ...(autoChecked ? { autoChecked: true } : {}) };
+            checkedAt: continuity.report?.checkedAt || null, status: continuity.status };
     }
     private reusableArtifacts(id: string, director: DirectorProduction, targetIds: string[]) {
         const styleAnchor = this.service.canvasStyleAnchorInput(id, director);
@@ -783,25 +642,28 @@ export class ProductionCompilationService {
         const key = this.jobKey(job.owner, job.operationId);
         if (activeJobs.has(key)) return;
         activeJobs.add(key);
+        const assertActive = () => {
+            if (this.cancelledJobs.has(key)) throw Object.assign(new Error("编译已被较新的目标输入替代"), { code: "COMPILATION_SUPERSEDED" });
+        };
         schedule(async () => {
             let aliasSaved = false;
             try {
-                if (this.cancelledJobs.has(key)) throw Object.assign(new Error("编译已被较新的目标输入替代"), { code: "COMPILATION_SUPERSEDED" });
+                assertActive();
                 const latestSource = this.service.get(job.id).draft.director;
                 if (latestSource) this.assertUnlockedTargets(latestSource, job.scope);
                 const directory = this.workingDirectory(job.preparedId);
                 if (this.database()) await fs.promises.rm(directory, { recursive: true, force: true });
-                if (this.cancelledJobs.has(key)) throw Object.assign(new Error("编译已被较新的目标输入替代"), { code: "COMPILATION_SUPERSEDED" });
+                assertActive();
                 const effective = this.effectiveInput(job.id, job.director, job.scope);
-                const { targetIds, reusable, input: rawCompileInput } = effective;
+                const { projection, targetIds, reusable, reusedIds, cached, input: rawCompileInput } = effective;
                 const boundFiles = this.service.compilationReferenceFiles(job.id, rawCompileInput);
                 const digestStarted = performance.now();
                 const material = await this.collectMaterial(boundFiles, rawCompileInput, job.referenceDigests);
                 job.timingsMs = { ...job.timingsMs, materialDigestMs: performance.now() - digestStarted };
-                if (this.cancelledJobs.has(key)) throw Object.assign(new Error("编译已被较新的目标输入替代"), { code: "COMPILATION_SUPERSEDED" });
+                assertActive();
                 const manifestBuildStarted = performance.now();
                 const manifest = await this.manifestFingerprint(job.id, job.owner, job.director, job.scope, effective, boundFiles, material, key);
-                if (this.cancelledJobs.has(key)) throw Object.assign(new Error("编译已被较新的目标输入替代"), { code: "COMPILATION_SUPERSEDED" });
+                assertActive();
                 const compilerInputFingerprint = manifest.fingerprint;
                 job.timingsMs = { ...job.timingsMs, manifestBuildMs: performance.now() - manifestBuildStarted };
                 if (job.compilerInputFingerprint && job.compilerInputFingerprint !== compilerInputFingerprint) {
@@ -819,46 +681,24 @@ export class ProductionCompilationService {
                 }
                 job.references = this.resolveArchivedMaterial(material);
                 job.compilerInputFingerprint = compilerInputFingerprint;
-                const projection = job.scope ? compilationScopeInput(job.director, job.scope) : undefined;
                 job.scopeHash = projection?.inputHash;
                 // Keep the frozen owner source complete; only compiler inputs are scoped.
                 job.director = { ...job.director, source: manifest.ownerSource! };
                 job.status = "running";
                 this.saveJob(job);
                 const compileInput = { ...rawCompileInput, source: manifest.inputSource!, sourceHash: manifest.resolvedInputSourceHash! };
-                const pending = targetIds.filter(id => !reusable.some(artifact => artifact.targetId === id));
                 let compiled: ReturnType<Compiler>;
-                const cached = targetIds.length > 0 && !pending.length;
                 const workerStarted = performance.now();
                 if (cached) compiled = { director: structuredClone(projection?.director || job.director), exitCode: 0,
                     diagnostics: reusable.flatMap(artifact => artifact.receipt.diagnostics || []) as ReturnType<Compiler>["diagnostics"],
                     audit: { status: "REUSED", artifactIds: reusable.map(item => item.id) }, sourceAdjustments: [], acceptance: { reused: true } };
                 else if (this.compiler !== compileAchengDirector) compiled = await this.compiler(structuredClone(compileInput), directory, (targetId, label) => job.references[`${targetId}\0${label}`]);
-                else compiled = await new Promise((resolve, reject) => {
-                    const worker = new Worker(`const { parentPort, workerData } = require("node:worker_threads");
-                        (async () => { const engine = await import(workerData.module);
-                          const contract = await import(workerData.contractModule);
-                          const resolveRef = (targetId, label) => workerData.references[targetId + "\\0" + label];
-                          const checked = await engine.preflightCompilationDirector(workerData.director, resolveRef);
-                          const blocking = checked.diagnostics.filter(item => contract.diagnosticBlocksAction(item, "compile"));
-                          const globalCodes = new Set(workerData.globalCompileBlockerCodes);
-                          const global = blocking.filter(item => !item.targetId && globalCodes.has(item.code));
-                          if (global.length) { parentPort.postMessage({ blocked: global }); return; }
-                          const compiled = engine.compileAchengDirector(workerData.director, workerData.directory, resolveRef);
-                          compiled.diagnostics.push(...blocking);
-                          parentPort.postMessage({ compiled });
-                        })().catch(error => parentPort.postMessage({ error: error.message }));`, { eval: true, workerData: { module: import.meta.resolve("@basketikun/canvas-agent/skills/acheng"), contractModule: import.meta.resolve("@basketikun/canvas-agent/drama/production-contract"), globalCompileBlockerCodes: GLOBAL_COMPILE_BLOCKER_CODES, director: compileInput, references: job.references, directory } });
-                    let delivered = false;
-                    this.workers.set(key, worker);
-                    worker.once("message", message => { delivered = true; if (message.error) reject(new Error(message.error)); else if (message.blocked) reject(new ProductionValidationError(message.blocked)); else resolve(message.compiled); });
-                    worker.once("error", reject);
-                    worker.once("exit", code => { if (!delivered) reject(new Error(`编译执行单元退出 (${code})`)); });
-                });
+                else compiled = await this.runWorker("compile", { director: compileInput, directory, references: job.references }, key);
                 job.timingsMs = { ...job.timingsMs, workerCompileMs: performance.now() - workerStarted };
-                if (this.cancelledJobs.has(key)) throw Object.assign(new Error("编译已被较新的目标输入替代"), { code: "COMPILATION_SUPERSEDED" });
+                assertActive();
                 {
                     // Reused targets may be absent from the narrowed compiler output.
-                    compiled.director.artifacts = [...compiled.director.artifacts.filter(artifact => !reusable.some(prior => prior.targetId === artifact.targetId)), ...structuredClone(reusable)];
+                    compiled.director.artifacts = [...compiled.director.artifacts.filter(artifact => !reusedIds.has(artifact.targetId)), ...structuredClone(reusable)];
                     const projectedSourceHash = compiled.director.sourceHash;
                     const outputTargetIds = projection?.targetIds || targetIds;
                     const artifacts = compiled.director.artifacts.filter(artifact => outputTargetIds.includes(artifact.targetId)).map(artifact => {
@@ -877,10 +717,9 @@ export class ProductionCompilationService {
                 }
                 if (compiled.director.workflow.currentWork) compiled.director.workflow.currentWork = { ...compiled.director.workflow.currentWork, inputRevision: job.expectedRevision, sourceHash: compiled.director.sourceHash };
                 compiled.diagnostics = [...job.diagnostics, ...compiled.diagnostics];
-                this.applyTargetCompileBlocks(compiled.director, compiled.diagnostics);
+                applyTargetCompileBlocks(compiled.director, compiled.diagnostics, projection?.targetIds);
                 compiled.director = this.stabilizeCompiledDirector(compiled.director);
-                const continuityReceipt = await this.applyContinuityGate(job.id, compiled.director, compiled.diagnostics, projection?.targetIds);
-                job.continuityReceipt = continuityReceipt;
+                const continuityReceipt = this.addContinuityWarnings(job.id, compiled.director, compiled.diagnostics, projection?.targetIds);
                 const latest = this.service.get(job.id), latestDirector = latest.draft.director;
                 const latestRuntimeDirector = latestDirector ? this.compilationDirector(latestDirector) : undefined;
                 const latestDiagnostics: ProductionDiagnostic[] = [];
@@ -891,6 +730,7 @@ export class ProductionCompilationService {
                 try { if (latestInput) latestManifestHash = await this.inputManifestFingerprint(job.id, job.owner, latestInput, job.scope, key, true); }
                 catch { /* A missing or changed media dependency makes this frozen result stale. */ }
                 finally { job.timingsMs = { ...job.timingsMs, postCompileValidationMs: performance.now() - validationStarted }; }
+                assertActive();
                 const inputsUnchanged = compilationInputsUnchanged({
                     engineRuntimeId: job.director.engine.runtimeId, compilerInputFingerprint: job.compilerInputFingerprint ?? "",
                     baselineHash: job.baselineHash, scope: job.scope, scopeHash: job.scopeHash,
@@ -903,20 +743,16 @@ export class ProductionCompilationService {
                 }
                 const packet = { owner: job.owner, id: job.id, expectedRevision: job.expectedRevision, baselineHash: job.baselineHash, scope: job.scope, scopeHash: job.scopeHash, inputManifestHash: job.compilerInputFingerprint, targetIds: projection?.targetIds,
                     assetIds: Object.keys(projection?.director.assets || job.director.assets), operationId: `compilation:${job.preparedId}`, resultHash: hash(compiled.director), ...compiled, continuityReceipt };
-                fs.mkdirSync(directory, { recursive: true });
                 if (this.database()) this.saveJob(job, packet);
                 else {
                     fs.mkdirSync(directory, { recursive: true });
                     const temporary = this.file(job.preparedId) + ".tmp";
                     fs.writeFileSync(temporary, JSON.stringify({ ...packet, packetHash: hash(packet) }), "utf8"); fs.renameSync(temporary, this.file(job.preparedId));
                 }
-                job.result = this.shortResult(job.preparedId, packet); job.diagnostics = compiled.diagnostics;
-                const unusable = unusableCompilerResultDiagnostic(compiled.exitCode, compiled.director?.artifacts, job.scope, compiled.diagnostics);
-                if (unusable) job.diagnostics.push(unusable);
-                job.status = hasFatalCompilationError(job.diagnostics) || Boolean(unusable) ? "blocked" : "succeeded";
+                const status = this.finishPacket(job, packet);
                 // 编译成功后由本作业直接应用，调用方不必再拿 preparedId 调 apply：
                 // 少一次往返就少一个被并发写入挤掉 expectedRevision 的窗口。
-                if (job.status === "succeeded" && job.applyOnSuccess) {
+                if (job.applyOnSuccess && status === "succeeded") {
                     job.applyStatus = "pending";
                     await this.applyAfterCompile(job);
                 }
@@ -925,7 +761,7 @@ export class ProductionCompilationService {
                 const errorCode = String((error as any)?.code || "");
                 const mediaInputBlock = errorCode.startsWith("COMPILATION_MEDIA_");
                 job.status = superseded ? "interrupted" : error instanceof ProductionValidationError || mediaInputBlock ? "blocked" : "failed";
-                const diagnostics = superseded ? [{ code: "COMPILATION_SUPERSEDED", path: "compile", message: "目标输入已更新，旧编译已替代。", severity: "warning" }]
+                const diagnostics: ProductionDiagnostic[] = superseded ? [{ code: "COMPILATION_SUPERSEDED", path: "compile", message: "目标输入已更新，旧编译已替代。", severity: "warning" }]
                     : error instanceof ProductionValidationError ? error.diagnostics : [{ code: mediaInputBlock ? errorCode : "COMPILATION_FAILED", path: mediaInputBlock ? "compile.inputManifest" : "compile", message: error instanceof Error ? error.message : String(error), severity: "error" }];
                 job.diagnostics = [...job.diagnostics, ...diagnostics];
             } finally {
@@ -937,7 +773,7 @@ export class ProductionCompilationService {
                     console.info("PRODUCTION_COMPILATION_TIMINGS", JSON.stringify({ operationId: job.operationId, timingsMs: job.timingsMs || {} }));
                 }
             }
-        }, job.createdAt);
+        });
     }
 
     private file(preparedId: string) {
@@ -1033,7 +869,7 @@ export class ProductionCompilationService {
         if (!current.draft.director) throw new Error("缺少正式导演源稿");
         const preflightDirector = this.compilationDirector(candidate || current.draft.director);
         const preflight = await this.service.preflight(id, { action: "compile", request: { expectedRevision: current.revision, director: preflightDirector } });
-        const globalBlockers = preflight.diagnostics.filter(item => isGlobalCompilationBlocker(item));
+        const globalBlockers = preflight.diagnostics.filter(isGlobalCompilationBlocker);
         if (globalBlockers.length) throw new ProductionValidationError(globalBlockers);
         const operationId = `internal-prepare:${crypto.randomUUID()}`;
         this.enqueue(id, owner, operationId, expectedRevision, candidate);
@@ -1091,11 +927,6 @@ export class ProductionCompilationService {
             return { ...savedJob.application, replayed: true };
         }
         const packet = this.loadPacket(preparedId, owner, id);
-        if (hasFatalCompilationError(packet.diagnostics)) throw new Error("Compilation has unresolved global errors; correct its source and prepare a new packet");
-        const overwriteCompiledPromptTargets = new Set<string>(packet.director.artifacts
-            .filter((artifact: any) => artifact.status === "ready"
-                && (!Array.isArray(packet.targetIds) || packet.targetIds.includes(artifact.targetId)))
-            .map((artifact: any) => String(artifact.targetId)));
         const current = this.service.get(id);
         const committed = this.service.operationReceipt?.(id, packet.operationId);
         if (committed) {
@@ -1103,6 +934,10 @@ export class ProductionCompilationService {
             this.markApplied(this.packetJob(preparedId), receipt);
             return receipt;
         }
+        const outcome = compilationOutcome(packet, savedJob?.scope);
+        if (outcome.unusable) throw new ProductionValidationError([outcome.unusable]);
+        if (outcome.status === "blocked") throw new Error("Compilation has unresolved global errors; correct its source and prepare a new packet");
+        const overwriteCompiledPromptTargets = new Set(outcome.artifacts.filter(item => item.status === "ready").map(item => item.targetId));
         this.assertUnlockedTargets(current.draft.director || packet.director, packet.scope);
         // 果实无关的产物抖动不该作废一次已完成的编译：artifacts 是派生物，
         // 而 compile→apply 之间后台刷新几乎必然改写它。比较一律先剥掉 artifacts。
@@ -1158,9 +993,7 @@ export class ProductionCompilationService {
         }
 
         const currentDirector = current.draft.director;
-        if (!currentDirector
-            || !packet.scope && derivedStable(currentDirector) !== derivedStable(packet.director)
-            || packet.scope && compilationScopeInput(currentDirector, packet.scope).inputHash !== packet.scopeHash) throw new ProductionConflictError(current);
+        if (!currentDirector || derivedStable(currentDirector) !== derivedStable(packet.director)) throw new ProductionConflictError(current);
         this.service.verifyCompilationBindings(id, packet.director, { allowUnreferencedAssetNodes: true });
         const result = await this.service.edit(id, { operationId: packet.operationId, expectedRevision: packet.expectedRevision, ops: [{ type: "set_director_production", director: packet.director }] }, undefined, false, undefined, undefined, overwriteCompiledPromptTargets);
         const receipt = { referenceSync: result.referenceSync, revision: result.revision, replayed: result.replayed === true, publishedVersion: result.publishedVersion, sourceHash: result.draft.director?.sourceHash, operationId: packet.operationId, mediaSubmitted: false };

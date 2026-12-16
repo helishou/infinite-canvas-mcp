@@ -45,7 +45,7 @@ export type TaskStore = {
     list(filter?: { status?: RuntimeTaskStatus; kind?: string; model?: string; scope?: "all" | "canvas" | "image" | "video"; projectId?: string; parentThreadId?: string; nodeIds?: string[]; segmentIds?: string[]; limit?: number; offset?: number }): RuntimeTask[];
     modelUsage(): Array<{ model: string; channelId: string; count: number }>;
     /** 摘要列表：同一过滤条件，但只回传卡片渲染所需的标量 + 输出媒体引用（裁掉多 MB 提示词大列）。返回结构与 RuntimeTask 兼容。 */
-    listSummaries(filter?: { status?: RuntimeTaskStatus; kind?: string; model?: string; scope?: "all" | "canvas" | "image" | "video"; projectId?: string; parentThreadId?: string; nodeIds?: string[]; segmentIds?: string[]; limit?: number; offset?: number }): RuntimeTask[];
+    listSummaries(filter?: { taskIds?: string[]; status?: RuntimeTaskStatus; kind?: string; model?: string; scope?: "all" | "canvas" | "image" | "video"; projectId?: string; parentThreadId?: string; nodeIds?: string[]; segmentIds?: string[]; limit?: number; offset?: number }): RuntimeTask[];
     update(id: string, patch: TaskPatch): RuntimeTask;
     transitionH3(id: string, expectedStatus: RuntimeTaskStatus, expectedRevision: number, patch: TaskPatch & { status: RuntimeTaskStatus; result: Record<string, unknown> }, event: { type: string; payload: Record<string, unknown> }): RuntimeTask | null;
     cancel(id: string): RuntimeTask;
@@ -89,7 +89,7 @@ export type CanvasImageReference = {
 /** 媒体 store：media_files 表 + runtime-media/ 文件系统统一入口。 */
 export type MediaStore = {
     /** 入库媒体（web 双写 / 生成结果落地），storageKey 由后台生成。 */
-    store(data: Buffer, options: { name?: string; mimeType?: string; storageKey?: string; category?: MediaCategory } & MediaStats): MediaFile;
+    store(data: Buffer, options: { name?: string; mimeType?: string; storageKey?: string; category?: MediaCategory; preserveExisting?: boolean } & MediaStats): MediaFile;
     /** 流式归档媒体，避免视频下载与落盘期间同时保留整文件 Buffer。 */
     storeStream(source: Readable, options: { name?: string; mimeType?: string; storageKey?: string; category?: MediaCategory; resolveMimeType?: (prefix: Buffer, bytes: number) => string } & MediaStats): Promise<MediaFile & { sha256: string; prefix: Buffer }>;
     /** 按 base64 dataUrl 落地（兼容旧 Agent /runtime/media 与 H3 ref），返回带本地路径的完整记录。 */

@@ -1,7 +1,11 @@
 import type { RequestHandler } from "express";
 
 /** Dev-only mutation fence: idle check and closing the gate happen in one tick. */
-export function createDevReloadGate() {
+export function createDevReloadGate(): {
+    readonly middleware: RequestHandler;
+    readonly mutationsInFlight: number;
+    tryReload(busy: () => boolean): boolean;
+} {
     let mutations = 0;
     let draining = false;
     const middleware: RequestHandler = (req, res, next) => {

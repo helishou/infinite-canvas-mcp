@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { createContext, useContext, useEffect, useSyncExternalStore, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useLocation, useNavigate, useParams, useSearchParams, type NavigateFunction } from "react-router-dom";
@@ -32,6 +33,7 @@ export function CanvasPortal({ children }: { children: ReactNode }) {
 /** Transient tools consume Escape before other window-level handlers. */
 export function useCanvasTransientEscape(open: boolean, close: () => void, deferToPopovers = false) {
     const active = useCanvasHost()?.active ?? true;
+    useMobileBack(open && active, close, deferToPopovers ? "panel" : "tool");
     useEffect(() => {
         if (!open || !active) return;
         const escape = (event: KeyboardEvent) => {

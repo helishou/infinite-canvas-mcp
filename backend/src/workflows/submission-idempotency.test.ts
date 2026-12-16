@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { WorkflowExecutor } from "@basketikun/media-engine/workflows/executor";
 import { RunningHubBackend } from "@basketikun/media-engine/runtime/runninghub";
+import express from "express";
+import { once } from "node:events";
+import { createServer } from "node:http";
 import { registerAgentRuntimeRoutes } from "../server/agent-runtime-routes.js";
 
 function localHarness() {
@@ -36,19 +39,35 @@ test("RunningHub existing client ID is reused before config or enqueue", async (
  const restarted = new RunningHubBackend(tasks as never, {} as never, undefined, {} as never, {} as never) as unknown as typeof runtime;
  assert.equal(await restarted.startTask("runninghub:workflow", {}, {}, old.id, false), old);
 });
-test("RunningHub HTTP route forwards the exact optional clientTaskId", async () => {
- let runHandler: any; const app = { get() {}, put() {}, delete() {}, post(path: string, handler: any) { if (path.endsWith("/workflows/:id/run")) runHandler = handler; } };
- let args: any[] = []; const runtime = { async runWorkflow(...input: any[]) { args = input; return { id: input[4], status: "queued" }; } };
- registerAgentRuntimeRoutes(app as never, {} as never, runtime as never, {} as never);
- let response: any; const res = { status() { return this; }, json(value: any) { response = value; } };
- await runHandler({ params: { id: "profile-A" }, body: { input: { prompt: "x" }, values: {}, params: {}, clientTaskId: "same-id" } }, res);
- assert.equal(args[4], "same-id"); assert.equal(response.task.id, "same-id"); assert.equal(args[0], "profile-A");
+test("retired RunningHub execution returns its migration hint without submitting anything", async (t) => {
+ const app = express(); app.use(express.json());
+ let lookups = 0;
+ registerAgentRuntimeRoutes(app, { settings: { get: () => { lookups++; return null; } } } as never, {} as never);
+ const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+ t.after(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+ const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/agent/runninghub/workflows/profile-A/run`, {
+  method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ clientTaskId: "same-id" }),
+ });
+ assert.equal(response.status, 410);
+ assert.equal((await response.json()).code, "RUNNINGHUB_MOVED");
+ assert.equal(lookups, 0);
 });
 
-
-test("status advertises replay safety only on the updated Backend route", () => {
- let statusHandler:any; const app={get(path:string,handler:any){if(path==="/agent/runninghub/status")statusHandler=handler;},post(){},put(){},delete(){}};
- registerAgentRuntimeRoutes(app as never,{} as never,{status:()=>({hasApiKey:false})} as never,{} as never);
- let receipt:any; statusHandler({}, {json(value:any){receipt=value;}});
- assert.equal(receipt.workflowTaskReplaySafe,true); assert.equal(receipt.hasApiKey,false);
+test("RunningHub status is owned by the selected engine and preserves its replay capability", async (t) => {
+ const calls: string[] = [];
+ const engine = createServer((req, res) => {
+  calls.push(req.url || "");
+  res.setHeader("content-type", "application/json");
+  res.end(JSON.stringify(req.url === "/health" ? { ok: true } : { workflowTaskReplaySafe: true, hasApiKey: false }));
+ });
+ engine.listen(0, "127.0.0.1"); await once(engine, "listening");
+ t.after(() => { engine.closeAllConnections(); return new Promise<void>(resolve => engine.close(() => resolve())); });
+ const app = express();
+ registerAgentRuntimeRoutes(app, { settings: { get: () => ({ channels: [{ kind: "engine", baseUrl: `http://127.0.0.1:${(engine.address() as { port: number }).port}` }] }) } } as never, {} as never);
+ const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+ t.after(() => { server.closeAllConnections(); return new Promise<void>(resolve => server.close(() => resolve())); });
+ const response = await fetch(`http://127.0.0.1:${(server.address() as { port: number }).port}/agent/runninghub/status`);
+ assert.equal(response.status, 200);
+ assert.deepEqual(await response.json(), { workflowTaskReplaySafe: true, hasApiKey: false });
+ assert.deepEqual(calls, ["/health", "/api/runninghub"]);
 });

@@ -30,17 +30,18 @@ test("队列 active 过滤覆盖 script job 的真实状态，改编中不会被
         "队列 active 过滤必须包含 queued 与 running（改编脚本作业的实际状态）",
     );
     // 队列行确实来自 pipeline.jobs（script job 就在其中），不是只有段级记录。
-    assert.match(index, /\.\.\.\[\.\.\.\(pipeline\?\.jobs \|\| \[\]\), \.\.\.historyJobs\]/, "队列必须并入 pipeline.jobs");
+    const queue = index.slice(index.indexOf("const filteredQueue ="), index.indexOf("const rows = queueJobs"));
+    assert.match(queue, /\.\.\.\(pipeline\?\.jobs \|\| \[\]\)\s*(?:\/\/[^\n]*\s*)*\.filter\(/, "队列必须使用完整的 pipeline.jobs");
+    assert.doesNotMatch(index, /fetchDramaPipelineHistory|historyJobs/, "不能跨轮次重复拉取或合并旧的历史子集");
 });
 
 test("状态栏统计与队列同源，改编 job 计入运行中", () => {
-    // 页脚已改单源：直读后端 jobCounts（与 status.jobs/segmentJobs 同表聚合），不再前端求和；
-    // 队列列表行来自同一份 pipeline 状态（jobs + segmentJobs），计数字段变化须进签名（见下条）。
-    assert.match(
-        index,
-        /阶段3单源[\s\S]{0,300}jobCounts/,
-        "状态栏运行中/排队数必须与队列读同一份后端 jobCounts 单源",
-    );
+    // Check the actual values passed to the footer, not the wording of a source comment.
+    assert.match(index, /const jc = \(pipeline as any\)\?\.jobCounts\b/);
+    const input = index.match(/const bottom = deriveStudioBottomCounts\(\{([\s\S]+?)\}\);/)?.[1] || "";
+    assert.match(input, /pipelineRunning: jc \? Number\(jc\.running \|\| 0\)/);
+    assert.match(input, /pipelineQueued: jc \? Number\(jc\.queued \|\| 0\)/);
+    assert.match(index, /const running = bottom\.running;\s*const queued = bottom\.queued;/);
 });
 
 test("段级队列进轮询签名与忙判据：直写段状态变化不被旧快照盖住", () => {
@@ -62,6 +63,6 @@ test("底部待重试与失败页签单一真值：只认作业行失败，不�
     assert.match(index, /Boolean\(\(item as \{ jobId\?: string \}\)\.jobId\)/, "段级失败必须带 jobId 才入页签");
     // 待重试数直接取去重后的 errorInbox.length，不再 jobCounts.failed + errorInbox 双计。
     assert.doesNotMatch(index, /jobCounts[^\n]*failed[^\n]*\+ errorInbox\.length/, "待重试不得再与 jobCounts.failed 双计");
-    assert.match(index, /待重试 <b[^>]*>\{retryCount\}<\/b>/, "待重试数必须与失败页签行数逐行对应");
+    assert.match(index, /作业失败 <b[^>]*>\{retryCount\}<\/b>/, "失败数必须与失败页签行数逐行对应");
     assert.match(index, /errorInbox\.length \+ best\.size/, "段级失败须按段去重补计入待重试");
 });

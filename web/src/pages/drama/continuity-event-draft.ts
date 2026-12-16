@@ -1,16 +1,36 @@
 import { continuityEventAnchor } from './continuity-event-anchor';
 type Row = Record<string, any>;
 export const continuityReasonLength = (value: string) => Array.from(value.trim()).length;
-export type ContinuityChangeInput = { shotId: string; factId: string; frame: string; after: string; reason: string; sourceBlockId: string };
+export type ContinuityChangeInput = { shotId: string; factId: string; frame: string; after: string; reason: string; sourceBlockId: string; initialValue?: string };
 /** 规范化摘要为准；覆盖行按当前规则摘要校验。 */
 export type ContinuitySourceDigest = string;
 export const continuityDigestRef = (value?: string) => value ? { digest: value, accepted: [value] } : undefined;
+/** Only the first change with no usable prior state can supply a timeline initial.
+ * Preview and confirmation use the same rule. A moved anchor or a newer ledger
+ * may already have a prior state; never overwrite it with a stale form choice.
+ */
+export function continuityChangePosition(ledger: Row, shots: Row[], input: ContinuityChangeInput, local: boolean, persistLocal = local) {
+    if (!input.frame.trim()) throw new Error('INVALID_EVENT_FRAME');
+    const position = (source: Row) => continuityEventAnchor(source, shots, input.shotId, input.factId, Number(input.frame), local, persistLocal);
+    try {
+        return { state: position(ledger), initial: undefined };
+    } catch (error) {
+        if (!(error instanceof Error) || error.message !== 'EVENT_INITIAL_STATE_MISSING') throw error;
+        const shot = shots.find(row => row.id === input.shotId);
+        const fact = (ledger.facts || []).find((row: Row) => row.id === input.factId);
+        const value = input.initialValue;
+        if (!shot?.timeline_id || !value || !(value === 'unknown' || fact?.allowed_values?.includes(value))) throw error;
+        const initial = [...(ledger.initial || []), { timeline_id: shot.timeline_id, fact_id: input.factId, value }];
+        return { state: position({ ...ledger, initial }), initial };
+    }
+}
+
 /** Both editing surfaces use the same atomic six-collection ledger update. */
 export function appendContinuityChange(ledger: Row, shots: Row[], input: ContinuityChangeInput, sourceDigest: ContinuitySourceDigest | undefined, makeId: () => string, local: boolean, persistLocal = local): { eventId: string; ledger: Row } {
     const shot = shots.find(row => row.id === input.shotId), fact = (ledger.facts || []).find((row: Row) => row.id === input.factId), digest = continuityDigestRef(sourceDigest);
     if (!shot || !fact || !input.after || !(input.after === 'unknown' || fact.allowed_values?.includes(input.after)) || Boolean(input.sourceBlockId) !== Boolean(digest?.digest)) throw new Error('EVENT_FIELDS_REQUIRED');
-    if (!input.frame.trim()) throw new Error('INVALID_EVENT_FRAME');
-    const state = continuityEventAnchor(ledger, shots, input.shotId, input.factId, Number(input.frame), local, persistLocal);
+    const { state, initial } = continuityChangePosition(ledger, shots, input, local, persistLocal);
+    if (initial) ledger = { ...ledger, initial };
     const eventId = makeId(), timeline_id = shot.timeline_id, source_anchor = input.sourceBlockId ? { block_id: input.sourceBlockId } : undefined;
     const event = { id: eventId, timeline_id, fact_id: input.factId, shot_id: input.shotId, ...state.anchor, before: state.before, after: input.after, reason: input.reason.trim(), ...(source_anchor ? { source_anchor } : {}) };
     const coverage = [...(ledger.coverage || [])];

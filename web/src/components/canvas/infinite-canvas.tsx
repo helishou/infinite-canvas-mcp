@@ -5,6 +5,7 @@ import { canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { ViewportTransform } from "@/types/canvas";
 import { shouldStartCanvasPan } from "@/lib/canvas/canvas-gesture";
+import { useCanvasTouch } from "./use-canvas-touch";
 import { syncCanvasZoom } from "./canvas-node-panel-frame";
 
 /** 平移/缩放时是否只做命令式 DOM 写入（跳过 React 渲染）。 */
@@ -21,13 +22,15 @@ type InfiniteCanvasProps = {
     onViewportChange: (viewport: ViewportTransform, options?: ViewportChangeOptions) => void;
     onCanvasMouseDown?: (event: React.PointerEvent<HTMLDivElement>) => void;
     onCanvasDeselect?: () => void;
+    onTouchNodeDrag?: (event: React.PointerEvent<HTMLDivElement>, nodeId: string) => boolean;
+    onCancelTouchDrag?: () => void;
     onContextMenu?: (event: React.MouseEvent) => void;
     onDrop?: (event: React.DragEvent<HTMLDivElement>) => void;
     overlay?: React.ReactNode;
     children: React.ReactNode;
 };
 
-export function InfiniteCanvas({ containerRef, viewportRef, registerViewportWriter, tool, backgroundMode = "lines", onViewportChange, onCanvasMouseDown, onCanvasDeselect, onContextMenu, onDrop, overlay, children }: InfiniteCanvasProps) {
+export function InfiniteCanvas({ containerRef, viewportRef, registerViewportWriter, tool, backgroundMode = "lines", onViewportChange, onCanvasMouseDown, onCanvasDeselect, onTouchNodeDrag, onCancelTouchDrag, onContextMenu, onDrop, overlay, children }: InfiniteCanvasProps) {
     const active = useCanvasHost()?.active ?? true;
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const transformRef = useRef<HTMLDivElement | null>(null);
@@ -86,8 +89,10 @@ export function InfiniteCanvas({ containerRef, viewportRef, registerViewportWrit
         }
         const next = wheelViewportRef.current;
         wheelViewportRef.current = null;
-        if (next) onViewportChange(next, { live: false });
-    }, [onViewportChange]);
+        // A minimap drag, reset or focus can replace the live viewport without
+        // a pointerdown on this surface. Never replay an older wheel position.
+        if (next && next === viewportRef.current) onViewportChange(next, { live: false });
+    }, [onViewportChange, viewportRef]);
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isControlPressed, setIsControlPressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
@@ -181,14 +186,18 @@ export function InfiniteCanvas({ containerRef, viewportRef, registerViewportWrit
             k: newScale,
         };
         onViewportChange(next, { live: true });
-        wheelViewportRef.current = next;
+        // The host normalizes each write. Track the resulting live snapshot.
+        wheelViewportRef.current = viewportRef.current;
         if (wheelCommitTimerRef.current) clearTimeout(wheelCommitTimerRef.current);
         // 滚轮停止后提交最终视口，让裁剪范围、持久化快照与命令式 DOM 回到同一版本。
         wheelCommitTimerRef.current = setTimeout(flushPendingWheelViewport, 500);
     };
 
+    const touch = useCanvasTouch({ active, tool, viewportRef, onViewportChange, onCanvasDeselect, onCanvasMouseDown, onTouchNodeDrag, onCancelTouchDrag });
+
     const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
         flushPendingWheelViewport();
+        if (event.pointerType === "touch") return;
         const target = event.target instanceof Element ? event.target : null;
         if (target?.closest("[data-canvas-no-zoom]")) return;
         if (target?.closest("[data-connection-create-menu]")) return;
@@ -301,7 +310,8 @@ export function InfiniteCanvas({ containerRef, viewportRef, registerViewportWrit
             ref={containerRef}
             data-canvas-interaction-surface
             className="relative h-full w-full select-none overflow-hidden"
-            style={{ background: theme.canvas.background, cursor }}
+            style={{ background: theme.canvas.background, cursor, touchAction: "none" }}
+            {...touch}
             onPointerDown={handlePointerDown}
             onWheel={handleWheel}
             onContextMenu={onContextMenu}

@@ -46,6 +46,6 @@ export function effectiveClientAddress(
 }
 
 /** No-token access is limited to private/link-local peers while LAN binding is explicitly enabled. */
-export function isLanAuthBypassed(remoteAddress: string | undefined, listenHost: string | undefined): boolean {
-    return listenHost === "0.0.0.0" && isTrustedPrivateAddress(remoteAddress);
+export function isLanAuthBypassed(remoteAddress: string | undefined, listenHost: string | undefined, requireNetworkToken = false): boolean {
+    return !requireNetworkToken && listenHost === "0.0.0.0" && isTrustedPrivateAddress(remoteAddress);
 }

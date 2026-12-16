@@ -362,24 +362,31 @@ test("手动重拍 succeeded 段（画布段已有成片且 inputOutdated 未标
         id: "canvas-seg-a", prompt: "第一位侠客走过长廊", referenceBindings: [{ id: "r1", storageKey: "image:a" }],
         productionClipProjection: { targetId: "seg-a" }, resultStorageKey: "video:old", inputOutdated: false,
     };
-    stubProduction(f.pipeline, segments, { canvasSegments: [canvasSegment] });
+    const adjacent = { id: "canvas-seg-b", productionClipProjection: { targetId: "seg-b" }, megapixels: 0.4 };
+    stubProduction(f.pipeline, segments, { canvasSegments: [canvasSegment, adjacent] });
     const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "canvas-seg-a" });
     f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
     let h3RunCalls = 0;
+    let scopedPatchCalls = 0;
     const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
     (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
+        if (method === "POST" && url.endsWith("/ops")) scopedPatchCalls++;
         if (method === "POST" && url.includes("/canvas/generation")) {
             h3RunCalls += 1;
+            const params = (body as { params: Record<string, unknown> }).params;
+            assert.deepEqual([params.size, params.width, params.height], ["1600x896", 1600, 896]);
             assert.equal((body as Record<string, unknown>)?.forceRegenerate, true, "手动重拍应硬重拍（forceRegenerate:true）");
             assert.equal((body as Record<string, unknown>)?.skipCompleted, false);
             return { taskId: "task-manual-1" };
         }
         if (url.includes(`/tasks/task-manual-1`)) return { task: { status: "succeeded", id: "task-manual-1", result: { media: { storageKey: "video:new", durationMs: 3000 } } } };
         if (url.includes("/production")) return original(method, url, body);
-        if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegment] } }] } };
+        if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegment, adjacent] } }] } };
         return original(method, url, body);
     };
     try {
+        await f.pipeline.updateOptions("d1", { videoResolution: "900p", videoAspectRatio: "16:9" });
+        await assert.rejects(() => f.pipeline.updateOptions("d1", { videoAspectRatio: "9:16" }), /ASPECT_LOCKED/);
         const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
         assert.equal(result.created, 1);
         assert.equal(result.reused, 0);
@@ -392,6 +399,7 @@ test("手动重拍 succeeded 段（画布段已有成片且 inputOutdated 未标
         const exec = await (f.pipeline as any).runSegmentVideo("ep1", job);
         assert.notEqual(exec.reused, true, "带 manualForceRegenerate 不得返回 reused");
         assert.equal(h3RunCalls, 1, "带标记应真调一次 h3-run");
+        assert.equal(scopedPatchCalls, 0, "单段的剧目档位只用于此次任务，不覆盖 H3 保存值");
         assert.equal(f.store.jobPayload(f.store.job(key)!).manualForceRegenerate, false, "成功收口应清标记，防后续自动路径误当手动强制");
     } finally { f.close(); }
 });
@@ -489,5 +497,42 @@ test("自动扇出复活带旧手动标记的 failed 行：清 manualForceRegene
         assert.ok(payload.manualForceRegenerate !== true, "自动扇出复活必须清掉手动强制标记");
         assert.equal(payload.manualForceRegenerate, false, "setJobRecovery 按字段合并，须显式写 false");
         assert.equal(f.store.job(key)?.status, "queued");
+    } finally { f.close(); }
+});
+
+test("多个 Clip 同时用剧目档位排队：真实请求各自绑定，不争抢画布保存 revision", async () => {
+    const f = fixture();
+    const canvasSegments = segments.map(segment => ({
+        ...segment, id: `canvas-${segment.id}`, productionClipProjection: { targetId: segment.id },
+        selectedVideoModelFieldValues: { fixture: { width: 864, height: 480 } },
+    }));
+    stubProduction(f.pipeline, segments, { canvasSegments });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
+    const submitted: Array<{ nodeId: string; segmentId: string; params: { size: string; width: number; height: number } }> = [];
+    const canvas = { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: canvasSegments } }] };
+    (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
+        if (method === "POST" && url.endsWith("/ops")) throw new Error("不应为独立段的档位占用画布 revision");
+        if (method === "POST" && url === "/canvas/generation") {
+            submitted.push(body as typeof submitted[number]);
+            return { taskId: `task-${(body as typeof submitted[number]).segmentId}` };
+        }
+        if (url.startsWith("/tasks/task-canvas-")) return { task: { status: "succeeded", result: {} } };
+        if (url === "/drama/episodes/ep1") return { episode: { canvasId: canvas.id }, canvas };
+        return original(method, url, body);
+    };
+    try {
+        await f.pipeline.updateOptions("d1", { videoResolution: "1080p" });
+        (f.pipeline as any).runOptions.set("d1", { videoResolution: "1080p", videoAspectRatio: "9:16" });
+        const enqueued = await f.pipeline.generateSegments("d1", "ep1", segments.map(segment => segment.id));
+        assert.equal(enqueued.created, 2);
+        const jobs = f.store.listJobs("d1").filter(job => job.kind === "segment_video");
+        await Promise.all(jobs.map(job => (f.pipeline as any).runSegmentVideo("ep1", job)));
+        assert.deepEqual(submitted.map(({ nodeId, segmentId, params }) =>
+            [nodeId, segmentId, params.size, params.width, params.height]).sort(), [
+            ["node-1", "canvas-seg-a", "1088x1920", 1088, 1920],
+            ["node-1", "canvas-seg-b", "1088x1920", 1088, 1920],
+        ]);
+        assert.deepEqual(canvasSegments.map(segment => segment.selectedVideoModelFieldValues.fixture), [{ width: 864, height: 480 }, { width: 864, height: 480 }]);
     } finally { f.close(); }
 });

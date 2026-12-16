@@ -85,21 +85,40 @@ test("远端必须持有密钥；主机设置存 SQLite 等待重启，不热开
     }
 });
 
-test("局域网模式即使经过本机反向代理也不能匿名发现密钥", async () => {
+test("部署显式要求密钥时，本机代理也不能匿名发现密钥、读取项目或访问 MCP", async () => {
     const db = new BackendDatabase(":memory:");
-    const { app } = startServer(db, { url: "http://127.0.0.1", token: "secret", port: 0, listenHost: "0.0.0.0", origins: ["http://localhost:3001"] });
+    const { app } = startServer(db, { url: "http://127.0.0.1", token: "secret", port: 0, listenHost: "0.0.0.0", origins: ["http://localhost:3001"], requireNetworkToken: true });
     // 只在隔离测试的 loopback 上监听，模拟代理的本机 socket，不实际开放主机网络。
     const server = app.listen(0, "127.0.0.1");
     await new Promise<void>((resolve) => server.once("listening", resolve));
     try {
-        const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/config`;
-        const response = await fetch(base);
+        const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+        const response = await fetch(base + "/config");
+        assert.equal((await fetch(base + "/canvas/projects")).status, 401);
+        assert.equal((await fetch(base + "/mcp")).status, 401);
+        assert.equal((await fetch(base + "/health")).status, 200);
         assert.equal(response.status, 401);
         assert.equal((await response.text()).includes("secret"), false);
-        assert.equal((await fetch(base, { headers: { Authorization: "Bearer secret" } })).status, 200);
+        assert.equal((await fetch(base + "/config", { headers: { Authorization: "Bearer secret" } })).status, 200);
     } finally {
         server.closeAllConnections();
         await new Promise<void>((resolve) => server.close(() => resolve()));
         db.close();
     }
+});
+
+
+test("restricted hosts still return connection settings when interfaces cannot be listed", async (t) => {
+    t.mock.method(os, "networkInterfaces", () => { throw new Error("interface enumeration unavailable"); });
+    const db = new BackendDatabase(":memory:");
+    const { app } = startServer(db, { url: "http://127.0.0.1", token: "fixture", port: 0, origins: [] });
+    const server = app.listen(0, "127.0.0.1");
+    await new Promise<void>(resolve => server.once("listening", resolve));
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); db.close(); });
+    const { port } = server.address() as AddressInfo;
+    const result = await fetch(`http://127.0.0.1:${port}/connection`, { headers: { Authorization: "Bearer fixture" } });
+    assert.equal(result.status, 200);
+    const payload = await result.json();
+    assert.equal(payload.canConfigure, true);
+    assert.deepEqual(payload.addresses, []);
 });

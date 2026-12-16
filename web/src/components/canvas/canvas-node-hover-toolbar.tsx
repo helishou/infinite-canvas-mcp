@@ -3,8 +3,11 @@ import { App, Dropdown, Input, Modal, Segmented, Tooltip, type MenuProps } from 
 import { AudioLines, Columns2, Download, Ellipsis, FolderPlus, Image as ImageIcon, Images, Info, LayoutGrid, ListOrdered, LoaderCircle, Lock, MapPinned, MessageSquare, Minus, Music2, Package, Paintbrush, Plus, RefreshCw, Scissors, Settings2, Trash2, Unlock, Upload, User, Video, WandSparkles, Workflow as WorkflowIcon } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
+import { useMobileBack } from "@/hooks/use-mobile-back";
+import { useCanvasHost } from "@/lib/canvas/canvas-host";
 import { canvasThemes } from "@/lib/canvas-theme";
-import { placeProductionCard } from "./canvas-toolbar-placement";
+import { isH3NodeType } from "@/lib/canvas/canvas-delta";
+import { canvasToolbarBottom, placeProductionCard } from "./canvas-toolbar-placement";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { formatBytes, getDataUrlByteSize } from "@/lib/image-utils";
 import { useCopyText } from "@/hooks/use-copy-text";
@@ -149,6 +152,12 @@ export function CanvasNodeHoverToolbar({
     const productionToolbarRef = useRef<HTMLDivElement>(null);
     const [productionToolbarHeight, setProductionToolbarHeight] = useState(0);
     const hasProductionActions = Boolean(productionActions);
+    const active = useCanvasHost()?.active ?? true;
+    const productionMenuVisible = hasProductionActions && productionSelected;
+    useMobileBack(active && actionsOpen && Boolean(node) && (!hasProductionActions || productionMenuVisible), () => {
+        setActionsOpen(false);
+        actionsTriggerRef.current?.focus({ preventScroll: true });
+    });
     const { message } = App.useApp();
     const { t } = useTranslation();
     const copyText = useCopyText();
@@ -157,7 +166,7 @@ export function CanvasNodeHoverToolbar({
     useEffect(() => {
         setImageToolSettingsOpen(false);
         setActionsOpen(false);
-    }, [node?.id]);
+    }, [node?.id, productionMenuVisible]);
 
     useLayoutEffect(() => {
         const element = productionToolbarRef.current;
@@ -183,8 +192,8 @@ export function CanvasNodeHoverToolbar({
 
     const activeNode = node;
     const left = viewport.x + (node.position.x + node.width / 2) * viewport.k;
-    const top = viewport.y + node.position.y * viewport.k - 14;
-    if (!Number.isFinite(left) || !Number.isFinite(top)) return null;
+    const nodeTop = viewport.y + node.position.y * viewport.k;
+    if (!Number.isFinite(left) || !Number.isFinite(nodeTop)) return null;
     const isSmartGenerationNode = node.type === CanvasNodeType.Config && node.metadata?.smart === true;
     const smartMode = isSmartGenerationNode ? node.metadata?.generationMode || "image" : undefined;
     const isImage = node.type === CanvasNodeType.Image || (isSmartGenerationNode && smartMode === "image");
@@ -260,7 +269,10 @@ export function CanvasNodeHoverToolbar({
     ] : [];
     const toolbarTools = hasImage ? [...baseToolbarTools, ...nodeToolbarTools].filter((tool) => quickImageToolIdSet.has(tool.id as ImageQuickToolId)).concat(sharedTools) : [...baseToolbarTools, ...nodeToolbarTools, ...extraTools, ...sharedTools];
     const allToolbarTools: ToolbarTool[] = [...new Map([...baseToolbarTools, ...nodeToolbarTools, ...extraTools, ...sharedTools].map((tool) => [tool.id, tool])).values()];
-    const nearbyTools = nearbyCanvasNodeActions(allToolbarTools, hasImage ? quickImageToolIdSet : undefined);
+    const availableWidth = canvasSize?.width || window.innerWidth;
+    const nearby = nearbyCanvasNodeActions(allToolbarTools, hasImage ? quickImageToolIdSet : undefined);
+    // Keep complete labels together on phones; the remaining commands go into More.
+    const nearbyTools = availableWidth <= 600 ? nearby.slice(0, Math.max(1, Math.floor((availableWidth - 92) / 100))) : nearby;
     const nearbyToolIds = new Set(nearbyTools.map((tool) => tool.id));
     const moreTools = allToolbarTools.filter((tool) => !nearbyToolIds.has(tool.id));
     const dropdownTools = canvasNodeDropdownActions(allToolbarTools, moreTools, Boolean(productionActions));
@@ -271,7 +283,9 @@ export function CanvasNodeHoverToolbar({
         children: group.actions.map((tool) => ({ key: tool.id, label: tool.label || tool.title, icon: tool.loading ? <LoaderCircle className="size-4 animate-spin" /> : tool.icon, danger: tool.danger || group.id === "danger", disabled: tool.disabled, onClick: tool.onClick })),
     }));
     if (hasImage) actionMenuItems.push({ type: "divider" }, { key: "customize", label: t("canvas.imageTools.customize"), icon: <Settings2 className="size-4" />, onClick: openImageToolSettings });
-    const availableWidth = canvasSize?.width || window.innerWidth;
+    const toolbarTop = canvasToolbarBottom(nodeTop, {
+        width: availableWidth, height: canvasSize?.height || window.innerHeight,
+    }, isH3NodeType(node.type) ? node.height * viewport.k : undefined);
     const toolbarLeft = Math.min(Math.max(8 + toolbarWidth / 2, left), Math.max(8 + toolbarWidth / 2, availableWidth - toolbarWidth / 2 - 8));
     const selectableImageToolbarTools = [...baseToolbarTools, ...nodeToolbarTools].filter((tool) => tool.id !== "retry") as ImageToolbarSettingsTool[];
 
@@ -316,7 +330,7 @@ export function CanvasNodeHoverToolbar({
         <span className="max-w-[132px] truncate px-1.5 text-xs font-medium" title={node.title}>{node.title || node.type}</span>
         {productionStatus && <span data-production-node-status className="px-1 text-[11px]" style={{ color: theme.node.muted }}>{productionStatus}</span>}
         {productionActions.map(action => <button key={action.id} type="button" disabled={action.disabled} className="rounded px-1.5 py-1 text-xs hover:bg-black/5 disabled:cursor-default disabled:opacity-40 dark:hover:bg-white/10" aria-label={action.title} onClick={action.onClick}>{action.label}</button>)}
-        <Dropdown trigger={["click"]} menu={{ items: dropdownTools.map(tool => ({ key: tool.id, label: tool.label || tool.title, icon: tool.loading ? <LoaderCircle className="size-4 animate-spin" /> : tool.icon, danger: tool.danger, disabled: "disabled" in tool && tool.disabled === true, onClick: tool.onClick })) }}><button type="button" aria-label={t("productionCanvas.moreNodeActions")} className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/10">{t("productionCanvas.more")}<Ellipsis className="size-4" /></button></Dropdown>
+        <Dropdown open={productionMenuVisible && actionsOpen} onOpenChange={setActionsOpen} trigger={["click"]} popupRender={(menu) => <div className="canvas-node-actions-menu">{menu}</div>} menu={{ items: dropdownTools.map(tool => ({ key: tool.id, label: tool.label || tool.title, icon: tool.loading ? <LoaderCircle className="size-4 animate-spin" /> : tool.icon, danger: tool.danger, disabled: "disabled" in tool && tool.disabled === true, onClick: tool.onClick })) }}><button ref={actionsTriggerRef} type="button" aria-expanded={actionsOpen} aria-label={t("productionCanvas.moreNodeActions")} className="inline-flex items-center gap-0.5 rounded px-1.5 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/10">{t("productionCanvas.more")}<Ellipsis className="size-4" /></button></Dropdown>
     </div>;
     }
 
@@ -326,7 +340,7 @@ export function CanvasNodeHoverToolbar({
                 ref={toolbarRef}
                 data-canvas-node-toolbar
                 className="absolute z-[70] flex h-12 min-w-0 -translate-x-1/2 -translate-y-full items-center rounded-lg border border-border bg-popover text-[13px] text-popover-foreground shadow-sm"
-                style={{ left: toolbarLeft, top: Math.max(64, top), maxWidth: Math.max(0, availableWidth - 16) }}
+                style={{ left: toolbarLeft, top: toolbarTop, maxWidth: Math.max(0, availableWidth - 16) }}
                 onMouseEnter={() => onKeep(node.id)}
                 onMouseLeave={() => {
                     if (!imageToolSettingsOpen && !actionsOpen) onLeave();
@@ -343,7 +357,7 @@ export function CanvasNodeHoverToolbar({
                     trigger={["click"]}
                     open={actionsOpen}
                     autoFocus
-                    popupRender={(menu) => <div className="canvas-blocking-overlay" data-canvas-shortcuts-ignore data-canvas-no-zoom onKeyDown={(event) => {
+                    popupRender={(menu) => <div className="canvas-blocking-overlay canvas-node-actions-menu" data-canvas-shortcuts-ignore data-canvas-no-zoom onKeyDown={(event) => {
                         event.stopPropagation();
                         if (event.key === "Escape") { event.preventDefault(); setActionsOpen(false); actionsTriggerRef.current?.focus(); }
                         if (event.key === "Tab") setActionsOpen(false);

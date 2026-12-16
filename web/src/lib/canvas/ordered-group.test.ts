@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import { arrangeOrderedGroupMembers, inheritOrderedGroupOutputs, insertOrderedGroupSlot, moveOrderedGroupSlot, orderedGroupColumnCount, orderedGroupDisplaySlots, orderedGroupDraggedCenter, orderedGroupDropTarget, orderedGroupLayout, orderedGroupMemberPosition, orderedGroupMemberSize, orderedGroupResizeLayout, orderedGroupSlots, replaceOrderedGroupSlot, swapOrderedGroupSlot, syncOrderedGroupMembership, transferOrderedGroupH3References } from "@/lib/canvas/ordered-group";
+import { arrangeOrderedGroupMembers, inheritOrderedGroupOutputs, insertOrderedGroupSlot, moveOrderedGroupSlot, orderedGroupColumnCount, orderedGroupDisplaySlots, orderedGroupDraggedCenter, orderedGroupDropTarget, orderedGroupLayout, orderedGroupMemberBounds, orderedGroupResizeLayout, orderedGroupSlots, replaceOrderedGroupSlot, swapOrderedGroupSlot, syncOrderedGroupMembership, transferOrderedGroupH3References } from "@/lib/canvas/ordered-group";
 
 const group = (slots: Array<string | null>): CanvasNodeData => ({
     id: "g",
@@ -188,8 +188,7 @@ test("small ordered groups keep their cells and members inside the frame", () =>
         assert.ok(cell.y + cell.height <= target.height);
     }
     const oversized = member("a", "g");
-    const size = orderedGroupMemberSize(target, 0, oversized, cells.length);
-    const position = orderedGroupMemberPosition(target, 0, oversized, cells.length);
+    const { position, ...size } = orderedGroupMemberBounds(target, 0, oversized, cells.length);
     assert.ok(size.width <= cells[0].width && size.height <= cells[0].height);
     assert.ok(position.x >= cells[0].x && position.x + size.width <= cells[0].x + cells[0].width);
     const manyCells = orderedGroupLayout(target, orderedGroupDisplaySlots(Array.from({ length: 40 }, (_, index) => `n${index}`)).length);
@@ -236,5 +235,31 @@ test("external membership reflows earlier members when a new row appears", () =>
         assert.ok(placed.height <= cells[index].height);
         assert.ok(placed.position.y >= cells[index].y);
         assert.ok(placed.position.y + placed.height <= cells[index].y + cells[index].height);
+    }
+});
+
+test("property: direct member bounds agree with materialized grid for generated columns, sizes and indices", () => {
+    let seed = 0xdb309bed;
+    const next = (n: number) => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed % n;
+    };
+    for (let run = 0; run < 2400; run++) {
+        const node = { ...member("fixture"), width: next(600), height: next(600), position: { x: -38, y: 27 } };
+        const target = { ...group([]), width: next(1900), height: next(1900), position: { x: next(100) - 50, y: next(100) - 50 } };
+        target.metadata = { ...target.metadata, orderedGroupColumns: 1 + next(12) };
+        const count = next(800);
+        const i = next(count + 4) - 2;
+        const cell = orderedGroupLayout(target, count)[i];
+        const scale = cell ? Math.min(1, cell.width / Math.max(node.width, 1), cell.height / Math.max(node.height, 1)) : 1;
+        const width = node.width * scale, height = node.height * scale;
+        const expected = {
+            width, height,
+            position: cell ? {
+                x: target.position.x + cell.x + (cell.width - width) / 2,
+                y: target.position.y + cell.y + (cell.height - height) / 2,
+            } : node.position,
+        };
+        assert.deepEqual(orderedGroupMemberBounds(target, i, node, count), expected, `fixture ${run}`);
     }
 });

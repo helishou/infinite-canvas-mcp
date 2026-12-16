@@ -50,21 +50,6 @@ function aiHeaders(config: AiConfig, contentType?: string) {
     };
 }
 
-export async function requestVideoGeneration(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: RequestOptions): Promise<VideoGenerationResult> {
-    const selectedModel = (config.model || config.videoModel).trim();
-    if (resolveModelChannel(config, selectedModel).kind === "comfyui") return runComfyVideoGeneration(config, selectedModel, prompt, references, options);
-    const task = await createVideoGenerationTask(config, prompt, references, options);
-    for (let attempt = 0; attempt < 120; attempt += 1) {
-        if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-        const state = await pollVideoGenerationTask(config, task, options);
-        if (state.status === "completed") return state.result;
-        if (state.status === "failed") throw new Error(state.error);
-        if (attempt === 119) throw new Error(apiText("videoTimeout", { provider: "" }));
-        await delay(2500, options?.signal);
-    }
-    throw new Error(apiText("videoTimeout", { provider: "" }));
-}
-
 /**
  * ComfyUI 渠道的视频生成：工作流由渠道模型配置的输入场景路由（文生视频 / 单图 / 多图）解析，
  * 未配置路由时回退到模型名对应的内置工作流；该场景被标记为「不支持」时直接报错，不回退。
@@ -382,22 +367,4 @@ async function assertVideoBlob(blob: Blob) {
 
 function isPublicMediaUrl(value: string) {
     return /^https?:\/\//i.test(value || "");
-}
-
-function delay(ms: number, signal?: AbortSignal) {
-    return new Promise<void>((resolve, reject) => {
-        if (signal?.aborted) {
-            reject(new DOMException("Aborted", "AbortError"));
-            return;
-        }
-        const timer = setTimeout(resolve, ms);
-        signal?.addEventListener(
-            "abort",
-            () => {
-                clearTimeout(timer);
-                reject(new DOMException("Aborted", "AbortError"));
-            },
-            { once: true },
-        );
-    });
 }

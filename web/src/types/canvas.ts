@@ -32,6 +32,8 @@ export enum CanvasNodeType {
     Prop = "prop",
 }
 
+export type CanvasEntityType = CanvasNodeType.Character | CanvasNodeType.Scene | CanvasNodeType.Prop;
+
 // Node types are open strings: built-ins use CanvasNodeType and plugins use "<pluginId>:<name>".
 export type CanvasNodeTypeId = CanvasNodeType | (string & {});
 

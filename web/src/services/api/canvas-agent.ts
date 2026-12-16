@@ -2,7 +2,6 @@ import i18n from "@/i18n";
 import type { CanvasAgentSnapshot } from "@/lib/canvas/canvas-agent-ops";
 import type { AgentReasoningEffort } from "@/stores/use-agent-store";
 
-type AgentConfigResponse = { ok?: boolean; protocolVersion?: number; url?: string; token?: string; hasToken?: boolean };
 const AGENT_MESSAGE_ASSET_PATTERN = /^agent-asset:([a-f0-9]{64})\/([a-f0-9]{64}\.(?:gif|jpe?g|png|webp))$/;
 
 export class AgentApiError<T = unknown> extends Error {
@@ -40,35 +39,6 @@ export type AgentSkillDraftInput = { source: "conversation" | "canvas"; threadId
 export type AgentSkillsResponse = { ok?: boolean; data?: AgentSkillSummary[]; errors?: unknown[] };
 export type AgentSkillResponse = { ok?: boolean; data?: AgentSkillDetail };
 export type AgentSkillDraftResponse = { ok?: boolean; data?: AgentSkillDraft };
-export type ComfyPreset = { id: string; name: string; kind: "image" | "video"; inputs: string[]; params: string[] };
-export type ComfyPresetsResponse = { ok?: boolean; data?: ComfyPreset[] };
-export type GenerationLogStatus = "queued" | "running" | "success" | "failed" | "cancelled";
-export type GenerationLog = {
-    id: string; projectId: string; nodeId?: string; segmentId?: string; status: GenerationLogStatus;
-    platform: string; workflow?: string; model?: string; taskMode?: string; prompt?: string;
-    references: Array<Record<string, unknown>>; inputCounts: Record<string, number>; runtimeTaskId?: string; promptId?: string;
-    startedAt: string; finishedAt?: string; durationMs: number; outputs: Array<Record<string, unknown>>;
-    error?: string; params: Record<string, unknown>; createdAt: string; updatedAt: string;
-};
-export type GenerationLogInput = Omit<GenerationLog, "id" | "createdAt" | "updatedAt">;
-
-export function fetchGenerationLogs(endpoint: string, token: string, options: { projectId?: string; nodeId?: string; status?: GenerationLogStatus; limit?: number } = {}) {
-    const query = new URLSearchParams(Object.entries(options).filter(([, value]) => value !== undefined && value !== "") as Array<[string, string]>);
-    return fetchAgentJson<{ ok?: boolean; logs?: GenerationLog[] }>(endpoint, token, `/runtime/generation-logs${query.toString() ? `?${query}` : ""}`);
-}
-
-export function createGenerationLog(endpoint: string, token: string, input: GenerationLogInput) {
-    return fetchAgentJson<{ ok?: boolean; log?: GenerationLog }>(endpoint, token, "/runtime/generation-logs", jsonPost(input));
-}
-
-export function updateGenerationLog(endpoint: string, token: string, id: string, patch: Partial<GenerationLogInput>) {
-    return fetchAgentJson<{ ok?: boolean; log?: GenerationLog }>(endpoint, token, `/runtime/generation-logs/${encodeURIComponent(id)}`, jsonRequest(patch, "PATCH"));
-}
-
-export function deleteGenerationLogs(endpoint: string, token: string, options: { id?: string; projectId?: string; nodeId?: string }) {
-    const query = new URLSearchParams(Object.entries(options).filter(([, value]) => value !== undefined && value !== "") as Array<[string, string]>);
-    return fetchAgentJson<{ ok?: boolean; deleted?: number }>(endpoint, token, `/runtime/generation-logs${query.toString() ? `?${query}` : ""}`, { method: "DELETE" });
-}
 
 export async function postState(endpoint: string, token: string, clientId: string, snapshot: CanvasAgentSnapshot | null) {
     try {
@@ -83,20 +53,8 @@ export async function postState(endpoint: string, token: string, clientId: strin
     }
 }
 
-export function fetchComfyPresets(endpoint: string, token: string) {
-    return fetchAgentJson<ComfyPresetsResponse>(endpoint, token, "/comfy/presets");
-}
-
-export function fetchComfyStatus(endpoint: string, token: string) {
-    return fetchAgentJson<{ ok?: boolean; connected?: boolean; url?: string; error?: string }>(endpoint, token, "/comfy/status");
-}
-
 export function fetchComfyModels(endpoint: string, token: string) {
     return fetchAgentJson<{ ok?: boolean; data?: { models?: string[]; loras?: string[]; textEncoders?: string[]; videoVaes?: string[]; audioVaes?: string[]; latentUpscaleModels?: string[]; nanfeng?: Record<string, unknown[]>; refreshedAt?: string; error?: string } }>(endpoint, token, "/comfy/models");
-}
-
-export function syncRuntimeMedia(endpoint: string, token: string, name: string, dataUrl: string) {
-    return fetchAgentJson<{ ok?: boolean; media?: { id: string; path: string; name: string; mimeType: string; bytes: number } }>(endpoint, token, "/runtime/media", jsonPost({ name, dataUrl }));
 }
 
 export async function activateAgentClient(endpoint: string, token: string, clientId: string) {
@@ -141,15 +99,6 @@ export type AgentPluginMcpDeclaration = {
     mcp: { tools: AgentPluginMcpTool[]; enabled: boolean };
 };
 
-/** 通知 Agent 当前已启用插件的 MCP 声明,驱动 Agent 动态注册/注销 MCP 工具。 */
-export async function notifyAgentPluginMcp(endpoint: string, token: string, plugins: AgentPluginMcpDeclaration[]) {
-    try {
-        await fetchAgentJson<{ ok?: boolean }>(endpoint, token, "/api/plugins/mcp", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ plugins }) });
-    } catch (error) {
-        console.warn("[plugin] 通知 Agent 插件 MCP 状态失败", error);
-    }
-}
-
 export function fetchCodexSkills(endpoint: string, token: string, forceReload = false) {
     return fetchAgentJson<AgentSkillsResponse>(endpoint, token, `/codex/skills${forceReload ? "?forceReload=1" : ""}`);
 }
@@ -193,21 +142,6 @@ export async function fetchAgentJson<T>(endpoint: string, token: string, path: s
     return data;
 }
 
-export async function discoverAgentConfig(endpoint: string) {
-    try {
-        const res = await fetch(`${endpoint}/config`);
-        if (!res.ok) return null;
-        const data = (await res.json()) as AgentConfigResponse;
-        return data.ok ? data : null;
-    } catch {
-        return null;
-    }
-}
-
 function jsonPost(body: unknown): RequestInit {
     return { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
-}
-
-function jsonRequest(body: unknown, method: "POST" | "PATCH"): RequestInit {
-    return { method, headers: { "content-type": "application/json" }, body: JSON.stringify(body) };
 }

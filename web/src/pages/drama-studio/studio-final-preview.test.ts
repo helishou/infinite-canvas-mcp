@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activePreviewShotIndex, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
+import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
 
 const source = {
     fps_num: 24,
@@ -93,4 +93,40 @@ test("成片预览：空镜头不编造，时间码与当前镜吸附", () => {
     assert.equal(activePreviewShotIndex(shots, 2.4), 1);
     assert.equal(activePreviewShotIndex(shots, 30), 3);
     assert.equal(activePreviewShotIndex([], 1), -1);
+});
+
+test("缺段不能让旧片冒充当前段；后出片的镜号、批注 key 和视频身份与全集相同", () => {
+    const media = [clips[1], { ...clips[0], id: "seg1", targetId: "retired" }];
+    const all = finalPreviewTimeline(source, media).shots;
+    assert.deepEqual(all.map(shot => shot.clipKey), ["", "", "video:b", "video:b"]);
+    const partial = finalPreviewTimeline(source, media, { segmentIndex: 1 }).shots;
+    const identity = ({ key, no, videoKey }: typeof all[number]) => [key, no, videoKey];
+    assert.deepEqual(partial.map(identity), all.slice(2).map(identity));
+    assert.equal(partial[0].start, 0);
+    assert.deepEqual(finalClipSlots(source, media), [undefined, clips[1]]);
+});
+
+test("合成按当前段序和完整 H3 地址取片，不能借同名旧段补缺", () => {
+    const groups = [{ id: "seg1", nodeId: "h3", segmentId: "c1" }];
+    const old = { ...clips[0], nodeId: "other", storageKey: "video:old" };
+    const next = { ...clips[0], nodeId: "h3", targetId: undefined };
+    assert.deepEqual(finalClipSlots(source, [clips[1], old], groups), [undefined, clips[1]]);
+    assert.deepEqual(finalClipSlots(source, [clips[1], old, next], groups), [next, clips[1]]);
+    assert.deepEqual(finalClipSlots(source, [clips[1], { ...next, targetId: "elsewhere" }], groups), [undefined, clips[1]]);
+    assert.deepEqual(finalPreviewTimeline(source, [clips[1], old, next], { clipGroups: groups }).shots.map(s => s.clipKey),
+        ["video:a", "video:a", "video:b", "video:b"]);
+});
+
+test("无制作绑定时兼容精确旧段 ID，不猜冲突投影或无效媒体", () => {
+    const legacy = { id: "seg1", storageKey: "video:legacy" };
+    const conflict = { ...clips[1], nodeId: "other", storageKey: "video:old" };
+    const image = { ...clips[0], storageKey: "image:pic" };
+    assert.deepEqual(finalClipSlots(source, [legacy, image, clips[1], conflict]), [legacy, undefined]);
+});
+
+test("缺 story_order 回退到全片镜号；无镜头的段不拿别段的镜头显示", () => {
+    const draft = { ...source, shots: source.shots.map(({ story_order, ...shot }) => shot) };
+    assert.deepEqual(finalPreviewTimeline(draft, clips, { segmentIndex: 1 }).shots.map(s => s.no), [3, 4]);
+    const empty = { ...source, segments: [...source.segments, { id: "seg3", shot_ids: [] }] };
+    assert.deepEqual(finalPreviewTimeline(empty, clips, { segmentIndex: 2 }).shots, []);
 });

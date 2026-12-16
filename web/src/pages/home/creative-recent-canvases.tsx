@@ -6,7 +6,7 @@ import type { CanvasProject } from "@/stores/canvas/use-canvas-store";
 import type { WorkbenchMedia } from "./workbench-data";
 import { WorkbenchMediaPreview } from "./workbench-media";
 
-const RECENT_LIMIT = 3;
+export const RECENT_CANVAS_LIMIT = 3;
 
 /**
  * 影策 creation-recent-canvases 的本地形态：创作台下方一排紧凑画布卡。
@@ -20,7 +20,7 @@ export function CreativeRecentCanvases({ projects, cover, onOpen, onCreate, load
     loading?: boolean;
 }) {
     const { t, i18n } = useTranslation();
-    const recent = projects.slice(0, RECENT_LIMIT);
+    const recent = projects.slice(0, RECENT_CANVAS_LIMIT);
     const date = (value: string) => (Number.isFinite(Date.parse(value)) ? new Date(value).toLocaleDateString(i18n.resolvedLanguage, { month: "short", day: "numeric" }) : "—");
 
     return (
@@ -52,7 +52,7 @@ export function CreativeRecentCanvases({ projects, cover, onOpen, onCreate, load
                     </span>
                 </button>
                 {loading
-                    ? Array.from({ length: RECENT_LIMIT }, (_, index) => (
+                    ? Array.from({ length: RECENT_CANVAS_LIMIT }, (_, index) => (
                         <div key={index} className="ch-recent-tile animate-pulse" aria-hidden="true" />
                     ))
                     : recent.map(project => (

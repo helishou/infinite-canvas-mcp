@@ -1,7 +1,7 @@
 const INTERACTIVE_NODE_TARGETS = "button, input, textarea, select, video, .ant-select-dropdown, [contenteditable='true'], [data-canvas-shortcuts-ignore]";
-const H3_INTERACTIVE_SURFACES = ".minimax-tl-clip, .minimax-timeline-controls, .minimax-ruler-row, .minimax-tracks-scroll, .minimax-ref-row";
+const H3_INTERACTIVE_SURFACES = ".minimax-tl-clip, .minimax-timeline-controls, .minimax-ruler-row, .minimax-timeline-scrollbar, .minimax-tracks-scroll, .minimax-ref-row";
 
-export function shouldStartCanvasNodeDrag(target: Element, isH3: boolean, event?: Pick<MouseEvent, "clientY">) {
+export function shouldStartCanvasNodeDrag(target: Element, isH3: boolean, event?: Pick<MouseEvent, "clientY" | "button">) {
     const interactive = target.closest(INTERACTIVE_NODE_TARGETS);
     const dragHandle = target.closest("[data-canvas-node-drag-handle]");
     const interactiveHandle = target.closest("[data-canvas-node-drag-interactive-handle]");
@@ -16,7 +16,12 @@ export function shouldStartCanvasNodeDrag(target: Element, isH3: boolean, event?
     if (onResizeHandle || onConnectionHandle || onNodePanel) return false;
     if (isH3) {
         if (explicitDragHandle) return true;
-        if (interactive || !event || target.closest(H3_INTERACTIVE_SURFACES)) return false;
+        if (interactive || !event || event.button !== 0) return false;
+
+        // At low zoom the unused tail of the reference lane may occupy the
+        // center of the card. Only the background itself is inert: never take
+        // a gesture from reference slots, clips, boundaries or the scrollbar.
+        if (target.closest(H3_INTERACTIVE_SURFACES) && !target.matches(".minimax-ref-content")) return false;
 
         // When selected, an H3 node stays in full mode even after zooming far out.
         // Its toolbar remains usable but becomes too small to be a reliable drag target;

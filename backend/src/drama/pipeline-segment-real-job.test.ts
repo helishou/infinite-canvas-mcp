@@ -1,3 +1,4 @@
+import { compressStoredJsonText } from "../json-storage.js";
 /** 段级队列以 drama_pipeline_jobs 真作业为第一真值，state 派生只在没有 job 时兜底。 */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -94,7 +95,16 @@ test("segmentQueue：直写行按 payload.segmentId 命中本段，不按生产 
             } } } } };
             return { ok: true };
         };
+        let reads = 0;
+        const listEpisodeSegmentJobs = store.listEpisodeSegmentJobs.bind(store);
+        store.listEpisodeSegmentJobs = (dramaId, episodeId) => {
+            reads++;
+            assert.equal(episodeId, "ep1");
+            return listEpisodeSegmentJobs(dramaId, episodeId);
+        };
+        store.listJobs = () => { throw new Error("队列段详情不应扫描整个剧目的作业"); };
         const rows = await pipeline.segmentQueue("d1");
+        assert.equal(reads, 1, "命中旧索引、回退段 ID 与孤儿行共用一个分集快照");
         const promptRows = rows.filter(row => row.kind === "prompts");
         assert.equal(promptRows.length, 1, `直写进行中的段必须出现在段队列，实际 ${JSON.stringify(rows.map(r => [r.kind, r.status, r.segmentId]))}`);
         assert.equal(promptRows[0].segmentId, "seg-c");
@@ -147,7 +157,7 @@ test("segmentQueue 补出已重拆孤儿真作业行：计数有的 running/fail
     } finally { pipeline.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
-test("直写 queued 僵尸经 tick 对账收敛：task 已成功 → 行 succeeded 且计数/列表同步", async () => {
+test("直写 queued 僵尸经 tick 对账收敛：文本 task 成功但无写回凭证 → 作业失败", async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "segment-direct-reconcile-"));
     const file = path.join(dir, "runtime.sqlite");
     const seed = new DatabaseSync(file);
@@ -170,10 +180,11 @@ test("直写 queued 僵尸经 tick 对账收敛：task 已成功 → 行 succeed
         };
         assert.equal(store.job("d1:ep1:segment_prompt:0")!.status, "queued");
         await (pipeline as any).reconcileRunningJobs("d1");
-        assert.equal(store.job("d1:ep1:segment_prompt:0")!.status, "succeeded", "僵尸 queued 须经对账收敛为 succeeded，不得直写清行");
+        assert.equal(store.job("d1:ep1:segment_prompt:0")!.status, "failed");
+        assert.match(store.job("d1:ep1:segment_prompt:0")!.error || "", /没有返回提示词/);
         const status = pipeline.status("d1");
         assert.equal((status.jobCounts as any).queued, 0, "收敛后 queued 计数同步下降");
-        assert.equal((status.jobCounts as any).succeeded, 1);
+        assert.equal((status.jobCounts as any).succeeded, 0);
     } finally { pipeline.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
@@ -314,9 +325,19 @@ test("segmentQueue：成功真行 + 同段后来无关失败日志 → 行 error
         JSON.stringify([{ label: "<Picture 1>", storageKey: "image:other" }]), JSON.stringify([]),
         JSON.stringify({ image: 1 }), JSON.stringify({}), "提交 ComfyUI 工作流失败：http://127.0.0.1:8188/prompt（TypeError: fetch failed）");
     seed.prepare("INSERT INTO tasks(id,kind,status,params_json,error) VALUES(?,?,?,?,?)")
-        .run("child-ok", "canvas-video", "succeeded", JSON.stringify({ parentTaskId: "parent-1" }), null);
+        .run("child-ok", "canvas-video", "succeeded", compressStoredJsonText(JSON.stringify({ parentTaskId: "parent-1" })), null);
     seed.prepare("INSERT INTO tasks(id,kind,status,params_json,error) VALUES(?,?,?,?,?)")
         .run("child-fail", "canvas-video", "failed", JSON.stringify({ parentTaskId: "parent-other" }), "提交 ComfyUI 工作流失败");
+    // Same parent run, but belongs to a different Clip on the same node.
+    insLog.run("sibling", "canvas-ep1", "node-1", "clip-other", "success", "selected-video-model",
+        "other", "other", "ref2va", "sibling prompt", "child-sibling", "2026-12-13T05:00:00.000Z", "2026-12-13T05:00:01.000Z", 1000,
+        "2026-12-13T05:00:00.000Z", "2026-12-13T05:00:01.000Z", "[]", "[]", "{}", "{}", null);
+    seed.prepare("INSERT INTO tasks(id,kind,status,params_json) VALUES(?,?,?,?)")
+        .run("child-sibling", "canvas-video", "succeeded", JSON.stringify({ parentTaskId: "parent-1" }));
+    // Duplicated physical ID on a different carrier must not win by recency.
+    insLog.run("shadow-node", "canvas-ep1", "other-node", "clip-seg-a", "success", "selected-video-model",
+        "shadow", "shadow", "ref2va", "wrong carrier", "child-ok", "2026-12-14T05:00:00.000Z", "2026-12-14T05:00:01.000Z", 1000,
+        "2026-12-14T05:00:00.000Z", "2026-12-14T05:00:01.000Z", "[]", "[]", "{}", "{}", null);
     seed.close();
     const store = new PipelineStore(file);
     const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9" });

@@ -100,16 +100,16 @@ corepack --version
 如果系统没有 Corepack，先执行 `npm install --global corepack`，再重新打开终端。以下命令始终使用 `corepack pnpm`，无需额外启用全局 pnpm shim。
 
 ```bash
-git clone --depth 1 --recurse-submodules https://github.com/helishou/infinite-canvas-mcp.git
+git clone --depth 1 https://github.com/helishou/infinite-canvas-mcp.git
 cd infinite-canvas-mcp
 corepack pnpm --version
 corepack pnpm install --frozen-lockfile
 corepack pnpm run dev
 ```
 
-打开 **`http://localhost:3001`**。根命令先构建官方插件和共享 Agent，再启动 Backend（17370）与 Web（3001）。基础运行到这里即可；模型、Python 与 Codex 按需配置。
+打开 **`http://localhost:3001`**。根命令构建官方插件、Agent 和媒体库，再启动 Backend（17370）与 Web（3001）。私有 comfyui2api 子模块缺失时，独立引擎跳过启动；连接自己的引擎即可启用相关工作流。基础运行到这里即可；模型、Python 与 Codex 按需配置。
 
-首次连接时，在「连接与协作」中填写 `http://127.0.0.1:17370` 与 Backend 密钥。默认数据目录的密钥可在自己的终端读取：
+首次连接时，在「配置 → 连接与目录」中填写 `http://127.0.0.1:17370` 与 Backend 密钥。默认数据目录的密钥可在自己的终端读取：
 
 ```bash
 node -e "const p=require('node:path'),f=require('node:fs');console.log(JSON.parse(f.readFileSync(p.join(require('node:os').homedir(),'.infinite-canvas','backend.json'),'utf8')).token)"
@@ -136,7 +136,7 @@ corepack pnpm run dev:web
 宿主机需要 **Docker Engine/Desktop、Compose v2 与 Git**；Node、FFmpeg、Python 等由镜像准备，不要求先装进宿主机。Compose 不包含 ComfyUI、GPU 模型或 Codex 登录状态。
 
 ```bash
-git clone --depth 1 --recurse-submodules https://github.com/helishou/infinite-canvas-mcp.git
+git clone --depth 1 https://github.com/helishou/infinite-canvas-mcp.git
 cd infinite-canvas-mcp
 cp .env.example .env
 docker compose up -d --build
@@ -157,12 +157,12 @@ docker compose exec backend node -e 'const fs=require("node:fs"); console.log(JS
 | 原生 | `http://localhost:3001` | `http://127.0.0.1:17370/health` | `http://127.0.0.1:17370/mcp` |
 | Docker | `http://localhost:3000` | `http://localhost:3000/api/health` | `http://localhost:3000/api/mcp` |
 
-健康接口应返回 JSON。外部 MCP 使用 Streamable HTTP 与同一个 Backend 的 Bearer 密钥。Docker 可用 `docker compose ps`、`docker compose logs --tail=100 backend` 排查启动；首次构建与已有大库升级应等待完成后连接。
+健康接口应返回 JSON。外部 MCP 使用 Streamable HTTP 与同一个 Backend 的 Bearer 密钥。 网页内的 Agent API 走 Backend 的 /agent（Docker 为 /api/agent）；17371 只是旧客户端兼容入口。侧边栏聊天、外部 MCP、媒体执行引擎可分别接入，基础画布不依赖侧边栏聊天登录。Docker 可用 `docker compose ps`、`docker compose logs --tail=100 backend` 排查启动；首次构建与已有大库升级应等待完成后连接。
 
 ## 连接模型与可选制作能力
 
 - **API 模型**：在设置中添加渠道地址、Key 与模型。渠道 Key 保存在 Backend SQLite，实际调用位置取决于执行器；自定义浏览器脚本需要网页保持打开。
-- **ComfyUI**：独立安装模型、节点和工作流，再配置 Backend 能访问的服务地址。Docker 中的 `127.0.0.1` 指向容器；宿主服务可使用 `host.docker.internal`，其他机器使用其实际网络地址。
+- **ComfyUI / comfyui2api**：把 ComfyUI、模型与工作流交给独立执行引擎，在画布添加引擎渠道。实际模型由引擎的 /v1/models 发布；宿主服务可用 host.docker.internal，地址必须能从 Backend 容器访问。
 - **MiniMax H3**：模型、LoRA、VAE、TRT/DLSS 与自定义节点以自己的 ComfyUI 能力为准；本地潜变量续跑需要 Backend 能访问同一安装目录。视频工具与 Motion Context 需要 FFmpeg/FFprobe，Backend 镜像已包含它们。
 - **Acheng Director**：七模块覆盖剧情、资产、表演/动作、视效、镜头、模型提示词与连续性。源代码由 Git 子模块提供，首次使用按[快速开始](docs/content/docs/overview/quick-start.zh-CN.mdx#可选-python-环境)校验并激活运行包，再用 `corepack pnpm run acheng:status` 检查。运行版本默认保存在 `.canvas-runtime`，可通过 `INFINITE_CANVAS_ACHENG_HOME` 指定持久目录；运行包与 Codex 登录目录分开管理。
 - **插件**：Markdown、SVG、HTML、3D 全景等通过节点插件扩展，开发方式见[插件 SDK](plugins/canvas/README.md)。
@@ -173,7 +173,7 @@ Backend 的 SQLite 与媒体目录是业务数据的权威，WebDAV 是可选同
 
 升级前先等待生成任务、Agent 回合和编译结束，正常停止 Backend，并备份实际数据目录、独立媒体目录及 Acheng 运行目录。不要只复制正在写入的 `runtime.sqlite`；SQLite WAL 也可能包含已提交编辑。浏览器未确认编辑与冲突草稿需要保留。
 
-当前存储版本为 **schema 53**，支持从 **52** 直接升级；更早的库或备份先由上一版 Backend 升到 52。支持的迁移会先生成并校验一致性快照；无法识别或比代码更新的版本拒绝打开。迁移快照不包含媒体，不能代替完整备份；已有新编辑后不能直接恢复旧备份覆盖。切换数据目录不会自动搬迁资料。详细布局与容量维护见[存储说明](docs/canvas-storage-capacity.md)。
+当前存储版本为 **schema 54**，支持从 **52 或 53** 直接升级；更早的库或备份先由上一版 Backend 升到 52。支持的迁移会先生成并校验一致性快照；无法识别或比代码更新的版本拒绝打开。迁移快照不包含媒体，不能代替完整备份；已有新编辑后不能直接恢复旧备份覆盖。切换数据目录不会自动搬迁资料。详细布局与容量维护见[存储说明](docs/canvas-storage-capacity.md)。
 
 原生启动不会自动读取根目录 `.env`；该文件供 Compose 使用。原生环境变量需在 Shell 或服务管理器里设置。只需使用默认数据目录时，无需创建 `.env`。
 

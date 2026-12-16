@@ -380,7 +380,7 @@ export const toolInputSchemas = {
   }),
   canvas_get_state: canvasProjectSchema.passthrough().extend({
     projection: z.enum(["summary", "media", "generation", "full", "trim"]).optional().describe("仅配合 nodeIds；显式轻量投影不返回正文、参考或历史；省略＝裁剪式完整节点（styleTemplates/tasks 与逐段 results 历史以计数代替并标 metadataTrimmed），要全部 metadata 传 full"),
-    includeConnections: z.boolean().optional().describe("仅配合 nodeIds；显式 projection 默认不带连线，旧请求默认包含"),
+    includeConnections: z.boolean().optional().describe("仅配合 nodeIds；只控制相关连线，不改变历史裁剪。省略 projection 时默认带连线，显式 projection 时默认不带"),
     view: z.enum(["index", "graph"]).optional().describe("默认 index：全部节点的 ID、类型、标题及生成模式；graph：节点布局摘要和连线"),
     ifRevision: z.number().int().min(0).optional().describe("只用于指定 projectId 的默认完整节点目录；revision 相同则返回 unchanged"),
     ifChanged: z.string().regex(/^[a-f0-9]{64}$/i).optional().describe("上次同一范围读取返回的 contentFingerprint；内容未变只返回 unchanged 短确认，不重复返回正文。与 ifRevision 的区别：按内容哈希而非 revision 判断，无关修订不会让它失效"),
@@ -894,7 +894,7 @@ export const toolDescriptions: Record<ToolName, string> = {
   canvas_next:
     "一次判明当前画布的生产阶段和唯一下一步：返回 stage（identity/scene/clip-plan/clip-run/deliver）、settled 账本、blockers（含分级与处置）、唯一 nextAction、需要人眼确认的锚点，一次项目快照内派生，不逐项读取。只给建议，不自动执行、不替代提交前预检与人工确认；nextAction 已可执行时直接照做，不要再自行逐个查状态。",
   canvas_get_state:
-    "读取当前画布。projectId 未指定时优先使用本会话固定画布或浏览器聚焦画布；两者都没有且全库只有一张画布时，自动将它设为本会话活动画布。多张画布时需显式指定 projectId 或先选择活动画布。默认按 100 个节点分页返回目录摘要（id/type/title/generationMode）；用 nextNodeOffset 继续读取到末页。view: graph 同样分页读取布局和相关连线。已知 nodeIds 时用 projection:summary/media/generation 读取基本信息、活动媒体或保存配置，不含正文/历史；显式投影默认不带连线，可用 includeConnections 开启。省略 projection 保持完整节点与相关连线。完整目录读完后可用 projectId + ifRevision 复查是否变化。H3 时间线用 h3_get_node 读取稳定 Clip ID。",
+    "读取当前画布。projectId 未指定时优先使用本会话固定画布或浏览器聚焦画布；两者都没有且全库只有一张画布时，自动将它设为本会话活动画布。多张画布时需显式指定 projectId 或先选择活动画布。默认按 100 个节点分页返回目录摘要（id/type/title/generationMode）；用 nextNodeOffset 继续读取到末页。view: graph 同样分页读取布局和相关连线。已知 nodeIds 时用 projection:summary/media/generation 读取基本信息、活动媒体或保存配置，不含正文/历史；显式投影默认不带连线，可用 includeConnections 开启。省略 projection 默认带相关连线，重历史以计数代替；需要完整历史请显式传 projection:full。完整目录读完后可用 projectId + ifRevision 复查是否变化。H3 时间线用 h3_get_node 读取稳定 Clip ID。",
   canvas_get_selection: "读取当前网页画布选区。默认只返回选中节点摘要；需要完整节点正文时传 view='full'，或按返回的 nodeIds 用 canvas_get_state 定向读取。",
   canvas_export_snapshot: "导出 Backend 权威画布固定快照，返回 SHA256、字节数与鉴权下载路径；布局查看使用 canvas_get_state。",
   canvas_apply_ops:

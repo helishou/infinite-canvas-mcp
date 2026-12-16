@@ -21,6 +21,7 @@ import { applyBackendCanvasDelta, isH3NodeType } from "@/lib/canvas/canvas-delta
 import { compactH3SegmentStarts, CANVAS_ACTIVE_TASK_NODE_FIELDS, H3_RUNTIME_NODE_FIELDS, H3_RUNTIME_SEGMENT_FIELDS, H3_LOCAL_VIEW_FIELDS } from "@basketikun/canvas-agent/runtime-fields";
 import { h3SegmentOrderOperations, recoverH3StartOperations } from "@/lib/canvas/h3-timeline-operations";
 import { flushCanvasTexts, invalidateDeletedCanvasTextSessions, onCanvasTextCommit, prepareCanvasTextWith, receiveCanvasTextEvent } from "@/services/api/canvas-text";
+import { createImportedCanvasProject } from "@/lib/canvas/canvas-archive";
 import { watchSlowBrowserOperation } from "@/lib/slow-operation-monitor";
 
 export type CanvasProject = {
@@ -708,22 +709,7 @@ export const useCanvasStore = create<CanvasStore>()((set, get) => ({
         return id;
     },
     importProject: (source) => {
-        const now = new Date().toISOString();
-        const project: CanvasProject = {
-            id: nanoid(),
-            title: source.title || i18n.t("canvas.project.imported"),
-            folderId: source.folderId ?? null,
-            createdAt: source.createdAt || now,
-            updatedAt: now,
-            nodes: source.nodes || [],
-            connections: source.connections || [],
-            chatSessions: source.chatSessions || [],
-            activeChatId: source.activeChatId || null,
-            backgroundMode: source.backgroundMode || "lines",
-            showImageInfo: source.showImageInfo || false,
-            globalPrompt: source.globalPrompt || "",
-            viewport: normalizeViewportTransform(source.viewport),
-        };
+        const project = createImportedCanvasProject(source, nanoid(), new Date().toISOString(), i18n.t("canvas.project.imported"));
         set((state) => ({ projects: [project, ...state.projects] }));
         persistCurrentCanvasSnapshot();
         scheduleCanvasSync();
@@ -917,18 +903,18 @@ async function ensureBackendCanvasReady() {
 }
 
 /** 生成前必须确认目标画布已落库；后台自动同步仍允许保留草稿后静默重试。 */
-export async function flushCanvasProjectBeforeGeneration(projectId: string) {
+export async function flushCanvasProjectBeforeGeneration(projectId: string, action: "generation" | "export" = "generation") {
     await ensureBackendCanvasReady();
     await flushCanvasTexts(projectId);
     await flushCanvasSyncNow();
     const state = useCanvasStore.getState();
     const project = state.projects.find((item) => item.id === projectId);
     const base = syncBases.get(projectId);
-    if (!project || !base) throw new Error("目标画布尚未保存，未提交生成任务");
+    if (!project || !base) throw new Error(action === "export" ? "目标画布尚未保存，未导出旧快照" : "目标画布尚未保存，未提交生成任务");
     const conflict = state.canvasConflicts[projectId];
     if (conflict) throw new Error(describeCanvasConflict(conflict));
     if (pendingCommands.has(projectId)) {
-        throw new Error("画布修改尚未得到 Backend 确认，已保留草稿；恢复连接并保存后再生成");
+        throw new Error(`画布修改尚未得到 Backend 确认，已保留草稿；恢复连接并保存后再${action === "export" ? "导出" : "生成"}`);
     }
 }
 

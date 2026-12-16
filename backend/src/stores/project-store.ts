@@ -10,8 +10,7 @@ import type { CanvasProjectFilter, CanvasProjectStore, H3NodeMaterial, H3Product
 export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
     // A published snapshot carries its own clipGroups. The draft row stores only the authored
     // source, so draft targets come from the Clips that applied an artifact on the live canvas.
-    const draftGroups = (snapshot: any, projectId: string) => {
-        const project = db.getCanvasProject(projectId);
+    const draftGroups = (snapshot: any, project: CanvasProject | null) => {
         const groups = new Map<string, { id: string; nodeId: string; segmentId: string; shotIds: string[] }>();
         for (const node of (project?.nodes || []) as any[]) {
             for (const clip of node?.metadata?.segments || []) {
@@ -23,7 +22,7 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
         }
         return [...groups.values()];
     };
-    const requirementsFrom = (projectId: string, column: "published_json" | "draft_json"): H3ProductionRequirements | null => {
+    const requirementsFrom = (projectId: string, column: "published_json" | "draft_json", project?: CanvasProject): H3ProductionRequirements | null => {
         const row = db.db.prepare(`SELECT p.episode_id AS ownerId, p.revision, p.published_version AS version, p.${column} AS snapshot
             FROM episode_productions p JOIN drama_episodes e ON e.id=p.episode_id WHERE e.canvas_id=?
             UNION ALL SELECT project_id AS ownerId, revision, published_version AS version, ${column} AS snapshot
@@ -32,7 +31,8 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
         const snapshot = JSON.parse(row.snapshot);
         const numbering = productionNumbering(snapshot.director?.source || {});
         const declaredGroups = Array.isArray(snapshot.clipGroups) ? snapshot.clipGroups : [];
-        const groups = declaredGroups.length ? declaredGroups : draftGroups(snapshot, projectId);
+        const groups = declaredGroups.length ? declaredGroups
+            : draftGroups(snapshot, project?.id === projectId ? project : db.getCanvasProject(projectId));
         return { ownerId: row.ownerId, revision: row.revision, version: row.version, videoAspectRatio: snapshot.settings?.videoAspectRatio,
             clips: groups.filter((group: any) => group.nodeId && group.segmentId).map((group: any) => ({ nodeId: group.nodeId, segmentId: group.segmentId, targetId: String(group.id || ""),
                 numbering: numbering.clips.find(clip => clip.segmentId === group.id),
@@ -50,8 +50,8 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
         list: () => db.listCanvasProjects(),
         listSummaries: (filter?: CanvasProjectFilter) => db.listCanvasProjectSummaries(filter),
         get: (id) => db.getCanvasProject(id),
-        getH3ProductionRequirements: (projectId) => requirementsFrom(projectId, "published_json"),
-        getH3DraftRequirements: (projectId) => requirementsFrom(projectId, "draft_json"),
+        getH3ProductionRequirements: (projectId, project) => requirementsFrom(projectId, "published_json", project),
+        getH3DraftRequirements: (projectId, project) => requirementsFrom(projectId, "draft_json", project),
         // 分镜格 = 制作稿 shot.keyframes 的派生视图：每次读取时现算，画布上的副本不作为权威。
         getStoryboardTracks: (projectId) => {
             const snapshot = productionDraftForCanvas(db, projectId);

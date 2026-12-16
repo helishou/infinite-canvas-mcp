@@ -1,3 +1,4 @@
+import { useMobileBack } from "@/hooks/use-mobile-back";
 import { useState } from "react";
 import { Button, Drawer } from "antd";
 import { Activity, Clapperboard, FileText, Images, Layers3, ListChecks, ListVideo, Menu, PackageOpen, Settings2 } from "lucide-react";
@@ -15,10 +16,13 @@ export function ProductionWorkspaceNavigation({ groups, selectedId, onSelect, co
 }) {
     const { t } = useTranslation();
     const [open, setOpen] = useState(false);
+    useMobileBack(open, () => setOpen(false));
     const selected = groups.flatMap(group => group.items).find(item => item.id === selectedId);
     const navigation = <nav aria-label={t("director.workspace.navigation")} className="space-y-6" data-production-hierarchy>
         {groups.map(group => <section key={group.id} data-production-scope={group.id}>
-            <h2 className="mb-2 px-3 text-xs font-medium text-muted-foreground">{t(group.labelKey)}</h2>
+            {(group.items.length !== 1 || t(group.items[0].labelKey) !== t(group.labelKey)) && (
+                <h2 className="mb-2 px-3 text-xs font-medium text-muted-foreground">{t(group.labelKey)}</h2>
+            )}
             <ul className="space-y-1">
                 {group.items.map(item => {
                     const Icon = item.seriesView === "episodes" ? ListVideo : item.seriesView === "planning" ? Images : icons[item.workspace];
@@ -30,6 +34,19 @@ export function ProductionWorkspaceNavigation({ groups, selectedId, onSelect, co
             </ul>
         </section>)}
     </nav>;
+    const openLabel = t("director.workspaceHierarchy.openNavigation");
+    const selectedLabel = selected ? t(selected.labelKey) : "";
+    const menu = <>
+        <div data-production-mobile-navigation={horizontal || undefined} className={horizontal ? undefined : compact ? "mb-4" : "lg:hidden"}>
+            <Button className="w-full !justify-start" icon={<Menu className="size-4" />} aria-haspopup="dialog" aria-expanded={open}
+                aria-label={selectedLabel ? `${selectedLabel} · ${openLabel}` : openLabel} onClick={() => setOpen(true)}>
+                {selectedLabel || openLabel}
+            </Button>
+        </div>
+        <Drawer rootClassName="canvas-blocking-overlay" title={t("director.workspace.navigation")} placement="left" size={288} zIndex={1200} open={open} onClose={() => setOpen(false)}>
+            {navigation}
+        </Drawer>
+    </>;
     if (horizontal) return <><nav data-production-horizontal-navigation aria-label={t("director.workspace.navigation")}>
         {/* 剧目页显示剧目子 Tab；制作页显示工作区，并在末尾保留设置与历史入口。 */}
         {groups.filter(group => selectedId.startsWith("series:") ? group.id === "series" : group.id === "owner" || group.id === "settings").flatMap(group => group.items).map(item => {
@@ -37,19 +54,13 @@ export function ProductionWorkspaceNavigation({ groups, selectedId, onSelect, co
             return <button key={item.id} type="button" aria-current={selectedId === item.id ? "page" : undefined} onClick={() => { if (selectedId !== item.id) onSelect(item); }}><Icon className="size-4 shrink-0" /><span>{t(item.labelKey)}</span></button>;
         })}
     </nav>
-        <div data-production-mobile-navigation><Button className="w-full !justify-start" icon={<Menu className="size-4" />} aria-expanded={open} onClick={() => setOpen(true)}>{selected ? t(selected.labelKey) + " · " : ""}{t("director.workspaceHierarchy.openNavigation")}</Button></div>
-        <Drawer rootClassName="canvas-blocking-overlay" title={t("director.workspace.navigation")} placement="left" size={288} zIndex={1200} open={open} onClose={() => setOpen(false)}>{navigation}</Drawer>
+        {menu}
     </>;
     return <>
         <aside className={compact ? "hidden" : "hidden min-w-0 border-r border-border pr-5 lg:block"}>
             <div className="sticky top-5">{navigation}</div>
         </aside>
-        <div className={compact ? "mb-4" : "lg:hidden"}>
-            <Button className="w-full !justify-start" icon={<Menu className="size-4" />} aria-label={t("director.workspaceHierarchy.openNavigation")} aria-expanded={open} onClick={() => setOpen(true)}>{selected ? t(selected.labelKey) : t("director.workspace.navigation")}</Button>
-        </div>
-        <Drawer rootClassName="canvas-blocking-overlay" title={t("director.workspace.navigation")} placement="left" size={288} zIndex={1200} open={open} onClose={() => setOpen(false)}>
-            {navigation}
-        </Drawer>
+        {menu}
     </>;
 }
 

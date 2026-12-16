@@ -12,8 +12,8 @@ import {
 } from "./video-resolution.js";
 import { estimateH3Dimensions } from "../plugins/minimax-h3/runtime-params.js";
 
-test("档位与画幅常量对齐影策：480p/720p/1080p + 16:9/9:16", () => {
-    assert.deepEqual([...DRAMA_VIDEO_RESOLUTION_TIERS], ["480p", "720p", "1080p"]);
+test("档位与画幅常量对齐影策：480p/720p/900p/1080p + 16:9/9:16", () => {
+    assert.deepEqual([...DRAMA_VIDEO_RESOLUTION_TIERS], ["480p", "720p", "900p", "1080p"]);
     assert.deepEqual([...DRAMA_VIDEO_ASPECT_RATIOS], ["16:9", "9:16"]);
     assert.equal(isDramaVideoResolutionTier("720p"), true);
     assert.equal(isDramaVideoResolutionTier("4k"), false);
@@ -38,12 +38,15 @@ test("档位+画幅联动：720p 横屏=1280x736，竖屏=736x1280（短边随�
     assert.equal(ph, lw, "竖屏高 == 横屏宽");
 });
 
-test("档位单调：480p < 720p < 1080p 总能像素与短边递增；非法档位回退 null（不造假开关）", () => {
+test("档位单调：480p < 720p < 900p < 1080p 总能像素与短边递增；非法档位回退 null（不造假开关）", () => {
     const sizes = DRAMA_VIDEO_RESOLUTION_TIERS.map((tier) => dramaVideoResolutionToH3(tier, "16:9")!);
     assert.ok(sizes[0].megapixels < sizes[1].megapixels);
     assert.ok(sizes[1].megapixels < sizes[2].megapixels);
-    assert.equal(sizes[2].megapixels, 2);
-    assert.match(sizes[2].size, /^1920x\d+$/);
+    assert.ok(sizes[2].megapixels < sizes[3].megapixels);
+    assert.equal(sizes[2].size, "1600x896");
+    assert.equal(dramaVideoResolutionToH3("900p", "9:16")?.size, "896x1600");
+    assert.equal(sizes[3].megapixels, 2);
+    assert.match(sizes[3].size, /^1920x\d+$/);
     assert.equal(dramaVideoResolutionToH3("4k", "16:9"), null);
     assert.deepEqual(dramaVideoResolutionToH3("720p", ""), sizes[1], "空画幅按横屏兜底");
     assert.match(formatDramaVideoResolution("720p", "9:16"), /^720p · \d+x1280$/);

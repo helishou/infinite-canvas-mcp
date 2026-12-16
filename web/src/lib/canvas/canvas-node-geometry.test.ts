@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
-import { findContainingGroupId, findGroupDropTarget } from "@/lib/canvas/canvas-node-geometry";
+import { buildCanvasDragTargets } from "./canvas-node-drag";
+import { buildCanvasNodeDragCommit } from "./canvas-node-drag-commit";
+import { findGroupDropTarget } from "@/lib/canvas/canvas-node-geometry";
 
 const orderedGroup = (): CanvasNodeData => ({
     id: "ordered",
@@ -26,6 +28,8 @@ const nodeInsideGroup = (): CanvasNodeData => ({
 test("有序组不因几何落入而接管 MCP 节点", () => {
     const group = orderedGroup();
     const node = nodeInsideGroup();
-    assert.equal(findContainingGroupId(node, [group, node]), undefined);
-    assert.equal(findGroupDropTarget(new Set([node.id]), [group, node]), null);
+    const targets = buildCanvasDragTargets([group, node], new Set([node.id]));
+    const positions = new Map([[node.id, node.position]]);
+    assert.equal(findGroupDropTarget(targets, positions), null);
+    assert.equal(buildCanvasNodeDragCommit(targets, positions)[1].metadata?.groupId, undefined);
 });

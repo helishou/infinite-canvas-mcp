@@ -1,0 +1,83 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+
+// node tests/studio-refresh.mjs --covers [--dark]
+export async function checkStudioCovers(page, origin, theme) {
+    const media = execFileSync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=8:d=2",
+        "-threads", "1", "-c:v", "libvpx", "-f", "webm", "pipe:1",
+    ]);
+    const image = execFileSync("ffmpeg", [
+        "-v", "error", "-f", "lavfi", "-i", "color=c=darkcyan:s=320x180",
+        "-threads", "1", "-frames:v", "1", "-c:v", "libwebp", "-f", "image2pipe", "pipe:1",
+    ]);
+    const ids = Array.from({ length: 14 }, (_, n) => n + 1);
+    const source = {
+        shots: ids.map(n => ({ id: "S" + n, duration_frames: 48, visual: "镜头 " + n })),
+        segments: ids.map(n => ({ id: "A" + n, shot_ids: ["S" + n], title: "视频段 " + n })),
+    };
+    const clips = ids.map(n => ({
+        id: "clip" + n, productionClipProjection: { targetId: "A" + n }, duration: 2,
+        resultStorageKey: "video:clip" + n, status: "success", prompt: "已准备好",
+    }));
+    const requests = [];
+    let modelResponse = "complete";
+    await page.route("**/*", async route => {
+        const url = new URL(route.request().url());
+        if (url.pathname === "/drama/episodes/ep0/production/segment-video-models") {
+            if (modelResponse === "missing") return route.fulfill({ json: { ok: true } });
+            if (modelResponse === "unsupported") return route.fulfill({ status: 404, json: { error: "not supported" } });
+            return route.fulfill({ json: { ok: true, models: {}, explicit: {} } });
+        }
+        if (url.pathname === "/drama/episodes/ep0") return route.fulfill({ json: {
+            ok: true, canvas: { nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments: clips } }] },
+        } });
+        if (url.pathname === "/drama/episodes/ep0/production") return route.fulfill({ json: { ok: true, production: {
+            episodeId: "ep0", revision: 1, draft: { director: { source } },
+        } } });
+        if (url.pathname.startsWith("/media/")) {
+            const key = decodeURIComponent(url.pathname.slice(7));
+            const poster = url.searchParams.get("poster") === "1";
+            requests.push({ key, poster });
+            if (poster) return key === "video:clip2" ? route.fulfill({ status: 404 })
+                : route.fulfill({ contentType: "image/webp", body: image });
+            return route.fulfill({ contentType: "video/webm", body: media });
+        }
+        return route.fallback();
+    });
+    await page.setViewportSize({ width: 1440, height: 860 });
+    const entry = origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0&theme=" + theme;
+    await page.goto(entry);
+    await page.locator('[data-studio-panel="script"]').waitFor();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    const card = n => page.getByRole("button", { name: "打开第 " + n + " 段" });
+    await card(1).waitFor();
+    await page.waitForFunction(() => document.querySelector("[data-studio-segment-poster]")?.naturalWidth > 0);
+    await card(2).getByText("暂无封面").waitFor();
+    assert.equal(await card(1).locator("img").getAttribute("loading"), "eager");
+    assert.equal(await card(4).locator("img").getAttribute("loading"), "lazy");
+    assert.equal(await page.locator("[data-studio-segment-cover] video").count(), 0);
+    assert.ok(requests.every(x => x.poster));
+    const beforeClick = requests.length;
+    // Even when the optional poster fails, clicking the same card must play its real video.
+    await card(2).click();
+    await page.waitForFunction(() => document.querySelector("video[data-studio-seg-player]")?.readyState >= 2);
+    assert.ok(requests.some(x => !x.poster && x.key === "video:clip2"));
+    console.log(theme, { coverRequestsBeforeClick: beforeClick, videoRequestsBeforeClick: 0, posterBytes: image.length, videoBytes: media.length });
+    for (const variant of ["missing", "unsupported"]) {
+        modelResponse = variant;
+        await page.goto(entry);
+        await page.locator('[data-studio-panel="script"]').waitFor();
+        const response = page.waitForResponse(res => new URL(res.url()).pathname.endsWith("/segment-video-models"));
+        await page.getByRole("button", { name: "分镜", exact: true }).click();
+        assert.equal((await response).status(), variant === "missing" ? 200 : 404);
+        await card(1).waitFor();
+        await page.waitForFunction(() => {
+            const board = document.querySelector("[data-studio-segment-board]");
+            return board?.getAttribute("aria-busy") === "false"
+                && (board.querySelector("[data-studio-segment-poster]")?.naturalWidth ?? 0) > 0;
+        });
+    }
+    console.log("Studio covers remain playable when this backend has no Clip model metadata");
+
+}

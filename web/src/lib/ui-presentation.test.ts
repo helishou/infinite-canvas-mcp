@@ -64,7 +64,7 @@ test("compact home route actions avoid reset heading margins and share button ge
 });
 
 test("font package keeps variable weights, lazy unicode subsets and its shipped license", () => {
-    const font = readFileSync(new URL("../../../node_modules/@fontsource-variable/noto-sans-sc/index.css", import.meta.url), "utf8");
+    const font = readFileSync(new URL(import.meta.resolve("@fontsource-variable/noto-sans-sc/index.css")), "utf8");
     assert.match(font, /font-weight: 100 900/);
     assert.match(font, /font-display: swap/);
     assert.match(font, /unicode-range:/);

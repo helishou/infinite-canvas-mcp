@@ -146,7 +146,7 @@ test("constant image fields backed by Backend media are uploaded before RunningH
     }, new AbortController().signal);
 
     assert.deepEqual(mediaKeys, ["image:test-key"]);
-    assert.deepEqual(result, [{ nodeId: "49", fieldName: "image", fieldValue: "input/reference.png" }]);
+    assert.deepEqual(result, { values: [{ nodeId: "49", fieldName: "image", fieldValue: "input/reference.png" }], omittedInputs: [] });
 });
 
 test("stale output node IDs are ignored when the saved graph has a current node list", () => {

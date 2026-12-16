@@ -1,3 +1,4 @@
+import type { CharacterEdit } from "@/lib/canvas/entity-node-edit";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Image as AntImage, Modal, Input, Button, message, Select } from "antd";
 import { ImagePlus, Save, Trash2, Upload as UploadIcon, X } from "lucide-react";
@@ -25,20 +26,7 @@ type Props = {
     node: CanvasNodeData | null;
     onClose: () => void;
     onPickCanvasImage: () => void;
-    onSave: (patch: {
-        title: string;
-        characterName: string;
-        characterDescription: string;
-        characterImages: CharacterImage[];
-        characterPrimaryIndex: number;
-        characterVoiceUrl: string;
-        characterVoiceName: string;
-        characterVoiceDescription: string;
-        characterVoiceStorageKey: string;
-        characterVoiceAssetId: string;
-        characterAliases: string[];
-        characterRole: string;
-    }) => void;
+    onSave: (patch: CharacterEdit) => void;
 };
 
 /** 角色节点双击打开的完整编辑面板：标题/描述/参考图/声线。 */

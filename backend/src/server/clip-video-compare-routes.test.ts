@@ -153,10 +153,43 @@ test("发布版本时真链路落库：publish() 自动把当前画布 15 段成
     const before = service.get(fixture.episodeId);
     const scene = { id: "scene-truth", heading: "内景", location: "山洞", timeOfDay: "夜", blocks: [{ id: "action-truth", kind: "action" as const, text: "二人入洞。" }] };
     const edited = await service.edit(fixture.episodeId, { operationId: "clip-truth-scene", expectedRevision: before.revision, ops: [{ type: "upsert_scene", scene }] });
+    // A retained archive and a copied scene are not part of this new release.
+    db.applyCanvasProjectOperations(fixture.canvasId, undefined, ["archive", "previous-episode"].map(id => ({
+        type: "add_node" as const, id, nodeType: "minimax-h3", title: id, position: { x: 0, y: 0 },
+        metadata: { productionOwnerKind: "episode", productionOwnerId: id === "archive" ? fixture.episodeId : "other",
+            ...(id === "archive" ? { productionArchiveLabel: "保留原视频" } : {}),
+            segments: [{ id: id + "-segment", productionClipProjection: { targetId: id }, resultStorageKey: fixture.clips[0].storageKey }] },
+    })), { runtimeWrite: true });
     const published = await service.publish(fixture.episodeId, { operationId: "clip-truth-publish", expectedRevision: edited.revision, stage: "script" });
     assert.ok(published.publishedVersion >= 5);
     const recorded = service.clipVideosAtVersion(fixture.episodeId, published.publishedVersion);
     assert.equal(recorded.length, 15, "发布动作把画布逐clip成片真值按版本打包落库");
     assert.deepEqual(new Set(recorded.map((item) => item.storageKey)), new Set(fixture.clips.map((clip) => clip.storageKey)));
     assert.ok(recorded.every((item) => typeof item.durationMs === "number"));
+});
+
+test("linked canvas aliases resolve their episode; standalone publication cannot read or overwrite an episode with the same ID", async t => {
+    const { directory, db } = seeded();
+    t.after(() => { db.close(); rmSync(directory, { recursive: true, force: true }); });
+    const canvas = new EpisodeProductionService(db, undefined, directory, true);
+    const id = fixture.episodeId;
+    const episodeClips = captureCanvasClipVideos(db, id);
+    recordClipVideoVersions(db, id, 1, episodeClips);
+    const frozen = db.db.prepare("SELECT * FROM clip_video_versions WHERE episode_id=? ORDER BY clip_id").all(id);
+    assert.equal(canvas.clipVideosAtVersion(fixture.canvasId, 1).length, 15);
+    assert.equal(canvas.versionCompareList(fixture.canvasId).find(row => row.version === 1)?.clipVideoCount, 15);
+    assert.equal(canvas.versionCompare(fixture.canvasId, 1, 2).clipVideos.fromCount, 15);
+    assert.equal(canvas.currentClipVideos(fixture.canvasId).length, 15);
+
+    db.createCanvasProject({ id, title: "Independent", nodes: [{ id: "independent-h3", type: "minimax-h3",
+        metadata: { segments: [{ id: "manual", prompt: "standalone", resultStorageKey: "video:standalone" }] } }], connections: [] });
+    assert.deepEqual(canvas.currentClipVideos(id).map(row => row.storageKey), ["video:standalone"]);
+    assert.deepEqual(canvas.clipVideosAtVersion(id, 1), []);
+    const scene = { id: "scene", heading: "外景", location: "河边", timeOfDay: "日", blocks: [{ id: "block", kind: "action", text: "行走" }] };
+    const edited = await canvas.edit(id, { operationId: "standalone-scene", expectedRevision: 0, ops: [{ type: "upsert_scene", scene }] });
+    const published = await canvas.publish(id, { operationId: "standalone-publish", expectedRevision: edited.revision, stage: "script" });
+    assert.equal(published.publishedVersion, 1);
+    assert.equal(canvas.versionCompareList(id)[0].clipVideoCount, 0);
+    assert.equal(canvas.versionCompare(id, 1, 1).clipVideos.fromCount, 0);
+    assert.deepEqual(db.db.prepare("SELECT * FROM clip_video_versions WHERE episode_id=? ORDER BY clip_id").all(id), frozen);
 });

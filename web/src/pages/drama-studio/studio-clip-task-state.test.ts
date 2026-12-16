@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
     buildClipTaskIndex,
+    findLatestClipTask,
     resolveEffectiveClipStatus,
     deriveStudioBottomCounts,
     segmentPillToneClass,
@@ -35,10 +36,22 @@ test("父任务不进逐段表，running 子任务单独可数", () => {
         { id: "child-bad", kind: "canvas-video", status: "failed", segmentId: "clip-b", updatedAt: "2026-01-02T00:00:00Z" },
         { id: "child-good", kind: "canvas-video", status: "succeeded", segmentId: "clip-b", updatedAt: "2026-01-03T00:00:00Z" },
     ]);
-    assert.equal(idx.latestBySegment.get("clip-a")?.taskId, "child-run");
-    assert.equal(idx.latestBySegment.get("clip-b")?.taskId, "child-good");
+    assert.equal(findLatestClipTask(idx, "node-a", "clip-a", true)?.taskId, "child-run");
+    assert.equal(findLatestClipTask(idx, "node-a", "clip-b", true)?.taskId, "child-good");
     assert.deepEqual(idx.runningParentIds, ["parent"]);
     assert.equal(idx.runningChildren.length, 2);
+});
+
+test("Clip if reused in different nodes does not borrow the other node or an ambiguous legacy task", () => {
+    const idx = buildClipTaskIndex([
+        { id: "A", status: "succeeded", nodeId: "node-a", segmentId: "clip", updatedAt: "2026-01-01T00:00:00Z" },
+        { id: "B", status: "failed", nodeId: "node-b", segmentId: "clip", updatedAt: "2026-01-02T00:00:00Z" },
+        { id: "legacy", status: "running", segmentId: "clip", updatedAt: "2026-01-03T00:00:00Z" },
+    ]);
+    assert.equal(findLatestClipTask(idx, "node-a", "clip", false)?.taskId, "A");
+    assert.equal(findLatestClipTask(idx, "node-b", "clip", false)?.taskId, "B");
+    assert.equal(findLatestClipTask(idx, "node-unmapped", "clip", false), undefined);
+    assert.equal(findLatestClipTask(idx, "node-unmapped", "clip", true)?.taskId, "legacy");
 });
 
 test("底部计数：pipeline=0 但 canvas 有 running 子任务 → 非 0；父任务兜底至少 1", () => {
