@@ -602,7 +602,7 @@ export type DramaPipelineRuntimeOptions = {
     scriptModel?: string;
     /** 参考图分辨率档位（影策 imageResolution）：1k/2k/4k，dispatcher 换算成像素 size。 */
     imageResolution?: "1k" | "2k" | "4k";
-    /** 剧目级段视频分辨率档位（影策 videoResolution）：480p/720p/1080p，短边像素；空串=跟随模型默认。真实写进 H3 段 aspectRatio+megapixels。 */
+    /** 剧目级段视频分辨率档位（影策 videoResolution）：480p/720p/900p/1080p，短边像素；空串=跟随模型默认。真实写进 H3 段 aspectRatio+megapixels。 */
     videoResolution?: DramaVideoResolutionTier | "";
     /** 剧目级画幅（影策 final-view aspectRatioValue）：16:9 横屏 / 9:16 竖屏，与 videoResolution 联动。 */
     videoAspectRatio?: DramaVideoAspectRatio;
@@ -979,14 +979,22 @@ export class DramaPipeline {
      * 只改运行选项会让那里仍旧使用旧模型（实测保存后仍索引到旧模型的原因）。
      */
     async updateOptions(dramaId: string, options: DramaPipelineRuntimeOptions): Promise<{ appliedSegments: number }> {
-        // 影策 drama_actions.go:33-57：开工后改画幅必须即时生效或明确拒绝，不能让用户以为生效。
-        const wantsAspect = options.videoAspectRatio !== undefined || options.videoResolution !== undefined;
-        if (wantsAspect) {
+        const previous = this.optionsOf(dramaId);
+        // A new resolution is for future jobs; it does not change the
+        // delivery aspect or the size of already archived media.
+        if (options.videoAspectRatio !== undefined && options.videoAspectRatio !== previous.videoAspectRatio) {
             const produced = this.store.listJobs(dramaId)
-                .some(job => ["video", "segment_video", "render"].includes(job.stage) && job.status === "succeeded");
-            if (produced) throw new Error("ASPECT_LOCKED: 本剧目已有视频/成片产物，画幅不能热改；请重做后再改");
+                .find(job => ["video", "segment_video", "render"].includes(job.stage) && job.status === "succeeded");
+            if (produced) {
+                const production = !previous.videoAspectRatio && produced.episode_id
+                    ? (await this.getProduction(produced.episode_id).catch(() => undefined))?.production : undefined;
+                const existingAspect = previous.videoAspectRatio || canonicalH3AspectRatio(production?.draft?.settings?.videoAspectRatio) || "16:9";
+                if (options.videoAspectRatio !== existingAspect) {
+                    throw new Error("ASPECT_LOCKED: 本剧目已有视频/成片产物，画幅不能热改；分辨率仍可用于下次生成");
+                }
+            }
         }
-        const merged = { ...this.optionsOf(dramaId), ...options };
+        const merged = { ...previous, ...options };
         this.runOptions.set(dramaId, merged);
         try { this.settingsStore?.set(`drama.pipeline.options.${dramaId}`, merged); } catch { /* 持久化失败不影响本次运行 */ }
         // 预算调额（影策 drama_actions.go:71-86）：提高上限后若已花费低于新上限，自动清暂停原因。
@@ -3381,6 +3389,30 @@ export class DramaPipeline {
         };
     }
 
+    private async prepareVideoResolution(episodeId: string, dramaId: string, options: DramaPipelineRuntimeOptions,
+        episodeWrite?: { canvasId: string; targets: Array<Record<string, any>> }) {
+        const tier = String(options.videoResolution || "").trim();
+        // Independent Clip jobs may run concurrently on one canvas. A tier
+        // only affects this request; do not rewrite each Clip's own settings.
+        if (!tier && !episodeWrite) return {};
+        const aspect = String(options.videoAspectRatio || "").trim()
+            || String((await this.getProduction(episodeId)).production?.draft?.settings?.videoAspectRatio || "").trim();
+        if (!tier && !aspect) return {};
+        const applied = episodeWrite
+            ? await this.applyVideoResolution(episodeWrite.canvasId, episodeWrite.targets, tier, aspect)
+            : dramaVideoResolutionToH3(tier, aspect);
+        if (!applied) {
+            this.store.log(dramaId, `剧目级画幅/档位 ${aspect || "-"}/${tier || "-"} 无法解析，已回退模型默认`, "warn");
+            return {};
+        }
+        // The new exact size is frozen into this H3 run. Without a size
+        // tier each Clip retains its own model dimensions / megapixels.
+        const dims = applied.size ? dramaVideoPixels(applied.aspectRatio, applied.megapixels) : null;
+        const footprint = "segments" in applied ? `，写入 ${applied.segments} 段` : "（仅本次请求）";
+        this.store.log(dramaId, `剧目级画幅下发 ${applied.aspectRatio}${tier ? `/${tier}` : "（未设档位，像素量沿用各段）"}${dims ? ` → ${dims.width}×${dims.height}` : ""}${footprint}`);
+        return dims ? { ...dims, size: applied.size, resolution: applied.resolution } : {};
+    }
+
     /**
      * P4 扇出器：集级 prompts/video 执行时按段建立独立段级作业，然后自身立即成功。
      * 沿用 already-succeeded 的段不再重复入队（幂等）；段级作业真实独立领取/记录/重试。
@@ -3541,6 +3573,7 @@ export class DramaPipeline {
         } else if (videoOpts.referenceLimit && videoOpts.referenceLimit > 0) {
             params.referenceLimit = videoOpts.referenceLimit;
         }
+        Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, videoOpts));
         await this.assertNotPaused(dramaId);
         const started = await this.request("POST", "/canvas/generation", {
             mode: "video", operation: "h3-run", projectId: canvas.id, nodeId: String(h3Node.id),
@@ -3601,36 +3634,10 @@ export class DramaPipeline {
         } else if (videoOpts.referenceLimit && videoOpts.referenceLimit > 0) {
             videoParams.referenceLimit = videoOpts.referenceLimit;
         }
-        // 剧目级画幅是单一来源（对齐影策 production.Settings.AspectRatio）：无论有没有分辨率档位，
-        // 都先把剧目画幅写进每个 H3 段的保存值，段级 aspectRatio 只能是它的派生值。
-        // 档位存在时再联动 megapixels，得到真实出片尺寸。
-        // 取值优先级：本次运行透传 > 制作稿 settings.videoAspectRatio（持久真值）。
-        const resolutionTier = String(videoOpts.videoResolution || "").trim();
-        const dramaAspect = String(videoOpts.videoAspectRatio || "").trim()
-            || String(((await this.getProduction(episodeId)).production as any)?.draft?.settings?.videoAspectRatio || "").trim();
-        let resolutionApplied: { segments: number; size: string; resolution: string; megapixels: number; aspectRatio: string } | null = null;
-        if (resolutionTier || dramaAspect) {
-            resolutionApplied = await this.applyVideoResolution(String(canvas.id), h3Nodes, resolutionTier, dramaAspect);
-            if (resolutionApplied) {
-                if (resolutionApplied.size) videoParams.size = resolutionApplied.size;
-                if (resolutionApplied.resolution) videoParams.resolution = resolutionApplied.resolution;
-                // 引擎「H3 展开流」暴露的是 width/height 直连像素字段，不认 aspectRatio/megapixels
-                // （dry_run 实测 params_ignored=['aspectRatio','megapixels']）。画幅只有换算成宽高才真正生效。
-                const dims = dramaVideoPixels(resolutionApplied.aspectRatio, resolutionApplied.megapixels);
-                if (dims) {
-                    videoParams.width = dims.width;
-                    videoParams.height = dims.height;
-                }
-                this.store.log(String(job.drama_id || ""),
-                    `剧目级画幅下发 ${resolutionApplied.aspectRatio}${resolutionTier ? `/${resolutionTier} megapixels=${resolutionApplied.megapixels}` : "（未设档位，像素量沿用各段）"}${dims ? ` → width=${dims.width} height=${dims.height}` : ""}，写入 ${resolutionApplied.segments} 段（真实出片参数）`);
-            } else {
-                this.store.log(String(job.drama_id || ""), `剧目级画幅/档位 ${dramaAspect || "-"}/${resolutionTier || "-"} 无法解析，已回退模型默认`, "warn");
-            }
-        } else {
-            this.store.log(String(job.drama_id || ""), "剧目未设置交付画幅（settings.videoAspectRatio），各段沿用各自保存值，可能出现比例不一致", "warn");
-        }
-        const results: Array<Record<string, unknown>> = [];
         const dramaId = String(job.drama_id || "");
+        Object.assign(videoParams, await this.prepareVideoResolution(episodeId, dramaId, videoOpts,
+            { canvasId: String(canvas.id), targets: h3Nodes }));
+        const results: Array<Record<string, unknown>> = [];
         for (const node of h3Nodes) {
             // 暂停即停：不再为下一个 H3 节点提交新任务；已提交的那条会被 pause() 的取消扫描处理。
             await this.assertNotPaused(dramaId);

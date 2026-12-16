@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { H3_EXPLICIT_WORKFLOW_SIZE } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { CanvasVideoModelField, CanvasVideoModelSchema } from "@infinite-canvas/plugin-sdk";
 import { resolveH3WorkflowSizes, scaleH3ShortEdge } from "./h3-output-size";
 
@@ -15,7 +16,8 @@ test("all-Clip presets accept compliant per-workflow pixels, including the 864×
     const b = workflow("remote::precise", 1920, 1, "w", "h");
     const plan = resolveH3WorkflowSizes([a, b], scaleH3ShortEdge(current, 1080), current, aspect, "quality");
     assert.deepEqual(plan, { actual: { width: 1920, height: 1088 }, modelFields: {
-        "local::omni::render": { width: 1920, height: 1088 }, "remote::precise::render": { w: 1920, h: 1080 },
+        "local::omni::render": { width: 1920, height: 1088, [H3_EXPLICIT_WORKFLOW_SIZE]: true },
+        "remote::precise::render": { w: 1920, h: 1080, [H3_EXPLICIT_WORKFLOW_SIZE]: true },
     } });
     for (const [shortEdge, max, actual] of [[720, 1280, [1280, 720]], [900, 1600, [1600, 900]]] as const) {
         const value = resolveH3WorkflowSizes([workflow("local::omni", max, 1)], scaleH3ShortEdge(current, shortEdge), current, aspect, "quality");

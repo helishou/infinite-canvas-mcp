@@ -874,8 +874,11 @@ function DramaStudioInner() {
         // 模型/任务类型已在上方独立格展示，这里只列该任务类型自己的参数，避免同一项出现两次。
         const rows: Array<[string, string]> = [];
         // 不同任务类型的参数本来就不同（视频看时长/清晰度，生图看尺寸/张数），有才列。
+        const requested = params.requestedVideoSize as { width?: unknown; height?: unknown } | undefined;
+        const isVideo = queueDetailLog?.platform === "selected-video-model" || queueDetailLog?.platform === "canvas-video";
+        const sizeLabel = requested ? "已提交尺寸" : isVideo ? "历史记录尺寸" : "尺寸";
         for (const item of [
-            pick("尺寸", "size", "resolution", "videoResolution"),
+            pick(sizeLabel, "size", "resolution", "videoResolution"),
             pick("时长", "videoSeconds", "duration", "seconds"),
             pick("清晰度", "vquality", "quality"),
             pick("张数", "count", "n"),
@@ -886,8 +889,8 @@ function DramaStudioInner() {
         const mode = String(flat.mode || flat.taskMode || "");
         if (mode) rows.push(["模式", mode]);
         const width = Number(flat.width), height = Number(flat.height);
-        if (!rows.some(([label]) => label === "尺寸") && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
-            rows.push(["尺寸", `${width}×${height}`]);
+        if (!rows.some(([label]) => label === sizeLabel) && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+            rows.push([sizeLabel, `${width}×${height}`]);
         }
         const executor = String(flat.executor || "");
         if (executor) rows.push(["执行器", executor]);
@@ -1102,7 +1105,7 @@ function DramaStudioInner() {
             scriptModel: studioSettings.scriptModel || undefined,
             imageResolution: studioSettings.imageResolution,
             // 剧目级段视频分辨率 + 画幅：后端 video 段真实写 H3 Clip 出片参数，不是空开关。
-            videoResolution: studioSettings.videoResolution || undefined,
+            videoResolution: studioSettings.videoResolution,
             videoAspectRatio: studioSettings.videoAspectRatio,
             textThinking: {
                 plan: studioSettings.textThinking.plan,
@@ -1254,10 +1257,10 @@ function DramaStudioInner() {
         setSavingSettings(true);
         void (async () => {
             try {
-                localStorage.setItem(`drama-studio:settings:${dramaId}`, JSON.stringify(studioSettings));
                 // 视频模型等运行选项热更新到 Backend：不必等下一次「开始制作」，
                 // 同时把视频模型写进各分集 H3 Clip，避免段卡「重新生成」仍索引到旧模型。
                 await updateDramaPipelineOptions(dramaId, pipelineOpts.options as Record<string, unknown>);
+                localStorage.setItem(`drama-studio:settings:${dramaId}`, JSON.stringify(studioSettings));
                 // 参考图模型真实落点：写进当前集制作稿的 settings.imageModelsByKind。
                 // backend/drama/canvas-inputs.ts:143 生成参考图时按 character/scene/prop 读该字段，真实生效。
                 const imageModelsByKind: Record<string, string> = {};

@@ -1,4 +1,4 @@
-import { dramaVideoPixels, dramaVideoResolutionToH3 } from "@basketikun/canvas-agent/drama/video-resolution";
+import { dramaVideoPixels, dramaVideoResolutionToH3, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import { voiceSkipNotesFromRefs, mergeVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToRefs } from "../drama/auto-voice.js";
 import { capAudioReferences, effectiveAudioLimit, resolveModelMaxAudios } from "./model-audio-capability.js";
 import { estimateH3Dimensions } from "./h3-params.js";
@@ -134,7 +134,11 @@ export function h3VideoSettings(
     const requestedResolution = String(params.resolution ?? "").trim();
     const resolutionTier = requestedResolution ? dramaVideoResolutionToH3(requestedResolution, params.aspectRatio) : null;
     const resolutionDims = resolutionTier ? dramaVideoPixels(resolutionTier.aspectRatio, resolutionTier.megapixels) : null;
-    const sizeDims = resolutionDims || estimateH3Dimensions(params);
+    const pixelSize = parseVideoPixelSize(params.size);
+    // A named user tier is authoritative. A numeric resolution next to an
+    // already resolved size (Studio pipeline) is a label, not a second tier.
+    const requestedSize = (/p$/i.test(requestedResolution) ? resolutionDims : pixelSize) || resolutionDims || pixelSize;
+    const sizeDims = requestedSize || estimateH3Dimensions(params);
     const selectedVideoParams = {
         mode: runtimeTaskMode, taskMode: runtimeTaskMode, duration: selectedVideoDuration,
         selectedVideoModelFieldValues: params.selectedVideoModelFieldValues,
@@ -143,11 +147,9 @@ export function h3VideoSettings(
         ...(sizeDims ? { width: sizeDims.width, height: sizeDims.height } : {}),
         // size/resolution 非 H3_PARAM_KEYS，随请求下发到自选模型工作流
         // （video-dispatcher 的 workflowValues → engine.createVideo）供日志与标准字段映射使用。
-        ...(resolutionTier ? { size: resolutionTier.size, resolution: requestedResolution }
-            : {
-                ...(params.size !== undefined ? { size: String(params.size) } : {}),
-                ...(params.resolution !== undefined ? { resolution: String(params.resolution) } : {}),
-            }),
+        ...(requestedSize ? { size: `${requestedSize.width}x${requestedSize.height}` }
+            : params.size !== undefined ? { size: String(params.size) } : {}),
+        ...(params.resolution !== undefined ? { resolution: requestedResolution } : {}),
     };
     const runTarget: CanvasVideoGenerationInput["runTarget"] = requestedEngine === "auto" ? "hybrid" : requestedEngine === "runninghub" ? "cloud" : "local";
     return { seconds: String(selectedVideoDuration), params: selectedVideoParams, runTarget };

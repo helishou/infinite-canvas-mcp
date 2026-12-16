@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { H3_EXPLICIT_WORKFLOW_SIZE, parseVideoPixelSize } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { CanvasGenerationCommand } from "@basketikun/canvas-agent/generation-contract";
 
 import type { CanvasProject, RuntimeTask, RuntimeTaskEvent, WorkflowConfig, WorkflowField } from "../db.js";
@@ -15,7 +16,7 @@ import { generationSettingsSnapshot } from "../engine-contract/generation-settin
 import { bridgeLocalWorkflowValues } from "./workflow-field-bridge.js";
 import { injectDurationTarget, parseWorkflowDurationTarget, readDurationSeconds, resolveDurationValue } from "../engine-contract/duration.js";
 import { holdUnknownSubmission, readSubmission } from "../engine-contract/submission-outcome.js";
-import { CanvasEngineClient, importEngineMedia } from "./engine-client.js";
+import { CanvasEngineClient, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
 
 export const CANVAS_VIDEO_CONCAT_MODEL = "__local_video_concat__";
 export const CANVAS_VIDEO_TRIM_MODEL = "__local_video_trim__";
@@ -76,6 +77,7 @@ export class CanvasVideoDispatcher {
             Object.assign(params, recordOf(configured[`direct:${plan.input.model}`]));
         }
         delete params.selectedVideoModelFieldValues;
+        delete params[H3_EXPLICIT_WORKFLOW_SIZE];
         // 时长注入的实际解析结果进生成日志，便于核对「制作台秒 → 哪个节点输入 → 最终值」。
         // 只有本地自定义工作流分支会注入时长；RunningHub 走 node::input 字段桥，暂不适配。
         const durationTarget = plan.kind === "workflow" ? parseWorkflowDurationTarget(workflowConfig?.durationTarget) : null;
@@ -372,11 +374,14 @@ export class CanvasVideoDispatcher {
             this.track(taskId, childId);
             try {
                 const modelValues = recordOf(recordOf(plan.input.params?.selectedVideoModelFieldValues)[`direct:${plan.input.model}`]);
+                const size = plan.input.size ?? plan.input.params?.size;
+                const resolution = plan.input.resolution ?? plan.input.params?.resolution;
+                const explicitH3Size = Boolean(recordOf(plan.input.params?.canvasBinding).segmentId && parseVideoPixelSize(size));
                 const directInput = {
                     ...plan.input,
                     seconds: String(modelValues.seconds ?? plan.input.seconds ?? "6"),
-                    size: String(modelValues.size ?? plan.input.size ?? "1280x720"),
-                    resolution: String(modelValues.resolution ?? plan.input.resolution ?? "720p"),
+                    size: String((explicitH3Size ? size : modelValues.size ?? plan.input.size) ?? "1280x720"),
+                    resolution: String((explicitH3Size ? resolution ?? modelValues.resolution : modelValues.resolution ?? plan.input.resolution) ?? "720p"),
                 };
                 await this.directVideo.run(directInput, childId, { parentTaskId: taskId, channelId: decodeChannelModel(plan.input.model)?.channelId, seconds: directInput.seconds, size: directInput.size, resolution: directInput.resolution });
                 return firstMedia(await waitForTask(this.stores.tasks, childId));
@@ -482,19 +487,9 @@ export class CanvasVideoDispatcher {
         await fill(slots.videos, plan.input.videoReferences || [], "视频");
         await fill(slots.audios, plan.input.audioReferences || [], "音频");
 
-        // 宽高是标准字段：H3 运行链只下发 width/height，但引擎的画幅下拉选取与
-        // megapixels.derive 都读顶层 size。缺了它，引擎会用工作流默认 0.8MP，
-        // 画布选的 480p（864x480）就变成 1216x672。按标准字段语法补齐。
-        // The engine may expose different field IDs for the width/height roles. Read the
-        // saved workflow fields before the generic H3 estimate, or size-derived fields get stale dims.
-        const dimension = (role: "width" | "height") => {
-            const field = info.standardParams?.roles?.find(item => item.role === role && item.bound && item.field)?.field
-                || info.fields.find(item => item.input === role)?.id || role;
-            return Number(values[field] ?? values[role]);
-        };
-        const width = dimension("width"), height = dimension("height");
-        const requestSize = plan.input.size
-            || (Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 ? `${width}x${height}` : undefined);
+        const binding = recordOf(plan.input.params?.canvasBinding);
+        const isH3 = typeof binding.segmentId === "string" && Boolean(binding.segmentId);
+        const output = engineVideoOutput(plan.input, info, values, isH3);
         const childId = `engine-video-child-${taskId}`;
         this.assertActive(taskId);
         this.track(taskId, childId);
@@ -504,11 +499,23 @@ export class CanvasVideoDispatcher {
                 prompt: plan.input.prompt,
                 fields: values,
                 seconds: plan.input.seconds,
-                size: requestSize,
+                size: output.size,
             });
             this.engineTasks.set(childId, { taskId: created.taskId, target });
             // 进程内的 engineTasks 会在 waitVideo 结束后清掉；失败任务的回捞需要持久化映射。
-            this.stores.tasks.addEvent(taskId, "engine_submitted", { engineTaskId: created.taskId, baseUrl: target.baseUrl, model: plan.input.model });
+            this.stores.tasks.addEvent(taskId, "engine_submitted", { engineTaskId: created.taskId, baseUrl: target.baseUrl, model: plan.input.model,
+                ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}) });
+            // The preflight log records intent; replace that size report only
+            // for the exact child which actually got an engine receipt.
+            const log = isH3 && typeof binding.generationLogId === "string" ? this.stores.logs.get(binding.generationLogId) : null;
+            if (log?.runtimeTaskId === taskId && output.dimensions) {
+                const prior = recordOf(log.params.generationSettings);
+                const generationSettings = generationSettingsSnapshot(values, {
+                    executor: "engine", workflowReferenceCount: prior.workflowReferenceCount,
+                    ...output.dimensions, size: output.size, resolution: plan.input.resolution,
+                }, info.fields);
+                this.stores.logs.update(log.id, { params: { ...log.params, generationSettings, requestedVideoSize: output.dimensions } });
+            }
             const finished = await engine.waitVideo(created.taskId);
             if (finished.status !== "succeeded") throw new Error(finished.error || `执行引擎返回 ${finished.status}`);
             this.assertActive(taskId);
@@ -671,6 +678,53 @@ function recordOf(value: unknown): Record<string, unknown> { return value && typ
 function selectedWorkflowFieldValues(configured: Record<string, unknown>, model: string, workflow: string) {
     return recordOf(configured[`${model}::${workflow}`] ?? configured[workflow] ?? configured[model]);
 }
+/** Workflow fields are applied after OpenAI size by the engine. Resolve
+ * geometry once so an H3 tier cannot be overwritten by stale field values.
+ * Ordinary video generation keeps its explicitly configured field precedence. */
+function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean) {
+    const fieldIds = (role: string) => {
+        const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
+        const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
+        return [...new Set([...declared, ...fields])];
+    };
+    const widths = fieldIds("width"), heights = fieldIds("height");
+    const width = Number(values[widths[0]] ?? values.width), height = Number(values[heights[0]] ?? values.height);
+    const mapped = Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 ? { width, height } : null;
+    const selectedInCanvas = values[H3_EXPLICIT_WORKFLOW_SIZE] === true;
+    delete values[H3_EXPLICIT_WORKFLOW_SIZE]; // Internal H3 preference, never sent to an engine.
+    const explicit = isH3
+        ? parseVideoPixelSize(input.size ?? input.params?.size) ?? (selectedInCanvas && widths[0] && heights[0] ? mapped : null)
+        : null;
+    if (explicit) {
+        for (const [ids, axis] of [[widths, "width"], [heights, "height"]] as const) {
+            // Only bind the authoritative mapped field; a second width
+            // node may control an independent resize pass in the workflow.
+            if (ids[0]) {
+                const field = info.fields.find(item => item.id === ids[0]);
+                if (field && ((field.min !== undefined && explicit[axis] < field.min) || (field.max !== undefined && explicit[axis] > field.max))) {
+                    throw new Error(`H3 输出尺寸 ${explicit.width}×${explicit.height} 超出当前工作流支持范围，请选择较低档位或更换模型`);
+                }
+                values[ids[0]] = explicit[axis];
+            }
+            if (!info.fields.some(field => field.id === axis && axis !== ids[0])) values[axis] = explicit[axis];
+        }
+        for (const role of ["size_option", "aspect_ratio"]) {
+            for (const id of fieldIds(role)) delete values[id];
+        }
+        const gate = info.fields.find(field => field.type === "boolean"
+            && /custom|自定义|手动|manual/i.test(`${field.id} ${field.input} ${field.name}`)
+            && /resolution|分辨率|尺寸|size/i.test(`${field.id} ${field.input} ${field.name}`));
+        if (gate) values[gate.id] = true;
+        // Some workflows call a provider-owned dropdown "size"; the top-level
+        // OpenAI size may map it, but a raw pixel string is not its domain value.
+        if (info.fields.some(field => field.id === "size")) delete values.size;
+    }
+    const dimensions = explicit ?? mapped ?? (isH3 ? parseVideoPixelSize(input.size) : null);
+    const size = explicit ? `${explicit.width}x${explicit.height}` : input.size
+        || (mapped ? `${mapped.width}x${mapped.height}` : undefined);
+    return { size, dimensions };
+}
+
 function workflowValues(input: CanvasVideoGenerationInput, workflow: string) {
     const values = { ...(input.params || {}) };
     const configured = recordOf(values.selectedVideoModelFieldValues);

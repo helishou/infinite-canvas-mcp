@@ -116,3 +116,24 @@ test("runVideo：横屏 1080p 下发 1920x1088 与 megapixels=2", async () => {
     const genCall = calls.find((call) => call.method === "POST" && call.path === "/canvas/generation");
     assert.equal(genCall!.body.params.size, "1920x1088");
 });
+
+test("runVideo：900p 和 1080p 横竖屏随整集请求冻结，清除档位不覆写自定义尺寸", async () => {
+    for (const [videoResolution, videoAspectRatio, width, height] of [
+        ["900p", "16:9", 1600, 896], ["900p", "9:16", 896, 1600],
+        ["1080p", "16:9", 1920, 1088], ["1080p", "9:16", 1088, 1920],
+    ] as const) {
+        const { pipeline, calls } = makePipeline();
+        await pipeline.updateOptions("drama-1", { videoResolution });
+        (pipeline as any).runOptions.set("drama-1", { videoResolution, videoAspectRatio });
+        await (pipeline as any).runVideo("ep-1", job());
+        const params = calls.find(item => item.method === "POST" && item.path === "/canvas/generation")?.body.params;
+        assert.deepEqual([params?.size, params?.width, params?.height], [`${width}x${height}`, width, height]);
+        calls.length = 0;
+        await pipeline.updateOptions("drama-1", { videoResolution: "" });
+        await (pipeline as any).runVideo("ep-1", job());
+        const cleared = calls.find(item => item.method === "POST" && item.path === "/canvas/generation")?.body.params;
+        assert.equal(cleared?.size, undefined);
+        const writes = calls.find(item => item.method === "POST" && item.path.endsWith("/ops"))?.body.operations;
+        assert.ok(writes.every((op: any) => op.patch.megapixels === undefined));
+    }
+});

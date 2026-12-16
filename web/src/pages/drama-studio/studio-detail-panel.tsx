@@ -4306,8 +4306,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         const ratio = studioGenSettings.videoAspectRatio;
                         const resolution = studioGenSettings.videoResolution;
                         if (ratio || resolution) {
-                            const aspectText = ratio && resolution ? `${ratio}（按 ${resolution} 出片）` : ratio ? ratio : `模型默认（按 ${resolution} 出片）`;
-                            out.push({ key: "aspect", tone: "info", label: "画面", value: aspectText });
+                            const aspectText = ratio && resolution ? `${ratio} · ${resolution}` : ratio || resolution;
+                            out.push({ key: "aspect", tone: "info", label: "下次生成设置", value: aspectText });
                         }
                         // 声音行：能力链默认「视频模型都能出声」，只有显式登记 generateAudio:false 才显示无声；模型未知时才不渲染。
                         const audio = modelVideoCapabilitiesOf(config, editingSegModel).generateAudio;
@@ -4587,7 +4587,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     ) : null}
                                     <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold tabular-nums text-muted-foreground" title={editingSegMaxSeconds ? `按本段镜头时长生成；模型单次最长 ${editingSegMaxSeconds} 秒` : "按本段镜头时长生成"}>{formatClipSec(c.sec)}</span>
                                     {studioGenSettings.videoAspectRatio ? <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="画幅随作品设置，开工后不能修改（剧目级 videoAspectRatio）">{studioGenSettings.videoAspectRatio}</span> : null}
-                                    <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="本段实际出片分辨率（剧目级 videoResolution）">{studioGenSettings.videoResolution || "模型默认"}</span>
+                                    <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="本段下次生成的剧目分辨率设置，已有视频不会改变">{studioGenSettings.videoResolution || "模型默认"}</span>
                                 </div>
                                 {refsBoard}
                                     <details className="mt-3 rounded-[8px] border border-border p-2" data-studio-segment-reference-policy aria-busy={refLoading || voicesLoading}>

@@ -1,3 +1,4 @@
+import { H3_EXPLICIT_WORKFLOW_SIZE } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { CanvasVideoModelField, CanvasVideoModelSchema } from "@infinite-canvas/plugin-sdk";
 import { H3_VIDEO_MEGAPIXELS, H3_VIDEO_RATIOS } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { estimateH3Dimensions } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
@@ -59,14 +60,14 @@ export function resolveH3ModelQuality(size: H3OutputSize, current: H3OutputSize 
 export function resolveH3WorkflowSizes(schemas: Array<CanvasVideoModelSchema | undefined>, size: H3OutputSize,
     current: H3OutputSize | undefined, aspect: string | null, kind: "quality" | "ratio" | "exact") {
     let actual: H3OutputSize | undefined;
-    const modelFields: Record<string, Record<string, number>> = {};
+    const modelFields: Record<string, Record<string, number | boolean>> = {};
     for (const schema of schemas) {
         const fields = h3ModelDimensionFields(schema);
         if (!fields || !schema?.workflow) return null;
         const accepted = resolveH3ModelQuality(size, current, aspect, fields, kind);
         if (!accepted) return null;
         actual ??= accepted;
-        modelFields[`${schema.model}::${schema.workflow}`] = { [fields.width.id]: accepted.width, [fields.height.id]: accepted.height };
+        modelFields[`${schema.model}::${schema.workflow}`] = { [fields.width.id]: accepted.width, [fields.height.id]: accepted.height, [H3_EXPLICIT_WORKFLOW_SIZE]: true };
     }
     return actual ? { actual, modelFields } : null;
 }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import test from "node:test";
 
+import { H3_EXPLICIT_WORKFLOW_SIZE } from "@basketikun/canvas-agent/drama/video-resolution";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 import { CanvasVideoDispatcher } from "./video-dispatcher.js";
@@ -154,7 +155,7 @@ test("已保存的 H3 宽高使用引擎声明的字段，同时驱动标准 siz
             const plan = {
                 kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "custom/pipe.json" },
                 input: { projectId: "p", nodeId: "n", model, prompt: "Synthetic",
-                    params: { width: 864, height: 480, selectedVideoModelFieldValues: {
+                    params: { width: 864, height: 480, canvasBinding: { segmentId: "saved-clip" }, selectedVideoModelFieldValues: {
                         [`${model}::custom/pipe.json`]: { canvas_w: width, canvas_h: height },
                     } },
                 },
@@ -178,4 +179,114 @@ test.skip("TODO(引擎渠道): 视频分发：未配置引擎时 plan 不进入�
     } finally {
         db.close();
     }
+});
+
+test("H3 顶层档位与旧工作流宽高冲突时，最终 JSON 的同名字段和映射字段都不得降回 480p", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, {
+        fields: [
+            { id: "resolution_w", node: "1", input: "width", name: "主宽度", type: "number" },
+            { id: "resolution_h", node: "1", input: "height", name: "主高度", type: "number" },
+            { id: "old_preset", node: "1", input: "size_option", name: "旧档", options: ["864x480"], type: "dropdown" },
+            { id: "preset_on", node: "1", input: "use_custom_resolution", name: "自定义分辨率", type: "boolean" },
+            { id: "steps", node: "2", input: "steps", name: "采样步数", type: "number" },
+        ],
+        standard_params: { roles: [
+            { role: "width", bound: true, field: "resolution_w" },
+            { role: "height", bound: true, field: "resolution_h" },
+            { role: "size_option", bound: true, field: "old_preset" },
+        ] },
+    });
+    const { db, dispatcher } = makeDispatcher(fake.url);
+    try {
+        for (const [width, height] of [[1920, 1088], [1088, 1920], [1600, 896], [896, 1600]]) {
+            await (dispatcher as unknown as { dispatchVideoViaEngine: (plan: unknown, id: string) => Promise<unknown> })
+                .dispatchVideoViaEngine({
+                    kind: "engine",
+                    engine: { baseUrl: fake.url, token: "t0ken", model: "custom/pipe.json" },
+                    input: { model: "ch1::custom/pipe.json", prompt: "Synthetic", seconds: "7", size: `${width}x${height}`,
+                        params: { mode: "ref2va", duration: 7, width: 864, height: 480, canvasBinding: { segmentId: "h3-fixture" },
+                            selectedVideoModelFieldValues: {
+                                "ch1::custom/pipe.json::custom/pipe.json": { width: 864, height: 480, resolution_w: 864, resolution_h: 480, old_preset: "864x480", preset_on: false, steps: 11 },
+                            },
+                        },
+                    },
+                }, "canvas-video-parent");
+            const request = seen.at(-1)!;
+            const field = request.fields as Record<string, unknown>;
+            assert.equal(request.size, `${width}x${height}`);
+            assert.equal(request.seconds, "7");
+            assert.deepEqual([field.width, field.height, field.resolution_w, field.resolution_h], [width, height, width, height]);
+            assert.equal(field.old_preset, undefined);
+            assert.equal(field.preset_on, true);
+            assert.equal(field.steps, 11);
+        }
+    } finally { db.close(); await fake.close(); }
+});
+
+test("画布当前/全局已保存档位、打开尺寸开关和重试冻结，普通工作流仍原样提交", async () => {
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, {
+        fields: [
+            { id: "canvas_w", node: "1", input: "width", name: "Width", type: "number" },
+            { id: "canvas_h", node: "1", input: "height", name: "Height", type: "number" },
+            { id: "choose_custom", node: "1", input: "custom_resolution", name: "自定义分辨率", type: "boolean" },
+            { id: "preset", node: "1", input: "size_option", name: "旧尺寸", type: "dropdown" },
+        ],
+        standard_params: { roles: [
+            { role: "width", bound: true, field: "canvas_w" }, { role: "height", bound: true, field: "canvas_h" },
+            { role: "size_option", bound: true, field: "preset" },
+        ] },
+    });
+    const { db, stores, dispatcher } = makeDispatcher();
+    const model = "ch1::custom/pipe.json";
+    stores.settings.set("ai.config", { channels: [{ id: "ch1", kind: "api", baseUrl: fake.url, apiFormat: "openai", apiKey: "t0ken" }] });
+    const settle = async (id: string) => {
+        for (let i = 0; i < 400; i++) {
+            const task = stores.tasks.get(id);
+            if (task && ["succeeded", "failed", "cancelled"].includes(task.status)) {
+                assert.equal(task.status, "succeeded", task.error);
+                return task;
+            }
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        throw new Error(`任务未结束：${id}`);
+    };
+    try {
+        const old = { canvas_w: 864, canvas_h: 480, choose_custom: false, preset: "480p" };
+        const log = stores.logs.create({
+            projectId: "p", nodeId: "node", segmentId: "s", status: "running", platform: "selected-video-model",
+            runtimeTaskId: "h3-first", params: { generationSettings: { width: 864, height: 480 }, submission: { original: true } },
+            references: [], inputCounts: {}, startedAt: new Date().toISOString(), durationMs: 0, outputs: [],
+        });
+        const params = {
+            canvasBinding: { segmentId: "s", generationLogId: log.id }, parentTaskId: "h3-parent",
+            selectedVideoModelFieldValues: { [model]: { ...old, canvas_w: 1088, canvas_h: 1920, [H3_EXPLICIT_WORKFLOW_SIZE]: true } },
+        };
+        const first = await settle(dispatcher.start({ model, prompt: "Synthetic", clientTaskId: "h3-first", params }).taskId);
+        const retried = await settle(dispatcher.retry(first).id);
+        assert.notEqual(retried.id, first.id);
+        assert.equal(seen.length, 2);
+        for (const item of seen) {
+            assert.equal(item.size, "1088x1920");
+            const fields = item.fields as Record<string, unknown>;
+            assert.deepEqual([fields.canvas_w, fields.canvas_h, fields.choose_custom, fields.preset], [1088, 1920, true, undefined]);
+            assert.equal(fields[H3_EXPLICIT_WORKFLOW_SIZE], undefined);
+        }
+        const receipt = stores.tasks.events(retried.id).find(event => event.type === "engine_submitted");
+        assert.deepEqual(receipt?.payload?.requestedVideoSize, { width: 1088, height: 1920 });
+        const history = stores.logs.get(log.id);
+        assert.equal(history?.runtimeTaskId, "h3-first", "新任务不能改写历史的 attempt");
+        assert.deepEqual(history?.params.submission, { original: true });
+        assert.deepEqual(history?.params.requestedVideoSize, { width: 1088, height: 1920 });
+        assert.equal((history?.params.generationSettings as Record<string, unknown>).height, 1920);
+
+        await settle(dispatcher.start({ model, prompt: "Ordinary Smart", size: "1920x1088", params: {
+            selectedVideoModelFieldValues: { [model]: old },
+        } }).taskId);
+        assert.equal(seen.length, 3);
+        assert.equal(seen[2].size, "1920x1088");
+        const fields = seen[2].fields as Record<string, unknown>;
+        assert.deepEqual([fields.canvas_w, fields.canvas_h, fields.choose_custom, fields.preset], [864, 480, false, "480p"]);
+    } finally { db.close(); await fake.close(); }
 });

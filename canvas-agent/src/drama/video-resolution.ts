@@ -2,7 +2,7 @@
  * 剧目级视频分辨率（videoResolution）真下发映射。
  *
  * 影策真值：VideoResolutionField 写 DramaProduction.settings_json.videoResolution，
- * 档位是「短边像素」(480p/720p/1080p)，横竖由作品画幅决定。
+ * 档位是「短边像素」(480p/720p/900p/1080p)，横竖由作品画幅决定。
  *
  * 本地 H3 段视频出片没有裸 `size` 参数：真实分辨率由 H3 节点的
  * `aspectRatio` + `megapixels` 决定（H3_PARAM_KEYS，resolveH3Runtime 解析），
@@ -15,8 +15,8 @@
 import { canonicalH3AspectRatio, estimateH3Dimensions } from "../plugins/minimax-h3/runtime-params.js";
 import { H3_VIDEO_MEGAPIXELS } from "../plugins/minimax-h3/video-settings.js";
 
-/** 剧目级分辨率档位：短边像素（对齐影策 480p/720p/1080p）。 */
-export const DRAMA_VIDEO_RESOLUTION_TIERS = ["480p", "720p", "1080p"] as const;
+/** 剧目级分辨率档位：短边像素（对齐影策 480p/720p/900p/1080p）。 */
+export const DRAMA_VIDEO_RESOLUTION_TIERS = ["480p", "720p", "900p", "1080p"] as const;
 export type DramaVideoResolutionTier = (typeof DRAMA_VIDEO_RESOLUTION_TIERS)[number];
 
 /** 剧目级画幅：横屏 / 竖屏（对齐影策 final-view aspectRatioValue 9:16 竖屏）。 */
@@ -38,6 +38,25 @@ export function dramaVideoResolutionShortSide(value: unknown): number | null {
     if (!match) return null;
     const short = Number(match[1]);
     return Number.isFinite(short) && short > 0 ? short : null;
+}
+
+/** Canonical pixel pairs shared by H3 planning and the engine transport. */
+/** Stored per workflow when the user explicitly chooses a size in the H3 panel. */
+export const H3_EXPLICIT_WORKFLOW_SIZE = "__canvasH3ExplicitSize";
+
+/** These controls deliberately opt out of the size picked in the H3 output panel. */
+export function isH3AlternateOutputSizeField(field: { id: string; input?: string; name?: string }) {
+    return /size[ _-]*option|aspect[ _-]*ratio|custom[ _-]*(resolution|size)|manual[ _-]*(resolution|size)|分辨率|画面比例|画幅|尺寸/i
+        .test(`${field.id} ${field.input ?? ""} ${field.name ?? ""}`);
+}
+
+export function parseVideoPixelSize(value: unknown): { width: number; height: number } | null {
+    if (typeof value !== "string") return null;
+    const match = /^\s*(\d{1,5})\s*[x×]\s*(\d{1,5})\s*$/i.exec(value);
+    if (!match) return null;
+    const width = Number(match[1]);
+    const height = Number(match[2]);
+    return width > 0 && height > 0 ? { width, height } : null;
 }
 
 /** 档位展示标签：720p（短边）· 1280x720（估算实际出片尺寸，随画幅联动）。 */
@@ -69,7 +88,9 @@ export function dramaVideoResolutionToH3(tier: unknown, aspectRatio: unknown): {
     const [rw, rh] = canonical.split(":").map(Number);
     const longSide = Math.round(shortSide * (Math.max(rw, rh) / Math.min(rw, rh)));
     const desiredMp = (shortSide * longSide) / (1024 * 1024);
-    const megapixels = H3_VIDEO_MEGAPIXELS.reduce((best, value) => Math.abs(value - desiredMp) < Math.abs(best - desiredMp) ? value : best);
+    // 900p is between two legacy coarse MP presets. Store its exact target
+    // area so the runtime's 32px grid produces the closest 1600×896 instead of 1664×928.
+    const megapixels = shortSide === 900 ? desiredMp : H3_VIDEO_MEGAPIXELS.reduce((best, value) => Math.abs(value - desiredMp) < Math.abs(best - desiredMp) ? value : best);
     const dims = estimateH3Dimensions({ aspectRatio: canonical, megapixels });
     if (!dims) return null;
     return {

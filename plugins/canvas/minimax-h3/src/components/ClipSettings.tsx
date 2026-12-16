@@ -1,3 +1,4 @@
+import { H3_EXPLICIT_WORKFLOW_SIZE, isH3AlternateOutputSizeField } from "@basketikun/canvas-agent/drama/video-resolution";
 import { estimateH3Dimensions, resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { H3_VIDEO_RATIOS, h3AspectRatioOption } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { useDefaultParams } from "../services/h3-defaults";
@@ -112,6 +113,7 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     };
     const patchSelectedModelField = (item: CanvasVideoModelField, value: unknown) => {
         const next = { ...selectedModelValues, [item.id]: value };
+        if (isH3AlternateOutputSizeField(item)) delete next[H3_EXPLICIT_WORKFLOW_SIZE];
         patch({
             selectedVideoModelFieldValues: { ...allSelectedModelValues, [selectedModelSchemaKey]: next },
             ...(!durationLocked && ["duration", "seconds"].includes(item.id) && Number.isFinite(Number(value)) ? { duration: Number(value) } : {}),

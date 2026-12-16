@@ -2,6 +2,7 @@
  * 全自动流水线 HTTP 路由（对齐影策 /api/dramas/:id/start、/pause、approve、release、retry-failed）。
  * 由 index.ts 注入已 startLoop 的 DramaPipeline 实例。
  */
+import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
 import type { Router } from "express";
 import { z } from "zod";
 import { StaleRetryError } from "../drama/pipeline/execution.js";
@@ -31,7 +32,7 @@ export const pipelineOptionsSchema = z.object({
     scriptModel: z.string().optional(),
     imageResolution: z.enum(["1k", "2k", "4k"]).optional(),
     // 剧目级段视频分辨率档位（影策 videoResolution）：短边像素档 + 画幅，联动写进 H3 段真实出片参数。
-    videoResolution: z.enum(["480p", "720p", "1080p", ""]).optional(),
+    videoResolution: z.enum([...DRAMA_VIDEO_RESOLUTION_TIERS, ""]).optional(),
     videoAspectRatio: z.enum(["16:9", "9:16"]).optional(),
     sampleMode: z.boolean().optional(),
     textThinking: z.object({ plan: z.string().optional(), storyboard: z.string().optional(), extract: z.string().optional(), prompt: z.string().optional() }).optional(),
