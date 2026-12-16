@@ -1,3 +1,4 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 /**
  * 成片自动重合成（影策 finalStale 真链路）。
  *
@@ -162,9 +163,7 @@ export function segmentArtifacts(canvas: Record<string, any> | null | undefined,
         // 只认当前产物的日志时间：results[] 是按时间累加的历史，取首个命中会拿到旧版本的时间、
         // 漏掉「当前段视频在合成后重新生成」（第4集实证）。按 storageKey 对齐当前产物再查日志。
         let generatedAt = "";
-        const results = Array.isArray(segment?.results) ? segment.results : [];
-        const current = key ? results.find((result) => String((result as Record<string, any>)?.storageKey || "") === key) : undefined;
-        const logId = String((current as Record<string, any>)?.generationLogId || "");
+        const logId = String(selectedH3Take(segment)?.generationLogId || "");
         if (logId) {
             const log = db.getGenerationLog(logId);
             generatedAt = String(log?.finishedAt || log?.startedAt || "");

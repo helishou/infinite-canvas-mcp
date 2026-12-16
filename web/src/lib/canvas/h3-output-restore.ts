@@ -12,24 +12,19 @@ export async function requestFormalH3OutputSelection(projectId: string, node: Ca
     const projection = segment.productionClipProjection as Record<string, unknown> | undefined;
     if (!projection) return false;
     if (!input.storageKey) return false;
-    try {
-        const context = (await fetchProductionCanvasContext(projectId)).context;
-        if (!context.owner || context.owner.kind === "scene") return false;
-        const owner = context.owner.kind === "episode" ? context.owner.id : { projectId: context.owner.id };
-        const production = (await fetchEpisodeProduction(owner)).production;
-        const object = productionObjectForNode(context, production, node, input.segmentId);
-        if (object?.targetKind !== "segment" || object.targetId !== String(projection.targetId || "")) return false;
-        const { project } = await fetchBackendProject(projectId);
-        await editEpisodeProduction(owner, production.revision, [{
-            type: "select_director_result", targetKind: "segment", targetId: object.targetId!, nodeId: node.id,
-            generationLogId: input.generationLogId, storageKey: input.storageKey, canvasRevision: Number(project.revision),
-        }]);
-        const committed = await fetchBackendProject(projectId);
-        applyBackendCanvasEvent({ type: "canvas.updated", entityId: projectId, revision: Number(committed.project.revision), payload: committed.project }, true);
-        window.dispatchEvent(new CustomEvent("production-history-selected", { detail: { canvasId: projectId } }));
-        return true;
-    } catch {
-        // An incomplete or stale production mapping must not block restoring the selected output to this Clip.
-        return false;
-    }
+    const context = (await fetchProductionCanvasContext(projectId)).context;
+    if (!context.owner || context.owner.kind === "scene") return false;
+    const owner = context.owner.kind === "episode" ? context.owner.id : { projectId: context.owner.id };
+    const production = (await fetchEpisodeProduction(owner)).production;
+    const object = productionObjectForNode(context, production, node, input.segmentId);
+    if (object?.targetKind !== "segment" || object.targetId !== String(projection.targetId || "")) return false;
+    const { project } = await fetchBackendProject(projectId);
+    await editEpisodeProduction(owner, production.revision, [{
+        type: "select_director_result", targetKind: "segment", targetId: object.targetId!, nodeId: node.id,
+        generationLogId: input.generationLogId, storageKey: input.storageKey, canvasRevision: Number(project.revision),
+    }]);
+    const committed = await fetchBackendProject(projectId);
+    applyBackendCanvasEvent({ type: "canvas.updated", entityId: projectId, revision: Number(committed.project.revision), payload: committed.project }, true);
+    window.dispatchEvent(new CustomEvent("production-history-selected", { detail: { canvasId: projectId } }));
+    return true;
 }

@@ -1,3 +1,4 @@
+import { selectedH3Take } from "../../canvas/runtime-fields.js";
 import type { PluginMcpContext } from "../../server/plugin-mcp.js";
 
 function record(value: unknown): Record<string, unknown> {
@@ -23,12 +24,14 @@ function expectedTaskDetails(projectId: string, nodeId: string, segmentId: strin
 export async function readClipResult(context: PluginMcpContext, input: Record<string, unknown>, segment: Record<string, unknown>) {
     const projectId = String(input.projectId || ""), nodeId = String(input.nodeId || ""), segmentId = String(input.segmentId || "");
     const storageKey = String(input.storageKey || segment.resultStorageKey || "");
-    const history = records(segment.results).find((item) => item.storageKey === storageKey);
+    const selected = selectedH3Take(segment);
+    const history = storageKey === segment.resultStorageKey ? selected
+        : selectedH3Take({ resultStorageKey: storageKey, results: segment.results });
     const archivedOrigin = record(segment.archivedResultOrigin);
-    const hasArchivedOrigin = Object.keys(archivedOrigin).length > 0;
+    const hasArchivedOrigin = Boolean(selected?.sourceNodeId && selected.generationLogId === archivedOrigin.generationLogId);
     const sourceNodeId = String(archivedOrigin.sourceNodeId || "");
     const sourceSegmentId = String(archivedOrigin.sourceSegmentId || "");
-    const sourceTaskId = String(archivedOrigin.taskId || history?.taskId || "");
+    const sourceTaskId = String(hasArchivedOrigin ? archivedOrigin.taskId || "" : history?.taskId || "");
     const sourceLogId = String(archivedOrigin.generationLogId || "");
     const sourceStorageKey = String(archivedOrigin.storageKey || storageKey);
     if (hasArchivedOrigin && (!sourceNodeId || !sourceSegmentId || !sourceTaskId || !sourceLogId || !sourceStorageKey || sourceStorageKey !== storageKey)) mismatch("迁移视频来源标识不完整或与活动结果不一致");
@@ -78,7 +81,7 @@ export async function readClipResult(context: PluginMcpContext, input: Record<st
     return {
         available: true,
         identity: { projectId, nodeId, segmentId, taskId, storageKey, ...(hasArchivedOrigin ? { sourceNodeId, sourceSegmentId, generationLogId: sourceLogId } : {}) },
-        currentOutput: storageKey === segment.resultStorageKey,
+        currentOutput: storageKey === segment.resultStorageKey && taskId === selected?.taskId,
         taskStatus: task.status,
         media: {
             storageKey, url: `/media/${encodeURIComponent(storageKey)}`,

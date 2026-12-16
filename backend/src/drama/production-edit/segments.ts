@@ -1,10 +1,10 @@
 import { repartitionDirectorClips, rows as clipRows } from "../clip-storyboard.js";
 import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assembly";
 
-import { isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
-import { remapEditedClipPictureTags } from "../clip-inputs.js";
+import { applySegmentReferenceOverrides, remapEditedClipPictureTags } from "../clip-inputs.js";
 import { canvasForClipEdit } from "./storyboard.js";
 import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
@@ -325,15 +325,9 @@ export function changeSegmentSubject(
     projectDirector(draft);
 }
 
-export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
-    if (!draft.director) throw new Error("缺少 Acheng 制作稿");
-    const target = op.canvasEdit && canvasForClipEdit(draft, op.segmentId, op.canvasEdit, ctx);
-    if (target && (op.mode !== "manual" || op.additionsMode !== "replace" || !op.order)) throw new Error("CLIP_REFERENCE_REPLACE_REQUIRED");
-    setSegmentReferenceOverrides(draft.director, op);
-    draft.director.sourceHash = directorHash(draft.director.source);
-    projectDirector(draft);
-    if (!target) return;
-    const { project, existing, group } = target;
+/** H3 sends an explicit replacement list. Studio only changes ordering
+ * and enablement; it must not replace media or recreate group snapshots. */
+function replaceClipReferences(existing: Record<string, any>, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
     const ordinary = (ref: Record<string, any>) => !["storyboard", "keyframe"].includes(String(ref.role));
     const existingBindings = clipRows(existing.referenceBindings);
     const current = new Map(existingBindings.map(ref => [String(ref.id), ref]));
@@ -349,7 +343,39 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
         nextBindings.set(id, { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) });
     }
     const referenceOrder = [...new Set([...op.order!, ...nextBindings.keys()])].filter(id => nextBindings.has(id));
-    const referenceBindings = referenceOrder.map(id => nextBindings.get(id)!);
+    const disabled = op.disabled && new Set(op.disabled);
+    const referenceBindings = referenceOrder.map(id => {
+        const binding = nextBindings.get(id)!;
+        return disabled ? { ...binding, enabled: !disabled.has(id) } : binding;
+    });
+    return { referenceBindings, referenceOrder };
+}
+
+export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
+    if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    const replace = op.canvasEdit && op.additionsMode === "replace";
+    if (op.canvasEdit && (op.mode !== "manual" || !op.order || !replace && (op.additions || op.excluded || op.additionsMode))) {
+        throw new Error("CLIP_REFERENCE_REPLACE_REQUIRED");
+    }
+    setSegmentReferenceOverrides(draft.director, op);
+    draft.director.sourceHash = directorHash(draft.director.source);
+    projectDirector(draft);
+
+    // Legacy Studio clients omit the canvas address. Resolve the exact formal
+    // row under the production write transaction, not a previous UI preview.
+    let address = op.canvasEdit;
+    if (!address) {
+        const group = draft.clipGroups.find(item => item.id === op.segmentId);
+        const projectId = ctx.owner.kind === "canvas" ? ctx.owner.id : ctx.canvasId();
+        if (!group?.nodeId || !group.segmentId || !projectId || op.mode === "auto") return;
+        address = { projectId, nodeId: group.nodeId, segmentId: group.segmentId, expectedCanvasRevision: Number(ctx.db.getCanvasProjectRevision(projectId)) };
+    }
+    const { project, existing, group } = canvasForClipEdit(draft, op.segmentId, address, ctx);
+    const { referenceOrder, referenceBindings } = replace
+        ? replaceClipReferences(existing, op, ctx)
+        : applySegmentReferenceOverrides({ referenceBindings: clipRows(existing.referenceBindings) }, draft.director.source.segments, op.segmentId);
+    if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
+        && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
     const patch: Record<string, unknown> = { referenceBindings, referenceOrder };
     const prompt = remapEditedClipPictureTags(project, existing, { ...existing, ...patch });
     if (prompt !== (existing.prompt || "")) patch.prompt = prompt;

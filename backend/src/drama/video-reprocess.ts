@@ -1,3 +1,5 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { h3ResultHistory } from "../canvas/h3-task-writeback.js";
 import crypto from "node:crypto";
 import { inspectH3Result } from "@basketikun/media-engine/canvas/h3-execution-contract";
 import type { BackendDatabase, CanvasProject } from "../db.js";
@@ -45,9 +47,9 @@ export type VideoReprocessCandidate = {
 const record = (value: unknown): Record<string, unknown> =>
     value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 
-function videoOutput(log: GenerationLog): Record<string, unknown> | null {
+function videoOutput(log: GenerationLog, key?: string): Record<string, unknown> | null {
     return log.outputs.find((item) =>
-        String(item.mimeType || "video/mp4").startsWith("video/") && String(item.storageKey || "").trim()
+        (!key || key === item.storageKey) && String(item.mimeType || "video/mp4").startsWith("video/") && String(item.storageKey || "").trim()
     ) || null;
 }
 
@@ -122,16 +124,15 @@ export function findReprocessableVideoOnCanvas(db: BackendDatabase, project: Can
 
     const activeKey = String(clip.resultStorageKey || "");
     const ready = String(clip.status || "") === "success" && !!activeKey;
-    const activeLogId = ready ? String((Array.isArray(clip.results) ? clip.results : []).map(record)
-        .findLast(item => item.storageKey === activeKey)?.generationLogId || "") : "";
-    const id = activeLogId || latestClipVideoReceiptId(db.db, { projectId, nodeId, segmentId, taskId: execution?.taskId }, "attempt");
+    const activeLogId = String(clip.generationLogId || selectedH3Take(clip)?.generationLogId || "");
+    const id = ready ? activeLogId : latestClipVideoReceiptId(db.db, { projectId, nodeId, segmentId, taskId: execution?.taskId }, "attempt");
     const log = id ? db.getGenerationLog(id) : null;
     if (!scopedReceipt(log, projectId, nodeId, segmentId)) return noVideo(segmentId);
     const task = receiptTask(db, log);
     if (running.has(log.status) || running.has(task?.status || "")) throw new VideoReprocessFailure(
         "GENERATION_IN_FLIGHT", "本段视频任务仍在运行，请等待终态后再处理", 409, { taskId: task?.id || log.runtimeTaskId },
     );
-    const output = videoOutput(log);
+    const output = videoOutput(log, ready ? activeKey : undefined);
     if (!output) return noVideo(segmentId);
     const storageKey = String(output.storageKey || "");
     if (ready && storageKey === activeKey && log.status === "success") return { projectId, nodeId, segmentId, log, output, storageKey, alreadyReady: true };
@@ -217,14 +218,11 @@ export async function reprocessSegmentVideo(deps: VideoReprocessDeps, episodeId:
         if (current.log.updatedAt !== log.updatedAt || selectedInput(db, current, project) !== baseline)
             throw new VideoReprocessFailure("REPROCESS_TARGET_CHANGED", "核验期间本段输入或回执已变化，未替换当前视频", 409);
         const target = clipOf(project, { owner: { kind: "episode", id: episodeId }, segmentId, nodeId })!;
-        const previousResults = Array.isArray(target.clip.results) ? target.clip.results.map(record) : [];
-        const existing = previousResults.find(item => item.generationLogId === log.id && item.storageKey === storageKey);
-        const result = { name: `Clip ${target.index + 1}`, ...existing, ...output,
-            ...(log.runtimeTaskId ? { taskId: log.runtimeTaskId } : {}), generationLogId: log.id };
-        const results = [...previousResults.filter(item => !(item.generationLogId === log.id && item.storageKey === storageKey)), result];
+        const results = h3ResultHistory(target.clip, { name: `Clip ${target.index + 1}`, ...output,
+            ...(log.runtimeTaskId ? { taskId: log.runtimeTaskId } : {}), generationLogId: log.id });
         const committed = db.applyCanvasProjectOperations(projectId, Number(project.revision || 0), [{
             type: "update_h3_segment", nodeId, segmentId,
-            patch: { result: `/media/${encodeURIComponent(storageKey)}`, resultStorageKey: storageKey, results,
+            patch: { result: `/media/${encodeURIComponent(storageKey)}`, resultStorageKey: storageKey, generationLogId: log.id, results,
                 status: "success", progress: 1, runtimeTaskId: "", parentTaskId: "", errorDetails: "", firstPassReady: false },
         }], {
             runtimeWrite: true, withinTransaction: true, deferredCommits: commits, strictRevision: true,

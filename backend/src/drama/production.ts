@@ -46,8 +46,8 @@ import {
     type ProductionOperation,
 } from "@basketikun/canvas-agent/drama/production-contract";
 import { BASE_H3_NODE_METADATA, isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
-import { H3_PARAM_KEYS } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
-import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { restoredH3Output } from "../canvas/h3-task-writeback.js";
 import { auditAchengContinuity, validateAchengSource, preflightCompilationDirector, type AchengRuntime } from "@basketikun/canvas-agent/skills/acheng";
 import { schemaDiagnostics, ProductionValidationError, changedModelTextIdDiagnostics } from "@basketikun/canvas-agent/drama/production-validation";
 import { selectSmartImageResult } from "@basketikun/canvas-agent/reference-contract";
@@ -4334,7 +4334,7 @@ export class EpisodeProductionService {
         const draft = episodeProductionHistoryDataSchema.parse(draftRaw) as EpisodeProductionData;
         const draftSourceOnly = Boolean(draft.director && isSubjectPromptAssembly(draft.director.source)
             && !["scenes", "shots", "clipGroups"].some(key => Object.hasOwn(draftRaw, key)));
-        if (draftSourceOnly && projectRuntimeView) { projectDirector(draft, false); this.hydrateDirectorRuntimeView(episodeId, draft, row.published_version); }
+        if (draftSourceOnly && projectRuntimeView) { projectDirector(draft, false); this.hydrateDirectorRuntimeView(episodeId, draft, row.published_version, true); }
         let published: EpisodeProductionData | null = publishedRaw ? episodeProductionHistoryDataSchema.parse(publishedRaw) as EpisodeProductionData : null;
         const publishedIsV2 = Boolean(published?.director && isSubjectPromptAssembly(published.director.source));
         const publishedSourceOnly = !publishedIsV2 || !["scenes", "shots", "clipGroups"].some(key => Object.hasOwn(publishedRaw, key));
@@ -4347,7 +4347,7 @@ export class EpisodeProductionService {
             ...(draft.director && isSubjectPromptAssembly(draft.director.source) && published?.director && !isSubjectPromptAssembly(published.director.source) ? { publishedFormatStatus: "legacy-maintenance-required" as const } : {}) };
     }
 
-    private hydrateDirectorRuntimeView(episodeId: string, data: EpisodeProductionData, version: number) {
+    private hydrateDirectorRuntimeView(episodeId: string, data: EpisodeProductionData, version: number, draft = false) {
         const director = data.director;
         if (!director || !isSubjectPromptAssembly(director.source)) return;
         const canvasId = this.ownerKind === "canvas" ? episodeId : this.episodeInfo(episodeId).canvasId;
@@ -4393,9 +4393,10 @@ export class EpisodeProductionService {
             const [{ node, segment }] = candidates;
             group.nodeId = String(node.id || "") || null;
             group.segmentId = String(segment.id || "") || null;
-            group.sourceVersion = Number(record(segment.archivedResultOrigin).sourceVersion || version || 0);
+            const take = selectedH3Take(segment);
+            const origin = take?.sourceNodeId ? take : draft ? record(take?.productionSelection) : {};
+            group.sourceVersion = Number(origin.sourceVersion || version || 0);
             if (typeof segment.inputOutdated === "boolean") group.inputOutdated = segment.inputOutdated;
-            const origin = record(segment.archivedResultOrigin);
             if (origin.generationLogId && origin.taskId && origin.sourceHash) group.selectedResult = {
                 generationLogId: String(origin.generationLogId), taskId: String(origin.taskId),
                 sourceVersion: Number(origin.sourceVersion || version || 1), sourceHash: String(origin.sourceHash),
@@ -4566,30 +4567,25 @@ export class EpisodeProductionService {
             const clip = (Array.isArray(metadata.segments) ? metadata.segments as Record<string, unknown>[] : []).find(clip => clip.id === group.segmentId);
             if (!clip || ["queued", "loading", "awaiting_confirmation"].includes(String(clip.status))) throw new Error("Clip 正在生成，不能替换活动结果");
             if (!String(media.mimeType).startsWith("video/")) throw new Error("Clip 历史结果必须是视频");
-            const alreadyActive = String(clip.resultStorageKey || "") === op.storageKey && clip.status === "success";
-            const logParams = record(log.params);
-            const submission = record(logParams.submission);
-            const taskParams = record(task.params);
-            const expectedRuntime = record(record(taskParams.h3ExecutionContract).expectedRuntime);
-            const settingsSource = Object.keys(expectedRuntime).length ? expectedRuntime : Object.keys(taskParams).length ? taskParams : logParams;
-            const safeSettingsSource = generationSettingsSnapshot(settingsSource, {});
-            const settings = Object.fromEntries(H3_PARAM_KEYS
-                .filter(key => Object.prototype.hasOwnProperty.call(safeSettingsSource, key))
-                .map(key => [key, safeSettingsSource[key]]));
-            const historicalPrompt = typeof submission.authoredPrompt === "string" ? submission.authoredPrompt
-                : typeof logParams.prompt === "string" ? logParams.prompt
-                    : typeof taskParams.prompt === "string" ? taskParams.prompt : "";
-            if (historicalPrompt.trim()) settings.prompt = historicalPrompt;
-            operations = alreadyActive
-                ? clip.inputOutdated === staleInput ? [] : [{ type: "update_h3_segment", nodeId: op.nodeId, segmentId: group.segmentId,
-                    expectedFields: { resultStorageKey: clip.resultStorageKey, status: clip.status }, patch: { inputOutdated: staleInput } }]
-                : [{ type: "restore_h3_output", nodeId: op.nodeId, segmentId: group.segmentId, generationLogId: log.id, storageKey: op.storageKey, settings }];
+            const active = selectedH3Take(clip);
+            const alreadyActive = clip.status === "success" && clip.resultStorageKey === op.storageKey
+                && active?.generationLogId === log.id && active.taskId === task.id;
+            // v2 stores no draft Clip mirror. Carry the verified parent binding on the
+            // selected child receipt so a reload can reconstruct that same selection.
+            // Choosing a video is not an instruction to restore the old prompt/settings.
+            const unchanged = alreadyActive && record(active?.productionSelection).taskId === taskId
+                && clip.inputOutdated === staleInput;
+            operations = unchanged ? [] : [{ type: "update_h3_segment", nodeId: op.nodeId, segmentId: group.segmentId,
+                expectedFields: { resultStorageKey: clip.resultStorageKey, status: clip.status },
+                patch: { ...restoredH3Output(clip, { storageKey: op.storageKey, mimeType: media.mimeType,
+                    generationLogId: log.id, taskId: task.id, productionSelection: selectedResult }), inputOutdated: staleInput },
+            }];
             Object.assign(group, { selectedResult, inputOutdated: staleInput });
             // 级联标脏（影策 drama_canvas.go Cascade 语义）：切回更早/不同的成片时，
             // 依赖本段尾帧的下一段必须重跑（只靠 tail-frame-worker 的 sourceStorageKey CAS 会让旧锚点失效，
             // 但下一段自身不会被标过期），且整集成片显式过期——不依赖 generatedAt 与 final.at 的时间先后，
             // 否则切回更早的 take 时 isFinalStale() 因时间比较判不出过期。
-            const needsCascade = staleInput || !alreadyActive;
+            const needsCascade = staleInput || clip.status !== "success" || clip.resultStorageKey !== op.storageKey;
             if (needsCascade) {
                 const outgoing = (director.boundaries || []).filter((boundary: Record<string, unknown>) =>
                     String(boundary.from) === op.targetId && (

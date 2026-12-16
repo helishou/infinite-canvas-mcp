@@ -1,3 +1,4 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useEffect, useMemo, useRef } from "react";
 import { refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
 import { findSegmentTarget } from "./studio-segment-targets";
@@ -303,7 +304,9 @@ export type StudioSegmentVersion = {
     storageKey: string;
     /** backendMediaUrl(storageKey)，供 <video> 预览 */
     url: string;
-    /** 是否等于画布 H3 Clip 当前 resultStorageKey */
+    /** 画布留存记录可能带有已裁剪日志的原标识。 */
+    retainedLogId?: string;
+    /** 是否与画布当前版本凭证一致 */
     current: boolean;
     /** 版本视频真实时长（秒）：优先成片 media_files.duration_ms，回退分场镜头帧数/fps；无真值为 null。 */
     durationSec: number | null;
@@ -312,6 +315,37 @@ export type StudioSegmentVersion = {
     /** true = 只在画布 Clip 的 results[] 里留存、generation_logs 已无对应记录（日志被裁剪或画布内直接生成）。 */
     canvasKept?: boolean;
 };
+
+/** Bind the current badge to a receipt, never to every row sharing the same file.
+ * A pruned or paged-out receipt is still a separate canvas take. */
+export function markCurrentVideoTake(clip: Record<string, unknown>, rows: StudioSegmentVersion[], mediaUrl: (key: string) => string) {
+    const selected = selectedH3Take(clip);
+    const key = String(clip.resultStorageKey || "");
+    const logId = String(clip.generationLogId || selected?.generationLogId || "");
+    const known = new Set(rows.map(row => JSON.stringify([row.storageKey, row.id])));
+    const history: Record<string, unknown>[] = Array.isArray(clip.results) ? [...clip.results] : [];
+    if (key && !history.some(item => item.storageKey === key && (item.generationLogId || "") === logId)) {
+        history.push({ storageKey: key, generationLogId: logId });
+    }
+    const kept: StudioSegmentVersion[] = [];
+    for (const item of history) {
+        const storageKey = String(item.storageKey || ""), retainedLogId = String(item.generationLogId || "");
+        const identity = JSON.stringify([storageKey, retainedLogId]);
+        if (!storageKey || known.has(identity)) continue;
+        known.add(identity);
+        kept.push({
+            id: `canvas:${identity}`, retainedLogId, version: null, startedAt: "", model: "", taskMode: "",
+            status: "success", error: "", source: String(item.source || "canvas") as StudioVersionSource,
+            storageKey, url: mediaUrl(storageKey), current: storageKey === key && retainedLogId === logId,
+            durationSec: null, durationSource: null, canvasKept: true,
+        });
+    }
+    const logged = rows.map(row => {
+        const current = Boolean(key && row.storageKey === key && row.id === logId && row.version !== null);
+        return { ...row, current, source: current && selected?.source === "restore" ? "restore" as const : row.source };
+    });
+    return [...kept, ...logged].reverse();
+}
 
 /** 影策 production 状态机 */
 export type StudioProductionState = {
@@ -641,7 +675,7 @@ function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips:
             const results = Array.isArray(s.results) ? s.results : [];
             // 与 resultStorageKey 对齐地取结果条目：restore_h3_output 回切旧版本时，末尾条目未必是当前视频。
             const chosen = key
-                ? results.find((item) => String((item as Record<string, unknown>)?.storageKey || "") === key)
+                ? selectedH3Take(s)
                 : s.inputOutdated ? undefined : results.slice().reverse().find((item) => (item as Record<string, unknown>)?.storageKey);
             const r = (chosen || {}) as Record<string, unknown>;
             // 画布段的提示词/参考图绑定是创作真值，即使该段还没有成片也要带出（段卡据此显示，不再只依赖过时 artifact）。
@@ -790,13 +824,13 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const byId = new Map(logs.filter((log) => Boolean(log.id)).map((log) => [String(log.id), log]));
         const outputLocation = (nodeId: string | undefined, segmentId: string | undefined, key: string) =>
             JSON.stringify([nodeId, segmentId, key]);
-        const byLocation = new Map<string, BackendGenerationLog>();
+        const byLocation = new Map<string, BackendGenerationLog | null>();
         for (const log of logs) {
             if (log.projectId !== currentCanvasId) continue;
             for (const output of Array.isArray(log.outputs) ? log.outputs : []) {
                 const key = String((output as Record<string, unknown>).storageKey || "");
                 const location = outputLocation(log.nodeId, log.segmentId, key);
-                if (key && !byLocation.has(location)) byLocation.set(location, log);
+                if (key && log.status === "success") byLocation.set(location, byLocation.has(location) ? null : log);
             }
         }
         const clips = clipMediaQuery.data?.clips || [];
@@ -804,8 +838,10 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         for (const clip of clips) counts.set(clip.id, (counts.get(clip.id) || 0) + 1);
         return clips.map((clip) => {
             const exact = clip.generationLogId ? byId.get(clip.generationLogId) : undefined;
-            const log = exact?.projectId === currentCanvasId && exact?.nodeId === clip.nodeId && exact?.segmentId === clip.id
-                ? exact : byLocation.get(outputLocation(clip.nodeId, clip.id, clip.storageKey));
+            const log = clip.generationLogId
+                ? exact?.projectId === currentCanvasId && exact?.nodeId === clip.nodeId && exact?.segmentId === clip.id
+                    && exact?.outputs?.some(output => output.storageKey === clip.storageKey) ? exact : undefined
+                : byLocation.get(outputLocation(clip.nodeId, clip.id, clip.storageKey));
             const generatedAt = log ? String(log.finishedAt || log.startedAt || "") : "";
             // A local Clip id can repeat in other nodes. Older node-less rows are safe only for a unique Clip.
             const entry = findLatestClipTask(clipTaskIndex, clip.nodeId, clip.id, counts.get(clip.id) === 1);
@@ -1728,10 +1764,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const segments = Array.isArray(metadata?.segments) ? metadata.segments as Array<Record<string, unknown>> : [];
         const clip = segments.find(segment => segment.id === target.segmentId);
         if (!clip) throw new Error("段数据已变化，请刷新后重试");
-        const currentKey = String(clip?.resultStorageKey || "");
-        // restore_h3_output 真实写回时在当前 results 条目上落了 source=restore（见 db.restoreH3OutputOperation）。
-        const currentResults = Array.isArray(clip?.results) ? clip.results as Record<string, unknown>[] : [];
-        const currentResultSource = String((currentResults.find((r) => String(r?.storageKey || "") === currentKey) || {})?.source || "");
+        const selected = selectedH3Take(clip);
         const logs = await queryClient.fetchQuery(studioSegmentHistoryQuery(scope, episodeId, canvasId, target.nodeId, target.segmentId));
         // 无成片时长时的兜底真值：本段涉及镜头的 duration_frames / fps（只从真实制作稿派生，段未记录则 null）。
         const draftSource = (draft.director as Record<string, unknown> | undefined)?.source ?? draft.source;
@@ -1746,7 +1779,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         let successNo = 0;
         const rows = logs.slice().sort((a, b) => String(a.startedAt || "").localeCompare(String(b.startedAt || ""))).map((log) => {
             const outputs = Array.isArray(log.outputs) ? log.outputs : [];
-            const videoOutput = outputs.find((o) => String((o as any)?.mimeType || "").startsWith("video/")
+            const videoOutput = outputs.find(o => log.id === selected?.generationLogId && o.storageKey === clip.resultStorageKey)
+                ?? outputs.find((o) => String((o as any)?.mimeType || "").startsWith("video/")
                 || String((o as any)?.storageKey || "").startsWith("video:")) as Record<string, unknown> | undefined;
             const status = String(log.status || "").toLowerCase();
             const success = (status === "success" || status === "succeeded") && Boolean(videoOutput);
@@ -1762,41 +1796,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 taskMode: String(log.taskMode || ""),
                 status: String(log.status || ""),
                 error: log.error ? String(log.error) : "",
-                source: storageKey && storageKey === currentKey && currentResultSource === "restore"
-                    ? "restore"
-                    : deriveGenerationSource(log),
+                source: deriveGenerationSource(log),
                 storageKey,
                 url: storageKey ? backendMediaUrl(storageKey) : "",
-                current: Boolean(storageKey && storageKey === currentKey),
+                current: false,
                 durationSec: duration.durationSec,
                 durationSource: duration.durationSource,
             } satisfies StudioSegmentVersion;
         });
-        // 画布 Clip 自己留存的结果（H3 节点/插件写入 results[]）：生成日志被裁剪、或画布内直接出图时，
-        // 这是唯一还留着的老版本真值；只补日志里没有的 storageKey，不重复、不编号、不改来源。
-        const knownKeys = new Set(rows.map((r) => r.storageKey).filter(Boolean));
-        const keptResults = currentKey && !currentResults.some((result) => result.storageKey === currentKey)
-            ? [...currentResults, { storageKey: currentKey }]
-            : currentResults;
-        const canvasKept = keptResults
-            .map((r) => ({
-                id: `canvas:${String(r.storageKey || "")}`,
-                version: null,
-                startedAt: "",
-                model: "",
-                taskMode: "",
-                status: "success",
-                error: "",
-                source: (String(r.source || "canvas") || "canvas") as StudioVersionSource,
-                storageKey: String(r.storageKey || ""),
-                url: String(r.storageKey || "") ? backendMediaUrl(String(r.storageKey)) : "",
-                current: Boolean(String(r.storageKey || "") && String(r.storageKey) === currentKey),
-                durationSec: null,
-                durationSource: null,
-                canvasKept: true,
-            } satisfies StudioSegmentVersion))
-            .filter((r) => r.storageKey && !knownKeys.has(r.storageKey));
-        return [...canvasKept, ...rows].reverse();
+        return markCurrentVideoTake(clip, rows, backendMediaUrl);
     };
 
     /**
@@ -1810,28 +1818,23 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     const setSegmentCurrentVideo = async (episodeId: string, segmentId: string, version: StudioSegmentVersion) => {
         if (!version.storageKey) throw new Error("该版本没有可用的视频产物，不能设为当前");
         const target = await resolveSegmentCanvasTarget(episodeId, segmentId);
-        const hasLog = !version.id.startsWith("canvas:");
-        // 正式 Clip 且有日志凭证时走 select_director_result：它在同一事务写草稿选用回执（clipGroups[].selectedResult）
-        // 并下发 restore_h3_output 切画布输出，制作台与画布历史选用才一致。无日志的画布留存版本仍只还原画布。
-        if (hasLog && segmentId) {
-            try {
-                const prod = (await fetchEpisodeProduction(episodeId)).production;
-                await editEpisodeProduction(episodeId, Number(prod?.revision || 0), [{
-                    type: "select_director_result", targetKind: "segment", targetId: segmentId,
-                    nodeId: target.nodeId, generationLogId: version.id, storageKey: version.storageKey,
-                    canvasRevision: Number(target.project.revision || 0),
-                }]);
-                await refreshEpisode(episodeId);
-                return;
-            } catch {
-                // 归属/版本校验不通过时回落为画布还原，不阻断用户切版本；选用状态仍保留原值待核对。
-            }
+        // Once the formal operation is attempted, a rejected or lost response
+        // cannot authorize a second independent canvas write.
+        if (!version.canvasKept) {
+            const prod = (await fetchEpisodeProduction(episodeId)).production;
+            await editEpisodeProduction(episodeId, Number(prod?.revision || 0), [{
+                type: "select_director_result", targetKind: "segment", targetId: segmentId,
+                nodeId: target.nodeId, generationLogId: version.id, storageKey: version.storageKey,
+                canvasRevision: Number(target.project.revision || 0),
+            }]);
+            await refreshEpisode(episodeId);
+            return;
         }
         await applyBackendCanvasOperations(target.canvasId, [{
             type: "restore_h3_output",
             nodeId: target.nodeId,
             segmentId: target.canvasSegmentId,
-            generationLogId: hasLog ? version.id : "",
+            generationLogId: version.retainedLogId || "",
             storageKey: version.storageKey,
             settings: {},
         }], Number(target.project.revision || 0));

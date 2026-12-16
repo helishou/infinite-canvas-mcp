@@ -39,7 +39,8 @@ import { addedNodeIds, clipRecreated, collaborationError, commandFingerprint, ty
 import { redactInlineMedia } from "./engine-contract/redact-inline-media.js";
 import * as Y from "yjs";
 import { textSuggestionInputSchema, type CanvasTextSuggestion } from "@basketikun/canvas-agent/schemas";
-import { H3_RUNTIME_SEGMENT_FIELDS } from "@basketikun/canvas-agent/runtime-fields";
+import { h3ResultHistory, restoredH3Output } from "./canvas/h3-task-writeback.js";
+import { H3_RUNTIME_SEGMENT_FIELDS, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { editedTextTargets, loadTextDocument, readText, replaceText, textKey, textOperation, textTargetSchema, type CanvasTextTarget } from "./canvas/collaborative-text.js";
 import { reconstructCanvasHistory } from "./canvas/history-maintenance.js";
@@ -725,37 +726,29 @@ export class BackendDatabase {
         let storageKey = "";
         let mimeType = "video/mp4";
         let generationLogId = logUsable ? log!.id : "";
+        let taskId = logUsable ? log!.runtimeTaskId : undefined;
         if (logUsable) {
             const output = log!.outputs.find((item) => (!requestedKey || item.storageKey === requestedKey) && String(item.mimeType || "video/mp4").startsWith("video/"));
             storageKey = String(output?.storageKey || "");
             mimeType = String(output?.mimeType || "video/mp4");
         } else {
-            const kept = (Array.isArray(segment.results) ? segment.results as Array<Record<string, unknown>> : [])
-                .find((item) => String(item.storageKey || "") === requestedKey
+            const matches = (Array.isArray(segment.results) ? segment.results as Array<Record<string, unknown>> : [])
+                .filter((item) => String(item.storageKey || "") === requestedKey
+                    && (!operation.generationLogId || item.generationLogId === operation.generationLogId)
                     && (String(item.mimeType || "video/").startsWith("video/") || requestedKey.startsWith("video:")));
-            if (!kept) throw new Error("历史输出不属于当前 H3 节点");
+            if (matches.length !== 1) throw new Error("历史输出不属于当前 H3 节点，或缺少唯一版本凭证");
+            const [kept] = matches;
+            taskId = String(kept.taskId || "");
             storageKey = String(kept.storageKey);
             mimeType = String(kept.mimeType || "video/mp4");
             generationLogId = String(kept.generationLogId || "");
         }
         const media = storageKey ? this.getMediaFile(storageKey) : null;
         if (!media || !fs.existsSync(media.filePath)) throw new Error("历史输出媒体已丢失，不能还原");
-        const url = `/media/${encodeURIComponent(storageKey)}`;
-        // 保留 Clip 自己留存的其它历史结果，只把被选中的这一项标为 restore 并放到首位。
-        // 之前整体替换成单条会让只在 results[] 留存、日志已裁剪的版本永久消失，再次按 storageKey 还原会报「不属于当前节点」。
-        const priorResults = (Array.isArray(segment.results) ? segment.results as Array<Record<string, unknown>> : [])
-            .filter((item) => String(item.storageKey || "") !== storageKey)
-            .map((item) => ({ ...item }));
         return { type: "update_h3_segment", nodeId, segmentId, patch: {
             ...withH3ParameterEdits(segment, settings),
-            // restore 是真实写回：在当前结果条目上落来源标记 + 生成日志凭证，
-            // 段版本派生据此把「当前项」显示为 restore（切版本），其余历史版本仍读各自生成日志来源。
-            result: url, resultStorageKey: storageKey, results: [{
-                url, storageKey, mimeType,
-                ...(generationLogId ? { generationLogId } : {}), source: "restore",
-            }, ...priorResults],
-            status: "success", progress: 1, runtimeTaskId: "", cacheFingerprint: "",
-            firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "",
+            ...restoredH3Output(segment, { storageKey, mimeType,
+                ...(generationLogId ? { generationLogId } : {}), ...(taskId ? { taskId } : {}) }),
         } };
     }
 
@@ -1445,15 +1438,19 @@ export class BackendDatabase {
             ...(task.error ? { errorDetails: task.error } : {}),
         };
         if (output) {
-            if (!inputOutdated && (task.result?.specification as Record<string, unknown> | undefined)?.status !== 'mismatch') {
+            const select = task.status === "succeeded" && !inputOutdated &&
+                (task.result?.specification as Record<string, unknown> | undefined)?.status !== "mismatch";
+            if (select) {
                 segmentPatch.result = output.url;
                 segmentPatch.resultStorageKey = output.storageKey;
+                segmentPatch.generationLogId = binding.generationLogId || "";
+            } else if (!segments[index].generationLogId) {
+                // Preserve an unambiguous legacy selection before appending another same-byte attempt.
+                const prior = selectedH3Take(segments[index]);
+                if (prior?.generationLogId) segmentPatch.generationLogId = prior.generationLogId;
             }
-            const previousResults = Array.isArray(segments[index].results) ? segments[index].results as Array<Record<string, unknown>> : [];
-            segmentPatch.results = [
-                ...previousResults.filter((item) => String(item.url || "") !== String(output.url || "")),
-                { ...output, name: `Clip ${index + 1}`, taskId: task.id, ...(binding.generationLogId ? { generationLogId: binding.generationLogId } : {}), inputHash: frozenHash },
-            ];
+            segmentPatch.results = h3ResultHistory(segments[index], { ...output, name: `Clip ${index + 1}`,
+                taskId: task.id, ...(binding.generationLogId ? { generationLogId: binding.generationLogId } : {}), inputHash: frozenHash });
         }
         const operations: CanvasOperation[] = [{
             type: "update_h3_segment",
@@ -1471,7 +1468,7 @@ export class BackendDatabase {
             runProgress: Math.max(Number(active?.progress || 0), task.progress),
             runtimeTaskId: String(active?.parentTaskId || (active?.status === "awaiting_confirmation" ? active?.runtimeTaskId : "") || ""),
         };
-        if (output && !inputOutdated) {
+        if (output && segmentPatch.resultStorageKey) {
             nodeMetadataPatch.content = output.url;
             nodeMetadataPatch.storageKey = output.storageKey;
         }

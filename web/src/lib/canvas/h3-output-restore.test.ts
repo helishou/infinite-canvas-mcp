@@ -30,7 +30,7 @@ test("a mapped production Clip records the selected result directly without an e
     const project = (revision: number) => ({ id: "canvas", title: "fixture", revision, createdAt: "", updatedAt: "", nodes: [node], connections: [], chatSessions: [], activeChatId: null, backgroundMode: "lines", showImageInfo: false, globalPrompt: "", viewport: { x: 0, y: 0, k: 1 } });
     const production = { episodeId: "episode", revision: 4, draft: { director: { assets: {} }, clipGroups: [{ id: "SEG1", nodeId: "h3", segmentId: "a" }], keyframes: {}, shots: [] } };
     const operations: Array<Record<string, any>> = [];
-    let projectReads = 0;
+    let projectReads = 0, rejectSelection = false;
     globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = new URL(String(input));
         if (url.pathname === "/canvas/projects/canvas/production-context") return Response.json({ ok: true, context: { role: "episode", canvasId: "canvas", owner: { kind: "episode", id: "episode" } } });
@@ -38,6 +38,7 @@ test("a mapped production Clip records the selected result directly without an e
         if (url.pathname === "/canvas/projects/canvas" && init?.method === "GET") return Response.json({ ok: true, project: project(++projectReads > 1 ? 6 : 5) });
         if (url.pathname === "/drama/episodes/episode/production/ops" && init?.method === "POST") {
             const body = JSON.parse(String(init.body || "{}")); operations.push(...body.ops);
+            if (rejectSelection) return Response.json({ ok: false, error: "stale Clip" }, { status: 409 });
             return Response.json({ ok: true, production: { ...production, revision: 5 } });
         }
         throw new Error(`Unexpected Backend request: ${init?.method || "GET"} ${url.pathname}`);
@@ -55,4 +56,7 @@ test("a mapped production Clip records the selected result directly without an e
     assert.equal(await requestFormalH3OutputSelection("canvas", node as never, input), true);
     assert.equal(operations.length, 1);
     assert.deepEqual(operations[0], { type: "select_director_result", targetKind: "segment", targetId: "SEG1", nodeId: "h3", generationLogId: "log", storageKey: "video:old", canvasRevision: 5 });
+    rejectSelection = true;
+    await assert.rejects(requestFormalH3OutputSelection("canvas", node as never, input), /stale Clip/);
+    assert.equal(operations.length, 2, "a rejected formal write must not fall through to a canvas-only overwrite");
 });

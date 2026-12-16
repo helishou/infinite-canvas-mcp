@@ -125,12 +125,45 @@ function referenceBindingMatch(left: Record<string, any>, right: Record<string, 
 export function remapEditedClipPictureTags(project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>) {
     const prompt = typeof previous.prompt === "string" ? previous.prompt : "";
     if (!/<Picture\s+\d+>/iu.test(prompt)) return prompt;
-    const before = new Map(compileReferenceSubmission(project, previous).references.filter(ref => ref.mediaType === "image").map(ref => [ref.ordinal, ref.id]));
-    const after = new Map(compileReferenceSubmission(project, next).references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal]));
-    return prompt.replace(/<Picture\s+(\d+)>/giu, (tag, number) => {
-        const id = before.get(Number(number)), ordinal = id ? after.get(id) : undefined;
-        return ordinal !== undefined && ordinal !== Number(number) ? "<Picture " + ordinal + ">" : tag;
+    // Always compare editor slots. Dispatch-only scene aliases, panel sheets,
+    // generated outfit guidance and normalized prose must never be persisted.
+    const pictures = (clip: Record<string, unknown>) => compileReferenceSubmission(project, clip)
+        .references.filter(ref => ref.mediaType === "image").map(ref => ref.id);
+    const before = pictures(previous), after = pictures(next);
+    if (before.length === after.length && before.every((id, i) => id === after[i])) return prompt;
+    const duplicate = new Set<string>();
+    const indexSlots = (ids: string[]) => {
+        const byId = new Map<string, number>();
+        ids.forEach((id, i) => {
+            if (byId.has(id)) duplicate.add(id);
+            byId.set(id, i);
+        });
+        return byId;
+    };
+    indexSlots(before);
+    const targets = indexSlots(after);
+    return prompt.replace(/<Picture\s+(\d+)>/giu, (tag, number: string) => {
+        const index = Number(number) - 1, id = before[index];
+        if (!id && !after[index]) return tag; // unrelated, already unresolved
+        const target = targets.get(id);
+        if (!id || target === undefined || duplicate.has(id)) {
+            throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${tag} 引用的图片无法唯一保留（${id || "原编号无绑定"}），请先修改正文中的该标签`),
+                { code: "CLIP_PICTURE_CONFLICT", bindingId: id, picture: Number(number) });
+        }
+        return target === index ? tag : tag.replace(number, String(target + 1));
     });
+}
+
+/** Apply the policy to a matching prompt/binding pair, never the stored compiler receipt. */
+function projectReferencePolicy(project: Record<string, any>, segment: Record<string, any>, data: EpisodeProductionData,
+    targetId: string, previous: Record<string, any> = segment) {
+    const segments = data.director?.source.segments;
+    if (!Array.isArray(segments) || !segments.some(item => String(object(item).id) === targetId && object(item).referenceOverrides)) return;
+    const before = { ...previous };
+    applySegmentReferenceOverrides(segment, segments, targetId);
+    if (before.prompt && before.prompt === segment.prompt) {
+        segment.prompt = remapEditedClipPictureTags(project, before, { ...before, ...segment });
+    }
 }
 
 /** Rebase Picture ordinals by binding identity after H3 references are reordered or extended. */
@@ -873,7 +906,7 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
                 ...(anchor.sourceStorageKey ? { sourceStorageKey: String(anchor.sourceStorageKey) } : {}) };
         }
     }
-    applySegmentReferenceOverrides(segment, d.source.segments, group.id);
+    projectReferencePolicy(project, segment, published, group.id);
     const promptSourceMap = promptSourceMapSchema.safeParse((authored.receipt as Record<string, any>).sourceMap);
     segment.productionClipProjection = { targetId: group.id, sourceHash: authored.sourceHash, artifactId: authored.id, promptHash: authored.sha256,
         promptAssemblyVersion: isSubjectPromptAssembly(d.source) ? 2 : 1, promptSourceMapAvailable: authored.status === "ready" && isSubjectPromptAssembly(d.source) && promptSourceMap.success && promptSourceMap.data.entries.length > 0,
@@ -1009,12 +1042,12 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         const direct = compiled ? undefined : sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty);
         if (direct) {
             // 单一数据源：直投也必须过覆写投影（excluded 过滤/ additions/排序），否则与编译路径两套口径。
-            applySegmentReferenceOverrides(direct, data.director?.source.segments, group.id);
+            projectReferencePolicy(project, direct, data, group.id, existing);
             // 投影哈希在覆写后重算：apply 改了 referenceBindings，旧哈希会误判手动编辑/触发无谓重投。
             const proj = object(direct.productionClipProjection);
             if (Object.keys(proj).length) {
                 direct.productionClipProjection = { ...proj,
-                    fieldHashes: { ...object(proj.fieldHashes), referenceBindings: clipFieldHash(direct.referenceBindings), ...(Array.isArray(direct.referenceOrder) ? { referenceOrder: clipFieldHash(direct.referenceOrder) } : {}) },
+                    fieldHashes: { ...object(proj.fieldHashes), prompt: clipFieldHash(direct.prompt), referenceBindings: clipFieldHash(direct.referenceBindings), ...(Array.isArray(direct.referenceOrder) ? { referenceOrder: clipFieldHash(direct.referenceOrder) } : {}) },
                     inputHash: clipInputHash(direct) };
             }
             result.status = "ready";
@@ -1252,7 +1285,8 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 ...(repairDuration ? { fieldHashes: { ...segment.productionClipProjection.fieldHashes, duration: clipFieldHash(storyboardTotal) } } : {}),
                 nextValues, fieldGroups: projectionGroups, conflicts, manualFields };
             segment = { ...mergedSegment, inputOutdated, productionClipProjection: projection };
-            applySegmentReferenceOverrides(segment, data.director?.source.segments, group.id);
+            projectReferencePolicy(project, segment, data, group.id,
+                !overwriteCompiledPrompt && segment.prompt === existing.prompt ? existing : segment);
             // apply 改了 referenceBindings/referenceOrder：nextValues 里必须同步最终数组，
             // 否则 hasManualProjectionEdits 会把刚投影的内容判成人工改动，下次 prepare 又按旧 nextValues 复活。
             const finalProj = object(segment.productionClipProjection);
@@ -1272,7 +1306,7 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         return { segment, result };
     } catch (error) {
         const compilation = error as { code?: string; staleReason?: string };
-        result.diagnostics.push({ code: compilation.code?.startsWith("COMPILATION_ARTIFACT_") ? compilation.code : "CLIP_INPUT_BLOCKED",
+        result.diagnostics.push({ code: compilation.code === "CLIP_PICTURE_CONFLICT" || compilation.code?.startsWith("COMPILATION_ARTIFACT_") ? compilation.code : "CLIP_INPUT_BLOCKED",
             message: error instanceof Error ? error.message : String(error), ...(compilation.staleReason ? { staleReason: compilation.staleReason } : {}) });
         return { result };
     }

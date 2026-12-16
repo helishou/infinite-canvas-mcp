@@ -2625,6 +2625,20 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             return { target: null, error: (error as Error).message };
         }
     }, [editingSegmentId, ep.id, ep.canvasId, panelCanvas.data, production?.draft?.clipGroups]);
+    // A successful reorder updates the confirmed Clip and its Picture numbers
+    // together. Only follow it in a clean editor still showing that same Clip.
+    const lastConfirmed = useRef<{ nodeId: string; segmentId: string; revision: number; prompt: string } | null>(null);
+    useLayoutEffect(() => {
+        const target = panelSnapshot.target, prior = lastConfirmed.current;
+        const prompt = target?.seg?.prompt;
+        if (!target || typeof prompt !== "string") { lastConfirmed.current = null; return; }
+        lastConfirmed.current = { nodeId: target.nodeId, segmentId: target.canvasSegmentId, revision: target.revision, prompt };
+        if (!prior || target.nodeId !== prior.nodeId || target.canvasSegmentId !== prior.segmentId
+            || target.revision <= prior.revision || prior.prompt !== promptBaseline || prompt === prior.prompt
+            || editPrompt !== promptBaseline || savingPrompt) return;
+        setEditPrompt(prompt);
+        setPromptBaseline(prompt);
+    }, [panelSnapshot.target, promptBaseline, editPrompt, savingPrompt]);
     // A late preview must not overwrite a newer raw copy, draft or another Clip's clipboard.
     const pendingCopy = useRef<AbortController | null>(null);
     useLayoutEffect(() => () => pendingCopy.current?.abort(), [
@@ -3132,6 +3146,16 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         return () => { cancelled = true; };
     }, [editingSegmentId, panelSnapshot, production, panelCanvas.error, studioClient, studioScope]);
 
+    // Commit the exact Clip and the production revision shown in this editor.
+    // Retrying the same stale order against freshly fetched revisions loses edits.
+    const saveReferenceOrder = async (truth: SegmentReferenceTruth, order: string[], disabled: string[]) => {
+        if (!production || !editingSegmentId) throw new Error("制作稿已变化，请刷新后重试");
+        if (promptDirty || savingPrompt) throw new Error("请先保存当前提示词，再调整参考图");
+        await editEpisodeProduction(ep.id as never, production.revision, [{
+            type: "set_segment_reference_policy", segmentId: editingSegmentId, mode: "manual", order, disabled,
+            canvasEdit: { projectId: truth.canvasId, nodeId: truth.nodeId, segmentId: truth.canvasSegmentId, expectedCanvasRevision: truth.revision },
+        }]);
+    };
     /** 组内上移/下移：改 order（稳定 binding id 数组），保留当前 disabled，写 mode=manual。 */
     const handleReferenceMove = async (index: number, delta: number) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
@@ -3141,11 +3165,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         [ids[index], ids[target]] = [ids[target], ids[index]];
         setRefBusy(`move:${index}`);
         try {
-            await commitProductionOps(ep.id as never, [{
-                type: "set_segment_reference_policy", segmentId: editingSegmentId,
-                mode: "manual", order: ids, disabled: refTruth.disabled,
-            }]);
-            await prepareSegmentReference(ep.id as never, editingSegmentId);
+            await saveReferenceOrder(refTruth, ids, refTruth.disabled);
             message.success(delta < 0 ? "参考图已上移，画布已按新顺序投影" : "参考图已下移，画布已按新顺序投影");
             onChanged?.();
         } catch (error) { message.error(`参考图排序失败：${(error as Error).message}`); }
@@ -3156,11 +3176,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         const disabled = enabled ? refTruth.disabled.filter(id => id !== bindingId) : [...new Set([...refTruth.disabled, bindingId])];
         setRefBusy(`toggle:${bindingId}`);
         try {
-            await commitProductionOps(ep.id as never, [{
-                type: "set_segment_reference_policy", segmentId: editingSegmentId,
-                mode: "manual", order: refTruth.order, disabled,
-            }]);
-            await prepareSegmentReference(ep.id as never, editingSegmentId);
+            await saveReferenceOrder(refTruth, refTruth.order, disabled);
             message.success(enabled ? "参考图已启用，画布已同步" : "参考图已禁用，不随本段视频请求发送");
             onChanged?.();
         } catch (error) { message.error(`参考图启停失败：${(error as Error).message}`); }
@@ -5044,7 +5060,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 <Eye className="size-3" /> 预览
                                                             </button>
                                                         ) : null}
-                                                        {v.storageKey && !v.current ? (
+                                                        {v.storageKey && !v.current && (v.canvasKept || v.version !== null) ? (
                                                             <Popconfirm
                                                                 title={`把 V${v.version ?? "?"} 设为本段当前视频？`}
                                                                 description="只改本段当前版本，成片会标记为需重新合成。不会重新生成，也不删除其它版本。"

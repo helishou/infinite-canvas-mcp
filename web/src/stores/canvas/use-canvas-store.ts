@@ -313,7 +313,8 @@ async function hydrateCanvasProjectsFromLocalStore() {
             if (pendingDeletedProjectIds.has(command.projectId) || projects.some((project) => project.id === command.projectId)) continue;
             if (isCanvasConflictBaseline(command.base)) continue; // 作用域基线无法还原整图投影，等远端加载
             projects.push(projectCanvasCommands(command.base).projection);
-            syncBases.set(command.projectId, command.base);
+            // 无 revision 的完整基线只是未创建画布的初始种子，不是 Backend 已确认的项目。
+            if (command.base.revision !== undefined || command.baseRevision !== undefined) syncBases.set(command.projectId, command.base);
         }
         const normalizedProjects = projects.map(normalizeProjectMediaUrls);
         const currentProjects = useCanvasStore.getState().projects;
@@ -334,16 +335,41 @@ async function hydrateCanvasProjectsFromLocalStore() {
     }
 }
 
+function needsCanvasDetail(command: CanvasCommand<CanvasProject | CanvasConflictBaseline>) {
+    // 目录重命名/移动仍可只用摘要；取原回执或回放节点编辑不能把摘要当作空图。
+    return command.baseRevision !== undefined || command.operations.some((op) => op.type !== "update_project");
+}
+
 async function syncCanvasProjects(projects: CanvasProject[], generation: number, forceBackend = false) {
     if (!backendCanvasHydrated || (!forceBackend && !useBackendStore.getState().connected)) return;
     if (getBackendUrl() !== commandBackend) throw new Error("后台地址已改变，请刷新后同步原后台草稿");
-    for (const project of projects) {
+    // 命令先于本地快照落盘。已发送的命令还会暂缓对应 SSE/摘要，故不能只遍历列表。
+    const targets = new Map<string, CanvasProject | undefined>(projects.map((project) => [project.id, project]));
+    for (const command of pendingCommands.list()) {
+        const cached = targets.get(command.projectId);
+        if (!cached || (cached.summary && needsCanvasDetail(command))) targets.set(command.projectId, undefined);
+    }
+    for (const [id, cached] of targets) {
         if (generation !== syncGeneration) return;
-        const blocked = useCanvasStore.getState().canvasConflicts[project.id];
+        if (pendingDeletedProjectIds.has(id)) continue;
+        const blocked = useCanvasStore.getState().canvasConflicts[id];
         if (blocked) {
             // 旧版本把确定性 400 也做成全局冲突锁；加载新代码后自动拆掉这把锁。
-            if (blocked.reason === "rejected" && isDeterministicRejection(blocked.message)) useCanvasStore.getState().clearCanvasConflict(project.id);
+            if (blocked.reason === "rejected" && isDeterministicRejection(blocked.message)) useCanvasStore.getState().clearCanvasConflict(id);
             else continue;
+        }
+        let project = cached;
+        if (!project) {
+            // 没有完整快照时只向原后台取详情，不能由作用域基线或列表摘要创建画布。
+            try {
+                const remote = normalizeProjectMediaUrls((await fetchBackendProject(id)).project as unknown as CanvasProject);
+                if (pendingDeletedProjectIds.has(id)) continue;
+                if (remote.id !== id || remote.summary || !Number.isSafeInteger(remote.revision)) throw new Error("未取得目标画布的完整版本");
+                project = restorePendingProjection(remote);
+            } catch (error) {
+                console.error("未能恢复画布详情，原命令仍保留", error);
+                continue;
+            }
         }
         let active: CanvasCommand<CanvasProject | CanvasConflictBaseline> | undefined;
         try {
@@ -1175,18 +1201,22 @@ export function detectCanvasConflicts(pendingOps: Array<Record<string, unknown>>
     return targets;
 }
 
-/** 把后端远端项目合并进本地 store（不会修改任何用户字段）并推进 syncBase，
- *  用于"采用远端"决策：直接拿远端覆盖本地，等价于丢弃本地未提交 ops。 */
-function adoptRemoteProject(remote: CanvasProject) {
+/** 权威基线只存 Backend 快照；恢复时展示未确认命令在其上的投影。 */
+function adoptRemoteProject(remote: CanvasProject, projection = remote) {
+    syncBases.set(remote.id, remote);
     useCanvasStore.setState((state) => {
         const nextProjects = state.projects.some((p) => p.id === remote.id)
-            ? state.projects.map((p) => p.id === remote.id ? { ...remote, viewport: p.viewport } : p)
-            : [remote, ...state.projects];
-        persistCurrentCanvasSnapshot();
+            ? state.projects.map((p) => p.id === remote.id ? { ...projection, viewport: p.viewport } : p)
+            : [projection, ...state.projects];
         return { projects: nextProjects, backendRevisions: { ...state.backendRevisions, [remote.id]: Number(remote.revision || 0) } };
     });
-    syncBases.set(remote.id, remote);
     persistCurrentCanvasSnapshot();
+}
+
+function restorePendingProjection(remote: CanvasProject) {
+    const { projection } = projectCanvasCommands(remote);
+    adoptRemoteProject(remote, projection);
+    return projection;
 }
 
 /** 本地回放 Backend 画布 op：与未确认命令投影共用同一份实现（lib/canvas/canvas-delta）。 */
@@ -1253,8 +1283,16 @@ export function applyBackendCanvasEvent(event: unknown, preservePendingLocalChan
     const entityId = typeof value.entityId === "string" ? value.entityId : "";
     const unconfirmed = pendingCommands.list(entityId)[0];
     if (entityId && unconfirmed?.baseRevision !== undefined && !unconfirmed.rejected) {
-        // 可能已提交但丢回执；先重放原请求取回执，不能把自己的提交误判为远端冲突。
-        pendingCommandEvents.set(entityId, [...(pendingCommandEvents.get(entityId) || []), event]);
+        // 完整详情可推进基线，但仍按原信封取回执，不把自己的提交误判为远端冲突。
+        // 后续未发送命令用最新详情；否则旧回执会把它们带回另一窗口提交之前。
+        if (isProject(payload) && !payload.summary && payload.id === entityId && !pendingDeletedProjectIds.has(entityId)) {
+            const base = syncBases.get(entityId);
+            if (!base || Number(payload.revision) > Number(base.revision || 0) || (base.summary && payload.revision === base.revision)) {
+                restorePendingProjection(normalizeProjectMediaUrls(payload));
+            }
+        } else {
+            pendingCommandEvents.set(entityId, [...(pendingCommandEvents.get(entityId) || []), event]);
+        }
         scheduleCanvasSync();
         return;
     }
@@ -1282,6 +1320,10 @@ export function applyBackendCanvasEvent(event: unknown, preservePendingLocalChan
     }
     if (projects[0]?.summary) {
         const local = useCanvasStore.getState().projects.find((project) => project.id === projects[0].id);
+        if (local?.summary && pendingCommands.list(local.id).some(needsCanvasDetail)) {
+            scheduleCanvasSync();
+            return;
+        }
         if (local && !local.summary) {
             if (Number(projects[0].revision || 0) > Number(syncBases.get(local.id)?.revision || 0)) {
                 void recoverCanvasProjectSnapshot(local.id).catch((error) => console.error("画布详情恢复失败", error));

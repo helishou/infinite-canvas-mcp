@@ -1,3 +1,4 @@
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { productionSceneEntries } from "@basketikun/canvas-agent/drama/production-contract";
 import { productionSegments, productionShots, productionSegmentRuntimeMatches, shotTitle } from "@/lib/production-source";
 import type { EpisodeProduction, ProductionCanvasContext, ProductionPresentation } from "@/services/backend-api";
@@ -108,7 +109,8 @@ export function productionObjectState(production: EpisodeProduction, object: Pro
     const storageKey = object.targetKind === "segment" ? runtime?.resultStorageKey : frame?.storageKey || asset?.storageKey;
     const verdict = review?.verdict;
     const status = working ? "working" : failed ? "failed" : asset?.inputOutdated || sourceSegment?.inputOutdated || runtime?.inputOutdated ? "outdated" : verdict === "rejected" || verdict === "needs-redo" ? "rejected" : asset?.status === "rejected" ? "rejected" : verdict === "approved" || verdict === "auto-accepted" || asset?.status === "approved" || Boolean(storageKey && object.targetKind !== "segment") ? "approved" : storageKey ? "complete" : "planned";
-    return { status, working, assetId, storageKey };
+    const generationLogId = object.targetKind === "segment" ? String(runtime?.generationLogId || selectedH3Take(runtime)?.generationLogId || "") : undefined;
+    return { status, working, assetId, storageKey, generationLogId };
 }
 
 export function productionObjectPrompt(object: ProductionObject) {

@@ -47,3 +47,25 @@ export async function writeBackH3Task(stores: Stores, events: BackendEventBus, t
     if (saved.log) events.publish({ type: "generation-log.updated", entityId: saved.log.id, payload: saved.log });
     return true;
 }
+
+/** Keep same-byte takes distinct; only an exact receipt may replace its own entry. */
+export function h3ResultHistory(clip: Record<string, unknown>, next: Record<string, unknown>, prepend = false) {
+    const history = Array.isArray(clip.results) ? clip.results as Record<string, unknown>[] : [];
+    const same = (item: Record<string, unknown>) => item?.storageKey === next.storageKey &&
+        (next.generationLogId ? item.generationLogId === next.generationLogId
+            : !item.generationLogId && item.taskId === next.taskId);
+    const result = { ...history.find(same), ...next };
+    const kept = history.filter(item => !same(item));
+    return prepend ? [result, ...kept] : [...kept, result];
+}
+
+/** Common runtime patch for verified restores; do not infer a task from the node's live state. */
+export function restoredH3Output(clip: Record<string, unknown>, output: Record<string, unknown>) {
+    const url = `/media/${encodeURIComponent(String(output.storageKey))}`;
+    return {
+        result: url, resultStorageKey: output.storageKey, generationLogId: output.generationLogId || "",
+        results: h3ResultHistory(clip, { ...output, url, source: "restore" }, true),
+        status: "success", progress: 1, runtimeTaskId: "", parentTaskId: "", errorDetails: "", cacheFingerprint: "",
+        firstPassReady: false, firstPassResult: "", firstPassStorageKey: "", firstPassFingerprint: "",
+    };
+}
