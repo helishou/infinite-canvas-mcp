@@ -332,6 +332,21 @@ test("角色组派生 binding 的存量快照被逐条覆盖，id 与顺序保�
     assert.equal(outfit1?.subjectId, "shen-hou");
 });
 
+test("disabling an earlier outfit keeps the saved Picture slot for the selected replacement", () => {
+    const segment = groupSegment([]);
+    const group = segment.h3CharacterGroups["group-1"];
+    const second = characterGroupBindings(group)[1];
+    const scene = { id: "scene", assetId: "scene", label: "Scene", role: "scene", enabled: true, usage: "reference",
+        tags: [], storageKey: "image:room", mediaType: "image" };
+    segment.referenceBindings = [scene, second];
+    Object.assign(segment, { referenceOrder: [second.id, scene.id] });
+    group.outfits[0].enabled = false;
+    segment.prompt = "<Picture 1> is the actor; <Picture 2> is the room.";
+    const result = compileReferenceSubmission(groupProject, segment);
+    assert.deepEqual(result.references.map(ref => [ref.token, ref.storageKey]), [["<Picture 1>", "image:b"], ["<Picture 2>", "image:room"]]);
+    assert.equal(result.compiledPrompt, segment.prompt);
+});
+
 test("角色组没有任何启用服装时只提交手工参考，不产生空派生行", () => {
     const segment = groupSegment([]);
     segment.h3CharacterGroups["group-1"].outfits.forEach((outfit) => { outfit.enabled = false; });

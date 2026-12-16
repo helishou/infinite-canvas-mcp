@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import test from "node:test";
-import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
-import { refsForSegment } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, productionClipProjection, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
+import { refsForSegment, refsForSubmission } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
 
@@ -412,6 +414,117 @@ test("段级换造型的 lookOverrides 覆盖画布已有绑定，而不是只�
     assert.equal(segment!.referenceBindings[0].subjectId, "SUB-1", "同时补齐主体身份");
     assert.equal(segment!.referenceBindings[0].pictureBindingId, "PB-NEW", "投影要落到被选中的服装绑定，而不是停在默认身份绑定");
     assert.deepEqual(segment!.referenceBindings[0].picturePurpose, ["clothing"], "参考绑定应带服装用途");
+});
+
+test("source projection replaces one outfit slot and keeps the effective Picture list stable on replay", () => {
+    const data = structuredClone(twoSceneProduction) as any;
+    const lookId = "picture:SUB-1:clip:look:image%3Anew";
+    const subject = { id: "SUB-1", kind: "character", entityRef: { id: "CHAR" }, pictureBindings: [
+        { id: lookId, assetId: "actor", sourceNode: { nodeId: "CHAR" }, selection: { mode: "selected_result", resultId: "CHAR:character-image:image:new" }, provides: ["clothing"] },
+    ] };
+    data.director.source.subject_registry = [subject];
+    data.director.source.segments[0] = { id: "CLIP_A", mode: "Ref2VA", referenceOverrides: {
+        mode: "auto", lookOverrides: [{ subjectId: "SUB-1", fromStorageKey: "image:old", toStorageKey: "image:new" }],
+    } };
+    const binding = (id: string, storageKey: string, fields = {}) => ({
+        id, assetId: id, label: id, storageKey, mediaType: "image", enabled: true, usage: "reference", role: "other", ...fields,
+    });
+    const existing = {
+        id: "clip-a", prompt: "Actor <Picture 1>, guest <Picture 2>, room <Picture 3>.",
+        referenceBindings: [
+            binding("actor-old", "image:old", { subjectId: "SUB-1", groupId: "ACTOR", outfitId: "old", sourceNodeId: "CHAR" }),
+            binding("guest", "image:old", { subjectId: "SUB-2" }),
+            binding("room", "image:room", { role: "scene" }),
+            binding("new-snapshot", "image:new", { pictureBindingId: lookId }),
+        ],
+        referenceOrder: ["actor-old", "guest", "room", "new-snapshot"],
+        h3CharacterGroups: { ACTOR: { id: "ACTOR", subjectId: "SUB-1", characterNodeId: "CHAR", outfitEnabled: true, outfits: [
+            { id: "old", storageKey: "image:old", enabled: true },
+            { id: "new", storageKey: "image:new", enabled: true },
+        ] } },
+    };
+    const group = { id: "CLIP_A", nodeId: "H3-A", shotIds: [] } as any;
+    const canvas = project(h3Node("H3-A", "SC-A", []));
+    const snapshot = structuredClone(existing);
+    const next = sourceDirectSegment(canvas, data, group, "clip-a", existing, {}, false)!;
+    assert.deepEqual(next.referenceBindings.map((ref: any) => [ref.id, ref.storageKey]), [
+        ["actor-old", "image:new"], ["guest", "image:old"], ["room", "image:room"],
+    ]);
+    assert.deepEqual(next.referenceOrder, ["actor-old", "guest", "room"]);
+    assert.deepEqual(next.h3CharacterGroups.ACTOR.outfits.map((outfit: any) => [outfit.id, outfit.enabled]), [["old", false], ["new", true]]);
+    assert.deepEqual(compileReferenceSubmission(canvas, next).references.map(({ storageKey, token }) => [storageKey, token]), [
+        ["image:new", "<Picture 1>"], ["image:old", "<Picture 2>"], ["image:room", "<Picture 3>"],
+    ]);
+    assert.deepEqual(refsForSubmission(next as any).map(ref => ref.storageKey), ["image:new", "image:old", "image:room"]);
+    assert.deepEqual(sourceDirectSegment(canvas, data, group, "clip-a", next, {}, false), next);
+    data.director.source.segments[0].referenceOverrides = {
+        ...data.director.source.segments[0].referenceOverrides, mode: "manual", disabled: ["actor-old"],
+    };
+    const disabled = productionClipProjection(canvas, data, group, "clip-a", next).segment!;
+    assert.deepEqual(compileReferenceSubmission(canvas, disabled).references.map(ref => ref.storageKey), ["image:old", "image:room"],
+        "an explicit disable still wins over selecting the replacement outfit");
+    assert.deepEqual(existing, snapshot, "projection is not allowed to mutate the prior Clip or its source catalog");
+});
+
+test("applying a compiled look uses the explicit media for both the prompt and the character group", () => {
+    const data = structuredClone(twoSceneProduction) as any;
+    const lookId = "picture:SUB-1:clip:look:image%3Anew";
+    const picture = (id: string, selection: Record<string, unknown>) =>
+        ({ id, assetId: "actor", sourceNode: { nodeId: "CHAR" }, selection, provides: ["identity"] });
+    const prompt = "subject_definitions:\n<Subject 1> Actor is from <Picture 1>.\n\nsummary:\nA scene.\n\ndetailed_description:\n<Picture 1> Actor, <Picture 2> guest, <Picture 3> room.\n\noverall_soundscape:\nNone.\n\nnon_diegetic_music:\nNone.";
+    const hash = createHash("sha256").update(prompt).digest("hex");
+    const group = data.clipGroups[0];
+    const source = data.director.source;
+    data.shots = [{ id: "SH-A", title: "A" }];
+    Object.assign(source, { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+        subject_registry: [{ id: "SUB-1", kind: "character", entityRef: { id: "CHAR" }, pictureBindings: [
+            picture("old", { mode: "node_selection" }), picture(lookId, { mode: "selected_result", resultId: "CHAR:character-image:image:new" }),
+        ] }],
+    });
+    source.shots[0].subject_usages = [{ subjectId: "SUB-1", presentation: "visible", pictureBindingMode: "explicit", pictureBindingIds: [lookId] }];
+    source.segments[0] = { id: "CLIP_A", shot_ids: ["SH-A"], mode: "Ref2VA", referenceOverrides: { mode: "auto",
+        lookOverrides: [{ subjectId: "SUB-1", fromStorageKey: "image:old", toStorageKey: "image:new" }] } };
+    data.director.sourceHash = "a".repeat(64);
+    data.director.engine = { compilerHash: "" };
+    data.director.boundaries = [];
+    data.director.artifacts = [{ id: "compiled", kind: "h3", targetId: group.id, status: "ready", sha256: hash,
+        sourceHash: data.director.sourceHash, prompt, receipt: { sourceHash: data.director.sourceHash, promptHash: hash },
+        references: [
+            { label: "<Picture 1>", nodeId: "CHAR", assetId: "actor", subjectId: "SUB-1", role: "other", storageKey: "image:new" },
+            { label: "<Picture 2>", role: "reference", storageKey: "image:guest" },
+            { label: "<Picture 3>", role: "environment", storageKey: "image:room" },
+        ],
+    }];
+    const catalog = [
+        { storageKey: "image:old", url: "/old.png", outfit: "Default", fromChapter: 1, toChapter: 10 },
+        { storageKey: "image:new", url: "/new.png", outfit: "Chosen" },
+    ];
+    const canvas = project(h3Node("H3-A", "SC-A", []), { id: "CHAR", type: "character", metadata: { characterImages: catalog, characterPrimaryIndex: 0, characterAssetId: "actor" } });
+    const existing = { ...projectedClip("clip-a", "CLIP_A"), resultStorageKey: "video:previous", referenceBindings: [
+        { id: "stale-extra", assetId: "actor", subjectId: "SUB-1", storageKey: "image:new", role: "other", mediaType: "image", enabled: true },
+    ], h3CharacterGroups: { ACTOR: { id: "ACTOR", subjectId: "SUB-1", characterNodeId: "CHAR", outfits: [
+        { id: "old", storageKey: "image:old", enabled: true },
+        { id: "new", storageKey: "image:new", enabled: true },
+    ] } } };
+    const old = structuredClone(existing);
+    const beforeCatalog = structuredClone(catalog);
+    const projected = productionClipProjection(canvas, data, group, existing.id, existing, true, {}, undefined, [3]);
+    assert.equal(projected.result.status, "ready", JSON.stringify(projected.result));
+    assert.equal(projected.result.referenceCount, 3, JSON.stringify({ refs: projected.segment?.referenceBindings, groups: projected.segment?.h3CharacterGroups, diagnostics: projected.result.diagnostics }));
+    const segment = projected.segment!;
+    const effective = compileReferenceSubmission(canvas, segment);
+    assert.deepEqual(effective.references.map(({ storageKey, token }) => [storageKey, token]), [
+        ["image:new", "<Picture 1>"], ["image:guest", "<Picture 2>"], ["image:room", "<Picture 3>"],
+    ]);
+    assert.match(effective.compiledPrompt, /<Subject 1> Actor is from <Picture 1>/);
+    assert.doesNotMatch(effective.compiledPrompt, /<Picture 4>/);
+    assert.deepEqual(effective.issues.filter(issue => issue.code === "duplicate_reference_media" || issue.code === "prompt_reference_identity_unused"), []);
+    assert.deepEqual(refsForSubmission(segment as any).map(ref => ref.storageKey), ["image:new", "image:guest", "image:room"]);
+    assert.equal(segment.referenceBindings.filter((ref: any) => ref.storageKey === "image:new").length, 1);
+    assert.equal(segment.referenceBindings.find((ref: any) => ref.storageKey === "image:new").groupId !== undefined, true);
+    assert.equal(segment.inputOutdated, true, "an archived video is marked outdated without deleting it");
+    assert.deepEqual(existing, old);
+    assert.deepEqual(catalog, beforeCatalog);
 });
 
 test("重拆镜后新段即使源稿不存绑定，也按镜头结构化引用现算真实参考图", () => {

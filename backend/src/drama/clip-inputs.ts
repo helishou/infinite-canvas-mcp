@@ -111,6 +111,8 @@ function enabledImageBindings(value: unknown) {
 function referenceBindingMatch(left: Record<string, any>, right: Record<string, any>) {
     const leftId = String(left.id || left.bindingId || ""), rightId = String(right.id || right.bindingId || "");
     if (leftId && rightId && leftId === rightId) return true;
+    const leftPicture = String(left.pictureBindingId || ""), rightPicture = String(right.pictureBindingId || "");
+    if (leftPicture && leftPicture === rightPicture) return true;
     const leftAssetId = String(left.assetId || ""), rightAssetId = String(right.assetId || "");
     const leftNodeId = String(left.sourceNodeId || ""), rightNodeId = String(right.sourceNodeId || "");
     const leftMedia = String(left.storageKey || left.url || ""), rightMedia = String(right.storageKey || right.url || "");
@@ -554,6 +556,111 @@ function formalSubjectIdForCharacterGroup(value: unknown, subjectsById: Map<stri
     const candidates = subjectIdsBySourceNode.get(nodeId);
     return candidates?.size === 1 ? [...candidates][0] : "";
 }
+function pictureBindingSelectsMedia(picture: Record<string, any>, key: string) {
+    if (!key) return false;
+    const selection = object(picture.selection);
+    const resultId = String(selection.resultId || "");
+    return [String(picture.storageKey || ""), String(selection.storageKey || ""), resultId.split(":character-image:").at(-1)].includes(key);
+}
+
+/**
+ * Project a Shot's explicit look choice onto this Clip only. A saved loose
+ * snapshot and a character-group slot are two representations of the same
+ * selection, not two inputs. Never select or deduplicate by media alone.
+ */
+function applyClipLookSelection(segment: Record<string, any>, source: Record<string, any>, targetId: string) {
+    const sourceSegment = (Array.isArray(source.segments) ? source.segments : []).map(object)
+        .find(row => String(row.id || "") === targetId);
+    const policy = object(sourceSegment?.referenceOverrides);
+    const overrides = policy.lookOverrides;
+    if (!Array.isArray(overrides) || !overrides.length) return;
+    const exclusions = new Set((Array.isArray(policy.excluded) ? policy.excluded : []).map(value => String(object(value).storageKey || "")));
+    const disabledIds = new Set(policy.mode === "manual" && Array.isArray(policy.disabled) ? policy.disabled.map(String) : []);
+    const subjects = (Array.isArray(source.subject_registry) ? source.subject_registry : []).map(object);
+    const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(subjects);
+    let bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(object);
+    const groups = { ...object(segment.h3CharacterGroups) };
+    let changed = false, groupsChanged = false;
+    const order = Array.isArray(segment.referenceOrder) ? segment.referenceOrder.map(String) : [];
+    const aliases = new Map<string, string>();
+    for (const raw of overrides) {
+        const entry = object(raw), from = String(entry.fromStorageKey || ""), to = String(entry.toStorageKey || "");
+        const subjectId = String(entry.subjectId || ""), subject = subjectsById.get(subjectId);
+        if (!subject || !from || !to || from === to) continue;
+        const pictures = (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object);
+        const pictureIds = new Set(pictures.map(picture => String(picture.id || "")).filter(Boolean));
+        const newPictures = pictures.filter(picture => pictureBindingSelectsMedia(picture, to));
+        const picture = newPictures.length === 1 ? newPictures[0] : undefined;
+        const pictureBindingId = String(picture?.id || "");
+        const purpose = Array.isArray(picture?.provides) ? picture.provides.map(String) : undefined;
+        const scopedGroups = Object.entries(groups).filter(([, group]) =>
+            formalSubjectIdForCharacterGroup(group, subjectsById, subjectIdsBySourceNode) === subjectId);
+        const groupIds = new Set(scopedGroups.map(([id]) => id));
+        const matches = (binding: Record<string, any>) => {
+            if (String(binding.mediaType || "image") !== "image"
+                || ["storyboard", "keyframe", "scene", "environment", "prop", "continuity_anchor"].includes(String(binding.role || ""))) return false;
+            const key = String(binding.storageKey || "");
+            if (key !== from && key !== to) return false;
+            const explicitSubject = String(binding.subjectId || "");
+            if (explicitSubject && subjectsById.has(explicitSubject) && explicitSubject !== subjectId) return false;
+            if (explicitSubject === subjectId || pictureIds.has(String(binding.pictureBindingId || ""))
+                || groupIds.has(String(binding.groupId || ""))) return true;
+            const nodeSubjects = subjectIdsBySourceNode.get(String(binding.sourceNodeId || ""));
+            if (nodeSubjects?.size === 1 && nodeSubjects.has(subjectId)) return true;
+            // A single old untyped character binding imported without identity
+            // can be upgraded; never match an explicitly different subject.
+            return key === from && !explicitSubject && !binding.sourceNodeId && !binding.groupId && !binding.pictureBindingId
+                && ["character", "character_identity", "character_turnaround"].includes(String(binding.role || ""))
+                && bindings.filter(ref => ref.storageKey === from).length === 1;
+        };
+        const matched = bindings.filter(matches);
+        const previous = matched.find(ref => ref.storageKey === from) ?? matched[0];
+        const slots = scopedGroups.flatMap(([id, value]) => {
+            const group = object(value);
+            return (Array.isArray(group.outfits) ? group.outfits : []).map(object)
+                .filter(outfit => outfit.id && String(outfit.storageKey || "") === to).map(outfit => ({ id, group, outfit }));
+        });
+        const linkedSlots = slots.filter(slot => previous?.groupId === slot.id);
+        const slot = linkedSlots.length === 1 ? linkedSlots[0] : slots.length === 1 ? slots[0] : undefined;
+        if (!previous && !slot) continue;
+        const enabled = !exclusions.has(to) && (!previous || previous.enabled !== false && !disabledIds.has(String(previous.id || "")));
+        for (const [id, value] of scopedGroups) {
+            const group = object(value);
+            if (!Array.isArray(group.outfits)) continue;
+            const outfits = group.outfits.map((rawOutfit: unknown) => {
+                const outfit = object(rawOutfit);
+                if (id === slot?.id && outfit.id === slot.outfit.id) return {
+                    ...outfit, enabled, ...(pictureBindingId ? { pictureBindingId } : {}),
+                    ...(purpose?.length ? { picturePurpose: purpose } : {}),
+                };
+                return outfit.storageKey === from || (slot && outfit.storageKey === to) ? { ...outfit, enabled: false } : outfit;
+            });
+            groups[id] = { ...group, outfits, outfitEnabled: outfits.some(outfit => outfit.enabled !== false) };
+            groupsChanged = true;
+        }
+        if (!previous) continue;
+        const { groupId: _oldGroup, outfitId: _oldOutfit, url: _oldUrl, pictureBindingId: _oldPicture, picturePurpose: _oldPurpose, ...metadata } = previous;
+        const next: Record<string, any> = {
+            ...metadata, storageKey: to, subjectId, enabled,
+            ...(pictureBindingId ? { pictureBindingId } : {}),
+            ...(purpose?.length ? { picturePurpose: purpose, tags: [...new Set([...(Array.isArray(metadata.tags) ? metadata.tags : []), ...purpose])] } : {}),
+            ...(slot ? { groupId: slot.id, outfitId: slot.outfit.id, sourceNodeId: slot.group.characterNodeId,
+                role: slot.outfit.role || "character_turnaround" } : {}),
+        };
+        const matchedSet = new Set(matched);
+        bindings = bindings.flatMap(ref => ref === previous && !exclusions.has(to) ? [next] : matchedSet.has(ref) ? [] : [ref]);
+        for (const ref of matched) if (ref.id && ref.id !== next.id && next.id) aliases.set(String(ref.id), String(next.id));
+        changed = true;
+    }
+    if (groupsChanged) segment.h3CharacterGroups = groups;
+    if (changed) {
+        segment.referenceBindings = bindings;
+        const liveIds = bindings.map(binding => String(binding.id || "")).filter(Boolean);
+        const live = new Set(liveIds);
+        segment.referenceOrder = [...new Set([...order.map(id => aliases.get(id) || id).filter(id => live.has(id)), ...liveIds])];
+    }
+}
+
 function reconcileSubjectImageReferences(segment: Record<string, any>, director: NonNullable<EpisodeProductionData["director"]>, group: EpisodeProductionData["clipGroups"][number], compiledBindings?: unknown) {
     if (!isSubjectPromptAssembly(director.source)) return;
     const subjects = (Array.isArray(director.source.subject_registry) ? director.source.subject_registry : []).map(object);
@@ -675,10 +782,14 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         if (!subjectId) return undefined;
         const subject = (Array.isArray(d.source.subject_registry) ? d.source.subject_registry : [])
             .map(object).find(item => String(item.id || "") === subjectId);
-        const matches = (Array.isArray(subject?.pictureBindings) ? subject.pictureBindings : []).map(object)
-            .filter(binding => String(object(binding.sourceNode).nodeId || "") === String(ref.nodeId || "")
+        const pictures = (Array.isArray(subject?.pictureBindings) ? subject.pictureBindings : []).map(object);
+        const exact = ref.pictureBindingId && pictures.find(binding => binding.id === ref.pictureBindingId);
+        if (exact) return exact;
+        const matches = pictures.filter(binding => String(object(binding.sourceNode).nodeId || "") === String(ref.nodeId || "")
                 && String(binding.assetId || "") === String(ref.assetId || ""));
-        return matches.length === 1 ? matches[0] : undefined;
+        const explicit = matches.filter(binding => object(binding.selection).mode === "selected_result"
+            && pictureBindingSelectsMedia(binding, String(ref.storageKey || "")));
+        return explicit.length === 1 ? explicit[0] : matches.length === 1 ? matches[0] : undefined;
     };
     // 造型章节范围（影策 DefaultLook 等价）：章序号真值来自 drama_episodes.chapter_ids_json
     // → source_chapters.chapter_index，经编译输入传入。老剧目没有章列表时为空，选图保持
@@ -691,13 +802,18 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
             ? { ...ref, storageKey: override.storageKey, ...(override.url ? { url: override.url } : {}) }
             : ref;
     };
-    const bindings: Array<Record<string, unknown>> = authored.references.map((rawRef, index) => {
-        // 段级显式选中的造型（selected_result 绑定）优先于章节默认造型，与影策「镜头指定 > 本集默认」同序；
-        // 否则用户按段换过的造型会被章节覆写悄悄改回去。其余引用仍按章节区间选图。
+    // Both the snapshot and its group consume the same chapter / explicit look
+    // selection. Resolving the chapter again for the group can revive the old look.
+    const selectedReferences = authored.references.map(rawRef => {
         const rawSubjectIds = subjectIdsByAsset.get(String(rawRef.assetId || ""));
-        const subjectId = rawRef.role === "keyframe" || rawRef.role === "storyboard" || rawSubjectIds?.size !== 1 ? undefined : [...rawSubjectIds][0];
-        const ref = pictureBindingFor(rawRef, subjectId)?.selection?.mode === "selected_result" ? rawRef : chapterRef(rawRef);
-        const pictureBinding = pictureBindingFor(ref, subjectId);
+        const subjectId = rawRef.role === "keyframe" || rawRef.role === "storyboard" ? undefined
+            : String(rawRef.subjectId || "") || (rawSubjectIds?.size === 1 ? [...rawSubjectIds][0] : undefined);
+        const binding = pictureBindingFor(rawRef, subjectId);
+        const ref = binding?.selection?.mode === "selected_result" ? rawRef : chapterRef(rawRef);
+        const selected: Record<string, any> & typeof rawRef = { ...rawRef, ...ref, ...(subjectId ? { subjectId } : {}) };
+        return { ref: selected, subjectId, pictureBinding: binding };
+    });
+    const bindings: Array<Record<string, unknown>> = selectedReferences.map(({ ref, subjectId, pictureBinding }, index) => {
         const pictureBindingId = String(pictureBinding?.id || "") || undefined;
         const picturePurpose = Array.isArray(pictureBinding?.provides) ? pictureBinding.provides.map(String) : undefined;
         const bindingId = String(ref.bindingId || stableId("binding", group.id, ref.label));
@@ -725,8 +841,9 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         };
     });
     let characterGroups: Record<string, unknown> = {};
-    for (const characterNodeId of new Set(authored.references.filter(ref => nodes.some(n => n.id === ref.nodeId && n.type === "character")).map(ref => ref.nodeId))) {
-        const refs = authored.references.filter((ref) => ref.nodeId === characterNodeId).map(chapterRef);
+    const selectedRows = selectedReferences.map(({ ref }) => ref);
+    for (const characterNodeId of new Set(selectedRows.filter(ref => nodes.some(n => n.id === ref.nodeId && n.type === "character")).map(ref => ref.nodeId))) {
+        const refs = selectedRows.filter(ref => ref.nodeId === characterNodeId);
         const characterNode = nodes.find(n => n.id === characterNodeId)!;
         // Some formal Subject bindings reference an archived image directly. A
         // projected `character` node can exist without a characterImages outfit
@@ -832,13 +949,15 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
             // path that may not exist on this machine; the saved H3 defaults win.
             || object(h3Defaults).modelName
             || BASE_H3_NODE_METADATA.modelName };
+    const authoredBindings = segment.referenceBindings;
+    applyClipLookSelection(segment, d.source, group.id);
     const preflight = compileReferenceSubmission(project, segment);
     assertReferenceCompilation(preflight);
     // The reference compiler also normalizes labels and may add authored outfit
     // guidance. Those legitimate text changes do not indicate a bad reference
     // mapping. Rebase only Picture ordinals by stable binding identity, then run
     // compilation again with that explicit order so its valid guidance is kept.
-    const remappedPrompt = remapPromptPicturesByBinding(prompt, bindings, preflight.references);
+    const remappedPrompt = remapPromptPicturesByBinding(prompt, authoredBindings, preflight.references);
     if (remappedPrompt === undefined) {
         const describe = (value: unknown) => enabledImageBindings(value).map((binding, index) => {
             const label = String(binding.label || binding.name || "图片");
@@ -874,6 +993,7 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         }
     }
     applySegmentReferenceOverrides(segment, d.source.segments, group.id);
+    applyClipLookSelection(segment, d.source, group.id);
     const promptSourceMap = promptSourceMapSchema.safeParse((authored.receipt as Record<string, any>).sourceMap);
     segment.productionClipProjection = { targetId: group.id, sourceHash: authored.sourceHash, artifactId: authored.id, promptHash: authored.sha256,
         promptAssemblyVersion: isSubjectPromptAssembly(d.source) ? 2 : 1, promptSourceMapAvailable: authored.status === "ready" && isSubjectPromptAssembly(d.source) && promptSourceMap.success && promptSourceMap.data.entries.length > 0,
@@ -1010,15 +1130,16 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         if (direct) {
             // 单一数据源：直投也必须过覆写投影（excluded 过滤/ additions/排序），否则与编译路径两套口径。
             applySegmentReferenceOverrides(direct, data.director?.source.segments, group.id);
+            applyClipLookSelection(direct, data.director!.source, group.id);
             // 投影哈希在覆写后重算：apply 改了 referenceBindings，旧哈希会误判手动编辑/触发无谓重投。
             const proj = object(direct.productionClipProjection);
             if (Object.keys(proj).length) {
                 direct.productionClipProjection = { ...proj,
-                    fieldHashes: { ...object(proj.fieldHashes), referenceBindings: clipFieldHash(direct.referenceBindings), ...(Array.isArray(direct.referenceOrder) ? { referenceOrder: clipFieldHash(direct.referenceOrder) } : {}) },
+                    fieldHashes: { ...object(proj.fieldHashes), ...(direct.h3CharacterGroups ? { h3CharacterGroups: clipFieldHash(direct.h3CharacterGroups) } : {}), referenceBindings: clipFieldHash(direct.referenceBindings), ...(Array.isArray(direct.referenceOrder) ? { referenceOrder: clipFieldHash(direct.referenceOrder) } : {}) },
                     inputHash: clipInputHash(direct) };
             }
             result.status = "ready";
-            result.referenceCount = (direct.referenceBindings || []).length;
+            result.referenceCount = compileReferenceSubmission(project, direct).references.length;
             result.inputHash = String(object(direct.productionClipProjection).inputHash || "");
             return { segment: direct, result };
         }
@@ -1070,9 +1191,20 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 const entityRef = object(subject.entityRef);
                 if (entityRef.id) formalCharacterNodeIds.add(String(entityRef.id));
             }
+            const lookOverrides = object((data.director!.source.segments as Array<Record<string, any>>)
+                .find(item => item.id === group.id)?.referenceOverrides).lookOverrides;
+            const overriddenLooks = new Map<string, Set<string>>();
+            for (const raw of Array.isArray(lookOverrides) ? lookOverrides : []) {
+                const { subjectId, fromStorageKey, toStorageKey } = object(raw);
+                const keys = overriddenLooks.get(String(subjectId)) ?? new Set<string>();
+                keys.add(String(fromStorageKey)); keys.add(String(toStorageKey));
+                overriddenLooks.set(String(subjectId), keys);
+            }
             const isFormalCharacterReference = (value: unknown) => {
                 const reference = object(value), role = String(reference.role || "");
                 return formalBindingIds.has(String(reference.pictureBindingId || reference.outfitId || ""))
+                    || (String(reference.mediaType || "image") === "image" && role === "other"
+                        && overriddenLooks.get(String(reference.subjectId || ""))?.has(String(reference.storageKey || "")))
                     || role.startsWith("character_") && (formalSubjectIds.has(String(reference.subjectId || ""))
                         || formalCharacterNodeIds.has(String(reference.sourceNodeId || reference.nodeId || "")));
             };
@@ -1096,7 +1228,18 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
             if (compiledCharacterReferences.length || compiledShotReferences.length) {
                 const currentReferences = Array.isArray(existing.referenceBindings) ? existing.referenceBindings : [];
                 const preservedReferences = dedupeReferenceBindings(currentReferences.filter(reference => !isFormalCharacterReference(reference) && !isFormalShotReference(reference)));
-                segment.referenceBindings = dedupeReferenceBindings([...compiledCharacterReferences, ...compiledShotReferences, ...preservedReferences]);
+                if (overriddenLooks.size && overwriteCompiledPrompt) {
+                    // A fresh look compilation owns its whole Picture list,
+                    // including ungrouped scene and prop slots. Preserve independent
+                    // manual rows, but do not replace the artifact with them.
+                    const extraReferences = preservedReferences.filter(reference => !compiledReferenceBindings.some(
+                        (authored: Record<string, any>) => referenceBindingMatch(authored, object(reference))));
+                    segment.referenceBindings = dedupeReferenceBindings([...compiledReferenceBindings, ...extraReferences]);
+                    groups[0] = ["referenceBindings"];
+                    groups.push(["storyboardShots", "duration"]);
+                } else {
+                    segment.referenceBindings = dedupeReferenceBindings([...compiledCharacterReferences, ...compiledShotReferences, ...preservedReferences]);
+                }
                 baseline.referenceBindings = inputHash(existing.referenceBindings);
             }
             const compiledCharacterGroups = Object.entries(segment.h3CharacterGroups || {}).filter(([, value]) => isFormalCharacterGroup(value));
@@ -1180,6 +1323,10 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 if (Object.keys(nextGroups).length) mergedSegment.h3CharacterGroups = nextGroups;
                 else delete mergedSegment.h3CharacterGroups;
             }
+            if (overriddenLooks.size) {
+                applySegmentReferenceOverrides(mergedSegment, data.director?.source.segments, group.id);
+                applyClipLookSelection(mergedSegment, data.director!.source, group.id);
+            }
             if (overwriteCompiledPrompt) {
                 // The persisted referenceBindings array may omit character-group rows;
                 // H3 appends the selected group outfits after standalone references.
@@ -1252,14 +1399,14 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 ...(repairDuration ? { fieldHashes: { ...segment.productionClipProjection.fieldHashes, duration: clipFieldHash(storyboardTotal) } } : {}),
                 nextValues, fieldGroups: projectionGroups, conflicts, manualFields };
             segment = { ...mergedSegment, inputOutdated, productionClipProjection: projection };
-            applySegmentReferenceOverrides(segment, data.director?.source.segments, group.id);
+            if (!overriddenLooks.size) applySegmentReferenceOverrides(segment, data.director?.source.segments, group.id);
             // apply 改了 referenceBindings/referenceOrder：nextValues 里必须同步最终数组，
             // 否则 hasManualProjectionEdits 会把刚投影的内容判成人工改动，下次 prepare 又按旧 nextValues 复活。
             const finalProj = object(segment.productionClipProjection);
             if (Array.isArray(segment.referenceBindings)) {
                 segment.productionClipProjection = { ...finalProj,
-                    nextValues: { ...object(finalProj.nextValues), referenceBindings: segment.referenceBindings, ...(Array.isArray(segment.referenceOrder) ? { referenceOrder: segment.referenceOrder } : {}) },
-                    fieldHashes: { ...object(finalProj.fieldHashes), referenceBindings: clipFieldHash(segment.referenceBindings), ...(Array.isArray(segment.referenceOrder) ? { referenceOrder: clipFieldHash(segment.referenceOrder) } : {}) },
+                    nextValues: { ...object(finalProj.nextValues), ...(overriddenLooks.size ? { h3CharacterGroups: segment.h3CharacterGroups } : {}), referenceBindings: segment.referenceBindings, ...(Array.isArray(segment.referenceOrder) ? { referenceOrder: segment.referenceOrder } : {}) },
+                    fieldHashes: { ...object(finalProj.fieldHashes), ...(overriddenLooks.size ? { h3CharacterGroups: clipFieldHash(segment.h3CharacterGroups) } : {}), referenceBindings: clipFieldHash(segment.referenceBindings), ...(Array.isArray(segment.referenceOrder) ? { referenceOrder: clipFieldHash(segment.referenceOrder) } : {}) },
                     inputHash: clipInputHash(segment) };
             }
             if (inputOutdated) group.inputOutdated = true;
@@ -1268,7 +1415,7 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         // A same-field manual edit stays on the canvas while independent compiler fields
         // still synchronize. The conflict is diagnostic; it does not freeze the whole Clip.
         result.status = "ready";
-        result.referenceCount = segment.referenceBindings.length; result.inputHash = segment.productionClipProjection.inputHash;
+        result.referenceCount = compileReferenceSubmission(project, segment).references.length; result.inputHash = segment.productionClipProjection.inputHash;
         return { segment, result };
     } catch (error) {
         const compilation = error as { code?: string; staleReason?: string };
@@ -1412,60 +1559,6 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
         || existing?.pipelineReferenceBindings === true && !rewound;
     const keptBindings = (retain && Array.isArray(existing?.referenceBindings) ? existing.referenceBindings : []).map(object);
     let bindings = mergeAutoReferenceBindings(keptBindings, sourceBindings);
-    // 段级换造型/换角色是「用户对这一段显式做的选择」，必须压过画布已有绑定的权威：
-    // 源稿 referenceOverrides.lookOverrides 记录 from→to 的媒体替换，投影时按序落到画布绑定。
-    // 没有这条，换完再 prepare 会被 mergeAutoReferenceBindings「只补缺不覆盖」原样保留旧图（表现为换了个寂寞）。
-    const overrideValue = object(srcSegment.referenceOverrides).lookOverrides;
-    const lookOverrides = (Array.isArray(overrideValue) ? overrideValue : [])
-        .map(object).filter(entry => String(entry.fromStorageKey || "") && String(entry.toStorageKey || ""));
-    if (lookOverrides.length) {
-        const subjectRows = (Array.isArray(source.subject_registry) ? source.subject_registry : []).map(object);
-        const subjectAliases = (subject: Record<string, any>) => {
-            const ids = new Set<string>([String(subject.id || "")]);
-            const entityRef = object(subject.entityRef);
-            if (entityRef.id) ids.add(String(entityRef.id));
-            const sharedAssetId = String(entityRef.sharedAssetId || entityRef.assetId || subject.sharedAssetId || subject.assetId || "");
-            if (sharedAssetId) ids.add(sharedAssetId);
-            for (const binding of (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object)) {
-                const nodeId = String(object(binding.sourceNode).nodeId || "");
-                if (nodeId) ids.add(nodeId);
-            }
-            return [...ids].filter(Boolean);
-        };
-        const exactBindingForLook = (subjectId: string, storageKey: string) => {
-            const wanted = String(subjectId || "");
-            const subject = subjectRows.find(row => subjectAliases(row).some(id =>
-                id === wanted || id.endsWith(`_${wanted}`) || id.endsWith(`SHARED_${wanted}`)));
-            if (!subject) return undefined;
-            return (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object)
-                .find(binding => {
-                    const selection = object(binding.selection);
-                    const resultId = String(selection.resultId || "");
-                    const imageKey = resultId.includes(":character-image:") ? resultId.slice(resultId.indexOf(":character-image:") + ":character-image:".length) : "";
-                    return [String(binding.storageKey || ""), String(selection.storageKey || ""), imageKey].includes(storageKey);
-                });
-        };
-        for (const entry of lookOverrides) {
-            const from = String(entry.fromStorageKey), to = String(entry.toStorageKey);
-            const exact = entry.subjectId ? exactBindingForLook(String(entry.subjectId), to) : undefined;
-            const pictureBindingId = String(exact?.id || "");
-            const picturePurpose = Array.isArray(exact?.provides) ? exact.provides.map((value: unknown) => String(value)) : undefined;
-            for (const binding of bindings) {
-                if (String(binding.storageKey || "") !== from) continue;
-                binding.storageKey = to;
-                delete binding.url;
-                if (entry.subjectId) binding.subjectId = String(entry.subjectId);
-                if (pictureBindingId) binding.pictureBindingId = pictureBindingId;
-                if (picturePurpose?.length) {
-                    binding.picturePurpose = picturePurpose;
-                    binding.tags = Array.from(new Set([
-                        ...(Array.isArray(binding.tags) ? binding.tags.map((value: unknown) => String(value)) : []),
-                        ...picturePurpose,
-                    ]));
-                }
-            }
-        }
-    }
     // 重新分镜后新段既无画布绑定也无源稿绑定：此前投影成「零参考图」，段卡只能显示没有图，
     // 要等逐段 LLM 提示词作业跑完才可能补上（实测 ep2/ep4 长时间 0 绑定）。
     // 影策是提交时从镜头结构化引用现算参考图，本地等价做法就在这里按镜头现算一次，
@@ -1522,11 +1615,14 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
         motionContextEnabled: incoming?.motionContext === true,
         videoContinuation: incoming?.videoContinuation === true,
         directorSourceHash: String(director.sourceHash || ""),
+        ...(existing?.h3CharacterGroups && Array.isArray(object(srcSegment.referenceOverrides).lookOverrides)
+            ? { h3CharacterGroups: existing.h3CharacterGroups } : {}),
         storyboardModeEnabled: true,
         storyboardShots: Array.isArray(srcSegment.storyboardShots) ? srcSegment.storyboardShots : undefined,
         aspectRatio: object(existing).aspectRatio || data.settings?.videoAspectRatio || object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
         modelName: object(node?.metadata).modelName || object(h3Defaults).modelName || BASE_H3_NODE_METADATA.modelName,
     };
+    applyClipLookSelection(segment, source, group.id);
     if (!segment.storyboardShots) delete segment.storyboardShots;
     // 提示词出处随段一起落地：段状态用它判定「镜头改过、提示词还是旧稿」。
     if (promptSourceHash) segment.promptSourceHash = promptSourceHash;
