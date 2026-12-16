@@ -174,7 +174,86 @@ try {
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     const card = page.locator("[data-studio-segment-refs]").first();
     await card.waitFor();
+    assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
+    assert.equal(await card.locator("[data-studio-submitted-count]").innerText(), "提交时合并为 4 张图");
+    // The Clip can store just two plain bindings while both outfits live only in character groups.
+    // Deliberately reverse the stored array, keep an archived take and a stale scene plan.
+    const firstId = h3.metadata.segments[0].id;
+    const group = (id, media, role) => ({ id, characterNodeId: id, characterName: id, outfitEnabled: true, voiceEnabled: false,
+        outfits: [{ id: id + "-look", name: "造型", role, enabled: true, storageKey: "image:" + media, url: "/media/image%3A" + media }] });
+    const fixture = { id: firstId, duration: 7, prompt: "<Picture 1> <Picture 2> <Picture 3> <Picture 4>", taskMode: "ref2va",
+        referenceBindings: [ref("layout", "<Picture 1>", "blocking"), scene1],
+        referenceOrder: ["scene-a", "layout"], productionClipProjection: { targetId: cases[0].id },
+        h3CharacterGroups: { g: group("g", "a", "character_identity"), dragon: group("dragon", "b", "character_turnaround") } };
+    const currentClip = async route => {
+        const canvas = db.getCanvasProject("canvas");
+        const first = canvas.nodes.find(n => n.id === h3.id).metadata.segments.find(s => s.id === firstId);
+        Object.assign(first, fixture, { results: [{ storageKey: "video:archived", referenceBindings: [duplicate] }] });
+        await route.fulfill({ json: { ok: true, canvas, project: canvas } });
+    };
+    const detailPath = url => url.pathname === "/drama/episodes/ep";
+    await page.route(detailPath, currentClip);
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    const thumbs = card.locator("img");
+    await thumbs.nth(3).waitFor();
+    const mediaKeys = locator => locator.evaluateAll(imgs => imgs.map(img => decodeURIComponent(img.src).match(/image:[a-z-]+/)[0]));
+    const expected = ["image:scene-a", "image:layout", "image:a", "image:b"];
+    assert.deepEqual(await mediaKeys(thumbs), expected);
     assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4"]);
+    await page.locator("[data-studio-open-segment-title]").first().click();
+    await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+    await page.locator("[data-studio-ref-badge]").nth(3).waitFor();
+    assert.deepEqual((await page.locator("[data-studio-ref-badge]").allTextContents()).sort(), ["参考图 1", "参考图 2", "参考图 3", "参考图 4"]);
+    assert.deepEqual(await page.locator("[data-studio-ref-chip]").evaluateAll(tags => tags.map(t => t.dataset.studioRefChip)), ["1", "2", "3", "4"]);
+    assert.equal(await page.locator("[data-picture-stale]").count(), 0);
+    const characterGroup = page.locator('[data-studio-ref-group="character"]');
+    assert.equal(await characterGroup.locator("[data-studio-ref-h3]").count(), 2);
+    assert.equal(await characterGroup.locator("[data-studio-ref-toggle], [data-studio-ref-move-down]").count(), 0);
+    assert.ok(await page.locator('[data-studio-ref-toggle="scene-a"]').isEnabled());
+    await page.unroute(detailPath, currentClip);
+    const h3Page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
+    await h3Page.addInitScript(clip => { window.fixtureClip = clip; }, fixture);
+    await h3Page.route("**/*", async route => {
+        const url = new URL(route.request().url());
+        if (url.origin === origin && !url.pathname.startsWith("/media/")) return route.continue();
+        if (url.pathname.startsWith("/media/")) return route.fulfill({ contentType: "image/png", body: await stores.media.read(decodeURIComponent(url.pathname.split("/")[2])) });
+        return route.abort();
+    });
+    await h3Page.goto(origin + "/tests/h3-reference-compatibility.html");
+    const h3Images = h3Page.locator(".minimax-ref-grid .minimax-ref-media img");
+    await h3Images.nth(3).waitFor();
+    assert.deepEqual(await mediaKeys(h3Images), expected);
+    await h3Page.close();
+
+    // Ordinary character bindings remain editable, but never swap with an H3-only outfit.
+    fixture.referenceBindings.push(ref("plain-a", "甲", "character_identity", "angle"), ref("plain-b", "乙", "character_identity", "scene-b"));
+    fixture.referenceOrder.push("plain-a", "plain-b");
+    await page.route(detailPath, currentClip);
+    const canvasPath = url => url.pathname === "/canvas/projects/canvas";
+    await page.route(canvasPath, currentClip);
+    const groupFixtureUrl = page.url();
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await page.locator("[data-studio-open-segment-title]").first().click();
+    await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+    await characterGroup.locator("[data-studio-ref-h3]").first().waitFor();
+    assert.ok(await characterGroup.locator('[data-studio-ref-toggle="plain-a"]').isEnabled());
+    assert.ok(await characterGroup.locator('[data-studio-ref-card="plain-a"] [data-studio-ref-move-down]').isEnabled());
+    assert.ok(await characterGroup.locator('[data-studio-ref-card="plain-b"] [data-studio-ref-move-down]').isDisabled());
+    await characterGroup.locator("[data-studio-ref-h3]").first().click();
+    const overlayView = page.locator("[data-workbench-canvas]");
+    await overlayView.waitFor();
+    await page.waitForFunction(() => JSON.parse(sessionStorage.getItem("workbench-canvas-v1:drama-studio") || "null")?.visible);
+    assert.deepEqual(await page.evaluate(() => JSON.parse(sessionStorage.getItem("workbench-canvas-v1:drama-studio")).target),
+        { projectId: "canvas", nodeId: h3.id, segmentId: firstId });
+    await characterGroup.waitFor({ state: "hidden" });
+    assert.ok(await overlayView.evaluate(el => el.contains(document.elementFromPoint(innerWidth / 2, innerHeight / 2))));
+    await page.unroute(canvasPath, currentClip);
+    await page.unroute(detailPath, currentClip);
+    await page.evaluate(() => sessionStorage.removeItem("workbench-canvas-v1:drama-studio"));
+    await page.goto(groupFixtureUrl);
+    console.log("Current Studio card, editor and H3 timeline agree on all four active refs.");
     // Re-enter Studio after a bogus historical ready status and a real empty Clip.
     // A compiled snapshot must not enable video submission for the missing write.
     const firstClipId = h3.metadata.segments[0].id;
@@ -234,7 +313,7 @@ try {
     }
     assert.deepEqual(errors, []);
     assert.equal(submitted.length, 0, "copy does not start a model job");
-    console.log("Studio read-only card, assets and receipt match; all five authored tokens editable.");
+    console.log("Studio display keeps five authored numbers; submission preview and receipt match the model slots.");
     // Scope async sheet cleanup to this fixture so we can drain it before closing SQLite.
     process.env.TMPDIR = process.env.TEMP = process.env.TMP = directory;
     const input = { projectId: "canvas", nodeId: h3.id, runFromCurrent: true, skipCompleted: false };

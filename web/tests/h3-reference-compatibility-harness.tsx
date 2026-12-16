@@ -32,7 +32,8 @@ const initial: H3Segment = {
 };
 
 function Harness() {
-    const [segment, setSegment] = useState(initial);
+    const fixture = (window as Window & { fixtureClip?: H3Segment }).fixtureClip;
+    const [segment, setSegment] = useState(fixture ?? initial);
     const [editingId, setEditingId] = useState<string>();
     const [refresh, setRefresh] = useState(false);
     const [tick, setTick] = useState(0);
@@ -47,7 +48,7 @@ function Harness() {
     const refs = refsForSegment(segment);
     const compiled = compileReferenceSubmission(project, { ...segment });
     const currentGroup = segment.h3CharacterGroups!.g;
-    const ctx = { node: { id: "h3", metadata: { segments: [segment] } }, theme: canvasThemes[dark ? "dark" : "light"], scale: 1, getNode: (id: string) => project.nodes.find(node => node.id === id), getNodes: () => project.nodes, mediaUrl: () => image, openMediaPreview: () => {}, references: { list: async () => [] }, updateMetadata: () => {}, h3Defaults: { get: async () => ({}) } } as unknown as CanvasNodeContext;
+    const ctx = { node: { id: "h3", metadata: { segments: [segment] } }, theme: canvasThemes[dark ? "dark" : "light"], scale: 1, getNode: (id: string) => project.nodes.find(node => node.id === id), getNodes: () => project.nodes, mediaUrl: (key: string) => fixture ? "/media/" + encodeURIComponent(key) : image, openMediaPreview: () => {}, references: { list: async () => [] }, updateMetadata: () => {}, h3Defaults: { get: async () => ({}) } } as unknown as CanvasNodeContext;
     const editingRef = refs.find(ref => ref.bindingId === editingId);
     return <ConfigProvider theme={getAntThemeConfig(dark)}><App><main style={{ margin: 24 }}>
         <h1>H3 reference compatibility · in-memory test</h1>
