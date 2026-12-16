@@ -81,8 +81,8 @@ try {
     await go("mixed");
     await page.locator(".nfh3-settings-scope-control button").nth(1).click();
     await choose(1080);
-    assert.deepEqual(clips("mixed")[0].selectedVideoModelFieldValues, { [aKey]: { width: 1920, height: 1088, seed: 7 } });
-    assert.deepEqual(clips("mixed")[1].selectedVideoModelFieldValues, { [bKey]: { w: 1920, h: 1080 } });
+    assert.deepEqual(clips("mixed")[0].selectedVideoModelFieldValues, { [aKey]: { width: 1920, height: 1088, seed: 7, __canvasH3ExplicitSize: true } });
+    assert.deepEqual(clips("mixed")[1].selectedVideoModelFieldValues, { [bKey]: { w: 1920, h: 1080, __canvasH3ExplicitSize: true } });
 
     await go("mixed-limited");
     await button(1080).waitFor();
