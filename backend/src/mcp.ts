@@ -808,9 +808,20 @@ async function executeDirectCanvasTool(
       ? matched.slice(0, 1)
       : matched.slice((page - 1) * pageSize, page * pageSize);
     const withParams = String(input.detail || "compact") === "params";
-    // 一次列表请求拿到 name → 字段数，避免按模型逐个回源判断工作流是否存在。
+    const resolvedPage = pageModels.map((model) => {
+      // 同一模型在不同输入场景下可能绑定不同工作流；按 text/单图/多图 依次解析并去重。
+      const bindings: { scenario: string; workflow: string }[] = [];
+      for (const [referenceCount, scenario] of [[0, "text"], [1, "single image"], [2, "multi image"]] as const) {
+        const resolved = resolveWorkflowForModel(config, model.id, referenceCount);
+        if (!resolved.ok || !resolved.workflow) continue;
+        if (bindings.some((binding) => binding.workflow === resolved.workflow)) continue;
+        bindings.push({ scenario, workflow: resolved.workflow });
+      }
+      return { model, bindings };
+    });
+    // 仅当前页绑定了本地工作流时才读取一次目录；纯远端模型和空页不需要字段数。
     let fieldCounts: Map<string, number> | null = null;
-    if (withParams || pageModels.length) {
+    if (resolvedPage.some(({ bindings }) => bindings.length > 0)) {
       try {
         const listing = await backendApi.get<{ workflows?: { name?: unknown; fieldCount?: unknown }[] }>("/api/workflows");
         fieldCounts = new Map(
@@ -836,15 +847,7 @@ async function executeDirectCanvasTool(
       return params;
     };
     const described: Record<string, unknown>[] = [];
-    for (const model of pageModels) {
-      // 同一模型在不同输入场景下可能绑定不同工作流；按 text/单图/多图 依次解析并去重。
-      const bindings: { scenario: string; workflow: string }[] = [];
-      for (const [referenceCount, scenario] of [[0, "text"], [1, "single image"], [2, "multi image"]] as const) {
-        const resolved = resolveWorkflowForModel(config, model.id, referenceCount);
-        if (!resolved.ok || !resolved.workflow) continue;
-        if (bindings.some((binding) => binding.workflow === resolved.workflow)) continue;
-        bindings.push({ scenario, workflow: resolved.workflow });
-      }
+    for (const { model, bindings } of resolvedPage) {
       const primary = bindings[0];
       const paramCount = primary
         ? (fieldCounts?.get(primary.workflow) ?? (withParams ? (await loadParams(primary.workflow))?.length : 0) ?? 0)

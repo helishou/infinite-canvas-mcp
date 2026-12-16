@@ -183,3 +183,60 @@ test("artifact recovery preserves owner identity and produces valid next-tool in
     assert.deepEqual(next.input, { kind: "episode", id: "e", snapshot: "published" });
     toolInputSchemas.production_get_artifact_index.parse(next.input);
 });
+
+test("HTTP MCP models_list reads the workflow catalog only for a page with local bindings", async t => {
+    const app = express();
+    app.use(express.json());
+    app.get("/plugins/mcp", (_req, res) => res.json({ declarations: [] }));
+    app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
+    app.get("/settings/ai-config", (_req, res) => res.json({ config: { channels: [{ id: "demo", models: [
+        { name: "remote", capability: "text" },
+        { name: "local", capability: "image", workflows: ["shared.json"] },
+        { name: "routed", capability: "image", workflowRouting: { single: "shared.json" } },
+    ] }] } }));
+    const reads: string[] = [];
+    let catalogAvailable = true;
+    app.get("/api/workflows", (_req, res) => {
+        reads.push("catalog");
+        if (!catalogAvailable) return void res.status(503).json({ error: "unavailable" });
+        res.json({ workflows: [{ name: "shared.json", fieldCount: 2 }] });
+    });
+    app.get("/api/workflows/:name", (req, res) => {
+        reads.push(req.params.name);
+        res.json({ config: { fields: [{ id: "seed", type: "number", default: 0 }] } });
+    });
+    const server = app.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    const routes = registerBackendMcpHttpRoutes(app, { url, token: "fixture", port: 0, origins: [] });
+    const client = new Client({ name: "model-reads", version: "1" });
+    t.after(async () => { await client.close(); await routes.closeAll(); server.closeAllConnections(); await new Promise<void>(r => server.close(() => r())); });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp")));
+    assert.ok((await client.listTools()).tools.some(tool => tool.name === "models_list"));
+    const list = async (args: Record<string, unknown>) => value(await client.callTool({ name: "models_list", arguments: args }));
+
+    const page = await list({ pageSize: 1 });
+    assert.equal(page.total, 3);
+    assert.deepEqual(page.models, [{ id: "demo::remote", name: "remote", capability: "text", paramCount: 0 }]);
+    const remote = await list({ model: "demo::remote", detail: "params" });
+    assert.deepEqual(remote.models[0].params, []);
+    assert.ok(remote.models[0].paramsNote);
+    assert.deepEqual((await list({ page: 2, detail: "params" })).models, []);
+    assert.deepEqual(reads, [], "off-page workflows must not trigger a catalog read");
+
+    const mixed = await list({});
+    assert.deepEqual(mixed.models.map((model: any) => model.paramCount), [0, 2, 2]);
+    assert.equal(mixed.models[2].inputScenario, "single image");
+    assert.deepEqual(reads.splice(0), ["catalog"]);
+
+    for (const available of [true, false]) {
+        catalogAvailable = available;
+        const local = await list({ capability: "image", detail: "params" });
+        assert.deepEqual(reads.splice(0), ["catalog", "shared.json"], "one lookup per source, even on catalog failure");
+        assert.equal(local.models.length, 2);
+        for (const model of local.models) {
+            assert.equal(model.paramCount, available ? 2 : 1, "prefer catalog count; fall back to detail length");
+            assert.deepEqual(model.params, [{ id: "seed", label: "seed", type: "number", default: 0 }]);
+        }
+    }
+});
