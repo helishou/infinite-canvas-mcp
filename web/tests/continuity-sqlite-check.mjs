@@ -242,7 +242,13 @@ try {
     await draft(page, after);
     await draft(other, released);
     const inFlight = Promise.withResolvers();
-    await other.route(url => url.pathname === otherPath, route => inFlight.resolve(route), { times: 1 });
+    let delayedPost = false;
+    await other.route(url => url.pathname === otherPath, route => {
+        // A cross-origin CORS preflight may arrive before the actual write.
+        if (route.request().method() !== "POST" || delayedPost) return route.fallback();
+        delayedPost = true;
+        inFlight.resolve(route);
+    });
     const stalled = other.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === otherPath);
     await other.locator("[data-continuity-save-action]").click();
     const otherCommand = (await stalled).postDataJSON();
