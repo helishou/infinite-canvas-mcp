@@ -27,17 +27,18 @@ export const H3_LOCAL_VIEW_DEFAULTS = {
 };
 
 const localKeys = new Set(Object.keys(H3_LOCAL_VIEW_DEFAULTS));
-const productionStoryboardFields = ["referenceBindings", "refs", "refItems", "storyboardShots", "storyboardDurations", "storyboardModeEnabled"] as const;
+const productionStoryboardFields = ["referenceBindings", "referenceOrder", "refs", "refItems", "storyboardShots", "storyboardDurations", "storyboardModeEnabled"] as const;
 
 const isDerivedFrameRole = (ref: Record<string, unknown>) => ["storyboard", "keyframe"].includes(String(inferReferenceRole(ref as any)));
 
 /** 普通参考（非分镜格）变化：正式 Clip 走制作稿回写；普通 Clip 仍直接落画布。 */
 function ordinaryReferenceEditChanged(before: Record<string, any>, after: Record<string, any>) {
-    const fingerprint = (segment: Record<string, any>) => JSON.stringify(
-        (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : [])
-            .filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref))
-            .map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", ref.enabled !== false]),
-    );
+    const fingerprint = (segment: Record<string, any>) => {
+        const bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref));
+        const order = new Map((Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).map((id: string, index: number) => [id, index]));
+        bindings.sort((a: Record<string, any>, b: Record<string, any>) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
+        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", ref.enabled !== false]));
+    };
     return fingerprint(before) !== fingerprint(after);
 }
 
@@ -174,20 +175,22 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                     // 全量清单里消失的普通参考 = 用户删掉/换掉的派生图。整行快照进 excluded，
                     // prepare 投影时排除，防派生复活（只靠 additions 缺失挡不住源稿重新派生）。
                     // 替换语义下新图已在 additions、旧行（同 id 不同 storageKey）不在清单里，同样被排除，旧图不会回来。
-                    const additionIds = new Set(additions.map((ref: Record<string, unknown>) => String(ref.id || "")));
                     const additionKeys = new Set(additions.map((ref: Record<string, unknown>) => String(ref.storageKey || "")).filter(Boolean));
                     const excluded = (Array.isArray(before.referenceBindings) ? before.referenceBindings : [])
                         .filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref))
                         .filter((ref: Record<string, unknown>) => {
                             const id = String(ref.id || ""), key = String(ref.storageKey || "");
-                            return !(id && additionIds.has(id) && (!key || additionKeys.has(key) || !additionKeys.size))
-                                && !(key && additionKeys.has(key) && (!id || additionIds.has(id)));
+                            return !(id ? additions.some(candidate => candidate.id === id && candidate.storageKey === ref.storageKey)
+                                : key && additionKeys.has(key));
                         })
                         .filter((ref: Record<string, unknown>, index: number, all: Array<Record<string, unknown>>) =>
                             all.findIndex((other) => String(other.id || "") === String(ref.id || "") && String(other.storageKey || "") === String(ref.storageKey || "")) === index)
                         .map((ref: Record<string, unknown>) => ({ ...ref }));
                     if (!ctx.production?.setSegmentReferencePolicy) throw new Error("正式制作参考回写需要制作台接收；当前工作台未连接。");
-                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, additions, ...(excluded.length ? { excluded } : {}) });
+                    const order = (Array.isArray(segment.referenceOrder) ? segment.referenceOrder
+                        : (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map((ref: Record<string, unknown>) => ref.id))
+                        .filter((id: unknown): id is string => typeof id === "string" && Boolean(id));
+                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, order, additions, ...(excluded.length ? { excluded } : {}) });
                     if (!result.sourceSaved) throw new Error("制作台未保存段参考清单更改。");
                 }
                 if (nextSegments && ordinaryPatch.segments) {

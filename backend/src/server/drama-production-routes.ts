@@ -425,7 +425,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         const code = typeof structured?.code === "string" ? structured.code : undefined;
         const details = structured?.details && typeof structured.details === "object" && !Array.isArray(structured.details) ? structured.details : undefined;
         const nextActions = Array.isArray(structured?.nextActions) ? structured.nextActions : undefined;
-        return res.status(error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
+        return res.status(code === "CLIP_CANVAS_REVISION_CHANGED" ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
             .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}) });
     };
     if (base === "/drama/episodes/:episodeId/production") {

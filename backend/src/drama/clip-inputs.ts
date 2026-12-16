@@ -118,6 +118,21 @@ function referenceBindingMatch(left: Record<string, any>, right: Record<string, 
     return Boolean(leftNodeId && leftNodeId === rightNodeId && leftMedia && leftMedia === rightMedia);
 }
 
+/**
+ * Remap authored ordinals against committed bindings. The dispatch-only scene
+ * deduplication and storyboard sheet remapping still happen at submission.
+ */
+export function remapEditedClipPictureTags(project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>) {
+    const prompt = typeof previous.prompt === "string" ? previous.prompt : "";
+    if (!/<Picture\s+\d+>/iu.test(prompt)) return prompt;
+    const before = new Map(compileReferenceSubmission(project, previous).references.filter(ref => ref.mediaType === "image").map(ref => [ref.ordinal, ref.id]));
+    const after = new Map(compileReferenceSubmission(project, next).references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal]));
+    return prompt.replace(/<Picture\s+(\d+)>/giu, (tag, number) => {
+        const id = before.get(Number(number)), ordinal = id ? after.get(id) : undefined;
+        return ordinal !== undefined && ordinal !== Number(number) ? "<Picture " + ordinal + ">" : tag;
+    });
+}
+
 /** Rebase Picture ordinals by binding identity after H3 references are reordered or extended. */
 export function remapPromptPicturesByBinding(prompt: string, beforeValue: unknown, afterValue: unknown) {
     const before = enabledImageBindings(beforeValue), after = enabledImageBindings(afterValue);

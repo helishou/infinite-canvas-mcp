@@ -52,7 +52,7 @@ import { DirectorPanel, type DirectorWorkspace } from "./director-panel";
 import { type CanvasAssetEditPayload } from "./canvas-asset-edit-modal";
 import { SeriesWorkspaceBody } from "./series-workspace-body";
 import "./production.css";
-import { registerProductionPromptEditor, registerProductionStoryboardEditor, registerProductionBoundaryEditor, registerProductionClipMembershipEditor, sourceSegmentForCanvasClip, buildDirectorClipStoryboardOperation } from "@/lib/canvas/production-editing";
+import { registerProductionPromptEditor, registerProductionBoundaryEditor, registerProductionClipMembershipEditor, sourceSegmentForCanvasClip } from "@/lib/canvas/production-editing";
 import { dramaWorkbenchEpisode, dramaWorkbenchPath } from "./workbench-entry";
 import { commandNeedsRecovery, commandFailureRecord, normalizeCommandRecovery, commandErrorSummary } from "./production-command-recovery";
 import { productionNavigationGroups, productionTargetTitle, productionWorkspaceQuery, productionWorkspaces, seriesPlanningOption, seriesWorkspaceView, type SeriesWorkspaceView, type ProductionWorkspaceScope } from "./production-workspace";
@@ -2196,16 +2196,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       return { sourceSaved };
     });
   }, [production, canvasId, edit, message, t]);
-
-  useEffect(() => {
-    if (!production?.draft.director || !canvasId) return;
-    return registerProductionStoryboardEditor(canvasId, async (input, previousSegment) => {
-      const groupId = sourceSegmentForCanvasClip(canvasNodes as any, production.draft.director!.source as Record<string, any>, input.nodeId, input.segmentId);
-      const operation = buildDirectorClipStoryboardOperation(production.draft.director!, groupId, input, previousSegment, canvasId);
-      const sourceSaved = await edit([operation, ...clipRefreshOps([groupId])]);
-      return { sourceSaved };
-    });
-  }, [production, canvasId, edit]);
 
   useEffect(() => {
     if (!production?.draft.director || !canvasId) return;

@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { CharacterGroupParseError, h3RefCandidates, orderedGroupStoryboardRefs, readCharacterGroupFromDrop } from "./h3-refs.ts";
+import { CharacterGroupParseError, h3RefCandidates, normalizeDroppedH3Ref, orderedGroupStoryboardRefs, readCharacterGroupFromDrop } from "./h3-refs.ts";
 
 function transfer(payload: Record<string, unknown>) {
     const encoded = JSON.stringify(payload);
@@ -108,4 +108,16 @@ test("旧有序组无 groupSlots 时按成员顺序导入", () => {
     const boardA = { id: "board-a", type: "image", metadata: { content: "https://media.test/a.png", groupId: "group-1" } } as never;
     const boardB = { id: "board-b", type: "image", metadata: { content: "https://media.test/b.png", groupId: "group-1" } } as never;
     assert.deepEqual(orderedGroupStoryboardRefs(group, [boardB, group, boardA], "h3-1").map((ref) => ref.nodeId), ["board-b", "board-a"]);
+});
+
+test("H3 media drops keep explicit roles and accept archived storage-only media", () => {
+    const drop = (body: object) => normalizeDroppedH3Ref({ dataTransfer: {
+        getData: (type: string) => type === "application/x-infinite-canvas-ref" ? JSON.stringify(body) : "",
+    } } as Parameters<typeof normalizeDroppedH3Ref>[0]);
+    const media = drop({ storageKey: "image:archive", role: "blocking", name: "frame composition" });
+    assert.equal(media?.storageKey, "image:archive");
+    assert.equal(media?.role, "blocking");
+    assert.equal(media?.type, "image");
+    assert.equal(drop({ storageKey: "image:archive", role: "not-a-role" })?.role, undefined);
+    assert.equal(drop({ origin: "h3-output", storageKey: "video:old-clip" }), null);
 });

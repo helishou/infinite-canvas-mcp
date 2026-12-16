@@ -10,6 +10,7 @@ import { ReferenceNodeLink } from "../src/pages/drama/reference-node-link";
 import { getAntThemeConfig } from "../src/lib/app-theme";
 import { useThemeStore } from "../src/stores/use-theme-store";
 import { useCanvasStore } from "../src/stores/canvas/use-canvas-store";
+import { initBackendConnection } from "../src/stores/use-backend-store";
 import { productionCanvasNodes } from "../src/pages/drama/production-canvas-nodes";
 import "../src/i18n";
 import "../src/styles/globals.css";
@@ -34,6 +35,7 @@ function Editor({ changeOwner }: { changeOwner: () => void }) {
 }
 const AgentPanel = React.lazy(() => import("../src/components/agent/agent-panel").then(module => ({ default: module.AgentPanel })));
 const params = new URLSearchParams(location.search);
+if (params.has("productionBackend")) initBackendConnection();
 function Workbench() {
     const [owner, setOwner] = useState(0);
     return <>

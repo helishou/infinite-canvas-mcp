@@ -6,14 +6,12 @@ import { applyProductionCompilation, BackendApiError, compileProduction, editEpi
 
 type Input = Parameters<CanvasProductionEditing["reverseSyncPrompt"]>[0];
 type Handler = CanvasProductionEditing["reverseSyncPrompt"];
-type StoryboardHandler = (input: CanvasProductionStoryboardEditor, previousSegment?: Record<string, unknown>) => Promise<{ sourceSaved: boolean }>;
 type ContinuationBoundaryInput = Parameters<CanvasProductionEditing["setContinuationBoundary"]>[0];
 type ContinuationBoundariesInput = Parameters<CanvasProductionEditing["setContinuationBoundaries"]>[0];
 type ContinuationBoundaryHandler = (input: { boundaries: Array<{ targetId: string; tailFrameContinuation: boolean; motionContextEnabled: boolean; videoContinuation?: boolean }>; requireNext?: boolean }) => Promise<{ sourceSaved: boolean }>;
 type CompilePromptInput = Parameters<CanvasProductionEditing["compilePrompt"]>[0];
 // Capability routing only: edits still use the production editor's existing persistent command journal.
 const editors = new Map<string, { token: symbol; handler: Handler }>();
-const storyboardEditors = new Map<string, { token: symbol; handler: StoryboardHandler }>();
 const boundaryEditors = new Map<string, { token: symbol; handler: ContinuationBoundaryHandler }>();
 const membershipEditors = new Map<string, { token: symbol; handler: ClipMembershipHandler }>();
 type ClipMembershipHandler = (input: { nodeId: string; segmentId: string; position: "before" | "after" } | { nodeId: string; segmentId: string; action: "delete" }) => Promise<{ sourceSaved: boolean; targetId?: string }>;
@@ -74,11 +72,6 @@ export function registerProductionPromptEditor(projectId: string, handler: Handl
     editors.set(projectId, { token, handler });
     return () => { if (editors.get(projectId)?.token === token) editors.delete(projectId); };
 }
-export function registerProductionStoryboardEditor(projectId: string, handler: StoryboardHandler) {
-    const token = Symbol(projectId);
-    storyboardEditors.set(projectId, { token, handler });
-    return () => { if (storyboardEditors.get(projectId)?.token === token) storyboardEditors.delete(projectId); };
-}
 export function registerProductionClipMembershipEditor(projectId: string, handler: ClipMembershipHandler) {
     const token = Symbol(projectId);
     membershipEditors.set(projectId, { token, handler });
@@ -99,7 +92,7 @@ export function sourceSegmentForCanvasClip(nodes: Array<{ id: string; metadata?:
     return matches[0].targetId;
 }
 
-export function buildDirectorClipStoryboardOperation(director: DirectorProduction, groupId: string, input: CanvasProductionStoryboardEditor, previousSegment?: Record<string, unknown>, projectId?: string): ProductionOperation {
+export function buildDirectorClipStoryboardOperation(director: DirectorProduction, groupId: string, input: CanvasProductionStoryboardEditor, previousSegment?: Record<string, unknown>, projectId?: string): Extract<ProductionOperation, { type: "replace_director_clip_storyboard" }> {
     const source = director.source as Record<string, any>;
     const planned = (Array.isArray(source.segments) ? source.segments : []).find((segment: Record<string, any>) => segment.id === groupId);
     if (!planned) throw new Error("CLIP_NOT_FOUND: 制作台 Clip 不存在");
@@ -308,6 +301,26 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
 }
 
 export function createProductionEditing(projectId: string, getNode: (id: string) => CanvasNodeData | null, flush: () => Promise<void>): CanvasProductionEditing {
+    const ownerForCanvas = async (): Promise<ProductionTarget> => {
+        const { context } = await fetchProductionCanvasContext(projectId);
+        if (context.canvasId !== projectId || !context.owner?.id) {
+            throw new Error("PRODUCTION_CANVAS_OWNER_MISSING: 当前画布没有已绑定的正式制作稿；更改未保存。");
+        }
+        const { kind, id } = context.owner;
+        if (kind === "episode") return id;
+        if (kind === "scene") return { sceneId: id };
+        if (kind === "canvas" && id === projectId) return { projectId: id };
+        throw new Error("PRODUCTION_CANVAS_OWNER_MISMATCH: 当前画布的制作归属已变化；更改未保存。");
+    };
+    const readFormalOwner = async (targetId: string) => {
+        const owner = await ownerForCanvas();
+        const { production } = await fetchEpisodeProduction(owner);
+        const director = production.draft.director;
+        if (!director || !rows(director.source.segments).some(item => item.id === targetId)) {
+            throw new Error("STORYBOARD_PROJECTION_MISMATCH: 当前 Clip 不再对应正式制作稿；更改未保存。");
+        }
+        return { owner, production, director };
+    };
     return { reverseSyncPrompt: async (input: Input) => {
         await flush();
         const node = getNode(input.nodeId), segments = node?.metadata?.segments;
@@ -407,33 +420,23 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         await flush();
         const response = await fetchCanvasStoryboardTracks(projectId, input?.nodeId);
         return { revision: Number(response.revision || 0), tracks: response.tracks as CanvasStoryboardTracks["tracks"] };
-    }, setSegmentReferencePolicy: async (input: { nodeId: string; segmentId: string; targetId: string; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => {
+    }, setSegmentReferencePolicy: async input => {
         await flush();
-        const node = getNode(input.nodeId);
-        const clip = (Array.isArray(node?.metadata?.segments) ? node!.metadata!.segments as Array<Record<string, any>> : [])
-            .find(item => String(item.id || "") === input.segmentId);
-        if (!clip || String((clip.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "") !== input.targetId) {
+        const { project } = await fetchBackendProject(projectId);
+        const node = rows(project.nodes).find(item => item.id === input.nodeId);
+        const clip = rows(node?.metadata?.segments).find(item => item.id === input.segmentId);
+        if (!clip || clip.productionClipProjection?.targetId !== input.targetId) {
             throw new Error("STORYBOARD_PROJECTION_MISMATCH");
         }
-        const context = (await fetchProductionCanvasContext(projectId)).context;
-        const owner: ProductionTarget | undefined = context.owner?.kind === "episode" ? context.owner.id
-            : context.owner?.kind === "scene" ? { sceneId: context.owner.id }
-                : context.owner?.kind === "canvas" ? { projectId: context.owner.id } : undefined;
-        if (!owner) throw new Error("PRODUCTION_EDITOR_NOT_READY");
-        const { production } = await fetchEpisodeProduction(owner);
-        const segments = ((production?.draft?.director?.source as Record<string, unknown> | undefined)?.segments || []) as Array<Record<string, unknown>>;
-        const override = segments.find(s => String(s.id || "") === input.targetId)?.referenceOverrides as Record<string, unknown> | undefined;
-        // 画布手工编辑是全量清单：replace 才会移除被删的绑定；保留制作台已有排序/启停，不强制改回 auto。
-        // excluded 把本次删掉的派生绑定整行带进源稿，prepare 投影时排除它们，否则删场景图会被派生复活。
-        await editEpisodeProduction(owner, Number(production?.revision || 0), [{
+        const { owner, production } = await readFormalOwner(input.targetId);
+        await editEpisodeProduction(owner, production.revision, [{
             type: "set_segment_reference_policy", segmentId: input.targetId,
-            ...(override?.mode === "manual" ? { mode: "manual" as const, order: (override.order as string[]) || [], disabled: (override.disabled as string[]) || [] } : {}),
+            mode: "manual", order: input.order,
+            disabled: rows(clip.referenceBindings).filter(ref => ref.enabled === false).map(ref => String(ref.id)),
             additions: input.additions, additionsMode: "replace",
             ...(input.excluded?.length ? { excluded: input.excluded } : {}),
+            canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
         }]);
-        // 单一真值：写完源稿立刻 prepare，把参考直接投影进画布 Clip，不靠读时派生。
-        const fresh = await fetchEpisodeProduction(owner);
-        await prepareProductionTargets(owner, Number(fresh.production?.revision || 0), [`segment:${input.targetId}`], `studio-canvas-ref-${nanoid()}`);
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
         return { sourceSaved: true };
     }, setSegmentSubjectLook: async (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => {
@@ -466,23 +469,21 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         return { sourceSaved: true };
     }, replaceStoryboardTrack: async (input: CanvasProductionStoryboardEditor) => {
         await flush();
-        let node = getNode(input.nodeId);
-        let segments = node?.metadata?.segments;
-        let clip = Array.isArray(segments) ? segments.find(item => item.id === input.segmentId) : undefined;
-        let projection = clip?.productionClipProjection as Record<string, unknown> | undefined;
-        if (!projection?.targetId) {
-            const { project } = await fetchBackendProject(projectId);
-            node = ((project.nodes as Array<Record<string, any>> | undefined)?.find(item => item.id === input.nodeId) as CanvasNodeData | undefined) || null;
-            segments = node?.metadata?.segments;
-            clip = Array.isArray(segments) ? segments.find(item => item.id === input.segmentId) : undefined;
-            projection = clip?.productionClipProjection as Record<string, unknown> | undefined;
-        }
+        const { project } = await fetchBackendProject(projectId);
+        const node = rows(project.nodes).find(item => item.id === input.nodeId);
+        const clip = rows(node?.metadata?.segments).find(item => item.id === input.segmentId);
+        const projection = clip?.productionClipProjection;
         const nextProjection = (input.segment.productionClipProjection || {}) as Record<string, unknown>;
         if (!clip || typeof projection?.targetId !== "string" || nextProjection.targetId && nextProjection.targetId !== projection.targetId) throw new Error("STORYBOARD_PROJECTION_MISMATCH");
-        const editor = storyboardEditors.get(projectId);
-        if (!editor) throw new Error("PRODUCTION_EDITOR_NOT_READY");
-        const result = await editor.handler({ ...input, segment: { ...input.segment, productionClipProjection: projection } }, clip);
-        if (!result.sourceSaved) return result;
+        const request = { ...input, segment: { ...input.segment, productionClipProjection: projection } };
+        const { owner, production, director } = await readFormalOwner(projection.targetId);
+        const operation = buildDirectorClipStoryboardOperation(director, projection.targetId, request, clip, projectId);
+        // Both the standalone Canvas and the Studio overlay use the exact same
+        // revision-checked owner command. Neither depends on a mounted editor.
+        await editEpisodeProduction(owner, production.revision, [{ ...operation,
+            canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
+        }]);
+        const result = { sourceSaved: true };
         // 分镜轨写回改了 owner：已打开的 H3 面板需要按 owner 重算派生轨。
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
         if (input.readBackSegment === false) return result;

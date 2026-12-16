@@ -1,0 +1,220 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { mkdtempSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+import { directorModules, directorProductionSchema } from "@basketikun/canvas-agent/drama/production-contract";
+import { checkCanvasSurface } from "./mocked-canvas-surface.mjs";
+
+const directory = mkdtempSync(path.join(os.tmpdir(), "h3-reference-drop-"));
+process.env.INFINITE_CANVAS_DATA_DIR = directory;
+process.env.INFINITE_CANVAS_MEDIA_DIR = path.join(directory, "media");
+const require = createRequire(new URL("../../backend/package.json", import.meta.url));
+const express = require("express"), sharp = require("sharp");
+const { BackendDatabase } = await import("../../backend/src/db.ts");
+const { BackendEventBus } = await import("../../backend/src/events.ts");
+const { createStores } = await import("../../backend/src/stores/index.ts");
+const { EpisodeProductionService } = await import("../../backend/src/drama/production.ts");
+const { productionCanvasContext } = await import("../../backend/src/drama/production-canvas.ts");
+const { directorHash } = await import("../../backend/src/drama/director.ts");
+const { registerDramaProductionRoutes } = await import("../../backend/src/server/drama-production-routes.ts");
+const { registerCanvasProjectHttpRoutes } = await import("../../backend/src/server/canvas-project-http-routes.ts");
+const { createLogger } = await import("../../backend/src/logger.ts");
+const { compileReferenceSubmission } = await import("@basketikun/canvas-agent/reference-contract");
+const db = new BackendDatabase(path.join(directory, "fixture.sqlite"));
+const stores = createStores(db), events = new BackendEventBus();
+const canvasNotices = [], sourceNotices = [];
+db.onCanvasCommit(commit => canvasNotices.push(commit));
+events.subscribe(event => { if (event.type === "drama-production.updated") sourceNotices.push(event); });
+const surface = process.argv.find(arg => arg.startsWith("--surface="))?.split("=")[1] || "workbench";
+const standalone = surface === "standalone";
+const canvasId = "overlay-test-main", episodeId = "fixture", dramaId = "series";
+const productionOwner = standalone ? canvasId : episodeId;
+const epoch = "2026-01-01T00:00:00Z";
+const folder = { id: dramaId, name: "测试剧目", isDrama: true, createdAt: epoch };
+const episode = { id: episodeId, dramaId, title: "第四集", episodeNumber: 4, synopsis: "", fullPlot: "测试", canvasId };
+const prompt = [
+    "subject_definitions:\n山景在 <Picture 1>，蓝色道具在 <Picture 2>。",
+    "summary:\n演员登山。",
+    "retention_analysis:\n只保留画面参考。",
+    "detailed_description:\n[Shot 1] 山上的风很大。[Shot 2] 她抬头。",
+    "overall_soundscape:\n风声。",
+    "non_diegetic_music:\n无。",
+].join("\n");
+const refs = ["mountain", "prop", "blocking"];
+const ref = (key, role, label = key) => ({ id: key, assetId: key, mediaType: "image", role, usage: "reference",
+    label, storageKey: "image:" + key, enabled: true, tags: [] });
+const source = {
+    version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
+    shots: ["s1", "s2", "s3", "s4"].map((id, i) => ({ id, scene_id: "SC_RIVER", timeline_id: "main", story_order: i, duration_frames: 72,
+        visual: "演员登山", subject_usages: [], utterance_refs: [], keyframes: [], reference_requirements: [] })),
+    segments: [{ id: "a", shot_ids: ["s1", "s2"], mode: "Ref2VA" }, { id: "b", shot_ids: ["s3", "s4"], mode: "Ref2VA" }],
+    scene_registry: [{ id: "SC_RIVER", name: "山上" }], script_scenes: [{ id: "SC_RIVER", scene_id: "SC_RIVER", scene_name: "山上", text: "", beat_ids: [] }],
+    subject_registry: [], character_registry: [], asset_plan: [], asset_cards: [], utterances: [],
+    ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] },
+};
+const director = directorProductionSchema.parse({ schemaVersion: 1,
+    engine: { commit: "a".repeat(40), patchVersion: "fixture", runtimeId: "fixture", version: "4.3.9" },
+    source, sourceHash: directorHash(source),
+    modules: Object.fromEntries(directorModules.map(module => [module, { status: "planned", evidence: [], unresolved: [] }])),
+    artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {},
+});
+let api;
+try {
+    db.upsertCanvasFolder(folder);
+    db.createCanvasProject({ id: canvasId, title: "H3 reference drag", revision: 0, nodes: [], connections: [], viewport: { x: 0, y: 0, k: 0.5 } });
+    if (!standalone) {
+        db.upsertDramaEpisode(episode);
+        db.updateDramaEpisode(episodeId, { canvasId });
+    }
+    for (const [i, key] of refs.entries()) {
+        const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: ["green","blue","orange","red"][i] } }).png().toBuffer();
+        stores.media.store(png, { storageKey: "image:" + key, name: key + ".png", mimeType: "image/png", category: "input" });
+    }
+    const service = new EpisodeProductionService(db, events, directory, standalone, () => {});
+    const seed = await service.edit(productionOwner, { operationId: "fixture", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    const [left, right] = seed.draft.clipGroups;
+    const project = () => db.getCanvasProject(canvasId);
+    const row = group => project().nodes.find(node => node.id === group.nodeId).metadata.segments.find(segment => segment.id === group.segmentId);
+    const a = ref("blocking", "blocking", "frame composition");
+    const targetRefs = [ref("mountain", "scene"), ref("prop", "prop")];
+    let resetSequence = 0;
+    const reset = () => db.applyCanvasProjectOperations(canvasId, undefined, [
+        { type: "update_node", id: left.nodeId, position: { x: 100, y: 180 }, width: 2600, height: 1160, metadata: {} },
+        { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: { prompt, referenceBindings: [a], referenceOrder: [a.id] } },
+        { type: "update_h3_segment", nodeId: right.nodeId, segmentId: right.segmentId, patch: { prompt, referenceBindings: targetRefs, referenceOrder: targetRefs.map(item => item.id) } },
+    ], { operationId: "reset-" + (++resetSequence), runtimeWrite: true, source: { kind: "system" } });
+    reset();
+    const app = express();
+    app.use(express.json());
+    const productionPath = standalone ? "/canvas/projects/" + canvasId + "/production" : "/drama/episodes/" + episodeId + "/production";
+    registerDramaProductionRoutes(app, service, undefined, standalone ? "/canvas/projects/:episodeId/production" : undefined);
+    registerCanvasProjectHttpRoutes(app, { db, stores, events, getSelectionRealtime: () => undefined, logger: createLogger("fixture") });
+    api = app.listen(0, "127.0.0.1");
+    await once(api, "listening");
+    const base = "http://127.0.0.1:" + api.address().port;
+    const writes = [];
+    {
+        const loaded = new Set();
+        await checkCanvasSurface(project(), async ({ page, canvas, theme, reopen }) => {
+            page.setDefaultTimeout(20000);
+            const node = canvas.locator('[data-node-id="' + left.nodeId + '"]').first();
+            await node.click({ position: { x: 35, y: 15 } });
+            const grid = group => node.locator('.minimax-ref-grid[data-segment-id="' + group.segmentId + '"]');
+            const cells = group => grid(group).locator(".minimax-ref-clip.has-ref");
+            const errors = [];
+            await page.exposeFunction("recordH3EditError", message => errors.push(message));
+            await page.evaluate(() => window.addEventListener("minimax-h3:production-edit-error", e => window.recordH3EditError(e.detail?.message)));
+            const waitForWrite = async (count, source = "production:clip-references") => {
+                for (let i = 0; i < 70 && writes.length < count; i++) await new Promise(resolve => setTimeout(resolve, 100));
+                assert.deepEqual(errors, [], "reference drag reported an error");
+                assert.equal(writes.length, count, "reference drag must submit exactly one owner write");
+                assert.equal(writes.at(-1).status, 200, JSON.stringify(writes.at(-1)?.body));
+                const notice = canvasNotices.findLast(commit => commit.source.clientId === source);
+                assert.equal(notice.projectId, canvasId);
+                assert.equal(notice.revision, project().revision);
+                assert.ok(notice.operations.length > 0 && notice.operations.every(op => op.nodeId === right.nodeId && op.segmentId === right.segmentId));
+                const sourceNotice = sourceNotices.at(-1);
+                assert.equal(sourceNotice.entityId, productionOwner);
+                assert.equal(sourceNotice.payload.revision, writes.at(-1).body.production.revision);
+            };
+            const start = writes.length;
+            const sourceBefore = structuredClone(row(left).referenceBindings);
+            const targetShotsBefore = structuredClone(row(right).storyboardShots);
+            const editorial = ({ prompt, referenceBindings, referenceOrder, storyboardShots, productionClipProjection, resultStorageKey }) =>
+                ({ prompt, referenceBindings, referenceOrder, storyboardShots, productionClipProjection, resultStorageKey });
+            const sourceClipBefore = structuredClone(editorial(row(left)));
+            const settingsBefore = structuredClone(service.get(productionOwner).draft.settings);
+            await cells(left).first().dragTo(grid(right).locator(".minimax-ref-clip.is-empty").first());
+            await waitForWrite(start + 1);
+            assert.deepEqual(row(left).referenceBindings, sourceBefore, "cross-Clip drag copies, never moves");
+            assert.deepEqual(row(right).referenceBindings.map(ref => [ref.storageKey, ref.role]), [["image:mountain", "scene"], ["image:prop", "prop"], ["image:blocking", "blocking"]]);
+            const newId = row(right).referenceBindings[2].id;
+            assert.notEqual(newId, a.id);
+            assert.deepEqual(row(right).storyboardShots, targetShotsBefore, "copying a reference does not touch formal Shot timing");
+            // Reload to prove that the drag did not just mutate a temporary grid.
+            await reopen();
+            await page.evaluate(() => window.addEventListener("minimax-h3:production-edit-error", e => window.recordH3EditError(e.detail?.message)));
+            const rebuiltNode = canvas.locator('[data-node-id="' + left.nodeId + '"]').first();
+            await rebuiltNode.click({ position: { x: 35, y: 15 } });
+            const rightGrid = rebuiltNode.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]');
+            await rightGrid.locator(".minimax-ref-clip.has-ref").nth(1).dragTo(rightGrid.locator(".minimax-ref-clip.has-ref").first());
+            await waitForWrite(start + 2);
+            assert.deepEqual(row(right).referenceOrder, ["prop", "mountain", newId]);
+            assert.match(row(right).prompt, /山景在 <Picture 2>，蓝色道具在 <Picture 1>/);
+            assert.deepEqual(compileReferenceSubmission(project(), row(right)).references.map(item => [item.ordinal, item.id]), [[1, "prop"], [2, "mountain"], [3, newId]]);
+            const storyboard = rebuiltNode.locator('.minimax-storyboard-lane[data-segment-id="' + right.segmentId + '"]');
+            const handle = storyboard.getByRole("separator", { name: "调整相邻分镜时长" }).first();
+            await handle.waitFor();
+            const bounds = await handle.boundingBox();
+            await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+            await page.mouse.down();
+            await page.mouse.move(bounds.x + bounds.width / 2 + 25, bounds.y + bounds.height / 2, { steps: 5 });
+            await page.mouse.up();
+            await waitForWrite(start + 3, "production:clip-storyboard");
+            assert.equal(writes.at(-1).request.ops[0].type, "replace_director_clip_storyboard");
+            assert.notEqual(row(right).storyboardShots[0].duration, targetShotsBefore[0].duration);
+            assert.deepEqual(editorial(row(left)), sourceClipBefore, "editing the target does not rewrite the other Clip's authored or generated input");
+            const reloaded = service.get(productionOwner);
+            assert.deepEqual(reloaded.draft.settings, settingsBefore);
+            assert.deepEqual(reloaded.draft.director.source.segments.find(segment => segment.id === "b").referenceOverrides.order, ["prop", "mountain", newId]);
+            assert.equal(reloaded.draft.director.source.shots.find(shot => shot.id === "s3").duration_frames,
+                Math.round(row(right).storyboardShots[0].duration * 24));
+            assert.equal(row(right).storyboardShots.reduce((total, shot) => total + shot.duration, 0), 6);
+            assert.match(row(right).prompt, /山景在 <Picture 2>，蓝色道具在 <Picture 1>/, "a Shot timing edit must leave Picture identities unchanged");
+            console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing");
+        }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1600, height: 980 },
+            routeBackend: async (route, _, theme) => {
+                if (!loaded.has(theme)) { loaded.add(theme); reset(); }
+                const req = route.request(), url = new URL(req.url());
+                const done = async (json, status = 200) => { await route.fulfill({ status, json }); return true; };
+                const pathname = url.pathname;
+                if (pathname === "/canvas/folders") return done({ ok: true, folders: [folder] });
+                if (pathname === "/canvas/projects") return done({ ok: true, projects: [project()] });
+                if (pathname === "/canvas/projects/" + canvasId) return done({ ok: true, project: project() });
+                if (pathname.endsWith("/production-context")) return done({ ok: true, context: productionCanvasContext(db, canvasId) });
+                if (pathname.endsWith("/changes")) return done({ ok: true, ...db.readCanvasChanges(canvasId, Number(url.searchParams.get("afterRevision"))) });
+                if (pathname === "/drama/episodes/" + episodeId) return done({ ok: true, episode, canvas: project() });
+                if (pathname === "/drama/projects/" + dramaId + "/episodes") return done({ ok: true, episodes: [episode] });
+                if (pathname.startsWith("/media/")) {
+                    const key = decodeURIComponent(pathname.split("/")[2]);
+                    if (stores.media.meta(key)) { await route.fulfill({ contentType: "image/png", body: await stores.media.read(key) }); return true; }
+                }
+                if (pathname.startsWith(productionPath) || /^\/canvas\/projects\/[^/]+\/(?:ops|storyboard-track|text)$/.test(pathname)) {
+                    const res = await fetch(base + pathname + url.search, { method: req.method(),
+                        ...(req.method() === "GET" ? {} : { headers: { "Content-Type": "application/json" }, body: req.postData() }) });
+                    const json = await res.json();
+                    if (pathname === productionPath + "/ops") writes.push({ status: res.status, body: json, request: req.postDataJSON() });
+                    return done(json, res.status);
+                }
+                return false;
+            } });
+    }
+    const record = service.get(productionOwner);
+    const draftBefore = structuredClone(record.draft);
+    const projectBefore = structuredClone(project());
+    const noticesBeforeFailure = [canvasNotices.length, sourceNotices.length];
+    for (const type of ["set_segment_reference_policy", "replace_director_clip_storyboard"]) {
+        const [lastEdit] = writes.findLast(write => write.request.ops[0].type === type).request.ops;
+        const preconditions = [
+            { id: "wrong-owner", expectedRevision: record.revision, address: { projectId: "wrong", expectedCanvasRevision: projectBefore.revision }, status: 400 },
+            { id: "old-canvas", expectedRevision: record.revision, address: { expectedCanvasRevision: projectBefore.revision - 1 }, status: 409, code: "CLIP_CANVAS_REVISION_CHANGED" },
+            { id: "old-source", expectedRevision: record.revision - 1, address: { expectedCanvasRevision: projectBefore.revision }, status: 409, code: "REVISION_CONFLICT" },
+        ];
+        for (const { id, expectedRevision, address, status, code } of preconditions) {
+            const refused = await fetch(base + productionPath + "/ops", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({
+                expectedRevision, operationId: type + "-" + id, ops: [{ ...lastEdit, canvasEdit: { ...lastEdit.canvasEdit, ...address } }],
+            }) });
+            assert.equal(refused.status, status);
+            if (code) assert.equal((await refused.json()).code, code);
+            assert.deepEqual(service.get(productionOwner).draft, draftBefore);
+            assert.deepEqual(project(), projectBefore, "A refused write leaves both Clips and prompts byte-for-byte unchanged");
+            assert.deepEqual([canvasNotices.length, sourceNotices.length], noticesBeforeFailure, "rollback does not advertise a write");
+        }
+    }
+} finally {
+    await (api && new Promise(resolve => api.close(resolve)));
+    db.close();
+    rmSync(directory, { recursive: true, force: true });
+}

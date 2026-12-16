@@ -65,7 +65,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "repartition_director_clips": return segments.repartitionClips(draft, op, ctx);
         case "set_segment_subject_look":
         case "set_segment_subject_replacement": return segments.changeSegmentSubject(draft, op, ctx);
-        case "set_segment_reference_policy": return segments.setSegmentReferencePolicy(draft, op);
+        case "set_segment_reference_policy": return segments.setSegmentReferencePolicy(draft, op, ctx);
         case "set_director_boundary": return segments.setBoundary(draft, op);
         case "set_director_segment_group": return segments.setSegmentGroup(draft, op);
 

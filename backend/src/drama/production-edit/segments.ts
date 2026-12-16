@@ -4,6 +4,9 @@ import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assem
 import { isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
+import { remapEditedClipPictureTags } from "../clip-inputs.js";
+import { canvasForClipEdit } from "./storyboard.js";
+import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
 import { type EditContext, type Op, record, patchDirectorSource } from "./contract.js";
 
@@ -73,9 +76,10 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     for (const row of sourceRows) {
         const binding = record(row), id = String(binding.id || "");
         const key = String(binding.storageKey || "");
-        if (!id || !key || seenKeys.has(key) || byId.has(id)) continue;
+        const identity = op.canvasEdit ? [key, binding.role, binding.usage, binding.subjectId].join("\0") : key;
+        if (!id || !key || seenKeys.has(identity) || byId.has(id)) continue;
         byId.set(id, binding);
-        seenKeys.add(key);
+        seenKeys.add(identity);
     }
     const additions = [...byId.values()];
     const withAdditions = additions.length ? { additions } : {};
@@ -112,7 +116,8 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     } else {
         const order = op.order !== undefined ? op.order.map(String) : Array.isArray(current.order) ? current.order.map(String) : [];
         const disabled = op.disabled !== undefined ? op.disabled.map(String) : Array.isArray(current.disabled) ? current.disabled.map(String) : [];
-        segments[index].referenceOverrides = { mode: "manual", order, disabled, ...withAdditions, ...withExcluded };
+        segments[index].referenceOverrides = { ...(current.lookOverrides ? { lookOverrides: current.lookOverrides } : {}),
+            mode: "manual", order, disabled, ...withAdditions, ...withExcluded };
     }
     source.segments = segments;
 }
@@ -320,11 +325,39 @@ export function changeSegmentSubject(
     projectDirector(draft);
 }
 
-export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"set_segment_reference_policy">) {
+export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    const target = op.canvasEdit && canvasForClipEdit(draft, op.segmentId, op.canvasEdit, ctx);
+    if (target && (op.mode !== "manual" || op.additionsMode !== "replace" || !op.order)) throw new Error("CLIP_REFERENCE_REPLACE_REQUIRED");
     setSegmentReferenceOverrides(draft.director, op);
     draft.director.sourceHash = directorHash(draft.director.source);
     projectDirector(draft);
+    if (!target) return;
+    const { project, existing, group } = target;
+    const ordinary = (ref: Record<string, any>) => !["storyboard", "keyframe"].includes(String(ref.role));
+    const existingBindings = clipRows(existing.referenceBindings);
+    const current = new Map(existingBindings.map(ref => [String(ref.id), ref]));
+    const excluded = new Set((op.excluded || []).map(ref => String(ref.id || "") + "\0" + String(ref.storageKey || "")));
+    const nextBindings = new Map(existingBindings.filter(ref => !ordinary(ref) || !excluded.has(String(ref.id || "") + "\0" + String(ref.storageKey || "")))
+        .map(ref => [String(ref.id), ref]));
+    for (const ref of op.additions || []) {
+        const id = String(ref.id || ""), key = String(ref.storageKey || "");
+        if (!id || !ordinary(ref) || current.has(id) && !ordinary(current.get(id)!)) throw new Error("CLIP_REFERENCE_ROLE_MISMATCH");
+        const prior = current.get(id);
+        if (key && key !== prior?.storageKey && !ctx.db.getMediaFile(key)) throw new Error("CLIP_REFERENCE_MEDIA_MISSING: 参考素材尚未入库");
+        // Preserve untouched selection metadata and explicit same-media roles.
+        nextBindings.set(id, { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) });
+    }
+    const referenceOrder = [...new Set([...op.order!, ...nextBindings.keys()])].filter(id => nextBindings.has(id));
+    const referenceBindings = referenceOrder.map(id => nextBindings.get(id)!);
+    const patch: Record<string, unknown> = { referenceBindings, referenceOrder };
+    const prompt = remapEditedClipPictureTags(project, existing, { ...existing, ...patch });
+    if (prompt !== (existing.prompt || "")) patch.prompt = prompt;
+    if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
+    ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [{
+        type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch,
+    }], { operationId: `${crypto.randomUUID()}:clip-references`, runtimeWrite: true, withinTransaction: true,
+        deferredCommits: ctx.canvasCommits, source: { kind: "system", clientId: "production:clip-references", label: "保存 Clip 参考与图片编号" } });
 }
 
 export function setBoundary(draft: EpisodeProductionData, op: Op<"set_director_boundary">) {

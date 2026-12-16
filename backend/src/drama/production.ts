@@ -3533,7 +3533,7 @@ export class EpisodeProductionService {
                 if (deferProjection) { directorProjectionDirty = true; lastProjectionOperation = index; }
             } catch (error) {
                 if (error instanceof ProductionValidationError) throw error;
-                if ((error as { code?: string })?.code === "BASE_HISTORY_UNAVAILABLE") throw error;
+                if (["BASE_HISTORY_UNAVAILABLE", "CLIP_CANVAS_REVISION_CHANGED"].includes(String((error as { code?: string })?.code || ""))) throw error;
                 console.error("[edit-op-error] op=", operation?.type, "index=", index, "msg=", error instanceof Error ? error.message : String(error), "\nSTACK=", error instanceof Error ? (error.stack || "") : "");
                 throw new ProductionValidationError([{ code: "INVALID_OPERATION", ...this.editOperationFailure(operation, index, error), path: `request.ops.${index}`, targetId: "id" in operation ? String(operation.id) : undefined, severity: "error" }]);
             }
@@ -3690,7 +3690,9 @@ export class EpisodeProductionService {
                 severity: "error",
             }]);
         }
-        const referencePolicyTargetIds = input.ops.flatMap(op => op.type === "set_segment_reference_policy" ? [op.segmentId] : []);
+        const canvasClipEdit = input.ops.find(op => (op.type === "set_segment_reference_policy" || op.type === "replace_director_clip_storyboard") && op.canvasEdit);
+        if (canvasClipEdit && (input.ops.length !== 1 || input.adoptions || canvasPreparation)) throw new Error("CLIP_CANVAS_EDIT_SCOPE: H3 Clip 编辑必须单独提交");
+        const referencePolicyTargetIds = input.ops.flatMap(op => op.type === "set_segment_reference_policy" && !op.canvasEdit ? [op.segmentId] : []);
         // commitOptions receives this reference before the edit candidate is built.
         const clipSync: ReturnType<typeof planClipSync> = { targets: undefined, pending: new Set() };
         if (input.ops.some(operation => operation.type === "restore_archived_scene_results") && input.ops.length !== 1) throw new Error("归档视频恢复必须单独提交，不能与其他制作编辑混批");
@@ -3713,6 +3715,7 @@ export class EpisodeProductionService {
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
         let validatedDirectorFingerprint: string | null | undefined;
         const mutate = (record: ProductionRecord) => {
+            if (canvasClipEdit && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
             if (archiveOp) return { ...record, revision: record.revision + 1, archivedAt: archiveOp.archived ? record.archivedAt || new Date().toISOString() : null, updatedAt: new Date().toISOString() };
             const packets: DirectorWorkPackage[] = [];
             if (input.adoptions) {
@@ -3839,7 +3842,7 @@ export class EpisodeProductionService {
                 }
                 : shotProjectionIds,
             shotDependencyFreeEdit: shotDependencyFreeEdit || Boolean(archiveOp), maintenanceLegacyRead: false,
-            overwriteCompiledPromptTargets, forceBoundaryTargets, allowArchived: Boolean(archiveOp), skipCanvasProjection: Boolean(archiveOp),
+            overwriteCompiledPromptTargets, forceBoundaryTargets, allowArchived: Boolean(archiveOp), skipCanvasProjection: Boolean(archiveOp || canvasClipEdit),
         };
         const commitPrepared = () => {
             const commitStartedAt = performance.now();
