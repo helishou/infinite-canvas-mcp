@@ -22,6 +22,7 @@ import { useAssetStore } from "@/stores/use-asset-store";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { StudioShotReferences } from "./studio-shot-references";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
+import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/backend-api";
 import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "./use-studio-data";
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
@@ -2468,7 +2469,8 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 影策 storyboard/segment-parts 的「首帧」格即此语义；本地不再按剧目设置推断，直接读画布。
         const prevSeg = idx > 0 ? segments[idx - 1] : undefined;
         const prevClip = prevSeg ? clipByTarget.get(str(prevSeg.id)) : undefined;
-        const tailFromPrev = prevClip?.tailFrameContinuation === true;
+        const physicalPredecessor = prevClip && clip?.nodeId && prevClip.nodeId === clip.nodeId && clip.previousClipId === prevClip.id ? prevClip : undefined;
+        const tailFromPrev = physicalPredecessor?.tailFrameContinuation === true;
         const tailAnchorKey = tailFromPrev ? str(prevClip?.tailFrameAnchorKey) : "";
         const firstFrame = tailFromPrev ? {
             fromSegment: idx,
@@ -2490,6 +2492,10 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
             videoUrl, videoInputOutdated, videoStatus, videoDuration,
             firstFrame,
+            tailBoundary: physicalPredecessor && prevSeg ? {
+                from: str(prevSeg.id), to: segId, enabled: tailFromPrev,
+                alternate: physicalPredecessor.videoContinuation ? "视频续写" : physicalPredecessor.motionContextEnabled ? "潜空间续写" : "",
+            } : undefined,
             tailFrameContinuation: clip?.tailFrameContinuation === true,
         };
     });
@@ -2662,6 +2668,29 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         }
     };
     const refreshPanelSnapshot = () => refreshStudioQueries(studioClient, studioScope, { episodeId: ep.id, dramaResources: [] });
+    const [savingTailBoundary, setSavingTailBoundary] = useState(false);
+    const tailBoundaryPending = useRef(false);
+    const saveTailBoundary = async (boundary: NonNullable<(typeof cards)[number]["tailBoundary"]>, enabled: boolean) => {
+        if (!production || production.archivedAt || tailBoundaryPending.current || boundary.enabled === enabled || (enabled && boundary.alternate)) return;
+        tailBoundaryPending.current = true;
+        setSavingTailBoundary(true);
+        try {
+            const saved = await editEpisodeProduction(ep.id, production.revision, [{
+                type: "set_director_boundary",
+                boundary: { from: boundary.from, to: boundary.to, tailFrame: enabled,
+                    motionContext: !enabled && boundary.alternate === "潜空间续写",
+                    videoContinuation: !enabled && boundary.alternate === "视频续写",
+                    reason: "制作台调整本段的上一段尾帧参考" },
+            }]);
+            if (!saved.ok) throw new Error("设置未保存");
+            await refreshPanelSnapshot();
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : "保存尾帧设置失败");
+        } finally {
+            tailBoundaryPending.current = false;
+            setSavingTailBoundary(false);
+        }
+    };
     const historyTruth = editingSegmentId ? clipMedia.find((clip) => clip.targetId === editingSegmentId) : undefined;
     const versionOwner = JSON.stringify([ep.id, ep.canvasId, editingSegmentId, historyTruth?.nodeId, historyTruth?.id, historyTruth?.storageKey, historyTruth?.generationLogId, versionReload]);
     const activeVersionRead = versionRead?.owner === versionOwner ? versionRead : undefined;
@@ -4308,8 +4337,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 ? { key: "references", tone: sent === totalRefs ? "ok" : "warn", label: "参考图实发", value: `${sent}/${totalRefs} 张${totalRefs > sent ? "（未附图的按文字设定生成）" : ""}` }
                                 : { key: "references", tone: "info", label: "参考图", value: `${totalRefs} 张` });
                         }
-                        const parallel = studioGenSettings.continuationMode === "parallel";
-                        const prevCard = editIdx !== null && editIdx > 0 ? cards[editIdx - 1] : undefined;
+
                         if (editIdx === 0) {
                             out.push({ key: "firstFrame", tone: "info", label: "首帧", value: "无（第 1 段）" });
                             out.push({ key: "mode", tone: "info", label: "生成方式", value: totalRefs ? "图生参考（参考图 + 提示词）" : "文生视频（按提示词生成）" });
@@ -4323,23 +4351,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 out.push({ key: "firstFrame", tone: "warn", label: "首帧", value: `第 ${c.firstFrame.fromSegment} 段已开尾帧参考，但还没截到尾帧（等上一段出片或重跑）` });
                                 out.push({ key: "mode", tone: "info", label: "生成方式", value: "接上一段尾帧（待截帧）" });
                             }
-                        } else if (parallel) {
-                            out.push({ key: "firstFrame", tone: "info", label: "首帧", value: "无（各段独立生成，不接上一段尾帧）" });
-                            out.push({ key: "mode", tone: "info", label: "生成方式", value: "文生视频/图生参考（剧目设置各段独立）" });
-                        } else if (prevCard?.hasVideo) {
-                            out.push({ key: "firstFrame", tone: "ok", label: "首帧", value: `第 ${editIdx ?? 0} 段视频最后一帧` });
-                            out.push({ key: "mode", tone: "info", label: "生成方式", value: "图生视频（上一段尾帧作首帧）" });
                         } else {
-                            out.push({ key: "firstFrame", tone: "warn", label: "首帧", value: `第 ${editIdx ?? 0} 段还没有成片，暂无可接的尾帧` });
-                            out.push({ key: "mode", tone: "info", label: "生成方式", value: "接上一段尾帧（待上一段出片）" });
+                            out.push({ key: "firstFrame", tone: "info", label: "首帧", value: c.tailBoundary?.alternate
+                                ? `当前边界使用${c.tailBoundary.alternate}`
+                                : c.tailBoundary ? "未开启上一段尾帧" : "没有可接续的同节点上一段" });
                         }
                         out.push({ key: "duration", tone: "info", label: "时长", value: `${formatClipSec(c.sec)}${editingSegMaxSeconds ? `（模型单次最长 ${editingSegMaxSeconds} 秒）` : ""}` });
                         const ratio = studioGenSettings.videoAspectRatio;
-                        const resolution = studioGenSettings.videoResolution;
-                        if (ratio || resolution) {
-                            const aspectText = ratio && resolution ? `${ratio} · ${resolution}` : ratio || resolution;
-                            out.push({ key: "aspect", tone: "info", label: "下次生成设置", value: aspectText });
-                        }
+                        if (ratio) out.push({ key: "aspect", tone: "info", label: "作品画幅", value: ratio });
                         // 声音行：能力链默认「视频模型都能出声」，只有显式登记 generateAudio:false 才显示无声；模型未知时才不渲染。
                         const audio = modelVideoCapabilitiesOf(config, editingSegModel).generateAudio;
                         if (typeof audio === "boolean") {
@@ -4598,7 +4617,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         <div className="grid h-[min(780px,100vh-270px)] grid-cols-[minmax(0,1fr)_340px]">
                             <div className="thin-scrollbar min-h-0 space-y-3 overflow-y-auto pb-5 pl-5 pr-5 pt-4">
                                 {/* 生成控制条：段模型取画布 selectedVideoModel→全局→默认，时长取本段镜头 duration_frames/fps 求和，
-                                    画幅/分辨率取剧目级制作设置（标注来源，不冒充段级参数）。本地出片在画布，故不放假的生成按钮。 */}
+                                    画幅随作品设置，分辨率从实际 H3 Clip 读取并保存。 */}
                                 <div className="flex min-h-[62px] flex-wrap items-center gap-2 rounded-[8px] border border-border/60 bg-muted/20 px-3 py-3 text-[11px]" data-studio-seg-gen-bar>
                                     <span className="font-semibold text-muted-foreground">生成设置</span>
                                     {/* 影策 SegmentToolbar 的 DramaModelPicker：本段视频模型（只对本段生效）。 */}
@@ -4617,8 +4636,18 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         <span className="inline-flex h-[22px] items-center rounded border border-primary/30 bg-primary/10 px-2 text-[10px] font-semibold text-primary" title="已为这一段单独换模型，不影响其它段" data-studio-seg-model-override>本段换模型</span>
                                     ) : null}
                                     <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold tabular-nums text-muted-foreground" title={editingSegMaxSeconds ? `按本段镜头时长生成；模型单次最长 ${editingSegMaxSeconds} 秒` : "按本段镜头时长生成"}>{formatClipSec(c.sec)}</span>
+                                    <label className="inline-flex min-h-8 items-center gap-1.5 rounded border border-border bg-background px-2 text-muted-foreground"
+                                        title={editIdx === 0 ? "第一段没有上一段" : c.tailBoundary?.alternate ? `当前使用${c.tailBoundary.alternate}，到画布调整后可切换` : c.tailBoundary ? "仅影响本段下一次生成，不改已有成片" : "需要上一段和本段绑定同一 H3 节点上的相邻 Clip"}>
+                                        <input type="checkbox" aria-label="接上一段尾帧" data-studio-seg-tail-frame
+                                            checked={c.tailBoundary?.enabled ?? false}
+                                            disabled={!c.tailBoundary || Boolean(production?.archivedAt) || savingTailBoundary || Boolean(c.tailBoundary.alternate && !c.tailBoundary.enabled)}
+                                            onChange={event => { if (c.tailBoundary) void saveTailBoundary(c.tailBoundary, event.target.checked); }} />
+                                        接上一段尾帧
+                                    </label>
                                     {studioGenSettings.videoAspectRatio ? <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="画幅随作品设置，开工后不能修改（剧目级 videoAspectRatio）">{studioGenSettings.videoAspectRatio}</span> : null}
-                                    <span className="inline-flex h-[22px] items-center rounded border border-border bg-background px-2 text-[11px] font-semibold text-muted-foreground" title="本段下次生成的剧目分辨率设置，已有视频不会改变">{studioGenSettings.videoResolution || "模型默认"}</span>
+                                    <StudioSegmentResolution key={`${ep.id}:${c.id}`} backendUrl={backendUrl} episodeId={ep.id} targetId={c.id}
+                                        reloadKey={`${modelReload}:${panelSnapshot.target?.revision}:${production?.revision}:${editingSegModel}`} disabled={Boolean(changingModel) || batchModelBusy}
+                                        onSaved={() => { invalidateBatchApproval(); onChanged?.(); }} />
                                 </div>
                                 {refsBoard}
                                     <details className="mt-3 rounded-[8px] border border-border p-2" data-studio-segment-reference-policy aria-busy={refLoading || voicesLoading}>
@@ -4946,13 +4975,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             <small className="text-[10px]">{formatClipSec(c.sec)} · 对白与音效由视频模型生成</small>
                                         </div>
                                     )}
-                                    {/* 影策 drama-sdx-facts：进入成片取本段真实产物时长。 */}
-                                    <dl className="mt-2 grid grid-cols-1 gap-2" data-studio-seg-facts>
-                                        <div className="rounded-[8px] border border-border bg-muted/30 px-2 py-1.5">
-                                            <dt className="text-[11px] text-muted-foreground">进入成片</dt>
-                                            <dd className="text-[11px] font-medium">{c.hasVideo ? formatClipSec(c.videoDuration) : "—"}</dd>
-                                        </div>
-                                    </dl>
                                 </div>
                                 {/* 影策 segment-dialog.tsx:240-261：右栏失败/等待原因块。local state.detail 已派生真值，
                                     后处理失败由下方 reprocessPreview 专门呈现，这里不重复。 */}

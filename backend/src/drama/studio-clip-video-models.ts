@@ -54,7 +54,7 @@ function projectedClips(project: CanvasProject | null, episodeId: string) {
     return clips;
 }
 
-function ownedClip(candidates: readonly Clip[]) {
+export function ownedClip(candidates: readonly Clip[]) {
     const owned = candidates.filter(clip => clip.owned);
     return owned.length === 1 ? owned[0] : undefined;
 }
@@ -97,7 +97,7 @@ export function handOffUnboundClipVideoModels(db: BackendDatabase, projectId: st
     return operations;
 }
 
-function modelContext(service: EpisodeProductionService, episodeId: string) {
+export function studioClipVideoContext(service: EpisodeProductionService, episodeId: string) {
     const current = service.getForRead(episodeId);
     const db = service.storageDatabase();
     const canvasId = service.episodeInfo(episodeId).canvasId;
@@ -107,7 +107,7 @@ function modelContext(service: EpisodeProductionService, episodeId: string) {
 
 export function listStudioClipVideoModels(service: EpisodeProductionService, episodeId: string) {
     const db = service.storageDatabase();
-    const { targets, clips } = modelContext(service, episodeId);
+    const { targets, clips } = studioClipVideoContext(service, episodeId);
     const pending = readPending(db, episodeId);
     const defaults = h3Defaults({ get: key => db.getSetting(key) });
     const models: Array<[string, string]> = [], explicit: Array<[string, string]> = [];
@@ -142,7 +142,7 @@ export function saveStudioClipVideoModels(service: EpisodeProductionService, epi
             db.db.exec("COMMIT");
             return replay as Response;
         }
-        const { current, canvasId, project, targets, clips } = modelContext(service, episodeId);
+        const { current, canvasId, project, targets, clips } = studioClipVideoContext(service, episodeId);
         service.assertSingleSourceStorageReady(current);
         if (current.archivedAt) throw collaborationError("PRODUCTION_ARCHIVED", "该分集已归档，不能设置视频模型");
         const pending = readPending(db, episodeId);

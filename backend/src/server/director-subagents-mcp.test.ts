@@ -108,3 +108,60 @@ test("HTTP MCP exposes delegation, compact replays, task waiting and complete Un
     assert.equal(JSON.parse(joined).content, content);
     t.diagnostic(`delegation cycle: calls=${calls}, UTF-8 bytes=${bytes}, elapsedMs=${Date.now() - started}, workerRuns=${runs}`);
 });
+
+test("HTTP MCP recovers an interrupted continuation before advancing the cursor, without a duplicate model turn", async t => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "director-recover-mcp-"));
+    const db = new BackendDatabase(path.join(root, "fixture.sqlite"));
+    db.createCanvasProject({ id: "canvas", title: "fixture", nodes: [], connections: [] });
+    const template = { summary: "part", content: "建议", unresolved: [] };
+    const attempts: string[] = [];
+    const service = new DirectorSubagents(createStores(db), { run: async request => {
+        if (request.recoverOutput) {
+            attempts.push(`read:${request.threadId}:${request.turnId}`);
+            return { threadId: "worker", output: { ...template, status: "partial", cursor: "third" } };
+        }
+        if (!request.threadId) request.onThread("worker");
+        const turn = request.threadId ? request.prompt.includes("续写游标：third") ? "third" : "second" : "first";
+        request.onTurn?.(turn);
+        attempts.push(turn);
+        if (turn === "second") throw new Error("lost response");
+        return { threadId: "worker", output: turn === "first" ? { ...template, status: "partial", cursor: "second" } : { ...template, status: "complete", cursor: "" } };
+    } }, new BackendEventBus(), root);
+    const app = express(); app.use(express.json());
+    app.get("/plugins/mcp", (_req, res) => res.json({ declarations: [] }));
+    app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
+    registerDirectorSubagentRoutes(app, service);
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    const config = { url: `http://127.0.0.1:${(server.address() as { port: number }).port}`, token: "fixture", port: 0, origins: [] };
+    const routes = registerBackendMcpHttpRoutes(app, config), client = new Client({ name: "recover", version: "1" });
+    t.after(async () => {
+        await client.close(); await routes.closeAll(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve()));
+        db.close(); assert.ok(root.startsWith(os.tmpdir() + path.sep)); await fs.rm(root, { recursive: true });
+    });
+    await client.connect(new StreamableHTTPClientTransport(new URL(config.url + "/mcp")));
+    const scope = { projectId: "canvas", parentThreadId: "parent" };
+    let calls = 0, bytes = 0;
+    const started = Date.now();
+    const call = async (input: Record<string, unknown>) => {
+        const result: any = await client.callTool({ name: "director_subagent", arguments: { ...scope, ...input } });
+        calls++; bytes += Buffer.byteLength(JSON.stringify(result));
+        if (result.isError) throw new Error(result.content[0].text);
+        return JSON.parse(result.content[0].text);
+    };
+    const { task: { taskId } } = await call({ action: "spawn", operationId: "first", title: "场次检查", role: "shots", prompt: "检查全部镜头" });
+    const next = { taskId, action: "continue", operationId: "second" };
+    await call(next);
+    const failed = await call({ action: "get", taskId, view: "result" });
+    assert.equal(failed.task.status, "failed"); assert.equal(failed.task.recoverable, true);
+    assert.equal(failed.result.cursor, "second", "the last successful artifact is still readable");
+    assert.equal((await call(next)).replayed, true);
+    await assert.rejects(call({ ...next, operationId: "duplicate" }), /WORK_NOT_PARTIAL/);
+    const recover = { taskId, action: "recover", operationId: "read" };
+    await call(recover);
+    assert.equal((await call(recover)).replayed, true);
+    assert.equal((await call({ action: "get", taskId, view: "result" })).result.cursor, "third");
+    await call({ ...next, operationId: "third" });
+    assert.equal((await call({ action: "get", taskId })).task.outcome, "complete");
+    assert.deepEqual(attempts, ["first", "second", "read:worker:second", "third"]);
+    t.diagnostic(`interrupted MCP cycle: calls=${calls}, UTF-8 bytes=${bytes}, elapsedMs=${Date.now() - started}, workerTurns=3, recoveries=1`);
+});

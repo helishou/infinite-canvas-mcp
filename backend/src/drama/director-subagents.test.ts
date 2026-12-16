@@ -232,3 +232,98 @@ test("a later parent turn recovers the original receipt without changing its ass
     assert.equal(recovered.task.parentTurnId, "original-turn");
     assert.equal(calls.length, 1);
 });
+
+test("cancellation while dispatching a director task keeps the receipt terminal without starting a worker", t => {
+    const { service, stores, events, calls } = fixture(t);
+    events.subscribe(event => {
+        if (event.type === "task.created") stores.tasks.cancel(event.entityId!);
+    });
+    const taskId = service.execute(spawn).task!.taskId;
+    assert.equal(stores.tasks.get(taskId)!.status, "cancelled");
+    assert.equal(service.execute(spawn).replayed, true);
+    assert.equal(calls.length, 0);
+});
+
+for (const terminal of ["failed", "cancelled"] as const) {
+    test(`late worker identity and output cannot revive a ${terminal} continuation or reuse its old cursor`, async t => {
+        const { service, stores, events, calls, settles } = fixture(t);
+        const taskId = service.execute(spawn).task!.taskId;
+        calls[0].onThread("worker"); calls[0].onTurn?.("first");
+        settles[0]({ ...complete, status: "partial", cursor: "next" }); await tick();
+        const first = service.execute(read(taskId)).task!;
+        const command = { ...read(taskId), action: "continue", operationId: "second" };
+        service.execute(command);
+        calls[1].onTurn?.("second");
+        if (terminal === "cancelled") stores.tasks.cancel(taskId);
+        else stores.tasks.update(taskId, { status: "failed", error: "interrupted" });
+        const before = stores.tasks.get(taskId), eventCount = events.since().length;
+        calls[1].onThread("late-worker"); calls[1].onTurn?.("late-turn");
+        settles[1](complete); await tick();
+        assert.deepEqual(stores.tasks.get(taskId), before);
+        assert.equal(events.since().length, eventCount);
+        assert.equal(service.execute(command).replayed, true);
+        assert.throws(() => service.execute({ ...command, operationId: "third" }), /WORK_NOT_PARTIAL/);
+        assert.equal(service.execute({ ...read(taskId), view: "result", artifactHash: first.artifactHash }).result?.cursor, "next");
+        if (terminal === "cancelled") assert.throws(() => service.execute({ ...command, action: "recover", operationId: "read" }), /WORK_NOT_INTERRUPTED/);
+        assert.equal(calls.length, 2);
+    });
+}
+
+test("only the current attempt can finish, including while a restarted service reads the interrupted turn", async t => {
+    const { service, stores, events, calls, settles } = fixture(t);
+    const taskId = service.execute(spawn).task!.taskId;
+    calls[0].onThread("worker"); calls[0].onTurn?.("first");
+    settles[0]({ ...complete, status: "partial", cursor: "next" }); await tick();
+    service.execute({ ...read(taskId), action: "continue", operationId: "next" });
+    calls[1].onTurn?.("second");
+    calls[0].onTurn?.("first");
+    const restarted = new DirectorSubagents(stores, { run: request => {
+        calls.push(request);
+        return new Promise(resolve => settles.push(output => resolve({ threadId: "worker", output })));
+    } }, events);
+    restarted.reconcileStartup();
+    const recover = { ...read(taskId), action: "recover", operationId: "read" };
+    restarted.execute(recover);
+    assert.equal(calls[2].recoverOutput, true);
+    assert.equal(calls[2].turnId, "second");
+    assert.equal(restarted.execute(recover).replayed, true);
+    assert.throws(() => restarted.execute({ ...recover, operationId: "competing-read" }), /WORK_BUSY/);
+    calls[1].onThread("late-worker"); calls[1].onTurn?.("late-turn");
+    settles[1]({ ...complete, content: "late result" }); await tick();
+    assert.equal(stores.tasks.get(taskId)!.status, "running");
+    settles[2]({ ...complete, content: "recovered result" }); await tick();
+    assert.equal(stores.tasks.get(taskId)!.result?.content, "recovered result");
+    assert.equal(stores.tasks.get(taskId)!.result?.workerTurnId, "second");
+    assert.equal(calls.length, 3);
+});
+
+test("worker text cannot replace the director's recovery identities, adoption or operation receipts", async t => {
+    const { service, stores, calls, settles } = fixture(t);
+    const taskId = service.execute(spawn).task!.taskId;
+    calls[0].onThread("worker"); calls[0].onTurn?.("first");
+    settles[0]({ ...complete, status: "partial", cursor: "next" }); await tick();
+    const command = { ...read(taskId), action: "continue", operationId: "constructor" };
+    service.execute(command);
+    calls[1].onTurn?.("second");
+    settles[1]({ ...complete, workerTurnId: "wrong", commands: {}, adoption: { revision: 123 } }); await tick();
+    assert.equal(service.execute(command).replayed, true);
+    const task = stores.tasks.get(taskId)!;
+    assert.equal(task.status, "succeeded");
+    assert.equal(task.result?.adoption, undefined);
+    assert.equal(task.result?.workerTurnId, "second");
+    assert.equal(calls.length, 2);
+});
+
+test("a result for another thread cannot replace an interrupted worker's identity or output", async t => {
+    const { stores, events } = fixture(t);
+    const service = new DirectorSubagents(stores, { run: async request => {
+        request.onThread("original"); request.onTurn?.("first");
+        return { threadId: "other", output: complete };
+    } }, events);
+    const taskId = service.execute(spawn).task!.taskId;
+    await tick();
+    const task = stores.tasks.get(taskId)!;
+    assert.equal(task.status, "failed");
+    assert.match(task.error!, /AGENT_THREAD_MISMATCH/);
+    assert.deepEqual(task.result, { workerThreadId: "original", workerTurnId: "first" });
+});

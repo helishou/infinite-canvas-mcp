@@ -1497,8 +1497,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     // script 阶段重拆镜后段本就只有结构、prompt 留给 prompts 阶段填，此时 allowEmpty=true
     // 允许投影空段结构，让 prompts 阶段有 segmentId 可写回。
     if (!prompt && !bindings.length && !allowEmpty) return undefined;
-    const incoming = (Array.isArray(director.boundaries) ? director.boundaries : []).map(object)
-        .find(edge => String(edge.to || "") === String(group.id));
+    const outgoing = outgoingDirectorBoundary(director, group.id);
     const node = (Array.isArray(project.nodes) ? project.nodes : []).find((item: any) => String(item.id || "") === String(group.nodeId));
     const taskMode = canonicalH3TaskMode(srcSegment.mode || object(existing).taskMode || object(existing).mode || "ref2va") || "ref2va";
     const segment: Record<string, any> = {
@@ -1518,9 +1517,9 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
         })(), taskMode, prompt,
         referenceBindings: dedupeReferenceBindings(bindings),
         referenceOrder: bindings.map(binding => String(binding.id || "")).filter(Boolean),
-        tailFrameContinuation: incoming?.tailFrame === true,
-        motionContextEnabled: incoming?.motionContext === true,
-        videoContinuation: incoming?.videoContinuation === true,
+        tailFrameContinuation: outgoing?.tailFrame === true,
+        motionContextEnabled: outgoing?.motionContext === true,
+        videoContinuation: outgoing?.videoContinuation === true,
         directorSourceHash: String(director.sourceHash || ""),
         storyboardModeEnabled: true,
         storyboardShots: Array.isArray(srcSegment.storyboardShots) ? srcSegment.storyboardShots : undefined,

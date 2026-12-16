@@ -675,18 +675,20 @@ function emptyWorkflowConfig(name: string): WorkflowConfig { return { title: nam
 function recordOf(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
 /** 字段值查找：UI 持久化用 `model::workflow`（旧数据用裸 workflow）；H3 运行时的续写注入
  *  在用户从未自定义过字段时只能写裸 model 键（注入点解析不到路由后的工作流名），一并兜底。 */
-function selectedWorkflowFieldValues(configured: Record<string, unknown>, model: string, workflow: string) {
+export function selectedWorkflowFieldValues(configured: Record<string, unknown>, model: string, workflow: string) {
     return recordOf(configured[`${model}::${workflow}`] ?? configured[workflow] ?? configured[model]);
 }
+export function engineVideoFieldIds(info: EngineModelInfo, role: string) {
+    const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
+    const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
+    return [...new Set([...declared, ...fields])];
+}
+
 /** Workflow fields are applied after OpenAI size by the engine. Resolve
  * geometry once so an H3 tier cannot be overwritten by stale field values.
  * Ordinary video generation keeps its explicitly configured field precedence. */
 function engineVideoOutput(input: CanvasVideoGenerationInput, info: EngineModelInfo, values: Record<string, unknown>, isH3: boolean) {
-    const fieldIds = (role: string) => {
-        const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
-        const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
-        return [...new Set([...declared, ...fields])];
-    };
+    const fieldIds = (role: string) => engineVideoFieldIds(info, role);
     const widths = fieldIds("width"), heights = fieldIds("height");
     const width = Number(values[widths[0]] ?? values.width), height = Number(values[heights[0]] ?? values.height);
     const mapped = Number.isSafeInteger(width) && Number.isSafeInteger(height) && width > 0 && height > 0 ? { width, height } : null;

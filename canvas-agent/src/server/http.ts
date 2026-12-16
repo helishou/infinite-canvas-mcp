@@ -1527,6 +1527,22 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
             ? (prompt: string, lifecycleEmit: AgentEmit, attachments: AgentAttachment[] = [], options: Parameters<typeof runCodexTurn>[3] = {}) => hermes!.run(prompt, lifecycleEmit, attachments, { ...options, contextText }, String(session.canvasStateForClient(clientId)?.projectId || "") || undefined)
             : runCodexTurn;
         const turnMessages: RuleLearnMessage[] = [{ role: "user", text: messageText }];
+        let turnReleased = false;
+        const releaseTurn = () => {
+          if (turnReleased) return false;
+          turnReleased = true;
+          if (!turnId)
+            void messageMetadataStore.remove(messageId, threadId).catch((error) =>
+              logger.warn("Failed to remove unbound message metadata", {
+                clientMessageId: messageId, error,
+              }),
+            );
+          session.clearTurnAttachments(clientId);
+          if (clientId) session.releaseClient(clientId);
+          session.setCodexState({ busy: false, threadId, turnId });
+          session.finishConversationRun(threadId);
+          return true;
+        };
         void runTurn(
           withLearnedRulesContext(withAttachmentContext(prompt, attachmentRefs), hermesTurn ? "" : contextText),
           lifecycleEmit,
@@ -1616,20 +1632,8 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
               session.setCodexState({ busy: true, threadId, turnId });
             },
             onFinish: () => {
+              if (!releaseTurn()) return;
               logger.info("Agent turn finished", { threadId, turnId });
-              if (!turnId)
-                void messageMetadataStore
-                  .remove(messageId, threadId)
-                  .catch((error) =>
-                    logger.warn("Failed to remove unbound message metadata", {
-                      clientMessageId: messageId,
-                      error,
-                    }),
-                  );
-              session.clearTurnAttachments(clientId);
-              if (clientId) session.releaseClient(clientId);
-              session.setCodexState({ busy: false, threadId, turnId });
-              session.finishConversationRun(threadId);
               // 轮末自动提炼不阻塞对话；写候选失败的日志不影响已完成的制作结果。
               setTimeout(() => {
                 void (async () => {
@@ -1651,7 +1655,15 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
               }, 800).unref?.();
             },
           },
-        );
+        ).catch((error: unknown) => {
+          // This route has already returned acceptance. Runners normally publish
+          // their own error and finish in finally; startup failures can reject
+          // before either callback. Never let a late rejection escape the server.
+          logger.warn("Accepted Agent turn rejected", { threadId, turnId, error: errorMessage(error) });
+          if (turnReleased) return;
+          lifecycleEmit("agent_error", { message: errorMessage(error) });
+          releaseTurn();
+        });
         res.json({ ok: true, threadId });
       } catch (error) {
         await messageMetadataStore
@@ -1703,9 +1715,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       )
         return res.status(400).json({ ok: false, error: "无效的审批决定" });
       const requestId = String(req.body?.requestId || "");
-      const ok = requestId.startsWith("loop-approval-") && loop
-        ? loop.resolveApproval(requestId, decision)
-        : await resolveCodexApproval(requestId, decision);
+      const ok = requestId.startsWith("hermes-approval-")
+        ? (await hermes?.resolveApproval(requestId, decision)) ?? false
+        : requestId.startsWith("loop-approval-") && loop
+          ? loop.resolveApproval(requestId, decision)
+          : await resolveCodexApproval(requestId, decision);
       res
         .status(ok ? 200 : 409)
         .json({ ok, ...(ok ? {} : { error: "审批请求已失效" }) });

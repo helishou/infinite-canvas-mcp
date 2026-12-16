@@ -191,6 +191,9 @@ export type StudioClipMedia = {
     taskMode?: string;
     /** 画布段真值：本段开启「尾帧参考」时，运行时会把本段最后一帧截成图片交给下一段当首帧。 */
     tailFrameContinuation?: boolean;
+    motionContextEnabled?: boolean;
+    videoContinuation?: boolean;
+    previousClipId?: string;
     /** 画布段真值：已截取的本段尾帧图片 storageKey（tailFrameAnchor.storageKey），没有就为空。 */
     tailFrameAnchorKey?: string;
     /** 该 canvas clip 最新子任务的终态/活动态（单一派生源，见 studio-clip-task-state）。 */
@@ -626,7 +629,7 @@ function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips:
         const nodeError = String(meta.errorDetails || "").trim();
         const segs = Array.isArray(meta.segments) ? meta.segments : [];
         for (const seg of segs) h3Segments.push({ nodeId: String(node.id || ""), segment: seg as Record<string, unknown> });
-        for (const seg of segs) {
+        for (const [index, seg] of segs.entries()) {
             const s = seg as Record<string, unknown>;
             const projection = (s.productionClipProjection || {}) as Record<string, unknown>;
             const targetId = String(projection.targetId || "");
@@ -681,7 +684,11 @@ function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips:
                 taskMode: String(s.taskMode || ""),
                 // 尾帧参考与尾帧截图都是画布段真值：制作台只读透传，不改写。
                 tailFrameContinuation: s.tailFrameContinuation === true,
-                tailFrameAnchorKey: String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.storageKey || ""),
+                motionContextEnabled: s.motionContextEnabled === true,
+                videoContinuation: s.videoContinuation === true,
+                previousClipId: index > 0 ? String((segs[index - 1] as Record<string, unknown>)?.id || "") : undefined,
+                tailFrameAnchorKey: key && key === String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.sourceStorageKey || "")
+                    ? String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.storageKey || "") : "",
             });
         }
     }

@@ -295,8 +295,28 @@ function turnSummary(event: AgentEventPayload) {
 
 export function agentErrorView(value: unknown) {
     const text = normalizeText(value);
+    if (isHermesPromptTimeout({ role: "error", text })) return { title: i18n.t("agent.timeout.title"), text };
     if (/selected model is at capacity/i.test(text)) return { title: tr("modelBusy"), text: tr("modelBusyDescription") };
     return { title: tr("taskFailed"), text: text || tr("taskFailedDescription") };
+}
+
+/** Match the ACP prompt RPC, not session setup errors or user text quoting a diagnostic. */
+export function isHermesPromptTimeout(item: Pick<AgentChatItem, "role" | "text">) {
+    return item.role === "error" && /^Hermes ACP 请求超时\s*[:：]\s*session\/prompt(?:$|[\s（(，,；;。])/.test(item.text);
+}
+
+/** The transport may end without a turn.completed or a final assistant/tool event. */
+export function markTimedOutTurns(messages: AgentChatItem[], threadId: string, turnIds: ReadonlySet<string>) {
+    if (!turnIds.size) return messages;
+    return messages.map((item) => {
+        if (!item.turnId || item.threadId !== threadId || !turnIds.has(item.turnId)) return item;
+        if (item.role === "assistant" && item.streamId) return { ...item, streamId: undefined, incomplete: true };
+        if (item.role === "tool" && item.detail && typeof item.detail === "object"
+            && /^(in_?progress|running|started|pending)$/i.test(String(objectField(item.detail, "status")))) {
+            return { ...item, text: objectField(item.detail, "kind") === "tool" ? item.title || item.text : item.text, detail: { ...item.detail, status: "unconfirmed" } };
+        }
+        return item;
+    });
 }
 
 export function eventUsage(event: AgentEventPayload): AgentTokenUsage {
@@ -661,11 +681,18 @@ export function upsertAgentMessage(messages: AgentChatItem[], item: AgentChatIte
 
 export function mergeAgentMessages(snapshot: AgentChatItem[], current: AgentChatItem[], threadId: string, liveTurnKeys: ReadonlySet<string>) {
     let messages = [...snapshot];
+    const timedOut = new Set(snapshot.flatMap(item => item.threadId === threadId && item.turnId && isHermesPromptTimeout(item) ? [item.turnId] : []));
     current.filter((item) => item.threadId === threadId).forEach((item) => {
         const live = Boolean(item.turnId && liveTurnKeys.has(`${threadId}\0${item.turnId}`));
         const index = messages.findIndex((message) => message.id === item.id);
         if (index < 0) {
             if (!item.turnId || live) messages = upsertAgentMessage(messages, item);
+            else if (timedOut.has(item.turnId) && (item.role === "user" || item.role === "assistant" && (item.streamId || item.incomplete))) {
+                // Older Hermes snapshots omit unbound user rows and unfinished text. Only keep
+                // fragments for this exact timed-out turn; a persisted row always wins.
+                const at = messages.findIndex((row) => row.threadId === threadId && row.turnId === item.turnId && (item.role === "user" || isHermesPromptTimeout(row)));
+                messages.splice(at, 0, item);
+            }
             return;
         }
         const history = messages[index];
@@ -673,7 +700,7 @@ export function mergeAgentMessages(snapshot: AgentChatItem[], current: AgentChat
         const next = live ? { ...history, ...item, ...metadata } : { ...history, ...metadata };
         messages = messages.map((message, itemIndex) => itemIndex === index ? next : message);
     });
-    return messages;
+    return markTimedOutTurns(messages, threadId, timedOut);
 }
 
 export function normalizeHistoryMessages(messages: AgentChatItem[]) {

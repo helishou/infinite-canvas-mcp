@@ -290,3 +290,61 @@ test("missing sheet panel rejects full submission preview without inventing a sh
     assert.deepEqual(stores.projects.get("canvas"), before);
     assert.equal(stores.tasks.list().length, 0);
 });
+
+test("Studio resolution writes only the owned H3 workflow's agreed width/height, rejects unsupported tiers, and restores inheritance", async t => {
+    const { db, production, clip, stores, service } = await fixture(t, true, {
+        resultStorageKey: "previous",
+        selectedVideoModelFieldValues: { "fixture::video::video": { saved_seed: 123, w: 480, h: 864 } },
+        h3ParameterOverrides: ["aspectRatio", "selectedVideoModelFieldValues"],
+    });
+    const provider = express();
+    let submissions = 0;
+    provider.get("/v1/models/video", (_, res) => res.json({
+        id: "video",
+        fields: [{ id: "w", type: "number", min: 0, max: 2048, step: 32, default: 480 },
+            { id: "h", type: "number", min: 0, max: 2048, step: 32, default: 864 }],
+        standard_params: { roles: [{ role: "width", field: "w", bound: true }, { role: "height", field: "h", bound: true }] },
+    }));
+    provider.post("/v1/videos", (_, res) => { submissions++; res.status(500).end(); });
+    const server = provider.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); });
+    db.setSetting("ai.config", { videoModel: "fixture::video", channels: [{
+        id: "fixture", kind: "openai", baseUrl: `http://127.0.0.1:${(server.address() as { port: number }).port}`,
+        models: [{ name: "video", capability: "video", videoResolutions: ["480p", "900p", "1080p"] }],
+    }] });
+    const endpoint = `${production}/segment-video-resolution`;
+    const get = async (targetId = "bound") => (await (await fetch(`${endpoint}?targetId=${targetId}`)).json()) as Record<string, any>;
+    const post = (expectedCanvasRevision: number, tier: string | null, targetId = "bound") => fetch(endpoint, {
+        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({
+            targetId, model: "fixture::video", expectedCanvasRevision, tier, operationId: `size:${tier}`,
+        }),
+    });
+    const before = await get(), productionRevision = service.getForRead("ep").revision;
+    assert.deepEqual(before.effective, { width: 480, height: 864 });
+    assert.equal(before.explicit, false);
+    assert.deepEqual(before.options.map((item: { tier: string }) => item.tier), ["480p", "900p", "1080p"]);
+    assert.equal((await post(before.revision, "720p")).status, 400);
+    assert.match((await get("foreign")).reason, /唯一/);
+    assert.equal((await post(before.revision, "1080p", "foreign")).ok, false);
+    assert.equal(clip("foreign").selectedVideoModelFieldValues, undefined);
+    const set = await post(before.revision, "1080p");
+    assert.equal(set.status, 200);
+    assert.deepEqual(await set.json(), { ok: true, mediaSubmitted: false });
+    const saved = await get();
+    assert.deepEqual(saved.effective, { width: 1088, height: 1920 });
+    assert.equal(saved.explicit, true);
+    assert.equal(saved.tier, "1080p");
+    assert.equal(clip("bound").resultStorageKey, "previous");
+    assert.equal(clip("bound").inputOutdated, true);
+    assert.equal(clip("bound").selectedVideoModelFieldValues["fixture::video::video"].saved_seed, 123);
+    assert.equal((await post(before.revision, "900p")).status, 409);
+    assert.equal((await post(saved.revision, null)).status, 200);
+    const cleared = await get();
+    assert.equal(cleared.explicit, false);
+    assert.deepEqual(cleared.effective, { width: 480, height: 864 });
+    assert.deepEqual(clip("bound").selectedVideoModelFieldValues["fixture::video::video"], { saved_seed: 123 });
+    assert.equal(service.getForRead("ep").revision, productionRevision);
+    assert.equal(submissions, 0);
+    assert.equal(stores.tasks.list().length, 0);
+});
