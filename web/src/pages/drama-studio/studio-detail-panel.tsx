@@ -958,16 +958,16 @@ async function projectSegmentReferenceTruth(
         if (!subjectId || !looks.length) continue;
         characters.push({ subjectId, nodeId: str(node.id), name: str(node.title || node.metadata?.characterName) || str(node.id), looks });
     }
-    // Group outfits and voices are derived from h3CharacterGroups, even when an old
-    // binding snapshot exists. Studio's reference policy only edits ordinary bindings.
-    const ordinary = bindings.filter(b => !b.groupId && b.id);
+    // Read-only group slots still occupy positions. Omitting them from a scene
+    // swap or toggle would move every live outfit to the end of the Clip.
+    const order = bindings.map(b => b.id).filter(Boolean);
     // The source owns the policy; only show changes once actually projected into H3.
     const policy = rows(sourceOf(production)?.segments).find(s => str(s.id) === segmentId)?.referenceOverrides;
     const mode = policy?.mode === "manual" ? "manual" : "auto";
     return {
         canvasId: target.canvasId, nodeId: target.nodeId, canvasSegmentId: target.canvasSegmentId,
         revision: target.revision,
-        bindings, mode, order: ordinary.map(b => b.id), disabled: ordinary.filter(b => !b.enabled).map(b => b.id), looksByNode, characters,
+        bindings, mode, order, disabled: bindings.filter(b => b.id && !b.groupId && !b.enabled).map(b => b.id), looksByNode, characters,
     };
 }
 
@@ -3145,7 +3145,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     };
     const handleReferenceToggle = async (bindingId: string, enabled: boolean) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
-        if (!refTruth.order.includes(bindingId)) return;
+        if (!bindingId || !refTruth.bindings.some(b => b.id === bindingId && !b.groupId)) return;
         const disabled = enabled ? refTruth.disabled.filter(id => id !== bindingId) : [...new Set([...refTruth.disabled, bindingId])];
         setRefBusy(`toggle:${bindingId}`);
         try {
@@ -4685,8 +4685,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 const prev = group.items[localIdx - 1];
                                                                 const next = group.items[localIdx + 1];
                                                                 // 组内排序：只与同类型相邻项交换（影策按类型分组后排序，不跨组乱序）。
-                                                                const prevGlobal = prev ? (refTruth?.order.indexOf(prev.id) ?? -1) : -1;
-                                                                const nextGlobal = next ? (refTruth?.order.indexOf(next.id) ?? -1) : -1;
+                                                                const prevGlobal = prev && !prev.groupId ? (refTruth?.order.indexOf(prev.id) ?? -1) : -1;
+                                                                const nextGlobal = next && !next.groupId ? (refTruth?.order.indexOf(next.id) ?? -1) : -1;
                                                                 const name = refNameOf(b);
                                                                 const showVoiceRow = kind === "character" && (!voice || !voiceSeen.has(voice.groupId));
                                                                 if (voice) voiceSeen.add(voice.groupId);

@@ -8,6 +8,7 @@ import path from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 import { chromium } from "playwright";
 import { createServer } from "vite";
+import { characterGroupBindings } from "@basketikun/canvas-agent/reference-contract";
 import { directorModules, directorProductionSchema } from "@basketikun/canvas-agent/drama/production-contract";
 
 // Set both before Backend modules cache their paths. Only the loopback provider is configured.
@@ -179,7 +180,7 @@ try {
     // The Clip can store just two plain bindings while both outfits live only in character groups.
     // Deliberately reverse the stored array, keep an archived take and a stale scene plan.
     const firstId = h3.metadata.segments[0].id;
-    const group = (id, media, role) => ({ id, characterNodeId: id, characterName: id, outfitEnabled: true, voiceEnabled: false,
+    const group = (id, media, role) => ({ id, characterNodeId: id, characterName: id, characterAssetId: id + "-asset", outfitEnabled: true, voiceEnabled: false,
         outfits: [{ id: id + "-look", name: "造型", role, enabled: true, storageKey: "image:" + media, url: "/media/image%3A" + media }] });
     const fixture = { id: firstId, duration: 7, prompt: "<Picture 1> <Picture 2> <Picture 3> <Picture 4>", taskMode: "ref2va",
         referenceBindings: [ref("layout", "<Picture 1>", "blocking"), scene1],
@@ -212,19 +213,22 @@ try {
     assert.equal(await characterGroup.locator("[data-studio-ref-toggle], [data-studio-ref-move-down]").count(), 0);
     assert.ok(await page.locator('[data-studio-ref-toggle="scene-a"]').isEnabled());
     await page.unroute(detailPath, currentClip);
-    const h3Page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
-    await h3Page.addInitScript(clip => { window.fixtureClip = clip; }, fixture);
-    await h3Page.route("**/*", async route => {
-        const url = new URL(route.request().url());
-        if (url.origin === origin && !url.pathname.startsWith("/media/")) return route.continue();
-        if (url.pathname.startsWith("/media/")) return route.fulfill({ contentType: "image/png", body: await stores.media.read(decodeURIComponent(url.pathname.split("/")[2])) });
-        return route.abort();
-    });
-    await h3Page.goto(origin + "/tests/h3-reference-compatibility.html");
-    const h3Images = h3Page.locator(".minimax-ref-grid .minimax-ref-media img");
-    await h3Images.nth(3).waitFor();
-    assert.deepEqual(await mediaKeys(h3Images), expected);
-    await h3Page.close();
+    const checkH3 = async (clip, keys) => {
+        const h3Page = await browser.newPage({ viewport: { width: 1500, height: 950 } });
+        await h3Page.addInitScript(clip => { window.fixtureClip = clip; }, clip);
+        await h3Page.route("**/*", async route => {
+            const url = new URL(route.request().url());
+            if (url.origin === origin && !url.pathname.startsWith("/media/")) return route.continue();
+            if (url.pathname.startsWith("/media/")) return route.fulfill({ contentType: "image/png", body: await stores.media.read(decodeURIComponent(url.pathname.split("/")[2])) });
+            return route.abort();
+        });
+        await h3Page.goto(origin + "/tests/h3-reference-compatibility.html");
+        const h3Images = h3Page.locator(".minimax-ref-grid .minimax-ref-media img");
+        await h3Images.nth(3).waitFor();
+        assert.deepEqual(await mediaKeys(h3Images), keys);
+        await h3Page.close();
+    };
+    await checkH3(fixture, expected);
 
     // Ordinary character bindings remain editable, but never swap with an H3-only outfit.
     fixture.referenceBindings.push(ref("plain-a", "甲", "character_identity", "angle"), ref("plain-b", "乙", "character_identity", "scene-b"));
@@ -365,6 +369,65 @@ try {
         assert.equal(log.params.submission.compiledPrompt, request.prompt);
     }
     console.log("H3 preview, submitted model images, remapped prompt and generation log match:", submitted.map(s => slots.filter(k => s.fields[k]).length));
+
+    // Go through real production ops, then reload SQLite-backed Studio and the H3
+    // timeline. Only the two scenes are stored bindings: outfits occupy slots 1/3.
+    const { g, dragon } = fixture.h3CharacterGroups;
+    const actor = characterGroupBindings(g)[0].id, monster = characterGroupBindings(dragon)[0].id;
+    const initialOrder = [actor, "scene-a", monster, "angle"];
+    const newOrder = [actor, "angle", monster, "scene-a"];
+    const live = () => db.getCanvasProject("canvas").nodes.find(n => n.id === h3.id).metadata.segments.find(s => s.id === firstId);
+    db.applyCanvasProjectOperations("canvas", undefined, [
+        ...[g, dragon].map(gr => ({ type: "add_node", id: gr.id, nodeType: "character", title: gr.characterName,
+            position: { x: 0, y: 0 }, width: 200, height: 300,
+            metadata: { characterName: gr.characterName, characterAssetId: gr.characterAssetId, characterImages: gr.outfits } })),
+        { type: "update_h3_segment", nodeId: h3.id, segmentId: firstId, patch: {
+            referenceBindings: [scene1, ref("angle", "山", "scene")], referenceOrder: initialOrder,
+            prompt: "甲 <Picture 1> 水 <Picture 2> 乙 <Picture 3>", h3CharacterGroups: { g, dragon },
+        } },
+    ], { operationId: "group-order-setup", runtimeWrite: true });
+    await page.route(url => [productionPath, productionPath + "/ops"].includes(url.pathname), async route => {
+        const req = route.request(), url = new URL(req.url());
+        const response = await fetch(baseUrl + url.pathname + url.search, {
+            method: req.method(), headers: { "Content-Type": "application/json" }, body: req.postData(),
+        });
+        await route.fulfill({ status: response.status, json: await response.json() });
+    });
+    const reopen = async () => {
+        await page.reload();
+        await page.getByRole("button", { name: "分镜", exact: true }).click();
+        await thumbs.nth(3).waitFor();
+        await page.locator("[data-studio-open-segment-title]").first().click();
+        await page.locator("summary").filter({ hasText: "参考顺序与角色音色" }).click();
+        await page.locator("[data-studio-ref-badge]").nth(3).waitFor();
+    };
+    const checkEdit = async (selector, enabled) => {
+        const response = page.waitForResponse(res => new URL(res.url()).pathname === productionPath + "/ops");
+        await page.locator(selector).click();
+        assert.equal((await response).status(), 200);
+        assert.deepEqual(live().referenceOrder, newOrder);
+        assert.deepEqual(live().referenceBindings.map(ref => ref.id), ["angle", "scene-a"]);
+        assert.equal(live().referenceBindings[0].enabled, enabled);
+        assert.equal(live().prompt, enabled ? "甲 <Picture 1> 水 <Picture 4> 乙 <Picture 3>" : "甲 <Picture 1> 水 <Picture 3> 乙 <Picture 2>");
+        await page.waitForFunction(tokens => Array.from(document.querySelectorAll("[data-picture-token]"), el => el.dataset.pictureToken).join() === tokens,
+            enabled ? "1,4,3" : "1,3,2");
+        await page.locator('[data-studio-ref-toggle="angle"][aria-pressed="' + enabled + '"]').waitFor();
+    };
+    await reopen();
+    assert.deepEqual(await mediaKeys(thumbs), ["image:a", "image:scene-a", "image:b", "image:angle"]);
+    await checkEdit('[data-studio-ref-card="scene-a"] [data-studio-ref-move-down]', true);
+    await checkEdit('[data-studio-ref-toggle="angle"]', false);
+    assert.deepEqual(await mediaKeys(thumbs), ["image:a", "image:b", "image:scene-a"]);
+    await checkEdit('[data-studio-ref-toggle="angle"]', true);
+    await reopen();
+    const reordered = ["image:a", "image:angle", "image:b", "image:scene-a"];
+    assert.deepEqual(await mediaKeys(thumbs), reordered);
+    assert.deepEqual(await page.locator("[data-picture-token]").evaluateAll(tokens => tokens.map(t => t.dataset.pictureToken)), ["1", "4", "3"]);
+    assert.deepEqual(service.get("ep").draft.director.source.segments[0].referenceOverrides.order, newOrder);
+    await checkH3(live(), reordered);
+    assert.deepEqual(errors, []);
+    assert.equal(submitted.length, cases.length, "editing references must not submit another job");
+    console.log("Studio scene swap, off/on, Picture identities, SQLite reload and H3 timeline preserve live outfit positions.");
 } finally {
     await browser?.close();
     await server?.close();

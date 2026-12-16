@@ -4,7 +4,7 @@ import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assem
 import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
-import { applySegmentReferenceOverrides, remapEditedClipPictureTags } from "../clip-inputs.js";
+import { applySegmentReferenceOverrides, clipReferenceOrder, remapEditedClipPictureTags } from "../clip-inputs.js";
 import { canvasForClipEdit } from "./storyboard.js";
 import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
@@ -342,9 +342,9 @@ function replaceClipReferences(existing: Record<string, any>, op: Op<"set_segmen
         // Preserve untouched selection metadata and explicit same-media roles.
         nextBindings.set(id, { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) });
     }
-    const referenceOrder = [...new Set([...op.order!, ...nextBindings.keys()])].filter(id => nextBindings.has(id));
+    const referenceOrder = clipReferenceOrder(op.order!, nextBindings.keys(), existing.h3CharacterGroups);
     const disabled = op.disabled && new Set(op.disabled);
-    const referenceBindings = referenceOrder.map(id => {
+    const referenceBindings = referenceOrder.filter(id => nextBindings.has(id)).map(id => {
         const binding = nextBindings.get(id)!;
         return disabled ? { ...binding, enabled: !disabled.has(id) } : binding;
     });
@@ -373,7 +373,7 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
     const { project, existing, group } = canvasForClipEdit(draft, op.segmentId, address, ctx);
     const { referenceOrder, referenceBindings } = replace
         ? replaceClipReferences(existing, op, ctx)
-        : applySegmentReferenceOverrides({ referenceBindings: clipRows(existing.referenceBindings) }, draft.director.source.segments, op.segmentId);
+        : applySegmentReferenceOverrides({ referenceBindings: clipRows(existing.referenceBindings) }, draft.director.source.segments, op.segmentId, existing.h3CharacterGroups);
     if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
         && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
     const patch: Record<string, unknown> = { referenceBindings, referenceOrder };

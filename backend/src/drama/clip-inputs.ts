@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { buildCharacterGroupFromExistingNode } from "@basketikun/canvas-agent/plugins/minimax-h3/character-groups";
 import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character-image-selection";
-import { referenceSlotKey } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, referenceSlotKey } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { assertReferenceCompilation, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
@@ -20,6 +20,18 @@ import type { SharedSubjectPictureMedia } from "./shared-subject-picture.js";
 import type { CanvasOperation } from "../canvas/project-ops.js";
 const stableId = (kind: string, ...parts: string[]) => `${kind}-${crypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 24)}`;
 const object = (value: any): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value : {};
+
+/** A live outfit/voice ID can own an ordered slot without a persisted binding
+ * snapshot. Keep only IDs backed by the current Clip; never create group rows. */
+export function clipReferenceOrder(requested: Iterable<string>, stored: Iterable<string>, groups: unknown) {
+    const ordinary = new Set(stored);
+    const active = new Set(ordinary);
+    for (const group of Object.values(object(groups))) {
+        for (const binding of characterGroupBindings(object(group))) active.add(binding.id);
+    }
+    return [...new Set([...requested, ...ordinary])].filter(id => active.has(id));
+}
+
 /**
  * 段级参考图策略从真值（director.source.segments[].referenceOverrides）投影到 H3 Clip。
  * 单一数据源口径：段参考绑定只有一份权威清单 —— director.source.shots 的结构化引用
@@ -36,7 +48,7 @@ const object = (value: any): Record<string, any> => value && typeof value === "o
  * auto 且无新增/排除时不干预自动派生。order/disabled 是 H3 Clip 上稳定的 binding ID；
  * 未列入 order 的绑定保持原相对顺序排在末尾。
  */
-export function applySegmentReferenceOverrides(segment: Record<string, any>, sourceSegments: unknown, targetId: string): Record<string, any> {
+export function applySegmentReferenceOverrides(segment: Record<string, any>, sourceSegments: unknown, targetId: string, groups = segment.h3CharacterGroups): Record<string, any> {
     const policy = object((Array.isArray(sourceSegments) ? sourceSegments : [])
         .map(object)
         .find(item => String(item.id || "") === String(targetId))?.referenceOverrides);
@@ -76,7 +88,7 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
     }
     segment.referenceBindings = bindings;
     if (policy.mode === "manual" || appended.length || excluded.length) {
-        segment.referenceOrder = bindings.map(binding => String(object(binding).id || "")).filter(Boolean);
+        segment.referenceOrder = clipReferenceOrder(position.keys(), bindings.map(binding => String(binding.id || "")).filter(Boolean), groups);
     }
     return segment;
 }
@@ -160,7 +172,7 @@ function projectReferencePolicy(project: Record<string, any>, segment: Record<st
     const segments = data.director?.source.segments;
     if (!Array.isArray(segments) || !segments.some(item => String(object(item).id) === targetId && object(item).referenceOverrides)) return;
     const before = { ...previous };
-    applySegmentReferenceOverrides(segment, segments, targetId);
+    applySegmentReferenceOverrides(segment, segments, targetId, segment.h3CharacterGroups ?? before.h3CharacterGroups);
     if (before.prompt && before.prompt === segment.prompt) {
         segment.prompt = remapEditedClipPictureTags(project, before, { ...before, ...segment });
     }
