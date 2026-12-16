@@ -53,7 +53,8 @@ import { useStudioData, type StudioEpisode, type StudioStatus, type StudioInboxI
 import { deriveStudioBottomCounts } from "./studio-clip-task-state";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useQueryClient } from "@tanstack/react-query";
-import { studioProductionQuery } from "./studio-queries";
+import { studioEpisodeCanvasQuery, studioProductionQuery } from "./studio-queries";
+import { requireStudioLiveClip, studioLiveClipIndex } from "./studio-live-clips";
 import { Dropdown, Modal, Tooltip, type MenuProps } from "antd";
 import { dramaWorkbenchPath } from "@/pages/drama/workbench-entry";
 import { WorkbenchCanvas } from "@/pages/drama/workbench-canvas";
@@ -90,7 +91,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
-import { inboxClipBindings, resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
+import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
 
 /**
  * 首屏按需分包：默认 tab=制作/剧本 只需要左栏 + 剧本面板；
@@ -664,7 +665,7 @@ function DramaStudioInner() {
     }, [data.assets]);
     const {
         episodes, rawEpisodes, assets, stage, stageReport, production, batches, counts, queue,
-        jobCounts, inbox: hookInbox, productionState, clipMedia, clipFailureByTarget, clipTaskIndex,
+        jobCounts, inbox: hookInbox, productionState, clipMedia, ambiguousClipTargets, clipFailureByTarget, clipTaskIndex,
         sourceChapterTruth, bibleReady, firstSampleReady,
         loading, detailLoading, episodeListLoading, inboxLoading, inboxUnavailable, connected, refreshAll, addEpisode, batchCreateEpisodes, insertEpisode, removeEpisode, adaptEpisode, extractEpisodeAssets, writeSegmentPrompt, approveEpisodeVideo, renameEpisode, toggleBatch,
     } = data;
@@ -1515,12 +1516,15 @@ function DramaStudioInner() {
         // 影策「在画布中打开本集」是在制作台内原地打开精修画布浮层，不跳到老版 /production。
         // 段编辑入口传制作稿段 id，画布 H3 Clip 另有一套 id：先经 clipMedia 映射成画布节点 + Clip，
         // 否则画布按 segmentId 找不到节点，看起来就是"点了没跳转/没定位"。
-        const resolved: StudioCanvasTarget = typeof target === "string"
-            ? (() => {
-                const clip = clipMedia.find(item => item.targetId === target || item.id === target);
-                return clip?.nodeId ? { nodeId: clip.nodeId, segmentId: clip.id || target } : { segmentId: target };
-            })()
-            : target || {};
+        let resolved: StudioCanvasTarget = {};
+        if (typeof target === "string") {
+            const clip = clipMedia.find(item => item.targetId === target);
+            if (!clip?.nodeId || !current.canvasId) {
+                return void message.warning(ambiguousClipTargets?.has(target)
+                    ? "本段关联了多个画布 Clip，无法安全定位。请先确认画布绑定" : "没有找到该段对应的画布节点，请先在画布中打开本集");
+            }
+            resolved = { projectId: current.canvasId, nodeId: clip.nodeId, segmentId: clip.id };
+        } else if (target) resolved = target;
         const projectId = resolved.projectId || current.canvasId || currentFolder?.sharedAssetCanvasId;
         if (projectId && canvasHost) {
             canvasHost.openCanvas({
@@ -1540,7 +1544,7 @@ function DramaStudioInner() {
     /** 段卡「生成」：直接在当前集画布提交本段视频任务，不再先打开画布浮层等用户二次点击。 */
     const generateSegment = async (segmentId: string) => {
         if (!current?.canvasId) return void message.warning("本集还没有绑定画布，无法生成视频");
-        const clip = clipMedia.find((item) => item.targetId === segmentId || item.id === segmentId);
+        const clip = clipMedia.find((item) => item.targetId === segmentId);
         if (!clip?.nodeId) return void message.warning("没有找到该段对应的画布节点，请先在画布中打开本集");
         // 在途去重：重复点击直接返回，不发第二次请求、不弹第二次 toast（按钮 disabled 只是表象，渲染未落定时 ref 才是真闸门）。
         if (generatingSegmentRef.current.has(segmentId)) return;
@@ -1848,29 +1852,20 @@ function DramaStudioInner() {
         if (!segmentId) return;
         const projectId = episodes.find(ep => ep.id === episodeId)?.canvasId;
         if (!projectId || !canvasHost) return;
-        // 当前集的 clipMedia 可直接复用；跨集则读该集画布，按 productionClipProjection.targetId 找真实 Clip。
-        const clip = current?.id === episodeId ? clipMedia.find(item => item.targetId === segmentId || item.id === segmentId) : undefined;
-        let nodeId = clip?.nodeId || "";
-        let canvasSegmentId = clip?.id || "";
-        if (!nodeId || !canvasSegmentId) {
-            try {
-                const detail = await fetchBackendDramaEpisode(episodeId);
-                const nodes = (detail.canvas?.nodes || []) as Array<Record<string, unknown>>;
-                outer: for (const node of nodes) {
-                    if (!String(node.type || "").includes("h3")) continue;
-                    const metadata = (node.metadata || {}) as Record<string, unknown>;
-                    const segs = (Array.isArray(metadata.segments) ? metadata.segments : []) as Array<Record<string, unknown>>;
-                    for (const seg of segs) {
-                        const targetId = String((seg.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "");
-                        if (targetId && targetId === segmentId) {
-                            nodeId = String(node.id || ""); canvasSegmentId = String(seg.id || ""); break outer;
-                        }
-                    }
-                }
-            } catch (error) { message.warning(`定位该段失败：${(error as Error).message}`); return; }
+        const request = ++inboxNavigationRef.current;
+        try {
+            const scope = [backendUrl, dramaId] as const;
+            const [canvas, latest] = await Promise.all([
+                queryClient.fetchQuery(studioEpisodeCanvasQuery(scope, episodeId, projectId)),
+                queryClient.fetchQuery(studioProductionQuery(scope, episodeId)),
+            ]);
+            if (request !== inboxNavigationRef.current) return;
+            if (canvas?.id !== projectId || latest.episodeId !== episodeId) throw new Error("当前分集画布已变化，请刷新后重试");
+            const clip = requireStudioLiveClip(studioLiveClipIndex(canvas.nodes, episodeId, latest.draft as Record<string, unknown>), segmentId);
+            canvasHost.openCanvas({ projectId, nodeId: clip.nodeId, segmentId: clip.segmentId });
+        } catch (error) {
+            if (request === inboxNavigationRef.current) message.warning(`定位该段失败：${(error as Error).message}`);
         }
-        if (nodeId && canvasSegmentId) canvasHost.openCanvas({ projectId, nodeId, segmentId: canvasSegmentId });
-        else navigate(dramaWorkbenchPath(dramaId, episodeId, "shots") + `&segmentId=${encodeURIComponent(segmentId)}`);
     };
 
     const queueEpisode = queueDetail?.episodeId ? episodeById.get(queueDetail.episodeId) : undefined;
@@ -1900,7 +1895,10 @@ function DramaStudioInner() {
             }
             const target = resolveInboxSegmentFocus(item, {
                 episodeId: latest.episodeId, canvasId: detail?.episode?.canvasId || episode.canvasId, archived: Boolean(latest.archivedAt),
-                segments, clipGroups: detail ? inboxClipBindings(detail.canvas?.nodes) : [],
+                segments, clipGroups: detail
+                    ? [...studioLiveClipIndex(detail.canvas?.nodes, episodeId, latest.draft as Record<string, unknown>).byTarget.values()]
+                        .map(({ targetId, nodeId, segmentId }) => ({ id: targetId, nodeId, segmentId }))
+                    : [],
             });
             if (!target) {
                 if (origin === "queue") return setQueueDetail(current => current && { ...current, segmentUnavailable: true });

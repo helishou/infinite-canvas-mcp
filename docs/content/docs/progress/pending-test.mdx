@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Open a Clip with archived and foreign copies first in canvas order. Edit the live Clip and check history separately. Add a second live binding: Refine must stay in Studio and show a conflict rather than opening either node.
 - Reorder two cited Studio pictures. Their prompt numbers should update immediately and still point to the same images after reload. Disabling a picture still cited by the prompt should explain the conflict without changing the Clip or its history.
 - Drop a successful canvas save response in the first tab and save another change in a second tab. Restart the first tab: it should recover the original receipt and save the remaining independent edit without overwriting the second tab.
 - Select among takes of the same Clip that share a file. Studio, canvas, publish preview, and MCP should identify the exact selected take after reload, while earlier takes remain in history.

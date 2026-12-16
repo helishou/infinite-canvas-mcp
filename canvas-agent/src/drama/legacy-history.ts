@@ -26,7 +26,7 @@ export type StudioLegacyClipHistory = {
     versions: StudioLegacyClipVersion[];
 };
 
-export type LegacyH3Segment = { nodeId: string; segment: Record<string, unknown> };
+export type LegacyH3Segment = { nodeId: string; segment: Record<string, unknown>; archived?: boolean };
 
 function asRecord(value: unknown): Record<string, unknown> {
     return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -76,6 +76,13 @@ export function deriveLegacyClipHistory(
     mediaUrl: (storageKey: string) => string = () => "",
 ): StudioLegacyClipHistory[] {
     if (!currentSegmentIds.size) return [];
+    const locationsByClip = new Map<string, Set<string>>();
+    for (const { nodeId, segment } of h3Segments) {
+        const key = str(segment.id);
+        const locations = locationsByClip.get(key) ?? new Set<string>();
+        locations.add(nodeId);
+        locationsByClip.set(key, locations);
+    }
     const logsByClip = new Map<string, Record<string, unknown>[]>();
     for (const log of logs) {
         const id = str(log.segmentId);
@@ -85,12 +92,13 @@ export function deriveLegacyClipHistory(
         logsByClip.set(id, list);
     }
     const result: StudioLegacyClipHistory[] = [];
-    for (const { nodeId, segment } of h3Segments) {
+    for (const { nodeId, segment, archived } of h3Segments) {
         const targetId = str(asRecord(segment.productionClipProjection).targetId);
-        if (currentSegmentIds.has(targetId)) continue;
+        if (!archived && currentSegmentIds.has(targetId)) continue;
         const clipId = str(segment.id);
         if (!clipId) continue;
-        const versions = numberedLogs(logsByClip.get(clipId) || []);
+        const versions = numberedLogs((logsByClip.get(clipId) || []).filter(log =>
+            str(log.nodeId) ? str(log.nodeId) === nodeId : locationsByClip.get(clipId)?.size === 1));
         const known = new Set(versions.map((version) => version.storageKey).filter(Boolean));
         const results = Array.isArray(segment.results) ? segment.results : [];
         for (const raw of results) {
