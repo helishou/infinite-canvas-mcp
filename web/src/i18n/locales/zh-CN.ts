@@ -9,6 +9,7 @@ export default {
         details: "详细堆栈",
     },
     canvasRecovery: {
+        h3ProductionVersionMismatch: "前后端版本不一致，这次 H3 修改未保存。请把前端和 Backend 更新到同一版本，重新构建并重启 Backend，然后刷新页面再试。",
         suggestions: "改写候选", localDrafts: "本机草稿", loading: "正在读取…",
         summary: "{{pending}} 条待确认 · {{count}} 条记录", refresh: "刷新", empty: "当前画布没有改写候选",
         legacyTarget: "旧画布文本（功能已移除）", targetDeleted: "目标已删除", featureRemoved: "功能已移除",

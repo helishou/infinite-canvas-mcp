@@ -1,3 +1,4 @@
+import i18n from "@/i18n";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
 import { productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
@@ -300,6 +301,40 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
         ...(removedStoryboardBindingIds.length ? { removedStoryboardBindingIds: [...new Set(removedStoryboardBindingIds)] } : {}) };
 }
 
+type AtomicCanvasEdit = Extract<ProductionOperation, { type: "set_segment_reference_policy" | "replace_director_clip_storyboard" }>;
+
+// A stale server can reject this required address before executing the operation.
+// Match only this one validation error; never retry with a weaker write.
+function rejectsAtomicCanvasAddress(error: BackendApiError) {
+    if (error.status !== 400) return false;
+    let issues: unknown = error.details.issues ?? error.details.diagnostics;
+    if (issues === undefined && typeof error.details.error === "string") {
+        try { issues = JSON.parse(error.details.error); } catch { return false; }
+    }
+    if (!Array.isArray(issues) || issues.length !== 1) return false;
+    const issue = rows(issues)[0];
+    const path = issue?.path;
+    const firstOperation = path === "ops.0"
+        || Array.isArray(path) && path.length === 2 && path[0] === "ops" && path[1] === 0;
+    if (!firstOperation) return false;
+    if (issue.code === "unrecognized_keys") {
+        return Array.isArray(issue.keys) && issue.keys.length === 1 && issue.keys[0] === "canvasEdit";
+    }
+    // Some Backend versions flatten Zod issues into public diagnostics.
+    return issue.code === "INVALID_SCHEMA" && issue.message === "Unrecognized key(s) in object: 'canvasEdit'";
+}
+
+async function editAtomicCanvasClip(owner: ProductionTarget, revision: number, op: AtomicCanvasEdit) {
+    try {
+        return await editEpisodeProduction(owner, revision, [op]);
+    } catch (error) {
+        if (error instanceof BackendApiError && rejectsAtomicCanvasAddress(error)) {
+            throw new Error(i18n.t("canvasRecovery.h3ProductionVersionMismatch"), { cause: error });
+        }
+        throw error;
+    }
+}
+
 export function createProductionEditing(projectId: string, getNode: (id: string) => CanvasNodeData | null, flush: () => Promise<void>): CanvasProductionEditing {
     const ownerForCanvas = async (): Promise<ProductionTarget> => {
         const { context } = await fetchProductionCanvasContext(projectId);
@@ -429,14 +464,14 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             throw new Error("STORYBOARD_PROJECTION_MISMATCH");
         }
         const { owner, production } = await readFormalOwner(input.targetId);
-        await editEpisodeProduction(owner, production.revision, [{
+        await editAtomicCanvasClip(owner, production.revision, {
             type: "set_segment_reference_policy", segmentId: input.targetId,
             mode: "manual", order: input.order,
             disabled: rows(clip.referenceBindings).filter(ref => ref.enabled === false).map(ref => String(ref.id)),
             additions: input.additions, additionsMode: "replace",
             ...(input.excluded?.length ? { excluded: input.excluded } : {}),
             canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
-        }]);
+        });
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
         return { sourceSaved: true };
     }, setSegmentSubjectLook: async (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => {
@@ -480,9 +515,9 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const operation = buildDirectorClipStoryboardOperation(director, projection.targetId, request, clip, projectId);
         // Both the standalone Canvas and the Studio overlay use the exact same
         // revision-checked owner command. Neither depends on a mounted editor.
-        await editEpisodeProduction(owner, production.revision, [{ ...operation,
+        await editAtomicCanvasClip(owner, production.revision, { ...operation,
             canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
-        }]);
+        });
         const result = { sourceSaved: true };
         // 分镜轨写回改了 owner：已打开的 H3 面板需要按 owner 重算派生轨。
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));

@@ -9,6 +9,7 @@ export default {
         details: "Stack trace",
     },
     canvasRecovery: {
+        h3ProductionVersionMismatch: "The frontend and Backend versions do not match. This H3 change was not saved. Update both to the same version, rebuild and restart the Backend, then refresh the page and try again.",
         suggestions: "Rewrite suggestions", localDrafts: "Local drafts", loading: "Loading…",
         summary: "{{pending}} pending · {{count}} records", refresh: "Refresh", empty: "This canvas has no rewrite suggestions",
         legacyTarget: "Legacy canvas text (feature removed)", targetDeleted: "Target deleted", featureRemoved: "Feature removed",

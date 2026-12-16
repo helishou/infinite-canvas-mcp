@@ -89,6 +89,14 @@ try {
     const app = express();
     app.use(express.json());
     const productionPath = standalone ? "/canvas/projects/" + canvasId + "/production" : "/drama/episodes/" + episodeId + "/production";
+    let oldValidator = false;
+    app.post(productionPath + "/ops", (req, res, next) => {
+        if (!oldValidator || !req.body?.ops?.[0]?.canvasEdit) return next();
+        res.status(400).json({ ok: false, error: JSON.stringify([{
+            code: "unrecognized_keys", keys: ["canvasEdit"], path: ["ops", 0],
+            message: "Unrecognized key(s) in object: 'canvasEdit'",
+        }]) });
+    });
     registerDramaProductionRoutes(app, service, undefined, standalone ? "/canvas/projects/:episodeId/production" : undefined);
     registerCanvasProjectHttpRoutes(app, { db, stores, events, getSelectionRealtime: () => undefined, logger: createLogger("fixture") });
     api = app.listen(0, "127.0.0.1");
@@ -119,6 +127,27 @@ try {
                 assert.equal(sourceNotice.entityId, productionOwner);
                 assert.equal(sourceNotice.payload.revision, writes.at(-1).body.production.revision);
             };
+            // Reproduce the old Backend replying to the new editor's atomic POST.
+            const noticeCount = () => canvasNotices.filter(event => String(event.source.clientId || "").startsWith("production:clip-")).length + sourceNotices.length;
+            const oldWrites = writes.length, beforeNotices = noticeCount();
+            const rejectedSource = structuredClone(service.get(productionOwner).draft);
+            const rejectedTarget = structuredClone({ bindings: row(right).referenceBindings, prompt: row(right).prompt, shots: row(right).storyboardShots });
+            oldValidator = true;
+            try {
+                await cells(left).first().dragTo(grid(right).locator(".minimax-ref-clip.is-empty").first());
+                await page.getByText(/前后端版本不一致/).waitFor();
+                await page.waitForFunction(() => document.querySelector(".ant-message-notice")?.textContent?.includes("这次 H3 修改未保存"));
+                assert.equal(writes.length, oldWrites + 1, "one rejected request, no downgrade or retry");
+                assert.equal(writes.at(-1).status, 400);
+                assert.ok(writes.at(-1).request.ops[0].canvasEdit, "the rejected write retains the full ownership/revision address");
+                assert.equal(noticeCount(), beforeNotices, "no scoped production or Canvas commit");
+                assert.deepEqual(service.get(productionOwner).draft, rejectedSource);
+                assert.deepEqual({ bindings: row(right).referenceBindings, prompt: row(right).prompt, shots: row(right).storyboardShots }, rejectedTarget);
+                await page.waitForFunction(() => !document.querySelector(".ant-message-notice")?.textContent?.includes("前后端版本不一致"));
+                assert.equal(writes.length, oldWrites + 1, "there was no background resubmission");
+                errors.length = 0;
+                console.log("PASS", theme, "mixed Backend: one rejected POST, no write or fallback");
+            } finally { oldValidator = false; }
             const start = writes.length;
             const sourceBefore = structuredClone(row(left).referenceBindings);
             const targetShotsBefore = structuredClone(row(right).storyboardShots);
