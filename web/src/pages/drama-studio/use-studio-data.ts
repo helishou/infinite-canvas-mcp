@@ -46,7 +46,7 @@ export type { StudioInboxItem };
 export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 export { isSegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 import type { ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { studioClipReferences } from "./studio-clip-references";
 import {
     buildAssetExtractPrompt,
     parseAssetExtract,
@@ -183,10 +183,8 @@ export type StudioClipMedia = {
     /** 用户手写改写过提示词（promptCustom=true 即手写稿）；模型稿无独立落点，重新撰写即模型稿。 */
     promptCustom?: boolean;
     referenceBindings?: ReadonlyArray<Record<string, unknown>>;
-    /** 编译器按提交顺序给图片绑定分配的 Picture N；段卡编号与提示词引用统一读它，不再按 label/下标另算。 */
-    submissionOrdinals?: Readonly<Record<string, number>>;
-    sceneReferenceAliases?: Readonly<Record<string, string>>;
-    sceneAuthoredOrdinals?: Readonly<Record<string, number>>;
+    /** Picture N as edited in H3, before server-only sheet and scene coalescing. */
+    authoredOrdinals?: Readonly<Record<string, number>>;
     /** 画布段的真实生成模式（t2v/i2v/fl2v/ref2va）。段卡模式标签以此为准，勿用过时 source.segment.mode。 */
     taskMode?: string;
     /** 画布段真值：本段开启「尾帧参考」时，运行时会把本段最后一帧截成图片交给下一段当首帧。 */
@@ -613,7 +611,7 @@ export function useStudioPoll(active: boolean, read: (options: { cancelRefetch: 
 }
 
 /** 成片和失败诊断只投影权威画布响应，不维护另一份读取或缓存。 */
-function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips: StudioClipMedia[]; errorsByTarget: ClipFailureByTarget; h3Segments: LegacyH3Segment[] } {
+export function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips: StudioClipMedia[]; errorsByTarget: ClipFailureByTarget; h3Segments: LegacyH3Segment[] } {
     const nodes = (canvas?.nodes || []) as Array<Record<string, unknown>>;
     const out: StudioClipMedia[] = [];
     const errorsByTarget: ClipFailureByTarget = {};
@@ -646,20 +644,6 @@ function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips:
             const r = (chosen || {}) as Record<string, unknown>;
             // 画布段的提示词/参考图绑定是创作真值，即使该段还没有成片也要带出（段卡据此显示，不再只依赖过时 artifact）。
             const canvasPrompt = String(s.prompt || "");
-            const canvasRefs = Array.isArray(s.referenceBindings) ? s.referenceBindings as Array<Record<string, unknown>> : [];
-            // Picture N 与 @引用编号统一取编译器产出，不按 label/数组下标另算，
-            // 否则 disabled、音轨插入或分镜重排时段卡编号会与实际提交槽位分叉。
-            let submissionOrdinals: Record<string, number> | undefined;
-            let sceneReferenceAliases: Readonly<Record<string, string>> | undefined;
-            let sceneAuthoredOrdinals: Readonly<Record<string, number>> | undefined;
-            try {
-                const compiled = compileReferenceSubmission((canvas || {}) as Record<string, unknown>, s, { collapseSceneSlots: s.storyboardCompositeEnabled !== true });
-                sceneReferenceAliases = compiled.sceneReferenceAliases;
-                sceneAuthoredOrdinals = compiled.sceneAuthoredOrdinals;
-                submissionOrdinals = Object.fromEntries(
-                    compiled.references.filter((ref) => ref.mediaType === "image").map((ref) => [String(ref.id), ref.ordinal]),
-                );
-            } catch { /* 编译视图不可用时退回 label/下标编号，不阻断段卡展示 */ }
             out.push({
                 id: String(s.id || String(node.id)),
                 nodeId: String(node.id || "") || undefined,
@@ -674,10 +658,7 @@ function selectStudioClipMedia(canvas: Record<string, unknown> | null): { clips:
                 errorDetails: effectiveError || undefined,
                 prompt: canvasPrompt,
                 promptCustom: typeof s.promptCustom === "boolean" ? s.promptCustom : undefined,
-                referenceBindings: canvasRefs,
-                submissionOrdinals,
-                sceneReferenceAliases,
-                sceneAuthoredOrdinals,
+                ...studioClipReferences(canvas || {}, s),
                 taskMode: String(s.taskMode || ""),
                 // 尾帧参考与尾帧截图都是画布段真值：制作台只读透传，不改写。
                 tailFrameContinuation: s.tailFrameContinuation === true,
