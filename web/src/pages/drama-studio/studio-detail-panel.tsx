@@ -884,7 +884,6 @@ async function projectSegmentReferenceTruth(
     const subjectRegistry = sourceOf(production)?.subject_registry;
     // The editor and the board share the same confirmed project, order and group expansion.
     const raw: Row[] = studioClipReferences(target.project, target.seg).referenceBindings;
-    const ids = raw.map(b => str(b.id)).filter(Boolean);
     const bindings: SegmentReferenceView[] = raw.map((b, i) => ({
         id: str(b.id),
         label: str(b.label || b.name || `参考 ${i + 1}`),
@@ -965,13 +964,16 @@ async function projectSegmentReferenceTruth(
         if (!subjectId || !looks.length) continue;
         characters.push({ subjectId, nodeId: str(node.id), name: str(node.title || node.metadata?.characterName) || str(node.id), looks });
     }
+    // Group outfits and voices are derived from h3CharacterGroups, even when an old
+    // binding snapshot exists. Studio's reference policy only edits ordinary bindings.
+    const ordinary = bindings.filter(b => !b.groupId && b.id);
     // The source owns the policy; only show changes once actually projected into H3.
     const policy = rows(sourceOf(production)?.segments).find(s => str(s.id) === segmentId)?.referenceOverrides;
     const mode = policy?.mode === "manual" ? "manual" : "auto";
     return {
         canvasId: target.canvasId, nodeId: target.nodeId, canvasSegmentId: target.canvasSegmentId,
         revision: target.revision,
-        bindings, mode, order: ids, disabled: bindings.filter(b => !b.enabled).map(b => b.id), looksByNode, characters,
+        bindings, mode, order: ordinary.map(b => b.id), disabled: ordinary.filter(b => !b.enabled).map(b => b.id), looksByNode, characters,
     };
 }
 
@@ -3112,9 +3114,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     /** 组内上移/下移：改 order（稳定 binding id 数组），保留当前 disabled，写 mode=manual。 */
     const handleReferenceMove = async (index: number, delta: number) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
-        const ids = refTruth.bindings.map(b => b.id);
+        const ids = [...refTruth.order];
         const target = index + delta;
-        if (target < 0 || target >= ids.length) return;
+        if (index < 0 || index >= ids.length || target < 0 || target >= ids.length) return;
         [ids[index], ids[target]] = [ids[target], ids[index]];
         setRefBusy(`move:${index}`);
         try {
@@ -3130,6 +3132,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     };
     const handleReferenceToggle = async (bindingId: string, enabled: boolean) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
+        if (!refTruth.order.includes(bindingId)) return;
         const disabled = enabled ? refTruth.disabled.filter(id => id !== bindingId) : [...new Set([...refTruth.disabled, bindingId])];
         setRefBusy(`toggle:${bindingId}`);
         try {
@@ -4664,7 +4667,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                         ) : null}
                                                         <div className="grid grid-cols-[repeat(auto-fill,minmax(200px,1fr))] gap-3">
                                                             {group.items.map((b) => {
-                                                                const i = refTruth?.bindings.findIndex((x) => x.id === b.id) ?? -1;
+                                                                const i = refTruth?.order.indexOf(b.id) ?? -1;
                                                                 const kind = refBindingKind(b);
                                                                 const media = referenceMediaTypeOf(b);
                                                                 const badge = b.ordinal > 0 ? `参考图 ${b.ordinal}` : !b.enabled ? "未引用" : media === "image" ? "待补图" : MEDIA_LABEL[media];
@@ -4673,8 +4676,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                 const prev = group.items[localIdx - 1];
                                                                 const next = group.items[localIdx + 1];
                                                                 // 组内排序：只与同类型相邻项交换（影策按类型分组后排序，不跨组乱序）。
-                                                                const prevGlobal = prev ? (refTruth?.bindings.findIndex((x) => x.id === prev.id) ?? -1) : -1;
-                                                                const nextGlobal = next ? (refTruth?.bindings.findIndex((x) => x.id === next.id) ?? -1) : -1;
+                                                                const prevGlobal = prev ? (refTruth?.order.indexOf(prev.id) ?? -1) : -1;
+                                                                const nextGlobal = next ? (refTruth?.order.indexOf(next.id) ?? -1) : -1;
                                                                 const name = refNameOf(b);
                                                                 const showVoiceRow = kind === "character" && (!voice || !voiceSeen.has(voice.groupId));
                                                                 if (voice) voiceSeen.add(voice.groupId);
@@ -4709,18 +4712,31 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                             <span className="text-[11px] text-muted-foreground">{b.enabled ? "随请求发送" : "不随请求发送"}</span>
                                                                         </div>
                                                                     </div>
-                                                                    <div className="mt-1 flex items-center justify-between gap-1">
-                                                                        <button type="button" aria-pressed={b.enabled} disabled={Boolean(refBusy)} onClick={() => void handleReferenceToggle(b.id, !b.enabled)}
-                                                                            title={b.enabled ? "点击后本段不再发送这张参考图" : "点击后重新随本段请求发送"}
-                                                                            className={cn("inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] transition disabled:opacity-50", b.enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500" : "border-border text-muted-foreground hover:bg-muted")}
-                                                                            data-studio-ref-toggle={b.id} data-studio-ref-cited={b.enabled ? "true" : "false"}>
-                                                                            {b.enabled ? <CheckCircle2 className="size-3" /> : null}{b.enabled ? "已引用" : "未引用"}
+                                                                    {b.groupId ? (
+                                                                        <button type="button" data-studio-ref-h3={b.id}
+                                                                            disabled={savingPrompt}
+                                                                            onClick={async () => {
+                                                                                if (promptDirty && !(await handleSavePrompt())) return;
+                                                                                setEditIdx(null);
+                                                                                onOpenCanvas(c.id);
+                                                                            }}
+                                                                            className="mt-1 rounded-full border border-border px-2 py-1 text-[11px] hover:bg-muted">
+                                                                            到画布 H3 管理角色图
                                                                         </button>
-                                                                        <div className="flex items-center gap-1">
-                                                                            <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内上移 ${b.label}`} disabled={prevGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, prevGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-up={i}><ArrowUp className="size-3" /></button>
-                                                                            <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内下移 ${b.label}`} disabled={nextGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, nextGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-down={i}><ArrowDown className="size-3" /></button>
+                                                                    ) : (
+                                                                        <div className="mt-1 flex items-center justify-between gap-1">
+                                                                            <button type="button" aria-pressed={b.enabled} disabled={Boolean(refBusy)} onClick={() => void handleReferenceToggle(b.id, !b.enabled)}
+                                                                                title={b.enabled ? "点击后本段不再发送这张参考图" : "点击后重新随本段请求发送"}
+                                                                                className={cn("inline-flex h-6 items-center gap-1 rounded-full border px-2 text-[11px] transition disabled:opacity-50", b.enabled ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-500" : "border-border text-muted-foreground hover:bg-muted")}
+                                                                                data-studio-ref-toggle={b.id} data-studio-ref-cited={b.enabled ? "true" : "false"}>
+                                                                                {b.enabled ? <CheckCircle2 className="size-3" /> : null}{b.enabled ? "已引用" : "未引用"}
+                                                                            </button>
+                                                                            <div className="flex items-center gap-1">
+                                                                                <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内上移 ${b.label}`} disabled={prevGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, prevGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-up={i}><ArrowUp className="size-3" /></button>
+                                                                                <button type="button" aria-label={`${REF_KIND_LABEL[kind]}组内下移 ${b.label}`} disabled={nextGlobal < 0 || Boolean(refBusy)} onClick={() => void handleReferenceMove(i, nextGlobal - i)} className="grid size-6 place-items-center rounded-full border border-border text-muted-foreground transition hover:bg-muted disabled:opacity-40" data-studio-ref-move-down={i}><ArrowDown className="size-3" /></button>
+                                                                            </div>
                                                                         </div>
-                                                                    </div>
+                                                                    )}
                                                                     {showLookRow ? (
                                                                         <div className="mt-1.5 flex items-center gap-1 border-t border-border/60 pt-1.5" data-studio-ref-look-row={b.id}>
                                                                             <span className="shrink-0 text-[10px] text-muted-foreground">造型</span>
