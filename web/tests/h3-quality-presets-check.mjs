@@ -41,8 +41,9 @@ try {
     await page.locator(".nfh3-settings-scope-control button").nth(1).click();
     await buttons(900).click();
     const [a, b] = (await state()).segments;
-    assert.deepEqual(Object.values(a.selectedVideoModelFieldValues)[0], { width: 900, height: 1600, seed: 1 });
-    assert.deepEqual(Object.values(b.selectedVideoModelFieldValues)[0], { width: 900, height: 1600, seed: 99 });
+    // The marker records a deliberate preset choice so submission cannot reuse a stale workflow size.
+    assert.deepEqual(Object.values(a.selectedVideoModelFieldValues)[0], { width: 900, height: 1600, seed: 1, __canvasH3ExplicitSize: true });
+    assert.deepEqual(Object.values(b.selectedVideoModelFieldValues)[0], { width: 900, height: 1600, seed: 99, __canvasH3ExplicitSize: true });
     assert.deepEqual(b.selectedVideoModelFieldValues.archivedModel, { seed: 66 });
 
     await go("fallback");
