@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Interleave two character outfits with two scene images. Swap the scenes in Studio, toggle an uncited scene off and back on, then reload and compare H3. The outfit slots and prompt-to-image links should survive the round trip.
 - Open a Clip with archived and foreign copies first in canvas order. Edit the live Clip and check history separately. Add a second live binding: Refine must stay in Studio and show a conflict rather than opening either node.
 - Reorder two cited Studio pictures. Their prompt numbers should update immediately and still point to the same images after reload. Disabling a picture still cited by the prompt should explain the conflict without changing the Clip or its history.
 - Drop a successful canvas save response in the first tab and save another change in a second tab. Restart the first tab: it should recover the original receipt and save the remaining independent edit without overwriting the second tab.
