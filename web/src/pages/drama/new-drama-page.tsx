@@ -5,9 +5,10 @@ import {
     ArrowLeft,
     BookOpenText,
     ClipboardPaste,
+    ChevronDown,
     FileText,
     FileUp,
-    Play,
+
     Plus,
     Save,
 } from "lucide-react";
@@ -611,7 +612,7 @@ export default function NewDramaPage() {
                 </aside>
 
                 {/* 中：表单（影策 .drama-compose-main） */}
-                <main className="thin-scrollbar min-w-0 flex-1 overflow-y-auto px-7 pb-7 pt-5">
+                <main className="thin-scrollbar min-w-0 flex-1 overflow-y-auto px-4 pb-7 pt-5 sm:px-7">
                     <div className="mx-auto grid max-w-[980px] gap-7">
                         {restoredAt ? (
                             <div className="flex flex-wrap items-center gap-2 rounded-[8px] border border-primary/25 bg-primary/[0.04] px-3 py-2 text-[11px] text-muted-foreground" data-new-drama-draft>
@@ -620,15 +621,7 @@ export default function NewDramaPage() {
                             </div>
                         ) : null}
 
-                        <Section id="material" title={t("newDrama.page.material")} aside={t("newDrama.page.materialHint")}>
-                            <FieldLabel label={t("newDrama.page.materialType")} />
-                            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label={t("newDrama.page.materialType")}>
-                                {SOURCE_FORMATS.map((format) => (
-                                    <ModeCard key={format.value} data-format={format.value} checked={sourceFormat === format.value} onClick={() => setSourceFormat(format.value)} title={t(format.titleKey)} desc={t(format.detailKey)} />
-                                ))}
-                            </div>
-
-                            <FieldLabel label={t("newDrama.page.episodeMode")} hint={t("newDrama.page.episodeModeHint")} />
+                        <Section id="material" title={t("newDrama.page.episodeMode")} aside={t("newDrama.page.episodeModeHint")}>
                             <div className="grid gap-2 sm:grid-cols-2" role="radiogroup" aria-label={t("newDrama.page.episodeMode")}>
                                 <ModeCard
                                     data-episode-mode="chapter"
@@ -671,6 +664,138 @@ export default function NewDramaPage() {
                             )}
                         </Section>
 
+                        <Section id="visual-style" title={t("newDrama.page.visualStyle")} aside={t("newDrama.page.visualStyleHint")}>
+                            <div className="grid gap-2.5 rounded-[8px] border border-border bg-card px-3 py-2.5" data-new-drama-visual-style>
+                                <div className="grid gap-2 sm:grid-cols-2">
+                                    <label className="grid gap-1">
+                                        <FieldLabel label={t("newDrama.page.visualStyleForm")} />
+                                        <select aria-label={t("newDrama.page.visualStyleForm")} data-visual-style-form
+                                            value={styleForm} onChange={(event) => chooseStyleAxes(event.target.value as DramaStyleFormId | "", styleTheme)}
+                                            className="h-[34px] w-full min-w-0 rounded-[12px] border border-border bg-card px-3 text-[11px] text-foreground outline-none focus:border-primary">
+                                            <option value="">{t("newDrama.page.visualStyleFormPlaceholder")}</option>
+                                            {DRAMA_STYLE_FORMS.map((form) => <option key={form.id} value={form.id}>{form.name}</option>)}
+                                        </select>
+                                    </label>
+                                    <label className="grid gap-1">
+                                        <FieldLabel label={t("newDrama.page.visualStyleTheme")} />
+                                        <select aria-label={t("newDrama.page.visualStyleTheme")} data-visual-style-theme
+                                            value={styleTheme} onChange={(event) => chooseStyleAxes(styleForm, event.target.value as DramaStyleThemeId | "")}
+                                            className="h-[34px] w-full min-w-0 rounded-[12px] border border-border bg-card px-3 text-[11px] text-foreground outline-none focus:border-primary">
+                                            <option value="">{t("newDrama.page.visualStyleThemePlaceholder")}</option>
+                                            {DRAMA_STYLE_THEMES.map((theme) => <option key={theme.id} value={theme.id}>{theme.name}</option>)}
+                                        </select>
+                                    </label>
+                                </div>
+                                <p className={cn("text-[10px] leading-relaxed", visualStyleReady ? "text-emerald-600" : "text-amber-600")} data-new-drama-visual-style-status>
+                                    {visualStyleReady
+                                        ? `${chosenFormName} · ${chosenThemeName} · ${t("newDrama.page.visualStyleApplied")}`
+                                        : t("newDrama.page.visualStyleRequired")}
+                                </p>
+                            </div>
+                        </Section>
+
+                        <Section id="media-mode" title={t("newDrama.pacing.mode")} aside={t("newDrama.pacing.modeHint")}>
+                            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label={t("newDrama.pacing.mode")}>
+                                {(["prompt_only", "per_item", "automatic"] as const).map((mode) => (
+                                    <ModeCard
+                                        key={mode}
+                                        data-media-mode={mode}
+                                        checked={(plan.mediaProductionMode || "per_item") === mode}
+                                        onClick={() => patchPlan({ mediaProductionMode: mode })}
+                                        title={t(`newDrama.pacing.${mode === "prompt_only" ? "promptOnly" : mode === "per_item" ? "perItem" : "automatic"}`)}
+                                        desc={t(`newDrama.page.mediaMode.${mode}`)}
+                                    />
+                                ))}
+                            </div>
+                        </Section>
+
+                        <SetupDisclosure id="chapter-review" label={t("newDrama.page.sourceReview")} hint={rows.length ? t("newDrama.split.count", { total: rows.length, selected: selectedCount }) : undefined}>
+                            <div className="md:hidden">
+                                <div className="flex flex-wrap items-center gap-2">
+                                    <Button size="small" onClick={() => selectAllChapters(true)}>{t("newDrama.split.all")}</Button>
+                                    <Button size="small" onClick={() => selectAllChapters(false)}>{t("newDrama.split.none")}</Button>
+                                </div>
+                                <div className="mt-2 grid max-h-48 gap-1 overflow-y-auto">
+                                    {rows.slice(0, CHAPTER_LIST_LIMIT).map((row) => (
+                                        <div key={row.index} className="flex min-w-0 items-center gap-2 py-1">
+                                            <Checkbox checked={row.selected} aria-label={row.title} onChange={(event) => setChapterSelected(row.index, event.target.checked)} />
+                                            <button type="button" className="min-w-0 truncate text-left text-sm hover:underline" onClick={() => setPreviewIndex(row.index)}>{row.title}</button>
+                                        </div>
+                                    ))}
+                                </div>
+                                {rows.length > CHAPTER_LIST_LIMIT ? <p className="mt-2 text-xs text-muted-foreground">{t("newDrama.split.truncated", { count: rows.length - CHAPTER_LIST_LIMIT })}</p> : null}
+                            </div>
+                        <Section id="preview" title={t("newDrama.page.preview")} aside={previewRow ? t("newDrama.page.previewAside", { words: previewRow.body.length }) : ""}>
+                            {previewRow ? (
+                                <>
+                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                                        <strong className="text-[14px] font-semibold">{previewRow.title}</strong>
+                                        <span className="text-[10px] text-muted-foreground">{t("newDrama.split.chapterChars", { count: previewRow.body.length })}</span>
+                                    </div>
+                                    <div className="thin-scrollbar max-h-[420px] overflow-y-auto whitespace-pre-wrap rounded-[12px] border border-border bg-muted/30 px-6 py-4 text-[14px] leading-[1.95] text-foreground/75" data-new-drama-preview>
+                                        {previewRow.body.slice(0, 6000)}
+                                        {previewRow.body.length > 6000 ? "……" : ""}
+                                    </div>
+                                </>
+                            ) : (
+                                <p className="text-[11px] text-muted-foreground">{t("newDrama.page.previewEmpty")}</p>
+                            )}
+                        </Section>
+                        </SetupDisclosure>
+
+                        <SetupDisclosure id="optional" label={t("newDrama.page.optionalSetup")} hint={t("newDrama.page.optionalSetupHint")}>
+                        <Section id="reference" title={t("newDrama.page.styleAnchor")} aside={t("newDrama.page.optionalSetup")}>
+                            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label={t("newDrama.page.styleAnchor")}>
+                                <ModeCard
+                                    data-style-mode="none"
+                                    checked={styleMode === "none"}
+                                    onClick={() => setStyleMode("none")}
+                                    title={t("newDrama.page.styleNone")}
+                                    desc={t("newDrama.page.styleNoneDetail")}
+                                />
+                                <ModeCard
+                                    data-style-mode="upload"
+                                    checked={styleMode === "upload"}
+                                    onClick={() => setStyleMode("upload")}
+                                    title={t("newDrama.page.styleUpload")}
+                                    desc={t("newDrama.page.styleUploadDetail")}
+                                />
+                                <ModeCard
+                                    data-style-mode="prompt"
+                                    checked={styleMode === "prompt"}
+                                    onClick={() => setStyleMode("prompt")}
+                                    title={t("newDrama.page.stylePrompt")}
+                                    desc={t("newDrama.page.stylePromptDetail")}
+                                />
+                            </div>
+                            {styleMode === "upload" ? (
+                                <label className="flex cursor-pointer items-center gap-2 rounded-[8px] border border-dashed border-border px-3 py-3 text-[11px] text-muted-foreground transition hover:border-primary/40">
+                                    <FileText className="size-4" />
+                                    {styleImageFile ? styleImageFile.name : t("newDrama.pickStyleImage")}
+                                    <input type="file" accept="image/*" className="hidden" onChange={(event) => setStyleImageFile(event.target.files?.[0])} />
+                                </label>
+                            ) : null}
+                            {styleMode === "prompt" ? (
+                                <Input.TextArea rows={3} value={stylePrompt} onChange={(event) => setStylePrompt(event.target.value)} placeholder={t("newDrama.page.stylePromptPlaceholder")} />
+                            ) : null}
+                        </Section>
+
+                        <Section id="extras" title={t("newDrama.page.storyPreferences")} aside={t("newDrama.page.optionalSetup")}>
+                            <FieldLabel label={t("newDrama.page.logline")} hint={t("newDrama.loglineHint")} />
+                            <Input.TextArea autoSize={{ minRows: 2, maxRows: 4 }} value={plan.topic.logline} onChange={(event) => setTopic({ logline: event.target.value })} placeholder={t("newDrama.loglinePlaceholder")} />
+
+                            <ChipPicker label={t("topic.themes")} hint={t("newDrama.selected", { count: plan.topic.themes.length, max: 2 })} options={TOPIC_OPTIONS.themes} active={plan.topic.themes} customPlaceholder={t("newDrama.addCustomTheme")} onPick={(value) => setTopic((current) => ({ themes: toggleThemes(current.themes, value) }))} />
+                            <ChipPicker label={t("topic.tone")} hint={t("newDrama.multiHint")} options={TOPIC_OPTIONS.tones} active={plan.topic.tones} customPlaceholder={t("newDrama.addCustomTone")} onPick={(value) => setTopic((current) => ({ tones: toggleValue(current.tones, value) }))} />
+                            <div className="grid gap-3 sm:grid-cols-2">
+                                <ChipPicker label={t("topic.gender")} options={TOPIC_OPTIONS.gender} active={plan.topic.gender ? [plan.topic.gender] : []} customPlaceholder={t("newDrama.addCustomAudience")} onPick={(gender) => setTopic({ gender })} />
+                                <ChipPicker label={t("topic.age")} options={TOPIC_OPTIONS.age} active={plan.topic.age ? [plan.topic.age] : []} customPlaceholder={t("newDrama.addCustomAudience")} onPick={(age) => setTopic({ age })} />
+                                <ChipPicker label={t("topic.ending")} options={TOPIC_OPTIONS.ending} active={plan.topic.ending ? [plan.topic.ending] : []} customPlaceholder={t("newDrama.addCustomEnding")} onPick={(ending) => setTopic({ ending })} />
+                                <ChipPicker label={t("topic.language")} options={TOPIC_OPTIONS.language} active={plan.topic.language ? [plan.topic.language] : []} customPlaceholder={t("newDrama.addCustomLang")} onPick={(language) => setTopic({ language })} />
+                            </div>
+                        </Section>
+                        </SetupDisclosure>
+
+                        <SetupDisclosure id="advanced" label={t("newDrama.page.advancedSetup")} hint={t("newDrama.page.advancedSetupHint")}>
                         <Section id="text" title={t("newDrama.page.textSteps")} aside={t("newDrama.page.textStepsHint")}>
                             <div className="grid gap-2" role="list" aria-label={t("newDrama.page.textSteps")}>
                                 {TEXT_STEPS.map((row) => (
@@ -734,72 +859,7 @@ export default function NewDramaPage() {
                             </FieldRow>
                         </Section>
 
-                        <Section id="visual-style" title={t("newDrama.page.visualStyle")} aside={t("newDrama.page.visualStyleHint")}>
-                            <div className="grid gap-2.5 rounded-[8px] border border-border bg-card px-3 py-2.5" data-new-drama-visual-style>
-                                <div className="grid gap-2 sm:grid-cols-2">
-                                    <label className="grid gap-1">
-                                        <FieldLabel label={t("newDrama.page.visualStyleForm")} />
-                                        <select aria-label={t("newDrama.page.visualStyleForm")} data-visual-style-form
-                                            value={styleForm} onChange={(event) => chooseStyleAxes(event.target.value as DramaStyleFormId | "", styleTheme)}
-                                            className="h-[34px] w-full min-w-0 rounded-[12px] border border-border bg-card px-3 text-[11px] text-foreground outline-none focus:border-primary">
-                                            <option value="">{t("newDrama.page.visualStyleFormPlaceholder")}</option>
-                                            {DRAMA_STYLE_FORMS.map((form) => <option key={form.id} value={form.id}>{form.name}</option>)}
-                                        </select>
-                                    </label>
-                                    <label className="grid gap-1">
-                                        <FieldLabel label={t("newDrama.page.visualStyleTheme")} />
-                                        <select aria-label={t("newDrama.page.visualStyleTheme")} data-visual-style-theme
-                                            value={styleTheme} onChange={(event) => chooseStyleAxes(styleForm, event.target.value as DramaStyleThemeId | "")}
-                                            className="h-[34px] w-full min-w-0 rounded-[12px] border border-border bg-card px-3 text-[11px] text-foreground outline-none focus:border-primary">
-                                            <option value="">{t("newDrama.page.visualStyleThemePlaceholder")}</option>
-                                            {DRAMA_STYLE_THEMES.map((theme) => <option key={theme.id} value={theme.id}>{theme.name}</option>)}
-                                        </select>
-                                    </label>
-                                </div>
-                                <p className={cn("text-[10px] leading-relaxed", visualStyleReady ? "text-emerald-600" : "text-amber-600")} data-new-drama-visual-style-status>
-                                    {visualStyleReady
-                                        ? `${chosenFormName} · ${chosenThemeName} · ${t("newDrama.page.visualStyleApplied")}`
-                                        : t("newDrama.page.visualStyleRequired")}
-                                </p>
-                            </div>
-                        </Section>
-
-                        <Section id="reference" title={t("newDrama.page.reference")} aside={t("newDrama.page.referenceHint")}>
-                            <FieldLabel label={t("newDrama.page.styleAnchor")} />
-                            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label={t("newDrama.page.styleAnchor")}>
-                                <ModeCard
-                                    data-style-mode="none"
-                                    checked={styleMode === "none"}
-                                    onClick={() => setStyleMode("none")}
-                                    title={t("newDrama.page.styleNone")}
-                                    desc={t("newDrama.page.styleNoneDetail")}
-                                />
-                                <ModeCard
-                                    data-style-mode="upload"
-                                    checked={styleMode === "upload"}
-                                    onClick={() => setStyleMode("upload")}
-                                    title={t("newDrama.page.styleUpload")}
-                                    desc={t("newDrama.page.styleUploadDetail")}
-                                />
-                                <ModeCard
-                                    data-style-mode="prompt"
-                                    checked={styleMode === "prompt"}
-                                    onClick={() => setStyleMode("prompt")}
-                                    title={t("newDrama.page.stylePrompt")}
-                                    desc={t("newDrama.page.stylePromptDetail")}
-                                />
-                            </div>
-                            {styleMode === "upload" ? (
-                                <label className="flex cursor-pointer items-center gap-2 rounded-[8px] border border-dashed border-border px-3 py-3 text-[11px] text-muted-foreground transition hover:border-primary/40">
-                                    <FileText className="size-4" />
-                                    {styleImageFile ? styleImageFile.name : t("newDrama.pickStyleImage")}
-                                    <input type="file" accept="image/*" className="hidden" onChange={(event) => setStyleImageFile(event.target.files?.[0])} />
-                                </label>
-                            ) : null}
-                            {styleMode === "prompt" ? (
-                                <Input.TextArea rows={3} value={stylePrompt} onChange={(event) => setStylePrompt(event.target.value)} placeholder={t("newDrama.page.stylePromptPlaceholder")} />
-                            ) : null}
-
+                        <Section id="reference-models" title={t("newDrama.page.reference")} aside={t("newDrama.page.referenceHint")}>
                             <div className="grid gap-2.5 rounded-[8px] border border-border bg-card px-3 py-2.5" data-new-drama-reference-kinds>
                                 <FieldRow label={t("newDrama.page.referenceScheme")} marker={"referenceScheme"} hint={t("newDrama.page.referenceSchemeHint")}>
                                     <select
@@ -1042,36 +1102,6 @@ export default function NewDramaPage() {
                                     />
                                 ))}
                             </div>
-                            <FieldLabel label={t("newDrama.pacing.mode")} hint={t("newDrama.pacing.modeHint")} />
-                            <div className="grid gap-2 sm:grid-cols-3" role="radiogroup" aria-label={t("newDrama.pacing.mode")}>
-                                {(["prompt_only", "per_item", "automatic"] as const).map((mode) => (
-                                    <ModeCard
-                                        key={mode}
-                                        data-media-mode={mode}
-                                        checked={(plan.mediaProductionMode || "per_item") === mode}
-                                        onClick={() => patchPlan({ mediaProductionMode: mode })}
-                                        title={t(`newDrama.pacing.${mode === "prompt_only" ? "promptOnly" : mode === "per_item" ? "perItem" : "automatic"}`)}
-                                        desc={t(`newDrama.page.mediaMode.${mode}`)}
-                                    />
-                                ))}
-                            </div>
-                        </Section>
-
-                        <Section id="preview" title={t("newDrama.page.preview")} aside={previewRow ? t("newDrama.page.previewAside", { words: previewRow.body.length }) : ""}>
-                            {previewRow ? (
-                                <>
-                                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                                        <strong className="text-[14px] font-semibold">{previewRow.title}</strong>
-                                        <span className="text-[10px] text-muted-foreground">{t("newDrama.split.chapterChars", { count: previewRow.body.length })}</span>
-                                    </div>
-                                    <div className="thin-scrollbar max-h-[420px] overflow-y-auto whitespace-pre-wrap rounded-[12px] border border-border bg-muted/30 px-6 py-4 text-[14px] leading-[1.95] text-foreground/75" data-new-drama-preview>
-                                        {previewRow.body.slice(0, 6000)}
-                                        {previewRow.body.length > 6000 ? "……" : ""}
-                                    </div>
-                                </>
-                            ) : (
-                                <p className="text-[11px] text-muted-foreground">{t("newDrama.page.previewEmpty")}</p>
-                            )}
                         </Section>
 
                         <Section id="models" title={t("newDrama.page.models")} aside={t("newDrama.page.modelsHint")}>
@@ -1142,57 +1172,12 @@ export default function NewDramaPage() {
                                 </FieldRow>
                             </div>
                         </Section>
-
-                        <Section id="extras" title={t("newDrama.page.extras")} aside={t("newDrama.page.extrasHint")}>
-                            <FieldLabel label={t("newDrama.page.logline")} hint={t("newDrama.loglineHint")} />
-                            <Input.TextArea autoSize={{ minRows: 2, maxRows: 4 }} value={plan.topic.logline} onChange={(event) => setTopic({ logline: event.target.value })} placeholder={t("newDrama.loglinePlaceholder")} />
-
-                            <ChipPicker label={t("topic.themes")} hint={t("newDrama.selected", { count: plan.topic.themes.length, max: 2 })} options={TOPIC_OPTIONS.themes} active={plan.topic.themes} customPlaceholder={t("newDrama.addCustomTheme")} onPick={(value) => setTopic((current) => ({ themes: toggleThemes(current.themes, value) }))} />
-                            <ChipPicker label={t("topic.tone")} hint={t("newDrama.multiHint")} options={TOPIC_OPTIONS.tones} active={plan.topic.tones} customPlaceholder={t("newDrama.addCustomTone")} onPick={(value) => setTopic((current) => ({ tones: toggleValue(current.tones, value) }))} />
-                            <div className="grid gap-3 sm:grid-cols-2">
-                                <ChipPicker label={t("topic.gender")} options={TOPIC_OPTIONS.gender} active={plan.topic.gender ? [plan.topic.gender] : []} customPlaceholder={t("newDrama.addCustomAudience")} onPick={(gender) => setTopic({ gender })} />
-                                <ChipPicker label={t("topic.age")} options={TOPIC_OPTIONS.age} active={plan.topic.age ? [plan.topic.age] : []} customPlaceholder={t("newDrama.addCustomAudience")} onPick={(age) => setTopic({ age })} />
-                                <ChipPicker label={t("topic.ending")} options={TOPIC_OPTIONS.ending} active={plan.topic.ending ? [plan.topic.ending] : []} customPlaceholder={t("newDrama.addCustomEnding")} onPick={(ending) => setTopic({ ending })} />
-                                <ChipPicker label={t("topic.language")} options={TOPIC_OPTIONS.language} active={plan.topic.language ? [plan.topic.language] : []} customPlaceholder={t("newDrama.addCustomLang")} onPick={(language) => setTopic({ language })} />
-                            </div>
-                            <FieldLabel label={t("topic.episodes")} hint={t("newDrama.episodesHint")} />
-                            <div className="flex flex-wrap items-center gap-2">
-                                {TOPIC_OPTIONS.episodePresets.map((count) => (
-                                    <Chip key={count} numeric active={plan.topic.episodes === count} onClick={() => setTopic({ episodes: count })}>{count}</Chip>
-                                ))}
-                                <InputNumber
-                                    className="!w-[110px]"
-                                    size="small"
-                                    min={1}
-                                    max={200}
-                                    placeholder={t("topic.custom")}
-                                    value={(TOPIC_OPTIONS.episodePresets as readonly number[]).includes(plan.topic.episodes) ? null : plan.topic.episodes || null}
-                                    onChange={(value) => setTopic({ episodes: Math.min(200, Math.max(1, Number(value) || 0)) })}
-                                />
-                                <span className="text-[10px] text-muted-foreground">{t("topic.unitEpisodes")}</span>
-                            </div>
-                            <label className="flex items-start justify-between gap-3 border-t border-border/60 pt-3">
-                                <span className="text-[11px] font-semibold text-foreground/80">
-                                    {t("newDrama.autoEpisodes")}
-                                    <span className="mt-0.5 block text-[10px] font-normal leading-[1.55] text-muted-foreground">
-                                        {groups.length ? t("newDrama.autoEpisodesFromSource", { count: groups.length }) : t("newDrama.autoEpisodesHint", { count: plan.topic.episodes })}
-                                    </span>
-                                </span>
-                                <Switch size="small" checked={groups.length > 0 || autoEpisodes} disabled={groups.length > 0} onChange={setAutoEpisodes} />
-                            </label>
-                            <label className="flex items-start justify-between gap-3 border-t border-border/60 pt-3">
-                                <span className="text-[11px] font-semibold text-foreground/80">
-                                    {t("newDrama.handoff")}
-                                    <span className="mt-0.5 block text-[10px] font-normal leading-[1.55] text-muted-foreground">{t("newDrama.handoffHint")}</span>
-                                </span>
-                                <Switch size="small" checked={handoff} onChange={setHandoff} />
-                            </label>
-                        </Section>
+                        </SetupDisclosure>
                     </div>
                 </main>
             </div>
 
-            <footer className="shrink-0 border-t border-border bg-card/90 px-6 py-3 backdrop-blur">
+            <footer className="shrink-0 border-t border-border bg-card/90 px-4 py-3 backdrop-blur sm:px-6">
                 <div className="mx-auto flex max-w-[1200px] flex-wrap items-center gap-3">
                     <span className="text-[11px] text-muted-foreground" data-new-drama-estimate>
                         {t("newDrama.page.footerEstimate", {
@@ -1203,15 +1188,35 @@ export default function NewDramaPage() {
                         })}
                     </span>
                     {!canCreate && !creating && blockedHint ? <span className="text-[11px] text-amber-600 dark:text-amber-500" data-new-drama-blocked>{blockedHint}</span> : null}
+                    <Checkbox checked={handoff} onChange={(event) => setHandoff(event.target.checked)} disabled={creating} className="text-xs">
+                        {t("newDrama.page.prepareDirectorHandoff")}
+                    </Checkbox>
                     <div className="ml-auto flex items-center gap-2">
                         <Button icon={<Save className="size-4" />} onClick={() => void saveDraft()} disabled={creating} data-new-drama-save>{t("newDrama.page.saveDraft")}</Button>
-                        <Button type="primary" icon={<Play className="size-4" />} loading={creating} disabled={!canCreate} onClick={() => void create()} data-new-drama-create>
-                            {t("newDrama.page.createStart")}
+                        <Button type="primary" loading={creating} disabled={!canCreate} onClick={() => void create()} data-new-drama-create>
+                            {t("newDrama.page.createDrama")}
                         </Button>
                     </div>
                 </div>
             </footer>
         </div>
+    );
+}
+
+function SetupDisclosure({ id, label, hint, children }: { id: string; label: string; hint?: string; children: ReactNode }) {
+    return (
+        <details data-new-drama-disclosure={id} className="group rounded-xl border border-border bg-card">
+            <summary className="block cursor-pointer list-none rounded-xl px-3 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary [&::-webkit-details-marker]:hidden">
+                <span className="flex min-h-12 items-center justify-between gap-3 py-2.5">
+                    <span className="min-w-0">
+                        <span className="block text-sm font-semibold">{label}</span>
+                        {hint ? <span className="block text-xs text-muted-foreground">{hint}</span> : null}
+                    </span>
+                    <ChevronDown aria-hidden="true" className="size-4 shrink-0 text-muted-foreground group-open:rotate-180" />
+                </span>
+            </summary>
+            <div className="grid gap-6 border-t border-border px-3 py-4 sm:px-4">{children}</div>
+        </details>
     );
 }
 

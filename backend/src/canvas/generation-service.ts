@@ -135,7 +135,7 @@ export class CanvasGenerationService {
         if (operation === "h3-run") {
             // Recheck the concrete pair scope against the execution snapshot, even if the canvas changed after preflight.
             if (h3BatchTargets) assertH3BatchTargets(command, frozen?.project || project, h3BatchTargets);
-            return this.startH3(command, frozen);
+            return this.startH3(command, frozen, Boolean(h3BatchTargets));
         }
         validateLoopGenerationCommand(command, command.projectId ? this.stores.projects.get(command.projectId) : null);
         const script = command.model ? resolveModelScript(this.stores.settings?.get?.("ai.config"), command.model) : "";
@@ -167,7 +167,7 @@ export class CanvasGenerationService {
         return this.h3.preview(command as Parameters<CanvasH3Runner["preview"]>[0]);
     }
 
-    private startH3(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot) {
+    private startH3(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot, requireMatchingOutput = false) {
         if (!this.h3) throw new Error("H3 执行器未初始化");
         if (!command.projectId || (!command.nodeId && !command.nodeIds?.length)) throw new Error("H3 生成缺少 projectId 或节点 ID");
         const input = {
@@ -181,6 +181,7 @@ export class CanvasGenerationService {
             ...(command.runFromCurrent !== undefined ? { runFromCurrent: command.runFromCurrent } : {}),
             ...(command.skipCompleted !== undefined ? { skipCompleted: command.skipCompleted } : {}),
             ...(command.forceRegenerate !== undefined ? { forceRegenerate: command.forceRegenerate } : {}),
+            ...(requireMatchingOutput ? { requireMatchingOutput: true } : {}),
             ...(command.expectedPlanHash ? { expectedPlanHash: command.expectedPlanHash } : {}),
             ...(command.params ? { params: command.params } : {}),
         };

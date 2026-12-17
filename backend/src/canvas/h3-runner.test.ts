@@ -1,3 +1,4 @@
+import { H3ClipInputs } from "./h3-clip-inputs.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
 import { CanvasGenerationService } from "./generation-service.js";
 import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
@@ -181,11 +182,13 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
     const stores = createStores(db);
     stores.settings.set("plugin:minimax-h3:defaults:v1", { sampler: "er_sde", megapixels: 0.6, loraSlots: [{ name: "turbo", strength: 0.75, enabled: true }] });
     const submitted: string[] = [];
+    const requests: Array<Record<string, unknown>> = [];
     // 假视频调度器：子任务立刻 succeeded，记录本次真正提交的目标段。
     const dispatcher = {
         start(request: any, bind?: (task: any) => void) {
             const id = String(request?.clientTaskId || `video-${submitted.length + 1}`);
             submitted.push(String(request?.params?.canvasBinding?.segmentId || id));
+            requests.push(request.params);
             const child = stores.tasks.create(id, "canvas-video", request, request?.params || {});
             bind?.(child);
             stores.media.store(Buffer.from("fake-video"), { name: `${id}.mp4`, storageKey: id, mimeType: "video/mp4", category: "output" });
@@ -208,7 +211,7 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
         }
         throw new Error(`任务 ${id} 未能在超时前收口`);
     };
-    return { db, stores, events, runner, submitted, segment, nodeMeta, settle };
+    return { db, stores, events, runner, submitted, requests, segment, nodeMeta, settle };
 }
 
 const completedClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", result: `/media/${id}.mp4`, resultStorageKey: `video:${id}` });
@@ -223,10 +226,10 @@ async function postH3Batch(t: TestContext, f: ReturnType<typeof skipFixture>) {
     await once(server, "listening");
     t.after(() => server.close());
     const url = `http://127.0.0.1:${(server.address() as { port: number }).port}${CANVAS_GENERATION_BATCH_PATH}`;
-    return async (selection: string | Array<{ nodeId: string; segmentId: string }>, skipCompleted = true) => {
+    return async (selection: string | Array<{ nodeId: string; segmentId: string }>, skipCompleted = true, forceRegenerate = false, params?: Record<string, unknown>) => {
         const targets = typeof selection === "string" ? [{ nodeId: "n", segmentId: selection }] : selection;
         const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ command: { projectId: "p", mode: "video", operation: "h3-run", skipCompleted },
+            body: JSON.stringify({ command: { projectId: "p", mode: "video", operation: "h3-run", skipCompleted, forceRegenerate, params },
                 targets }) });
         return { status: response.status, body: await response.json() as any };
     };
@@ -235,15 +238,18 @@ async function postH3Batch(t: TestContext, f: ReturnType<typeof skipFixture>) {
 test("H3 batch skipCompleted ignores a broken unselected Clip; forced run keeps the selected Clip", async t => {
     const f = skipFixture(t, [
         { ...pendingClip("other"), taskMode: "ref2va", prompt: "坏引用 <Picture 4>", referenceBindings: [] },
-        completedClip("selected"),
+        pendingClip("selected"),
     ]);
     const submit = await postH3Batch(t, f);
+    const seedRun = await submit("selected", false, true);
+    assert.equal((await f.settle(seedRun.body.tasks[0].taskId)).status, "succeeded");
+    f.submitted.length = 0;
     const skipped = await submit("selected");
     assert.equal(skipped.status, 201, JSON.stringify(skipped.body));
     assert.equal(skipped.body.tasks[0].plans, 0);
     await f.settle(skipped.body.tasks[0].taskId);
     assert.deepEqual(f.submitted, []);
-    const forced = await submit("selected", false);
+    const forced = await submit("selected", true, true);
     assert.equal(forced.status, 201, JSON.stringify(forced.body));
     assert.equal((await f.settle(forced.body.tasks[0].taskId)).status, "succeeded");
     assert.deepEqual(f.submitted, ["selected"]);
@@ -252,6 +258,82 @@ test("H3 batch skipCompleted ignores a broken unselected Clip; forced run keeps 
     assert.match(failed.body.failures[0].error, /Picture 4/);
     assert.equal(failed.body.tasks.length, 0);
     assert.deepEqual(f.submitted, ["selected"]);
+});
+
+test("H3 mixed batch can explicitly reshoot the previously skipped Clip without touching other clips", async t => {
+    const f = skipFixture(t, [pendingClip("unfinished"), completedClip("finished"), completedClip("unselected")]);
+    const submit = await postH3Batch(t, f);
+    const seedRun = await submit("finished", false, true);
+    assert.equal((await f.settle(seedRun.body.tasks[0].taskId)).status, "succeeded");
+    f.submitted.length = 0;
+    const mixed = await submit(["unfinished", "finished"].map(segmentId => ({ nodeId: "n", segmentId })));
+    assert.equal(mixed.status, 201, JSON.stringify(mixed.body));
+    assert.equal(mixed.body.tasks[0].plans, 1);
+    assert.equal((await f.settle(mixed.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["unfinished"]);
+
+    const reshoot = await submit("finished", false, true);
+    assert.equal(reshoot.status, 201, JSON.stringify(reshoot.body));
+    assert.equal(reshoot.body.tasks[0].plans, 1);
+    assert.equal((await f.settle(reshoot.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["unfinished", "finished"]);
+});
+
+test("H3 batch verifies exact input identity and dispatches a new resolution, including a legacy result without proof", async t => {
+    const model = { selectedVideoModelEnabled: true, selectedVideoModel: "engine-local::test-workflow" };
+    const f = skipFixture(t, [{ ...pendingClip("known"), ...model }, { ...keyOnlyClip("legacy"), ...model }]);
+    const submit = await postH3Batch(t, f);
+    const at720p = await submit("known", true, false, { resolution: "720p" });
+    assert.equal(at720p.status, 201, JSON.stringify(at720p.body));
+    assert.equal((await f.settle(at720p.body.tasks[0].taskId)).status, "succeeded");
+    assert.ok(f.segment("known").cacheFingerprint);
+    assert.equal(f.requests[0].resolution, "720p");
+    const unchanged = await submit("known", true, false, { resolution: "720p" });
+    assert.equal(unchanged.status, 201, JSON.stringify(unchanged.body));
+    assert.equal(unchanged.body.tasks[0].plans, 0);
+    assert.equal((await f.settle(unchanged.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["known"]);
+
+    const resized = await submit(["known", "legacy"].map(segmentId => ({ nodeId: "n", segmentId })), true, false, { resolution: "1080p" });
+    assert.equal(resized.status, 201, JSON.stringify(resized.body));
+    assert.equal(resized.body.tasks[0].plans, 2);
+    assert.equal((await f.settle(resized.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["known", "known", "legacy"]);
+    for (const request of f.requests.slice(1)) {
+        assert.equal(request.resolution, "1080p");
+        assert.ok(Number(request.width) >= 1056 && Number(request.height) >= 1888, JSON.stringify(request));
+    }
+    const allMatched = await submit(["known", "legacy"].map(segmentId => ({ nodeId: "n", segmentId })), true, false, { resolution: "1080p" });
+    assert.equal(allMatched.status, 201, JSON.stringify(allMatched.body));
+    assert.equal(allMatched.body.tasks[0].plans, 0);
+});
+
+test("H3 batch cannot treat an unverified legacy video as a match even without resolution override", async t => {
+    const f = skipFixture(t, [keyOnlyClip("legacy")]);
+    const submit = await postH3Batch(t, f);
+    const result = await submit("legacy");
+    assert.equal(result.status, 201, JSON.stringify(result.body));
+    assert.equal(result.body.tasks[0].plans, 1);
+    assert.equal((await f.settle(result.body.tasks[0].taskId)).status, "succeeded");
+    assert.deepEqual(f.submitted, ["legacy"]);
+});
+
+test("H3 batch retains a tail consumer when the same run will generate its predecessor", t => {
+    const f = skipFixture(t, []);
+    const previous = { ...completedClip("previous"), tailFrameContinuation: true, inputOutdated: true };
+    const next = completedClip("next");
+    const independent = completedClip("independent");
+    const input = { projectId: "p", nodeId: "n", segmentIds: ["next", "independent", "previous"], skipCompleted: true, requireMatchingOutput: true };
+    const snapshot = { project: { ...f.db.getCanvasProject("p")!, nodes: [
+        { id: "n", type: "minimax-h3", metadata: { segments: [previous, next, independent] } },
+    ] }, defaults: {} };
+    const clips = new H3ClipInputs(f.stores, snapshot);
+    const fingerprint = (segmentId: string, segmentIndex: number) => clips.cacheState(input, { nodeId: "n", segmentId, segmentIndex }, {}, new Map()).fingerprint;
+    Object.assign(next, { cacheFingerprint: fingerprint("next", 1) });
+    Object.assign(independent, { cacheFingerprint: fingerprint("independent", 2) });
+    const planner = new H3RunPlanner(f.stores, snapshot);
+    assert.deepEqual(planner.plansFor(input).map(plan => plan.segmentId), ["previous", "next"]);
+    assert.deepEqual(planner.plansFor({ ...input, segmentIds: ["next", "independent"] }), []);
 });
 
 test("H3 batch occupancy guard uses the selected Clip instead of the first pending Clip", async t => {

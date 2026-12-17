@@ -76,10 +76,9 @@ import { toChapterRows, buildEpisodeGroups, groupSynopsis } from "@/lib/drama/ad
  * 影策 → 本地映射：
  * - episode.stage(script/assets/shots/video) ← 制作稿 director.source / publishedVersion
  * - episode.error ← 该集 canvasId 下的 failed generation log
- * - jobCounts(inboxCounts) ← generation-logs 按 status 聚合（projectId = episode.canvasId）
+ * - 分集统计 ← generation-logs 按 status 聚合（projectId = episode.canvasId）
  * - inbox(待处理) ← stage.gaps + 失败日志，按集归并
- * - production.status(stage/pauseReason) ← 前端本地运行状态（本地无全局 production 记录）
- * - planCursor/选章 ← stage.topic 规划集数 vs 实际分集数
+ * - 制作进度与暂停原因由页面直接读后台调度状态，不从本地分集和共享资产推断。
  */
 
 /**
@@ -358,17 +357,6 @@ export function markCurrentVideoTake(clip: Record<string, unknown>, rows: Studio
     });
     return [...kept, ...logged].reverse();
 }
-
-/** 影策 production 状态机 */
-export type StudioProductionState = {
-    status: "running" | "paused";
-    stage: "plan" | "script" | "produce" | "done";
-    pauseReason: string;
-    planCursor: number;
-    plannedCount: number;
-    chapterCount: number;
-    doneCount: number;
-};
 
 const CURRENT_TO_PROGRESS: Record<string, number> = {
     script: 1, assets: 2, spatial: 2, shots: 3, keyframes: 3, clips: 4,
@@ -753,7 +741,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         queryFn: async ({ signal }) => (await fetchBackendAssets({ dramaId: dramaId! }, signal)).assets || [],
     });
 
-    // 全剧任务日志（summary 裁掉大列），用于 jobCounts / inbox / episode.error 派生。
+    // 全剧任务日志（summary 裁掉大列），用于分集统计 / inbox / episode.error 派生。
     // 首屏只取最近 200 条（约 160KB → 比 500 条省一半以上）；更老的历史在队列详情里按需翻页。
     const logsQuery = useQuery({
         queryKey: studioDramaKey(scope, "logs"),
@@ -1153,20 +1141,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     });
 
     /** 制作台开场四步卡真值：章节字数来自 source_chapters.chars（正文真实字符数），无章节则不编造字数。 */
-    const sourceChapterTruth = useMemo<{ count: number; wordCount: number } | null>(() => {
+    const sourceChapterTruth = useMemo<{ count: number; wordCount?: number } | null>(() => {
         const chapters = sourceChaptersQuery.data;
         if (!chapters?.length) return null;
         return {
             count: chapters.length,
-            wordCount: chapters.reduce((sum, chapter) => sum + (Number(chapter.chars) || 0), 0),
+            wordCount: chapters.every(chapter => Number.isFinite(chapter.chars) && chapter.chars >= 0)
+                ? chapters.reduce((sum, chapter) => sum + chapter.chars, 0) : undefined,
         };
     }, [sourceChaptersQuery.data]);
-
-    /** 作品圣经完成：共享资产画布确有角色/场景/道具资产（按真实 kind 判定，不看文案）。 */
-    const bibleReady = useMemo(
-        () => assets.some((asset) => ["character", "scene", "prop"].includes(asset.kind)),
-        [assets],
-    );
 
     /** 第 1 集样片完成：第 1 集制作稿持有真实 finalResource.storageKey（成片地址），无成片不标 done。 */
     const firstSampleReady = useMemo(() => {
@@ -1190,15 +1173,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return byStatus;
     }, [episodes]);
 
-    /** 影策 jobCounts：全剧任务成功/失败计数 */
-    const jobCounts = useMemo(() => {
-        let succeeded = 0, failed = 0, running = 0;
-        for (const stat of logStatByCanvas.values()) {
-            succeeded += stat.succeeded; failed += stat.failed; running += stat.running;
-        }
-        return { succeeded, failed, running };
-    }, [logStatByCanvas]);
-
     /** 手动归档集：其历史失败日志一律不再进待处理（归档即「视为已完成」，见 stageFills/状态派生）。 */
     const archivedEpisodeIds = useMemo(() => new Set(episodes.filter((ep) => ep.archived).map((ep) => ep.id)), [episodes]);
 
@@ -1208,25 +1182,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return [...logFailures, ...fromState.filter((item) => !seen.has(inboxSegmentFailureKey(item)))]
             .filter((item) => !item.episodeId || !archivedEpisodeIds.has(String(item.episodeId)));
     }, [episodes, logFailures, segmentFailureStates, archivedEpisodeIds]);
-
-    /** 影策 production 状态机（本地派生） */
-    const productionState: StudioProductionState = useMemo(() => {
-        const plannedCount = Number((stage?.context || "").match(/共\s*(\d+)\s*集/)?.[1]) || 0;
-        const chapterCount = plannedCount || episodes.length;
-        const doneCount = counts["已完成"];
-        let phase: StudioProductionState["stage"] = "plan";
-        if (episodes.length > 0 && doneCount < episodes.length) phase = doneCount === 0 ? "script" : "produce";
-        else if (episodes.length > 0 && doneCount === episodes.length) phase = "done";
-        return {
-            status: "running", // 本地无全局 production 记录；暂停是前端本地态
-            stage: phase,
-            pauseReason: "",
-            planCursor: episodes.length,
-            plannedCount,
-            chapterCount,
-            doneCount,
-        };
-    }, [stage, episodes.length, counts]);
 
     /** 当前选中集是否已归档：归档集的历史批次（含 failed）不再计入底部队列的「待重试」。 */
     const currentEpisodeArchived = Boolean(episodeId && prodByEpisodeId.get(episodeId)?.archivedAt);
@@ -1875,8 +1830,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
 
     return {
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
-        jobCounts, inbox, productionState, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
-        sourceChapterTruth, bibleReady, firstSampleReady,
+        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
+        sourceChapterTruth, firstSampleReady,
         loading: dataPending, episodeListLoading,
         inboxLoading, inboxUnavailable,
         detailLoading: detailPending,

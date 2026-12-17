@@ -28,7 +28,7 @@ import type { StudioClipMedia, StudioSegmentState, StudioSegmentVersion } from "
 import type { StudioLegacyClipHistory } from "./studio-legacy-history";
 import { matchingSubmissionPlan, studioClipReferences } from "./studio-clip-references";
 import { assignReferenceOrdinals, referenceMediaTypeOf, type ReferenceMediaType } from "./studio-reference-ordinals";
-import { batchForcePrompt, forcedBatchResult } from "./studio-batch-force";
+import { batchForcePrompt, batchGenerationFlags, forcedBatchResult } from "./studio-batch-force";
 import { batchPrerunTargetKey, reviewStudioBatchPrerun, sameBatchPrerunTargets, type BatchPrerunTarget } from "./studio-batch-prerun";
 import { requireStudioLiveClip, studioLiveClipIndex, uniqueClipMediaByTarget } from "./studio-live-clips";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
@@ -2543,6 +2543,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [showBoundaries, setShowBoundaries] = useState(false);
     const canAdjustBoundaries = segments.length > 1 && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
     const [selected, setSelected] = useState<Set<string>>(new Set());
+    const [includeCompleted, setIncludeCompleted] = useState(false);
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
     const [batchReview, setBatchReview] = useState<{ owner: string; report: VideoPrerunReport } | null>(null);
     type BatchApproval = { scope: string; targets: BatchPrerunTarget[]; force?: boolean };
@@ -2796,7 +2797,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const toWrite = cards.filter((c) => selected.has(c.id) && !c.promptBusy);
     const batchSkipped = selected.size - toGenerate.length;
     const batchOwner = JSON.stringify([backendUrl, dramaId, ep.id, ep.canvasId]);
-    const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, batchSettingsRevision, [...selected].sort()]);
+    const batchIntent = JSON.stringify([batchOwner, batchVideoResolution, includeCompleted, batchSettingsRevision, [...selected].sort()]);
     const batchScope = JSON.stringify([batchIntent, production?.revision,
         toGenerate.map(card => [card.id, segmentVideoModels[card.id]]), config.videoModel]);
     const batchScopeRef = useRef(batchScope);
@@ -2822,7 +2823,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             message.error(t("director.studio.clipModel.saveError", { error: (error as Error).message }));
         } finally { setBatchModelBusy(false); }
     };
-    const handleBatchGenerate = async (approval?: BatchApproval) => {
+    const handleBatchGenerate = async (approval?: BatchApproval, force = approval?.force === true) => {
         if (batchAbortRef.current || batchGenerating || batchModelBusy || changingModel) return;
         if (!toGenerate.length) return void message.warning("选中的段尚无提示词或正在生成，请重新选择");
         if (!ep.canvasId) return void message.warning("本集画布尚未就绪，请先在画布中打开本集");
@@ -2877,7 +2878,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             if (review.failures.length) {
                 setBatchReview({ owner: batchOwner, report: review.report });
                 if (review.eligible.length) {
-                    setBatchApproval({ scope: batchScope, targets: review.eligible, force: approval?.force });
+                    setBatchApproval({ scope: batchScope, targets: review.eligible, force });
                     message.warning(`体检有 ${review.failures.length} 段未通过，尚未提交视频。可确认后只提交通过的 ${review.eligible.length} 段`);
                 } else {
                     message.error(prerunBlockedMessage(ep.no ? `第${ep.no}集` : "", review.failures));
@@ -2898,38 +2899,13 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 message.info("已中止提交");
                 return;
             }
-            // stale/需重新生成段单独走强制重拍：后端 skipCompleted 对这类段不跳过（指纹现算），
-            // 但前端可见 stale 的段仍显式 forceRegenerate，避免后端指纹回落标志位时又被跳过；
-            // 其余段保持 skipCompleted:true 幂等跳过，不整批强制重拍。
-            const staleTargets = targets.filter((target) => {
-                const card = cardByTarget.get(targetKey(target));
-                return approval?.force || card?.state?.tone === "stale" || card?.videoInputOutdated === true || String(card?.videoStatus || "").toLowerCase() === "stale";
-            });
-            const freshTargets = targets.filter((target) => !staleTargets.includes(target));
-            const submitBatch = async (batchTargets: typeof targets, command: Parameters<typeof startCanvasGenerationBatch>[0]) =>
-                startCanvasGenerationBatch(command, batchTargets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal);
-            let result = { tasks: [] as Awaited<ReturnType<typeof startCanvasGenerationBatch>>["tasks"], failures: [] as Awaited<ReturnType<typeof startCanvasGenerationBatch>>["failures"] };
-            if (freshTargets.length) {
-                const fresh = await submitBatch(freshTargets, {
-                    mode: "video", operation: "h3-run", projectId: ep.canvasId, skipCompleted: true,
-                    // 只传标准档位：后端按共享换算得出对齐尺寸再下发，画布不写 H3 保存参数。
-                    ...(resolution ? { params: { resolution: resolution.resolution } } : {}),
-                });
-                result.tasks.push(...fresh.tasks);
-                result.failures.push(...fresh.failures);
-                confirmedPlans += fresh.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
-            }
-            if (staleTargets.length && !controller.signal.aborted) {
-                // In-flight accepted tasks are left alone; do not send the
-                // second group if the user has changed the pending intent.
-                assertIntentCurrent();
-                const stale = await submitBatch(staleTargets, {
-                    mode: "video", operation: "h3-run", projectId: ep.canvasId, skipCompleted: false, forceRegenerate: true,
-                    ...(resolution ? { params: { resolution: resolution.resolution } } : {}),
-                });
-                result.tasks.push(...stale.tasks);
-                result.failures.push(...stale.failures);
-            }
+            // Keep the selected Clips in one run so the backend can account for
+            // predecessors that will be regenerated before tail-frame consumers.
+            const result = await startCanvasGenerationBatch({
+                mode: "video", operation: "h3-run", projectId: ep.canvasId, ...batchGenerationFlags(force),
+                ...(resolution ? { params: { resolution: resolution.resolution } } : {}),
+            }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal);
+            confirmedPlans = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
             const ok = result.tasks.length;
             setBatchProgress({ done: targets.length, total: targets.length });
             const plannedClips = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
@@ -2937,7 +2913,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 const card = cardByTarget.get(targetKey(failure));
                 errors.push(`第 ${card ? card.index + 1 : "?"} 段：${failure.error}`);
             }
-            const forcePrompt = controller.signal.aborted || approval?.force || result.failures.length
+            const forcePrompt = controller.signal.aborted || force || result.failures.length || !result.tasks.every(task => task.plans === 0)
                 ? null : batchForcePrompt({ ok: ok ? targets.length : 0, plannedClips });
             if (controller.signal.aborted) {
                 message.info(`已中止：已确认提交 ${plannedClips}/${targets.length} 段，已提交的段照常执行`);
@@ -2953,8 +2929,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     cancelText: "不用了",
                     onOk: () => handleBatchGenerate({ scope: batchScope, targets, force: true }),
                 });
-            } else if (approval?.force) {
-                const summary = forcedBatchResult({ plannedClips, failures: result.failures.length });
+            } else if (force) {
+                const notScheduled = Math.max(0, targets.length - plannedClips - result.failures.length);
+                const summary = forcedBatchResult({ plannedClips, failures: result.failures.length, notScheduled });
                 message[summary.tone](summary.text);
                 if (plannedClips) {
                     const submittedIds = new Set(targets.map(target => target.targetId));
@@ -2964,11 +2941,13 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 }
             } else if (plannedClips > 0) {
                 const skipped = Math.max(0, targets.length - plannedClips - result.failures.length);
-                message.success(`已提交 ${plannedClips} 段视频生成${skipped ? `，${skipped} 段已有最新成片已跳过` : ""}（画布 H3 执行）`);
+                message.success(`已提交 ${plannedClips} 段视频生成${skipped ? `，${skipped} 段未排入本次生成` : ""}（画布 H3 执行）`);
                 const submittedIds = new Set(targets.map(target => target.targetId));
                 setSelected(previous => new Set([...previous].filter(id => !submittedIds.has(id))));
                 setModelReload((n) => n + 1);
                 onChanged?.();
+            } else if (!result.failures.length) {
+                message.warning("后端未确认有可执行的视频计划。请先查看队列，再决定是否重新提交。");
             }
             if (errors.length) message.warning(`${errors.length} 段提交失败：${errors.slice(0, 3).join("；")}${errors.length > 3 ? "…" : ""}`);
         } catch (error) {
@@ -2981,6 +2960,22 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             setBatchPhase("");
             batchAbortRef.current = null;
         }
+    };
+    const confirmBatchGeneration = () => {
+        if (!includeCompleted) return void handleBatchGenerate();
+        const scope = batchScope;
+        modal.confirm({
+            title: `重新生成所选的 ${toGenerate.length} 段？`,
+            content: "已有成片的段也会重新生成并消耗额度。新结果成功后才会更新当前成片，历史结果保留。",
+            okText: "确认重新生成",
+            cancelText: "取消",
+            onOk: () => {
+                if (batchScopeRef.current !== scope || batchSettingsRevisionRef.current !== batchSettingsRevision) {
+                    return void message.warning("所选段或设置已变化，请重新确认");
+                }
+                return handleBatchGenerate(undefined, true);
+            },
+        });
     };
     const handleCancelSegmentGeneration = async (card: { id: string; index: number }) => {
         if (!ep.canvasId || cancellingSegment) return;
@@ -3801,16 +3796,31 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     所选模型不支持 {batchVideoResolution}，将按模型默认档出片。
                                 </span>
                             ) : null}
+                            <Dropdown trigger={["click"]} disabled={batchGenerating || batchModelBusy || Boolean(changingModel)}
+                                menu={{
+                                    selectedKeys: [includeCompleted ? "all" : "missing"],
+                                    items: [{ key: "missing", label: "只跳过参数一致的成片" }, { key: "all", label: "重新生成全部所选段" }],
+                                    onClick: ({ key }) => {
+                                        if ((key === "all") !== includeCompleted) invalidateBatchApproval();
+                                        setIncludeCompleted(key === "all");
+                                    },
+                                }}>
+                                <button type="button" className="flex h-7 items-center gap-1 rounded-md border border-border px-2.5 text-[11px] text-muted-foreground hover:text-foreground"
+                                    data-studio-segment-batch-completion>
+                                    {includeCompleted ? "包含已有成片" : "仅跳过同参数成片"}
+                                    <ChevronRight aria-hidden className="size-3 rotate-90" />
+                                </button>
+                            </Dropdown>
                             <Tooltip title={batchSkipped ? `${batchSkipped} 段提示词未就绪或正在生成，会跳过` : undefined}>
-                                <button type="button" onClick={() => void handleBatchGenerate()} disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || Boolean(approvalForBatch) || !toGenerate.length}
-                                    title={paused ? "已暂停：点击会先自动继续制作，再提交逐段出片" : "逐段真提交画布 H3 出片任务；已完成段由 skipCompleted 幂等跳过"}
+                                <button type="button" onClick={confirmBatchGeneration} disabled={batchGenerating || batchModelBusy || Boolean(changingModel) || Boolean(approvalForBatch) || !toGenerate.length}
+                                    title={paused ? "已暂停：提交前会先恢复制作" : undefined}
                                     className="flex h-7 items-center gap-1 rounded-md bg-foreground px-2.5 text-[11px] font-medium text-background transition hover:opacity-85 disabled:opacity-50"
                                     data-studio-segment-batch-generate>
                                     <Play className="size-3" /> {batchGenerating
                                         ? [batchPhase || "提交中…", batchPhase === "提交中" && batchProgress && batchProgress.total
                                             ? `${Math.min(batchProgress.done + 1, batchProgress.total)}/${batchProgress.total}` : ""]
                                             .filter(Boolean).join(" ")
-                                        : `生成视频 · ${toGenerate.length} 段`}
+                                        : includeCompleted ? `重新生成 · ${toGenerate.length} 段` : `提交生成 · ${toGenerate.length} 段待检查`}
                                 </button>
                             </Tooltip>
                             {batchGenerating ? (

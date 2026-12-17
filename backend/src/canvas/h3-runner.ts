@@ -522,7 +522,7 @@ export class CanvasH3Runner {
                 const cache = this.planner.clips.cacheState(input, plan, override, effectiveFingerprints, completedByKey);
                 effectiveFingerprints.set(key, cache.fingerprint);
                 // Cached MP4 files do not carry the latent context saved under this new run id.
-                if (!plan.continuation && !input.forceRegenerate && !secondPass && !confirmation.prepared && !confirmation.pending.length && cache.output) {
+                if (!plan.continuation && !input.forceRegenerate && !secondPass && !confirmation.prepared && !confirmation.pending.length && cache.segment.inputOutdated !== true && cache.output) {
                     const output = cache.output;
                     task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: cache.fingerprint } })!;
                     if (!task) throw new Error("H3 缓存复用冲突");

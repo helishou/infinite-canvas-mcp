@@ -8,8 +8,9 @@ test("产出类入口统一先恢复，暂停真值取自后端，横幅写明�
     const file = fileURLToPath(new URL("./index.tsx", import.meta.url));
     const source = readFileSync(file, "utf8");
 
-    // 单一真值：3s 轮询用后端 pause 校正 UI，不再只同步一次。
-    assert.match(source, /if \(pause && pause\.paused !== undefined\) setPaused\(Boolean\(pause\.paused\)\)/);
+    // 单一真值：每轮直接读后端暂停投影，不用 localStorage 存储第二份状态。
+    assert.match(source, /const paused = pipelineState === "paused" \|\| pipeline\?\.pause\?\.paused === true/);
+    assert.doesNotMatch(source, /drama-studio:paused:|setPausedPersist/);
     assert.doesNotMatch(source, /pauseSyncedRef/);
 
     // 产出类动作（重新改编、全部放行、媒体放行、审批、重试）都先走 resumeIfPaused。

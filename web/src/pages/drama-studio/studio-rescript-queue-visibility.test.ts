@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { studioProgressCounts } from "./studio-genesis-model";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
@@ -36,11 +37,11 @@ test("队列 active 过滤覆盖 script job 的真实状态，改编中不会被
 });
 
 test("状态栏统计与队列同源，改编 job 计入运行中", () => {
-    // Check the actual values passed to the footer, not the wording of a source comment.
-    assert.match(index, /const jc = \(pipeline as any\)\?\.jobCounts\b/);
-    const input = index.match(/const bottom = deriveStudioBottomCounts\(\{([\s\S]+?)\}\);/)?.[1] || "";
-    assert.match(input, /pipelineRunning: jc \? Number\(jc\.running \|\| 0\)/);
-    assert.match(input, /pipelineQueued: jc \? Number\(jc\.queued \|\| 0\)/);
+    const jobs = [{ stage: "script", status: "running" }, { stage: "script", status: "queued" }];
+    assert.deepEqual(studioProgressCounts({ ok: true, jobs }), { running: 1, queued: 1, succeeded: 0 });
+    assert.deepEqual(studioProgressCounts({ ok: true, jobs, jobCounts: { running: 2, queued: 3, succeeded: 4, failed: 1 } }),
+        { running: 2, queued: 3, succeeded: 4 }, "有正式计数时优先使用后端同口径统计");
+    assert.match(index, /const bottom = useMemo\(\(\) => studioProgressCounts\(pipeline, clipTaskIndex\)/);
     assert.match(index, /const running = bottom\.running;\s*const queued = bottom\.queued;/);
 });
 

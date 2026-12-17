@@ -6,7 +6,7 @@ export const isVideoObservationFailure = (reason: string) =>
     /fetch failed|failed to fetch|network error|socket hang up|连接中断|连接断开|查询.*任务状态.*失败|(?:status|poll(?:ing)?).*(?:network|timeout|failed)|原任务状态暂不可核验/i.test(reason);
 
 type RetryEpisode = InboxEpisode & { archived?: boolean };
-const labelOf: Record<string, string> = { script: "剧本", storyboard: "分镜", assets: "参考图", prompts: "提示词", video: "视频", render: "成片" };
+const labelOf: Record<string, string> = { bible: "作品圣经", plan: "分集规划", script: "剧本", storyboard: "分镜", assets: "参考图", prompts: "提示词", video: "视频", render: "成片" };
 
 /** Job IDs come from Backend's failed inbox or confirmed job rows, never the synthetic segment queue id. */
 export function pipelineRecoveryItems(pipeline: DramaPipelineStatus | null | undefined, episodes: readonly RetryEpisode[]): StudioInboxItem[] {
@@ -42,10 +42,11 @@ export function pipelineRecoveryItems(pipeline: DramaPipelineStatus | null | und
         const observationOnly = !prompt && (segment || stage === "video") && (Boolean(row.engineObservationBlocked) || isVideoObservationFailure(detail));
         const retired = Boolean(episode?.archived || (episodeId && !episode) || detail.includes("ORPHAN_SEGMENT_CANCELED"));
         const label = segment ? (prompt ? "段提示词" : "段视频") : (labelOf[stage] || stage || "作业");
+        const seriesJob = !episodeId && (stage === "bible" || stage === "plan");
         return {
             id: `pipeline:${jobId}`,
             kind: segment ? "segment_failed" : cast ? "cast_failed" : "job_failed",
-            severity: "error", title: text(row.title) || `${episode ? `第 ${episode.no} 集` : "剧目"} · ${label}失败`,
+            severity: "error", title: seriesJob ? `剧目 · ${label}失败` : text(row.title) || `${episode ? `第 ${episode.no} 集` : "剧目"} · ${label}失败`,
             detail, episodeId: episodeId || undefined, episodeNo: episode?.no, canvasId: episode?.canvasId || undefined,
             segmentId: segmentId || undefined, segmentStep: segment ? (prompt ? "prompt" : "video") : undefined,
             currentSegmentId: segmentId || undefined, runtimeTaskId: text(row.runtimeTaskId) || undefined,

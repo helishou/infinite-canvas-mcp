@@ -17,6 +17,8 @@ export type H3RunInput = {
     runFromCurrent?: boolean;
     skipCompleted?: boolean;
     forceRegenerate?: boolean;
+    /** Explicit batch selection requires proof of input identity before skipping. */
+    requireMatchingOutput?: boolean;
     expectedPlanHash?: string;
     params?: Record<string, unknown>;
     runPlan?: H3RunPlan;
@@ -70,8 +72,8 @@ export function normalizeInput(input: H3RunInput): H3RunInput {
     // Normalize after merging each Clip's settings. Resolving defaults here
     // would give the whole batch one seed and override unrelated fixed seeds.
     return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
-        endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: input.skipCompleted === true, forceRegenerate: input.forceRegenerate === true,
-        ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
+        endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: input.forceRegenerate !== true && input.skipCompleted === true, forceRegenerate: input.forceRegenerate === true,
+        ...(input.requireMatchingOutput === true ? { requireMatchingOutput: true } : {}), ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
 }
 
 export function recordOf(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }

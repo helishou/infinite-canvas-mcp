@@ -66,15 +66,16 @@ export class H3ClipInputs {
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
         const previous = plan.segmentIndex > 0 ? segments[plan.segmentIndex - 1] : undefined;
         let previousFingerprint = previous ? fingerprints.get(`${plan.nodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
-        if (previous?.tailFrameContinuation === true) {
+        if (previous?.tailFrameContinuation === true || previous?.videoContinuation === true) {
             // The previous clip's prompt/settings fingerprint can stay the same
-            // when a fresh random generation replaces its video. Tail-frame
+            // when a fresh random generation replaces its video. Continuation
             // consumers depend on that concrete media, so include its identity
             // in the cache key (prefer this run's completed output over the
             // frozen canvas snapshot).
             const completedOutput = recordOf(completedByKey.get(`${plan.nodeId}:${String(previous.id || "")}`)?.output);
             const previousMediaIdentity = String(completedOutput.storageKey || completedOutput.url || previous.resultStorageKey || previous.result || "");
-            previousFingerprint = stableH3Fingerprint({ fingerprint: previousFingerprint, tailFrameMedia: previousMediaIdentity });
+            previousFingerprint = stableH3Fingerprint({ fingerprint: previousFingerprint,
+                ...(previous.tailFrameContinuation === true ? { tailFrameMedia: previousMediaIdentity } : { continuationVideo: previousMediaIdentity }) });
         }
         const confirming = override.confirmSecondPass === true;
         const firstPassReferences = confirming

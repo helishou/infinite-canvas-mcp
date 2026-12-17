@@ -1,3 +1,4 @@
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import { h3Prompt } from "../../tests/h3-prompt.js";
 import { resolveH3Runtime } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { buildProductionClip, clipInputHash, productionClipProjection } from "./clip-inputs.js";
@@ -128,7 +129,7 @@ test("shared character changes immediately refresh linked H3 references without 
     const f = fixture(t), shared = ensureProductionCanvas(f.db, "shared-assets", "drama");
     const episodeCanvas = ensureProductionCanvas(f.db, "episode", "ep").project.id;
     f.db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "add_node", id: "shared-character", nodeType: "character", title: "共享人物", position: { x: 0, y: 0 }, width: 240, height: 320,
-        metadata: { productionEntity: { ownerKind: "canvas", ownerId: shared.project.id, kind: "character", entityId: "CANON_CHARACTER" }, characterName: "共享人物", characterImages: [{ id: "old-image", storageKey: "image:old", url: "/media/old.png", name: "身份图" }], characterPrimaryIndex: 0 } }], { runtimeWrite: true });
+        metadata: { productionEntity: { ownerKind: "canvas", ownerId: shared.project.id, kind: "character", entityId: "CANON_CHARACTER" }, characterName: "共享人物", characterImages: [{ id: "old-image", storageKey: "image:old", url: "/media/old.png", name: "身份图", role: "character_identity" }], characterPrimaryIndex: 0 } }], { runtimeWrite: true });
     save(f.episode, "ep", director());
     const current = f.episode.get("ep");
     const sharedSource = { dramaId: "drama", assetId: "SHARED_CHARACTER", sourceProjectId: shared.project.id, sourceNodeId: "shared-character" };
@@ -146,12 +147,22 @@ test("shared character changes immediately refresh linked H3 references without 
     f.db.applyCanvasProjectOperations(episodeCanvas, undefined, [{ type: "add_node", id: "h3-shared", nodeType: "minimax-h3:video", title: "H3", position: { x: 600, y: 0 }, width: 620, height: 500,
         metadata: { ...createH3NodeMetadata({}, { segments: [clip] }), productionOwnerKind: "episode", productionOwnerId: "ep" } }]);
 
-    f.db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "update_node", id: "shared-character", metadata: { characterImages: [{ id: "new-image", storageKey: "image:new", url: "/media/new.png", name: "新版身份图" }], characterPrimaryIndex: 0 } }]);
+    f.db.applyCanvasProjectOperations(shared.project.id, undefined, [{ type: "update_node", id: "shared-character", metadata: { characterImages: [{ id: "new-image", storageKey: "image:new", url: "/media/new.png", name: "新版身份图", role: "character_identity" }], characterPrimaryIndex: 0 } }]);
 
-    const synced = (f.db.getCanvasProject(episodeCanvas)!.nodes as any[]).find(node => node.id === "h3-shared").metadata.segments[0];
+    const refreshedProject = f.db.getCanvasProject(episodeCanvas)!;
+    const synced = (refreshedProject.nodes as any[]).find(node => node.id === "h3-shared").metadata.segments[0];
     assert.equal(synced.referenceBindings[0].storageKey, "image:new");
-    assert.equal(synced.referenceBindings[0].enabled, true, "shared-derived references replace a manual H3 disable");
+    assert.equal(synced.referenceBindings[0].enabled, false, "refresh must not re-enable the disabled snapshot");
     assert.equal(synced.h3CharacterGroups.character.outfits[0].storageKey, "image:new");
+    assert.equal(synced.h3CharacterGroups.character.outfits[0].enabled, true, "refresh must preserve the enabled outfit independently");
+    const submission = compileReferenceSubmission(refreshedProject, synced);
+    assert.deepEqual(
+        submission.references.map(({ token, storageKey, groupId, outfitId }) => ({ token, storageKey, groupId, outfitId })),
+        [{ token: "<Picture 1>", storageKey: "image:new", groupId: "character", outfitId: "outfit" }],
+        "only the refreshed group outfit occupies Picture 1",
+    );
+    assert.equal(submission.compiledPrompt, clip.prompt);
+    assert.deepEqual(submission.issues.filter(issue => issue.severity === "error"), []);
     assert.equal(synced.prompt, clip.prompt);
     assert.equal(synced.duration, clip.duration);
     assert.equal(synced.resultStorageKey, "video:old");
