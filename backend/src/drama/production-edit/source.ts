@@ -15,12 +15,10 @@ export function initializeDirector(data: EpisodeProductionData, brief: string, i
     const source = { version: 2, prompt_assembly: { version: 2 }, background_music_enabled: data.settings.backgroundMusicEnabled === true, brief, fps_num: 24, fps_den: 1,
         script_scenes: initialScriptScenes || [], shots: [], utterances: [], subject_registry: [],
         character_registry: [], scene_registry: (() => {
-            // 场景登记只用真实场景标识：scene_id/scene_name/location 任一非空才种子化。
-            // 三者全空（需求无场景标记）时留空，绝不拿脚本块 id 伪造场景——那会随拆镜
-            // 登记成 Subject 并扩散进镜头 subject_usages，触发「未登记 Subject」让整集无法保存。
+            // 内部 script ID 只负责归组；只有正文里的地点才进入场景登记。
             const first = initialScriptScenes?.[0] as Record<string, unknown> | undefined;
             if (!first) return [];
-            const sceneKey = String(first.scene_id || first.scene_name || first.location || "").trim();
+            const sceneKey = String(first.scene_name || first.location || "").trim();
             if (!sceneKey) return [];
             return [{ id: sceneKey, name: String(first.scene_name || sceneKey), location: String(first.location || ""), time_of_day: String(first.time_of_day || "") }];
         })(), asset_plan: [], asset_cards: [], segments: [],
@@ -42,17 +40,15 @@ export function initializeFromDemand(
 ) {
     const episode = ctx.db.getDramaEpisode(ctx.owner.id);
     if (!episode) throw new Error(`分集不存在：${ctx.owner.id}`);
-    const demand = String(episode.synopsis || "").trim() || String(episode.fullPlot || "").trim();
+    const demand = [episode.synopsis, episode.fullPlot, episode.sourceText]
+        .map(value => String(value || "").trim()).find(Boolean);
     if (!demand) throw new Error("CURRENT_DEMAND_EMPTY: 当前分集没有已保存的需求正文");
-    // 需求没有「场景：」标记时不要拿集名/章名当场景地点：「第 4 集」「第三章」这类纯编号
-    // 不是地点，写进 scene_registry 后会随拆镜登记成 Subject 并扩散进每个镜头的
-    // subject_usages，校验时触发「Shot 引用了未登记 Subject」让整集无法保存。
-    const demandScene = demand.match(/(?:【)?场景(?:】|[：:])\s*([^\r\n]+)/)?.[1]?.trim();
-    const fallbackTitle = String(episode.title || "").trim();
-    const location = demandScene || (/^第[\s\d一二三四五六七八九十百零两]+[集章话节回卷部篇]$/.test(fallbackTitle) ? "" : fallbackTitle);
+    // 剧集标题是叙事标签，不能因为看起来像地点就把它变成正式场景。
+    // 只认正文明确标注的地点；其余文本仍作为可编辑脚本块保留。
+    const location = demand.match(/^[ \t]*(?:【\s*场景\s*】|场景[：:])[ \t]*([^\r\n]+)/m)?.[1]?.trim() || "";
     const timeOfDay = demand.match(/(?:【)?时间(?:】|[：:])\s*([^\r\n]+)/)?.[1]?.trim() || "";
     const scriptId = `script-${crypto.createHash("sha256").update(episode.id).digest("hex").slice(0, 12)}`;
-    const scriptScenes = importDemandScriptBlocks(demand, { blockId: scriptId, sceneId: location, sceneName: location, location, timeOfDay });
+    const scriptScenes = importDemandScriptBlocks(demand, { blockId: scriptId, sceneId: location || scriptId, sceneName: location, location, timeOfDay });
     if (draft.director) {
         const director = draft.director;
         const source = director.source as Record<string, any>;
@@ -74,8 +70,7 @@ export function initializeFromDemand(
             && Object.keys(director.shotInputs).length === 0 && director.executionAuthorized !== true && !hasWorkflowActivity;
         if (!emptyShell) throw new Error("DIRECTOR_ALREADY_INITIALIZED: 当前正式稿已有内容或工作状态；拒绝覆盖");
         source.script_scenes = scriptScenes;
-        // 只有解析出合法地点才种子化场景登记；location 为空（需求无场景标记且标题是集/章编号）
-        // 时留空，真实场景由后续拆镜登记，避免把集名或脚本块 id 伪造成场景。
+        // 没有正文标记就留空；后续拆镜登记真实场景。
         if (location) source.scene_registry = [{ id: location, name: location, location, time_of_day: timeOfDay }];
         director.sourceHash = directorHash(source);
         director.artifacts = director.artifacts.map(artifact => ({ ...artifact, status: "stale" as const }));

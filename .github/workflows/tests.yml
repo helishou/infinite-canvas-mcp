@@ -69,6 +69,7 @@ jobs:
           node tests/studio-owner-cache.mjs
           node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs
+          node tests/studio-script-asset-extraction.mjs
           node tests/studio-exact-cancel.mjs
           node tests/web-entrypoints.mjs
           node tests/canvas-task-result-query.mjs

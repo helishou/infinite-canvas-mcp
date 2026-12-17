@@ -48,11 +48,9 @@ export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-s
 export { isSegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 import type { ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { studioClipReferences } from "./studio-clip-references";
+import { readStudioAssetExtraction, selectAssetExtractionText } from "./studio-asset-extraction";
 import {
     buildAssetExtractPrompt,
-    parseAssetExtract,
-    fallbackAssetExtract,
-    type ExtractedAsset,
 } from "@basketikun/canvas-agent/drama/asset-extract";
 import {
     buildSegmentWriterPrompt,
@@ -1297,7 +1295,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 影策资产段：从本集分场剧本提取角色/道具/场景并即时建档（对应 applyScriptShots 的 resolve）。
      * 一次文本 LLM（同拆镜的 startCanvasGeneration）产出 {characters,props,scenes}，
      * 再映射为 create_manual_director_asset op 写入制作稿；已有同名设定跳过（只填空不覆盖）。
-     * 返回新建档数量。model 用设置里的提取模型（assetExtractModel）或导演引擎，读不到退回文本模型。
+     * 返回新建档数量和可能的降级原因；仅建档，不提交参考图。
      */
     const extractEpisodeAssets = async (targetId: string, instruction?: string, opts?: { model?: string; reasoningEffort?: string }) => {
         const ep = rawEpisodes.find((item) => item.id === targetId);
@@ -1305,8 +1303,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         if (!ep || !prod) throw new Error("制作稿尚未就绪");
         const draft = (prod.draft || {}) as Record<string, any>;
         const source = (draft.director?.source || {}) as Record<string, any>;
-        const synopsis = String(ep.synopsis || ep.fullPlot || "").trim();
-        if (!synopsis) throw new Error("本集还没有分场剧本，请先改编");
+        const synopsis = selectAssetExtractionText(ep);
+        if (!synopsis) throw new Error("本集没有可提取的剧本，请先导入本集原文或保存分场剧本");
 
         // 已建档名（避免重复）+ 草案线索（说话人/场景）。
         const existingNames = [
@@ -1316,7 +1314,10 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         ].filter(Boolean);
         const shots = Array.isArray(source.shots) ? source.shots : [];
         const speakers = Array.from(new Set(shots.map((s: any) => String(s.speaker || "")).filter(Boolean))) as string[];
-        const scenes = Array.from(new Set(shots.map((s: any) => String(s.scene || s.scene_id || "")).filter(Boolean))) as string[];
+        const sceneNames = new Map<string, string>((Array.isArray(source.scene_registry) ? source.scene_registry : [])
+            .map((scene: any) => [String(scene.id || ""), String(scene.name || scene.scene_name || "").trim()]));
+        const scenes = Array.from(new Set<string>(shots.map((shot: any) =>
+            String(shot.scene || "").trim() || sceneNames.get(String(shot.scene_id || "")) || "").filter(Boolean)));
 
         const prompt = buildAssetExtractPrompt({ chapterTitle: ep.title || `第 ${ep.episodeNumber} 集`, synopsis, speakers, scenes, existingNames });
         // 设置页「提取设定」步骤选中的写作技能，取其 SKILL.md 方法要点注入 system，让选择真实影响提取。
@@ -1330,8 +1331,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         if (chosen && resolveModelForCapability(config, chosen, "text") === chosen) model = chosen;
         if (!model) throw new Error("没有可用的文本模型");
 
-        let extracted: ExtractedAsset[];
-        try {
+        const { assets: extracted, warning } = await readStudioAssetExtraction(async () => {
             const started = await startCanvasGeneration({
                 mode: "text", model,
                 prompt: [prompt.system, "", prompt.user].join("\n"), count: 1,
@@ -1347,10 +1347,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 if (Date.now() > deadline) throw new Error("提取超时");
                 await new Promise((r) => setTimeout(r, 1500));
             }
-            extracted = text ? parseAssetExtract(text) : fallbackAssetExtract({ chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
-        } catch {
-            extracted = fallbackAssetExtract({ chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
-        }
+            return text;
+        }, { chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
 
         // 映射为 create_manual_director_asset op：逐条建，每条重取 revision（乐观锁）。
         let created = 0;
@@ -1373,12 +1371,16 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 assetPlan: built.assetPlan, assetCard: built.assetCard,
                 ...(built.registryKind && built.registryEntity ? { registryKind: built.registryKind, registryEntity: built.registryEntity } : {}),
             } as Extract<ProductionOperation, { type: "create_manual_director_asset" }>;
-            await editEpisodeProduction(targetId, fresh.revision, [operation]);
+            const operations: ProductionOperation[] = fresh.draft.director ? [operation] : [
+                { type: "set_director_brief", brief: `《${ep.title || `第 ${ep.episodeNumber} 集`}》；本集设定从已保存剧本中提取。` },
+                operation,
+            ];
+            await editEpisodeProduction(targetId, fresh.revision, operations);
             nameSet.add(item.name.trim());
             created += 1;
         }
         await refreshEpisode(targetId);
-        return created;
+        return { created, warning };
     };
 
     /**

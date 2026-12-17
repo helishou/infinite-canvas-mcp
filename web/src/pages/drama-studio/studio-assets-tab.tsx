@@ -18,6 +18,7 @@ import { useBackendStore } from "@/stores/use-backend-store";
 import { useStableQueryData, useStudioPoll, type StudioEpisode } from "./use-studio-data";
 import { studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, type StudioScope } from "./studio-queries";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
+import { selectAssetExtractionEpisode, type StudioAssetExtractionResult } from "./studio-asset-extraction";
 import { StudioCastPanel, type AssetProduction, type CastSource, type CastKind, type AssetsFocus } from "./studio-cast-panel";
 import {
     buildAuditUsage, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_ISSUE_LABEL,
@@ -647,7 +648,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     /** 制作设置音色库，透传给角色声音选择（真实绑定 character.voice）。 */
     voiceProfiles?: Array<{ id: string; name: string; description: string; sampleRef: string }>;
     /** 影策资产段：从本集剧本提取设定并建档，返回新建数量。 */
-    onExtractAssets?: (episodeId: string) => Promise<number>;
+    onExtractAssets?: (episodeId: string) => Promise<StudioAssetExtractionResult>;
     /** 外部指定初始子视图（段编辑弹窗「按集核查」直达 audit）。 */
     initialSub?: SubView;
     /** 设置页「重做参考图」跳转时预选的资产分类。 */
@@ -668,6 +669,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     useEffect(() => { if (initialSub) setSub(initialSub); }, [initialSub, directorAssetKey]);
     const [extractEp, setExtractEp] = useState("");
     const [extracting, setExtracting] = useState(false);
+    const [extractFeedback, setExtractFeedback] = useState<{ kind: "warning" | "success" | "error"; text: string }>();
     const [auditEp, setAuditEp] = useState("");
     const [verEp, setVerEp] = useState("");
     const [left, setVerLeft] = useState<number | null>(null);
@@ -679,6 +681,7 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
 
     // URL 切集时同步两个子视图；用户在子视图内独立切集不会被其他数据刷新拉回。
     const urlEpisodeId = urlSelectedEpisodeId();
+    const extractionEpisodeId = selectAssetExtractionEpisode(episodes, extractEp, urlEpisodeId);
     const lastSyncedUrlEp = useRef<string | null>(null);
     useLayoutEffect(() => {
         if (!episodes.length) return;
@@ -750,13 +753,24 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
     };
 
     const handleExtract = async () => {
-        if (!onExtractAssets || !extractEp) return void message.warning("请先选择要提取设定的剧集");
+        if (!onExtractAssets || extracting) return;
+        if (!extractionEpisodeId) return void message.warning("请先选择要提取设定的剧集");
         setExtracting(true);
+        setExtractFeedback(undefined);
         try {
-            const n = await onExtractAssets(extractEp);
-            message.success(n > 0 ? `已从剧本建档 ${n} 项设定，可为其生成参考图` : "没有新设定需要建档（可能已建过或剧本为空）");
-        } catch (error) { message.error(`提取失败：${(error as Error).message}`); }
-        finally { setExtracting(false); }
+            const { created, warning } = await onExtractAssets(extractionEpisodeId);
+            if (warning) {
+                setExtractFeedback({ kind: "warning", text: created > 0
+                    ? `模型提取未完成，仅从分镜线索新增 ${created} 项待补设定。原因：${warning}`
+                    : `模型提取未完成，分镜线索也没有可新增的设定。原因：${warning}` });
+            } else {
+                setExtractFeedback({ kind: "success", text: created > 0
+                    ? `已新增 ${created} 项设定，可在资产库核对后生成参考图。`
+                    : "本次提取没有新增设定。可核对本集剧本和已有资产。" });
+            }
+        } catch (error) {
+            setExtractFeedback({ kind: "error", text: `提取失败：${error instanceof Error ? error.message : String(error)}` });
+        } finally { setExtracting(false); }
     };
 
     const tabs: Array<{ key: SubView; label: string }> = [
@@ -785,8 +799,9 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                     <span className="ml-auto flex min-w-0 flex-1 items-center gap-1.5 md:max-w-[320px] max-md:group-data-[tools=false]/assets:hidden" data-studio-asset-extract>
                         <select
                             aria-label="提取设定的剧集"
-                            value={extractEp}
-                            onChange={(e) => setExtractEp(e.target.value)}
+                            value={extractionEpisodeId}
+                            disabled={extracting}
+                            onChange={(e) => { setExtractEp(e.target.value); setExtractFeedback(undefined); }}
                             className="h-10 min-w-0 flex-1 truncate rounded-lg border border-border bg-card px-1.5 text-xs text-muted-foreground md:h-8"
                         >
                             <option value="">选择剧集</option>
@@ -808,6 +823,14 @@ export function StudioAssetsTab({ dramaId, sharedAssetCanvasId, artStyle, episod
                     <span className="max-[374px]:sr-only">在画布中精修</span><ArrowUpRight className="size-4" />
                 </button>
             </div>
+            {onExtractAssets && (!episodes.length || extracting || extractFeedback) ? (
+                <p role={extractFeedback?.kind === "error" ? "alert" : "status"} data-studio-extract-status
+                    className={cn("m-0 shrink-0 border-b border-border px-3 py-2 text-xs leading-relaxed md:px-5",
+                        extractFeedback?.kind === "error" ? "text-destructive" : "text-muted-foreground")}>
+                    {extracting ? "正在读取本集剧本并提取设定，完成后会更新资产库。" : extractFeedback?.text
+                        ?? "还没有剧集。先在「原剧本」建集，再提取角色、道具和场景设定。"}
+                </p>
+            ) : null}
 
             {sub === "library" ? (
                 <StudioCastPanel key={directorAssetKey} dramaId={dramaId} sharedAssetCanvasId={sharedAssetCanvasId} sources={cast.sources} artStyle={artStyle} loading={loading || cast.pending} onOpenCanvas={onOpenCanvas} onOpenSharedCanvas={onOpenSharedCanvas} onAutoResume={onAutoResume} onChanged={onChanged} voiceProfiles={voiceProfiles} initialKind={initialKind} focusAsset={focusAsset} />
