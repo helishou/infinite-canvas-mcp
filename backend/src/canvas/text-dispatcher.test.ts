@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { CanvasTextDispatcher, requestOpenAiText, resolveTextProvider } from "./text-dispatcher.js";
+import { CanvasTextDispatcher, requestOpenAiText, resolveTextProvider, setHermesTextRunner } from "./text-dispatcher.js";
 import { BackendDatabase } from "../db.js";
 import { createStores } from "../stores/index.js";
 
@@ -443,4 +443,22 @@ test("段提示词撰写任务（projectId+segmentId、无 nodeId）落任务与
         assert.match(logs[0].error || "", /local is not ready/);
         assert.equal(logs[0].nodeId, undefined);
     } finally { db.close(); }
+});
+
+test("Hermes 直连文本收到取消信号，已取消请求不重复提交", async () => {
+    const controller = new AbortController();
+    const provider = resolveTextProvider({ channels: [{ id: "hermes", kind: "hermes", models: [{ name: "test", capability: "text" }] }] }, "hermes::test");
+    let calls = 0;
+    setHermesTextRunner(async ({ signal }) => {
+        calls++;
+        assert.equal(signal, controller.signal);
+        return new Promise<string>((_resolve, reject) => {
+            signal!.addEventListener("abort", () => reject(signal!.reason), { once: true });
+        });
+    });
+    const result = requestOpenAiText(provider, "test", [], controller.signal);
+    controller.abort();
+    await assert.rejects(result, { name: "AbortError" });
+    await assert.rejects(requestOpenAiText(provider, "test", [], controller.signal), { name: "AbortError" });
+    assert.equal(calls, 1);
 });

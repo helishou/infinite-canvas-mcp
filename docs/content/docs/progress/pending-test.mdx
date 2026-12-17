@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- On a new project with no episodes, simulate a text-model timeout during the story bible. Verify that the error names the failed phase and that Retry Current Step requeues only the failed job. Existing planning content should be preserved.
 - Disable one outfit in a Clip, then replace its source image in the shared character. The Clip should keep that outfit disabled and preserve the Picture order. Import an unnamed PNG from a mock engine; it should archive as PNG and be available to compilation even when identical bytes already exist in a legacy .bin file.
 - Interleave two character outfits with two scene images. Swap the scenes in Studio, toggle an uncited scene off and back on, then reload and compare H3. The outfit slots and prompt-to-image links should survive the round trip.
 - Open a Clip with archived and foreign copies first in canvas order. Edit the live Clip and check history separately. Add a second live binding: Refine must stay in Studio and show a conflict rather than opening either node.

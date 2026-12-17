@@ -30,6 +30,7 @@ type StudioProgress = {
     description: string;
     bible: StepState;
     plan: StepState;
+    failedJobId?: string;
 };
 
 export function formatGenesisCount(value: number): string {
@@ -120,8 +121,11 @@ export function deriveStudioProgress(input: {
     if (counts?.queued) return show("queued", "排队中", `${counts.queued} 项作业排队中`, "展开底部队列可查看等待原因。");
 
     const failed = phases.find(p => p.status === "failed");
-    if (failed) return show("failed", `${failed.name}失败`, `${failed.name}失败`,
-        [failed.job?.error, "请在“待处理”中查看失败详情和重试选项。"].filter(Boolean).join(" · "));
+    if (failed) return {
+        ...show("failed", `${failed.name}失败`, `${failed.name}失败`,
+            String(failed.job?.error || "作业未完成，请查看失败详情。")),
+        failedJobId: typeof failed.job?.id === "string" ? failed.job.id : undefined,
+    };
     if (pipeline.jobCounts?.failed || pipeline.jobs?.some(row => row.status === "failed")) {
         return show("failed", "有作业失败", "有作业失败", "请在“待处理”中查看失败详情和重试选项。");
     }

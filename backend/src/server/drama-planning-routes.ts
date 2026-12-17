@@ -53,6 +53,8 @@ export function registerDramaPlanningRoutes(router: Router, db: BackendDatabase,
         const folder = db.listCanvasFolders(String(req.params.dramaId))[0];
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
         const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
+        const controller = new AbortController();
+        res.once("close", () => { if (!res.writableEnded) controller.abort(); });
         try {
             // 大纲生成的原文真值只读 source_chapters（整剧合集），不再读 production_plan_json.sourceScript 旧副本；
             // 老剧目章节表为空时回退旧副本（仅此一次切章落表，之后只读章节表）——见 sourcedChapters 的回退策略。
@@ -68,6 +70,7 @@ export function registerDramaPlanningRoutes(router: Router, db: BackendDatabase,
                 name: String(folder.name || ""),
                 model: parsed.data.model,
                 instruction: parsed.data.instruction,
+                signal: controller.signal,
             });
             res.json({ ok: true, step: parsed.data.step, ...result });
         } catch (error) {

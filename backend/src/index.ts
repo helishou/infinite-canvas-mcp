@@ -458,7 +458,8 @@ async function startBackendHttpServer() {
   ].join("\n");
   // 直连 requestOpenAiText 的文字链路（script/outline/topic/grouping/translation）选到 hermes 渠道时，
   // 复用同一 Hermes 运行时执行；用结构化回包提取纯文本。
-  setHermesTextRunner(async ({ model, prompt, systemPrompt }) => {
+  setHermesTextRunner(async ({ model, prompt, systemPrompt, signal }) => {
+    signal?.throwIfAborted();
     const fullPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
     // 内容寻址会话复用（对齐拆镜链路）：这条直连链路无 taskId，会话键从原始输入
     // (model + fullPrompt) 派生。同一份创作请求重跑（前端超时/断连重试）命中同一键，
@@ -485,12 +486,14 @@ async function startBackendHttpServer() {
           threadId: prior.threadId,
           turnId: prior.turnId,
           recoverOutput: true,
+          signal,
           permissionMode: "full",
           onThread: () => undefined,
         }));
         const recovered = hermesTextFromOutput(output);
         if (recovered) return recovered;
       } catch {
+        signal?.throwIfAborted();
         // 原回合无完整结果（仍在跑/被取消/session 失效）——落到下方重新生成。
       }
     }
@@ -499,6 +502,7 @@ async function startBackendHttpServer() {
     // 报 missingProperty text，看似模型坏了其实是输出契约太窄。放宽 schema + 多字段提取，
     // 让一次调用就能拿到文本，不靠纠正重试狂轰（反而拖慢并累加流水线 attempt）。
     const runOnce = async (extra?: string, allowRawText = false) => {
+      signal?.throwIfAborted();
       let turnId = "";
       // 感知到会话已存在但无完整结果：复用原 sessionId 重试，让 Hermes 按自身
       // 状态机 redirect/queue；只有首次新建会话才写映射，避免链式覆盖。
@@ -516,6 +520,7 @@ async function startBackendHttpServer() {
         // 后端无头任务无人值守点审批卡：不传则 structured() 默认 request，
         // 每个写工具都要等网页端批准，拖到 approvals.timeout 才被拒。
         permissionMode: "full",
+        signal,
         ...(threadId ? { threadId } : {}),
         onThread: (id) => { threadId = id; },
         onTurn: (id) => { turnId = id; if (isFresh && threadId && turnId) writeMap({ threadId, turnId }); },
@@ -529,6 +534,7 @@ async function startBackendHttpServer() {
       try {
         return await runOnce(attempt === 1 ? undefined : "你上一次的回复不是合法 JSON，这是不合格的回答。重新回答：严格只输出一个 JSON 对象 {\"text\":\"你的回答\"}，不要代码块、不要解释、不要开场白，JSON 之外一个字都不要有。", attempt === 3);
       } catch (error) {
+        signal?.throwIfAborted();
         lastError = error;
         // 环境类错误（挂起/超时/会话失效）重试无益且会把「运行中」拖成几十分钟，立即抛出。
         if (isHermesEnvError(error)) throw error;

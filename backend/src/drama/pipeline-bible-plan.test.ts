@@ -136,3 +136,23 @@ test("剧目级 plan 过上游闸门：bible 的 NULL 集行与空串同桶，�
         await new Promise(resolve => setTimeout(resolve, 150));
     } finally { f.close(); }
 });
+
+test("作品圣经使用已解析的文本模型，并拒绝空结果和超时", async () => {
+    const f = fixture([]);
+    try {
+        for (const problem of ["empty", "timeout"] as const) {
+            const observed: string[] = [];
+            (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, unknown>) => {
+                if (method === "GET") return { planning: { outlineDetail: { worldContext: "保留用户手写背景" } } };
+                observed.push(String(body?.step || method));
+                assert.equal(url, "/drama/d1/planning/outline-proposal");
+                assert.equal(body?.model, "test-text-model", "传递与启动检查一致的有效模型");
+                if (problem === "timeout") throw new DOMException("operation aborted", "AbortError");
+                return { text: "• " };
+            };
+            await assert.rejects((f.pipeline as any).runBible("d1"),
+                problem === "empty" ? /作品圣经 · 角色：模型未返回可用内容/ : /作品圣经 · 角色：等待文本模型响应超时/);
+            assert.deepEqual(observed, ["characters"], "不回写半成品，不继续跑后续步骤");
+        }
+    } finally { f.close(); }
+});

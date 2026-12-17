@@ -547,8 +547,8 @@ export class CanvasTextDispatcher {
 }
 
 /** Hermes 直连 runner：由 index.ts 用已存在的 productionHermes 注入；直连 requestOpenAiText 的链路（script/outline/topic/grouping/translation）由此支持 hermes 渠道。 */
-let hermesTextRunner: ((request: { model: string; prompt: string; systemPrompt?: string }) => Promise<string>) | undefined;
-export function setHermesTextRunner(runner: (request: { model: string; prompt: string; systemPrompt?: string }) => Promise<string>) {
+let hermesTextRunner: ((request: { model: string; prompt: string; systemPrompt?: string; signal?: AbortSignal }) => Promise<string>) | undefined;
+export function setHermesTextRunner(runner: (request: { model: string; prompt: string; systemPrompt?: string; signal?: AbortSignal }) => Promise<string>) {
     hermesTextRunner = runner;
 }
 
@@ -557,7 +557,8 @@ export async function requestOpenAiText(provider: TextProvider, prompt: string, 
     if (provider.kind === "hermes") {
         if (!hermesTextRunner) throw new Error("Hermes 文本执行器未就绪：导演渠道未连接，请用 API 模型或稍后重试");
         if (imageDataUrls.length) throw new Error("Hermes 文本任务暂不支持图片参考，请改用 API 模型");
-        return await hermesTextRunner({ model: provider.model, prompt, systemPrompt: provider.systemPrompt });
+        signal?.throwIfAborted();
+        return await hermesTextRunner({ model: provider.model, prompt, systemPrompt: provider.systemPrompt, signal });
     }
     const userContent: string | Array<{ type: "text"; text: string } | { type: "image_url"; image_url: { url: string } }> = imageDataUrls.length
         ? [{ type: "text", text: prompt }, ...imageDataUrls.map((url) => ({ type: "image_url" as const, image_url: { url } }))]

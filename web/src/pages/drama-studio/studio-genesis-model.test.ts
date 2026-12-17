@@ -80,9 +80,10 @@ test("零集暂停仍应继续制作，退回排队不转圈；失败、取消�
     assert.equal(paused.state, "paused");
     assert.match(paused.description, /继续制作/);
     assert.equal(paused.bible, "paused");
-    const failed = progress(snapshot([{ stage: "plan", status: "failed", error: "第 2 批规划失败" }]));
+    const failed = progress(snapshot([{ id: "p", stage: "plan", status: "failed", error: "第 2 批规划失败" }]));
     assert.equal(failed.plan, "failed");
-    assert.match(failed.description, /第 2 批规划失败.*待处理/);
+    assert.equal(failed.description, "第 2 批规划失败");
+    assert.equal(failed.failedJobId, "p");
     assert.equal(progress(snapshot([{ stage: "plan", status: "canceled" }])).state, "cancelled");
     assert.equal(progress(snapshot([], "completed")).state, "done");
 });

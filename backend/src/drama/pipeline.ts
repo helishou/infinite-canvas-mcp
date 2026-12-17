@@ -103,6 +103,7 @@ const LEASE_TTL_MS = 2 * 60 * 1000;
 // 3 分钟会把正常在跑的请求 abort（This operation was aborted），作业重跑只是重复烧一次生成。
 // 只对 Backend 自调用生效；失败仍走既有错误归一化与作业重试，不静默吞结果。
 const HTTP_TIMEOUT_MS = 600_000;
+const BIBLE_STEP_LABELS = { worldContext: "时空背景", characters: "角色", threeActs: "三幕和节奏", ending: "结局与卡点" } as const;
 // 单段 H3 生成常需 20-40 分钟（十步采样），15 分钟会把正常在跑的段误判 TASK_TIMEOUT，
 // 外层随后重提撞占用、重复出片。对齐引擎 canvas/engine-client.ts 的 DEFAULT_TIMEOUT_MS（60 分钟）。
 export const TASK_TIMEOUT_MS = 60 * 60 * 1000;
@@ -1831,8 +1832,9 @@ export class DramaPipeline {
         const baseHash = createHash("sha256").update(JSON.stringify({
             topic: planning.topic || {}, outlineDetail: detail, outline: String(state?.outline || ""),
         })).digest("hex");
-        const _o = this.optionsOf(dramaId); const model = String(_o.bibleModel || _o.planModel || "").trim();
-        if (!model && !this.resolveTextModel?.()) throw new Error("PIPELINE_MODEL_MISSING: 缺少 bible 槽位文本模型（bibleModel/planModel 均未配置且无全局文本模型兜底），请在设置里配置后重试");
+        const options = this.optionsOf(dramaId);
+        const model = String(options.bibleModel || options.planModel || "").trim() || String(this.resolveTextModel?.() || "").trim();
+        if (!model) throw new Error("PIPELINE_MODEL_MISSING: 请先为作品圣经配置文本模型，再重试");
         const lines = (text: string): string[] => text.split(/\r?\n/).map(line => line.trim().replace(/^[-•\d.、\s]+/, "")).filter(Boolean);
         const patch: Record<string, unknown> = {};
         if (state?.updatedAt) patch.expectedUpdatedAt = String(state.updatedAt);
@@ -1840,12 +1842,19 @@ export class DramaPipeline {
         const bible: Record<string, unknown> = { baseHash, generatedAt: new Date().toISOString() };
         for (const step of ["worldContext", "characters", "threeActs", "ending"] as const) {
             if (detail[step] && (!Array.isArray(detail[step]) || detail[step].length)) continue; // 用户已填，不覆盖
-            const result = await this.request("POST", `${base}/outline-proposal`, { step, ...(model ? { model } : {}) });
-            const text = String(result?.text || "").trim();
-            if (!text) continue;
-            const value = step === "worldContext" || step === "ending" ? text : lines(text);
-            outlineDetail[step] = value;
-            bible[step] = value;
+            try {
+                const result = await this.request("POST", `${base}/outline-proposal`, { step, model });
+                const text = typeof result?.text === "string" ? result.text.trim() : "";
+                const value = step === "worldContext" || step === "ending" ? text : lines(text);
+                if (!value.length) throw new Error("模型未返回可用内容");
+                outlineDetail[step] = value;
+                bible[step] = value;
+            } catch (error) {
+                const reason = error instanceof Error && ["AbortError", "TimeoutError"].includes(error.name)
+                    ? "等待文本模型响应超时，请核对模型或渠道"
+                    : error instanceof Error ? error.message : String(error);
+                throw new Error(`作品圣经 · ${BIBLE_STEP_LABELS[step]}：${reason}`, { cause: error });
+            }
         }
         // 独立结构化真值：作品圣经专用字段，与 outlineDetail 回灌分开；重跑时 baseHash 不一致只更新专用字段。
         if (Object.keys(bible).length > 2) {

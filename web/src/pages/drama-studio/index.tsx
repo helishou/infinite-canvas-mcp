@@ -2237,6 +2237,8 @@ function DramaStudioInner() {
         pipeline, counts: bottom, request: pipelineRequest, unavailable: !connected || pipelineReadFailed,
         pauseReason: pauseReasonLabel(backendPauseReason), awaitingMedia, completed: pipelineAllDone,
     });
+    const genesisRetry = progress.failedJobId
+        ? studioRetryCandidates(formalRecoveryItems, true).get(progress.failedJobId) : undefined;
     const runLabel = pipelineState === "draft" || pipelineState === "completed" ? "开始制作" : paused ? "继续制作" : "暂停";
     const cannotToggle = !dramaId || !connected || !pipelineState || progress.state === "checking" || pipelineBusy || progress.state === "unavailable";
     const pipelineRunning = pipelineState === "running";
@@ -3364,6 +3366,8 @@ function DramaStudioInner() {
                                         progress={progress}
                                         onRefresh={readPipeline}
                                         onStart={handleTogglePause}
+                                        retryDisabled={Boolean(busy)}
+                                        onRetry={genesisRetry ? () => confirmRetryJob(genesisRetry) : undefined}
                                         chapterTruth={sourceChapterTruth}
                                         episodeCount={episodes.length}
                                         firstSampleReady={firstSampleReady}

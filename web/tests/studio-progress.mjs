@@ -16,7 +16,7 @@ try {
     const origin = "http://127.0.0.1:" + server.httpServer.address().port;
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH || process.env.CANVAS_TEST_CHROMIUM });
     const page = await browser.newPage({ viewport: { width: 1440, height: 960 } });
-    const errors = [], writes = [];
+    const errors = [], writes = [], retries = [];
     page.on("pageerror", error => errors.push(error.message));
     await page.addInitScript(() => localStorage.setItem("drama-studio:paused:demo", "1"));
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
@@ -45,6 +45,13 @@ try {
         }
         if (pathname.endsWith("/pipeline/pause")) { state = "paused"; jobs[0].status = "queued"; }
         if (pathname.endsWith("/pipeline/resume")) { state = "running"; jobs[0].status = "running"; }
+        if (pathname.endsWith("/pipeline/retry-job")) {
+            const payload = req.postDataJSON();
+            retries.push(payload);
+            assert.equal(payload.jobId, "b");
+            jobs[0] = { id: "b", stage: "bible", status: "queued", waitReason: "等待后台调度" };
+            Object.assign(json, { jobId: payload.jobId });
+        }
         if (pathname.endsWith("/pipeline/status")) {
             await initial.promise;
             if (unavailable) return route.fulfill({ status: 500, json: { ok: false, error: "暂不可用" } });
@@ -110,6 +117,16 @@ try {
     assert.equal(await page.getByText(/正在分集/).count(), 0);
     assert.match(await heading.textContent(), /正在建立作品圣经/);
     await capture("active");
+    assert.equal(await button("重试当前步骤").count(), 0);
+    jobs[0] = { id: "b", stage: "bible", status: "failed", error: "作品圣经 · 角色：等待文本模型响应超时", retryVersion: "b:v1" };
+    await expectState("failed", "bible", "failed");
+    assert.match(await genesis.textContent(), /角色：等待文本模型响应超时/);
+    await button("重试当前步骤").click();
+    await button("确认重试").click();
+    await expectState("queued", "bible", "queued");
+    assert.deepEqual(retries, [{ jobId: "b", retryVersion: "b:v1" }]);
+    jobs[0].status = "running";
+    await expectState("active", "bible", "active");
 
     await button("暂停").click();
     await expectState("paused", "bible", "paused");
@@ -144,7 +161,7 @@ try {
     await capture("mobile");
     await button("开始制作").click();
     await expectState("accepted");
-    assert.deepEqual(writes, ["start", "start", "pause", "resume", "start"].map(action => "/drama/demo/pipeline/" + action));
+    assert.deepEqual(writes, ["start", "start", "retry-job", "pause", "resume", "start"].map(action => "/drama/demo/pipeline/" + action));
     assert.deepEqual(errors, []);
     console.log("Studio progress checks passed: first read, draft, rejected, submitting, accepted + offline, empty, queued, active, pause/resume, plan, failed, stale read, mobile.");
 } finally {
