@@ -26,8 +26,11 @@ export class SqliteMediaCatalog {
     }
 
     /** 内容寻址：按 sha256 找最早归档的那一份，用于复用同一物理文件。 */
-    getMediaFileByDigest(sha256: string): MediaFile | null {
-        const row = this.db.prepare("SELECT * FROM media_files WHERE sha256 = ? ORDER BY created_at ASC, storage_key ASC LIMIT 1").get(sha256) as Record<string, unknown> | undefined;
+    getMediaFileByDigest(sha256: string, extension: string): MediaFile | null {
+        const row = this.db.prepare(`
+            SELECT * FROM media_files WHERE sha256 = ? AND lower(substr(file_path, ?)) = ?
+            ORDER BY created_at ASC, storage_key ASC LIMIT 1
+        `).get(sha256, -extension.length, extension.toLowerCase()) as Record<string, unknown> | undefined;
         return row ? mediaFromRow(row) : null;
     }
 

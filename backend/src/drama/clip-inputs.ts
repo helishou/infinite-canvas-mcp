@@ -397,7 +397,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                 const selected = characterImageFor(reference, sourceNode) || mediaFor(reference, sourceNodeId);
                 const next = selected
                     ? { ...reference, storageKey: selected.storageKey, url: selected.url || "", mimeType: selected.mimeType,
-                        sourceNodeId, pictureBindingId: reference.pictureBindingId || selected.bindingId, enabled: true }
+                        sourceNodeId, pictureBindingId: reference.pictureBindingId || selected.bindingId }
                     : { ...reference, storageKey: "", url: "", sourceNodeId };
                 if (canonicalProduction(reference) !== canonicalProduction(next)) changed = true;
                 return next;
@@ -407,8 +407,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                 const group = object(raw), sourceNodeId = String(group.characterNodeId || ""), characterNode = linkedNode(sourceNodeId);
                 if (!characterNode) return [groupId, raw];
                 const metadata = object(characterNode.metadata);
-                const groupEnabled = new Map(referenceBindings.filter(reference => String(reference.groupId || "") === groupId)
-                    .map(reference => [String(reference.outfitId || ""), reference.enabled !== false]));
+                // The group's Clip-local selection is authoritative; snapshots follow media only.
                 const outfits = (Array.isArray(group.outfits) ? group.outfits : []).map((rawOutfit: unknown) => {
                     const outfit = object(rawOutfit);
                     const linkedReference = referenceBindings.find(reference => String(reference.groupId || "") === groupId
@@ -420,8 +419,7 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
                         || mediaFor({ ...outfit, subjectId: group.subjectId, role: outfit.role }, sourceNodeId);
                     const next = selected
                         ? { ...outfit, url: selected.url || "", storageKey: selected.storageKey, mimeType: selected.mimeType, name: selected.name,
-                            pictureBindingId: outfit.pictureBindingId || selected.bindingId,
-                            ...(groupEnabled.has(String(outfit.id || "")) ? { enabled: groupEnabled.get(String(outfit.id || "")) } : {}) }
+                            pictureBindingId: outfit.pictureBindingId || selected.bindingId }
                         : { ...outfit, url: "", storageKey: "" };
                     if (canonicalProduction(outfit) !== canonicalProduction(next)) changed = true;
                     return next;

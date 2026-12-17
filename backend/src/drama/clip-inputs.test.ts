@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
 import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
-import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, productionClipProjection, resolveChapterLookMedia, sourceDirectSegment } from "./clip-inputs.js";
+import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, productionClipProjection, resolveChapterLookMedia, sharedAssetClipInputOperations, sourceDirectSegment } from "./clip-inputs.js";
 import { refsForSegment, refsForSubmission } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
@@ -640,4 +640,41 @@ test("committed reference permutations rebase Picture tags by authored binding, 
         assert.equal(remapEditedClipPictureTags({}, segment, { ...segment, referenceOrder }),
             "<Picture " + expected[0] + "> 环境 / <Picture " + expected[1] + "> 站位 / <Picture " + expected[2] + "> 道具");
     }
+});
+
+test("refreshing shared pictures preserves Clip-local selection and submitted Picture order", () => {
+    const source = { sourceProjectId: "assets", sourceNodeId: "original" };
+    const actor = { id: "actor", type: "character", title: "Actor", metadata: { sharedAssetReference: source,
+        characterImages: [{ storageKey: "image:active-new", outfit: "Active" }, { storageKey: "image:off-new", outfit: "Off" }],
+    } };
+    const row = (id: string, outfitId: string, label: string, storageKey: string, enabled: boolean) => ({
+        id, groupId: "actor", outfitId, sourceNodeId: "actor", mediaType: "image", role: "character_identity", label, storageKey, enabled,
+    });
+    const active = row("slot-active", "active", "Active", "", true);
+    // A stale enabled snapshot must not override a disabled group outfit.
+    const off = row("slot-off", "off", "Off", "image:off-old", true);
+    const scene = { id: "room", assetId: "scene", subjectId: "scene", mediaType: "image", role: "environment", storageKey: "image:room", enabled: true };
+    const segment = { id: "clip", referenceOrder: ["room", "slot-active", "slot-off"], referenceBindings: [active, off, scene],
+        h3CharacterGroups: { actor: { id: "actor", characterNodeId: "actor", characterName: "Actor", enabled: true,
+            outfits: [{ id: "active", name: "Active", storageKey: "", enabled: true },
+                { id: "off", name: "Off", storageKey: "image:off-old", enabled: false }],
+        } },
+    };
+    const canvas = { nodes: [actor, { id: "h3", type: "minimax-h3:workbench", metadata: { segments: [segment] } }] };
+    const media = [{ nodeId: "actor", bindingId: "actor-picture", subjectId: "actor", assetId: "actor", resultId: "result", provides: ["identity"],
+        defaultFor: ["identity"], storageKey: "image:active-new", url: "/active.png", mimeType: "image/png", name: "Active" }];
+    const original = structuredClone(canvas);
+    const operations = sharedAssetClipInputOperations(canvas, source, media);
+    assert.equal(operations.length, 1);
+    const next = (operations[0] as { patch: typeof segment }).patch;
+    assert.deepEqual(next.referenceOrder, segment.referenceOrder);
+    assert.deepEqual(next.h3CharacterGroups.actor.outfits.map(({ storageKey, enabled }) => [storageKey, enabled]), [
+        ["image:active-new", true], ["image:off-new", false],
+    ]);
+    assert.deepEqual(compileReferenceSubmission(canvas, next).references.map(({ storageKey, token }) => [storageKey, token]), [
+        ["image:room", "<Picture 1>"], ["image:active-new", "<Picture 2>"],
+    ]);
+    assert.deepEqual(canvas, original);
+    const refreshed = { nodes: [actor, { ...canvas.nodes[1], metadata: { segments: [next] } }] };
+    assert.deepEqual(sharedAssetClipInputOperations(refreshed, source, media), []);
 });

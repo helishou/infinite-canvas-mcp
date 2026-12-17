@@ -90,9 +90,14 @@ test("缺 mime 的图片按文件头补齐，扩展名不退化成 .bin", async 
 });
 
 test("已存在的 .bin 内容不被同内容的 .png 入库复用", async (t) => {
-    const { media } = await fixture(t);
-    const legacy = media.store(PNG_BYTES, { name: "legacy.bin", mimeType: "application/octet-stream" });
-    assert.ok(legacy.filePath.endsWith(".bin"));
+    const { db, media } = await fixture(t);
+    const legacy = {
+        storageKey: "image:legacy", filePath: path.join(mediaDir, "legacy.bin"), mimeType: "application/octet-stream",
+        bytes: PNG_BYTES.length, width: null, height: null, durationMs: null, createdAt: "2020-01-01T00:00:00Z",
+        sha256: crypto.createHash("sha256").update(PNG_BYTES).digest("hex"),
+    };
+    await fs.writeFile(legacy.filePath, PNG_BYTES);
+    db.upsertMediaFile(legacy);
     // 同一份内容以真实扩展名重新入库：必须另存一份 .png，否则编译会继续拿到 .bin 而被拒。
     const fixed = media.store(PNG_BYTES, { name: "frame.png", mimeType: "image/png" });
     assert.notEqual(fixed.filePath, legacy.filePath);
