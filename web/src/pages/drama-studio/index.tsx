@@ -71,7 +71,6 @@ import { packToZip, zipToPack } from "@/lib/director-pack-io";
 import type { DirectorPack } from "@/lib/director-pack";
 import { strFromU8, strToU8, zipSync } from "fflate";
 import { collectPackClips, buildPackGroupMedia } from "@/lib/director-pack-canvas";
-import { collectPackRefs, importPackRefs } from "@/lib/director-pack-assets";
 import { productionCanvasNodes } from "@/pages/drama/production-canvas-nodes";
 import {
     startDramaPipeline, updateDramaPipelineOptions, pauseDramaPipeline, resumeDramaPipeline, fetchDramaPipelineStatus,
@@ -1689,15 +1688,16 @@ function DramaStudioInner() {
             for (const ep of chosen) {
                 const epProduction = (await fetchEpisodeProduction(ep.id as never)).production;
                 if (!epProduction) { message.warning(`第 ${ep.no} 集没有制作稿，已跳过`); continue; }
-                const canvasClips = opts.media && ep.canvasId ? await collectPackClips(ep.canvasId).catch(() => null) : null;
-                const clipPrompts = new Map<string, string>();
-                if (opts.prompts) for (const [targetId, clip] of canvasClips || []) if (clip.prompt) clipPrompts.set(targetId, clip.prompt);
+                const canvasClips = ep.canvasId ? await collectPackClips(ep.canvasId) : null;
                 const pack = buildPackFromProduction({
                     title: `第 ${ep.no} 集 ${ep.title}`,
                     production: epProduction as Parameters<typeof buildPackFromProduction>[0]["production"],
-                    ...(opts.prompts ? { clipPrompts } : {}),
+                    canvasClips,
                 });
-                if (!opts.prompts) for (const segment of pack.timeline.segments) (segment as { prompt?: string }).prompt = "";
+                if (!opts.prompts) {
+                    pack.timeline.shots = [];
+                    for (const segment of pack.timeline.segments) segment.prompt = "";
+                }
                 let refCount = 0;
                 if (opts.media) {
                     for (const group of pack.groups) {
@@ -1751,8 +1751,8 @@ function DramaStudioInner() {
             setImportPack(pack);
             setImportFileName(file.name);
             setImportModalOpen(true);
-            setImportRefs(true);
-            setImportPrompts(true);
+            setImportRefs(pack.groups.some(group => group.images.length > 0));
+            setImportPrompts(pack.timeline.segments.every(segment => segment.prompt.trim()));
         } catch (error) {
             message.error(`无法读取资产包：${(error as Error).message}`);
         } finally {
@@ -1768,22 +1768,15 @@ function DramaStudioInner() {
         setBusy("import-pack");
         try {
             const packName = importFileName.replace(/\.mmxpack\.zip$/i, "").replace(/\.zip$/i, "");
-            let uploaded = 0;
-            let written = 0;
-            if (importRefs) {
-                const refs = await importPackRefs({ episodeId: rawEp.id, dramaId: rawEp.dramaId, packName, groups: importPack.groups });
-                uploaded = refs.uploaded;
-            }
-            if (importPrompts) {
-                const result = await importDirectorPackIntoEpisode(rawEp, importPack);
-                written = result.written;
-            }
-            message.success(`资产包已导入（${written} 段 · ${uploaded} 张参考图）`);
+            const result = await importDirectorPackIntoEpisode(rawEp, importPack, { packName, refs: importRefs, prompts: importPrompts });
+            message.success(`资产包已导入（${result.clips} 段 · ${result.shots} 镜 · ${result.uploaded} 张参考图）`);
+            if (result.drafts) message.warning(`${result.drafts} 段为草稿，已保留原文，需补齐参考图或六段式 H3 提示词`);
             setImportModalOpen(false);
             setImportPack(null);
             await refreshAll();
         } catch (error) {
             message.error(`导入失败：${(error as Error).message}`);
+            await refreshAll();
         } finally {
             setBusy(null);
         }
@@ -3905,12 +3898,12 @@ function DramaStudioInner() {
                         </div>
                     </div>
                     <div className="space-y-1.5">
-                        <Checkbox checked={importRefs} disabled={Boolean(busy)} onChange={(e) => setImportRefs(e.target.checked)}>参考图：把包内图片写入资产库（每图一条，带本集与段号标签）</Checkbox>
+                        <Checkbox checked={importRefs} disabled={Boolean(busy)} onChange={(e) => setImportRefs(e.target.checked)}>参考图：按段入库；同时导入分镜时，按图片序号绑定到对应 Clip</Checkbox>
                         <Checkbox checked={importPrompts} disabled={Boolean(busy)} onChange={(e) => setImportPrompts(e.target.checked)}>剧情段提示词与分镜：写入当前集「{current?.title || "—"}」的制作稿并上画布</Checkbox>
                     </div>
                     <div className="rounded border border-border bg-muted/30 p-2" role="status">
                         <strong>将导入：参考图 {importRefs ? importPlan?.imageCount ?? 0 : 0} 张 · 段提示词 {importPrompts ? importPlan?.withPrompt ?? 0 : 0} 段</strong>
-                        <p className="mt-1 text-[11px] text-muted-foreground">包内共 {importPlan?.segmentCount ?? 0} 段，其中 {importPlan?.skipped ?? 0} 段没有提示词，将被跳过；已生成的视频不会自动重做。</p>
+                        <p className="mt-1 text-[11px] text-muted-foreground">{importPlan?.skipped ? `${importPlan.skipped} 段缺少提示词，请只导入参考图。` : "分镜仅能导入空集。缺图或非六段式提示词按草稿保留。"}不迁移工作流、主体注册表或逐镜主体绑定，不提交生成。</p>
                     </div>
                 </div>
             </Modal>

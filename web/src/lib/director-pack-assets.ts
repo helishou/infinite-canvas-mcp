@@ -1,16 +1,16 @@
+import type { ReferenceRole } from "@basketikun/canvas-agent/reference-contract";
 import { nanoid } from "nanoid";
 
 import { backendMediaUrl, fetchBackendAssets, upsertBackendAsset } from "@/services/backend-api";
 import { uploadMediaFile } from "@/services/file-storage";
 
-/**
- * 导演包里的参考图（`asset_groups/NN/PictureN.png`）在画布侧的落脚点。
- *
- * 画布还没有「一个 Clip 挂 N 张参考图」的原生字段（draft 的 shot 只有 visual/camera/duration，
- * 参考图要么走资产身份、要么走镜头关键帧，都需要先有画布节点）。所以这里把它落成**图片资产**：
- * 打上 `导演包` / `导演包:<episodeId>` / `导演包:<episodeId>:<段号>` 三个标签，
- * 资产库里能看见、能用，导出时也能按段号原样装回包里 —— 不做「假装已绑定参考图」。
- */
+import { packImageType } from "./director-pack";
+
+/** 库标签用于检索；真正的提交顺序以每段的绑定为准。 */
+export type ImportedReference = {
+    id: string; assetId: string; label: string; storageKey: string; order: number;
+    role: ReferenceRole; tags: string[]; mediaType: "image"; enabled: true; usage: "reference";
+};
 
 export const PACK_REF_TAG = "导演包";
 export const packEpisodeTag = (episodeId: string) => `${PACK_REF_TAG}:${episodeId}`;
@@ -34,35 +34,43 @@ export async function importPackRefs(input: {
     episodeId: string;
     dramaId?: string;
     packName: string;
-    groups: Array<{ index: number; images: Array<{ name: string; bytes: Uint8Array }> }>;
-}): Promise<{ uploaded: number; failed: number }> {
+    groups: Array<{ index: number; images: Array<{ name: string; bytes: Uint8Array; role?: ReferenceRole }> }>;
+}): Promise<{ uploaded: number; failed: number; bindings: Map<number, ImportedReference[]> }> {
+    const bindings = new Map<number, ImportedReference[]>();
     let uploaded = 0, failed = 0;
     for (const group of input.groups) {
         if (!group.images.length) continue;
+        const groupRefs: ImportedReference[] = [];
+        bindings.set(group.index, groupRefs);
         for (let i = 0; i < group.images.length; i += 1) {
             const image = group.images[i];
             try {
-                const blob = new Blob([image.bytes as unknown as BlobPart], { type: "image/png" });
-                const file = await uploadMediaFile(blob, `director-pack-${input.packName}-${group.index}-${i + 1}`, "library");
+                const { mime, extension } = packImageType(image.bytes);
+                const blob = new Blob([image.bytes as unknown as BlobPart], { type: mime });
+                const file = await uploadMediaFile(blob, `director-pack-${input.packName}-${group.index}-${i + 1}.${extension}`, "library");
+                if (!file.storageKey) throw new Error("参考图没有存储标识");
+                const id = `PACKREF_${nanoid()}`;
                 await upsertBackendAsset({
-                    id: `PACKREF_${nanoid()}`,
+                    id,
                     kind: "image",
                     title: `${input.packName} · 第 ${group.index} 段参考图 ${i + 1}`,
                     coverUrl: file.url,
                     tags: [PACK_REF_TAG, packEpisodeTag(input.episodeId), packGroupTag(input.episodeId, group.index)],
                     folderId: null,
                     dramaId: input.dramaId || null,
-                    data: { dataUrl: file.url, storageKey: file.storageKey, mimeType: "image/png", bytes: file.bytes, width: file.width, height: file.height },
+                    data: { dataUrl: file.url, storageKey: file.storageKey, mimeType: mime, bytes: file.bytes, width: file.width, height: file.height },
                     source: "导演包导入",
                     note: `${input.packName}/${image.name}`,
                 });
+                groupRefs.push({ id, assetId: id, storageKey: file.storageKey, label: `<Picture ${i + 1}>`, order: i,
+                    role: image.role || "other", tags: [], mediaType: "image", enabled: true, usage: "reference" });
                 uploaded += 1;
             } catch {
                 failed += 1;
             }
         }
     }
-    return { uploaded, failed };
+    return { uploaded, failed, bindings };
 }
 
 /** 导出前把本集导入过的参考图取回来（按段号分组，带真实字节）。 */
@@ -88,7 +96,8 @@ export async function collectPackRefs(input: { episodeId: string; dramaId?: stri
             try {
                 const responseBytes = await fetch(backendMediaUrl(storageKey));
                 if (!responseBytes.ok) continue;
-                images.push({ name: `Picture${images.length + 1}.png`, bytes: new Uint8Array(await responseBytes.arrayBuffer()) });
+                const bytes = new Uint8Array(await responseBytes.arrayBuffer());
+                images.push({ name: `Picture${images.length + 1}.${packImageType(bytes).extension}`, bytes });
             } catch {
                 // 单张失败不影响其余；缺的图片不会进包，也不会写假的 refs。
             }

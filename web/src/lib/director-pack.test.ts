@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync } from "node:fs";
 import test from "node:test";
 
-import { buildDirectorPack, composeSegmentPrompt, packSegmentsToShotRows, packSummary, parseDirectorPack, pickSegmentPrompt, segmentFromShotGroup, splitTimedLines } from "./director-pack";
+import { assertPackMode, orderedPackGroups, packImageType, packStoryboard, toPackShot, buildDirectorPack, composeSegmentPrompt, packSegmentsToShotRows, packSummary, parseDirectorPack, pickSegmentPrompt, segmentFromShotGroup, splitTimedLines } from "./director-pack";
 import { packToZip, readPackHeader, zipToPack } from "./director-pack-io";
 
 /** 导演大师真实产出的包（本机存在才跑，CI 上跳过）。 */
@@ -93,4 +93,71 @@ test("能读导演大师真实产出的 E01 包", { skip: !existsSync(REAL_PACK)
     assert.ok(summary.totalSeconds > 100, `总时长应该合理，实测 ${summary.totalSeconds}`);
     assert.equal(pack.timeline.output.fps, 24);
     assert.ok(pack.timeline.segments[0].prompt.length > 20);
+});
+
+const fixturePack = () => buildDirectorPack({
+    title: "往返测试",
+    output: { width: 1280, height: 720, fps: 24, continuityEnabled: true, continuityOverlapFrames: 22 },
+    segments: [segmentFromShotGroup({ index: 0, id: "seg", prompt: "六段式正文，不含时间行", durationSec: 12, fps: 24, start: 0 })],
+});
+
+test("结构化镜头往返保持帧数、机位、同镜多句对白，且不携带私有运行状态", () => {
+    const pack = fixturePack();
+    const dialogues = [{ speaker: "甲", text: "来了吗？" }, { speaker: "乙", text: "刚到。" }];
+    const camera = { description: "跟拍", framing: "WS", editorial_reason: "交代入口", lens_mm: 35, sensor_basis: "S35", shutter_angle: 144 };
+    for (let first = 1; first < 288; first += 13) {
+        pack.timeline.shots = [
+            toPackShot({ title: "镜一", visual: "开门", camera, dialogues, storageKey: "private", state: { promptStatus: "ready" } }, "seg", 1, "门厅", first),
+            toPackShot({ title: "镜二", visual: "抬眼" }, "seg", 1, "门厅", 288 - first),
+        ];
+        const shots = packStoryboard(zipToPack(packToZip(pack)).timeline);
+        assert.deepEqual(shots.map(shot => shot.durationFrames), [first, 288 - first]);
+        assert.deepEqual(shots[0].camera, camera);
+        assert.deepEqual(shots[0].dialogues, dialogues);
+        assert.equal(shots[0].sceneName, "门厅");
+        assert.ok(!JSON.stringify(shots).includes("private"));
+        assert.ok(!JSON.stringify(shots).includes("promptStatus"));
+    }
+});
+
+test("损坏或未来版扩展不能偷偷降级成一镜，旧包仍按时间行恢复", () => {
+    const { timeline } = fixturePack();
+    assert.equal(packStoryboard(timeline)[0].durationFrames, 288);
+    timeline.segments[0].prompt = "0–6秒：开门\n6–12秒：回头";
+    assert.deepEqual(packStoryboard(timeline).map(shot => shot.durationFrames), [144, 144]);
+    timeline.shots = [toPackShot({ visual: "坏帧数" }, "seg", 0, "大门", 287)];
+    assert.throws(() => packStoryboard(timeline), /帧数/);
+    timeline.shots = [{ format: "infinite-canvas-shot-v2" }];
+    assert.throws(() => packStoryboard(timeline), /版本/);
+    timeline.shots = [];
+    timeline.segments.push({ ...timeline.segments[0] });
+    assert.throws(() => packStoryboard(timeline), /重复/);
+});
+
+test("按 index 而非压缩顺序还原 Picture，角色与重复图片独立；拒绝缺图、重复号和缺号", () => {
+    const pack = fixturePack();
+    const group = pack.groups[0];
+    const image = (name: string) => ({ name, bytes: new Uint8Array([255, 216, 255, 225]) });
+    const ref = (fileName: string, index: number) => ({ index, type: "input" as const, fileName, imageFile: "asset_groups/01/" + fileName, subfolder: "asset_groups/01" });
+    group.images = [image("b"), image("a")];
+    group.segment.refs = [{ ...ref("b", 1), role: "prop" }, { ...ref("a", 0), role: "scene" }, ref("b", 2)];
+    const back = zipToPack(packToZip(pack));
+    assert.deepEqual(orderedPackGroups(back)[0].images.map(image => [image.name, image.role]), [["a", "scene"], ["b", "prop"], ["b", "other"]]);
+    for (const index of [0, 4]) {
+        group.segment.refs = [ref("a", 0), ref("b", index)];
+        assert.throws(() => orderedPackGroups(pack), /序号/);
+    }
+    group.segment.refs = [ref("a", 0), ref("c", 1)];
+    assert.throws(() => orderedPackGroups(pack), /缺少/);
+});
+
+test("仅接收支持的媒体字节与模式，不把 JPEG/WebP 硬标 PNG，不把 T2V 静默改为 Ref2VA", () => {
+    assert.equal(packImageType(Uint8Array.from([255, 216, 255])).mime, "image/jpeg");
+    assert.equal(packImageType(new TextEncoder().encode("RIFF0000WEBP")).mime, "image/webp");
+    assert.equal(packImageType(Uint8Array.from([137, 80, 78, 71, 13, 10, 26, 10])).mime, "image/png");
+    assert.throws(() => packImageType(new Uint8Array()), /格式不符/);
+    for (const mode of ["t2va", "I2V", "T2V"]) assert.throws(() => assertPackMode(mode), /Ref2VA/);
+    const pack = fixturePack();
+    pack.timeline.segments[0].refVideos = ["clip.mp4"];
+    assert.throws(() => orderedPackGroups(pack), /音视频/);
 });

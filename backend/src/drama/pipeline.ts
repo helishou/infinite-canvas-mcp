@@ -39,6 +39,7 @@ import {
     toSceneStoryboardOps,
     type ChapterScenePlan,
 } from "@basketikun/canvas-agent/drama/chapter-storyboard";
+import { alignTimedStoryboard, readTimedStoryboard } from "./timed-storyboard.js";
 import {
     buildAssetExtractPrompt,
     fallbackAssetExtract,
@@ -2148,11 +2149,15 @@ export class DramaPipeline {
         // 分镜类与连续性类长期规则进拆镜；提示词类规则不进这里。
         const storyboardRules = await learnedRulesCompact(["storyboard", "continuity"], 1600);
         if (storyboardRules) ruleLines.push(`用户长期规则：${storyboardRules}。`);
-        const sourceBlock = episodeSource
+        const timedRows = readTimedStoryboard(episodeSource);
+        const sourceBlock = timedRows
+            ? `\n\n【原始分镜表·按镜号逐行对齐，只有台词列是对白】\n${episodeSource}`
+            : episodeSource
             ? `\n\n【小说原文·台词必须逐字从这里提取到 beat 的 dialogue/speaker，不得改写或遗漏引号内的对白】\n${episodeSource}`
             : "";
         const chapterBody = `${text}${sourceBlock}` + (ruleLines.length ? `\n\n【制作设置·分镜要求】${ruleLines.join("")}` : "");
         const demandPrompt = buildChapterDemandPrompt({
+            timedShotCount: timedRows?.length,
             chapterTitle: String(episode.title || ""),
             chapterBody,
             // 节奏档位进拆镜提示词（与下面 planChapterStoryboard 的 ShotMs 硬夹共用同一档位）：
@@ -2191,6 +2196,9 @@ export class DramaPipeline {
             const reason = parseError instanceof Error ? parseError.message : String(parseError);
             throw new Error(`STORYBOARD_DEMAND_INVALID: 拆镜回包不符合结构化合同，已拒绝写入（不会用「节拍 N + 分场文本」代替真分镜）：${reason.slice(0, 200)}。请检查拆镜模型回包或换用可输出 JSON 的模型后重试`);
         }
+
+        const aligned = timedRows && alignTimedStoryboard(draft.scenes, timedRows);
+        if (aligned) draft.scenes = aligned;
 
         // 分场落库：模型按 sceneName 拆出多场时，为没有登记环境的场次补一条场景环境，
         // 并给每场建立一条正式剧本场次。旧实现沿用单条章节场次，制作台剧本页就永远只有「场 1」。
@@ -2347,9 +2355,13 @@ export class DramaPipeline {
         // 台词逐句核对回显（对齐影策 dialogue_check）：拆镜产出与本集原文引号台词逐句比对，
         // 缺失只记作业日志/结果，不阻断——分场口径不写对白、拆镜按原文标点拆句时可能整段缺失，但必须让用户看到丢了哪些台词。
         const dialogueCheck = (() => {
-            const expected = quotedSourceLines(episodeSource);
+            const expected = aligned && timedRows
+                ? timedRows.flatMap(row => row.dialogues.map(line => line.text))
+                : quotedSourceLines(episodeSource);
             if (!expected.length) return { expected: 0, missing: [] as string[] };
-            const produced = planScenes.flatMap((scene) => (scene.beats || []).map((beat: any) => String(beat?.dialogue || "")));
+            const produced = aligned
+                ? plan.shots.flatMap(shot => shot.dialogues?.map(line => line.text) ?? [])
+                : planScenes.flatMap((scene) => (scene.beats || []).map((beat: any) => String(beat?.dialogue || "")));
             return { expected: expected.length, missing: missingDialogue(expected, produced) };
         })();
         if (dialogueCheck.missing.length) {
