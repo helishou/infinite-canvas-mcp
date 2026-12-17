@@ -8,7 +8,9 @@ const rows = (value: unknown): Record<string, any>[] => Array.isArray(value) ? v
 const values = (value: unknown): unknown[] => Array.isArray(value) ? value : [];
 const key = (item: Record<string, any>) => String(item.asset_id || item.id || "");
 const stableId = (item: Record<string, any>) => String(item.id || "");
-const sha256Hex = (value: string) => bytesToHex(sha256(new TextEncoder().encode(value)));
+/** 前端导入与编译共用同一 SHA-256，不依赖仅在 HTTPS/localhost 可用的 WebCrypto。 */
+export const productionBytesHash = (bytes: Uint8Array) => bytesToHex(sha256(bytes));
+const sha256Hex = (value: string) => productionBytesHash(new TextEncoder().encode(value));
 export const compilationHash = (value: unknown) => sha256Hex(canonicalProduction(value));
 
 /** A compiler input projection, never a second authored source or an authorization. */

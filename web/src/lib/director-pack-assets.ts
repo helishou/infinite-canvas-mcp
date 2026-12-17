@@ -1,10 +1,11 @@
+import { productionBytesHash } from "@basketikun/canvas-agent/drama/compilation-scope";
 import type { ReferenceRole } from "@basketikun/canvas-agent/reference-contract";
 import { nanoid } from "nanoid";
 
-import { backendMediaUrl, fetchBackendAssets, upsertBackendAsset } from "@/services/backend-api";
-import { uploadMediaFile } from "@/services/file-storage";
+import { BackendApiError, backendMediaUrl, fetchBackendAssets, upsertBackendAsset, uploadBackendMedia } from "@/services/backend-api";
 
 import { packImageType } from "./director-pack";
+import { packReferenceIndex, packReferenceKey } from "./director-pack-retry";
 
 /** 库标签用于检索；真正的提交顺序以每段的绑定为准。 */
 export type ImportedReference = {
@@ -32,12 +33,18 @@ export type PackRefs = Map<number, { images: PackRefImage[]; refs: Array<{ index
 /** 包里的图片 → 画布图片资产（一个段一组，标题带段号，标签带本集 ID）。 */
 export async function importPackRefs(input: {
     episodeId: string;
-    dramaId?: string;
+    dramaId: string;
     packName: string;
-    groups: Array<{ index: number; images: Array<{ name: string; bytes: Uint8Array; role?: ReferenceRole }> }>;
+    groups: Array<{ index: number; segment: { id: string }; images: Array<{ name: string; bytes: Uint8Array; role?: ReferenceRole }> }>;
 }): Promise<{ uploaded: number; failed: number; bindings: Map<number, ImportedReference[]> }> {
     const bindings = new Map<number, ImportedReference[]>();
     let uploaded = 0, failed = 0;
+    if (!input.groups.some(group => group.images.length)) return { uploaded, failed, bindings };
+    if (!input.dramaId || !input.episodeId) throw new Error("缺少目标剧目或分集，不能导入参考图");
+    const loadIndex = async () => packReferenceIndex((await fetchBackendAssets(
+        { kind: "image", dramaId: input.dramaId }, new AbortController().signal,
+    )).assets ?? []);
+    let findExisting = await loadIndex();
     for (const group of input.groups) {
         if (!group.images.length) continue;
         const groupRefs: ImportedReference[] = [];
@@ -46,24 +53,53 @@ export async function importPackRefs(input: {
             const image = group.images[i];
             try {
                 const { mime, extension } = packImageType(image.bytes);
-                const blob = new Blob([image.bytes as unknown as BlobPart], { type: mime });
-                const file = await uploadMediaFile(blob, `director-pack-${input.packName}-${group.index}-${i + 1}.${extension}`, "library");
-                if (!file.storageKey) throw new Error("参考图没有存储标识");
-                const id = `PACKREF_${nanoid()}`;
-                await upsertBackendAsset({
-                    id,
-                    kind: "image",
-                    title: `${input.packName} · 第 ${group.index} 段参考图 ${i + 1}`,
-                    coverUrl: file.url,
-                    tags: [PACK_REF_TAG, packEpisodeTag(input.episodeId), packGroupTag(input.episodeId, group.index)],
-                    folderId: null,
-                    dramaId: input.dramaId || null,
-                    data: { dataUrl: file.url, storageKey: file.storageKey, mimeType: mime, bytes: file.bytes, width: file.width, height: file.height },
-                    source: "导演包导入",
-                    note: `${input.packName}/${image.name}`,
-                });
-                groupRefs.push({ id, assetId: id, storageKey: file.storageKey, label: `<Picture ${i + 1}>`, order: i,
-                    role: image.role || "other", tags: [], mediaType: "image", enabled: true, usage: "reference" });
+                const role = image.role || "other";
+                const key = packReferenceKey({
+                    dramaId: input.dramaId, episodeId: input.episodeId, segmentId: group.segment.id,
+                    group: group.index, slot: i, role,
+                }, image.bytes);
+                const { operationId, storageKey } = key;
+                let id = findExisting(key);
+                if (id) {
+                    // 库中已有上一次成功写入的同槽图片；再次核验真实媒体，不能只凭名称或标签。
+                    const media = await fetch(backendMediaUrl(storageKey), { cache: "no-store" });
+                    if (!media.ok || productionBytesHash(new Uint8Array(await media.arrayBuffer())) !== key.sha256) {
+                        throw new Error("原参考图缺失或字节已更改，未覆盖");
+                    }
+                } else {
+                    // 二进制上传若丢回执，后台按不可覆盖的归档键逐字节校验；并发登记由 operationId 去重。
+                    const blob = new Blob([image.bytes as unknown as BlobPart], { type: mime });
+                    const file = await uploadBackendMedia({
+                        name: `director-pack-${group.index}-${i + 1}.${extension}`, blob, category: "library", mimeType: mime,
+                        storageKey, preserveExisting: true,
+                    });
+                    if (file.storageKey !== storageKey) throw new Error("参考图存储标识不匹配");
+                    const candidate = `PACKREF_${nanoid()}`;
+                    const registration = {
+                        id: candidate, operationId, metadata: { directorPackRef: operationId },
+                        kind: "image",
+                        title: `${input.packName} · 第 ${group.index} 段参考图 ${i + 1}`,
+                        coverUrl: file.url,
+                        tags: [PACK_REF_TAG, packEpisodeTag(input.episodeId), packGroupTag(input.episodeId, group.index)],
+                        folderId: null,
+                        dramaId: input.dramaId,
+                        data: { dataUrl: file.url, storageKey, mimeType: mime, bytes: file.bytes, width: file.width, height: file.height },
+                        source: "导演包导入",
+                        note: `${input.packName}/${image.name}`,
+                    };
+                    try {
+                        const { asset } = await upsertBackendAsset(registration);
+                        id = packReferenceIndex([asset])(key);
+                    } catch (error) {
+                        // 并发者使用不同候选资产 ID，后端按完整请求指纹返回 409，而不是返回另一请求的 ID。
+                        if (!(error instanceof BackendApiError && error.status === 409 && error.details.code === "OPERATION_ID_REUSED")) throw error;
+                        findExisting = await loadIndex();
+                        id = findExisting(key);
+                    }
+                    if (!id) throw new Error("素材登记回执不匹配");
+                }
+                groupRefs.push({ id, assetId: id, storageKey, label: `<Picture ${i + 1}>`, order: i,
+                    role, tags: [], mediaType: "image", enabled: true, usage: "reference" });
                 uploaded += 1;
             } catch {
                 failed += 1;
