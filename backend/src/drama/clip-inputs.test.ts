@@ -58,6 +58,28 @@ test("workbench keyframe edits refresh the existing storyboard slot instead of r
     assert.deepEqual(cleared.referenceBindings, []);
 });
 
+test("text-only storyboard projection does not resurrect an archived shot frame", () => {
+    const data = { settings: { storyboardImageMode: "skip" },
+        director: { source: { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+            fps_num: 24, fps_den: 1, shots: [{ id: "S", duration_frames: 48, keyframes: [
+                { id: "KF-S", assetId: "FRAME", requiredForSubmission: true, anchor: "opening", sourceNode: { nodeId: "FRAME-NODE" } },
+            ] }] },
+            assets: { FRAME: { storageKey: "image:archived", nodeId: "FRAME-NODE" } } }, shots: [] } as any;
+    const existing = { storyboardShots: [{ id: "S", duration: 1, referenceBindingId: "slot" }],
+        referenceBindings: [
+            { id: "slot", assetId: "FRAME", role: "storyboard", mediaType: "image", storageKey: "image:archived" },
+            { id: "scene", role: "scene", mediaType: "image", storageKey: "image:scene" },
+        ] };
+    const group = { shotIds: ["S"] } as any;
+    const track = formalStoryboardTrack(data, group, existing, existing.referenceBindings)!;
+    assert.deepEqual(track.storyboardShots, [{ id: "S", duration: 2 }]);
+    assert.deepEqual(track.referenceBindings, [existing.referenceBindings[1]]);
+    assert.equal(data.director.assets.FRAME.storageKey, "image:archived");
+    assert.equal(existing.storyboardShots[0].referenceBindingId, "slot");
+    assert.deepEqual(formalStoryboardTrack(data, group, { ...existing, ...track }, existing.referenceBindings)!.storyboardShots,
+        track.storyboardShots);
+});
+
 function layoutFor(...groups: Array<{ id: string; nodeId: string; sceneId: string }>) {
     return {
         schemaVersion: 1, algorithmVersion: "test", canvasId: "CANVAS", owner: OWNER,

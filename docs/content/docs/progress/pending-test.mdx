@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- In a test episode with existing shot frames, choose Skip storyboard images, refresh the H3 storyboard, and move a shot across a Clip boundary. The shot and duration should remain, without reattaching the shot image. Ordinary scene references and archived media should remain available.
 - Disconnect during the final H3 write after importing and publishing a director pack. Reload and submit the same pack with the same options in the same browser and episode. Verify that it resumes the original write or only verifies an existing receipt, without re-importing references or republishing. If an uncommitted write has a stale canvas revision, it must stop without overwriting any edits.
 - On a new project with no episodes, simulate a text-model timeout during the story bible. Verify that the error names the failed phase and that Retry Current Step requeues only the failed job. Existing planning content should be preserved.
 - Disable one outfit in a Clip, then replace its source image in the shared character. The Clip should keep that outfit disabled and preserve the Picture order. Import an unnamed PNG from a mock engine; it should archive as PNG and be available to compilation even when identical bytes already exist in a legacy .bin file.

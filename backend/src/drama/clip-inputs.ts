@@ -1115,6 +1115,9 @@ export function formalStoryboardTrack(data: EpisodeProductionData, group: Episod
         const duration = Number.isFinite(frames) && frames > 0 ? frames / fps
             : Number.isFinite(start) && Number.isFinite(end) && end > start ? (end - start) / fps
                 : Number(data.shots.find(item => item.id === shot.id)?.duration || 0);
+        // Text-only storyboards still project Shot identity and duration, but
+        // must not recover a shot image from the source, canvas or catalog.
+        if (data.settings?.storyboardImageMode === "skip") return { id: String(shot.id), duration };
         const subjectAssembly = isSubjectPromptAssembly(director.source);
         const frame = subjectAssembly ? requiredSubjectStoryboardFrame(director, String(shot.id)) : undefined;
         const input = subjectAssembly ? undefined : director.shotInputs[shot.id];
@@ -1836,7 +1839,9 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
                 Array.isArray(source.shots) ? source.shots : []).bindings.filter(binding => binding.storageKey);
             const bindings = mergeAutoReferenceBindings(track.referenceBindings ?? existing.referenceBindings, derived);
             const peerIds = new Set(data.clipGroups.filter(item => item.nodeId === nodeId && forceBoundaryTargets.has(item.id)).map(item => item.segmentId));
-            retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id)));
+            if (data.settings.storyboardImageMode !== "skip") {
+                retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id)));
+            }
             const boundary = data.director.boundaries.find(item => item.from === group.id);
             const patch: Record<string, any> = {
                 tailFrameContinuation: boundary?.tailFrame === true,
