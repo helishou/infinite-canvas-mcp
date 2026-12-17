@@ -57,6 +57,7 @@ export function buildPackFromProduction(input: { title: string; production: Prod
         ? String(input.aspect).split(":").map(Number)
         : [16, 9];
     const longest = Math.max(width, height);
+    const overlap = Number(source.continuity_overlap_frames ?? 22);
     const packedShots: DirectorPackShot[] = [];
     const scenes = asArray(source.script_scenes);
     const sceneIndices = new Map(scenes.map((scene, i) => [str(scene.id), i]));
@@ -104,7 +105,7 @@ export function buildPackFromProduction(input: { title: string; production: Prod
             height: Math.round(1280 * height / longest) || 720,
             fps,
             continuityEnabled: Boolean(source.continuity_enabled ?? true),
-            continuityOverlapFrames: Math.round(Number(source.continuity_overlap_frames || 22)),
+            continuityOverlapFrames: Number.isFinite(overlap) && overlap >= 0 ? Math.round(overlap) : 22,
         },
         segments, shots: packedShots,
     });

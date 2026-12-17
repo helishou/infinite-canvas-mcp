@@ -1692,6 +1692,7 @@ function DramaStudioInner() {
                 const pack = buildPackFromProduction({
                     title: `第 ${ep.no} 集 ${ep.title}`,
                     production: epProduction as Parameters<typeof buildPackFromProduction>[0]["production"],
+                    aspect: studioSettings.videoAspectRatio,
                     canvasClips,
                 });
                 if (!opts.prompts) {
