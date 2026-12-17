@@ -107,14 +107,6 @@
         "yjs": "^13.6.32",
         "zod": "^3.25.76"
     },
-    "peerDependencies": {
-        "@openai/codex": "0.160.0"
-    },
-    "peerDependenciesMeta": {
-        "@openai/codex": {
-            "optional": true
-        }
-    },
     "devDependencies": {
         "@types/express": "^5.0.0",
         "@types/node": "^22.0.0",
