@@ -1461,8 +1461,12 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         // still synchronize. The conflict is diagnostic; it does not freeze the whole Clip.
         result.status = "ready";
         result.referenceCount = compileReferenceSubmission(project, segment).references.length; result.inputHash = segment.productionClipProjection.inputHash;
-        return { segment, result };
+        const compiledPrompt = overwriteCompiledPrompt && compiled && typeof segment.prompt === "string"
+            && segment.prompt.trim() && !object(segment.productionClipProjection).conflicts?.includes("prompt")
+            ? segment.prompt : undefined;
+        return { segment, result, compiledPrompt };
     } catch (error) {
+        result.status = "blocked";
         const compilation = error as { code?: string; staleReason?: string };
         result.diagnostics.push({ code: compilation.code === "CLIP_PICTURE_CONFLICT" || compilation.code?.startsWith("COMPILATION_ARTIFACT_") ? compilation.code : "CLIP_INPUT_BLOCKED",
             message: error instanceof Error ? error.message : String(error), ...(compilation.staleReason ? { staleReason: compilation.staleReason } : {}) });
@@ -1758,6 +1762,7 @@ function retainBoundarySlots(track: NonNullable<ReturnType<typeof formalStoryboa
 export function clipInputOperations(project: Record<string, any>, data: EpisodeProductionData, layout: ProductionLayoutPlan,
     defaults: Record<string, unknown> = {}, materializeTargets: ReadonlySet<string> = new Set(), onlyTargets?: ReadonlySet<string>, overwriteCompiledPromptTargets?: ReadonlySet<string>, forceBoundaryTargets?: ReadonlySet<string>, pendingCompilationTargets?: ReadonlySet<string>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = []) {
     const operations: CanvasOperation[] = [], referenceSync: ReferenceSync[] = [];
+    const compiledPrompts = new Map<string, string>();
     const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, any>> : [];
     const pendingNodes = new Map<string, CanvasOperation>();
     const retainedProjectedSegments = new Map<string, Set<string>>();
@@ -1895,6 +1900,11 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             }
         }
         if (!pendingCompilation) referenceSync.push(projected.result);
+        if (projected.compiledPrompt) {
+            // Record the final projected text (Picture tags may have been remapped),
+            // not just the existence of a ready artifact or a pre-existing prompt.
+            compiledPrompts.set(group.id, projected.compiledPrompt);
+        }
         const retained = retainedProjectedSegments.get(nodeId) || new Set<string>();
         if (existing) retained.add(String(existing.id));
         retainedProjectedSegments.set(nodeId, retained);
@@ -2023,5 +2033,5 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
     }
     // Self-heal ownership drift first: an adopted node must be bound by its owner tag
     // on the next read, so projection stops depending on the carrier fallback alone.
-    return { operations: [...claim.ownershipOperations, ...operations], referenceSync };
+    return { operations: [...claim.ownershipOperations, ...operations], referenceSync, compiledPrompts };
 }

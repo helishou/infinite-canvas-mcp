@@ -2625,11 +2625,6 @@ test("applying a scoped H3 compilation keeps an unchanged out-of-scope Clip read
     (seeded.source.ledger as any).timelines = [{ id: "timeline-1", start_frame: 0 }, { id: "timeline-2", start_frame: 0 }];
     seeded.sourceHash = directorHash(seeded.source);
     for (const artifact of seeded.artifacts) { artifact.sourceHash = seeded.sourceHash; artifact.receipt.sourceHash = seeded.sourceHash; }
-    const firstArtifact = seeded.artifacts.find(artifact => artifact.kind === "h3" && artifact.targetId === "seg1")!;
-    firstArtifact.prompt = firstArtifact.prompt.replace("<Picture 1> ", "");
-    firstArtifact.sha256 = promptHash(firstArtifact.prompt);
-    firstArtifact.receipt.promptHash = firstArtifact.sha256;
-    firstArtifact.references = [];
     save(f.episode, "ep", seeded);
     const compiler = (input: DirectorProduction) => {
         const targets = new Set(((input.source.segments || []) as Array<Record<string, any>>).map(segment => String(segment.id || "")));
@@ -2666,7 +2661,19 @@ test("applying a scoped H3 compilation keeps an unchanged out-of-scope Clip read
     assert.equal(compilationScopeInput(afterEdit, { targetIds: ["seg2"] }).inputHash, untouchedScopeHash);
     assert.equal(currentCompilationArtifact(afterEdit, untouchedArtifact), true, "scope freshness must not depend on an unrelated Shot edit");
 
+    for (const id of ["seg1", "seg2"]) {
+        f.db.db.prepare(`INSERT INTO episode_segment_prompt_states (episode_id,segment_id,prompt_status,prompt_error,updated_at)
+            VALUES ('ep',?,'failed','Previous write failed',?) ON CONFLICT (episode_id,segment_id)
+            DO UPDATE SET prompt_status='failed',prompt_error='Previous write failed'`).run(id, new Date().toISOString());
+    }
     const partialApply = await compileAndApply("scope-clip-refresh-1", ["seg1"]);
+    const promptState = (id: string) => f.db.db.prepare(
+        "SELECT prompt_status,prompt_error FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id=?",
+    ).get(id) as { prompt_status: string; prompt_error: string | null };
+    assert.equal(partialApply.referenceSync.find(item => item.targetId === "seg1")?.status, "ready", JSON.stringify(partialApply.referenceSync));
+    assert.equal(promptState("seg1").prompt_status, "ready");
+    assert.equal(promptState("seg1").prompt_error, null);
+    assert.equal(promptState("seg2").prompt_status, "failed", "scoped apply must not hide another Clip's failure");
     const untouchedReady = f.episode.workflowReadiness("ep").targets.find(item => item.id === "segment:seg2");
     assert.equal(untouchedReady?.status, "ready", JSON.stringify(untouchedReady));
     assert.ok(edit.revision < partialApply.revision);
