@@ -71,13 +71,15 @@ try {
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep4&workspace=shots");
     await page.locator("[data-studio-segment-board]").waitFor();
     const toggle = (i) => page.getByRole("checkbox", { name: "选择第 " + i + " 段", exact: true }).click();
-    const generate = (n) => page.getByRole("button", { name: "生成视频 · " + n + " 段", exact: true }).click();
+    const generateButton = page.locator("[data-studio-segment-batch-generate]");
+    const generate = async (n) => {
+        assert.match(await generateButton.innerText(), new RegExp(`提交生成 · ${n} 段待检查`));
+        await generateButton.click();
+    };
     await toggle(1);
-    const firstRead = page.waitForResponse(response => new URL(response.url()).pathname === "/drama/episodes/ep4/prerun");
     await generate(1);
-    await firstRead;
-    assert.deepEqual(preflights[0].targets, [targets[0]], "preflight must carry the exact selected canvas Clip, never the whole episode");
     await page.getByText(/已提交 1 段视频生成/).first().waitFor();
+    assert.deepEqual(preflights[0].targets, [targets[0]], "preflight must carry the exact selected canvas Clip, never the whole episode");
     assert.deepEqual(submits.map(call => call.targets), [[targets[0]]]);
 
     await toggle(2);
