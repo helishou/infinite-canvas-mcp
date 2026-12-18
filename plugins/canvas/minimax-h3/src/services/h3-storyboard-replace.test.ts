@@ -206,3 +206,30 @@ test("替换出的第一个候选沿用原 bindingId，后续候选顺序插在�
     assert.equal(refs[1].bindingId, target.bindingId);
     assert.equal(refs[2].storageKey, "image:extra");
 });
+
+test("同一张图可替换尾帧，已存在的同用途候选则不重复占槽", () => {
+    const img = (id: string, key: string, usage: H3Ref["usage"], enabled = true) => ({
+        id, assetId: key, label: id, role: "scene" as const, storageKey: key, usage, enabled, mediaType: "image" as const, tags: [],
+    });
+    const segment: H3Segment = {
+        id: "clip", taskMode: "ref2va", prompt: "尾帧 <Picture 1>，场景 <Picture 2>，另一个尾帧 <Picture 3>",
+        referenceBindings: [
+            img("reference", "image:same", "reference"), img("tail", "image:original", "last_frame"),
+            img("another-tail", "image:in-use", "last_frame"), img("disabled", "image:disabled", "reference", false),
+        ],
+        referenceOrder: ["tail", "reference", "disabled", "another-tail"],
+    };
+    const target = refsForSegment(segment).find(ref => ref.bindingId === "tail")!;
+    const candidate = (storageKey: string): H3Ref => ({ url: "", storageKey, type: "image", name: "画布图", role: "scene", usage: "reference" });
+    // Both candidates originate as ordinary images. Compare duplicates only after
+    // adopting the destination's last-frame role/use, not before.
+    assert.equal(replaceSegmentReference(segment, target, [candidate("image:in-use")]), segment);
+    const updated = replaceSegmentReference(segment, target, [candidate("image:in-use"), candidate("image:same"), candidate("image:same")]);
+    assert.deepEqual(refsForSegment(updated).map(ref => [ref.bindingId, ref.storageKey, ref.usage, ref.enabled]), [
+        ["tail", "image:same", "last_frame", true], ["reference", "image:same", "reference", true],
+        ["another-tail", "image:in-use", "last_frame", true],
+    ]);
+    assert.deepEqual(updated.referenceOrder, segment.referenceOrder);
+    assert.equal(updated.referenceBindings?.find(ref => ref.id === "disabled")?.enabled, false);
+    assert.equal(updated.prompt, segment.prompt);
+});

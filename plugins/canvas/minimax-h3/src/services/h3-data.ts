@@ -140,6 +140,22 @@ function inferRefType(value: string): H3Ref["type"] {
     return /video|\.(mp4|webm|mov)(?:$|\?)/i.test(value) ? "video" : /audio|\.(mp3|wav|m4a|flac)(?:$|\?)/i.test(value) ? "audio" : "image";
 }
 
+/** An archived file can be used in separate roles or as a first/last frame. */
+export function sameReferenceUse(left: H3Ref, right: H3Ref) {
+    return left.type === right.type && inferReferenceRole(left) === inferReferenceRole(right)
+        && (left.usage || "reference") === (right.usage || "reference")
+        && (Boolean(left.storageKey && left.storageKey === right.storageKey)
+            || Boolean((left.storageKey || left.url) && (right.storageKey || right.url) && sameRef(left, right)));
+}
+
+export function newReferenceCandidates(current: H3Ref[], candidates: H3Ref[]) {
+    const accepted: H3Ref[] = [];
+    for (const candidate of candidates) {
+        if (!current.some(ref => sameReferenceUse(ref, candidate)) && !accepted.some(ref => sameReferenceUse(ref, candidate))) accepted.push(candidate);
+    }
+    return accepted;
+}
+
 export function withSegmentRefs(segment: H3Segment, refs: H3Ref[]): H3Segment {
     const next = { ...segment, ...segmentRefsPatch(refs, segment) };
     return reconcileStoryboardTrack(segment, next);
@@ -229,19 +245,21 @@ export function replaceSegmentReference(segment: H3Segment, reference: H3Ref, ca
         ? applyCharacterGroupEdits(segment, old.groupId, reference.type === "audio" ? { voiceEnabled: false } : { outfitEnabledById: old.outfitId ? { [old.outfitId]: false } : undefined })
         : segment;
     const baseRefs = refsForSegment(base).filter((ref) => !(old.bindingId ? ref.bindingId === old.bindingId : sameRef(ref, old)));
-    const replacements = candidates
-        .filter((candidate) => !baseRefs.some((ref) => sameRef(ref, candidate)))
-        .map((candidate, index) => ({
+    // Preserve the storyboard rule: do not fill a storyboard panel from
+    // an image already present in this Clip. Other slots compare final use.
+    const eligible = inferReferenceRole(old) === "storyboard"
+        ? candidates.filter(candidate => !baseRefs.some(ref => sameRef(ref, candidate)))
+        : candidates;
+    const replacements = newReferenceCandidates(baseRefs, eligible.map(candidate => ({
             ...candidate,
-            ...(index === 0 && old.bindingId ? { bindingId: old.bindingId } : {}),
             role: old.role || candidate.role,
             usage: old.usage || candidate.usage,
             retentionLevel: old.retentionLevel,
             storyboardSubjectIds: old.storyboardSubjectIds || candidate.storyboardSubjectIds,
             enabled: true,
-        }))
-        .filter((ref, index, all) => all.findIndex((other) => sameRef(other, ref)) === index);
+        })));
     if (!replacements.length) return segment;
+    if (old.bindingId) replacements[0] = { ...replacements[0], bindingId: old.bindingId };
     const at = Math.min(oldIndex, baseRefs.length);
     return withSegmentRefs(base, [...baseRefs.slice(0, at), ...replacements, ...baseRefs.slice(at)]);
 }

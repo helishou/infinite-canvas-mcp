@@ -8,7 +8,7 @@ import type { H3CharacterGroup, H3CharacterGroupEditPatch, H3Ref, H3Segment } fr
 import { segmentsFor } from "../hooks/useH3Segments";
 import { useH3LocalView } from "../hooks/useH3LocalView";
 import { useDisplaySegments } from "../hooks/useDerivedStoryboardTracks";
-import { applyCharacterGroupEdits, deriveProductionLookGroup, h3OutputName, inferReferenceRole, promoteCharacterSourceReferences, refsForSegment, removeCharacterGroup, replaceSegmentReference, resolveProductionLookChange, resultUrl, syncCharacterGroupFromSource, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
+import { applyCharacterGroupEdits, deriveProductionLookGroup, h3OutputName, inferReferenceRole, newReferenceCandidates, promoteCharacterSourceReferences, refsForSegment, removeCharacterGroup, replaceSegmentReference, resolveProductionLookChange, resultUrl, sameReferenceUse, syncCharacterGroupFromSource, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
 import { CharacterGroupParseError, isH3OutputVideoDrop, normalizeDroppedH3Ref, h3RefCandidates, orderedGroupStoryboardRefs, readCharacterGroupFromDrop, readCharacterGroupFromNode, readCharacterImagesFromDrop, readH3Refs, refreshSmartImageReference, storyboardSubjectIdsForNode } from "../services/h3-refs";
 import { sameRef } from "../services/h3-compatibility";
 import { patchSelectedSegment } from "../services/h3-segment-utils";
@@ -439,13 +439,14 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
     // 空 ref 槽选定画布节点后写入：从被点的槽位起依次插入，已存在的素材不重复加入。
     const addNodeRefs = (segmentId: string, slotIndex: number, refs: H3Ref[]) => {
         const segment = segments.find((item) => item.id === segmentId);
-        if (!segment || !refs.length) return;
+        if (!segment || !refs.length) return false;
         const current = refsForSegment(segment);
-        const fresh = refs.filter((ref) => !current.some((item) => sameRef(item, ref)));
-        if (!fresh.length) return;
+        const fresh = newReferenceCandidates(current, refs);
+        if (!fresh.length) return false;
         const at = slotIndex >= 0 && slotIndex < current.length ? slotIndex : current.length;
         const next = [...current.slice(0, at), ...fresh, ...current.slice(at)];
         commitSegmentChange(withSegmentRefs(segment, next), true);
+        return true;
     };
     // 点空 ref 槽 → 请画布进入「选节点作参考」模式（高亮可点节点 + 顶部提示 + Esc 退出），不自建选节点面板。
     const requestCanvasRefPick = (segmentId: string, slotIndex: number) => {
@@ -567,9 +568,9 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         }
         const pickedCandidates = h3RefCandidates([node], ctx.node.id, ctx.getNodes(), ctx.getConnections()).map((item) => item.ref).filter((ref) => pick.types.includes(ref.type));
         if (!pickedCandidates.length) { message.warning(`所选节点没有可用作 ${pick.types.join("／")} 的参考素材，未加入引用`); return; }
-        const currentRefs = refsForSegment(segment);
-        if (!pickedCandidates.some((ref) => !currentRefs.some((item) => sameRef(item, ref)))) { message.info("该素材已在当前 Clip 中，未重复加入"); return; }
-        addNodeRefs(pick.segmentId, pick.slotIndex, pickedCandidates);
+        if (!addNodeRefs(pick.segmentId, pick.slotIndex, pickedCandidates)) {
+            message.info("该素材已在当前 Clip 用作同一用途，未重复加入");
+        }
     };
     const applyReferenceEdit = async (nextRef: H3Ref, characterPatch?: H3CharacterGroupEditPatch) => {
         if (!editingRef) return;
@@ -671,7 +672,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         const refs = refsForSegment(selected);
         // ref2va 的图片槽位不设数量上限；i2v / fl2v 的图片槽位是固定语义（首帧 / 首尾帧）才受限。
         const max = ref.type === "image" ? (mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Number.POSITIVE_INFINITY) : 3;
-        if (refs.filter((item) => item.type === ref.type).length >= max || refs.some((item) => item.url === ref.url)) return;
+        if (refs.filter((item) => item.type === ref.type).length >= max || refs.some((item) => sameReferenceUse(item, ref))) return;
         commitSegmentChange(withSegmentRefs(selected, [...refs, ref]), true);
     };
     const addCanvasReference = (detail: Record<string, unknown>) => {
@@ -739,7 +740,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         const ref: H3Ref = { url, type: "image", name: String(detail.name || "图片"), storageKey: typeof detail.storageKey === "string" ? detail.storageKey : undefined, mimeType: typeof detail.mimeType === "string" ? detail.mimeType : undefined, ...(role ? { role } : {}), ...(detail.subjectId ? { subjectId: String(detail.subjectId) } : {}), ...(storyboardSubjectIds.length ? { storyboardSubjectIds } : {}) };
         const max = targetMode === "i2v" ? 1 : targetMode === "fl2v" ? 2 : Number.POSITIVE_INFINITY;
         const targetRefs = refsForSegment(target);
-        if (targetRefs.filter((item) => item.type === "image").length >= max || targetRefs.some((item) => item.url === ref.url)) return;
+        if (targetRefs.filter((item) => item.type === "image").length >= max || targetRefs.some((item) => sameReferenceUse(item, ref))) return;
         commitSegmentChange(withSegmentRefs(target, [...targetRefs, ref]), true);
     };
     useEffect(() => {

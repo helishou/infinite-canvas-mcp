@@ -31,7 +31,7 @@ const PICTURE_PURPOSE_LABELS: Record<string, string> = {
 import { defaultPrompt } from "../constants";
 import { compactSegmentStarts } from "../hooks/useH3Segments";
 import { applyH3GlobalSettings } from "../services/h3-global-settings";
-import { displayReferenceName, inferReferenceRole, refsForSegment, refsForSubmission, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
+import { displayReferenceName, inferReferenceRole, refsForSegment, refsForSubmission, sameReferenceUse, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
 import { addStoryboardShot, assignStoryboardShotRef, H3_STORYBOARD_MIN_DURATION, insertStoryboardShotAfter, isStoryboardModeEnabled, moveStoryboardShotBetweenSegments, reorderStoryboardShots, removeStoryboardShot, setStoryboardBoundary, setStoryboardMode, storyboardRefsForSegment, storyboardTrackItems, supportsStoryboardTrack, swapStoryboardReferences, syncStoryboardPrompt } from "../services/h3-storyboard-track";
 import { sameRef } from "../services/h3-compatibility";
 import { H3_RUNTIME_REF_LIMITS, isH3OutputVideoDrop, normalizeDroppedH3Ref, readCharacterGroupFromDrop } from "../services/h3-refs";
@@ -635,14 +635,13 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
         }
         // 跨 clip / 外部拖入：copy 语义。
         const sameTypeCount = targetRefs.filter((item) => item.type === ref.type).length;
-        const duplicated = targetRefs.some(item => (ref.storageKey ? item.storageKey === ref.storageKey : Boolean(ref.url) && item.url === ref.url)
-            && inferReferenceRole(item) === inferReferenceRole(ref) && (item.usage || "reference") === (ref.usage || "reference"));
+        const duplicated = targetRefs.some(item => sameReferenceUse(item, ref));
         if (sameTypeCount >= (ref.type === "image" ? maxImages : 3) || duplicated) return;
         const insertAt = targetIndex >= 0 && targetIndex <= targetRefs.length ? targetIndex : targetRefs.length;
         targetRefs.splice(insertAt, 0, ref);
         const updated = withSegmentRefs(target, targetRefs);
         const inserted = updated.referenceBindings?.find(item => !targetRefs.some(previous => previous.bindingId === item.id)
-            && (ref.storageKey ? item.storageKey === ref.storageKey : item.url === ref.url) && item.role === inferReferenceRole(ref));
+            && sameReferenceUse({ ...item, type: ref.type, name: item.label, url: item.url || "" }, ref));
         updated.referenceOrder = targetRefs.flatMap(item => item.bindingId || (item === ref ? inserted?.id : undefined) || []);
         onSegmentChange(updated, true);
     };

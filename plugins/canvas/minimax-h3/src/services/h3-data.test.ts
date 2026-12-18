@@ -5,6 +5,7 @@ import {
     applyCharacterGroupEdits,
     deriveProductionLookGroup,
     displayReferenceName,
+    newReferenceCandidates,
     promoteCharacterSourceReferences,
     refsForSegment,
     refsForSubmission,
@@ -366,4 +367,16 @@ test("editing another H3 reference preserves the host, the borrowed outfit pin a
         ["<Picture 1>", "image:white", "host", "guest-costume"],
         ["<Picture 2>", "image:lantern", undefined, undefined],
     ]);
+});
+
+
+test("picking a node can add the same image for another purpose without duplicating existing slots", () => {
+    const image: H3Ref = { type: "image", url: "", storageKey: "image:shared", name: "场景", role: "scene", usage: "reference" };
+    const first: H3Ref = { ...image, usage: "first_frame" };
+    const blocking: H3Ref = { ...image, role: "blocking" };
+    assert.deepEqual(newReferenceCandidates([first], [image, image, first, blocking]), [image, blocking]);
+    assert.deepEqual(newReferenceCandidates([image], [first]), [first]);
+    const clip = withSegmentRefs({ id: "clip", taskMode: "ref2va" }, [first, ...newReferenceCandidates([first], [image])]);
+    assert.deepEqual(refsForSubmission(clip).map(ref => [ref.storageKey, ref.usage]), [["image:shared", "first_frame"], ["image:shared", "reference"]]);
+    assert.deepEqual(newReferenceCandidates(refsForSubmission(clip), [image, first]), []);
 });
