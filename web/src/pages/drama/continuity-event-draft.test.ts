@@ -89,7 +89,7 @@ test('first shot observation is atomic, refuses absent subjects and never backfi
    [{ subjectId: 'SUB', presentation: 'visible', localStartFrame: 4, localEndFrame: 20 }],
  }));
  const subjects = [{ id: 'SUB', entityRef: { kind: 'character', id: 'C' } }];
- const previous = { ...fixture(), facts: [], initial: [] };
+ const previous = { ...fixture(), facts: [], initial: [], events: [] };
  const draft = { ...input, shotId: 'S3', after: ' 白衣 ', sourceBlockId: '', newFact: { subjectId: 'SUB', name: ' 衣装 ' } };
  assert.throws(() => appendContinuityFirstObservation(previous, shots, subjects, { ...draft, shotId: 'S2' }, undefined, id, true), /EVENT_FIELDS_REQUIRED/);
  const result = appendContinuityFirstObservation(previous, shots, subjects, draft, undefined, id, true);
