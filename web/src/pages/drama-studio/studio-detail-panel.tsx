@@ -2337,6 +2337,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const ordinals = assigned.map(item => item.ordinal);
         const submission = matchingSubmissionPlan(clip, segState);
         const sheet = submission?.sheet;
+        const cardSceneAliases = submission?.aliases ?? clip?.localSceneAliases;
         const thumbnails = refs.map((r, ri) => {
             const rawLabel = str(r.label);
             const bindingId = str(r.id || ("bindingId" in r ? r.bindingId : undefined));
@@ -2372,7 +2373,20 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
                 missingReason: str(stateRef?.missingReason),
             };
         });
-        // 段卡和提示词使用 H3 原始编号；提交预览与回执才合并同图场景和分镜拼图。
+        // 段卡同图只画一次，但仍展示正文/H3 的两个编号；正文编辑和提交编号各自不变。
+        const aliasesByBinding = new Map<string, number[]>();
+        for (const thumb of thumbnails) {
+            const target = cardSceneAliases?.[thumb.bindingId];
+            if (!target || thumb.ordinal < 1) continue;
+            const aliases = aliasesByBinding.get(target) ?? [];
+            aliases.push(thumb.ordinal);
+            aliasesByBinding.set(target, aliases);
+        }
+        const cardThumbnails = thumbnails.filter(thumb => !cardSceneAliases || !Object.hasOwn(cardSceneAliases, thumb.bindingId)).map(thumb => ({
+            ...thumb,
+            aliasOrdinals: aliasesByBinding.get(thumb.bindingId) ?? [],
+        }));
+        // 提交预览继续按真正提交的 Picture 顺序与拼图显示。
         let submittedThumbnails = thumbnails;
         if (sheet || thumbnails.some(t => t.sceneAlias)) {
             const kept = thumbnails.filter(t => !t.sceneAlias && (!sheet || sheet.panelIds.indexOf(t.bindingId) < 1));
@@ -2452,7 +2466,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         return {
             id: segId, index: idx, title,
             // 模式标签以画布段真实 taskMode 为准：拆镜/绑定会更新画布段，source.segment.mode 可能过时（T2VA）。
-            prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, shotViews, sec, thumbnails, submittedThumbnails, hasVideo,
+            prompt, mode: str(clip?.taskMode || seg.mode || ""), shots: shotsList, shotViews, sec, thumbnails, cardThumbnails, submittedThumbnails, hasVideo,
             firstShot: first, state,
             // 手写改写标记：模型稿无独立保存位置，这是唯一双轨信号。
             promptCustom: clip?.promptCustom === true,
@@ -4059,8 +4073,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             })()}</span>
                         </div>
                         {/* 画布参考按当前 Picture 顺序显示；分镜图不等于上一段尾帧。 */}
-                        {(c.thumbnails.length || c.firstFrame) ? (() => {
-                            const chips = c.thumbnails;
+                        {(c.cardThumbnails.length || c.firstFrame) ? (() => {
+                            const chips = c.cardThumbnails;
                             return (
                             <div className="flex flex-wrap items-start gap-1" data-studio-segment-refs
                                 onClick={(e) => {
@@ -4080,13 +4094,16 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         </div>
                                     </Tooltip> : null}
                                     {chips.map((t, ti) => {
-                                        const chipLabel = t.label;
+                                        const chipLabel = t.aliasOrdinals.length
+                                            ? `图 ${[t.ordinal, ...t.aliasOrdinals].join("/")}` : t.label;
+                                        const tooltip = [referenceHoverText(t), t.aliasOrdinals.length
+                                            ? `同图引用：${t.aliasOrdinals.map(n => `图 ${n}`).join("、")}` : ""].filter(Boolean).join("\n");
                                         const cls = "inline-flex max-w-[140px] shrink-0 items-center gap-1 text-[11px] text-muted-foreground";
                                         // 只有后端 segment.state.references 真值 sent=false 才显示未附图；无 state 时为 null，原有展示不回归。
                                         const missingLabel = referenceMissingLabel(t);
                                         const body = (
                                             <>
-                                                <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: 40, aspectRatio: "16 / 9" }} title={missingLabel || referenceHoverText(t)}>
+                                                <span className={cn("relative block shrink-0 overflow-hidden rounded-[4px] bg-foreground/[0.05] outline outline-1 -outline-offset-1 outline-border", missingLabel && "outline-rose-500/50")} style={{ width: 40, aspectRatio: "16 / 9" }} title={missingLabel || tooltip}>
                                                     {t.sheet ? <SubmissionSheet sheet={t.sheet} /> : t.media !== "image" ? <ReferenceMediaIcon media={t.media} /> : t.url
                                                         ? <BoardThumb storageKey={t.storageKey} url={t.url} label={chipLabel} dim={Boolean(missingLabel)} />
                                                         : <span className="grid size-full place-items-center text-[11px] text-muted-foreground">{chipLabel.replace("图 ", "")}</span>}
@@ -4115,7 +4132,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             else onSwitchToAssets?.();
                                         };
                                         return (
-                                            <Tooltip key={t.bindingId || ti} title={referenceHoverText(t)} mouseEnterDelay={0.3}>
+                                            <Tooltip key={t.bindingId || ti} title={tooltip} mouseEnterDelay={0.3}>
                                                 {linked ? (
                                                     <button type="button" data-studio-segment-ref-open={t.assetId || t.nodeId}
                                                         aria-label={chipLabel} onClick={openChip}
@@ -4126,7 +4143,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                             </Tooltip>
                                         );
                                     })}
-                                    {c.submittedThumbnails.length < chips.length ? (
+                                    {c.submittedThumbnails.length < c.thumbnails.length ? (
                                         <span className="self-center text-[11px] text-muted-foreground" data-studio-submitted-count>
                                             提交时合并为 {c.submittedThumbnails.filter(t => t.media === "image").length} 张图
                                         </span>

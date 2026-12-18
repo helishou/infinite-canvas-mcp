@@ -22,6 +22,7 @@ import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
+import { inferReferenceRole } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
 import { z } from "zod";
@@ -202,7 +203,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
                     && (segment.storyboardCompositeEnabled === true
-                        || segment.referenceBindings.filter(binding => binding?.enabled !== false && binding?.role === "scene").length > 1)) {
+                        || segment.referenceBindings.filter(binding => binding && binding.enabled !== false && inferReferenceRole(binding) === "scene").length > 1)) {
                     try {
                         const { compilation, composite } = compileH3Submission(project, segment, "ref2va", sceneDigest);
                         if (compilation.sceneReferenceAliases || composite) state.sceneSubmission = {

@@ -26,8 +26,22 @@ export function studioClipReferences(project: Row, segment: Row) {
                 sourceNodeId: resolved.sourceNodeId, ordinal: authoredOrdinals[binding.id] };
         });
         // Pre-catalog display-only rows lack stable asset IDs. Do not revive obsolete group snapshots.
-        for (const row of stored) if (row && !row.assetId && !row.groupId) referenceBindings.push(row);
-        return { referenceBindings, authoredOrdinals };
+        const projectedIds = new Set(referenceBindings.map(binding => String(binding.id || "")).filter(Boolean));
+        for (const row of stored) {
+            if (!row || row.assetId || row.groupId) continue;
+            const id = String(row.id || row.bindingId || "");
+            if (id && projectedIds.has(id)) continue;
+            if (id) projectedIds.add(id);
+            referenceBindings.push(row);
+        }
+        // The backend can coalesce distinct archived keys with equal digests. While that
+        // read is pending, locally coalesce only exact keys using the same compiler.
+        const sceneKeys = compiled.references.filter(ref => ref.mediaType === "image" && ref.role === "scene" && ref.usage === "reference")
+            .map(ref => ref.storageKey).filter(Boolean);
+        const localSceneAliases = new Set(sceneKeys).size < sceneKeys.length
+            ? compileReferenceSubmission(project, current, { collapseSceneSlots: true }).sceneReferenceAliases
+            : undefined;
+        return { referenceBindings, authoredOrdinals, localSceneAliases };
     } catch {
         // One malformed Clip must not hide the whole board.
         return { referenceBindings: stored };

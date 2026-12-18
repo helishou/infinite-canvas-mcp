@@ -185,6 +185,7 @@ export type StudioClipMedia = {
     referenceBindings?: ReadonlyArray<Record<string, unknown>>;
     /** Picture N as edited in H3, before server-only sheet and scene coalescing. */
     authoredOrdinals?: Readonly<Record<string, number>>;
+    localSceneAliases?: Readonly<Record<string, string>>;
     /** 画布段的真实生成模式（t2v/i2v/fl2v/ref2va）。段卡模式标签以此为准，勿用过时 source.segment.mode。 */
     taskMode?: string;
     /** 画布段真值：本段开启「尾帧参考」时，运行时会把本段最后一帧截成图片交给下一段当首帧。 */

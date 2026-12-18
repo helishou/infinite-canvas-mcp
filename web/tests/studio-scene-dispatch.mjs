@@ -201,7 +201,10 @@ try {
     await page.getByRole("button", { name: "分镜", exact: true }).click();
     const card = page.locator("[data-studio-segment-refs]").first();
     await card.waitFor();
-    assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
+    assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3/4", "图 5"]);
+    const alternateAngleCard = page.locator("[data-studio-segment-refs]").nth(1);
+    await alternateAngleCard.waitFor();
+    assert.deepEqual(await alternateAngleCard.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
     assert.equal(await card.locator("[data-studio-submitted-count]").innerText(), "提交时合并为 4 张图");
     // The Clip can store just two plain bindings while both outfits live only in character groups.
     // Deliberately reverse the stored array, keep an archived take and a stale scene plan.
