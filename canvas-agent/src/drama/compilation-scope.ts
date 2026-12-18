@@ -35,8 +35,12 @@ export function compilationScopeInput(director: DirectorProduction, scope: Compi
     const assetTargetIds = new Set([...(!subjectAssembly ? plans.filter(plan => !sharedMediaAssetIds.has(key(plan))) : []), ...standaloneCards].map(key).filter(Boolean));
     const compilerTargetIds = new Set([...segmentIds, ...assetTargetIds]);
     const shots = new Set(wanted.size ? [] : scene?.shotIds || []);
+    const validTargets = new Set([...allSegments.map(stableId), ...allShots.map(stableId), ...assetTargetIds].filter(Boolean));
     for (const id of wanted) {
-        if (![...allShots.map(stableId), ...allSegments.map(stableId), ...assetTargetIds].includes(id)) throw new Error(`COMPILATION_SCOPE_UNKNOWN_TARGET: 编译目标不存在：${id}`);
+        if (!validTargets.has(id)) {
+            const examples = [...validTargets].slice(0, 3);
+            throw new Error(`COMPILATION_SCOPE_UNKNOWN_TARGET: 编译目标不存在：${id}。使用 readiness.targets[].targetId，不要传带类型前缀的 id${examples.length ? `；可用目标示例：${examples.join("、")}` : ""}`);
+        }
         if (allShots.some(item => stableId(item) === id)) shots.add(id);
         for (const shotId of plans.find(item => key(item) === id)?.shot_ids || []) shots.add(String(shotId));
         const segment = allSegments.find(item => stableId(item) === id);

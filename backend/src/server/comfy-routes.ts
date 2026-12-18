@@ -44,9 +44,32 @@ export function registerComfyRoutes(
 
     app.get(routePath("/comfy/status"), async (_req, res) => {
         const target = await engine();
-        if (!target) return void res.json({ ok: true, connected: false, url: "", engine: null });
+        const report = (connected: boolean, url: string, failedStage: string | null, httpStatus?: number) =>
+            res.json({ ok: true, connected, url, engine: target?.baseUrl ?? null, engineConnected: Boolean(target),
+                checkedAt: new Date().toISOString(), failedStage, ...(httpStatus === undefined ? {} : { httpStatus }) });
+        if (!target) return void report(false, "", "engine_health");
         const url = await comfyUrl(target);
-        res.json({ ok: true, connected: Boolean(url), url: url || "", engine: target.baseUrl });
+        if (!url) return void report(false, "", "executor_address");
+        try {
+            const executor = new URL(url);
+            const engineHost = new URL(target.baseUrl).hostname;
+            const loopback = (host: string) => ["127.0.0.1", "[::1]", "localhost"].includes(host);
+            // Do not follow a health payload to an arbitrary host, or probe the
+            // backend's own localhost for an executor on a remote machine.
+            if (!["http:", "https:"].includes(executor.protocol) || executor.username || executor.password
+                || !(executor.hostname === engineHost || loopback(executor.hostname) && loopback(engineHost))) {
+                return void report(false, url, "executor_unverified");
+            }
+            const response = await fetch(new URL("system_stats", executor.href.replace(/\/+$/, "") + "/"), {
+                signal: AbortSignal.timeout(1500), redirect: "error",
+            });
+            if (!response.ok) return void report(false, url, "executor_probe", response.status);
+            const payload = await response.json();
+            const verified = Boolean(payload && typeof payload.system === "object" && payload.system !== null && Array.isArray(payload.devices));
+            return void report(verified, url, verified ? null : "executor_probe", response.status);
+        } catch {
+            return void report(false, url, "executor_probe");
+        }
     });
 
     // 模型清单由引擎管理（/v1/models + 引擎界面），画布不再枚举 ComfyUI 文件。

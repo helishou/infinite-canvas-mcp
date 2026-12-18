@@ -31,12 +31,17 @@ test("retired ComfyUI configuration and model routes explain the move without to
 });
 
 test("ComfyUI status and config use the same resolved channel per request and recover after engine failures", async (t) => {
-    let requests = 0, available = false;
-    const fixture = createServer((_req, res) => {
+    let requests = 0, available = false, executorReady = false;
+    const fixture = createServer((req, res) => {
         requests++;
         res.setHeader("content-type", "application/json");
+        if (req.url === "/system_stats") {
+            res.statusCode = executorReady ? 200 : 503;
+            res.end(JSON.stringify(executorReady ? { system: {}, devices: [] } : {}));
+            return;
+        }
         res.statusCode = available ? 200 : 503;
-        res.end(JSON.stringify({ comfyui: "http://127.0.0.1:8188/" }));
+        res.end(JSON.stringify({ comfyui: `http://127.0.0.1:${(fixture.address() as AddressInfo).port}/` }));
     });
     fixture.listen(0, "127.0.0.1"); await once(fixture, "listening");
     t.after(() => { fixture.closeAllConnections(); return new Promise<void>(resolve => fixture.close(() => resolve())); });
@@ -47,12 +52,22 @@ test("ComfyUI status and config use the same resolved channel per request and re
     const base = await start(t, app);
     assert.equal((await (await fetch(base + "/comfy/status")).json()).connected, false);
     available = true;
-    assert.deepEqual(await (await fetch(base + "/comfy/status")).json(), { ok: true, connected: true, url: "http://127.0.0.1:8188", engine });
+    const offline = await (await fetch(base + "/comfy/status")).json();
+    assert.equal(offline.engineConnected, true);
+    assert.equal(offline.connected, false);
+    assert.equal(offline.failedStage, "executor_probe");
+    assert.equal(offline.httpStatus, 503);
+    assert.ok(Number.isFinite(Date.parse(offline.checkedAt)));
+    executorReady = true;
+    const online = await (await fetch(base + "/comfy/status")).json();
+    assert.equal(online.connected, true);
+    assert.equal(online.failedStage, null);
+    assert.equal(online.url, engine);
     const config = await (await fetch(base + "/comfy/config")).json();
     assert.equal(config.engine, engine);
-    assert.equal(config.url, "http://127.0.0.1:8188");
-    assert.equal(lookups, 3);
-    assert.equal(requests, 5); // a failed probe, then one probe plus one detail read for each request
+    assert.equal(config.url, engine);
+    assert.equal(lookups, 4);
+    assert.equal(requests, 9);
 });
 
 /**

@@ -679,7 +679,7 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
 
 /**
  * 剧目阶段：选题 → 大纲 → 剧本 → 资产 → 分镜 → 视频。
- * 只派生，不存第二份状态：预约前四段看剧目字段，后三段看每集既有的 productionStage 游标。
+ * 只派生，不存第二份状态：预约前四段看剧目字段，后三段看每集已保存的业务证据。
  * 网页步骤条、agent 的 drama_stage_status、每轮注入的阶段块都用这一份。
  */
 function stagePayload(db: BackendDatabase, folder: { id: string; name?: string | null; outline?: string | null; productionPlan?: unknown }) {
@@ -695,7 +695,7 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
         episodes: episodes.map((episode) => {
             const cursor = stages[episode.id] || null;
             const derived = deriveEpisodeProductionStage(signals[episode.id]);
-            // 游标是权威；没有游标的历史集按制作数据派生，界面与 agent 读同一份判定。
+            // 游标只表示工作位置；完成统计使用已保存的分集证据。
             const stage = cursor?.current ? cursor : derived;
             return {
                 episodeNumber: episode.episodeNumber,
@@ -703,6 +703,7 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
                 fullPlot: episode.fullPlot,
                 synopsis: episode.synopsis,
                 stage,
+                signals: signals[episode.id],
                 stageSource: cursor?.current ? "cursor" as const : derived ? "derived" as const : null,
             };
         }) as DramaStageEpisode[],
@@ -722,6 +723,11 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
             episodeNumber: episode.episodeNumber,
             stage: episode.stage?.current || null,
             done: episode.stage?.done || [],
+            progress: {
+                prompts: { done: episode.signals?.promptClips || 0, total: episode.signals?.segments || 0 },
+                video: { done: episode.signals?.videoClips || 0, total: episode.signals?.segments || 0 },
+                keyframes: { count: episode.signals?.keyframes || 0, skipped: episode.signals?.keyframesSkipped === true },
+            },
             stageSource: episode.stageSource || null,
         })),
     };

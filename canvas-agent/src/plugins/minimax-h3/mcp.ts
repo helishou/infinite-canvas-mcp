@@ -1638,10 +1638,6 @@ export const pluginMcp: PluginMcpModule = {
                 if (typeof healthApi.health === "function") {
                     try { backend = await healthApi.health(); }
                     catch (cause) { note("backend", cause); }
-                } else if (context.comfyUi?.status) {
-                    // 无 health 直通口时以 ComfyUI 状态口探活 backend 可达性（同一 Backend HTTP）。
-                    try { await context.comfyUi.status(); }
-                    catch (cause) { note("backend", cause); }
                 }
                 let comfy: Record<string, unknown> | undefined;
                 try { comfy = context.comfyUi?.status ? await context.comfyUi.status() : undefined; }
@@ -1675,12 +1671,14 @@ export const pluginMcp: PluginMcpModule = {
                         clipTask.children = [clipTask.task];
                     } catch (cause) { note("task", cause); }
                 }
-                const ready = !("backend" in errors) && Boolean(backend?.ok !== false);
+                const backendReady = !("backend" in errors) && (backend ? backend.ok === true : comfy?.ok === true);
+                const ready = backendReady && comfy?.connected === true && comfy?.engineConnected === true;
                 return {
                     ok: true,
                     ready,
                     backend: backend ? { ok: Boolean(backend.ok), protocolVersion: backend.protocolVersion, node: backend.node, pid: backend.pid, url: (context.backend as { backendUrl?: string }).backendUrl } : { url: (context.backend as { backendUrl?: string }).backendUrl },
-                    engine: comfy ? { connected: Boolean((comfy as Record<string, unknown>).connected), url: String((comfy as Record<string, unknown>).url || ""), engine: (comfy as Record<string, unknown>).engine ?? null } : undefined,
+                    engine: comfy ? { connected: comfy.engineConnected === true, url: String(comfy.engine || ""), engine: comfy.engine ?? null } : undefined,
+                    executor: comfy ? { connected: comfy.connected === true, url: String(comfy.url || ""), checkedAt: comfy.checkedAt, failedStage: comfy.failedStage, httpStatus: comfy.httpStatus } : undefined,
                     comfyui: comfy,
                     queue,
                     currentTask: clipTask.task,

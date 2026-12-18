@@ -20,7 +20,7 @@ const clip = (id: string, extra: Record<string, unknown> = {}) => ({
     results: [], ...extra,
 });
 const projectWith = (id: string, segments: Array<Record<string, unknown>>) =>
-    ({ id, title: `Canvas next ${id}`, revision: 3, nodes: [character, scene, { id: "h3", type: "minimax-h3:video", metadata: { segments } }], connections: [] }) as never;
+    ({ id, title: `Canvas next ${id}`, revision: 3, nodes: [character, scene, { id: "unused-room", type: "scene", title: scene.title, metadata: {} }, { id: "h3", type: "minimax-h3:video", metadata: { segments } }], connections: [] }) as never;
 
 test("canvas_next returns one stage, one next action and a legal argument set", async t => {
     const originalToken = process.env.INFINITE_CANVAS_BACKEND_TOKEN;
@@ -31,11 +31,18 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     const runningTask = db.createTask("next-running", "canvas-h3-run", { projectId: "next-busy", nodeId: "h3" }, {});
     db.createCanvasProject(projectWith("next-busy", [clip("clip-1", { runtimeTaskId: runningTask.id }), clip("clip-2")]));
     db.createCanvasProject(projectWith("next-done", [
-        clip("clip-1", { results: [{ storageKey: "video:a" }] }),
-        clip("clip-2", { results: [{ storageKey: "video:b" }] }),
+        clip("clip-1", { resultStorageKey: "video:a", results: [{ storageKey: "video:a" }] }),
+        clip("clip-2", { resultStorageKey: "video:b", results: [{ storageKey: "video:b" }] }),
     ]));
     // 现场踩到的坑：段被标 cancelled 但没有任务号，裁决不能给出空 taskId 的动作。
     db.createCanvasProject(projectWith("next-orphan", [clip("clip-1", { status: "cancelled" }), clip("clip-2")]));
+
+    db.createCanvasProject(projectWith("next-historical", [clip("clip-1", { results: [{ storageKey: "video:old" }] })]));
+
+    db.createCanvasProject(projectWith("next-missing-scene", [clip("clip-1", {
+        referenceBindings: [{ id: "missing-room", role: "scene", enabled: true, sourceNodeId: "unused-room" }],
+    }), clip("clip-2")]));
+    db.createCanvasProject(projectWith("next-text-only", [clip("clip-1", { taskMode: "t2va", referenceBindings: [] })]));
 
     const config = { url: "http://127.0.0.1", port: 0, token: "fixture", origins: ["*"] };
     const { app } = startServer(db, config);
@@ -60,6 +67,9 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.deepEqual(ready.nextAction.args, { projectId: "next", nodeId: "h3" });
     assert.equal(ready.budget.reads, 1, "只有一次项目快照");
     assert.equal(ready.blockers.length, 0);
+    assert.equal((await next("next-text-only")).stage, "clip-run");
+    const missing = await next("next-missing-scene");
+    assert.deepEqual(missing.blockers.find((item: any) => item.code === "SCENE_MEDIA_MISSING")?.affectedClips, ["h3/clip-1"]);
 
     // 2) 某段缺参考 → clip-plan，裁决指向该段。
     db.applyCanvasProjectOperations("next", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "clip-2", patch: { referenceBindings: [] } }] as never);
@@ -100,6 +110,10 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.equal(delivered.nextAction, null);
     assert.equal(delivered.settled.clipRun, true);
     assert.ok(delivered.humanReview.length > 0, "身份/场景锚点应进入人眼确认清单");
+
+    const historical = await next("next-historical", { view: "full" });
+    assert.equal(historical.settled.clipRun, false);
+    assert.equal(historical.clips[0].hasResult, false);
 
     // 7) 段标记 cancelled 但没有任务号 → 不发空参数动作，退回读该段。
     const orphan = await next("next-orphan");

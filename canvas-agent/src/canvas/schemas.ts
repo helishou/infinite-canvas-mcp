@@ -789,7 +789,8 @@ export const toolInputSchemas = {
       .string()
       .min(1)
       .optional()
-      .describe("剧目 ID；省略时列出当前网页活动画布所属剧目的分集"),
+      .describe("剧目 ID；省略时列出当前网页活动画布所属剧目的分集；关键词搜索默认跨剧目"),
+    keyword: z.string().trim().min(1).max(100).optional().describe("按剧目名、剧目标签或分集标题检索并返回真实 ID"),
     page: z.number().int().min(1).default(1),
     pageSize: z.number().int().min(1).max(100).default(20).describe("每页最多返回 100 集；只含身份、标题、梗概和画布 ID"),
   }),
@@ -970,7 +971,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     "使用稳定 operationId 原子写入一批素材，失败时整批回滚。重试必须使用相同 ID 和相同内容；成功只返回资产 ID、数量和哈希摘要，不重复返回素材正文。",
   drama_get_project: "默认读取剧目摘要（身份、标签、简介和大纲预览）；需要完整资料时传 view='full'。省略 dramaId 时读取网页当前活动画布所属剧目。分集为空不代表剧目不存在；剧目 ID 不能传给 production_get 的 episode/canvas。",
   drama_list_episodes:
-    "分页列出剧集摘要，按 episodeNumber 升序；不返回旧版 fullPlot。默认每页 20 集，使用 drama_get_episode 按 ID 读取单集；省略 dramaId 时使用网页当前活动画布所属剧目。",
+    "分页列出剧集摘要，按 episodeNumber 升序；不返回旧版 fullPlot。默认每页 20 集，使用 drama_get_episode 按 ID 读取单集。传 keyword 可按剧目名、标签或分集标题查找 ID；未传 keyword 时，省略 dramaId 会跟随活动画布。",
   drama_set_active_project:
     "设置当前活动剧目。传 dramaId 会固定本 MCP 会话的剧目；不传则解除固定并跟随网页当前活动画布所属剧目。",
   drama_get_episode:

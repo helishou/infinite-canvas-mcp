@@ -52,6 +52,25 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
     res.json({ ok: true, deleted, deletedAssets });
   });
   // ── Drama episodes：剧目 → 分集 → 画布 ───────────────────────────────
+  app.get("/drama/projects/search", (req, res) => {
+    const keyword = typeof req.query.keyword === "string" ? req.query.keyword.trim().slice(0, 100) : "";
+    if (!keyword) return void res.status(400).json({ ok: false, code: "SEARCH_KEYWORD_REQUIRED", error: "请提供剧目名或分集标题" });
+    const limit = Math.max(1, Math.min(50, Math.floor(Number(req.query.limit) || 20)));
+    const dramaId = typeof req.query.dramaId === "string" ? req.query.dramaId : "";
+    const matches = db.db.prepare(`SELECT f.id AS dramaId, f.name AS dramaName,
+        e.id AS episodeId, e.episode_number AS episodeNumber, e.title AS episodeTitle, e.canvas_id AS canvasId,
+        CASE WHEN instr(lower(COALESCE(e.title, '')), lower(?)) > 0 THEN 'episode-title'
+             WHEN instr(lower(f.name), lower(?)) > 0 THEN 'drama-name' ELSE 'drama-tag' END AS matchedBy
+      FROM drama_projects d JOIN canvas_folders f ON f.id=d.folder_id
+      LEFT JOIN drama_episodes e ON e.drama_id=f.id
+      WHERE (? = '' OR f.id = ?) AND (instr(lower(f.name), lower(?)) > 0
+          OR instr(lower(COALESCE(e.title, '')), lower(?)) > 0
+          OR EXISTS (SELECT 1 FROM json_each(d.tags_json) tag WHERE instr(lower(CAST(tag.value AS TEXT)), lower(?)) > 0))
+      ORDER BY CASE matchedBy WHEN 'episode-title' THEN 0 WHEN 'drama-name' THEN 1 ELSE 2 END,
+               f.name, f.id, e.episode_number LIMIT ?`)
+      .all(keyword, keyword, dramaId, dramaId, keyword, keyword, keyword, limit + 1);
+    res.json({ ok: true, keyword, matches: matches.slice(0, limit), hasMore: matches.length > limit });
+  });
   app.get("/drama/projects/:dramaId", (req, res) => {
     const drama = db.listCanvasFolders(String(req.params.dramaId))[0];
     if (!drama?.isDrama) return void res.status(404).json({ ok: false, code: "DRAMA_NOT_FOUND", error: "剧目不存在" });

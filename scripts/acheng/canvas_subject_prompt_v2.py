@@ -173,10 +173,17 @@ def binding_ids(subject, usage, *, allow_missing=False):
     # An empty explicit selection is a deliberate "no picture" choice and must
     # not fall back to a purpose default. Keep parity with
     # resolveSubjectPictureBindingIds in canvas-agent.
-    if usage.get("pictureBindingMode") == "explicit" or explicit:
-        return explicit
     requirements = {str(item.get("factId")): str(item.get("value")) for item in rows(usage.get("stateRequirements"))}
     purposes = usage.get("referencePurpose") or ["identity"]
+    if usage.get("pictureBindingMode") == "explicit" or explicit:
+        character = subject.get("kind") == "character" or (subject.get("entityRef") or {}).get("kind") == "character"
+        if explicit and character and usage.get("presentation") == "visible" and "identity" in purposes and not allow_missing:
+            eligible = [str(item["id"]) for item in bindings if "identity" in string_rows(item.get("provides"))
+                        and all(requirements.get(str(key)) == str(value) for key, value in (item.get("applicableState") or {}).items())]
+            if not set(eligible).intersection(explicit):
+                suffix = "; eligible bindings from the same Subject: " + ", ".join(eligible) if eligible else ""
+                raise ValueError("Subject " + str(subject.get("id")) + " requires an identity picture; clothing does not supply identity" + suffix)
+        return explicit
     scene_environment = (subject.get("entityRef") or {}).get("kind") == "scene" and "environment" in [str(value) for value in purposes]
     # Scene environment references are visible background inputs even when the
     # Subject itself is carried as state context. Other non-visible usages
@@ -643,10 +650,18 @@ def adapt_production(production, *, draft=False):
                 subject = subject_by_id.get(subject_id)
                 if not subject:
                     raise ValueError("Shot " + shot_id + " refers to an unknown Subject " + subject_id)
-                for binding_id in binding_ids(subject, usage, allow_missing=draft):
+                try:
+                    selected_ids = binding_ids(subject, usage, allow_missing=draft)
+                except ValueError as exc:
+                    raise ValueError(f"Clip {segment_id} / Shot {shot_id}: {exc}") from exc
+                for binding_id in selected_ids:
                     snapshot = snapshots.get(binding_id)
                     if not snapshot:
-                        raise ValueError("Subject image " + binding_id + " is not in the frozen compiler inputs")
+                        binding = next((item for item in rows(subject.get("pictureBindings")) if str(item.get("id")) == binding_id), {})
+                        purpose = ", ".join(string_rows(usage.get("referencePurpose"))) or "identity"
+                        raise ValueError(f"Clip {segment_id} / Shot {shot_id}: Subject {subject_id}, {purpose}, "
+                                         f"binding {binding_id}, asset {binding.get('assetId') or 'unassigned'}; "
+                                         "pictureBindings snapshot missing; select or archive a usable image in this Shot")
                     digest = str(snapshot.get("sha256") or "")
                     if not digest or not snapshot.get("file"):
                         raise ValueError("Subject image " + binding_id + " has no verified media file")

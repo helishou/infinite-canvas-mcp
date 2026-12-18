@@ -220,7 +220,15 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
         const selected = explicit.map(id => bindings.find(binding => String(binding.id) === id));
         const missing = explicit.filter((_id, index) => !selected[index]);
         const mismatched = selected.filter((binding): binding is Record<string, any> => binding !== undefined && !applicable(binding));
+        const needsIdentity = usage.presentation === "visible"
+            && (subject.kind === "character" || subject.entityRef?.kind === "character")
+            && (!Array.isArray(usage.referencePurpose) || !usage.referencePurpose.length || usage.referencePurpose.includes("identity"));
+        const identityIssue = needsIdentity && explicit.length > 0
+            && !selected.some(binding => binding && applicable(binding) && binding.provides?.includes("identity"));
+        const identityOptions = bindings.filter(binding => applicable(binding) && binding.provides?.includes("identity"))
+            .map(binding => String(binding.id));
         return { bindingIds: explicit.filter((_id, index) => Boolean(selected[index])), issues: [
+            ...(identityIssue ? [`缺少适用于 identity 的已选图片绑定（Subject ${String(subject.id || "")}）；衣装图不能替代身份图${identityOptions.length ? `，可从同 Subject 选择 ${identityOptions.join("、")}` : ""}`] : []),
             ...missing.map(id => "图片绑定 " + id + " 不属于 Subject " + String(subject.id || "")),
             ...mismatched.map(binding => "图片绑定 " + String(binding.id) + " 的适用状态与本镜状态要求冲突"),
         ] };

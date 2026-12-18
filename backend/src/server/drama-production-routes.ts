@@ -805,7 +805,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                     nextRead: { tool: "production_get_readiness", input: { kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId, source, view: "targets", pageSize } },
                 } });
             }
-            const page = targets.slice(offset, offset + pageSize), nextOffset = offset + page.length;
+            const page = targets.slice(offset, offset + pageSize).map(target => target.kind === "segment"
+                ? { ...target, compileInput: { expectedRevision: readiness.revision, scope: { targetIds: [target.targetId], output: "selected" } } }
+                : target);
+            const nextOffset = offset + page.length;
             const nextCursor = nextOffset < targets.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
             const { targets: _targets, ...rest } = readiness;
             res.json({ ok: true, readiness: { ...rest, view, targetCount: targets.length, targetCounts: counts, targets: page, targetOffset: offset, pageSize, nextCursor } });

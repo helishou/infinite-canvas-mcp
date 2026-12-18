@@ -2180,27 +2180,43 @@ export class BackendDatabase {
         const episodes = this.db.prepare(`SELECT id, canvas_id, final_resource FROM drama_episodes WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: string; canvas_id?: string | null; final_resource?: string | null }>;
         const canvasIds = episodes.map((episode) => String(episode.canvas_id || "")).filter(Boolean);
         const clipRows = canvasIds.length
-            ? this.db.prepare(`SELECT n.project_id AS canvasId, COUNT(*) AS clips FROM canvas_nodes n, json_each(n.node_json, '$.metadata.segments') s WHERE n.project_id IN (SELECT value FROM json_each(?)) AND (json_extract(s.value, '$.resultStorageKey') IS NOT NULL OR json_type(s.value, '$.result') IS NOT NULL) GROUP BY n.project_id`).all(JSON.stringify(canvasIds)) as Array<{ canvasId: string; clips: number }>
+            ? this.db.prepare(`SELECT n.project_id AS canvasId,
+                COALESCE(NULLIF(json_extract(s.value, '$.productionClipProjection.targetId'), ''), json_extract(s.value, '$.id')) AS targetId,
+                CASE WHEN trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) <> '' AND trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) NOT LIKE 'DRAFT — prompt assembly failed%' AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasPrompt,
+                CASE WHEN m.storage_key IS NOT NULL AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasVideo
+                FROM canvas_nodes n JOIN json_each(n.node_json, '$.metadata.segments') s
+                LEFT JOIN media_files m ON m.storage_key = json_extract(s.value, '$.resultStorageKey') AND m.mime_type LIKE 'video/%'
+                WHERE n.project_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(canvasIds)) as Array<{ canvasId: string; targetId: string; hasPrompt: number; hasVideo: number }>
             : [];
-        const clipsByCanvas = new Map(clipRows.map((row) => [String(row.canvasId), Number(row.clips) || 0]));
+        const clipsByCanvas = new Map<string, typeof clipRows>();
+        for (const row of clipRows) {
+            const rows = clipsByCanvas.get(row.canvasId);
+            if (rows) rows.push(row);
+            else clipsByCanvas.set(row.canvasId, [row]);
+        }
         const draftRows = this.db.prepare(`SELECT episode_id, draft_json FROM episode_productions WHERE episode_id IN (${placeholders})`).all(...ids) as Array<{ episode_id: string; draft_json?: string | null }>;
         const out: Record<string, EpisodeProductionSignals> = {};
+        const draftByEpisode = new Map(draftRows.map(row => [row.episode_id, row]));
+        const countArchivedAssets = this.db.prepare("SELECT count(*) AS total FROM json_each(?) a WHERE EXISTS (SELECT 1 FROM media_files m WHERE m.storage_key = a.value)");
         for (const episode of episodes) {
-            const draftRow = draftRows.find((row) => row.episode_id === episode.id);
+            const draftRow = draftByEpisode.get(episode.id);
             let draft: Record<string, any> = {};
             try { draft = draftRow?.draft_json ? JSON.parse(String(draftRow.draft_json)) : {}; } catch { draft = {}; }
             const source = (draft?.director?.source || {}) as Record<string, any>;
             const segments = Array.isArray(source.segments) ? source.segments : [];
-            const assetPlan = Array.isArray(source.asset_plan) ? source.asset_plan : [];
-            const bindings = Array.isArray(source.subject_registry)
-                ? source.subject_registry.reduce((total: number, subject: Record<string, any>) => total + (Array.isArray(subject?.pictureBindings) ? subject.pictureBindings.length : 0), 0)
-                : 0;
+            const currentIds = new Set(segments.map((segment: Record<string, unknown>) => String(segment.id || "")).filter(Boolean));
+            const clips = (clipsByCanvas.get(String(episode.canvas_id || "")) || []).filter(clip => currentIds.has(clip.targetId));
+            const count = (field: "hasPrompt" | "hasVideo") => new Set(clips.filter(clip => clip[field]).map(clip => clip.targetId)).size;
+            const assetKeys = Object.values(draft?.director?.assets || {}).flatMap((asset: any) => typeof asset?.storageKey === "string" && asset.storageKey ? [asset.storageKey] : []);
+            const archivedAssets = assetKeys.length ? Number(countArchivedAssets.get(JSON.stringify(assetKeys))?.total || 0) : 0;
             out[episode.id] = {
                 shots: Array.isArray(source.shots) ? source.shots.length : 0,
                 segments: segments.length,
-                videoClips: clipsByCanvas.get(String(episode.canvas_id || "")) || 0,
+                videoClips: count("hasVideo"),
+                promptClips: count("hasPrompt"),
+                keyframesSkipped: draft?.settings?.storyboardImageMode === "skip",
                 keyframes: draft?.keyframes && typeof draft.keyframes === "object" ? Object.keys(draft.keyframes).length : 0,
-                assets: assetPlan.filter((asset: Record<string, any>) => String(asset?.storageKey || asset?.draftStorageKey || "")).length + bindings,
+                assets: archivedAssets,
                 hasFinal: Boolean(episode.final_resource || draft?.director?.workflow?.finalResource?.storageKey),
             };
         }
