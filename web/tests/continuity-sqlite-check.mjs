@@ -185,6 +185,7 @@ try {
     };
     const inline = page.locator(".continuity-live-inspector");
     const save = page.locator("[data-continuity-save-action]");
+    const inspectorSave = inline.locator("footer [data-continuity-save-action]");
     const label = grid.locator(".continuity-cell-change");
     const track = grid.locator('[data-continuity-track="F_GRIP:SH01"]');
     const visible = async tab => {
@@ -214,6 +215,7 @@ try {
     };
     const write = async (revision, collections) => {
         const count = writes.length;
+        await inspectorSave.waitFor();
         const [response] = await Promise.all([
             page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === opsPath),
             save.dblclick(),

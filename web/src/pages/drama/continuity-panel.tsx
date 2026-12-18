@@ -2,7 +2,7 @@ import { analyzeContinuityDeletion, applyContinuityDeletion, restoreContinuityDe
 import { appendContinuityHold, appendContinuityExemption, normalizedContinuityValues } from "./continuity-ledger-evidence";
 import { useBlocker } from "react-router-dom";
 import { appendContinuityChange, type ContinuityChangeInput } from "./continuity-event-draft";
-import { ContinuityTimelineWorkbench } from "./continuity-timeline-workbench";
+import { ContinuityTimelineWorkbench, useCompactContinuityEditor } from "./continuity-timeline-workbench";
 import { continuityLocalFrame, continuityReadProjection, continuityEventPositionIssues, continuityPreviewStatus, continuitySourceBlocks, continuityBlocksForShot, continuityDefaultEvidenceBlockId, continuityWorkbenchSource } from "./continuity-timeline-model";
 import { ChevronDown, CircleHelp } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
@@ -356,6 +356,9 @@ export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sour
     ? `${t("director.workspace.continuity.view.issues")}${reportCurrent ? ` · ${issues.length}` : ""}`
     : t(view === "workbench" ? "director.workspace.continuity.subjectTimeline.title" : `director.workspace.continuity.subjectTimeline.advanced.${view}`);
   const inStudio = titleAlreadyVisible && ledgerV2;
+  const compactContinuityEditor = useCompactContinuityEditor();
+  const saveInTimeline = inStudio && activeView === "workbench" && Boolean(workbenchSource) && !compactContinuityEditor;
+  const ledgerSaveAction = ledgerDirty && <Button data-continuity-save-action type="primary" size="small" loading={busy} disabled={busy || snapshotLoading || sourceConflict || invalidLedgerDraft || invalidEventPositions.length > 0 || Boolean(changeDraft)} onClick={saveLedger}>{t("director.workspace.continuity.subjectTimeline.saveEdits")}</Button>;
   const workbenchTitle = t("director.workspace.continuity.subjectTimeline.title");
   const selectView = (view: typeof activeView) => { setEntryFocus(""); setActiveView(view); };
   const viewItems = [
@@ -390,7 +393,7 @@ export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sour
         <Tag color={stateLabel === "passed" ? "green" : ["blocked", "stale"].includes(stateLabel) ? "red" : "gold"}>{stateLabel === "unsaved" ? t("director.workspace.continuity.subjectTimeline.uncheckedDraft") : t(`director.workspace.continuity.status.${stateLabel}`)}</Tag>
         {report?.report?.semanticDiscovery === "not_performed" && <span className="text-xs text-muted-foreground" title={t("director.workspace.continuity.registeredCoverageOnly")}>{t("director.workspace.continuity.subjectTimeline.registeredOnlyBrief")}</span>}
         {checkBlockReason && <span className="text-xs text-muted-foreground" role="status" data-continuity-check-blocked>{t(`director.workspace.continuity.subjectTimeline.${checkBlockReason}`)}</span>}
-        {ledgerDirty && <Button data-continuity-save-action type="primary" loading={busy} disabled={busy || snapshotLoading || sourceConflict || invalidLedgerDraft || invalidEventPositions.length > 0 || Boolean(changeDraft)} onClick={saveLedger}>{t("director.workspace.continuity.subjectTimeline.saveEdits")}</Button>}
+        {!saveInTimeline && ledgerSaveAction}
         <div className="flex items-center gap-1">
           <Button data-continuity-check-action size="small" loading={busy} disabled={checkBlocked} onClick={() => void checkSavedLedger()}>{t("director.workspace.continuity.subjectTimeline.checkSaved")}</Button>
           {inStudio && activeView !== "issues" && <Button data-continuity-open-issues size="small" type="text" disabled={Boolean(changeDraft)} onClick={() => selectView("issues")}>{t("director.workspace.continuity.view.issues")}{reportCurrent && issues.length > 0 && <span className="continuity-issue-count">{issues.length}</span>}</Button>}
@@ -407,12 +410,12 @@ export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sour
     {snapshotLoading && <p className="text-xs text-muted-foreground" role="status">{t("director.workspace.continuity.subjectTimeline.snapshotLoading")}</p>}
     {invalidEventPositions.length > 0 && <p className="text-xs text-destructive" role="alert">{t("director.workspace.continuity.subjectTimeline.invalidPositionSave")}</p>}
     {lastDeletion && <div className="flex flex-wrap items-center gap-2 text-xs" role="status"><span>{t("director.workspace.continuity.crud.deletedDraft")}</span><Button size="small" disabled={busy || !editable || sourceConflict} onClick={undoDeletion}>{t("director.workspace.continuity.crud.undoDelete")}</Button></div>}
-    {ledgerDirty && <p className="text-xs text-muted-foreground" data-continuity-unsaved>{t("director.workspace.continuity.subjectTimeline.draftDirty")}</p>}
+    {ledgerDirty && !saveInTimeline && <p className="text-xs text-muted-foreground" data-continuity-unsaved>{t("director.workspace.continuity.subjectTimeline.draftDirty")}</p>}
     {sourceConflict && <Alert type="warning" showIcon message={t("director.workspace.continuity.sourceConflict")} description={<details><summary>{t("director.atomic.reviewCurrentSource")}</summary><pre className="max-h-64 overflow-auto whitespace-pre-wrap text-xs">{JSON.stringify(formalLedger, null, 2)}</pre><Button disabled={busy} size="small" onClick={() => { try { setLedger(rebaseContinuityLedger(baselineLedger.current, ledger, formalLedger)); baselineLedger.current = structuredClone(formalLedger); setSourceConflict(false); } catch { message.error(t("director.atomic.ledgerIdsMissing")); } }}>{t("director.atomic.keepReviewedDraft")}</Button></details>} />}
     {invalidLedgerDraft && <Alert type="warning" showIcon message={t("director.atomic.invalidDraft")} description={<details><summary>{t("director.atomic.reviewDraft")}</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap text-xs">{draftValue}</pre><Button disabled={busy} size="small" onClick={() => { baselineLedger.current = structuredClone(formalLedger); setLedger(structuredClone(formalLedger)); setInvalidLedgerDraft(false); setSourceConflict(false); onDraftChange?.(undefined); }}>{t("director.atomic.resetDraft")}</Button></details>} />}
     {!editable && <Alert type="info" showIcon message={t("director.workspace.continuity.publishedReadOnly")} />}
     {activeView !== "workbench" && report?.report?.semanticDiscovery === "not_performed" && <p className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">{t("director.workspace.continuity.registeredCoverageOnly")}</p>}
-    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench focusShotId={focusShotId} recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} busy={busy} saveBlocked={invalidEventPositions.length > 0} actions={{
+    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench focusShotId={focusShotId} recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} saveAction={saveInTimeline ? ledgerSaveAction : undefined} actions={{
       update: setLedger,
       openFactManager: () => { if (inStudio) setStudioAddingFact(true); else { openManualLedger(); setShowNewFact(true); } },
       openEntry: (collection, row) => { setActiveView("ledger"); setLedgerCategory(collection); if (row) setEntryFocus(`${collection}:${row.id || records(ledger[collection]).indexOf(row)}`); },

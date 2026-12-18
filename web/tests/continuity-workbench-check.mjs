@@ -22,7 +22,8 @@ try {
     });
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
     const errors = [];
-    page.setDefaultTimeout(7000);
+    page.setDefaultTimeout(10000);
+    page.setDefaultNavigationTimeout(60000);
     page.on("pageerror", error => errors.push(error.message));
     await page.route("http://127.0.0.1:17370/**", route => route.fulfill({ status: 503, json: { ok: false } }));
     const url = `${base}/tests/continuity-workbench.html`;
@@ -66,6 +67,9 @@ try {
     if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
     if (screenshotDir) await page.screenshot({ path: join(screenshotDir, "ledger-shot-pc-light.png"), animations: "disabled" });
     await choose("变化后", released);
+    assert.equal(await save.count(), 1);
+    assert.equal(await inspector.locator("footer [data-continuity-save-action]").count(), 1);
+    assert.equal(await page.locator(".continuity-view-tools [data-continuity-save-action]").count(), 0);
     const edited = await saveOnce(1);
     assert.equal(edited.events[0].local_frame, 24, "editing a state preserves the existing event anchor");
     assert.equal(edited.events[0].after, "released");
@@ -76,6 +80,7 @@ try {
     await grid.locator("[data-continuity-event]").nth(1).waitFor().catch(async error => {
         throw new Error(await page.locator("body").innerText(), { cause: error });
     });
+    assert.equal(await save.evaluate(el => document.activeElement === el), true, "confirming moves focus to the inspector save");
     const appended = await saveOnce(2);
     assert.deepEqual(appended.events[0], edited.events[0]);
     assert.equal(appended.events.length, 2);
@@ -93,6 +98,17 @@ try {
     assert.equal(await label.count(), 1);
     await page.getByRole("button", { name: "撤销最近一次删除" }).click();
     assert.equal(await label.count(), 2);
+    // If the last visible change is deleted, a Changes filter hides the grid
+    // but must not hide the only save action for the pending deletion.
+    await page.goto(url);
+    await grid.getByRole("button", { name: "只看变化", exact: true }).click();
+    await label.click();
+    await inspector.getByRole("button", { name: "删除", exact: true }).click();
+    await modal.getByRole("button", { name: /删\s*除/ }).click();
+    const empty = grid.locator("[data-continuity-shot-empty]");
+    await empty.locator("[data-continuity-save-action]").waitFor();
+    assert.equal(await save.count(), 1);
+    assert.deepEqual((await saveOnce(1)).events, []);
     await page.goto(url + "?scenario=first-change");
     const firstChangeSubject = grid.locator(".continuity-subject-toggle");
     await firstChangeSubject.waitFor();

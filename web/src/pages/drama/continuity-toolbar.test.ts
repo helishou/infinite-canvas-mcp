@@ -49,6 +49,7 @@ function harness(patch: Record<string, any> = {}, locale: any = zhCN) {
         },
         React: { Fragment: "Fragment", createElement: (type: string, props: any, ...children: any[]): Element => ({ type, props: props || {}, children }) },
         Dropdown: "Dropdown", Button: "Button", Select: "Select", Tag: "Tag", Popover: "Popover", ChevronDown: "ChevronDown", CircleHelp: "CircleHelp",
+        workbenchSource: {}, useCompactContinuityEditor: () => false,
         setEntryFocus: (value: string) => { c.entryFocus = value; }, setActiveView: (value: string) => { c.activeView = value; },
         setFilterObject: (value: string) => { c.filterObject = value; }, setFilterTarget: (value: string) => { c.filterTarget = value; },
         onCheck: async () => { checks.push(c.report?.snapshot || "draft"); }, onSave: async (value: any) => { saves.push(value); return false; },
@@ -57,7 +58,7 @@ function harness(patch: Record<string, any> = {}, locale: any = zhCN) {
     };
     const refresh = () => {
         c.ledgerKey = c.stable(c.ledger);
-        for (const name of ["ledgerDirty", "pendingLedgerEdits", "stateLabel", "checkBlockReason", "checkBlocked", "checkSavedLedger", "saveLedger", "reportCurrent", "inStudio", "workbenchTitle", "selectView", "readingViews", "managementViews", "viewName", "viewItems"]) c[name] = declaration(name, c);
+        for (const name of ["ledgerDirty", "pendingLedgerEdits", "stateLabel", "checkBlockReason", "checkBlocked", "checkSavedLedger", "saveLedger", "reportCurrent", "inStudio", "compactContinuityEditor", "saveInTimeline", "ledgerSaveAction", "workbenchTitle", "selectView", "readingViews", "managementViews", "viewName", "viewItems"]) c[name] = declaration(name, c);
         return elements(evaluate(header, c));
     };
     return { c, checks, saves, snapshots, notices, refresh, render: refresh() };
@@ -177,17 +178,21 @@ test("unsupported ledger diagnosis and an unchanged empty ledger are not false u
 test("every view exposes the same sole save action when dirty, with all existing save guards", async () => {
     for (const activeView of ["workbench", "objects", "shots", "timeline", "issues", "ledger", "boundaries"]) {
         const { c, render, saves } = harness({ ledger: edited(), activeView });
-        assert.equal(saveActions(render).length, 1);
-        assert.equal(saveActions(render)[0].props.disabled, false);
-        await saveActions(render)[0].props.onClick();
+        const inInspector = activeView === "workbench";
+        assert.equal(saveActions(render).length, inInspector ? 0 : 1);
+        const action = inInspector ? c.ledgerSaveAction : saveActions(render)[0];
+        assert.equal(action.props.disabled, false);
+        await action.props.onClick();
         assert.deepEqual(saves, [c.ledger]);
     }
     for (const patch of [{ busy: true }, { snapshotLoading: true }, { sourceConflict: true }, { invalidLedgerDraft: true }, { invalidEventPositions: [{}] }, { changeDraft: {} }]) {
-        const { c, render, saves } = harness({ ledger: edited(), ...patch });
+        const { c, render, saves } = harness({ ledger: edited(), activeView: "ledger", ...patch });
         assert.equal(saveActions(render)[0].props.disabled, true);
         await c.saveLedger();
         assert.deepEqual(saves, []);
     }
+    const mobile = harness({ ledger: edited(), useCompactContinuityEditor: () => true });
+    assert.equal(saveActions(mobile.render).length, 1);
     assert.equal((source.match(/onClick=\{saveLedger\}/g) || []).length, 1, "The ledger and collapsed manual editor cannot retain duplicate save buttons");
 });
 

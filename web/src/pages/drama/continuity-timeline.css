@@ -230,3 +230,9 @@
 .continuity-locator-popover .continuity-change-index{width:min(410px,calc(100vw - 40px));max-height:min(50vh,400px);padding:0}
 .continuity-locator-popover .continuity-change-index>ul{margin-top:6px}
 .continuity-locator-popover .continuity-change-index li>button{grid-template-columns:minmax(72px,auto) minmax(0,1fr) auto auto}
+
+/* The inspector owns the only save action while editing on the desktop. */
+.continuity-live-inspector>footer.continuity-footer-with-save{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px 10px;padding:9px 12px}
+.continuity-live-inspector>footer.continuity-footer-with-save>div{grid-column:1/-1}
+.continuity-live-inspector>footer.continuity-footer-with-save>p{padding:0;margin:0}
+.continuity-empty-save{display:flex;align-items:center;gap:10px;color:var(--muted-foreground);font-size:12px}

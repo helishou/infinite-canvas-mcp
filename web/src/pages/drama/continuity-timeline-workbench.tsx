@@ -4,7 +4,7 @@ import { ContinuityEventFields } from "./continuity-event-fields";
 import { continuityChangeFormInput, continuityChangePosition, type ContinuityChangeInput } from "./continuity-event-draft";
 import { continuityEventPositionPatch } from "./continuity-event-anchor";
 import { continuityFactStateValue } from "./continuity-ledger-mutations";
-import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction, type CSSProperties } from "react";
+import { Fragment, useEffect, useId, useMemo, useRef, useState, useSyncExternalStore, type Dispatch, type SetStateAction, type ReactNode, type CSSProperties } from "react";
 import { Button, Drawer, Input, Popover, Select } from "antd";
 import { ChevronDown, ChevronRight, List, Plus, RotateCcw, Search, Table2, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -22,22 +22,25 @@ function subscribeCompactEditor(callback: () => void) {
     return () => viewport.removeEventListener("change", callback);
 }
 const readCompactEditor = () => window.matchMedia(compactEditorQuery).matches;
+export function useCompactContinuityEditor() {
+    return useSyncExternalStore(subscribeCompactEditor, readCompactEditor, () => false);
+}
 
 type Selection = { shotId: string; factId: string; eventId?: string; frame?: number };
 type InlinePoint = { shotId: string; factId: string; frame: number };
 type Props = {
     focusShotId?: string;
     recordContext?: { shotId: string; factId: string; visibleStart: number; eventId?: string }; onRecordContext: (context: { shotId: string; factId: string; visibleStart: number; eventId?: string } | undefined) => void; changeDraft?: ContinuityChangeInput; onChangeDraft: (value: ContinuityChangeInput | undefined) => void; focusEventId?: string; source: Row; ledger: Row; savedLedger: Row; shots: Row[]; display: ReturnType<typeof continuityPresentation>; sourceBlocks: Row[];
-    subjectAssembly: boolean; disabled: boolean; editable: boolean; dirty: boolean; busy: boolean; saveBlocked: boolean;
+    subjectAssembly: boolean; disabled: boolean; editable: boolean; dirty: boolean; saveAction?: ReactNode;
     actions: { update: Dispatch<SetStateAction<Row>>;
         openFactManager: () => void; openEntry: (collection: string, row?: Row) => void; openBoundary: (from: string) => void; deleteEvent: (event: Row) => void; changeEvidence: (eventId: string, blockId: string) => Promise<boolean>; createEvent: (input: ContinuityChangeInput) => Promise<string | undefined> };
 };
 
 /** One presentation of the parent's ledger draft; no business state or storage copy. */
-export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, busy, saveBlocked, actions }: Props) {
+export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, saveAction, actions }: Props) {
     const { t } = useTranslation();
     const label = (key: string, values?: Record<string, unknown>) => t(`director.workspace.continuity.subjectTimeline.${key}`, values);
-    const compactEditor = useSyncExternalStore(subscribeCompactEditor, readCompactEditor, () => false);
+    const compactEditor = useCompactContinuityEditor();
     const [viewMode, setViewMode] = useState<"tracks" | "changes">("tracks");
     const [search, setSearch] = useState("");
     const [locatorOpen, setLocatorOpen] = useState(false);
@@ -362,7 +365,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
                         {!inline && <details className="mt-4 text-xs text-muted-foreground"><summary>{label("reportSeparation")}</summary><p className="mt-2">{label("previewNotReport")}</p>{compactEditor && <p>{label("rangeHint")}</p>}</details>}
                     </>}
     </>;
-    const renderFooter = (inline = false) => <footer>{changeDraft ? <div key="new-change-actions" className="flex flex-wrap gap-2"><Button type="primary" size="small" aria-describedby={draftHintId} loading={creating} disabled={disabled || creating || Boolean(draftError) || !changeDraft.after} onClick={() => void submitChange()}>{label("applyChange")}</Button><Button size="small" disabled={creating} onClick={() => { if (!creating) onChangeDraft(undefined); }}>{label("cancelChange")}</Button></div> : editable && canRestore && (event || !inline) && <div><Button size="small" icon={<RotateCcw size={12} />} disabled={disabled} title={label("restoreEntry")} onClick={restoreSelected}>{label("restoreAction")}</Button></div>}<p id={changeDraft ? draftHintId : undefined} role="status" aria-live="polite" title={changeDraft ? draftHintText : label(dirty ? "draftDirty" : editable ? "draftSaved" : "published")}>{changeDraft ? draftHintText : label(dirty ? "footerDirty" : editable ? "footerSaved" : "published")}</p></footer>;
+    const renderFooter = (inline = false) => <footer className={!inline && saveAction ? "continuity-footer-with-save" : undefined}>{changeDraft ? <div key="new-change-actions" className="flex flex-wrap gap-2"><Button type="primary" size="small" aria-describedby={draftHintId} loading={creating} disabled={disabled || creating || Boolean(draftError) || !changeDraft.after} onClick={() => void submitChange()}>{label("applyChange")}</Button><Button size="small" disabled={creating} onClick={() => { if (!creating) onChangeDraft(undefined); }}>{label("cancelChange")}</Button></div> : editable && canRestore && (event || !inline) && <div><Button size="small" icon={<RotateCcw size={12} />} disabled={disabled} title={label("restoreEntry")} onClick={restoreSelected}>{label("restoreAction")}</Button></div>}<p id={changeDraft ? draftHintId : undefined} role="status" aria-live="polite" title={changeDraft ? draftHintText : label(dirty ? "draftDirty" : editable ? "draftSaved" : "published")}>{changeDraft ? draftHintText : label(dirty ? "footerDirty" : editable ? "footerSaved" : "published")}</p>{!inline && !changeDraft && saveAction}</footer>;
     const inlineFrame = changeDraft && changeDraft.frame.trim() && Number.isInteger(Number(changeDraft.frame)) ? Number(changeDraft.frame) : event && Number.isFinite(eventFrame) ? eventFrame : inlinePoint?.frame || 0;
     const inlinePosition = selected ? Math.min(Number(selected.shot.duration_frames) - 1, Math.max(0, inlineFrame)) / Number(selected.shot.duration_frames) : 0;
     const renderInlineEditor = (fact: Row, shot: Row, point: InlinePoint) =>
@@ -443,6 +446,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
             <p>{label(facts.length ? "noMatchingStatesHint" : "noStateItemsHint")}</p>
             {(!facts.length || !filtered) && editable && <Button type="primary" icon={<Plus size={15} />} disabled={disabled} onClick={actions.openFactManager}>{label("addStateItem")}</Button>}
             {facts.length > 0 && filtered && <Button onClick={resetFilters}>{label("resetFilters")}</Button>}
+            {saveAction && <div className="continuity-empty-save"><span role="status">{label("footerDirty")}</span>{saveAction}</div>}
         </div> : <div className="continuity-live-layout">
             <div className="continuity-live-timeline">
                 <div className="continuity-grid-caption">
@@ -499,7 +503,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
                 {compactEditor && selected && <div className="continuity-story-context"><strong>{display.target(selected.shot.id)}</strong><span>{context?.title}</span><p>{String(selected.shot.visual || selected.shot.description || context?.text || "")}</p></div>}
             </div>
             <aside className="continuity-live-inspector" aria-label={label("inspector")}>
-                <header>{selected && <Button className="float-right" type="text" size="small" onClick={() => actions.openEntry("facts", selected.fact)}>{t("director.workspace.continuity.crud.stateDefinition")}</Button>}<h3>{selected ? display.fact(String(selected.fact.id)) : label("emptySelection")}</h3>{selected && <p>{display.target(String(selected.shot.id))}{compactEditor && !changeDraft && event && Number.isFinite(eventFrame) ? ` · ${label("localFrameOnly", { frame: eventFrame })}` : ""}</p>}</header>
+                <header>{selected && <Button className="float-right" type="text" size="small" disabled={Boolean(changeDraft)} onClick={() => actions.openEntry("facts", selected.fact)}>{t("director.workspace.continuity.crud.stateDefinition")}</Button>}<h3>{selected ? display.fact(String(selected.fact.id)) : label("emptySelection")}</h3>{selected && <p>{display.target(String(selected.shot.id))}{compactEditor && !changeDraft && event && Number.isFinite(eventFrame) ? ` · ${label("localFrameOnly", { frame: eventFrame })}` : ""}</p>}</header>
                 <div ref={inspectorBody} className="continuity-inspector-body">
                     {!compactEditor && selected && !changeDraft && (selected.shot.visual || selected.shot.description || context?.text) && <details className="continuity-inspector-shot-context">
                         <summary>{label("shotContext")}</summary><p>{String(selected.shot.visual || selected.shot.description || context?.text || "")}</p>
