@@ -139,15 +139,16 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                 for (const ref of rows(segment.referenceBindings).filter(ref => ref.enabled !== false)) {
                     if (!ref.storageKey && selectedByNode.has(ref.sourceNodeId)) dependencies.push({ targetId: selectedByNode.get(ref.sourceNodeId)!, nodeId: ref.sourceNodeId, bindingId: ref.id });
                 }
+                const { compilation, composite, editableReferences } = compileH3Submission(
+                    frozen, segment, String(runtime.params.taskMode), key => mediaFor(key)?.sha256 || undefined);
                 if (!dependencies.length) {
-                    const { compilation, composite, editableReferences } = compileH3Submission(
-                        frozen, segment, String(runtime.params.taskMode), key => mediaFor(key)?.sha256 || undefined);
                     assertReferenceCompilation(compilation);
                     if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, { meta: key => mediaFor(key) ?? null });
-                    // Count the submitted slots but pin all contributing archives, including
-                    // collapsed scene aliases and the individual panels of a virtual sheet.
-                    compiledKeys = [...new Set(editableReferences.flatMap(ref => ref.storageKey ? [ref.storageKey] : []))];
                 }
+                // Even while a dependency is pending, pin the already resolved input,
+                // not a superseded binding key. Numbering/slot validation waits for
+                // the completed dependency to be projected by the H3 run planner.
+                compiledKeys = [...new Set(editableReferences.flatMap(ref => ref.storageKey ? [ref.storageKey] : []))];
                 // Record even the built-in fallback so an old, unresolved batch can be distinguished from a new one.
                 const model = String(runtime.params.selectedVideoModel || '').trim() || H3_DEFAULT_SELECTED_VIDEO_MODEL;
                 command = { mode: 'video', operation: 'h3-run', projectId: project.id, nodeId, segmentId, model, skipCompleted: false, forceRegenerate: true, params: runtime.params };
@@ -169,7 +170,7 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                     ...(image.params.height !== undefined ? { height: Number(image.params.height) } : {}),
                     references: structuredClone(image.references), params: { ...image.params, writeBackToTarget: true }, inputBasis: 'canvas' };
             }
-            const keys = segmentId ? compiledKeys || rows((effective as any).references).map(ref => ref.storageKey || rows(frozen.referenceCatalog).find(asset => asset.id === ref.assetId)?.storageKey).filter(Boolean) : rows(command.references).map(ref => ref.storageKey).filter(Boolean);
+            const keys = segmentId ? (compiledKeys ?? []) : rows(command.references).map(ref => ref.storageKey).filter(Boolean);
             for (const key of keys) {
                 const sha256 = archivedMediaDigest(mediaFor(String(key)));
                 if (!sha256) throw new Error(`参考文件不存在：${key}`);

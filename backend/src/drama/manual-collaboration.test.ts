@@ -150,8 +150,56 @@ function queuedH3Fixture(t: test.TestContext) {
     ], { runtimeWrite: true });
     const request = { runId: 'queued', idempotencyKey: 'queued', expectedRevision: 0, targets: ['segment:G'] };
     const runner = new EpisodeProductionRunner(f.service, f.stores, generation);
-    return { ...f, runner, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
+    return { ...f, runner, generation, settingsKey, oldPrompt, newPrompt, write, request, dispatched };
 }
+
+for (const scenario of ['same-scene', 'distinct-scene', 'changed-legacy-archive']) test(`queued H3 projects late scene references: ${scenario}`, async t => {
+    const f = queuedH3Fixture(t);
+    const saved = f.stores.media.store(Buffer.from('same scene'), { name: 'scene.png', storageKey: 'image:saved', mimeType: 'image/png' });
+    f.stores.projects.applyOperations('canvas', undefined, [
+        { type: 'add_node', id: 'current-scene', nodeType: 'image', metadata: { storageKey: saved.storageKey } },
+        { type: 'update_node', id: 'reference', metadata: { prompt: 'Generate the room', model: 'test-image' }, metadataDelete: ['storageKey'] },
+        { type: 'update_h3_segment', nodeId: 'h3', segmentId: 'clip', patch: {
+            taskMode: 'ref2va', mode: 'ref2va', prompt: 'Match <Picture 1> and <Picture 2>.',
+            tailFrameContinuation: false,
+            referenceBindings: [
+                { id: 'saved', assetId: 'saved', storageKey: 'image:obsolete', sourceNodeId: 'current-scene' },
+                { id: 'ready-later', assetId: 'ready-later', sourceNodeId: 'reference' },
+            ].map(ref => ({ ...ref, role: 'scene', mediaType: 'image', label: 'Room', usage: 'reference', enabled: true, tags: [] })),
+        } },
+    ], { runtimeWrite: true });
+    const start = f.generation.start.bind(f.generation);
+    t.mock.method(f.generation, 'start', async (command: any, options: any) => {
+        if (command.mode === 'image') {
+            const asset = f.stores.media.store(Buffer.from(scenario === 'same-scene' ? 'same scene' : 'other view'),
+                { name: 'fresh.png', storageKey: 'image:late', mimeType: 'image/png' });
+            if (scenario === 'changed-legacy-archive') f.db.db.prepare("UPDATE media_files SET sha256=NULL WHERE storage_key=?").run(asset.storageKey);
+            const task = f.stores.tasks.create(command.idempotencyKey, 'canvas-image', command, {});
+            f.stores.tasks.update(task.id, { status: 'succeeded', result: { media: [{ storageKey: asset.storageKey, url: '/media/image:late' }] } });
+            return { taskId: task.id };
+        }
+        // Change a legacy file only after the completed upstream task was resolved,
+        // but before H3 planning would otherwise adopt the replacement bytes.
+        if (scenario === 'changed-legacy-archive') fs.writeFileSync(f.stores.media.meta('image:late')!.filePath, 'different bytes');
+        return start(command, options);
+    });
+    const batch = await f.service.startBatch('ep', { ...f.request, targets: ['segment:G', 'asset:R'] });
+    assert.equal(batch.executionSnapshot?.targets.find(target => target.id === 'segment:G')?.dependencies[0].targetId, 'asset:R', JSON.stringify(batch.executionSnapshot?.blockedTargets));
+    assert.deepEqual(batch.executionSnapshot?.project.canvasReferenceDigests, { 'image:saved': saved.sha256 });
+    await f.runner.runBatch('ep', batch.runId);
+    const finished = f.service.getBatch('ep', batch.runId)!;
+    if (scenario === 'changed-legacy-archive') {
+        assert.equal(finished.status, 'failed');
+        assert.match(finished.error || '', /参考文件在提交前已变化：image:late/);
+        assert.equal(f.dispatched.length, 0);
+        return;
+    }
+    assert.equal(finished.status, 'succeeded', finished.error || '');
+    assert.equal(f.dispatched.length, 1);
+    assert.deepEqual(f.dispatched[0].references?.map(ref => ref.storageKey), scenario === 'same-scene'
+        ? ['image:saved'] : ['image:saved', 'image:late']);
+    if (scenario === 'same-scene') assert.match(f.dispatched[0].prompt, /Match <Picture 1> and <Picture 1>/);
+});
 
 for (const edit of ['none', 'prompt', 'model']) test(`queued H3 batch uses saved Clip and model at video dispatch, later edit=${edit}`, async t => {
     const changed = edit !== 'none';

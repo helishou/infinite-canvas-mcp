@@ -3086,13 +3086,22 @@ export class EpisodeProductionService {
             const target = snapshot?.targets.find(target => target.id === targetId);
             const dependencies = target?.dependencies.filter(dependency => dependency.nodeId === nodeId);
             const task = this.db.getTask(taskId), media = this.db.getMediaFile(storageKey);
-            if (!snapshot || !target || !dependencies?.length || !task || task.status !== "succeeded" || !media) throw new Error("前置任务或冻结依赖无效");
+            if (!snapshot || !target || !dependencies?.length || !task || task.status !== "succeeded" || !media?.mimeType.toLowerCase().startsWith("image/")) throw new Error("前置任务或冻结依赖无效");
             const outputs = [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as any[] : [])];
             if (!outputs.some(output => output.storageKey === storageKey) || !dependencies.every(dep => batch!.submitted.some(item => item.id === dep.targetId && item.taskId === taskId))) throw new Error("媒体不属于本批次精确前置任务");
-            for (const dependency of dependencies) {
-                if (dependency.taskId && (dependency.taskId !== taskId || dependency.storageKey !== storageKey)) throw new Error("已解析依赖不可替换");
-                Object.assign(dependency, { taskId, storageKey, sha256: promptHashBytes(media.filePath) });
+            const sha256 = promptHashBytes(media.filePath);
+            const referenceDigests = (snapshot.project.canvasReferenceDigests || {}) as Record<string, string>;
+            if ((media.sha256 && media.sha256 !== sha256) || (Object.hasOwn(referenceDigests, storageKey) && referenceDigests[storageKey] !== sha256)) {
+                throw new Error(`前置图片归档已变化：${storageKey}`);
             }
+            for (const dependency of dependencies) {
+                if (dependency.taskId && (dependency.taskId !== taskId || dependency.storageKey !== storageKey
+                    || (dependency.sha256 && dependency.sha256 !== sha256))) throw new Error("已解析依赖不可替换");
+                Object.assign(dependency, { taskId, storageKey, sha256 });
+            }
+            // H3 planning/dispatch consume this same frozen digest map. Persist the
+            // dependency's actual bytes even when the archive has no indexed digest.
+            snapshot.project.canvasReferenceDigests = { ...referenceDigests, [storageKey]: sha256 };
             const nodes = snapshot.project.nodes as any[], node = nodes.find(node => node.id === target.nodeId);
             if (target.segmentId) {
                 const segment = node?.metadata?.segments?.find((segment: any) => segment.id === target.segmentId);
