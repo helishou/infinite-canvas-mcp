@@ -135,7 +135,8 @@ export class CanvasGenerationService {
         if (operation === "h3-run") {
             // Recheck the concrete pair scope against the execution snapshot, even if the canvas changed after preflight.
             if (h3BatchTargets) assertH3BatchTargets(command, frozen?.project || project, h3BatchTargets);
-            return this.startH3(command, frozen, Boolean(h3BatchTargets));
+            const keyedSelection = (command.idempotencyKey || command.clientTaskId) && command.segmentId;
+            return this.startH3(command, frozen, Boolean(h3BatchTargets || command.segmentIds?.length || keyedSelection));
         }
         validateLoopGenerationCommand(command, command.projectId ? this.stores.projects.get(command.projectId) : null);
         const script = command.model ? resolveModelScript(this.stores.settings?.get?.("ai.config"), command.model) : "";

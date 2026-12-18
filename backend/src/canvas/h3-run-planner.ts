@@ -10,7 +10,7 @@ import { assertStoryboardPanelsAvailable } from "./storyboard-composite.js";
 import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
 import { H3_PARAM_KEYS, normalizeH3Params, randomH3Seed, estimateH3Dimensions, h3StoryboardIssues } from "./h3-params.js";
 import {
-    confirmationOf, effectiveH3Runtime, extractParams, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, recordOf,
+    confirmationOf, effectiveH3Runtime, extractParams, h3MotionContextEdge, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, recordOf,
     type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
 } from "./h3-run-input.js";
 import type { CanvasOperation } from "./project-ops.js";
@@ -553,15 +553,11 @@ export class H3RunPlanner {
         const defaults = this.clips.defaults(input.runPlan?.defaults);
         // Group boundaries must match the effective settings shown by the UI,
         // including inherited defaults. Never conceal conflicting saved switches.
-        const isSelectedVideoClip = (index: number) => Boolean(segments[index])
-            && extractParams(segments[index], input.params || {}, metadata, defaults).selectedVideoModelEnabled === true;
         const motionContext = (index: number) => {
             const segment = segments[index];
-            const params = extractParams(segment, input.params || {}, metadata, defaults);
-            if (params.tailFrameContinuation === true && params.motionContextEnabled === true) throw new Error(`Clip ${String(segment.id)} 尾帧参考与潜空间续写的保存值同时开启，请先选择一种衔接方式并保存`);
-            // 自选视频模型不执行潜空间续写，既不接收也不产出连续组上下文。
-            if (isSelectedVideoClip(index) || isSelectedVideoClip(index + 1)) return false;
-            return params.motionContextEnabled === true;
+            const edge = h3MotionContextEdge(segment, segments[index + 1], input.params || {}, metadata, defaults);
+            if (edge.conflict) throw new Error(`Clip ${String(segment.id)} 尾帧参考与潜空间续写的保存值同时开启，请先选择一种衔接方式并保存`);
+            return edge.enabled;
         };
         const resumesGroup = selected > 0 && motionContext(selected - 1);
         // Running the group head authorizes the whole connected group, bounded by

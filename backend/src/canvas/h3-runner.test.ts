@@ -318,6 +318,29 @@ test("H3 batch cannot treat an unverified legacy video as a match even without r
     assert.deepEqual(f.submitted, ["legacy"]);
 });
 
+test("scheduler's keyed single-Clip command checks current resolution and only skips an exact match", async t => {
+    const model = { selectedVideoModelEnabled: true, selectedVideoModel: "engine-local::test-workflow" };
+    const f = skipFixture(t, [{ ...pendingClip("target"), ...model }, pendingClip("other")]);
+    const service = new CanvasGenerationService({} as never, f.stores, f.events, undefined, undefined, f.runner);
+    const command = { projectId: "p", nodeId: "n", segmentId: "target", segmentIds: ["target"],
+        mode: "video", operation: "h3-run", skipCompleted: true } as const;
+    const start = (idempotencyKey: string, params?: Record<string, unknown>) =>
+        service.start({ ...command, segmentIds: [...command.segmentIds], idempotencyKey, params });
+    const first = await start("initial", { resolution: "480p" });
+    assert.equal((await f.settle(first.taskId)).status, "succeeded");
+    const changed = await start("new-resolution", { resolution: "1080p" });
+    assert.equal((await f.settle(changed.taskId)).status, "succeeded");
+    const replay = await start("new-resolution", { resolution: "1080p" });
+    assert.equal(replay.taskId, changed.taskId);
+    const same = await start("same-resolution", { resolution: "1080p" });
+    const receipt = await f.settle(same.taskId);
+    assert.equal(receipt.status, "succeeded");
+    assert.deepEqual(receipt.result?.plans, []);
+    assert.deepEqual(f.submitted, ["target", "target"]);
+    assert.equal(f.requests.at(-1)?.resolution, "1080p");
+    assert.ok(Number(f.requests.at(-1)?.width) >= 1056);
+});
+
 test("H3 batch retains a tail consumer when the same run will generate its predecessor", t => {
     const f = skipFixture(t, []);
     const previous = { ...completedClip("previous"), tailFrameContinuation: true, inputOutdated: true };

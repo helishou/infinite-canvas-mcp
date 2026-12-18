@@ -118,6 +118,17 @@ export function effectiveH3Runtime(segment: H3Segment, override: Record<string, 
     return { ...runtime, params };
 }
 
+/** Native latent continuation is an outgoing edge; custom-model Clips
+ * neither publish nor consume that edge. Both the planner and queue use it. */
+export function h3MotionContextEdge(source: H3Segment, next: H3Segment | undefined, override: Record<string, unknown>,
+    metadata: Record<string, unknown>, defaults: Record<string, unknown>) {
+    const params = extractParams(source, override, metadata, defaults);
+    const conflict = params.tailFrameContinuation === true && params.motionContextEnabled === true;
+    const enabled = params.motionContextEnabled === true && params.selectedVideoModelEnabled !== true
+        && (!next || extractParams(next, override, metadata, defaults).selectedVideoModelEnabled !== true);
+    return { enabled, conflict };
+}
+
 export function mediaStorageKey(url: string) {
     try {
         const parsed = new URL(url, "http://local");

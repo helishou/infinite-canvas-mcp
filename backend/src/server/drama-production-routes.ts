@@ -24,6 +24,7 @@ import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
+import { readSegmentVideoDependencies } from "../drama/pipeline/video-dependencies.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
 import { z } from "zod";
 import { SceneWorkCoordinator } from "../drama/scene-work.js";
@@ -353,6 +354,11 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
 /** Same draft/Clip state as the full route, without serializing the two snapshots and canvas to loopback HTTP. */
 export function studioSegmentQueueReader(service: EpisodeProductionService): StudioSegmentQueueReader {
     const db = service.storageDatabase();
+    const dependencies = (episodeId: string, project: CanvasProject | null) => {
+        const taskStatus = db.db.prepare("SELECT status FROM tasks WHERE id=?");
+        return readSegmentVideoDependencies(project?.nodes, service.ownerIdentity(episodeId), db.h3ExecutionDefaults(),
+            id => ["queued", "running", "awaiting_confirmation"].includes(String((taskStatus.get(id) as { status?: string } | undefined)?.status || "")));
+    };
     return {
         listEpisodes(dramaId) {
             // Only the durable identity, order and owning canvas are needed.
@@ -360,6 +366,10 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             const rows = db.db.prepare(`SELECT id, episode_number AS episodeNumber, canvas_id AS canvasId
                 FROM drama_episodes WHERE drama_id=? ORDER BY episode_number ASC`).all(dramaId) as ReturnType<StudioSegmentQueueReader["listEpisodes"]>;
             return rows.map(row => ({ ...row }));
+        },
+        readVideoDependencies(episodeId) {
+            const canvasId = service.episodeInfo(episodeId).canvasId;
+            return dependencies(episodeId, canvasId ? db.getCanvasProject(canvasId) : null);
         },
         readEpisode(episodeId) {
             const production = service.getForRead(episodeId);
@@ -386,7 +396,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                     id: row.id,
                     state: states.get(typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : "") ?? { promptStatus: "none", references: [] },
                 })),
-                canvasSegmentIds, canvasNodeIds,
+                canvasSegmentIds, canvasNodeIds, readVideoDependencies: () => dependencies(episodeId, project),
             };
         },
     };

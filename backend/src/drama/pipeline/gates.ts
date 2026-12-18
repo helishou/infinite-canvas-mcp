@@ -1,5 +1,6 @@
 import type { JobRow, PipelineRow } from "../pipeline-store.js";
 import { STAGE_REQUIRES } from "./stages.js";
+import type { SegmentVideoDependencies } from "./video-dependencies.js";
 
 /** approve 哨兵：样片（第1集）已批准，放行 sample 模式其余集（对齐影策 production.SampleApproved）。 */
 export const SAMPLE_APPROVED_TARGET = "sample";
@@ -51,6 +52,9 @@ type JobData = Record<string, unknown>;
 type Progress = {
     stages: Set<string>;
     prompts: Set<number>;
+    promptsById: Set<string>;
+    unidentifiedPrompts: Set<number>;
+    videoJobsById: Map<string, JobRow>;
     videos: Set<number>;
     pendingVideos: number;
     pendingImages: JobRow[];
@@ -79,7 +83,10 @@ export class QueueIndex {
     private readonly payloads = new Map<string, JobData>();
     private readonly episodes = new Map<string, Progress>();
 
-    constructor(readonly jobs: JobRow[], readPayload: (job: JobRow) => JobData) {
+    private readonly depsByEpisode = new Map<string, SegmentVideoDependencies>();
+
+    constructor(readonly jobs: JobRow[], readPayload: (job: JobRow) => JobData,
+        private readonly readVideoDependencies?: (episodeId: string) => SegmentVideoDependencies) {
         for (const job of jobs) {
             const payload = readPayload(job);
             this.payloads.set(job.id, payload);
@@ -87,13 +94,23 @@ export class QueueIndex {
             const id = String(job.episode_id || "");
             const state: Progress = this.episodes.get(id) ?? {
                 stages: new Set<string>(), prompts: new Set<number>(), videos: new Set<number>(),
+                promptsById: new Set<string>(), unidentifiedPrompts: new Set<number>(), videoJobsById: new Map<string, JobRow>(),
                 pendingVideos: 0, pendingImages: [], lateAssets: [],
             };
             this.episodes.set(id, state);
+            const segmentId = String(payload.segmentId || "");
+            if (job.stage === "segment_video" && segmentId) {
+                const prior = state.videoJobsById.get(segmentId);
+                if (!prior || job.updated_at > prior.updated_at) state.videoJobsById.set(segmentId, job);
+            }
             if (job.status === "succeeded") {
                 state.stages.add(job.stage);
                 const segment = Number(payload.segmentIndex ?? -1);
-                if (job.stage === "segment_prompt" && id && Number.isFinite(segment)) state.prompts.add(segment);
+                if (job.stage === "segment_prompt" && id && Number.isFinite(segment)) {
+                    state.prompts.add(segment);
+                    if (segmentId) state.promptsById.add(segmentId);
+                    else state.unidentifiedPrompts.add(segment);
+                }
                 if (job.stage === "segment_video") state.videos.add(segment);
             } else if (job.stage === "segment_video" && job.status !== "canceled") {
                 state.pendingVideos++;
@@ -127,14 +144,47 @@ export class QueueIndex {
     dependency(job: JobRow): string | undefined {
         const missing = this.missingStage(job);
         if (missing) return `等待上游：${missing}`;
-        const payload = this.payload(job);
-        const state = this.progress(episodeOf(job, payload));
-        if (job.stage === "segment_video") {
-            const index = Number(payload.segmentIndex ?? -1);
-            if (!state?.prompts.has(index)) return "等待本段视频提示词完成";
-            if (index > 0 && !state.videos.has(index - 1)) return `等待上一段（第 ${index} 段）视频完成（尾帧/续接需要它）`;
+        if (job.stage === "segment_video") return this.videoDependency(job);
+        if (job.stage === "render") {
+            const state = this.progress(episodeOf(job, this.payload(job)));
+            if (state?.pendingVideos) return `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`;
         }
-        if (job.stage === "render" && state?.pendingVideos) return `等待本集段视频全部出片（还有 ${state.pendingVideos} 段未完成）`;
+    }
+
+    videoDependency(job: JobRow): string | undefined {
+        const payload = this.payload(job);
+        const episodeId = episodeOf(job, payload);
+        const state = this.progress(episodeId);
+        const index = Number(payload.segmentIndex ?? -1);
+        const segmentId = String(payload.segmentId || "");
+        const promptsReady = segmentId ? state?.promptsById.has(segmentId) || state?.unidentifiedPrompts.has(index)
+            : state?.prompts.has(index);
+        if (!promptsReady) return "等待本段视频提示词完成";
+        // Recovery for old rows without a stable target identity retains
+        // the old conservative ordering; never guess the physical edge.
+        if (!segmentId || !this.readVideoDependencies) {
+            if (index > 0 && !state?.videos.has(index - 1)) return `等待上一段（第 ${index} 段）视频完成（续接关系待核对）`;
+            return;
+        }
+        let dependencies = this.depsByEpisode.get(episodeId);
+        if (!dependencies) {
+            try { dependencies = this.readVideoDependencies(episodeId); }
+            catch { dependencies = new Map(); }
+            this.depsByEpisode.set(episodeId, dependencies);
+        }
+        const dependency = dependencies.get(segmentId);
+        if (dependency === undefined) return "等待本段同步到唯一的画布 Clip";
+        if (dependency === null) return;
+        const previous = state?.videoJobsById.get(dependency.previousSegmentId);
+        const previousPayload = previous ? this.payload(previous) : {};
+        const boundClip = String(previousPayload.canvasSegmentId || "");
+        const exact = previous && (!boundClip || boundClip === dependency.previousCanvasSegmentId) ? previous : undefined;
+        const previousIndex = Number(previousPayload.segmentIndex ?? -1);
+        const label = exact && previousIndex >= 0 ? `第 ${previousIndex + 1} 段` : "上一画布 Clip";
+        if (exact?.status === "failed") return `等待${label}重试（续接需要其成片：${String(exact.error || "该段失败").slice(0, 60)}）`;
+        if (exact?.status === "queued" || exact?.status === "running" || dependency.previousActive || !dependency.previousReady) {
+            return `等待${label}视频完成（尾帧/续接需要它）`;
+        }
     }
 
     permission(job: JobRow, pipeline: PipelineRow, gates: GateState): string | undefined {

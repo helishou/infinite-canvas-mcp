@@ -47,7 +47,7 @@ async function observe(ports: RecoveryPorts, taskId: string): Promise<Observatio
 
 /** 直写由任务中心负责，不能重提；旧视频按原协议可无凭证收敛，段提示词与成片必须补写后才算成功。 */
 function planRecovery(job: JobRow, payload: Payload, taskId: string, observation: Observation): Recovery {
-    if (observation.state === "active" && payload.directWrite && job.task_id !== taskId) return { action: "attach" };
+    if (observation.state === "active" && (payload.directWrite || (job.kind === "segment_video" && payload.videoSubmission)) && job.task_id !== taskId) return { action: "attach" };
     if (observation.state !== "succeeded" && observation.state !== "failed") return { action: "ignore" };
     if (job.kind === "render" && (observation.task.id !== taskId || observation.task.kind !== "video-concat"
         || payload.recoveryTaskId !== taskId)) return { action: "ignore" };
@@ -132,9 +132,13 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
         if (!matchesEpisode(job, payload) || ports.locallyRunning(job.id)) continue;
         // ensureSegmentPromptJobRow can reuse a scheduler row without replacing its old
         // recoveryTaskId. Only a missing live binding permits that historical fallback.
-        const taskId = String(job.task_id || (direct ? payload.recoveryTaskId : "") || "");
+        const submission = job.kind === "segment_video" ? payload.videoSubmission as { command?: { idempotencyKey?: string } } | undefined : undefined;
+        const pendingTaskId = !job.task_id ? submission?.command?.idempotencyKey : undefined;
+        const taskId = String(job.task_id || pendingTaskId || (direct ? payload.recoveryTaskId : "") || "");
         if (!taskId && !(job.kind === "render" && payload.renderSubmissionPending)) continue;
         const observation: Observation = taskId ? await observe(ports, taskId) : { state: "unknown" };
+        if (pendingTaskId && ("task" in observation)
+            && (observation.task.id !== pendingTaskId || observation.task.kind !== "canvas-h3-run")) continue;
         let plan: Recovery = taskId ? planRecovery(job, payload, taskId, observation)
             : { action: "fail", message: RENDER_SUBMISSION_UNKNOWN, retry: false };
         if (plan.action === "ignore") continue;
@@ -158,14 +162,18 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                     renderRecoveryStorageKey: payload.renderRecoveryStorageKey || (typeof key === "string" ? key : undefined) });
             }
             if (plan.action === "attach") {
-                store.backfillTaskId(job.id, taskId);
+                if (pendingTaskId) store.markRunning(job.id, taskId);
+                else store.backfillTaskId(job.id, taskId);
             } else if (plan.action === "succeed") {
                 if (!direct && job.kind !== "render") store.markRunning(job.id, taskId);
                 store.succeed(job.id, direct
                     ? { recoveredFromTask: taskId, directWriteReconciled: true }
                     : { recoveredFromTask: taskId, recoveryFingerprint: String(payload.recoveryFingerprint || ""),
                         segmentId: String(payload.segmentId || "") });
-                if (job.kind === "segment_video") ports.recordVideo(job, payload, taskId);
+                if (job.kind === "segment_video") {
+                    store.setJobRecovery(job.id, { videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined });
+                    ports.recordVideo(job, payload, taskId);
+                }
                 const message = direct
                     ? `直写队列对账：${job.id} 的撰写任务 ${taskId} 已成功，作业行收敛为 succeeded（不重复调用）`
                     : `付费结果回收：${job.stage}/${job.kind} (${job.id}) 的任务 ${taskId} 已成功、产物已写回，直接收敛为成功（不重复调用、不重复扣费）`;
@@ -173,6 +181,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
             } else if (plan.action === "fail") {
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
                 if (!direct && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, null);
+                if (job.kind === "segment_video") store.setJobRecovery(job.id, { videoSubmission: undefined, awaitingObservationForTaskId: undefined });
                 store.fail(job.id, plan.message);
                 const context = direct ? "直写队列对账" : "任务终态对账";
                 store.log(dramaId, `${context}：${job.stage}/${job.kind} (${job.id}) ${plan.message}`,

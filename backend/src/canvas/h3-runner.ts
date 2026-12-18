@@ -208,7 +208,10 @@ export class CanvasH3Runner {
             const sameInput = stableH3Fingerprint(normalized) === stableH3Fingerprint(originalInput);
             const plan = pending && this.planner.plansForTask(duplicate).find((item) => item.nodeId === pending.nodeId && item.segmentId === pending.segmentId);
             const sameClip = plan && this.planner.clips.cacheState(normalized, plan, normalized.params || {}, new Map()).fingerprint === pending.firstPassFingerprint;
-            if (!sameInput || (duplicate.status === "awaiting_confirmation" && !sameClip)) {
+            // A keyed, explicit selection requires an exact receipt. Do not return
+            // a different key that could disappear from the active set before replay.
+            const requiresExactReceipt = Boolean(clientTaskId && normalized.requireMatchingOutput && (normalized.segmentId || normalized.segmentIds?.length));
+            if (requiresExactReceipt || !sameInput || (duplicate.status === "awaiting_confirmation" && !sameClip)) {
                 throw Object.assign(
                     new Error(`H3 Clip 正被任务 ${duplicate.id} 占用；请先完成或放弃该任务`),
                     { code: "H3_CLIP_OCCUPIED", taskId: duplicate.id },
