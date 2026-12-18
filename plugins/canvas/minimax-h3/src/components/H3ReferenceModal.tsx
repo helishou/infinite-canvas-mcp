@@ -27,6 +27,7 @@ function editableReferenceRole(ref: H3Ref): H3ReferenceRole {
 type Props = {
     ctx: CanvasNodeContext;
     refItem: H3Ref;
+    previewMedia?: Pick<H3Ref, "url" | "storageKey">;
     characters: Array<{ id: string; name: string; previewUrl?: string }>;
     group?: H3CharacterGroup;
     onApply: (ref: H3Ref, characterPatch?: H3CharacterGroupEditPatch) => void;
@@ -37,11 +38,11 @@ type Props = {
     onClose: () => void;
 };
 
-export function H3ReferenceModal({ ctx, refItem, characters, group, onApply, onReplaceFromCanvas, onRemoveRef, onRemoveStoryboardImage, onDeleteGroup, onClose }: Props) {
+export function H3ReferenceModal({ ctx, refItem, previewMedia = refItem, characters, group, onApply, onReplaceFromCanvas, onRemoveRef, onRemoveStoryboardImage, onDeleteGroup, onClose }: Props) {
     const characterReference = Boolean(group) || Boolean(refItem.nodeId && ctx.getNode(refItem.nodeId)?.type === "character");
     const characterVoice = Boolean(group && refItem.type === "audio");
     const sourceRole = editableReferenceRole(refItem);
-    const mediaUrl = refItem.url || (refItem.storageKey ? ctx.mediaUrl(refItem.storageKey) : "");
+    const mediaUrl = previewMedia.storageKey ? ctx.mediaUrl(previewMedia.storageKey) : previewMedia.url;
     const [role, setRole] = useState<H3ReferenceRole>(characterReference ? sourceRole : editableReferenceRole(refItem));
     const [usage, setUsage] = useState<H3ReferenceUsage>(characterReference ? "reference" : refItem.usage || "reference");
     const [description, setDescription] = useState(refItem.description || "");

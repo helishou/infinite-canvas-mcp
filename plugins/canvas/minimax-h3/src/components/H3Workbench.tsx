@@ -8,7 +8,8 @@ import type { H3CharacterGroup, H3CharacterGroupEditPatch, H3Ref, H3Segment } fr
 import { segmentsFor } from "../hooks/useH3Segments";
 import { useH3LocalView } from "../hooks/useH3LocalView";
 import { useDisplaySegments } from "../hooks/useDerivedStoryboardTracks";
-import { applyCharacterGroupEdits, deriveProductionLookGroup, h3OutputName, inferReferenceRole, newReferenceCandidates, promoteCharacterSourceReferences, refsForSegment, removeCharacterGroup, replaceSegmentReference, resolveProductionLookChange, resultUrl, sameReferenceUse, syncCharacterGroupFromSource, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
+import { useH3ReferenceDisplay } from "../hooks/useH3ReferenceDisplay";
+import { applyCharacterGroupEdits, deriveProductionLookGroup, fixedManualArchiveImage, h3OutputName, inferReferenceRole, newReferenceCandidates, promoteCharacterSourceReferences, refsForSegment, removeCharacterGroup, replaceSegmentReference, resolveProductionLookChange, resultUrl, sameReferenceUse, syncCharacterGroupFromSource, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
 import { CharacterGroupParseError, isH3OutputVideoDrop, normalizeDroppedH3Ref, h3RefCandidates, orderedGroupStoryboardRefs, readCharacterGroupFromDrop, readCharacterGroupFromNode, readCharacterImagesFromDrop, readH3Refs, refreshSmartImageReference, storyboardSubjectIdsForNode } from "../services/h3-refs";
 import { sameRef } from "../services/h3-compatibility";
 import { patchSelectedSegment } from "../services/h3-segment-utils";
@@ -33,6 +34,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
     const segments = useMemo(() => segmentsFor(sharedMetadata), [sharedMetadata]);
     // 分镜格显示用派生轨（owner = 制作稿 shot.keyframes）：画布上那份副本可能停在上一次成功编译。
     const { display: displaySegments } = useDisplaySegments(ctx, segments, segments.length);
+    const displayReference = useH3ReferenceDisplay(ctx, displaySegments);
     const ctxRef = useRef(ctx);
     ctxRef.current = ctx;
     const storedSelectedId = String(metadata.selectedSegmentId || "");
@@ -67,7 +69,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         ctx.updateMetadata({ selectedSegmentId: selected?.id || segments[0].id });
     }, [ctx, segments, selected?.id, storedSelectedId]);
     const upstream = readH3Refs(ctx);
-    const selectedRefs = selected ? refsForSegment(selected) : [];
+    const selectedRefs = selected ? refsForSegment(selected).map(ref => displayReference(selected, ref)) : [];
     const outputs = useMemo(() => {
         const segmentByUrl = new Map<string, string>();
         const rawOutputs: Array<unknown> = [];
@@ -547,7 +549,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             const candidates = h3RefCandidates([node], ctx.node.id, ctx.getNodes(), ctx.getConnections()).map((item) => item.ref).filter((ref) => pick.types.includes(ref.type));
             if (!candidates.length) { message.warning("所选节点没有相同类型的素材，未替换当前引用"); return; }
             // 复用原 bindingId 与职责：分镜轨卡片留在原位只换素材，不会留下空卡也不会多出一格。
-            const updated = replaceSegmentReference(segment, pick.replaceRef, candidates);
+            const updated = replaceSegmentReference(segment, pick.replaceRef, candidates, node.type === "scene");
             if (updated === segment) { message.warning("所选素材已存在于当前 Clip，未替换引用"); return; }
             setEditingRef(null);
             commitSegmentChange(updated, true);
@@ -568,7 +570,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         }
         const pickedCandidates = h3RefCandidates([node], ctx.node.id, ctx.getNodes(), ctx.getConnections()).map((item) => item.ref).filter((ref) => pick.types.includes(ref.type));
         if (!pickedCandidates.length) { message.warning(`所选节点没有可用作 ${pick.types.join("／")} 的参考素材，未加入引用`); return; }
-        if (!addNodeRefs(pick.segmentId, pick.slotIndex, pickedCandidates)) {
+        if (!addNodeRefs(pick.segmentId, pick.slotIndex, pickedCandidates.map(ref => fixedManualArchiveImage(ref, node.type === "scene")))) {
             message.info("该素材已在当前 Clip 用作同一用途，未重复加入");
         }
     };
@@ -673,7 +675,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         // ref2va 的图片槽位不设数量上限；i2v / fl2v 的图片槽位是固定语义（首帧 / 首尾帧）才受限。
         const max = ref.type === "image" ? (mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Number.POSITIVE_INFINITY) : 3;
         if (refs.filter((item) => item.type === ref.type).length >= max || refs.some((item) => sameReferenceUse(item, ref))) return;
-        commitSegmentChange(withSegmentRefs(selected, [...refs, ref]), true);
+        commitSegmentChange(withSegmentRefs(selected, [...refs, fixedManualArchiveImage(ref)]), true);
     };
     const addCanvasReference = (detail: Record<string, unknown>) => {
         const x = Number(detail.clientX);
@@ -741,7 +743,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         const max = targetMode === "i2v" ? 1 : targetMode === "fl2v" ? 2 : Number.POSITIVE_INFINITY;
         const targetRefs = refsForSegment(target);
         if (targetRefs.filter((item) => item.type === "image").length >= max || targetRefs.some((item) => sameReferenceUse(item, ref))) return;
-        commitSegmentChange(withSegmentRefs(target, [...targetRefs, ref]), true);
+        commitSegmentChange(withSegmentRefs(target, [...targetRefs, fixedManualArchiveImage(ref, sourceNode?.type === "scene")]), true);
     };
     useEffect(() => {
         const onStart = (event: Event) => { const detail = (event as CustomEvent<Record<string, unknown>>).detail || {}; if (detail.targetNodeId === ctx.node.id) setCanvasReferenceDragOver(true); };
@@ -811,13 +813,13 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         <H3RulerScrubber key="ruler-scrubber" ctx={ctx} segments={displaySegments} total={total} previewH={effPreviewH} />
         <H3WorkbenchToolbar key="workbench-toolbar" ctx={ctx} metadata={metadata} segments={segments} selected={selected} selectedIndex={selectedIndex} playhead={playhead} total={total} fmt={fmt} onPlayAll={playAll} patchSelected={patchSelected} />
         <SmartStoryboardModal key="storyboard-modal" ctx={ctx} metadata={metadata} upstream={upstream} open={smartStoryboardOpen} uploads={smartStoryboardUploads} setUploads={setSmartStoryboardUploads} onClose={() => setSmartStoryboardOpen(false)} />
-        {editingRef && currentEditingRef ? <H3ReferenceModal key={`reference-modal:${editingRef.segmentId}:${currentEditingRef.bindingId || currentEditingRef.assetId || currentEditingRef.url}`} ctx={ctx} refItem={currentEditingRef} characters={referencedCharacters} group={editingModalGroup} onApply={applyReferenceEdit} onReplaceFromCanvas={requestCanvasRefReplace} onRemoveRef={removeEditingReference} onRemoveStoryboardImage={removeEditingStoryboardImage} onDeleteGroup={editingRefGroup ? deleteReferenceGroup : undefined} onClose={() => setEditingRef(null)} /> : null}
+        {editingRef && currentEditingRef ? <H3ReferenceModal key={`reference-modal:${editingRef.segmentId}:${currentEditingRef.bindingId || currentEditingRef.assetId || currentEditingRef.url}`} ctx={ctx} refItem={currentEditingRef} previewMedia={editingRefSegment ? displayReference(editingRefSegment, currentEditingRef) : currentEditingRef} characters={referencedCharacters} group={editingModalGroup} onApply={applyReferenceEdit} onReplaceFromCanvas={requestCanvasRefReplace} onRemoveRef={removeEditingReference} onRemoveStoryboardImage={removeEditingStoryboardImage} onDeleteGroup={editingRefGroup ? deleteReferenceGroup : undefined} onClose={() => setEditingRef(null)} /> : null}
         <div key="workbench-body" ref={bodyRef} className="minimax-wb-body">
             <div key="player-stage" className="minimax-player-stage"><H3PreviewPlayer key={`${showLivePreview ? "live" : "result"}-${previewKind}`} ctx={ctx} url={previewStorageKey ? ctx.mediaUrl(previewStorageKey) : preview} kind={previewKind} aspectRatio={String(selected?.aspectRatio || metadata.aspectRatio || "16:9 (Widescreen)")} storageKey={previewStorageKey} name={previewName} livePreview={showLivePreview} playhead={playhead} timelineOffset={resultUrl(selected?.result) ? Number(selected?.start || 0) : 0} clipDuration={resultUrl(selected?.result) ? Number(selected?.duration || 0) : undefined} playToken={playToken} playRequest={playRequest} nextUrl={nextUrl} preloadNext={preloadNext} onEnded={advancePlayback} onPlayheadTick={livePlayheadTick} /></div>
             <div key="prompt-side" className="minimax-prompt-side"><H3ClipSettingsPanel ctx={ctx} metadata={metadata} selected={selected} submitting={submittingSegments.has(String(selected?.id || ""))} patchSelected={patchSelected} patchAllSettings={patchAllSettings} /></div>
-        <H3Timeline key="timeline" ctx={ctx} segments={displaySegments} selected={selected} total={total} onRemoveRef={removeTimelineRef} onEditRef={(segmentId, ref) => setEditingRef({ segmentId, ref })} onRequestReplaceRef={beginCanvasRefReplace} onRequestPickRef={requestCanvasRefPick} onRequestPickStoryboardShot={requestStoryboardShotPick} pickingShotKey={pickingRef?.shotId ? `${pickingRef.segmentId}:${pickingRef.shotId}` : undefined} onSegmentChange={commitSegmentChange} pickingKey={pickingRef ? `${pickingRef.segmentId}:${pickingRef.slotIndex}` : undefined} onPlayAll={playAll} fmt={fmt} />
+        <H3Timeline key="timeline" ctx={ctx} segments={displaySegments} displayReference={displayReference} selected={selected} total={total} onRemoveRef={removeTimelineRef} onEditRef={(segmentId, ref) => setEditingRef({ segmentId, ref })} onRequestReplaceRef={beginCanvasRefReplace} onRequestPickRef={requestCanvasRefPick} onRequestPickStoryboardShot={requestStoryboardShotPick} pickingShotKey={pickingRef?.shotId ? `${pickingRef.segmentId}:${pickingRef.shotId}` : undefined} onSegmentChange={commitSegmentChange} pickingKey={pickingRef ? `${pickingRef.segmentId}:${pickingRef.slotIndex}` : undefined} onPlayAll={playAll} fmt={fmt} />
             <H3MaterialLibrary key="material-library" ctx={ctx} outputs={outputs} segments={segments} selected={selected} patchSelected={patchSelected} />
-            <H3CurrentClipPanel key="current-clip-panel" ctx={ctx} selected={selected} selectedIndex={selectedIndex} imageRefs={imageRefs} videoRefs={videoRefs} audioRefs={audioRefs} patchSelected={patchSelected} fmt={fmt} onOpenStoryboard={() => setSmartStoryboardOpen(true)} />
+            <H3CurrentClipPanel key="current-clip-panel" ctx={ctx} selected={selected} selectedIndex={selectedIndex} displayReference={displayReference} imageRefs={imageRefs} videoRefs={videoRefs} audioRefs={audioRefs} patchSelected={patchSelected} fmt={fmt} onOpenStoryboard={() => setSmartStoryboardOpen(true)} />
         </div>
         <div key="status" className="minimax-wb-status"><H3StatusBadge status={submittingSegments.has(String(selected?.id || "")) && !["queued", "loading", "awaiting_confirmation"].includes(currentRuntime.status) ? "preparing" : currentRuntime.status} error={String(selected?.errorDetails || metadata.errorDetails || metadata.error || "")} failureLayer={String(selected?.failureLayer || "")} onRetry={() => requestH3Run(ctx, false, true)} />{String(metadata.smartStoryboardStatus || "") === "loading" ? <span style={{ marginLeft: 8, color: "#f59e0b", fontSize: 14 }}>智能分镜正在分析参考图并生成提示词，请稍候…</span> : null}{String(metadata.smartStoryboardStatus || "") === "success" ? <span style={{ marginLeft: 8, color: "#22c55e", fontSize: 14 }}>智能分镜已完成</span> : null}{String(metadata.smartStoryboardStatus || "") === "error" ? <span style={{ marginLeft: 8, color: "#ef4444", fontSize: 14 }}>智能分镜生成失败</span> : null}</div>
     </div>;

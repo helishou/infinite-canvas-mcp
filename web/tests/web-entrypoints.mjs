@@ -89,7 +89,11 @@ try {
     await page.locator("[data-new-drama-select-all]").click();
     assert.equal(await chapters.getByRole("checkbox", { checked: true }).count(), 2);
 
-    for (const [route, name] of [["/director", "新建空白项目"], ["/assets", "新增资产"], ["/prompts", "新增自定义提示词"]]) {
+    await go("/director?from=legacy#director");
+    await page.waitForURL("**/drama-studio?from=legacy#director");
+    await page.getByRole("button", { name: "新建短剧", exact: true }).waitFor();
+
+    for (const [route, name] of [["/assets", "新增资产"], ["/prompts", "新增自定义提示词"]]) {
         await go(route);
         await click("button", name);
         await page.getByRole("dialog").first().waitFor();

@@ -49,6 +49,8 @@ export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-s
 export { isSegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 import type { ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { studioClipReferences } from "./studio-clip-references";
+import { projectStudioReferenceMediaEvent } from "./studio-reference-media-event";
+import type { CanvasDeltaProject } from "@/lib/canvas/canvas-delta";
 import { readStudioAssetExtraction, selectAssetExtractionText } from "./studio-asset-extraction";
 import {
     buildAssetExtractPrompt,
@@ -810,8 +812,28 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             if ((event as CustomEvent<{ canvasId?: string }>).detail?.canvasId !== currentCanvasId) return;
             void refreshStudioClipInputs(queryClient, [backendUrl, dramaId], currentEpisodeId, currentCanvasId);
         };
+        let comparedCanvas: CanvasDeltaProject | undefined;
+        const onCanvasEvent = (event: Event) => {
+            const detail = (event as CustomEvent<{ type?: string; entityId?: string }>).detail;
+            if (detail?.type !== "canvas.updated" || detail.entityId !== currentCanvasId) return;
+            const key = studioEpisodeCanvasQuery([backendUrl, dramaId], currentEpisodeId, currentCanvasId).queryKey;
+            const cached = queryClient.getQueryData<CanvasDeltaProject>(key);
+            const canvas = Number(comparedCanvas?.revision || 0) > Number(cached?.revision || 0) ? comparedCanvas : cached;
+            const draft = queryClient.getQueryData<EpisodeProduction>(studioProductionQuery([backendUrl, dramaId], currentEpisodeId).queryKey)?.draft;
+            const projected = projectStudioReferenceMediaEvent(canvas, currentCanvasId, currentEpisodeId, draft, detail);
+            if (projected) {
+                // Keep the latest comparison while GET is in flight. A→B→A
+                // must cancel the B read even though the old query still shows A.
+                comparedCanvas = projected;
+                void refreshStudioClipInputs(queryClient, [backendUrl, dramaId], currentEpisodeId, currentCanvasId);
+            }
+        };
         window.addEventListener("drama-production:refresh-storyboard-track", onCommitted);
-        return () => window.removeEventListener("drama-production:refresh-storyboard-track", onCommitted);
+        window.addEventListener("backend-event", onCanvasEvent);
+        return () => {
+            window.removeEventListener("drama-production:refresh-storyboard-track", onCommitted);
+            window.removeEventListener("backend-event", onCanvasEvent);
+        };
     }, [backendUrl, currentCanvasId, currentEpisodeId, detailReady, dramaId, queryClient]);
 
     // 先订阅当前集的制作稿、批次和画布，避免直达末集时排在整剧请求后面。

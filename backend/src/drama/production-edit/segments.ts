@@ -332,7 +332,13 @@ function replaceClipReferences(existing: Record<string, any>, op: Op<"set_segmen
         const prior = current.get(id);
         if (key && key !== prior?.storageKey && !ctx.db.getMediaFile(key)) throw new Error("CLIP_REFERENCE_MEDIA_MISSING: 参考素材尚未入库");
         // Preserve untouched selection metadata and explicit same-media roles.
-        nextBindings.set(id, { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) });
+        const next = { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) };
+        if (ref.mediaBinding === "fixed_archive") {
+            delete next.sourceNodeId;
+            delete next.resultSelectionPolicy;
+            delete next.pictureBindingId;
+        } else if (ref.sourceNodeId) delete next.mediaBinding;
+        nextBindings.set(id, next);
     }
     const referenceOrder = clipReferenceOrder(op.order!, nextBindings.keys(), existing.h3CharacterGroups);
     const disabled = op.disabled && new Set(op.disabled);

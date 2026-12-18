@@ -468,3 +468,37 @@ test("source-only re-projection distinguishes semantic uses, and deletion exclud
     assert.deepEqual(make([scene, tail, composition], [], [{ ...tail, id: "old-tail-id" }]),
         ["scene", "composition"], "persisted exclusion survives rederived binding IDs without deleting another use");
 });
+
+test("writing a fixed H3 replacement clears the former live source without changing other bindings", async t => {
+    const f = await boundClip(t, "Linked <Picture 1>; neighbor <Picture 2>.");
+    const image = (storageKey: string) => ({ storageKey, content: "/media/" + encodeURIComponent(storageKey) });
+    const linked = { ...slot("a", "image", "blocking"), sourceNodeId: "fixture-source", resultSelectionPolicy: { mode: "node_selection" } };
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [
+        { type: "add_node", id: "fixture-source", nodeType: "image", title: "fixture image",
+            position: { x: 0, y: 0 }, width: 160, height: 160, metadata: image("image:a") },
+        { type: "update_h3_segment", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+            patch: { referenceBindings: [linked, slot("b")], referenceOrder: ["a", "b"] } },
+    ], { operationId: "create-live-ref-source", runtimeWrite: true });
+    t.mock.method(f.db, "getMediaFile", (key: string) => ({ storageKey: key }));
+    const selected = { ...slot("a", "image", "blocking"), storageKey: "image:pinned", assetId: "asset-fixed", mediaBinding: "fixed_archive" };
+    await f.service.edit("episode", f.request("replace-with-fixed-image", {
+        canvasEdit: f.address(), order: ["a", "b"], disabled: [], additionsMode: "replace",
+        additions: [selected, slot("b")], excluded: [linked],
+    }));
+    const assertPinned = () => {
+        const current = f.clip();
+        const authored = current.referenceBindings.find((ref: any) => ref.id === "a");
+        assert.equal(authored.sourceNodeId, undefined);
+        assert.equal(authored.resultSelectionPolicy, undefined);
+        assert.equal(authored.mediaBinding, "fixed_archive");
+        assert.deepEqual(compileReferenceSubmission(f.project(), current).references.map(ref => [ref.id, ref.storageKey]),
+            [["a", "image:pinned"], ["b", "image:b"]]);
+        assert.equal(current.prompt, "Linked <Picture 1>; neighbor <Picture 2>.");
+    };
+    assertPinned();
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [{
+        type: "update_node", id: "fixture-source", metadata: image("image:changed"),
+    }], { operationId: "replace-source-in-place", runtimeWrite: true });
+    await f.prepare("reproject-fixed-image");
+    assertPinned();
+});

@@ -641,16 +641,13 @@ function characterEditorReference(ctx: CanvasNodeContext, segment: H3Segment | u
 export function H3PromptSection({
   ctx,
   selected,
-  imageRefs: imageRefsInput,
+  imageRefs,
   videoRefs,
   audioRefs,
   patchSelected,
   onOpenStoryboard,
 }: Props) {
   const locale = useH3Locale();
-  const imageRefs = useMemo(() => selected
-    ? refsForSubmission(selected).filter((ref) => ref.type === "image")
-    : imageRefsInput, [selected, imageRefsInput]);
   const editorRef = useRef<CanvasTextEditorHandle | null>(null);
   const textTarget = useMemo(() => ({ nodeId: ctx.node.id, segmentId: selected?.id, field: "prompt" as const }), [ctx.node.id, selected?.id]);
   // Bind synchronously: after switching Clips, even the first render must read that Clip's document.

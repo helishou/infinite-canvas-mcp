@@ -5,6 +5,8 @@ import {
     applyCharacterGroupEdits,
     deriveProductionLookGroup,
     displayReferenceName,
+    effectiveImageDisplay,
+    fixedManualArchiveImage,
     newReferenceCandidates,
     promoteCharacterSourceReferences,
     refsForSegment,
@@ -15,8 +17,10 @@ import {
     upsertCharacterGroup,
     withSegmentRefs,
     removeCharacterGroup,
+    replaceSegmentReference,
     segmentRefsPatch,
 } from "./h3-data";
+import { withDerivedStoryboardTrack } from "../hooks/useDerivedStoryboardTracks";
 import type { H3CharacterGroup, H3Ref, H3Segment } from "../types";
 
 import { characterGroupBindings, compileReferenceSubmission } from "../../../../../canvas-agent/src/canvas/reference-contract";
@@ -379,4 +383,67 @@ test("picking a node can add the same image for another purpose without duplicat
     const clip = withSegmentRefs({ id: "clip", taskMode: "ref2va" }, [first, ...newReferenceCandidates([first], [image])]);
     assert.deepEqual(refsForSubmission(clip).map(ref => [ref.storageKey, ref.usage]), [["image:shared", "first_frame"], ["image:shared", "reference"]]);
     assert.deepEqual(newReferenceCandidates(refsForSubmission(clip), [image, first]), []);
+});
+
+test("manual picks, drops and replacements pin an archive without changing live bindings", () => {
+    const chosen: H3Ref = { type: "image", url: "", storageKey: "image:chosen", name: "构图", role: "blocking", nodeId: "source", assetId: "changing-catalog" };
+    const pin = fixedManualArchiveImage(chosen);
+    const dropped = fixedManualArchiveImage({ ...chosen, nodeId: undefined, assetId: undefined });
+    const before = withSegmentRefs({ id: "clip", duration: 5, taskMode: "ref2va" }, [{ ...chosen, storageKey: "image:old" }]);
+    const target = refsForSegment(before)[0];
+    const overwritten = replaceSegmentReference(before, target, [chosen]);
+    const project = { nodes: [{ id: "source", type: "image", metadata: { storageKey: "image:next" } }],
+        referenceCatalog: [{ id: "changing-catalog", label: "更新后的主图", mediaType: "image", storageKey: "image:next" }] };
+    for (const segment of [withSegmentRefs(before, [pin]), withSegmentRefs(before, [dropped]), overwritten]) {
+        const binding = segment.referenceBindings![0];
+        assert.equal(binding.mediaBinding, "fixed_archive");
+        assert.equal(binding.sourceNodeId, undefined);
+        // Even an older/imported catalog with a source on the same asset ID cannot move a pin.
+        const candidate = { ...segment, referenceBindings: [{ ...binding, assetId: "changing-catalog", sourceNodeId: "source" }] };
+        assert.deepEqual(compileReferenceSubmission(project, candidate).references.map(ref => ref.storageKey), ["image:chosen"]);
+    }
+    assert.equal(overwritten.referenceBindings![0].id, target.bindingId);
+    assert.equal(compileReferenceSubmission(project, before).references[0].storageKey, "image:next");
+    const scene = { ...chosen, role: "scene" as const };
+    assert.equal(fixedManualArchiveImage(scene, true), scene);
+    const storyboard = { ...chosen, role: "storyboard" as const };
+    assert.equal(fixedManualArchiveImage(storyboard), storyboard);
+});
+
+test("read-only H3 media resolves legacy live slots like Studio/submission, without rewriting stored references", () => {
+    const image: H3Ref = { url: "/media/image%3Aold", storageKey: "image:old", type: "image", name: "图片", role: "blocking", nodeId: "source", assetId: "catalog" };
+    const pinned = fixedManualArchiveImage({ ...image, usage: "first_frame" });
+    const legacy = { ...image, usage: "last_frame" as const };
+    const catalogOnly = { ...image, assetId: "catalog-only", nodeId: undefined, name: "独立目录图", storageKey: "image:catalog-old" };
+    const segment = withSegmentRefs({ id: "formal", duration: 7, prompt: "图 <Picture 1> 与 <Picture 2>" }, [pinned, legacy, catalogOnly]);
+    const original = structuredClone(segment);
+    const [fixed, live, byCatalog] = refsForSubmission(segment);
+    assert.equal(live.storageKey, "image:old");
+    const graph = { nodes: [{ id: "source", type: "image", metadata: { storageKey: "image:new" } }],
+        referenceCatalog: [{ id: "catalog-only", label: "目录图", mediaType: "image", storageKey: "image:catalog-new" }] };
+    const overlay = effectiveImageDisplay(graph, segment);
+    assert.deepEqual(overlay.get(live.bindingId!), { storageKey: "image:new", url: "/media/image%3Anew", mimeType: undefined });
+    assert.equal(overlay.get(byCatalog.bindingId!)?.storageKey, "image:catalog-new");
+    assert.equal(overlay.has(fixed.bindingId!), false, "fixed image still displays its archived input");
+    assert.deepEqual(compileReferenceSubmission(graph, segment).references.map(ref => ref.storageKey), ["image:old", "image:new", "image:catalog-new"]);
+    assert.deepEqual(segment, original);
+    assert.equal(live.usage, "last_frame");
+});
+
+test("a delayed Shot track refresh never replaces current ordinary H3 references", () => {
+    const image = (id: string, role: H3Ref["role"], value: string) => ({
+        id, assetId: value, label: id, mediaType: "image" as const, role: role!, storageKey: value,
+        enabled: true, usage: "reference" as const, tags: [],
+    });
+    const keyframe = image("kf", "storyboard", "image:kf-previous");
+    const current = image("manual", "blocking", "image:current");
+    const newOrdinary = image("new", "prop", "image:added");
+    const clip = { id: "clip", referenceBindings: [current, keyframe, newOrdinary] };
+    const staleTrack = { clip: { referenceBindings: [image("manual", "blocking", "image:old"), image("kf", "storyboard", "image:kf-new")],
+        storyboardShots: [{ id: "shot", referenceBindingId: "kf", duration: 4 }], duration: 4 } };
+    const overlay = withDerivedStoryboardTrack(clip, staleTrack);
+    assert.deepEqual(overlay.referenceBindings?.map(ref => [ref.id, ref.storageKey]), [
+        ["manual", "image:current"], ["kf", "image:kf-new"], ["new", "image:added"],
+    ]);
+    assert.deepEqual(clip.referenceBindings, [current, keyframe, newOrdinary]);
 });

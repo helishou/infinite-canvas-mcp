@@ -39,7 +39,7 @@ export function ordinaryReferenceEditChanged(before: Record<string, any>, after:
         const bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref));
         const order = new Map((Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).map((id: string, index: number) => [id, index]));
         bindings.sort((a: Record<string, any>, b: Record<string, any>) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
-        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", referenceUse(ref), ref.enabled !== false]));
+        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", referenceUse(ref), ref.mediaBinding, ref.enabled !== false]));
     };
     return fingerprint(before) !== fingerprint(after);
 }
@@ -183,7 +183,7 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                         .filter((ref: Record<string, unknown>) => {
                             const id = String(ref.id || ""), key = String(ref.storageKey || "");
                             return !(id ? additions.some(candidate => candidate.id === id && candidate.storageKey === ref.storageKey
-                                && candidate.role === ref.role && referenceUse(candidate) === referenceUse(ref))
+                                && candidate.role === ref.role && referenceUse(candidate) === referenceUse(ref) && candidate.mediaBinding === ref.mediaBinding)
                                 : key && additionKeys.has(key));
                         })
                         .filter((ref: Record<string, unknown>, index: number, all: Array<Record<string, unknown>>) =>

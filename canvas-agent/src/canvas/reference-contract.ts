@@ -63,6 +63,8 @@ export type ReferenceBinding = {
     groupId?: string;
     outfitId?: string;
     resultSelectionPolicy?: NodeImageSelectionPolicy;
+    /** A manually chosen archive is immutable even if its original canvas node or catalog cover changes. */
+    mediaBinding?: "fixed_archive";
 };
 
 export type ReferenceIssue = { severity: "error" | "warning"; code: string; message: string; bindingId?: string };
@@ -310,6 +312,11 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     const counters: Record<ReferenceMediaType, number> = { image: 0, video: 0, audio: 0 };
     const references = bindings.filter((binding) => binding.enabled).flatMap((binding): CompiledReference[] => {
         const asset = catalog.get(binding.assetId);
+        if (binding.mediaBinding === "fixed_archive" && binding.mediaType === "image" && binding.storageKey) {
+            const ordinal = ++counters.image;
+            return [{ ...binding, sourceNodeId: undefined, mediaType: "image", ordinal, token: `<Picture ${ordinal}>`,
+                url: `/media/${encodeURIComponent(binding.storageKey)}` }];
+        }
         const sourceMedia = sourceMediaOf(project, { ...binding, sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId });
         if (sourceMedia.selectionError) issues.push({ severity: "error", code: "source_result_unavailable", bindingId: binding.id, message: String(sourceMedia.selectionError) });
         const { selectionError: _selectionError, ...resolvedSourceMedia } = sourceMedia;
