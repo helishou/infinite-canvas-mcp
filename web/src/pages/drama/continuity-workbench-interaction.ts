@@ -66,3 +66,18 @@ export function continuityDraftFocusTarget(wasDraft: boolean, isDraft: boolean, 
     if (wasDraft && !isDraft) return confirmed ? '[data-continuity-save-action]' : '[data-continuity-add-here]';
     return undefined;
 }
+
+/** Neighbours of the same state in story order, skipping shots without an appearance. */
+export function continuityAdjacentAppearances<T extends { id?: unknown }>(shots: readonly T[], selectedShotId: string, appears: (shotId: string) => boolean) {
+    const index = shots.findIndex(shot => String(shot.id) === selectedShotId);
+    if (index < 0) return { previous: undefined, next: undefined };
+    let previous: T | undefined;
+    let next: T | undefined;
+    for (let i = index - 1; i >= 0; i--) {
+        if (appears(String(shots[i].id))) { previous = shots[i]; break; }
+    }
+    for (let i = index + 1; i < shots.length; i++) {
+        if (appears(String(shots[i].id))) { next = shots[i]; break; }
+    }
+    return { previous, next };
+}

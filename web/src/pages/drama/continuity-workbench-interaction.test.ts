@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityShotAppendPosition, continuityInlineReturnFocus, continuityRowInsertTarget, continuitySecondLabel } from './continuity-workbench-interaction';
+import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityShotAppendPosition, continuityInlineReturnFocus, continuityRowInsertTarget, continuitySecondLabel, continuityAdjacentAppearances } from './continuity-workbench-interaction';
 const complete = { shotId: 'S', factId: 'F', frame: '12', after: 'known', reason: '明确登记发生变化', sourceBlockId: 'B' };
 test('draft focus follows entry, confirmation and cancellation without moving on edits', () => {
     assert.equal(continuityDraftFocusTarget(false, true, false), '[data-continuity-frame-slider]');
@@ -96,4 +96,13 @@ test('shot-level append follows existing changes, skips absence, and does not in
     assert.equal(continuityShotAppendPosition(view), 37);
     assert.equal(continuityShotAppendPosition({ ...view, markers: [{ frame: 59, event: { id: 'E' } }] }), 72);
     assert.equal(continuityShotAppendPosition({ ...view, markers: [{ frame: 95, event: { id: 'E' } }] }), undefined);
+});
+
+test('adjacent appearances preserve shot order and respect scope, skipping absent shots', () => {
+    const shots = ["S1", "S2", "S3", "S4", "S5"].map(id => ({ id }));
+    const appears = (id: string) => ["S1", "S3", "S5"].includes(id);
+    assert.deepEqual(continuityAdjacentAppearances(shots, "S3", appears), { previous: shots[0], next: shots[4] });
+    assert.deepEqual(continuityAdjacentAppearances(shots, "S2", appears), { previous: shots[0], next: shots[2] });
+    assert.deepEqual(continuityAdjacentAppearances(shots.slice(0, 4), "S3", appears), { previous: shots[0], next: undefined });
+    assert.deepEqual(continuityAdjacentAppearances(shots, "not-in-scene", appears), { previous: undefined, next: undefined });
 });

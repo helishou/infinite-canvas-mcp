@@ -236,3 +236,10 @@
 .continuity-live-inspector>footer.continuity-footer-with-save>div{grid-column:1/-1}
 .continuity-live-inspector>footer.continuity-footer-with-save>p{padding:0;margin:0}
 .continuity-empty-save{display:flex;align-items:center;gap:10px;color:var(--muted-foreground);font-size:12px}
+
+.continuity-appearance-nav{display:flex;justify-content:space-between;gap:6px;margin-top:7px}
+.continuity-appearance-nav>button{display:inline-flex;align-items:center;gap:4px;min-height:28px;padding:3px 6px;border-radius:6px;color:var(--muted-foreground);font-size:12px;white-space:nowrap}
+.continuity-appearance-nav>button:not(:disabled):hover{color:var(--foreground);background:var(--muted)}
+.continuity-appearance-nav>button:disabled{opacity:.45;cursor:default}
+.continuity-appearance-nav>button:first-child svg{transform:rotate(180deg)}
+.continuity-appearance-nav>button:last-child svg{order:1}

@@ -126,6 +126,23 @@ try {
     assert.equal(await save.count(), 0);
     await grid.locator('[data-continuity-shot-id="SH02"]').click();
     await grid.getByText("未选中出镜状态", { exact: true }).waitFor();
+    await page.goto(url + "?scenario=appearances");
+    const appearanceNav = inspector.getByRole("navigation", { name: "同一状态的出镜镜头" });
+    const previousAppearance = appearanceNav.getByRole("button", { name: "上次出镜" });
+    const nextAppearance = appearanceNav.getByRole("button", { name: "下次出镜" });
+    const gridScroll = grid.locator(".continuity-grid-scroll");
+    assert.equal(await previousAppearance.isDisabled(), true);
+    await nextAppearance.click();
+    await inspector.getByText("翠子在远处再次出镜", { exact: true }).waitFor();
+    assert.equal(await nextAppearance.isDisabled(), true);
+    assert.ok(await gridScroll.evaluate(el => el.scrollLeft > 0), "reveal the far shot inside the grid");
+    assert.equal(await save.count(), 0, "appearance navigation must not edit the ledger");
+    await previousAppearance.click();
+    assert.equal(await gridScroll.evaluate(el => el.scrollLeft), 0);
+    await grid.getByRole("button", { name: /定位变化/ }).click();
+    assert.deepEqual(await page.locator("[data-continuity-index-event]").evaluateAll(
+        items => items.map(item => item.getAttribute("data-continuity-index-event"))
+    ), ["EV_GRIP", "EV_RELEASE"], "sort by shot before using a shot-local frame");
     // The same events have a searchable, accessible index, independent of grid scroll.
     for (const [width, dark] of [[1440, false], [1024, true], [390, true], [320, false]]) {
         await page.setViewportSize({ width, height: 844 });

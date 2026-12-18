@@ -1,5 +1,5 @@
 import { useMobileBack } from "@/hooks/use-mobile-back";
-import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityShotAppendPosition, continuityInlineReturnFocus, continuityRowInsertTarget } from "./continuity-workbench-interaction";
+import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityShotAppendPosition, continuityInlineReturnFocus, continuityRowInsertTarget, continuityAdjacentAppearances } from "./continuity-workbench-interaction";
 import { ContinuityEventFields } from "./continuity-event-fields";
 import { continuityChangeFormInput, continuityChangePosition, type ContinuityChangeInput } from "./continuity-event-draft";
 import { continuityEventPositionPatch } from "./continuity-event-anchor";
@@ -47,6 +47,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
     const locatorTrigger = useRef<HTMLButtonElement>(null);
     const [locatedEventId, setLocatedEventId] = useState<string>();
     const workbenchRoot = useRef<HTMLElement>(null);
+    const gridScroll = useRef<HTMLDivElement>(null);
     const inspectorBody = useRef<HTMLDivElement>(null), inlineBody = useRef<HTMLDivElement>(null);
     const triggerElement = useRef<HTMLElement | null>(null);
     const editContext = useRef({ disabled, source }); editContext.current = { disabled, source };
@@ -162,6 +163,13 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
     const explicitView = explicitFact && explicitShot ? viewFor(String(explicitFact.id), String(explicitShot.id)) : undefined;
     const explicitSelection = explicitFact && explicitShot && explicitView ? { fact: explicitFact, shot: explicitShot, view: explicitView } : undefined;
     const selected = explicitSelection || candidates.find(item => item.fact.id === selection?.factId && item.shot.id === selection?.shotId) || candidates.find(item => item.shot.id === selection?.shotId) || (selection ? undefined : candidates.find(item => expanded.has(String(owner.get(String(item.fact.id))?.id)) && item.view.markers.length) || candidates.find(item => item.view.markers.length) || candidates[0]);
+    const visibleAppearance = (factId: string, shotId: string) => {
+        const view = viewFor(factId, shotId);
+        return Boolean(view?.timelineWindows.length && !view.contextOnly);
+    };
+    const adjacentAppearances = !compactEditor && selected
+        ? continuityAdjacentAppearances(visibleShots, String(selected.shot.id), shotId => visibleAppearance(String(selected.fact.id), shotId))
+        : undefined;
     const selectedEvent = selected && selection?.eventId ? records(ledger.events).find(row => row.id === selection.eventId && row.fact_id === selected.fact.id && row.shot_id === selected.shot.id && row.timeline_id === timelineId) : undefined;
     const event = selectedEvent || (!selection ? selected?.view.markers[0]?.event : undefined);
     useEffect(() => { if (inspectorBody.current) inspectorBody.current.scrollTop = 0; }, [Boolean(changeDraft), event?.id, selected?.shot.id, selected?.fact.id]);
@@ -173,6 +181,22 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
         && (subjectFilter === "all" || scopedFactIds.has(String(event.fact_id))) && (sceneFilter === "all" || scopedShotIds.has(String(event.shot_id)))
         && !viewFor(String(event.fact_id), String(event.shot_id))?.markers.some(marker => marker.event.id === event.id));
     const select = (factId: string, shotId: string, eventId?: string, frame?: number) => setSelection({ factId, shotId, eventId, frame });
+    const jumpToAppearance = (shotId: string) => {
+        if (!selected || changeDraft || creating) return;
+        const factId = String(selected.fact.id);
+        const subject = owner.get(factId);
+        if (subject) setExpanded(previous => new Set(previous).add(String(subject.id)));
+        select(factId, shotId);
+        const viewport = gridScroll.current;
+        const column = viewport?.querySelector<HTMLElement>(`[data-continuity-shot-id="${CSS.escape(shotId)}"]`);
+        if (!viewport || !column) return;
+        const box = column.getBoundingClientRect();
+        const view = viewport.getBoundingClientRect();
+        const labelWidth = viewport.querySelector(".continuity-label-cell")?.getBoundingClientRect().width || 0;
+        const left = view.left + labelWidth, right = view.left + viewport.clientWidth;
+        if (box.left < left) viewport.scrollLeft += box.left - left;
+        else if (box.right > right) viewport.scrollLeft += box.right - right;
+    };
     const shortFact = (fact: Row) => String(fact.display_name || fact.name || fact.property || display.fact(String(fact.id)));
     const subjectName = (subject: Row) => subject.legacyUnregistered
         ? label("unregisteredSubject", { id: subject.legacyObjectId || subject.display_name })
@@ -474,7 +498,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
                     </button>)}
                 </details>}
                 {compactEditor && viewMode === "changes" ? renderChangeIndex() : <>
-                <div className="continuity-grid-scroll" tabIndex={0} aria-label={label("grid")}> <div className="continuity-grid" style={{ "--continuity-columns": visibleShots.length } as CSSProperties}>
+                <div ref={gridScroll} className="continuity-grid-scroll" tabIndex={0} aria-label={label("grid")}> <div className="continuity-grid" style={{ "--continuity-columns": visibleShots.length } as CSSProperties}>
                     <div className="continuity-grid-row continuity-ruler"><div className="continuity-label-cell">{label("subjectProperty")}</div>{visibleShots.map(shot => {
                         const clips = records(source.segments), clipIndex = clips.findIndex(clip => (clip.shot_ids || []).includes(shot.id)), clip = clips[clipIndex], nextClip = clips[clipIndex + 1];
                         const boundary = showClips && clip && nextClip && clip.shot_ids?.at(-1) === shot.id;
@@ -503,7 +527,16 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
                 {compactEditor && selected && <div className="continuity-story-context"><strong>{display.target(selected.shot.id)}</strong><span>{context?.title}</span><p>{String(selected.shot.visual || selected.shot.description || context?.text || "")}</p></div>}
             </div>
             <aside className="continuity-live-inspector" aria-label={label("inspector")}>
-                <header>{selected && <Button className="float-right" type="text" size="small" disabled={Boolean(changeDraft)} onClick={() => actions.openEntry("facts", selected.fact)}>{t("director.workspace.continuity.crud.stateDefinition")}</Button>}<h3>{selected ? display.fact(String(selected.fact.id)) : label("emptySelection")}</h3>{selected && <p>{display.target(String(selected.shot.id))}{compactEditor && !changeDraft && event && Number.isFinite(eventFrame) ? ` · ${label("localFrameOnly", { frame: eventFrame })}` : ""}</p>}</header>
+                <header>{selected && <Button className="float-right" type="text" size="small" disabled={Boolean(changeDraft)} onClick={() => actions.openEntry("facts", selected.fact)}>{t("director.workspace.continuity.crud.stateDefinition")}</Button>}<h3>{selected ? display.fact(String(selected.fact.id)) : label("emptySelection")}</h3>{selected && <p>{display.target(String(selected.shot.id))}{compactEditor && !changeDraft && event && Number.isFinite(eventFrame) ? ` · ${label("localFrameOnly", { frame: eventFrame })}` : ""}</p>}{adjacentAppearances && (adjacentAppearances.previous || adjacentAppearances.next) && <nav className="continuity-appearance-nav" aria-label={label("appearanceNavigation")}>
+                    {([["previous", adjacentAppearances.previous], ["next", adjacentAppearances.next]] as const).map(([direction, shot]) => {
+                        const action = label(direction === "previous" ? "previousAppearance" : "nextAppearance");
+                        return <button key={direction} type="button" data-continuity-appearance={direction}
+                            aria-label={action} title={shot ? display.target(shot.id) : action}
+                            disabled={!shot || Boolean(changeDraft) || creating} onClick={() => shot && jumpToAppearance(shot.id)}>
+                            <ChevronRight size={14} aria-hidden="true" /><span>{action}</span>
+                        </button>;
+                    })}
+                </nav>}</header>
                 <div ref={inspectorBody} className="continuity-inspector-body">
                     {!compactEditor && selected && !changeDraft && (selected.shot.visual || selected.shot.description || context?.text) && <details className="continuity-inspector-shot-context">
                         <summary>{label("shotContext")}</summary><p>{String(selected.shot.visual || selected.shot.description || context?.text || "")}</p>
