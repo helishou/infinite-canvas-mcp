@@ -697,8 +697,13 @@ try {
     const alias = backendAlias;
     await connectionDialog.getByLabel("后台地址", { exact: true }).fill(alias.origin);
     await connectionDialog.getByRole("button", { name: "连接并重新加载", exact: true }).click();
-    await connectionPage.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click();
-    await connectionPage.waitForURL(web + "/canvas");
+    // The switch reloads the same URL; URL equality alone can match the old document.
+    await Promise.all([
+        connectionPage.waitForEvent("framenavigated", {
+            predicate: (frame) => frame === connectionPage.mainFrame() && frame.url() === web + "/canvas",
+        }),
+        connectionPage.getByRole("dialog").filter({ hasText: "切换此窗口的后台？" }).getByRole("button", { name: "验证并连接", exact: true }).click(),
+    ]);
     await waitForCanvasApp(connectionPage);
     assert.equal(await connectionPage.evaluate(async () => (await import("/tests/canvas-command-harness.ts")).getBackendUrl()), alias.origin);
     assert.equal(await connectionPeer.evaluate(() => localStorage.getItem("backend-url")), alias.origin);
