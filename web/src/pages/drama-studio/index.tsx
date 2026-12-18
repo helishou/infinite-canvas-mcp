@@ -31,6 +31,7 @@ import {
     Pencil,
     BookOpen,
     BookOpenText,
+    ListChecks,
     ScrollText,
     Film,
     Scissors,
@@ -131,18 +132,18 @@ const TOP_TAB_ICONS: Record<TopTab, typeof Clapperboard> = {
     "待处理": Inbox,
     "设置": Settings2,
 };
-/** 影策详情区分页：剧本 / 分镜 / 成片（截图实测，只有这三个）。 */
-const WORKSPACE_TABS: Array<{ key: DetailTab; label: string }> = [
-    { key: "story", label: "剧本" },
-    { key: "shots", label: "分镜" },
-    { key: "clips", label: "成片" },
+/** 制作台直接打开本集账本，不经过旧版制作台。 */
+type StudioWorkspaceTab = DetailTab | "continuity";
+const WORKSPACE_TABS: Array<{ key: StudioWorkspaceTab; label: string; icon: typeof Clapperboard }> = [
+    { key: "story", label: "剧本", icon: ScrollText },
+    { key: "continuity", label: "连续性账本", icon: ListChecks },
+    { key: "shots", label: "分镜", icon: Clapperboard },
+    { key: "clips", label: "成片", icon: Film },
 ];
-const DETAIL_WORKSPACES: DetailTab[] = ["story", "shots", "clips"];
-/** 本地辅助 workspace 归到影策哪一页高亮（工具菜单入口不额外占 tab）。 */
+/** 未单列为页签的辅助工作区沿用所属页签。 */
 const WORKSPACE_PARENT: Partial<Record<DirectorWorkspace, DirectorWorkspace>> = {
     overview: "story",
     assets: "story",
-    continuity: "shots",
     production: "shots",
     advanced: "clips",
 };
@@ -766,11 +767,11 @@ function DramaStudioInner() {
         for (const key of ["workspace", "seriesView", "seriesTab"]) params.delete(key);
         setQuery(params, { replace: true });
     };
-    // 影策详情区只有 剧本/分镜/成片 三页；工具菜单里的辅助 workspace 也合法，不回退。
+    // 主导航和工具菜单共用同一组可深链的工作区。
     const ALL_WORKSPACES: DirectorWorkspace[] = ["story", "shots", "clips", "overview", "assets", "continuity", "production", "advanced"];
     const workspace = (ALL_WORKSPACES.includes(urlWorkspace as DirectorWorkspace) ? urlWorkspace : "story") as DirectorWorkspace;
-    const activeStudioTab = ((DETAIL_WORKSPACES.includes(workspace as DetailTab) ? workspace : WORKSPACE_PARENT[workspace]) || "story") as DetailTab;
-    const detailTab = activeStudioTab;
+    const activeStudioTab = WORKSPACE_TABS.find(tab => tab.key === workspace || tab.key === WORKSPACE_PARENT[workspace])?.key ?? "story";
+    const detailTab: DetailTab = activeStudioTab === "continuity" ? "shots" : activeStudioTab;
     const [search, setSearch] = useState("");
     // 影策 episode-rail.tsx:78：搜索防抖，输入时列表不卡顿（React 内置 useDeferredValue，纯 UI）。
     const deferredSearch = useDeferredValue(search);
@@ -2634,7 +2635,6 @@ function DramaStudioInner() {
             { key: "story", label: "剧本分场", onClick: () => openWorkspace("story") },
             { key: "assets", label: "设定与资产库", onClick: () => openWorkspace("assets") },
             { key: "shots", label: "分镜全屏工作台", onClick: () => openWorkspace("shots") },
-            { key: "continuity", label: "连续性 / 尾帧台账", onClick: () => openWorkspace("continuity") },
             { key: "clips", label: "成片与交付", onClick: () => openWorkspace("clips") },
             // 影策没有这个入口：这是制作稿快照 diff（诊断用），不要与用户可见的「段版本/资产版本」混淆。
             { key: "versions", label: "制作稿快照对比", onClick: () => {
@@ -2676,7 +2676,7 @@ function DramaStudioInner() {
             {
                 key: "tools",
                 icon: <Wand2 className="size-3.5" />,
-                title: "工具：影策制作能力（分镜/资产/连续性/成片/版本/导演讨论）",
+                title: "工具：影策制作能力（分镜/资产/成片/版本/导演讨论）",
                 label: <span data-studio-tools-menu>工具…</span>,
                 children: toolsMenu.items ?? [],
             },
@@ -3178,7 +3178,7 @@ function DramaStudioInner() {
 
                 {/* 右栏：详情 */}
                 <section className={cn("flex min-w-0 flex-1 flex-col bg-background", episodeRailOpen && topTab === "制作" && "max-lg:hidden")}>
-                    {/* 详情头：影策只在「制作」页显示集头 + 剧本/分镜/成片分页 */}
+                    {/* 详情头：显示本集信息和制作工作区页签 */}
                     {topTab === "制作" ? <div data-studio-episode-header className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1.5 border-b border-border px-2 py-2 lg:gap-y-2 lg:px-5">
                         <div className="grid w-full min-w-0 grid-cols-[auto_minmax(0,1fr)_auto_auto] items-center gap-x-1.5 gap-y-0.5 lg:flex lg:w-auto lg:flex-1 lg:flex-wrap lg:gap-x-3 lg:gap-y-2">
                             <button type="button" data-studio-open-episodes aria-controls="studio-episodes" aria-expanded={episodeRailOpen}
@@ -3250,11 +3250,11 @@ function DramaStudioInner() {
                         {/* 右组：分页 + 「…」+ 主操作。shrink-0 保证按钮自身不被压缩；整组放不下时由外层
                             flex-wrap 换行，且组内也允许换行——任何宽度都不会把按钮推出可视区。 */}
                         <div className="ml-auto flex max-w-full shrink-0 flex-wrap items-center justify-end gap-1.5 max-lg:w-full lg:gap-2">
-                            <div className="flex items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:p-1" aria-label="制作工作台">
+                            <div className="flex max-w-full flex-wrap items-center rounded-lg border border-border p-0.5 max-lg:flex-1 lg:p-1" aria-label="制作工作台">
                                 {WORKSPACE_TABS.map((tab) => {
                                     /* 影策 .drama-tab：高 30 / 左右内边距 16 / 图标 14 + 8 间距，整枚按钮可点；
                                        本地原先只有 8px 内边距且无图标，热区比影策窄一截。 */
-                                    const TabIcon = tab.key === "story" ? ScrollText : tab.key === "shots" ? Clapperboard : Film;
+                                    const TabIcon = tab.icon;
                                     return (
                                     <button
                                         key={tab.key}

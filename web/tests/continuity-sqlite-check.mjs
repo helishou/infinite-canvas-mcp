@@ -84,6 +84,28 @@ try {
         await tab.goto(url, { waitUntil: "domcontentloaded", timeout: 180000 });
         return tab;
     };
+    // Users reach the same ledger from the new Studio's primary navigation.
+    const entryPage = await openEditor(origin + "/drama-studio?dramaId=drama&episodeId=ep");
+    const tabs = entryPage.locator("[data-studio-episode-header] [data-studio-workspace]");
+    const entry = tabs.filter({ hasText: "连续性账本" });
+    await entry.waitFor();
+    assert.deepEqual(await tabs.allTextContents(), ["剧本", "连续性账本", "分镜", "成片"]);
+    await entry.click();
+    await entryPage.locator('[data-studio-continuity] [data-continuity-shot-id="SH01"]').waitFor();
+    assert.equal(await entry.getAttribute("aria-pressed"), "true");
+    assert.equal(new URL(entryPage.url()).searchParams.get("workspace"), "continuity");
+    await entryPage.reload();
+    await entryPage.locator('[data-studio-continuity] [data-continuity-shot-id="SH01"]').waitFor();
+    await entryPage.setViewportSize({ width: 390, height: 844 });
+    for (const tab of await tabs.all()) {
+        const box = await tab.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= 391, "tab must remain inside the mobile viewport");
+    }
+    await tabs.filter({ hasText: "剧本" }).click();
+    await entryPage.locator("[data-studio-continuity]").waitFor({ state: "detached" });
+    await entryPage.context().close();
+    console.log("Studio continuity: direct tab, ledger data, reload, mobile navigation passed.");
+
     page = await openEditor(studioUrl);
     const grid = page.locator("[data-continuity-timeline]");
     const routeError = page.getByRole("heading", { level: 1, name: "页面渲染出错", exact: true });
