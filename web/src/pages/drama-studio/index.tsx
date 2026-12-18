@@ -3348,7 +3348,7 @@ function DramaStudioInner() {
                                     <CheckCheck className="size-3.5 shrink-0" />
                                     <div className="min-w-0 flex-1">
                                         <div className="font-medium">{sampleReview ? "样片已完成，确认画风与角色形象" : "本集视频提示词已就绪，等待你的确认"}</div>
-                                        <div className="text-sky-700/80 dark:text-sky-200/70">{sampleReview ? "在成片页看样片；满意后确认，其余各集继续全自动推进。" : "核对各段提示词与参考图；确认后按剧情段顺序生成视频。"}</div>
+                                        <div className="text-sky-700/80 dark:text-sky-200/70">{sampleReview ? "在成片页看样片；满意后确认，其余各集继续全自动推进。" : "核对各段提示词与参考图；确认后交给制作队列生成，进度可在底部队列查看。"}</div>
                                     </div>
                                     <button
                                         type="button"
@@ -3366,7 +3366,7 @@ function DramaStudioInner() {
                                 <div data-studio-banner="sample-waiting" className="mx-5 mt-3 flex shrink-0 flex-wrap items-center gap-2 rounded-md border border-border bg-card px-3 py-2 text-[11px] text-muted-foreground">
                                     <div className="min-w-0 flex-1">
                                         <div className="font-medium text-foreground">剧本已就绪，等待样片确认</div>
-                                        <div>第 1 集样片确认后，本集会按剧情段顺序生成视频。</div>
+                                        <div>第 1 集样片确认后，本集才能进入视频生成队列。</div>
                                     </div>
                                     <button
                                         type="button"

@@ -52,7 +52,7 @@ try {
             jobs[0] = { id: "b", stage: "bible", status: "queued", waitReason: "等待后台调度" };
             Object.assign(json, { jobId: payload.jobId });
         }
-        if (pathname.endsWith("/pipeline/status")) {
+        if (pathname === "/drama/demo/pipeline/status") {
             await initial.promise;
             if (unavailable) return route.fulfill({ status: 500, json: { ok: false, error: "暂不可用" } });
             Object.assign(json, {
@@ -67,6 +67,7 @@ try {
     const heading = page.locator("[data-studio-genesis-heading]");
     const phase = key => page.locator('[data-studio-genesis-step="' + key + '"]');
     const button = name => page.getByRole("button", { name, exact: true });
+    const queueToggle = page.locator("[data-studio-queue-toggle]");
     const capture = async name => {
         if (process.env.CANVAS_TEST_ARTIFACTS) await page.screenshot({ path: path.join(process.env.CANVAS_TEST_ARTIFACTS, "studio-" + name + ".png") });
     };
@@ -78,15 +79,20 @@ try {
         if (expected !== "active") assert.equal(await genesis.locator('[data-step-state="active"]').count(), 0);
     }
 
-    const url = origin + "/tests/studio-refresh.html?dramaId=demo&workspace=series&seriesView=planning&seriesTab=source";
-    await page.goto(url);
+    // Enter the workbench itself. The series deep link opens the planning modal
+    // over this surface and is not the entry point for production controls.
+    const url = origin + "/tests/studio-refresh.html?dramaId=demo";
+    const firstStatusRequest = page.waitForRequest(request => new URL(request.url()).pathname === "/drama/demo/pipeline/status");
+    await Promise.all([page.goto(url), firstStatusRequest]);
     await expectState("checking");
     assert.equal(await button("开始制作").count(), 0);
     initial.resolve();
     await expectState("draft", "read", "done");
     assert.match(await heading.textContent(), /未开始/);
     assert.equal(await page.getByText(/正在分集/).count(), 0);
-    await button("展开队列").click();
+    assert.equal(await queueToggle.getAttribute("aria-expanded"), "false");
+    await queueToggle.click();
+    assert.equal(await queueToggle.getAttribute("aria-expanded"), "true");
     await page.getByText("还没有调度记录").waitFor();
     await capture("draft");
 
