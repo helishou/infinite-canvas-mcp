@@ -27,7 +27,7 @@ import { flushAgentPromptQueue, hydrateAgentPromptQueue, useAgentStore, type Age
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { discoverBackendToken, editEpisodeProduction, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionReadiness, type BackendTokenResponse } from "@/services/backend-api";
-import { markProductionEntry, productionPresentationPath, productionTarget, type ProductionDestination } from "@/lib/production-navigation";
+import { productionPresentationPath, productionTarget, type ProductionDestination } from "@/lib/production-navigation";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { productionObjectForPresentation, productionObjectPath, productionObjectPrompt } from "@/lib/production-object";
@@ -1344,7 +1344,6 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
                     follow.setTarget({ ...owner, workId, runId: presentation.runId || runId, threadId: activeThreadId, destination });
                     follow.setPresentation(presentation);
                     const path = productionPresentationPath(presentation, undefined, destination);
-                    if (path.startsWith("/director/")) markProductionEntry();
                     if (follow.guardReason) follow.setPendingPresentation(presentation);
                     else {
                         if (presentation.canvasId && view !== "studio") {

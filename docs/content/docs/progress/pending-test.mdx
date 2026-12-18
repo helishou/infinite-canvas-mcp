@@ -1002,10 +1002,9 @@ Inline `h3_update_clips` also requires `expectedRevision`; frozen `preparedId` m
 
 ## Director Studio entry points
 
-- Desktop and mobile navigation open Director Studio directly. Search existing canvases or create an independent production without a series or episode.
-- The canvas toolbar shortcut, linked episode action and legacy episode URL share the Backend production. Switching projects must isolate drafts; episode and linked-canvas entry points must restore the same window-local draft.
-- The creative brief prepares a request in the chat input without sending or generating. Existing Agent drafts, attachments and active tasks remain intact. JSON import is available under Advanced.
-- Check creation/read failure recovery, both languages and mobile navigation. `node scripts/test-director-navigation.mjs` covers entry points, draft ownership and absence of generation through isolated pages and API fixtures.
+- Open a drama from Projects and confirm it opens Studio. Old production, director, episode and scene bookmarks keep their selected context and do not render a second workbench; old standalone canvas links open the canvas.
+- In Studio, open **Tools → Drama planning** and check that source text and topic can still be edited. Importing a script should open the source tab in Studio.
+- Run `cd web && node tests/director-studio-navigation.mjs` for the real-router regression with isolated API fixtures. Canvas controls and draft recovery should remain available from the canvas.
 
 ## Legacy receipt migration and startup
 

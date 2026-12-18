@@ -14,7 +14,6 @@ test("directory filters are deep-linkable while legacy entry points retain their
     assert.equal(projectDirectoryType("/projects", new URLSearchParams("type=drama")), "drama");
     assert.equal(projectDirectoryType("/projects", new URLSearchParams("type=unknown")), "all");
     assert.equal(projectDirectoryType("/canvas", new URLSearchParams("mode=choose&type=drama")), "canvas");
-    assert.equal(projectDirectoryType("/production", new URLSearchParams("type=canvas")), "drama");
 });
 
 test("search and type changes preserve Agent bootstrap hash, query context and legacy search scope", () => {
@@ -70,19 +69,17 @@ test("unread ownership stays conservative until a successful empty episode list 
 test("canvas and production views use the same encoded project ID and preserve bootstrap query/hash", () => {
     const search = "mode=choose&nodeId=node%2Fone&segmentId=part&from=agent";
     const hash = "#agentUrl=https%3A%2F%2Flocalhost&agentToken=example";
-    const canvas = canvasProjectDestination("same/id", "canvas", `?${search}`, hash);
-    const production = canvasProjectDestination("same/id", "production", search, hash);
+    const canvas = canvasProjectDestination("same/id", `?${search}`, hash);
     assert.deepEqual(canvas, { to: `/canvas/same%2Fid?${search}${hash}`, replace: true });
-    assert.deepEqual(production, { to: `/director/same%2Fid?${search}${hash}`, replace: true });
-    assert.deepEqual(canvasProjectDestination("same/id", "canvas", "", "#ordinary-anchor"), { to: "/canvas/same%2Fid", replace: false });
+    assert.deepEqual(canvasProjectDestination("same/id", "", "#ordinary-anchor"), { to: "/canvas/same%2Fid", replace: false });
     for (const mode of ["new", "recent", "choose"]) {
-        assert.equal(new URL(canvasProjectDestination("p", "canvas", `mode=${mode}&extra=kept`).to, "https://example.test").searchParams.get("mode"), mode);
+        assert.equal(new URL(canvasProjectDestination("p", `mode=${mode}&extra=kept`).to, "https://example.test").searchParams.get("mode"), mode);
     }
 });
 
 test("drama cards open the drama workbench rather than an internal canvas or stale episode", () => {
     const destination = new URL(dramaProjectDestination("series/id", "dramaId=old&episodeId=other&manage=1&workspace=story&from=agent"), "https://example.test");
-    assert.equal(destination.pathname, "/production");
+    assert.equal(destination.pathname, "/drama-studio");
     assert.equal(destination.searchParams.get("dramaId"), "series/id");
     assert.equal(destination.searchParams.has("episodeId"), false);
     assert.equal(destination.searchParams.has("manage"), false);
@@ -131,7 +128,7 @@ test("legacy folder query values are inert while search and Agent deep links rem
     assert.equal(projectDirectoryType(searched.pathname, query), "canvas");
     const projects = ordinaryCanvasProjects([project("orphan-canvas", "removed"), project("root-canvas")], [], {});
     assert.deepEqual(projects.filter(item => matchesProjectQuery(item.title, query.get("q") || "")).map(item => item.id), ["orphan-canvas"]);
-    const opened = canvasProjectDestination(projects[0].id, "canvas", searched.search, searched.hash);
+    const opened = canvasProjectDestination(projects[0].id, searched.search, searched.hash);
     assert.equal(new URL(opened.to, "https://example.test").pathname, "/canvas/orphan-canvas");
     assert.equal(new URL(opened.to, "https://example.test").searchParams.get("mode"), "choose");
     assert.equal(opened.replace, true);

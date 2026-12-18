@@ -1,10 +1,24 @@
 import assert from "node:assert/strict";
 import { chromium } from "playwright";
+import { createServer } from "vite";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 
 // The fixture replaces fetch and EventSource before importing the real panel. Deny API traffic at the browser boundary too.
-const web = new URL(process.env.CANVAS_TEST_WEB || "http://127.0.0.1:3001");
-const browser = await chromium.launch({ headless: true, ...(process.env.CANVAS_TEST_CHROMIUM ? { executablePath: process.env.CANVAS_TEST_CHROMIUM } : {}) });
+const cacheDir = mkdtempSync(path.join(tmpdir(), "studio-skill-demand-vite-"));
+let server, browser;
 try {
+    if (!process.env.CANVAS_TEST_WEB) {
+        server = await createServer({
+            root: path.resolve(import.meta.dirname, ".."), cacheDir,
+            server: { host: "127.0.0.1", port: 0, hmr: false },
+            optimizeDeps: { entries: ["tests/agent-auto-connect.html"] },
+        });
+        await server.listen();
+    }
+    const web = new URL(process.env.CANVAS_TEST_WEB || `http://127.0.0.1:${server.httpServer.address().port}`);
+    browser = await chromium.launch({ headless: true, ...(process.env.CANVAS_TEST_CHROMIUM ? { executablePath: process.env.CANVAS_TEST_CHROMIUM } : {}) });
     const page = await browser.newPage();
     const leaked = [];
     await page.route("**/*", route => {
@@ -39,5 +53,7 @@ try {
     assert.deepEqual(leaked, []);
     console.log("PASS: hidden connect / invalidation → 0 requests; visible skills + explicit reload → 2; closed invalidation → 0; SSE remains connected");
 } finally {
-    await browser.close();
+    await browser?.close();
+    await server?.close();
+    rmSync(cacheDir, { recursive: true, force: true });
 }

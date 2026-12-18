@@ -1,15 +1,13 @@
 import { diagnosticTouches, mergeScopedCompilationDiagnostics, orderedCompilationDiagnostics, targetCompileReasons } from "./compilation-diagnostics";
 import { matchesProductionAssetNode } from "./production-asset-identity";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
-import { useQuery } from "@tanstack/react-query";
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Alert, App, Button, Input, Select, Tag } from "antd";
-import { ArrowLeft } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Alert, App, Button, Input } from "antd";
 import { WorkspaceViewSwitcher } from "@/components/production/workspace-view-switcher";
 import localforage from "localforage";
 import { nanoid } from "nanoid";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useParams, useSearchParams, createSearchParams } from "react-router-dom";
+import { useNavigate, useSearchParams, createSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
 import { blocksCompilationDiagnostic, isSubjectPromptAssembly, productionEntities, productionSceneEntries, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { backendConnection } from "@/lib/backend-connection";
@@ -20,11 +18,9 @@ import { productionSubtitleTracks } from "@/lib/production-subtitles";
 import { buildCalibrationBindings, calibrateSubtitleTracks, clearSubtitleCalibration, readSubtitleCalibration, writeSubtitleCalibration, type SubtitleCalibration } from "@/lib/subtitle-calibration";
 import { runSubtitleTranscribe } from "@/services/api/subtitle-transcribe";
 import { useAgentStore } from "@/stores/use-agent-store";
-import { useBackendStore } from "@/stores/use-backend-store";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { useWorkbenchCanvas, useCanvasHost } from "@/lib/canvas/canvas-host";
-import { WorkbenchCanvas } from "./workbench-canvas";
 import { ProductionProgressBar } from "./production-progress-bar";
 import { productionCanvasNodes, type ProductionCanvasSnapshot } from "./production-canvas-nodes";
 import { readShotFormDraft, shotFormChanges, shotDraftSourceChanged } from "./subject-shot-draft";
@@ -37,25 +33,23 @@ import { applyBackendCanvasEvent, ensureCanvasProjectLoaded, flushCanvasProjectB
 import { SharedAssetsPicker } from "@/components/production/canvas-production-workspace";
 import {
   submitProductionSceneAction, type ProductionSceneAction, BackendApiError, editEpisodeProduction, previewEpisodeProductionImpact,
-  applyBackendCanvasOperations, fetchBackendCanvasDrama, fetchBackendDramaEpisode, fetchBackendDramaEpisodes, fetchBackendProject, fetchEpisodeProduction,
+  applyBackendCanvasOperations, fetchBackendCanvasDrama, fetchBackendDramaEpisode, fetchBackendProject, fetchEpisodeProduction,
   fetchEpisodeProductionVersions, fetchProductionBatch, fetchProductionBatches,
   fetchProductionReadiness, fetchProductionOperationReceipt, pauseProductionBatch, publishEpisodeProduction, restoreEpisodeProduction, retireProductionBatch,
   checkProductionContinuity, fetchProductionContinuity, type ProductionContinuity,
   resumeProductionBatch, startProductionRun, type DramaEpisode, type EpisodeProduction,
   type ProductionBatch, type ProductionReadiness, type ProductionTarget, type ProductionCanvasContext,
   compileProduction, fetchProductionCompilation, applyProductionCompilation, type ProductionCompilationStatus, type ProductionCompilationDiagnostic,
-  prepareProductionTargets, arrangeProductionScene, ensureEpisodeCanvas, ensureSharedAssetCanvas, fetchProductionCanvasContext,
+  prepareProductionTargets, arrangeProductionScene, ensureSharedAssetCanvas, fetchProductionCanvasContext,
   previewProductionSharedAssetPromotion, promoteExistingProductionSharedAsset,
   backendMediaUrl, startCanvasGeneration, fetchBackendTasks, isBackendAvailabilityError, type BackendRuntimeTask,
 } from "@/services/backend-api";
 import { DirectorPanel, type DirectorWorkspace } from "./director-panel";
 import { type CanvasAssetEditPayload } from "./canvas-asset-edit-modal";
-import { SeriesWorkspaceBody } from "./series-workspace-body";
 import "./production.css";
 import { registerProductionPromptEditor, registerProductionBoundaryEditor, registerProductionClipMembershipEditor, sourceSegmentForCanvasClip } from "@/lib/canvas/production-editing";
-import { dramaWorkbenchEpisode, dramaWorkbenchPath } from "./workbench-entry";
 import { commandNeedsRecovery, commandFailureRecord, normalizeCommandRecovery, commandErrorSummary } from "./production-command-recovery";
-import { productionNavigationGroups, productionTargetTitle, productionWorkspaceQuery, productionWorkspaces, seriesPlanningOption, seriesWorkspaceView, type SeriesWorkspaceView, type ProductionWorkspaceScope } from "./production-workspace";
+import { productionNavigationGroups, productionTargetTitle, productionWorkspaceQuery, productionWorkspaces, type ProductionWorkspaceScope } from "./production-workspace";
 import { ProductionWorkspaceBreadcrumb, ProductionWorkspaceNavigation } from "./production-workspace-navigation";
 import { continuityDiagnosticLocations, frameTimecode } from "./continuity-diagnostic-context";
 import { createManualDirectorAsset } from "./manual-director-assets";
@@ -90,78 +84,7 @@ function sourceDraftDiffersFromSaved(key: string, value: string, director: NonNu
 // 制作工作台以数据库为唯一数据源，不再有本机草稿存储；进入页面时一次性清理旧版本遗留的「unfinished」记录。
 const legacyDraftPurge = (() => { let purged = false; return () => { if (purged) return; purged = true; void localforage.createInstance({ name: "episode-production-drafts", storeName: "unfinished" }).clear().catch(() => undefined); }; })();
 
-export default function ProductionRoute({ dramaId }: { dramaId?: string } = {}) {
-  const [query, setQuery] = useSearchParams(), { t } = useTranslation();
-  const backendUrl = useBackendStore(state => state.url);
-  const currentDramaId = dramaId || "";
-  const episodeQuery = useQuery({
-    queryKey: ["project-directory-episodes", backendUrl, currentDramaId],
-    queryFn: async () => (await fetchBackendDramaEpisodes(currentDramaId)).episodes || [],
-    enabled: Boolean(dramaId),
-  });
-  const episodes = episodeQuery.data;
-  const refreshEpisodes = useCallback(() => {
-    if (!dramaId) return;
-    void episodeQuery.refetch();
-  }, [dramaId, episodeQuery.refetch]);
-  useEffect(() => {
-    window.addEventListener("backend-retry", refreshEpisodes);
-    window.addEventListener("backend-connected", refreshEpisodes);
-    return () => {
-      window.removeEventListener("backend-retry", refreshEpisodes);
-      window.removeEventListener("backend-connected", refreshEpisodes);
-    };
-  }, [refreshEpisodes]);
-  const requestedEpisodeId = query.get("episodeId");
-  const episodeReadError = episodeQuery.error instanceof Error ? episodeQuery.error.message : String(episodeQuery.error || "");
-  const episodesNotice = episodeQuery.isError && !isBackendAvailabilityError(episodeQuery.error) ? <Alert
-    className="mb-5"
-    type="warning"
-    showIcon
-    message={t("director.loadFailed")}
-    description={episodeReadError}
-  /> : undefined;
-  // URL 指向的分集已不存在（如在「剧目」页签中被删除）时清理地址，避免刷新后一直带回退逻辑。
-  useEffect(() => {
-    if (!dramaId || !episodes || episodeQuery.isFetching || episodeQuery.isError || !requestedEpisodeId) return;
-    if (episodes.some(item => item.id === requestedEpisodeId)) return;
-    const next = new URLSearchParams(query);
-    next.delete("episodeId");
-    setQuery(next, { replace: true });
-  }, [dramaId, episodes, episodeQuery.isFetching, episodeQuery.isError, requestedEpisodeId, query, setQuery]);
-  if (!dramaId) return <ProductionEditor />;
-  const seriesContext = { id: dramaId, episodes: episodes || [] };
-  if (!episodes && !episodeQuery.isError) return <div className="p-6">{t("drama.production.loading")}</div>;
-  if (!episodes && episodeQuery.isError) {
-    if (requestedEpisodeId) return <ProductionEditor key={requestedEpisodeId} owner={{ kind: "episode", id: requestedEpisodeId }} series={seriesContext} notice={episodesNotice} />;
-    // 读不到分集列表时不能把空列表当成「这个剧目还没有分集」，只标记列表不可读。
-    return <ProductionEditor key={`series:${dramaId}`} series={seriesContext} episodesUnavailable onSeriesEpisodesChanged={refreshEpisodes} notice={episodesNotice ?? undefined} />;
-  }
-  if (episodes && episodeQuery.isError && requestedEpisodeId && !episodes.some(item => item.id === requestedEpisodeId)) {
-    // A cached list cannot prove the selected episode was deleted while its refresh is failing.
-    return <ProductionEditor key={requestedEpisodeId} owner={{ kind: "episode", id: requestedEpisodeId }} series={seriesContext} notice={episodesNotice} />;
-  }
-  const availableEpisodes = episodes ?? [];
-  let selected;
-  try { selected = dramaWorkbenchEpisode(availableEpisodes, requestedEpisodeId); }
-  catch {
-    // 请求的分集已不存在：回退到最新一集，不再报「分集不属于当前剧目」。
-    if (!availableEpisodes.length) return <ProductionEditor key={`series:${dramaId}`} series={{ id: dramaId, episodes: [] }} onSeriesEpisodesChanged={refreshEpisodes} />;
-    selected = dramaWorkbenchEpisode(availableEpisodes, null);
-  }
-  if (!selected) return <ProductionEditor key={`series:${dramaId}`} series={{ id: dramaId, episodes: [] }} onSeriesEpisodesChanged={refreshEpisodes} notice={episodesNotice ?? undefined} />;
-  return <ProductionEditor key={selected.id} owner={{ kind: "episode", id: selected.id }} series={seriesContext} onSeriesEpisodesChanged={refreshEpisodes} notice={episodesNotice} />;
-}
-
-
-type ProductionEditorProps = { owner?: ProductionCanvasContext["owner"]; embedded?: boolean; dialog?: boolean; hideWorkspaceNavigation?: boolean; series?: { id: string; episodes: DramaEpisode[] }; episodesUnavailable?: boolean; onSeriesEpisodesChanged?: () => void; notice?: ReactNode };
-export function ProductionEditor(props: ProductionEditorProps) {
-  const params = useParams();
-  if (props.embedded) return <ProductionEditorContent {...props} />;
-  // storageKey 与组件 key 同源：画布开合状态按制作对象隔离，刷新后按归属恢复。
-  const ownerKey = `${props.owner?.kind || ""}:${props.owner?.id || params.episodeId || params.projectId || ""}`;
-  return <WorkbenchCanvas key={ownerKey} storageKey={ownerKey}><ProductionEditorContent {...props} /></WorkbenchCanvas>;
-}
+type ProductionEditorProps = { owner: NonNullable<ProductionCanvasContext["owner"]>; dialog?: boolean; hideWorkspaceNavigation?: boolean };
 
 function useOpenCanvasFromQuery(canvasHost: ReturnType<typeof useWorkbenchCanvas>, searchParams: URLSearchParams) {
   const openedRequest = useRef("");
@@ -177,33 +100,19 @@ function useOpenCanvasFromQuery(canvasHost: ReturnType<typeof useWorkbenchCanvas
   return projectId;
 }
 
-function ProductionEditorContent({ owner, embedded = false, dialog = false, hideWorkspaceNavigation = false, series, episodesUnavailable = false, onSeriesEpisodesChanged, notice }: ProductionEditorProps) {
+export function ProductionEditor({ owner, dialog = false, hideWorkspaceNavigation = false }: ProductionEditorProps) {
   const canvasHost = useWorkbenchCanvas();
   const surfaceHost = useCanvasHost();
-  const params = useParams();
   const folders = useCanvasStore(state => state.folders);
-  const workspaceCanvasContext = useProductionWorkspaceStore(state => state.context);
-  const episodeId = owner?.kind === "episode" ? owner.id : owner ? "" : params.episodeId || "";
-  const projectId = owner?.kind === "canvas" ? owner.id : owner ? "" : params.projectId || "";
+  const episodeId = owner.kind === "episode" ? owner.id : "";
+  const projectId = owner.kind === "canvas" ? owner.id : "";
   const contextProjectId = projectId;
   const [routeSearchParams, routeSetSearchParams] = useSearchParams();
-  const searchParams = embedded && surfaceHost ? surfaceHost.search : routeSearchParams;
-  const setSearchParams: typeof routeSetSearchParams = embedded && surfaceHost ? (next, options) => surfaceHost.navigate({ search: createSearchParams(typeof next === "function" ? next(searchParams) : next).toString() }, options) : routeSetSearchParams;
-  const requestedCanvasId = useOpenCanvasFromQuery(canvasHost, searchParams);
-  useEffect(() => {
-    if (embedded || !requestedCanvasId || searchParams.get("openCanvasId") !== requestedCanvasId) return;
-    setSearchParams(current => {
-      const next = new URLSearchParams(current);
-      next.delete("openCanvasId");
-      return next;
-    }, { replace: true });
-  }, [embedded, requestedCanvasId, searchParams, setSearchParams]);
-  const returnToDramas = searchParams.get("from") === "dramas" || Boolean(episodeId) || (Boolean(series) && !projectId && !episodeId);
-  const backPath = returnToDramas ? "/projects?type=drama" : "/projects?type=canvas";
+  const searchParams = surfaceHost ? surfaceHost.search : routeSearchParams;
+  const setSearchParams: typeof routeSetSearchParams = surfaceHost ? (next, options) => surfaceHost.navigate({ search: createSearchParams(typeof next === "function" ? next(searchParams) : next).toString() }, options) : routeSetSearchParams;
+  useOpenCanvasFromQuery(canvasHost, searchParams);
   const target = useMemo<ProductionTarget>(() => projectId ? { projectId } : episodeId, [projectId, episodeId]);
-  // 只有剧目身份、没有分集或画布目标：跳过逐集取数，只渲染全剧规划工作区。
-  const seriesOnly = Boolean(series) && !projectId && !episodeId;
-  const productionOwner = useMemo(() => owner || (projectId ? { kind: "canvas" as const, id: projectId } : { kind: "episode" as const, id: episodeId }), [owner, projectId, episodeId]);
+  const productionOwner = owner;
   const navigate = useNavigate();
   const { t } = useTranslation();
   const { message, modal } = App.useApp();
@@ -321,27 +230,15 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   const pending = (value: PendingCommand | null) => { value = value ? normalizeCommandRecovery(value) : null; commandNoticeRef.current = value; pendingCommandRef.current = commandNeedsRecovery(value) ? value : null; setPendingCommand(value); };
   const setPendingRun = (value: PendingRunStart | null) => { pendingRunStartRef.current = value; setPendingRunStart(value); };
   const editorRootRef = useRef<HTMLElement>(null);
-  const workspaceContentRef = useRef<HTMLElement>(null);
-  // The content slot is shared. Do not inherit a previous workspace's scroll offset.
-  // Explicit deep links are positioned by the target effect after the workspace renders.
-  useLayoutEffect(() => {
-    if (!embedded && workspaceContentRef.current) workspaceContentRef.current.scrollTop = 0;
-  }, [embedded, workspace]);
   const routeWorkspace = searchParams.get("workspace") as DirectorWorkspace | null;
-  const seriesView = seriesWorkspaceView(searchParams.get("seriesView"));
-  // 旧链接 ?seriesView=adapt：小说改编已并入原剧本页签，落到那里。
-  const rawSeriesTab = searchParams.get("seriesTab");
-  const seriesTab: "settings" | "source" | undefined = searchParams.get("seriesView") === "adapt" && !rawSeriesTab
-    ? "source"
-    : rawSeriesTab === "settings" || rawSeriesTab === "source" ? rawSeriesTab : undefined;
   const routeTarget = searchParams.get("target") || "";
   const routeNodeId = searchParams.get("nodeId") || "";
   const routeSegmentId = searchParams.get("segmentId") || "";
   const routeWorkId = searchParams.get("workId") || "";
 
-  const navigateWorkspace = (next: DirectorWorkspace, targetFocus?: { kind: string; id: string }, nextSeriesView?: SeriesWorkspaceView, nextSeriesTab?: "settings") => {
+  const navigateWorkspace = (next: DirectorWorkspace, targetFocus?: { kind: string; id: string }) => {
     useProductionFollowStore.getState().pause(t("productionCanvas.manualPause"));
-    setSearchParams(productionWorkspaceQuery(searchParams, next, { embedded, target: targetFocus, seriesView: nextSeriesView, seriesTab: nextSeriesTab }), { replace: true });
+    setSearchParams(productionWorkspaceQuery(searchParams, next, { embedded: true, target: targetFocus }), { replace: true });
   };
 
   const load = useCallback(async (isActive: () => boolean = () => true, preserveBrief = false) => {
@@ -398,7 +295,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   }, [target, projectId, contextProjectId, episodeId, productionOwner.kind, productionOwner.id, t, beginContinuityRead, finishContinuityRead]);
 
   useEffect(() => {
-    if (seriesOnly || !production?.draft.director || workspace !== "continuity") return;
+    if (!production?.draft.director || workspace !== "continuity") return;
     const key = `${productionOwner.kind}:${productionOwner.id}:continuity:${continuitySnapshot}:${production.revision}`;
     if (supplementalReads.current.has(key)) return;
     const read = beginContinuityRead(continuitySnapshot);
@@ -410,10 +307,10 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       if (finishContinuityRead(read)) setLoadError(String(error));
     }).finally(() => supplementalReads.current.delete(key));
     supplementalReads.current.set(key, pendingRead.then(() => undefined));
-  }, [seriesOnly, workspace, production?.revision, production?.draft.director?.sourceHash, productionOwner.kind, productionOwner.id, continuitySnapshot, target, beginContinuityRead, finishContinuityRead]);
+  }, [workspace, production?.revision, production?.draft.director?.sourceHash, productionOwner.kind, productionOwner.id, continuitySnapshot, target, beginContinuityRead, finishContinuityRead]);
 
   useEffect(() => {
-    if (seriesOnly || !production || workspace !== "advanced") return;
+    if (!production || workspace !== "advanced") return;
     const key = `${productionOwner.kind}:${productionOwner.id}:versions:${production.revision}`;
     if (supplementalReads.current.has(key)) return;
     let active = true;
@@ -424,10 +321,10 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     }).finally(() => supplementalReads.current.delete(key));
     supplementalReads.current.set(key, pendingRead.then(() => undefined));
     return () => { active = false; };
-  }, [seriesOnly, workspace, production?.revision, productionOwner.kind, productionOwner.id, continuityOwnerKey, target]);
+  }, [workspace, production?.revision, productionOwner.kind, productionOwner.id, continuityOwnerKey, target]);
 
   useEffect(() => {
-    if (seriesOnly || workspace !== "assets" || !productionContext || !canvasId
+    if (workspace !== "assets" || !productionContext || !canvasId
       || productionContext.owner?.kind !== productionOwner.kind || productionContext.owner?.id !== productionOwner.id) return;
     const sharedCanvasId = String(productionContext.sharedAssetCanvasId || "");
     if (!sharedCanvasId || sharedCanvasId === canvasId) return;
@@ -461,13 +358,12 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       window.removeEventListener("backend-events-reset", refreshSharedCanvas);
       window.removeEventListener("backend-connected", refreshSharedCanvas);
     };
-  }, [seriesOnly, workspace, productionContext, canvasId, productionOwner.kind, productionOwner.id, continuityOwnerKey]);
+  }, [workspace, productionContext, canvasId, productionOwner.kind, productionOwner.id, continuityOwnerKey]);
 
   useEffect(() => {
-    const canvasOwner = workspaceCanvasContext?.owner;
-    const ownerMatchesCanvas = Boolean(canvasOwner && canvasOwner.kind === productionOwner.kind && canvasOwner.id === productionOwner.id);
-    if ((embedded || ownerMatchesCanvas) && production) useProductionWorkspaceStore.getState().setSnapshot(productionOwner.id, production, readiness);
-  }, [embedded, productionOwner.id, productionOwner.kind, production, readiness, workspaceCanvasContext?.owner?.kind, workspaceCanvasContext?.owner?.id]);
+    if (production) useProductionWorkspaceStore.getState().setSnapshot(productionOwner.id, production, readiness);
+  }, [productionOwner.id, production, readiness]);
+
   useEffect(() => {
     if (!production) return;
     const remote = String(production.draft.director?.source.brief || "");
@@ -476,11 +372,11 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     priorFormalBrief.current = remote;
   }, [production?.draft.director?.source.brief]);
   useEffect(() => {
-    if (embedded && owner) useProductionWorkspaceStore.getState().setCommandBusy(productionOwner.id, busy || Boolean(pendingCommand));
-  }, [embedded, owner, productionOwner.id, busy, pendingCommand]);
+    if (owner) useProductionWorkspaceStore.getState().setCommandBusy(productionOwner.id, busy || Boolean(pendingCommand));
+  }, [owner, productionOwner.id, busy, pendingCommand]);
   useEffect(() => {
-    if (embedded && owner) useProductionWorkspaceStore.getState().setRecoveryPending(productionOwner.id, Boolean(pendingCommand || pendingRunStart || remoteRevision !== null));
-  }, [embedded, owner, productionOwner.id, pendingCommand, pendingRunStart, remoteRevision]);
+    if (owner) useProductionWorkspaceStore.getState().setRecoveryPending(productionOwner.id, Boolean(pendingCommand || pendingRunStart || remoteRevision !== null));
+  }, [owner, productionOwner.id, pendingCommand, pendingRunStart, remoteRevision]);
   // A calibration is only valid for the exact sourceHash it was produced from; recompiling drops it.
   useEffect(() => {
     const hash = String(production?.draft.director?.sourceHash || "");
@@ -488,7 +384,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   }, [canvasId, production?.draft.director?.sourceHash]);
 
   useEffect(() => {
-    if (seriesOnly) return;
     let active = true;
     setDraftKey(null);
     void (async () => {
@@ -516,7 +411,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   }, [episodeId, projectId, load, message]);
 
   useEffect(() => {
-    if (seriesOnly) return;
     const retry = () => {
       if (!backendReadFailed.current) return;
       backendReadFailed.current = false;
@@ -531,18 +425,12 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       window.removeEventListener("backend-retry", retry);
       window.removeEventListener("backend-connected", retry);
     };
-  }, [load, seriesOnly]);
+  }, [load]);
 
 
   useEffect(() => {
-    if (seriesOnly) { if (workspace !== "series") setWorkspace("series"); return; }
-    if (routeWorkspace === "series" ? !series : !productionWorkspaces.includes(routeWorkspace as DirectorWorkspace)) {
-        // 从剧目视图进入某个分集但没带显式工作区时回到分集总览，否则页面仍停在规划页像没有响应。
-        if (!routeWorkspace && workspace === "series") setWorkspace("overview");
-        return;
-    }
-    if (routeWorkspace && workspace !== routeWorkspace) setWorkspace(routeWorkspace);
-  }, [routeWorkspace, workspace, series?.id, seriesOnly]);
+    if (routeWorkspace && routeWorkspace !== "series" && productionWorkspaces.includes(routeWorkspace) && workspace !== routeWorkspace) setWorkspace(routeWorkspace);
+  }, [routeWorkspace, workspace]);
 
   const storyboardSource = production?.draft.director?.source.shots;
   const storyboardCount = Array.isArray(storyboardSource) ? storyboardSource.length : 0;
@@ -556,8 +444,8 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     let first = 0, second = 0;
     first = requestAnimationFrame(() => {
       second = requestAnimationFrame(() => {
-        const root = embedded ? editorRootRef.current : document;
-        if (embedded && useProductionWorkspaceStore.getState().panelTab !== "object") return;
+        const root = editorRootRef.current;
+        if (useProductionWorkspaceStore.getState().panelTab !== "object") return;
         const direct = Array.from(root?.querySelectorAll<HTMLElement>("[data-production-target]") || []).find(element => element.dataset.productionTarget === routeTarget);
         const clipId = workspace === "clips" && routeTarget.startsWith("segment:") ? routeTarget.slice("segment:".length) : "";
         const clip = clipId ? Array.from(root?.querySelectorAll<HTMLElement>("[data-production-clip-id]") || []).find(element => element.dataset.productionClipId === clipId) : undefined;
@@ -567,7 +455,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
             if (ancestor instanceof HTMLDetailsElement) ancestor.open = true;
           }
           const scroller = editorRootRef.current?.parentElement;
-          if (embedded && scroller) scroller.scrollTop += targetElement.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 24;
+          if (scroller) scroller.scrollTop += targetElement.getBoundingClientRect().top - scroller.getBoundingClientRect().top - 24;
           else if (workspace !== "shots") {
             const content = targetElement.closest<HTMLElement>("[data-production-workspace-content]");
             if (content) content.scrollTop += targetElement.getBoundingClientRect().top - content.getBoundingClientRect().top - 24;
@@ -1126,7 +1014,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   const workspaceCommandInFlight = useRef(false);
   const preparedProjectionSource = useRef("");
   useEffect(() => {
-    if ((!embedded && workspace !== "assets") || !owner || !production || !draftKey) return;
+    if (!owner || !production || !draftKey) return;
     const receive = (event: Event) => {
       const detail = (event as CustomEvent<{ owner: NonNullable<ProductionCanvasContext["owner"]>; command: { kind: "prepare"; targets: string[] } | { kind: "arrange"; sceneId: string } | { kind: "edit"; ops: ProductionOperation[] } }>).detail;
       if (!detail || detail.owner.kind !== owner.kind || detail.owner.id !== owner.id) return;
@@ -1150,10 +1038,10 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       window.removeEventListener("production-workspace-command", receive);
       useProductionWorkspaceStore.getState().setCommandRunner(null);
     };
-  }, [embedded, workspace, owner?.kind, owner?.id, production, draftKey, busy, refreshRemote, message, t]);
+  }, [workspace, owner?.kind, owner?.id, production, draftKey, busy, refreshRemote, message, t]);
 
   useEffect(() => {
-    if ((!embedded && workspace !== "assets") || !owner || !production?.draft.director || !draftKey || busy || pendingCommandRef.current || workspaceCommandInFlight.current) return;
+    if (!owner || !production?.draft.director || !draftKey || busy || pendingCommandRef.current || workspaceCommandInFlight.current) return;
     const director = production.draft.director;
     const entities = productionEntities(director.source, owner);
     const plans = Array.isArray(director.source.asset_plan) ? director.source.asset_plan.map(value => value && typeof value === "object" ? value as Record<string, any> : {}) : [];
@@ -1197,7 +1085,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     if (preparedProjectionSource.current === key) return;
     preparedProjectionSource.current = key;
     if (targets.length) window.dispatchEvent(new CustomEvent("production-workspace-command", { detail: { owner, command: { kind: "prepare", targets: [...new Set(targets)] } } }));
-  }, [embedded, workspace, owner?.kind, owner?.id, production, draftKey, busy, canvasNodes]);
+  }, [workspace, owner?.kind, owner?.id, production, draftKey, busy, canvasNodes]);
 
   const saveBrief = async (brief: string) => {
     if (busy || pendingCommandRef.current) return;
@@ -1412,7 +1300,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     const owner = productionOwner;
     follow.setTarget({ ...owner, workId: follow.target?.workId || run.runId, runId: run.runId, threadId: follow.target?.threadId });
     follow.resume();
-    if (embedded) useAgentStore.getState().closePanel();
+    useAgentStore.getState().closePanel();
     // Starting a run only needs the refreshed production revision and this run's
     // readiness. A full workspace refresh also downloads versions, canvas, tasks,
     // and continuity, then used to repeat the batch/readiness reads below.
@@ -1560,7 +1448,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
       setBatches(current => current.map(item => item.runId === runId ? result.run : item));
       if (currentWork) useProductionFollowStore.getState().setTarget({ ...owner, workId: currentWork.workId, runId, threadId: record.draft.director?.workflow.agentThreadId });
       useProductionFollowStore.getState().resume();
-      if (embedded) useAgentStore.getState().closePanel();
+      useAgentStore.getState().closePanel();
     }
     catch (error) { fail(error); }
   };
@@ -1598,7 +1486,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   selectHistoryResultRef.current = selectHistoryResult;
   const nodeActionInFlight = useRef(false);
   useEffect(() => {
-    if (!owner || !production || !embedded) return;
+    if (!production) return;
     const receive = (event: Event) => {
       const detail = (event as CustomEvent<{ owner: NonNullable<ProductionCanvasContext["owner"]>; object: ProductionObject; action: "source" | "generate" | "video" | "select-result"; history?: { generationLogId: string; storageKey: string; mimeType: string } }>).detail;
       if (!detail || detail.owner.kind !== owner.kind || detail.owner.id !== owner.id) return;
@@ -1656,7 +1544,7 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     };
     window.addEventListener("production-node-action", receive);
     return () => window.removeEventListener("production-node-action", receive);
-  }, [embedded, owner?.kind, owner?.id, production, canvasId, busy, draftKey, briefDraft, dirtySourceDraftKeys, sourceDrafts, remoteRevision, pendingRunStart, batches, navigate, t]);
+  }, [owner.kind, owner?.id, production, canvasId, busy, draftKey, briefDraft, dirtySourceDraftKeys, sourceDrafts, remoteRevision, pendingRunStart, batches, navigate, t]);
   const regroupSegment = async (segmentId: string, shotIds: string[], removeSegmentIds: string[]) => edit([{ type: "set_director_segment_group", segmentId, shotIds, removeSegmentIds }]);
   const repartitionV2 = async (shotIds: string[], segments: Array<Record<string, unknown>>) => edit([{ type: "repartition_director_clips", shotIds, segments }]);
   const editV2Shot = async (operation: Extract<ProductionOperation, { type: "edit_director_shot" }>, extraOps: ProductionOperation[] = []) => {
@@ -2290,38 +2178,9 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
 
   // 断联时保留已经加载的工作区：只有确实没有内容可显示时才用整页错误替换。
   if (loadError && !production) return <main className="p-8"><Alert type="error" message={t("director.loadFailed")} description={loadError} /></main>;
-  if (!production) {
-    if (series && !projectId && !episodeId) {
-      // 无分集剧目：跳过逐集工作区，只保留全剧规划、分集与共享画布入口。
-      const seriesNav = productionNavigationGroups({ hasSeries: true, scope: "episode", setup: true, seriesSubviews: true });
-      const seriesTitle = folders.find(folder => folder.id === series.id)?.name || t("director.atomic.seriesWorkbench");
-      const currentView = seriesView || "planning";
-      return <main className="min-h-full bg-background px-4 py-5 text-foreground sm:px-6 lg:px-10 lg:py-7">
-          {notice && <div className="mx-auto mb-4 w-full max-w-[1440px]">{notice}</div>}
-        <div className="mx-auto max-w-[1440px]">
-          <ProductionWorkspaceBreadcrumb items={[{ id: "projects", label: t("director.workspaceHierarchy.projects"), onSelect: () => navigate("/projects") }, { id: `drama:${series.id}`, label: seriesTitle }]} />
-          <div className="mb-7 flex flex-wrap items-center gap-3"><Button type="text" icon={<ArrowLeft className="size-4" />} onClick={() => navigate(backPath)}>{t("director.back")}</Button><div><h1 className="text-xl font-medium tracking-tight sm:text-[26px]">{seriesTitle}</h1><p className="mt-2 text-xs text-muted-foreground">{t(episodesUnavailable ? "director.atomic.episodesUnavailable" : "director.atomic.emptyDrama")}</p></div></div>
-          {!episodesUnavailable && <div className="min-w-0">
-            {/* 这一屏的导航是横向 Tab（horizontal），不能再塞进 220px 左栏：四个入口放不下会溢出成
-                一条横向滚动条，右半边还空着，看着像坏了。横排占满整行、正文放下面才是对的。 */}
-            <ProductionWorkspaceNavigation groups={seriesNav} selectedId={`series:${currentView}`} horizontal onSelect={item => navigateWorkspace(item.workspace, undefined, item.seriesView)} />
-            <section className="mt-5 min-w-0"><SeriesWorkspaceBody navigationTitleVisible dramaId={series.id} view={currentView} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /></section>
-          </div>}
-        </div>
-      </main>;
-    }
-    return <div className="p-8 text-muted-foreground">{t("drama.production.loading")}</div>;
-  }
+  if (!production) return <div className="p-8 text-muted-foreground">{t("drama.production.loading")}</div>;
 
   const showCommandNotice = commandNotice && (pendingCommand || commandNotice.workspace === workspace || (!commandNotice.workspace && workspace === "advanced"));
-  // 保存状态只给一个结论：现在会不会丢内容。明细留在回执卡和镜头草稿定位里。
-  const saveState = pendingCommand
-    ? pendingCommand.status === "unknown" ? "unknown" as const : "rejected" as const
-    : dirtySourceDraftKeys.length || briefDraft !== String(production.draft.director?.source.brief || "")
-      ? "dirty" as const : "saved" as const;
-  const saveStateDetail = saveState === "saved" ? undefined
-    : saveState === "dirty" ? t("drama.production.saveStateDirtyDetail", { count: dirtySourceDraftKeys.length })
-      : pendingCommand ? pendingCommandDescription(pendingCommand) : undefined;
   const pendingNotice = showCommandNotice && commandNotice && <details className="mb-4 border-b border-border pb-3 text-sm">
     <summary className="cursor-pointer text-muted-foreground">{t(commandNotice.status === "rejected" && commandNotice.httpStatus === 501 ? "drama.production.commandUnsupported" : workspace === "shots" ? commandNotice.status === "unknown" ? "director.atomic.shotReceiptUnknown" : "director.atomic.shotReceiptRejected" : commandNotice.status === "unknown" ? "drama.production.receiptUnknown" : pendingCommand ? "drama.production.commandRejected" : "drama.production.commandRejectedEditable")}</summary>
     <div className="mt-2 space-y-1">
@@ -2338,24 +2197,13 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
   // 归档是记录级开关，单独提交 set_archived；不与其他编辑混批，也不触发重编译或画布重投影。
   const archiveProduction = (archived: boolean) => edit([{ type: "set_archived", archived }]);
   const scope: ProductionWorkspaceScope = productionContext?.role === "shared-assets" ? "shared-assets" : productionOwner.kind === "episode" ? "episode" : "canvas";
-  const navigationGroups = productionNavigationGroups({ hasSeries: Boolean(series), scope, setup: seriesOnly });
-  // 剧目工作区的子 Tab 栏展开「剧目规划 / 共享资产画布 / 分集管理」；顶部下拉保持「规划与资产 / 分集管理」。
-  const navigationGroupsWithSeriesSubtabs = workspace === "series" ? productionNavigationGroups({ hasSeries: Boolean(series), scope, setup: seriesOnly, seriesSubviews: true }) : navigationGroups;
-  const selectedNavigationId = workspace === "series" ? `series:${seriesView || "planning"}` : workspace;
-  const workspaceLabel = t(navigationGroups.flatMap(group => group.items).find(item => item.id === selectedNavigationId)?.labelKey || `director.workspace.tab.${workspace}`);
-  const dramaId = series?.id || productionContext?.dramaId || episode?.dramaId;
+  const navigationGroups = productionNavigationGroups({ hasSeries: false, scope });
+  const workspaceLabel = t(navigationGroups.flatMap(group => group.items).find(item => item.id === workspace)?.labelKey || `director.workspace.tab.${workspace}`);
+  const dramaId = productionContext?.dramaId || episode?.dramaId;
   const seriesName = folders.find(folder => folder.id === dramaId)?.name;
-  const objectTitle = workspace === "series" ? undefined : productionTargetTitle(production, routeTarget) || (routeNodeId ? canvasNodes.find(node => node.id === routeNodeId)?.title : undefined);
+  const objectTitle = productionTargetTitle(production, routeTarget) || (routeNodeId ? canvasNodes.find(node => node.id === routeNodeId)?.title : undefined);
   const openWorkspaceCanvas = async () => {
     try {
-      if (workspace === "series" && series) {
-        const sharedCanvasId = folders.find(folder => folder.id === series.id)?.sharedAssetCanvasId
-          || productionContext?.sharedAssetCanvasId
-          || String((await ensureSharedAssetCanvas(series.id)).project.id);
-        if (canvasHost) canvasHost.switchProductionCanvas({ projectId: sharedCanvasId, dramaId: series.id, keepCanvasOpen: true });
-        else navigate(`/canvas/${encodeURIComponent(sharedCanvasId)}`);
-        return;
-      }
       if (canvasHost) {
         if (canvasHost.hasCanvas) canvasHost.restoreCanvas();
         else canvasHost.openCanvas({ projectId: canvasId });
@@ -2365,72 +2213,43 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
     }
   };
   const breadcrumbs = [
-    { id: "projects", label: t("director.workspaceHierarchy.projects"), ...(!embedded ? { onSelect: () => navigate("/projects") } : {}) },
-    ...(dramaId ? [{ id: `drama:${dramaId}`, label: seriesName || t("director.atomic.seriesWorkbench"), ...(series ? { onSelect: () => navigateWorkspace("series", undefined, "planning") } : {}) }] : []),
-    ...(workspace === "series" ? [] : episode ? [{ id: `episode:${episode.id}`, label: `${t("drama.episodeLabel", { number: episode.episodeNumber })} · ${episode.title}`, onSelect: () => navigateWorkspace("overview") }] : title ? [{ id: `canvas:${canvasId}`, label: title, onSelect: () => navigateWorkspace("overview") }] : []),
+    { id: "projects", label: t("director.workspaceHierarchy.projects") },
+    ...(dramaId ? [{ id: `drama:${dramaId}`, label: seriesName || t("director.atomic.seriesWorkbench") }] : []),
+    ...(episode ? [{ id: `episode:${episode.id}`, label: `${t("drama.episodeLabel", { number: episode.episodeNumber })} · ${episode.title}`, onSelect: () => navigateWorkspace("overview") }] : title ? [{ id: `canvas:${canvasId}`, label: title, onSelect: () => navigateWorkspace("overview") }] : []),
     { id: `workspace:${workspace}`, label: workspaceLabel, ...(objectTitle ? { onSelect: () => navigateWorkspace(workspace) } : {}) },
     ...(objectTitle ? [{ id: "object", label: objectTitle }] : []),
   ];
 
-  const viewSwitcher = <WorkspaceViewSwitcher inline={!embedded && !canvasHost?.visible} mode={canvasHost?.visible ? "canvas" : "production"} onSelect={next => {
+  const viewSwitcher = <WorkspaceViewSwitcher mode={canvasHost?.visible ? "canvas" : "production"} onSelect={next => {
     if (next === "canvas") void openWorkspaceCanvas();
     else {
       canvasHost?.collapse?.();
-      const query = new URLSearchParams({ dramaId: dramaId || series?.id || "" });
+      const query = new URLSearchParams({ dramaId: dramaId || "" });
       if (episodeId) query.set("episodeId", episodeId);
       navigate(`/drama-studio?${query}`);
     }
   }} />;
-  return <main ref={editorRootRef} data-production-inspector={embedded && !dialog || undefined} data-production-dialog={dialog || undefined} data-director-workspace data-production-workspace-shell={!embedded || undefined} data-shot-workspace-shell={!embedded && workspace === "shots" || undefined} className={embedded ? "min-h-full bg-background p-3 text-foreground" : "min-h-full bg-background px-4 py-5 text-foreground sm:px-6 lg:px-10 lg:py-7"}>
+  return <main ref={editorRootRef} data-production-inspector={!dialog || undefined} data-production-dialog={dialog || undefined} data-director-workspace className="min-h-full bg-background p-3 text-foreground">
       {loadError && <div className="mx-auto w-full max-w-[1440px]"><Alert className="mb-5" type="warning" showIcon message={t("director.loadFailed")} description={loadError} /></div>}
-      {notice && <div className="mx-auto w-full max-w-[1440px]">{notice}</div>}
-      {embedded && !hideWorkspaceNavigation && viewSwitcher}
+      {!hideWorkspaceNavigation && viewSwitcher}
     <div className="mx-auto max-w-[1440px]">
       {!hideWorkspaceNavigation && <ProductionWorkspaceBreadcrumb items={breadcrumbs} />}
-      {!hideWorkspaceNavigation && episode && production && workspace !== "series" && (
+      {!hideWorkspaceNavigation && episode && (
         <DirectorPackBar episode={episode} production={production as unknown as { revision: number; draft?: { director?: { source?: Record<string, unknown> } } }} onImported={() => void load(() => true, true).catch(fail)} />
       )}
-      {!embedded && <div data-production-workspace-heading className="mb-7 flex flex-wrap items-center justify-between gap-x-6 gap-y-4">
-        <div className="flex min-w-0 flex-wrap items-center gap-3"><Button type="text" icon={<ArrowLeft className="size-4" />} onClick={() => navigate(backPath)}>{t("director.back")}</Button><div><h1 className="text-xl font-medium tracking-tight sm:text-[26px]">{series ? seriesName || t("director.atomic.seriesWorkbench") : title || t("director.title")}</h1><p className="mt-2 text-xs text-muted-foreground">{episode ? `${t("director.episodeContext", { number: episode.episodeNumber })} · ${title}` : t("director.canvasContext")}</p></div>{series && <Select aria-label={t("director.atomic.chooseEpisode")} value={workspace === "series" ? ((seriesView || "planning") === "episodes" ? undefined : seriesPlanningOption) : episodeId} className="w-full min-w-44 sm:w-56" showSearch optionFilterProp="label" options={[{ value: seriesPlanningOption, label: t("director.workspaceHierarchy.planningAssets") }, ...[...series.episodes].sort((a, b) => a.episodeNumber - b.episodeNumber).map(item => ({ value: item.id, label: `${t("drama.episodeLabel", { number: item.episodeNumber })} · ${item.title}` }))]} onChange={async id => {
-          try {
-            if (id === seriesPlanningOption) {
-              if (canvasHost) {
-                const sharedCanvasId = folders.find(folder => folder.id === series.id)?.sharedAssetCanvasId || productionContext?.sharedAssetCanvasId;
-                const projectId = sharedCanvasId || String((await ensureSharedAssetCanvas(series.id)).project.id);
-                canvasHost.switchProductionCanvas({ projectId, dramaId: series.id, keepCanvasOpen: false });
-              } else navigateWorkspace("series", undefined, "planning");
-              return;
-            }
-            const selectedEpisode = series.episodes.find(item => item.id === id);
-            if (canvasHost && selectedEpisode) {
-              const projectId = selectedEpisode.canvasId || String((await ensureEpisodeCanvas(id)).project.id);
-              canvasHost.switchProductionCanvas({ projectId, dramaId: series.id, episodeId: id, keepCanvasOpen: false });
-              return;
-            }
-            useProductionFollowStore.getState().pause(t("productionCanvas.manualPause"));
-            // 剧目视图里选分集＝进入该集导演稿；其他工作区保留当前工作区切换分集。
-            if (workspace === "series") { navigate(dramaWorkbenchPath(series.id, id)); return; }
-            const next = new URL(dramaWorkbenchPath(series.id, id, workspace), window.location.origin);
-            navigate(`${next.pathname}${next.search}`);
-          } catch (error) { message.error(error instanceof Error ? error.message : String(error)); }
-        }} />}</div>
-        <div className="flex shrink-0 flex-wrap items-center gap-3"><Tag data-production-save-state={saveState} color={saveState === "saved" ? undefined : saveState === "dirty" ? "orange" : "red"} title={saveStateDetail}>{t(`drama.production.saveState.${saveState}`)}</Tag>{production.publishedVersion > 0 && <Tag>{t("director.studio.published", { number: production.publishedVersion })}</Tag>}{viewSwitcher}</div>
-      </div>}
       {agentError && <Alert className="mb-4" type="warning" showIcon message={agentError} closable onClose={() => setAgentError("")} />}
       {production.storageFormat === "v2-projection-migration-required" && <Alert className="mb-4" type="warning" showIcon message={t("director.generation.sourceStorageMigration")} />}
       {production.publishedFormatStatus === "legacy-maintenance-required" && <Alert className="mb-4" type="info" showIcon message={t("director.generation.publishedLegacyHidden")} />}
       {readOnly && <Alert className="mb-4" type="info" showIcon message={t("drama.production.archivedNotice")} />}
       {(remoteRevision !== null || showCommandNotice) && <div data-production-recovery-notice className="mb-4 text-sm">{remoteRevision !== null && <p>{t("drama.production.conflictDetail", { number: remoteRevision })}</p>}{pendingNotice}</div>}
       {pendingRunNotice}
-      <div data-production-workspace-layout className={embedded ? "min-w-0" : "grid min-w-0 items-start gap-5 lg:grid-cols-[220px_minmax(0,1fr)] lg:gap-8"}>
-        {!hideWorkspaceNavigation && <ProductionWorkspaceNavigation groups={navigationGroupsWithSeriesSubtabs} selectedId={selectedNavigationId} compact={embedded} horizontal={!embedded} onSelect={item => navigateWorkspace(item.workspace, undefined, item.seriesView)} />}
-        <section ref={workspaceContentRef} data-production-workspace-content={!embedded || undefined} aria-label={workspaceLabel} className="min-w-0">
-          {workspace === "series" && series ? <SeriesWorkspaceBody navigationTitleVisible={!embedded} dramaId={series.id} view={seriesView || "planning"} initialPlanningTab={seriesTab} onEpisodesChanged={() => onSeriesEpisodesChanged?.()} /> : <>
-            {embedded && workspace === "assets" && <p className="mb-5 text-xs leading-5 text-muted-foreground" data-production-asset-scope={scope}>{t(`director.workspaceHierarchy.${scope === "episode" ? "episodeAssetsHint" : scope === "shared-assets" ? "sharedAssetsHint" : "projectAssetsHint"}`)}</p>}
-            {embedded && workspace === "assets" && (!/^(asset|frame):/.test(routeTarget) || productionContext?.role === "shared-assets") && <SharedAssetsPicker />}
+      <div data-production-workspace-layout className="min-w-0">
+        {!hideWorkspaceNavigation && <ProductionWorkspaceNavigation groups={navigationGroups} selectedId={workspace} compact onSelect={item => navigateWorkspace(item.workspace)} />}
+        <section aria-label={workspaceLabel} className="min-w-0">
+            {workspace === "assets" && <p className="mb-5 text-xs leading-5 text-muted-foreground" data-production-asset-scope={scope}>{t(`director.workspaceHierarchy.${scope === "episode" ? "episodeAssetsHint" : scope === "shared-assets" ? "sharedAssetsHint" : "projectAssetsHint"}`)}</p>}
+            {workspace === "assets" && (!/^(asset|frame):/.test(routeTarget) || productionContext?.role === "shared-assets") && <SharedAssetsPicker />}
             <DirectorPanel
-              assetScopeHint={!embedded ? t(`director.workspaceHierarchy.${scope === "episode" ? "episodeAssetsHint" : scope === "shared-assets" ? "sharedAssetsHint" : "projectAssetsHint"}`) : undefined}
-              navigationTitleVisible={!embedded} embedded={embedded} compact={dialog} generationSupported={productionOwner.kind !== "scene"} onSaveScript={saveSceneDrafts}
+              embedded compact={dialog} generationSupported={productionOwner.kind !== "scene"} onSaveScript={saveSceneDrafts}
               workspace={workspace} director={production.draft.director} production={production} readiness={readiness || undefined} continuityReport={continuityReport} continuitySnapshotLoading={continuitySnapshotLoading} run={run} batches={batches} runtimeTasks={runtimeTasks}
               canvasNodes={canvasNodes} sharedCanvasNodes={sharedCanvasNodes?.nodes} sharedCanvasId={sharedCanvasNodes?.id} versions={versions} busy={busy || readOnly} readOnly={readOnly} onArchive={productionOwner.kind === "episode" ? archiveProduction : undefined} canvasId={canvasId} canvasRole={productionContext?.role || (projectId ? "ordinary" : "episode")} focusTarget={routeTarget}
               sourceDrafts={sourceDrafts} onSourceDraftChange={setSourceDraft}
@@ -2522,7 +2341,6 @@ function ProductionEditorContent({ owner, embedded = false, dialog = false, hide
               runStartPending={Boolean(pendingRunStart) || preparingClip} activeTargetIds={activeTargetIds}
               onRestore={restoreVersion} onSceneCommand={sendSceneCommand} sceneCommandPending={Boolean(pendingCommand || pendingRunStart)} onRefresh={() => void load(() => true, true).catch(fail)}
             />
-            </>}
         </section>
       </div>
       <ProductionProgressBar stage={production.draft.settings.productionStage ?? null} targets={readiness?.targets} busy={busy} />

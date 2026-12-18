@@ -41,7 +41,7 @@ export function AgentPanel() {
     const objectOpen = Boolean(owner && panelOpen && panelTab === "object");
     const chatOpen = panelOpen && (!canvasPage || panelTab !== "object");
     useMobileBack(chatOpen || objectOpen, closePanel);
-    const homePage = pathname === "/" || ["/production", "/drama"].includes(pathname) && !new URLSearchParams(search).has("dramaId");
+    const homePage = pathname === "/";
     const [welcomeDismissed, setWelcomeDismissed] = useState(false);
     const [creativeEntryOpen, setCreativeEntryOpen] = useState(false);
     // 面板宽度可拖动调整并持久化，影策式左边缘把手；关闭按钮在标题栏右侧。
@@ -253,7 +253,7 @@ export function AgentPanel() {
     // 抽屉里是整页制作台：锁定元素引用，生产进度、跟随目标、面板开合等父级更新都不再连带重渲染整棵制作台。
     // 制作数据仍由各 Store/Backend 事件驱动，制作对象或画布身份变化时才换 key 重建。
     const productionEditor = useMemo(() => owner ? <div data-canvas-shortcuts-ignore data-canvas-no-zoom>
-        <Suspense fallback={null}><ProductionEditor key={`${owner.kind}:${owner.id}`} owner={owner} embedded dialog /></Suspense>
+        <Suspense fallback={null}><ProductionEditor key={`${owner.kind}:${owner.id}`} owner={owner} dialog /></Suspense>
     </div> : null, [owner?.kind, owner?.id]);
     return <>
         {workbenchCanvasOverlay ? createPortal(launcher, workbenchCanvasOverlay) : launcher}

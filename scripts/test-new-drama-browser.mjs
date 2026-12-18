@@ -48,6 +48,7 @@ async function testReplacement(page, isPhone) {
     assert.equal(await boxes.nth(0).isChecked(), true, "New manuscript inherited old chapter exclusions");
     assert.equal(await boxes.nth(1).isChecked(), true);
     await page.locator('[data-new-drama-save]').click();
+    await page.getByText(/草稿已保存|Draft saved/i).waitFor();
     await page.reload();
     await openReview();
     assert.equal(await boxes.nth(0).isChecked(), true);

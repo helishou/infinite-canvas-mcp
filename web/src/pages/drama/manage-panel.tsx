@@ -24,6 +24,7 @@ import { useConfigStore } from "@/stores/use-config-store";
 import { SceneProductionSettings } from "./scene-production-settings";
 import { OutlineTab } from "./planning-writing-tabs";
 import { PlanningSourceTab } from "./planning-source-tab";
+import { StoredSourceTab } from "./stored-source-tab";
 import { AdaptStoryboardPanel } from "./adapt-storyboard-panel";
 import { TopicCard } from "./planning-topic-card";
 import { PlanningScriptTab } from "./planning-script-tab";
@@ -82,11 +83,13 @@ function sharedAssetImageSource(asset: Asset) {
  * 剧目管理面板：剧目规划、共享资产画布与分集列表。
  * 按全剧规划、分集与共享素材分区，也兼容旧入口的完整管理视图。
  */
-export function DramaManagePanel({ dramaId, onEpisodesChanged, onProduceEpisode, view, initialPlanningTab, navigationTitleVisible = false }: {
+export function DramaManagePanel({ dramaId, onEpisodesChanged, onProduceEpisode, view, initialPlanningTab, navigationTitleVisible = false, onBatchCreate, batchCreating }: {
     dramaId: string;
     view?: SeriesWorkspaceView;
     initialPlanningTab?: PlanningTab;
     navigationTitleVisible?: boolean;
+    onBatchCreate?: () => void;
+    batchCreating?: boolean;
     onEpisodesChanged?: (episodes: DramaEpisode[]) => void;
     onProduceEpisode?: (episode: DramaEpisode) => void;
 }) {
@@ -417,6 +420,7 @@ export function DramaManagePanel({ dramaId, onEpisodesChanged, onProduceEpisode,
     const openPlanningStep = (key: PlanningStepKey) => {
         if (key === "topic" || key === "outline" || key === "script") { setPlanningTab(key); return; }
         if (key === "assets") {
+            if (view === "planning") { setPlanningTab("assets"); return; }
             navigate(`${location.pathname}?${productionWorkspaceQuery(new URLSearchParams(location.search), "series", { seriesView: "shared" }).toString()}`);
             return;
         }
@@ -496,14 +500,14 @@ export function DramaManagePanel({ dramaId, onEpisodesChanged, onProduceEpisode,
                     <PlanningNextStep dramaId={String(folder?.id || "")} onRefreshToken={episodes.length} />
                 </div> : null}
                 {draft ? <Tabs activeKey={planningTab} onChange={key => setPlanningTab(key as PlanningTab)} items={[
-                    { key: "source", label: t("productionCanvas.writing.tabs.source"), children: <PlanningSourceTab
+                    { key: "source", label: t("productionCanvas.writing.tabs.source"), children: <StoredSourceTab key={dramaId} dramaId={dramaId} onBatchCreate={onBatchCreate} batchCreating={batchCreating} fallback={<PlanningSourceTab
                         dramaId={dramaId}
                         source={draft.productionPlan.sourceScript}
                         onSourceChange={sourceScript => setDraft({ ...draft, productionPlan: { ...draft.productionPlan, sourceScript } })}
                         split={draft.productionPlan.sourceSplit}
                         episodes={episodes}
                         onSaveSource={saveSourcePlan}
-                        onEpisodesCreated={fresh => { setEpisodes(fresh); onEpisodesChanged?.(fresh); }} /> },
+                        onEpisodesCreated={fresh => { setEpisodes(fresh); onEpisodesChanged?.(fresh); }} />} /> },
                     { key: "topic", label: t("productionCanvas.writing.tabs.topic"), children: <TopicCard topic={topicFromLegacy(draft.productionPlan.topic)} onChange={topic => setDraft({ ...draft, productionPlan: { ...draft.productionPlan, topic } })} onAskDirector={() => askDirectorForPlanning("topic")} /> },
                     { key: "outline", label: t("productionCanvas.writing.tabs.outline"), children: <div className="space-y-5 pt-1"><OutlineWizard dramaId={dramaId} plan={draft.productionPlan} outline={draft.outline} episodeCount={episodes.length} registryCharacters={outlineCharacterNames(sharedProduction).length} model={draft.productionPlan.outlineModel} config={modelConfig} onModelChange={outlineModel => setDraft({ ...draft, productionPlan: { ...draft.productionPlan, outlineModel } })} onApply={applyOutlineStep} onAskDirector={() => askDirectorForPlanning("outline")} /><OutlineTab outline={draft.outline} detail={draft.productionPlan.outlineDetail} characters={draft.productionPlan.outlineDetail.characters.length ? draft.productionPlan.outlineDetail.characters : outlineCharacterNames(sharedProduction)} episodes={episodes} onOutline={outline => setDraft({ ...draft, outline })} onDetail={outlineDetail => setDraft({ ...draft, productionPlan: { ...draft.productionPlan, outlineDetail } })} /></div> },
                     { key: "script", label: t("productionCanvas.writing.tabs.script"), children: <div className="space-y-6 pt-1"><PlanningScriptTab onAskDirector={() => askDirectorForPlanning("script")} episodes={episodes} model={draft.productionPlan.outlineModel} config={modelConfig} onModelChange={outlineModel => setDraft({ ...draft, productionPlan: { ...draft.productionPlan, outlineModel } })} onSaved={fresh => { setEpisodes(fresh); onEpisodesChanged?.(fresh); }} /><AdaptStoryboardPanel dramaId={dramaId} episodes={episodes} onWritten={() => { void fetchBackendDramaEpisodes(dramaId).then(result => { if (result.episodes) { setEpisodes(result.episodes); onEpisodesChanged?.(result.episodes); } }).catch(() => undefined); }} /></div> },

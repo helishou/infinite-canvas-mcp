@@ -87,6 +87,7 @@ import { orderStudioQueue } from "./studio-queue-order";
 import { pickQueueDetailLog, queueDetailCurrentError, normalizeQueueDetailInputs, type QueueDetailInput } from "./studio-queue-detail";
 import { updateRescriptingIds } from "./studio-rescript-state";
 import type { StudioCanvasTarget } from "./studio-canvas-target";
+import type { PlanningTab } from "@/pages/drama/manage-panel";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { StudioInboxTab } from "./studio-inbox-tab";
 import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
@@ -97,6 +98,7 @@ import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAdd
  * 资产、设置、空态与各弹窗按需加载。待处理是轻量页面，与顶栏徽标一同就绪，避免点击后再请求一份脚本。
  */
 const StudioAssetsTab = lazy(() => import("./studio-assets-tab").then((m) => ({ default: m.StudioAssetsTab })));
+const StudioPlanning = lazy(() => import("@/pages/drama/manage-panel").then((m) => ({ default: m.DramaManagePanel })));
 const StudioSettingsTab = lazy(() => import("./studio-settings-tab").then((m) => ({ default: m.StudioSettingsTab })));
 const StudioContinuityEditor = lazy(() => import("@/pages/drama/production").then((m) => ({ default: m.ProductionEditor })));
 const StudioGenesis = lazy(() => import("./studio-genesis").then((m) => ({ default: m.StudioGenesis })));
@@ -742,6 +744,28 @@ function DramaStudioInner() {
     const [filter, setFilter] = useState<EpisodeFilter>("全部");
     const [chapterPickerOpen, setChapterPickerOpen] = useState(false);
     const urlWorkspace = query.get("workspace");
+    const seriesView = query.get("seriesView");
+    const requestedPlanningTab = query.get("seriesTab");
+    const planningTabs: readonly string[] = ["source", "topic", "outline", "script", "assets", "info", "settings"];
+    const planningTab = planningTabs.includes(requestedPlanningTab ?? "") ? requestedPlanningTab as PlanningTab
+        : seriesView === "adapt" ? "source" : undefined;
+    const planningOpen = Boolean(dramaId && (!urlDramaId || urlDramaId === dramaId) && urlWorkspace === "series"
+        && (seriesView === "planning" || seriesView === "adapt" || !seriesView));
+    const openPlanning = (tab?: PlanningTab) => {
+        if (!dramaId) return;
+        const params = studioNavigationParams(query);
+        params.set("dramaId", dramaId);
+        params.set("workspace", "series");
+        params.set("seriesView", "planning");
+        if (tab) params.set("seriesTab", tab);
+        else params.delete("seriesTab");
+        setQuery(params, { replace: planningOpen });
+    };
+    const closePlanning = () => {
+        const params = new URLSearchParams(query);
+        for (const key of ["workspace", "seriesView", "seriesTab"]) params.delete(key);
+        setQuery(params, { replace: true });
+    };
     // 影策详情区只有 剧本/分镜/成片 三页；工具菜单里的辅助 workspace 也合法，不回退。
     const ALL_WORKSPACES: DirectorWorkspace[] = ["story", "shots", "clips", "overview", "assets", "continuity", "production", "advanced"];
     const workspace = (ALL_WORKSPACES.includes(urlWorkspace as DirectorWorkspace) ? urlWorkspace : "story") as DirectorWorkspace;
@@ -2601,11 +2625,12 @@ function DramaStudioInner() {
         ],
     };
 
-    /** 顶栏「…」→「工具…」子菜单：影策制作能力逐项接入本地 /production 各 workspace。 */
+    /** 顶栏「…」→「工具…」：剧目规划和当前集的工具在 Studio 内打开。 */
     const toolsMenu: MenuProps = {
         items: [
             { key: "discuss", label: "与本集导演讨论（小影）", onClick: discussWithDirector },
             { type: "divider" },
+            { key: "planning", label: "剧目规划", disabled: !dramaId, onClick: () => openPlanning() },
             { key: "story", label: "剧本分场", onClick: () => openWorkspace("story") },
             { key: "assets", label: "设定与资产库", onClick: () => openWorkspace("assets") },
             { key: "shots", label: "分镜全屏工作台", onClick: () => openWorkspace("shots") },
@@ -3376,7 +3401,7 @@ function DramaStudioInner() {
                             ) : workspace === "continuity" ? (
                                 <div data-studio-continuity className="min-h-0 min-w-0 flex-1 overflow-auto">
                                     <Suspense fallback={<TabChunkFallback />}>
-                                        <StudioContinuityEditor key={current.id} owner={{ kind: "episode", id: current.id }} embedded hideWorkspaceNavigation />
+                                        <StudioContinuityEditor key={current.id} owner={{ kind: "episode", id: current.id }} hideWorkspaceNavigation />
                                     </Suspense>
                                 </div>
                             ) : (
@@ -3547,6 +3572,18 @@ function DramaStudioInner() {
                             onChanged={() => void refreshAll()}
                             voiceProfiles={studioSettings.voiceProfiles}
                             onExtractAssets={(episodeId) => (async () => {
+                                // 与后端规划门槛一致：补完选题前不先消耗文本模型。
+                                const topic = currentFolder?.productionPlan?.topic;
+                                if (topic) {
+                                    const missing = [
+                                        !topic.themes?.some((theme) => String(theme ?? "").trim()) && !String(topic.theme ?? "").trim() ? "题材" : "",
+                                        !String(topic.logline ?? "").trim() ? "一句话故事" : "",
+                                    ].filter(Boolean);
+                                    if (missing.length) {
+                                        openPlanning("topic");
+                                        throw new Error(`请先在「剧目规划 · 选题」补齐${missing.join("、")}，再提取设定。`);
+                                    }
+                                }
                                 // 「提取设定」写作技能真实注入：与改编/提示词一致，取 SKILL.md 方法要点作 instruction。
                                 const skillRef = studioSettings.textSkills.extract;
                                 let instruction: string | undefined;
@@ -3555,10 +3592,17 @@ function DramaStudioInner() {
                                     instruction = skillInstruction(detail?.content || "", skillRef.title);
                                 }
                                 // 设置页「提取设定」模型 + 思考等级真实透传。
-                                return extractEpisodeAssets(episodeId, instruction, {
-                                    model: studioSettings.assetExtractModel,
-                                    reasoningEffort: studioSettings.textThinking.extract,
-                                });
+                                try {
+                                    return await extractEpisodeAssets(episodeId, instruction, {
+                                        model: studioSettings.assetExtractModel,
+                                        reasoningEffort: studioSettings.textThinking.extract,
+                                    });
+                                } catch (error) {
+                                    if (error instanceof Error && error.message.includes("PLANNING_TOPIC_REQUIRED")) {
+                                        openPlanning("topic");
+                                    }
+                                    throw error;
+                                }
                             })()}
                             initialSub={directorAsset ? "library" : assetsInitialSub}
                             initialKind={directorAsset?.kind ?? assetsInitialKind}
@@ -3908,6 +3952,14 @@ function DramaStudioInner() {
                     </div>
                 </div>
             </Modal>
+
+            {planningOpen && dramaId ? <Modal title="剧目规划" open onCancel={closePlanning} width={1100} footer={null}>
+                <Suspense fallback={<TabChunkFallback />}>
+                    <StudioPlanning key={dramaId} dramaId={dramaId} view="planning" initialPlanningTab={planningTab}
+                        navigationTitleVisible onEpisodesChanged={() => void refreshAll()}
+                        onBatchCreate={() => void handleBatchCreateEpisodes()} batchCreating={busy === "add"} />
+                </Suspense>
+            </Modal> : null}
 
             {chapterPickerOpen ? <Suspense fallback={null}>
                 <StudioChapterPickerModal

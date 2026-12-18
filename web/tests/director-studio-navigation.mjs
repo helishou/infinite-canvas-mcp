@@ -86,6 +86,8 @@ try {
         if (pathname === "/settings/data/prompt-sources") json.value = { sources: [], schedule: { intervalMinutes: 0 } };
         if (pathname === "/drama/projects/recent/episodes") json.episodes = [recent];
         if (pathname === "/drama/projects/older/episodes") json.episodes = [unbound, episode];
+        if (pathname === "/drama/older/planning/chapters") json.chapters = [{ id: "canonical-chapter", chapterIndex: 1, title: "雨巷", body: "按章保存的原文", revision: 2 }];
+        if (pathname.endsWith("/stage")) Object.assign(json, { states: [], next: { stage: "topic", action: "补齐选题", skill: "", skillPath: "", gaps: [] } });
         if (pathname === "/drama/episodes/ep1") Object.assign(json, { episode: unbound, canvas: null });
         if (pathname === "/drama/episodes/ep2") Object.assign(json, { episode, canvas: { id: episode.canvasId, nodes: [], connections: [] } });
         if (pathname === "/canvas/projects/shared") json.project = { id: "shared", revision: 1, nodes: [
@@ -110,6 +112,31 @@ try {
         } };
         await route.fulfill({ json });
     });
+
+    for (const alias of ["/production", "/drama", "/director", "/drama/scenes/old-scene/production", "/drama/episodes/ep2/production"]) {
+        await page.goto(origin + alias + "?dramaId=older&episodeId=ep2&workspace=shots#resume", { waitUntil: "domcontentloaded" });
+        await page.waitForURL(url => url.pathname === "/drama-studio" && url.searchParams.get("dramaId") === "older"
+            && url.searchParams.get("episodeId") === "ep2" && url.searchParams.get("workspace") === "shots" && url.hash === "#resume");
+        await page.locator("[data-studio-episode-header] h2").filter({ hasText: episode.title }).waitFor();
+        assert.equal(await page.getByRole("tab", { name: "Clip组合", exact: true }).count(), 0);
+    }
+    // Source-import landing and planning-topic recovery are rendered inside Studio.
+    await page.goto(origin + "/production?dramaId=older&episodeId=ep2&workspace=series&seriesView=planning&seriesTab=source", { waitUntil: "domcontentloaded" });
+    const planning = page.getByRole("dialog", { name: "剧目规划" });
+    await planning.getByRole("tab", { name: "原剧本", selected: true }).waitFor();
+    const chapterBody = planning.getByRole("textbox", { name: "章节正文" });
+    await chapterBody.waitFor();
+    assert.equal(await chapterBody.inputValue(), "按章保存的原文");
+    assert.equal(await planning.getByRole("button", { name: "按原文批量建集" }).isEnabled(), true);
+    await planning.getByRole("tab", { name: "选题", exact: true }).click();
+    await planning.getByRole("tab", { name: "选题", selected: true }).waitFor();
+    await page.keyboard.press("Escape");
+    await planning.waitFor({ state: "hidden" });
+    await page.waitForURL(url => url.pathname === "/drama-studio" && url.searchParams.get("episodeId") === "ep2"
+        && !url.searchParams.has("seriesView"));
+    await page.goto(origin + "/director/canvas2?workspace=assets#resume", { waitUntil: "domcontentloaded" });
+    await page.waitForURL(url => url.pathname === "/canvas/canvas2" && url.searchParams.get("workspace") === "assets" && url.hash === "#resume");
+    console.log("Retired aliases and planning dialog verified");
 
     await page.goto(origin + "/drama-studio?dramaId=recent&episodeId=recent-ep", { waitUntil: "domcontentloaded" });
     console.log("Opened Studio");
@@ -236,7 +263,7 @@ try {
     assert.deepEqual(writes, []);
     console.log("PASS mismatched context rejected, unbound episode opened and stale follow superseded; no generation or business writes");
 } catch (error) {
-    console.error({ url: page?.url(), results, writes, errors, text: (await page?.locator("body").innerText())?.slice(0, 600) });
+    console.error({ url: page?.url(), results, writes, errors, text: (await page?.locator("body").innerText({ timeout: 2000 }).catch(() => ""))?.slice(0, 1800) });
     throw error;
 } finally {
     await browser?.close();

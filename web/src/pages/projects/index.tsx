@@ -62,7 +62,7 @@ export default function ProjectsPage() {
     const visibleProjects = ordinaryProjects.filter(project => matchesProjectQuery(project.title, searchQuery));
     const hiddenSelectedCount = selectedIds.filter((id) => !visibleProjects.some((project) => project.id === id)).length;
     const enterProject = (id: string) => {
-        const destination = canvasProjectDestination(id, "canvas", agentQuery, location.hash);
+        const destination = canvasProjectDestination(id, agentQuery, location.hash);
         navigate(destination.to, { replace: destination.replace });
     };
     const createAndEnter = () => enterProject(createProject(t("canvas.defaultTitle", { count: projects.length + 1 })));
