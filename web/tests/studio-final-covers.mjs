@@ -18,7 +18,7 @@ export async function checkFinalCovers(page, origin, theme) {
     }
     const image = fixture(["-frames:v", "1", "-c:v", "libwebp", "-f", "image2pipe", "pipe:1"]);
     const nums = Array.from({ length: 44 }, (_, i) => i);
-    const shots = nums.map(i => ({ id: "S" + i, story_order: i, visual: "画面 " + i, duration_frames: 48 }));
+    const shots = nums.map(i => ({ id: "S" + i, story_order: i + 6, visual: "画面 " + i, duration_frames: 48 }));
     const segments = Array.from({ length: 14 }, (_, i) => ({
         id: "A" + i, shot_ids: shots.slice(i * 3, i === 13 ? undefined : i * 3 + 3).map(s => s.id),
     }));
@@ -34,7 +34,10 @@ export async function checkFinalCovers(page, origin, theme) {
             ok: true, canvas: { nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments: clips } }] },
         } });
         if (url.pathname === "/drama/episodes/ep0/production") return route.fulfill({ json: { ok: true, production: {
-            episodeId: "ep0", revision: 1, draft: { director: { source, workflow: { finalResource: { storageKey: "video:final" } } } },
+            episodeId: "ep0", revision: 1, draft: { director: { source, workflow: {
+                finalResource: { storageKey: "video:final" },
+                finalReviewNotes: [{ shotId: "S0:0", no: 7, text: "保留已有批注", videoKey: "video:clip-0" }],
+            } } },
         } } });
         if (url.pathname.startsWith("/media/")) {
             const key = decodeURIComponent(url.pathname.slice(7));
@@ -58,10 +61,16 @@ export async function checkFinalCovers(page, origin, theme) {
     await page.setViewportSize({ width: 1440, height: 980 });
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep0&theme=" + theme);
     await page.locator('[data-studio-panel="script"]').waitFor();
+    await page.locator('[data-studio-workspace="shots"]').click();
+    const boardRows = page.locator("[data-studio-segment-shots] b");
+    await boardRows.first().waitFor();
+    assert.deepEqual((await boardRows.allTextContents()).slice(0, 6), ["1", "2", "3", "4", "5", "6"]);
     await page.locator('[data-studio-workspace="clips"]').click();
     const final = page.locator('[data-studio-panel="final"]');
     const row = n => final.locator('[data-studio-thumb-index="' + n + '"]');
     await row(0).waitFor();
+    assert.deepEqual(await final.locator('[data-studio-preview-row] > :first-child').allTextContents(), nums.map(i => String(i + 1)));
+    assert.equal(await final.locator('[data-studio-shot-note="1"]').inputValue(), "保留已有批注");
     assert.equal(await final.locator('[data-studio-thumb-index]').count(), 44);
     await page.waitForFunction(() => document.querySelector('[data-studio-thumb-index="0"] img')?.naturalWidth > 0);
     await row(2).getByText("暂无画面").waitFor();

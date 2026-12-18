@@ -35,6 +35,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { StudioEpisode } from "./use-studio-data";
 import { deriveFinalStale, SOURCE_LABEL } from "./use-studio-data";
 import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, type FinalPreviewShot } from "./studio-final-preview";
+import { studioShotNumbers } from "./studio-shot-numbering";
 import { activeReviewNotes, collectReviewNotes, FINAL_REVIEW_NOTES_KEY, formatReviewFocus, parseReviewNotes } from "./studio-final-review-notes";
 import { launchPlanningDirector, planningPrompt } from "@/pages/drama/planning-director-launch";
 // 设置的真值读取放在轻模块里：studio-settings-tab 是大组件（按需 chunk），
@@ -2227,16 +2228,14 @@ function BoardThumb({ storageKey, url, label, dim, firstFrame }: {
 /** 段卡片镜头预览：画面描述与台词分成两栏真值。
  *  影策 storyboard.tsx:163-172 单镜卡片是「画面描述一行 + 台词一行」，不是二选一；
  *  之前只有台词时把画面描述吞掉了，卡片就只剩台词。 */
-function shotPreview(sh: Row, lines: ShotUtteranceLine[], fallbackNumber: number) {
+function shotPreview(sh: Row, lines: ShotUtteranceLine[], no: number) {
     const first = lines[0];
     const dialogue = String(first?.text || "").trim();
     const speaker = dialogue ? String(first?.speaker || "旁白") : "";
     const action = str(sh.visual || sh.action || sh.imagePrompt || "");
-    // story_order 为 0 基；缺失时回退到全集中的第一处位置，不按段重新编号。
-    const order = Number(sh.story_order);
     return {
         shot: sh, lines,
-        no: Number.isFinite(order) && order >= 0 ? order + 1 : fallbackNumber,
+        no,
         speaker,
         action: action || "未描述画面",
         dialogue,
@@ -2262,12 +2261,10 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
     // 没匹配到就不填 URL——卡片显示占位，不拿别段视频冒充。
     const clipByTarget = uniqueClipMediaByTarget(clipMedia);
     const shotById = new Map<string, Row>();
-    const numberById = new Map<string, number>();
+    const numberByShot = studioShotNumbers(shots);
     const shotsBySegment = new Map<string, Row[]>();
-    for (const [i, sh] of shots.entries()) {
+    for (const sh of shots) {
         if (str(sh.id)) shotById.set(str(sh.id), sh);
-        const numberKey = String(sh.id || "");
-        if (!numberById.has(numberKey)) numberById.set(numberKey, i + 1);
         const group = shotsBySegment.get(str(sh.segment_id));
         if (group) group.push(sh);
         else shotsBySegment.set(str(sh.segment_id), [sh]);
@@ -2290,7 +2287,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const segShots = ids.map(id => shotById.get(id)).filter(Boolean) as Row[];
         const shotsList = segShots.length ? segShots : shotsBySegment.get(segId) || [];
         // 与卡片一起派生，预览和段编辑器复用同一份对白；输入提示词、切换选区不再扫描源稿。
-        const shotViews = shotsList.map(sh => shotPreview(sh, utterancesOfShot(source, sh, speakers), numberById.get(String(sh.id || "")) ?? 1));
+        const shotViews = shotsList.map(sh => shotPreview(sh, utterancesOfShot(source, sh, speakers), numberByShot.get(sh)!));
         const sec = shotsList.reduce((s, sh) => s + shotSec(sh), 0);
         const art = h3ByTarget.get(segId);
         const clip = clipByTarget.get(segId);
@@ -3890,7 +3887,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </span>
                         <span className="font-semibold text-foreground tabular-nums">{videoReady}/{segments.length}</span>
                     </div>
-                    <span className="shrink-0 text-[11px] text-muted-foreground/80">段按顺序生成，第 2 段起以上一段最后一帧为首帧</span>
+                    <span className="shrink-0 text-[11px] text-muted-foreground/80">开启尾帧承接的段需等待上一段；其他段可独立生成</span>
                         </>
                     )}
                     {canAdjustBoundaries && !selected.size && <button type="button" data-studio-adjust-boundaries

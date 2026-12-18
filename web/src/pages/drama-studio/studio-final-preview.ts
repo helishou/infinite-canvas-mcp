@@ -2,12 +2,13 @@
  * 成片预览（逐帧拉片式）时间轴：把制作稿的镜头映射到成片/单段视频的真实时间轴。
  *
  * 真值口径：
- * - 镜头顺序、编号、时长来自 draft.director.source.shots（story_order 0 基 +1 显示，duration_frames 按 fps 换算）。
+ * - 镜号按本集正式分镜顺序从 1 编排；时长来自 draft.director.source.shots（duration_frames 按 fps 换算）。
  * - 段边界优先用画布 H3 段视频的实测 duration（与 index.tsx 合成顺序一致），源稿帧数只用于段内分镜比例。
  * - 播放器 loadedmetadata 拿到的成片真实时长是最终锚点：整条时间轴按实测时长缩放，避免拼接误差导致高亮漂移。
  * 没有真值（无 shots / 无 fps / 无时长）时不编造：返回空列表或按可用帧数均分。
  */
 import { buildSegmentTargetIndex } from "./studio-segment-targets";
+import { studioShotNumbers } from "./studio-shot-numbering";
 import { studioRows, speakerRegistryOf, utterancesOfShot, type StudioRow, type StudioSource } from "./studio-utterance";
 
 export type PreviewClip = {
@@ -23,7 +24,7 @@ export type PreviewClip = {
 export type FinalPreviewShot = {
     key: string;
     id: string;
-    /** 全集真编号：story_order + 1，缺字段回退 source.shots 数组位置 +1。 */
+    /** 集内镜号，按正式分镜顺序从 1 编排。 */
     no: number;
     /** 成片时间轴上的起点/终点（秒）。 */
     start: number;
@@ -169,6 +170,7 @@ export function finalPreviewTimeline(
 ): { shots: FinalPreviewShot[]; totalSec: number } {
     const shots = studioRows(source.shots);
     if (!shots.length) return { shots: [], totalSec: 0 };
+    const numberByShot = studioShotNumbers(shots);
     let groups = buildGroups(source, finalClipSlots(source, clipMedia, options.clipGroups));
     let shotOffset = 0;
     if (typeof options.segmentIndex === "number") {
@@ -203,12 +205,11 @@ export function finalPreviewTimeline(
             const end = t + local * globalScale;
             const lines = utterancesOfShot(source, sh, speakers);
             const cam = (sh.camera || {}) as StudioRow;
-            const order = Number(sh.story_order ?? NaN);
             const index = shotOffset + result.length;
             result.push({
                 key: `${str(sh.id) || sh.story_order || index}:${index}`,
                 id: str(sh.id),
-                no: Number.isFinite(order) && order >= 0 ? order + 1 : shots.indexOf(sh) + 1,
+                no: numberByShot.get(sh)!,
                 start: t,
                 end,
                 sec: end - t,

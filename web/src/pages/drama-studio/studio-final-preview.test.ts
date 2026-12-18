@@ -130,3 +130,13 @@ test("缺 story_order 回退到全片镜号；无镜头的段不拿别段的镜�
     const empty = { ...source, segments: [...source.segments, { id: "seg3", shot_ids: [] }] };
     assert.deepEqual(finalPreviewTimeline(empty, clips, { segmentIndex: 2 }).shots, []);
 });
+
+test("剧内最小 story_order 为 6 仍按 1–4 编号，分段/成片共用且不改原批注 key", () => {
+    const [s1, s2, s3, s4] = source.shots.map((shot, index) => ({ ...shot, story_order: [6, 7, 11, 15][index] }));
+    const draft = { ...source, shots: [s3, s4, s1, s2] };
+    const { shots } = finalPreviewTimeline(draft, clips, { videoDuration: 9 });
+    const identity = ({ key, id, no }: typeof shots[number]) => [key, id, no];
+    assert.deepEqual(shots.map(identity), [["s1:0", "s1", 1], ["s2:1", "s2", 2], ["s3:2", "s3", 3], ["s4:3", "s4", 4]]);
+    assert.deepEqual(finalPreviewTimeline(draft, clips, { segmentIndex: 1 }).shots.map(identity), shots.slice(2).map(identity));
+    assert.deepEqual(draft.shots.map(shot => shot.story_order), [11, 15, 6, 7]);
+});

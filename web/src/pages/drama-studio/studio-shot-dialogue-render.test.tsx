@@ -12,9 +12,9 @@ import { dialogueShotLinesOf } from "./studio-utterance";
 function episode(lines = 48, prefix = "") {
     const reads = { utterances: 0, subjects: 0, characters: 0, shots: 0 };
     const shots = Array.from({ length: lines }, (_, i) => ({
-        id: "S" + i, duration_frames: 48, visual: "镜头 " + i,
+        id: "S" + i, story_order: i + 6, duration_frames: 48, visual: "镜头 " + i,
         ...(i % 3 === 0 ? { utterance_refs: [{ utteranceId: "U" + i }] } : {}),
-        ...(i % 3 === 2 ? { story_order: i + 1, dialogues: [{ speaker: "阿青", text: "镜内 " + i }] } : {}),
+        ...(i % 3 === 2 ? { dialogues: [{ speaker: "阿青", text: "镜内 " + i }] } : {}),
     }));
     const utterances = shots.map(({ id }, i) => ({ id: "U" + i, speakerSubjectId: "A", text: "原稿 " + i, start: { shotId: id } }));
     const source = {
@@ -45,7 +45,7 @@ test("分镜板按全集取镜号并保留对白优先级，切换源稿不复�
     assert.equal(html.match(/data-studio-shot-line/g)?.length, 48);
     assert.ok(html.includes('title="陆沉：原稿 0"') && html.includes('title="陆沉：原稿 1"') && html.includes('title="阿青：镜内 2"'));
     assert.ok(!html.includes('title="陆沉：原稿 2"'));
-    assert.deepEqual([...html.matchAll(/<b [^>]*>(\d+)<\/b>/g)].slice(3, 6).map(m => m[1]), ["4", "5", "7"]);
+    assert.deepEqual([...html.matchAll(/<b [^>]*>(\d+)<\/b>/g)].slice(0, 6).map(m => m[1]), ["1", "2", "3", "4", "5", "6"]);
     assert.deepEqual(reads, { utterances: 1, subjects: 1, characters: 1, shots: 1 });
     assert.ok(renderBoard(episode(3, "新版").source).includes("新版陆沉：原稿 0"));
 });
