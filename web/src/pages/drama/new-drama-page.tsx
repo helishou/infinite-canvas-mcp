@@ -178,6 +178,10 @@ export default function NewDramaPage() {
     const [autoEpisodes, setAutoEpisodes] = useState(true);
     const [handoff, setHandoff] = useState(true);
     const [sourceFormat, setSourceFormat] = useState<SourceFormat>("novel");
+    // Picking a replacement is provisional. Only parsing it successfully changes the saved source and format.
+    const [pendingFormat, setPendingFormat] = useState<SourceFormat>();
+    const pickerFormat = pendingFormat ?? sourceFormat;
+    const fileReadId = useRef(0);
     const [showHero, setShowHero] = useState(true);
     const [pasteMode, setPasteMode] = useState(false);
     const [pasteText, setPasteText] = useState("");
@@ -200,6 +204,10 @@ export default function NewDramaPage() {
         setStyleTheme("");
         setAutoEpisodes(true);
         setHandoff(true);
+        fileReadId.current++;
+        setSourceFormat("novel");
+        setPendingFormat(undefined);
+        setPasteMode(false);
         setShowHero(true);
         setPasteText("");
         setRestoredAt("");
@@ -330,7 +338,17 @@ export default function NewDramaPage() {
             message.warning(t("newDrama.page.sourceEmpty"));
             return;
         }
-        patchPlan({ sourceScript: clean });
+        fileReadId.current++;
+        patchPlan(current => current.sourceScript === clean ? current : ({
+            ...current,
+            sourceScript: clean,
+            sourceSplit: { ...current.sourceSplit, excluded: [] },
+        }));
+        if (source !== clean) setPreviewIndex(1);
+        setSourceFormat(pickerFormat);
+        setPendingFormat(undefined);
+        setPasteMode(false);
+        setPasteText("");
         setShowHero(false);
         setRestoredAt("");
         sessionRef.current = undefined;
@@ -344,16 +362,24 @@ export default function NewDramaPage() {
             if (first) setName(first);
         }
     };
+    const cancelReplacement = () => {
+        fileReadId.current++;
+        setPendingFormat(undefined);
+        setPasteMode(false);
+        setPasteText("");
+        setShowHero(false);
+    };
     const loadFile = async (file: File) => {
+        const readId = ++fileReadId.current;
         try {
             let text = await file.text();
             // GBK 兜底：UTF-8 解码出现替换符时用 GBK 再解码（与旧入口一致）。
             if (text.includes("\uFFFD")) {
                 try { text = new TextDecoder("gbk").decode(await file.arrayBuffer()); } catch { /* 保持 UTF-8 */ }
             }
-            acceptText(text, file.name);
+            if (readId === fileReadId.current) acceptText(text, file.name);
         } catch (error) {
-            message.error(error instanceof Error ? error.message : String(error));
+            if (readId === fileReadId.current) message.error(error instanceof Error ? error.message : String(error));
         }
     };
     const onDrop = (event: DragEvent<HTMLDivElement>) => {
@@ -475,8 +501,8 @@ export default function NewDramaPage() {
                             <ModeCard
                                 key={format.value}
                                 data-format={format.value}
-                                checked={sourceFormat === format.value}
-                                onClick={() => setSourceFormat(format.value)}
+                                checked={pickerFormat === format.value}
+                                onClick={() => { if (format.value !== pickerFormat) { fileReadId.current++; setPendingFormat(format.value); } }}
                                 title={t(format.titleKey)}
                                 desc={t(format.detailKey)}
                             />
@@ -513,19 +539,19 @@ export default function NewDramaPage() {
                                 <span className="grid size-[72px] place-items-center rounded-[16px] bg-card text-primary shadow-md">
                                     <BookOpenText className="size-7" />
                                 </span>
-                                <h2 className="text-[22px] font-semibold leading-tight">{t("newDrama.page.heroTitle", { format: t(SOURCE_FORMATS.find((item) => item.value === sourceFormat)!.titleKey) })}</h2>
+                                <h2 className="text-[22px] font-semibold leading-tight">{t("newDrama.page.heroTitle", { format: t(SOURCE_FORMATS.find((item) => item.value === pickerFormat)!.titleKey) })}</h2>
                                 <p className="max-w-[560px] text-[14px] leading-[1.7] text-muted-foreground">{t("newDrama.page.heroHint")}</p>
                                 <Button type="primary" size="large" icon={<FileUp className="size-4" />} onClick={() => fileInputRef.current?.click()}>
-                                    {t("newDrama.page.chooseFile", { format: t(SOURCE_FORMATS.find((item) => item.value === sourceFormat)!.titleKey) })}
+                                    {t("newDrama.page.chooseFile", { format: t(SOURCE_FORMATS.find((item) => item.value === pickerFormat)!.titleKey) })}
                                 </Button>
                                 <button type="button" className="inline-flex items-center gap-1 text-sm text-muted-foreground underline-offset-4 transition hover:text-foreground hover:underline" onClick={() => setPasteMode(true)}>
                                     <ClipboardPaste className="size-3.5" /> {t("newDrama.page.pasteLink")}
                                 </button>
                                 <div data-new-drama-steps className="mt-4 flex flex-wrap justify-center gap-2">
                                     {[
-                                        sourceFormat === "storyboard" ? "newDrama.page.heroStep1Storyboard" : "newDrama.page.heroStep1",
+                                        pickerFormat === "storyboard" ? "newDrama.page.heroStep1Storyboard" : "newDrama.page.heroStep1",
                                         "newDrama.page.heroStep2",
-                                        sourceFormat === "novel" ? "newDrama.page.heroStep3" : "newDrama.page.heroStep3Alt",
+                                        pickerFormat === "novel" ? "newDrama.page.heroStep3" : "newDrama.page.heroStep3Alt",
                                         "newDrama.page.heroStep4",
                                         "newDrama.page.heroStep5",
                                     ].map((key, index) => (
@@ -536,7 +562,7 @@ export default function NewDramaPage() {
                                     ))}
                                 </div>
                                 {source.trim() ? (
-                                    <button type="button" className="text-[11px] text-muted-foreground underline underline-offset-4 hover:text-foreground" onClick={() => setShowHero(false)}>
+                                    <button type="button" className="text-[11px] text-muted-foreground underline underline-offset-4 hover:text-foreground" onClick={cancelReplacement}>
                                         {t("newDrama.page.cancelChangeMaterial")}
                                     </button>
                                 ) : null}

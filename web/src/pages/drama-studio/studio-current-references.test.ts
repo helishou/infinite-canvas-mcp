@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import "@/i18n";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import { refsForSubmission } from "../../../../plugins/canvas/minimax-h3/src/services/h3-data";
 import { boardData } from "./studio-detail-panel";
 import { selectStudioClipMedia } from "./use-studio-data";
@@ -21,7 +21,7 @@ const base = { id: "clip-1", productionClipProjection: { targetId: "cut" }, dura
     results: [{ storageKey: "video:old", referenceBindings: [{ storageKey: "image:old" }] }] };
 
 function project(segment: Record<string, unknown>, extra = {}, owner = production) {
-    const canvas = { ...extra, nodes: [{ id: "h3", type: "minimax-h3", metadata: { segments: [segment] } }] };
+    const canvas = { id: "board", revision: 12, ...extra, nodes: [{ id: "h3", type: "minimax-h3", metadata: { segments: [segment] } }] };
     const before = structuredClone(canvas);
     const card = boardData(owner, selectStudioClipMedia(canvas, "episode", owner.draft).clips).cards[0];
     assert.deepEqual(canvas, before, "read projection must not mutate stored bindings or archived results");
@@ -76,11 +76,24 @@ test("An aliased submission retains both archived scene identities in the author
     const segment = { ...base, h3CharacterGroups: {}, referenceOrder: ["river", "other", "layout"], referenceBindings: [
         { ...scene, sourceNodeId: "east" }, { ...scene, id: "other", assetId: "west", sourceNodeId: "west", storageKey: "image:legacy" }, layout,
     ] };
+    owner.draft.director.source.segments[0].state.sceneSubmission.inputHash =
+        referenceGroupingInputHash(segment, compileReferenceSubmission({}, segment).references);
     const card = project(segment, {}, owner);
     assert.deepEqual(card.thumbnails.map(t => [t.nodeId, t.storageKey, t.ordinal]), [
         ["east", "image:river", 1], ["west", "image:legacy", 2], ["", "image:pose", 3],
     ]);
     assert.deepEqual(card.submittedThumbnails.map(t => [t.bindingId, t.ordinal]), [["river", 1], ["layout", 2]]);
+    // Role, usage and task mode can change without changing image keys or slot ordering.
+    // Delay the old production response until after the new canvas has arrived.
+    for (const changed of [{ role: "blocking" }, { usage: "last_frame" }, { subjectId: "other-subject" }]) {
+        const newer = project({ ...segment, referenceBindings: segment.referenceBindings.map(item =>
+            item.id === "other" ? { ...item, ...changed } : item) }, { revision: 13 }, owner);
+        assert.equal(newer.cardThumbnails.length, 3);
+        assert.deepEqual(newer.submittedThumbnails.map(t => t.ordinal), [1, 2, 3]);
+    }
+    assert.equal(project({ ...segment, taskMode: "fl2v" }, { revision: 13 }, owner).cardThumbnails.length, 3);
+    // A resolution save increments the canvas revision but leaves the grouping inputs intact.
+    assert.equal(project({ ...segment, resolution: "1080p" }, { revision: 13 }, owner).cardThumbnails.length, 2);
     const edited = project({ ...segment, referenceBindings: segment.referenceBindings.slice(1) }, {}, owner);
     assert.deepEqual(edited.submittedThumbnails.map(t => t.bindingId), ["other", "layout"]);
     const replaced = project({ ...segment, referenceBindings: segment.referenceBindings.map(item =>

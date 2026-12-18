@@ -70,7 +70,7 @@ export type SegmentStateClip = {
     taskMode?: string;
     /** 段卡和队列共用的有效参考图，包括读取时派生的占位。 */
     referenceBindings?: SegmentStateBinding[];
-    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
+    sceneSubmission?: { inputHash?: string; aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
     /** 画布段在 Clip 数组里的真实序位。 */
     segmentIndex?: number;
     /** Current task identity and status, as resolved against the exact Clip. */

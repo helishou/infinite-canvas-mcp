@@ -1,3 +1,5 @@
+import { sha256 } from "@noble/hashes/sha256";
+import { bytesToHex } from "@noble/hashes/utils";
 import { validateH3CharacterGroups } from "./character-reference-contract.js";
 export { productionImageInput, type ProductionImageInput, type ProductionImageReference } from "./production-image-input.js";
 export { characterImageKey, resolveCharacterImageKeys, characterReferenceUpdates, h3CharacterSourceFromNode, syncH3CharacterGroupSource, type CharacterImageSelection, type H3CharacterSource } from "./character-image-selection.js";
@@ -434,6 +436,23 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     return { semanticPrompt, compiledPrompt: sceneProjection.prompt, bindings, references: sceneProjection.references, issues, migratedLegacyRefs, labelMap: submissionLabelMap, labelMapHash: labelMapHash(submissionLabelMap),
         ...(Object.keys(sceneProjection.aliases).length ? { sceneReferenceAliases: sceneProjection.aliases,
             sceneAuthoredOrdinals: Object.fromEntries(references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) } : {}) };
+}
+
+/** Scope a server-only digest/sheet plan to the authored Clip inputs which can alter it.
+ * Unrelated canvas edits (a node move, resolution, another Clip) do not invalidate the plan. */
+export function referenceGroupingInputHash(segment: Record<string, unknown>, refs: readonly CompiledReference[]) {
+    if (String(segment.taskMode || segment.mode || "ref2va").toLowerCase() !== "ref2va") return;
+    const sheet = segment.storyboardCompositeEnabled === true;
+    if (!sheet && refs.filter(isOrdinaryScenePicture).length < 2) return;
+    const images = refs.filter(ref => ref.mediaType === "image").map(ref => [
+        ref.id, ref.assetId, ref.storageKey || ref.url, ref.role, ref.usage, ref.groupId, ref.outfitId,
+        ref.subjectId, ref.retentionLevel, [...new Set(ref.picturePurpose)].sort(),
+    ]);
+    // Sheet selection reads [Shot]/Picture markers in raw binding order, before H3's reordering.
+    const sheetInputs = sheet && [String(segment.prompt || ""), referenceBindingsOf(segment).bindings
+        .filter(ref => ref.enabled && (ref.mediaType || inferReferenceMediaType(ref)) === "image" && (ref.storageKey || ref.url))
+        .map(ref => [ref.id, ref.role])];
+    return bytesToHex(sha256(new TextEncoder().encode(JSON.stringify([images, sheetInputs]))));
 }
 
 /** Only ordinary archived scene images are interchangeable. Never merge first/last frames, look slots or by title. */

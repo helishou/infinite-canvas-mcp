@@ -185,6 +185,7 @@ export type StudioClipMedia = {
     referenceBindings?: ReadonlyArray<Record<string, unknown>>;
     /** Picture N as edited in H3, before server-only sheet and scene coalescing. */
     authoredOrdinals?: Readonly<Record<string, number>>;
+    groupingInputHash?: string;
     localSceneAliases?: Readonly<Record<string, string>>;
     /** Deterministic exact-key projection while the server's digest/sheet plan is unavailable. */
     localSceneSubmission?: StudioSegmentState["sceneSubmission"];
@@ -215,7 +216,7 @@ export type ClipFailureByTarget = Record<string, string>;
  */
 export type StudioSegmentState = {
     promptStatus?: "none" | "queued" | "running" | "ready" | "stale" | "failed";
-    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
+    sceneSubmission?: { inputHash?: string; aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
     promptError?: string;
     waitReason?: string;
     upstreamStage?: string;

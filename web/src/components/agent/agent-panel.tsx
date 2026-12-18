@@ -247,7 +247,7 @@ export function AgentPanel() {
         </div>}
         <div className="flex min-h-0 flex-1 flex-col pb-[60px]">
             <AgentCreativeWelcome active={welcomeOpen} onShowChat={() => setCreativeEntryOpen(false)} onClose={closePanel} headerAction={headerControls} />
-            <LocalAgentPanel embedded compact headless={!panelMounted || welcomeOpen} autoConnect headerAction={headerControls} />
+            <LocalAgentPanel embedded compact visible={chatOpen && !welcomeOpen} headless={!panelMounted || welcomeOpen} autoConnect headerAction={headerControls} />
         </div>
     </section>;
     // 抽屉里是整页制作台：锁定元素引用，生产进度、跟随目标、面板开合等父级更新都不再连带重渲染整棵制作台。

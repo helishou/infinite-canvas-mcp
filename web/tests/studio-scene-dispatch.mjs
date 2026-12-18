@@ -206,6 +206,24 @@ try {
     await alternateAngleCard.waitFor();
     assert.deepEqual(await alternateAngleCard.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
     assert.equal(await card.locator("[data-studio-submitted-count]").innerText(), "提交时合并为 4 张图");
+    // Production still returns the old digest alias. The newer canvas keeps the same
+    // five IDs, archives and order, but one scene is now a last-frame input.
+    const detailPath = url => url.pathname === "/drama/episodes/ep";
+    const newerCanvas = async route => {
+        const canvas = db.getCanvasProject("canvas");
+        canvas.revision += 1;
+        const clip = canvas.nodes.find(n => n.id === h3.id).metadata.segments[0];
+        clip.referenceBindings.find(b => b.id === duplicate.id).usage = "last_frame";
+        return route.fulfill({ json: { ok: true, canvas } });
+    };
+    await page.route(detailPath, newerCanvas);
+    await page.reload();
+    await page.getByRole("button", { name: "分镜", exact: true }).click();
+    await card.waitFor();
+    assert.deepEqual(await card.locator("em").allTextContents(), ["图 1", "图 2", "图 3", "图 4", "图 5"]);
+    assert.equal(await card.locator("[data-studio-submitted-count]").count(), 0);
+    await page.unroute(detailPath, newerCanvas);
+
     // The Clip can store just two plain bindings while both outfits live only in character groups.
     // Deliberately reverse the stored array, keep an archived take and a stale scene plan.
     const firstId = h3.metadata.segments[0].id;
@@ -221,7 +239,6 @@ try {
         Object.assign(first, fixture, { results: [{ storageKey: "video:archived", referenceBindings: [duplicate] }] });
         await route.fulfill({ json: { ok: true, canvas, project: canvas } });
     };
-    const detailPath = url => url.pathname === "/drama/episodes/ep";
     await page.route(detailPath, currentClip);
     await page.reload();
     await page.getByRole("button", { name: "分镜", exact: true }).click();

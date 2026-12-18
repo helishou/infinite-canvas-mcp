@@ -694,6 +694,7 @@ test("Studio scene aliases are paired with the submission compiler's current key
     const state = runtime?.clipStates?.["E01-SEG01"];
     assert.deepEqual({ ...state?.sceneSubmission?.aliases }, { "river-copy": "river" });
     assert.deepEqual(state?.sceneSubmission?.ordinals, { river: 1 });
+    assert.match(state?.sceneSubmission?.inputHash || "", /^[a-f0-9]{64}$/);
     assert.deepEqual(runtime?.bindingsBySegment?.["E01-SEG01"].map(binding => binding.storageKey), [left, right]);
     assert.deepEqual(clipOf(db, "clip-1").referenceBindings.map((binding: { storageKey: string }) => binding.storageKey), ["image:old-left", "image:old-right"]);
 });

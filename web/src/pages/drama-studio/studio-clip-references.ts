@@ -1,4 +1,4 @@
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { compileReferenceSubmission, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioClipMedia, StudioSegmentState } from "./use-studio-data";
 
 type Row = Record<string, unknown>;
@@ -46,7 +46,8 @@ export function studioClipReferences(project: Row, segment: Row) {
             ? { aliases: localSceneAliases, ordinals: Object.fromEntries(local.references
                 .filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) }
             : undefined;
-        return { referenceBindings, authoredOrdinals, localSceneAliases, localSceneSubmission };
+        return { referenceBindings, authoredOrdinals, localSceneAliases, localSceneSubmission,
+            groupingInputHash: referenceGroupingInputHash(current, compiled.references) };
     } catch {
         // One malformed Clip must not hide the whole board.
         return { referenceBindings: stored };
@@ -54,10 +55,12 @@ export function studioClipReferences(project: Row, segment: Row) {
 }
 
 /** Production state and the current canvas can arrive on different refreshes. Never
- * apply a stale grouping to a slot whose media or ordering has since changed. */
+ * apply a stale grouping: changing a role, frame usage, prompt or sheet switch can
+ * invalidate it without changing a single binding ID, image key or ordinal. */
 export function matchingSubmissionPlan(clip: StudioClipMedia | undefined, state: StudioSegmentState | undefined) {
     const plan = state?.sceneSubmission;
     if (!plan || !clip?.authoredOrdinals || !clip.referenceBindings) return;
+    if (!plan.inputHash || plan.inputHash !== clip.groupingInputHash) return;
     const panels = plan.sheet?.panelIds ?? [];
     const grouped = new Set([...Object.keys(plan.aliases), ...Object.values(plan.aliases), ...panels]);
     const planned = new Set([...Object.keys(plan.ordinals), ...grouped]);

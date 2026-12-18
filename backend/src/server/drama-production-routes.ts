@@ -22,7 +22,7 @@ import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
-import { inferReferenceRole } from "@basketikun/canvas-agent/reference-contract";
+import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
 import { z } from "zod";
@@ -208,6 +208,7 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                         const { compilation, composite, editableReferences } = compileH3Submission(project, segment, "ref2va", sceneDigest);
                         if (compilation.sceneReferenceAliases || composite) {
                             state.sceneSubmission = {
+                                inputHash: referenceGroupingInputHash(segment, editableReferences),
                                 aliases: compilation.sceneReferenceAliases ?? {},
                                 ...(composite ? { sheet: { panelIds: composite.sourceBindingIds, columns: composite.columns } } : {}),
                                 ordinals: Object.fromEntries(compilation.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])),

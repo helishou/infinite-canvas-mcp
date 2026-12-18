@@ -7,6 +7,55 @@ const browser = await chromium.launch({
     ...(process.env.CANVAS_TEST_CHROMIUM ? { executablePath: process.env.CANVAS_TEST_CHROMIUM } : {}),
 });
 const stats = [];
+const material = (title, body) => ({name: title + ".txt", mimeType: "text/plain", buffer: Buffer.from(
+    "第一章 " + title + "一\n" + body.repeat(35) + "\n第二章 " + title + "二\n" + body.repeat(35)
+)});
+const oldMaterial = material("旧稿", "巡夜人经过庭院，推开木门。");
+const newMaterial = material("新稿", "渔夫撑起船桨，沿着长河归家。");
+async function testReplacement(page, isPhone) {
+    const change = page.getByRole("button", {name: /^(换素材|Change material)$/i});
+    const cancel = page.getByRole("button", {name: /取消换素材|Cancel and keep editing/i});
+    const pick = file => page.locator('[data-new-drama-hero] input[type=file]').setInputFiles(file);
+    const review = page.locator('[data-new-drama-disclosure=chapter-review]');
+    const boxes = isPhone ? review.getByRole('checkbox') : page.locator('[data-new-drama-chapter-row] input[type=checkbox]');
+    const openReview = async () => {
+        await change.waitFor();
+        if (await review.getAttribute("open") === null) await review.locator('summary').click();
+    };
+
+    // Same source: preserve deliberate exclusions. Cancelling: preserve both format and chapter choices.
+    await change.click();
+    await pick(oldMaterial);
+    await openReview();
+    await boxes.nth(0).uncheck();
+    await change.click();
+    await page.locator('[data-format=script]').click();
+    await cancel.click();
+    await openReview();
+    assert.equal(await boxes.nth(0).isChecked(), false);
+    await change.click();
+    assert.equal(await page.locator('[data-format=novel]').getAttribute("aria-checked"), "true", "Cancelled replacement changed the accepted format");
+    await pick(oldMaterial);
+    await openReview();
+    assert.equal(await boxes.nth(0).isChecked(), false, "Re-importing unchanged material reset chapter selection");
+
+    // Different manuscript at the same chapter numbers: include its chapters; persist the accepted format.
+    await change.click();
+    await page.locator('[data-format=script]').click();
+    await pick(newMaterial);
+    await openReview();
+    assert.equal(await boxes.count(), 2);
+    assert.equal(await boxes.nth(0).isChecked(), true, "New manuscript inherited old chapter exclusions");
+    assert.equal(await boxes.nth(1).isChecked(), true);
+    await page.locator('[data-new-drama-save]').click();
+    await page.reload();
+    await openReview();
+    assert.equal(await boxes.nth(0).isChecked(), true);
+    assert.match(await page.locator('[data-new-drama-preview]').innerText(), /渔夫/);
+    await change.click();
+    assert.equal(await page.locator('[data-format=script]').getAttribute("aria-checked"), "true");
+    await cancel.click();
+}
 try {
     for (const [name, width, height] of [["desktop", 1440, 900], ["phone", 390, 844]]) {
         const page = await browser.newPage({ viewport: { width, height }, hasTouch: name === "phone" });
@@ -62,6 +111,7 @@ try {
         assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
         await page.locator("main").evaluate(el=>el.scrollTop=0);
         if (process.env.CANVAS_TEST_ARTIFACTS) await page.screenshot({ path: `${process.env.CANVAS_TEST_ARTIFACTS}/new-drama-${name}.png` });
+        await testReplacement(page, name === "phone");
         stats.push(name);
         await page.close();
     }
