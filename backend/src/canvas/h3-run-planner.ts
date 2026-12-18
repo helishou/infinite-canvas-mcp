@@ -313,7 +313,8 @@ export class H3RunPlanner {
         if (!selected) throw new Error(`H3_RESUME_TARGET_CLIP_MISSING: Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 不在当前运行快照中`);
         if (!storageKey) throw new Error(`H3_RESUME_PREVIOUS_RESULT_MISSING: 上一段 Clip ${previous.id} 缺少已归档结果 storageKey；需从组首运行`);
         const selectedParams = extractParams(selected, input.params || {}, metadata, defaults);
-        for (const status of ["succeeded", "cancelled"] as const) {
+        // A later Clip can fail after the predecessor archived its exact latent receipt.
+        for (const status of ["succeeded", "cancelled", "failed"] as const) {
             for (let offset = 0; ; offset += 500) {
                 const parents = this.stores.tasks.list({ kind: "canvas-h3-run", projectId: input.projectId, status, limit: 500, offset });
                 for (const parent of parents) {

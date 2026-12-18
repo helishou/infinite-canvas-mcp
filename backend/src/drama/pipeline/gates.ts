@@ -1,6 +1,6 @@
 import type { JobRow, PipelineRow } from "../pipeline-store.js";
 import { STAGE_REQUIRES } from "./stages.js";
-import type { SegmentVideoDependencies } from "./video-dependencies.js";
+import type { SegmentVideoDependencies, SegmentVideoDependency } from "./video-dependencies.js";
 
 /** approve 哨兵：样片（第1集）已批准，放行 sample 模式其余集（对齐影策 production.SampleApproved）。 */
 export const SAMPLE_APPROVED_TARGET = "sample";
@@ -140,8 +140,18 @@ export class QueueIndex {
         return (STAGE_REQUIRES[job.stage] || []).find(name => !state?.stages.has(name));
     }
 
+    private frozenVideoReplay(job: JobRow): boolean {
+        if (job.stage !== "segment_video") return false;
+        const snapshot = this.payload(job).videoSubmission as { command?: { idempotencyKey?: unknown } } | undefined;
+        const taskId = snapshot?.command?.idempotencyKey;
+        // Execution revalidates ownership before replaying the original key.
+        // These newer dependencies may gate a fresh job, never its existing receipt.
+        return typeof taskId === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(taskId);
+    }
+
     /** Dispatch and the queued-row explanation must agree, including per-segment dependencies. */
     dependency(job: JobRow): string | undefined {
+        if (this.frozenVideoReplay(job)) return;
         const missing = this.missingStage(job);
         if (missing) return `等待上游：${missing}`;
         if (job.stage === "segment_video") return this.videoDependency(job);
@@ -152,6 +162,7 @@ export class QueueIndex {
     }
 
     videoDependency(job: JobRow): string | undefined {
+        if (this.frozenVideoReplay(job)) return;
         const payload = this.payload(job);
         const episodeId = episodeOf(job, payload);
         const state = this.progress(episodeId);
@@ -175,16 +186,40 @@ export class QueueIndex {
         const dependency = dependencies.get(segmentId);
         if (dependency === undefined) return "等待本段同步到唯一的画布 Clip";
         if (dependency === null) return;
-        const previous = state?.videoJobsById.get(dependency.previousSegmentId);
-        const previousPayload = previous ? this.payload(previous) : {};
-        const boundClip = String(previousPayload.canvasSegmentId || "");
-        const exact = previous && (!boundClip || boundClip === dependency.previousCanvasSegmentId) ? previous : undefined;
-        const previousIndex = Number(previousPayload.segmentIndex ?? -1);
-        const label = exact && previousIndex >= 0 ? `第 ${previousIndex + 1} 段` : "上一画布 Clip";
-        if (exact?.status === "failed") return `等待${label}重试（续接需要其成片：${String(exact.error || "该段失败").slice(0, 60)}）`;
-        if (exact?.status === "queued" || exact?.status === "running" || dependency.previousActive || !dependency.previousReady) {
-            return `等待${label}视频完成（尾帧/续接需要它）`;
+        const predecessor = (edge: SegmentVideoDependency) => {
+            const previous = state?.videoJobsById.get(edge.previousSegmentId);
+            const previousPayload = previous ? this.payload(previous) : {};
+            const boundClip = String(previousPayload.canvasSegmentId || "");
+            const exact = previous && (!boundClip || boundClip === edge.previousCanvasSegmentId) ? previous : undefined;
+            const previousIndex = Number(previousPayload.segmentIndex ?? -1);
+            return { exact, label: exact && previousIndex >= 0 ? `第 ${previousIndex + 1} 段` : "上一画布 Clip" };
+        };
+        const pending = (edge: SegmentVideoDependency, job?: JobRow) => edge.previousActive || job?.status === "queued" || job?.status === "running";
+        const { exact, label } = predecessor(dependency);
+        const waiting = `等待${label}视频完成（尾帧/续接需要它）`;
+        if (pending(dependency, exact)) return waiting;
+        // The group head can dispatch multiple Clips in one parent. A completed
+        // intermediate scheduler row from a previous run is not a free slot.
+        if (dependency.motionContext) {
+            const visited = new Set([segmentId, dependency.previousSegmentId]);
+            let edge = dependencies.get(dependency.previousSegmentId);
+            while (edge?.motionContext && !visited.has(edge.previousSegmentId)) {
+                const ancestor = predecessor(edge);
+                if (pending(edge, ancestor.exact)) return `等待${ancestor.label}的潜空间连续组完成`;
+                visited.add(edge.previousSegmentId);
+                edge = dependencies.get(edge.previousSegmentId);
+            }
         }
+        if (exact?.status === "failed") {
+            const failedAt = Date.parse(exact.finished_at || exact.updated_at);
+            const recoveredAt = dependency.previousReady ? dependency.previousCompletionTime?.() : undefined;
+            // Keep the failure in history, but stop blocking when a newer
+            // manual take was actually committed and selected on this Clip.
+            if (recoveredAt === undefined || !(recoveredAt > failedAt)) {
+                return `等待${label}重试（续接需要其成片：${String(exact.error || "该段失败").slice(0, 60)}）`;
+            }
+        }
+        if (!dependency.previousReady) return waiting;
     }
 
     permission(job: JobRow, pipeline: PipelineRow, gates: GateState): string | undefined {

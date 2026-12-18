@@ -1,10 +1,11 @@
 import { uncommittedSegmentPromptError } from "../../segment-prompt-events.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
-import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, TaskObservationPending } from "./execution.js";
+import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, TaskObservationPending } from "./execution.js";
+import { readVideoSubmission } from "./video-submission.js";
 import { MAX_ATTEMPTS } from "./stages.js";
 
 type Payload = Record<string, unknown>;
-type Task = { id?: string; kind?: string; status: string; error?: unknown; result?: unknown; result_json?: unknown };
+type Task = { id?: string; kind?: string; status: string; clipEvents?: unknown; error?: unknown; result?: unknown; result_json?: unknown };
 type Observation =
     | { state: "succeeded" | "failed" | "active"; task: Task }
     | { state: "missing" | "unknown" };
@@ -23,7 +24,9 @@ export interface RecoveryPorts {
     readTask(taskId: string): Promise<Task | undefined>;
     locallyRunning(jobId: string): boolean;
     repairResult(job: JobRow, task: Task): Promise<unknown>;
-    recordVideo(job: JobRow, payload: Payload, taskId: string): void;
+    matchVideo?(job: JobRow, payload: Payload, task: Task): Promise<boolean>;
+    settleVideoGroup?(job: JobRow, payload: Payload, task: Task): Promise<Record<string, unknown> | "ambiguous" | undefined>;
+    recordVideo?(job: JobRow, payload: Payload, taskId: string): void;
     retryTime(attempt: number): number;
     afterCommit(job: JobRow, retryAt?: number): void;
 }
@@ -88,7 +91,7 @@ export async function retireOrphans(dramaId: string, ports: RecoveryPorts) {
         const segmentId = String(payload.segmentId || "");
         if (!episodeId || !segmentId || !matchesEpisode(job, payload)) continue;
         const rows = candidates.get(episodeId) ?? [];
-        rows.push({ job, segmentId, taskId: String(job.task_id || payload.recoveryTaskId || "") });
+        rows.push({ job, segmentId, taskId: String(job.task_id || readVideoSubmission(payload)?.command.idempotencyKey || payload.recoveryTaskId || "") });
         candidates.set(episodeId, rows);
     }
     if (!candidates.size) return;
@@ -142,6 +145,25 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
         let plan: Recovery = taskId ? planRecovery(job, payload, taskId, observation)
             : { action: "fail", message: RENDER_SUBMISSION_UNKNOWN, retry: false };
         if (plan.action === "ignore") continue;
+        let groupedResult: Record<string, unknown> | undefined;
+        if (submission && "task" in observation) {
+            if (ports.matchVideo && !await ports.matchVideo(job, payload, observation.task)) continue;
+            if (observation.state !== "active" && ports.settleVideoGroup) {
+                if (ports.locallyRunning(job.id) || !store.isCurrentJob(job)) continue;
+                let reconciled;
+                try { reconciled = await ports.settleVideoGroup(job, payload, observation.task); }
+                catch (error) {
+                    if (error instanceof StaleClaimError || error instanceof TaskObservationPending) continue;
+                    throw error;
+                }
+                if (reconciled === "ambiguous") {
+                    plan = { action: "fail", message: "SEGMENT_VIDEO_GROUP_RECEIPT_MISSING: 连续组已产生结果，但组首没有可核对的成片回执，未重提", retry: false };
+                } else if (reconciled) {
+                    groupedResult = reconciled;
+                    plan = { action: "succeed" };
+                }
+            }
+        }
         if (plan.action === "succeed" && plan.repair) {
             if (ports.locallyRunning(job.id) || !store.isCurrentJob(job)) continue;
             try {
@@ -169,10 +191,10 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                 store.succeed(job.id, direct
                     ? { recoveredFromTask: taskId, directWriteReconciled: true }
                     : { recoveredFromTask: taskId, recoveryFingerprint: String(payload.recoveryFingerprint || ""),
-                        segmentId: String(payload.segmentId || "") });
+                        segmentId: String(payload.segmentId || ""), ...groupedResult });
                 if (job.kind === "segment_video") {
                     store.setJobRecovery(job.id, { videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined });
-                    ports.recordVideo(job, payload, taskId);
+                    ports.recordVideo?.(job, payload, taskId);
                 }
                 const message = direct
                     ? `直写队列对账：${job.id} 的撰写任务 ${taskId} 已成功，作业行收敛为 succeeded（不重复调用）`
@@ -180,8 +202,9 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                 store.log(dramaId, message, "info", job.episode_id, job.id);
             } else if (plan.action === "fail") {
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
-                if (!direct && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, null);
-                if (job.kind === "segment_video") store.setJobRecovery(job.id, { videoSubmission: undefined, awaitingObservationForTaskId: undefined });
+                const preserveVideoReceipt = plan.message.startsWith("SEGMENT_VIDEO_GROUP_RECEIPT_MISSING:");
+                if (!direct && !preserveVideoReceipt && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, null);
+                if (job.kind === "segment_video" && !preserveVideoReceipt) store.setJobRecovery(job.id, { videoSubmission: undefined, awaitingObservationForTaskId: undefined });
                 store.fail(job.id, plan.message);
                 const context = direct ? "直写队列对账" : "任务终态对账";
                 store.log(dramaId, `${context}：${job.stage}/${job.kind} (${job.id}) ${plan.message}`,

@@ -82,11 +82,17 @@ test("single-Clip command executes the group sequentially in one parent and rege
     const stores = createStores(db);
     stores.settings.set("plugin:minimax-h3:defaults:v1", legacyProfile);
     const submissions: Array<{ segmentId: unknown; run: string; index: number; group: string }> = [];
+    let failTail = false;
     const comfy = {
         async run(_preset: string, input: Record<string, unknown>, params: Record<string, unknown>, _url?: string, id?: string, onCreated?: (task: ReturnType<typeof stores.tasks.create>) => void) {
-            const child = stores.tasks.create(id!, 'comfyui:minimax-h3', input, params);
+            const child = stores.tasks.create(id!, 'comfyui:minimax-h3', input, { ...params,
+                continuationTask: JSON.stringify({ ...JSON.parse(String(params.continuationTask)), workflow: 'auto-group', node: 'nf_v15' }),
+            });
             onCreated?.(child);
             submissions.push({ segmentId: (params.canvasBinding as Record<string, unknown>).segmentId, ...JSON.parse(String(params.continuationTask)) });
+            if (failTail && (params.canvasBinding as Record<string, unknown>).segmentId === 'c') {
+                return stores.tasks.update(child.id, { status: 'failed', error: 'fixture tail failure' });
+            }
             const media = stores.media.store(Buffer.from('fake-video'), { name: `${child.id}.mp4`, mimeType: 'video/mp4', category: 'output' });
             return stores.tasks.update(child.id, { status: 'succeeded', progress: 1, result: { media: [{ url: stores.media.url(media), storageKey: media.storageKey, mimeType: 'video/mp4' }] } });
         },
@@ -101,10 +107,24 @@ test("single-Clip command executes the group sequentially in one parent and rege
         assert.equal(stores.tasks.get(id)?.status, 'succeeded', stores.tasks.get(id)?.error || 'group did not finish');
         assert.deepEqual(submissions.filter(item => item.run === id).map(item => [item.segmentId, item.index]), [['a', 1], ['b', 2], ['c', 3]]);
     }
+    const wait = async (id: string) => {
+        for (let i = 0; i < 200 && !['succeeded', 'failed'].includes(stores.tasks.get(id)?.status || ''); i++) await new Promise(resolve => setTimeout(resolve, 5));
+        return stores.tasks.get(id);
+    };
+    failTail = true;
+    runner.start({ projectId: 'auto-group', nodeId: 'h3', segmentId: 'a', segmentIds: ['a', 'b', 'c'] }, 'auto-partial');
+    assert.equal((await wait('auto-partial'))?.status, 'failed');
+    failTail = false;
+    const resume = { projectId: 'auto-group', nodeId: 'h3', segmentId: 'c', segmentIds: ['c'] };
+    assert.equal(runner.preview(resume).ready, true, JSON.stringify(runner.preview(resume).diagnostics));
+    const resumed = runner.start(resume, 'auto-resume');
+    assert.equal((resumed.input as { runPlan?: { resumeSeed?: { sourceParentTaskId?: string } } }).runPlan?.resumeSeed?.sourceParentTaskId, 'auto-partial');
+    assert.equal((await wait('auto-resume'))?.status, 'succeeded');
+    assert.equal(submissions.at(-1)?.segmentId, 'c');
     const clips = (db.getCanvasProject('auto-group')!.nodes[0].metadata as { segments: Record<string, unknown>[] }).segments;
     assert.deepEqual(clips.slice(0, 3).map(clip => clip.status), ['success', 'success', 'success']);
     assert.equal(clips[3].result, undefined);
-    assert.equal(submissions.length, 6);
+    assert.equal(submissions.length, 10);
     assert.equal(new Set(submissions.map(item => item.group)).size, 1);
 });
 

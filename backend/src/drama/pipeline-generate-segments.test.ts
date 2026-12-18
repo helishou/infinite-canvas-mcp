@@ -110,6 +110,17 @@ function segmentVideoKey(index = 0) {
     return `d1:ep1:segment_video:${index}`;
 }
 
+function targetKey(id: string) { return `d1:ep1:segment_video:target:${id}`; }
+
+function snapshot(targetId: string, segmentId: string, idempotencyKey: string) {
+    return { targetId, requestedMs: 0, storageKey: "", command: { operation: "h3-run", mode: "video",
+        projectId: "canvas-1", nodeId: "node-1", segmentId, segmentIds: [segmentId], idempotencyKey } };
+}
+
+function h3Task(input: Record<string, any>, status = "succeeded", extra = {}) {
+    return { id: input.idempotencyKey, kind: "canvas-h3-run", input, status, ...extra };
+}
+
 function seedSegmentVideoJob(store: PipelineStore, input: { status: "queued" | "succeeded"; canvasSegmentId?: string }) {
     const key = segmentVideoKey(0);
     store.enqueue({
@@ -284,32 +295,24 @@ function seedStaleSegmentVideoJob(store: PipelineStore, index: number, status: "
     return key;
 }
 
-test("已 succeeded 行 payload.segmentId 过期：generateSegments 复活时同步当前段映射，不被孤儿对账作废", async () => {
+test("新 Clip 占用同一位置不会继承历史段作业，孤儿对账不取消新行", async () => {
     const f = fixture();
     stubProduction(f.pipeline, orphanCurrentSegments, { canvasSegments: orphanCanvasSegments });
     const key = seedStaleSegmentVideoJob(f.store, 2, "succeeded");
     f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
     try {
-        const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-new"]);
-        assert.equal(result.created, 1, "过期行应走 requeue 复活并计 created");
-        assert.equal(result.reused, 0);
-        const job = f.store.job(key);
-        assert.ok(job);
-        assert.equal(job!.status, "queued", "复活后应回到 queued，且未被孤儿对账二次作废");
-        const payload = f.store.jobPayload(job!);
-        assert.equal(String(payload.segmentId), "seg-new", "payload.segmentId 应同步为当前制作稿段 id");
-        assert.equal(Number(payload.segmentIndex), 2, "payload.segmentIndex 应为当前解析 index");
-        assert.ok(String(payload.canvasSegmentId || ""), "canvasSegmentId 非空（保留旧值或写回 resolve 结果）");
-        const currentIds = new Set(orphanCurrentSegments.map(segment => segment.id));
-        assert.ok(currentIds.has(String(payload.segmentId)), "复活行 segmentId 应在当前制作稿段集内，不会命中孤儿判定");
-        // 能调用真实对账入口时再验证一次：stub 补上 episodes 列表端点后，queued 行应保持 queued。
-        const original = (f.pipeline as any).request as (method: string, url: string) => Promise<unknown>;
-        (f.pipeline as any).request = async (method: string, url: string) => {
-            if (url.includes("/drama/projects/d1/episodes")) return { episodes: [{ id: "ep1" }] };
-            return original(method, url);
-        };
-        await (f.pipeline as any).reconcileOrphanQueuedJobs("d1", ["succeeded", "failed", "canceled"]);
-        assert.equal(f.store.job(key)?.status, "queued", "孤儿对账后仍 queued");
+        const old = f.store.job(key);
+        assert.equal((await f.pipeline.generateSegments("d1", "ep1", ["seg-new"])).created, 1);
+        const fresh = f.store.job(targetKey("seg-new"))!;
+        assert.equal(fresh.status, "queued");
+        assert.equal(f.store.jobPayload(fresh).canvasSegmentId, "canvas-seg-new");
+        assert.equal(f.store.jobPayload(fresh).segmentIndex, 2);
+        assert.deepEqual(f.store.job(key), old);
+        const original = (f.pipeline as any).request;
+        (f.pipeline as any).request = async (method: string, url: string) => url.includes("/drama/projects/d1/episodes")
+            ? { episodes: [{ id: "ep1" }] } : original(method, url);
+        await (f.pipeline as any).reconcileOrphanQueuedJobs("d1");
+        assert.equal(f.store.job(fresh.id)?.status, "queued");
     } finally { f.close(); }
 });
 
@@ -323,11 +326,11 @@ test("旧行 canvasSegmentId 过期指向相邻段：点段1按 targetId 精确�
     f.store.enqueue({ id: key, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: key, label: "第1集 · 段 2 · 视频", payload: { episodeId: "ep1", episodeNumber: 1, segmentIndex: 0, segmentId: "seg-b", canvasSegmentId: "canvas-seg-b" } });
     f.store.succeed(key, {});
     f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
-    let submittedSegmentId = "";
+    let submitted: Record<string, any> = {};
     const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
     (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
-        if (method === "POST" && url.includes("/canvas/generation")) { submittedSegmentId = String(((body as Record<string, unknown>) || {}).segmentId || ""); return { taskId: (body as any).idempotencyKey }; }
-        if (url.startsWith("/tasks/")) return { task: { status: "succeeded", id: url.split("/").at(-1), result: { media: { storageKey: "video:seg1", durationMs: 3000 } } } };
+        if (method === "POST" && url.includes("/canvas/generation")) { submitted = body as Record<string, any>; return { taskId: (body as any).idempotencyKey }; }
+        if (url.startsWith("/tasks/")) return { task: h3Task(submitted, "succeeded", { result: { media: { storageKey: "video:seg1", durationMs: 3000 } } }) };
         if (url.includes("/production")) return original(method, url, body);
         if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegA, canvasSegB] } }] } };
         return original(method, url, body);
@@ -335,32 +338,32 @@ test("旧行 canvasSegmentId 过期指向相邻段：点段1按 targetId 精确�
     try {
         const result = await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]);
         assert.equal(result.created, 1);
-        const payload = f.store.jobPayload(f.store.job(key)!);
+        assert.equal(f.store.jobPayload(f.store.job(key)!).segmentId, "seg-b");
+        const payload = f.store.jobPayload(f.store.job(targetKey("seg-a"))!);
         assert.equal(String(payload.segmentId), "seg-a", "复活行 segmentId 应同步为本次请求的制作段");
         assert.equal(String(payload.canvasSegmentId), "canvas-seg-a", "canvasSegmentId 应按 targetId 精确命中段1，禁止残留段2旧映射");
-        const exec = await executeVideo(f, key);
-        assert.equal(submittedSegmentId, "canvas-seg-a", "h3-run 应提交段1画布段，不是段2");
+        const exec = await executeVideo(f, targetKey("seg-a"));
+        assert.equal(submitted.segmentId, "canvas-seg-a", "h3-run 应提交段1画布段，不是段2");
         assert.notEqual(exec.reused, true);
     } finally { f.close(); }
 });
 
-test("fanout 复活 failed 行：payload.segmentId 过期时同步当前 segmentId/segmentIndex/canvasSegmentId 后再 requeue", async () => {
+test("自动扇出不把旧槽位的失败任务及冻结命令嫁接给替换段", async () => {
     const f = fixture();
     stubProduction(f.pipeline, orphanCurrentSegments, { canvasSegments: orphanCanvasSegments });
     const key = seedStaleSegmentVideoJob(f.store, 2, "failed");
+    const videoSubmission = snapshot("clip-old", "canvas-old", "frozen-old");
+    f.store.setJobRecovery(key, { videoSubmission });
     try {
         const fanoutJob = { id: "ep1-video", drama_id: "d1", episode_id: "ep1", kind: "video", stage: "video" };
         const result = await (f.pipeline as any).fanoutSegmentJobs("ep1", "d1", fanoutJob, "segment_video");
-        assert.equal(result.revived, 1, "failed 的同 key 行应被扇出复活");
-        const job = f.store.job(key);
-        assert.ok(job);
-        assert.equal(job!.status, "queued");
-        const payload = f.store.jobPayload(job!);
-        assert.equal(String(payload.segmentId), "seg-new", "fanout 复活应同步当前 productionSegId");
-        assert.equal(Number(payload.segmentIndex), 2);
-        assert.equal(String(payload.canvasSegmentId), "canvas-seg-new", "应写回当前画布段 id");
-        const currentIds = new Set(orphanCurrentSegments.map(segment => segment.id));
-        assert.ok(currentIds.has(String(payload.segmentId)), "复活行 segmentId 应在当前段集内");
+        assert.equal(result.revived, 0);
+        const fresh = f.store.job(targetKey("seg-new"))!;
+        assert.equal(fresh.status, "queued");
+        assert.equal(f.store.jobPayload(fresh).canvasSegmentId, "canvas-seg-new");
+        assert.equal(f.store.jobPayload(fresh).videoSubmission, undefined);
+        assert.equal(f.store.job(key)?.status, "failed");
+        assert.deepEqual(f.store.jobPayload(f.store.job(key)!).videoSubmission, videoSubmission);
     } finally { f.close(); }
 });
 
@@ -380,19 +383,21 @@ test("手动重拍 succeeded 段（画布段已有成片且 inputOutdated 未标
     const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "canvas-seg-a" });
     f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
     let h3RunCalls = 0;
+    let submitted: Record<string, any> = {};
     let scopedPatchCalls = 0;
     const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
     (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
         if (method === "POST" && url.endsWith("/ops")) scopedPatchCalls++;
         if (method === "POST" && url.includes("/canvas/generation")) {
             h3RunCalls += 1;
+            submitted = body as Record<string, any>;
             const params = (body as { params: Record<string, unknown> }).params;
             assert.deepEqual([params.size, params.width, params.height], ["1600x896", 1600, 896]);
             assert.equal((body as Record<string, unknown>)?.forceRegenerate, true, "手动重拍应硬重拍（forceRegenerate:true）");
             assert.equal((body as Record<string, unknown>)?.skipCompleted, false);
             return { taskId: (body as any).idempotencyKey };
         }
-        if (url.startsWith("/tasks/")) return { task: { status: "succeeded", id: url.split("/").at(-1), result: { media: { storageKey: "video:new", durationMs: 3000 } } } };
+        if (url.startsWith("/tasks/")) return { task: h3Task(submitted, "succeeded", { result: { media: { storageKey: "video:new", durationMs: 3000 } } }) };
         if (url.includes("/production")) return original(method, url, body);
         if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegment, adjacent] } }] } };
         return original(method, url, body);
@@ -441,17 +446,19 @@ test("自动复用由 H3 确认指纹，空计划不计费、不登记新版本"
     stubProduction(f.pipeline, segments, { canvasSegments: [canvasSegment] });
     const key = seedSegmentVideoJob(f.store, { status: "queued", canvasSegmentId: "canvas-seg-a" });
     let h3RunCalls = 0;
+    let submitted: Record<string, any> = {};
     const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
     (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
         if (method === "POST" && url === "/canvas/generation") {
             h3RunCalls += 1;
+            submitted = body as Record<string, any>;
             const command = body as Record<string, unknown>;
             assert.deepEqual(command.segmentIds, ["canvas-seg-a"]);
             assert.equal(command.skipCompleted, true);
             assert.equal(command.forceRegenerate, false);
             return { taskId: command.idempotencyKey };
         }
-        if (url.startsWith("/tasks/")) return { task: { id: url.split("/").at(-1), status: "succeeded", result: { plans: [] } } };
+        if (url.startsWith("/tasks/")) return { task: h3Task(submitted, "succeeded", { result: { plans: [] } }) };
         if (url.includes("/takes/")) assert.fail("must not create a new take");
         if (url.includes(`/drama/episodes/`)) return { episode: { canvasId: "canvas-1" }, canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [canvasSegment] } }] } };
         return original(method, url, body);
@@ -509,7 +516,7 @@ test("自动扇出复活带旧手动标记的 failed 行：清 manualForceRegene
     f.store.enqueue({
         id: key, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: key,
         label: "第1集 · 段 3 · 视频",
-        payload: { episodeId: "ep1", episodeNumber: 1, segmentIndex: 2, segmentId: "clip-old", canvasSegmentId: "canvas-old", manualForceRegenerate: true },
+        payload: { episodeId: "ep1", episodeNumber: 1, segmentIndex: 2, segmentId: "seg-new", canvasSegmentId: "canvas-seg-new", manualForceRegenerate: true },
     });
     f.store.fail(key, "manual attempt failed");
     try {
@@ -532,7 +539,7 @@ test("多个 Clip 同时用剧目档位排队：真实请求各自绑定，不�
     stubProduction(f.pipeline, segments, { canvasSegments });
     f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
     const original = (f.pipeline as any).request as (method: string, url: string, body?: unknown) => Promise<unknown>;
-    const submitted: Array<{ nodeId: string; segmentId: string; params: { size: string; width: number; height: number } }> = [];
+    const submitted: Array<{ idempotencyKey: string; nodeId: string; segmentId: string; params: { size: string; width: number; height: number } }> = [];
     const canvas = { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: canvasSegments } }] };
     (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
         if (method === "POST" && url.endsWith("/ops")) throw new Error("不应为独立段的档位占用画布 revision");
@@ -540,7 +547,7 @@ test("多个 Clip 同时用剧目档位排队：真实请求各自绑定，不�
             submitted.push(body as typeof submitted[number]);
             return { taskId: (body as any).idempotencyKey };
         }
-        if (url.startsWith("/tasks/")) return { task: { id: url.split("/").at(-1), status: "succeeded", result: {} } };
+        if (url.startsWith("/tasks/")) return { task: h3Task(submitted.find(command => command.idempotencyKey === url.split("/").at(-1))!) };
         if (url === "/drama/episodes/ep1") return { episode: { canvasId: canvas.id }, canvas };
         return original(method, url, body);
     };
@@ -573,12 +580,12 @@ test("H3 已受理但响应断开：重领沿用原命令及任务号，即使�
         if (method === "POST" && url === "/canvas/generation") {
             const command = body as Record<string, any>;
             assert.deepEqual(f.store.jobPayload(f.store.job(key)!).videoSubmission, {
-                command, requestedMs: 0, storageKey: "",
+                targetId: "seg-a", command, requestedMs: 0, storageKey: "",
             });
             const id = command.idempotencyKey;
             assert.ok(id);
             commands.push(structuredClone(command));
-            if (!accepted.has(id)) accepted.set(id, { id, status: "succeeded", result: { plans: [{ segmentId: target.id }] } });
+            if (!accepted.has(id)) accepted.set(id, h3Task(command, "succeeded", { result: { plans: [{ segmentId: target.id }] } }));
             if (disconnect) throw new Error("fetch failed");
             return { taskId: id };
         }
@@ -595,9 +602,8 @@ test("H3 已受理但响应断开：重领沿用原命令及任务号，即使�
         (restarted as any).request = handle;
         (restarted as any).runOptions.set("d1", { videoResolution: "1080p" });
         assert.ok((await executeVideo(f, key, restarted)).taskId);
-        assert.equal(commands.length, 2);
+        assert.equal(commands.length, 1);
         assert.equal(accepted.size, 1);
-        assert.deepEqual(commands[1], commands[0]);
         assert.equal(f.store.jobPayload(f.store.job(key)!).videoSubmission, undefined);
     } finally { restarted.stop(); f.close(); }
 });
@@ -606,17 +612,17 @@ test("已核实 H3 任务失败后才退役提交键；下一次尝试使用新�
     const f = fixture();
     const target = { id: "canvas-seg-a", prompt: "test", productionClipProjection: { targetId: "seg-a" } };
     const key = seedSegmentVideoJob(f.store, { status: "queued", canvasSegmentId: target.id });
-    const accepted: string[] = [];
+    const accepted: Record<string, any>[] = [];
     (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
         if (url === "/drama/episodes/ep1") return { canvas: { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [target] } }] } };
         if (method === "POST" && url === "/canvas/generation") {
             const id = String((body as any).idempotencyKey);
-            accepted.push(id);
+            accepted.push(body as Record<string, any>);
             return { taskId: id };
         }
         if (url.startsWith("/tasks/")) {
             const id = url.split("/").at(-1);
-            return { task: accepted.length === 1 ? { id, status: "failed", error: "provider failure" } : { id, status: "succeeded" } };
+            return { task: h3Task(accepted.find(command => command.idempotencyKey === id)!, accepted.length === 1 ? "failed" : "succeeded", { error: "provider failure" }) };
         }
         return { ok: true };
     };
@@ -628,7 +634,7 @@ test("已核实 H3 任务失败后才退役提交键；下一次尝试使用新�
         assert.equal(f.store.jobPayload(readyForRetry).videoSubmission, undefined);
         assert.ok((await executeVideo(f, key)).taskId);
         assert.equal(accepted.length, 2);
-        assert.notEqual(accepted[0], accepted[1]);
+        assert.notEqual(accepted[0].idempotencyKey, accepted[1].idempotencyKey);
     } finally { f.close(); }
 });
 
@@ -636,12 +642,13 @@ test("进程在接收回执前退出：恢复器直接按持久化提交键收�
     const f = fixture();
     const key = seedSegmentVideoJob(f.store, { status: "queued", canvasSegmentId: "canvas-seg-a" });
     assert.ok(f.store.claimById(key));
-    f.store.setJobRecovery(key, { videoSubmission: { command: { idempotencyKey: "original-h3-task" } } });
+    const videoSubmission = snapshot("seg-a", "canvas-seg-a", "original-h3-task");
+    f.store.setJobRecovery(key, { videoSubmission });
     let status = "running";
     (f.pipeline as any).request = async (method: string, url: string) => {
         assert.equal(method, "GET");
         assert.equal(url, "/tasks/original-h3-task");
-        return { task: { id: "original-h3-task", kind: "canvas-h3-run", status } };
+        return { task: h3Task(videoSubmission.command, status) };
     };
     try {
         await (f.pipeline as any).reconcileRunningJobs("d1");
@@ -650,5 +657,109 @@ test("进程在接收回执前退出：恢复器直接按持久化提交键收�
         await (f.pipeline as any).reconcileRunningJobs("d1");
         assert.equal(f.store.job(key)!.status, "succeeded");
         assert.equal(f.store.jobPayload(f.store.job(key)!).videoSubmission, undefined);
+    } finally { f.close(); }
+});
+
+test("同一个 Clip 重排后复用当前队列，不因序号变动重复建任务", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, [...segments].reverse());
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        assert.deepEqual(await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), { requested: 1, created: 0, reused: 1 });
+        assert.equal(f.store.jobPayload(f.store.job(key)!).segmentIndex, 1);
+        assert.equal(f.store.listJobs("d1").filter(row => row.kind === "segment_video").length, 1);
+    } finally { f.close(); }
+});
+
+test("批量预检失败不留下半批作业", async () => {
+    const f = fixture();
+    stubProduction(f.pipeline, [segments[0], { id: "seg-b", prompt: "" }]);
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    try {
+        await assert.rejects(f.pipeline.generateSegments("d1", "ep1", ["seg-a", "seg-b"]), /SEGMENT_PROMPT_EMPTY/);
+        assert.equal(f.store.listJobs("d1").filter(row => row.kind === "segment_video").length, 0);
+    } finally { f.close(); }
+});
+
+for (const reload of [false, true]) {
+    test(`潜空间连续组局部失败按真实 Clip 回执收敛，不重派成功成员（reload=${reload}）`, async () => {
+        const f = fixture();
+        const canvasSegments = ["a", "b", "c", "out"].map((suffix, index) => ({
+            id: `canvas-seg-${suffix}`, prompt: "test", motionContextEnabled: index < 2,
+            selectedVideoModelEnabled: false, selectedVideoModel: "fixture::legacy",
+            productionClipProjection: { targetId: `seg-${suffix}` },
+        }));
+        const canvas = { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: canvasSegments } }] };
+        const key = seedSegmentVideoJob(f.store, { status: "queued" });
+        for (const [i, clip] of canvasSegments.entries()) {
+            if (!i) continue;
+            const id = targetKey(clip.productionClipProjection.targetId);
+            f.store.enqueue({ id, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", dedupeKey: id,
+                payload: { episodeId: "ep1", segmentIndex: i, segmentId: clip.productionClipProjection.targetId, canvasSegmentId: clip.id } });
+        }
+        let submissions = 0;
+        let command = snapshot("seg-a", "canvas-seg-a", "prior-group-task").command;
+        const takes: Array<Record<string, unknown>> = [];
+        const event = (id: string, nodeId = "node-1") => ({
+            type: "clip_completed", payload: { nodeId, segmentId: `canvas-seg-${id}`, childTaskId: `child-${id}`,
+                output: { storageKey: `video:${id}`, durationMs: 3200 } },
+        });
+        (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, unknown>) => {
+            if (method === "GET" && url === "/drama/episodes/ep1") return { canvas };
+            if (method === "POST" && url === "/canvas/generation") {
+                submissions++;
+                command = body as typeof command;
+                assert.deepEqual(command.segmentIds, ["canvas-seg-a", "canvas-seg-b", "canvas-seg-c"]);
+                return { taskId: command.idempotencyKey };
+            }
+            if (method === "GET" && url === `/tasks/${command.idempotencyKey}`) return {
+                task: h3Task(command, "failed", { error: "last member failed", result: { media: [{ storageKey: "video:b" }] } }),
+                events: [event("b"), event("c", "foreign-node"), event("out"), event("a")],
+            };
+            if (method === "POST" && url === "/drama/pipeline/takes/record") { takes.push(body!); return { ok: true }; }
+            return { ok: true };
+        };
+        try {
+            if (reload) {
+                assert.ok(f.store.claimById(key));
+                command.segmentIds = canvasSegments.slice(0, 3).map(clip => clip.id);
+                const videoSubmission = {
+                    ...snapshot("seg-a", "canvas-seg-a", command.idempotencyKey), command,
+                    groupMembers: canvasSegments.slice(0, 3).map(clip => ({ targetId: clip.productionClipProjection.targetId, canvasSegmentId: clip.id })),
+                };
+                f.store.setJobRecovery(key, { videoSubmission });
+                await (f.pipeline as any).reconcileRunningJobs("d1");
+                await (f.pipeline as any).reconcileRunningJobs("d1");
+            } else {
+                const result = await executeVideo(f, key);
+                assert.equal(result?.groupStatus, "failed", JSON.stringify(f.store.job(key)));
+            }
+            assert.equal(submissions, reload ? 0 : 1);
+            assert.equal(f.store.job(key)?.status, "succeeded");
+            assert.equal(f.store.job(targetKey("seg-b"))?.status, "succeeded");
+            assert.equal(f.store.job(targetKey("seg-c"))?.status, "queued");
+            assert.equal(f.store.job(targetKey("seg-out"))?.status, "queued");
+            assert.deepEqual(takes.map(({ ownerId, storageKey, taskId }) => [ownerId, storageKey, taskId]), [
+                ["seg-a", "video:a", "child-a"], ["seg-b", "video:b", "child-b"],
+            ]);
+        } finally { f.close(); }
+    });
+}
+
+test("恢复时拒绝串段回执，不能据此报成功或重派", async () => {
+    const f = fixture();
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    try {
+        assert.ok(f.store.claimById(key));
+        const videoSubmission = snapshot("seg-a", "canvas-seg-a", "original-h3-task");
+        f.store.setJobRecovery(key, { videoSubmission });
+        (f.pipeline as any).request = async (method: string) => {
+            assert.equal(method, "GET");
+            return { task: h3Task({ ...videoSubmission.command, segmentId: "canvas-seg-b" }) };
+        };
+        await (f.pipeline as any).reconcileRunningJobs("d1");
+        assert.equal(f.store.job(key)!.status, "running");
+        assert.deepEqual(f.store.jobPayload(f.store.job(key)!).videoSubmission, videoSubmission);
     } finally { f.close(); }
 });

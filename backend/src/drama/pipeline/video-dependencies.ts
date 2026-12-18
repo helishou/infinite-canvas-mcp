@@ -2,18 +2,23 @@ import { h3MotionContextEdge, recordOf, type H3Segment } from "../../canvas/h3-r
 import { segmentExecutionTargets, type SegmentExecutionOwner } from "../segment-execution.js";
 
 /** Null proves independence. Missing entries must not authorize a run. */
-type SegmentVideoDependency = {
+export type SegmentVideoDependency = {
     previousSegmentId: string;
     previousCanvasSegmentId: string;
     previousActive: boolean;
     previousReady: boolean;
+    /** The actual incoming edge consumes native latent continuation. */
+    motionContext?: true;
+    /** Available only for a media edge with an exact, currently selected take. */
+    previousCompletionTime?: () => number | undefined;
 };
 export type SegmentVideoDependencies = ReadonlyMap<string, SegmentVideoDependency | null>;
 
 /** The prior physical Clip in the same H3 node owns the outgoing switch.
  * Episode indexes are display order, so they cannot identify this edge. */
 export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecutionOwner,
-    defaults: Record<string, unknown>, isTaskActive: (id: string) => boolean): SegmentVideoDependencies {
+    defaults: Record<string, unknown>, isTaskActive: (id: string) => boolean,
+    selectedCompletionTime?: (nodeId: string, clipId: string, logId: string, storageKey: string) => number | undefined): SegmentVideoDependencies {
     const targets = segmentExecutionTargets(nodes, owner);
     const result = new Map<string, SegmentVideoDependency | null>();
     const byNode = new Map<string, WeakMap<H3Segment, H3Segment | undefined>>();
@@ -42,7 +47,17 @@ export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecu
             && previous.firstPassReady !== true && (motion ? Boolean(previous.resultStorageKey) : Boolean(previous.result));
         const previousActive = [previous.runtimeTaskId, previous.runtimeRunId, previous.parentTaskId]
             .some(id => typeof id === "string" && id !== "" && isTaskActive(id));
-        result.set(target.targetId, { previousSegmentId, previousCanvasSegmentId, previousReady, previousActive });
+        const logId = typeof previous.generationLogId === "string" ? previous.generationLogId : "";
+        const storageKey = String(previous.resultStorageKey || "");
+        // A recent MP4 is sufficient evidence for a media edge, never a
+        // substitute for the exact resume seed required by native Motion Context.
+        result.set(target.targetId, {
+            previousSegmentId, previousCanvasSegmentId, previousReady, previousActive,
+            ...(motion ? { motionContext: true } : {}),
+            ...(!motion && previousReady && logId && storageKey && selectedCompletionTime
+                ? { previousCompletionTime: () => selectedCompletionTime(target.nodeId, previousCanvasSegmentId, logId, storageKey) }
+                : {}),
+        });
     }
     return result;
 }

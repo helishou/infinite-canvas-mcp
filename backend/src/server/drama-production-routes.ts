@@ -357,7 +357,19 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
     const dependencies = (episodeId: string, project: CanvasProject | null) => {
         const taskStatus = db.db.prepare("SELECT status FROM tasks WHERE id=?");
         return readSegmentVideoDependencies(project?.nodes, service.ownerIdentity(episodeId), db.h3ExecutionDefaults(),
-            id => ["queued", "running", "awaiting_confirmation"].includes(String((taskStatus.get(id) as { status?: string } | undefined)?.status || "")));
+            id => ["queued", "running", "awaiting_confirmation"].includes(String((taskStatus.get(id) as { status?: string } | undefined)?.status || "")),
+            (nodeId, clipId, logId, storageKey) => {
+                // The Clip points at the exact selected log, not a recent
+                // success from some other take of this Clip or a nearby node.
+                try {
+                    const log = db.getGenerationLog(logId);
+                    if (log?.status !== "success" || !log.runtimeTaskId || log.projectId !== project?.id
+                        || log.nodeId !== nodeId || log.segmentId !== clipId
+                        || !log.outputs.some(output => output.storageKey === storageKey)
+                        || !db.getMediaFile(storageKey)) return undefined;
+                    return Date.parse(log.finishedAt || "");
+                } catch { return undefined; }
+            });
     };
     return {
         listEpisodes(dramaId) {
