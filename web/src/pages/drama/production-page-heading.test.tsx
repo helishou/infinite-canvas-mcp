@@ -67,10 +67,10 @@ test("explicit parent-navigation context removes the duplicate title row, preser
 
 test("Studio's nested continuity editor suppresses a heading already supplied by its parent", () => {
     const studio = read("../drama-studio/index.tsx");
-    assert.match(studio, /<StudioContinuityEditor[^\n]* hideWorkspaceNavigation/);
+    assert.match(studio, /<StudioContinuityEditor[^\n]* studioContinuity/);
     assert.match(studio, /<StudioPlanning[^>]*navigationTitleVisible/);
     const production = read("./production.tsx");
-    assert.match(production, /<DirectorPanel\s+embedded navigationTitleVisible=\{hideWorkspaceNavigation\}/);
+    assert.match(production, /<DirectorPanel\s+embedded navigationTitleVisible=\{studioContinuity\}/);
     assert.match(read("./director-panel.tsx"), /navigationTitleVisible = false/);
     assert.match(read("./manage-panel.tsx"), /navigationTitleVisible = false/);
 });

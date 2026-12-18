@@ -549,6 +549,6 @@ test("blocked workspace navigation preserves the mounted continuity form; approv
     }; visit(ast); assert.ok(effect);
     blocked = false; navigate("shots"); assert.equal(workspace, "continuity"); assert.equal(routeWorkspace, "shots");
     const js = ts.transpileModule(`const sync = ${effect};`, { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None } }).outputText;
-    const sync = new Function("context", `with(context) { ${js}; return sync; }`)({ ...context, routeWorkspace, workspace, productionWorkspaces: ["continuity", "shots"], series: undefined, seriesOnly: false });
+    const sync = new Function("context", `with(context) { ${js}; return sync; }`)({ ...context, routeWorkspace, workspace, studioContinuity: false, productionWorkspaces: ["continuity", "shots"], series: undefined, seriesOnly: false });
     sync(); assert.equal(workspace, "shots"); assert.deepEqual(updates, ["shots"]);
 });

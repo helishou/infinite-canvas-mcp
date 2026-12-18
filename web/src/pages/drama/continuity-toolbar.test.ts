@@ -47,7 +47,7 @@ function harness(patch: Record<string, any> = {}, locale: any = zhCN) {
             assert.equal(typeof value, "string", `Missing locale key: ${key}`);
             return value.replace(/{{(\w+)}}/g, (_: string, name: string) => String(values[name]));
         },
-        React: { createElement: (type: string, props: any, ...children: any[]): Element => ({ type, props: props || {}, children }) },
+        React: { Fragment: "Fragment", createElement: (type: string, props: any, ...children: any[]): Element => ({ type, props: props || {}, children }) },
         Dropdown: "Dropdown", Button: "Button", Select: "Select", Tag: "Tag", Popover: "Popover", ChevronDown: "ChevronDown", CircleHelp: "CircleHelp",
         setEntryFocus: (value: string) => { c.entryFocus = value; }, setActiveView: (value: string) => { c.activeView = value; },
         setFilterObject: (value: string) => { c.filterObject = value; }, setFilterTarget: (value: string) => { c.filterTarget = value; },
@@ -57,7 +57,7 @@ function harness(patch: Record<string, any> = {}, locale: any = zhCN) {
     };
     const refresh = () => {
         c.ledgerKey = c.stable(c.ledger);
-        for (const name of ["ledgerDirty", "pendingLedgerEdits", "stateLabel", "checkBlockReason", "checkBlocked", "checkSavedLedger", "saveLedger", "reportCurrent", "readingViews", "managementViews", "viewName", "viewItems"]) c[name] = declaration(name, c);
+        for (const name of ["ledgerDirty", "pendingLedgerEdits", "stateLabel", "checkBlockReason", "checkBlocked", "checkSavedLedger", "saveLedger", "reportCurrent", "inStudio", "workbenchTitle", "selectView", "readingViews", "managementViews", "viewName", "viewItems"]) c[name] = declaration(name, c);
         return elements(evaluate(header, c));
     };
     return { c, checks, saves, snapshots, notices, refresh, render: refresh() };
@@ -69,7 +69,7 @@ const edited = () => ({ ...fixture(), initial: [{ timeline_id: "T", fact_id: "F"
 
 test("the v2 ledger timeline has a direct entry regardless of Prompt version; management views stay grouped", () => {
     for (const subjectAssembly of [true, false]) for (const locale of [zhCN, enUS]) {
-        const { c, render, refresh } = harness({ subjectAssembly, activeView: subjectAssembly ? "workbench" : "objects" }, locale);
+        const { c, render, refresh } = harness({ titleAlreadyVisible: false, subjectAssembly, activeView: subjectAssembly ? "workbench" : "objects" }, locale);
         const dropdowns = render.filter(node => node.type === "Dropdown");
         assert.equal(dropdowns.length, 1);
         const menu = dropdowns[0].props.menu;
@@ -90,6 +90,27 @@ test("the v2 ledger timeline has a direct entry regardless of Prompt version; ma
             const next = refresh();
             assert.deepEqual(next.find(node => node.type === "Dropdown")!.props.menu.selectedKeys, [key]);
             assert.equal(next.find(node => node.props["data-continuity-view-selector"])!.props["aria-label"], locale.director.workspace.continuity.views);
+        }
+    }
+});
+
+test("Studio uses direct task actions and a single return to the timeline", () => {
+    for (const locale of [zhCN, enUS]) {
+        const { c, render, refresh } = harness({}, locale);
+        assert.equal(render.some(node => node.type === "Dropdown"), false);
+        render.find(node => node.props["data-continuity-open-issues"])!.props.onClick();
+        assert.equal(c.activeView, "issues");
+        let view = refresh();
+        assert.equal(view.some(node => node.props["data-continuity-open-issues"]), false);
+        view.find(node => node.props["data-continuity-timeline-entry"])!.props.onClick();
+        assert.equal(c.activeView, "workbench");
+        view = refresh();
+        view.find(node => node.props["data-continuity-open-records"])!.props.onClick();
+        assert.equal(c.activeView, "ledger");
+        c.activeView = "workbench";
+        c.changeDraft = { shotId: "S" };
+        for (const action of ["data-continuity-open-issues", "data-continuity-open-records"]) {
+            assert.equal(refresh().find(node => node.props[action])!.props.disabled, true);
         }
     }
 });

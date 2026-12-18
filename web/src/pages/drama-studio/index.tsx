@@ -1810,7 +1810,7 @@ function DramaStudioInner() {
     const packFileRef = useRef<HTMLInputElement | null>(null);
 
     /** 影策的每个制作能力直接在制作台详情区原地切换，不跳走、不降级成外链。 */
-    const openWorkspace = (next: DirectorWorkspace) => {
+    const openWorkspace = (next: DirectorWorkspace, focus?: { kind: "shot"; id: string }) => {
         if (!dramaId) return void message.warning("请先选择剧目");
         if (!current) return void message.warning("请先选一集");
         setManualTab("制作");
@@ -1818,6 +1818,7 @@ function DramaStudioInner() {
         params.set("dramaId", dramaId);
         params.set("episodeId", current.id);
         params.set("workspace", next);
+        if (focus) params.set("target", focus.kind + ":" + focus.id);
         setQuery(params);
     };
 
@@ -3399,9 +3400,9 @@ function DramaStudioInner() {
                                     />
                                 )
                             ) : workspace === "continuity" ? (
-                                <div data-studio-continuity className="min-h-0 min-w-0 flex-1 overflow-auto">
+                                <div data-studio-continuity className="min-h-0 min-w-0 flex-1 overflow-auto bg-background">
                                     <Suspense fallback={<TabChunkFallback />}>
-                                        <StudioContinuityEditor key={current.id} owner={{ kind: "episode", id: current.id }} hideWorkspaceNavigation />
+                                        <StudioContinuityEditor key={current.id} owner={{ kind: "episode", id: current.id }} studioContinuity />
                                     </Suspense>
                                 </div>
                             ) : (
@@ -3513,6 +3514,7 @@ function DramaStudioInner() {
                                     onGenerateSegment={(segmentId) => void generateSegment(segmentId)}
                                     generatingSegmentIds={generatingSegmentIds}
                                     onSwitchToScript={() => openWorkspace("story")}
+                                    onOpenShotContinuity={shotId => openWorkspace("continuity", { kind: "shot", id: shotId })}
                                     onWriteSegmentPrompt={(segmentId) => (async () => {
                                         // 写作技能真实注入：选中「提示词撰写」技能时取 SKILL.md 方法要点，
                                         // 与全剧画风一起传给段提示词撰写器（影策 prompts 阶段）。

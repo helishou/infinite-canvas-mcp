@@ -84,7 +84,7 @@ function sourceDraftDiffersFromSaved(key: string, value: string, director: NonNu
 // 制作工作台以数据库为唯一数据源，不再有本机草稿存储；进入页面时一次性清理旧版本遗留的「unfinished」记录。
 const legacyDraftPurge = (() => { let purged = false; return () => { if (purged) return; purged = true; void localforage.createInstance({ name: "episode-production-drafts", storeName: "unfinished" }).clear().catch(() => undefined); }; })();
 
-type ProductionEditorProps = { owner: NonNullable<ProductionCanvasContext["owner"]>; dialog?: boolean; hideWorkspaceNavigation?: boolean };
+type ProductionEditorProps = { owner: NonNullable<ProductionCanvasContext["owner"]>; dialog?: boolean; studioContinuity?: boolean };
 
 function useOpenCanvasFromQuery(canvasHost: ReturnType<typeof useWorkbenchCanvas>, searchParams: URLSearchParams) {
   const openedRequest = useRef("");
@@ -100,7 +100,7 @@ function useOpenCanvasFromQuery(canvasHost: ReturnType<typeof useWorkbenchCanvas
   return projectId;
 }
 
-export function ProductionEditor({ owner, dialog = false, hideWorkspaceNavigation = false }: ProductionEditorProps) {
+export function ProductionEditor({ owner, dialog = false, studioContinuity = false }: ProductionEditorProps) {
   const canvasHost = useWorkbenchCanvas();
   const surfaceHost = useCanvasHost();
   const folders = useCanvasStore(state => state.folders);
@@ -183,7 +183,8 @@ export function ProductionEditor({ owner, dialog = false, hideWorkspaceNavigatio
   const [batchesLoadedFor, setBatchesLoadedFor] = useState("");
   const [runtimeTasks, setRuntimeTasks] = useState<BackendRuntimeTask[]>([]);
   const supplementalReads = useRef(new Map<string, Promise<void>>());
-  const [workspace, setWorkspace] = useState<DirectorWorkspace>("overview");
+  const [editorWorkspace, setWorkspace] = useState<DirectorWorkspace>("overview");
+  const workspace = studioContinuity ? "continuity" : editorWorkspace;
   const [briefDraft, setBriefDraft] = useState("");
   const priorFormalBrief = useRef<string | null>(null);
   const [sourceDrafts, setSourceDrafts] = useState<Record<string, string>>({});
@@ -429,15 +430,15 @@ export function ProductionEditor({ owner, dialog = false, hideWorkspaceNavigatio
 
 
   useEffect(() => {
-    if (routeWorkspace && routeWorkspace !== "series" && productionWorkspaces.includes(routeWorkspace) && workspace !== routeWorkspace) setWorkspace(routeWorkspace);
-  }, [routeWorkspace, workspace]);
+    if (!studioContinuity && routeWorkspace && routeWorkspace !== "series" && productionWorkspaces.includes(routeWorkspace) && workspace !== routeWorkspace) setWorkspace(routeWorkspace);
+  }, [routeWorkspace, workspace, studioContinuity]);
 
   const storyboardSource = production?.draft.director?.source.shots;
   const storyboardCount = Array.isArray(storyboardSource) ? storyboardSource.length : 0;
   useEffect(() => {
-    if (routeWorkspace || routeTarget || routeNodeId || routeSegmentId || productionContext?.role === "shared-assets") return;
+    if (studioContinuity || routeWorkspace || routeTarget || routeNodeId || routeSegmentId || productionContext?.role === "shared-assets") return;
     if (storyboardCount) setWorkspace("shots");
-  }, [production?.episodeId, storyboardCount, routeWorkspace, routeTarget, routeNodeId, routeSegmentId, productionContext?.role]);
+  }, [production?.episodeId, storyboardCount, studioContinuity, routeWorkspace, routeTarget, routeNodeId, routeSegmentId, productionContext?.role]);
 
   useEffect(() => {
     if (!routeTarget && !routeNodeId && !routeSegmentId) return;
@@ -2229,12 +2230,13 @@ export function ProductionEditor({ owner, dialog = false, hideWorkspaceNavigatio
       navigate(`/drama-studio?${query}`);
     }
   }} />;
-  return <main ref={editorRootRef} data-production-inspector={!dialog || undefined} data-production-dialog={dialog || undefined} data-director-workspace className="min-h-full bg-background p-3 text-foreground">
+  const Shell = studioContinuity ? "div" : "main";
+  return <Shell ref={element => { editorRootRef.current = element; }} data-production-inspector={!dialog && !studioContinuity || undefined} data-production-dialog={dialog || undefined} data-director-workspace={!studioContinuity || undefined} className={studioContinuity ? "studio-continuity-slot" : "min-h-full bg-background p-3 text-foreground"}>
       {loadError && <div className="mx-auto w-full max-w-[1440px]"><Alert className="mb-5" type="warning" showIcon message={t("director.loadFailed")} description={loadError} /></div>}
-      {!hideWorkspaceNavigation && viewSwitcher}
-    <div className="mx-auto max-w-[1440px]">
-      {!hideWorkspaceNavigation && <ProductionWorkspaceBreadcrumb items={breadcrumbs} />}
-      {!hideWorkspaceNavigation && episode && (
+      {!studioContinuity && viewSwitcher}
+    <div className={studioContinuity ? "studio-continuity-content" : "mx-auto max-w-[1440px]"}>
+      {!studioContinuity && <ProductionWorkspaceBreadcrumb items={breadcrumbs} />}
+      {!studioContinuity && episode && (
         <DirectorPackBar episode={episode} production={production as unknown as { revision: number; draft?: { director?: { source?: Record<string, unknown> } } }} onImported={() => void load(() => true, true).catch(fail)} />
       )}
       {agentError && <Alert className="mb-4" type="warning" showIcon message={agentError} closable onClose={() => setAgentError("")} />}
@@ -2243,13 +2245,13 @@ export function ProductionEditor({ owner, dialog = false, hideWorkspaceNavigatio
       {readOnly && <Alert className="mb-4" type="info" showIcon message={t("drama.production.archivedNotice")} />}
       {(remoteRevision !== null || showCommandNotice) && <div data-production-recovery-notice className="mb-4 text-sm">{remoteRevision !== null && <p>{t("drama.production.conflictDetail", { number: remoteRevision })}</p>}{pendingNotice}</div>}
       {pendingRunNotice}
-      <div data-production-workspace-layout className="min-w-0">
-        {!hideWorkspaceNavigation && <ProductionWorkspaceNavigation groups={navigationGroups} selectedId={workspace} compact onSelect={item => navigateWorkspace(item.workspace)} />}
+      <div data-production-workspace-layout={!studioContinuity || undefined} className="min-w-0">
+        {!studioContinuity && <ProductionWorkspaceNavigation groups={navigationGroups} selectedId={workspace} compact onSelect={item => navigateWorkspace(item.workspace)} />}
         <section aria-label={workspaceLabel} className="min-w-0">
             {workspace === "assets" && <p className="mb-5 text-xs leading-5 text-muted-foreground" data-production-asset-scope={scope}>{t(`director.workspaceHierarchy.${scope === "episode" ? "episodeAssetsHint" : scope === "shared-assets" ? "sharedAssetsHint" : "projectAssetsHint"}`)}</p>}
             {workspace === "assets" && (!/^(asset|frame):/.test(routeTarget) || productionContext?.role === "shared-assets") && <SharedAssetsPicker />}
             <DirectorPanel
-              embedded navigationTitleVisible={hideWorkspaceNavigation} compact={dialog} generationSupported={productionOwner.kind !== "scene"} onSaveScript={saveSceneDrafts}
+              embedded navigationTitleVisible={studioContinuity} compact={dialog} generationSupported={productionOwner.kind !== "scene"} onSaveScript={saveSceneDrafts}
               workspace={workspace} director={production.draft.director} production={production} readiness={readiness || undefined} continuityReport={continuityReport} continuitySnapshotLoading={continuitySnapshotLoading} run={run} batches={batches} runtimeTasks={runtimeTasks}
               canvasNodes={canvasNodes} sharedCanvasNodes={sharedCanvasNodes?.nodes} sharedCanvasId={sharedCanvasNodes?.id} versions={versions} busy={busy || readOnly} readOnly={readOnly} onArchive={productionOwner.kind === "episode" ? archiveProduction : undefined} canvasId={canvasId} canvasRole={productionContext?.role || (projectId ? "ordinary" : "episode")} focusTarget={routeTarget}
               sourceDrafts={sourceDrafts} onSourceDraftChange={setSourceDraft}
@@ -2343,7 +2345,7 @@ export function ProductionEditor({ owner, dialog = false, hideWorkspaceNavigatio
             />
         </section>
       </div>
-      <ProductionProgressBar stage={production.draft.settings.productionStage ?? null} targets={readiness?.targets} busy={busy} />
+      {!studioContinuity && <ProductionProgressBar stage={production.draft.settings.productionStage ?? null} targets={readiness?.targets} busy={busy} />}
     </div>
-  </main>;
+  </Shell>;
 }

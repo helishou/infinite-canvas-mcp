@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
-import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityInlineReturnFocus, continuityRowInsertTarget, continuitySecondLabel } from './continuity-workbench-interaction';
+import { continuityChangeInputHint, continuityDraftFocusTarget, continuityTrackPoint, continuityTrackInsertFrame, continuityShotAppendPosition, continuityInlineReturnFocus, continuityRowInsertTarget, continuitySecondLabel } from './continuity-workbench-interaction';
 const complete = { shotId: 'S', factId: 'F', frame: '12', after: 'known', reason: '明确登记发生变化', sourceBlockId: 'B' };
 test('draft focus follows entry, confirmation and cancellation without moving on edits', () => {
     assert.equal(continuityDraftFocusTarget(false, true, false), '[data-continuity-frame-slider]');
+    assert.equal(continuityDraftFocusTarget(false, true, false, true), '[data-continuity-after] [role=combobox]');
     assert.equal(continuityDraftFocusTarget(true, false, true), '[data-continuity-save-action]');
     assert.equal(continuityDraftFocusTarget(true, false, false), '[data-continuity-add-here]');
     assert.equal(continuityDraftFocusTarget(true, true, false), undefined);
@@ -87,4 +88,12 @@ test('closing a retained draft prioritizes resume over earlier disabled tracks, 
     assert.ok(queries.every(selector => selector === '[data-continuity-resume]:not(:disabled)'));
     const noDraft = { querySelector: (selector: string) => selector.startsWith('[data-continuity-track]') ? track : null } as unknown as HTMLElement;
     assert.equal(continuityInlineReturnFocus(null, noDraft), track);
+});
+
+test('shot-level append follows existing changes, skips absence, and does not insert before a full tail', () => {
+    const view = track();
+    assert.equal(continuityShotAppendPosition({ ...view, markers: [] }), 12);
+    assert.equal(continuityShotAppendPosition(view), 37);
+    assert.equal(continuityShotAppendPosition({ ...view, markers: [{ frame: 59, event: { id: 'E' } }] }), 72);
+    assert.equal(continuityShotAppendPosition({ ...view, markers: [{ frame: 95, event: { id: 'E' } }] }), undefined);
 });

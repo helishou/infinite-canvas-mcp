@@ -22,6 +22,16 @@ export function continuityTrackInsertFrame(view: VisibleTrack) {
     }
 }
 
+/** A shot-level change follows existing changes without moving them or crossing
+ * an absence gap. Legacy numeric anchors only order the ledger internally. */
+export function continuityShotAppendPosition(view: VisibleTrack) {
+    const latest = view.markers.reduce((last, marker) => Math.max(last, marker.frame), -1);
+    for (const segment of view.segments) {
+        const position = Math.max(segment.start, latest + 1);
+        if (position < segment.end) return position;
+    }
+}
+
 /** The row-level add action targets the first visible Shot that still has a free change frame. */
 export function continuityRowInsertTarget(candidates: Array<{ shotId: string; view: VisibleTrack }>): { shotId: string; frame: number } | undefined {
     for (const candidate of candidates) {
@@ -51,8 +61,8 @@ export function continuityChangeInputHint(input: ContinuityChangeInput | undefin
 }
 
 /** Focus follows explicit form transitions, never ordinary field rerenders. */
-export function continuityDraftFocusTarget(wasDraft: boolean, isDraft: boolean, confirmed: boolean) {
-    if (!wasDraft && isDraft) return '[data-continuity-frame-slider]';
+export function continuityDraftFocusTarget(wasDraft: boolean, isDraft: boolean, confirmed: boolean, shotOnly = false) {
+    if (!wasDraft && isDraft) return shotOnly ? '[data-continuity-after] [role=combobox]' : '[data-continuity-frame-slider]';
     if (wasDraft && !isDraft) return confirmed ? '[data-continuity-save-action]' : '[data-continuity-add-here]';
     return undefined;
 }
