@@ -63,7 +63,11 @@ function harness(patch: Record<string, any> = {}, locale: any = zhCN) {
     };
     return { c, checks, saves, snapshots, notices, refresh, render: refresh() };
 }
-const checkAction = (render: Element[]) => render.find(node => node.props["data-continuity-check-action"])!;
+function checkAction(render: Element[]): Element {
+    const actions = render.filter(node => node.props["data-continuity-check-action"]);
+    assert.equal(actions.length, 1, "The current view must expose exactly one check action");
+    return actions[0];
+}
 const saveActions = (render: Element[]) => render.filter(node => node.props["data-continuity-save-action"]);
 const blockedHint = (render: Element[]) => render.find(node => node.props["data-continuity-check-blocked"]);
 const edited = () => ({ ...fixture(), initial: [{ timeline_id: "T", fact_id: "F", value: "b" }] });
@@ -95,14 +99,20 @@ test("the v2 ledger timeline has a direct entry regardless of Prompt version; ma
     }
 });
 
-test("Studio uses direct task actions and a single return to the timeline", () => {
+test("Studio desktop checks from Problems and keeps a single return to the timeline", async () => {
     for (const locale of [zhCN, enUS]) {
-        const { c, render, refresh } = harness({}, locale);
+        const { c, checks, render, refresh } = harness({}, locale);
         assert.equal(render.some(node => node.type === "Dropdown"), false);
-        render.find(node => node.props["data-continuity-open-issues"])!.props.onClick();
+        assert.equal(render.some(node => node.props["data-continuity-check-action"]), false);
+        const issueEntries = render.filter(node => node.props["data-continuity-open-issues"]);
+        assert.equal(issueEntries.length, 1);
+        issueEntries[0].props.onClick();
         assert.equal(c.activeView, "issues");
         let view = refresh();
         assert.equal(view.some(node => node.props["data-continuity-open-issues"]), false);
+        assert.equal(checkAction(view).props.disabled, false);
+        await checkAction(view).props.onClick();
+        assert.deepEqual(checks, ["draft"]);
         view.find(node => node.props["data-continuity-timeline-entry"])!.props.onClick();
         assert.equal(c.activeView, "workbench");
         view = refresh();
@@ -123,7 +133,7 @@ test("a source assembly version alone never exposes the ledger timeline without 
 
 test("clean draft/published checks use the selected saved snapshot without saving or adding a warning row", async () => {
     for (const snapshot of ["draft", "published"]) {
-        const { c, checks, saves, render } = harness({ editable: snapshot === "draft", report: { sourceHash: "source", snapshot, status: "passed", report: {} } });
+        const { c, checks, saves, render } = harness({ activeView: "issues", editable: snapshot === "draft", report: { sourceHash: "source", snapshot, status: "passed", report: {} } });
         assert.equal(checkAction(render).props.disabled, false);
         assert.equal(blockedHint(render), undefined);
         assert.equal(saveActions(render).length, 0);
@@ -136,7 +146,7 @@ test("clean draft/published checks use the selected saved snapshot without savin
 
 test("unsaved ledger, unconfirmed change and invalid/conflicting drafts cannot check old content", async () => {
     for (const patch of [{ ledger: edited() }, { changeDraft: { shotId: "S", factId: "F", reason: "unfinished" } }, { sourceConflict: true }, { invalidLedgerDraft: true }]) {
-        const { c, checks, saves, render } = harness(patch);
+        const { c, checks, saves, render } = harness({ activeView: "issues", ...patch });
         assert.equal(c.stateLabel, "unsaved");
         assert.equal(c.reportCurrent, false);
         assert.equal(checkAction(render).props.disabled, true);
@@ -151,7 +161,7 @@ test("unsaved ledger, unconfirmed change and invalid/conflicting drafts cannot c
 
 test("busy and switching snapshots block checking at both the button and handler", async () => {
     for (const patch of [{ busy: true }, { snapshotLoading: true }]) {
-        const { c, checks, render } = harness(patch);
+        const { c, checks, render } = harness({ activeView: "issues", ...patch });
         assert.equal(checkAction(render).props.disabled, true);
         await c.checkSavedLedger();
         assert.deepEqual(checks, []);
@@ -161,7 +171,7 @@ test("busy and switching snapshots block checking at both the button and handler
 test("unsupported ledger diagnosis and an unchanged empty ledger are not false unsaved edits", async () => {
     const empty = { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] };
     for (const patch of [{ ledgerUnsupported: true, report: { sourceHash: "source", snapshot: "draft", status: "diagnosticOnly" } }, { formalLedger: empty, ledger: structuredClone(empty), report: undefined }]) {
-        const { c, checks, render } = harness({ savedLedgerKey: "unsupported", ...patch });
+        const { c, checks, render } = harness({ activeView: "issues", savedLedgerKey: "unsupported", ...patch });
         assert.equal(c.ledgerDirty, false);
         assert.equal(c.pendingLedgerEdits, false);
         assert.equal(checkAction(render).props.disabled, false);
@@ -170,7 +180,7 @@ test("unsupported ledger diagnosis and an unchanged empty ledger are not false u
         await c.checkSavedLedger();
         assert.deepEqual(checks, ["draft"]);
     }
-    const { c, render } = harness({ formalLedger: empty, ledger: fixture() });
+    const { c, render } = harness({ activeView: "issues", formalLedger: empty, ledger: fixture() });
     assert.equal(c.ledgerDirty, true, "The first edit of a new ledger remains dirty");
     assert.equal(checkAction(render).props.disabled, true);
 });
@@ -197,7 +207,7 @@ test("every view exposes the same sole save action when dirty, with all existing
 });
 
 test("save failure or an outstanding receipt retains dirty edits; saved props enable an explicit check", async () => {
-    const { c, checks, refresh } = harness({ ledger: edited() });
+    const { c, checks, refresh } = harness({ activeView: "issues", ledger: edited() });
     await c.saveLedger();
     assert.ok(c.lastDeletion);
     assert.equal(checkAction(refresh()).props.disabled, true);
