@@ -1866,12 +1866,12 @@ export class BackendDatabase {
      * 首次切章写入 source_chapters 并给出持久 ID；指纹未变时直接复用，不再重跑切章。
      * 稳定 ID 按 (drama_id, chapter_index) 落库，正文变了也保留同一 ID（只更新 hash/title）。
      */
-    syncSourceChapters(dramaId: string, sourceScript: string, split: { excluded: readonly number[]; maxChars: number }, episodeMode = "chapter"): { chapters: SourceChapter[]; fingerprint: string; reused: boolean } {
+    syncSourceChapters(dramaId: string, sourceScript: string, split: { excluded: readonly number[]; maxChars: number }, episodeMode = "chapter", sourceFormat?: "novel" | "script" | "storyboard"): { chapters: SourceChapter[]; fingerprint: string; reused: boolean } {
         const excluded = new Set((split.excluded || []).map(Number));
         const maxChars = Number(split.maxChars) || 3000;
         const fingerprint = crypto.createHash("sha256")
             .update("source-chapters-v1").update("\0").update(String(sourceScript || "")).update("\0")
-            .update(JSON.stringify({ maxChars, excluded: [...excluded].sort((left, right) => left - right) })).digest("hex");
+            .update(JSON.stringify({ maxChars, excluded: [...excluded].sort((left, right) => left - right), sourceFormat })).digest("hex");
         const now = new Date().toISOString();
         this.db.exec("BEGIN IMMEDIATE");
         try {
@@ -1891,10 +1891,10 @@ export class BackendDatabase {
                 const bodyHash = crypto.createHash("sha256").update(chapter.body).digest("hex");
                 const prior = this.db.prepare("SELECT id FROM source_chapters WHERE drama_id=? AND chapter_index=?").get(dramaId, chapter.index) as { id: string } | undefined;
                 if (prior) {
-                    this.db.prepare("UPDATE source_chapters SET title=?, body=?, body_hash=?, chars=?, revision=revision+1, updated_at=? WHERE id=?").run(chapter.title, chapter.body, bodyHash, chapter.body.length, now, prior.id);
+                    this.db.prepare("UPDATE source_chapters SET title=?, body=?, body_hash=?, chars=?, source_format=COALESCE(?, source_format), revision=revision+1, updated_at=? WHERE id=?").run(chapter.title, chapter.body, bodyHash, chapter.body.length, sourceFormat ?? null, now, prior.id);
                 } else {
-                    this.db.prepare("INSERT INTO source_chapters (id, drama_id, chapter_index, title, body, body_hash, chars, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
-                        .run(crypto.randomUUID(), dramaId, chapter.index, chapter.title, chapter.body, bodyHash, chapter.body.length, now, now);
+                    this.db.prepare("INSERT INTO source_chapters (id, drama_id, chapter_index, title, body, body_hash, chars, source_format, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+                        .run(crypto.randomUUID(), dramaId, chapter.index, chapter.title, chapter.body, bodyHash, chapter.body.length, sourceFormat ?? "", now, now);
                 }
             }
             if (state) {
@@ -2125,7 +2125,7 @@ export class BackendDatabase {
     // upsertDramaEpisode 接受传入的 episode 对象，若 id 未填则随机生成；
     // 同 (drama_id, episode_number) 已存在时按 id 替换（保留原 id）。
 
-    upsertDramaEpisode(input: { id?: string; dramaId: string; episodeNumber: number; title: string; synopsis: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; canvasId?: string | null }): DramaEpisode {
+    upsertDramaEpisode(input: { id?: string; dramaId: string; episodeNumber: number; title: string; synopsis: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; chapterIds?: readonly string[]; canvasId?: string | null }): DramaEpisode {
         const now = new Date().toISOString();
         const id = input.id || `episode-${input.dramaId}-${input.episodeNumber}-${Math.random().toString(36).slice(2, 8)}`;
         const existing = this.getDramaEpisodeByNumber(input.dramaId, input.episodeNumber);
@@ -2142,8 +2142,8 @@ export class BackendDatabase {
             return this.getDramaEpisode(existing.id)!;
         }
         this.db.prepare(
-            "INSERT INTO drama_episodes (id, drama_id, episode_number, title, synopsis, full_plot, source_format, source_text, canvas_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ).run(id, input.dramaId, input.episodeNumber, input.title, input.synopsis, fullPlot, sourceFormat, sourceText, canvasId, createdAt, now);
+            "INSERT INTO drama_episodes (id, drama_id, episode_number, title, synopsis, full_plot, source_format, source_text, chapter_ids_json, canvas_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).run(id, input.dramaId, input.episodeNumber, input.title, input.synopsis, fullPlot, sourceFormat, sourceText, JSON.stringify(input.chapterIds ?? []), canvasId, createdAt, now);
         return this.getDramaEpisode(id)!;
     }
 

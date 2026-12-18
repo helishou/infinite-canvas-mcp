@@ -1,6 +1,7 @@
 import localforage from "localforage";
 import { dramaProductionPlanSchema, type DramaProductionPlan } from "@basketikun/canvas-agent/drama/production-contract";
 
+import type { DramaSourceFormat } from "@/services/backend-api";
 import type { StudioProductionSettings } from "@/pages/drama-studio/studio-settings-store";
 
 /**
@@ -19,6 +20,7 @@ export type NewDramaStyleMode = "upload" | "prompt" | "none";
 
 export type NewDramaDraft = {
     name: string;
+    sourceFormat?: DramaSourceFormat;
     plan: DramaProductionPlan;
     styleMode: NewDramaStyleMode;
     stylePrompt: string;

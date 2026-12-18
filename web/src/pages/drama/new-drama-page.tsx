@@ -215,6 +215,7 @@ export default function NewDramaPage() {
             if (cancelled) return;
             if (restored && newDramaDraftHasContent(restored)) {
                 setName(restored.name);
+                setSourceFormat(restored.sourceFormat ?? "novel");
                 setPlan(restored.plan);
                 setStudio(resolveStudioSettings(restored.studio));
                 setEpisodeSecondsDraft(String(resolveStudioSettings(restored.studio).episodeSeconds));
@@ -270,13 +271,13 @@ export default function NewDramaPage() {
     const step = source.trim() ? 1 : 0;
     useEffect(() => {
         if (!ready) return;
-        const draft = { name, plan, studio, styleMode, stylePrompt, autoEpisodes, handoff, step };
+        const draft = { name, plan, sourceFormat, studio, styleMode, stylePrompt, autoEpisodes, handoff, step };
         const timer = window.setTimeout(() => {
             if (newDramaDraftHasContent(draft)) void writeNewDramaDraft(draft);
             else void clearNewDramaDraft();
         }, 700);
         return () => window.clearTimeout(timer);
-    }, [ready, name, plan, studio, styleMode, stylePrompt, autoEpisodes, handoff, step]);
+    }, [ready, name, plan, sourceFormat, studio, styleMode, stylePrompt, autoEpisodes, handoff, step]);
 
     const patchPlan = (patch: Partial<DramaProductionPlan> | ((current: DramaProductionPlan) => DramaProductionPlan)) =>
         setPlan((current) => (typeof patch === "function" ? patch(current) : { ...current, ...patch }));
@@ -381,7 +382,7 @@ export default function NewDramaPage() {
                         : "";
 
     const saveDraft = async () => {
-        await writeNewDramaDraft({ name, plan, studio, styleMode, stylePrompt, autoEpisodes, handoff, step });
+        await writeNewDramaDraft({ name, plan, sourceFormat, studio, styleMode, stylePrompt, autoEpisodes, handoff, step });
         message.success(t("newDrama.page.draftSaved"));
     };
     const discardDraft = () => {
@@ -405,6 +406,7 @@ export default function NewDramaPage() {
             const result = await createDramaProject({
                 name: name.trim(),
                 plan,
+                sourceFormat,
                 studioSettings,
                 styleMode,
                 styleImageFile,

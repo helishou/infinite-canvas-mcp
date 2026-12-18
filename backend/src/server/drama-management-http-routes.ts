@@ -166,6 +166,7 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
       fullPlot?: unknown;
       sourceFormat?: unknown;
       sourceText?: unknown;
+      chapterIds?: unknown;
       canvasId?: unknown;
     };
     const episodeNumber = Number(body.episodeNumber);
@@ -178,7 +179,20 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
       return void res.status(400).json({ ok: false, error: "集标题不能超过 60 字" });
     const synopsis = String(body.synopsis ?? "");
     // 影策 AddEpisodeModal 的三种素材类型；未知/空值按 novel 归一（对齐影策 NormalizeSourceFormat）。
-    const requestedFormat = String(body.sourceFormat ?? "").trim();
+    if (body.chapterIds !== undefined && (!Array.isArray(body.chapterIds) || !body.chapterIds.length ||
+      body.chapterIds.length > 12 || body.chapterIds.some((id) => typeof id !== "string" || !id) ||
+      new Set(body.chapterIds).size !== body.chapterIds.length)) {
+      return void res.status(400).json({ ok: false, error: "chapterIds 必须是 1 至 12 个不重复的章节 ID" });
+    }
+    const requestedChapterIds = (body.chapterIds ?? []) as string[];
+    const requestedChapters = requestedChapterIds.map((id) => db.getSourceChapter(id, dramaId));
+    if (requestedChapters.some((chapter) => !chapter)) {
+      return void res.status(400).json({ ok: false, error: "章节不存在或不属于当前剧目" });
+    }
+    if (requestedChapterIds.length && String(body.sourceText ?? "").trim()) {
+      return void res.status(400).json({ ok: false, error: "章节引用与分集原文不能同时提交" });
+    }
+    const requestedFormat = String(requestedChapters[0]?.sourceFormat || body.sourceFormat || "").trim();
     const sourceFormat = ["novel", "script", "storyboard"].includes(requestedFormat) ? requestedFormat : "novel";
     const sourceText = String(body.sourceText ?? "").replace(/\r\n/g, "\n").trim();
     const sourceChars = [...sourceText.replace(/\s/g, "")].length;
@@ -216,7 +230,7 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
       // 规划中的章节由 commitGrouping 的游标 CAS 保护，重复集号仍由上面的校验拦住。
       // 批量建集（原剧本页逐集调本路由）会绕过 commitGrouping，导致 source_chapters
       // 从未同步；后续 script 阶段拿不到章节原文。建集时若章节为空，先按真值同步一次。
-      if (!db.listSourceChapters(dramaId).length) {
+      if (!requestedChapterIds.length && !db.listSourceChapters(dramaId).length) {
         const plan = (drama as unknown as { productionPlan?: Record<string, unknown> }).productionPlan;
         const sourceScript = String(plan?.sourceScript || "");
         if (sourceScript.trim()) {
@@ -236,6 +250,7 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
         fullPlot,
         sourceFormat,
         sourceText,
+        chapterIds: requestedChapterIds,
         canvasId,
       });
       events.publish({

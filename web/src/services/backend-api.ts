@@ -451,7 +451,7 @@ export function fetchBackendCanvasDrama(projectId: string) {
 
 export type DramaSourceFormat = "novel" | "script" | "storyboard";
 
-export function createBackendDramaEpisode(dramaId: string, input: { episodeNumber: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: DramaSourceFormat | string; sourceText?: string; canvasId?: string | null }) {
+export function createBackendDramaEpisode(dramaId: string, input: { episodeNumber: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: DramaSourceFormat | string; sourceText?: string; chapterIds?: string[]; canvasId?: string | null }) {
     return request<{ ok: boolean; episode?: DramaEpisode }>("POST", `/drama/projects/${encodeURIComponent(dramaId)}/episodes`, input);
 }
 
@@ -553,8 +553,8 @@ export function fetchDramaSourceChapterMeta(dramaId: string, signal?: AbortSigna
         chapters: Array<Pick<DramaSourceChapter, "id" | "chapterIndex" | "title" | "chars">>;
     }>(`/drama/${encodeURIComponent(dramaId)}/planning/chapters?include=meta`, signal);
 }
-export function patchDramaPlanningSource(dramaId: string, sourceScript: string, expectedUpdatedAt?: string) {
-    return request<{ ok: boolean; updatedAt?: string; applied?: string[] }>("PATCH", `/drama/${encodeURIComponent(dramaId)}/planning`, { sourceScript, ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}) });
+export function patchDramaPlanningSource(dramaId: string, sourceScript: string, expectedUpdatedAt?: string, sourceFormat?: DramaSourceFormat) {
+    return request<{ ok: boolean; updatedAt?: string; applied?: string[]; chapters?: number }>("PATCH", `/drama/${encodeURIComponent(dramaId)}/planning`, { sourceScript, ...(sourceFormat ? { sourceFormat } : {}), ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}) });
 }
 
 /**

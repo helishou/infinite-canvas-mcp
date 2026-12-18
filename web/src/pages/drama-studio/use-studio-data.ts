@@ -20,6 +20,7 @@ import {
     deleteBackendDramaEpisode,
     requestEpisodeScriptProposal,
     fetchDramaSourceChapters,
+    getEpisodeChapters,
     fetchDramaSourceChapterMeta,
     ensureEpisodeCanvas,
     startCanvasGeneration,
@@ -65,6 +66,7 @@ import { fetchSettings } from "@/services/settings-api";
 import { resolveModelForCapability, resolvePreferredTextModel, useConfigStore } from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
 import { useBackendStore } from "@/stores/use-backend-store";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { toChapterRows, buildEpisodeGroups, groupSynopsis } from "@/lib/drama/adapt";
 
 /**
@@ -1232,7 +1234,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             explicit: true,
             continued: false,
         })));
-        const groups = buildEpisodeGroups(rows, { perEpisode: 1, startNumber: 1 });
+        const perEpisode = useCanvasStore.getState().folders.find((folder) => folder.id === dramaId)?.productionPlan?.sourceSplit?.perEpisode ?? 1;
+        const groups = buildEpisodeGroups(rows, { perEpisode, startNumber: 1 });
         const existing = new Set(episodes.map((ep) => ep.no));
         const pending = groups.filter((g) => !existing.has(g.episodeNumber));
         if (!pending.length) return 0;
@@ -1243,10 +1246,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                     episodeNumber: group.episodeNumber,
                     title: String(group.title || "").slice(0, 60),
                     synopsis: groupSynopsis(rows, group),
+                    chapterIds: group.chapterPositions.map((position) => chapters[position]!.id),
                 });
                 if (result.episode && !result.episode.canvasId) await ensureEpisodeCanvas(result.episode.id).catch(() => undefined);
                 created += 1;
-            } catch { break; }
+            } catch (error) {
+                if (created) await refreshAll();
+                const detail = error instanceof Error ? error.message : String(error);
+                throw new Error(`已建 ${created} 集，第 ${group.episodeNumber} 集创建失败：${detail}`);
+            }
         }
         if (created) await refreshAll();
         else await refreshEpisodeList("stage");
@@ -1303,7 +1311,13 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         if (!ep || !prod) throw new Error("制作稿尚未就绪");
         const draft = (prod.draft || {}) as Record<string, any>;
         const source = (draft.director?.source || {}) as Record<string, any>;
-        const synopsis = selectAssetExtractionText(ep);
+        // 尚未改编的批量分集，使用当前章节正文，不再把建集时的简介快照当原文。
+        const linkedChapters = (ep.chapterIds?.length && (!ep.synopsis?.trim() || ep.synopsis.trim().startsWith("【章】")))
+            ? (await getEpisodeChapters(targetId)).chapters
+            : [];
+        const synopsis = linkedChapters.length
+            ? linkedChapters.map((chapter) => chapter.body).join("\n\n")
+            : selectAssetExtractionText(ep);
         if (!synopsis) throw new Error("本集没有可提取的剧本，请先导入本集原文或保存分场剧本");
 
         // 已建档名（避免重复）+ 草案线索（说话人/场景）。

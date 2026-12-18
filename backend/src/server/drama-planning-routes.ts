@@ -544,6 +544,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
 
 const planningPatchSchema = z.object({
     sourceScript: z.string().max(400000).optional(),
+    sourceFormat: z.enum(["novel", "script", "storyboard"]).optional(),
     outline: z.string().max(400000).optional(),
     topic: dramaTopicSchema.partial().optional(),
     outlineDetail: dramaOutlineDetailSchema.partial().optional(),
@@ -626,7 +627,7 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
                 db.syncSourceChapters(folder.id, patch.sourceScript, {
                     excluded: current.sourceSplit?.excluded || [],
                     maxChars: Number(current.sourceSplit?.maxChars) || NOVEL_MAX_CHARS,
-                }, current.episodeMode || "chapter");
+                }, current.episodeMode || "chapter", patch.sourceFormat);
                 const episodes = db.listDramaEpisodes(String(req.params.dramaId));
                 return void res.json({
                     ok: true, dramaId: saved.id, updatedAt: String(saved.updatedAt || ""), applied: ["sourceScript"],
