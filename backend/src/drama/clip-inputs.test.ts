@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
-import { claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, productionClipProjection, resolveChapterLookMedia, sharedAssetClipInputOperations, sourceDirectSegment } from "./clip-inputs.js";
+import { compileReferenceSubmission, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
+import { applySegmentReferenceOverrides, claimableProductionClipNodes, clipInputOperations, formalStoryboardTrack, reconcileCharacterGroupOutfitSelection, remapEditedClipPictureTags, remapPromptPicturesByBinding, productionClipProjection, resolveChapterLookMedia, sharedAssetClipInputOperations, sourceDirectSegment } from "./clip-inputs.js";
 import { refsForSegment, refsForSubmission } from "../../../plugins/canvas/minimax-h3/src/services/h3-data";
 
 const OWNER = { kind: "episode" as const, id: "EP" };
@@ -699,4 +699,113 @@ test("refreshing shared pictures preserves Clip-local selection and submitted Pi
     assert.deepEqual(canvas, original);
     const refreshed = { nodes: [actor, { ...canvas.nodes[1], metadata: { segments: [next] } }] };
     assert.deepEqual(sharedAssetClipInputOperations(refreshed, source, media), []);
+});
+
+test("shared-image refresh preserves two formal picture slots using the same media, but collapses ordinary aliases", () => {
+    const source = { sourceProjectId: "library", sourceNodeId: "original" };
+    const actor = { id: "actor", type: "character", metadata: { sharedAssetReference: source,
+        characterImages: [{ storageKey: "image:white", outfit: "White robe" }] } };
+    const binding = (id: string, fields: Record<string, any>) => ({ id, assetId: "white", role: "character_turnaround",
+        sourceNodeId: "actor", mediaType: "image", enabled: true, storageKey: "image:white", label: "White robe", ...fields });
+    const refs = [binding("loan", { subjectId: "HOST", pictureBindingId: "borrowed" }),
+        binding("original", { subjectId: "LENDER", pictureBindingId: "lender-own" }),
+        ...["room", "old-room"].map(id => binding(id, { assetId: "room", sourceNodeId: "room", role: "environment", storageKey: "image:room" }))];
+    const segment = { id: "clip", referenceOrder: refs.map(row => row.id), referenceBindings: refs };
+    const canvas = { nodes: [actor, { id: "h3", type: "minimax-h3:workbench", metadata: { segments: [segment] } }] };
+    const media = [{ nodeId: "actor", bindingId: "borrowed", subjectId: "HOST", assetId: "white", resultId: "r", provides: ["clothing"],
+        defaultFor: [], storageKey: "image:white", url: "/new.png", mimeType: "image/png", name: "White robe" }];
+    const [op] = sharedAssetClipInputOperations(canvas, source, media);
+    const patch = (op as { patch: Record<string, any> }).patch;
+    assert.deepEqual(patch.referenceBindings.map((row: any) => row.id), ["loan", "original", "room"]);
+    assert.deepEqual(compileReferenceSubmission(canvas, patch).references.map(ref => [ref.token, ref.storageKey, ref.subjectId]), [
+        ["<Picture 1>", "image:white", "HOST"], ["<Picture 2>", "image:white", "LENDER"], ["<Picture 3>", "image:room", undefined],
+    ]);
+});
+
+test("empty Clip source projection drops the obsolete black-gold snapshot before H3 assigns Picture tags", () => {
+    const group = { id: "CLIP_A", nodeId: "H3-A", shotIds: ["S"] } as any;
+    const source = { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 }, fps_num: 24, fps_den: 1,
+        segments: [{ id: "CLIP_A", mode: "Ref2VA", referenceOverrides: { lookOverrides: [], additions: [{ id: "manual-add" }] } }],
+        shots: [{ id: "S", duration_frames: 24, scene_id: "ROOM", characters: ["HOST-NODE"], subject_usages: [{
+            subjectId: "HOST", presentation: "visible", pictureBindingMode: "explicit", pictureBindingIds: ["borrow-white"], referencePurpose: ["clothing"],
+        }] }],
+        asset_plan: [
+            { id: "black", kind: "character", entity_id: "HOST-NODE" },
+            { id: "white", kind: "character", entity_id: "LENDER-NODE" },
+            { id: "room", kind: "scene", entity_id: "ROOM" },
+        ],
+        subject_registry: [{ id: "HOST", kind: "character", entityRef: { id: "HOST-NODE" }, pictureBindings: [
+            { id: "default-black", assetId: "black", sourceNode: { nodeId: "HOST-NODE" }, provides: ["identity"] },
+            { id: "borrow-white", assetId: "white", sourceNode: { nodeId: "LENDER-NODE" }, provides: ["clothing"] },
+        ] }],
+    };
+    const data = { settings: {}, director: { source, assets: {
+        black: { storageKey: "image:black" }, white: { storageKey: "image:white" }, room: { storageKey: "image:room" },
+    }, boundaries: [] } } as any;
+    const manualGroup = { id: "independent", characterNodeId: "manual-node", subjectId: "manual",
+        outfitEnabled: true, outfits: [{ id: "manual-outfit", storageKey: "image:manual-outfit", enabled: true }] };
+    const existing = { h3CharacterGroups: { independent: manualGroup }, id: "clip-a", prompt: "", referenceOrder: ["stale"], referenceBindings: [
+        { id: "stale", assetId: "black", subjectId: "HOST", pictureBindingId: "default-black", sourceNodeId: "HOST-NODE",
+            storageKey: "image:black", role: "character_identity", mediaType: "image", enabled: true },
+        { id: "legacy", assetId: "black", role: "character_identity", mediaType: "image", enabled: true, storageKey: "image:black-old" },
+        { id: "manual-add", assetId: "black", role: "character_identity", mediaType: "image", enabled: true, storageKey: "image:manual-add" },
+        { id: "manual-other", assetId: "black", role: "other", mediaType: "image", enabled: true, storageKey: "image:manual-other" },
+    ] };
+    const canvas = project(h3Node("H3-A", "SC-A", []));
+    const clip = sourceDirectSegment(canvas, data, group, "clip-a", existing, {}, true)!;
+    assert.deepEqual(clip.referenceBindings.map((row: any) => [row.storageKey, row.subjectId, row.pictureBindingId]), [
+        ["image:room", undefined, undefined], ["image:white", "HOST", "borrow-white"],
+        ["image:manual-add", undefined, undefined], ["image:manual-other", undefined, undefined],
+    ]);
+    assert.deepEqual(clip.h3CharacterGroups.independent, manualGroup);
+    assert.deepEqual(compileReferenceSubmission(canvas, clip).references.map(({ storageKey, token }) => [storageKey, token]),
+        [["image:room", "<Picture 1>"], ["image:white", "<Picture 2>"], ["image:manual-add", "<Picture 3>"],
+            ["image:manual-other", "<Picture 4>"], ["image:manual-outfit", "<Picture 5>"]]);
+});
+
+test("outfit reconciliation uses formal picture identity before same node and media", () => {
+    const groups = { lender: { id: "lender", subjectId: "LENDER", characterNodeId: "white-node", outfits: [
+        { id: "lender-outfit", pictureBindingId: "lender-portrait", storageKey: "image:white" },
+        { id: "legacy-lender", storageKey: "image:white", enabled: false },
+    ] }, host: { id: "host", subjectId: "HOST", characterNodeId: "white-node", outfits: [
+        { id: "host-outfit", pictureBindingId: "borrow-white", storageKey: "image:white" },
+    ] } };
+    const refs = [{ id: "loan", assetId: "white", role: "character_turnaround", mediaType: "image", enabled: true, subjectId: "HOST", pictureBindingId: "borrow-white", sourceNodeId: "white-node", storageKey: "image:white" }];
+    const result = reconcileCharacterGroupOutfitSelection(groups, refs) as Record<string, any>;
+    assert.equal(result.host.outfits[0].enabled, true);
+    assert.equal(result.lender.outfits[0].enabled, false);
+    assert.equal(result.lender.outfits[1].enabled, false);
+    const submission = compileReferenceSubmission({ nodes: [] }, { taskMode: "ref2va", referenceBindings: refs, h3CharacterGroups: result });
+    assert.deepEqual(submission.references.map(ref => [ref.token, ref.subjectId, ref.storageKey]),
+        [["<Picture 1>", "HOST", "image:white"]]);
+});
+
+test("H3 submission keeps a pinned borrowed outfit when the reference catalog points at another cover", () => {
+    const canvas = { nodes: [{ id: "lender-node", type: "character" }], referenceCatalog: [
+        { id: "asset-white", name: "lender", storageKey: "image:lender-cover", mediaType: "image", sourceNodeId: "lender-node" },
+    ] };
+    const clip = { taskMode: "ref2va", referenceOrder: ["loan"], referenceBindings: [
+        { id: "loan", assetId: "asset-white", subjectId: "host", pictureBindingId: "disguise-yueqin",
+            sourceNodeId: "lender-node", role: "character_turnaround", mediaType: "image", enabled: true,
+            label: "<Picture 1>", storageKey: "image:white", resultSelectionPolicy: { mode: "selected_result", resultId: "lender-node:character-image:image:white" } },
+    ] };
+    const result = compileReferenceSubmission(canvas, clip);
+    assert.deepEqual(result.references.map(row => [row.storageKey, row.subjectId, row.pictureBindingId, row.token]), [
+        ["image:white", "host", "disguise-yueqin", "<Picture 1>"],
+    ]);
+});
+
+test("legacy per-asset order and disabled policy targets only an unambiguous current formal slot", () => {
+    const oldId = stableReferenceId("binding", "clip:asset");
+    const manual = [{ id: "clip", referenceOverrides: { mode: "manual", order: [oldId, "scene"], disabled: [oldId] } }];
+    const scene = { id: "scene", assetId: "scene-asset", storageKey: "image:scene" };
+    const picture = (id: string) => ({ id, assetId: "asset", subjectId: "host", pictureBindingId: id, storageKey: "image:" + id });
+    const project = (rows: Array<Record<string, any>>) =>
+        applySegmentReferenceOverrides({ referenceBindings: [scene, ...rows] }, manual, "clip").referenceBindings
+            .map((b: Record<string, any>) => [b.id, b.enabled]);
+    assert.deepEqual(project([picture("borrow")]), [["borrow", false], ["scene", true]]);
+    assert.deepEqual(project([picture("borrow"), picture("alt")]), [["scene", true], ["borrow", true], ["alt", true]]);
+    assert.deepEqual(project([picture("borrow"), { ...scene, id: oldId, assetId: "asset" }]), [
+        [oldId, false], ["scene", true], ["borrow", true],
+    ]);
 });

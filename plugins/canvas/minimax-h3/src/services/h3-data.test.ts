@@ -348,3 +348,22 @@ test("正式制作段无角色组快照时从节点目录派生展示组，勾�
         null,
     );
 });
+
+test("editing another H3 reference preserves the host, the borrowed outfit pin and its submitted Picture", () => {
+    const pin = { mode: "selected_result", resultId: "lender:character-image:image:white" } as const;
+    const clip: H3Segment = { id: "clip", taskMode: "ref2va", referenceBindings: [{
+        id: "borrow", assetId: "lender", sourceNodeId: "lender", subjectId: "host", pictureBindingId: "guest-costume",
+        picturePurpose: ["clothing"], resultSelectionPolicy: pin, label: "白衣", role: "character_turnaround",
+        enabled: true, usage: "reference", tags: [], mediaType: "image", storageKey: "image:white",
+    }] };
+    const next = withSegmentRefs(clip, [...refsForSegment(clip), { type: "image", url: "", storageKey: "image:lantern", name: "灯笼" }]);
+    assert.deepEqual(next.referenceBindings?.[0]?.resultSelectionPolicy, pin);
+    const project = { nodes: [{ id: "lender", type: "character" }], referenceCatalog: [
+        { id: "lender", name: "出借人", mediaType: "image", storageKey: "image:wrong-cover" },
+    ] };
+    assert.deepEqual(compileReferenceSubmission(project, next).references.map(row =>
+        [row.token, row.storageKey, row.subjectId, row.pictureBindingId]), [
+        ["<Picture 1>", "image:white", "host", "guest-costume"],
+        ["<Picture 2>", "image:lantern", undefined, undefined],
+    ]);
+});

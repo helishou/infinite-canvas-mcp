@@ -196,6 +196,7 @@ export function characterGroupBindings(group: Record<string, unknown>): Referenc
             role: inferReferenceRole(outfit),
             tags: ["character-group", String(outfit.role || "character_turnaround"), ...(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose.map(String) : [])],
             ...(Array.isArray(outfit.picturePurpose) && outfit.picturePurpose.length ? { picturePurpose: outfit.picturePurpose.map(String) } : {}),
+            ...(typeof outfit.pictureBindingId === "string" && outfit.pictureBindingId ? { pictureBindingId: outfit.pictureBindingId } : {}),
             enabled: true,
             usage: "reference",
             subjectId,
@@ -249,7 +250,9 @@ function resolveCharacterGroupSlots(bindings: ReferenceBinding[], segment: Recor
             // 判重统一走 referenceSlotKey：只按媒体身份认，不看绑定 id。
             const slot = referenceSlotKey(binding);
             if (slot) {
-                const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot);
+                const twin = derived.find((item) => !used.has(item.id) && referenceSlotKey(item) === slot
+                    && (!item.pictureBindingId || !binding.pictureBindingId || item.pictureBindingId === binding.pictureBindingId)
+                    && (!binding.pictureBindingId || !binding.subjectId || item.subjectId === binding.subjectId));
                 if (twin) {
                     used.add(twin.id);
                     orderAliases.set(binding.id, twin.id);
@@ -574,6 +577,12 @@ function resolveBindingMedia(
             if (outfitKey) return { storageKey: outfitKey, authority: "look" };
         }
     }
+    // A pinned formal picture already resolved by the production binding
+    // must not be replaced by the node/catalog cover.
+    if (binding.pictureBindingId && binding.resultSelectionPolicy?.mode === "selected_result") {
+        const pinned = String(resolvedSourceMedia.storageKey || binding.storageKey || "").trim();
+        if (pinned) return { storageKey: pinned, authority: "look" };
+    }
     // 2) 默认绑定：资产主图权威（源节点媒体优先于 catalog，与既有合并次序一致）。
     const assetKey = String(recordOf(resolvedSourceMedia).storageKey || asset?.storageKey || "").trim();
     if (assetKey) return { storageKey: assetKey, authority: "asset-primary" };
@@ -637,8 +646,9 @@ function bindOutfitReferenceDetails(
         // A character image can be present in the outfit group while serving only as
         // the identity reference. Add wardrobe instructions only when that role is
         // explicit or the user supplied an outfit description for this image.
-        if (purposes.length && !purposes.includes("wardrobe")) continue;
-        if (!purposes.includes("wardrobe") && !description) continue;
+        const clothing = purposes.includes("wardrobe") || purposes.includes("clothing");
+        if (purposes.length && !clothing) continue;
+        if (!clothing && !description) continue;
         const instruction = description
             ? `Authored outfit description: ${description}. Match these details and the exact visible design; do not substitute or redesign it.`
             : "This is the exact outfit reference for this Subject. Reproduce its visible clothing design without substitution, simplification, or invented details.";

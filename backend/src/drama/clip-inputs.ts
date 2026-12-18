@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { buildCharacterGroupFromExistingNode } from "@basketikun/canvas-agent/plugins/minimax-h3/character-groups";
 import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character-image-selection";
-import { characterGroupBindings, referenceSlotKey } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { assertReferenceCompilation, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
@@ -76,9 +76,25 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
         if (!id || !key || seenIds.has(id) || seenKeys.has(key)) return false;
         seenIds.add(id); seenKeys.add(key); return true;
     });
-    const disabled = new Set(policy.mode === "manual" ? (Array.isArray(policy.disabled) ? policy.disabled : []).map(String) : []);
-    const position = new Map(policy.mode === "manual" ? (Array.isArray(policy.order) ? policy.order : []).map(String).map((id, index) => [id, index]) : []);
-    const bindings: Array<Record<string, any>> = [...existing, ...appended].map(binding => ({
+    const kept = [...existing, ...appended];
+    // Manual policies predating formal Subject pictures address a derived slot by
+    // hash(Clip,asset). Translate that ID only while the live asset has exactly one
+    // formal slot. The new IDs themselves must remain stable as users add other looks.
+    const legacySlots = new Map<string, string | undefined>();
+    const currentIds = new Set(kept.map(binding => String(binding.id || "")));
+    if (policy.mode === "manual") for (const binding of kept) {
+        if (!binding.assetId) continue;
+        const legacy = stableReferenceId("binding", `${targetId}:${binding.assetId}`);
+        legacySlots.set(legacy, !legacySlots.has(legacy) && binding.subjectId && binding.pictureBindingId
+            ? String(binding.id || "") : undefined);
+    }
+    const liveId = (value: unknown) => {
+        const id = String(value);
+        return currentIds.has(id) ? id : legacySlots.get(id) || id;
+    };
+    const disabled = new Set(policy.mode === "manual" ? (Array.isArray(policy.disabled) ? policy.disabled : []).map(liveId) : []);
+    const position = new Map(policy.mode === "manual" ? (Array.isArray(policy.order) ? policy.order : []).map(liveId).map((id, index) => [id, index]) : []);
+    const bindings: Array<Record<string, any>> = kept.map(binding => ({
         ...binding,
         enabled: policy.mode === "manual" ? !disabled.has(String(binding.id || "")) : binding.enabled !== false,
     }));
@@ -240,6 +256,12 @@ export function reconcileCharacterGroupOutfitSelection(groupsValue: unknown, bin
                 const sameSource = Boolean(nodeId && String(binding.sourceNodeId || "") === nodeId
                     && ((storageKey && String(binding.storageKey || "") === storageKey)
                         || (!storageKey && url && String(binding.url || "") === url)));
+                const outfitBindingId = String(outfit.pictureBindingId || "");
+                const selectedBindingId = String(binding.pictureBindingId || "");
+                const groupSubjectId = String(group.subjectId || "");
+                const bindingSubjectId = String(binding.subjectId || "");
+                if (outfitBindingId && selectedBindingId && outfitBindingId !== selectedBindingId) return false;
+                if (groupSubjectId && bindingSubjectId && groupSubjectId !== bindingSubjectId) return false;
                 return sameSlot || sameSource;
             });
             return { ...outfit, enabled: selected };
@@ -459,17 +481,34 @@ export function sharedAssetClipInputOperations(project: Record<string, any>, sou
 function dedupeReferenceSlotRows(rows: Array<Record<string, any>>): Array<Record<string, any>> {
     const kept = new Map<string, Record<string, any>>();
     const passthrough: Record<string, any>[] = [];
+    const formalByMedia = new Map<string, Map<string, string>>();
     for (const row of rows) {
-        const slot = referenceSlotKey(row);
-        if (!slot) { passthrough.push(row); continue; }
+        const media = referenceSlotKey(row);
+        if (!media || !row.pictureBindingId) continue;
+        const choices = formalByMedia.get(media) || new Map<string, string>();
+        choices.set(JSON.stringify([row.subjectId || "", row.pictureBindingId]), String(row.subjectId || ""));
+        formalByMedia.set(media, choices);
+    }
+    for (const row of rows) {
+        const media = referenceSlotKey(row);
+        if (!media) { passthrough.push(row); continue; }
+        // Multiple formal pictures can legitimately use one media file. Merge
+        // a legacy snapshot into a formal slot only if the owner is unambiguous.
+        const choices = formalByMedia.get(media);
+        const candidates = row.pictureBindingId || !choices ? [] : [...choices.entries()]
+            .filter(([, subjectId]) => !row.subjectId || !subjectId || row.subjectId === subjectId);
+        const identity = row.pictureBindingId ? JSON.stringify([row.subjectId || "", row.pictureBindingId])
+            : candidates.length === 1 ? candidates[0][0] : null;
+        const slot = JSON.stringify([media, identity]);
         const prior = kept.get(slot);
         if (!prior) { kept.set(slot, row); continue; }
         // 角色组派生行优先；若新来的才带组身份，则用它替换并回填展示字段。
         const preferNew = !prior.groupId && Boolean(row.groupId);
-        const winner = preferNew ? { ...row } : prior;
+        const winner = { ...(preferNew ? row : prior) };
         const loser = preferNew ? prior : row;
         if (!winner.label && loser.label) winner.label = loser.label;
         if (!winner.pictureBindingId && loser.pictureBindingId) winner.pictureBindingId = loser.pictureBindingId;
+        if (winner.pictureBindingId && !winner.subjectId && loser.subjectId) winner.subjectId = loser.subjectId;
         if (winner.order === undefined && loser.order !== undefined) winner.order = loser.order;
         kept.set(slot, winner);
     }
@@ -601,7 +640,27 @@ function formalSubjectIdForCharacterGroup(value: unknown, subjectsById: Map<stri
     if (subjectsById.has(subjectId)) return subjectId;
     const nodeId = String(characterGroup.characterNodeId || "").trim();
     const candidates = subjectIdsBySourceNode.get(nodeId);
-    return candidates?.size === 1 ? [...candidates][0] : "";
+    if (candidates?.size === 1) return [...candidates][0];
+    // Borrowing a node adds a second consumer; its unique registered entity
+    // owner still identifies old groups whose subjectId was the node ID.
+    const owners = [...(candidates || [])].filter(id => String(object(subjectsById.get(id)?.entityRef).id || "") === nodeId);
+    return owners.length === 1 ? owners[0] : "";
+}
+/** Project only registry-backed groups. Manual outfits need no snapshot to remain enabled. */
+export function reconcileFormalCharacterGroupSelections(groupsValue: unknown, bindings: unknown, subjectsValue: unknown): Record<string, any> {
+    const groups = object(groupsValue);
+    const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(Array.isArray(subjectsValue) ? subjectsValue.map(object) : []);
+    const ownerOf = (group: unknown) => formalSubjectIdForCharacterGroup(group, subjectsById, subjectIdsBySourceNode);
+    const normalizedBindings = (Array.isArray(bindings) ? bindings : []).map(object).map(binding => {
+        if (!binding.subjectId || subjectsById.has(String(binding.subjectId))) return binding;
+        const subjectId = ownerOf({ subjectId: binding.subjectId, characterNodeId: binding.sourceNodeId });
+        return subjectId ? { ...binding, subjectId } : binding;
+    });
+    const formal = Object.fromEntries(Object.entries(groups).flatMap(([id, value]) => {
+        const subjectId = ownerOf(value);
+        return subjectId ? [[id, { ...object(value), subjectId }]] : [];
+    }));
+    return Object.keys(formal).length ? { ...groups, ...object(reconcileCharacterGroupOutfitSelection(formal, normalizedBindings)) } : groups;
 }
 function pictureBindingSelectsMedia(picture: Record<string, any>, key: string) {
     if (!key) return false;
@@ -713,11 +772,14 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
     const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(subjects);
     const bindingsById = new Map<string, { subjectId: string; binding: Record<string, any> }>();
     const bindingsByNodeId = new Map<string, { subjectId: string; binding: Record<string, any> }[]>();
+    const bindingsByAssetId = new Map<string, { subjectId: string; binding: Record<string, any> }[]>();
     for (const subject of subjects) for (const binding of (Array.isArray(subject.pictureBindings) ? subject.pictureBindings : []).map(object)) {
         const subjectId = String(subject.id || ""), bindingId = String(binding.id || "");
         if (bindingId) bindingsById.set(bindingId, { subjectId, binding });
         const nodeId = String(object(binding.sourceNode).nodeId || "");
         if (nodeId) bindingsByNodeId.set(nodeId, [...(bindingsByNodeId.get(nodeId) || []), { subjectId, binding }]);
+        const assetId = String(binding.assetId || "");
+        if (assetId && bindingId) bindingsByAssetId.set(assetId, [...(bindingsByAssetId.get(assetId) || []), { subjectId, binding }]);
     }
     const sourceShots = (Array.isArray(director.source.shots) ? director.source.shots : []).map(object);
     const usedBindingIds = new Set<string>();
@@ -732,7 +794,12 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
             if (usage.presentation === "visible" && resolved.bindingIds.length) visuallyUsedSubjectIds.add(subjectId);
         }
     }
+    const sourceSegment = (Array.isArray(director.source.segments) ? director.source.segments : []).map(object)
+        .find(segment => String(segment.id || "") === String(group.id));
+    const additions = object(sourceSegment?.referenceOverrides).additions;
+    const manualIds = new Set((Array.isArray(additions) ? additions : []).map(row => String(object(row).id || "")).filter(Boolean));
     const referenceIsUsed = (reference: Record<string, any>): boolean | undefined => {
+        if (manualIds.has(String(reference.id || ""))) return true;
         const explicitSubjectId = String(reference.subjectId || "");
         const nodeId = String(reference.sourceNodeId || reference.nodeId || "");
         const nodeBindings = bindingsByNodeId.get(nodeId) || [];
@@ -741,13 +808,28 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
         // node ID as subjectId. Resolve those only through the exact source node and
         // then the Shot's explicitly selected pictureBindingIds; never by display name.
         if (explicitSubjectId && !knownSubjectId && !nodeBindings.length) return false;
-        const bindingId = String(reference.outfitId || reference.pictureBindingId || "");
+        const bindingId = String(reference.pictureBindingId || reference.outfitId || "");
         const byId = bindingsById.get(bindingId);
         if (byId) return usedBindingIds.has(bindingId);
         const subjectId = knownSubjectId
             ? knownSubjectId
             : new Set(nodeBindings.map(item => item.subjectId)).size === 1 ? nodeBindings[0]?.subjectId || "" : "";
-        if (!subjectId) return undefined;
+        if (!subjectId) {
+            // A legacy character snapshot may have only the asset-plan ID.
+            // Don't infer from media, unrelated manual roles, or an ambiguous asset.
+            if (!explicitSubjectId && !nodeId && !bindingId && !reference.groupId
+                && ["character", "character_identity", "character_turnaround"].includes(String(reference.role || ""))) {
+                const candidates = bindingsByAssetId.get(String(reference.assetId || "")) || [];
+                if (candidates.length === 1) {
+                    const id = String(candidates[0].binding.id);
+                    // If a formal row already occupies this logical slot, don't keep its legacy twin.
+                    if (usedBindingIds.has(id) && references.some(other => other !== reference && other.enabled !== false
+                        && other.subjectId === candidates[0].subjectId && other.pictureBindingId === id)) return false;
+                    return usedBindingIds.has(id);
+                }
+            }
+            return undefined;
+        }
         const pictureBindingIds = nodeBindings.filter(item => item.subjectId === subjectId).map(item => String(item.binding.id || ""));
         return pictureBindingIds.length ? pictureBindingIds.some(id => usedBindingIds.has(id)) : visuallyUsedSubjectIds.has(subjectId);
     };
@@ -759,7 +841,8 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
         const used = referenceIsUsed(reference);
         return used === undefined || used;
     });
-    const groups = reconcileCharacterGroupOutfitSelection(segment.h3CharacterGroups, compiledBindings ?? segment.referenceBindings) as Record<string, any>;
+    if (!segment.h3CharacterGroups) return;
+    const groups = reconcileFormalCharacterGroupSelections(segment.h3CharacterGroups, compiledBindings ?? segment.referenceBindings, subjects);
     segment.h3CharacterGroups = groups;
     for (const [id, value] of Object.entries(groups)) {
         const characterGroup = object(value);
@@ -855,7 +938,8 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
         const subjectId = rawRef.role === "keyframe" || rawRef.role === "storyboard" ? undefined
             : String(rawRef.subjectId || "") || (rawSubjectIds?.size === 1 ? [...rawSubjectIds][0] : undefined);
         const binding = pictureBindingFor(rawRef, subjectId);
-        const ref = binding?.selection?.mode === "selected_result" ? rawRef : chapterRef(rawRef);
+        const ref = binding?.selection?.mode === "selected_result" || binding?.provides?.some((purpose: string) => purpose === "clothing" || purpose === "wardrobe")
+            ? rawRef : chapterRef(rawRef);
         const selected: Record<string, any> & typeof rawRef = { ...rawRef, ...ref, ...(subjectId ? { subjectId } : {}) };
         return { ref: selected, subjectId, pictureBinding: binding };
     });
@@ -890,6 +974,9 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     const selectedRows = selectedReferences.map(({ ref }) => ref);
     for (const characterNodeId of new Set(selectedRows.filter(ref => nodes.some(n => n.id === ref.nodeId && n.type === "character")).map(ref => ref.nodeId))) {
         const refs = selectedRows.filter(ref => ref.nodeId === characterNodeId);
+        // A source node may lend its image to another formal Subject. An H3
+        // group can carry only one Subject; keep exact snapshots if ownership is mixed.
+        if (new Set(refs.map(ref => ref.subjectId).filter(Boolean)).size > 1) continue;
         const characterNode = nodes.find(n => n.id === characterNodeId)!;
         // Some formal Subject bindings reference an archived image directly. A
         // projected `character` node can exist without a characterImages outfit
@@ -1630,10 +1717,14 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
             group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : [])
             .bindings.filter(binding => String(binding.storageKey || "").trim());
         if (derived.length) {
-            const derivedAssetIds = new Set(derived.map(binding => String(binding.assetId || "")));
+            const derivedIds = new Set(derived.map(binding => String(binding.id || "")));
+            const derivedAssetIds = new Set(derived.filter(binding => !binding.pictureBindingId).map(binding => String(binding.assetId || "")));
+            const derivedPictures = new Set(derived.filter(binding => binding.pictureBindingId).map(binding =>
+                JSON.stringify([String(binding.subjectId || ""), String(binding.pictureBindingId)])));
             const extras = bindings.filter(binding => {
-                const assetId = String(binding.assetId || "");
-                return String(binding.storageKey || "").trim() && (!assetId || !derivedAssetIds.has(assetId));
+                if (!String(binding.storageKey || "").trim() || derivedIds.has(String(binding.id || ""))) return false;
+                if (binding.pictureBindingId) return !derivedPictures.has(JSON.stringify([String(binding.subjectId || ""), String(binding.pictureBindingId)]));
+                return !derivedAssetIds.has(String(binding.assetId || ""));
             });
             bindings = [...derived, ...extras];
         }
@@ -1673,6 +1764,16 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
         aspectRatio: object(existing).aspectRatio || data.settings?.videoAspectRatio || object(node?.metadata).aspectRatio || BASE_H3_NODE_METADATA.aspectRatio,
         modelName: object(node?.metadata).modelName || object(h3Defaults).modelName || BASE_H3_NODE_METADATA.modelName,
     };
+    const hasFormalShotUsages = (Array.isArray(source.shots) ? source.shots : []).some((shot: Record<string, any>) =>
+        group.shotIds.includes(String(shot.id || "")) && Array.isArray(shot.subject_usages) && shot.subject_usages.length > 0);
+    if (!prompt && hasFormalShotUsages && isSubjectPromptAssembly(source)) {
+        // Re-deriving an empty Clip may have appended an old formal snapshot
+        // as an extra. Keep the Shot selection, not the stale image.
+        if (existing?.h3CharacterGroups) segment.h3CharacterGroups = existing.h3CharacterGroups;
+        reconcileSubjectImageReferences(segment, director, group);
+        const bindingIds = segment.referenceBindings.map((binding: Record<string, any>) => String(binding.id || "")).filter(Boolean);
+        segment.referenceOrder = clipReferenceOrder(segment.referenceOrder, bindingIds, segment.h3CharacterGroups);
+    }
     applyClipLookSelection(segment, source, group.id);
     if (!segment.storyboardShots) delete segment.storyboardShots;
     // 提示词出处随段一起落地：段状态用它判定「镜头改过、提示词还是旧稿」。

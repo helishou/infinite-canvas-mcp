@@ -9,6 +9,11 @@
  */
 const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value as Array<Record<string, any>> : [];
 
+const pictureIdentity = (binding: Record<string, any>): string => {
+    const subjectId = String(binding.subjectId || "").trim(), pictureBindingId = String(binding.pictureBindingId || "").trim();
+    return subjectId && pictureBindingId ? JSON.stringify([subjectId, pictureBindingId]) : "";
+};
+
 const bindingKey = (binding: Record<string, any>) => String(binding.assetId || binding.id || "").trim();
 
 /** `<Picture N>` 里的编号；不是该形式返回 0。 */
@@ -29,6 +34,10 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         if (key && !byKey.has(key)) byKey.set(key, binding);
     }
     const merged = [...kept];
+    const byPicture = new Map(kept.flatMap(binding => {
+        const identity = pictureIdentity(binding);
+        return identity ? [[identity, binding] as const] : [];
+    }));
     /**
      * 画布上常见「资产本体 id + 后缀哈希」的历史派生 id（`asset-x-7f3a...`）。
      * 它和资产计划里的 `asset-x` 是同一张图，必须认成同一行：
@@ -36,13 +45,24 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
      * 判定顺序：精确 id → 前缀等价（两边互为 `<id>-<suffix>`）→ storageKey 相同。
      */
     const matchOf = (key: string, candidate: Record<string, any>): Record<string, any> | undefined => {
+        const identity = pictureIdentity(candidate);
+        if (identity && byPicture.has(identity)) return byPicture.get(identity);
+        const isCompatible = (known: Record<string, any>) => {
+            const knownIdentity = pictureIdentity(known);
+            if (identity && knownIdentity) return identity === knownIdentity;
+            // A formal choice can reuse a legacy row only when the actual image
+            // and source node agree, never just because it has the same asset ID.
+            if (identity) return Boolean(candidate.storageKey && candidate.sourceNodeId
+                && candidate.storageKey === known.storageKey && candidate.sourceNodeId === known.sourceNodeId);
+            return true;
+        };
         const direct = byKey.get(key);
-        if (direct) return direct;
+        if (direct && isCompatible(direct)) return direct;
         const storageKey = String(candidate.storageKey || "");
         for (const [knownKey, known] of byKey) {
             const prefixRelated = knownKey.startsWith(`${key}-`) || key.startsWith(`${knownKey}-`);
             const sameMedia = Boolean(storageKey) && storageKey === String(known.storageKey || "");
-            if (prefixRelated || sameMedia) return known;
+            if ((prefixRelated || sameMedia) && isCompatible(known)) return known;
         }
         return undefined;
     };
@@ -51,12 +71,22 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
         if (!key) continue;
         const current = matchOf(key, candidate);
         if (!current) {
-            byKey.set(key, { ...candidate });
-            merged.push({ ...candidate });
+            const added = { ...candidate };
+            if (!byKey.has(key)) byKey.set(key, added);
+            const identity = pictureIdentity(added);
+            if (identity) byPicture.set(identity, added);
+            merged.push(added);
             continue;
         }
         // 命中历史派生 id：把行内的资产键归一到资产计划 id（画布不再累积幽灵资产）。
         if (key !== bindingKey(current)) current.assetId = key;
+        const identity = pictureIdentity(candidate);
+        if (identity && !pictureIdentity(current)) {
+            current.subjectId = candidate.subjectId;
+            current.pictureBindingId = candidate.pictureBindingId;
+            if (candidate.picturePurpose) current.picturePurpose = candidate.picturePurpose;
+            byPicture.set(identity, current);
+        }
         for (const field of ["storageKey", "url", "mimeType", "label"]) {
             if (!String(current[field] || "").trim() && String(candidate[field] || "").trim()) current[field] = candidate[field];
         }
@@ -86,7 +116,7 @@ export function mergeAutoReferenceBindings(existing: unknown, incoming: unknown)
 export function referenceBindingsChanged(before: unknown, after: unknown): boolean {
     const signature = (value: unknown) => rows(value)
         .filter(binding => binding.enabled !== false)
-        .map(binding => `${bindingKey(binding)}|${String(binding.storageKey || "")}|${String(binding.role || "")}`)
+        .map(binding => `${bindingKey(binding)}|${String(binding.storageKey || "")}|${String(binding.role || "")}|${pictureIdentity(binding)}`)
         .join("\n");
     return signature(before) !== signature(after);
 }

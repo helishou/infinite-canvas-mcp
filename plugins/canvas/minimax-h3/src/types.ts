@@ -1,8 +1,9 @@
+import type { NodeImageSelectionPolicy } from "../../../../canvas-agent/src/canvas/reference-contract";
 import type { H3SubjectDefinition } from "../../../../canvas-agent/src/plugins/minimax-h3/subject-definitions";
 export type H3ReferenceRole = "character_identity" | "character_turnaround" | "storyboard" | "scene" | "blocking" | "keyframe" | "motion_reference" | "audio_reference" | "character_voice" | "style" | "palette" | "prop" | "other";
 export type H3ReferenceUsage = "reference" | "first_frame" | "last_frame";
 export type H3ReferenceRetention = "fully_preserved" | "partially_preserved" | "attribute_transfer" | "weak_reference";
-export type H3ReferenceBinding = { id: string; assetId: string; label: string; role: H3ReferenceRole; tags: string[]; description?: string; enabled: boolean; usage: H3ReferenceUsage; retentionLevel?: H3ReferenceRetention; subjectId?: string; storyboardSubjectIds?: string[]; mediaType?: "image" | "video" | "audio"; url?: string; storageKey?: string; mimeType?: string; sourceNodeId?: string; groupId?: string; outfitId?: string; picturePurpose?: string[] };
+export type H3ReferenceBinding = { id: string; assetId: string; label: string; role: H3ReferenceRole; tags: string[]; description?: string; enabled: boolean; usage: H3ReferenceUsage; retentionLevel?: H3ReferenceRetention; subjectId?: string; storyboardSubjectIds?: string[]; mediaType?: "image" | "video" | "audio"; url?: string; storageKey?: string; mimeType?: string; sourceNodeId?: string; groupId?: string; outfitId?: string; picturePurpose?: string[]; pictureBindingId?: string; resultSelectionPolicy?: NodeImageSelectionPolicy };
 
 export type H3CharacterOutfit = {
     id: string;
@@ -12,6 +13,7 @@ export type H3CharacterOutfit = {
     mimeType?: string;
     role?: H3ReferenceRole;
     picturePurpose?: string[];
+    pictureBindingId?: string;
     enabled: boolean;
 };
 
@@ -45,7 +47,7 @@ export type H3CharacterGroupEditPatch = {
     voiceEnabled?: boolean;
 };
 
-export type H3Ref = { url: string; type: "image" | "video" | "audio"; name: string; storageKey?: string; mimeType?: string; slot?: number; segmentId?: string; generationLogId?: string; taskId?: string; params?: Record<string, unknown>; nodeId?: string; role?: H3ReferenceRole; picturePurpose?: string[]; subjectId?: string; storyboardSubjectIds?: string[]; order?: number; groupId?: string; outfitId?: string; bindingId?: string; assetId?: string; tags?: string[]; description?: string; enabled?: boolean; usage?: H3ReferenceUsage; retentionLevel?: H3ReferenceRetention; analysis?: Record<string, unknown>; runtime?: boolean };
+export type H3Ref = { url: string; type: "image" | "video" | "audio"; name: string; storageKey?: string; mimeType?: string; slot?: number; segmentId?: string; generationLogId?: string; taskId?: string; params?: Record<string, unknown>; nodeId?: string; role?: H3ReferenceRole; picturePurpose?: string[]; pictureBindingId?: string; resultSelectionPolicy?: NodeImageSelectionPolicy; subjectId?: string; storyboardSubjectIds?: string[]; order?: number; groupId?: string; outfitId?: string; bindingId?: string; assetId?: string; tags?: string[]; description?: string; enabled?: boolean; usage?: H3ReferenceUsage; retentionLevel?: H3ReferenceRetention; analysis?: Record<string, unknown>; runtime?: boolean };
 export type H3StoryboardShot = { id: string; duration?: number; referenceBindingId?: string };
 
 /**

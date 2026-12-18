@@ -37,7 +37,7 @@ function storedRefsForSegment(segment: H3Segment): H3Ref[] {
         return bindings.filter((binding) => (binding.url || binding.storageKey)).map((binding) => ({
             url: binding.url || "", type: inferH3ReferenceMediaType(binding), name: binding.label,
             storageKey: binding.storageKey, mimeType: binding.mimeType, nodeId: binding.sourceNodeId, role: binding.role,
-            subjectId: binding.subjectId, storyboardSubjectIds: binding.storyboardSubjectIds, bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, picturePurpose: binding.picturePurpose, description: binding.description, enabled: binding.enabled, usage: binding.usage, retentionLevel: binding.retentionLevel,
+            subjectId: binding.subjectId, storyboardSubjectIds: binding.storyboardSubjectIds, bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, picturePurpose: binding.picturePurpose, pictureBindingId: binding.pictureBindingId, resultSelectionPolicy: binding.resultSelectionPolicy, description: binding.description, enabled: binding.enabled, usage: binding.usage, retentionLevel: binding.retentionLevel,
             groupId: binding.groupId, outfitId: binding.outfitId,
         } as H3Ref));
     }
@@ -116,7 +116,7 @@ export function inferReferenceRole(ref: Pick<H3Ref, "name" | "role" | "type">): 
 }
 
 function refToBinding(ref: H3Ref): H3ReferenceBinding {
-    return { id: ref.bindingId!, assetId: ref.assetId!, label: ref.name, role: inferReferenceRole(ref), tags: ref.tags || [], picturePurpose: ref.picturePurpose, description: ref.description, enabled: ref.enabled !== false, usage: ref.usage || "reference", retentionLevel: ref.retentionLevel, subjectId: ref.subjectId, storyboardSubjectIds: ref.storyboardSubjectIds, mediaType: ref.type, url: ref.url, storageKey: ref.storageKey, mimeType: ref.mimeType, sourceNodeId: ref.nodeId, groupId: ref.groupId, outfitId: ref.outfitId };
+    return { id: ref.bindingId!, assetId: ref.assetId!, label: ref.name, role: inferReferenceRole(ref), tags: ref.tags || [], picturePurpose: ref.picturePurpose, pictureBindingId: ref.pictureBindingId, resultSelectionPolicy: ref.resultSelectionPolicy, description: ref.description, enabled: ref.enabled !== false, usage: ref.usage || "reference", retentionLevel: ref.retentionLevel, subjectId: ref.subjectId, storyboardSubjectIds: ref.storyboardSubjectIds, mediaType: ref.type, url: ref.url, storageKey: ref.storageKey, mimeType: ref.mimeType, sourceNodeId: ref.nodeId, groupId: ref.groupId, outfitId: ref.outfitId };
 }
 
 function ensureReferenceIdentity(ref: H3Ref, index: number): H3Ref {
@@ -327,7 +327,7 @@ export function refsFromCharacterGroup(group: H3CharacterGroup): H3Ref[] {
     return bindings.map((binding) => ({
         url: binding.url || "", type: binding.mediaType || "image", name: binding.label,
         storageKey: binding.storageKey, mimeType: binding.mimeType, nodeId: binding.sourceNodeId,
-        role: binding.role, picturePurpose: binding.picturePurpose, subjectId: binding.subjectId, groupId: binding.groupId, outfitId: binding.outfitId,
+        role: binding.role, picturePurpose: binding.picturePurpose, pictureBindingId: binding.pictureBindingId, resultSelectionPolicy: binding.resultSelectionPolicy, subjectId: binding.subjectId, groupId: binding.groupId, outfitId: binding.outfitId,
         bindingId: binding.id, assetId: binding.assetId, tags: binding.tags, enabled: binding.enabled, usage: binding.usage,
     }));
 }

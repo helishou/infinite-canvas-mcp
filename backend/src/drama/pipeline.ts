@@ -63,8 +63,9 @@ import {
     type SegmentWriterShot,
 } from "@basketikun/canvas-agent/drama/segment-writer";
 import { canonicalH3TaskMode } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
+import { inferReferenceMediaType } from "@basketikun/canvas-agent/reference-contract";
 import { deriveSegmentReferenceBindings, alignPromptPictures } from "./segment-reference-bindings.js";
-import { applySegmentReferenceOverrides } from "./clip-inputs.js";
+import { applySegmentReferenceOverrides, reconcileFormalCharacterGroupSelections } from "./clip-inputs.js";
 import { entityStorageMap } from "./reference-storage.js";
 import { characterRefsOf, propRefsOf } from "./shot-refs.js";
 import { checkPromptLength, type PromptLengthCheck } from "../canvas/model-video-capability.js";
@@ -3045,6 +3046,7 @@ export class DramaPipeline {
             const segShots = shots.filter(shot => (segment.shot_ids || []).map(String).includes(String(shot.id)));
             const hasStructuredRefs = segShots.some(shot =>
                 (Array.isArray(shot.characters) && shot.characters.length > 0)
+                || (Array.isArray(shot.subject_usages) && shot.subject_usages.length > 0)
                 || (Array.isArray(director.shotInputs?.[String(shot.id)]?.assetIds) && director.shotInputs[String(shot.id)].assetIds.length > 0));
             // 重新分镜后 generation 标记存在：新段必须走新派生，绝不再沿用画布旧绑定（那是旧片的图）。
             const rewound = Boolean((director.workflow as Record<string, any> | undefined)?.pipelineRewind);
@@ -3071,22 +3073,31 @@ export class DramaPipeline {
                 source.segments, segmentId);
             if (Array.isArray(overrideHolder.referenceBindings)) {
                 const keptBindings = overrideHolder.referenceBindings as Array<Record<string, any>>;
-                const derivedKeys = new Set(bindings.map((derivedBinding: any) => String(derivedBinding.storageKey || "")).filter(Boolean));
-                const keptKeys = new Set(keptBindings.map(binding => String(binding.storageKey || "")).filter(Boolean));
-                const extras = keptBindings.filter(binding => String(binding.storageKey || "") && !derivedKeys.has(String(binding.storageKey || "")));
-                const extraLegend = extras.map((binding, extraIndex) => ({
-                    ordinal: keptBindings.length - extras.length + extraIndex + 1,
-                    assetId: String(binding.assetId || binding.id || ""),
-                    name: String(binding.label || binding.assetId || `参考图${extraIndex + 1}`),
-                    kind: String(binding.role || "image"),
-                    role: binding.role as (typeof legend)[number]["role"],
-                }));
+                const previous = new Map(bindings.map((binding: Record<string, any>, index: number) =>
+                    [String(binding.id), { ordinal: index + 1, entry: legend[index] }] as const));
+                const newOrdinal = new Map<number, number>();
+                // Disabled slots stay editable on the Clip; Audio/Video have independent counters.
+                // Only enabled images consume a Picture ordinal, exactly as in H3 submission.
+                const pictures = keptBindings.filter(binding => binding.enabled !== false && inferReferenceMediaType(binding) === "image");
+                legend = pictures.map((binding, index) => {
+                    const ordinal = index + 1;
+                    const prior = previous.get(String(binding.id));
+                    if (prior) newOrdinal.set(prior.ordinal, ordinal);
+                    return prior?.entry ? { ...prior.entry, ordinal } : {
+                        ordinal,
+                        assetId: String(binding.assetId || binding.id || ""),
+                        name: String(binding.label || binding.assetId || `参考图${ordinal}`),
+                        kind: String(binding.role || "image"),
+                        role: binding.role as (typeof legend)[number]["role"],
+                    };
+                });
+                referencesByShot = Object.fromEntries(Object.entries(referencesByShot).map(([shotId, ordinals]) =>
+                    [shotId, ordinals.flatMap(ordinal => newOrdinal.get(ordinal) ?? []).sort((a, b) => a - b)]));
                 bindings = keptBindings as typeof bindings;
                 referenceOrder = keptBindings.map(binding => String(binding.id || "")).filter(Boolean);
-                legend = [...legend.filter(entry => keptBindings.some(binding => String(binding.storageKey || "") && keptKeys.has(String(binding.storageKey || "")) && String(binding.assetId || "") === String(entry.assetId))), ...extraLegend]
-                    .map((entry, entryIndex) => ({ ...entry, ordinal: entryIndex + 1 }));
             }
-            const noRefs = bindings.length === 0;
+            const pictureCount = legend.length;
+            const noRefs = pictureCount === 0;
             for (const warning of derived.warnings) {
                 this.store.log(dramaId, `${segment.title || index}: ${warning}`, "warn");
             }
@@ -3099,7 +3110,7 @@ export class DramaPipeline {
                         || sharedStorage.get(String(row.id || row.asset_id || "")) || "").trim();
                     return key.startsWith("image:");
                 }).length;
-            if (noRefs && (usableAssetImages > 0 || [...sharedStorage.values()].some(key => key.startsWith("image:")))) {
+            if (!bindings.length && (usableAssetImages > 0 || [...sharedStorage.values()].some(key => key.startsWith("image:")))) {
                 throw new Error(`REFERENCE_BINDINGS_EMPTY: 段 ${segment.title || index} 没有派生到任何参考图，但本集已有 ${usableAssetImages} 张归档资产图；请检查镜头 name→资产映射后再出片`);
             }
             writerShots.forEach((writerShot, shotIndex) => {
@@ -3128,7 +3139,7 @@ export class DramaPipeline {
                 noReferenceBindings: noRefs,
                 // 六段式模板用 <Picture N> token 定义主体；旧式「参考图N」写法会让 H3 prompt 缺 Picture。
                 referenceLegend: legend.map((entry) => `<Picture ${entry.ordinal}>：${entry.name}（${entry.kind}）`),
-                referenceCount: bindings.length,
+                referenceCount: pictureCount,
             };
             const recovered = options.recoveredTexts?.[index];
             let cleaned = "";
@@ -3173,7 +3184,7 @@ export class DramaPipeline {
                     }
                 } else {
                     // 有绑定：把写作模板的中文「参考图N」对齐成 H3 提交协议 <Picture N>。
-                    const aligned = alignPromptPictures(cleaned, bindings.length);
+                    const aligned = alignPromptPictures(cleaned, pictureCount);
                     cleaned = aligned.text;
                     for (const warning of aligned.warnings) {
                         this.store.log(dramaId, `${segment.title || index}: ${warning}`, "warn");
@@ -3210,6 +3221,14 @@ export class DramaPipeline {
             };
             // expectedRevision 即时重读：并行/外部编辑后仍用当前 revision 做 CAS。
             const project = await this.getCanvasProject(canvas.id);
+            if (segShots.some(shot => Array.isArray(shot.subject_usages) && shot.subject_usages.length)) {
+                const latest = this.findCanvasSegment(Array.isArray(project?.nodes) ? project.nodes : [], segmentId);
+                const groups = latest?.h3CharacterGroups;
+                if (groups && typeof groups === "object" && !Array.isArray(groups)) {
+                    const selected = reconcileFormalCharacterGroupSelections(groups, bindings, source.subject_registry);
+                    if (JSON.stringify(selected) !== JSON.stringify(groups)) patch.h3CharacterGroups = selected;
+                }
+            }
             // A task-center takeover may preserve attempt and started_at. A fresh canvas revision
             // alone does not authorize this earlier scheduler run to overwrite the user's prompt.
             const active = jobId ? this.store.job(jobId) : undefined;
@@ -4841,7 +4860,7 @@ export class DramaPipeline {
         return den > 0 && num > 0 ? num / den : 24;
     }
 
-    private findCanvasSegment(nodes: Array<Record<string, any>>, productionSegmentId: string): { nodeId: string; segmentId: string; prompt: string; referenceBindings: unknown[]; refItems: unknown[]; taskMode: string } | null {
+    private findCanvasSegment(nodes: Array<Record<string, any>>, productionSegmentId: string): { nodeId: string; segmentId: string; prompt: string; referenceBindings: unknown[]; refItems: unknown[]; taskMode: string; h3CharacterGroups?: unknown } | null {
         for (const node of nodes) {
             const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments : [];
             for (const cs of segments) {
@@ -4852,6 +4871,7 @@ export class DramaPipeline {
                         segmentId: String(cs.id),
                         prompt: String(cs?.prompt || ""),
                         referenceBindings: Array.isArray(cs?.referenceBindings) ? cs.referenceBindings : [],
+                        h3CharacterGroups: cs?.h3CharacterGroups,
                         refItems: Array.isArray(cs?.refItems) ? cs.refItems : [],
                         taskMode: String(cs?.taskMode || cs?.mode || ""),
                     };
