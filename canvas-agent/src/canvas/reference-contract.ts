@@ -424,7 +424,17 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         .replace(/<(subject|picture|video|audio)\s+(\d+)>/giu, (_marker, kind: string, ordinal: string) => `<${kind[0].toUpperCase()}${kind.slice(1).toLowerCase()} ${ordinal}>`)
         .replace(/(<Subject\s+\d+>)(?=[\p{L}\p{N}(])/gu, "$1 ");
     const promptWithBoundSubjects = bindLiteralSubjectsToPictures(compiledPrompt, references, bySubjectId);
-    const promptWithBoundOutfits = bindOutfitReferenceDetails(promptWithBoundSubjects, project, segment, references, bySubjectId);
+    const projection = recordOf(segment.productionClipProjection);
+    if (projection.outfitPromptConflict && projection.outfitPromptConflict === bytesToHex(sha256(new TextEncoder().encode(semanticPrompt)))) {
+        issues.push({ severity: "error", code: "shot_outfit_prompt_stale", message: "旧提示词引用的造型图槽已改变，无法唯一换算。请在这个 Clip 中修正旧 Picture 引用后再提交。" });
+    }
+    const planned = projection.shotOutfits;
+    const schedule = Array.isArray(planned) ? planned.map(recordOf) : [];
+    // Global outfit guidance would demand every selected costume at once in a transformation.
+    const scheduled = new Set(schedule.map(item => item.subjectId));
+    const globalGuidance = bindOutfitReferenceDetails(promptWithBoundSubjects, project, segment,
+        references.filter(ref => !scheduled.has(ref.subjectId)), bySubjectId);
+    const promptWithBoundOutfits = bindShotOutfitSchedule(globalGuidance, project, schedule, references, bySubjectId, issues);
     const sceneProjection = !options.collapseSceneSlots
         ? { references, prompt: promptWithBoundOutfits, aliases: {} }
         : collapseDuplicateScenePictures(segment, references, promptWithBoundOutfits, options.sceneDigest);
@@ -650,6 +660,33 @@ function sourceMediaOf(project: Record<string, unknown>, binding: ReferenceBindi
     const url = String(media.content || media.url || media.localUrl || media.sourceUrl || "");
     if (!storageKey && !url) return {};
     return { ...(storageKey ? { storageKey } : {}), ...(url ? { url } : {}), ...(media.mimeType ? { mimeType: String(media.mimeType) } : {}) };
+}
+
+/** Resolve formal Shot choices against the actual enabled submission slots. Persisted
+ * prose is never rewritten by this step, and reordering Pictures cannot change the chosen outfit. */
+function bindShotOutfitSchedule(prompt: string, project: Record<string, unknown>, schedule: Record<string, unknown>[],
+    references: CompiledReference[], bySubjectId: Map<string, { reference: CompiledReference; ordinal: number }>, issues: ReferenceIssue[]) {
+    const lines: string[] = [];
+    for (const choice of schedule) {
+        const matches = references.filter(ref => ref.mediaType === "image" && ref.subjectId === choice.subjectId
+            && ref.storageKey === choice.storageKey && ref.pictureBindingId === choice.pictureBindingId);
+        const subject = bySubjectId.get(String(choice.subjectId));
+        if (matches.length !== 1 || !subject) {
+            issues.push({ severity: "error", code: "shot_outfit_reference_mismatch",
+                message: `镜头 ${choice.shot} 的造型 ${choice.pictureBindingId} 未对应唯一启用的角色参考图；请检查本段参考策略。` });
+            continue;
+        }
+        const ref = matches[0];
+        const node = Array.isArray(project.nodes) ? project.nodes.map(recordOf).find(n => n.id === ref.sourceNodeId) : undefined;
+        const images = recordOf(node?.metadata).characterImages;
+        const image = Array.isArray(images) ? images.map(recordOf).find(img => img.storageKey === ref.storageKey) : undefined;
+        const description = String(image?.outfitDescription || image?.outfit || "").trim();
+        lines.push(`Shot ${choice.shot}: <Subject ${subject.ordinal}> wears the outfit from ${ref.token}${description ? ` (${description})` : ""}.`);
+    }
+    if (!lines.length || !prompt.trim()) return prompt;
+    const section = /^(detailed_description\s*[:：][^\S\r\n]*)(?:\r?\n|$)/im;
+    return section.test(prompt) ? prompt.replace(section, (_, heading: string) => heading + "\n" + lines.join("\n") + "\n")
+        : prompt.trimEnd() + "\n" + lines.join("\n");
 }
 
 function bindOutfitReferenceDetails(

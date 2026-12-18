@@ -12,6 +12,13 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
     // compilation may collapse ordinary scenes, otherwise later numbers shift twice.
     const sceneOptions = { collapseSceneSlots: !legacyCompositeSlots, sceneDigest };
     const original = compileReferenceSubmission(project, source, composite ? {} : sceneOptions);
+    // The conflict digest identifies the editable text, before even the legacy collage
+    // cleanup. A sheet/scene projection may derive new text but cannot authorize the old draft.
+    const conflict = recordOf(segment.productionClipProjection).outfitPromptConflict;
+    const stale = conflict && cleaned.prompt !== segment.prompt
+        ? compileReferenceSubmission(project, segment).issues.find(issue => issue.code === "shot_outfit_prompt_stale")
+        : original.issues.find(issue => issue.code === "shot_outfit_prompt_stale");
+    if (stale && !original.issues.some(issue => issue.code === stale.code)) original.issues.push(stale);
     // Preserve both keys for snapshot verification even when one no longer occupies a model slot.
     const editableReferences = original.sceneReferenceAliases ? compileReferenceSubmission(project, source).references : original.references;
     if (!composite) return { compilation: original, composite: null, editableReferences };
@@ -22,7 +29,9 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
     const prompt = mappedPrompt.includes("A single submitted image is a composite storyboard sheet")
         ? mappedPrompt
         : appendToSection(mappedPrompt, "detailed_description", storyboardCompositeDirective(composite));
-    return { compilation: compileReferenceSubmission(project, { ...effectiveSegment, prompt }, sceneOptions), composite, editableReferences: original.references };
+    const compilation = compileReferenceSubmission(project, { ...effectiveSegment, prompt }, sceneOptions);
+    if (stale && !compilation.issues.some(issue => issue.code === stale.code)) compilation.issues.push(stale);
+    return { compilation, composite, editableReferences: original.references };
 }
 
 function withoutLegacyQuickStoryboard(segment: H3Segment): H3Segment {

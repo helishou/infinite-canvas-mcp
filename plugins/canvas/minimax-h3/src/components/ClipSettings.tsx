@@ -106,6 +106,7 @@ export function ClipSettings({ ctx, metadata, segment: inputSegment, patch: save
     const selectedModelFields = (selectedVideoModelSchema?.fields || []).filter((item) =>
         !item.isPrompt && item.id.toLowerCase() !== "prompt" && !["image", "video", "audio"].includes(item.type));
     const defaultSelectedModelFieldValue = (item: CanvasVideoModelField) => {
+        if (durationLocked && ["duration", "seconds"].includes(item.id)) return segment.duration;
         if (Object.prototype.hasOwnProperty.call(selectedModelValues, item.id)) return selectedModelValues[item.id];
         if (["duration", "seconds"].includes(item.id)) return segment.duration ?? selectedVideoModelSchema?.defaultValues?.[item.id] ?? item.default;
         if (["mode", "taskMode"].includes(item.id)) return segment.taskMode || segment.mode || item.default;

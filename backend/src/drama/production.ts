@@ -3758,6 +3758,12 @@ export class EpisodeProductionService {
                     before: record.draft.director, after: draft.director, sceneRuntime, shotProjectionIds, referencePolicyTargetIds,
                     overwriteCompiledPromptTargets, forceBoundaryTargets, measure,
                 }));
+                // Look edits already carry the complete structured selection. Project it
+                // inside this transaction rather than waiting for a Prompt compiler.
+                for (const op of input.ops) if (op.type === "set_segment_subject_look") {
+                    clipSync.targets?.add(op.segmentId);
+                    clipSync.pending.delete(op.segmentId);
+                }
             } else if (referencePolicyTargetIds.length) {
                 // Preserve the non-v2 reference policy path for existing persisted productions.
                 if (!record.draft.director || !draft.director) throw new Error("CLIP_REFRESH_SOURCE_MISSING");

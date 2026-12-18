@@ -346,6 +346,7 @@ test("H3 batch retains a tail consumer when the same run will generate its prede
     const previous = { ...completedClip("previous"), tailFrameContinuation: true, inputOutdated: true };
     const next = completedClip("next");
     const independent = completedClip("independent");
+    for (const clip of [next, independent]) f.stores.media.store(Buffer.from("fixture"), { storageKey: clip.resultStorageKey, mimeType: "video/mp4", category: "output", name: "selected.mp4" });
     const input = { projectId: "p", nodeId: "n", segmentIds: ["next", "independent", "previous"], skipCompleted: true, requireMatchingOutput: true };
     const snapshot = { project: { ...f.db.getCanvasProject("p")!, nodes: [
         { id: "n", type: "minimax-h3", metadata: { segments: [previous, next, independent] } },
@@ -732,4 +733,46 @@ test("frozen selection dispatches only selected Clips with distinct input hashes
     assert.equal(child.input.prompt, "Live a");
     assert.equal(child.input.model, "fixture::saved");
     assert.deepEqual(f.submitted, ["a", "c", "a"]);
+});
+
+test("automatic fanout compares the current prompt, compiled picture and effective size; missing proof cannot skip", async t => {
+    const { reusableScheduledVideos } = await import("../drama/pipeline/video-reuse.js");
+    const ref = (key: string) => ({ id: "r", assetId: "a", role: "scene", mediaType: "image", label: "place", enabled: true, storageKey: key });
+    const f = skipFixture(t, [
+        { ...pendingClip("a"), prompt: "A street <Picture 1>", taskMode: "ref2va", referenceBindings: [ref("image:first")],
+          productionClipProjection: { targetId: "A" } },
+        { ...pendingClip("b"), productionClipProjection: { targetId: "B" } },
+    ]);
+    const source = { fps_num: 24, fps_den: 1, shots: [
+        { id: "SA", duration_frames: 120 }, { id: "SB", duration_frames: 192 },
+    ], segments: [{ id: "A", shot_ids: ["SA"] }, { id: "B", shot_ids: ["SB"] }] };
+    f.db.db.prepare("INSERT INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)")
+        .run("p", JSON.stringify({ director: { source } }), new Date().toISOString());
+    f.stores.media.store(Buffer.from("one"), { storageKey: "image:first", mimeType: "image/png", category: "input", name: "a.png" });
+    const params = { resolution: "720p" };
+    const service = new CanvasGenerationService({} as never, f.stores, f.events, undefined, undefined, f.runner);
+    const original = await service.start({ mode: "video", operation: "h3-run", projectId: "p", nodeId: "n",
+        segmentIds: ["a","b"], skipCompleted: true, params, idempotencyKey: "seed-two" });
+    const done = await f.settle(original.taskId);
+    assert.equal(done.status, "succeeded", done.error || "");
+    const candidates = ["a","b"].map(id => ({ nodeId: "n", clipId: id, targetId: id.toUpperCase() }));
+    const matches = (overrides = params) => [...reusableScheduledVideos(f.stores, "p", candidates, overrides)];
+    assert.deepEqual(matches(), ["A", "B"]);
+    assert.deepEqual(matches({ resolution: "1080p" }), []);
+    const patch = (id: string, fields: Record<string, unknown>) => f.stores.projects.applyOperations("p", undefined, [
+        { type: "update_h3_segment", nodeId: "n", segmentId: id, patch: fields },
+    ], { runtimeWrite: true });
+    patch("a", { referenceBindings: [ref("image:changed")] });
+    assert.deepEqual(matches(), ["B"]);
+    patch("a", { referenceBindings: [ref("image:first")], prompt: "New street <Picture 1>" });
+    assert.deepEqual(matches(), ["B"]);
+    patch("b", { inputOutdated: true });
+    assert.deepEqual(matches(), []);
+    patch("b", { inputOutdated: false });
+    assert.deepEqual(matches(), ["B"]);
+    f.db.db.prepare("DELETE FROM media_files WHERE storage_key=?").run(String(f.segment("b").resultStorageKey));
+    assert.deepEqual(matches(), []);
+    patch("b", { inputOutdated: false, cacheFingerprint: "" });
+    assert.deepEqual(matches(), []);
+    assert.deepEqual(f.submitted, ["a","b"], "read-only comparison must not submit jobs");
 });

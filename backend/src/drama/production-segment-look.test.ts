@@ -218,3 +218,38 @@ test("段级换造型：非本角色节点的图与不在本段的角色都明�
         { type: "set_segment_subject_look", segmentId: "C1", subjectId: "NOPE", storageKey: "image:look-b" },
     ] }), /SEGMENT_LOOK_SUBJECT_UNKNOWN/);
 });
+
+test("one look operation schedules two Shots, leaves a third untouched, rejects an invalid Shot atomically and replays", t => {
+    const service = fixture(t), director = directorV2(), source = director.source as Record<string, any>;
+    const shot = source.shots[0];
+    for (const id of ["S2", "S3"]) {
+        source.shots.push({ ...structuredClone(shot), id, story_order: source.shots.length });
+        director.shotInputs[id] = structuredClone(director.shotInputs.S1);
+        source.segments[0].shot_ids.push(id);
+    }
+    director.sourceHash = directorHash(source);
+    const start = service.get("ep");
+    service.edit("ep", { operationId: "init", expectedRevision: start.revision, ops: [{ type: "set_director_production", director }] });
+    const op = { type: "set_segment_subject_look" as const, segmentId: "C1", subjectId: "P",
+        shotLooks: [{ shotId: "S1", storageKey: "image:look-a" }, { shotId: "S2", storageKey: "image:look-b" }] };
+    const revision = service.get("ep").revision;
+    assert.throws(() => service.edit("ep", { operationId: "bad", expectedRevision: revision, ops: [{ ...op,
+        shotLooks: [op.shotLooks[0], { ...op.shotLooks[1], shotId: "outside" }] }] }), /SEGMENT_LOOK_SHOT_UNKNOWN/);
+    assert.equal(service.get("ep").revision, revision);
+    const request = { operationId: "two-looks", expectedRevision: revision, ops: [op] };
+    const saved = service.edit("ep", request);
+    const updated = saved.draft.director!.source as Record<string, any>;
+    const pictures = updated.subject_registry[0].pictureBindings;
+    assert.deepEqual(updated.shots.map((s: any) => s.subject_usages[0].pictureBindingIds
+        .map((id: string) => pictures.find((pic: any) => pic.id === id).selection.resultId ?? id)), [
+        ["IMAGE_P:character-image:image:look-a"], ["IMAGE_P:character-image:image:look-b"], ["P_ID"],
+    ]);
+    const canvas = service.storageDatabase().getCanvasProject("CANVAS_EP")!;
+    const clip = (canvas.nodes as any[]).flatMap(node => node.metadata?.segments || []).find(row => row.productionClipProjection?.targetId === "C1");
+    assert.deepEqual(clip?.productionClipProjection.shotOutfits.map((row:any)=>[row.shot,row.storageKey]), [
+        [1,"image:look-a"], [2,"image:look-b"],
+    ], "the committed H3 row must already carry the new schedule in this same transaction");
+    const replay = service.edit("ep", request);
+    assert.equal(replay.revision, saved.revision);
+    assert.deepEqual(replay.draft.director!.source, saved.draft.director!.source);
+});

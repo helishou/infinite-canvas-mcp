@@ -763,3 +763,34 @@ test("恢复时拒绝串段回执，不能据此报成功或重派", async () =>
         assert.deepEqual(f.store.jobPayload(f.store.job(key)!).videoSubmission, videoSubmission);
     } finally { f.close(); }
 });
+
+test("自动扇出：历史成功不免检；只保留当前同目标且输入精确匹配的作业，复活不沿用旧回执", async () => {
+    const f = fixture();
+    const clips = segments.map(seg => ({ ...seg, id: `canvas-${seg.id}`, productionClipProjection: { targetId: seg.id },
+        resultStorageKey: `video:${seg.id}`, cacheFingerprint: `recorded:${seg.id}` }));
+    stubProduction(f.pipeline, segments, { canvasSegments: clips });
+    const a = seedSegmentVideoJob(f.store, { status: "succeeded" });
+    const b = targetKey("seg-b");
+    f.store.enqueue({ id: b, dramaId: "d1", episodeId: "ep1", kind: "segment_video", stage: "segment_video", dedupeKey: b,
+        payload: { segmentId: "seg-b", canvasSegmentId: "canvas-seg-b", segmentIndex: 1 } });
+    f.store.succeed(b, {});
+    f.store.setJobRecovery(b, { videoSubmission: snapshot("seg-b", "canvas-seg-b", "previous-task") });
+    const original = f.store.job(a);
+    try {
+        await f.pipeline.updateOptions("d1", { videoResolution: "1080p" });
+        (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos(projectId: string, candidates: any[], params: Record<string, unknown>) {
+            assert.equal(projectId, "canvas-1");
+            assert.deepEqual(candidates.map(c => [c.targetId,c.nodeId,c.clipId]).sort(), [["seg-a","node-1","canvas-seg-a"],["seg-b","node-1","canvas-seg-b"]]);
+            assert.deepEqual([params.resolution, params.height], ["1088", 1088]);
+            return new Set(["seg-a"]);
+        } };
+        const result = await (f.pipeline as any).fanoutSegmentJobs("ep1", "d1", { payload_json: "{}" }, "segment_video");
+        assert.deepEqual(result, { segments: 2, created: 0, revived: 1, skipped: 1 });
+        assert.deepEqual(f.store.job(a), original);
+        assert.equal(f.store.job(b)?.status, "queued");
+        const next = f.store.jobPayload(f.store.job(b)!);
+        assert.equal(next.manualForceRegenerate, false);
+        assert.equal(next.videoSubmission, undefined);
+        assert.equal(next.canvasSegmentId, "canvas-seg-b");
+    } finally { f.close(); }
+});

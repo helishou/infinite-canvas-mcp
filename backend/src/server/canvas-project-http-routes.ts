@@ -129,6 +129,9 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
     for (const node of (derived.project?.nodes as Array<Record<string, any>> || [])) {
       for (const segment of (node.metadata?.segments as Array<Record<string, any>> || [])) {
         if (!derived.changed.includes(String(segment.id || ""))) continue;
+        if (!nodeId && Object.hasOwn(tracks, String(segment.id))) {
+          return void res.status(409).json({ ok: false, code: "AMBIGUOUS_SEGMENT_ID", error: "多个节点含同名 Clip，请指定 nodeId 读取分镜轨" });
+        }
         tracks[String(segment.id)] = { storyboardShots: segment.storyboardShots, referenceBindings: segment.referenceBindings, duration: segment.duration };
       }
     }

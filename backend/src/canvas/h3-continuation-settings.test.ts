@@ -124,6 +124,16 @@ test("single-Clip command executes the group sequentially in one parent and rege
     const clips = (db.getCanvasProject('auto-group')!.nodes[0].metadata as { segments: Record<string, unknown>[] }).segments;
     assert.deepEqual(clips.slice(0, 3).map(clip => clip.status), ['success', 'success', 'success']);
     assert.equal(clips[3].result, undefined);
+    const { reusableScheduledVideos } = await import("../drama/pipeline/video-reuse.js");
+    const candidates = ["a", "b", "c"].map(id => ({ targetId: "target-" + id, clipId: id, nodeId: "h3" }));
+    for (const candidate of candidates) stores.projects.applyOperations('auto-group', undefined, [
+        { type: "update_h3_segment", nodeId: "h3", segmentId: candidate.clipId, patch: { productionClipProjection: { targetId: candidate.targetId } } },
+    ], { runtimeWrite: true });
+    const reusable = () => [...reusableScheduledVideos(stores, "auto-group", candidates, {})];
+    assert.deepEqual(reusable(), candidates.map(c => c.targetId), "the exact resumed tail and its original predecessors stay complete");
+    stores.projects.applyOperations('auto-group', undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "b",
+        patch: { inputOutdated: true } }], { runtimeWrite: true });
+    assert.deepEqual(reusable(), ["target-a"], "stale latent input schedules its consumer too");
     assert.equal(submissions.length, 10);
     assert.equal(new Set(submissions.map(item => item.group)).size, 1);
 });

@@ -38,7 +38,7 @@ export type CanvasProjectStore = {
      * 制作稿 `shot.keyframes` → 画布分镜格的派生轨（segmentId → track）。
      * 读取时现算，画布上存的那份不作为权威。
      */
-    getStoryboardTracks?(projectId: string): Record<string, import("../drama/storyboard-track.js").StoryboardTrack> | undefined;
+    getStoryboardTrackResolver?(projectId: string): ((segments: Array<Record<string, any>>) => Record<string, import("../drama/storyboard-track.js").StoryboardTrack>) | undefined;
     list(): CanvasProject[];
     listSummaries(filter?: CanvasProjectFilter): CanvasProject[];
     get(id: string): CanvasProject | null;

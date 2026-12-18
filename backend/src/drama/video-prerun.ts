@@ -43,6 +43,7 @@ export type PrerunSegment = {
     /** Position in the episode, independent of the requested subset. */
     episodeIndex?: number;
     dependencyIssue?: string;
+    compilationIssues?: string[];
     nodeId: string;
     segmentId: string;
     /** 画布 Clip 段 id（与 segmentId 不同源时可分别定位制作台段卡与画布节点）。 */
@@ -150,6 +151,7 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         };
 
         if (segment.dependencyIssue) fail(segment.dependencyIssue);
+        segment.compilationIssues?.forEach(fail);
 
         const references = (Array.isArray(segment.references) ? segment.references : []).filter(ref => ref && ref.enabled !== false);
         const imageReferences = references.filter(isImage);

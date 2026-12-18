@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- In a test episode, keep stale canvas durations of 9s and 4s on Clips whose shots total 5s and 8s. Compare the Studio, H3 preflight, and stub execution durations. Select different looks for the same character in two shots and compare the actual Picture slots with the per-shot instructions. Change the prompt, reference image, or resolution of a completed Clip and verify automatic scheduling does not reuse the old video; unchanged inputs should not trigger a duplicate run.
+
 - In a mock Studio video run, verify unlinked Clips do not wait for one another and a linked Clip waits for the configured predecessor. Change resolution and confirm it renders rather than reusing the old output; repeat with identical inputs to verify reuse. Drop the task-creation response after acceptance and check recovery uses the original H3 task.
 
 - From the new Studio, open Continuity from the episode tab or use Shot continuity on a storyboard card to focus that shot. In the desktop ledger, review and edit changes by shot without entering frames. New changes follow existing ones without moving their anchors; absent subject cells stay empty. Use Find changes to search by shot, subject, state, or reason and jump to the exact change without replacing the grid. Escape returns focus to the search button. The Studio timeline has direct Issues and Records actions; extra read views live behind a disclosure.

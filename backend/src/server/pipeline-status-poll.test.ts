@@ -80,7 +80,7 @@ test("Studio status and history keep one live owner scope across queued, archive
     assert.deepEqual(history.segmentJobs, current.segmentJobs);
     assert.equal(current.segmentJobs.length, segments.length);
     assert.ok(current.segmentJobs.every((row: any) => row.episodeId === "live"));
-    assert.match(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, /第 2 段出片/);
+    assert.equal(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, "等待本段视频提示词完成", "no successful prompt was seeded for this Clip");
     db.setSetting("drama.pipeline.options.show", { acceptingWork: false, sampleMode: true, budgetMicrocredits: 123 });
     db.db.prepare("UPDATE episode_productions SET archived_at=? WHERE episode_id='live'").run(now);
     const archived = await read("/status?segmentJobs=0");
@@ -103,7 +103,9 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
         listEpisodes: () => episodes,
         readEpisode(id) {
             if (id === "ep3") store.addApproval("show", "approve", "ep1");
-            return { segments, canvasSegmentIds: new Map() };
+            return { segments, canvasSegmentIds: new Map(), readVideoDependencies: () => new Map(segments.map((segment, i) =>
+                [segment.id, i === 1 ? { previousSegmentId: segments[3].id, previousCanvasSegmentId: "canvas-3",
+                    previousActive: false, previousReady: false } : null] as const)) };
         },
     } });
     t.after(() => { pipeline.stop(); store.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
@@ -113,6 +115,10 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
     store.succeed("sample", {});
     for (const ep of episodes) {
         segments.forEach((segment, i) => {
+            const prompt = `show:${ep.id}:segment_prompt:${i}`;
+            store.enqueue({ id: prompt, dramaId: "show", episodeId: ep.id, kind: "segment_prompt", stage: "segment_prompt",
+                dedupeKey: prompt, payload: { episodeNumber: ep.episodeNumber, segmentIndex: i, segmentId: segment.id } });
+            store.succeed(prompt, {});
             const id = `show:${ep.id}:segment_video:${i}`;
             store.enqueue({ id, dramaId: "show", episodeId: ep.id, kind: "segment_video", stage: "segment_video",
                 dedupeKey: id, payload: { episodeNumber: ep.episodeNumber, segmentIndex: i, segmentId: segment.id } });
@@ -125,7 +131,8 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
     assert.ok(rows.filter(row => row.episodeId === "ep2").every(row => /等待审阅/.test(String(row.waitReason))));
     const next = rows.filter(row => row.episodeId === "ep3");
     assert.equal(next[0].waitReason, null);
-    assert.match(String(next[1].waitReason), /等待第 1 段出片/);
+    assert.match(String(next[1].waitReason), /等待第 4 段视频完成/);
+    assert.equal(next[2].waitReason, null, "independent Clips are not serialized by episode index");
     assert.equal(approvals.mock.callCount(), episodes.length);
     assert.ok(jobs.mock.callCount() <= 1, "the legacy sample may require a scan, not one per Clip");
 });

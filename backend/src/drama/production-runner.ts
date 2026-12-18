@@ -1,3 +1,4 @@
+import { sourceClipTiming } from "./clip-timing.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import { formalClipOrderOperations } from "./clip-order.js";
@@ -301,7 +302,7 @@ export class EpisodeProductionRunner {
                 }
                 referenceSync.push(projected.result);
                 const taskMode = ({ T2VA: "t2v", I2VA: "i2v", FL2VA: "fl2v", L2VA: "l2v", Ref2VA: "ref2va" } as Record<string, string>)[String(planned.mode)] || "ref2va";
-                const segment: Record<string, any> = projected.segment || { id: segmentId, title: group.id, duration: Number(planned.generation_clip_duration || 5), prompt: "", referenceBindings: [], status: "idle", taskMode };
+                const segment: Record<string, any> = projected.segment || { id: segmentId, title: group.id, duration: sourceClipTiming(director.source, group)?.duration ?? 0, prompt: "", referenceBindings: [], status: "idle", taskMode };
                 if (!projected.segment && !existing) {
                     // This empty input was created by preparation, not authored by a
                     // user. Preserve its baseline so later compilation can fill it.

@@ -947,7 +947,11 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
      * 造型用 subject_registry 的 selected_result 服装绑定承载，绑定按 (主体, 图片) 幂等复用；
      * 只改 shot.subject_usages 的显式选择，不另建造型表，也不直写画布。
      */
-    z.object({ type: z.literal("set_segment_subject_look"), segmentId: id, subjectId: id, storageKey: id, fromStorageKey: id.optional() }).strict(),
+    z.object({ type: z.literal("set_segment_subject_look"), segmentId: id, subjectId: id,
+        storageKey: id.optional().describe("整段统一造型；与 shotLooks 二选一"),
+        shotLooks: z.array(z.object({ shotId: id, storageKey: id }).strict()).min(1).optional()
+            .describe("仅改变列出的镜头，每镜指定一套角色目录造型；未列出的镜头保持不变"),
+        fromStorageKey: id.optional() }).strict(),
     /**
      * 段级换角色/换造型二合一：把本段镜头里 subjectId 这个主体换成 replacementSubjectId（可带它的某套造型图）。
      * 用于「这段该出现的是另一个角色/另一个形态」（如巨蟒 → 蟒妻·巨蟒真身），只影响这一段。
@@ -980,6 +984,10 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
 ]);
 
 const productionOperationInputSchema = productionOperationSchema.superRefine((operation, context) => {
+    if (operation.type === "set_segment_subject_look" && (Boolean(operation.storageKey) === Boolean(operation.shotLooks)
+        || operation.shotLooks && operation.fromStorageKey)) context.addIssue({
+        code: z.ZodIssueCode.custom, message: "使用 storageKey 或逐镜 shotLooks，不可混用",
+    });
     if (operation.type === "set_director_clip_prompt") {
         // Reject mixed addresses before the writer can silently ignore one of two conflicting targets.
         const shotOnly = operation.shotId && !operation.nodeId && !operation.segmentId;

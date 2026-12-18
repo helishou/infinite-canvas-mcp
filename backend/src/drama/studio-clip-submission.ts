@@ -1,3 +1,4 @@
+import { storyboardTargetKey } from "./storyboard-track.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { assertStoryboardPanelsAvailable } from "../canvas/storyboard-composite.js";
 import { projectH3Submission, resolveClipContinuation } from "../canvas/h3-child-submission.js";
@@ -19,10 +20,11 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     }
     const stores = createStores(service.storageDatabase());
     const planner = new H3RunPlanner(stores);
-    const { project, stale } = planner.projectWithDerivedStoryboard(canvasId);
-    if (!project || Number(project.revision || 0) !== input.expectedCanvasRevision || stale.includes(segmentId)) {
+    const { project, stale, missingTiming } = planner.projectWithDerivedStoryboard(canvasId);
+    if (!project || Number(project.revision || 0) !== input.expectedCanvasRevision || stale.includes(storyboardTargetKey(nodeId, segmentId))) {
         throw new Error("画布或分镜已变化，请刷新后核对参考图编号");
     }
+    if (missingTiming.includes(storyboardTargetKey(nodeId, segmentId))) throw new Error("当前 Clip 的镜头时长无法解析，请核对镜头分组与帧率");
     const target = segmentExecutionTargets(project.nodes, service.ownerIdentity(episodeId), { targetIds: new Set([targetId]) }).get(targetId);
     if (target?.nodeId !== nodeId || target.segmentId !== segmentId) throw new Error("本集 Clip 绑定已变化，请刷新后重试");
     const node = (project.nodes as Record<string, unknown>[]).find(item => item.id === nodeId);

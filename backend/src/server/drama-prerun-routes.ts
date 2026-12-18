@@ -5,6 +5,7 @@
  * 不创建任务、不预留积分、不改 draft_json / canvas / media_files，带模型也不做计价试算。
  */
 import fs from "node:fs";
+import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import { type Request, type Response, type Router } from "express";
 import { z } from "zod";
 
@@ -141,7 +142,9 @@ function buildVideoPrerunReport(
                 }
             }
             const references: PrerunReference[] = [];
-            for (const binding of list(raw.referenceBindings)) {
+            const scheduled = list(record(raw.productionClipProjection).shotOutfits).length > 0;
+            const effective = scheduled ? compileReferenceSubmission(project, raw) : undefined;
+            for (const binding of list(effective?.references ?? raw.referenceBindings)) {
                 const assetId = text(binding.assetId);
                 let storageKey = text(binding.storageKey).trim();
                 if (!storageKey && assetId) storageKey = text(catalog.find(asset => text(asset.id) === assetId)?.storageKey).trim();
@@ -165,8 +168,9 @@ function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
+                compilationIssues: effective?.issues.filter(issue => issue.severity === "error").map(issue => issue.message),
                 title: text(raw.title || node.title),
-                prompt: text(raw.prompt || raw.promptText),
+                prompt: text(effective?.compiledPrompt ?? (raw.prompt || raw.promptText)),
                 duration: Number(raw.duration || 0),
                 model: text(raw.modelName || raw.model) || undefined,
                 aspectRatio: text(raw.aspectRatio) || undefined,

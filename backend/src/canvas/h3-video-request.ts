@@ -119,13 +119,13 @@ export function continuationFields(
 export function h3VideoSettings(
     segment: H3Segment, metadata: Record<string, unknown>, params: Record<string, unknown>, runtimeTaskMode: string,
 ) {
-    // 段时长优先级：显式 params > segment.duration > storyboardShots 求和 > 兜底 5。
+    // Source-backed Clips use the duration frozen by the planner. Standalone H3 retains its existing precedence.
     // v2 段本身常不带 duration（画布段 duration=0），但 storyboardShots[].duration 是
     // 由 shot.duration_frames/fps 派生的权威值；不从这里取就会一律落 5 秒。
     const storyboardSeconds = Array.isArray(segment.storyboardShots)
         ? (segment.storyboardShots as Array<Record<string, unknown>>)
             .reduce((sum: number, shot) => sum + Number(shot?.duration || 0), 0) : 0;
-    const selectedVideoDuration = Number(params.duration)
+    const selectedVideoDuration = (recordOf(segment.productionClipProjection).targetId ? Number(segment.duration) : Number(params.duration))
         || Number(segment.duration)
         || (storyboardSeconds > 0 ? Number(storyboardSeconds.toFixed(3)) : 5);
     const requestedEngine = String(params.minimaxEngine || params.engine || metadata.minimaxEngine || "auto");

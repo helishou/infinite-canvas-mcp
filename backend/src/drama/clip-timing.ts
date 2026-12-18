@@ -1,0 +1,31 @@
+// A production Clip owns membership only. Sum integer Shot frames before converting
+// the total; frame grids used by individual encoders are a separate contract.
+type Row = Record<string, any>;
+const rows = (value: unknown): Row[] => Array.isArray(value) ? value : [];
+
+export function sourceClipTiming(source: Row, group: { id?: string; shotIds: readonly string[] }) {
+    const declared = group.id ? rows(source.segments).find(row => row.id === group.id)?.shot_ids : undefined;
+    const shotIds: readonly string[] = Array.isArray(declared) ? declared.map(String) : group.shotIds;
+    const numerator = Number(source.fps_num ?? 24), denominator = Number(source.fps_den ?? 1);
+    if (!(Number.isFinite(numerator) && numerator > 0 && Number.isFinite(denominator) && denominator > 0)) return undefined;
+    if (!shotIds.length || new Set(shotIds).size !== shotIds.length) return undefined;
+    const byId = new Map(rows(source.shots).map(shot => [String(shot.id), shot]));
+    let total = 0;
+    const shots = [];
+    for (const id of shotIds) {
+        const sourceShot = byId.get(id);
+        if (!sourceShot || (source.prompt_assembly?.version === 2 && sourceShot.duration_frames == null)) return undefined;
+        // Older source formats stored a half-open frame window instead.
+        const frames = Number(sourceShot.duration_frames ?? (Number(sourceShot.end_frame) - Number(sourceShot.start_frame)));
+        if (!Number.isSafeInteger(frames) || frames <= 0) return undefined;
+        total += frames;
+        shots.push({ id, sourceShot, duration: frames * denominator / numerator });
+    }
+    return { duration: total * denominator / numerator, shots };
+}
+
+/** Keep a slot's reference only on the same Shot; timing and order come from source. */
+export function timedStoryboardSlots(timing: NonNullable<ReturnType<typeof sourceClipTiming>>, previous: unknown) {
+    const byId = new Map(rows(previous).map(slot => [String(slot.id), slot]));
+    return timing.shots.map(({ id, duration }) => ({ ...byId.get(id), id, duration }));
+}

@@ -133,7 +133,7 @@ export class H3ChildSubmission {
                 ],
                 continuation: { tailFrame: useTailFrame, previousVideo: usePreviousAsReference, motionContext: Boolean(plan.continuation), requestedMode: taskMode, runtimeMode: runtimeTaskMode },
             };
-            const request = { model: selectedVideoModel, prompt, seconds, workflowReferenceCount: actualReferences.length, params: selectedVideoParams };
+            const request = { model: selectedVideoModel, prompt, seconds, ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}), workflowReferenceCount: actualReferences.length, params: selectedVideoParams };
             const generationSettings = this.videoDispatcher.generationSettings(request);
             const log = this.stores.logs.create({
                 projectId: input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId,

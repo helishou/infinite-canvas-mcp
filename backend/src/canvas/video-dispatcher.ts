@@ -37,6 +37,8 @@ export type CanvasVideoGenerationInput = {
     workflowReferenceCount?: number;
     size?: string;
     seconds?: string;
+    /** Only a source-backed Studio Clip owns its duration over per-model defaults. */
+    sourceClipTiming?: boolean;
     resolution?: string;
     runTarget?: "local" | "cloud" | "hybrid";
     width?: number;
@@ -75,6 +77,10 @@ export class CanvasVideoDispatcher {
         } else if (plan.kind === "direct") {
             const configured = recordOf(params.selectedVideoModelFieldValues);
             Object.assign(params, recordOf(configured[`direct:${plan.input.model}`]));
+        }
+        if (plan.input.sourceClipTiming) {
+            params.duration = Number(plan.input.seconds);
+            params.seconds = plan.input.seconds;
         }
         delete params.selectedVideoModelFieldValues;
         delete params[H3_EXPLICIT_WORKFLOW_SIZE];
@@ -374,7 +380,7 @@ export class CanvasVideoDispatcher {
                 const explicitH3Size = Boolean(recordOf(plan.input.params?.canvasBinding).segmentId && parseVideoPixelSize(size));
                 const directInput = {
                     ...plan.input,
-                    seconds: String(modelValues.seconds ?? plan.input.seconds ?? "6"),
+                    seconds: String((plan.input.sourceClipTiming ? plan.input.seconds : modelValues.seconds ?? plan.input.seconds) ?? "6"),
                     size: String((explicitH3Size ? size : modelValues.size ?? plan.input.size) ?? "1280x720"),
                     resolution: String((explicitH3Size ? resolution ?? modelValues.resolution : modelValues.resolution ?? plan.input.resolution) ?? "720p"),
                 };
@@ -484,6 +490,9 @@ export class CanvasVideoDispatcher {
 
         const binding = recordOf(plan.input.params?.canvasBinding);
         const isH3 = typeof binding.segmentId === "string" && Boolean(binding.segmentId);
+        // OpenAI seconds is translated by the engine before it overlays custom
+        // fields. Do not let an old Clip preset override that mapped value.
+        if (plan.input.sourceClipTiming) applySourceSeconds(info, values, Number(plan.input.seconds));
         const output = engineVideoOutput(plan.input, info, values, isH3);
         const childId = `engine-video-child-${taskId}`;
         this.assertActive(taskId);
@@ -508,6 +517,7 @@ export class CanvasVideoDispatcher {
                 const generationSettings = generationSettingsSnapshot(values, {
                     executor: "engine", workflowReferenceCount: prior.workflowReferenceCount,
                     ...output.dimensions, size: output.size, resolution: plan.input.resolution,
+                    ...(plan.input.sourceClipTiming ? { seconds: plan.input.seconds, duration: Number(plan.input.seconds) } : {}),
                 }, info.fields);
                 this.stores.logs.update(log.id, { params: { ...log.params, generationSettings, requestedVideoSize: output.dimensions } });
             }
@@ -677,6 +687,22 @@ export function engineVideoFieldIds(info: EngineModelInfo, role: string) {
     const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
     const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
     return [...new Set([...declared, ...fields])];
+}
+
+function applySourceSeconds(info: EngineModelInfo, values: Record<string, unknown>, seconds: number) {
+    const durationId = engineVideoFieldIds(info, "duration")[0];
+    const durationField = info.fields.find(field => field.id === durationId);
+    if (durationField && ((durationField.max !== undefined && seconds > durationField.max)
+        || (durationField.min !== undefined && seconds < durationField.min))) {
+        throw new Error(`Clip 的镜头合计 ${seconds} 秒，超出当前工作流支持范围，请调整镜头分组或更换模型`);
+    }
+    // Omit explicit aliases so the engine performs its own seconds→frames
+    // conversion (including a workflow's declared fps/grid/derive expression).
+    const frameId = engineVideoFieldIds(info, "frames")[0];
+    for (const key of [durationId, frameId, "seconds", "duration"]) {
+        if (!key) continue;
+        delete values[key];
+    }
 }
 
 /** Workflow fields are applied after OpenAI size by the engine. Resolve

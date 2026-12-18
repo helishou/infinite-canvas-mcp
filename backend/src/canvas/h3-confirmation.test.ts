@@ -458,3 +458,19 @@ test("固定种子明确重新生成绕过缓存，普通再次运行仍可复�
     await settle(forced.id, "awaiting_confirmation");
     assert.equal(submitted.length, 2);
 });
+
+test("completed output includes second-pass settings, while its existing first pass stays confirmable", async t => {
+    const { db, stores, runner, submitted, settle } = fixture(t);
+    pinSeeds(stores);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip-1", skipCompleted: true, requireMatchingOutput: true };
+    runner.start(input, "phase-receipt");
+    await settle("phase-receipt", "awaiting_confirmation");
+    runner.resolveConfirmation("phase-receipt", decision(db, "phase-receipt", "confirm"));
+    await settle("phase-receipt", "succeeded");
+    assert.deepEqual(runner.preview(input).clips, []);
+    // A changed global or execution setting need not set an editorial stale flag.
+    stores.projects.applyOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n", segmentId: "clip-1",
+        patch: { faceRefineDenoise: 0.19, h3ParameterOverrides: ["faceRefineDenoise", "noiseSeedMode", "seed"], inputOutdated: false } }], { runtimeWrite: true });
+    assert.deepEqual(runner.preview(input).clips.map(clip => clip.segmentId), ["clip-1"]);
+    assert.equal(submitted.length, 2);
+});

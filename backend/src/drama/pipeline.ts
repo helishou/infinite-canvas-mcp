@@ -88,6 +88,7 @@ import {
 import { recoverTasks, retireOrphans, type RecoveryPorts } from "./pipeline/recovery.js";
 import { sampleApprovedFor, QueueIndex, episodeOf, type GateState, needsReview, SAMPLE_APPROVED_TARGET } from "./pipeline/gates.js";
 import { matchesVideoTask, readVideoSubmission, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
+import type { VideoReuseCandidate } from "./pipeline/video-reuse.js";
 import type { SegmentVideoDependencies } from "./pipeline/video-dependencies.js";
 import { projectQueueStatus, jobAttempts, jobDurationMs } from "./pipeline/status.js";
 import {
@@ -540,6 +541,7 @@ export type DramaPipelinePauseReport = {
 /** Optional in-process reader for the Backend's own read-only queue projection. */
 export type StudioSegmentQueueReader = {
     listEpisodes(dramaId: string): Array<{ id: string; episodeNumber: number; canvasId: string | null }>;
+    reusableScheduledVideos?(projectId: string, candidates: VideoReuseCandidate[], params: Record<string, unknown>): ReadonlySet<string>;
     readVideoDependencies?(episodeId: string): SegmentVideoDependencies;
     readEpisode(episodeId: string): { segments: Array<Record<string, unknown>>; canvasSegmentIds: ReadonlyMap<string, string>; canvasNodeIds?: ReadonlyMap<string, string>;
         readVideoDependencies?: () => SegmentVideoDependencies };
@@ -1566,7 +1568,7 @@ export class DramaPipeline {
     }
 
     private enqueueSegmentVideo(dramaId: string, episodeId: string, episodeNumber: number,
-        target: { index: number; segmentId: string; canvasSegmentId: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean) {
+        target: { index: number; segmentId: string; canvasSegmentId: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean, completedMatches = false) {
         const { index, segmentId, canvasSegmentId } = target;
         const existing = jobs.get(segmentId);
         if (existing) {
@@ -1581,7 +1583,7 @@ export class DramaPipeline {
                 });
                 return "reused";
             }
-            if (!canvasSegmentId || (existing.status === "succeeded" && !manual)) return "reused";
+            if (!canvasSegmentId || (existing.status === "succeeded" && !manual && completedMatches)) return "reused";
             if (!this.store.commitCurrentJob(existing, () => {
                 this.store.setJobRecovery(existing.id, {
                     ...patch, manualForceRegenerate: manual,
@@ -3351,15 +3353,16 @@ export class DramaPipeline {
         for (const node of rowsOf((project as Record<string, any>)?.nodes)) {
             for (const segment of rowsOf((node.metadata as Record<string, any>)?.segments)) {
                 const id = String(segment.id || "");
-                if (id) segmentById.set(id, segment);
+                if (id) segmentById.set(JSON.stringify([node.id, id]), segment);
             }
         }
         const operations: Array<Record<string, unknown>> = [];
         let kept = 0;
         for (const target of targets) {
             for (const segmentId of target.segmentIds) {
-                if (options.onlyWhenEmpty && keepsPinnedVideoModel(String(segmentById.get(segmentId)?.selectedVideoModel || ""), wanted)) { kept += 1; continue; }
-                const patch = h3VideoModelPatch(wanted, referenceLimit, (target as any).segment?.h3ParameterOverrides);
+                const clip = segmentById.get(JSON.stringify([target.nodeId, segmentId]));
+                if (options.onlyWhenEmpty && keepsPinnedVideoModel(String(clip?.selectedVideoModel || ""), wanted)) { kept += 1; continue; }
+                const patch = h3VideoModelPatch(wanted, referenceLimit, clip?.h3ParameterOverrides);
                 if (!patch) continue;
                 operations.push({ type: "update_h3_segment", nodeId: target.nodeId, segmentId, patch });
             }
@@ -3454,21 +3457,47 @@ export class DramaPipeline {
         const episodeNumber = Number(payload.episodeNumber || 0);
         // 段级 video 需要画布段 id（= h3-run 的 segmentId），通过 productionClipProjection.targetId 桥接。
         const canvasSegById = new Map<string, string>();
+        const projected = new Map<string, { nodeId: string; clip: Record<string, any> }>();
+        let projectId = "";
         if (kind === "segment_video") {
             const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
             const canvasId = String(episodeRes?.canvas?.id || "");
             if (canvasId) {
+                projectId = canvasId;
                 const project = await this.getCanvasProject(canvasId);
                 for (const node of rowsOf((project as Record<string, any>)?.nodes)) {
                     for (const seg of rowsOf((node.metadata as Record<string, any>)?.segments)) {
                         const targetId = String((seg.productionClipProjection as Record<string, any> | undefined)?.targetId || "");
-                        if (targetId && seg.id) canvasSegById.set(targetId, canvasSegById.has(targetId) ? "" : String(seg.id));
+                        if (targetId && seg.id) {
+                            canvasSegById.set(targetId, canvasSegById.has(targetId) ? "" : String(seg.id));
+                            projected.set(targetId, { nodeId: String(node.id), clip: seg });
+                        }
                     }
                 }
             }
         }
         let created = 0, skipped = 0, revived = 0;
         const videoJobs = videoJobsByTarget(kind === "segment_video" ? this.store.listEpisodeSegmentJobs(dramaId, episodeId) : [], job => this.store.jobPayload(job));
+        let reusable: ReadonlySet<string> = new Set();
+        if (projectId && this.segmentQueueReader?.reusableScheduledVideos) {
+            const opts = this.optionsOf(dramaId);
+            const model = String(opts.videoModel || "").trim();
+            const candidates = [...videoJobs].flatMap(([targetId, row]) => {
+                const clipId = canvasSegById.get(targetId), target = projected.get(targetId);
+                if (row.status !== "succeeded" || !clipId || !target || !target.clip.cacheFingerprint
+                    || this.store.jobPayload(row).canvasSegmentId !== clipId) return [];
+                // If execution would first change the saved model or its overrides, let it perform that edit.
+                const patch = !keepsPinnedVideoModel(String(target.clip.selectedVideoModel || ""), model)
+                    && h3VideoModelPatch(model, opts.referenceLimit || undefined, target.clip.h3ParameterOverrides);
+                if (patch && Object.entries(patch).some(([key, value]) => JSON.stringify(target.clip[key]) !== JSON.stringify(value))) return [];
+                return [{ targetId, clipId, nodeId: target.nodeId }];
+            });
+            if (candidates.length) {
+                const params = { ...(!model && opts.referenceLimit ? { referenceLimit: opts.referenceLimit } : {}),
+                    ...await this.prepareVideoResolution(episodeId, dramaId, opts) };
+                reusable = this.segmentQueueReader.reusableScheduledVideos(projectId, candidates, params);
+            }
+        }
         segments.forEach((segment, index) => {
             const productionSegId = String(segment.id || "");
             if (kind === "segment_video") {
@@ -3478,7 +3507,7 @@ export class DramaPipeline {
                     return;
                 }
                 const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber,
-                    { index, segmentId: productionSegId, canvasSegmentId }, videoJobs, false);
+                    { index, segmentId: productionSegId, canvasSegmentId }, videoJobs, false, reusable.has(productionSegId));
                 if (outcome === "created") created++; else if (outcome === "revived") revived++; else skipped++;
                 return;
             }
@@ -3499,7 +3528,7 @@ export class DramaPipeline {
             });
             created++;
         });
-        this.store.log(dramaId, `扇出 ${kind}: ${segments.length} 段，新建 ${created}、复活失败 ${revived}、已存在 ${skipped}`, "info", episodeId);
+        this.store.log(dramaId, `扇出 ${kind}: ${segments.length} 段，新建 ${created}、重新入队 ${revived}、已存在 ${skipped}`, "info", episodeId);
         return { segments: segments.length, created, revived, skipped };
     }
 

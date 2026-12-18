@@ -125,7 +125,7 @@ type SegmentSubjectLookOperation = Extract<ProductionOperation, { type: "set_seg
     replacementSubjectId?: string;
 };
 
-function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, director: DirectorProduction, op: SegmentSubjectLookOperation) {
+function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, director: DirectorProduction, op: SegmentSubjectLookOperation, onlyShotId?: string) {
     const source = record(director.source);
     const segments = clipRows(source.segments);
     const segmentIndex = segments.findIndex(segment => String(segment.id || "") === String(op.segmentId || ""));
@@ -133,6 +133,8 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     const segment = segments[segmentIndex];
     const shots = clipRows(source.shots);
     const segmentShotIds = new Set(clipRows(segment.shot_ids).map(row => String(row || "")));
+    if (onlyShotId && !segmentShotIds.has(onlyShotId)) throw new Error(`SEGMENT_LOOK_SHOT_UNKNOWN: 镜头 ${onlyShotId} 不属于段 ${op.segmentId}`);
+    if (onlyShotId) { segmentShotIds.clear(); segmentShotIds.add(onlyShotId); }
     const subjectRows = clipRows(source.subject_registry);
 
     const subjectIds = (subject: Record<string, unknown>) => {
@@ -160,7 +162,7 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     const subjectUsedInSegment = (subject: Record<string, unknown>) => {
         const ids = subjectIds(subject);
         return shots.some(shot => segmentShotIds.has(String(shot.id || ""))
-            && clipRows(shot.subject_usages).some(usage => ids.has(String(usage.subjectId || ""))));
+            && clipRows(shot.subject_usages).some(usage => (!onlyShotId || usage.presentation === "visible") && ids.has(String(usage.subjectId || ""))));
     };
 
     const requestedSubject = findSubject(op.subjectId);
@@ -243,7 +245,7 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
         const selection = record(binding.selection);
         if (String(selection.mode || "") !== "selected_result") return false;
         const candidates = new Set([String(selection.resultId || ""), String(selection.storageKey || ""), String(binding.storageKey || "")]);
-        return candidates.has(resultId) || candidates.has(storageKey) || candidates.has(imageKey) || candidates.has(String(image.outfit || ""));
+        return [resultId, storageKey, imageKey, String(image.outfit || "")].some(key => key && candidates.has(key));
     };
     let look = clipRows(targetSubject!.pictureBindings).find(selectedMatches);
     if (!look) {
@@ -265,19 +267,18 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     for (const shot of shots) {
         if (!segmentShotIds.has(String(shot.id || ""))) continue;
         for (const usage of clipRows(shot.subject_usages)) {
-            if (!requestedIds.has(String(usage.subjectId || ""))) continue;
+            if (!requestedIds.has(String(usage.subjectId || "")) || onlyShotId && usage.presentation !== "visible") continue;
             if (replacementSubjectId) usage.subjectId = String(targetSubject!.id || "");
             usage.pictureBindingMode = "explicit";
             usage.pictureBindingIds = [String(look!.id || "")];
         }
     }
 
-    if (op.fromStorageKey) {
+    if (op.fromStorageKey || Array.isArray(record(segment.referenceOverrides).lookOverrides)) {
         const current = record(segment.referenceOverrides);
         const currentOverrides = clipRows(current.lookOverrides);
-        const nextOverrides = currentOverrides.filter(row => String(row.subjectId || "") !== String(targetSubject!.id || "")
-            || String(row.fromStorageKey || "") !== String(op.fromStorageKey || ""));
-        nextOverrides.push({ subjectId: String(targetSubject!.id || ""), fromStorageKey: String(op.fromStorageKey || ""), toStorageKey: storageKey });
+        const nextOverrides = currentOverrides.filter(row => String(row.subjectId || "") !== String(targetSubject!.id || ""));
+        if (op.fromStorageKey && op.fromStorageKey !== storageKey) nextOverrides.push({ subjectId: String(targetSubject!.id || ""), fromStorageKey: String(op.fromStorageKey || ""), toStorageKey: storageKey });
         segment.referenceOverrides = {
             ...current,
             mode: String(current.mode || "auto"),
@@ -312,7 +313,11 @@ export function changeSegmentSubject(
     ctx: Pick<EditContext, "db" | "canvasId">,
 ) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
-    applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, op);
+    if (op.type === "set_segment_subject_look" && op.shotLooks) {
+        const ids = op.shotLooks.map(row => row.shotId);
+        if (new Set(ids).size !== ids.length) throw new Error("SEGMENT_LOOK_SHOT_DUPLICATE: 每个镜头只能指定一套造型");
+        for (const row of op.shotLooks) applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, { ...op, storageKey: row.storageKey }, row.shotId);
+    } else applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, op);
     draft.director.sourceHash = directorHash(draft.director.source);
     projectDirector(draft);
 }

@@ -1,6 +1,7 @@
+import { existsSync } from "node:fs";
 import type { CanvasProject } from "../db.js";
 import type { Stores } from "../stores/types.js";
-import { h3ClipCacheFingerprint, h3ClipCacheFingerprintV1, h3ConfirmationFingerprintParams, stableH3Fingerprint } from "./h3-cache.js";
+import { h3ClipCacheFingerprint, h3ClipCacheFingerprintV1, h3ConfirmationFingerprintParams, h3ConfirmationKind, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
 import { compileH3Submission, h3ScenePrompt } from "./h3-clip-compilation.js";
 import {
     extractParams, h3Defaults, H3_OUTGOING_CONTEXT_KEYS, mediaStorageKey, normalizeTaskMode, recordOf, withPlannedSeed,
@@ -48,6 +49,14 @@ export class H3ClipInputs {
         return { project, metadata, segments, segment, defaults, sceneDigest, legacyCompositeSlots };
     }
 
+    /** A persisted fingerprint applies only to the still-selected, complete archived output. */
+    selectedOutputMatches(segment: H3Segment, fingerprint: string, requireArchive: boolean) {
+        if (!fingerprint || segment.cacheFingerprint !== fingerprint || segment.inputOutdated === true || segment.firstPassReady === true) return false;
+        if (!requireArchive) return Boolean(segment.result || segment.resultStorageKey);
+        const media = segment.resultStorageKey ? this.stores.media?.meta(segment.resultStorageKey) : undefined;
+        return Boolean(media?.filePath && existsSync(media.filePath));
+    }
+
     cacheState(
         input: H3RunInput,
         plan: H3Plan,
@@ -92,13 +101,18 @@ export class H3ClipInputs {
         // do not invalidate an otherwise unchanged first pass.
         const legacyFingerprint = confirming ? h3ClipCacheFingerprintV1({ segment: segmentFingerprintInput, params, references: compilation.references, compiledPrompt: scenePrompt, previousFingerprint }) : undefined;
         const loggedLegacyFingerprint = confirming && useFirstPassReferences ? h3ClipCacheFingerprintV1({ segment: segmentFingerprintInput, params, references: firstPassReferences, compiledPrompt: scenePrompt, previousFingerprint }) : undefined;
-        const output = !confirming && segment.result && segment.cacheFingerprint === fingerprint ? {
+        // First-pass confirmation deliberately ignores second-pass-only settings.
+        // A completed output must still match them, including a one-run postpass override.
+        const confirmation = h3ConfirmationKind(segment, params);
+        const outputFingerprint = confirmation ? stableH3Fingerprint({ firstPass: fingerprint, confirmation,
+            postpass: pickH3PostpassParams(params, confirmation === "latent") }) : fingerprint;
+        const output = !confirming && segment.result && this.selectedOutputMatches(segment, outputFingerprint, Boolean(input.requireMatchingOutput || (input.skipCompleted && Object.keys(input.params || {}).length))) ? {
             url: String(segment.result),
             ...(segment.resultStorageKey ? { storageKey: String(segment.resultStorageKey) } : {}),
             mimeType: "video/mp4",
-            cacheFingerprint: fingerprint,
+            cacheFingerprint: outputFingerprint,
         } : null;
-        return { fingerprint, legacyFingerprint, loggedLegacyFingerprint, output, segment, params };
+        return { fingerprint, outputFingerprint, legacyFingerprint, loggedLegacyFingerprint, output, segment, params };
     }
 
     /** The switch and its context controls live on the source clip; the next clip consumes them. */

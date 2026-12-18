@@ -84,8 +84,8 @@ test("a Clip whose shots or assets cannot be resolved keeps whatever the canvas 
     assert.equal(deriveStoryboardTrack(data, { shotIds: ["S1", "MISSING"] }, {}), undefined);
 });
 
-test("a draft row without clipGroups still derives from the Segment's own shot membership", () => {
-    // 生产草稿行不存 clipGroups（读取时由画布反推），派生不能因此失效。
+test("drafts without clipGroups derive membership from the authored Segment", () => {
+    // 生产草稿行不存 clipGroups，稳定的 targetId 仍能找到源稿 shot_ids。
     const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:new", nodeId: "N" } });
     delete (data as any).clipGroups;
     const segments = [{ id: "clip-1", sourceShotId: "S1~S2", productionClipProjection: { targetId: "CLIP" }, storyboardShots: [], referenceBindings: [] }];
@@ -96,18 +96,23 @@ test("a draft row without clipGroups still derives from the Segment's own shot m
     assert.equal(derivedStoryboardTracks(data, [{ id: "manual", storyboardShots: [] }] as any)["manual"], undefined);
 });
 
-// 方案3：段自身 duration 是唯一权威，storyboard track 不得覆盖。
-// 覆盖会让出片冻结快照读回旧 sourceShotId 派生的时长（合并后缺段）。
-test("compiled Clip keeps its own duration; storyboard track must not overwrite it", () => {
-    const data = production({ S1: [opening("FRAME", "N")] }, { FRAME: { storageKey: "image:new", nodeId: "N" } });
-    const track = deriveStoryboardTrack(data, { shotIds: ["S1", "S2"] }, {})!;
-    const segment = { id: "clip-1", productionClipProjection: { targetId: "CLIP" },
-        duration: 11, storyboardModeEnabled: true, storyboardShots: [], referenceBindings: [] };
-    const project = { nodes: [{ id: "H3", metadata: { segments: [segment] } }] };
-    applyStoryboardTracks(project as any, { "clip-1": track });
-    // track.duration = (48+24)/24 = 3；段自身 11 必须保留。
-    assert.equal(segment.duration, 11, "编译段时长应保留段自身投影值，不被 storyboard track 覆盖");
-    assert.equal(segment.storyboardShots.length, 2, "分镜格图片仍要同步");
+test("the source membership and Shot frames win over stale aggregate and canvas membership, even when slots already match", () => {
+    const data = production({}, {});
+    delete data.clipGroups;
+    data.director.source.segments = [{ id: "C4", shot_ids: ["S4"] }, { id: "C5", shot_ids: ["S6", "S5"] }];
+    data.director.source.shots = [{ id: "S4", duration_frames: 120 }, { id: "S5", duration_frames: 48 }, { id: "S6", duration_frames: 144 }];
+    const segments = [
+        { id: "4", duration: 9, sourceShotId: "S5", productionClipProjection: { targetId: "C4" }, storyboardShots: [{ id: "S4", duration: 5 }] },
+        { id: "5", duration: 4, sourceShotId: "S4", productionClipProjection: { targetId: "C5" }, storyboardShots: [] },
+    ].map(row => ({ ...row, storyboardModeEnabled: true, referenceBindings: [] }));
+    const project = { nodes: [{ metadata: { segments } }] };
+    const tracks = derivedStoryboardTracks(data, segments);
+    assert.deepEqual(applyStoryboardTracks(project, tracks), ["4", "5"]);
+    assert.deepEqual(segments.map(row => row.duration), [5, 8]);
+    assert.deepEqual(segments[1].storyboardShots, [{ id: "S6", duration: 6 }, { id: "S5", duration: 2 }]);
+    assert.deepEqual(applyStoryboardTracks(project, tracks), []);
+    data.director.source.fps_num = 30000; data.director.source.fps_den = 1001;
+    assert.equal(derivedStoryboardTracks(data, segments)["5"].duration, 192 * 1001 / 30000);
 });
 
 test("legacy canvas segment (no productionClipProjection) also keeps its own duration", () => {

@@ -809,3 +809,68 @@ test("legacy per-asset order and disabled policy targets only an unambiguous cur
         [oldId, false], ["scene", true], ["borrow", true],
     ]);
 });
+
+test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures and catalog descriptions from the same selection", () => {
+    const data = structuredClone(twoSceneProduction) as any;
+    const source = data.director.source, group = { id: "CLIP_A", nodeId: "H3-A", shotIds: ["S1", "S2"] } as any;
+    const images = ["base", "red", "blue"].map(key => ({ storageKey: "image:" + key, url: "/" + key + ".png", outfit: key, outfitDescription: key + " coat" }));
+    const canvas = project(h3Node("H3-A", "SC-A", []), {id:"CHAR", type:"character", metadata:{characterImages:images, characterAssetId:"actor"}});
+    Object.assign(source, { version:2, prompt_assembly:{version:2}, ledger:{contract_version:2}, fps_num:24, fps_den:1,
+        segments:[{id:"CLIP_A", mode:"Ref2VA", shot_ids:group.shotIds, referenceOverrides:{mode:"auto",lookOverrides:[{subjectId:"P",fromStorageKey:"image:red",toStorageKey:"image:blue"}]}}],
+        subject_registry:[{id:"P",kind:"character",entityRef:{id:"CHAR",kind:"character"},pictureBindings: images.map(({outfit,storageKey}) => ({
+            id:outfit,assetId:"actor",sourceNode:{nodeId:"CHAR"},provides:["clothing"],
+            selection:{mode:"selected_result",resultId:"CHAR:character-image:"+storageKey},
+        }))}], asset_plan:[{id:"actor",kind:"character",entity_id:"CHAR"}],
+        shots:group.shotIds.map((id: string,i: number) => ({id,duration_frames:48,subject_usages:[{subjectId:"P",presentation:"visible",
+            pictureBindingMode:"explicit",pictureBindingIds:[i?"blue":"red"],referencePurpose:["clothing"]}]})),
+    });
+    const existing = { id:"clip", prompt:"detailed_description:\nThe actor turns.\n", referenceBindings:[{
+        id:"stale",assetId:"actor",pictureBindingId:"base",sourceNodeId:"CHAR",subjectId:"P",role:"other",mediaType:"image",storageKey:"image:base",enabled:true,
+    }] };
+    const compile = (prior: Record<string,any>) => {
+        const { segment, result } = productionClipProjection(canvas,data,group,"clip",prior);
+        assert.ok(segment, JSON.stringify(result));
+        return { segment, ...compileReferenceSubmission(canvas,segment) };
+    };
+    const first = compile(existing);
+    assert.deepEqual(first.references.map(ref=>ref.storageKey),["image:red","image:blue"]);
+    assert.deepEqual((Object.values(first.segment.h3CharacterGroups)[0] as any).outfits.filter((r:any)=>r.enabled).map((r:any)=>r.storageKey),["image:red","image:blue"]);
+    assert.match(first.compiledPrompt,/Shot 1: <Subject 1> wears the outfit from <Picture 1> \(red coat\)/);
+    assert.match(first.compiledPrompt,/Shot 2: <Subject 1> wears the outfit from <Picture 2> \(blue coat\)/);
+    assert.deepEqual(first.issues.filter(issue=>issue.code==="shot_outfit_reference_mismatch"),[]);
+    assert.equal(first.segment.prompt, existing.prompt);
+    assert.equal(compile(first.segment).compiledPrompt,first.compiledPrompt);
+    // Stable semantic values are compared against final submission order, not the old array index.
+    const order = first.segment.referenceBindings.map((row: any) => row.id).reverse();
+    source.segments[0].referenceOverrides = { mode: "manual", order, disabled: [] };
+    const reversed = compile(first.segment);
+    assert.deepEqual(reversed.references.map(ref => ref.storageKey), ["image:blue", "image:red"]);
+    assert.match(reversed.compiledPrompt, /Shot 1: <Subject 1> wears the outfit from <Picture 2>/);
+    source.segments[0].referenceOverrides.disabled = [order[0]];
+    const disabled = compile(reversed.segment);
+    assert.deepEqual(disabled.references.map(ref => ref.storageKey), ["image:red"]);
+    assert.ok(disabled.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_reference_mismatch"));
+    source.segments[0].referenceOverrides = { mode: "auto" };
+    const stale = compile({ ...existing, prompt: "The old form is <Picture 1>." });
+    assert.ok(stale.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_prompt_stale"));
+    assert.ok(compile(stale.segment).issues.some(issue => issue.code === "shot_outfit_prompt_stale"));
+    assert.ok(!compile({ ...stale.segment, prompt: "A figure turns in the doorway." }).issues.some(issue => issue.code === "shot_outfit_prompt_stale"));
+    source.shots[0].subject_usages[0].pictureBindingIds=[];
+    const changed = compile(first.segment);
+    assert.deepEqual(changed.references.map(ref=>ref.storageKey),["image:blue"]);
+    assert.doesNotMatch(changed.compiledPrompt,/Shot 1:|red coat/);
+    assert.match(changed.compiledPrompt,/Shot 2: <Subject 1> wears the outfit from <Picture 1> \(blue coat\)/);
+});
+
+test("direct Clip projection ignores stale duration on both the source segment and canvas", () => {
+    const data = structuredClone(twoSceneProduction);
+    data.director.source.segments[0] = { ...data.director.source.segments[0], duration: 9, referenceOverrides: {} };
+    data.director.source.shots[0].duration_frames = 120;
+    const existing = { id: "clip-a", duration: 4, prompt: "saved", storyboardShots: [{ id: "SH-A", duration: 77 }] };
+    const direct = sourceDirectSegment(project(h3Node("H3-A", "SC-A", [])), data,
+        { ...data.clipGroups[0], shotIds: ["SH-B"] }, "clip-a", existing, {}, false)!;
+    assert.equal(direct.sourceShotId, "SH-A");
+    assert.equal(direct.duration, 5);
+    assert.deepEqual(direct.storyboardShots, [{ id: "SH-A", duration: 5 }]);
+    assert.equal(direct.prompt, existing.prompt);
+});

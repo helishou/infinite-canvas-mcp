@@ -1062,8 +1062,6 @@ export class BackendDatabase {
             const project = current as CanvasProject;
             const assetBefore = structuredClone(current);
             const sourceAssetsBefore = this.listSharedAssetRecordsForProject(id);
-            const editorialCheck = operations.some(operation => ["connect_nodes", "disconnect_nodes", "delete_connections", "delete_node", "update_h3_segment", "replace_h3_segments"].includes(operation.type) || operation.type === "update_node" && (operation.metadata || operation.metadataDelete));
-            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? assetBefore : null;
             const formalImageNodes = !context?.runtimeWrite ? (project.nodes as Record<string, any>[] || []).filter(node => node.metadata?.productionImageInput) : [];
             const formalSourceIds = new Set(formalImageNodes.map(node => node.metadata.productionImageInput.sourceNodeId));
             const imageInputBaseline = formalImageNodes.length ? structuredClone({
@@ -1242,6 +1240,9 @@ export class BackendDatabase {
                     committedOperations.push(operation);
                 }
             }
+            // Collaborative text writes and accepted suggestions have now been lowered to real field edits.
+            const editorialCheck = operations.some(operation => ["connect_nodes", "disconnect_nodes", "delete_connections", "delete_node", "update_h3_segment", "replace_h3_segments"].includes(operation.type) || operation.type === "update_node" && (operation.metadata || operation.metadataDelete));
+            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? assetBefore : null;
             if (editorialBefore) {
                 const defaults = this.canvasEditorDefaults(id);
                 const oldNodes = new Map((editorialBefore.nodes as any[]).map(node => [node.id, node]));
@@ -1251,7 +1252,7 @@ export class BackendDatabase {
                     if (!old) continue;
                     for (const segment of node.metadata?.segments || []) {
                         const previous = old.metadata?.segments?.find((previous: any) => previous.id === segment.id);
-                        if (!previous?.resultStorageKey) continue;
+                        if (!previous?.resultStorageKey && !previous?.result) continue;
                         try { if (inputHash(effectiveTargetInput(editorialBefore, node.id, segment.id, defaults)) !== inputHash(effectiveTargetInput(project as CanvasProject, node.id, segment.id, defaults))) stale.push({ type: "update_h3_segment", nodeId: node.id, segmentId: segment.id, patch: { inputOutdated: true } }); }
                         catch { stale.push({ type: "update_h3_segment", nodeId: node.id, segmentId: segment.id, patch: { inputOutdated: true } }); }
                     }
@@ -1424,9 +1425,9 @@ export class BackendDatabase {
         const terminalStatus = task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
         const active = segments.find((segment) => ["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || "")) && String(segment.id || "") !== binding.segmentId);
         const segmentPatch: Record<string, unknown> = {
-            ...(!inputOutdated && completion?.cacheFingerprint !== undefined ? { cacheFingerprint: completion.cacheFingerprint } : {}),
             ...(completion?.firstPassReady !== undefined ? { firstPassReady: completion.firstPassReady } : {}),
-            inputOutdated,
+            // A failed/unselected attempt cannot make the older selected take current.
+            inputOutdated: inputOutdated || segments[index].inputOutdated === true,
             status: terminalStatus,
             progress: task.progress,
             runtimeTaskId: "",
@@ -1437,6 +1438,10 @@ export class BackendDatabase {
             const select = task.status === "succeeded" && !inputOutdated &&
                 (task.result?.specification as Record<string, unknown> | undefined)?.status !== "mismatch";
             if (select) {
+                segmentPatch.inputOutdated = false;
+                // The child can finish before its parent records the fingerprint.
+                // Never let a newly selected take inherit proof from an older take.
+                segmentPatch.cacheFingerprint = completion?.cacheFingerprint ?? "";
                 segmentPatch.result = output.url;
                 segmentPatch.resultStorageKey = output.storageKey;
                 segmentPatch.generationLogId = binding.generationLogId || "";

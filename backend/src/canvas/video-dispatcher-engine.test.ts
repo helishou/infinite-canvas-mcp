@@ -290,3 +290,32 @@ test("画布当前/全局已保存档位、打开尺寸开关和重试冻结，�
         assert.deepEqual([fields.canvas_w, fields.canvas_h, fields.choose_custom, fields.preset], [864, 480, false, "480p"]);
     } finally { db.close(); await fake.close(); }
 });
+
+test("source seconds own model overrides at the real HTTP boundary; plain canvas retains its model field values", async () => {
+    const seen: Array<Record<string, any>> = [];
+    const fake = await startFakeEngine(seen, { standard_params: { roles: [
+        { role: "duration", field: "clip_time", bound: true }, { role: "frames", field: "latent_frames", bound: true },
+    ] }, fields: [{ id: "clip_time", input: "value", type: "number", min: 1, max: 12 }] });
+    const { db, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const model = "test::custom/pipe.json";
+        const run = (sourceClipTiming: boolean, seconds: string) => (dispatcher as any).dispatchVideoViaEngine({
+            kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "custom/pipe.json" },
+            input: { model, prompt: "fixture", seconds, sourceClipTiming, params: { duration: Number(seconds), selectedVideoModelFieldValues: {
+                [model]: { seconds: 9, duration: 9, clip_time: 9, latent_frames: 222, quality: 3 },
+            } } },
+        }, "canvas-video-parent");
+        await run(true, "5");
+        await run(true, "8");
+        await run(false, "5");
+        assert.deepEqual(seen.map(req => req.seconds), ["5", "8", "5"]);
+        for (const req of seen.slice(0, 2)) {
+            for (const alias of ["duration", "seconds", "clip_time", "latent_frames"]) assert.ok(!(alias in req.fields), alias);
+            assert.equal(req.fields.quality, 3);
+        }
+        assert.equal(seen[2].fields.clip_time, 9);
+        assert.equal(seen[2].fields.latent_frames, 222);
+        await assert.rejects(run(true, "13"), /超出.*支持范围/);
+        assert.equal(seen.length, 3, "no submission when the model cannot accept authored seconds");
+    } finally { db.close(); await fake.close(); }
+});

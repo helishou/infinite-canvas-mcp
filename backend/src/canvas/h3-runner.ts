@@ -512,24 +512,26 @@ export class CanvasH3Runner {
                 const secondPass = Boolean(pending && inFlight?.nodeId === plan.nodeId && inFlight?.segmentId === plan.segmentId);
                 if (pending && !secondPass) {
                     // keep_first_pass 决议已持久化，节点投影与 completed 事件可安全重放。
-                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { result: pending.firstPassResult, resultStorageKey: pending.firstPassStorageKey || "", cacheFingerprint: pending.firstPassFingerprint, firstPassReady: false, status: "success", runtimeTaskId: "", parentTaskId: "" });
+                    const keptFingerprint = pending.outputFingerprint || pending.firstPassFingerprint;
+                    effectiveFingerprints.set(key, keptFingerprint);
+                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { result: pending.firstPassResult, resultStorageKey: pending.firstPassStorageKey || "", cacheFingerprint: keptFingerprint, firstPassReady: false, status: "success", runtimeTaskId: "", parentTaskId: "" });
                     const output = { url: pending.firstPassResult, storageKey: pending.firstPassStorageKey, mimeType: "video/mp4" };
-                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, cursor: planIndex + 1, pending: [], revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: pending.firstPassChildTaskId, output, fingerprint: pending.firstPassFingerprint } })!;
+                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, cursor: planIndex + 1, pending: [], revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: pending.firstPassChildTaskId, output, fingerprint: keptFingerprint } })!;
                     if (!task) throw new Error("H3 保留一采决议冲突");
-                    completedByKey.set(key, { output, fingerprint: pending.firstPassFingerprint, childTaskId: pending.firstPassChildTaskId });
+                    completedByKey.set(key, { output, fingerprint: keptFingerprint, childTaskId: pending.firstPassChildTaskId });
                     this.publish(task, "task.updated");
                     continue;
                 }
                 const override = secondPass ? inFlight!.postpassParams : withPlannedSeed(input, plan, this.planner.clips.continuationOverride(input, plan, input.params || {}));
                 if (!secondPass && !input.runPlan) this.ensureCanonicalSegmentSubmission(input.projectId, plan, override);
                 const cache = this.planner.clips.cacheState(input, plan, override, effectiveFingerprints, completedByKey);
-                effectiveFingerprints.set(key, cache.fingerprint);
+                effectiveFingerprints.set(key, cache.outputFingerprint);
                 // Cached MP4 files do not carry the latent context saved under this new run id.
                 if (!plan.continuation && !input.forceRegenerate && !secondPass && !confirmation.prepared && !confirmation.pending.length && cache.segment.inputOutdated !== true && cache.output) {
                     const output = cache.output;
-                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: cache.fingerprint } })!;
+                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: cache.outputFingerprint } })!;
                     if (!task) throw new Error("H3 缓存复用冲突");
-                    completedByKey.set(key, { output, fingerprint: cache.fingerprint });
+                    completedByKey.set(key, { output, fingerprint: cache.outputFingerprint });
                     continue;
                 }
                 if (!secondPass && h3ConfirmationKind(cache.segment, cache.params) && !confirmation.prepared) {
@@ -608,18 +610,19 @@ export class CanvasH3Runner {
                     continue;
                 }
                 const segment = this.segmentFor(input.projectId, plan);
+                const completedFingerprint = h3ConfirmationKind(cache.segment, cache.params) && !secondPass ? "" : cache.outputFingerprint;
                 const alreadyWritten = String(segment.resultStorageKey || "") === String(output.storageKey || "") && segment.status === "success";
-                if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: cache.fingerprint, firstPassReady: false })) {
+                if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: completedFingerprint, firstPassReady: false })) {
                     clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message: `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 终态回写失败` });
                     continue;
                 }
-                if (alreadyWritten && (segment.cacheFingerprint !== cache.fingerprint || segment.firstPassReady !== false)) {
-                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { cacheFingerprint: cache.fingerprint, firstPassReady: false });
+                if (alreadyWritten && (segment.cacheFingerprint !== completedFingerprint || segment.firstPassReady !== false)) {
+                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { cacheFingerprint: completedFingerprint, firstPassReady: false });
                 }
                 const media = [...completedOutput(), output];
                 if (h3ConfirmationKind(cache.segment, cache.params) && !secondPass) {
                     const snapshot = confirmation.prepared || {};
-                    const waiting: PendingH3 = { nodeId: plan.nodeId, segmentId: plan.segmentId, firstPassFingerprint: cache.fingerprint, firstPassResult: String(output.url || ""), firstPassStorageKey: String(output.storageKey || ""), firstPassChildTaskId: child.id, previousOutput: snapshot };
+                    const waiting: PendingH3 = { nodeId: plan.nodeId, segmentId: plan.segmentId, firstPassFingerprint: cache.fingerprint, outputFingerprint: cache.outputFingerprint, firstPassResult: String(output.url || ""), firstPassStorageKey: String(output.storageKey || ""), firstPassChildTaskId: child.id, previousOutput: snapshot };
                     if (cache.params.autoAcceptConfirmation === true) {
                         const autoInFlight: NonNullable<H3Confirmation["inFlight"]> = { nodeId: plan.nodeId, segmentId: plan.segmentId, action: "confirm", attempt: 1, childTaskId: h3ChildId(task.id, plan.nodeId, plan.segmentId, "second_pass", 1), postpassParams: { ...cache.params, confirmSecondPass: true } };
                         task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 0.5) / plans.length), result: { ...recordOf(task.result), phase: "second_pass", confirmation: { ...confirmation, pending: [waiting], inFlight: autoInFlight, cursor: planIndex, prepared: undefined, revision: confirmation.revision + 1 }, media: completedOutput() } }, { type: "h3_auto_accepted", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: autoInFlight.childTaskId, fingerprint: cache.fingerprint } })!;
@@ -633,9 +636,9 @@ export class CanvasH3Runner {
                     this.publish(task, "task.updated");
                     return;
                 }
-                task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, pending: [], inFlight: undefined, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media, ...output } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output, fingerprint: cache.fingerprint } })!;
+                task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, pending: [], inFlight: undefined, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media, ...output } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output, fingerprint: cache.outputFingerprint } })!;
                 if (!task) throw new Error("H3 Clip 收口状态冲突");
-                completedByKey.set(key, { output, fingerprint: cache.fingerprint, childTaskId: child.id });
+                completedByKey.set(key, { output, fingerprint: cache.outputFingerprint, childTaskId: child.id });
             }
             const finished = this.stores.tasks.get(initial.id)!;
             if (finished.status !== "running" || confirmationOf(finished).pending.length) return;
