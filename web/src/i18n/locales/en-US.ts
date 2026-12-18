@@ -837,6 +837,7 @@ export default {
             autoSaveHint: "The source text and this split are saved into drama planning before episodes are created — no separate save needed.",
             promoting: "Connecting to canvas: {{step}}",
             promoted: "Connected: {{clips}} clip nodes ready",
+            savedPromotionFailed: "Storyboard saved, but canvas setup did not complete: {{detail}}",
             storyboard: {
                 title: "3 Storyboard draft",
                 pickEpisode: "Pick an episode",
