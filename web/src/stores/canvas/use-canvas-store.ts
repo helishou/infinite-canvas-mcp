@@ -23,6 +23,7 @@ import { h3SegmentOrderOperations, recoverH3StartOperations } from "@/lib/canvas
 import { flushCanvasTexts, invalidateDeletedCanvasTextSessions, onCanvasTextCommit, prepareCanvasTextWith, receiveCanvasTextEvent } from "@/services/api/canvas-text";
 import { createImportedCanvasProject } from "@/lib/canvas/canvas-archive";
 import { watchSlowBrowserOperation } from "@/lib/slow-operation-monitor";
+import { announceConfirmedCanvasProject } from "@/lib/canvas/canvas-confirmed-project";
 
 export type CanvasProject = {
     id: string;
@@ -433,6 +434,9 @@ async function syncCanvasProjects(projects: CanvasProject[], generation: number,
                     projects: state.projects.map((item) => item.id === project.id ? { ...preserveCanvasEntityIdentity(current, projection), viewport: current.viewport } : item),
                     backendRevisions: { ...state.backendRevisions, [project.id]: Number(base!.revision || 0) },
                 }));
+                // Studio stays mounted behind the active project room, where
+                // this canvas's events intentionally bypass the global SSE bridge.
+                announceConfirmedCanvasProject(base);
                 replayPendingCommandEvents(project.id);
                 if (conflicts.length) break;
             }
@@ -1288,7 +1292,9 @@ export function applyBackendCanvasEvent(event: unknown, preservePendingLocalChan
         if (isProject(payload) && !payload.summary && payload.id === entityId && !pendingDeletedProjectIds.has(entityId)) {
             const base = syncBases.get(entityId);
             if (!base || Number(payload.revision) > Number(base.revision || 0) || (base.summary && payload.revision === base.revision)) {
-                restorePendingProjection(normalizeProjectMediaUrls(payload));
+                const remote = normalizeProjectMediaUrls(payload);
+                restorePendingProjection(remote);
+                announceConfirmedCanvasProject(remote);
             }
         } else {
             pendingCommandEvents.set(entityId, [...(pendingCommandEvents.get(entityId) || []), event]);
@@ -1331,6 +1337,7 @@ export function applyBackendCanvasEvent(event: unknown, preservePendingLocalChan
             return;
         }
     }
+    let confirmed: CanvasProject | undefined;
     syncGeneration += 1;
     useCanvasStore.setState((state) => {
         let nextProjects = state.projects;
@@ -1375,6 +1382,7 @@ export function applyBackendCanvasEvent(event: unknown, preservePendingLocalChan
                 }
                 const rebased = { ...preserveCanvasEntityIdentity(local, projection), updatedAt: local.updatedAt, viewport: local.viewport };
                 syncBases.set(remote.id, remote);
+                confirmed = remote;
                 setTimeout(scheduleCanvasSync, 0);
                 return {
                     projects: state.projects.map((item) => item.id === remote.id ? rebased : item),
@@ -1386,6 +1394,7 @@ export function applyBackendCanvasEvent(event: unknown, preservePendingLocalChan
                 : [remoteForStore, ...state.projects];
             nextRevisions[remote.id] = remoteRevision || (nextRevisions[remote.id] || 0) + 1;
             syncBases.set(remote.id, remote);
+            confirmed = remote;
         } else if (deleted) {
             const local = state.projects.find((project) => project.id === entityId);
             const base = syncBases.get(entityId);
@@ -1410,6 +1419,9 @@ export function applyBackendCanvasEvent(event: unknown, preservePendingLocalChan
         return { projects: nextProjects, backendRevisions: nextRevisions };
     });
     persistCurrentCanvasSnapshot();
+    // Delta and snapshot transport share the same revision-validated baseline.
+    // Publish no optimistic projection and do not replay anything into the store.
+    if (confirmed) announceConfirmedCanvasProject(confirmed);
 }
 
 onCanvasTextCommit(applyBackendCanvasEvent);

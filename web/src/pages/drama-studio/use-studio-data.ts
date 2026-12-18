@@ -1,3 +1,4 @@
+import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
@@ -830,9 +831,11 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         };
         window.addEventListener("drama-production:refresh-storyboard-track", onCommitted);
         window.addEventListener("backend-event", onCanvasEvent);
+        window.addEventListener(CANVAS_CONFIRMED_PROJECT_EVENT, onCanvasEvent);
         return () => {
             window.removeEventListener("drama-production:refresh-storyboard-track", onCommitted);
             window.removeEventListener("backend-event", onCanvasEvent);
+            window.removeEventListener(CANVAS_CONFIRMED_PROJECT_EVENT, onCanvasEvent);
         };
     }, [backendUrl, currentCanvasId, currentEpisodeId, detailReady, dramaId, queryClient]);
 
