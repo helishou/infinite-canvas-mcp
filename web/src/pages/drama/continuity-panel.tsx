@@ -415,9 +415,19 @@ export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sour
     {invalidLedgerDraft && <Alert type="warning" showIcon message={t("director.atomic.invalidDraft")} description={<details><summary>{t("director.atomic.reviewDraft")}</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap text-xs">{draftValue}</pre><Button disabled={busy} size="small" onClick={() => { baselineLedger.current = structuredClone(formalLedger); setLedger(structuredClone(formalLedger)); setInvalidLedgerDraft(false); setSourceConflict(false); onDraftChange?.(undefined); }}>{t("director.atomic.resetDraft")}</Button></details>} />}
     {!editable && <Alert type="info" showIcon message={t("director.workspace.continuity.publishedReadOnly")} />}
     {activeView !== "workbench" && report?.report?.semanticDiscovery === "not_performed" && <p className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">{t("director.workspace.continuity.registeredCoverageOnly")}</p>}
-    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench focusShotId={focusShotId} recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} saveAction={saveInTimeline ? ledgerSaveAction : undefined} actions={{
+    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench focusShotId={focusShotId} shotStarter={inStudio} recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} saveAction={saveInTimeline ? ledgerSaveAction : undefined} actions={{
       update: setLedger,
-      openFactManager: () => { if (inStudio) setStudioAddingFact(true); else { openManualLedger(); setShowNewFact(true); } },
+      openFactManager: entity => {
+        if (inStudio) {
+          if (entity) {
+            const options = entity.kind === "character" ? characters : entity.kind === "scene" ? locations : assets;
+            if (options.some(row => String(row.id || row.asset_id) === entity.id)) {
+              setObjectKind(entity.kind); setObjectId(entity.id);
+            } else { setObjectKind(entity.kind); setObjectId(""); }
+          } else { setObjectKind("character"); setObjectId(""); }
+          setStudioAddingFact(true);
+        } else { openManualLedger(); setShowNewFact(true); }
+      },
       openEntry: (collection, row) => { setActiveView("ledger"); setLedgerCategory(collection); if (row) setEntryFocus(`${collection}:${row.id || records(ledger[collection]).indexOf(row)}`); },
       openBoundary: from => { setEntryFocus(`boundary:${from}`); setActiveView("boundaries"); },
       createEvent: createChange, changeEvidence: changeEventEvidence, deleteEvent: event => removeEntry("events", event),

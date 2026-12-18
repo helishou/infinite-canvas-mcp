@@ -8,6 +8,7 @@ import "../src/styles/globals.css";
 
 const params = new URLSearchParams(location.search);
 const firstChange = params.get("scenario") === "first-change";
+const emptyLedger = params.get("scenario") === "empty-ledger";
 const dark = params.has("dark");
 const appearances = params.get("scenario") === "appearances";
 if (dark) document.documentElement.classList.add("dark");
@@ -22,7 +23,7 @@ const shots = [
     { id: "SH01", title: "翠子伸手抓住顺子", scene_id: "SC02", source_scene_id: "SC02", story_order: 0, timeline_id: "T", duration_frames: 96, subject_usages: [{ subjectId: "SUB_CUI", presentation: "visible", localStartFrame: 0, localEndFrame: 96 }] },
     { id: "SH02", title: "顺子回头看向翠子", scene_id: "SC02", source_scene_id: "SC02", story_order: 1, timeline_id: "T", duration_frames: 96, subject_usages: [{ subjectId: "SUB_CUI", presentation: "visible", localStartFrame: 0, localEndFrame: 96 }] },
 ];
-if (firstChange) {
+if (firstChange || emptyLedger) {
     shots[0].subject_usages[0].localStartFrame = 12;
     shots[0].subject_usages[0].localEndFrame = 60;
     shots.push({ ...shots[1], id: "SH03", story_order: 2, title: "翠子再次出镜" });
@@ -47,7 +48,7 @@ const original = {
 };
 if (appearances) original.events.push({ ...original.events[0], id: "EV_RELEASE", shot_id: "SH12", local_frame: 1,
     before: "holding", after: "released", reason: "翠子放开了手。" });
-const ledger = firstChange ? { ...original, initial: [], events: [], requirements: [], coverage: [] }
+const ledger = firstChange || emptyLedger ? { ...original, facts: emptyLedger ? [] : original.facts, initial: [], events: [], requirements: [], coverage: [] }
     : params.has("legacy") ? { ...original, contract_version: 1 } : original;
 const source = { prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1, subject_registry: [subject], shots, segments, script_scenes: scenes, ledger };
 

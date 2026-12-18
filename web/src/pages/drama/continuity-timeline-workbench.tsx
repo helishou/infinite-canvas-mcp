@@ -30,14 +30,15 @@ type Selection = { shotId: string; factId: string; eventId?: string; frame?: num
 type InlinePoint = { shotId: string; factId: string; frame: number };
 type Props = {
     focusShotId?: string;
+    shotStarter?: boolean;
     recordContext?: { shotId: string; factId: string; visibleStart: number; eventId?: string }; onRecordContext: (context: { shotId: string; factId: string; visibleStart: number; eventId?: string } | undefined) => void; changeDraft?: ContinuityChangeInput; onChangeDraft: (value: ContinuityChangeInput | undefined) => void; focusEventId?: string; source: Row; ledger: Row; savedLedger: Row; shots: Row[]; display: ReturnType<typeof continuityPresentation>; sourceBlocks: Row[];
     subjectAssembly: boolean; disabled: boolean; editable: boolean; dirty: boolean; saveAction?: ReactNode;
     actions: { update: Dispatch<SetStateAction<Row>>;
-        openFactManager: () => void; openEntry: (collection: string, row?: Row) => void; openBoundary: (from: string) => void; deleteEvent: (event: Row) => void; changeEvidence: (eventId: string, blockId: string) => Promise<boolean>; createEvent: (input: ContinuityChangeInput) => Promise<string | undefined> };
+        openFactManager: (entity?: { kind: string; id: string }) => void; openEntry: (collection: string, row?: Row) => void; openBoundary: (from: string) => void; deleteEvent: (event: Row) => void; changeEvidence: (eventId: string, blockId: string) => Promise<boolean>; createEvent: (input: ContinuityChangeInput) => Promise<string | undefined> };
 };
 
 /** One presentation of the parent's ledger draft; no business state or storage copy. */
-export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, saveAction, actions }: Props) {
+export function ContinuityTimelineWorkbench({ focusShotId, shotStarter, recordContext, onRecordContext, changeDraft, onChangeDraft, focusEventId, source, subjectAssembly, ledger, savedLedger, shots, display, sourceBlocks, disabled, editable, dirty, saveAction, actions }: Props) {
     const { t } = useTranslation();
     const label = (key: string, values?: Record<string, unknown>) => t(`director.workspace.continuity.subjectTimeline.${key}`, values);
     const compactEditor = useCompactContinuityEditor();
@@ -145,6 +146,12 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
         const visible = visibleShots.flatMap(shot => { const view = viewFor(String(fact.id), String(shot.id)); return view ? [view] : []; });
         return (!changeOnly || visible.some(view => view.markers.length)) && (!unknownOnly || visible.some(view => view.contextOnly || view.segments.some(segment => segment.value === "unknown") || view.markers.some(marker => marker.conflict || marker.duplicate)));
     }) })).filter(group => group.facts.length);
+    const hasShotStart = shotStarter && !compactEditor && !facts.length && visibleShots.length > 0;
+    const starterShot = hasShotStart
+        ? visibleShots.find(shot => shot.id === selection?.shotId) || visibleShots[0]
+        : undefined;
+    const starterSubjects = starterShot ? subjects.filter(subject => continuityUsage(starterShot, String(subject.id)).windows.length
+        && ["character", "scene", "asset"].includes(String(subject.entityRef?.kind)) && subject.entityRef?.id) : [];
     const emptyDesktop = !compactEditor && (!facts.length || !groups.some(group => group.facts.some(fact => visibleShots.some(shot => viewFor(String(fact.id), String(shot.id))))) || visibleShots.length === 0) && !changeDraft;
     const everyGroupExpanded = groups.length > 0 && groups.every(({ subject }) => expanded.has(String(subject.id)));
     const toggleVisibleGroups = () => setExpanded(current => {
@@ -464,11 +471,32 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
                 {(compactEditor || subjects.length > 1) && <Select disabled={Boolean(changeDraft)} size="small" aria-label={label("subject")} value={subjectFilter} options={[{ value: "all", label: t("director.workspace.continuity.filterAllObjects") }, ...subjects.map(subject => ({ value: String(subject.id), label: subjectName(subject) }))]} onChange={value => { setInlinePoint(undefined); setSubjectFilter(value); setSelection(undefined); }} style={{ minWidth: 105, maxWidth: 180 }} />}
             </div><div className="flex flex-wrap gap-1"><Button size="small" type={changeOnly ? "primary" : "default"} aria-pressed={changeOnly} onClick={() => setChangeOnly(!changeOnly)}>{label("changesOnly")}</Button><Button size="small" type={unknownOnly ? "primary" : "default"} aria-pressed={unknownOnly} onClick={() => setUnknownOnly(!unknownOnly)}>{label("unknownOnly")}</Button><Button size="small" type={showClips ? "primary" : "default"} aria-pressed={showClips} onClick={() => setShowClips(!showClips)}>{label("clipGroups")}</Button></div>
         </div>}
-        {emptyDesktop ? <div className="continuity-empty-card" data-continuity-shot-empty>
+        {starterShot ? <div className="continuity-shot-starter" data-continuity-shot-starter>
+            <div className="continuity-shot-starter-context">
+                <label className="continuity-field">
+                    <span>{label("startWithShot")}</span>
+                    <Select showSearch optionFilterProp="label" value={String(starterShot.id)}
+                        aria-label={label("startWithShot")}
+                        options={visibleShots.map((shot, index) => ({ value: String(shot.id), label: `${index + 1} · ${display.target(shot.id)}` }))}
+                        onChange={shotId => select("", shotId)} />
+                </label>
+                {(starterShot.visual || starterShot.description) && <p>{String(starterShot.visual || starterShot.description)}</p>}
+            </div>
+            <div className="continuity-shot-starter-actions">
+                <h3>{label("startTracking")}</h3>
+                <p>{label(starterSubjects.length ? "startTrackingHint" : "startShotNoSubjects")}</p>
+                {starterSubjects.length > 0 && <ul>{starterSubjects.map(subject => <li key={subject.id}>
+                    {editable ? <Button disabled={disabled} icon={<Plus size={14} />} onClick={() => actions.openFactManager({ kind: String(subject.entityRef.kind), id: String(subject.entityRef.id) })}>{subjectName(subject)}</Button> : <span>{subjectName(subject)}</span>}
+                </li>)}</ul>}
+                {editable && <Button type={starterSubjects.length ? "text" : "primary"} icon={<Plus size={14} />} disabled={disabled}
+                    onClick={() => actions.openFactManager()}>{label(starterSubjects.length ? "startOtherSubject" : "addStateItem")}</Button>}
+                {saveAction && <div className="continuity-empty-save"><span role="status">{label("footerDirty")}</span>{saveAction}</div>}
+            </div>
+        </div> : emptyDesktop ? <div className="continuity-empty-card" data-continuity-shot-empty>
             <span className="continuity-empty-icon"><Table2 size={19} aria-hidden="true" /></span>
             <h3>{label(facts.length ? "noMatchingStates" : "noStateItems")}</h3>
             <p>{label(facts.length ? "noMatchingStatesHint" : "noStateItemsHint")}</p>
-            {(!facts.length || !filtered) && editable && <Button type="primary" icon={<Plus size={15} />} disabled={disabled} onClick={actions.openFactManager}>{label("addStateItem")}</Button>}
+            {(!facts.length || !filtered) && editable && <Button type="primary" icon={<Plus size={15} />} disabled={disabled} onClick={() => actions.openFactManager()}>{label("addStateItem")}</Button>}
             {facts.length > 0 && filtered && <Button onClick={resetFilters}>{label("resetFilters")}</Button>}
             {saveAction && <div className="continuity-empty-save"><span role="status">{label("footerDirty")}</span>{saveAction}</div>}
         </div> : <div className="continuity-live-layout">
@@ -487,7 +515,7 @@ export function ContinuityTimelineWorkbench({ focusShotId, recordContext, onReco
                         </button>
                     </Popover>}
                     <div className="continuity-timeline-tools">
-                        {editable && <Button size="small" type="text" icon={<Plus size={14} />} disabled={disabled || Boolean(changeDraft)} onClick={actions.openFactManager}>{label("addStateItem")}</Button>}
+                        {editable && <Button size="small" type="text" icon={<Plus size={14} />} disabled={disabled || Boolean(changeDraft)} onClick={() => actions.openFactManager()}>{label("addStateItem")}</Button>}
                         {viewMode === "tracks" && groups.length > 0 && <Button size="small" type="text" onClick={toggleVisibleGroups}>{label(everyGroupExpanded ? "collapseAll" : "expandAll")}</Button>}
                     </div>
                 </div>
