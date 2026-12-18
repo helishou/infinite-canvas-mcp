@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Batch-preflight a Ref2VA Clip with ten authored images that occupy nine submitted slots after scene deduplication or storyboard composition. It should be ready; a missing source archive or ten distinct submitted images should still be blocked.
 - Open a Ref2VA Clip with two ordinary scene slots pointing to the same archived image. Delay the episode response, then change a scene catalog image and refresh. Verify the submission preview folds duplicates, preserves the authored bindings, and still shows distinct images or frame references separately.
 - Install from the workspace lockfile in a new environment without Codex. Verify no Codex package is installed, Canvas and external MCP are still available, and enabling Codex chat works after adding an existing CLI to PATH.
 - In a test episode with existing shot frames, choose Skip storyboard images, refresh the H3 storyboard, and move a shot across a Clip boundary. The shot and duration should remain, without reattaching the shot image. Ordinary scene references and archived media should remain available.

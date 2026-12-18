@@ -2,8 +2,10 @@ import { appendScenePalettePrompt, sceneNodesByIds } from "../canvas/scene-gener
 import crypto from 'node:crypto';
 import { H3_DEFAULT_SELECTED_VIDEO_MODEL } from '../canvas/h3-run-input.js';
 import { archivedMediaDigest } from '../canvas/archived-media-digest.js';
+import { compileH3Submission } from '../canvas/h3-clip-compilation.js';
+import { assertStoryboardPanelsAvailable } from '../canvas/storyboard-composite.js';
 import { canonicalProduction, productionImageModel, productionSceneEntries, type EpisodeProductionData } from '@basketikun/canvas-agent/drama/production-contract';
-import { compileReferenceSubmission, assertReferenceCompilation, productionImageInput } from '@basketikun/canvas-agent/reference-contract';
+import { assertReferenceCompilation, productionImageInput } from '@basketikun/canvas-agent/reference-contract';
 import { resolveH3Runtime, h3StoryboardIssues } from '@basketikun/canvas-agent/plugins/minimax-h3/runtime-params';
 import { resolveCanvasImageReferencesByIds } from '../canvas/image-references.js';
 import type { CanvasGenerationCommand } from '@basketikun/canvas-agent/generation-contract';
@@ -71,7 +73,12 @@ export function effectiveTargetInput(project: CanvasProject, nodeId: string, seg
 
 /** Freeze saved content without requiring a ready compilation or approved media. */
 export function captureCanvasInputs(project: CanvasProject, data: EpisodeProductionData, targetIds: string[], defaults: Record<string, unknown>,
-    media: (key: string) => { filePath?: string } | null | undefined): CanvasExecutionSnapshot {
+    media: (key: string) => { filePath?: string; sha256?: string | null } | null | undefined): CanvasExecutionSnapshot {
+    const archiveMetadata = new Map<string, ReturnType<typeof media>>();
+    const mediaFor = (key: string) => {
+        if (!archiveMetadata.has(key)) archiveMetadata.set(key, media(key));
+        return archiveMetadata.get(key);
+    };
     defaults = { ...defaults, canvasImageModels: Object.fromEntries(Object.entries(data.director?.assets || {}).filter(([, asset]) => asset.nodeId).map(([id, asset]) => [asset.nodeId!, productionImageModel(data.settings, data.director?.source || {}, id)])) };
     const frozen = structuredClone(project);
     (frozen as any).canvasReferenceDigests = {};
@@ -132,7 +139,15 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
                 for (const ref of rows(segment.referenceBindings).filter(ref => ref.enabled !== false)) {
                     if (!ref.storageKey && selectedByNode.has(ref.sourceNodeId)) dependencies.push({ targetId: selectedByNode.get(ref.sourceNodeId)!, nodeId: ref.sourceNodeId, bindingId: ref.id });
                 }
-                if (!dependencies.length) { const compiled = compileReferenceSubmission(frozen, { ...segment, taskMode: runtime.params.taskMode }); assertReferenceCompilation(compiled); compiledKeys = compiled.references.map(ref => String(ref.storageKey || "")).filter(Boolean); }
+                if (!dependencies.length) {
+                    const { compilation, composite, editableReferences } = compileH3Submission(
+                        frozen, segment, String(runtime.params.taskMode), key => mediaFor(key)?.sha256 || undefined);
+                    assertReferenceCompilation(compilation);
+                    if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, { meta: key => mediaFor(key) ?? null });
+                    // Count the submitted slots but pin all contributing archives, including
+                    // collapsed scene aliases and the individual panels of a virtual sheet.
+                    compiledKeys = [...new Set(editableReferences.flatMap(ref => ref.storageKey ? [ref.storageKey] : []))];
+                }
                 // Record even the built-in fallback so an old, unresolved batch can be distinguished from a new one.
                 const model = String(runtime.params.selectedVideoModel || '').trim() || H3_DEFAULT_SELECTED_VIDEO_MODEL;
                 command = { mode: 'video', operation: 'h3-run', projectId: project.id, nodeId, segmentId, model, skipCompleted: false, forceRegenerate: true, params: runtime.params };
@@ -156,7 +171,7 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
             }
             const keys = segmentId ? compiledKeys || rows((effective as any).references).map(ref => ref.storageKey || rows(frozen.referenceCatalog).find(asset => asset.id === ref.assetId)?.storageKey).filter(Boolean) : rows(command.references).map(ref => ref.storageKey).filter(Boolean);
             for (const key of keys) {
-                const sha256 = archivedMediaDigest(media(String(key)));
+                const sha256 = archivedMediaDigest(mediaFor(String(key)));
                 if (!sha256) throw new Error(`参考文件不存在：${key}`);
                 (frozen as any).canvasReferenceDigests[key] = sha256;
                 if (segmentId) {
