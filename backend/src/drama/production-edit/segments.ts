@@ -4,7 +4,7 @@ import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assem
 import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
-import { applySegmentReferenceOverrides, clipReferenceOrder, remapEditedClipPictureTags } from "../clip-inputs.js";
+import { applySegmentReferenceOverrides, clipReferenceOrder, referencePolicyMediaKey, remapEditedClipPictureTags } from "../clip-inputs.js";
 import { canvasForClipEdit } from "./storyboard.js";
 import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
@@ -66,7 +66,7 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     const index = segments.findIndex(segment => String(segment.id || "") === op.segmentId);
     if (index < 0) throw new Error(`SEGMENT_REFERENCE_TARGET_UNKNOWN: 段 ${op.segmentId} 不存在于当前源稿`);
     const current = record(segments[index].referenceOverrides);
-    // additions 按稳定 binding id 去重；同一 storageKey 也只保留一条，避免重复占 Picture 槽位。
+    // Stable IDs and equal media uses de-duplicate; a frame and a scene may intentionally use the same image.
     // append（默认）= 制作台追加；replace = 画布手工编辑后的全量清单，删除的绑定才会被移除。
     const sourceRows = op.additionsMode === "replace"
         ? (op.additions || [])
@@ -75,39 +75,31 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     const seenKeys = new Set<string>();
     for (const row of sourceRows) {
         const binding = record(row), id = String(binding.id || "");
-        const key = String(binding.storageKey || "");
-        const identity = op.canvasEdit ? [key, binding.role, binding.usage, binding.subjectId].join("\0") : key;
-        if (!id || !key || seenKeys.has(identity) || byId.has(id)) continue;
+        const key = referencePolicyMediaKey(binding);
+        if (!id || !key || seenKeys.has(key) || byId.has(id)) continue;
         byId.set(id, binding);
-        seenKeys.add(identity);
+        seenKeys.add(key);
     }
     const additions = [...byId.values()];
     const withAdditions = additions.length ? { additions } : {};
     // excluded：画布 replace 全量清单语义下，本次没有送进 additions 的派生绑定视为已删除。
     // 调用方也可显式传 excluded（与 replace 同批）；append 模式只增不删，传了才记。
-    // 排除按绑定快照整行存，投影时按 id/assetId/storageKey 认身份——binding id 会随派生口径漂移，
-    // 只认 id 会漏掉同图换 id 的派生行。
+    // Store the removed use so re-deriving a binding ID cannot resurrect it.
     const excludedRows = (op.additionsMode === "replace" || op.excluded !== undefined)
         ? [...(Array.isArray(current.excluded) ? current.excluded : []), ...(op.excluded || [])]
         : (Array.isArray(current.excluded) ? current.excluded : []);
     const additionIds = new Set(additions.map(binding => String(binding.id || "")));
-    const additionKeys = new Set(additions.map(binding => String(binding.storageKey || "")).filter(Boolean));
-    const excludedById = new Map<string, Record<string, unknown>>();
-    const excludedKeys = new Set<string>();
+    const additionKeys = new Set(additions.map(referencePolicyMediaKey));
+    const excludedByUse = new Map<string, Record<string, unknown>>();
     for (const row of excludedRows) {
-        const binding = record(row), id = String(binding.id || ""), key = String(binding.storageKey || "");
+        const binding = record(row), id = String(binding.id || ""), key = referencePolicyMediaKey(binding);
         const assetId = String(binding.assetId || "");
-        if (!id && !key && !assetId) continue;
-        // 已被本次清单重新加入的同一张图不再排除；替换时 bindingId 沿用但 storageKey 已换，
-        // 旧行必须保留在 excluded 里（投影按 storageKey 认旧图，不会误杀新图）。
-        if (key && additionKeys.has(key)) continue;
-        if (!key && id && additionIds.has(id)) continue;
-        if (id) excludedById.set(id, binding);
-        if (key) excludedKeys.add(key);
-        if (assetId) excludedKeys.add(`asset:${assetId}`);
-        if (!id && !key && assetId) excludedById.set(`asset:${assetId}`, binding);
+        if (!key && !assetId) continue;
+        // Re-adding the exact use removes its exclusion. Another use or a different image does not.
+        if (key ? additionKeys.has(key) : id && additionIds.has(id)) continue;
+        excludedByUse.set(key || `legacy:${id || assetId}`, binding);
     }
-    const excluded = [...excludedById.values()].filter(binding => String(binding.storageKey || "") || String(binding.assetId || ""));
+    const excluded = [...excludedByUse.values()];
     const withExcluded = excluded.length ? { excluded } : {};
     if (op.mode === "auto") {
         // 恢复自动排序/启停，但不丢弃用户显式加入的绑定（它们是创作内容，不是排序策略）；删除排除一并清除，派生图回来。

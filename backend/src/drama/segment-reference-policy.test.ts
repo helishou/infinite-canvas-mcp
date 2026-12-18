@@ -424,3 +424,47 @@ test("H3 and Studio persist live outfit slots through prepare without copying th
     await f.prepare("studio-reproject");
     check(studioOrder, studioPrompt);
 });
+
+test("H3 scene and tail-frame uses of one image survive a Studio edit and re-projection", async t => {
+    const f = await boundClip(t, "Scene <Picture 1>; tail <Picture 2>.");
+    const scene = slot("a", "image", "scene");
+    const tail = { ...slot("b", "image", "scene"), storageKey: scene.storageKey, usage: "last_frame" };
+    const archived = t.mock.method(f.db, "getMediaFile", (key: string) => key === scene.storageKey ? { storageKey: key } : undefined);
+    await f.service.edit("episode", f.request("h3-replace-with-same-image-different-usage", {
+        canvasEdit: f.address(), order: ["a", "b", "voice", "off"], additionsMode: "replace",
+        additions: [scene, tail, slot("voice", "audio"), slot("off", "image", "other", false)],
+        excluded: [slot("b")],
+    }));
+    assert.ok(archived.mock.calls.length);
+    const check = () => {
+        const clip = f.clip();
+        const compiled = compileReferenceSubmission(f.project(), clip, { collapseSceneSlots: true });
+        assert.deepEqual(compiled.references.filter(r => r.mediaType === "image").map(r => [r.id, r.storageKey, r.role, r.usage, r.ordinal]),
+            [["a", scene.storageKey, "scene", "reference", 1], ["b", scene.storageKey, "scene", "last_frame", 2]]);
+        assert.equal(compiled.compiledPrompt, "Scene <Picture 1>; tail <Picture 2>.");
+    };
+    check();
+
+    // Legacy callers send the same policy as Studio sans an explicit canvas address.
+    // This still writes the current Clip and must not rewrite the authored additions.
+    await f.service.edit("episode", f.request("studio-reorder-non-image", { order: ["voice", "a", "b", "off"] }));
+    const policy = (f.service.get("episode").draft.director!.source.segments as any[])[0].referenceOverrides;
+    assert.deepEqual(policy.additions.filter((r: any) => r.storageKey === scene.storageKey).map((r: any) => r.id), ["a", "b"]);
+    await f.prepare("same-media-reproject");
+    check();
+});
+
+test("source-only re-projection distinguishes semantic uses, and deletion excludes only the removed use", () => {
+    const scene = slot("scene", "image", "scene");
+    const tail = { ...scene, id: "tail", usage: "last_frame" };
+    const composition = { ...scene, id: "composition", role: "blocking" };
+    const make = (referenceBindings: any[], additions: any[] = [], excluded: any[] = []) =>
+        applySegmentReferenceOverrides({ referenceBindings }, [{ id: "seg", referenceOverrides: {
+            mode: "manual", order: ["tail", "scene", "composition"], additions, excluded,
+        } }], "seg").referenceBindings.map((r: any) => r.id);
+    assert.deepEqual(make([], [scene, tail, composition]), ["tail", "scene", "composition"]);
+    assert.deepEqual(make([scene], [tail, composition]), ["tail", "scene", "composition"]);
+    assert.deepEqual(make([scene, tail, composition], [composition], [tail]), ["scene", "composition"]);
+    assert.deepEqual(make([scene, tail, composition], [], [{ ...tail, id: "old-tail-id" }]),
+        ["scene", "composition"], "persisted exclusion survives rederived binding IDs without deleting another use");
+});

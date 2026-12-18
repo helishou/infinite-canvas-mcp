@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { clipReferenceEditFingerprint } from "@basketikun/canvas-agent/reference-contract";
 import { buildDirectorClipStoryboardOperation, createProductionEditing, registerProductionBoundaryEditor, registerProductionPromptEditor, sourceSegmentForCanvasClip } from "./production-editing";
 import { applyProductionCompilation, BackendApiError } from "@/services/backend-api";
 import i18n from "@/i18n";
@@ -199,7 +200,7 @@ test("H3 owner edit translates only the exact old canvasEdit validator rejection
         if (path.endsWith("/ops")) return Response.json(responseBody, { status: responseStatus });
         throw new Error("unexpected path " + path);
     };
-    const referenceRequest = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4", order: ["r1"], additions: [{ id: "r1" }] };
+    const referenceRequest = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4", referenceBaseline: clipReferenceEditFingerprint(live.metadata!.segments![0]), order: ["r1"], additions: [{ id: "r1" }] };
     const storyboardRequest = { nodeId: "H3", segmentId: "canvas-clip", segment: {
         id: "canvas-clip", productionClipProjection: live.metadata!.segments![0].productionClipProjection,
         storyboardShots: [{ id: "s1", duration: .5 }, { id: "s2", duration: .5 }],
@@ -387,4 +388,83 @@ test("canvas node and physical Clip identity resolve to the authoritative source
     const node = { id: "H3", metadata: { segments: [{ id: "canvas-clip", productionClipProjection: { targetId: "SOURCE_C4" } }] } };
     assert.equal(sourceSegmentForCanvasClip([node], source, "H3", "canvas-clip"), "SOURCE_C4");
     assert.throws(() => sourceSegmentForCanvasClip([{ ...node, id: "OTHER" }], source, "H3", "canvas-clip"), /TARGET_MISMATCH/);
+});
+
+test("H3 cannot post a stale ordinary Clip list after Studio replaces the reference", async t => {
+    const originalFetch = globalThis.fetch;
+    const originalLanguage = i18n.language;
+    await i18n.changeLanguage("zh-CN");
+    t.after(async () => { globalThis.fetch = originalFetch; await i18n.changeLanguage(originalLanguage); });
+    const media = (storageKey: string, usage = "reference") => ({
+        id: "ref", assetId: "asset", label: "Scene", role: "scene", storageKey, mediaType: "image", enabled: true, usage,
+    });
+    const stored = { ...node().metadata!.segments![0], referenceBindings: [media("image:old")], referenceOrder: ["ref"] };
+    const baseline = clipReferenceEditFingerprint(stored);
+    const input = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4", referenceBaseline: baseline,
+        order: ["ref"], additions: [media("image:local")] };
+    let active = structuredClone(stored);
+    let revision = 1;
+    const writes: any[] = [];
+    let pending: Promise<void> | undefined;
+    const service = createProductionEditing("canvas", node, async () => { await pending; });
+    globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/canvas/projects/canvas")) {
+            const latest = { ...node(), metadata: { segments: [active, { ...node().metadata!.segments![0], id: "other-clip", duration: revision }] } };
+            return Response.json({ ok: true, project: { revision, nodes: [latest] } });
+        }
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) {
+            const body = JSON.parse(String(init?.body));
+            writes.push(body);
+            assert.equal(body.ops[0].canvasEdit.expectedCanvasRevision, revision);
+            active = { ...active, referenceBindings: body.ops[0].additions };
+            revision++;
+            return Response.json({ ok: true, production: {} });
+        }
+        throw new Error("unexpected path " + path);
+    };
+
+    // The click waits for the preceding canvas writes. Studio replaces this
+    // exact slot first, without changing the binding ID or authored order.
+    let release!: () => void;
+    pending = new Promise<void>(resolve => { release = resolve; });
+    const outdated = service.setSegmentReferencePolicy!(input);
+    active = { ...active, referenceBindings: [media("image:studio")] };
+    revision++;
+    release();
+    await assert.rejects(outdated, /没有覆盖/);
+    assert.equal(writes.length, 0);
+    assert.equal(active.referenceBindings[0].storageKey, "image:studio");
+
+    // A user can retry from the confirmed snapshot even if a different
+    // Clip changed in the meantime. Use the current project revision only
+    // after the same Clip's authored inputs match the baseline.
+    const refreshed = { ...input, referenceBaseline: clipReferenceEditFingerprint(active), additions: [media("image:h3")] };
+    revision++;
+    await service.setSegmentReferencePolicy!(refreshed);
+    assert.equal(writes.length, 1);
+    assert.equal(active.referenceBindings[0].storageKey, "image:h3");
+
+    // A queued second action captured before the first commit must not
+    // restore the old image. The same action using the new snapshot can.
+    await assert.rejects(service.setSegmentReferencePolicy!({ ...refreshed, additions: [media("image:studio", "last_frame")] }), /没有覆盖/);
+    assert.equal(writes.length, 1);
+    const frame = { ...media("image:storyboard"), id: "frame", role: "storyboard", enabled: false };
+    active.referenceBindings.push(frame);
+    await service.setSegmentReferencePolicy!({ ...refreshed, referenceBaseline: clipReferenceEditFingerprint(active),
+        order: ["ref", "frame"], additions: [{ ...media("image:h3", "last_frame"), enabled: false }] });
+    assert.equal(writes.length, 2);
+    assert.deepEqual(writes.at(-1).ops[0].disabled, ["frame", "ref"],
+        "preserve the disabled storyboard while honoring the newly disabled ordinary reference");
+    assert.equal(active.referenceBindings[0].usage, "last_frame");
+    active.referenceBindings.push(frame);
+    await service.setSegmentReferencePolicy!({ ...refreshed, referenceBaseline: clipReferenceEditFingerprint(active),
+        order: ["ref", "frame"], additions: [media("image:h3", "last_frame")] });
+    assert.deepEqual(writes.at(-1).ops[0].disabled, ["frame"], "the newly enabled ordinary reference leaves the deny list");
+
+    const ref = active.referenceBindings[0];
+    assert.equal(clipReferenceEditFingerprint({ ...active, steps: 42, referenceBindings: [{ ...ref, ordinal: 4, url: "/media/image%3Ah3" }] }),
+        clipReferenceEditFingerprint(active), "generation settings and derived display fields do not change the editing baseline");
 });

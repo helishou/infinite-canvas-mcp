@@ -1,5 +1,6 @@
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
+import { canonicalProduction } from "../drama/production-canonical.js";
 import { validateH3CharacterGroups } from "./character-reference-contract.js";
 export { productionImageInput, type ProductionImageInput, type ProductionImageReference } from "./production-image-input.js";
 export { characterImageKey, resolveCharacterImageKeys, characterReferenceUpdates, h3CharacterSourceFromNode, syncH3CharacterGroupSource, type CharacterImageSelection, type H3CharacterSource } from "./character-image-selection.js";
@@ -436,6 +437,20 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
     return { semanticPrompt, compiledPrompt: sceneProjection.prompt, bindings, references: sceneProjection.references, issues, migratedLegacyRefs, labelMap: submissionLabelMap, labelMapHash: labelMapHash(submissionLabelMap),
         ...(Object.keys(sceneProjection.aliases).length ? { sceneReferenceAliases: sceneProjection.aliases,
             sceneAuthoredOrdinals: Object.fromEntries(references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) } : {}) };
+}
+
+/** Baseline of the ordinary slots an H3 full-list edit can overwrite. */
+export function clipReferenceEditFingerprint(segment: Record<string, unknown>) {
+    const ordinary = referenceBindingsOf(segment).bindings.filter(ref => !["storyboard", "keyframe"].includes(ref.role));
+    const groups = Object.values(recordOf(segment.h3CharacterGroups)).flatMap(group => characterGroupBindings(recordOf(group)));
+    const known = new Set([...ordinary, ...groups].map(ref => ref.id));
+    const order = (Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).filter(id => known.has(id));
+    const normalized = applyReferenceOrder(ordinary, order, ref => ref.id).map(ref => {
+        // UI numbering and the transport URL of an archived image are derived.
+        const { order: _order, ordinal: _ordinal, url, ...binding } = ref as ReferenceBinding & { order?: unknown; ordinal?: unknown };
+        return { ...binding, ...(!binding.storageKey && url ? { url } : {}) };
+    });
+    return canonicalProduction([[...new Set([...order, ...known])], normalized]);
 }
 
 /** Scope a server-only digest/sheet plan to the authored Clip inputs which can alter it.

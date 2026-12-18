@@ -1,6 +1,7 @@
 import i18n from "@/i18n";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
+import { clipReferenceEditFingerprint } from "@basketikun/canvas-agent/reference-contract";
 import { productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { nanoid } from "nanoid";
 import { applyProductionCompilation, BackendApiError, compileProduction, editEpisodeProduction, fetchBackendProject, fetchCanvasStoryboardTracks, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionCompilation, fetchProductionWorkbench, prepareProductionTargets, type ProductionCompilationStatus, type ProductionTarget } from "@/services/backend-api";
@@ -463,11 +464,18 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         if (!clip || clip.productionClipProjection?.targetId !== input.targetId) {
             throw new Error("STORYBOARD_PROJECTION_MISMATCH");
         }
+        if (input.referenceBaseline !== clipReferenceEditFingerprint(clip)) {
+            throw new Error(i18n.t("canvasRecovery.h3ReferenceConflict"));
+        }
         const { owner, production } = await readFormalOwner(input.targetId);
+        // The new rows carry H3's enablement intent. Keep untouched rows (for
+        // example storyboard frames), but do not replay toggles from the baseline.
+        const editedIds = new Set([...input.additions, ...(input.excluded || [])].map(ref => String(ref.id)));
+        const disabled = [...rows(clip.referenceBindings).filter(ref => !editedIds.has(String(ref.id))), ...input.additions]
+            .filter(ref => ref.enabled === false).map(ref => String(ref.id));
         await editAtomicCanvasClip(owner, production.revision, {
             type: "set_segment_reference_policy", segmentId: input.targetId,
-            mode: "manual", order: input.order,
-            disabled: rows(clip.referenceBindings).filter(ref => ref.enabled === false).map(ref => String(ref.id)),
+            mode: "manual", order: input.order, disabled,
             additions: input.additions, additionsMode: "replace",
             ...(input.excluded?.length ? { excluded: input.excluded } : {}),
             canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },

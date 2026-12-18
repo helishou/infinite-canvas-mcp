@@ -3,6 +3,7 @@ import { getReact } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { readDefaultLayoutPanes } from "../services/h3-defaults";
 import { inferReferenceRole } from "../services/h3-data";
+import { clipReferenceEditFingerprint } from "../../../../../canvas-agent/src/canvas/reference-contract";
 
 export const H3_LOCAL_VIEW_DEFAULTS = {
     selectedSegmentId: "",
@@ -30,14 +31,15 @@ const localKeys = new Set(Object.keys(H3_LOCAL_VIEW_DEFAULTS));
 const productionStoryboardFields = ["referenceBindings", "referenceOrder", "refs", "refItems", "storyboardShots", "storyboardDurations", "storyboardModeEnabled"] as const;
 
 const isDerivedFrameRole = (ref: Record<string, unknown>) => ["storyboard", "keyframe"].includes(String(inferReferenceRole(ref as any)));
+const referenceUse = (ref: Record<string, unknown>) => ref.usage === "first_frame" || ref.usage === "last_frame" ? ref.usage : "reference";
 
 /** 普通参考（非分镜格）变化：正式 Clip 走制作稿回写；普通 Clip 仍直接落画布。 */
-function ordinaryReferenceEditChanged(before: Record<string, any>, after: Record<string, any>) {
+export function ordinaryReferenceEditChanged(before: Record<string, any>, after: Record<string, any>) {
     const fingerprint = (segment: Record<string, any>) => {
         const bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref));
         const order = new Map((Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).map((id: string, index: number) => [id, index]));
         bindings.sort((a: Record<string, any>, b: Record<string, any>) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
-        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", ref.enabled !== false]));
+        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", referenceUse(ref), ref.enabled !== false]));
     };
     return fingerprint(before) !== fingerprint(after);
 }
@@ -180,7 +182,8 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                         .filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref))
                         .filter((ref: Record<string, unknown>) => {
                             const id = String(ref.id || ""), key = String(ref.storageKey || "");
-                            return !(id ? additions.some(candidate => candidate.id === id && candidate.storageKey === ref.storageKey)
+                            return !(id ? additions.some(candidate => candidate.id === id && candidate.storageKey === ref.storageKey
+                                && candidate.role === ref.role && referenceUse(candidate) === referenceUse(ref))
                                 : key && additionKeys.has(key));
                         })
                         .filter((ref: Record<string, unknown>, index: number, all: Array<Record<string, unknown>>) =>
@@ -190,7 +193,7 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                     const order = (Array.isArray(segment.referenceOrder) ? segment.referenceOrder
                         : (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map((ref: Record<string, unknown>) => ref.id))
                         .filter((id: unknown): id is string => typeof id === "string" && Boolean(id));
-                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, order, additions, ...(excluded.length ? { excluded } : {}) });
+                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, order, additions, referenceBaseline: clipReferenceEditFingerprint(before), ...(excluded.length ? { excluded } : {}) });
                     if (!result.sourceSaved) throw new Error("制作台未保存段参考清单更改。");
                 }
                 if (nextSegments && ordinaryPatch.segments) {

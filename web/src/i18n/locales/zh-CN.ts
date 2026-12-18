@@ -9,6 +9,7 @@ export default {
         details: "详细堆栈",
     },
     canvasRecovery: {
+        h3ReferenceConflict: "本段参考已在其他窗口更新，这次没有覆盖。请查看本段最新参考，再重做刚才的编辑。",
         h3ProductionVersionMismatch: "前后端版本不一致，这次 H3 修改未保存。请把前端和 Backend 更新到同一版本，重新构建并重启 Backend，然后刷新页面再试。",
         suggestions: "改写候选", localDrafts: "本机草稿", loading: "正在读取…",
         summary: "{{pending}} 条待确认 · {{count}} 条记录", refresh: "刷新", empty: "当前画布没有改写候选",

@@ -91,7 +91,7 @@ try {
     if (await routeError.isVisible()) throw new Error(await routeError.locator("..").textContent());
     await page.locator('[data-studio-continuity] [data-continuity-shot-id="SH03"].is-selected').waitFor();
     const opsPath = "/drama/episodes/ep/production/ops";
-    const otherPath = "/canvas/projects/canvas/production/ops";
+    const otherPath = opsPath;
     const writes = [];
     page.on("request", request => {
         if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/production/ops")) writes.push(request.postDataJSON());
@@ -228,7 +228,7 @@ try {
     console.log("PASS: deletion and undo, no duplicate writes");
     // Two independent editors have read r4. Delay only the second request in
     // transit; both run through real authenticated HTTP handlers without mocks.
-    const other = await openEditor(origin + "/director/canvas?workspace=continuity");
+    const other = await openEditor(studioUrl);
     await visible(other);
     const draft = async (tab, state) => {
         const cell = tab.locator('[data-continuity-track="F_GRIP:SH01"]');

@@ -3074,6 +3074,15 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         void handleSavePrompt().then((ok) => { if (ok) next(); });
     };
 
+    // Keep the editor focused until this action owns saving; blur would start another save before click.
+    const keepPromptFocusForCanvas = (event: React.MouseEvent<HTMLButtonElement>) => { if (promptDirty) event.preventDefault(); };
+    const openEditingSegmentInCanvas = async () => {
+        if (!editingSegmentId || savingPrompt || (promptDirty && !(await handleSavePrompt()))) return;
+        setSelected(new Set([editingSegmentId]));
+        setEditIdx(null);
+        onOpenCanvas(editingSegmentId);
+    };
+
     // ===== #8 段级音色：真值在画布 H3 段 h3CharacterGroups[].voiceEnabled，随本段视频请求发送 =====
     const [segmentVoices, setSegmentVoices] = useState<SegmentVoiceView[]>([]);
     const voicesLoading = Boolean(editingSegmentId && panelCanvas.isFetching && !panelSnapshot.target);
@@ -4313,7 +4322,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </span>
                         {/* 影策 segment-dialog 头部动作：精修镜头下拉 + 上一段/下一段，和关闭按钮同一行。 */}
                         <span className="flex shrink-0 items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
-                            <button type="button" onClick={() => { const card = cards[editIdx]; if (card) { setSelected(new Set([card.id])); onOpenCanvas(card.id); } }}
+                            <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
                                 style={{ fontSize: 13 }} className="flex h-[34px] items-center gap-[6px] rounded-[8px] border border-border px-2 text-muted-foreground transition hover:border-foreground/25 hover:text-foreground" data-studio-seg-refine>
                                 <Wand2 className="size-4" /> 精修镜头
                             </button>
@@ -4334,7 +4343,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                         </div>
                         <div className="flex gap-2">
                             <button type="button" onClick={() => guardPromptDiscard(() => setEditIdx(null))} style={{ fontSize: 12 }} className="h-7 rounded-[8px] border border-border px-3 text-muted-foreground">关闭</button>
-                            <button type="button" onClick={() => onOpenCanvas(cards[editIdx ?? -1]?.id)} style={{ fontSize: 12 }} className="h-7 rounded-[8px] border border-border px-3 text-muted-foreground" data-studio-seg-to-canvas>在画布中精修</button>
+                            <button type="button" disabled={savingPrompt} onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()} style={{ fontSize: 12 }} className="h-7 rounded-[8px] border border-border px-3 text-muted-foreground" data-studio-seg-to-canvas>在画布中精修</button>
                             {/* 影策 segment-dialog.tsx:747 没有「保存提示词」按钮：失焦/⌘↵ 自动保存，这里不再放显式按钮。 */}
                         </div>
                     </div>
@@ -4780,11 +4789,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                     {b.groupId ? (
                                                                         <button type="button" data-studio-ref-h3={b.id}
                                                                             disabled={savingPrompt}
-                                                                            onClick={async () => {
-                                                                                if (promptDirty && !(await handleSavePrompt())) return;
-                                                                                setEditIdx(null);
-                                                                                onOpenCanvas(c.id);
-                                                                            }}
+                                                                            onMouseDown={keepPromptFocusForCanvas} onClick={() => void openEditingSegmentInCanvas()}
                                                                             className="mt-1 rounded-full border border-border px-2 py-1 text-[11px] hover:bg-muted">
                                                                             到画布 H3 管理角色图
                                                                         </button>

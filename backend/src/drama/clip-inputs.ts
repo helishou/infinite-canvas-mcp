@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { buildCharacterGroupFromExistingNode } from "@basketikun/canvas-agent/plugins/minimax-h3/character-groups";
 import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character-image-selection";
-import { characterGroupBindings, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
+import { characterGroupBindings, inferReferenceRole, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { assertReferenceCompilation, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
@@ -32,6 +32,15 @@ export function clipReferenceOrder(requested: Iterable<string>, stored: Iterable
     return [...new Set([...requested, ...ordinary])].filter(id => active.has(id));
 }
 
+/** Production policy scopes archived media by its authored use, not only its bytes or regenerated binding ID. */
+export function referencePolicyMediaKey(binding: Record<string, unknown>) {
+    const key = String(binding.storageKey || "").trim();
+    if (!key) return "";
+    const usage = ["first_frame", "last_frame"].includes(String(binding.usage)) ? binding.usage : "reference";
+    return JSON.stringify([key, inferReferenceRole(binding), usage, binding.subjectId || "", binding.pictureBindingId || "",
+        binding.retentionLevel || "", Array.isArray(binding.picturePurpose) ? [...new Set(binding.picturePurpose)].sort() : []]);
+}
+
 /**
  * 段级参考图策略从真值（director.source.segments[].referenceOverrides）投影到 H3 Clip。
  * 单一数据源口径：段参考绑定只有一份权威清单 —— director.source.shots 的结构化引用
@@ -43,8 +52,8 @@ export function clipReferenceOrder(requested: Iterable<string>, stored: Iterable
  * segment.referenceBindings/referenceOrder 后返回同一对象。
  * 重排/启停编译已产出的绑定身份；excluded 是画布手工删除的派生绑定，投影时必须真正过滤掉，
  * 否则每次 prepare 都会把已删的场景/角色图派生回来（实测：删 Picture 1 后 prepare 投影复活）。
- * 排除只认 storageKey（媒体主键）：删除命中被删图的 key，替换时旧图 key 被排除、新图 key
- * 不在排除集里不会被误杀；assetId/binding id 不参与判定（同资产换图/同 id 替换都会误杀新图）。
+ * 排除按归档键和原用途匹配：同一素材作为首尾帧、场景、构图等不同用途不会彼此误删。
+ * 不用 assetId/binding id 代替媒体身份：同资产换图或重投影后，旧图排除、新图保留。
  * auto 且无新增/排除时不干预自动派生。order/disabled 是 H3 Clip 上稳定的 binding ID；
  * 未列入 order 的绑定保持原相对顺序排在末尾。
  */
@@ -57,21 +66,14 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
     const excluded = (Array.isArray(policy.excluded) ? policy.excluded : []).map(object);
     // auto 且无新增/排除时完全不干预（既有契约：自动派生不改写排序/启停）。
     if (policy.mode !== "manual" && !additions.length && !excluded.length) return segment;
-    const excludedKeys = new Set(excluded.map(binding => String(binding.storageKey || "")).filter(Boolean));
-    // 身份口径只认 storageKey（媒体主键）：删除命中被删图的 key，替换时旧图 key 被排除、
-    // 新图 key 不在排除集里不会被误杀。assetId/binding id 不参与排除判定（同资产换图/同 id 替换都会误杀新图）。
-    const isExcluded = (binding: Record<string, any>) => {
-        const key = String(binding.storageKey || "");
-        return Boolean(key) && excludedKeys.has(key);
-    };
-    const existing = (segment.referenceBindings as Array<Record<string, any>>).map(object).filter(binding => !isExcluded(binding));
+    const excludedKeys = new Set(excluded.map(referencePolicyMediaKey).filter(Boolean));
+    const existing = (segment.referenceBindings as Array<Record<string, any>>).map(object)
+        .filter(binding => !excludedKeys.has(referencePolicyMediaKey(binding)));
     const seenIds = new Set(existing.map(binding => String(binding.id || "")));
-    const seenKeys = new Set(existing.map(binding => String(binding.storageKey || "")));
+    const seenKeys = new Set(existing.map(referencePolicyMediaKey));
     const appended = additions.filter(binding => {
-        const key = String(binding.storageKey || "");
-        // additions 是用户本次明确加入的清单：只按 storageKey 排除（同图重加即恢复），
-        // 不按 id/assetId 连带排除替换进来的新图。
-        if (key && excludedKeys.has(key)) return false;
+        const key = referencePolicyMediaKey(binding);
+        if (excludedKeys.has(key)) return false;
         const id = String(binding.id || "");
         if (!id || !key || seenIds.has(id) || seenKeys.has(key)) return false;
         seenIds.add(id); seenKeys.add(key); return true;

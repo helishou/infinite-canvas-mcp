@@ -1,6 +1,6 @@
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import { refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
+import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
 import { requireStudioLiveClip, studioClipHistoryRows, studioLiveClipIndex, studioPhysicalClipIdCounts } from "./studio-live-clips";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -801,6 +801,18 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         enabled: detailReady && Boolean(currentCanvasId),
         select: selectClipMedia,
     });
+
+    useEffect(() => {
+        if (!detailReady || !currentEpisodeId || !currentCanvasId) return;
+        // The overlay leaves Studio mounted. Browser focus does not change when it
+        // closes; a confirmed H3 write must also retire the underlying stale cache.
+        const onCommitted = (event: Event) => {
+            if ((event as CustomEvent<{ canvasId?: string }>).detail?.canvasId !== currentCanvasId) return;
+            void refreshStudioClipInputs(queryClient, [backendUrl, dramaId], currentEpisodeId, currentCanvasId);
+        };
+        window.addEventListener("drama-production:refresh-storyboard-track", onCommitted);
+        return () => window.removeEventListener("drama-production:refresh-storyboard-track", onCommitted);
+    }, [backendUrl, currentCanvasId, currentEpisodeId, detailReady, dramaId, queryClient]);
 
     // 先订阅当前集的制作稿、批次和画布，避免直达末集时排在整剧请求后面。
     // 全剧状态仍并行读取；同一个 query key 复用当前集请求，不猜测 URL 尚未选中的集。
