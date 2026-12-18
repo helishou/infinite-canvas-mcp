@@ -95,16 +95,22 @@ try {
     };
     // Users reach the same ledger from the new Studio's primary navigation.
     const emptyPage = await openEditor(origin + "/drama-studio?dramaId=drama&episodeId=empty&workspace=continuity");
-    const emptyCard = emptyPage.locator("[data-continuity-shot-empty]");
-    await emptyCard.getByText("没有登记可跟踪的状态").waitFor();
-    assert.equal(await emptyPage.locator("[data-continuity-shot-id], .continuity-live-inspector").count(), 0);
-    if (process.env.CONTINUITY_PROOF_DIR) await emptyPage.screenshot({ path: join(process.env.CONTINUITY_PROOF_DIR, "studio-continuity-empty.png"), animations: "disabled" });
-    await emptyCard.getByRole("button", { name: "新增状态项" }).click();
-    const addState = emptyPage.getByRole("dialog", { name: "新增状态项" });
-    await addState.locator('[data-continuity-form-group="facts"]').waitFor();
-    assert.equal(await emptyPage.locator('[data-continuity-studio-view="workbench"]').count(), 1);
-    await emptyPage.keyboard.press("Escape");
-    await addState.waitFor({ state: "hidden" });
+    const emptyGrid = emptyPage.locator("[data-continuity-timeline]");
+    await emptyGrid.locator('[data-continuity-register="SUB_CUI:SH03"]').click();
+    const observation = emptyGrid.locator("[data-continuity-observation]");
+    await observation.getByRole("textbox", { name: "跟踪项" }).fill("衣装");
+    await observation.getByRole("textbox", { name: "本镜确认的状态" }).fill("素白");
+    await emptyPage.getByRole("button", { name: "确认这次变化" }).click();
+    assert.deepEqual(service.get("empty").draft.director.source.ledger.facts, []);
+    await emptyPage.locator("[data-continuity-save-action]").click();
+    await emptyPage.getByText("已保存账本", { exact: true }).waitFor();
+    const emptySaved = service.get("empty").draft.director.source.ledger;
+    assert.equal(emptySaved.facts[0].object_id, "C_CUI");
+    assert.equal(emptySaved.initial[0].value, "unknown");
+    assert.deepEqual(emptySaved.events.map(row => [row.shot_id, row.before, row.after]), [["SH03", "unknown", "素白"]]);
+    await emptyPage.reload();
+    await emptyGrid.locator(`[data-continuity-track="${emptySaved.facts[0].id}:SH01"]`).getByText("尚未确认").waitFor();
+    if (process.env.CONTINUITY_PROOF_DIR) await emptyPage.screenshot({ path: join(process.env.CONTINUITY_PROOF_DIR, "studio-continuity-first-observation.png"), animations: "disabled" });
     await emptyPage.context().close();
 
     const entryPage = await openEditor(origin + "/drama-studio?dramaId=drama&episodeId=ep");
@@ -291,6 +297,7 @@ try {
     assert.match(await page.locator('[data-continuity-shot-id="SH01"]').getAttribute("class"), /is-selected/);
     assert.equal(writes.length, 1);
     if (process.env.CONTINUITY_PROOF_DIR) await page.screenshot({ path: join(process.env.CONTINUITY_PROOF_DIR, "studio-continuity-located.png"), animations: "disabled" });
+    await inline.getByRole("button", { name: "编辑此事件" }).click();
     await select(page, "变化后", released);
     const corrected = await write(3, ["events"]);
     assert.deepEqual(corrected.events, [{ ...event, after: "released", local_frame: event.local_frame }]);
@@ -299,7 +306,8 @@ try {
     await refresh(released);
     const remove = async () => {
         await label.click();
-        await inline.getByRole("button", { name: "删除", exact: true }).click();
+        await inline.locator("[data-continuity-event-actions]").click();
+        await page.locator(".ant-popover:visible").getByRole("button", { name: /^删\s*除$/ }).click();
         const modal = page.locator(".ant-modal-confirm");
         await modal.getByRole("button", { name: /删\s*除/ }).click();
         await modal.waitFor({ state: "hidden" });

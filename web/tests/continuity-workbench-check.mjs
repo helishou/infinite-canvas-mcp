@@ -59,6 +59,9 @@ try {
         assert.doesNotMatch(await grid.innerText(), /镜内第|按帧微调|发生时刻/);
     };
     await label.click();
+    assert.match(await inspector.innerText(), /尚未抓住顺子的手臂.*→.*左手握住顺子的右上臂/);
+    assert.equal(await inspector.locator('[aria-label="变化后"]').count(), 0);
+    await inspector.getByRole("button", { name: "编辑此事件" }).click();
     assert.match(await inspector.innerText(), /变化前/);
     assert.match(await inspector.locator('.ant-select:has([aria-label="变化后"])').innerText(), new RegExp(after));
     assert.equal(await inline.count(), 0);
@@ -88,7 +91,8 @@ try {
     assert.ok(appended.events[1].local_frame > 24);
     assert.equal(appended.events[1].before, "released");
     await grid.locator('[data-continuity-event="' + appended.events[1].id + '"]').click();
-    await inspector.getByRole("button", { name: "删除", exact: true }).click();
+    await inspector.locator("[data-continuity-event-actions]").click();
+    await page.locator(".ant-popover:visible").getByRole("button", { name: /^删\s*除$/ }).click();
     const modal = page.locator(".ant-modal-confirm");
     await modal.waitFor();
     assert.match(await modal.innerText(), /翠子伸手抓住顺子/);
@@ -103,7 +107,8 @@ try {
     await page.goto(url);
     await grid.getByRole("button", { name: "只看变化", exact: true }).click();
     await label.click();
-    await inspector.getByRole("button", { name: "删除", exact: true }).click();
+    await inspector.locator("[data-continuity-event-actions]").click();
+    await page.locator(".ant-popover:visible").getByRole("button", { name: /^删\s*除$/ }).click();
     await modal.getByRole("button", { name: /删\s*除/ }).click();
     const empty = grid.locator("[data-continuity-shot-empty]");
     await empty.locator("[data-continuity-save-action]").waitFor();
@@ -127,26 +132,36 @@ try {
     await grid.locator('[data-continuity-shot-id="SH02"]').click();
     await grid.getByText("未选中出镜状态", { exact: true }).waitFor();
     await page.goto(url + "?scenario=empty-ledger");
-    const starter = page.locator("[data-continuity-shot-starter]");
-    const chooseShot = starter.getByRole("combobox", { name: "选择镜头" });
-    await chooseShot.click();
-    await page.locator(".ant-select-dropdown:visible").getByText(/院子空镜/).click();
-    await starter.getByText(/没有已登记的出镜主体/).waitFor();
-    assert.equal(await starter.getByRole("button", { name: "翠子", exact: true }).count(), 0);
-    await chooseShot.click();
-    await page.locator(".ant-select-dropdown:visible").getByText(/再次出镜/).click();
-    await starter.getByRole("button", { name: "翠子", exact: true }).click();
-    const factDialog = page.getByRole("dialog");
-    await factDialog.getByText("翠子", { exact: true }).waitFor().catch(async error => { throw new Error(await factDialog.innerText(), { cause: error }); });
-    await factDialog.getByRole("textbox", { name: /需要追踪什么/ }).fill("衣装");
-    await factDialog.getByRole("textbox", { name: /合法状态值/ }).fill("素白, 黑金");
-    await factDialog.getByRole("button", { name: "登记事实" }).click();
-    await starter.waitFor({ state: "hidden" });
-    assert.equal(await save.count(), 1);
-    assert.equal((await saveOnce(1)).facts[0].object_id, "C_CUI");
+    assert.equal(await grid.locator("[data-continuity-shot-id]").count(), 4);
+    const missing = grid.locator('[data-continuity-absent="SUB_CUI:SH02"]');
+    assert.equal(await missing.innerText(), "");
+    assert.equal(await missing.locator("button").count(), 0);
+    const registration = grid.locator('[data-continuity-register="SUB_CUI:SH03"]');
+    await registration.click();
+    const observation = inspector.locator("[data-continuity-observation]");
+    await observation.getByRole("textbox", { name: "跟踪项" }).fill("衣装");
+    await observation.getByRole("textbox", { name: "本镜确认的状态" }).fill("素白");
+    await inspector.getByRole("button", { name: "取消新增" }).click();
+    await observation.waitFor({ state: "hidden" });
+    assert.deepEqual((await readLedger()).facts, []);
+    assert.equal(await save.count(), 0);
+    await registration.click();
+    await observation.getByRole("textbox", { name: "跟踪项" }).fill("衣装");
+    await observation.getByRole("textbox", { name: "本镜确认的状态" }).fill("素白");
+    await inspector.getByRole("button", { name: "确认这次变化" }).click();
+    const firstSaved = await saveOnce(1);
+    const firstId = firstSaved.facts[0].id;
+    assert.equal(firstSaved.facts[0].object_id, "C_CUI");
+    assert.deepEqual(firstSaved.initial, [{ timeline_id: "T", fact_id: firstId, value: "unknown" }]);
+    assert.equal(firstSaved.events[0].shot_id, "SH03");
+    assert.equal(firstSaved.events[0].before, "unknown");
+    assert.equal(firstSaved.events[0].after, "素白");
+    assert.deepEqual(firstSaved.requirements[0].event_ids, [firstSaved.events[0].id]);
+    assert.match(await grid.locator(`[data-continuity-track="${firstId}:SH01"]`).innerText(), /尚未确认/);
+    assert.match(await grid.locator(`[data-continuity-track="${firstId}:SH04"]`).innerText(), /素白/);
     await page.goto(url + "?scenario=empty-ledger&readonly");
-    await starter.waitFor();
-    assert.equal(await starter.getByRole("button").count(), 0);
+    await grid.locator('[data-continuity-shot-id="SH03"]').waitFor();
+    assert.equal(await grid.locator("[data-continuity-register]").count(), 0);
     await page.goto(url + "?scenario=appearances");
     const appearanceNav = inspector.getByRole("navigation", { name: "同一状态的出镜镜头" });
     const previousAppearance = appearanceNav.getByRole("button", { name: "上次出镜" });
@@ -202,16 +217,22 @@ try {
         await item.and(page.locator(":focus")).waitFor();
         } else {
             assert.equal(await inline.count(), 0);
-            assert.match(await inspector.innerText(), /变化前/);
+            assert.match(await inspector.innerText(), /尚未抓住顺子的手臂 → 左手握住顺子的右上臂/);
             await assertShotOnly();
         }
         assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true);
         assert.equal(await page.getByTestId("continuity-ledger").getAttribute("data-saves"), "0");
-        if (width <= 720) await grid.getByRole("button", { name: "状态轨道" }).click();
-        await grid.getByRole("button", { name: "新增状态项" }).click();
-        const stateForm = page.locator('[data-continuity-form-group="facts"]');
-        await stateForm.waitFor();
-        await stateForm.locator(":focus").waitFor({ state: "attached" });
+        if (width <= 720) {
+            await grid.getByRole("button", { name: "状态轨道" }).click();
+            await grid.getByRole("button", { name: "新增状态项" }).click();
+            const stateForm = page.locator('[data-continuity-form-group="facts"]');
+            await stateForm.waitFor();
+            await stateForm.locator(":focus").waitFor({ state: "attached" });
+        } else {
+            assert.equal(await grid.getByRole("button", { name: "新增状态项" }).count(), 0);
+            await grid.locator('[data-continuity-register="SUB_CUI:SH01"]').click();
+            await inspector.locator("[data-continuity-observation]").waitFor();
+        }
     }
 
     await page.setViewportSize({ width: 390, height: 844 });

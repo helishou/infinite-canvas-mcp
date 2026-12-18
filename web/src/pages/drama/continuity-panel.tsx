@@ -1,9 +1,9 @@
 import { analyzeContinuityDeletion, applyContinuityDeletion, restoreContinuityDeletion, continuityLedgerEntryId, continuityLedgerFactDescriptions, type ContinuityLedgerCollection } from "./continuity-ledger-mutations";
 import { appendContinuityHold, appendContinuityExemption, normalizedContinuityValues } from "./continuity-ledger-evidence";
 import { useBlocker } from "react-router-dom";
-import { appendContinuityChange, type ContinuityChangeInput } from "./continuity-event-draft";
+import { appendContinuityChange, appendContinuityFirstObservation, type ContinuityChangeInput } from "./continuity-event-draft";
 import { ContinuityTimelineWorkbench, useCompactContinuityEditor } from "./continuity-timeline-workbench";
-import { continuityLocalFrame, continuityReadProjection, continuityEventPositionIssues, continuityPreviewStatus, continuitySourceBlocks, continuityBlocksForShot, continuityDefaultEvidenceBlockId, continuityWorkbenchSource } from "./continuity-timeline-model";
+import { continuityLocalFrame, continuityReadProjection, continuityEventPositionIssues, continuityPreviewStatus, continuitySourceBlocks, continuityBlocksForShot, continuityDefaultEvidenceBlockId, continuityWorkbenchSource, continuityTimelineShots } from "./continuity-timeline-model";
 import { ChevronDown, CircleHelp } from "lucide-react";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Alert, App, Button, Dropdown, Input, message, Modal, Popover, Select, Switch, Tag } from "antd";
@@ -230,15 +230,22 @@ export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sour
   const latestLedger = useRef(ledger); latestLedger.current = ledger;
   const createChange = async (input: ContinuityChangeInput): Promise<string | undefined> => {
     const contextKey = activeEditContext.current.key;
-    const shot = shots.find(row => row.id === input.shotId);
+    const first = Boolean(input.newFact);
+    const targets = first && workbenchSource ? continuityTimelineShots(workbenchSource, latestLedger.current, workbenchShots) : shots;
+    const shot = targets.find(row => row.id === input.shotId);
     const block = input.sourceBlockId ? continuityBlocksForShot({ ...source, script_scenes: scenes, shots }, sourceBlocks, shot).find(row => row.id === input.sourceBlockId) : undefined;
     if (!shot || input.sourceBlockId && !block) return;
     try {
       const digest = block ? await sourceDigest(block.sceneId, block.sourceBlock) : undefined;
       if (!activeEditContext.current.alive || !activeEditContext.current.editable || activeEditContext.current.busy || activeEditContext.current.key !== contextKey) { message.warning(t("director.workspace.continuity.subjectTimeline.sourceChanged")); return; }
-      const result = appendContinuityChange(latestLedger.current, shots, input, digest, id, true, subjectAssembly);
+      const result = first
+        ? appendContinuityFirstObservation(latestLedger.current, targets, records(workbenchSource?.subject_registry), input, digest, id, subjectAssembly)
+        : appendContinuityChange(latestLedger.current, targets, input, digest, id, true, subjectAssembly);
       latestLedger.current = result.ledger; setLedger(result.ledger); return result.eventId;
-    } catch (error) { message.error(t("director.atomic.eventError." + (error instanceof Error ? error.message : "INVALID_EVENT_FRAME"))); }
+    } catch (error) {
+      const code = error instanceof Error ? error.message : "INVALID_EVENT_FRAME";
+      message.error(code === "FIRST_OBSERVATION_DUPLICATE" ? t("director.workspace.continuity.subjectTimeline.observationDuplicate") : t("director.atomic.eventError." + code));
+    }
   };
   const changeEventEvidence = async (eventId: string, blockId: string): Promise<boolean> => {
     const contextKey = activeEditContext.current.key;
@@ -391,11 +398,11 @@ export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sour
         </label>}
         <Select size="small" aria-label={t("director.workspace.continuity.snapshot")} value={report?.snapshot || "draft"} options={[{ value: "draft", label: t("director.workspace.continuity.snapshotDraft") }, { value: "published", label: t("director.workspace.continuity.snapshotPublished") }]} onChange={value => { if (changeDraft) { message.warning(t("director.workspace.continuity.subjectTimeline.finishDraft")); return; } onSnapshot?.(value); }} />
         <Tag color={stateLabel === "passed" ? "green" : ["blocked", "stale"].includes(stateLabel) ? "red" : "gold"}>{stateLabel === "unsaved" ? t("director.workspace.continuity.subjectTimeline.uncheckedDraft") : t(`director.workspace.continuity.status.${stateLabel}`)}</Tag>
-        {report?.report?.semanticDiscovery === "not_performed" && <span className="text-xs text-muted-foreground" title={t("director.workspace.continuity.registeredCoverageOnly")}>{t("director.workspace.continuity.subjectTimeline.registeredOnlyBrief")}</span>}
-        {checkBlockReason && <span className="text-xs text-muted-foreground" role="status" data-continuity-check-blocked>{t(`director.workspace.continuity.subjectTimeline.${checkBlockReason}`)}</span>}
+        {!saveInTimeline && report?.report?.semanticDiscovery === "not_performed" && <span className="text-xs text-muted-foreground" title={t("director.workspace.continuity.registeredCoverageOnly")}>{t("director.workspace.continuity.subjectTimeline.registeredOnlyBrief")}</span>}
+        {!saveInTimeline && checkBlockReason && <span className="text-xs text-muted-foreground" role="status" data-continuity-check-blocked>{t(`director.workspace.continuity.subjectTimeline.${checkBlockReason}`)}</span>}
         {!saveInTimeline && ledgerSaveAction}
         <div className="flex items-center gap-1">
-          <Button data-continuity-check-action size="small" loading={busy} disabled={checkBlocked} onClick={() => void checkSavedLedger()}>{t("director.workspace.continuity.subjectTimeline.checkSaved")}</Button>
+          {!saveInTimeline && <Button data-continuity-check-action size="small" loading={busy} disabled={checkBlocked} onClick={() => void checkSavedLedger()}>{t("director.workspace.continuity.subjectTimeline.checkSaved")}</Button>}
           {inStudio && activeView !== "issues" && <Button data-continuity-open-issues size="small" type="text" disabled={Boolean(changeDraft)} onClick={() => selectView("issues")}>{t("director.workspace.continuity.view.issues")}{reportCurrent && issues.length > 0 && <span className="continuity-issue-count">{issues.length}</span>}</Button>}
           {inStudio && activeView === "workbench" && <Button data-continuity-open-records size="small" type="text" disabled={Boolean(changeDraft)} onClick={() => selectView("ledger")}>{t("director.workspace.continuity.subjectTimeline.records")}</Button>}
           <Popover trigger="click" title={t("director.workspace.tab.continuity")} content={<div className="max-w-[min(28rem,75vw)] space-y-2 text-sm leading-6"><p>{t("director.workspace.continuity.semanticLimit")}</p>{report?.report?.semanticDiscovery === "not_performed" && <p>{t("director.workspace.continuity.registeredCoverageOnly")}</p>}<p>{t("director.workspace.continuity.lastChecked")}: {report?.checkedAt ? new Date(report.checkedAt).toLocaleString() : t("director.workspace.continuity.neverChecked")} · {t("director.workspace.continuity.scopeCount", { count: report?.report?.selectedTargets?.length || 0 })}</p></div>}><Button type="text" size="small" aria-label={`${t("director.workspace.tab.continuity")} · ${t("common.details")}`} icon={<CircleHelp className="size-4" />} /></Popover>
@@ -415,7 +422,7 @@ export function ContinuityPanel({ focusShotId, ledger: savedLedger, source, sour
     {invalidLedgerDraft && <Alert type="warning" showIcon message={t("director.atomic.invalidDraft")} description={<details><summary>{t("director.atomic.reviewDraft")}</summary><pre className="max-h-48 overflow-auto whitespace-pre-wrap text-xs">{draftValue}</pre><Button disabled={busy} size="small" onClick={() => { baselineLedger.current = structuredClone(formalLedger); setLedger(structuredClone(formalLedger)); setInvalidLedgerDraft(false); setSourceConflict(false); onDraftChange?.(undefined); }}>{t("director.atomic.resetDraft")}</Button></details>} />}
     {!editable && <Alert type="info" showIcon message={t("director.workspace.continuity.publishedReadOnly")} />}
     {activeView !== "workbench" && report?.report?.semanticDiscovery === "not_performed" && <p className="rounded-lg border border-border px-3 py-2 text-xs text-muted-foreground">{t("director.workspace.continuity.registeredCoverageOnly")}</p>}
-    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench focusShotId={focusShotId} shotStarter={inStudio} recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} saveAction={saveInTimeline ? ledgerSaveAction : undefined} actions={{
+    {activeView === "workbench" && ledgerV2 && workbenchSource && <ContinuityTimelineWorkbench focusShotId={focusShotId} studioShotGrid={inStudio} recordContext={recordContext} onRecordContext={setRecordContext} changeDraft={changeDraft} onChangeDraft={setChangeDraft} focusEventId={workbenchEventId} source={workbenchSource} subjectAssembly={subjectAssembly} ledger={ledger} savedLedger={formalLedger} shots={workbenchShots} display={display} sourceBlocks={sourceBlocks} disabled={busy || snapshotLoading || !editable || sourceConflict || invalidLedgerDraft || ledgerUnsupported} editable={editable} dirty={ledgerDirty} saveAction={saveInTimeline ? ledgerSaveAction : undefined} actions={{
       update: setLedger,
       openFactManager: entity => {
         if (inStudio) {

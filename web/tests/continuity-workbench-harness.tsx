@@ -30,6 +30,7 @@ if (firstChange || emptyLedger) {
     shots[1].subject_usages = [];
     shots[1].title = "院子空镜";
 }
+if (emptyLedger) shots.push({ ...shots[2], id: "SH04", story_order: 3, title: "翠子与原衣装再次出镜" });
 if (appearances) {
     const template = shots[1];
     for (let i = 1; i < 12; i++) {
