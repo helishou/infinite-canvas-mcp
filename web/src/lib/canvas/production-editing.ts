@@ -336,7 +336,7 @@ async function editAtomicCanvasClip(owner: ProductionTarget, revision: number, o
     }
 }
 
-export function createProductionEditing(projectId: string, getNode: (id: string) => CanvasNodeData | null, flush: () => Promise<void>): CanvasProductionEditing {
+export function createProductionEditing(projectId: string, getNode: (id: string) => CanvasNodeData | null, flush: () => Promise<void>, receiveConfirmedProject?: (project: Awaited<ReturnType<typeof fetchBackendProject>>["project"]) => void): CanvasProductionEditing {
     const ownerForCanvas = async (): Promise<ProductionTarget> => {
         const { context } = await fetchProductionCanvasContext(projectId);
         if (context.canvasId !== projectId || !context.owner?.id) {
@@ -390,7 +390,7 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
                 expectedRevision, operationId: "compile-" + nanoid(14),
                 staleRetries: (stale.staleRetries || 0) + 1, waitedMs: stale.waitedMs || 0,
             });
-            return createProductionEditing(projectId, getNode, flush).compilePrompt(input);
+            return createProductionEditing(projectId, getNode, flush, receiveConfirmedProject).compilePrompt(input);
         };
         const key = `${projectId}:${input.nodeId}:${input.segmentId}`;
         let pending = pendingPromptCompiles.get(key) || readPendingCompile(key);
@@ -465,6 +465,7 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             throw new Error("STORYBOARD_PROJECTION_MISMATCH");
         }
         if (input.referenceBaseline !== clipReferenceEditFingerprint(clip)) {
+            receiveConfirmedProject?.(project);
             throw new Error(i18n.t("canvasRecovery.h3ReferenceConflict"));
         }
         const { owner, production } = await readFormalOwner(input.targetId);
@@ -481,6 +482,11 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
         });
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
+        // Do not wait for a WebSocket broadcast to show the committed list in this window.
+        if (receiveConfirmedProject) {
+            try { receiveConfirmedProject((await fetchBackendProject(projectId)).project); }
+            catch { /* The edit is committed; a later canvas event can still refresh it. */ }
+        }
         return { sourceSaved: true };
     }, setSegmentSubjectLook: async (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => {
         // 正式制作段双击人物造型：真值走 set_segment_subject_look（源稿 shot.subject_usages 显式选造型），
@@ -529,12 +535,14 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const result = { sourceSaved: true };
         // 分镜轨写回改了 owner：已打开的 H3 面板需要按 owner 重算派生轨。
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
-        if (input.readBackSegment === false) return result;
+        if (input.readBackSegment === false && !receiveConfirmedProject) return result;
         // The production edit reprojects its authoritative Shot data to the H3 canvas.
         // Return that committed Clip so the caller can merge local-only Quick Storyboard
         // fields without replaying an older H3 projection over the new track.
         try {
             const { project: latestProject } = await fetchBackendProject(projectId);
+            receiveConfirmedProject?.(latestProject);
+            if (input.readBackSegment === false) return result;
             const latestNode = rows(latestProject.nodes).find(node => String(node.id || "") === input.nodeId);
             const latestSegment = rows(latestNode?.metadata?.segments).find(segment => String(segment.id || "") === input.segmentId);
             return latestSegment ? { ...result, segment: latestSegment } : result;

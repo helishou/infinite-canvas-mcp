@@ -190,9 +190,12 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                             all.findIndex((other) => String(other.id || "") === String(ref.id || "") && String(other.storageKey || "") === String(ref.storageKey || "")) === index)
                         .map((ref: Record<string, unknown>) => ({ ...ref }));
                     if (!ctx.production?.setSegmentReferencePolicy) throw new Error("正式制作参考回写需要制作台接收；当前工作台未连接。");
-                    const order = (Array.isArray(segment.referenceOrder) ? segment.referenceOrder
-                        : (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map((ref: Record<string, unknown>) => ref.id))
-                        .filter((id: unknown): id is string => typeof id === "string" && Boolean(id));
+                    // The picker can add a row without touching referenceOrder. Persist the
+                    // same append order the H3 timeline uses, not an incomplete source policy.
+                    const order = [...new Set([
+                        ...(Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []),
+                        ...(Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map((ref: Record<string, unknown>) => ref.id),
+                    ].filter((id: unknown): id is string => typeof id === "string" && Boolean(id)))];
                     const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, order, additions, referenceBaseline: clipReferenceEditFingerprint(before), ...(excluded.length ? { excluded } : {}) });
                     if (!result.sourceSaved) throw new Error("制作台未保存段参考清单更改。");
                 }

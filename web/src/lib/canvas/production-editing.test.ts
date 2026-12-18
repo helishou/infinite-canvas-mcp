@@ -406,7 +406,8 @@ test("H3 cannot post a stale ordinary Clip list after Studio replaces the refere
     let revision = 1;
     const writes: any[] = [];
     let pending: Promise<void> | undefined;
-    const service = createProductionEditing("canvas", node, async () => { await pending; });
+    const confirmed: unknown[] = [];
+    const service = createProductionEditing("canvas", node, async () => { await pending; }, project => confirmed.push(project.nodes));
     globalThis.fetch = async (input, init) => {
         const path = new URL(String(input)).pathname;
         if (path.endsWith("/canvas/projects/canvas")) {
@@ -437,6 +438,7 @@ test("H3 cannot post a stale ordinary Clip list after Studio replaces the refere
     await assert.rejects(outdated, /没有覆盖/);
     assert.equal(writes.length, 0);
     assert.equal(active.referenceBindings[0].storageKey, "image:studio");
+    assert.deepEqual(confirmed, [[{ ...node(), metadata: { segments: [active, { ...node().metadata!.segments![0], id: "other-clip", duration: revision }] } }]]);
 
     // A user can retry from the confirmed snapshot even if a different
     // Clip changed in the meantime. Use the current project revision only
@@ -446,6 +448,7 @@ test("H3 cannot post a stale ordinary Clip list after Studio replaces the refere
     await service.setSegmentReferencePolicy!(refreshed);
     assert.equal(writes.length, 1);
     assert.equal(active.referenceBindings[0].storageKey, "image:h3");
+    assert.equal(confirmed.length, 2, "read back the successful write without waiting for a broadcast");
 
     // A queued second action captured before the first commit must not
     // restore the old image. The same action using the new snapshot can.
