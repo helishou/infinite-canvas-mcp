@@ -205,12 +205,26 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                     && (segment.storyboardCompositeEnabled === true
                         || segment.referenceBindings.filter(binding => binding && binding.enabled !== false && inferReferenceRole(binding) === "scene").length > 1)) {
                     try {
-                        const { compilation, composite } = compileH3Submission(project, segment, "ref2va", sceneDigest);
-                        if (compilation.sceneReferenceAliases || composite) state.sceneSubmission = {
-                            aliases: compilation.sceneReferenceAliases ?? {},
-                            ...(composite ? { sheet: { panelIds: composite.sourceBindingIds, columns: composite.columns } } : {}),
-                            ordinals: Object.fromEntries(compilation.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])),
-                        };
+                        const { compilation, composite, editableReferences } = compileH3Submission(project, segment, "ref2va", sceneDigest);
+                        if (compilation.sceneReferenceAliases || composite) {
+                            state.sceneSubmission = {
+                                aliases: compilation.sceneReferenceAliases ?? {},
+                                ...(composite ? { sheet: { panelIds: composite.sourceBindingIds, columns: composite.columns } } : {}),
+                                ordinals: Object.fromEntries(compilation.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])),
+                            };
+                            // The Studio validates this plan against the current canvas media. A stored
+                            // slot snapshot can lag its source node/catalog, even when the plan is current.
+                            const resolvedById = new Map(editableReferences.map(ref => [ref.id, ref]));
+                            for (const [index, binding] of segment.referenceBindings.entries()) {
+                                const id = String(binding?.id || binding?.bindingId || "");
+                                const resolved = resolvedById.get(id);
+                                const row = bindings?.[index];
+                                if (row && resolved?.storageKey) {
+                                    row.storageKey = resolved.storageKey;
+                                    row.assetId = resolved.assetId;
+                                }
+                            }
+                        }
                     } catch { /* Leave editable bindings untouched if the submission cannot be resolved. */ }
                 }
                 if (Object.keys(state).length) clipStates[targetId] = state;

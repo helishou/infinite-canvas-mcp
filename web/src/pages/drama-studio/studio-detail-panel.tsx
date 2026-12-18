@@ -2335,7 +2335,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const assigned = assignReferenceOrdinals(refs as Array<Record<string, unknown>>, clip?.authoredOrdinals);
         const mediaTypes = assigned.map(item => item.media);
         const ordinals = assigned.map(item => item.ordinal);
-        const submission = matchingSubmissionPlan(clip, segState);
+        const submission = matchingSubmissionPlan(clip, segState) ?? clip?.localSceneSubmission;
         const sheet = submission?.sheet;
         const cardSceneAliases = submission?.aliases ?? clip?.localSceneAliases;
         const thumbnails = refs.map((r, ri) => {

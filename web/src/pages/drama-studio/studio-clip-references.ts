@@ -38,10 +38,15 @@ export function studioClipReferences(project: Row, segment: Row) {
         // read is pending, locally coalesce only exact keys using the same compiler.
         const sceneKeys = compiled.references.filter(ref => ref.mediaType === "image" && ref.role === "scene" && ref.usage === "reference")
             .map(ref => ref.storageKey).filter(Boolean);
-        const localSceneAliases = new Set(sceneKeys).size < sceneKeys.length
-            ? compileReferenceSubmission(project, current, { collapseSceneSlots: true }).sceneReferenceAliases
+        const local = new Set(sceneKeys).size < sceneKeys.length
+            ? compileReferenceSubmission(project, current, { collapseSceneSlots: true })
             : undefined;
-        return { referenceBindings, authoredOrdinals, localSceneAliases };
+        const localSceneAliases = local?.sceneReferenceAliases;
+        const localSceneSubmission = local && localSceneAliases && current.storyboardCompositeEnabled !== true
+            ? { aliases: localSceneAliases, ordinals: Object.fromEntries(local.references
+                .filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) }
+            : undefined;
+        return { referenceBindings, authoredOrdinals, localSceneAliases, localSceneSubmission };
     } catch {
         // One malformed Clip must not hide the whole board.
         return { referenceBindings: stored };

@@ -91,3 +91,26 @@ test("An aliased submission retains both archived scene identities in the author
         assert.deepEqual(reordered.submittedThumbnails.map(t => t.bindingId), referenceOrder);
     }
 });
+
+test("exact scene aliases use submission ordinals even while the server plan is missing or stale", () => {
+    const copy = { ...scene, id: "copy", assetId: "copy", storageKey: "image:stale-copy" };
+    const catalog = [{ ...copy, id: "copy", storageKey: scene.storageKey }];
+    const segment = { ...base, h3CharacterGroups: {}, referenceOrder: ["river", "copy", "layout"],
+        referenceBindings: [scene, copy, layout] };
+    const stale = structuredClone(production);
+    stale.draft.director.source.segments[0].state.sceneSubmission = {
+        aliases: { river: "copy" }, ordinals: { copy: 1, layout: 2 },
+    };
+    for (const state of [production, stale]) {
+        const card = project(segment, { referenceCatalog: catalog }, state);
+        assert.deepEqual(card.thumbnails.map(t => [t.bindingId, t.ordinal]), [["river", 1], ["copy", 2], ["layout", 3]]);
+        assert.deepEqual(card.cardThumbnails.map(t => [t.bindingId, t.aliasOrdinals]), [["river", [2]], ["layout", []]]);
+        assert.deepEqual(card.submittedThumbnails.map(t => [t.bindingId, t.ordinal]), [["river", 1], ["layout", 2]]);
+    }
+    const separate = project({ ...segment, referenceBindings: [scene, { ...copy, usage: "last_frame" }, layout] },
+        { referenceCatalog: catalog });
+    assert.deepEqual(separate.submittedThumbnails.map(t => t.bindingId), ["river", "copy", "layout"]);
+    const composite = project({ ...segment, storyboardCompositeEnabled: true }, { referenceCatalog: catalog });
+    assert.deepEqual(composite.submittedThumbnails.map(t => t.bindingId), ["river", "copy", "layout"],
+        "a local projection cannot guess the server's composed-sheet ordinals");
+});

@@ -5,6 +5,7 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Open a Ref2VA Clip with two ordinary scene slots pointing to the same archived image. Delay the episode response, then change a scene catalog image and refresh. Verify the submission preview folds duplicates, preserves the authored bindings, and still shows distinct images or frame references separately.
 - Install from the workspace lockfile in a new environment without Codex. Verify no Codex package is installed, Canvas and external MCP are still available, and enabling Codex chat works after adding an existing CLI to PATH.
 - In a test episode with existing shot frames, choose Skip storyboard images, refresh the H3 storyboard, and move a shot across a Clip boundary. The shot and duration should remain, without reattaching the shot image. Ordinary scene references and archived media should remain available.
 - Disconnect during the final H3 write after importing and publishing a director pack. Reload and submit the same pack with the same options in the same browser and episode. Verify that it resumes the original write or only verifies an existing receipt, without re-importing references or republishing. If an uncommitted write has a stale canvas revision, it must stop without overwriting any edits.
