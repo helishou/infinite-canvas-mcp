@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
+import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, previewShotWindow } from "./studio-final-preview";
 
 const source = {
     fps_num: 24,
@@ -59,10 +59,20 @@ test("成片预览：播放器实测时长做最终锚点，拼接误差也能�
     assert.deepEqual(shots.map((s) => Number(s.end.toFixed(3))), [2.16, 5.4, 6.3, 9]);
 });
 
-test("成片预览：无成片时单段播放只显示该段镜头，时间从 0 起", () => {
+test("成片预览：单段时间轴投影的时间从 0 起", () => {
     const { shots, totalSec } = finalPreviewTimeline(source, clips, { segmentIndex: 1 });
     assert.equal(totalSec, 4);
     assert.deepEqual(shots.map((s) => [s.no, s.start, s.end]), [[3, 0, 1], [4, 1, 4]]);
+});
+
+test("待合成预览按当前 Clip 的实测时间高亮全集行，不跨到尚无视频的段", () => {
+    const { shots } = finalPreviewTimeline(source, [clips[1]], { videoDuration: 14 });
+    assert.deepEqual(shots.map(shot => shot.no), [1, 2, 3, 4]);
+    assert.equal(activePreviewShotIndex(shots, 0, { segmentIndex: 0, duration: 0 }), -1);
+    assert.equal(activePreviewShotIndex(shots, 0, { segmentIndex: 1, duration: 8 }), 2);
+    assert.equal(activePreviewShotIndex(shots, 2, { segmentIndex: 1, duration: 8 }), 3);
+    assert.deepEqual(previewShotWindow(shots[3], 8), { start: 2, end: 8 });
+    assert.equal(activePreviewShotIndex(shots, 99, { segmentIndex: 1, duration: 8 }), 3);
 });
 
 test("成片预览：缺 shot_ids/segment_id 时按累计帧窗落段，不丢镜头", () => {

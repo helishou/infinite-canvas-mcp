@@ -53,6 +53,7 @@ jobs:
           node tests/studio-refresh.mjs --covers
           node tests/studio-refresh.mjs --final-covers
           node tests/studio-refresh.mjs --final-covers --dark
+          node tests/studio-refresh.mjs --final
           node tests/studio-refresh.mjs --settings
           node tests/studio-refresh.mjs --settings --dark
           node tests/studio-refresh.mjs --script-perf

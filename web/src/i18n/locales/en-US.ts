@@ -1262,6 +1262,10 @@ stopTitle: "Stop generation?", stopDescription: "The current request will be int
         },
     },
     studioLayout: {
+        finalSeekShot: "Jump to shot {{shot}}",
+        finalMissingVideo: "No video yet",
+        finalComposedShots: "All {{count}} shots follow playback. Click a shot to seek.",
+        finalPlannedShots: "All {{count}} shots are listed. Click a shot with video to switch Clips and seek.",
         assetTargetUnavailable: "Could not identify this asset in the current episode. Choose a card from the library.",
         queueClip: "Locate Clip", queuePrompt: "View Clip prompt", queueEpisode: "View episode storyboard",
         queueClipUnavailable: "This Clip has no unique match in the current draft. Only the episode storyboard is available.",

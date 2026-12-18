@@ -17,7 +17,8 @@ const checkScript = process.argv.includes("--script-perf");
 const checkMedia = process.argv.includes("--media-perf");
 const checkVersionOwnership = process.argv.includes("--version-ownership");
 const checkCovers = process.argv.includes("--covers");
-const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers");
+const checkFinalEntry = process.argv.includes("--final-entry");
+const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers") || checkFinalEntry;
 const checkEpisodes = process.argv.includes("--episodes");
 const checkBatchGeneration = process.argv.includes("--batch-generation");
 const checkSegmentModels = process.argv.includes("--segment-models");
@@ -40,6 +41,8 @@ try {
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
+        // The actual route also mounts the app shell; never reach an Agent/provider during this fixture.
+        if (checkFinalEntry && /^\/agent\//.test(url.pathname)) return route.fulfill({ json: { ok: true, data: [] } });
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
         if (layout && request.resourceType() === "image") return route.fulfill({
             contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="225"><rect width="100%" height="100%" fill="#567782"/><circle cx="200" cy="110" r="55" fill="#dfe8ed"/></svg>',

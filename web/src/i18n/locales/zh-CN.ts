@@ -1265,6 +1265,10 @@ stopTitle: "停止生成？", stopDescription: "当前生成请求会被中断�
         },
     },
     studioLayout: {
+        finalSeekShot: "跳转到第 {{shot}} 镜",
+        finalMissingVideo: "尚无视频",
+        finalComposedShots: "下方 {{count}} 个分镜随播放高亮，点击分镜可跳转",
+        finalPlannedShots: "全 {{count}} 镜；点击有视频的分镜可切段并跳转",
         assetTargetUnavailable: "无法在本集中唯一定位该资产，请从资产库选择设定。",
         queueClip: "定位到本段", queuePrompt: "查看本段提示词", queueEpisode: "查看本集分镜",
         queueClipUnavailable: "当前制作稿中无法唯一定位该段，只能查看本集分镜。",
