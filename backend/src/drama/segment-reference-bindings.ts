@@ -238,6 +238,10 @@ export function deriveSegmentReferenceBindings(
         return out;
     };
     const warnings: string[] = [];
+    const resolveScene = (id: string): AssetDesc | undefined => {
+        const asset = resolve(id);
+        return asset?.kind.toLowerCase() === "scene" ? asset : undefined;
+    };
 
     // 先按镜头收集三类 asset id，再按类别全局去重 → [sceneA, sceneB, char1, char2, prop]。
     const grouped: Array<{ shotId: string; byCategory: Record<(typeof CATEGORY_ORDER)[number], AssetDesc[]> }> = [];
@@ -248,12 +252,12 @@ export function deriveSegmentReferenceBindings(
 
         // 具体场景优先取 beat 级 sceneAssetId（由 shotInputs 透传）；场次级 scene_id 只能是章节占位时用它纠正。
         const sceneInputId = textOf(recordOf(shotInputs[rawShotId]).sceneAssetId);
-        const sceneIdText = sceneInputId || textOf(shot.scene_id || shot.sceneId);
-        const scene = resolve(sceneIdText)
-            // 名字留痕兜底：ID 缺失时按 Hermes 原始场景名解析（资产晚登记场景）。
-            || resolve(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
-            // 章节标题占位（白名单外）时按镜头文本里的场景资产名解析。
-            || resolve(byText(shot, refIndex.scenes)[0] || "");
+        const scene = resolveScene(sceneInputId)
+            // A stale or mis-typed override must not hide the shot's valid scene.
+            || resolveScene(textOf(shot.scene_id) || textOf(shot.sceneId))
+            // Names are legacy fallbacks, not a replacement for a valid ID.
+            || resolveScene(fallbackIds([textOf(shot.hermesSceneName)], refIndex.scenes)[0] || "")
+            || resolveScene(byText(shot, refIndex.scenes)[0] || "");
         if (scene) byCategory.scene.push(scene);
 
         const structuredCharacters = Array.isArray(shot.characters) && shot.characters.length
@@ -332,23 +336,14 @@ export function deriveSegmentReferenceBindings(
         grouped.push({ shotId: rawShotId, byCategory });
     }
 
-    // 场景图保底：整章只建一个剧本场次时，所有 shot.scene_id 都是章节标题，
-    // resolve() 解析不到任何具体场景资产 → 全段没有场景图，ref2va 拿不到环境参考。
-    // 此时回退到 asset_plan 中第一个有归档图的场景资产，保证每段至少有一张场景图。
-    // 精准的环境级匹配属于后续优化；"绝不让场景图缺席"是这里必须守住的底线。
-    const anyScene = grouped.some((group) => group.byCategory.scene.length > 0);
-    if (!anyScene) {
-        const sceneAssets = rows(source?.asset_plan).filter((row) =>
-            textOf(row.kind || row.asset_kind).toLowerCase() === "scene"
-            && keyOf(textOf(row.id || row.asset_id)));
-        // 只有一个场景资产时它是唯一真值，沿用保底；多场景时绝不拿第一张图套所有段——
-        // 那会把「整章一个占位 scene_id」变成全片同一张错误环境图。宁可暴露缺绑，等镜头级 sceneAssetId。
-        if (sceneAssets.length === 1) {
-            const row = sceneAssets[0];
-            const assetId = textOf(row.id || row.asset_id);
-            const fallbackScene = { assetId, name: textOf(row.asset_name || row.name) || assetId, kind: "scene" } as AssetDesc;
+    // Count registered scenes, not available images. Archive readiness does not
+    // make the only available image the correct scene in a multi-scene project.
+    if (grouped.length && !grouped.some(group => group.byCategory.scene.length > 0)) {
+        const sceneAssets = [...byAssetId.values()].filter(asset => asset.kind.toLowerCase() === "scene");
+        const fallbackScene = sceneAssets[0];
+        if (sceneAssets.length === 1 && keyOf(fallbackScene.assetId)) {
             for (const group of grouped) group.byCategory.scene.push(fallbackScene);
-            warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已回退到默认场景图 ${fallbackScene.name}`);
+            warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已回退到默认场景图 ${fallbackScene.name || fallbackScene.assetId}`);
         } else if (sceneAssets.length > 1) {
             warnings.push(`段 ${segmentId}: shot.scene_id 未解析到具体场景，已跳过场景参考；需在镜头上指定 sceneAssetId`);
         }

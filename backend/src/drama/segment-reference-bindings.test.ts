@@ -125,6 +125,26 @@ test("多场景时章节占位不再回退第一张场景图", () => {
     assert.ok(derived.warnings.some((warning) => warning.includes("已跳过场景参考")));
 });
 
+test("多场景只有一张归档图时，也不能把它套给未解析场景的镜头", () => {
+    const { source, director } = fixture();
+    delete (director.assets as Record<string, unknown>)[SCENE_B];
+    const shots = [{ id: "shot-x", scene_id: "CHAPTER_TITLE", characters: ["CHAR_1"] }];
+    const result = deriveSegmentReferenceBindings(source, director, "seg-x", ["shot-x"], shots);
+    assert.deepEqual(result.bindings.map(binding => binding.assetId), [CHAR_1]);
+    assert.deepEqual(result.referencesByShot["shot-x"], [1]);
+    assert.ok(result.warnings.some(warning => warning.includes("已跳过场景参考")));
+});
+
+test("失效或非场景的镜头级覆盖不掩盖已登记的镜头场景", () => {
+    for (const sceneAssetId of ["STALE_SCENE", CHAR_2]) {
+        const { source, director } = fixture();
+        const withOverride = { ...director, shotInputs: { ...director.shotInputs, "shot-1": { assetIds: [], sceneAssetId } } };
+        const result = deriveSegmentReferenceBindings(source, withOverride, "seg-x", ["shot-1"], source.shots);
+        assert.deepEqual(result.bindings.map(binding => binding.assetId), [SCENE_A, CHAR_1]);
+        assert.deepEqual(result.referencesByShot["shot-1"], [1, 2]);
+    }
+});
+
 test("超过 9 张参考图截断到 9，编号 1..9 且有告警", () => {
     const ids = Array.from({ length: 11 }, (_, i) => `PROP_${i + 1}`);
     const source = { asset_plan: ids.map((id) => ({ id, kind: "prop", asset_name: `道具${id}` })), shots: [{ id: "shot-1" }] };
