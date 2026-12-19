@@ -1102,6 +1102,37 @@ test("batch history selects exact successful child media without a native bindin
     }
 });
 
+test("cancelled H3 batch history requires the exact frozen owner, Clip and successful child", async t => {
+    const f = await historyFixture(t);
+    const op = f.result("segment", "seg2", "video:orphan");
+    const childId = "history:seg2", segmentId = f.db.getTask(childId)!.segmentId!;
+    const before = f.episode.get("ep");
+    f.db.db.prepare("DELETE FROM production_task_bindings WHERE task_id=?").run(childId);
+    for (const variant of ["owner", "clip", "child", "valid"]) {
+        const parent = f.db.createTask("parent-" + variant, "canvas-h3-run", {
+            projectId: f.projectId, runPlan: { version: 1,
+                plans: [{ nodeId: op.nodeId, segmentId, numbering: { segmentId: op.targetId } }],
+                project: { nodes: [{ id: op.nodeId, metadata: {
+                    productionOwnerKind: "episode", productionOwnerId: variant === "owner" ? "ep2" : "ep",
+                    segments: [{ id: variant === "clip" ? "wrong" : segmentId,
+                        productionClipProjection: { targetId: op.targetId, sourceHash: "previous" } }],
+                } }] },
+            },
+        }, {});
+        f.db.updateTask(parent.id, { status: "cancelled", result: { currentChildTaskId: variant === "child" ? "other" : childId } });
+        f.db.db.prepare("UPDATE tasks SET params_json=? WHERE id=?").run(JSON.stringify({ parentTaskId: parent.id }), childId);
+        const request = { operationId: crypto.randomUUID(), expectedRevision: before.revision, ops: [op] };
+        if (variant !== "valid") {
+            await assert.rejects(async () => await f.episode.edit("ep", request), /历史任务不属于/);
+            continue;
+        }
+        const selected = await f.episode.edit("ep", request);
+        assert.equal(selected.draft.clipGroups[1].selectedResult?.generationLogId, op.generationLogId);
+        assert.equal(selected.draft.clipGroups[1].inputOutdated, true);
+        assert.equal((await f.episode.edit("ep", request)).replayed, true);
+    }
+});
+
 test("batch history rejects wrong owner, task, target, node, Clip and kind without changing the canvas", async t => {
     const f = await batchHistoryFixture(t, "segment"), before = f.episode.get("ep"), canvasBefore = f.db.getCanvasProject(f.projectId);
     for (const patch of [{ taskId: "other-task" }, { id: "segment:seg1" }, { projectId: "other-project" }, { nodeId: "other-node" }, { segmentId: "other-clip" }, { kind: "image" }]) {

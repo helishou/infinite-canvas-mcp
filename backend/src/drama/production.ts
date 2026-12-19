@@ -4721,6 +4721,30 @@ export class EpisodeProductionService {
             if (receipt?.source_hash) binding = { ...receipt, project_id: canvasId, node_id: op.nodeId, target_kind: op.targetKind, target_id: op.targetId,
                 targets_json: JSON.stringify([{ targetId: op.targetId, segmentId: log.segmentId }]), status: "bound" };
         }
+        // A cancelled multi-node run can outlive its execution loop. Only its exact
+        // completed child and frozen formal Clip can attest an unrecorded selection.
+        if (!binding && op.targetKind === "segment" && log.segmentId && task.parentTaskId === taskId) {
+            const parent = this.db.getTask(taskId);
+            if (parent?.kind === "canvas-h3-run" && parent.status === "cancelled" && parent.projectId === canvasId
+                && parent.result?.currentChildTaskId === task.id) {
+                const run = record(record(parent.input).runPlan);
+                const plans = Array.isArray(run.plans) ? run.plans.map(record) : [];
+                const nodes = record(run.project).nodes;
+                const matches = Array.isArray(nodes) ? nodes.map(record).filter(item => item.id === op.nodeId) : [];
+                const meta = record(matches[0]?.metadata);
+                const clips = Array.isArray(meta.segments) ? meta.segments.map(record).filter(item => item.id === log.segmentId) : [];
+                const projection = record(clips[0]?.productionClipProjection);
+                if (run.version === 1 && matches.length === 1 && clips.length === 1
+                    && meta.productionOwnerKind === this.ownerKind && meta.productionOwnerId === episodeId
+                    && projection.targetId === op.targetId && typeof projection.sourceHash === "string" && projection.sourceHash
+                    && plans.some(plan => plan.nodeId === op.nodeId && plan.segmentId === log.segmentId
+                        && record(plan.numbering).segmentId === op.targetId)) {
+                    binding = { version: 0, source_hash: projection.sourceHash, project_id: canvasId, node_id: op.nodeId,
+                        target_kind: "segment", target_id: op.targetId, status: "bound",
+                        targets_json: JSON.stringify([{ targetId: op.targetId, segmentId: log.segmentId }]) };
+                }
+            }
+        }
         if (!binding || binding.project_id !== canvasId || binding.node_id !== op.nodeId || binding.target_kind !== op.targetKind || binding.status === "submitted") throw new Error("历史任务不属于当前正式制作对象，或尚未完成结果绑定");
         const outputs = [...task.outputs, ...(Array.isArray(record(task.result).media) ? record(task.result).media as Record<string, any>[] : [])];
         const output = outputs.find(output => output.storageKey === op.storageKey);

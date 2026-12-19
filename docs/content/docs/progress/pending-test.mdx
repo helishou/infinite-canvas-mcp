@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- After cancelling an interrupted batch, select its last successful child video from history using the frozen plan. Verify that mismatched episodes, Clips and child tasks are rejected and no generation is submitted.
+
 - In a test episode, write a prompt for a Clip with a completed video. The text task must not show as video generation on the Clip card or increase the video queue count.
 
 - In a test episode, prepare a new Clip that combines one unbound shot with two shots from a Clip with an existing take. Readiness should ask to prepare the new Clip before writing its prompt. Verify one active binding, a recoverable old take, source dialogue validation on the first write, and no duplicate Clip when preparation is replayed.
