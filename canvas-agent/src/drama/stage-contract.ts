@@ -85,8 +85,10 @@ const outlineOk = (input: DramaStageInput) =>
 export type EpisodeProductionSignals = {
     shots: number;
     segments: number;
-    /** 画布上已有成片的段数；hasFinal（整集成片）不足以判定正在剪辑。 */
+    /** 与当前输入一致、归档可读的正式段数。 */
     videoClips: number;
+    archivedVideoClips?: number;
+    reviewVideoClips?: number;
     promptClips?: number;
     keyframesSkipped?: boolean;
     keyframes: number;
@@ -147,7 +149,9 @@ export function dramaStageStates(input: DramaStageInput): DramaStageState[] {
     const videoGaps = [
         ...(episodes.length ? [] : ["还没有分集"]),
         ...episodes.filter(episode => !videoEpisodes.includes(episode)).map(episode => episode.signals?.segments
-            ? `第 ${episode.episodeNumber} 集已出片 ${episode.signals.videoClips}/${episode.signals.segments} 段`
+            ? `第 ${episode.episodeNumber} 集当前可用 ${episode.signals.videoClips}/${episode.signals.segments} 段`
+                + (episode.signals.archivedVideoClips ? `，有归档 ${episode.signals.archivedVideoClips} 段` : "")
+                + (episode.signals.reviewVideoClips ? `，待复核 ${episode.signals.reviewVideoClips} 段` : "")
             : `第 ${episode.episodeNumber} 集还没有成片段落`),
     ];
 

@@ -1,3 +1,4 @@
+import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
 import { storyboardTargetKey } from "./storyboard-track.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
@@ -32,6 +33,8 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     const segments = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
     const index = segments.indexOf(target.clip);
     if (index < 0) throw new Error("找不到当前 Clip，请刷新后重试");
+    const schedule = formalClipScheduleIssue(source, targetId, input.prompt);
+    if (schedule) throw Object.assign(new Error(schedule.message), { code: schedule.code });
     const segment = { ...target.clip, prompt: input.prompt };
     const defaults = planner.clips.defaults();
     const params = extractParams(segment, {}, metadata, defaults);

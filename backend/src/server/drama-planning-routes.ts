@@ -12,6 +12,7 @@ import type { BackendEventBus } from "../events.js";
 
 import type { BackendDatabase, SourceChapter, EpisodePlanningState, PlannedEpisode, DramaEpisode } from "../db.js";
 import type { Stores } from "../stores/types.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { dramaOutlineSteps, proposeDramaOutlineStep, proposeEpisodeScript, assertEpisodeSourceWithinLimit } from "../drama/outline-proposal.js";
 import { proposeTopicFromSource } from "../drama/topic-proposal.js";
 
@@ -682,12 +683,15 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
  * 只派生，不存第二份状态：预约前四段看剧目字段，后三段看每集已保存的业务证据。
  * 网页步骤条、agent 的 drama_stage_status、每轮注入的阶段块都用这一份。
  */
-function stagePayload(db: BackendDatabase, folder: { id: string; name?: string | null; outline?: string | null; productionPlan?: unknown }) {
+function stagePayload(db: BackendDatabase, planner: H3RunPlanner, folder: { id: string; name?: string | null; outline?: string | null; productionPlan?: unknown }) {
     const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
     const episodes = db.listDramaEpisodes(folder.id);
     const episodeIds = episodes.map((episode) => episode.id);
     const stages = db.listEpisodeProductionStages(episodeIds);
-    const signals = db.listEpisodeProductionSignals(episodeIds);
+    const signals = db.listEpisodeProductionSignals(episodeIds, canvasId => {
+        const project = db.getCanvasProject(canvasId);
+        return project ? planner.selectedOutputStates(project) : [];
+    });
     const input = {
         topic: plan.topic,
         outline: String(folder.outline || ""),
@@ -725,7 +729,10 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
             done: episode.stage?.done || [],
             progress: {
                 prompts: { done: episode.signals?.promptClips || 0, total: episode.signals?.segments || 0 },
-                video: { done: episode.signals?.videoClips || 0, total: episode.signals?.segments || 0 },
+                video: {
+                    done: episode.signals?.videoClips || 0, total: episode.signals?.segments || 0,
+                    withArchive: episode.signals?.archivedVideoClips || 0, needsReview: episode.signals?.reviewVideoClips || 0,
+                },
                 keyframes: { count: episode.signals?.keyframes || 0, skipped: episode.signals?.keyframesSkipped === true },
             },
             stageSource: episode.stageSource || null,
@@ -733,17 +740,18 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
     };
 }
 
-export function registerDramaStageRoutes(router: Router, db: BackendDatabase) {
+export function registerDramaStageRoutes(router: Router, db: BackendDatabase, stores: Stores) {
+    const planner = new H3RunPlanner(stores);
     router.get<Record<string, string>>("/drama/:dramaId/stage", (req, res) => {
         const folder = db.listCanvasFolders(String(req.params.dramaId))[0];
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
-        res.json(stagePayload(db, folder));
+        res.json(stagePayload(db, planner, folder));
     });
     router.get<Record<string, string>>("/drama/by-canvas/:canvasId/stage", (req, res) => {
         const episode = db.getDramaEpisodeByCanvasId(String(req.params.canvasId));
         if (!episode) return void res.status(404).json({ ok: false, error: "这个画布没有绑定分集" });
         const folder = db.listCanvasFolders(episode.dramaId)[0];
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
-        res.json(stagePayload(db, folder));
+        res.json(stagePayload(db, planner, folder));
     });
 }

@@ -668,7 +668,7 @@ async function startBackendHttpServer() {
   registerDramaScriptRoutes(app, runtime.db, runtime.stores);
   registerDramaPlanningStateRoutes(app, runtime.db);
   registerDramaSourceChapterRoutes(app, runtime.db);
-  registerDramaStageRoutes(app, runtime.db);
+  registerDramaStageRoutes(app, runtime.db, runtime.stores);
   registerAssetSpecRoutes(app, runtime.db);
   // 全自动流水线：独立 store + 编排器，HTTP 自调用复用现成生成/编译/op 能力。
   markStartupStage("productionRoutes");
@@ -824,9 +824,9 @@ async function startBackendHttpServer() {
       continue;
     }
     if (task.kind === "canvas-h3-run") {
-      // 后端重启杀掉父任务执行循环后，子任务可能已终态失败而父任务仍 running，
+      // 后端重启杀掉父任务执行循环后，子任务可能已完成或失败，而父任务仍 running，
       // 画布段永远 loading、界面永远「生成中」。收敛这类僵尸父任务，不重新提交生成任务。
-      if (canvasH3Runner.reconcileOrphanedRunning(task)) continue;
+      if (await canvasH3Runner.reconcileOrphanedRunning(task)) continue;
       // 没有当前子任务的 running 父任务同样不可能跨进程存活：启动阶段一并收敛，
       // 否则它会让画布段永远 loading，并让开发热重载永远判定「有任务在跑」。
       if (canvasH3Runner.reconcileOrphanedOnStartup(task)) continue;

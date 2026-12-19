@@ -20,7 +20,7 @@ import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { directorHash, withoutDirectorProjection } from "../drama/director.js";
 import { registerDramaProductionRoutes } from "./drama-production-routes.js";
 
-async function fixture(t: TestContext, withCanvas = true, clipFields: Record<string, unknown> = {}, preceding: Record<string, unknown>[] = []) {
+async function fixture(t: TestContext, withCanvas = true, clipFields: Record<string, unknown> = {}, preceding: Record<string, unknown>[] = [], twoShotBound = false) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "studio-clip-model-"));
     const db = new BackendDatabase(path.join(dir, "db.sqlite"));
     const now = new Date().toISOString();
@@ -45,6 +45,12 @@ async function fixture(t: TestContext, withCanvas = true, clipFields: Record<str
             camera: { framing: "MS", editorial_reason: "Hold the reaction", attention_subject_ids: [] }, subject_usages: [], keyframes: [], utterance_refs: [] })),
         segments: ["bound", "draft", "foreign"].map(id => ({ id, timeline_id: "main", shot_ids: [`shot-${id}`], mode: "T2VA" })),
     };
+    if (twoShotBound) {
+        source.shots[0].duration_frames = 60;
+        source.shots.splice(1, 0, { ...source.shots[0], id: "shot-bound-next" });
+        source.shots.forEach((shot, order) => { shot.story_order = order; });
+        source.segments[0].shot_ids.push("shot-bound-next");
+    }
     draft.director = { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" },
         source, executionAuthorized: false, sourceHash: directorHash(source), artifacts: [], modules: {}, unresolved: [], workflow: {}, boundaries: [], assets: {}, shotInputs: {} };
     db.db.prepare("INSERT INTO episode_productions (episode_id,revision,draft_json,published_json,published_version,updated_at) VALUES ('ep',1,?,NULL,0,?)")
@@ -213,6 +219,9 @@ async function checkSubmission(t: TestContext, withTail: boolean) {
     const post = (patch = {}) => fetch(production + "/segment-submission-preview", {
         method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ ...input, ...patch }),
     });
+    const extra = await post({ prompt: "[Shot 1] Enter.\n[Shot 2] Turn." });
+    assert.equal(extra.status, 400);
+    assert.equal((await extra.json() as any).code, "CLIP_SHOT_SCHEDULE_MISMATCH");
     const response = await post();
     const preview = await response.json() as { compiledPrompt: string; images: Array<{ ordinal: number; label: string; storageKey: string }> };
     assert.equal(response.status, 200, JSON.stringify(preview));
@@ -275,7 +284,7 @@ test("missing sheet panel rejects full submission preview without inventing a sh
     }));
     const { stores, production } = await fixture(t, true, {
         prompt, referenceBindings, taskMode: "ref2va", storyboardCompositeEnabled: true,
-    });
+    }, [], true);
     const before = stores.projects.get("canvas")!;
     const input = { canvasId: "canvas", nodeId: "h3", segmentId: "physical-bound" };
     const response = await fetch(production + "/segment-submission-preview", {

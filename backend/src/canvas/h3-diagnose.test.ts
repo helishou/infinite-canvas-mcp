@@ -216,3 +216,28 @@ test("an unknown project fails loudly instead of returning an empty diagnosis", 
     const { stores } = fixture(t, { a: "正文。" });
     assert.throws(() => diagnoseH3Clips(stores, { projectId: "missing" }), /画布不存在/);
 });
+
+test("selected video receipt separates actual dimensions from submitted dimensions and proves log ownership", t => {
+    const { db, stores } = fixture(t, { a: "旧正文。", b: "另一段。" });
+    const storageKey = "video:take";
+    db.upsertMediaFile({ storageKey, filePath: "fixture-does-not-exist.mp4", mimeType: "video/mp4",
+        bytes: 1, width: 864, height: 480, durationMs: 8000, createdAt: new Date().toISOString() });
+    const log = stores.logs.create({
+        projectId: "p", nodeId: "n", segmentId: "a", status: "success", platform: "selected-video-model",
+        model: "fake", taskMode: "reference_to_video", prompt: "已提交原正文。",
+        startedAt: new Date().toISOString(), durationMs: 0, outputs: [{ storageKey }], inputCounts: {},
+        references: [{ storageKey: "image:tail", usage: "continuity_reference", sourceSegmentId: "previous", sourceResultStorageKey: "video:previous", resolved: "/not-for-reporting" }],
+        params: { generationSettings: { width: 1600, height: 896, duration: 8, password: "not-for-reporting" } },
+    });
+    for (const segmentId of ["a", "b"]) db.applyCanvasProjectOperations("p", undefined, [{
+        type: "update_h3_segment", nodeId: "n", segmentId,
+        patch: { status: "success", generationLogId: log.id, resultStorageKey: storageKey },
+    }], { runtimeWrite: true });
+    const [a, b] = diagnoseH3Clips(stores, { projectId: "p" }).rows;
+    assert.equal(a.video!.state, "archive_missing");
+    assert.deepEqual(a.video!.actual, { storageKey, width: 864, height: 480, durationMs: 8000 });
+    assert.equal(a.video!.submitted!.width, 1600);
+    assert.equal(a.video!.submitted!.references[0]!.sourceResultStorageKey, "video:previous");
+    assert.doesNotMatch(JSON.stringify(a.video), /not-for-reporting/);
+    assert.equal(b.video!.submitted, null);
+});

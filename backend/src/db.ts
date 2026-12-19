@@ -1,4 +1,4 @@
-import { cleanWrittenPrompt, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { cleanWrittenPrompt, formalClipScheduleIssue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
@@ -2178,20 +2178,30 @@ export class BackendDatabase {
      * 分集六段进度的证据计数：制作稿镜/段/关键帧/资产绑定、画布逐段成片、整集成片。
      * 游标（listEpisodeProductionStages）缺失时由 stage-contract 用它派生阶段，界面不再各自猜。
      */
-    listEpisodeProductionSignals(episodeIds: readonly string[]): Record<string, EpisodeProductionSignals> {
+    listEpisodeProductionSignals(episodeIds: readonly string[], verifySelectedOutputs?: (canvasId: string) =>
+        readonly { nodeId: string; segmentId: string; state: "current" | "outdated" | "unverified" | "archive_missing" }[]
+    ): Record<string, EpisodeProductionSignals> {
         const ids = episodeIds.filter(Boolean);
         if (!ids.length) return {};
         const placeholders = ids.map(() => "?").join(",");
         const episodes = this.db.prepare(`SELECT id, canvas_id, final_resource FROM drama_episodes WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: string; canvas_id?: string | null; final_resource?: string | null }>;
         const canvasIds = episodes.map((episode) => String(episode.canvas_id || "")).filter(Boolean);
         const clipRows = canvasIds.length
-            ? this.db.prepare(`SELECT n.project_id AS canvasId,
+            ? this.db.prepare(`SELECT n.project_id AS canvasId, n.node_id AS nodeId, json_extract(s.value, '$.id') AS segmentId,
                 COALESCE(NULLIF(json_extract(s.value, '$.productionClipProjection.targetId'), ''), json_extract(s.value, '$.id')) AS targetId,
                 CASE WHEN trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) <> '' AND trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) NOT LIKE 'DRAFT — prompt assembly failed%' AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasPrompt,
-                CASE WHEN m.storage_key IS NOT NULL AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasVideo
+                CASE WHEN m.storage_key IS NOT NULL AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasVideo,
+                CASE WHEN m.storage_key IS NOT NULL OR EXISTS (
+                    SELECT 1 FROM json_each(s.value, '$.results') r JOIN media_files old
+                    ON old.storage_key = (CASE WHEN r.type = 'object' THEN r.value ->> 'storageKey' END) AND old.mime_type LIKE 'video/%'
+                ) THEN 1 ELSE 0 END AS hasArchivedVideo
                 FROM canvas_nodes n JOIN json_each(n.node_json, '$.metadata.segments') s
                 LEFT JOIN media_files m ON m.storage_key = json_extract(s.value, '$.resultStorageKey') AND m.mime_type LIKE 'video/%'
-                WHERE n.project_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(canvasIds)) as Array<{ canvasId: string; targetId: string; hasPrompt: number; hasVideo: number }>
+                WHERE n.project_id IN (SELECT value FROM json_each(?))
+                    AND instr(COALESCE(json_extract(n.node_json, '$.type'), ''), 'minimax') > 0
+                    AND COALESCE(json_extract(n.node_json, '$.metadata.productionArchiveLabel'), '') = ''`).all(JSON.stringify(canvasIds)) as Array<{
+                        canvasId: string; nodeId: string; segmentId: string; targetId: string; hasPrompt: number; hasVideo: number; hasArchivedVideo: number;
+                    }>
             : [];
         const clipsByCanvas = new Map<string, typeof clipRows>();
         for (const row of clipRows) {
@@ -2210,14 +2220,25 @@ export class BackendDatabase {
             const source = (draft?.director?.source || {}) as Record<string, any>;
             const segments = Array.isArray(source.segments) ? source.segments : [];
             const currentIds = new Set(segments.map((segment: Record<string, unknown>) => String(segment.id || "")).filter(Boolean));
-            const clips = (clipsByCanvas.get(String(episode.canvas_id || "")) || []).filter(clip => currentIds.has(clip.targetId));
-            const count = (field: "hasPrompt" | "hasVideo") => new Set(clips.filter(clip => clip[field]).map(clip => clip.targetId)).size;
+            const canvasId = String(episode.canvas_id || "");
+            const clips = (clipsByCanvas.get(canvasId) || []).filter(clip => currentIds.has(clip.targetId));
+            const count = (field: "hasPrompt" | "hasVideo" | "hasArchivedVideo") =>
+                new Set(clips.filter(clip => clip[field]).map(clip => clip.targetId)).size;
+            const key = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
+            const selectedOutputs = new Map(clips.some(clip => clip.hasArchivedVideo) && verifySelectedOutputs
+                ? verifySelectedOutputs(canvasId).map(row => [key(row.nodeId, row.segmentId), row.state] as const) : []);
+            const currentVideoIds = new Set(clips.filter(clip => verifySelectedOutputs
+                ? selectedOutputs.get(key(clip.nodeId, clip.segmentId)) === "current" : clip.hasVideo).map(clip => clip.targetId));
+            const reviewVideoIds = new Set(clips.filter(clip => !currentVideoIds.has(clip.targetId) &&
+                selectedOutputs.get(key(clip.nodeId, clip.segmentId)) === "unverified").map(clip => clip.targetId));
             const assetKeys = Object.values(draft?.director?.assets || {}).flatMap((asset: any) => typeof asset?.storageKey === "string" && asset.storageKey ? [asset.storageKey] : []);
             const archivedAssets = assetKeys.length ? Number(countArchivedAssets.get(JSON.stringify(assetKeys))?.total || 0) : 0;
             out[episode.id] = {
                 shots: Array.isArray(source.shots) ? source.shots.length : 0,
                 segments: segments.length,
-                videoClips: count("hasVideo"),
+                videoClips: currentVideoIds.size,
+                archivedVideoClips: count("hasArchivedVideo"),
+                reviewVideoClips: reviewVideoIds.size,
                 promptClips: count("hasPrompt"),
                 keyframesSkipped: draft?.settings?.storyboardImageMode === "skip",
                 keyframes: draft?.keyframes && typeof draft.keyframes === "object" ? Object.keys(draft.keyframes).length : 0,
@@ -3174,6 +3195,8 @@ export class BackendDatabase {
                 .get(ep.id, target.targetId) as { task_id: string | null; prompt_status: string; prompt_revision: number } | undefined;
             const text = String(target.clip.prompt || "");
             const check = validateH3SixSectionPrompt(text);
+            const schedule = formalClipScheduleIssue(recordOf(director.source), target.targetId, text);
+            if (schedule) throw collaborationError(schedule.code, schedule.message);
             let receiptTaskId: string | undefined;
             if (taskId !== undefined) {
                 const task = typeof taskId === "string" && taskId === row?.task_id ? this.getTask(taskId) : null;

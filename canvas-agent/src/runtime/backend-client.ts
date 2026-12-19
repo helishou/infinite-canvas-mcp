@@ -321,6 +321,18 @@ export class BackendClient {
     return Array.isArray(data.episodes) ? data.episodes : [];
   }
 
+  async searchDramaEpisodes(keyword: string, page = 1, pageSize = 20, dramaId?: string) {
+    const params = new URLSearchParams({ keyword, page: String(page), pageSize: String(pageSize) });
+    if (dramaId) params.set("dramaId", dramaId);
+    return this.get<{
+      ok: boolean; keyword: string; page: number; pageSize: number; hasMore: boolean;
+      matches: Array<{
+        dramaId: string; dramaName: string; episodeId: string | null; episodeNumber: number | null;
+        episodeTitle: string | null; canvasId: string | null; matchedBy: "drama-name" | "episode-title" | "drama-tag" | "outline-text";
+      }>;
+    }>(`/drama/projects/search?${params}`);
+  }
+
   async listDramaEpisodeSummaries(dramaId: string, page: number, pageSize: number) {
     return this.get<{
       ok: boolean; dramaId: string; total: number; page: number; pageSize: number;

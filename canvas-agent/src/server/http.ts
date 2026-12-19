@@ -771,6 +771,11 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
       }
       if (name === "drama_list_episodes") {
         const requestedId = String(input.dramaId || "").trim();
+        const keyword = String(input.keyword || "").trim();
+        if (keyword) return void res.json({
+          ok: true,
+          result: await backend.searchDramaEpisodes(keyword, Number(input.page || 1), Number(input.pageSize || 20), requestedId || undefined),
+        });
         const active = requestedId ? undefined : await resolveActiveDramaId();
         const dramaId = requestedId || active?.dramaId || "";
         if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");

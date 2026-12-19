@@ -9,6 +9,7 @@
 
 import { writerDialogueCues, type WriterDialogue } from "./writer-dialogue.js";
 export { projectWriterDialogue, writerDialogueWarnings } from "./writer-dialogue.js";
+export { formalClipScheduleIssue } from "./formal-clip-schedule.js";
 
 export type SegmentWriterShot = {
     /** 镜头内序号对应的起止秒（素材稿时间码以此为准）。 */

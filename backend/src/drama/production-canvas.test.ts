@@ -2849,8 +2849,40 @@ function threeShotMergeSource() {
     return { d, source, shotIds };
 }
 
+test("formal prompt schedule rejects extra Shots, misplaced cuts and atomic replacements without changing the original", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, shotIds } = threeShotMergeSource();
+    const initial = await save(f.episode, "ep", d);
+    const group = initial.draft.clipGroups.find(group => group.id === "old-seg")!;
+    const prompt = directPromptForMerge("0–5s Hold as in [Shot 2].\n[Shot 2] At 00:05.000, covering 00:05.000–00:10.000. Turn.");
+    const op = { type: "set_director_clip_prompt", shotId: shotIds[1], prompt, confirmed: true, allowDirectClipEdit: true, reason: "校对正式两镜时间与镜号顺序" };
+    const saved = await f.episode.edit("ep", { operationId: "valid-two", ops: [op] });
+    const original = f.db.getCanvasProject(projectId)!;
+    const state = () => f.db.db.prepare("SELECT * FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id='old-seg'").get();
+    const priorState = state();
+    const extra = prompt.replace("Turn.", "Turn.\n[Shot 3] Walk.");
+    for (const [i, edit] of [{ ...op, prompt: extra }, { ...op, prompt: undefined, replacements: [{ oldText: "At 00:05.000", newText: "At 00:06.000" }] }].entries()) {
+        await assertThrowsOrRejects(() => f.episode.edit("ep", { operationId: "bad-schedule-" + i, ops: [edit] }), /CLIP_SHOT_SCHEDULE_MISMATCH/);
+    }
+    assert.throws(() => f.db.applyCanvasProjectOperations(projectId, Number(original.revision), [{
+        type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: extra, promptCustom: true },
+    }]), /CLIP_SHOT_SCHEDULE_MISMATCH/);
+    assert.deepEqual(f.db.getCanvasProject(projectId), original);
+    assert.equal(f.episode.get("ep").revision, saved.revision);
+    assert.deepEqual(state(), priorState);
+    // Simulate a previously stored inconsistency. The read-only readiness check must diagnose it, not repair it.
+    f.db.applyCanvasProjectOperations(projectId, Number(original.revision), [{
+        type: "update_h3_segment", nodeId: group.nodeId!, segmentId: group.segmentId!, patch: { prompt: extra },
+    }], { runtimeWrite: true });
+    const legacy = f.db.getCanvasProject(projectId);
+    const item = f.episode.workflowReadiness("ep").targets.find(item => item.targetId === "old-seg");
+    assert.ok(item?.blockers.some(reason => reason.includes("CLIP_SHOT_SCHEDULE_MISMATCH")));
+    assert.deepEqual(f.db.getCanvasProject(projectId), legacy);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
 const writeMergedPrompt = (shotId: string) => ({
-    type: "set_director_clip_prompt", shotId, prompt: directPromptForMerge("镜22垫步，镜23逼近，镜24回望"),
+    type: "set_director_clip_prompt", shotId, prompt: directPromptForMerge("镜22垫步。\n[Shot 2] 镜23逼近。\n[Shot 3] 镜24回望。"),
     confirmed: true, allowDirectClipEdit: true, reason: "为合并后的三个镜头写入完整正文",
 });
 
@@ -2992,7 +3024,7 @@ test("prepare_targets repairs imported regroup drift, reports physical Clip rows
     const reuse = await runner.prepareTargets("ep", f.episode.get("ep").revision, ["segment:seg12"], "prepare-again");
     assert.deepEqual(reuse.layoutReceipt?.clips, [{ ...rows[0], state: "reused" }]);
     const request = { operationId: "write-first-merged-prompt", ops: [{
-        type: "set_director_clip_prompt", shotId: shotIds[0], prompt: directPromptForMerge("Three ordered shots through the same street."), confirmed: true,
+        type: "set_director_clip_prompt", shotId: shotIds[0], prompt: directPromptForMerge("Establish the street.\n[Shot 2] Track forward.\n[Shot 3] Turn back."), confirmed: true,
     }] };
     const written = await f.episode.edit("ep", request);
     assert.equal((await f.episode.edit("ep", request)).revision, written.revision);

@@ -15,6 +15,17 @@ const production = (keyframes: Record<string, unknown[]>, assets: Record<string,
     clipGroups: [{ id: "CLIP", shotIds: ["S1", "S2"], nodeId: "H3", segmentId: "clip-1" }],
 }) as any;
 
+test("generation preflight projects schedule issues from the exact formal source without adding them to canvas data", () => {
+    const data = production({}, {});
+    const formal = { id: "bound", productionClipProjection: { targetId: "CLIP" }, prompt: "[Shot 1] Hold.\n[Shot 2] At 1s, the shot hard-cuts." };
+    const project = { nodes: [{ metadata: { segments: [formal] } }] };
+    const tracks = derivedStoryboardTracks(data, [formal]);
+    assert.equal(tracks.bound.promptScheduleIssue?.code, "CLIP_SHOT_SCHEDULE_MISMATCH");
+    applyStoryboardTracks(project, tracks);
+    assert.ok(!Object.hasOwn(formal, "promptScheduleIssue"));
+    assert.ok(!derivedStoryboardTracks(data, [{ ...formal, prompt: formal.prompt.replace("At 1s", "At 2s") }]).bound.promptScheduleIssue);
+});
+
 const opening = (assetId: string, nodeId: string) =>
     ({ id: `KF:${nodeId}`, assetId, anchor: "opening", requiredForSubmission: true, sourceNode: { nodeId } });
 

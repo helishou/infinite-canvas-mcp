@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
@@ -350,22 +351,106 @@ export class CanvasH3Runner {
         });
     }
 
-    /**
-     * 启动恢复：后端在写回窗口内重启会杀掉父任务的执行循环，遗留 status=running
-     * 的父任务和 loading 段，而其当前子任务可能已终态（如查询 ComfyUI 失败）。
-     * 这类僵尸父任务不会再有人收敛，画布段永远 loading、界面永远「生成中」。
-     * 仅当父任务仍 running 且其当前子任务已 failed/cancelled 时收敛；
-     * 子任务仍在跑/排队时不得触碰，避免误杀真在执行的任务。
-     */
-    reconcileOrphanedRunning(task: RuntimeTask) {
-        if (task.kind !== "canvas-h3-run" || task.status !== "running") return false;
-        const childId = String(task.result?.currentChildTaskId || "");
-        if (!childId) return false;
-        const child = this.stores.tasks.get(childId);
-        if (!child || !["failed", "cancelled"].includes(child.status)) return false;
-        // 子任务已终态失败而父任务仍 running —— 执行循环已随进程重启消失，收敛它。
-        this.fail(task.id, child.error || "H3 子任务已失败，但父任务执行循环因后端重启丢失，收敛僵尸父任务");
+    /** Reconcile a lost execution loop using the persisted child only; never resume a batch here. */
+    async reconcileOrphanedRunning(selected: RuntimeTask) {
+        if (selected.kind !== "canvas-h3-run" || selected.status !== "running" || this.executing.has(selected.id)) return false;
+        const task = this.stores.tasks.get(selected.id);
+        if (task?.status !== "running" || !task.result?.currentChildTaskId) return false;
+        const child = this.stores.tasks.get(String(task.result.currentChildTaskId));
+        if (!child || !["failed", "cancelled", "succeeded"].includes(child.status)) return false;
+        if (child.status !== "succeeded") {
+            this.fail(task.id, child.error || "H3 子任务已失败，父任务执行循环已中断");
+            return true;
+        }
+        this.executing.add(task.id);
+        try {
+            await this.replayArchivedClip(task, child);
+        } catch (error) {
+            if (this.stores.tasks.get(task.id)?.status === "running") this.fail(task.id, error);
+        } finally {
+            this.executing.delete(task.id);
+        }
         return true;
+    }
+
+    private async replayArchivedClip(task: RuntimeTask, child: RuntimeTask) {
+        const input = normalizeInput(task.input as H3RunInput);
+        const binding = recordOf(child.params.canvasBinding);
+        const plans = input.runPlan?.plans || (Array.isArray(task.result?.plans) ? task.result.plans as H3Plan[] : []);
+        const index = plans.findIndex(plan => plan.nodeId === binding.nodeId && plan.segmentId === binding.segmentId);
+        if (index < 0 || binding.projectId !== input.projectId || child.params.parentTaskId !== task.id || child.kind !== "canvas-video")
+            throw new Error("子任务与本次 H3 运行计划不匹配，已停止恢复");
+        const plan = plans[index];
+        const logId = String(binding.generationLogId || "");
+        if (logId) {
+            const log = this.stores.logs.get(logId);
+            if (!log || log.projectId !== input.projectId || log.nodeId !== plan.nodeId || log.segmentId !== plan.segmentId ||
+                (log.runtimeTaskId && log.runtimeTaskId !== child.id)) throw new Error("生成日志与原子任务不匹配，未恢复该视频");
+        }
+        const output = resultVideo(child);
+        const key = String(output?.storageKey || "");
+        if (!output || !key || !this.planner.clips.hasSelectedArchive({ resultStorageKey: key }) || !String(output.mimeType || "").startsWith("video/") || !String(this.stores.media.meta(key)?.mimeType || "").startsWith("video/"))
+            throw new Error("成功子任务没有可用的本地视频，未重新生成");
+        if (recordOf(child.result?.specification).status === "mismatch") throw new Error("恢复的子任务媒体规格不符");
+        const target = (p: { nodeId?: unknown; segmentId?: unknown }) => JSON.stringify([p.nodeId, p.segmentId]);
+        const events = this.stores.tasks.events(task.id);
+        const receipts = events.filter(e => e.type === "clip_completed" || e.type === "clip_reused");
+        const done = new Set(receipts.map(e => target(e.payload)));
+        // The old current pointer may still name a completed Clip while a later
+        // child is genuinely active. Its terminal receipt belongs to that child.
+        const newerIntent = [...events].reverse().find(e => e.type === "child_intent");
+        if (newerIntent && newerIntent.payload.childTaskId !== child.id) {
+            const next = this.stores.tasks.get(String(newerIntent.payload.childTaskId || ""));
+            if (next?.params.parentTaskId === task.id && recordOf(next.params.canvasBinding).projectId === input.projectId &&
+                target(recordOf(next.params.canvasBinding)) === target(newerIntent.payload)) {
+                this.update(task.id, { result: { ...task.result, currentChildTaskId: next.id, currentChildKind: next.kind } });
+                return;
+            }
+        }
+        const prior = receipts.find(event => target(event.payload) === target(plan));
+        if (prior && (prior.payload.childTaskId !== child.id || recordOf(prior.payload.output).storageKey !== key))
+            throw new Error("当前子任务与已记录的 Clip 完成回执不一致");
+        if (prior) {
+            // A receipt can outlive its projection. Reapply only to the exact remaining binding.
+            const segment = this.segmentFor(input.projectId, plan);
+            if (segment.runtimeTaskId === child.id && (!segment.parentTaskId || segment.parentTaskId === task.id)) {
+                if (!await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: String(prior.payload.fingerprint || ""), firstPassReady: false }))
+                    throw new Error("Clip 在恢复期间已解除绑定，已保留原完成回执");
+            }
+        } else {
+            const confirmation = confirmationOf(task);
+            const inFlight = confirmation.inFlight;
+            if (inFlight && inFlight.childTaskId !== child.id) {
+                // Automatic confirmation persisted just before shutdown. Restore
+                // the first-pass decision instead of dispatching the second pass.
+                if (confirmation.pending[0]?.firstPassChildTaskId !== child.id || this.stores.tasks.get(inFlight.childTaskId))
+                    throw new Error("当前子任务与二采回执不一致");
+                const waiting = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "awaiting_confirmation",
+                    result: { ...task.result, phase: "awaiting_confirmation", confirmation: { ...confirmation, inFlight: undefined, revision: confirmation.revision + 1 } } },
+                    { type: "first_pass_ready", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output } });
+                if (waiting) { this.projectAwaiting(waiting); this.publish(waiting, "task.updated"); }
+                return;
+            }
+            const previous = new Map(receipts.map(e => [`${e.payload.nodeId}:${e.payload.segmentId}`, e.payload]));
+            const fingerprints = new Map([...previous].map(([k, v]) => [k, String(v.fingerprint || "")]));
+            const override = inFlight?.postpassParams || this.planner.clips.continuationOverride(input, plan, input.params || {});
+            const cache = this.planner.clips.cacheState(input, plan, override, fingerprints, previous);
+            // A legacy parent without a frozen plan cannot certify today's inputs.
+            if (!input.runPlan) cache.outputFingerprint = "";
+            const previousMedia = receipts.map(e => recordOf(e.payload.output)).filter(media => media.url);
+            const settled = await this.settleSuccessfulClip(task, plan, index, plans.length, child,
+                { ...output, url: `/media/${encodeURIComponent(key)}` }, cache, previousMedia, confirmation, !!inFlight, true);
+            if (!settled) throw new Error("Clip 已解除绑定或被其他任务接管，原子任务视频仍已保存");
+            if (settled.status === "awaiting_confirmation") return;
+            task = settled;
+        }
+        done.add(target(plan));
+        const remainingClips = plans.filter(p => !done.has(target(p))).map(p => ({ nodeId: p.nodeId, segmentId: p.segmentId, clipNumber: p.numbering?.clipNumber }));
+        if (remainingClips.length) {
+            this.update(task.id, { result: { ...task.result, phase: "interrupted", remainingClips } });
+            throw new Error(`生成批次已中断；已完成的视频已保存。剩余 ${remainingClips.length} 段未自动提交，请从剩余段重新预检并排队`);
+        }
+        this.finishSuccessfulRun(task);
     }
 
     /**
@@ -404,15 +489,15 @@ export class CanvasH3Runner {
      * 运行期僵尸父任务巡检。启动时的 reconcileOrphanedRunning 只跑一次：若子任务在
      * 巡检之后才超时失败（如本进程重启时子任务还在跑，1 小时后 waitVideo 超时），
      * 父任务与画布段会永远停在 running/loading。定时扫描补上这个窗口，只收敛
-     * 「父 running + 当前子任务已 failed/cancelled」的僵尸，不碰仍在执行的任务。
+     * 「父 running + 当前子任务已有终态」的僵尸，不碰仍在执行的任务。
      * 同时收敛「父 running + 无当前子任务 + updated_at 长期不动」的僵尸（见 reconcileNoChildStale）。
      */
     startOrphanSweep(intervalMs = 30_000): () => void {
-        const timer = setInterval(() => {
+        const timer = setInterval(async () => {
             try {
-                for (const task of this.stores.tasks.list({ kind: "canvas-h3-run", limit: 200 })) {
+                for (const task of this.stores.tasks.list({ kind: "canvas-h3-run", status: "running", limit: 200 })) {
                     if (task.status === "running") {
-                        this.reconcileOrphanedRunning(task);
+                        await this.reconcileOrphanedRunning(task);
                         this.reconcileNoChildStale(task);
                     }
                 }
@@ -642,35 +727,14 @@ export class CanvasH3Runner {
                     this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "error", errorDetails: message, failureLayer: classifyH3Failure(message), runtimeTaskId: "", parentTaskId: "" });
                     continue;
                 }
-                const segment = this.segmentFor(input.projectId, plan);
-                const completedFingerprint = h3ConfirmationKind(cache.segment, cache.params) && !secondPass ? "" : cache.outputFingerprint;
-                const alreadyWritten = String(segment.resultStorageKey || "") === String(output.storageKey || "") && segment.status === "success";
-                if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: completedFingerprint, firstPassReady: false })) {
+                const settled = await this.settleSuccessfulClip(task, plan, planIndex, plans.length, child, output, cache, completedOutput(), confirmation, secondPass);
+                if (!settled) {
                     clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message: `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 终态回写失败` });
                     continue;
                 }
-                if (alreadyWritten && (segment.cacheFingerprint !== completedFingerprint || segment.firstPassReady !== false)) {
-                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { cacheFingerprint: completedFingerprint, firstPassReady: false });
-                }
-                const media = [...completedOutput(), output];
-                if (h3ConfirmationKind(cache.segment, cache.params) && !secondPass) {
-                    const snapshot = confirmation.prepared || {};
-                    const waiting: PendingH3 = { nodeId: plan.nodeId, segmentId: plan.segmentId, firstPassFingerprint: cache.fingerprint, outputFingerprint: cache.outputFingerprint, firstPassResult: String(output.url || ""), firstPassStorageKey: String(output.storageKey || ""), firstPassChildTaskId: child.id, previousOutput: snapshot };
-                    if (cache.params.autoAcceptConfirmation === true) {
-                        const autoInFlight: NonNullable<H3Confirmation["inFlight"]> = { nodeId: plan.nodeId, segmentId: plan.segmentId, action: "confirm", attempt: 1, childTaskId: h3ChildId(task.id, plan.nodeId, plan.segmentId, "second_pass", 1), postpassParams: { ...cache.params, confirmSecondPass: true } };
-                        task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 0.5) / plans.length), result: { ...recordOf(task.result), phase: "second_pass", confirmation: { ...confirmation, pending: [waiting], inFlight: autoInFlight, cursor: planIndex, prepared: undefined, revision: confirmation.revision + 1 }, media: completedOutput() } }, { type: "h3_auto_accepted", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: autoInFlight.childTaskId, fingerprint: cache.fingerprint } })!;
-                        if (!task) throw new Error("H3 自动验收状态冲突");
-                        planIndex--;
-                        continue;
-                    }
-                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "awaiting_confirmation", progress: Math.min(0.99, (planIndex + 0.5) / plans.length), result: { ...recordOf(task.result), phase: "awaiting_confirmation", confirmation: { ...confirmation, pending: [waiting], cursor: planIndex, prepared: undefined, revision: confirmation.revision + 1 }, media: completedOutput() } }, { type: "first_pass_ready", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, fingerprint: cache.fingerprint, output } })!;
-                    if (!task) throw new Error("H3 一采暂停状态冲突");
-                    this.projectAwaiting(task);
-                    this.publish(task, "task.updated");
-                    return;
-                }
-                task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, pending: [], inFlight: undefined, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media, ...output } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output, fingerprint: cache.outputFingerprint } })!;
-                if (!task) throw new Error("H3 Clip 收口状态冲突");
+                task = settled;
+                if (task.status === "awaiting_confirmation") return;
+                if (task.result?.phase === "second_pass") { planIndex--; continue; }
                 completedByKey.set(key, { output, fingerprint: cache.outputFingerprint, childTaskId: child.id });
             }
             const finished = this.stores.tasks.get(initial.id)!;
@@ -715,11 +779,7 @@ export class CanvasH3Runner {
                 this.cancelled.delete(task.id);
                 return;
             }
-            task = this.stores.tasks.transitionH3(finished.id, "running", confirmationOf(finished).revision, { status: "succeeded", progress: 1, result: { ...result, phase: "complete" } }, { type: "h3_completed", payload: { taskId: finished.id } })!;
-            if (!task) throw new Error("H3 终态决议冲突");
-            this.publish(task, "task.completed");
-            this.finishParentNode(task, "success");
-            this.cancelled.delete(task.id);
+            this.finishSuccessfulRun(finished);
         } finally {
             this.currentChildren.delete(initial.id);
             this.executing.delete(initial.id);
@@ -729,6 +789,53 @@ export class CanvasH3Runner {
                 queueMicrotask(() => void this.runWithSlot(latest).catch((error) => this.fail(latest.id, error)));
             }
         }
+    }
+
+
+    private finishSuccessfulRun(finished: RuntimeTask) {
+        const task = this.stores.tasks.transitionH3(finished.id, "running", confirmationOf(finished).revision, { status: "succeeded", progress: 1, result: { ...recordOf(finished.result), phase: "complete" } }, { type: "h3_completed", payload: { taskId: finished.id } })!;
+        if (!task) throw new Error("H3 终态决议冲突");
+        this.publish(task, "task.completed");
+        this.finishParentNode(task, "success");
+        this.cancelled.delete(task.id);
+    }
+
+    /** Apply one existing child receipt. This path never schedules or observes an engine job. */
+    private async settleSuccessfulClip(task: RuntimeTask, plan: H3Plan, planIndex: number, count: number,
+        child: RuntimeTask, output: Record<string, unknown>, cache: ReturnType<H3RunPlanner["clips"]["cacheState"]>,
+        previousMedia: Record<string, unknown>[], confirmation: H3Confirmation, secondPass: boolean, replay = false) {
+        const projectId = String(task.input.projectId);
+        const segment = this.segmentFor(projectId, plan);
+        const completedFingerprint = h3ConfirmationKind(cache.segment, cache.params) && !secondPass ? "" : cache.outputFingerprint;
+        // Same bytes can belong to two different generations. During replay, only the
+        // exact child receipt can stand in for the CAS that already released the Clip.
+        const alreadyWritten = (!replay || (!segment.runtimeTaskId && !segment.parentTaskId && selectedH3Take(segment)?.taskId === child.id)) && String(segment.resultStorageKey || "") === String(output.storageKey || "") && segment.status === "success";
+        if (replay && !alreadyWritten && (segment.runtimeTaskId !== child.id || segment.parentTaskId && segment.parentTaskId !== task.id)) return null;
+        if (!alreadyWritten && !await writeBackH3Task(this.stores, this.events, child, { cacheFingerprint: completedFingerprint, firstPassReady: false })) {
+            return null;
+        }
+        if (alreadyWritten && (segment.cacheFingerprint !== completedFingerprint || segment.firstPassReady !== false)) {
+            this.patchSegment(projectId, plan.nodeId, plan.segmentId, { cacheFingerprint: completedFingerprint, firstPassReady: false });
+        }
+        const media = [...previousMedia, output];
+        if (h3ConfirmationKind(cache.segment, cache.params) && !secondPass) {
+            const snapshot = confirmation.prepared || {};
+            const waiting: PendingH3 = { nodeId: plan.nodeId, segmentId: plan.segmentId, firstPassFingerprint: cache.fingerprint, outputFingerprint: cache.outputFingerprint, firstPassResult: String(output.url || ""), firstPassStorageKey: String(output.storageKey || ""), firstPassChildTaskId: child.id, previousOutput: snapshot };
+            if (!replay && cache.params.autoAcceptConfirmation === true) {
+                const autoInFlight: NonNullable<H3Confirmation["inFlight"]> = { nodeId: plan.nodeId, segmentId: plan.segmentId, action: "confirm", attempt: 1, childTaskId: h3ChildId(task.id, plan.nodeId, plan.segmentId, "second_pass", 1), postpassParams: { ...cache.params, confirmSecondPass: true } };
+                task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 0.5) / count), result: { ...recordOf(task.result), phase: "second_pass", confirmation: { ...confirmation, pending: [waiting], inFlight: autoInFlight, cursor: planIndex, prepared: undefined, revision: confirmation.revision + 1 }, media: previousMedia } }, { type: "h3_auto_accepted", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: autoInFlight.childTaskId, fingerprint: cache.fingerprint } })!;
+                if (!task) throw new Error("H3 自动验收状态冲突");
+                return task;
+            }
+            task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "awaiting_confirmation", progress: Math.min(0.99, (planIndex + 0.5) / count), result: { ...recordOf(task.result), phase: "awaiting_confirmation", confirmation: { ...confirmation, pending: [waiting], cursor: planIndex, prepared: undefined, revision: confirmation.revision + 1 }, media: previousMedia } }, { type: "first_pass_ready", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, fingerprint: cache.fingerprint, output } })!;
+            if (!task) throw new Error("H3 一采暂停状态冲突");
+            this.projectAwaiting(task);
+            this.publish(task, "task.updated");
+            return task;
+        }
+        task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / count), result: { ...recordOf(task.result), phase: "remaining", confirmation: { ...confirmation, pending: [], inFlight: undefined, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media, ...output } }, { type: "clip_completed", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: child.id, output, fingerprint: cache.outputFingerprint } })!;
+        if (!task) throw new Error("H3 Clip 收口状态冲突");
+        return task;
     }
 
     private patchSegment(projectId: string, nodeId: string, segmentId: string, patch: Record<string, unknown>) {

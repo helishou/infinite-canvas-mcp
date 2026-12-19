@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 import { h3PromptContent } from "./h3-params.js";
+import { H3RunPlanner } from "./h3-run-planner.js";
+import { recordOf } from "./h3-run-input.js";
 import type { Stores } from "../stores/types.js";
 
 export type H3ClipBaseline = "published" | "draft";
@@ -12,6 +14,7 @@ export type H3ClipDiagnosisRow = {
     liveSourceHash: string | null; publishedSourceHash: string | null;
     sourceState: "match" | "different" | "unavailable";
     code: string; reason: string; next: string; severity: "info"; status: string;
+    video?: ReturnType<typeof selectedVideoEvidence>;
 };
 
 export type H3ClipDiagnosis = {
@@ -27,7 +30,7 @@ const normalizedPromptHash = (prompt: unknown) =>
     typeof prompt === "string" && prompt.trim() ? createHash("sha256").update(h3PromptContent(prompt)).digest("hex") : null;
 
 function compareRow(nodeId: string, segment: Record<string, unknown>, required: { promptContentHash?: string; sourceHash?: string; targetId?: string } | null, baseline: H3ClipBaseline | null): H3ClipDiagnosisRow {
-    const targetId = required?.targetId || String(segment.id || "");
+    const targetId = required?.targetId || String(recordOf(segment.productionClipProjection).targetId || segment.id || "");
     const livePromptHash = normalizedPromptHash(segment.prompt);
     const publishedPromptHash = required?.promptContentHash || null;
     const promptState: H3ClipDiagnosisRow["promptState"] = !livePromptHash || !publishedPromptHash ? "unavailable"
@@ -41,8 +44,8 @@ function compareRow(nodeId: string, segment: Record<string, unknown>, required: 
         : promptState === "unavailable" ? "CLIP_TEXT_NOT_COMPARABLE"
         : sourceState === "different" ? "CLIP_SOURCE_HASH_DIFFERS" : authored ? "CLIP_MATCHES_AUTHORED" : "CLIP_MATCHES_PUBLISHED";
     const reason = promptState === "different"
-        ? authored ? "现场正文与当前制作稿的编译产物不同（画布契约允许手动编辑，仅供参考）。" : "现场正文与最新发布编译产物不同（画布契约允许手动编辑，仅供参考）。"
-        : promptState === "unavailable" ? (livePromptHash ? authored ? "当前制作稿缺该段编译产物或哈希，无法比对。" : "发布稿缺该段编译产物或哈希，无法比对。" : "现场该段没有正文，无法比对。")
+        ? authored ? "现场正文与当前制作稿的历史正文基线不同（画布契约允许手动编辑，仅供参考）。" : "现场正文与最新发布的历史正文基线不同（画布契约允许手动编辑，仅供参考）。"
+        : promptState === "unavailable" ? (livePromptHash ? authored ? "当前制作稿缺该段历史正文基线或哈希，无法比对。" : "发布稿缺该段历史正文基线或哈希，无法比对。" : "现场该段没有正文，无法比对。")
         : sourceState === "different" ? authored ? "现场记录的导演源哈希落后于当前制作稿。" : "现场记录的导演源哈希落后于当前发布源。" : authored ? "现场正文与导演源哈希均与当前制作稿一致。" : "现场正文与导演源哈希均与发布稿一致。";
     const next = promptState === "different"
         ? "译文和人工编辑都可能改变正文。请读取当前 H3 正文和目标就绪状态。":
@@ -59,7 +62,43 @@ function compareRow(nodeId: string, segment: Record<string, unknown>, required: 
     };
 }
 
-/** 只读：逐段比对现场 Clip 与当前权威编译产物（发布稿优先，未发布时用制作稿）。不写库、不改任务、不生成。 */
+type SelectedOutput = ReturnType<H3RunPlanner["selectedOutputStates"]>[number]["state"];
+
+function selectedVideoEvidence(stores: Stores, projectId: string, row: H3ClipDiagnosisRow, segment: Record<string, unknown>, selectedState?: SelectedOutput) {
+    const key = typeof segment.resultStorageKey === "string" ? segment.resultStorageKey : "";
+    const candidates = Array.isArray(segment.results) ? segment.results : [];
+    const positive = (value: unknown) => typeof value === "number" && Number.isFinite(value) && value > 0 ? value : null;
+    const value = (input: unknown) => typeof input === "string" && input.trim() ? input : null;
+    const meta = key ? stores.media.meta(key) : null;
+    const archive = meta?.mimeType.startsWith("video/") ? meta : null;
+    const hasArchive = Boolean(archive || candidates.some(item => {
+        const candidateKey = value(recordOf(item).storageKey);
+        return candidateKey && stores.media.meta(candidateKey)?.mimeType.startsWith("video/");
+    }));
+    const logId = value(segment.generationLogId);
+    const candidate = archive && logId ? stores.logs.get(logId) : null;
+    const log = candidate && candidate.status === "success" && candidate.projectId === projectId
+        && candidate.nodeId === row.nodeId && candidate.segmentId === row.segmentId
+        && candidate.outputs.some(output => output.storageKey === key) ? candidate : null;
+    const params = recordOf(log?.params.generationSettings);
+    const videoStatus = row.status === "loading" ? "generating" : selectedState
+        ?? (hasArchive ? "history_only" : key ? "archive_missing" : "none");
+    return {
+        state: videoStatus, hasArchive,
+        actual: archive ? { storageKey: key, width: archive.width, height: archive.height, durationMs: archive.durationMs } : null,
+        submitted: log ? {
+            generationLogId: log.id, model: log.model ?? null, mode: log.taskMode ?? null,
+            width: positive(params.width), height: positive(params.height), seconds: positive(params.duration),
+            ...(typeof log.prompt === "string" && log.prompt ? { promptHash: normalizedPromptHash(log.prompt) } : {}),
+            references: log.references.map(ref => ({
+                token: value(ref.token), role: value(ref.role), usage: value(ref.usage), storageKey: value(ref.storageKey),
+                sourceSegmentId: value(ref.sourceSegmentId), sourceResultStorageKey: value(ref.sourceResultStorageKey),
+            })),
+        } : null,
+    };
+}
+
+/** Legacy text comparison is informational. Current video validity uses the same proof as canvas_next. */
 export function diagnoseH3Clips(stores: Stores, input: { projectId: string; nodeId?: string; nodeIds?: string[]; offset?: number; pageSize?: number }): H3ClipDiagnosis {
     const project = stores.projects.get(input.projectId);
     if (!project) throw new Error(`画布不存在: ${input.projectId}`);
@@ -75,6 +114,7 @@ export function diagnoseH3Clips(stores: Stores, input: { projectId: string; node
     const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
     const rows: H3ClipDiagnosisRow[] = [];
     const seen = new Set<string>();
+    const segmentsByKey = new Map<string, Record<string, unknown>>();
     for (const node of project.nodes as Array<Record<string, unknown>>) {
         const nodeId = String(node.id || "");
         if (wanted && !wanted.has(nodeId)) continue;
@@ -83,9 +123,12 @@ export function diagnoseH3Clips(stores: Stores, input: { projectId: string; node
         for (const segment of segments) {
             const segmentId = String(segment.id || "");
             if (!segmentId) continue;
+            if (metadata.productionArchiveLabel) continue;
             const required = requirements?.clips.find(item => item.nodeId === nodeId && item.segmentId === segmentId);
-            if (!required && !segment.directorEngine) continue;
-            seen.add(`${nodeId}\u0000${segmentId}`);
+            if (!required && !segment.directorEngine && !recordOf(segment.productionClipProjection).targetId) continue;
+            const key = `${nodeId}\u0000${segmentId}`;
+            seen.add(key);
+            segmentsByKey.set(key, segment);
             rows.push(compareRow(nodeId, segment, required || null, baseline));
         }
     }
@@ -104,6 +147,17 @@ export function diagnoseH3Clips(stores: Stores, input: { projectId: string; node
     const pageSize = Math.min(Math.max(1, input.pageSize || 200), 1000);
     const page = rows.slice(offset, offset + pageSize);
     const truncated = offset + page.length < rows.length;
+    if (page.length) {
+        const selectedStates = new Map(page.some(row => segmentsByKey.get(`${row.nodeId}\u0000${row.segmentId}`)?.resultStorageKey)
+            ? new H3RunPlanner(stores).selectedOutputStates(project, wanted?.size === 1 ? [...wanted][0] : undefined)
+                .map(state => [`${state.nodeId}\u0000${state.segmentId}`, state.state] as const)
+            : []);
+        for (const row of page) {
+            const key = `${row.nodeId}\u0000${row.segmentId}` as const;
+            const segment = segmentsByKey.get(key);
+            if (segment) row.video = selectedVideoEvidence(stores, input.projectId, row, segment, selectedStates.get(key));
+        }
+    }
     const counted = (state: H3ClipDiagnosisRow["promptState"]) => rows.filter(row => row.code !== "CLIP_MISSING_ON_CANVAS" && row.promptState === state).length;
     return {
         projectId: input.projectId, revision: Number(project.revision || 0), ownerId: (requirements || published)?.ownerId || null,

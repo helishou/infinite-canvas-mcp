@@ -1850,9 +1850,7 @@ function registerBackendCanvasTools(
     },
     async (rawInput: Record<string, unknown>) => {
       const input = toolInputSchemas.drama_list_episodes.parse(rawInput);
-      if (input.keyword) return textResult(await backendApi.get(`/drama/projects/search?${new URLSearchParams({
-        keyword: input.keyword, limit: String(input.pageSize), ...(input.dramaId ? { dramaId: input.dramaId } : {}),
-      })}`));
+      if (input.keyword) return textResult(await backendApi.searchDramaEpisodes(input.keyword, input.page, input.pageSize, input.dramaId));
       const active = input.dramaId ? undefined : await resolveMcpDramaId(state, backendApi, getBrowserActiveProjectId);
       const dramaId = String(input.dramaId || active?.dramaId || "").trim();
       if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");

@@ -261,3 +261,28 @@ test("新建剧目首次保存剧本后，批量建集引用同一组稳定章�
     const readback = await call("GET", `/drama/episodes/${created.data.episode.id}/chapters`);
     assert.deepEqual(readback.data.chapters, listed.data.chapters);
 });
+
+test("episode discovery paginates names and resolves outline aliases without an active canvas", async t => {
+    const f = await httpFixture(t);
+    const now = "2026-01-01";
+    f.db.upsertCanvasFolder({ id: "four-hands", name: "轮回殿幻局", isDrama: true, createdAt: now, updatedAt: now, outline: "别名：轮回秘局", tags: ["圣地图鉴"] });
+    const canvasId = "four-hands-canvas";
+    f.db.createCanvasProject({ id: canvasId, title: "四手局画布", revision: 1, connections: [], nodes: [] } as never);
+    const first = f.db.upsertDramaEpisode({ dramaId: "four-hands", episodeNumber: 1, title: "极乐圣地·四手局", synopsis: "", canvasId });
+    const second = f.db.upsertDramaEpisode({ dramaId: "four-hands", episodeNumber: 2, title: "后篇", synopsis: "" });
+    const search = (keyword: string, opts: Record<string, string> = {}) => f.call("GET", "/drama/projects/search?" + new URLSearchParams({ keyword, ...opts }));
+    const start = (await search("轮回殿幻局", { pageSize: "1" })).data;
+    assert.equal(start.matches[0].episodeId, first.id);
+    assert.equal(start.hasMore, true);
+    const next = (await search("轮回殿幻局", { page: "2", pageSize: "1" })).data;
+    assert.equal(next.page, 2);
+    assert.equal(next.matches[0].episodeId, second.id);
+    assert.equal(next.hasMore, false);
+    assert.deepEqual((await search("极乐圣地·四手局")).data.matches[0], {
+        dramaId: "four-hands", dramaName: "轮回殿幻局", episodeId: first.id, episodeNumber: 1,
+        episodeTitle: "极乐圣地·四手局", canvasId, matchedBy: "episode-title",
+    });
+    assert.equal((await search("轮回秘局")).data.matches[0].matchedBy, "outline-text");
+    assert.equal((await search("圣地图鉴")).data.matches[0].matchedBy, "drama-tag");
+    assert.deepEqual((await search("极乐圣地·四手局", { dramaId: "drama" })).data.matches, []);
+});

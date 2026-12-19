@@ -55,21 +55,27 @@ export function registerDramaManagementHttpRoutes(app: Express, { db, stores, ev
   app.get("/drama/projects/search", (req, res) => {
     const keyword = typeof req.query.keyword === "string" ? req.query.keyword.trim().slice(0, 100) : "";
     if (!keyword) return void res.status(400).json({ ok: false, code: "SEARCH_KEYWORD_REQUIRED", error: "请提供剧目名或分集标题" });
-    const limit = Math.max(1, Math.min(50, Math.floor(Number(req.query.limit) || 20)));
+    const requestedPage = Number(req.query.page ?? 1);
+    const page = Number.isSafeInteger(requestedPage) && requestedPage > 0 && requestedPage <= 1_000_000 ? requestedPage : 1;
+    const requestedSize = Number(req.query.pageSize ?? req.query.limit ?? 20);
+    const pageSize = Math.max(1, Math.min(req.query.pageSize === undefined ? 50 : 100, Number.isFinite(requestedSize) ? Math.floor(requestedSize) || 20 : 20));
     const dramaId = typeof req.query.dramaId === "string" ? req.query.dramaId : "";
     const matches = db.db.prepare(`SELECT f.id AS dramaId, f.name AS dramaName,
         e.id AS episodeId, e.episode_number AS episodeNumber, e.title AS episodeTitle, e.canvas_id AS canvasId,
         CASE WHEN instr(lower(COALESCE(e.title, '')), lower(?)) > 0 THEN 'episode-title'
-             WHEN instr(lower(f.name), lower(?)) > 0 THEN 'drama-name' ELSE 'drama-tag' END AS matchedBy
+             WHEN instr(lower(f.name), lower(?)) > 0 THEN 'drama-name'
+             WHEN EXISTS (SELECT 1 FROM json_each(d.tags_json) tag WHERE instr(lower(CAST(tag.value AS TEXT)), lower(?)) > 0)
+               THEN 'drama-tag' ELSE 'outline-text' END AS matchedBy
       FROM drama_projects d JOIN canvas_folders f ON f.id=d.folder_id
       LEFT JOIN drama_episodes e ON e.drama_id=f.id
       WHERE (? = '' OR f.id = ?) AND (instr(lower(f.name), lower(?)) > 0
           OR instr(lower(COALESCE(e.title, '')), lower(?)) > 0
-          OR EXISTS (SELECT 1 FROM json_each(d.tags_json) tag WHERE instr(lower(CAST(tag.value AS TEXT)), lower(?)) > 0))
-      ORDER BY CASE matchedBy WHEN 'episode-title' THEN 0 WHEN 'drama-name' THEN 1 ELSE 2 END,
-               f.name, f.id, e.episode_number LIMIT ?`)
-      .all(keyword, keyword, dramaId, dramaId, keyword, keyword, keyword, limit + 1);
-    res.json({ ok: true, keyword, matches: matches.slice(0, limit), hasMore: matches.length > limit });
+          OR EXISTS (SELECT 1 FROM json_each(d.tags_json) tag WHERE instr(lower(CAST(tag.value AS TEXT)), lower(?)) > 0)
+          OR instr(lower(COALESCE(d.outline, '')), lower(?)) > 0)
+      ORDER BY CASE matchedBy WHEN 'episode-title' THEN 0 WHEN 'drama-name' THEN 1 WHEN 'drama-tag' THEN 2 ELSE 3 END,
+               f.name, f.id, e.episode_number, e.id LIMIT ? OFFSET ?`)
+      .all(keyword, keyword, keyword, dramaId, dramaId, keyword, keyword, keyword, keyword, pageSize + 1, (page - 1) * pageSize);
+    res.json({ ok: true, keyword, matches: matches.slice(0, pageSize), hasMore: matches.length > pageSize, page, pageSize });
   });
   app.get("/drama/projects/:dramaId", (req, res) => {
     const drama = db.listCanvasFolders(String(req.params.dramaId))[0];

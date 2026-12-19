@@ -10,6 +10,7 @@ import { SourceHistory } from "./production-edit/source-history.js";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import crypto from "node:crypto";
 import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
+import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { sourceClipTiming } from "./clip-timing.js";
 import { segmentExecutionIndex, segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
@@ -2378,6 +2379,10 @@ export class EpisodeProductionService {
                 clipChecks.push({ gate: "clip_binding", passed: false, detail });
             } else if (!hasExecutableH3Prompt(liveClip ? liveClip.clip.prompt : clipRecord?.prompt) && (liveClips || !artifactUsable)) {
                 clipChecks.push({ gate: "clip_prompt", passed: false, detail: `Segment ${segmentId} 缺少可执行 H3 正文；请用 production_edit 的 set_director_clip_prompt 写回本段，再读回核对` });
+            }
+            if (!clipChecks.length && liveClip) {
+                const issue = formalClipScheduleIssue(director.source, segmentId, String(liveClip.clip.prompt || ""));
+                if (issue) clipChecks.push({ gate: "clip_prompt", passed: false, detail: issue.message });
             }
             const blockers = [...(canvasRole === "shared-assets" ? ["剧目共享资产画布不能生产分集视频 Clip"] : []), ...clipChecks.map(check => check.detail)];
             const continuityWarnings = hasContinuityV2 ? continuityTargetBlockers(continuityReport, [segmentId]).map(item => `${item.code}: ${item.message}`) : [];

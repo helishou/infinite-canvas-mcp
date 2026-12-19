@@ -1,5 +1,5 @@
 import { compileReferenceSubmission, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
-import { projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { formalClipScheduleIssue, projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
 import { segmentExecutionIndex } from "../segment-execution.js";
 import { clipShots, rows as clipRows } from "../clip-storyboard.js";
@@ -175,6 +175,8 @@ function planClipPromptWrite(
             });
         }
     }
+    const schedule = formalClipScheduleIssue(draft.director?.source, targetId, resolvedPrompt);
+    if (schedule) throw Object.assign(new Error(schedule.message), { code: schedule.code, nodeId, segmentId, targetId });
     // The ordinary first-write route requires the exact dialogue used by the Studio
     // writer. Explicit audited repairs keep their existing validation contract.
     if (!override && draft.director) {

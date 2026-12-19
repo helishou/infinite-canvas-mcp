@@ -26,7 +26,18 @@ test("production signals count only current authored Clips and active archived v
             bytes: 1, width: 1, height: 1, durationMs: null, createdAt: now });
     }
     assert.deepEqual(db.listEpisodeProductionSignals(["ep"]).ep, {
-        shots: 1, segments: 3, videoClips: 1, promptClips: 1, keyframesSkipped: true,
+        shots: 1, segments: 3, videoClips: 1, archivedVideoClips: 2, reviewVideoClips: 0, promptClips: 1, keyframesSkipped: true,
         keyframes: 0, assets: 1, hasFinal: false,
     });
+    const verified = db.listEpisodeProductionSignals(["ep"], canvasId => {
+        assert.equal(canvasId, "canvas");
+        return [
+            { nodeId: "h3", segmentId: "mapped", state: "unverified" },
+            { nodeId: "h3", segmentId: "clip-2", state: "outdated" },
+            { nodeId: "h3", segmentId: "deleted", state: "current" },
+        ];
+    }).ep!;
+    assert.equal(verified.videoClips, 0);
+    assert.equal(verified.archivedVideoClips, 2);
+    assert.equal(verified.reviewVideoClips, 1);
 });

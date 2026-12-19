@@ -788,7 +788,7 @@ export const toolInputSchemas = {
       .min(1)
       .optional()
       .describe("剧目 ID；省略时列出当前网页活动画布所属剧目的分集；关键词搜索默认跨剧目"),
-    keyword: z.string().trim().min(1).max(100).optional().describe("按剧目名、剧目标签或分集标题检索并返回真实 ID"),
+    keyword: z.string().trim().min(1).max(100).optional().describe("按剧目名、剧目标签、分集标题或大纲正文分页检索并返回真实 ID"),
     page: z.number().int().min(1).default(1),
     pageSize: z.number().int().min(1).max(100).default(20).describe("每页最多返回 100 集；只含身份、标题、梗概和画布 ID"),
   }),
@@ -967,7 +967,7 @@ export const toolDescriptions: Record<ToolName, string> = {
     "使用稳定 operationId 原子写入一批素材，失败时整批回滚。重试必须使用相同 ID 和相同内容；成功只返回资产 ID、数量和哈希摘要，不重复返回素材正文。",
   drama_get_project: "默认读取剧目摘要（身份、标签、简介和大纲预览）；需要完整资料时传 view='full'。省略 dramaId 时读取网页当前活动画布所属剧目。分集为空不代表剧目不存在；剧目 ID 不能传给 production_get 的 episode/canvas。",
   drama_list_episodes:
-    "分页列出剧集摘要，按 episodeNumber 升序；不返回旧版 fullPlot。默认每页 20 集，使用 drama_get_episode 按 ID 读取单集。传 keyword 可按剧目名、标签或分集标题查找 ID；未传 keyword 时，省略 dramaId 会跟随活动画布。",
+    "分页列出剧集摘要，按 episodeNumber 升序；不返回旧版 fullPlot。默认每页 20 集，使用 drama_get_episode 按 ID 读取单集。传 keyword 可跨剧目按名称、标签（可登记别名）、分集标题或大纲正文分页查找 ID；未传 keyword 时，省略 dramaId 会跟随活动画布。",
   drama_set_active_project:
     "设置当前活动剧目。传 dramaId 会固定本 MCP 会话的剧目；不传则解除固定并跟随网页当前活动画布所属剧目。",
   drama_get_episode:
@@ -994,5 +994,5 @@ export const toolDescriptions: Record<ToolName, string> = {
   director_subagent: directorSubagentDescription,
   production_get_clip_refresh: "按 owner 和原 operationId 查询 Clip 定向刷新。传 production_edit 的 operationId 可汇总该编辑登记的全部目标。默认返回短状态。诊断和目标按 offset/pageSize 分页。queued/running 沿原 ID 查询，blocked/failed 不继续轮询终态。只读，不提交媒体。",
   production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）与片段重复参考（DUPLICATE_REFERENCE_MEDIA）。默认每页 20 条、最多 50 条，用 cursor 续读。",
-  production_diagnose_clips: "只读逐段对照 H3 Clip 现场正文与当前权威编译产物：已发布且有编译正文时以发布稿为基线（baseline=published），否则以当前制作稿为基线（baseline=draft）；返回状态（一致/不同/无法比较）、两侧归一哈希、导演源哈希、任务状态与只读下一步。一次调用完成排障。nodeId 与 nodeIds 同时出现时以 nodeIds 为准。默认最多返回 200 行，超出时给出 nextOffset。正文「不同」可能来自译文或人工编辑，保持信息级，不单独代表失败；生成是否放行由就绪与执行入口的同一派生新鲜度判定（当前产物有效且现场 Clip 已应用该产物），不以正文相等为前提。",
+  production_diagnose_clips: "只读逐段核对当前 H3 成片、可用性和所选归档的实际宽高、时长、提交回执（有证据时）；正文历史基线与哈希只是比对线索，不决定成片是否有效。nodeIds 优先于 nodeId，支持 offset/pageSize 分页。",
 };

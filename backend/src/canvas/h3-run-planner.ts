@@ -6,6 +6,7 @@ import { applyStoryboardTracks, splitStoryboardTracks, storyboardTargetKey } fro
 import type { Stores } from "../stores/types.js";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
+import { h3VideoSettings } from "./h3-video-request.js";
 import { projectH3Submission } from "./h3-child-submission.js";
 import { assertStoryboardPanelsAvailable } from "./storyboard-composite.js";
 import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
@@ -52,13 +53,13 @@ export class H3RunPlanner {
     }
 
     private inspect(normalized: H3RunInput, inspectedReferenceDigests?: Map<string, string>, derived?: ReturnType<H3RunPlanner["projectWithDerivedStoryboard"]>) {
-        const { project, stale: staleStoryboard, missingTiming } = derived ?? this.projectWithDerivedStoryboard(normalized.projectId);
+        const { project, stale: staleStoryboard, missingTiming, scheduleIssues } = derived ?? this.projectWithDerivedStoryboard(normalized.projectId);
         if (!project) throw new Error(`画布不存在: ${normalized.projectId}`);
         const defaults = this.clips.defaults();
         const requirements = this.stores.projects.getH3ProductionRequirements?.(normalized.projectId) || null;
         const diagnostics: Array<{ code: string; nodeId: string; segmentId: string; message: string }> = [];
         const reused: H3DispatchOutcome[] = [];
-        const plans = this.plansFor(normalized, project, new Set([...staleStoryboard, ...missingTiming]), reused);
+        const plans = this.plansFor(normalized, project, new Set([...staleStoryboard, ...missingTiming, ...scheduleIssues.keys()]), reused);
         for (const plan of plans) {
             if (!staleStoryboard.includes(storyboardTargetKey(plan.nodeId, plan.segmentId))) continue;
             diagnostics.push({ code: 'STORYBOARD_TRACK_STALE', nodeId: plan.nodeId, segmentId: plan.segmentId,
@@ -85,6 +86,8 @@ export class H3RunPlanner {
             const segment = (metadata.segments as H3Segment[]).find(item => item.id === plan.segmentId)!;
             const effective = effectiveH3Runtime(segment, normalized.params || {}, metadata, defaults, true);
             const issue = (code: string, message: string) => diagnostics.push({ code, nodeId: plan.nodeId, segmentId: plan.segmentId, message });
+            const scheduleIssue = scheduleIssues.get(storyboardTargetKey(plan.nodeId, plan.segmentId));
+            if (scheduleIssue) issue(scheduleIssue.code, scheduleIssue.message);
             // Every run must use the same saved values the Clip UI resolves. Execution
             // controls may travel in params, but settings cannot silently replace them:
             // a divergent params value used to be written back over the Clip, which let
@@ -143,7 +146,14 @@ export class H3RunPlanner {
             const media = projection?.selected;
             const submissionRefs = media ? [...media.imageRefs, ...media.videoRefs, ...media.audioRefs] : [];
             const projectedPrompt = projection?.promptFor(dependency.sourceClipNumber ?? plan.segmentIndex, projection.useTailFrame && media ? media.imageRefs.length + 1 : undefined);
-            const clip = { nodeId: plan.nodeId, segmentId: plan.segmentId, savedRuntime: Object.fromEntries(H3_PARAM_KEYS.filter(key => segment[key] !== undefined).map(key => [key, segment[key]])), effectiveRuntime: params, parameterSources: sources, policy,
+            let submissionVideo;
+            if (projection) {
+                try {
+                    const { params: settings, seconds, runTarget } = h3VideoSettings(segment, metadata, params, projection.taskMode, plan.numbering?.duration);
+                    submissionVideo = { width: settings.width, height: settings.height, durationSeconds: Number(seconds), model: params.selectedVideoModelEnabled === true ? params.selectedVideoModel : undefined, runTarget };
+                } catch (error) { issue("CLIP_TIMING_MISMATCH", (error as Error).message); }
+            }
+            const clip = { submissionVideo, nodeId: plan.nodeId, segmentId: plan.segmentId, savedRuntime: Object.fromEntries(H3_PARAM_KEYS.filter(key => segment[key] !== undefined).map(key => [key, segment[key]])), effectiveRuntime: params, parameterSources: sources, policy,
                 expectedDimensions: { firstPass: estimateH3Dimensions(params), final: estimateH3Dimensions(params, params.latentUpscaleEnabled === true) },
                 promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
             const continuation = previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true || plan.continuation)
@@ -319,9 +329,9 @@ export class H3RunPlanner {
 
     /** Cheap read-only counterpart of strict skip/reuse. Never probes the provider or hashes video bytes. */
     selectedOutputStates(project: CanvasProject, nodeId?: string) {
-        const { project: derived, stale, missingTiming } = this.projectWithDerivedStoryboard(project.id, project);
+        const { project: derived, stale, missingTiming, scheduleIssues } = this.projectWithDerivedStoryboard(project.id, project);
         if (!derived) return [];
-        const blocked = new Set([...stale, ...missingTiming]);
+        const blocked = new Set([...stale, ...missingTiming, ...scheduleIssues.keys()]);
         const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
         const input: H3RunInput = { projectId: project.id, requireMatchingOutput: true };
         const states: Array<{ nodeId: string; segmentId: string; state: "current" | "outdated" | "unverified" | "archive_missing" }> = [];
@@ -477,7 +487,7 @@ export class H3RunPlanner {
         if (!targets.length) return null;
         // Use the same fingerprint gate for the all-skipped success case.
         const derived = this.projectWithDerivedStoryboard(input.projectId);
-        if (!derived.project || this.selectPlans(derived.project, input, new Set([...derived.stale, ...derived.missingTiming])).length) return null;
+        if (!derived.project || this.selectPlans(derived.project, input, new Set([...derived.stale, ...derived.missingTiming, ...derived.scheduleIssues.keys()])).length) return null;
         for (const plan of targets) {
             const node = nodes.find((item) => String(item.id || "") === plan.nodeId);
             const segments = Array.isArray(recordOf(node?.metadata).segments) ? recordOf(node!.metadata).segments as H3Segment[] : [];
@@ -508,6 +518,8 @@ export class H3RunPlanner {
         }
         const derivedProject = this.projectWithDerivedStoryboard(input.projectId);
         const before = derivedProject.project!;
+        const mismatch = plans.map(plan => derivedProject.scheduleIssues.get(storyboardTargetKey(plan.nodeId, plan.segmentId))).find(Boolean);
+        if (mismatch) throw Object.assign(new Error(mismatch.message), { code: mismatch.code });
         if (plans.some(plan => derivedProject.missingTiming.includes(storyboardTargetKey(plan.nodeId, plan.segmentId)))) throw new Error("当前 Clip 的镜头时长无法解析，请核对镜头分组与帧率");
         const stalePlan = plans.find(plan => derivedProject.stale.includes(storyboardTargetKey(plan.nodeId, plan.segmentId)));
         if (stalePlan) throw new Error(`Clip ${stalePlan.numbering?.clipNumber ?? stalePlan.segmentIndex + 1} 的分镜已按新镜头变化（新增/删除镜头格），Picture 编号会重排；新版制作台不再编译，请重写本段提示词后再生成`);
@@ -634,8 +646,9 @@ export class H3RunPlanner {
      * 只吸收「同槽位换图」——槽位或绑定身份变了会重排 `<Picture N>`，必须重新编译后才行；
      * 这类 Clip 进 `stale`，由调用方给诊断而不是拿旧提示词配新参考出片。
      */
-    projectWithDerivedStoryboard(projectId: string, project = this.clips.getProject(projectId)): { project: CanvasProject | undefined; stale: string[]; missingTiming: string[] } {
-        if (!project) return { project: undefined, stale: [], missingTiming: [] };
+    projectWithDerivedStoryboard(projectId: string, project = this.clips.getProject(projectId)): { project: CanvasProject | undefined; stale: string[]; missingTiming: string[]; scheduleIssues: Map<string, { code: string; message: string }> } {
+        const scheduleIssues = new Map<string, { code: string; message: string }>();
+        if (!project) return { project: undefined, stale: [], missingTiming: [], scheduleIssues };
         const resolve = this.stores.projects.getStoryboardTrackResolver?.(projectId);
         const stale: string[] = [], missingTiming: string[] = [];
         const nodes = (project.nodes as Record<string, any>[]).map(node => {
@@ -645,6 +658,8 @@ export class H3RunPlanner {
             const key = (id: unknown) => storyboardTargetKey(node.id, id);
             for (const segment of segments) {
                 if (recordOf(segment.productionClipProjection).targetId && !Object.hasOwn(tracks, segment.id)) missingTiming.push(key(segment.id));
+                const issue = tracks[segment.id]?.promptScheduleIssue;
+                if (issue) scheduleIssues.set(key(segment.id), issue);
             }
             const split = splitStoryboardTracks(segments, tracks);
             stale.push(...split.stale.map(key));
@@ -656,7 +671,7 @@ export class H3RunPlanner {
         const derived = { ...project, nodes };
         const requirements = this.stores.projects.getH3DraftRequirements?.(projectId, derived);
         const edges = requirements?.boundaries;
-        return { project: requirements && edges?.length ? { ...derived, h3BoundaryIndex: indexH3Boundaries(derived, edges, { id: requirements.ownerId, kind: requirements.ownerId === projectId ? "canvas" : "episode" }) } : derived, stale, missingTiming };
+        return { project: requirements && edges?.length ? { ...derived, h3BoundaryIndex: indexH3Boundaries(derived, edges, { id: requirements.ownerId, kind: requirements.ownerId === projectId ? "canvas" : "episode" }) } : derived, stale, missingTiming, scheduleIssues };
     }
 
     planNode(node: Record<string, unknown>, input: H3RunInput): H3Plan[] {
