@@ -662,6 +662,77 @@ test("进程在接收回执前退出：恢复器直接按持久化提交键收�
     } finally { f.close(); }
 });
 
+for (const flavor of ["new output", "empty plan", "late reuse receipt"] as const) {
+    test("原任务恢复按回执补写单段 take 和预算，缓存不计费：" + flavor, async () => {
+        const f = fixture();
+        try {
+            const key = seedSegmentVideoJob(f.store, { status: "queued", canvasSegmentId: "canvas-seg-a" });
+            const owned = f.store.claimById(key)!;
+            const videoSubmission = { ...snapshot("seg-a", "canvas-seg-a", "original-h3-task"), storageKey: "video:old" };
+            f.store.setJobRecovery(key, { videoSubmission });
+            f.store.markRunning(key, "original-h3-task");
+
+            const isNew = flavor === "new output";
+            let takeAttempts = 0, spendReads = 0, submits = 0;
+            const takes: unknown[] = [];
+            (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, unknown>) => {
+                if (method === "POST" && url === "/canvas/generation") {
+                    submits++;
+                    assert.fail("must recover the original receipt, never regenerate");
+                }
+                if (url === "/tasks/original-h3-task") {
+                    assert.equal(method, "GET");
+                    return {
+                        task: h3Task(videoSubmission.command, "succeeded", {
+                            result: { plans: flavor === "empty plan" ? [] : [{ segmentId: "canvas-seg-a" }],
+                                media: [{ storageKey: "video:irrelevant-positional-result" }], usage: { costMicrocredits: 900 } },
+                        }),
+                        events: flavor === "empty plan" ? [] : [
+                            { type: "clip_completed", payload: { nodeId: "node-foreign", segmentId: "canvas-seg-a",
+                                output: { storageKey: "video:foreign" } } },
+                            { type: isNew ? "clip_completed" : "clip_reused", payload: {
+                                nodeId: "node-1", segmentId: "canvas-seg-a", output: { storageKey: "video:matching", durationMs: 3272 },
+                            } },
+                        ],
+                    };
+                }
+                if (url === "/drama/pipeline/takes/record") {
+                    assert.equal(method, "POST");
+                    if (++takeAttempts === 1) throw new TypeError("temporary take write failure");
+                    takes.push(body);
+                    return { ok: true };
+                }
+                if (url.startsWith("/generation-logs?")) {
+                    spendReads++;
+                    return { logs: [] };
+                }
+                assert.fail("unexpected recovery request: " + method + " " + url);
+            };
+            await (f.pipeline as any).reconcileRunningJobs("d1");
+            if (isNew) {
+                assert.equal(f.store.job(key)?.status, "running", "take failure must retain the original claim");
+                assert.equal(f.store.job(key)?.task_id, "original-h3-task");
+                assert.deepEqual(takes, []);
+                assert.equal(f.pipeline.budgetOf("d1").spentMicrocredits, 0);
+            }
+            await (f.pipeline as any).reconcileRunningJobs("d1");
+            await (f.pipeline as any).reconcileRunningJobs("d1");
+            const completed = f.store.job(key)!;
+            assert.equal(completed.status, "succeeded");
+            assert.equal(completed.task_id, "original-h3-task");
+            assert.equal(completed.attempt, owned.attempt);
+            assert.equal(submits, 0);
+            assert.equal(takeAttempts, isNew ? 2 : 0);
+            assert.deepEqual(takes, isNew ? [{
+                episodeId: "ep1", ownerId: "seg-a", kind: "video",
+                storageKey: "video:matching", taskId: "original-h3-task", durationMs: 3272,
+            }] : []);
+            assert.equal(f.pipeline.budgetOf("d1").spentMicrocredits, isNew ? 900 : 0);
+            assert.equal(spendReads, isNew ? 1 : 0);
+        } finally { f.close(); }
+    });
+}
+
 test("同一个 Clip 重排后复用当前队列，不因序号变动重复建任务", async () => {
     const f = fixture();
     stubProduction(f.pipeline, [...segments].reverse());
@@ -738,6 +809,7 @@ for (const reload of [false, true]) {
                 assert.equal(result?.groupStatus, "failed", JSON.stringify(f.store.job(key)));
             }
             assert.equal(submissions, reload ? 0 : 1);
+            assert.equal(f.pipeline.budgetOf("d1").spentMicrocredits, 5_000, "record the original partially successful group exactly once");
             assert.equal(f.store.job(key)?.status, "succeeded");
             assert.equal(f.store.job(targetKey("seg-b"))?.status, "succeeded");
             assert.equal(f.store.job(targetKey("seg-c"))?.status, "queued");
@@ -1094,5 +1166,38 @@ test("预算暂停时出片请求拒绝且不建作业", async () => {
         await assert.rejects(f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /GENERATE_SEGMENTS_BUDGET_EXCEEDED/);
         assert.equal(f.store.get("d1")!.status, "paused");
         assert.deepEqual(f.store.listJobs("d1"), []);
+    } finally { f.close(); }
+});
+
+test("budget reconciliation adds external spend and releases only the external reservation", async () => {
+    const f = fixture();
+    try {
+        const pipeline = f.pipeline as any;
+        pipeline.runOptions.set("d1", { budgetMicrocredits: 10_000 });
+        const state = { spent: 2_000, held: 1_000, exceeded: false };
+        pipeline.budgetState.set("d1", state);
+        let running = true;
+        let externalSpend = 0;
+        const pauses: string[] = [];
+        pipeline.pause = async (_id: string, reason: string) => { pauses.push(reason); };
+        pipeline.request = async (_method: string, url: string) => {
+            if (url.startsWith("/generation-logs?")) return { logs: [{ runtimeTaskId: "external", params: { costMicrocredits: externalSpend } }] };
+            if (url.includes("/episodes")) return { episodes: [{ canvasId: "canvas" }] };
+            if (url.startsWith("/tasks?")) return { tasks: running ? [{ id: "external", kind: "video", status: "running" }] : [] };
+            throw new Error(url);
+        };
+        const reconcile = () => pipeline.reconcileExternalBudget("d1", true);
+        await reconcile();
+        assert.equal(f.pipeline.budgetOf("d1").heldMicrocredits, 6_000);
+        assert.equal(pipeline.reserveBudget("d1", "segment_video"), false);
+        running = false;
+        await reconcile();
+        assert.equal(f.pipeline.budgetOf("d1").heldMicrocredits, 1_000);
+        assert.ok(pipeline.reserveBudget("d1", "segment_video"));
+        state.spent = 5_000;
+        externalSpend = 6_000;
+        await reconcile();
+        assert.equal(f.pipeline.budgetOf("d1").spentMicrocredits, 11_000);
+        assert.equal(pauses.length, 1);
     } finally { f.close(); }
 });

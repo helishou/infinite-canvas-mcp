@@ -1,12 +1,11 @@
 import { videoCapabilitiesOf } from "./model-video-capability.js";
-import { assertReferenceCompilation, type compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
 import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import { applyStoryboardTracks, splitStoryboardTracks, storyboardTargetKey } from "../drama/storyboard-track.js";
 import type { Stores } from "../stores/types.js";
 import { archivedMediaDigest } from "./archived-media-digest.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
-import { compileH3Submission } from "./h3-clip-compilation.js";
+import { projectH3Submission } from "./h3-child-submission.js";
 import { assertStoryboardPanelsAvailable } from "./storyboard-composite.js";
 import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
 import { H3_PARAM_KEYS, normalizeH3Params, randomH3Seed, estimateH3Dimensions, h3StoryboardIssues } from "./h3-params.js";
@@ -90,7 +89,7 @@ export class H3RunPlanner {
             {
                 // 老 Clip 没有自选模型时，基线也要按同一套默认值解析：否则「默认展开流」会被当成用户改了参数。
                 const saved = effectiveH3Runtime(segment, {}, metadata, defaults, true).params;
-                const changed = Object.keys(effective.params).filter(key => (H3_PARAM_KEYS as readonly string[]).includes(key)
+                const changed = Object.keys(effective.params).filter(key => key !== 'referenceLimit' && (H3_PARAM_KEYS as readonly string[]).includes(key)
                     && stableH3Fingerprint(effective.params[key]) !== stableH3Fingerprint(saved[key]));
                 if (changed.length) issue('H3_UI_PARAMETER_MISMATCH', `H3 参数必须与 Clip 保存值一致：${changed.join('、')}；请先保存 Clip 参数，再重新预检提交`);
             }
@@ -106,7 +105,7 @@ export class H3RunPlanner {
             // Canvas runs consume the saved manual edit. Published prose and shot tracks
             // remain compilation baselines, not content locks on this generation entry.
             for (const message of h3StoryboardIssues(segment)) issue('STORYBOARD_MISMATCH', message);
-            let compilation: ReturnType<typeof compileReferenceSubmission> | undefined;
+            let projection: ReturnType<typeof projectH3Submission> | undefined;
             // A fallback hash from digestFor protects file integrity only. It must not
             // silently collapse additional Picture slots after the user previews a Clip.
             // Even a sheet without scene candidates uses the new authored-order mapping.
@@ -122,17 +121,20 @@ export class H3RunPlanner {
                 return digest;
             };
             try {
-                const result = compileH3Submission(project, segment, String(effective.params.taskMode), sceneDigestFor);
-                if (result.composite) assertStoryboardPanelsAvailable(result.composite, result.editableReferences, this.stores.media);
-                compilation = result.compilation;
-                assertReferenceCompilation(compilation);
+                projection = projectH3Submission({ project, segment, defaults, sceneDigest: sceneDigestFor }, effective.params,
+                    this.stores.settings.get("ai.config"), (metadata.segments as H3Segment[])[plan.segmentIndex - 1]);
+                if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
+                for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
             }
-            catch (error) { issue('REFERENCE_INVALID', (error as Error).message); }
+            catch (error) { issue((error as { code?: string }).code === 'H3_PICTURE_LIMIT_CONFLICT' ? 'H3_PICTURE_LIMIT_CONFLICT' : 'REFERENCE_INVALID', (error as Error).message); }
             if (plan.continuation && effective.params.latentUpscaleEnabled === true) issue('INCOMPATIBLE_PARAMETERS', '潜空间续写不能与潜空间放大二采混用');
             const { params, sources, policy } = effective;
+            const media = projection?.selected;
+            const submissionRefs = media ? [...media.imageRefs, ...media.videoRefs, ...media.audioRefs] : [];
+            const projectedPrompt = projection?.promptFor(plan.segmentIndex, projection.useTailFrame && media ? media.imageRefs.length + 1 : undefined);
             const clip = { nodeId: plan.nodeId, segmentId: plan.segmentId, savedRuntime: Object.fromEntries(H3_PARAM_KEYS.filter(key => segment[key] !== undefined).map(key => [key, segment[key]])), effectiveRuntime: params, parameterSources: sources, policy,
                 expectedDimensions: { firstPass: estimateH3Dimensions(params), final: estimateH3Dimensions(params, params.latentUpscaleEnabled === true) },
-                promptHash: stableH3Fingerprint(compilation?.compiledPrompt || segment.prompt || ''), referenceMap: compilation?.references.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) || [] };
+                promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
             return { segment, clip };
         });
         const clips = inspected.map(({ clip }) => clip);

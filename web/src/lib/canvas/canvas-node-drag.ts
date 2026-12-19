@@ -62,8 +62,8 @@ export function buildCanvasReferenceDragPayload(node: CanvasNodeData | undefined
     }
     if (node.type === CanvasNodeType.Scene) {
         const image = node.metadata?.sceneImage;
-        return image?.url
-            ? { nodeId: node.id, url: image.url, type: "image", name: node.title || "场景", storageKey: image.storageKey, mimeType: image.mimeType, role: "scene" }
+        return image && (image.url || image.storageKey)
+            ? { nodeId: node.id, url: image.url || "", type: "image", name: node.title || "场景", storageKey: image.storageKey, mimeType: image.mimeType, role: "scene" }
             : undefined;
     }
     return undefined;

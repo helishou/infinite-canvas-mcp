@@ -84,6 +84,26 @@ function matchesExpectedWorkflowRevisions(expected: WorkflowRevisionPins | undef
     } catch { return false; }
 }
 
+/** Read the original output of an exact standalone H3 receipt; do not use it as a fresh canvas selection. */
+export function standaloneVideoOutput(submission: VideoSubmission, task: { result?: unknown; clipEvents?: unknown }) {
+    const result = record(task.result);
+    const terminal = (Array.isArray(task.clipEvents) ? task.clipEvents : []).map(record).findLast(event => {
+        const payload = record(event.payload);
+        return (event.type === "clip_completed" || event.type === "clip_reused")
+            && payload.nodeId === submission.command.nodeId && payload.segmentId === submission.command.segmentId;
+    });
+    const output = record(record(terminal?.payload).output);
+    const media = record(Array.isArray(result.media) ? result.media[0] : result.media);
+    const reused = terminal?.type === "clip_reused" || (Array.isArray(result.plans) && result.plans.length === 0);
+    const key = output.storageKey || (reused ? submission.storageKey : (media.storageKey || result.storageKey));
+    const measured = Number(output.durationMs ?? media.durationMs ?? result.durationMs ?? media.duration_ms);
+    return {
+        reused,
+        storageKey: typeof key === "string" && key.trim() ? key : (reused ? submission.storageKey : ""),
+        durationMs: Number.isFinite(measured) && measured > 0 ? Math.round(measured) : null,
+    };
+}
+
 export function videoGroupReceipts(submission: VideoSubmission, events: unknown) {
     const byClip = new Map<string, Record<string, unknown>>();
     for (const item of Array.isArray(events) ? events : []) {

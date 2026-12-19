@@ -106,7 +106,7 @@ export class QueueIndex {
                 const prior = state.videoJobsById.get(segmentId);
                 if (!prior || job.updated_at > prior.updated_at) state.videoJobsById.set(segmentId, job);
             }
-            if (job.status === "succeeded") {
+            if (job.status === "succeeded" && !(job.stage === "segment_video" && segmentId)) {
                 state.stages.add(job.stage);
                 const segment = Number(payload.segmentIndex ?? -1);
                 if (job.stage === "segment_prompt" && id && Number.isFinite(segment)) {
@@ -115,12 +115,23 @@ export class QueueIndex {
                     else state.unidentifiedPrompts.add(segment);
                 }
                 if (job.stage === "segment_video") state.videos.add(segment);
-            } else if (job.stage === "segment_video" && job.status !== "canceled") {
+            } else if (job.stage === "segment_video" && !segmentId && job.status !== "canceled") {
                 state.pendingVideos++;
             }
             if (job.kind === "cast_image" && (job.status === "running" || job.status === "queued")) state.pendingImages.push(job);
             if (job.status === "running" && Array.isArray(payload.lateAssetsPending)) {
                 state.lateAssets.push(...payload.lateAssetsPending.map(String));
+            }
+        }
+        // Identified Clip history must not block composition or satisfy an upstream gate.
+        for (const state of this.episodes.values()) {
+            for (const current of state.videoJobsById.values()) {
+                if (current.status === "succeeded") {
+                    state.stages.add(current.stage);
+                    state.videos.add(Number(this.payload(current).segmentIndex ?? -1));
+                } else if (current.status !== "canceled") {
+                    state.pendingVideos++;
+                }
             }
         }
     }
@@ -168,13 +179,13 @@ export class QueueIndex {
     waitsForFailedJob(waiting: JobRow, failed: JobRow): boolean {
         if (waiting.drama_id !== failed.drama_id || waiting.episode_id !== failed.episode_id
             || this.frozenVideoReplay(waiting)) return false;
-        const missingStage = this.missingStage(waiting);
-        if (missingStage) return missingStage === failed.stage;
         if (waiting.stage === "render" && failed.stage === "segment_video") {
             // Composition really does need all scheduled Clip outputs.
             const id = String(this.payload(failed).segmentId || "");
             return !id || this.progress(episodeOf(waiting, this.payload(waiting)))?.videoJobsById.get(id)?.id === failed.id;
         }
+        const missingStage = this.missingStage(waiting);
+        if (missingStage) return missingStage === failed.stage;
         if (waiting.stage !== "segment_video") return false;
         const payload = this.payload(waiting);
         const failedPayload = this.payload(failed);

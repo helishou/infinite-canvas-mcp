@@ -34,7 +34,7 @@ import { applyH3GlobalSettings } from "../services/h3-global-settings";
 import { displayReferenceName, fixedManualArchiveImage, inferReferenceRole, refsForSegment, refsForSubmission, sameReferenceUse, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
 import { addStoryboardShot, assignStoryboardShotRef, H3_STORYBOARD_MIN_DURATION, insertStoryboardShotAfter, isStoryboardModeEnabled, moveStoryboardShotBetweenSegments, reorderStoryboardShots, removeStoryboardShot, setStoryboardBoundary, setStoryboardMode, storyboardRefsForSegment, storyboardTrackItems, supportsStoryboardTrack, swapStoryboardReferences, syncStoryboardPrompt } from "../services/h3-storyboard-track";
 import { sameRef } from "../services/h3-compatibility";
-import { H3_RUNTIME_REF_LIMITS, isH3OutputVideoDrop, normalizeDroppedH3Ref, readCharacterGroupFromDrop } from "../services/h3-refs";
+import { H3_RUNTIME_REF_LIMITS, isH3OutputVideoDrop, normalizeDroppedH3Ref, readCharacterGroupFromDrop, readH3ReferenceOrigin, writeH3ReferenceOrigin } from "../services/h3-refs";
 import { H3Icon } from "./H3Icon";
 import { H3ClipCard } from "./H3ClipCard";
 import { h3ThemeVars } from "../h3-theme";
@@ -512,11 +512,10 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
             characterVoiceStorageKey: characterGroup.voice?.storageKey,
             characterVoiceAssetId: characterGroup.voice?.assetId,
             defaultVoiceEnabled: characterGroup.voiceEnabled,
-        } : ref));
-        event.dataTransfer.setData("application/x-infinite-canvas-ref-source", segment.id);
-        // 同 clip 内 reorder 走 move 语义；外 clip / 外部拖入走 copy。target 槽只能识别位置，
-        // 拿不到"目标空 / 已占"，所以 move 本身不区分 move/swap，全部在 addRef 里根据目标槽现状判定。
-        event.dataTransfer.setData("application/x-infinite-canvas-ref-source-index", String(refIndex));
+        } : (displayReference?.(segment, ref) || ref)));
+        if (ref.bindingId) writeH3ReferenceOrigin(event.dataTransfer, {
+            projectId: ctx.projectId, nodeId: ctx.node.id, segmentId: segment.id, bindingId: ref.bindingId,
+        });
     };
     const clearDropTarget = useCallback(() => setDropTargetKey(null), []);
     // 拖动过程中实时高亮目标槽；用 data-* 找 cell，避免依赖 children 索引
@@ -538,10 +537,10 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         event.stopPropagation();
         clearDropTarget();
         // 来源信息：判断"同 clip reorder" vs "跨 clip / 外部 copy"
-        const sourceSegmentId = event.dataTransfer.getData("application/x-infinite-canvas-ref-source");
-        const sourceIndexRaw = event.dataTransfer.getData("application/x-infinite-canvas-ref-source-index");
-        const sourceIndex = sourceIndexRaw !== "" ? Number(sourceIndexRaw) : -1;
-        const sourceSegment = sourceSegmentId ? segments.find((item) => item.id === sourceSegmentId) : null;
+        const origin = readH3ReferenceOrigin(event.dataTransfer, ctx.projectId, ctx.node.id);
+        const sourceSegment = origin ? segments.find((item) => item.id === origin.segmentId) : undefined;
+        const sourceRef = sourceSegment && refsForSegment(sourceSegment).find((item) => item.bindingId === origin?.bindingId);
+        if (origin && !sourceRef) return; // The original binding changed during the drag.
         // 优先用光标下的元素精确判定落在哪个 clip / 哪个槽
         const clipEl = (event.target as HTMLElement).closest<HTMLElement>(".minimax-ref-clip");
         const gridEl = clipEl?.parentElement?.closest<HTMLElement>(".minimax-ref-grid") || (event.target as HTMLElement).closest<HTMLElement>(".minimax-ref-grid");
@@ -578,7 +577,7 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         const mode = String(target.taskMode || target.mode || "ref2va");
         if (mode === "t2v") return;
         const characterPayload = event.dataTransfer.getData("application/x-infinite-canvas-ref");
-        if (sourceSegment && sourceSegment.id !== target.id) {
+        if (sourceSegment?.id !== target.id) {
             let characterGroup: ReturnType<typeof readCharacterGroupFromDrop>;
             try {
                 characterGroup = readCharacterGroupFromDrop(event);
@@ -595,7 +594,6 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
                 if (String(payload.type || payload.kind || "").toLowerCase() === "character") return;
             } catch { /* ordinary media drops continue below */ }
         }
-        const sourceRef = sourceSegment && sourceIndex >= 0 ? refsForSegment(sourceSegment)[sourceIndex] : undefined;
         // Internal drops already have the authoritative binding, including its
         // role and storage key. Parsing the external payload used to lose both
         // storage-only references and explicit roles such as "blocking".
@@ -605,7 +603,7 @@ export function H3Timeline({ ctx, segments, selected, total, displayReference, o
         const displayedSource = sourceSegment && sourceRef ? displayReference?.(sourceSegment, sourceRef) || sourceRef : undefined;
         const ref = sourceRef ? (sourceSegment!.id === target.id ? sourceRef
             : fixedManualArchiveImage({ ...(displayedSource || sourceRef), bindingId: undefined }, !!sourceRef.nodeId && ctx.getNode(sourceRef.nodeId)?.type === "scene"))
-            : dropped && fixedManualArchiveImage(dropped);
+            : dropped && fixedManualArchiveImage(dropped, !!dropped.nodeId && ctx.getNode(dropped.nodeId)?.type === "scene");
         if (!ref) return;
         if (mode !== "ref2va" && ref.type !== "image") return;
         // Resolve source/target by binding, then move in the order the user sees.

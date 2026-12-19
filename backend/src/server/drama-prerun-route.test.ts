@@ -15,7 +15,7 @@ import { EpisodeProductionService } from "../drama/production.js";
 import { registerDramaPrerunRoutes } from "./drama-prerun-routes.js";
 
 function binding(storageKey: string, label = "<Picture 1> 角色") {
-    return { id: `b-${storageKey}`, label, storageKey, mediaType: "image", enabled: true, role: "identity" };
+    return { id: `b-${storageKey}`, assetId: `asset-${storageKey}`, label, storageKey, mediaType: "image", enabled: true, role: "identity" };
 }
 
 test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，且全程只读", async t => {
@@ -40,6 +40,10 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
                 { id: "seg-bad-tag", title: "标签越界", prompt: "角色进门。<Picture 4>", duration: 5, referenceBindings: [binding("image:hero")] },
                 { id: "seg-no-ref", title: "无参考图", prompt: "纯文本镜头。", duration: 5, tailFrameContinuation: true, referenceBindings: [] },
                 { id: "seg-empty", title: "空提示词", prompt: "  ", duration: 5, referenceBindings: [binding("image:hero")] },
+                { id: "seg-untagged", taskMode: "ref2va", title: "参考未点名", prompt: "角色进门。", duration: 5, referenceBindings: [binding("image:hero")] },
+                { id: "seg-capped", taskMode: "ref2va", referenceLimit: 1, title: "有限量", prompt: "角色进门。<Picture 2>", duration: 5, referenceOrder: ["b-image:cap-unused", "b-image:hero"], referenceBindings: [
+                    { ...binding("image:cap-unused", "未引用细节"), role: "other" }, { ...binding("image:hero", "道具"), role: "prop" },
+                ] },
                 { id: "seg-done", title: "已生成", prompt: "已生成段。<Picture 1>", duration: 5, resultStorageKey: "video:done", status: "success", referenceBindings: [binding("image:hero")] },
             ],
         },
@@ -74,10 +78,10 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     assert.equal(response.status, 200);
     const report = await response.json() as any;
     assert.equal(report.ok, false);
-    assert.equal(report.total, 7, "已有成功结果的段按 skipCompleted 口径跳过");
+    assert.equal(report.total, 9, "已有成功结果的段按 skipCompleted 口径跳过");
     assert.equal(report.failed, 4);
-    assert.equal(report.warnings, 1);
-    assert.deepEqual(report.items.map((item: any) => item.segmentId), ["seg-ok", "seg-missing", "seg-bad-tag", "seg-no-ref", "seg-empty", "seg-ok", "seg-next"]);
+    assert.equal(report.warnings, 2, JSON.stringify(report.items));
+    assert.deepEqual(report.items.map((item: any) => item.segmentId), ["seg-ok", "seg-missing", "seg-bad-tag", "seg-no-ref", "seg-empty", "seg-untagged", "seg-capped", "seg-ok", "seg-next"]);
     assert.equal(report.items[0].status, "ok");
     assert.equal(report.items[1].status, "error");
     assert.ok(report.items[1].issues.some((issue: string) => issue.includes("媒体文件未入库")));
@@ -85,13 +89,16 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     assert.ok(report.items[2].issues.some((issue: string) => issue.includes("没有对应的参考连线")));
     assert.equal(report.items[3].status, "warning");
     assert.ok(report.items[4].issues.some((issue: string) => issue.includes("提示词为空")));
+    assert.equal(report.items[5].status, "warning", "an untagged image can still be sent");
+    assert.equal(report.items[6].status, "ok", "the capped-out missing image is not a submission dependency");
+    assert.equal(report.items[6].referenceCount, 1);
     assert.match(report.items[0].spec || "", /engine-local::H3 展开流/);
     assert.ok(report.notes.some((note: string) => note.includes("跳过")));
     assert.ok(report.notes.some((note: string) => note.includes("1 段已有成功结果")));
 
     // GET 同一实现、同样只读。
     const get = await (await fetch(base)).json() as any;
-    assert.equal(get.total, 7);
+    assert.equal(get.total, 9);
     assert.deepEqual(get.items.map((item: any) => item.status), report.items.map((item: any) => item.status));
 
     const selected = async (targets: unknown, includeAll = true) => {

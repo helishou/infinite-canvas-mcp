@@ -3,7 +3,6 @@ import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { assertStoryboardPanelsAvailable } from "../canvas/storyboard-composite.js";
 import { projectH3Submission, resolveClipContinuation } from "../canvas/h3-child-submission.js";
 import { extractParams, recordOf, type H3Segment } from "../canvas/h3-run-input.js";
-import { limitH3Images } from "../canvas/h3-video-request.js";
 import { createStores } from "../stores/index.js";
 import type { EpisodeProductionService } from "./production.js";
 import { segmentExecutionTargets } from "./segment-execution.js";
@@ -35,20 +34,19 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     const segment = { ...target.clip, prompt: input.prompt };
     const defaults = planner.clips.defaults();
     const params = extractParams(segment, {}, metadata, defaults);
+    const previous = segments[index - 1];
     const { composite, selected, promptFor, editableReferences } = projectH3Submission({
         project, segment, defaults, sceneDigest: key => stores.media.meta(key)?.sha256 || undefined,
-    }, params, stores.settings.get("ai.config"));
+    }, params, stores.settings.get("ai.config"), previous);
 
     if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, stores.media);
-    const previous = segments[index - 1];
-    const { useTailFrame, useVideoContinuation, needsPreviousVideo } = resolveClipContinuation(segment, previous, false, params);
+    const { useTailFrame, useVideoContinuation } = resolveClipContinuation(segment, previous, false, params);
     if ((useTailFrame || useVideoContinuation) && !previous?.result) {
         throw new Error("上一段没有可用成品视频，请先完成上一段再复制提交全文");
     }
     // Dynamic images have no final storage key until the child prepares them. Never advertise a
     // storyboard panel as the composed sheet, or extract a frame while copying text.
-    const refs = limitH3Images(selected.imageRefs, Number(params.referenceLimit || 0), needsPreviousVideo ? String(previous.result) : "");
-    const images = refs.map((ref, i) => {
+    const images = selected.imageRefs.map((ref, i) => {
         const sheet = composite && ref.id === composite.representativeBindingId;
         const label = String(ref.label || ref.subjectId || ref.groupId || "").replace(/<Picture\s+\d+>/gi, "").trim();
         return { ordinal: i + 1, label: sheet ? "合成分镜图" : label, storageKey: sheet ? "" : String(ref.storageKey || "") };

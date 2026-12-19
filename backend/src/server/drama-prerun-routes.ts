@@ -5,7 +5,12 @@
  * 不创建任务、不预留积分、不改 draft_json / canvas / media_files，带模型也不做计价试算。
  */
 import fs from "node:fs";
-import { compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { projectH3Submission } from "../canvas/h3-child-submission.js";
+import { extractParams, type H3Segment } from "../canvas/h3-run-input.js";
+import { assertStoryboardPanelsAvailable } from "../canvas/storyboard-composite.js";
+import { storyboardTargetKey } from "../drama/storyboard-track.js";
+import { createStores } from "../stores/index.js";
 import { type Request, type Response, type Router } from "express";
 import { z } from "zod";
 
@@ -88,7 +93,11 @@ function buildVideoPrerunReport(
     const canvasId = text(info.canvasId);
     if (!canvasId) throw new Error("PRERUN_CANVAS_MISSING: 本集尚未绑定画布，无法体检");
     const db = service.storageDatabase();
-    const project = db.getCanvasProject(canvasId);
+    const stores = createStores(db);
+    const planner = new H3RunPlanner(stores);
+    const { project, stale, missingTiming } = planner.projectWithDerivedStoryboard(canvasId);
+    const defaults = planner.clips.defaults();
+    const aiConfig = stores.settings.get("ai.config");
     if (!project) throw new Error(`PRERUN_CANVAS_MISSING: 画布不存在 ${canvasId}`);
 
     const catalog = list((project as any).referenceCatalog);
@@ -142,9 +151,27 @@ function buildVideoPrerunReport(
                 }
             }
             const references: PrerunReference[] = [];
-            const scheduled = list(record(raw.productionClipProjection).shotOutfits).length > 0;
-            const effective = scheduled ? compileReferenceSubmission(project, raw) : undefined;
-            for (const binding of list(effective?.references ?? raw.referenceBindings)) {
+            const compilationIssues: string[] = [];
+            const authoredPrompt = text(raw.prompt);
+            let projectedPrompt = authoredPrompt;
+            let taskMode: string | undefined;
+            let runtimeImageCount = 0;
+            let manifest = list(raw.referenceBindings);
+            const params = extractParams(raw as H3Segment, {}, metadata, defaults);
+            const trackKey = storyboardTargetKey(nodeId, segmentId);
+            if (stale.includes(trackKey)) compilationIssues.push("分镜槽已变化，请更新本段提示词后再生成");
+            if (missingTiming.includes(trackKey)) compilationIssues.push("无法从正式镜头推导 Clip 时长，请核对镜头分组、帧数与帧率");
+            try {
+                const plan = projectH3Submission({ project, segment: raw as H3Segment, defaults,
+                    sceneDigest: key => stores.media.meta(key)?.sha256 || undefined }, params, aiConfig, previous as H3Segment | undefined);
+                const { selected, composite, editableReferences, useTailFrame } = plan;
+                taskMode = plan.taskMode;
+                manifest = [...selected.imageRefs, ...selected.videoRefs, ...selected.audioRefs];
+                runtimeImageCount = useTailFrame ? 1 : 0;
+                projectedPrompt = authoredPrompt.trim() ? plan.promptFor(index, useTailFrame ? selected.imageRefs.length + 1 : undefined) : authoredPrompt;
+                if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, stores.media);
+            } catch (error) { compilationIssues.push((error as Error).message); }
+            for (const binding of manifest) {
                 const assetId = text(binding.assetId);
                 let storageKey = text(binding.storageKey).trim();
                 if (!storageKey && assetId) storageKey = text(catalog.find(asset => text(asset.id) === assetId)?.storageKey).trim();
@@ -168,11 +195,11 @@ function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
-                compilationIssues: effective?.issues.filter(issue => issue.severity === "error").map(issue => issue.message),
+                compilationIssues, taskMode, runtimeImageCount,
                 title: text(raw.title || node.title),
-                prompt: text(effective?.compiledPrompt ?? (raw.prompt || raw.promptText)),
+                prompt: projectedPrompt,
                 duration: Number(raw.duration || 0),
-                model: text(raw.modelName || raw.model) || undefined,
+                model: text(raw.selectedVideoModel || raw.modelName || raw.model || options.model || params.selectedVideoModel) || undefined,
                 aspectRatio: text(raw.aspectRatio) || undefined,
                 references,
             });

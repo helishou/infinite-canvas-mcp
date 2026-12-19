@@ -2,7 +2,7 @@ import { BASE_H3_NODE_METADATA } from './node-factory.js';
 
 export const H3_DEFAULTS_KEY = 'plugin:minimax-h3:defaults:v1';
 export type H3ParameterSource = 'request' | 'clip' | 'node' | 'nodeParams' | 'defaults' | 'builtIn';
-const plannedKeys = new Set(['mode', 'taskMode', 'duration', 'aspectRatio', 'tailFrameContinuation', 'motionContextEnabled', 'motionContextNoiseEnabled', 'seed', 'noiseSeed', 'noiseSeedMode']);
+const plannedKeys = new Set(['mode', 'taskMode', 'duration', 'aspectRatio', 'tailFrameContinuation', 'motionContextEnabled', 'motionContextNoiseEnabled', 'seed', 'noiseSeed', 'noiseSeedMode', 'referenceLimit']);
 
 /** The preview and executor resolve exactly the same saved settings. Never mutate the input. */
 export function resolveH3Runtime(segment: Record<string, unknown>, override: Record<string, unknown>, metadata: Record<string, unknown>, defaults: Record<string, unknown>) {
@@ -162,7 +162,7 @@ export const H3_PARAM_KEYS = [
     "rtxEnabled", "rtxResizeMode", "rtxScale", "rtxWidth", "rtxHeight", "rtxQuality",
     "slaEnabled", "slaSparsity", "slaBlockSize", "slaMinSequence", "slaDenseLastSteps", "slaProtectAudio", "slaDenseSteps", "slaBackend", "slaDisableFp16Accum", "slaStabilizeMotion",
     "emptyFiveMinuteTimeline", "taeh3Enabled", "contextLength", "audioContextLength", "continuationTask", "continuationAudioRefineEnabled", "continuationSeamNoiseEnabled", "continuationSeamNoiseMode", "continuationSeamNoise", "continuationSeamNoiseSeed", "continuationSeamNoiseRamp", "continuationAudioDenoise", "continuationAudioSteps", "continuationAudioSampler", "continuationAudioScheduler", "trtVideoVaeEnabled", "trtDecoderEngine", "trtEncoderEngine", "dlssUpscaleMode", "dlssFrameInterpolationEnabled", "dlssVideoUpscaleMode", "dlssVideoRequireNeuralUpscaling", "dlssVideoNrPreset", "dlssVideoNrStyle", "dlssVideoNrIntensity", "dlssVideoLocalToneStrength", "dlssVideoLocalStructureStrength", "dlssVideoSkinStructureStrength", "dlssVideoAutomaticMask", "dlssVideoModelPreset", "dlssVideoEncodingQuality", "dlssVideoCodec", "dlssVideoContainer", "dlssVideoRename", "dlssVideoCustomSuffix", "dlssVideoHdrMode", "dlssVideoOutputDetailStrength", "dlssFgOutputFps", "dlssFgEngine", "dlssFgEncodingQuality", "dlssFgVideoCodec", "dlssFgContainer", "dlssFgRename", "dlssFgCustomSuffix", "dlssFgHdrMode", "erSolverType", "erMaxStage", "erEta", "erSNoise",
-    "refImageSize", "referenceLongEdge", "loraName", "loraStrength", "mergedWorkflow", "noDub", "noCaption", "audioMode", "audioDenoiseStrength", "addSourceAsReference", "promptPrimaryAudioOrdinal", "strictPromptTags",
+    "referenceLimit", "refImageSize", "referenceLongEdge", "loraName", "loraStrength", "mergedWorkflow", "noDub", "noCaption", "audioMode", "audioDenoiseStrength", "addSourceAsReference", "promptPrimaryAudioOrdinal", "strictPromptTags",
     "referenceVideoPolicy", "trimIn", "trimOut", "motionContextEnabled", "tailFrameContinuation", "motionContextNoiseEnabled", "motionContextNoiseAlpha", "motionContextNoiseAlphaEnd", "motionContextNoiseRampFrames", "combatLoraWeight", "cinematicLoraWeight",
 ] as const;
 

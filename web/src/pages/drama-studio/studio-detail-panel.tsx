@@ -3927,7 +3927,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     <div key={batchPrerunTargetKey(item)} className={cn("rounded border px-2 py-1", PRERUN_TONE_CLASS[tone])} data-studio-prerun-item>
                                         <div className="flex items-center gap-2">
                                             <span className="font-medium">{prerunItemLabel(item)}</span>
-                                            {typeof item.referenceCount === "number" && item.referenceCount > 0 ? <span className="shrink-0 text-muted-foreground">已绑定 {item.referenceCount} 张参考图</span> : null}
+                                            {typeof item.referenceCount === "number" && item.referenceCount > 0 ? <span className="shrink-0 text-muted-foreground">{tone === "error" ? "检测到" : "预计提交"} {item.referenceCount} 张参考图</span> : null}
                                             <span className="ml-auto shrink-0">{PRERUN_TONE_LABEL[tone]}</span>
                                             {tone === "error" && prerunCardId(item) ? (
                                                 <button type="button" className="shrink-0 underline underline-offset-2" data-studio-prerun-locate

@@ -1143,7 +1143,7 @@ function DramaStudioInner() {
             },
             // 剧目没单独选视频模型时跟随全局默认；否则改全局默认对已开工的剧目永远不生效。
             videoModel: studioSettings.videoModel.trim() || String(globalVideoModel || "").trim() || undefined,
-            referenceLimit: studioSettings.referenceLimit || undefined,
+            referenceLimit: studioSettings.referenceLimit,
             independent: studioSettings.continuationMode === "parallel",
             imageModelsByKind: {
                 ...(studioSettings.characterImageModel ? { character: studioSettings.characterImageModel } : {}),

@@ -214,6 +214,42 @@ function skipFixture(t: TestContext, segments: Array<Record<string, unknown>>) {
     return { db, stores, events, runner, submitted, requests, segment, nodeMeta, settle };
 }
 
+test("reference cap has the same Picture identities in H3 preflight and the dispatched request", async t => {
+    const manifest = [["anchor", "prop"], ["detail", "other"], ["sword", "prop"], ["room", "scene"]]
+        .map(([id, role]) => ({ id, assetId: id, role, label: id, mediaType: "image", storageKey: `image:${id}`, enabled: true }));
+    const good = "Anchor <Picture 1>, sword <Picture 3>, room <Picture 4>.";
+    const f = skipFixture(t, [
+        { id: "cap", mode: "ref2va", prompt: good, referenceLimit: 3, styleTemplateId: null, referenceBindings: manifest },
+    ]);
+    for (const { id, storageKey } of manifest) {
+        f.stores.media.store(Buffer.from(id), { storageKey, mimeType: "image/png", category: "input", name: id + ".png" });
+    }
+    const input = { projectId: "p", nodeId: "n", segmentId: "cap" };
+    const planner = new H3RunPlanner(f.stores);
+    const preview = planner.preview(input);
+    assert.deepEqual(preview.diagnostics, []);
+    assert.deepEqual(preview.clips[0].referenceMap.map(row => [row.id, row.token]), [
+        ["anchor", "<Picture 1>"], ["sword", "<Picture 2>"], ["room", "<Picture 3>"],
+    ]);
+    const task = f.runner.start({ ...input, expectedPlanHash: preview.planHash }, "h3-image-cap");
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "succeeded", done.error || "");
+    const child = f.stores.tasks.list({ kind: "canvas-video" }).find(task => task.params.parentTaskId === done.id)!;
+    assert.equal(child.input.prompt, "Anchor <Picture 1>, sword <Picture 2>, room <Picture 3>.");
+    assert.deepEqual((child.input.references as Array<{ id: string }>).map(ref => ref.id), ["anchor", "sword", "room"]);
+    assert.equal(f.segment("cap").prompt, good, "dispatch renumbers its temporary prompt without changing editable text");
+
+    f.stores.projects.applyOperations("p", undefined, [{
+        type: "update_h3_segment", nodeId: "n", segmentId: "cap", patch: { prompt: `${good} Detail <Picture 2>.` },
+    }], { runtimeWrite: true });
+    const blocked = planner.preview(input);
+    assert.equal(blocked.ready, false);
+    assert.equal(blocked.diagnostics[0].code, "H3_PICTURE_LIMIT_CONFLICT");
+    assert.match(blocked.diagnostics[0].message, /<Picture 2>（detail）/);
+    assert.throws(() => f.runner.start(input, "must-not-submit"), /<Picture 2>（detail）/);
+    assert.deepEqual(f.submitted, ["cap"]);
+});
+
 const completedClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", result: `/media/${id}.mp4`, resultStorageKey: `video:${id}` });
 const keyOnlyClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", resultStorageKey: `video:${id}` });
 const pendingClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 待生成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults" });

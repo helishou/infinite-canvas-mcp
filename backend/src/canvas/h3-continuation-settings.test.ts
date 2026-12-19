@@ -74,11 +74,17 @@ test("single-Clip command executes the group sequentially in one parent and rege
     const db = new BackendDatabase(':memory:');
     t.after(() => db.close());
     db.createCanvasProject({ id: 'auto-group', nodes: [{ id: 'h3', type: 'minimax-h3:video', metadata: { segments: [
-        { id: 'a', mode: 't2v', prompt: 'A', motionContextEnabled: true, result: 'old-a.mp4' },
-        { id: 'b', mode: 't2v', prompt: 'B', motionContextEnabled: true, result: 'old-b.mp4' },
-        { id: 'c', mode: 't2v', prompt: 'C', motionContextEnabled: false },
+        { id: 'a', productionClipProjection: { targetId: 'target-a' }, mode: 't2v', prompt: 'A', motionContextEnabled: true, result: 'old-a.mp4' },
+        { id: 'b', productionClipProjection: { targetId: 'target-b' }, mode: 't2v', prompt: 'B', motionContextEnabled: true, result: 'old-b.mp4' },
+        { id: 'c', productionClipProjection: { targetId: 'target-c' }, mode: 't2v', prompt: 'C', motionContextEnabled: false },
         { id: 'outside', mode: 't2v', prompt: 'Outside', motionContextEnabled: false },
     ] } }], connections: [] });
+    const source = { fps_num: 24, fps_den: 1,
+        shots: ["a", "b", "c"].map(id => ({ id: "shot-" + id, duration_frames: 120 })),
+        segments: ["a", "b", "c"].map(id => ({ id: "target-" + id, shot_ids: ["shot-" + id] })),
+    };
+    db.db.prepare("INSERT INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)")
+        .run("auto-group", JSON.stringify({ director: { source } }), new Date().toISOString());
     const stores = createStores(db);
     stores.settings.set("plugin:minimax-h3:defaults:v1", legacyProfile);
     const submissions: Array<{ segmentId: unknown; run: string; index: number; group: string }> = [];
@@ -126,9 +132,6 @@ test("single-Clip command executes the group sequentially in one parent and rege
     assert.equal(clips[3].result, undefined);
     const { reusableScheduledVideos } = await import("../drama/pipeline/video-reuse.js");
     const candidates = ["a", "b", "c"].map(id => ({ targetId: "target-" + id, clipId: id, nodeId: "h3" }));
-    for (const candidate of candidates) stores.projects.applyOperations('auto-group', undefined, [
-        { type: "update_h3_segment", nodeId: "h3", segmentId: candidate.clipId, patch: { productionClipProjection: { targetId: candidate.targetId } } },
-    ], { runtimeWrite: true });
     const reusable = () => [...reusableScheduledVideos(stores, "auto-group", candidates, {})];
     assert.deepEqual(reusable(), candidates.map(c => c.targetId), "the exact resumed tail and its original predecessors stay complete");
     stores.projects.applyOperations('auto-group', undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: "b",

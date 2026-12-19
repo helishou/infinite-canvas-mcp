@@ -24,3 +24,8 @@ test("没有参考图上限与既有覆盖时，patch 不夹带多余字段", ()
         h3ParameterOverrides: ["selectedVideoModel", "selectedVideoModelEnabled"],
     });
 });
+
+test("explicit zero clears a saved reference limit; omission leaves it alone", () => {
+    assert.equal(h3VideoModelPatch("m", 0, ["referenceLimit"])?.referenceLimit, 0);
+    assert.equal(Object.hasOwn(h3VideoModelPatch("m", undefined, ["referenceLimit"])!, "referenceLimit"), false);
+});

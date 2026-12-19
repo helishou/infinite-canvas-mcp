@@ -675,7 +675,7 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
         // ref2va 的图片槽位不设数量上限；i2v / fl2v 的图片槽位是固定语义（首帧 / 首尾帧）才受限。
         const max = ref.type === "image" ? (mode === "i2v" ? 1 : mode === "fl2v" ? 2 : Number.POSITIVE_INFINITY) : 3;
         if (refs.filter((item) => item.type === ref.type).length >= max || refs.some((item) => sameReferenceUse(item, ref))) return;
-        commitSegmentChange(withSegmentRefs(selected, [...refs, fixedManualArchiveImage(ref)]), true);
+        commitSegmentChange(withSegmentRefs(selected, [...refs, fixedManualArchiveImage(ref, !!ref.nodeId && ctx.getNode(ref.nodeId)?.type === "scene")]), true);
     };
     const addCanvasReference = (detail: Record<string, unknown>) => {
         const x = Number(detail.clientX);
@@ -734,12 +734,13 @@ export function H3ContentExact({ ctx: sharedContext }: CanvasNodeContentProps) {
             return;
         }
         const url = String(detail.url || "").trim();
-        if (!url) return;
+        const storageKey = typeof detail.storageKey === "string" ? detail.storageKey.trim() : "";
+        if (!url && !storageKey) return;
         const allowedRoles = new Set<H3Ref["role"]>(["character_identity", "character_turnaround", "storyboard", "scene", "blocking", "keyframe", "motion_reference", "audio_reference", "character_voice", "style", "palette", "prop", "other"]);
         const role = typeof detail.role === "string" && allowedRoles.has(detail.role as H3Ref["role"]) ? detail.role as H3Ref["role"] : undefined;
         const sourceNode = typeof detail.nodeId === "string" ? ctx.getNode(detail.nodeId) : null;
         const storyboardSubjectIds = storyboardSubjectIdsForNode(sourceNode, ctx.getNodes(), ctx.getConnections());
-        const ref: H3Ref = { url, type: "image", name: String(detail.name || "图片"), storageKey: typeof detail.storageKey === "string" ? detail.storageKey : undefined, mimeType: typeof detail.mimeType === "string" ? detail.mimeType : undefined, ...(role ? { role } : {}), ...(detail.subjectId ? { subjectId: String(detail.subjectId) } : {}), ...(storyboardSubjectIds.length ? { storyboardSubjectIds } : {}) };
+        const ref: H3Ref = { url, type: "image", name: String(detail.name || "图片"), storageKey: storageKey || undefined, ...(sourceNode ? { nodeId: sourceNode.id } : {}), mimeType: typeof detail.mimeType === "string" ? detail.mimeType : undefined, ...(role ? { role } : {}), ...(detail.subjectId ? { subjectId: String(detail.subjectId) } : {}), ...(storyboardSubjectIds.length ? { storyboardSubjectIds } : {}) };
         const max = targetMode === "i2v" ? 1 : targetMode === "fl2v" ? 2 : Number.POSITIVE_INFINITY;
         const targetRefs = refsForSegment(target);
         if (targetRefs.filter((item) => item.type === "image").length >= max || targetRefs.some((item) => sameReferenceUse(item, ref))) return;

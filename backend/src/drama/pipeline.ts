@@ -83,11 +83,11 @@ import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipelin
 import { executeClaim, backoffMs, PAUSED_BY_USER, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, RejectedVideoSubmission, TaskObservationPending, jobObservationWait, isLegacyTaskObservationError, jobRetryBlockReason, retryTarget, StaleRetryError } from "./pipeline/execution.js";
 import {
     BudgetReservations, type BudgetHold, type BudgetState,
-    budgetReached, DEFAULT_STEP_COST_MICROCREDITS, sumExternalHeld, sumExternalSpend, taskCostMicrocredits,
+    budgetReached, budgetTotals, DEFAULT_STEP_COST_MICROCREDITS, sumExternalHeld, sumExternalSpend, taskCostMicrocredits,
 } from "./pipeline/budget.js";
 import { recoverTasks, retireOrphans, type RecoveryPorts } from "./pipeline/recovery.js";
 import { sampleApprovedFor, QueueIndex, episodeOf, type GateState, needsReview, SAMPLE_APPROVED_TARGET } from "./pipeline/gates.js";
-import { matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
+import { matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, standaloneVideoOutput, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
 import { sameWorkflowPin, workflowPinFor, WORKFLOW_REVISION_CHANGED, type WorkflowRevisionPins } from "../canvas/workflow-revision-pin.js";
 import type { VideoReuseCandidate } from "./pipeline/video-reuse.js";
 import type { ScheduledVideoDecisions } from "./pipeline/workflow-reuse.js";
@@ -834,7 +834,7 @@ export function h3VideoModelPatch(model: string, referenceLimit: number | undefi
     return {
         selectedVideoModelEnabled: true,
         selectedVideoModel: wanted,
-        ...(referenceLimit && referenceLimit > 0 ? { referenceLimit } : {}),
+        ...(typeof referenceLimit === "number" && Number.isFinite(referenceLimit) && referenceLimit >= 0 ? { referenceLimit } : {}),
         h3ParameterOverrides: [...manual],
     };
 }
@@ -1014,6 +1014,9 @@ export class DramaPipeline {
         if (options.budgetMicrocredits !== undefined && this.budgetLimitOf(dramaId) > 0 && !this.budgetHeld(dramaId)) {
             const row = this.store.get(dramaId);
             if (row?.status === "paused" && String(row.pause_reason || "").startsWith("budget_exceeded:")) {
+                const budget = this.budgetState.get(dramaId);
+                if (budget) budget.exceeded = false;
+                this.paused.delete(dramaId);
                 this.store.upsert({ dramaId, status: "running", reviewMode: row.review_mode, mediaMode: row.media_mode, pauseReason: null });
                 this.store.log(dramaId, "预算调额后已低于新上限，自动清除预算暂停原因并恢复", "info");
                 this.wake(dramaId);
@@ -1034,7 +1037,7 @@ export class DramaPipeline {
                         .map((segment) => String(segment.id || "")).filter(Boolean) }))
                     .filter((target) => target.segmentIds.length > 0);
                 if (!targets.length) continue;
-                appliedSegments += Number(await this.applyVideoModelToSegments(String(canvas.id), targets, model, merged.referenceLimit || undefined) || 0);
+                appliedSegments += Number(await this.applyVideoModelToSegments(String(canvas.id), targets, model, merged.referenceLimit) || 0);
             } catch (error) {
                 this.store.log(dramaId, `制作设置热更新：分集 ${episodeId} 视频模型写入失败：${errText(error)}`, "warn", episodeId);
             }
@@ -1051,10 +1054,8 @@ export class DramaPipeline {
 
     /** 预算是否已耗尽（含冻结预留）：与 needsReview 闸门同一层，供调度器与 resume 读取。 */
     private budgetHeld(dramaId: string): boolean {
-        const state = this.budgetState.get(dramaId);
-        if (state?.exceeded) return true;
-        const limit = this.budgetLimitOf(dramaId);
-        return limit > 0 && (state?.spent || 0) + (state?.held || 0) >= limit;
+        const { spent, held } = budgetTotals(this.budgetState.get(dramaId));
+        return budgetReached(spent + held, this.budgetLimitOf(dramaId));
     }
 
     private reserveBudget(dramaId: string, kind: string): BudgetHold | false | undefined {
@@ -1068,10 +1069,11 @@ export class DramaPipeline {
 
     /** 本剧目预算快照（供 status 可观测；不落库，随进程重启/重新 start 归零）。 */
     budgetOf(dramaId: string): { limitMicrocredits: number; spentMicrocredits: number; heldMicrocredits: number; exceeded: boolean } {
+        const { spent, held } = budgetTotals(this.budgetState.get(dramaId));
         return {
             limitMicrocredits: this.budgetLimitOf(dramaId),
-            spentMicrocredits: this.budgetState.get(dramaId)?.spent || 0,
-            heldMicrocredits: this.budgetState.get(dramaId)?.held || 0,
+            spentMicrocredits: spent,
+            heldMicrocredits: held,
             exceeded: this.budgetHeld(dramaId),
         };
     }
@@ -1105,11 +1107,12 @@ export class DramaPipeline {
         this.budgetState.set(dramaId, state);
         // 成本台账（params_json，无 schema 变更）：供下次 start 汇总画布/外部花费时识别本流水线已计部分。
         this.recordGenerationCost(String(task?.id || task?.runtimeTaskId || ""), cost);
-        if (!state.exceeded && budgetReached(state.spent, limit)) {
+        const { spent } = budgetTotals(state);
+        if (!state.exceeded && budgetReached(spent, limit)) {
             state.exceeded = true;
-            this.store.log(dramaId, `预算耗尽：${kind} 步骤 +${cost} 微积分后累计 ${state.spent}/${limit}，流水线自动暂停（budgetMicrocredits）`, "warn");
+            this.store.log(dramaId, `预算耗尽：${kind} 步骤 +${cost} 微积分后累计 ${spent}/${limit}，流水线自动暂停（budgetMicrocredits）`, "warn");
             // 预算暂停同样要停掉在跑的产出（不再只是停派发）；失败只记日志，不阻断本次计费返回。
-            void this.pause(dramaId, `budget_exceeded:${state.spent}/${limit}`)
+            void this.pause(dramaId, `budget_exceeded:${spent}/${limit}`)
                 .catch((error) => this.store.log(dramaId, `预算暂停控制失败：${errText(error)}`, "error"));
         }
         return this.budgetOf(dramaId);
@@ -1243,13 +1246,15 @@ export class DramaPipeline {
     private async reconcileExternalBudget(dramaId: string, force = false): Promise<void> {
         const now = Date.now();
         if (!force && now - (this.budgetReconcileAt.get(dramaId) || 0) < REVIEW_RECONCILE_COOLDOWN_MS) return;
+        if (!force) this.budgetReconcileAt.set(dramaId, now);
+        const state = this.budgetState.get(dramaId) || { spent: 0, held: 0, exceeded: false };
+        this.budgetState.set(dramaId, state);
         try {
             const listed = await this.request("GET", `/generation-logs?dramaId=${encodeURIComponent(dramaId)}&limit=500`);
             const ownTasks = new Set(this.store.listJobs(dramaId).map(job => String(job.task_id || "")).filter(Boolean));
             const external = sumExternalSpend(rowsOf(listed?.logs), ownTasks);
-            const state = this.budgetState.get(dramaId);
-            if (state && external > state.spent) {
-                state.spent = external;
+            if (this.budgetState.get(dramaId) === state && external !== (state.externalSpent ?? 0)) {
+                state.externalSpent = external;
                 this.store.log(dramaId, `预算对账：画布/非流水线花费 ${external} 微积分（generation_logs 真值，排除本流水线任务）`);
             }
         } catch (error) {
@@ -1264,22 +1269,20 @@ export class DramaPipeline {
                 const res = await this.request("GET", `/tasks?projectId=${encodeURIComponent(canvasId)}&status=running&summary=true&limit=500`);
                 held += sumExternalHeld(rowsOf(res?.tasks), ownTasks);
             }
-            const state = this.budgetState.get(dramaId);
-            if (state && held > state.held) {
-                state.held = held;
+            if (this.budgetState.get(dramaId) === state && held !== (state.externalHeld ?? 0)) {
+                state.externalHeld = held;
                 this.store.log(dramaId, `预算对账：冻结画布侧在途任务 ${held} 微积分（committed=spent+held）`);
             }
         } catch (error) {
             this.store.log(dramaId, `外部冻结额汇总失败（预算仅按本流水线计）：${errText(error)}`, "warn");
         }
-        if (!force) this.budgetReconcileAt.set(dramaId, now);
-        if (this.budgetLimitOf(dramaId) > 0) {
-            const state = this.budgetState.get(dramaId);
-            if (state && !state.exceeded && (state.spent + state.held) >= this.budgetLimitOf(dramaId)) {
-                state.exceeded = true;
-                this.store.log(dramaId, "预算对账：committed 已达上限，暂停派发", "warn");
-                void this.pause(dramaId, "budget_exceeded:reconciled").catch(() => undefined);
-            }
+        // In-flight reservations limit dispatch, but do not cancel work or stop
+        // polling: their release may make more budget available.
+        if (this.budgetState.get(dramaId) === state
+            && budgetReached(budgetTotals(state).spent, this.budgetLimitOf(dramaId)) && !state.exceeded) {
+            state.exceeded = true;
+            this.store.log(dramaId, "预算对账：实际花费已达上限，暂停派发", "warn");
+            void this.pause(dramaId, "budget_exceeded:reconciled").catch(() => undefined);
         }
     }
 
@@ -1672,8 +1675,13 @@ export class DramaPipeline {
             if (hold === false) {
                 const cost = costKindOf(next.kind);
                 const estimate = cost ? DEFAULT_STEP_COST_MICROCREDITS[cost] : 0;
-                void this.pause(dramaId, `budget_exceeded:reserve:${estimate}`).catch(() => undefined);
-                break;
+                const { spent } = budgetTotals(this.budgetState.get(dramaId));
+                if (spent + estimate > this.budgetLimitOf(dramaId)) {
+                    void this.pause(dramaId, `budget_exceeded:reserve:${estimate}`).catch(() => undefined);
+                    break;
+                }
+                // Other in-flight work may release this difference; don't cancel it.
+                continue;
             }
             let job: JobRow | undefined;
             try { job = this.store.claimById(next.id, next, this.enforceDatabaseAccountLimit ? this.globalLimit : undefined); }
@@ -1747,9 +1755,25 @@ export class DramaPipeline {
                 if (!submission?.groupMembers) return undefined;
                 const receipts = videoGroupReceipts(submission, task.clipEvents);
                 const result = await this.settleVideoGroup(job, submission, task, receipts);
-                if (result) return result;
-                if (receipts.length || ["succeeded", "success", "completed", "done"].includes(task.status)) return "ambiguous" as const;
+                return {
+                    result,
+                    ambiguous: !result && (receipts.length > 0 || ["succeeded", "success", "completed", "done"].includes(task.status)),
+                    incurredCost: receipts.some(receipt => !receipt.reused),
+                };
             },
+            prepareVideo: async (job, payload, task) => {
+                const submission = readVideoSubmission(payload);
+                const targetId = submission?.targetId || String(payload.segmentId || "");
+                if (!submission || !targetId || !job.episode_id) return;
+                const result = standaloneVideoOutput(submission, task);
+                if (result.storageKey && !result.reused) {
+                    // Idempotent by the original task. A transient ledger error leaves this exact receipt recoverable.
+                    await this.recordTakeVersion(job.episode_id, targetId, "video",
+                        result.storageKey, submission.command.idempotencyKey, result.durationMs, submission.command.idempotencyKey);
+                }
+                return { ...result, nodeId: submission.command.nodeId, taskId: submission.command.idempotencyKey };
+            },
+            accountVideo: (job, task) => { this.chargeGeneration(job.drama_id, "video", task); },
             locallyRunning: jobId => this.runTokens.has(jobId),
             repairResult: (job, task) => job.kind === "render" ? this.finishRender(job)
                 : this.repairSegmentPromptFromTask(job.id, task, job),
@@ -3597,12 +3621,12 @@ export class DramaPipeline {
                     || (row && row.status !== "succeeded" && (prior?.videoSubmission || prior?.manualForceRegenerate || prior?.expectedWorkflowRevisions))) return [];
                 // If execution would first change the saved model or its overrides, let it perform that edit.
                 const patch = !keepsPinnedVideoModel(String(target.clip.selectedVideoModel || ""), model)
-                    && h3VideoModelPatch(model, opts.referenceLimit || undefined, target.clip.h3ParameterOverrides);
+                    && h3VideoModelPatch(model, opts.referenceLimit, target.clip.h3ParameterOverrides);
                 if (patch && Object.entries(patch).some(([key, value]) => JSON.stringify(target.clip[key]) !== JSON.stringify(value))) return [];
                 return [{ targetId, clipId, nodeId: target.nodeId }];
             });
             if (candidates.length) {
-                const params = { ...(!model && opts.referenceLimit ? { referenceLimit: opts.referenceLimit } : {}),
+                const params = { ...(!model && opts.referenceLimit !== undefined ? { referenceLimit: opts.referenceLimit } : {}),
                     ...await this.prepareVideoResolution(episodeId, dramaId, opts) };
                 const decisions = await this.segmentQueueReader.reusableScheduledVideos(projectId, candidates, params);
                 if (decisions.held.size) throw new Error(`VIDEO_WORKFLOW_UNVERIFIED: 以下段的选中成片与当前工作流版本无法核对：${[...decisions.held].join("、")}。已保留原片，未自动重拍或放行合成；请核对引擎或明确选择重拍后再试`);
@@ -3742,10 +3766,10 @@ export class DramaPipeline {
             if (model) {
                 const applied = await this.applyVideoModelToSegments(String(canvas.id),
                     [{ nodeId: String(h3Node.id), segmentIds: [canvasSegmentId] }],
-                    model, videoOpts.referenceLimit || undefined, { onlyWhenEmpty: true });
+                    model, videoOpts.referenceLimit, { onlyWhenEmpty: true });
                 // 段上已有手选模型（如「爱屋导演台·转标准H3流」）时 applied=0：h3-run 会读该段自己的模型。
                 if (!applied) this.store.log(dramaId, `段 ${canvasSegmentId} 已有手选视频模型，保留段级选择（剧目默认 ${model}）`);
-            } else if (videoOpts.referenceLimit && videoOpts.referenceLimit > 0) {
+            } else if (videoOpts.referenceLimit !== undefined) {
                 params.referenceLimit = videoOpts.referenceLimit;
             }
             Object.assign(params, await this.prepareVideoResolution(episodeId, dramaId, videoOpts));
@@ -3884,35 +3908,33 @@ export class DramaPipeline {
             }
             return result;
         }
-        // A successful empty H3 plan is the canonical strict-fingerprint cache hit.
-        // It creates no child task, take version or generation charge.
-        if (Array.isArray(task?.result?.plans) && task.result.plans.length === 0) {
+        // Exact reuse is not a new take or new spend, including a late clip_reused receipt.
+        const { storageKey, durationMs, reused } = standaloneVideoOutput(submission, task);
+        if (reused) {
             if (command.expectedWorkflowRevisions) throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 固定工作流的生成没有执行计划，未采用旧结果");
-            return { segmentId, nodeId: command.nodeId, taskId, reused: true, storageKey: submission.storageKey };
+            return { segmentId, nodeId: command.nodeId, taskId, reused: true, storageKey };
         }
-        if (dramaId) this.chargeGeneration(dramaId, "video", task);
-        // 时长校准（影策按实测回写）：只认 provider/媒体归档给出的真实毫秒值，不用请求秒数猜。
-        const rawMs = task?.result?.media?.[0]?.durationMs ?? task?.result?.media?.durationMs ?? task?.result?.durationMs ?? task?.result?.media?.duration_ms;
-        const measuredMs = Number(rawMs);
-        const durationMs = Number.isFinite(measuredMs) && measuredMs > 0 ? Math.round(measuredMs) : null;
+        // 时长校准只认原回执的实测毫秒值，不用请求秒数猜。
         const requestedMs = submission.requestedMs;
         if (durationMs && requestedMs > 0 && Math.abs(durationMs - requestedMs) > 1000) {
             this.store.log(dramaId, `段 ${segmentId} 实测时长 ${durationMs}ms 与请求 ${requestedMs}ms 不一致，成片拼接以实测为准`, "warn", episodeId, job.id);
         }
-        await this.recordTakeVersion(episodeId, segmentId, "video",
-            String(task?.result?.media?.[0]?.storageKey || task?.result?.media?.storageKey || task?.result?.storageKey || ""), taskId, durationMs);
+        if (storageKey) await this.recordTakeVersion(episodeId, segmentId, "video", storageKey, taskId, durationMs, taskId);
+        if (!this.store.isCurrentJob(bound)) throw new StaleClaimError();
+        if (dramaId) this.chargeGeneration(dramaId, "video", task);
         return { segmentId, nodeId: command.nodeId, taskId, status: task?.status, durationMs };
     }
 
     /** Each member is attributed by its own terminal event, never by media array position. */
-    private async settleVideoGroup(job: JobRow, submission: VideoSubmission, task: Record<string, any>, receipts: ReturnType<typeof videoGroupReceipts>) {
+    private async settleVideoGroup(job: JobRow, submission: VideoSubmission, task: Record<string, any>,
+        receipts: ReturnType<typeof videoGroupReceipts>) {
         const taskId = String(task.id || "");
         const episodeId = String(job.episode_id || "");
         if (!taskId || !episodeId || taskId !== submission.command.idempotencyKey) return;
         for (const receipt of receipts) {
             if (!this.store.isCurrentJob(job)) throw new StaleClaimError();
             if (!receipt.reused) await this.recordTakeVersion(episodeId, receipt.targetId, "video",
-                receipt.storageKey, receipt.childTaskId, receipt.durationMs);
+                receipt.storageKey, receipt.childTaskId, receipt.durationMs, taskId);
         }
         // The head claim and exact queued siblings are updated under one store
         // lock. Never take over a sibling with its own immutable submission.
@@ -3964,12 +3986,12 @@ export class DramaPipeline {
             const applied = await this.applyVideoModelToSegments(String(canvas.id),
                 h3Nodes.map(node => ({ nodeId: String(node.id),
                     segmentIds: (Array.isArray(node?.metadata?.segments) ? node.metadata.segments : []).map((seg: any) => String(seg?.id || "")).filter(Boolean) })),
-                selectedVideoModel, videoOpts.referenceLimit || undefined, { onlyWhenEmpty: true });
+                selectedVideoModel, videoOpts.referenceLimit, { onlyWhenEmpty: true });
             // 全部段都已手选过模型时 applied=0 是正常情况：h3-run 会用各段自己的模型，
             // 不能因此判成「模型未写入」把整集视频挡死。
             if (!applied) this.store.log(String(job.drama_id || ""), `本集各段已有手选视频模型，保留段级选择（剧目默认 ${selectedVideoModel}）`);
             else this.store.log(String(job.drama_id || ""), `视频模型「${selectedVideoModel}」已补写到 ${applied} 段 Clip（已有手选模型的段不动）`);
-        } else if (videoOpts.referenceLimit && videoOpts.referenceLimit > 0) {
+        } else if (videoOpts.referenceLimit !== undefined) {
             videoParams.referenceLimit = videoOpts.referenceLimit;
         }
         const dramaId = String(job.drama_id || "");
@@ -4008,12 +4030,14 @@ export class DramaPipeline {
         }
     }
 
-    /** take 版本库写入（失败只记日志，不阻断生成）；taskId 相同不新增版本。 */
-    private async recordTakeVersion(episodeId: string, ownerId: string, kind: "video" | "final" | "cast", storageKey: string, taskId?: string, durationMs?: number | null): Promise<void> {
+    /** take 按 taskId 幂等。指定父回执时，写入失败只恢复该原任务，不能重生成。 */
+    private async recordTakeVersion(episodeId: string, ownerId: string, kind: "video" | "final" | "cast",
+        storageKey: string, taskId?: string, durationMs?: number | null, requiredByTaskId?: string): Promise<void> {
         try {
             await this.request("POST", "/drama/pipeline/takes/record", { episodeId, ownerId, kind, storageKey, taskId, durationMs });
         } catch (error) {
-            this.store.log(episodeId, `take 版本记录失败（不阻断）：${errText(error)}`, "warn", episodeId);
+            this.store.log(episodeId, `take 版本记录失败：${errText(error)}`, "warn", episodeId);
+            if (requiredByTaskId) throw new TaskObservationPending(requiredByTaskId);
         }
     }
 
@@ -4286,7 +4310,7 @@ export class DramaPipeline {
             try {
                 const response = await this.request("GET", path);
                 task = (response?.task || {}) as Record<string, any>;
-                if (videoSubmission?.groupMembers) task = { ...task, clipEvents: response?.events };
+                if (videoSubmission) task = { ...task, clipEvents: response?.events };
             }
             catch (error) {
                 if (observe) throw new TaskObservationPending(taskId);
@@ -4529,11 +4553,10 @@ export class DramaPipeline {
         if (!this.store.get(dramaId)) throw new Error("NO_PIPELINE_TO_RESUME: 还没有开始制作，请先点「开始制作」");
         if (this.budgetHeld(dramaId)) {
             // 影策：调高预算后可以继续；预算仍不足则报错保持暂停，绝不静默 ok:true。
-            const limit = this.budgetLimitOf(dramaId);
-            const spent = this.budgetState.get(dramaId)?.spent || 0;
-            if (limit > 0 && spent >= limit) throw new Error("已达到预算上限（含画布精修花费），请先调整预算后再继续制作");
-            this.budgetState.delete(dramaId);
+            throw new Error("已达到预算上限（含在途预留及画布精修花费），请等待在途结算或调整预算后再继续制作");
         }
+        const budget = this.budgetState.get(dramaId);
+        if (budget) budget.exceeded = false;
         this.assertModelsReady(dramaId); // C4：恢复=重新开工，同样拒绝缺模型能力
         // 暂停期间 tick 不跑，孤儿 running job（执行 Promise 已随重载/暂停消失）不会被回收。
         // 恢复前先按 TTL 回收这些卡死作业，否则它们永远占着 running，让整条链无法继续。
