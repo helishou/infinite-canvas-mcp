@@ -47,7 +47,11 @@ export async function checkFinalCovers(page, origin, theme) {
                 if (at === "4120" && key === "video:clip-0") return route.fulfill({ status: 404 });
                 return route.fulfill({ contentType: "image/webp", body: image });
             }
-            reads.push({ key, kind: "video" });
+            // The request carries the workspace where the browser initiated it,
+            // even if the Playwright route handler runs after switching workspaces.
+            const referer = route.request().headers().referer;
+            const workspace = referer ? new URL(referer).searchParams.get("workspace") : null;
+            reads.push({ key, kind: "video", workspace });
             const range = /^bytes=(\d+)-(\d*)$/.exec(route.request().headers().range || "");
             if (!range) return route.fulfill({ contentType: "video/webm", body: media });
             const start = Number(range[1]), end = Math.min(Number(range[2] || media.length - 1), media.length - 1);
@@ -65,8 +69,8 @@ export async function checkFinalCovers(page, origin, theme) {
     const boardRows = page.locator("[data-studio-segment-shots] b");
     await boardRows.first().waitFor();
     assert.deepEqual((await boardRows.allTextContents()).slice(0, 6), ["1", "2", "3", "4", "5", "6"]);
-    // The storyboard may read metadata for its visible cards; only count video
-    // requests initiated by the final-review workspace after switching.
+    // Late storyboard metadata may arrive after this cutoff; its original
+    // workspace is still in the request. Do not exclude unclassified requests.
     const finalReadStart = reads.length;
     await page.locator('[data-studio-workspace="clips"]').click();
     const final = page.locator('[data-studio-panel="final"]');
@@ -80,7 +84,9 @@ export async function checkFinalCovers(page, origin, theme) {
     await page.waitForFunction(() => document.querySelector("[data-studio-player] video")?.readyState >= 2);
     assert.equal(await final.locator("video").count(), 1);
     assert.equal(await final.locator("[data-studio-segment-resolution-probe]").count(), 0);
-    assert.deepEqual([...new Set(reads.slice(finalReadStart).filter(r => r.kind === "video").map(r => r.key))], ["video:final"]);
+    const finalVideoSources = [...new Set(reads.slice(finalReadStart)
+        .filter(r => r.kind === "video" && r.workspace !== "shots").map(r => r.key))];
+    assert.deepEqual(finalVideoSources, ["video:final"]);
     assert.ok(reads.some(r => r.kind === "poster" && r.key === "video:final"));
     assert.ok(reads.some(r => r.kind === "poster" && r.key === "video:clip-0" && r.at === "2120"));
     assert.equal(await row(43).locator("img").count(), 0);
@@ -126,5 +132,5 @@ export async function checkFinalCovers(page, origin, theme) {
     await row(43).scrollIntoViewIfNeeded();
     await page.waitForFunction(() => document.querySelector('[data-studio-thumb-index="43"] img')?.naturalWidth > 0);
     assert.equal(await final.locator("video").count(), 1);
-    console.log(theme, { shots: 44, initialPosterRequests: initial, uniqueVideoSources: 1, seek: "pass", lazyScroll: "pass", follow: "pass" });
+    console.log(theme, { shots: 44, initialPosterRequests: initial, uniqueVideoSources: finalVideoSources.length, seek: "pass", lazyScroll: "pass", follow: "pass" });
 }
