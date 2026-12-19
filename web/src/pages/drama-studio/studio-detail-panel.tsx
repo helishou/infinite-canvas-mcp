@@ -2164,7 +2164,7 @@ function formatRelativeTime(value: string | undefined, now: number = Date.now())
     return new Date(ts).toLocaleDateString("zh-CN", { month: "long", day: "numeric" });
 }
 
-/** The list only downloads a still image. The actual video belongs to the opened player. */
+/** Keep the card artwork a still; the separate size probe only requests metadata. */
 function SegmentCoverImage({ url, index }: { url: string; index: number }) {
     const [target, visible] = useNearStudioList<HTMLImageElement>(index < 3);
     const [state, setState] = useState<"loading" | "ready" | "missing">("loading");
@@ -2182,6 +2182,24 @@ function SegmentCoverImage({ url, index }: { url: string; index: number }) {
                     <Film className="size-3.5" aria-hidden /> 暂无封面
                 </span>
             ) : null}
+        </>
+    );
+}
+
+/** Key this probe by the current result URL so a replacement cannot inherit its dimensions. */
+function SegmentResolutionBadge({ url, index }: { url: string; index: number }) {
+    const [target, visible] = useNearStudioList<HTMLSpanElement>(index < 3);
+    const [size, setSize] = useState<string | null>(null);
+    return (
+        <>
+            <span ref={target} data-studio-segment-resolution
+                className={cn("pointer-events-none absolute left-1 top-1 rounded px-1 text-[11px] font-semibold leading-[15px] tabular-nums text-white",
+                    size ? "bg-black/60" : "bg-transparent")}>{size}</span>
+            {visible && <video src={url} preload="metadata" muted playsInline aria-hidden tabIndex={-1}
+                className="pointer-events-none absolute left-0 top-0 size-px opacity-0" data-studio-segment-resolution-probe
+                onLoadedMetadata={({ currentTarget: { videoWidth, videoHeight } }) =>
+                    setSize(videoWidth > 0 && videoHeight > 0 ? `${videoWidth} × ${videoHeight}` : null)}
+                onError={() => setSize(null)} />}
         </>
     );
 }
@@ -4079,6 +4097,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             {c.videoUrl && (c.state.tone === "ready" || c.state.tone === "stale") ? (
                                 <>
                                     <SegmentCoverImage key={c.videoUrl} url={c.videoUrl} index={c.index} />
+                                    <SegmentResolutionBadge key={`resolution:${c.videoUrl}`} url={c.videoUrl} index={c.index} />
                                     <span className="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 text-[11px] font-semibold leading-[15px] tabular-nums text-white">{formatClipSec(c.videoDuration)}</span>
                                     <span className="pointer-events-none absolute bottom-1 left-1 flex size-7 items-center justify-center rounded-full bg-black/60 text-white ring-1 ring-white/40"><Play className="size-2.5" aria-hidden /></span>
                                 </>

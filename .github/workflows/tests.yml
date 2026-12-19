@@ -51,6 +51,7 @@ jobs:
         working-directory: web
         run: |
           node tests/studio-refresh.mjs --covers
+          node tests/studio-refresh.mjs --covers --dark
           node tests/studio-refresh.mjs --final-covers
           node tests/studio-refresh.mjs --final-covers --dark
           node tests/studio-refresh.mjs --final
