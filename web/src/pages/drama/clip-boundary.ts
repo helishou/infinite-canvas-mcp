@@ -74,6 +74,23 @@ export function shiftedClipGroups(left: ClipRow, right: ClipRow, partition: Retu
         { shot_ids: partition.right, executionProfileSourceId: String(right.id) }];
 }
 
+/** Structural edits send only Shot membership; the server owns IDs and execution settings. */
+export const studioClipPartitions = {
+    split(clip: ClipRow, count: number) {
+        const ids = clipShotIds(clip);
+        if (!Number.isInteger(count) || count < 1 || count >= ids.length) return;
+        return [{ shot_ids: ids.slice(0, count) }, { shot_ids: ids.slice(count) }];
+    },
+    merge(left: ClipRow, right: ClipRow, executionProfileSourceId?: string) {
+        return [{ shot_ids: [...clipShotIds(left), ...clipShotIds(right)], ...(executionProfileSourceId ? { executionProfileSourceId } : {}) }];
+    },
+};
+
+/** Match the production repartition contract: authored Shot durations add up even if frame windows do not touch. */
+export function studioClipSeconds(ids: string[], shots: ReadonlyMap<string, ClipRow>, fps: number) {
+    return ids.reduce((sum, id) => sum + Number(shots.get(id)?.duration_frames), 0) / (fps || 24);
+}
+
 /** 指针位置吸附到最近的边界候选；候选来自各 Shot 芯片的右边缘与当前分割块中心。 */
 export function nearestBoundaryCount(x: number, edges: Array<{ count: number; edge: number }>): number | undefined {
     let best: { count: number; distance: number } | undefined;

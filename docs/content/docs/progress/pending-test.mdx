@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- In the new Studio, open Adjust Clip on an episode with one multi-shot Clip. Add a boundary between two shots, reload, then remove it to merge the two Clips. Verify shot order, audio and archived videos are preserved. Check that locked Clips and groups outside 4–15 seconds cannot be changed.
+
 - In a test episode, keep stale canvas durations of 9s and 4s on Clips whose shots total 5s and 8s. Compare the Studio, H3 preflight, and stub execution durations. Select different looks for the same character in two shots and compare the actual Picture slots with the per-shot instructions. Change the prompt, reference image, or resolution of a completed Clip and verify automatic scheduling does not reuse the old video; unchanged inputs should not trigger a duplicate run.
 
 - In a mock Studio video run, verify unlinked Clips do not wait for one another and a linked Clip waits for the configured predecessor. Change resolution and confirm it renders rather than reusing the old output; repeat with identical inputs to verify reuse. Drop the task-creation response after acceptance and check recovery uses the original H3 task.

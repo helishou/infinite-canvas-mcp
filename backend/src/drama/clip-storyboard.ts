@@ -172,12 +172,15 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
     const oldGroups = allSegments.filter(segment => (segment.shot_ids || []).some((id: string) => selected.has(id)));
     if (!oldGroups.length || oldGroups.some(segment => (segment.shot_ids || []).some((id: string) => !selected.has(id)))) reject("CLIP_PARTITION_SCOPE", "shotIds", "所选范围须完整覆盖受影响的旧 Clip");
     const oldIds = new Set(oldGroups.map(segment => String(segment.id)));
+    const changedPartition = canonicalProduction(oldGroups.map(group => group.shot_ids || []))
+        !== canonicalProduction(op.segments.map(group => group.shot_ids || []));
+    if (changedPartition && oldGroups.some(segment => segment.locked))
+        reject("CLIP_LOCKED", "segments", "请先解锁需要调整边界的 Clip");
     // Shifting one divider preserves each side's authored settings, but not its coverage identity.
     const shift = oldGroups.length === 2 && op.segments.length === 2
         && oldGroups[0].shot_ids.length !== op.segments[0].shot_ids?.length
         && oldGroups.every((group, index) => group.shot_ids.some((id: string) => op.segments[index].shot_ids?.includes(id)));
     if (shift) {
-        if (oldGroups.some(segment => segment.locked)) reject("CLIP_LOCKED", "segments", "请先解锁需要调整边界的 Clip");
         const scenes = productionSceneEntries(d.source).filter(scene => scene.shotIds.some(id => selected.has(id)));
         if (scenes.length > 1) reject("CLIP_PARTITION_SCENE", "shotIds", "请在同一叙事场次内调整 Clip 边界");
     }
@@ -216,7 +219,7 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
         const profileFields = Object.fromEntries(["mode", "mode_lock", "mode_selection_reason", "styleTemplateId"].flatMap(key =>
             Object.hasOwn(raw, key) ? [[key, raw[key]]] : Object.hasOwn(inheritedProfile, key) ? [[key, inheritedProfile[key]]] : []));
         const base = shift ? structuredClone(oldGroups[index]) : matchingOld && sameProfile ? structuredClone(matchingOld) : {};
-        if (shift) {
+        if (shift || !matchingOld) {
             // Audio attachments follow their Shots, not the receiving side.
             const audio = new Map<string, Record<string, any>>();
             for (const binding of oldGroups.flatMap(group => rows(group.audio_bindings))) {
@@ -254,7 +257,7 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
     const next = structuredClone(d);
     next.source.segments = replacement;
     const final = next.workflow.finalResource as Record<string, unknown> | undefined;
-    if (final?.storageKey && shift) next.workflow.finalResource = { ...final, stale: true };
+    if (final?.storageKey && changedPartition) next.workflow.finalResource = { ...final, stale: true };
     next.boundaries = newBoundaries;
     next.sourceHash = compilationHash(next.source);
     next.artifacts = next.artifacts.map(artifact => oldIds.has(artifact.targetId) ? { ...artifact, status: "stale" } : artifact);

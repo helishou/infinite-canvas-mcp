@@ -2553,7 +2553,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [active, setActive] = useState<string | null>(cards[0] ? cards[0].id : null);
     const [matrix, setMatrix] = useState(false);
     const [showBoundaries, setShowBoundaries] = useState(false);
-    const canAdjustBoundaries = segments.length > 1 && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
+    const canAdjustBoundaries = (segments.length > 1 || segments.some(segment => Array.isArray(segment.shot_ids) && segment.shot_ids.length > 1)) && isSubjectPromptAssembly(production?.draft.director?.source ?? {});
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const [includeCompleted, setIncludeCompleted] = useState(false);
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
@@ -3904,7 +3904,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
 
             {production && canAdjustBoundaries && !selected.size && showBoundaries &&
                 <StudioClipBoundaries key={ep.id} episodeId={ep.id} revision={production.revision} shots={shots} segments={segments}
-                    fps={fps} onRefresh={refreshPanelSnapshot} disabledIds={new Set(cards.filter(c => isVideoBusyCard(c) || c.promptBusy
+                    fps={fps} readOnly={Boolean(production.archivedAt)} onRefresh={refreshPanelSnapshot} disabledIds={new Set(cards.filter(c => isVideoBusyCard(c) || c.promptBusy
                         || generatingSegmentIds?.has(c.id) || promptWritebackRetryById[c.id]).map(c => c.id))} />}
             {/* 剧情段卡片列表（对齐影策 .drama-sg 卡片：320/400px 自动填充网格）。
                 影策快捷键提示是滚动内容的一部分（storyboard.tsx:460，滚到底才出现），

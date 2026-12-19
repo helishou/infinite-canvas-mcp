@@ -10,7 +10,7 @@ function shot(id: string, storyOrder: number, timelineId = "main") {
 function director(segmentGroups: Array<Record<string, any>>) {
     const source = {
         version: 2,
-        prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
+        prompt_assembly: { version: 2 }, project_id: "project", fps_num: 24, fps_den: 1,
         character_registry: [], scene_registry: [], subject_registry: [], utterances: [], asset_plan: [], asset_cards: [],
         shots: [shot("S1", 0), shot("S2", 1), shot("S3", 2), shot("S4", 3)],
         segments: segmentGroups,
@@ -111,4 +111,34 @@ test("repartition rejects gaps and requires an explicit existing profile when ol
     assert.equal(source.segments[0].mode, "I2VA");
     assert.equal(source.segments[0].styleTemplateId, null);
     assert.equal(Object.hasOwn(source.segments[0], "executionProfileSourceId"), false);
+});
+
+test("adding and removing a boundary preserves shot audio and marks the archived final stale", () => {
+    const ids = ["S1", "S2", "S3", "S4"];
+    const audio = { id: "voice", role: "source_audio", label: "Voice", shotIds: ["S2", "S3"], mimeType: "audio/wav",
+        sourceNode: { projectId: "project", nodeId: "voice-node" }, storageKey: "audio:voice", sha256: "b".repeat(64) };
+    const value = director([{ id: "C1", shot_ids: ids, mode: "Ref2VA", audio_bindings: [audio] }]);
+    value.workflow.finalResource = { storageKey: "video:old-final", stale: false };
+    const shotsBefore = structuredClone(value.source.shots);
+    const groups = () => (value.source as Record<string, any>).segments;
+    repartitionDirectorClips(value, { shotIds: ids, segments: [{ shot_ids: ids.slice(0, 2) }, { shot_ids: ids.slice(2) }] });
+    assert.deepEqual(groups().map((group: any) => group.audio_bindings), [[{ ...audio, shotIds: ["S2"] }], [{ ...audio, shotIds: ["S3"] }]]);
+    assert.equal(value.boundaries.length, 1);
+    assert.deepEqual(value.workflow.finalResource, { storageKey: "video:old-final", stale: true });
+    repartitionDirectorClips(value, { shotIds: ids, segments: [{ shot_ids: ids }] });
+    assert.deepEqual(groups()[0].audio_bindings, [audio]);
+    assert.equal(value.boundaries.length, 0);
+    assert.deepEqual(value.source.shots, shotsBefore);
+});
+
+test("locked Clips reject both a split and a merge atomically", () => {
+    const ids = ["S1", "S2", "S3", "S4"], left = ids.slice(0, 2), right = ids.slice(2);
+    const one = director([{ id: "C1", shot_ids: ids, mode: "Ref2VA", locked: true }]);
+    const two = director([{ id: "C1", shot_ids: left, mode: "Ref2VA" }, { id: "C2", shot_ids: right, mode: "Ref2VA", locked: true }]);
+    for (const [value, segments] of [[one, [{ shot_ids: left }, { shot_ids: right }]], [two, [{ shot_ids: ids }]]] as const) {
+        const before = structuredClone(value);
+        assert.throws(() => repartitionDirectorClips(value, { shotIds: ids, segments: [...segments] }),
+            error => (error as any).diagnostics?.some((item: any) => item.code === "CLIP_LOCKED"));
+        assert.deepEqual(value, before);
+    }
 });
