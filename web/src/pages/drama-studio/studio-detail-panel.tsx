@@ -2670,6 +2670,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         pendingCopy.current = copy;
         try {
             let text = editPrompt;
+            let inputWarnings: string[] = [];
             if (full) {
                 const target = panelSnapshot.target;
                 if (!editingSegmentId || !target?.seg) throw new Error(panelSnapshot.error || "本段画布尚未就绪，请刷新后重试");
@@ -2683,10 +2684,15 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     || preview.images.some((image, i) => image.ordinal !== i + 1 || typeof image.label !== "string" || typeof image.storageKey !== "string")) {
                     throw new Error("未取得完整的提交预览，请刷新后重试");
                 }
+                inputWarnings = (preview.warnings ?? []).map(item => item.message);
+                if (preview.tailFrameConstraint === "soft_reference") inputWarnings.push("尾帧为运动参考，不锁定首帧");
                 text = [buildSegmentSubmissionHeader(preview.images), preview.compiledPrompt].filter(Boolean).join("\n\n");
             }
             await navigator.clipboard.writeText(text);
-            if (!copy.signal.aborted) message.success(full ? "提交全文已复制" : "提示词已复制");
+            if (!copy.signal.aborted) {
+                if (inputWarnings.length) message.warning(`提交全文已复制，请核对：${inputWarnings.join("；")}`);
+                else message.success(full ? "提交全文已复制" : "提示词已复制");
+            }
         } catch (error) {
             const reason = error instanceof BackendApiError ? str(error.details.error) : (error as Error)?.message;
             if (!copy.signal.aborted) message.error(`复制${full ? "提交全文" : "提示词"}失败：${reason || "请检查连接后重试"}`);

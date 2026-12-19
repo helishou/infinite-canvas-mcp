@@ -44,6 +44,7 @@ export type PrerunSegment = {
     episodeIndex?: number;
     dependencyIssue?: string;
     compilationIssues?: string[];
+    inputWarnings?: string[];
     /** A planned runtime tail frame already owns its final slot, before upload exists. */
     runtimeImageCount?: number;
     taskMode?: string;
@@ -157,6 +158,7 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
 
         if (segment.dependencyIssue) fail(segment.dependencyIssue);
         segment.compilationIssues?.forEach(fail);
+        segment.inputWarnings?.forEach(warn);
 
         const references = (Array.isArray(segment.references) ? segment.references : []).filter(ref => ref && ref.enabled !== false);
         const runtimeImageCount = segment.runtimeImageCount || 0;

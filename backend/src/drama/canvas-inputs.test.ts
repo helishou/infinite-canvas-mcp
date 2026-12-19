@@ -131,3 +131,14 @@ test("preflight counts a storyboard sheet as one slot and checks its individual 
     assert.equal(Object.keys((ready.project as any).canvasReferenceDigests).length, 10);
     assert.match(capture(true).blockedTargets[0]?.message || "", /第 2 格缺少可用图片/);
 });
+
+test("batch production keeps tight formal dialogue as a target-specific warning", () => {
+    const data = structuredClone(production);
+    data.director.source.shots[0].duration_frames = 96;
+    data.director.source.utterances = [{ id: "LINE1", text: "灭了这个圣殿。", start: { shotId: "SHOT", localFrame: 84 }, end: { shotId: "SHOT", localFrame: 96 } }];
+    const result = captureCanvasInputs(makeProject("正式画面与对白描述。") as any, data, ["segment:CLIP"], {}, () => null);
+    assert.equal(result.targets.length, 1);
+    assert.deepEqual(result.warnings.map(warning => [warning.targetId, warning.code]), [
+        ["segment:CLIP", "DIALOGUE_WINDOW_TIGHT"], ["segment:CLIP", "DIALOGUE_CLIP_TAIL_TIGHT"],
+    ]);
+});

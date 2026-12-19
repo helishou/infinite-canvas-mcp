@@ -1,3 +1,4 @@
+import { clipDialogueWarnings } from "./clip-dialogue-window.js";
 import { appendScenePalettePrompt, sceneNodesByIds } from "../canvas/scene-generation-context.js";
 import crypto from 'node:crypto';
 import { H3_DEFAULT_SELECTED_VIDEO_MODEL } from '../canvas/h3-run-input.js';
@@ -132,6 +133,7 @@ export function captureCanvasInputs(project: CanvasProject, data: EpisodeProduct
             let command: CanvasGenerationCommand;
             let compiledKeys: string[] | undefined;
             if (segmentId) {
+                for (const warning of clipDialogueWarnings(data.director?.source, id.slice("segment:".length))) warnings.push({ targetId: id, ...warning });
                 const segment = rows(node.metadata?.segments).find(segment => segment.id === segmentId);
                 const runtime = resolveH3Runtime(segment, {}, node.metadata || {}, defaults);
                 const issues = [...runtime.parameterIssues, ...h3StoryboardIssues(segment)];

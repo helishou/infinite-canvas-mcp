@@ -744,7 +744,7 @@ export type StudioSubmissionImage = { ordinal: number; label: string; storageKey
 export function previewStudioSubmission(episodeId: string, input: {
     canvasId: string; targetId: string; nodeId: string; segmentId: string; expectedCanvasRevision: number; prompt: string;
 }, signal: AbortSignal) {
-    return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string }>(
+    return request<{ ok: boolean; mediaSubmitted: false; images: StudioSubmissionImage[]; compiledPrompt: string; warnings?: Array<{ code: string; message: string }>; tailFrameConstraint?: "soft_reference" | "none" }>(
         "POST", `${productionPath(episodeId)}/segment-submission-preview`, input, { signal });
 }
 type StudioResolutionTier = import("@basketikun/canvas-agent/drama/video-resolution").DramaVideoResolutionTier;
