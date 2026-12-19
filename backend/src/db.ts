@@ -3303,6 +3303,12 @@ export class BackendDatabase {
         return row ? this.taskFromRow(row) : null;
     }
 
+    /** Status polling must not load or decode task input, results or history. */
+    getTaskStatus(id: string): Pick<RuntimeTask, "id" | "status"> | null {
+        return (this.db.prepare("SELECT id, status FROM tasks WHERE id = ?").get(id) as
+            Pick<RuntimeTask, "id" | "status"> | undefined) ?? null;
+    }
+
     getTaskSequence(id: string): number | undefined {
         const row = this.db.prepare("SELECT rowid AS sequence FROM tasks WHERE id = ?").get(id) as { sequence?: number } | undefined;
         return row && Number.isSafeInteger(Number(row.sequence)) ? Number(row.sequence) : undefined;

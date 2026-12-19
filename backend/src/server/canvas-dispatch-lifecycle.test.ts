@@ -7,6 +7,7 @@ import { CANVAS_GENERATION_PATH, canvasTaskActionPath, canvasTaskPath } from "@b
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { createStores } from "../stores/index.js";
+import { buildMediaCheckpoint } from "../drama/media-recovery.js";
 import { CanvasAudioDispatcher } from "../canvas/audio-dispatcher.js";
 import { CanvasTextDispatcher } from "../canvas/text-dispatcher.js";
 import { CanvasVideoDispatcher } from "../canvas/video-dispatcher.js";
@@ -174,4 +175,45 @@ test("音频成功回执可重放，已清理任务 ID 和不匹配请求不能�
     assert.equal(gone.code, "TASK_HISTORY_PRUNED");
     assert.equal(db.getTask("audio-pruned"), null);
     assert.deepEqual(calls, ["audio-child-audio-key"]);
+});
+
+test("核对原任务回执时只读取持久状态，不读取事件历史或引擎预览", async t => {
+    const { stores, request } = await fixture(t);
+    const id = "receipt-while-engine-unavailable";
+    stores.tasks.create(id, "canvas-video", { projectId: "p", nodeId: "source", segmentId: "clip" }, {});
+    const history = t.mock.method(stores.tasks, "events", () => {
+        throw new Error("receipt must not consult the event store");
+    });
+    const result = await request(canvasTaskPath(id) + "?view=receipt");
+    assert.equal(result.task.id, id);
+    assert.equal(result.task.status, "queued");
+    assert.equal(result.task.projectId, "p");
+    assert.equal(result.task.segmentId, "clip");
+    assert.equal("preview" in result, false);
+    assert.equal("events" in result, false);
+    assert.equal(history.mock.callCount(), 0);
+    t.mock.restoreAll();
+
+    // Failed archival remains distinguishable from a failed generation.
+    const checkpoint = buildMediaCheckpoint({ media: [{ storageKey: "video:fixture", mimeType: "video/mp4" }] }, "archive")!;
+    stores.tasks.update(id, { status: "failed", params: { mediaRecovery: checkpoint }, error: "save failed" });
+    const failed = await request(canvasTaskPath(id) + "?view=receipt");
+    assert.equal(failed.task.canRecoverMedia, true);
+    assert.equal(failed.task.recoveryStage, "archive");
+    assert.equal("mediaRecovery" in failed.task.params, false);
+    assert.equal((await request(canvasTaskPath("missing") + "?view=receipt", undefined, 404)).code, "TASK_NOT_FOUND");
+});
+
+test("轻量任务轮询不加载正文，保留终态与原任务不存在语义", async t => {
+    const { db, stores, request } = await fixture(t);
+    const id = "studio-prompt-status-only";
+    stores.tasks.create(id, "canvas-text", { prompt: "大量制作稿".repeat(10_000) }, {});
+    const taskRead = t.mock.method(db, "getTask", () => { throw new Error("must not hydrate task"); });
+    const statusPath = canvasTaskPath(id) + "/status";
+    assert.deepEqual(await request(statusPath), { ok: true, task: { id, status: "queued" } });
+    db.db.prepare("UPDATE tasks SET status='succeeded' WHERE id=?").run(id);
+    assert.deepEqual(await request(statusPath), { ok: true, task: { id, status: "succeeded" } });
+    const absent = await request(canvasTaskPath("missing") + "/status", undefined, 404);
+    assert.equal(absent.code, "TASK_NOT_FOUND");
+    assert.equal(taskRead.mock.callCount(), 0);
 });

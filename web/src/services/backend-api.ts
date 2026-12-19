@@ -1461,6 +1461,16 @@ export function fetchBackendTask(id: string, signal?: AbortSignal) {
     return request<{ ok: boolean; task?: BackendRuntimeTask; preview?: BackendTaskLivePreview | null; events?: unknown[] }>("GET", canvasTaskPath(id), undefined, { signal });
 }
 
+/** Scalar status for observing an accepted task; no input, output, preview or history. */
+export function fetchBackendTaskStatus(id: string, signal?: AbortSignal) {
+    return request<{ ok: boolean; task?: Pick<BackendRuntimeTask, "id" | "status"> }>("GET", `${canvasTaskPath(id)}/status`, undefined, { signal });
+}
+
+/** Check original ownership and media recovery without polling the engine or fetching event history. */
+export function fetchBackendTaskReceipt(id: string, signal?: AbortSignal) {
+    return request<{ ok: boolean; task?: BackendRuntimeTask }>("GET", `${canvasTaskPath(id)}?view=receipt`, undefined, { signal });
+}
+
 export function resolveBackendH3Confirmation(id: string, input: { action: "confirm" | "keep_first_pass" | "discard"; segmentId: string; expectedRevision: number; postpassParams?: Record<string, unknown> }) {
     return request<{ ok: boolean; task: BackendRuntimeTask }>("POST", h3ConfirmationPath(id), input);
 }

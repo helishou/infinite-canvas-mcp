@@ -75,7 +75,7 @@ import { collectPackClips, buildPackGroupMedia } from "@/lib/director-pack-canva
 import { productionCanvasNodes } from "@/pages/drama/production-canvas-nodes";
 import {
     startDramaPipeline, updateDramaPipelineOptions, pauseDramaPipeline, resumeDramaPipeline, fetchDramaPipelineStatus,
-    fetchBackendTasks, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
+    fetchBackendTaskReceipt, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
 } from "@/services/backend-api";
 import { StudioDetailPanel, formatTruthOf, type DetailTab } from "./studio-detail-panel";
 import { studioFlowSignals } from "@/components/agent/agent-studio-flow";
@@ -91,7 +91,7 @@ import type { StudioCanvasTarget } from "./studio-canvas-target";
 import type { PlanningTab } from "@/pages/drama/manage-panel";
 import { studioDirectorAsset, studioNavigationParams } from "./studio-director-asset";
 import { StudioInboxTab } from "./studio-inbox-tab";
-import { isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
+import { describeStudioOriginalTask, isVideoObservationFailure, matchesStudioOriginalTask, pipelineRecoveryItems, sameRetryFailure, studioBulkRetryTargets, studioRetryCandidates, studioRetryObservation } from "./studio-inbox-retry";
 import { resolveInboxSegmentFocus, type InboxSegmentFocus, type StudioSegmentAddress } from "./studio-inbox-failures";
 
 /**
@@ -712,22 +712,23 @@ function DramaStudioInner() {
     const inspectInboxTask = async (item: StudioInboxItem) => {
         if (!dramaId || !item.runtimeTaskId) return;
         try {
-            const { tasks } = await fetchBackendTasks({ taskId: item.runtimeTaskId });
-            const task = tasks?.length === 1 ? tasks[0] : undefined;
+            const { task } = await fetchBackendTaskReceipt(item.runtimeTaskId);
             if (retryOwnerRef.current !== pipelineOwner) return;
             if (!task || !matchesStudioOriginalTask(task, item, dramaId)) {
                 return void message.warning("未能核对原任务的归属或状态，没有重新提交");
             }
-            const reason = String(task.params?.waitReason || task.error || "");
-            const unknown = Boolean(task.params?.engineObservationBlocked) || (item.observationOnly && task.status !== "succeeded" && task.status !== "cancelled"
-                && (task.status !== "failed" || !reason || isVideoObservationFailure(reason)));
+            const { state, reason } = describeStudioOriginalTask(task, item);
+            const statusMessage = {
+                unknown: "原任务状态尚不能确认，未重新提交。连接恢复后请再次检查。",
+                succeeded: "原任务已完成，请先核对本段已有结果。",
+                recover_media: "原任务已有媒体待保存。请在本段任务里恢复结果，不要再生成。",
+                ended: "原任务已结束。请先核对本段的当前提示词、参考图和已有结果，再决定是否发起新任务。",
+                active: "原任务仍在队列中或未结束，不能重复提交。",
+            }[state];
             modal.info({
                 title: "原任务状态",
                 content: <div className="space-y-1">
-                    <p>{unknown ? "原任务状态尚不能确认，未重新提交。连接恢复后请再次检查。" :
-                        task.status === "succeeded" ? "原任务已完成，请先核对本段已有结果。" :
-                        task.status === "failed" || task.status === "cancelled" ? "原任务已结束。请先核对本段的当前提示词、参考图和已有结果，再决定是否发起新任务。" :
-                        "原任务仍在队列中或未结束，不能重复提交。"}</p>
+                    <p>{statusMessage}</p>
                     {reason ? <p className="break-words text-muted-foreground">{reason}</p> : null}
                 </div>,
             });

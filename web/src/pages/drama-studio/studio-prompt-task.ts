@@ -1,42 +1,58 @@
-import type { BackendRuntimeTask } from "@/services/backend-api";
+import { BackendApiError, fetchBackendTaskReceipt, fetchBackendTaskStatus, type BackendRuntimeTask } from "@/services/backend-api";
 
-type TaskRead = (taskId: string) => Promise<{ task?: Pick<BackendRuntimeTask, "status" | "result" | "error"> }>;
-
+type TaskStatus = Pick<BackendRuntimeTask, "id" | "status">;
+type Writeback = NonNullable<BackendRuntimeTask["result"]>["studioPromptWriteback"];
 const systemClock = {
     now: () => Date.now(),
     wait: (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms)),
 };
 
-/** Once accepted, a failed read cannot decide the outcome of the text task. */
+function requireExactTask<T extends TaskStatus>(task: T | undefined, id: string): T {
+    if (!task) throw new Error("撰写任务不存在");
+    if (task.id !== id) throw new Error("撰写任务回执与提交的任务编号不符");
+    return task;
+}
+
+/** Only a persisted terminal receipt can supply the model text and its writeback outcome. */
 export async function waitForStudioPromptTask(
-    read: TaskRead,
     taskId: string,
     deadline: number,
     clock = systemClock,
-    onResult?: (result: BackendRuntimeTask["result"]) => void,
-): Promise<string> {
+): Promise<{ text: string; writeback?: Writeback }> {
     let lastReadError: unknown;
+    let phase: "status" | "terminal-receipt" | "legacy-receipts" = "status";
     for (;;) {
-        const response = await read(taskId).catch((error: unknown) => {
-            // The request client uses status 0 for fetch failures; honor definitive HTTP errors.
-            const status = (error as { status?: unknown } | null)?.status;
-            if (status !== 0 && status !== 502 && status !== 503 && status !== 504) throw error;
-            lastReadError = error;
-            return undefined;
-        });
-        if (response) {
+        try {
+            if (phase === "status") {
+                try {
+                    const { task } = await fetchBackendTaskStatus(taskId);
+                    const status = requireExactTask(task, taskId).status;
+                    if (status === "succeeded" || status === "failed" || status === "cancelled") phase = "terminal-receipt";
+                } catch (error) {
+                    // Older Backend may lack the status route. A missing task is definitive.
+                    if (!(error instanceof BackendApiError) || error.status !== 404 || error.details.code === "TASK_NOT_FOUND") throw error;
+                    phase = "legacy-receipts";
+                }
+            }
+            if (phase !== "status") {
+                const { task } = await fetchBackendTaskReceipt(taskId);
+                const receipt = requireExactTask(task, taskId);
+                if (receipt.status === "succeeded") {
+                    const texts = Array.isArray(receipt.result?.texts) ? receipt.result.texts : [];
+                    return {
+                        text: texts.map(item => typeof item === "string" ? item : String(item?.content || "")).join("\n").trim(),
+                        writeback: receipt.result?.studioPromptWriteback,
+                    };
+                }
+                if (receipt.status === "failed" || receipt.status === "cancelled") {
+                    throw new Error(receipt.error || (receipt.status === "cancelled" ? "撰写任务已取消" : "撰写失败"));
+                }
+                if (phase === "terminal-receipt") phase = "status";
+            }
             lastReadError = undefined;
-            const task = response.task;
-            if (!task) throw new Error("撰写任务不存在");
-            if (task.status === "succeeded") {
-                onResult?.(task.result);
-                return (Array.isArray(task.result?.texts) ? task.result.texts : [])
-                    .map(item => typeof item === "string" ? item : String(item?.content || ""))
-                    .join("\n").trim();
-            }
-            if (task.status === "failed" || task.status === "cancelled") {
-                throw new Error(task.error || (task.status === "cancelled" ? "撰写任务已取消" : "撰写失败"));
-            }
+        } catch (error) {
+            if (!(error instanceof BackendApiError) || ![0, 502, 503, 504].includes(error.status)) throw error;
+            lastReadError = error;
         }
         const remaining = deadline - clock.now();
         if (remaining <= 0) {

@@ -258,6 +258,38 @@ test('director runtime entry routes typed entities and shared assets through rea
   assert.ok(text.includes('不按名称匹配'));
 });
 
+test('managed Acheng replaces conflicting Canvas compile gates but preserves standalone tooling', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acheng-direct-write-overlay-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const skill = path.join(root, 'SKILL.md');
+  fs.writeFileSync(skill, [
+    entry.trimEnd(),
+    '### Infinite Canvas 集成：视频制作启动确认',
+    '旧提示',
+    '### Infinite Canvas 集成：Subject Prompt Assembly 与编译',
+    '调用 production_compile。',
+    '### Infinite Canvas 集成：新制作台的编辑与直写提示词（默认路径）',
+    '直接调用 update_h3_segment。',
+    '### Infinite Canvas 集成：生成前编译门禁（只读、幂等）',
+    '必须存在 artifactId。',
+    '## 本地执行',
+    '使用 compile_h3.py 导出独立文件。',
+  ].join('\n\n'));
+  fs.mkdirSync(path.join(root, 'references'));
+  const audit = path.join(root, 'references', '120-precompile-shot-visibility-audit.md');
+  fs.writeFileSync(audit, '# 镜头复核\n\n本复核在本次范围的源字段保存后调用 production_compile。\n\n保留逐镜检查。\n');
+  applyRuntimeSkillOverlay(root);
+  assert.doesNotMatch(fs.readFileSync(audit, 'utf8'), /production_compile/);
+  assert.match(fs.readFileSync(audit, 'utf8'), /直写 H3 Clip 正文[\s\S]*保留逐镜检查/);
+  const output = fs.readFileSync(skill, 'utf8');
+  assert.doesNotMatch(output, /旧提示|production_compile|update_h3_segment|artifactId/);
+  assert.match(output, /production_edit.*set_director_clip_prompt/);
+  assert.match(output, /回读实际 H3 正文/);
+  assert.match(output, /## 本地执行\n\n使用 compile_h3.py 导出独立文件。/);
+  applyRuntimeSkillOverlay(root);
+  assert.equal(fs.readFileSync(skill, 'utf8'), output);
+});
+
 test('pinned source restoration repairs checkout newlines but rejects authored text changes', t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'acheng-source-integrity-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

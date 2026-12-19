@@ -67,7 +67,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     res.json({ ok: true, tasks });
   });
   app.get(`${CANVAS_TASK_ROUTE}/status`, (req, res) => {
-    const task = stores.tasks.get(req.params.id);
+    const task = db.getTaskStatus(req.params.id);
     if (!task)
       return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
     res.json({ ok: true, task: { id: task.id, status: task.status } });
@@ -84,9 +84,11 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     res.json({
       ok: true,
       task: publicTask,
-      // 生成态预览帧现取自执行引擎（engine_submitted → /api/tasks/:id），只随任务详情下发。
-      preview: await resolveTaskLivePreview(stores, req.params.id),
-      events: stores.tasks.events(req.params.id, Number(req.query.after || 0)),
+      // 状态核对只读持久任务和恢复摘要，不等待引擎预览，也不加载任务事件历史。
+      ...(req.query.view === "receipt" ? {} : {
+        preview: await resolveTaskLivePreview(stores, req.params.id),
+        events: stores.tasks.events(req.params.id, Number(req.query.after || 0)),
+      }),
     });
   });
   app.post(`${CANVAS_TASKS_PATH}/:id/h3-confirmation`, (req, res) => {
