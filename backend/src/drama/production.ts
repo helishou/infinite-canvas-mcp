@@ -203,7 +203,7 @@ function directorStageReadiness(director?: DirectorProduction): DirectorStageRea
     const assetCards = Array.isArray(source.asset_cards) ? source.asset_cards.length : 0;
     const segments = Array.isArray(source.segments) ? source.segments.length : 0;
     const compileBlockers = assetCards === 0 && segments === 0
-        ? ["当前没有可编译的资产卡或视频段落；先完成资产提示词卡或 Clip。"]
+        ? ["当前没有可制作的资产卡或视频段落；先完成资产提示词卡或 Clip。"]
         : [];
     const authoringGaps = explicitShotCues > structuredShots
         ? [`剧本中有 ${explicitShotCues} 个镜头标记，正式 Shot 只有 ${structuredShots} 个；标记尚未结构化为可生产镜头。`]
@@ -212,8 +212,8 @@ function directorStageReadiness(director?: DirectorProduction): DirectorStageRea
     const nextAction = authoringGaps.length
         ? `${authoringGaps[0]} 下一步补齐镜头时长、主体和镜头信息；不要从标记推断这些字段。`
         : compileBlockers.length
-            ? `${compileBlockers[0]} 已登记 ${structuredShots} 个正式 Shot；补资产卡/视频段落后运行编译预检。`
-            : "结构已具备基础编译目标；运行正式编译预检确认可编译性。";
+            ? `${compileBlockers[0]} 已登记 ${structuredShots} 个正式 Shot；补资产卡或视频段落后查看目标就绪状态。`
+            : "已登记制作目标；按目标就绪状态检查所需输入。";
     return { draftInitialized: true, scriptBlocks, explicitShotCues, structuredShots, assetCards, segments, compileGate, compileBlockers, authoringGaps, nextAction };
 }
 
@@ -2083,17 +2083,17 @@ export class EpisodeProductionService {
                 // workbench overlays its current-canvas readiness snapshot.
                 const referenceModeBlockers = previous?.blockers.filter(message => message.startsWith("Ref2VA")) || [];
                 const segmentId = id.startsWith("segment:") ? id.slice("segment:".length) : "";
-                const compilationBlockers = segmentId ? previous?.blockers.filter(message => message.includes("需要由当前激活 Acheng 引擎重新编译") || message.includes("完整编译提示词") || message.includes("缺少可执行 H3 正文")) || [] : [];
+                const clipBlockers = segmentId ? previous?.diagnostics?.filter(check => !check.passed && ["clip_binding", "clip_prompt"].includes(check.gate)).map(check => check.detail) || [] : [];
                 const canvasBlockers = checked.blockedTargets.filter(target => target.targetId === id).map(target => target.message);
                 const stageGaps = productionStageGaps(data.settings.productionStage, id.startsWith("segment:") ? "segment" : id.startsWith("frame:") ? "keyframe" : "asset");
                 const dependencyMessages = dependencyBlocked.has(id) ? [`请先生成前置目标：${dependencyBlocked.get(id)!.join(", ")}`] : [];
                 // 真实生产缺口：模式契约、编译正文、媒体依赖、阶段游标、前置目标。
-                const realBlockers = [...new Set([...referenceModeBlockers, ...compilationBlockers, ...mediaBlockers, ...stageGaps.blockers, ...dependencyMessages])];
+                const realBlockers = [...new Set([...clipBlockers, ...referenceModeBlockers, ...mediaBlockers, ...stageGaps.blockers, ...dependencyMessages])];
                 const baselineComplete = previous?.status === "complete";
                 // 阻断溯源：每条阻断消息标注判定层（baseline/捕获/依赖/阶段）；
                 // 资产门禁链诊断已在 baseline 由 usableAssetMediaDetail 附上，这里只叠叠加层来源。
                 const diagnostics = [...(previous?.diagnostics || []),
-                    ...[...referenceModeBlockers, ...compilationBlockers].map(detail => ({ gate: "baseline", passed: false, detail })),
+                    ...referenceModeBlockers.map(detail => ({ gate: "baseline", passed: false, detail })),
                     ...mediaBlockers.map(detail => ({ gate: "dependency", passed: false, detail })),
                     ...stageGaps.blockers.map(detail => ({ gate: "stage", passed: false, detail })),
                     ...dependencyMessages.map(detail => ({ gate: "dependency", passed: false, detail })),
@@ -2350,6 +2350,11 @@ export class EpisodeProductionService {
         const registeredSceneEntries = productionSceneEntries(director.source);
         const promptV2 = isSubjectPromptAssembly(director.source);
         const shotWindows = promptV2 ? subjectShotWindows(director.source) : undefined;
+        // Alias reads use the canonical production owner. Archived, foreign and duplicate
+        // projections cannot establish a writable H3 address for a current-format draft.
+        const liveClips = promptV2 && source === "draft" ? segmentExecutionIndex(nodes, {
+            kind: this.projectScope && current.episodeId !== episodeId ? "episode" : this.ownerKind, id: current.episodeId,
+        }) : undefined;
         const completionBatches = batches ?? this.listBatches(episodeId);
         for (const [index, segment] of segments.entries()) {
             const segmentId = String(segment.id || "");
@@ -2362,10 +2367,20 @@ export class EpisodeProductionService {
             const clipNode = group?.nodeId ? nodes?.find(item => item.id === group.nodeId) : undefined;
             const clipRecord = group?.segmentId && clipNode ? (record(clipNode.metadata).segments as Record<string, unknown>[] || []).find(item => item.id === group.segmentId) : undefined;
             const artifactUsable = Boolean(artifact && artifact.status === "ready" && currentCompilationArtifact(director, artifact) && artifact.receipt?.promptHash === artifact.sha256);
-            const blockers = [...(canvasRole === "shared-assets" ? ["剧目共享资产画布不能生产分集视频 Clip"] : []),
-                ...(hasExecutableH3Prompt(clipRecord?.prompt) || artifactUsable ? [] : [`Segment ${segmentId} 缺少可执行 H3 正文；请用 set_director_clip_prompt（传 shotId 即可）把当前源稿正文写回该段 Clip`])];
-            const continuityWarnings = hasContinuityV2 ? continuityTargetBlockers(continuityReport, [segmentId]).map(item => `${item.code}: ${item.message}`) : [];
+            const liveClip = liveClips?.byTarget.get(segmentId);
             const sceneIds = productionSceneIdsForShots(registeredSceneEntries, shotIds);
+            const clipChecks: ReadinessDiagnostic[] = [];
+            if (liveClips && (!liveClip || !group || group.nodeId !== liveClip.nodeId || group.segmentId !== liveClip.segmentId)) {
+                const detail = canvasRole === "shared-assets" ? "剧目共享资产画布不能生产分集视频 Clip"
+                    : liveClips.ambiguous.has(segmentId) ? `Segment ${segmentId} 的 H3 Clip 绑定不唯一；请先核对画布归属，不要按序号猜测落点`
+                    : sceneIds.length !== 1 ? (sceneIds.length ? "Segment 跨越多个正式场次；先按场次拆分" : "Segment 未映射到唯一正式场次；无法分配场次 H3 节点")
+                    : `Segment ${segmentId} 未绑定可写的画布 H3 Clip；先用 production_prepare_targets 准备 segment:${segmentId}，回读落点后再写入正文`;
+                clipChecks.push({ gate: "clip_binding", passed: false, detail });
+            } else if (!hasExecutableH3Prompt(liveClip ? liveClip.clip.prompt : clipRecord?.prompt) && (liveClips || !artifactUsable)) {
+                clipChecks.push({ gate: "clip_prompt", passed: false, detail: `Segment ${segmentId} 缺少可执行 H3 正文；请用 production_edit 的 set_director_clip_prompt 写回本段，再读回核对` });
+            }
+            const blockers = [...(canvasRole === "shared-assets" ? ["剧目共享资产画布不能生产分集视频 Clip"] : []), ...clipChecks.map(check => check.detail)];
+            const continuityWarnings = hasContinuityV2 ? continuityTargetBlockers(continuityReport, [segmentId]).map(item => `${item.code}: ${item.message}`) : [];
             if (sceneIds.length !== 1) blockers.push(sceneIds.length ? "Segment 跨越多个正式场次；先按场次拆分" : "Segment 未映射到唯一正式场次；无法分配场次 H3 节点");
             const declaresEnvironmentUsage = isSubjectPromptAssembly(director.source) && shotIds.some(shotId => {
                 const shot = shots.find(item => String(item.id) === shotId);
@@ -2468,7 +2483,7 @@ export class EpisodeProductionService {
             const hasMotionChain = chainEnd > chainStart;
             const completed = !blockers.length && this.completedSegment(episodeId, data, segmentId, completionBatches);
             addTarget({ id: `segment:${segmentId}`, targetId: segmentId, kind: "segment", title: segmentId, status: blockers.length ? "blocked" : completed ? "complete" : "ready", blockers: [...new Set(blockers)], ...(continuityWarnings.length ? { warnings: continuityWarnings } : {}),
-                ...(artifact ? { artifactId: artifact.id } : {}), ...(hasMotionChain ? { executionTargets, notice: `Motion Context 使用同一连续组运行；本次范围从 ${String(segments[chainStart].id)} 到 ${String(segments[chainEnd].id)}。如果没有可复用 latent，将从组首段重新运行。` } : {}) });
+                ...(clipChecks.length ? { diagnostics: clipChecks } : {}), ...(artifact ? { artifactId: artifact.id } : {}), ...(hasMotionChain ? { executionTargets, notice: `Motion Context 使用同一连续组运行；本次范围从 ${String(segments[chainStart].id)} 到 ${String(segments[chainEnd].id)}。如果没有可复用 latent，将从组首段重新运行。` } : {}) });
         }
         let engineError = "";
         for (const item of targets) {
@@ -2664,6 +2679,14 @@ export class EpisodeProductionService {
                     action = status === "blocked" ? "blocked" : "deliver"; reason = status === "blocked" ? "归档结果尚未通过媒体与节点绑定校验" : "查看本轮任务的真实归档结果";
                 } else { status = "working"; action = "produce"; reason = "正在生产已授权的原生节点目标"; }
             }
+        }
+        // Presentation is live navigation, not an archival receipt. An old work cursor,
+        // decision or task can outlive a repartition. Never guess a replacement Clip.
+        if (targetId && (targetKind === "segment" || (!targetKind && targetId.startsWith("segment:")))) {
+            const group = current.draft.clipGroups.find(item => item.id === targetId)
+                ?? current.draft.clipGroups.find(item => `segment:${item.id}` === targetId);
+            if (!group || (nodeId && nodeId !== group.nodeId) || (segmentId && segmentId !== group.segmentId)) return undefined;
+            targetId = group.id; targetKind = "segment";
         }
         const key = fingerprint({ workId: work.workId, action, workspace, targetKind, targetId, runId: run?.runId, nodeId, segmentId, taskId, status });
         return { key, workId: work.workId, owner, ...(aliases.length ? { aliases } : {}), workspace, action, ...(targetKind ? { targetKind } : {}), ...(targetId ? { targetId } : {}), ...(canvasId ? { canvasId } : {}), ...(nodeId ? { nodeId } : {}), ...(segmentId ? { segmentId } : {}), ...(taskId ? { taskId } : {}), ...(run?.runId ? { runId: run.runId } : {}), status, ...(reason ? { reason } : {}) };
@@ -3521,6 +3544,21 @@ export class EpisodeProductionService {
         const context: EditContext = {
             db: this.db, owner: { kind: this.ownerKind, id: episodeId }, sourceVersion: record.publishedVersion,
             canvasCommits, sceneRuntime, overwriteCompiledPromptTargets, allowMissingSourceEntityCreate,
+            productionRevision: record.revision,
+            hasClipHistory: targetId => {
+                if (this.ownerKind === "episode" && this.db.db.prepare(
+                    "SELECT 1 FROM clip_video_versions WHERE episode_id=? AND clip_id=? AND kind='video' LIMIT 1",
+                ).get(episodeId, targetId)) return true;
+                if (!record.publishedVersion) return false;
+                // A new Clip may be added after its neighbors were published. Verify
+                // all frozen releases; a removed Clip or missing history is not a first write.
+                if (published?.clipGroups.some(group => group.id === targetId)) return true;
+                const row = this.prepare(`SELECT count(*) AS total,
+                    sum(EXISTS(SELECT 1 FROM json_each(COALESCE(json_extract(snapshot_json, '$.director.source.segments'),
+                        json_extract(snapshot_json, '$.clipGroups'))) WHERE json_extract(value,'$.id')=?)) AS matched
+                    FROM episode_production_versions WHERE episode_id=?`).get(targetId, episodeId) as {total: number; matched: number};
+                return row.total !== record.publishedVersion || Boolean(row.matched);
+            },
             canvasId: () => this.episodeInfo(episodeId).canvasId,
             canvasNode: nodeId => this.canvasNode(episodeId, nodeId),
             repairClipPromptTarget: (data, shotId) => this.repairClipPromptTarget(episodeId, data, shotId, canvasCommits),

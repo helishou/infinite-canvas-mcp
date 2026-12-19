@@ -17,7 +17,7 @@ description: 使用当前激活的 Acheng Director 创作，在真实画布上�
 
 续做或生产 H3 分集前，按目标 Shots 的 `scene_id`/`source_scene_id` 汇总实际使用场景，并逐一核对场景图闭环：正式 `asset_plan` 与 `asset_cards`、真实成功归档的图片媒体、`director.assets` 的 storageKey/sha256、对应场景 Subject 的图片绑定、Shot 的 `subject_usages`。场景文字登记或 `type=scene` 实体节点都不算场景图；单独生成了图、但没有绑定到 Shot 的图也不会进入 H3。默认先复用有效的正式场景图；缺失时补建场景资产并在用户授权后生成，再核对参考并更新受影响 Clip 的提示词。只有用户明确选择纯文字环境描述时才跳过图像锚点。场景图提示词要保留正式场景登记中的空间关系与稳定固定陈设，排除人物和临时剧情道具。加入新图不会授权重生成已有视频。
 
-新合同常规返修先用 `production_get_source` 的 `sourceSection`/`targetIds` 定向读取目标字段，只有需要工作台独有信息时才读 workbench；再用一次 `production_edit` 提交修改，并通过 `set_director_clip_prompt` 在同批保存受影响 Clip 的完整正文；写 H3 提示词前按[镜头画面、连续性与提示词可执行性复核 SOP](../acheng-director/references/120-precompile-shot-visibility-audit.md)复核并优化目标 Shot 的正式源字段，具体操作和兼容分支仅维护在[源稿、提示词与发布](references/canvas-compilation.md)。不因页面改版迁移旧稿。
+新合同常规返修先用 `production_get_source` 的 `sourceSection`/`targetIds` 定向读取目标字段，只有需要工作台独有信息时才读 workbench；再用一次 `production_edit` 提交修改，并通过 `set_director_clip_prompt` 保存受影响 Clip 的完整正文（分组未变可同批；重组先核对新分组与画布落点，缺失用 `production_prepare_targets` 幂等准备后再直写、回读）；写 H3 提示词前按[镜头画面、连续性与提示词可执行性复核 SOP](../acheng-director/references/120-precompile-shot-visibility-audit.md)复核并优化目标 Shot 的正式源字段，具体操作和兼容分支仅维护在[源稿、提示词与发布](references/canvas-compilation.md)。不因页面改版迁移旧稿。
 
 当角色身份、脸部或服装已有 Picture 绑定时，Prompt 用对应的 `<Picture N>` 及必要的职责（如 identity/outfit）指代参考；不要在 Subject 定义、retention 或 Shot 正文重复外貌与稳定形态，也不要追加否定式防错话术、身体部位清单或“无文字描述覆盖参考”等声明。外观/服装事实仅在结构化账本中有连续性用途时保留；若它只重复 Picture 已提供的稳定外观，不要将其挂入 Shot 的 `subject_usages` / `stateRequirements` 以投影进画面提示词。Shot 正文只写本镜可见的人物、动作、情绪变化、构图和摄影；不得用“不出现某形态/服装”提醒模型。修改后检查 H3 提示词的 `subject_definitions`、`retention_analysis` 与 `detailed_description`，确认没有重复外观声明且 Picture 标签绑定仍完整。
 

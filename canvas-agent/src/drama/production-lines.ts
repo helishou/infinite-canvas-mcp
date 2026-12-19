@@ -1,5 +1,5 @@
 // 台词单数据源治理：源稿（shots.dialogues + utterances/utterance_refs）是正式 Clip 台词的唯一真源，
-// Clip 提示词只是编译产物。本模块只做纯计算（提取 <d> 对白、按段组装源稿台词、双向对账、补丁计划），
+// Clip 提示词承载本段对白的成稿。本模块只做纯计算（提取 <d> 对白、按段组装源稿台词、双向对账、补丁计划），
 // 不做任何读写——读写由 production-tools.ts 的 executeProductionTool 编排现有工具完成。
 
 type Row = Record<string, any>;
@@ -9,20 +9,28 @@ const countOccurrences = (text: string, needle: string) => (needle ? text.split(
 
 /**
  * 从 Clip 正文提取全部 <d>[Chinese]…</d> 对白文本。
- * 用完整标签正则逐段扫描：内层文本不得出现裸 `<`/`>`（嵌套 <d> 视为损坏，跳过该段并计数），
+ * 按起止标签逐段扫描：内层文本不得出现裸 `<`/`>`（嵌套 <d> 视为损坏，跳过该段并计数），
  * 避免非贪婪匹配把跨段文本吞成一句。返回原文（不 trim 内层，仅剥 [Chinese] 前缀与首尾空白在比较层做）。
  */
 export function extractClipDialogues(prompt: unknown): { lines: string[]; malformed: number } {
     const text = typeof prompt === "string" ? prompt : "";
     const lines: string[] = [];
     let malformed = 0;
-    const re = /<d>([\s\S]*?)<\/d>/g;
-    let match: RegExpExecArray | null;
-    while ((match = re.exec(text)) !== null) {
-        const inner = match[1];
-        if (inner.includes("<") || inner.includes(">")) { malformed++; continue; }
-        lines.push(inner.replace(/^\[Chinese\]\s*/, ""));
+    // Count unmatched/nested markup even when a complete pair could not be captured.
+    let depth = 0, start = 0, nested = false;
+    for (const token of text.matchAll(/<d>|<\/d>/g)) {
+        if (token[0] === "<d>") {
+            if (depth++ === 0) { start = token.index + token[0].length; nested = false; }
+            else nested = true;
+        } else if (!depth) malformed++;
+        else if (--depth === 0) {
+            const inner = text.slice(start, token.index);
+            const words = inner.replace(/^\[Chinese\]\s*/, "");
+            if (nested || /[<>]/.test(inner) || !words.trim()) malformed++;
+            else lines.push(words);
+        }
     }
+    if (depth) malformed++;
     return { lines, malformed };
 }
 

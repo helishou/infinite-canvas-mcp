@@ -23,7 +23,11 @@ const examples: Record<Exclude<z.infer<typeof activeProductionOperationSchema>["
     set_segment_reference_policy: { segmentId: "CLIP1", mode: "auto" },
     set_segment_subject_look: { segmentId: "CLIP1", subjectId: "SUBJECT1", storageKey: "image-1" },
     set_segment_subject_replacement: { segmentId: "CLIP1", subjectId: "SUBJECT1", replacementSubjectId: "SUBJECT2" },
-    set_director_clip_prompt: { shotId: "SHOT1", prompt: "The traveller opens the door.", confirmed: true },
+    set_director_clip_prompt: { shotId: "SHOT1", confirmed: true, prompt: [
+        "subject_definitions:\nA traveller in a wet coat.", "summary:\n[T2VA] A traveller arrives home.",
+        "retention_analysis:\nN/A", "detailed_description:\n[Shot 1] 0–5s: The traveller turns the handle and opens the door.",
+        "overall_soundscape:\nFootsteps, then a latch clicking.", "non_diegetic_music:\nN/A",
+    ].join("\n\n") },
     set_director_production: { director: { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "example", runtimeId: "a".repeat(40) + "-" + "b".repeat(16), version: "example" }, source: { version: 2, prompt_assembly: { version: 2 }, subject_registry: [], shots: [], segments: [], utterances: [], asset_plan: [], character_registry: [], scene_registry: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } }, sourceHash: "0".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], unresolved: [] } },
     delete_director_subject: { id: "SUBJECT1" },
     create_manual_director_asset: { assetPlan: { id: "PROP1", kind: "prop", asset_name: "Prop", version: "v1", description: "", purpose: "", depends_on: [], status: "planned" }, assetCard: { id: "PROP1", asset_id: "PROP1", asset_kind: "prop", asset_version: "v1", prompt: "", references: [] } },

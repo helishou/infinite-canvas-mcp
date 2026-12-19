@@ -8,7 +8,7 @@
 
 导演结构的唯一来源是 `draft.director.source` v2：用正式 Subject 和图片绑定登记身份、造型、场景、道具；每镜只绑定实际出镜的 Subject，Shot 时长使用整数帧，Clip 只组合相邻 Shot。一个角色的身份与本镜造型按实际选定的同一参考处理，不自行拆成两张。连续性事实写入唯一的 `ledger`，不为提示词另造台账。源稿不保存 `segments[].prompt`，H3 Clip 的 `segment.prompt` 是提示词的唯一正式写入位置。
 
-1. 先按当前 MCP 工具的 schema 定向读取目标 Shot、已确认台词、现行 Clip 分组和有序参考。按实际参考顺序使用 `<Picture N>`，不要手编与实际提交不一致的编号；可选关键帧缺失不阻止普通路径。若刚拆分或合并，先回读分组与对应的 H3 落点，不向旧 Clip 写入。
+1. 先按当前 MCP 工具的 schema 定向读取目标 Shot、已确认台词、现行 Clip 分组和有序参考。按实际参考顺序使用 `<Picture N>`，不要手编与实际提交不一致的编号；可选关键帧缺失不阻止普通路径。若刚拆分或合并，按稳定 shotId 定向读 production_get_source 的 shots 分区，核对 targetClipMappings 的新 Segment，再读当前 clip_workbench（includeRuntime:true）。缺唯一落点先区分缺失与歧义：缺失用 production_prepare_targets 的 segment:<当前SegmentID>、当前 revision 和稳定 operationId 幂等准备并回读；歧义先核对归属，不向旧 Clip 写入。
 2. 撰写受影响 Clip 的完整正文。通过 `production_edit` 的 `set_director_clip_prompt` 直写（可用 `shotId` 定位），按工具合同传入 `expectedRevision`、`confirmed: true`、`allowDirectClipEdit: true`、有意义的 `reason` 和稳定的 `operationId`。不要绕过正式操作直接调用底层画布命令，也不要向源稿补 prompt 字段。
 3. 回读实际 H3 正文和有序参考，确认正文非空、修订与本次编辑一致、对白逐字一致、编号与绑定一致。缺少历史产物不会让已有正文失效。写入失败或落点缺失时，报告具体失败与待处理 Clip，不标记为撰写成功；收到版本冲突先读新版本再决定是否重试。生成按当前就绪状态与授权进行。
 

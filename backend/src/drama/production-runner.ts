@@ -1,3 +1,4 @@
+import { prepareClipStructure } from "./prepare-clip-structure.js";
 import { sourceClipTiming } from "./clip-timing.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -107,7 +108,7 @@ export class EpisodeProductionRunner {
                     if (!group || !planned) throw new Error("Segment 未登记到正式源稿");
                     if (isSubjectPromptAssembly(director.source)) {
                         const association = this.service.resolveDirectorSegmentRuntime(id, targetId);
-                        if (association.status === "ambiguous") throw new Error(`DIRECTOR_SEGMENT_CANVAS_${association.status.toUpperCase()}: Segment ${targetId} 的 Canvas 归属重复；该目标已阻塞，其他 Segment 不受影响`);
+                        if (association.status === "ambiguous") throw Object.assign(new Error(`DIRECTOR_SEGMENT_CANVAS_AMBIGUOUS: Segment ${targetId} 的 Canvas 归属重复；请核对落点后重试`), { code: "CLIP_PROJECTION_CONFLICT", details: { state: "conflict", targetId } });
                     }
                     const scenes = productionSceneEntries(director.source);
                     const sceneIds = productionSceneIdsForShots(scenes, Array.isArray(planned.shot_ids) ? planned.shot_ids.map(String) : group.shotIds);
@@ -144,12 +145,19 @@ export class EpisodeProductionRunner {
                 .filter(group => productionSceneIdsForShots(scenes, group.shotIds).includes(sceneId))
                 .map(group => `segment:${group.id}`)];
         }))];
-        const project = this.stores.projects.get(canvasId) as (Record<string, unknown> & { nodes: Record<string, any>[] }) | null;
-        if (!project) throw new Error("分集画布不存在");
+        const originalProject = this.stores.projects.get(canvasId) as (Record<string, unknown> & { nodes: Record<string, any>[] }) | null;
+        if (!originalProject) throw new Error("分集画布不存在");
         const bindings: Array<Record<string, unknown>> = [];
         const referenceSync: ReferenceSync[] = [];
         const frozen = this.service.preparationLayout(operationId);
         const compiled = frozen?.plan || this.service.ensureLayoutPlan(id, current);
+
+        const selectedSegments = new Set(effectiveTargetIds.filter(target => target.startsWith("segment:")).map(target => target.slice(8)));
+        const structural = prepareClipStructure(originalProject, current.draft, compiled,
+            isSubjectPromptAssembly(director.source) ? selectedSegments : new Set(), () => ({ defaults: object(this.stores.settings.get(H3_DEFAULTS_KEY)),
+                maxAudios: aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")), chapters: this.service.storageDatabase().resolveEpisodeChapterNumbers(id) }),
+            targets => this.service.targetOccupancy(id, targets.map(target => `segment:${target}`)).length > 0);
+        const project = structural.project;
         const locate = (target: string, role?: string) => compiled.units.find(unit => unit.targets.includes(target) && (!role || unit.members.some(member => member.role === role)));
         const requested = new Map<string, ProductionLayoutUnit>();
         const sceneIds = new Set<string>();
@@ -218,7 +226,7 @@ export class EpisodeProductionRunner {
         for (const sceneId of sceneIds) for (const unit of compiled.units) if (unit.area === "script" && unit.sceneId === sceneId) add(unit);
         const units = frozen?.plan.units || compiled.units;
         const plan = frozen?.plan || compiled;
-        const canvasOps: CanvasOperation[] = [];
+        const canvasOps: CanvasOperation[] = [...structural.operations];
         const plannedNodeIds = new Set(nodesOf(project).map(node => node.id));
         const selectedUnits = [...requested.keys()].map(unitId => units.find(unit => unit.id === unitId)).filter((unit): unit is ProductionLayoutUnit => Boolean(unit));
         canvasOps.push(...productionSceneCreationOperations(
@@ -290,7 +298,7 @@ export class EpisodeProductionRunner {
                 const unit = selectedUnits.find(item => item.targets.includes(target));
                 const member = unit?.members.find(item => item.role === "video");
                 if (!unit || !member) throw new Error(`布局目标 ${target} 没有 H3 节点`);
-                const segmentId = group.segmentId || stableId("clip", id, group.id);
+                const segmentId = structural.addresses?.get(group.id)?.segmentId || group.segmentId || stableId("clip", id, group.id);
                 const existingNode = nodesOf(project).find(node => node.id === member.nodeId);
                 const existingSegments = object(existingNode?.metadata).segments as Array<Record<string, unknown>> || [];
                 const existing = existingSegments.find(item => item.id === segmentId);
@@ -321,7 +329,7 @@ export class EpisodeProductionRunner {
                     canvasOps.push({ type: "add_node", id: member.nodeId, nodeType: member.nodeType, title: `${scene?.title || "场次"} · H3 Clips`, position: member.position, width: member.size.width, height: member.size.height, metadata: { ...createH3NodeMetadata(object(this.stores.settings.get(H3_DEFAULTS_KEY)), { segments: [segment] }), ...(scene ? { productionSceneId: scene.id, productionOwnerKind: "episode", productionOwnerId: id } : {}), productionLayoutUnitId: unit.id, productionLayoutBounds: unit.bounds.size } });
                 }
                 plannedNodeIds.add(member.nodeId);
-                if (group.nodeId !== member.nodeId || group.segmentId !== (group.segmentId || stableId("clip", id, group.id))) bindings.push({ type: "bind_director_segment", targetId: group.id, nodeId: member.nodeId, segmentId });
+                if (group.nodeId !== member.nodeId || group.segmentId !== segmentId) bindings.push({ type: "bind_director_segment", targetId: group.id, nodeId: member.nodeId, segmentId });
             }
         }
         // Preparing a complete scene also repairs its physical timeline order.
@@ -329,7 +337,6 @@ export class EpisodeProductionRunner {
         // node. Reorder every formal slot on that node, even when the request
         // selected only one target; otherwise the new Clip remains appended.
         // Published sync remains unchanged; draft repair needs no new publication.
-        const selectedSegments = new Set(effectiveTargetIds.filter(target => target.startsWith("segment:")).map(target => target.slice(8)));
         const selectedNodeByGroup = new Map<string, string>();
         for (const unit of selectedUnits) for (const target of unit.targets.filter(target => target.startsWith("segment:"))) {
             const member = unit.members.find(item => item.role === "video");
@@ -368,8 +375,9 @@ export class EpisodeProductionRunner {
         };
         const receipt: ProductionLayoutReceipt = frozen?.receipt || {
             planHash: plan.planHash, algorithmVersion: plan.algorithmVersion, canvasRevision: Number(project.revision || 0),
-            created: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => !nodesOf(project).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
-            reused: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => nodesOf(project).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
+            created: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => !nodesOf(originalProject).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
+            reused: targetIds.map(target => ({ target, nodeIds: [...new Set(unitsForTarget(target).flatMap(unit => unit.members.filter(member => nodesOf(originalProject).some(node => node.id === member.nodeId)).map(member => member.nodeId)))] })),
+            ...(structural.clips.length ? { clips: structural.clips } : {}),
             diagnostics: plan.diagnostics.filter(item => targetIds.some(target => target === item.target)),
         };
         const frozenLayout = frozen || this.service.freezePreparationLayout(id, operationId, Number(project.revision || 0), plan, receipt);

@@ -30,7 +30,10 @@ source 原样保存 Acheng production 数据。sourceHash 是递归键排序、�
 
 ### 新版制作台：撰写并保存 Clip 提示词
 
-分镜保存后，只为受影响的 Clip 撰写完整提示词。先读取正式 Shot、台词、当前 Clip 和有序参考；以实际参考职责与编号为准。用一次 `production_edit` 提交 `set_director_clip_prompt`（可按 shotId 定位），需要修改源字段时同批提交。已有正文不因缺历史产物而失效。保存后定向读取实际 H3 正文与参考，核对内容和对白，再按就绪状态与授权推进生成。首次发布和普通保存都不要求人工准备或应用旧产物。
+1. 重组后按稳定 Shot ID 调 `production_get_source(sourceSection:"shots", targetIds:[shotId])`，用返回的 `targetClipMappings` 定位当前 Segment。只用实际 Shot 顺序与范围，不从旧 Segment ID、段号、展示焦点或画布顺序猜新 ID。
+2. 用 `production_get_workbench(view:"clip_workbench", targetId:当前SegmentID, includeRuntime:true)` 核对正式 H3 落点及有序参考。缺绑定时先调 `production_prepare_targets`，传 owner 的 kind/id、当前 expectedRevision、稳定 operationId 和 `targets:["segment:<当前SegmentID>"]`，再定向回读同一目标。已有唯一落点跳过准备；落点仍缺失或有歧义则停止该段写入，不能用旧节点代替。
+3. 核对已确认台词与实际参考编号，用 `production_edit` 的 `set_director_clip_prompt` 直写本段完整正文；用已核实的 shotId 或一对 nodeId/segmentId 定位，传 confirmed:true、allowDirectClipEdit:true、有意义的 reason（至少 8 字）及外层稳定 operationId。分组未变时可同批保存目标 Shot 的局部修订。在线不另编译、应用或翻译。
+4. 用同一 Clip 工作包的运行上下文（按 cursor 读完）核对实际 H3 正文、逐字对白及有序参考，而不是拿导演基线或历史回执当成写回。核对后再按就绪状态和独立的生成授权推进；准备或写词都不提交媒体任务。
 
 已登记的 Clip 参考刷新用原 `operationId` 和 `production_get_clip_refresh` 查询。刷新直接同步画布参考，不会重写提示词或提交媒体。历史编译回执仍可通过原 HTTP 只读接口查询；旧版场次自动任务与离线交付仍走原流程。部分成功时按目标判断，不能将整批标为可生成。
 
@@ -66,7 +69,7 @@ source 原样保存 Acheng production 数据。sourceHash 是递归键排序、�
 
 复用核对哈希关联，不要求不同对象的哈希数值相等：产物登记的 sourceHash 对应其有效源稿，Clip 正文哈希及有序参考映射对应有效产物，任务冻结输入对应本轮有效目标。同时核对回执适用范围、revision、编译版本和实际参考媒体版本。sourceHash 未变不是单独的复用依据；revision 改变也不由 Agent 自行判定全部失效或手工改回执，以 Backend 的目标有效性和诊断为准。历史产物保留原编译版本，新编译请求使用当前激活版本。
 
-在线保存后按写入回执核对受影响 Clip；缺少节点时先同步分镜到画布，再写正文。需要批量视图时读就绪状态，单段只回读本段，不额外查询整集。素材和媒体生成另沿运行参考处理。
+在线保存后的准备、直写和回读按上文「新版制作台：撰写并保存 Clip 提示词」执行。需要批量视图时读就绪状态，单段只回读本段，不额外查询整集。素材和媒体生成另沿运行参考处理。
 
 需要提前收集缺项或预览影响时调用 `production_preflight`，显式传 `kind:episode/canvas`、`id`、`action: edit/publish/generate` 与原正式 `request`。已有自动预检且输入和状态未变时，不额外调用同一预检来重复证明就绪。预检只读，返回 revision、当前激活引擎、已识别缺项的 `code/path/targetId/message/severity`、阻塞运行及 `nextActions`。计划稿缺项可保存；发布和生成按各自阶段检查，人工批次复核不替代这些正式检查。
 

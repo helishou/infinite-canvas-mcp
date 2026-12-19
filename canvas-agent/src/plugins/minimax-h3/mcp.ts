@@ -328,7 +328,7 @@ const TOOLS: PluginMcpToolWire[] = [
         id: "h3_patch_clip_text",
         version: "1.0.0",
         name: "H3 原子补丁改写文本",
-        description: "对单个 Clip 的标量文本字段做精确原子替换：replacements 每项 oldText/newText，要求 oldText 在当前字段中唯一命中（0 命中/多命中整批拒写，code=EDIT_TARGET_MISMATCH）。expectedRevision 可选，传入时与当前画布 revision 不一致拒写（REVISION_CONFLICT）；写入用段字段 CAS + operationId 冻结回执，提交后回读校验。直改熔断：正式制作 Clip（productionClipProjection 命中）默认拒绝，须显式 allowDirectClipEdit:true + reason（>=8 字）才放行，放行回执标 source=direct_clip_edit；草稿 Clip 不受影响。拒绝时 code=DIRECT_CLIP_EDIT_BLOCKED 且 suggestedAction 指向 production_patch_lines。保留旧整段写入签名不变。",
+        description: "对单个 Clip 的标量文本字段做精确原子替换：replacements 每项 oldText/newText，要求 oldText 在当前字段中唯一命中（0 命中/多命中整批拒写，code=EDIT_TARGET_MISMATCH）。expectedRevision 可选，传入时与当前画布 revision 不一致拒写（REVISION_CONFLICT）；写入用段字段 CAS + operationId 冻结回执，提交后回读校验。直改熔断：正式制作 Clip（productionClipProjection 命中）默认拒绝，须显式 allowDirectClipEdit:true + reason（>=8 字）才放行，放行回执标 source=direct_clip_edit；草稿 Clip 不受影响。拒绝时 code=DIRECT_CLIP_EDIT_BLOCKED 且 suggestedAction 指向 production_edit 的 set_director_clip_prompt。保留旧整段写入签名不变。",
         inputJsonSchema: { type: "object", properties: {
             projectId: { type: "string", minLength: 1 }, nodeId: { type: "string" }, segmentId: { type: "string", minLength: 1 },
             field: { type: "string", enum: ["prompt", "openingState", "endingState", "continuityIn", "continuityOut", "summary", "soundscape", "music"], default: "prompt" },
@@ -651,9 +651,13 @@ async function readH3Clip(context: PluginMcpContext, input: Record<string, unkno
             project = context.getCanvasH3Context ? await scopedRead(nodeId) : scanSource;
         }
     }
-    if (!project) throw new Error(`找不到片段:${segmentId}；segmentId 接受画布 Clip ID 或制作段 ID（画布段的 productionClipProjection.targetId，编译时物化）；已按两套身份反查全部 H3 节点均未命中。请先调用 h3_get_node 核对当前时间线；持有制作段 ID 时可用 production_diagnose_clips(projectId) 查制作段与画布 Clip 的映射`);
+    const missing = (message: string) => Object.assign(new Error(`${message}；用 h3_get_node 核对画布片段。若是未准备的正式 Clip，先用 production_get_canvas_context 确认制作对象，再用 production_get(view=numbering) 读取制作段 ID 和 revision，以 production_prepare_targets 准备 segment:<制作段 ID>。`), {
+        code: "H3_CLIP_NOT_FOUND",
+        suggestedAction: { tool: "production_get_canvas_context", input: { projectId } },
+    });
+    if (!project) throw missing(`找不到片段:${segmentId}；已按两套身份反查全部 H3 节点均未命中`);
     const node = (Array.isArray(project.nodes) ? project.nodes : []).find(value => String((value as Record<string, unknown>).id || "") === nodeId) as AgentCanvasNode | undefined;
-    if (!node) throw new Error(`找不到画布节点:${nodeId}`);
+    if (!node) throw missing(`找不到画布节点:${nodeId}`);
     const projectReadMs = Date.now() - readStarted;
     const segment = segmentsOf(node).find((item) => h3SegmentMatchesId(item, segmentId));
     if (!segment) {
@@ -661,7 +665,7 @@ async function readH3Clip(context: PluginMcpContext, input: Record<string, unkno
             const clipId = String(item.id || ""), targetId = h3TargetIdOf(item);
             return clipId && targetId && clipId !== targetId ? [clipId, targetId] : [clipId || targetId];
         }).filter(Boolean);
-        throw new Error(`找不到片段:${segmentId}；当前 Clip ID 与制作段 ID：${ids.slice(0, 50).join("、")}${ids.length > 50 ? `（另有 ${ids.length - 50} 个）` : ""}；请先调用 h3_get_node 核对当前时间线`);
+        throw missing(`找不到片段:${segmentId}；当前 Clip ID 与制作段 ID：${ids.slice(0, 50).join("、")}${ids.length > 50 ? `（另有 ${ids.length - 50} 个）` : ""}`);
     }
     const revision = Number(project.revision || 0);
     if (input.ifRevision !== undefined && Number(input.ifRevision) === revision
@@ -1773,9 +1777,9 @@ export const pluginMcp: PluginMcpModule = {
                 // 直改熔断（正式制作 Clip）：经 targetClipMappings/productionClipProjection 反查确认属正式制作后，
                 // 默认拒绝直改；显式 allowDirectClipEdit:true + reason（>=8 字）才放行。草稿 Clip 不受影响。
                 if (formal && !(input.allowDirectClipEdit === true && typeof input.reason === "string" && input.reason.trim().length >= 8)) {
-                    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，须经 production_patch_lines 改源稿后重新编译）"), {
+                    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 的完整正文请通过 production_edit 的 set_director_clip_prompt 写入，保留源稿对白"), {
                         code: "DIRECT_CLIP_EDIT_BLOCKED",
-                        suggestedAction: { tool: "production_patch_lines", message: "改源稿对白后用 production_edit 的 set_director_clip_prompt 更新正式 Clip 正文；确需直接修改 H3 时传 allowDirectClipEdit:true + reason（>=8 字）" },
+                        suggestedAction: { tool: "production_edit", message: "用 set_director_clip_prompt 更新完整正文；覆盖已有内容须显式 allowDirectClipEdit:true + reason（>=8 字）。只有确需改变台词时才先修改源稿对白。" },
                         details: { projectId, nodeId, segmentId, field, targetId: String(recordOf(segment.productionClipProjection).targetId || "") },
                     });
                 }

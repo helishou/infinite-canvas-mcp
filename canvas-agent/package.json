@@ -35,6 +35,7 @@
         "./drama/legacy-history": "./dist/drama/legacy-history.js",
         "./drama/topic-options": "./dist/drama/topic-options.js",
         "./drama/art-style": "./dist/drama/art-style.js",
+        "./drama/production-lines": "./dist/drama/production-lines.js",
         "./drama/production-contract": "./dist/drama/production-contract.js",
         "./drama/novel-chapters": "./dist/drama/novel-chapters.js",
         "./drama/chapter-storyboard": "./dist/drama/chapter-storyboard.js",

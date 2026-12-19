@@ -171,7 +171,7 @@ test("h3_patch_clip_text 直改熔断：正式 Clip 无放行被拒、显式放�
         replacements: [{ oldText: "灯笼高悬", newText: "灯笼低垂" }], operationId: "patch-formal-blocked",
     }).catch((error: any) => error);
     assert.equal(blocked.code, "DIRECT_CLIP_EDIT_BLOCKED");
-    assert.equal(blocked.suggestedAction?.tool, "production_patch_lines");
+    assert.equal(blocked.suggestedAction?.tool, "production_edit");
     assert.equal(formal.calls.length, 0, "熔断拒绝须零写入");
 
     const allowed: any = await formal.handlers.h3_patch_clip_text!({

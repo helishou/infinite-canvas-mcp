@@ -833,18 +833,21 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                     const module = value && typeof value === "object" ? value as Record<string, unknown> : {};
                     return [name, { ...(typeof module.status === "string" ? { status: module.status } : {}), unresolvedCount: Array.isArray(module.unresolved) ? module.unresolved.length : 0 }];
                 }));
+                // Summary surfaces the actionable Segment even if the canonical page starts with assets.
+                // Keep target order and cursor offsets independent of changing runtime blocker states.
+                const blocked = targets.find(target => target.kind === "segment" && target.status === "blocked")
+                    ?? targets.find(target => target.status === "blocked");
                 const { targets: _targets, modules: _modules, unresolved, sceneWorks, ...rest } = readiness;
                 return void res.json({ ok: true, readiness: {
                     ...rest, view, targetCount: targets.length, targetCounts: counts,
+                    ...(blocked ? { firstBlockedTarget: { id: blocked.id, kind: blocked.kind, targetId: blocked.targetId, blocker: blocked.blockers[0] } } : {}),
                     modules, unresolvedCount: Array.isArray(unresolved) ? unresolved.length : 0,
                     unresolvedPreview: Array.isArray(unresolved) ? unresolved.slice(0, 10) : [],
                     sceneWorkCount: sceneWorks && typeof sceneWorks === "object" ? Object.keys(sceneWorks).length : 0,
                     nextRead: { tool: "production_get_readiness", input: { kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId, source, view: "targets", pageSize } },
                 } });
             }
-            const page = targets.slice(offset, offset + pageSize).map(target => target.kind === "segment"
-                ? { ...target, compileInput: { expectedRevision: readiness.revision, scope: { targetIds: [target.targetId], output: "selected" } } }
-                : target);
+            const page = targets.slice(offset, offset + pageSize);
             const nextOffset = offset + page.length;
             const nextCursor = nextOffset < targets.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
             const { targets: _targets, ...rest } = readiness;

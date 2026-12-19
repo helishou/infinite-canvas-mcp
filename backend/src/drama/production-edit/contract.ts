@@ -17,6 +17,8 @@ export interface EditContext {
     readonly db: BackendDatabase;
     readonly canvasCommits: CanvasCommit[];
     readonly sourceVersion: number;
+    readonly productionRevision: number;
+    hasClipHistory(targetId: string): boolean;
     readonly allowMissingSourceEntityCreate: boolean;
     readonly overwriteCompiledPromptTargets?: ReadonlySet<string>;
     readonly sceneRuntime: boolean;

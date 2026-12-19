@@ -30,6 +30,9 @@ test("extractClipDialogues 完整标签提取并拒绝嵌套", () => {
     const nested = extractClipDialogues("<d>[Chinese] 坏 <d>嵌套</d> 尾</d> <d>[Chinese] 好句</d>");
     assert.equal(nested.malformed, 1);
     assert.deepEqual(nested.lines, ["好句"]);
+    for (const broken of ["<d>[Chinese] 残句", "孤立闭合</d>", "<d>[Chinese] </d>"]) {
+        assert.deepEqual(extractClipDialogues(broken), { lines: [], malformed: 1 });
+    }
 });
 
 test("EP4 回归：新词在源稿与 Clip 全在、旧词归零时 consistent:true", () => {

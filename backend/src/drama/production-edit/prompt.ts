@@ -1,6 +1,8 @@
 import { compileReferenceSubmission, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
-import { validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
-import { rows as clipRows } from "../clip-storyboard.js";
+import { projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
+import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
+import { segmentExecutionIndex } from "../segment-execution.js";
+import { clipShots, rows as clipRows } from "../clip-storyboard.js";
 import { completeAuthorizedPromptWrite } from "../../segment-prompt-events.js";
 import { reverseSyncPromptEdit, type PromptSourceMap } from "../prompt-reverse-sync.js";
 import { adoptedDirectorFields } from "../input-merge.js";
@@ -40,10 +42,30 @@ export function withPictureTagsForSegment(project: Record<string, unknown>, segm
     }
 }
 
+type WriteContext = Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite" | "productionRevision" | "hasClipHistory">;
+type PromptOp = Op<"set_director_clip_prompt">;
+
+function promptTarget(draft: EpisodeProductionData, op: PromptOp, ctx: WriteContext) {
+    const groups = draft.clipGroups.filter(group => op.shotId ? group.shotIds.includes(op.shotId)
+        : group.nodeId === op.nodeId && group.segmentId === op.segmentId);
+    if (groups.length === 1) return groups[0];
+    const message = groups.length ? "目标未唯一归属正式 Clip，请先核对源稿镜头分组" : `目标 ${op.shotId || `${op.nodeId}/${op.segmentId}`} 未绑定当前制作稿段，请先核对正式镜头分组`;
+    throw Object.assign(new Error(message), { code: groups.length ? "CLIP_TARGET_AMBIGUOUS" : "CLIP_TARGET_UNKNOWN",
+        suggestedAction: { tool: "production_get", input: { ...ctx.owner, view: "numbering" }, message } });
+}
+
+function missingClip(ctx: WriteContext, targetId: string): never {
+    const target = `segment:${targetId}`;
+    const message = `目标 H3 Clip 不存在；用 production_prepare_targets 准备 ${target} 后重试本次写入`;
+    throw Object.assign(new Error(message), { code: "CLIP_NOT_ON_CANVAS", suggestedAction: {
+        tool: "production_prepare_targets", input: { ...ctx.owner, expectedRevision: ctx.productionRevision, targets: [target], operationId: crypto.randomUUID() }, message,
+    } });
+}
+
 export function writeClipPrompt(
     draft: EpisodeProductionData,
     op: Op<"set_director_clip_prompt">,
-    ctx: Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite">,
+    ctx: WriteContext,
 ) {
     // 显式授权的"人工 Ref2VA 稿回写"：把外部写好的正式提示词写入 Clip。
     // 身份与归属先校验；保留 projection.fieldHashes 不动，使后续编译的三方合并
@@ -53,6 +75,7 @@ export function writeClipPrompt(
     // canvasRevision 可选：省略时跳过乐观锁（confirmed 显式覆盖 + prompt 全文自带 + 重复写幂等），
     // 让一次 production_edit 可连续写多段而不被逐段推进的画布版本打断。
     if (op.canvasRevision !== undefined && (!project || Number(project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
+    const group = promptTarget(draft, op, ctx);
     // Only a complete, authorized write by Shot may recover a missing projection.
     // A physical address or a text replacement must keep its original CAS target.
     if (op.shotId && !op.nodeId && !op.segmentId && typeof op.prompt === "string" && !op.replacements
@@ -61,9 +84,9 @@ export function writeClipPrompt(
         const repairedCanvasId = ctx.canvasId();
         project = repairedCanvasId ? ctx.db.getCanvasProject(repairedCanvasId) : undefined;
     }
-    if (!project) throw new Error("制作画布不存在");
+    if (!project) missingClip(ctx, group.id);
     const canvasRevision = Number(project.revision);
-    const { operation, targetId } = planClipPromptWrite(draft, op, project);
+    const { operation, targetId } = planClipPromptWrite(draft, op, project, group, ctx);
     ctx.db.applyCanvasProjectOperations(project.id, canvasRevision, [operation], {
         runtimeWrite: true, withinTransaction: true, deferredCommits: ctx.canvasCommits,
         source: { kind: "system", clientId: "production:set-clip-prompt", label: "写入人工 Ref2VA 提示词" },
@@ -76,35 +99,38 @@ export function writeClipPrompt(
     }
 }
 
-export function planClipPromptWrite(
-    draft: EpisodeProductionData,
-    op: Op<"set_director_clip_prompt">,
-    project: Record<string, unknown>,
+function planClipPromptWrite(
+    draft: EpisodeProductionData, op: PromptOp, project: Record<string, unknown>,
+    group: EpisodeProductionData["clipGroups"][number], ctx: WriteContext,
 ): { operation: CanvasOperation; targetId: string } {
-    // shotId 快捷路径：服务端按 clipGroups 的 shotIds 解析该镜所在 Clip，免让调用方先读画布拿 nodeId/segmentId。
-    let nodeId = op.nodeId, segmentId = op.segmentId;
-    if (!nodeId || !segmentId) {
-        if (!op.shotId) throw new Error("set_director_clip_prompt 需要 shotId，或显式 nodeId + segmentId");
-        const group = draft.clipGroups.find(item => Array.isArray(item.shotIds) && item.shotIds.includes(String(op.shotId)));
-        if (!group?.nodeId || !group.segmentId) throw new Error(`Shot ${op.shotId} 当前不在任何 Clip 段，请显式传 nodeId + segmentId`);
-        nodeId = group.nodeId; segmentId = group.segmentId;
-    }
-    const node = clipRows(project.nodes).find(node => node.id === nodeId);
-    const segment = clipRows(record(node?.metadata).segments).find(row => row.id === segmentId);
-    if (!segment) throw new Error("目标 H3 Clip 不存在");
-    const projection = record(segment.productionClipProjection);
-    if (!projection?.targetId || !draft.clipGroups.some(group => group.id === projection.targetId && group.nodeId === nodeId && group.segmentId === segmentId)) {
-        throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
-    }
-    // 直改熔断：正式制作 Clip 默认拒绝直改正文（台词真源在源稿，直改必造成双写）。
-    // 显式 allowDirectClipEdit + reason 才放行；放行回执标 source=direct_clip_edit（见 submit 收尾标记）。
-    const directOverride = (op as { allowDirectClipEdit?: unknown; reason?: unknown });
-    if (directOverride.allowDirectClipEdit !== true || typeof directOverride.reason !== "string" || !directOverride.reason.trim()) {
-    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，请先用 production_patch_lines 修改源稿）"), {
-    code: "DIRECT_CLIP_EDIT_BLOCKED",
-    suggestedAction: { tool: "production_patch_lines", message: "改源稿对白后用 production_edit 的 set_director_clip_prompt 更新正式 Clip 正文；确需直接修改 H3 时传 allowDirectClipEdit:true + reason（>=8 字）" },
-    details: { segmentId, nodeId, targetId: String(projection.targetId) },
-    });
+    const { nodeId, segmentId, id: targetId } = group;
+    const index = segmentExecutionIndex(project.nodes, ctx.owner, { targetIds: new Set([targetId]) });
+    if (index.ambiguous.has(targetId)) throw Object.assign(new Error(`正式 Clip ${targetId} 在画布上有多个落点，请先核对归属`), { code: "CLIP_TARGET_AMBIGUOUS" });
+    const target = index.byTarget.get(targetId);
+    if (!target || !nodeId || !segmentId) missingClip(ctx, targetId);
+    if (target.nodeId !== nodeId || target.segmentId !== segmentId) throw new Error("目标 Clip 未绑定当前制作稿段，拒绝写入");
+    const segment = target.clip;
+    // prepare_targets may materialize an empty shell without sourceShotId.
+    // A populated, contradictory membership is different: never silently use it.
+    if (segment.sourceShotId && segment.sourceShotId !== group.shotIds.join("~") && op.allowDirectClipEdit !== true)
+        throw Object.assign(new Error(`Clip ${targetId} 的画布镜头分组与源稿不一致；请先核对该 Clip 的分组`), { code: "CLIP_SHOT_BINDING_MISMATCH" });
+    // Projection membership establishes identity, not publication. Only the first
+    // whole prompt on a verified blank, unused draft Clip is ordinary authoring.
+    const override = op.allowDirectClipEdit === true && (op.reason?.trim().length ?? 0) >= 8;
+    if (!override) {
+        const fresh = op.allowDirectClipEdit !== true && typeof op.prompt === "string" && Boolean(op.prompt.trim())
+            && !op.replacements && draft.director && isSubjectPromptAssembly(draft.director.source)
+            && !String(segment.prompt ?? "").trim() && !segment.promptCustom && !segment.promptSourceHash
+            && !group.selectedResult && !segment.result && !segment.resultStorageKey && !segment.generationLogId
+            && !segment.archivedResultOrigin && !segment.firstPassReady && !segment.firstPassStorageKey && !segment.firstPassResult
+            && !(Array.isArray(segment.results) && segment.results.length)
+            && !segment.runtimeTaskId && !segment.parentTaskId && (!segment.status || segment.status === "idle")
+            && !ctx.hasClipHistory(targetId);
+        if (!fresh) {
+            const message = "正式 Clip 已有内容、发布或执行记录，或无法确认是首次写入。修改正文请用 production_edit 的 set_director_clip_prompt，显式传 allowDirectClipEdit:true 和至少 8 字的 reason；仅修改源稿对白才使用对白编辑。";
+            throw Object.assign(new Error(`DIRECT_CLIP_EDIT_BLOCKED: ${message}`), { code: "DIRECT_CLIP_EDIT_BLOCKED",
+                suggestedAction: { tool: "production_edit", message }, details: { segmentId, nodeId, targetId } });
+        }
     }
     if (typeof op.prompt !== "string" && !Array.isArray((op as { replacements?: unknown }).replacements)) throw new Error("prompt 必须为非空字符串（或改用 replacements 原子补丁模式）");
     if (typeof op.prompt === "string" && Array.isArray((op as { replacements?: unknown }).replacements)) throw new Error("prompt 与 replacements 互斥，请二选一");
@@ -143,10 +169,22 @@ export function planClipPromptWrite(
             throw Object.assign(new Error(`${sixSection.error}；set_director_clip_prompt 拒绝写入正式 Clip（段 ${segmentId}）`), {
                 code: "PROMPT_INCOMPLETE_H3_SIX_SECTION",
                 nodeId, segmentId,
-                targetId: String(projection.targetId),
+                targetId,
                 missing: sixSection.missing,
                 placeholders: sixSection.placeholders,
             });
+        }
+    }
+    // The ordinary first-write route requires the exact dialogue used by the Studio
+    // writer. Explicit audited repairs keep their existing validation contract.
+    if (!override && draft.director) {
+        const source = draft.director.source;
+        const { shots } = clipShots(draft.director, targetId);
+        const expected = projectWriterDialogue(source, shots, Number(source.fps_num || 24) / Number(source.fps_den || 1))
+            .flatMap(shot => shot.dialogues.map(line => line.text.trim()));
+        const actual = extractClipDialogues(resolvedPrompt);
+        if (actual.malformed || actual.lines.length !== expected.length || actual.lines.some((line, i) => line.trim() !== expected[i])) {
+            throw Object.assign(new Error("CLIP_DIALOGUE_MISMATCH: 请按本段源稿顺序逐字写入 <d>[Chinese]对白</d>；如需改台词，请先编辑源稿对白"), { code: "CLIP_DIALOGUE_MISMATCH" });
         }
     }
     // runtimeWrite 提交不走 editorialBefore 脏标比较：已出片的 Clip 正文被改写时必须就地标
@@ -157,7 +195,7 @@ export function planClipPromptWrite(
     // 同批编辑在收尾按最终源稿哈希和实际写入内容复核，后续源稿变化仍会使正文过期。
     const sourceHashAtWrite = String(draft.director?.sourceHash || "");
     return {
-        targetId: String(projection.targetId),
+        targetId,
         operation: {
             type: "update_h3_segment", nodeId, segmentId,
             ...(op.replacements ? { expectedFields: { prompt: String(segment.prompt || "") } } : {}),
