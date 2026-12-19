@@ -1613,9 +1613,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             },
         });
         const deadline = Date.now() + 180_000;
-        const readPromptTask = (taskId: string) => fetchBackendTask(taskId);
-        let writeback: NonNullable<import("@/services/backend-api").BackendRuntimeTask["result"]>["studioPromptWriteback"];
-        const raw = await waitForStudioPromptTask(readPromptTask, started.taskId, deadline, undefined, result => { writeback = result?.studioPromptWriteback; });
+        const { text: raw, writeback } = await waitForStudioPromptTask(started.taskId, deadline);
         if (!raw) throw new Error("模型没有返回提示词");
         // 先拦残稿，再精简。精简是主撰写任务的辅助调用，不抢占该 Clip 的写入归属。
         let promptText = assertCompleteH3SixSectionPrompt(cleanWrittenPrompt(raw));
@@ -1624,7 +1622,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 mode: "text", model, projectId: canvasId,
                 prompt: buildH3SixSectionCondensePrompt(promptText, maxChars), count: 1,
                 ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
-            }).then(({ taskId }) => waitForStudioPromptTask(readPromptTask, taskId, deadline)).catch(() => "");
+            }).then(({ taskId }) => waitForStudioPromptTask(taskId, deadline)).then(result => result.text).catch(() => "");
             promptText = selectCondensedSegmentPrompt(promptText, cleanWrittenPrompt(condensed));
         }
         const warnings = [...unknownReferenceTokens(promptText, refNums.length), ...writerDialogueWarnings(writerShots)];

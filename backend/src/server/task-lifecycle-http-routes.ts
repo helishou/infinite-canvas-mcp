@@ -67,7 +67,7 @@ export function registerTaskLifecycleHttpRoutes(app: Express, { db, stores, even
     res.json({ ok: true, tasks });
   });
   app.get(`${CANVAS_TASK_ROUTE}/status`, (req, res) => {
-    const task = stores.tasks.get(req.params.id);
+    const task = db.getTaskStatus(req.params.id);
     if (!task)
       return void res.status(404).json({ ok: false, error: "task not found", code: "TASK_NOT_FOUND" });
     res.json({ ok: true, task: { id: task.id, status: task.status } });

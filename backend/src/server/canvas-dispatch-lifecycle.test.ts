@@ -203,3 +203,17 @@ test("核对原任务回执时只读取持久状态，不读取事件历史或�
     assert.equal("mediaRecovery" in failed.task.params, false);
     assert.equal((await request(canvasTaskPath("missing") + "?view=receipt", undefined, 404)).code, "TASK_NOT_FOUND");
 });
+
+test("轻量任务轮询不加载正文，保留终态与原任务不存在语义", async t => {
+    const { db, stores, request } = await fixture(t);
+    const id = "studio-prompt-status-only";
+    stores.tasks.create(id, "canvas-text", { prompt: "大量制作稿".repeat(10_000) }, {});
+    const taskRead = t.mock.method(db, "getTask", () => { throw new Error("must not hydrate task"); });
+    const statusPath = canvasTaskPath(id) + "/status";
+    assert.deepEqual(await request(statusPath), { ok: true, task: { id, status: "queued" } });
+    db.db.prepare("UPDATE tasks SET status='succeeded' WHERE id=?").run(id);
+    assert.deepEqual(await request(statusPath), { ok: true, task: { id, status: "succeeded" } });
+    const absent = await request(canvasTaskPath("missing") + "/status", undefined, 404);
+    assert.equal(absent.code, "TASK_NOT_FOUND");
+    assert.equal(taskRead.mock.callCount(), 0);
+});
