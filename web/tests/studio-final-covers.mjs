@@ -65,6 +65,9 @@ export async function checkFinalCovers(page, origin, theme) {
     const boardRows = page.locator("[data-studio-segment-shots] b");
     await boardRows.first().waitFor();
     assert.deepEqual((await boardRows.allTextContents()).slice(0, 6), ["1", "2", "3", "4", "5", "6"]);
+    // The storyboard may read metadata for its visible cards; only count video
+    // requests initiated by the final-review workspace after switching.
+    const finalReadStart = reads.length;
     await page.locator('[data-studio-workspace="clips"]').click();
     const final = page.locator('[data-studio-panel="final"]');
     const row = n => final.locator('[data-studio-thumb-index="' + n + '"]');
@@ -76,7 +79,8 @@ export async function checkFinalCovers(page, origin, theme) {
     await row(2).getByText("暂无画面").waitFor();
     await page.waitForFunction(() => document.querySelector("[data-studio-player] video")?.readyState >= 2);
     assert.equal(await final.locator("video").count(), 1);
-    assert.deepEqual([...new Set(reads.filter(r => r.kind === "video").map(r => r.key))], ["video:final"]);
+    assert.equal(await final.locator("[data-studio-segment-resolution-probe]").count(), 0);
+    assert.deepEqual([...new Set(reads.slice(finalReadStart).filter(r => r.kind === "video").map(r => r.key))], ["video:final"]);
     assert.ok(reads.some(r => r.kind === "poster" && r.key === "video:final"));
     assert.ok(reads.some(r => r.kind === "poster" && r.key === "video:clip-0" && r.at === "2120"));
     assert.equal(await row(43).locator("img").count(), 0);
