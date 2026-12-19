@@ -1,3 +1,4 @@
+import { exactH3TailFrameKey, H3_TAIL_CAPTURE_METHOD } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip } from "./h3-boundary-source.js";
 import { assertReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 import { applyH3StyleTemplate, isH3StyleTemplateId, styleTemplateFromPrompt } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
@@ -22,7 +23,7 @@ const logger = createLogger("h3-runner");
 
 type RunHooks = {
     assertActive: (parentId: string) => void;
-    patchSegment: (projectId: string, nodeId: string, segmentId: string, patch: Record<string, unknown>) => void;
+    patchSegment: (projectId: string, nodeId: string, segmentId: string, patch: Record<string, unknown>, expectedResultStorageKey?: string) => void;
     waitForTailFrameSource: (parentId: string, projectId: string, nodeId: string, snapshot: H3Segment, frozen?: boolean) => Promise<H3Segment>;
     captureTailFrame: (videoPath: string, name: string) => Promise<ReturnType<Stores["media"]["store"]>>;
 };
@@ -135,7 +136,7 @@ export class H3ChildSubmission {
             const { previousPath, previous, useTailFrame, usePreviousAsReference } = continuation;
             const references = prepared.actualReferences;
             const routed = useTailFrame && previous
-                ? await this.routeTail(parent, plan, media, previous, dependency.nodeId, previousPath, taskMode, prepared.images, references, !dependency.formal, dependency.sourceClipNumber ?? plan.segmentIndex)
+                ? await this.routeTail(parent, plan, media, previous, dependency.nodeId, previousPath, taskMode, prepared.images, references, dependency.sourceClipNumber ?? plan.segmentIndex)
                 : undefined;
             if (useTailFrame && !routed) throw new Error("已开启尾帧接续，但未取得有效的尾帧参考");
             const runtimeTaskMode = routed?.taskMode ?? taskMode;
@@ -234,16 +235,13 @@ export class H3ChildSubmission {
 
     private async routeTail(
         parent: RuntimeTask, plan: H3Plan, media: H3ChildMedia, previous: H3Segment, sourceNodeId: string, previousPath: string,
-        taskMode: string, images: string[], actualReferences: Record<string, unknown>[], writeBackLegacy: boolean, sourceClipNumber: number,
+        taskMode: string, images: string[], actualReferences: Record<string, unknown>[], sourceClipNumber: number,
     ) {
         // 尾帧锚点写在「上一段」（previous），不是当前段：影策 TailFrameResourceID 口径——
         // 视频就绪时尾帧已抽出并持久化，下一段直接消费；没有才现场从成片截帧（兼容存量画布）。
         // CAS 保护：锚点必须绑定上一段「当前」视频（sourceStorageKey），视频换过则旧尾帧作废重抽，
         // 对齐影策 WHERE video_resource_id=? AND tail_frame_resource_id='' 的迟到旧尾帧防护。
-        const anchor = previous?.tailFrameAnchor as { storageKey?: string; sourceStorageKey?: string } | undefined;
-        const anchorMatchesVideo = Boolean(anchor?.sourceStorageKey)
-            && String(anchor?.sourceStorageKey || "") === String(previous?.resultStorageKey || "");
-        const persistedTailKey = anchorMatchesVideo ? String(anchor?.storageKey || "") : "";
+        const persistedTailKey = exactH3TailFrameKey(previous);
         if (persistedTailKey || previousPath) {
             let tailStorageKey = persistedTailKey;
             let tailUrl = persistedTailKey ? `/media/${encodeURIComponent(persistedTailKey)}` : "";
@@ -254,9 +252,9 @@ export class H3ChildSubmission {
                 // 存量兼容：上一段还没抽出尾帧，现场截帧并写回持久槽。
                 const tail = await this.hooks.captureTailFrame(previousPath, `h3-tail-${parent.id}-${plan.segmentIndex}.png`);
                 this.hooks.assertActive(parent.id);
-                if (writeBackLegacy && previous?.id) this.hooks.patchSegment(String(parent.input.projectId), sourceNodeId, String(previous.id), {
-                    tailFrameAnchor: { storageKey: tail.storageKey, sourceStorageKey: String(previous.resultStorageKey || ""), capturedAt: Date.now() },
-                });
+                if (previous.id && previous.resultStorageKey) this.hooks.patchSegment(String(parent.input.projectId), sourceNodeId, previous.id, {
+                    tailFrameAnchor: { captureMethod: H3_TAIL_CAPTURE_METHOD, storageKey: tail.storageKey, sourceStorageKey: previous.resultStorageKey, capturedAt: Date.now() },
+                }, previous.resultStorageKey);
                 tailStorageKey = tail.storageKey;
                 tailUrl = this.stores.media.url(tail);
                 tailResolved = tail.filePath;

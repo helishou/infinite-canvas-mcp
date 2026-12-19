@@ -1,6 +1,5 @@
-import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
@@ -21,7 +20,7 @@ import { H3RunPlanner } from "./h3-run-planner.js";
 import { effectiveTargetInput, inputHash } from "../drama/canvas-inputs.js";
 import { diagnoseH3Clips } from "./h3-diagnose.js";
 import type { CanvasOperation } from "./project-ops.js";
-import { mediaToolPath } from "../engine-contract/media-tools.js";
+import { extractLastVideoFrame } from "../engine-contract/tail-frame.js";
 import { buildMediaCheckpoint, readCheckpoint, canAutoRecover, markAutoAttempt, nextRecoveryDelay } from "../drama/media-recovery.js";
 
 export { resolveClipContinuation, routeTailFrameInput } from "./h3-child-submission.js";
@@ -838,10 +837,18 @@ export class CanvasH3Runner {
         return task;
     }
 
-    private patchSegment(projectId: string, nodeId: string, segmentId: string, patch: Record<string, unknown>) {
+    private patchSegment(projectId: string, nodeId: string, segmentId: string, patch: Record<string, unknown>, expectedResultStorageKey?: string) {
         const project = this.stores.projects.get(projectId)!;
+        if (expectedResultStorageKey) {
+            // A frozen plan may still use its own source take. Cache on the live segment only
+            // while it selects that same take, and don't displace a concurrent worker's anchor.
+            const node = Array.isArray(project?.nodes) ? project.nodes.map(recordOf).find(row => row.id === nodeId) : undefined;
+            const segments = recordOf(node?.metadata).segments;
+            const segment = Array.isArray(segments) ? segments.map(recordOf).find(row => row.id === segmentId) : undefined;
+            if (segment?.resultStorageKey !== expectedResultStorageKey || exactH3TailFrameKey(segment)) return;
+        }
         this.stores.projects.applyOperations(projectId, Number(project.revision || 0), [
-            { type: "update_h3_segment", nodeId, segmentId, patch },
+            { type: "update_h3_segment", nodeId, segmentId, patch, ...(expectedResultStorageKey ? { expectedFields: { resultStorageKey: expectedResultStorageKey } } : {}) },
         ], { runtimeWrite: true, source: { clientId: "task:h3-cache", kind: "task", label: "H3 Clip 缓存" } });
     }
 
@@ -1000,6 +1007,11 @@ export class CanvasH3Runner {
                 lastProgressAt = Date.now();
             }
             if (isH3ChildNoProgressFallbackExceeded(Date.now(), lastProgressAt, lastUpdatedAt, engineStallMs)) {
+                // A stalled observer cannot convert an ambiguous engine POST into a retryable failure.
+                if (child.error?.includes("ENGINE_VIDEO_STATUS_UNVERIFIED") ||
+                    (child.kind === "canvas-video" && submissionDecision(child, this.stores.tasks.events(child.id)) === "reconcile")) {
+                    throw new Error(`ENGINE_VIDEO_STATUS_UNVERIFIED: 原视频任务尚无可核实的终态（${childId}），请按原任务核对，不自动重提`);
+                }
                 throw new Error(`H3 子任务长时间无进展且引擎侧已超过无进展阈值仍无终态（${childId}），已停止等待并收敛为失败，不重复提交生成`);
             }
             await new Promise((resolve) => setTimeout(resolve, 500));
@@ -1142,19 +1154,8 @@ export class CanvasH3Runner {
         };
     }
 
-    private captureTailFrame(videoPath: string, name: string) {
-        return new Promise<ReturnType<Stores["media"]["store"]>>((resolve, reject) => {
-            const chunks: Buffer[] = [];
-            const errors: Buffer[] = [];
-            const child = spawn(mediaToolPath("ffmpeg"), ["-hide_banner", "-loglevel", "error", "-sseof", "-0.05", "-i", videoPath, "-frames:v", "1", "-vf", "scale='if(gt(iw,ih),min(768,iw),-2)':'if(gt(iw,ih),-2,min(768,ih))'", "-f", "image2pipe", "-vcodec", "png", "pipe:1"], { stdio: ["ignore", "pipe", "pipe"] });
-            child.stdout.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
-            child.stderr.on("data", (chunk) => errors.push(Buffer.from(chunk)));
-            child.once("error", reject);
-            child.once("exit", (code) => {
-                if (code !== 0 || !chunks.length) return reject(new Error(`截取上一段尾帧失败: ${Buffer.concat(errors).toString("utf8").trim()}`));
-                resolve(this.stores.media.store(Buffer.concat(chunks), { name, mimeType: "image/png", category: "input" }));
-            });
-        });
+    private async captureTailFrame(videoPath: string, name: string) {
+        return this.stores.media.store(await extractLastVideoFrame(videoPath), { name, mimeType: "image/png", category: "input" });
     }
 }
 

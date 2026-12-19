@@ -302,7 +302,7 @@ export type H3Segment = {
     // （仅运行时拼接，不写回 prompt 编辑区）。该开关标在本段上，表示「把我的尾帧传给下一段」。
     // 注意：唯一有效键名是 tailFrameContinuation；不要再引入 tailFrameEnabled 之类的别名。
     tailFrameContinuation?: boolean;
-    tailFrameAnchor?: { storageKey: string; sourceSegmentId?: string; capturedAt?: number };
+    tailFrameAnchor?: { storageKey: string; sourceSegmentId?: string; sourceStorageKey?: string; captureMethod?: string; capturedAt?: number };
     motionContextNoiseEnabled?: boolean;
     motionContextNoiseAlpha?: number;
     motionContextNoiseAlphaEnd?: number;

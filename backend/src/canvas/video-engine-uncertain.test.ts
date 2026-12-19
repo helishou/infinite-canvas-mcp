@@ -1,0 +1,149 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { BackendDatabase } from "../db.js";
+import { createStores } from "../stores/index.js";
+import { submissionDecision } from "../engine-contract/submission-outcome.js";
+import { CanvasVideoDispatcher } from "./video-dispatcher.js";
+
+const baseUrl = "https://engine.invalid/team", model = "ch::custom/pipe.json";
+const revision = "v1:" + "1".repeat(64);
+const pin = { baseUrl, model, revision };
+const mp4 = Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex");
+
+for (const c of [
+    { name: "legacy engine, top-level original job", body: { task_id: "original", error: { message: "busy" } }, recover: true },
+    { name: "planned revision, nested receipt", pin, body: { error: { task_id: "original", workflow_revision: revision, message: "busy" } }, recover: true },
+    { name: "no job ID", body: { error: { message: "busy" } } },
+    { name: "conflicting job IDs", body: { task_id: "other", error: { message: "busy", task_id: "original" } } },
+    { name: "no attestation of planned revision", pin, body: { task_id: "original", error: "busy" }, incomplete: true },
+    { name: "automatically pinned revision mismatch", autoPin: true, body: { error: { task_id: "original", workflow_revision: "v1:" + "2".repeat(64), message: "busy" } }, incomplete: true },
+]) {
+    test(`POST 503: ${c.name}; no second submission`, async t => {
+        const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+        const stores = createStores(db);
+        stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl, apiKey: "test-no-log" }] });
+        const make = () => new CanvasVideoDispatcher(stores, {} as never, {} as never);
+        const dispatcher = make();
+        const calls: string[] = [];
+        t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+            const path = new URL(url).pathname.slice("/team".length);
+            calls.push(`${init?.method || "GET"} ${path}`);
+            if (path.startsWith("/v1/models/")) return Response.json({ id: "custom/pipe.json", ...((c.pin || c.autoPin) ? { workflow_revision: revision } : {}) });
+            if (init?.method === "POST") return Response.json(c.body, { status: 503 });
+            if (path === "/v1/videos/original") return Response.json({ status: "completed", media: [{ url: baseUrl + "/media/original.mp4", mime_type: "video/mp4" }] });
+            assert.equal(path, "/media/original.mp4");
+            return new Response(mp4, { headers: { "content-type": "video/mp4" } });
+        });
+        const { taskId } = dispatcher.start({ model, prompt: "test", ...(c.pin ? { workflowRevisionPin: c.pin } : {}) });
+        for (let i = 0; i < 300 && !stores.tasks.get(taskId)?.error && stores.tasks.get(taskId)?.status !== "succeeded"; i++) {
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        const task = stores.tasks.get(taskId)!;
+        const receipt = stores.tasks.events(taskId).find(e => e.type === "engine_submitted")?.payload;
+        assert.ok(!JSON.stringify(stores.tasks.events(taskId)).includes("test-no-log"));
+        if (c.recover) {
+            assert.equal(task.status, "succeeded", task.error);
+            assert.equal(receipt?.engineTaskId, "original");
+            assert.equal(receipt?.baseUrl, baseUrl);
+            assert.equal(stores.media.meta(task.outputs[0]?.storageKey)?.mimeType, "video/mp4");
+        } else {
+            assert.equal(task.status, "running");
+            assert.match(task.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+            assert.equal(submissionDecision(task, stores.tasks.events(taskId)), "reconcile");
+            if (c.incomplete) assert.equal(receipt?.engineTaskId, "original");
+            else assert.equal(receipt, undefined);
+            const restarted = make();
+            restarted.resume(task);
+            assert.throws(() => restarted.retry(stores.tasks.get(taskId)!), /原执行引擎/);
+            assert.throws(() => restarted.retry(restarted.cancel(taskId)), /原执行引擎/);
+            await new Promise(resolve => setImmediate(resolve));
+        }
+        assert.deepEqual(calls, [
+            "GET /v1/models/custom%2Fpipe.json",
+            "POST /v1/videos" + ((c.pin || c.autoPin) ? "/pinned" : ""),
+            ...(c.recover ? ["GET /v1/videos/original", "GET /media/original.mp4"] : []),
+        ]);
+    });
+}
+
+test("503 from model discovery is before submission and may be retried after correction", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let calls = 0;
+    t.mock.method(globalThis, "fetch", async (_url: string, init?: RequestInit) => {
+        assert.notEqual(init?.method, "POST"); calls++;
+        return Response.json({ error: "discovery unavailable" }, { status: 503 });
+    });
+    const first = dispatcher.start({ model, prompt: "test" });
+    await new Promise(resolve => setImmediate(resolve));
+    const source = stores.tasks.get(first.taskId)!;
+    assert.equal(source.status, "failed");
+    assert.match(source.error || "", /discovery unavailable/);
+    assert.equal(stores.tasks.events(source.id).some(e => e.type.startsWith("submission_")), false);
+    const next = dispatcher.retry(source);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.notEqual(next.id, source.id);
+    assert.equal(calls, 2);
+});
+
+test("a mismatched observation cannot attach another job's output; restart observes the original receipt", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const make = () => new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    const calls: string[] = [];
+    let restored = false;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        const path = new URL(url).pathname.slice("/team".length);
+        calls.push(`${init?.method || "GET"} ${path}`);
+        if (path.startsWith("/v1/models/")) return Response.json({ id: "custom/pipe.json" });
+        if (init?.method === "POST") return Response.json({ task_id: "original", error: "busy" }, { status: 503 });
+        if (path === "/v1/videos/original") return Response.json({ id: restored ? "original" : "other", status: "completed",
+            media: [{ url: baseUrl + (restored ? "/media/original.mp4" : "/media/wrong.mp4"), mime_type: "video/mp4" }] });
+        assert.equal(path, "/media/original.mp4");
+        return new Response(mp4, { headers: { "content-type": "video/mp4" } });
+    });
+    const dispatcher = make();
+    const { taskId } = dispatcher.start({ model, prompt: "test" });
+    await new Promise(resolve => setImmediate(resolve));
+    const pending = stores.tasks.get(taskId)!;
+    assert.equal(pending.status, "running");
+    assert.match(pending.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+    assert.equal(pending.outputs.length, 0);
+    assert.throws(() => dispatcher.retry(pending), /原执行引擎/);
+    restored = true;
+    make().resume(pending);
+    for (let i = 0; i < 300 && stores.tasks.get(taskId)?.status === "running"; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    const finished = stores.tasks.get(taskId)!;
+    assert.equal(finished.status, "succeeded");
+    assert.ok(!finished.error);
+    assert.deepEqual(calls, ["GET /v1/models/custom%2Fpipe.json", "POST /v1/videos", "GET /v1/videos/original", "GET /v1/videos/original", "GET /media/original.mp4"]);
+});
+
+test("a deterministic rejection can be corrected; a conflicting 409 task identity cannot be resubmitted", async t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let posts = 0;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (new URL(url).pathname.includes("/v1/models/")) return Response.json({ id: "custom/pipe.json" });
+        assert.equal(init?.method, "POST");
+        return ++posts === 1 ? Response.json({ error: "bad field" }, { status: 422 })
+            : Response.json({ task_id: "other", error: { message: "colliding identity", task_id: "conflict" } }, { status: 409 });
+    });
+    const first = dispatcher.start({ model, prompt: "synthetic" });
+    await new Promise(resolve => setImmediate(resolve));
+    const rejected = stores.tasks.get(first.taskId)!;
+    assert.equal(rejected.status, "failed");
+    assert.match(rejected.error || "", /bad field/);
+    const next = dispatcher.retry(rejected);
+    await new Promise(resolve => setImmediate(resolve));
+    const conflict = stores.tasks.get(next.id)!;
+    assert.equal(conflict.status, "running");
+    assert.match(conflict.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+    assert.throws(() => dispatcher.retry(conflict), /原执行引擎/);
+    assert.equal(posts, 2);
+});

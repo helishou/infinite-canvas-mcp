@@ -1,3 +1,4 @@
+import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { h3ClipNumber } from "../services/h3-data";
 import { useEffect, useRef, useState } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
@@ -12,6 +13,7 @@ export function H3ClipCard({ ctx, segment, index, segments, selectedId, fmt, mot
     const locale = useH3Locale();
     const group = motionGroup;
     const groupLabel = group ? `${locale === "en-US" ? "Motion group" : "接续组"} ${h3ClipNumber(ctx, segments[group.head], group.head)}–${h3ClipNumber(ctx, segments[group.tail], group.tail)}` : "";
+    const tailKey = exactH3TailFrameKey(segment);
     const cardRef = useRef<HTMLDivElement | null>(null);
     const resultIdentity = String(segment.resultStorageKey || segment.result || "");
     // 每张卡片读自己输出视频的真实尺寸，显示在 "Clip N" 上方；换结果时先清掉旧值。
@@ -82,7 +84,7 @@ export function H3ClipCard({ ctx, segment, index, segments, selectedId, fmt, mot
     }} onClick={() => { window.dispatchEvent(new CustomEvent("minimax-h3-select-clip", { detail: { projectId: ctx.projectId, nodeId: ctx.node.id, segmentId: segment.id } })); ctx.updateMetadata({ selectedSegmentId: segment.id, playhead: Number(segment.start || 0), h3PlaybackAll: false }); }} className={`minimax-tl-clip ${selected ? "active" : ""} ${statusClass} ${readinessClass}`} style={{ left: `${left}px`, width: `${width}px` }}>
         <div className="minimax-clip-media">{resultIdentity ? <video src={segment.resultStorageKey ? ctx.mediaUrl(segment.resultStorageKey) : segment.result} muted playsInline preload="metadata" draggable={false} onLoadedMetadata={(event) => { const { videoWidth, videoHeight } = event.currentTarget; if (videoWidth && videoHeight) setMediaSize({ width: videoWidth, height: videoHeight }); }} onError={() => { /* 媒体不可读（loading/cancelled/error 的旧 resultStorageKey 可能指向不存在或已失效对象）时静默，不显示分辨率徽标 */ }} /> : <div className="minimax-clip-empty">{segStatus === "error" ? <H3Icon name="close" /> : <H3Icon name="clapperboard" />}</div>}</div>
         <div className="minimax-clip-meta">{mediaSize ? <span className={`minimax-clip-resolution${compactResolution ? " is-compact" : ""}`}>{mediaSize.width}{compactResolution ? "×" : " × "}{mediaSize.height}</span> : null}<b>Clip {h3ClipNumber(ctx, segment, index)}{group ? <small title={groupLabel}> · {groupLabel}</small> : null}</b><span>{fmt(Number(segment.start || 0))} - {fmt(Number(segment.start || 0) + Number(segment.duration || 0))}</span></div>
-        {segment.tailFrameAnchor?.storageKey ? <div className="minimax-clip-anchor" title={locale === "en-US" ? "Spatial anchor: previous clip tail frame" : "空间锚点：上一段尾帧"}><img src={ctx.mediaUrl(segment.tailFrameAnchor.storageKey)} alt="" draggable={false} /><H3Icon name="link2" /></div> : null}
+        {tailKey ? <div className="minimax-clip-anchor" title={locale === "en-US" ? "This clip’s final frame" : "本段成片的末帧"}><img src={ctx.mediaUrl(tailKey)} alt="" draggable={false} /><H3Icon name="link2" /></div> : null}
         {segments.length > 1 ? segment.productionClipProjection?.targetId ? <button type="button" className="minimax-clip-delete" title="删除 Clip（同步制作台）" onClick={(event) => { event.stopPropagation(); if (!ctx.production?.deleteClip) return; void ctx.production.deleteClip({ nodeId: ctx.node.id, segmentId: segment.id }).catch(error => window.dispatchEvent(new CustomEvent("minimax-h3:production-edit-error", { detail: { message: error instanceof Error ? error.message : String(error) } }))); }}><H3Icon name="close" /></button> : <button type="button" className="minimax-clip-delete" title="删除 Clip" onClick={(event) => { event.stopPropagation(); const next = segments.filter((item) => item.id !== segment.id); ctx.updateMetadata({ segments: compactSegmentStarts(next), selectedSegmentId: next[Math.max(0, index - 1)]?.id || "" }); }}><H3Icon name="close" /></button> : null}
     </div>;
 }

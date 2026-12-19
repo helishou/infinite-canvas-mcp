@@ -68,6 +68,18 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     }] });
     db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Episode", synopsis: "", canvasId: "canvas" });
 
+    const oldVideo = path.join(root, "previous-take.mp4");
+    fs.writeFileSync(oldVideo, "fixture-video");
+    db.upsertMediaFile({ storageKey: "video:done", filePath: oldVideo, mimeType: "video/mp4",
+        bytes: 13, width: 864, height: 480, durationMs: 5000, createdAt: new Date().toISOString() });
+    const previousLog = createStores(db).logs.create({
+        projectId: "canvas", nodeId: "h3-node", segmentId: "seg-done", status: "success", platform: "fixture",
+        prompt: "older take", startedAt: new Date().toISOString(), durationMs: 1,
+        outputs: [{ storageKey: "video:done" }], inputCounts: {}, references: [], params: {},
+    });
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3-node",
+        segmentId: "seg-done", patch: { generationLogId: previousLog.id } }], { runtimeWrite: true });
+
     const before = {
         tasks: db.db.prepare("SELECT COUNT(*) n FROM tasks").get() as { n: number },
         media: db.db.prepare("SELECT COUNT(*) n FROM media_files").get() as { n: number },
@@ -155,6 +167,15 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     const locked = await selected([first], false, execution);
     assert.equal(locked.report.ok, true, JSON.stringify(locked.report));
     assert.match(locked.report.planHash, /^[a-f0-9]{64}$/);
+    const geometry = locked.report.items[0].videoGeometry;
+    assert.ok(geometry?.requested.width >= 1000, "show submission size instead of 480p defaults");
+    assert.ok(geometry.requested.height >= 1000);
+    assert.equal(geometry.requested.seconds, 5);
+    assert.equal(geometry.previous, null, "without an owned receipt, do not invent a previous size");
+    const redo = await selected([{ nodeId: "h3-node", segmentId: "seg-done" }], false,
+        { ...execution, skipCompleted: false, forceRegenerate: true });
+    assert.deepEqual(redo.report.items[0].videoGeometry?.previous, { width: 864, height: 480, durationMs: 5000 });
+    assert.notEqual(redo.report.items[0].videoGeometry.requested.height, 480);
     assert.equal(scoped.report.planHash, undefined, "a legacy read does not represent an execution approval");
     assert.notEqual((await selected([first], false, { ...execution, params: { resolution: "720p" } })).report.planHash, locked.report.planHash);
     assert.notEqual((await selected([first], false, { skipCompleted: false, forceRegenerate: true, params: execution.params })).report.planHash, locked.report.planHash);

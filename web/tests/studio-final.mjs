@@ -7,13 +7,14 @@ import path from "node:path";
 // node tests/studio-refresh.mjs --final [--dark]. Studio + StrictMode, synthetic HTTP only.
 export async function checkStudioFinal(page, origin, theme) {
     const dir = mkdtempSync(path.join(tmpdir(), "studio-final-shots-"));
-    let media;
+    let media, opening;
     try {
         const file = path.join(dir, "clip.webm");
         // Use a seekable file rather than a pipe, so WebM writes its 5s duration into the header.
         execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=8:d=5",
-            "-c:v", "libvpx", "-threads", "1", file]);
+            "-vf", "drawbox=c=red:w=iw:h=ih:t=fill:enable='eq(n,39)'", "-c:v", "libvpx", "-threads", "1", file]);
         media = readFileSync(file);
+        opening = execFileSync("ffmpeg", ["-v","error","-i",file,"-frames:v","1","-threads","1","-c:v","png","-f","image2pipe","pipe:1"]);
     } finally {
         rmSync(dir, { recursive: true });
     }
@@ -24,8 +25,8 @@ export async function checkStudioFinal(page, origin, theme) {
         fps_num: 24, fps_den: 1,
         shots: [
             { id: "S1", story_order: 6, duration_frames: 24, action: "推门" },
-            { id: "S2", story_order: 7, duration_frames: 24, action: "进屋" },
-            { id: "S3", story_order: 8, duration_frames: 48, action: "等候" },
+            { id: "S2", story_order: 7, duration_frames: 24, action: "进屋", scene_id: "outside" },
+            { id: "S3", story_order: 8, duration_frames: 48, action: "等候", scene_id: "inside", transition: "cut" },
             { id: "S4", story_order: 10, duration_frames: 24, action: "转身" },
             { id: "S5", story_order: 11, duration_frames: 72, action: "回头" },
         ],
@@ -42,7 +43,7 @@ export async function checkStudioFinal(page, origin, theme) {
             ok: true, canvas: { nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments } }] },
         } });
         if (path === production) return route.fulfill({ json: { ok: true, production: {
-            episodeId: "ep0", revision: 1, draft: { director: { source, workflow } },
+            episodeId: "ep0", revision: 1, draft: { director: { source, workflow, boundaries: [{ from: "A", to: "B", tailFrame: true, motionContext: false }] } },
         } } });
         if (path === production + "/ops" && request.method() === "POST") {
             const [op] = request.postDataJSON().ops;
@@ -57,7 +58,17 @@ export async function checkStudioFinal(page, origin, theme) {
         if (path === "/agent/runtime/tasks/concat") return route.fulfill({ json: {
             ok: true, task: { id: "concat", status: "succeeded", result: { media: { url: "/media/video:final", storageKey: "video:final" } } },
         } });
+        if (path === "/canvas/projects/canvas0/h3-diagnose") {
+            assert.equal(request.method(), "GET");
+            return route.fulfill({ json: { rows: [{ nodeId:"h3", segmentId:"clip-B", targetId:"B",
+                video:{actual:{storageKey:"video:second"},submitted:{generationLogId:"log-B",references:[
+                    {usage:"continuity_reference",storageKey:"image:submitted-B"}]}},
+                tailContinuity:{state:"different_frame",source:{nodeId:"h3",segmentId:"clip-A"},expected:{video:"video:first"},outputVideo:"video:second"}
+            }], truncated:false } });
+        }
         if (path.startsWith("/media/")) {
+            if (new URL(request.url()).searchParams.has("poster") || decodeURIComponent(path) === "/media/image:submitted-B")
+                return route.fulfill({ contentType:"image/png",body:opening });
             const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers().range || "");
             if (!range) return route.fulfill({ contentType: "video/webm", body: media });
             const start = Number(range[1]), end = Math.min(Number(range[2] || media.length - 1), media.length - 1);
@@ -134,6 +145,30 @@ export async function checkStudioFinal(page, origin, theme) {
     await page.reload();
     await panel.getByText(/已生成 3\/3 段视频/).waitFor();
     assert.equal(await compose.isEnabled(), true);
+    await panel.locator("[data-studio-cut-review]").click();
+    const review = page.getByRole("dialog");
+    await review.getByText("当前设置：尾帧软参考", { exact:true }).waitFor();
+    await review.getByText("剪辑：硬切", { exact:true }).waitFor();
+    await review.getByText("跨场景", { exact:true }).waitFor();
+    await review.getByText(/提交图与上一段当前归档的尾帧参考不同/).waitFor();
+    assert.match(decodeURIComponent(await review.getByAltText("下一段 · 实际提交的尾帧参考").getAttribute("src")), /image:submitted-B/);
+    await page.waitForFunction(() => {
+        const el = document.querySelector("[data-cut-pair] figure video");
+        if (!el || el.seeking || el.readyState < 2 || !el.duration || el.currentTime < el.duration - 0.001) return false;
+        const canvas = document.createElement("canvas"); canvas.width = canvas.height = 1;
+        const ctx = canvas.getContext("2d"); ctx.drawImage(el, 0, 0, 1, 1);
+        const [r,g,b] = ctx.getImageData(0, 0, 1, 1).data;
+        return r > 200 && g < 40 && b < 40; // Only the actual last decoded frame is red.
+    });
+    await review.getByRole("button", {name:/连播切点前后/}).click();
+    await review.locator('[data-cut-preview-phase="done"]').waitFor();
+    const times = await review.locator("[data-cut-preview-phase] video").evaluateAll(els => els.map(e => e.currentTime));
+    assert.ok(times[0] > 4.99 && Math.abs(times[1] - 0.5) < 0.15);
+    await review.getByRole("button",{name:"重播"}).click();
+    await review.getByRole("combobox").selectOption("1");
+    assert.equal(await review.locator("[data-cut-preview-phase]").count(),0);
+    await review.getByText(/无法核实所选视频/).waitFor();
+    await page.keyboard.press("Escape");
     const posted = page.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === production + "/ops");
     await compose.click();
     assert.equal((await posted).postDataJSON().ops[0].patch.finalResource.storageKey, "video:final");

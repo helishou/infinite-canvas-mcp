@@ -1,3 +1,4 @@
+import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { clipDialogueWarnings } from "./clip-dialogue-window.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
@@ -57,9 +58,7 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
         return { ordinal: i + 1, label: sheet ? "合成分镜图" : label, storageKey: sheet ? "" : String(ref.storageKey || "") };
     });
     if (useTailFrame) {
-        const anchor = recordOf(previous?.tailFrameAnchor);
-        const current = anchor.sourceStorageKey && anchor.sourceStorageKey === previous?.resultStorageKey;
-        images.push({ ordinal: images.length + 1, label: `Clip ${sourceClipNumber ?? index} 尾帧参考`, storageKey: current ? String(anchor.storageKey || "") : "" });
+        images.push({ ordinal: images.length + 1, label: `Clip ${sourceClipNumber ?? index} 尾帧参考`, storageKey: exactH3TailFrameKey(previous) });
     }
     const warnings = clipDialogueWarnings(source, targetId);
     return { images, warnings, tailFrameConstraint: useTailFrame ? "soft_reference" as const : "none" as const, compiledPrompt: promptFor(sourceClipNumber ?? index, useTailFrame ? images.length : undefined) };

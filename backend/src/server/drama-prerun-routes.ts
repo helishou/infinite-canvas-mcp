@@ -23,6 +23,7 @@ import {
     type PrerunReference,
     type PrerunReport,
     type PrerunSegment,
+    type PrerunVideoGeometry,
 } from "../drama/video-prerun.js";
 
 const explicitTargetsSchema = z.array(z.object({
@@ -229,6 +230,24 @@ function buildVideoPrerunReport(
     }, undefined, derived) : undefined;
     if (execution) {
         const byTarget = new Map(segments.map(segment => [clipKey(segment.nodeId, segment.segmentId), segment]));
+        const nodes = new Map(list(project.nodes).map(node => [text(node.id), list(record(node.metadata).segments)]));
+        for (const clip of execution.clips) {
+            const planned = clip.submissionVideo;
+            const row = byTarget.get(clipKey(clip.nodeId, clip.segmentId));
+            if (!row || !planned?.width || !planned.height) continue;
+            const segment = nodes.get(clip.nodeId)?.find(candidate => candidate.id === clip.segmentId);
+            const key = text(segment?.resultStorageKey);
+            const tx = segment?.generationLogId ? stores.logs.get(text(segment.generationLogId)) : null;
+            const validReceipt = tx?.projectId === canvasId && tx.nodeId === clip.nodeId
+                && tx.segmentId === clip.segmentId && tx.status === "success" && tx.outputs.some(item => item.storageKey === key);
+            const prior = validReceipt && key ? stores.media.meta(key) : null;
+            const previous: PrerunVideoGeometry["previous"] = prior?.mimeType.startsWith("video/") && prior.width && prior.height
+                ? { width: prior.width, height: prior.height, durationMs: prior.durationMs } : null;
+            row.videoGeometry = {
+                requested: { width: planned.width, height: planned.height, mode: planned.mode, seconds: planned.durationSeconds },
+                previous,
+            };
+        }
         for (const issue of execution.diagnostics) {
             const segment = byTarget.get(clipKey(issue.nodeId, issue.segmentId));
             if (!segment) throw new Error("PRERUN_TARGETS_INVALID: 执行计划与所选 Clip 不一致");

@@ -264,7 +264,7 @@ test("tail continuity reports omitted, stale and byte-equivalent frames across H
     archive("image:other", "image/png", "b".repeat(64));
     db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n-a", segmentId: "a",
         patch: { status: "success", resultStorageKey: "video:a",
-            tailFrameAnchor: { storageKey: "image:expected", sourceStorageKey: "video:a" } },
+            tailFrameAnchor: { captureMethod: "last-decoded-v1", storageKey: "image:expected", sourceStorageKey: "video:a" } },
     }], { runtimeWrite: true });
 
     const reference = { usage: "continuity_reference", sourceNodeId: "n-a", sourceSegmentId: "a",
@@ -288,4 +288,11 @@ test("tail continuity reports omitted, stale and byte-equivalent frames across H
     assert.equal(evidence?.state, "matching_archive");
     assert.equal(evidence?.constraint, "soft_reference");
     assert.deepEqual(evidence?.expected, { video: "video:a", frame: "image:expected" });
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n-a", segmentId: "a",
+        patch: { tailFrameAnchor: { storageKey: "image:expected", sourceStorageKey: "video:a" } },
+    }], { runtimeWrite: true });
+    const legacy = diagnose([reference]);
+    assert.equal(legacy?.state, "unverified");
+    assert.equal(legacy?.expected.frame, null);
+    assert.equal(legacy?.submitted.frame, "image:equivalent");
 });

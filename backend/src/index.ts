@@ -67,6 +67,7 @@ import { registerDramaPipelineRoutes } from "./server/drama-pipeline-routes.js";
 import { HermesAuthoring, registerHermesAuthoringRoutes } from "./drama/hermes-authoring.js";
 import { registerDramaProductionRoutes, studioSegmentQueueReader } from "./server/drama-production-routes.js";
 import { registerDramaPrerunRoutes } from "./server/drama-prerun-routes.js";
+import { registerClipDialogueAuditRoutes } from "./server/clip-dialogue-audit-routes.js";
 import { registerDramaVideoReprocessRoutes } from "./server/drama-video-reprocess-routes.js";
 import { registerDramaPlanningRoutes, registerDramaPlanningStateRoutes, registerDramaScriptRoutes, registerDramaStageRoutes, registerDramaTopicProposalRoute, registerDramaEpisodeGroupingRoutes } from "./server/drama-planning-routes.js";
 import { registerDramaSourceChapterRoutes } from "./server/drama-source-chapter-routes.js";
@@ -660,6 +661,7 @@ async function startBackendHttpServer() {
     (episodeId) => { const did = runtime.db.getDramaEpisode(episodeId)?.dramaId; if (did) dramaPipeline.reopenDramaWork(did); });
   // 视频生成前只读体检：GET/POST /drama/episodes/:episodeId/prerun（不创建任务、不写库）。
   registerDramaPrerunRoutes(app, episodeProduction);
+  registerClipDialogueAuditRoutes(app, episodeProduction, subtitleTranscriber);
   // 视频已生成但结果回写失败：只重跑本地后处理，不重新提交模型、不扣费。
   registerDramaVideoReprocessRoutes(app, runtime.db, runtime.stores, runtime.events);
   registerDramaTopicProposalRoute(app, runtime.stores);

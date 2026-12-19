@@ -15,7 +15,7 @@ import { prepareCanvasGenerationTarget, prepareCanvasVideoTrimTarget } from "./g
 import { generationSettingsSnapshot } from "../engine-contract/generation-settings.js";
 import { bridgeLocalWorkflowValues } from "./workflow-field-bridge.js";
 import { injectDurationTarget, parseWorkflowDurationTarget, readDurationSeconds, resolveDurationValue } from "../engine-contract/duration.js";
-import { holdUnknownSubmission, readSubmission } from "../engine-contract/submission-outcome.js";
+import { holdUnknownSubmission, readSubmission, writeSubmission } from "../engine-contract/submission-outcome.js";
 import { CanvasEngineClient, EngineRequestError, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 
@@ -23,6 +23,19 @@ export const CANVAS_VIDEO_CONCAT_MODEL = "__local_video_concat__";
 export const CANVAS_VIDEO_TRIM_MODEL = "__local_video_trim__";
 
 const UNKNOWN_ENGINE_SUBMISSION = "引擎提交回执缺失、不完整或与任务不符。请先在原执行引擎的任务列表核对状态，避免重复生成";
+
+class EngineVideoStatusUnverified extends Error {
+    constructor(detail: string) { super(`ENGINE_VIDEO_STATUS_UNVERIFIED: ${detail}；请核对原引擎任务，不自动重提`); }
+}
+
+async function observeEngineVideo(engine: CanvasEngineClient, taskId: string) {
+    try { return await engine.waitVideo(taskId); }
+    catch (error) {
+        if (!(error instanceof EngineRequestError)) throw error;
+        // A fetch failure is not the engine's terminal "failed" state. Keep its original ID.
+        throw new EngineVideoStatusUnverified(`查询原引擎任务状态失败${error.status ? `（HTTP ${error.status}）` : ""}`);
+    }
+}
 
 export type CanvasVideoReference = CanvasImageReference;
 export type CanvasVideoGenerationInput = {
@@ -179,7 +192,9 @@ export class CanvasVideoDispatcher {
         // 取消只停止本地等待，不能把未知提交变成“未发出”。明确未发出或普通终态仍可人工重试。
         const events = this.stores.tasks.events(task.id);
         const receipt = this.engineReceipt(task, events);
-        if (receipt?.incomplete || (!receipt && unresolvedSubmission(task, events))) throw new Error(UNKNOWN_ENGINE_SUBMISSION);
+        const uncertainObservation = receipt && ["running", "cancelled"].includes(task.status)
+            && events.findLast(event => ["submission_unknown", "engine_submitted", "result"].includes(event.type))?.type === "submission_unknown";
+        if (receipt?.incomplete || uncertainObservation || (!receipt && unresolvedSubmission(task, events))) throw new Error(UNKNOWN_ENGINE_SUBMISSION);
         const previous = task.input as CanvasVideoGenerationInput;
         const result = this.start({ ...previous, ...(previous.loopOutput || previous.model === CANVAS_VIDEO_TRIM_MODEL ? { nodeId: previous.sourceNodeId } : {}), clientTaskId: `canvas-video-retry-${crypto.randomUUID()}` });
         const retried = this.stores.tasks.get(result.taskId)!;
@@ -193,7 +208,8 @@ export class CanvasVideoDispatcher {
         if (!event) return null;
         const { engineTaskId, baseUrl, model = task.input.model, workflowRevision } = event.payload;
         const pin = (task.input as CanvasVideoGenerationInput).workflowRevisionPin;
-        if (pin && workflowRevision !== pin.revision) return { incomplete: true } as const;
+        const expectedRevision = pin?.revision ?? event.payload.expectedWorkflowRevision;
+        if (expectedRevision && workflowRevision !== expectedRevision) return { incomplete: true } as const;
         if (typeof engineTaskId !== "string" || !engineTaskId.trim() || typeof baseUrl !== "string" || !baseUrl.trim()
             || typeof model !== "string" || !model.trim() || (task.input.model && task.input.model !== model)) {
             return { incomplete: true } as const;
@@ -241,7 +257,7 @@ export class CanvasVideoDispatcher {
 
     private async waitReclaimed(task: RuntimeTask, engineTaskId: string, target: EngineChannelTarget, plan: Plan, logId: string | null) {
         const engine = new CanvasEngineClient(target.baseUrl, target.token);
-        const finished = await engine.waitVideo(engineTaskId);
+        const finished = await observeEngineVideo(engine, engineTaskId);
         if (finished.status !== "succeeded") throw new Error(finished.error || `执行引擎返回 ${finished.status}`);
         this.assertActive(task.id);
         const imported = await importEngineMedia(this.stores.media, finished.media, (url) => engine.fetchMedia(url));
@@ -329,7 +345,7 @@ export class CanvasVideoDispatcher {
             if (!written) throw new Error("视频任务已失去节点绑定，放弃迟到结果");
         }
         if (this.stores.tasks.get(task.id)?.status === "cancelled") return;
-        this.stores.tasks.update(task.id, { status: "succeeded", progress: 1, result: { media: [media] } });
+        this.stores.tasks.update(task.id, { status: "succeeded", progress: 1, error: null, result: { media: [media] } });
         this.stores.tasks.addEvent(task.id, "result", { media: [media] });
         if (logId) this.stores.logs.update(logId, { status: "success", outputs: [media], finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - startedAt) });
     }
@@ -526,6 +542,7 @@ export class CanvasVideoDispatcher {
         this.track(taskId, childId);
         try {
             if (pin) assertWorkflowRevisionTarget(pin, plan.input.model, configuredTarget());
+            writeSubmission(this.stores.tasks, taskId, { outcome: "unknown", retryClass: "reconcile_submission", provider: "local" });
             let created: Awaited<ReturnType<CanvasEngineClient["createVideo"]>>;
             try {
                 created = await engine.createVideo({
@@ -537,24 +554,30 @@ export class CanvasVideoDispatcher {
                     size: output.size,
                 });
             } catch (error) {
-                if (pin && error instanceof EngineRequestError) {
-                    if (!error.taskId && [404, 409].includes(error.status)) throw workflowRevisionChanged("引擎拒绝了原工作流版本");
-                    if (error.taskId || error.status === 0 || error.status === 408 || error.status >= 500) {
-                        holdUnknownSubmission(this.stores.tasks, taskId, UNKNOWN_ENGINE_SUBMISSION);
-                        throw new Error("ENGINE_VIDEO_STATUS_UNVERIFIED: 固定工作流提交状态未知，请核对原引擎任务，不自动重提", { cause: error });
-                    }
+                if (!(error instanceof EngineRequestError)) throw new EngineVideoStatusUnverified("没有收到可核实的提交回执");
+                const ambiguous = error.status === 0 || [408, 425, 429].includes(error.status) || error.status >= 500;
+                const detail = error.status ? `引擎提交返回 HTTP ${error.status}` : "引擎提交响应中断";
+                if (ambiguous && error.taskId) {
+                    // An identified job is observed using the same engine and revision rules
+                    // as a normal receipt, even when the response carrying it was a 503.
+                    created = { taskId: error.taskId, ...(expected && error.workflowRevision === expected ? { workflowRevision: expected } : {}) };
+                } else if (ambiguous || error.hasTaskRef) throw new EngineVideoStatusUnverified(detail);
+                else {
+                    writeSubmission(this.stores.tasks, taskId, { outcome: "not_submitted", retryClass: "correct_input", provider: "local", force: true });
+                    if (pin && [404, 409].includes(error.status)) throw workflowRevisionChanged("引擎拒绝了原工作流版本");
+                    throw error;
                 }
-                throw error;
             }
             this.engineTasks.set(childId, { taskId: created.taskId, target: target! });
             // 进程内的 engineTasks 会在 waitVideo 结束后清掉；失败任务的回捞需要持久化映射。
             this.stores.tasks.addEvent(taskId, "engine_submitted", { engineTaskId: created.taskId, baseUrl: target!.baseUrl, model: plan.input.model,
+                ...(expected ? { expectedWorkflowRevision: expected } : {}),
                 ...(created.workflowRevision ? { workflowRevision: created.workflowRevision } : {}),
                 ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}) });
-            if (pin && created.workflowRevision !== pin.revision) {
-                holdUnknownSubmission(this.stores.tasks, taskId, UNKNOWN_ENGINE_SUBMISSION);
-                throw new Error("ENGINE_VIDEO_STATUS_UNVERIFIED: 原引擎任务已返回编号，但未确认固定工作流版本；请核对原任务，不自动重提");
+            if (expected && created.workflowRevision !== expected) {
+                throw new EngineVideoStatusUnverified("原引擎任务已返回编号，但未确认固定工作流版本");
             }
+            writeSubmission(this.stores.tasks, taskId, { outcome: "accepted", retryClass: "recover_result", provider: "local", providerRequestId: created.taskId });
             // The preflight log records intent; replace that size report only
             // for the exact child which actually got an engine receipt.
             const log = isH3 && typeof binding.generationLogId === "string" ? this.stores.logs.get(binding.generationLogId) : null;
@@ -567,7 +590,7 @@ export class CanvasVideoDispatcher {
                 }, info.fields);
                 this.stores.logs.update(log.id, { params: { ...log.params, generationSettings, requestedVideoSize: output.dimensions } });
             }
-            const finished = await engine.waitVideo(created.taskId);
+            const finished = await observeEngineVideo(engine, created.taskId);
             if (finished.status !== "succeeded") throw new Error(finished.error || `执行引擎返回 ${finished.status}`);
             this.assertActive(taskId);
             const imported = await importEngineMedia(this.stores.media, finished.media, (url) => engine.fetchMedia(url));
@@ -701,6 +724,10 @@ export class CanvasVideoDispatcher {
     private fail(task: RuntimeTask, input: CanvasVideoGenerationInput, error: unknown, logId?: string | null, startedAt?: number) {
         const current = this.stores.tasks.get(task.id);
         if (!current || current.status === "cancelled") return;
+        if (error instanceof EngineVideoStatusUnverified) {
+            holdUnknownSubmission(this.stores.tasks, task.id, error.message);
+            return;
+        }
         const message = messageOf(error);
         const failed = this.stores.tasks.update(task.id, { status: "failed", error: message });
         const log = logId ? this.stores.logs.get(logId) : this.stores.logs.list({ runtimeTaskId: task.id, limit: 1 })[0];

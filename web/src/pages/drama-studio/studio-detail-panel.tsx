@@ -22,6 +22,8 @@ import { useAssetStore } from "@/stores/use-asset-store";
 import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { StudioShotReferences } from "./studio-shot-references";
+import { StudioDialogueAudit } from "./studio-dialogue-audit";
+import { StudioCutpointReview } from "./studio-cutpoint-review";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
 import { StudioSegmentResolution } from "./studio-segment-resolution";
 import { previewStudioSubmission, type StudioSubmissionImage } from "@/services/backend-api";
@@ -3993,6 +3995,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                     title="定位到本段（段卡会滚动到可见处）">定位本段</button>
                                             ) : null}
                                         </div>
+                                        {item.videoGeometry ? (
+                                            <p className="mt-0.5 text-muted-foreground tabular-nums" data-studio-prerun-video-geometry>
+                                                本次提交 {item.videoGeometry.requested.width}×{item.videoGeometry.requested.height} · {item.videoGeometry.requested.seconds} 秒
+                                                {item.videoGeometry.previous ? ` · 上版实测 ${item.videoGeometry.previous.width}×${item.videoGeometry.previous.height}` : ""}
+                                            </p>
+                                        ) : null}
                                         {item.issues?.length ? (
                                             <ul className="mt-0.5 list-inside list-disc opacity-90">{item.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>
                                         ) : null}
@@ -5524,6 +5532,8 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const activeShotProgress = activeWindow && activeWindow.end > activeWindow.start
         ? Math.min(1, Math.max(0, (previewTime - activeWindow.start) / (activeWindow.end - activeWindow.start))) : 0;
     const currentClip = hasFinal && activeShot ? slots[activeShot.segmentIndex] : clipPreview;
+    const dialogueIndex = hasFinal && activeShot ? activeShot.segmentIndex : activeClip;
+    const dialogueTarget = str(segments[dialogueIndex]?.id);
     // 已删除镜头的残留批注不能让按钮亮起来。
     const hasReviewNotes = useMemo(
         () => previewTimeline.shots.some((shot) => Boolean((noteDraft[shot.key] || "").trim())),
@@ -5856,6 +5866,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         {previewTimeline.shots.length ? <div className="mt-1 text-muted-foreground" data-studio-preview-count>{t(hasFinal ? "studioLayout.finalComposedShots" : "studioLayout.finalPlannedShots", { count: previewTimeline.shots.length })}</div> : null}
                         <div className="mt-1 text-muted-foreground">对白与音效来自视频模型</div>
                     </div>
+                    <StudioCutpointReview projectId={ep.canvasId} source={source} slots={slots} revision={production?.revision} boundaries={(production?.draft?.director as Record<string, unknown> | undefined)?.boundaries} />
                     {/* 操作按钮 2×2 紧凑排布：给下方全宽分镜表让出可视高度。 */}
                     <div className="grid grid-cols-2 gap-2">
                         {/* 影策 final-view.tsx:97-106：disabled=每段 ready、loading=合成中、title 说明原因。 */}
@@ -5873,6 +5884,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                         <button type="button" disabled={!currentClip} onClick={() => { if (currentClip) window.open(backendMediaUrl(currentClip.storageKey), "_blank"); }} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Download className="size-3.5" /> 下载当前片段
                         </button>
+                        <StudioDialogueAudit episodeId={ep.id} pausePreview={() => videoRef.current?.pause()} clip={currentClip && currentClip.selectedStorageKey === currentClip.storageKey && dialogueTarget ? { targetId: dialogueTarget, storageKey: currentClip.storageKey, label: `第 ${dialogueIndex + 1} 段` } : undefined} />
                         {/* 影策 final-view.tsx:110-111：无剧情段时禁用导出，title 说明检查内容。 */}
                         <button type="button" disabled={!segments.length} title="检查可用剧情段、缺段与旧版本后，导出剪映草稿" onClick={onExportJianying} className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40">
                             <Scissors className="size-3.5" /> 导出剪映草稿

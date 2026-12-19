@@ -96,8 +96,18 @@ export type EngineVideoRequest = {
 // 超时不取消任务（见 waitVideo），调大后给足出片时间。
 export const DEFAULT_TIMEOUT_MS = 60 * 60 * 1000;
 
+function consistentReceiptField(...values: unknown[]): string | undefined {
+    const present = values.filter(value => value != null);
+    return typeof present[0] === "string" && present.every(value => value === present[0]) ? present[0] : undefined;
+}
+
+function engineJobId(value: unknown): string | undefined {
+    const id = typeof value === "string" ? value.trim() : "";
+    return id && id !== "." && id !== ".." ? id : undefined;
+}
+
 export class EngineRequestError extends Error {
-    constructor(message: string, readonly status: number, readonly taskId?: string) {
+    constructor(message: string, readonly status: number, readonly taskId?: string, readonly workflowRevision?: string, readonly hasTaskRef = Boolean(taskId)) {
         super(message);
         this.name = "EngineRequestError";
     }
@@ -127,22 +137,17 @@ export class CanvasEngineClient {
             const text = await response.text();
             if (!response.ok) {
                 let message = text || `HTTP ${response.status}`;
-                let taskId: string | undefined;
+                let taskId: string | undefined, workflowRevision: string | undefined, hasTaskRef = false;
                 try {
-                    const parsed = JSON.parse(text) as { error?: unknown; code?: string; message?: string };
-                    // 引擎 error 可能是对象 {code,message,...}；只取 .message 会在 message 本身是
-                    // 对象/「[object Object]」时丢掉真实原因。优先整体解析，字符串兜底再取 message。
-                    const parsedText = engineErrorText(parsed.error) || engineErrorText(parsed);
-                    if (parsedText && parsedText !== "[object Object]") message = parsedText;
-                    else if (parsed && typeof parsed === "object") {
-                        const p = parsed as { error?: { message?: unknown; task_id?: string }; message?: unknown; task_id?: string };
-                        const inner = p.error?.message ?? p.message;
-                        const innerText = engineErrorText(inner);
-                        if (innerText && innerText !== "[object Object]") message = innerText;
-                        taskId = p.error?.task_id ?? p.task_id;
-                    }
+                    const parsed = JSON.parse(text);
+                    message = engineErrorText(parsed?.error) || engineErrorText(parsed) || message;
+                    // Some engines return an original job ID alongside an error message. A prose
+                    // diagnostic is not a receipt, and conflicting identities must never be guessed.
+                    hasTaskRef = parsed?.error?.task_id != null || parsed?.task_id != null;
+                    taskId = engineJobId(consistentReceiptField(parsed?.error?.task_id, parsed?.task_id));
+                    workflowRevision = consistentReceiptField(parsed?.error?.workflow_revision, parsed?.workflow_revision);
                 } catch { /* 非 JSON 错误体 */ }
-                throw new EngineRequestError(message, response.status, taskId);
+                throw new EngineRequestError(message, response.status, taskId, workflowRevision, hasTaskRef);
             }
             return (text ? JSON.parse(text) : {}) as T;
         } catch (error) {
@@ -229,10 +234,11 @@ export class CanvasEngineClient {
                 ...(request.size ? { size: request.size } : {}),
             }),
         });
-        if (!body.id) throw new EngineRequestError("执行引擎没有返回视频任务 id", 500);
+        const taskId = engineJobId(body.id);
+        if (!taskId) throw new EngineRequestError("执行引擎没有返回视频任务 id", 500);
         // Keep the real task ID even for an incomplete receipt. A missing or mismatched
         // revision is unknown, never evidence that the workflow matched or should be rerun.
-        return { taskId: body.id, ...(expected && body.workflow_revision === expected ? { workflowRevision: expected } : {}) };
+        return { taskId, ...(expected && body.workflow_revision === expected ? { workflowRevision: expected } : {}) };
     }
 
     /** 轮询中可重试的瞬时错误：网络断线(status=0)、请求超时/冲突/过早/限流、5xx、任务暂不可见(404)。 */
@@ -253,7 +259,7 @@ export class CanvasEngineClient {
         const deadline = Date.now() + timeoutMs;
         let transientFailures = 0;
         while (Date.now() < deadline) {
-            let body: { status?: string; media?: EngineMedia[]; error?: string | null };
+            let body: { id?: string; status?: string; media?: EngineMedia[]; error?: string | null };
             try {
                 body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`);
             } catch (error) {
@@ -267,6 +273,7 @@ export class CanvasEngineClient {
                 continue;
             }
             transientFailures = 0;   // 查询成功即清零，允许后续再次断线重连
+            if (body.id !== undefined && body.id !== taskId) throw new EngineRequestError("引擎状态回执与所查询的视频任务不符", 502, taskId);
             const status = String(body.status ?? "");
             // 引擎按 OpenAI 词表返回 queued/in_progress/completed/failed；
             // 老代码只认内部词 succeeded，会一直等到超时（节点永远停在 loading）。

@@ -924,6 +924,7 @@ export type VideoPrerunItem = {
     targetId?: string;
     episodeId?: string;
     referenceCount?: number;
+    videoGeometry?: { requested: { width: number; height: number; mode: string; seconds: number }; previous: { width: number; height: number; durationMs: number | null } | null };
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];

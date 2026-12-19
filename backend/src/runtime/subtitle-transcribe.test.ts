@@ -66,6 +66,7 @@ test("parseWhisperJson drops malformed words instead of inventing timestamps", (
         { word: "", start: 2, end: 3 },
         { word: "坏", start: 5, end: 4 },
         { word: "负", start: -1, end: 1 },
+        { word: "没有开始", end: 1 }, { word: "伪零秒", start: null, end: 1 },
     ] }], text: "" });
     assert.equal(parsed.words.length, 1);
     assert.equal(parsed.words[0].word, "好");

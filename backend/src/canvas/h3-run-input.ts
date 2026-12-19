@@ -28,7 +28,7 @@ export type H3RunInput = {
 };
 
 export type H3Ref = Record<string, unknown> & { url?: string; storageKey?: string; name?: string; label?: string; type?: string; mediaType?: string; role?: string; order?: number };
-export type H3Segment = Record<string, unknown> & { id?: string; prompt?: string; result?: string; resultStorageKey?: string; refItems?: H3Ref[]; refs?: Record<string, H3Ref | H3Ref[]>; referenceBindings?: Record<string, unknown>[]; continuationGroupId?: string; motionContextEnabled?: boolean; storyboardCompositeEnabled?: boolean; tailFrameAnchor?: { storageKey?: string; sourceSegmentId?: string; capturedAt?: number } };
+export type H3Segment = Record<string, unknown> & { id?: string; prompt?: string; result?: string; resultStorageKey?: string; refItems?: H3Ref[]; refs?: Record<string, H3Ref | H3Ref[]>; referenceBindings?: Record<string, unknown>[]; continuationGroupId?: string; motionContextEnabled?: boolean; storyboardCompositeEnabled?: boolean; tailFrameAnchor?: { storageKey?: string; sourceSegmentId?: string; sourceStorageKey?: string; captureMethod?: string; capturedAt?: number } };
 /** 最后兜底：全局配置与段/节点都没有默认视频模型时才用，正常路径由全局 config.videoModel 决定。 */
 export const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
 

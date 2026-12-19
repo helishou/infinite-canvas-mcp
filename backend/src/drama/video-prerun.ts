@@ -39,12 +39,18 @@ export type PrerunReference = {
     media?: PrerunMediaState;
 };
 
+export type PrerunVideoGeometry = {
+    requested: { width: number; height: number; mode: string; seconds: number };
+    previous: { width: number; height: number; durationMs: number | null } | null;
+};
+
 export type PrerunSegment = {
     /** Position in the episode, independent of the requested subset. */
     episodeIndex?: number;
     dependencyIssue?: string;
     compilationIssues?: string[];
     inputWarnings?: string[];
+    videoGeometry?: PrerunVideoGeometry;
     /** A planned runtime tail frame already owns its final slot, before upload exists. */
     runtimeImageCount?: number;
     taskMode?: string;
@@ -75,6 +81,7 @@ export type PrerunItem = {
     episodeId?: string;
     /** 本段启用的参考图绑定数（ Picture 标签缺失类失败项的定位信息）。 */
     referenceCount?: number;
+    videoGeometry?: PrerunVideoGeometry;
     title: string;
     status: "ok" | "warning" | "error";
     issues?: string[];
@@ -237,6 +244,7 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
             ...(segment.targetId ? { targetId: String(segment.targetId) } : {}),
             ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
             referenceCount: imageReferenceCount,
+            ...(segment.videoGeometry ? { videoGeometry: segment.videoGeometry } : {}),
             title: truncateRunes(String(segment.title || `第 ${index + 1} 段`), 60),
             status: level,
         };

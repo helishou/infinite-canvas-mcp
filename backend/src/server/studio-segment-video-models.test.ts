@@ -199,7 +199,7 @@ async function checkSubmission(t: TestContext, withTail: boolean) {
         enabled: true, usage: "reference", tags: [], url: "https://invalid.example/private",
     }));
     const preceding = withTail ? [{ id: "previous", prompt: "Opening", tailFrameContinuation: true, result: "/media/video%3Aprevious",
-        resultStorageKey: "video:previous", tailFrameAnchor: { sourceStorageKey: "video:previous", storageKey: "image:tail" } }] : [];
+        resultStorageKey: "video:previous", tailFrameAnchor: { captureMethod: "last-decoded-v1", sourceStorageKey: "video:previous", storageKey: "image:tail" } }] : [];
     const { db, stores, production, dir } = await fixture(t, true, {
         prompt, referenceBindings, taskMode: "ref2va", styleTemplateId: "soft-light", h3ParameterOverrides: ["styleTemplateId"],
     }, preceding);

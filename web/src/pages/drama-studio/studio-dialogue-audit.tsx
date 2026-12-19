@@ -1,0 +1,159 @@
+import { useEffect, useRef, useState } from "react";
+import { Button, Modal } from "antd";
+import { AudioLines } from "lucide-react";
+import { backendMediaUrl, request } from "@/services/backend-api";
+
+type AuditLine = {
+    id: string;
+    text: string;
+    status: "matched" | "suspected_omission" | "suspected_truncation" | "timing_mismatch" | "inconclusive";
+    expectedStart: number | null;
+    expectedEnd: number | null;
+    heardStart: number | null;
+    heardEnd: number | null;
+    heardText: string;
+    message: string;
+};
+
+type AuditReport = {
+    status: "matched" | "review" | "inconclusive" | "no_dialogue";
+    lines: AuditLine[];
+    note: string;
+};
+
+type AuditResponse = {
+    ok: true;
+    state: "pending" | "ready" | "unavailable";
+    message: string;
+    taskId?: string;
+    report?: AuditReport;
+};
+
+type Clip = { targetId: string; storageKey: string; label: string };
+
+const lineLabels: Record<AuditLine["status"], string> = {
+    matched: "已听到", suspected_omission: "疑似漏台词", suspected_truncation: "疑似截断",
+    timing_mismatch: "时窗偏差", inconclusive: "待复听",
+};
+const reportLabels: Record<AuditReport["status"], string> = {
+    matched: "未发现明显漏句", review: "有疑点待复听", inconclusive: "语音证据不足", no_dialogue: "无正式对白",
+};
+const fmtTime = (time: number | null) => time == null ? "—" : `${time.toFixed(1)} 秒`;
+const keyFor = (ep: string, clip: Clip | undefined) => clip ? JSON.stringify([ep, clip.targetId, clip.storageKey]) : "";
+const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, reject) => {
+    const abort = () => { clearTimeout(id); reject(signal.reason); };
+    const id = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+});
+
+export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episodeId: string; clip?: Clip; pausePreview?: () => void }) {
+    const activeRun = useRef<AbortController | null>(null);
+    const video = useRef<HTMLVideoElement>(null);
+    const [opened, setOpened] = useState<Clip>();
+    const [openedKey, setOpenedKey] = useState("");
+    const [busy, setBusy] = useState(false);
+    const [status, setStatus] = useState("");
+    const [report, setReport] = useState<AuditReport>();
+    const [error, setError] = useState("");
+    const clipKey = keyFor(episodeId, clip);
+    const changed = Boolean(opened && clipKey !== openedKey);
+    useEffect(() => () => activeRun.current?.abort(), []);
+    useEffect(() => {
+        if (changed) activeRun.current?.abort();
+    }, [changed]);
+
+    function close() {
+        activeRun.current?.abort();
+        setOpened(undefined);
+        setOpenedKey("");
+        setReport(undefined);
+        setError("");
+        setStatus("");
+        setBusy(false);
+    }
+
+    async function start() {
+        if (!clip || (activeRun.current && !activeRun.current.signal.aborted)) return;
+        pausePreview?.();
+        setOpened(clip);
+        setOpenedKey(clipKey);
+        setReport(undefined);
+        setError("");
+        setStatus("正在识别这版成片的对白…");
+        setBusy(true);
+        const run = new AbortController();
+        activeRun.current = run;
+        const opts = { signal: run.signal };
+        const path = `/drama/episodes/${encodeURIComponent(episodeId)}/clips/${encodeURIComponent(clip.targetId)}/dialogue-audit`;
+        try {
+            let result = await request<AuditResponse>("POST", path, { storageKey: clip.storageKey }, opts);
+            const deadline = Date.now() + 5 * 60_000;
+            let interval = 900;
+            while (result.state === "pending" && !run.signal.aborted) {
+                if (!result.taskId) throw new Error("识别任务未返回编号");
+                if (Date.now() > deadline) throw new Error("识别还未结束。关闭后可再次打开核对原任务。");
+                setStatus(result.message || "正在识别对白…");
+                await delay(interval, run.signal);
+                const query = new URLSearchParams({ storageKey: clip.storageKey, taskId: result.taskId });
+                result = await request<AuditResponse>("GET", `${path}?${query}`, undefined, opts);
+                interval = Math.min(5_000, Math.round(interval * 1.5));
+            }
+            if (run.signal.aborted) return;
+            setReport(result.report);
+            setStatus(result.message || "");
+        } catch (err) {
+            if (!run.signal.aborted) setError(err instanceof Error ? err.message : "暂时无法核对这版成片");
+        } finally {
+            if (activeRun.current === run) {
+                activeRun.current = null;
+                if (!run.signal.aborted) setBusy(false);
+            }
+        }
+    }
+
+    function listen(line: AuditLine) {
+        if (!video.current) return;
+        video.current.currentTime = Math.max(0, (line.heardStart ?? line.expectedStart ?? 0) - 0.25);
+        void video.current.play().catch(() => undefined);
+    }
+
+    return (
+        <>
+            <button type="button" disabled={!clip} onClick={() => void start()}
+                className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
+                data-studio-dialogue-audit title={clip ? "核对当前段成片中的实际对白" : "先选择一个有成片的段"}>
+                <AudioLines className="size-3.5" aria-hidden /> 对白复核
+            </button>
+            <Modal open={Boolean(opened)} onCancel={close} title={`对白复核 · ${opened?.label || ""}`} footer={null} width={670} destroyOnHidden>
+                {opened && (changed
+                    ? <p role="status" className="text-sm text-muted-foreground">当前段或采用版本已变化。关闭后重新选择要核对的成片。</p>
+                    : <div className="space-y-3">
+                        <video ref={video} src={backendMediaUrl(opened.storageKey)} controls playsInline preload="metadata"
+                            className="mx-auto max-h-52 w-full rounded-md bg-black" aria-label="当前段成片复听" />
+                        {error ? <p role="alert" className="text-sm text-destructive">{error}</p> : null}
+                        {status ? <p role="status" className="text-sm text-muted-foreground">{status}</p> : null}
+                        {busy ? null : report && (
+                            <section aria-label="逐句核对" className="space-y-2">
+                                <div className="text-sm font-semibold">{reportLabels[report.status]}</div>
+                                <p className="text-xs text-muted-foreground">{report.note || "自动识别可能误判同音字，请结合听感复核。"}</p>
+                                <ol className="max-h-72 space-y-1.5 overflow-y-auto">
+                                    {report.lines.map((line, index) => (
+                                        <li key={line.id || index} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-md border border-border px-2 py-1.5">
+                                            <div className="min-w-0 space-y-0.5">
+                                                <p className="break-words text-sm">{line.text}</p>
+                                                <p className="text-xs text-muted-foreground">{lineLabels[line.status]} · 计划 {fmtTime(line.expectedStart)}–{fmtTime(line.expectedEnd)}{line.heardStart !== null ? ` · 听到 ${fmtTime(line.heardStart)}–${fmtTime(line.heardEnd)}` : ""}</p>
+                                                {line.heardText && line.status !== "matched" ? <p className="break-words text-xs text-muted-foreground">识别：{line.heardText}</p> : null}
+                                                {line.status !== "matched" && line.message ? <p className="text-xs text-muted-foreground">{line.message}</p> : null}
+                                            </div>
+                                            <Button size="small" onClick={() => listen(line)}>复听</Button>
+                                        </li>
+                                    ))}
+                                </ol>
+                            </section>
+                        )}
+                    </div>)}
+            </Modal>
+        </>
+    );
+}

@@ -1,6 +1,6 @@
 import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
 import { startBrowserAwareCanvasGeneration } from "@/services/api/canvas-generation-task";
-import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { exactH3TailFrameKey, selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
 import { requireStudioLiveClip, studioClipHistoryRows, studioLiveClipIndex, studioPhysicalClipIdCounts } from "./studio-live-clips";
@@ -169,6 +169,8 @@ export type StudioAsset = {
 
 /** 成片页真实片段产物（来自分集画布 H3 视频节点 resultStorageKey）。 */
 export type StudioClipMedia = {
+    /** Empty when storageKey is only a historical preview fallback. */
+    selectedStorageKey?: string;
     id: string;
     /** 画布 H3 段所属节点 ID；段卡「生成」直接提交视频任务时用它定位节点。 */
     nodeId?: string;
@@ -697,6 +699,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
         out.push({
             id: segmentId, nodeId, targetId,
             title: String(s.title || node.title || "剧情段"),
+            selectedStorageKey: key,
             storageKey: key || String(r.storageKey || ""),
             duration: Number(s.duration || 0),
             status: String(s.status || ""),
@@ -712,8 +715,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             motionContextEnabled: s.motionContextEnabled === true,
             videoContinuation: s.videoContinuation === true,
             previousClipId: previousByClip.get(s),
-            tailFrameAnchorKey: key && key === String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.sourceStorageKey || "")
-                ? String((s.tailFrameAnchor as Record<string, unknown> | undefined)?.storageKey || "") : "",
+            tailFrameAnchorKey: exactH3TailFrameKey(s),
         });
     }
     return { clips: out, errorsByTarget, h3Segments, ambiguous, physicalIdCounts: studioPhysicalClipIdCounts(canvas?.nodes) };

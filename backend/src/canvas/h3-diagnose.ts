@@ -1,3 +1,4 @@
+import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { h3BoundaryKey, indexH3Boundaries, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { createHash } from "node:crypto";
 import { h3PromptContent } from "./h3-params.js";
@@ -107,8 +108,7 @@ function tailContinuityEvidence(stores: Stores, edge: H3BoundaryIndex[string], p
     const segments = recordOf(sourceNode?.metadata).segments;
     const previous = Array.isArray(segments) ? segments.map(recordOf).find(item => item.id === edge.source?.segmentId) : undefined;
     const currentVideo = typeof previous?.resultStorageKey === "string" ? previous.resultStorageKey : null;
-    const anchor = recordOf(previous?.tailFrameAnchor);
-    const expectedFrame = currentVideo && anchor.sourceStorageKey === currentVideo && typeof anchor.storageKey === "string" ? anchor.storageKey : null;
+    const expectedFrame = exactH3TailFrameKey(previous) || null;
     const ref = video.submitted?.references.find(item => item.usage === "continuity_reference");
     const actualFrame = ref?.storageKey || null;
     const actualSourceVideo = ref?.sourceResultStorageKey || null;

@@ -120,7 +120,8 @@ export function parseWhisperJson(raw: unknown): Pick<ClipTranscript, "text" | "l
             if (!entry || typeof entry !== "object") continue;
             const word = entry as Record<string, unknown>;
             const label = String(word.word ?? "").trim();
-            const start = num(word.start), end = num(word.end);
+            const { start, end } = word;
+            if (typeof start !== "number" || typeof end !== "number" || !Number.isFinite(start) || !Number.isFinite(end)) continue;
             if (!label || !(end >= start) || start < 0) continue;
             words.push({ word: label, start, end, probability: Math.max(0, Math.min(1, num(word.probability))) });
         }
@@ -168,6 +169,8 @@ export class SubtitleTranscribeBackend {
     private readonly executing = new Set<string>();
 
     constructor(private readonly tasks: TaskStore, private readonly media?: MediaStore, private readonly events?: BackendEventBus) {}
+
+    isExecuting(id: string): boolean { return this.executing.has(id); }
 
     start(input: SubtitleTranscribeInput, clientTaskId: string) {
         const storageKeys = [...new Set((Array.isArray(input.storageKeys) ? input.storageKeys : []).map(String).map(item => item.trim()).filter(Boolean))];

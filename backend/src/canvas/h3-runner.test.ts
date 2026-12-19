@@ -1010,3 +1010,28 @@ test("workflow reuse follows formal cross-node continuation independent of canva
         assert.deepEqual([...partial.keys()], ["a"]);
     }
 });
+
+test("H3 stall after an ambiguous POST remains an observation of the same child, never a retryable pipeline failure", async t => {
+    const f = skipFixture(t, [pendingClip("s1")]);
+    let posts = 0;
+    const dispatcher = {
+        generationSettings() { return {}; },
+        start(request: any, bind?: (task: any) => void) {
+            posts++;
+            const id = String(request.clientTaskId);
+            const child = f.stores.tasks.create(id, "canvas-video", { model: request.model }, request.params || {});
+            bind?.(child);
+            f.stores.tasks.update(id, { status: "running", error: "等待原任务核验", result: { submission: {
+                version: 1, outcome: "unknown", retryClass: "reconcile_submission", provider: "local", intentAt: Date.now(),
+            } } });
+            f.db.db.prepare("UPDATE tasks SET updated_at = ? WHERE id = ?").run(new Date(Date.now() - 60 * 60_000).toISOString(), id);
+            return { taskId: id };
+        },
+    };
+    const parent = new CanvasH3Runner(f.stores, f.events, dispatcher as never).start({ projectId: "p", nodeId: "n", runFromCurrent: true } as any, "parent-unverified");
+    const done = await f.settle(parent.id);
+    assert.equal(posts, 1);
+    assert.match(done.error || "", /ENGINE_VIDEO_STATUS_UNVERIFIED/);
+    const { jobRetryBlockReason } = await import("../drama/pipeline/execution.js");
+    assert.ok(jobRetryBlockReason({ kind: "segment_video", error: done.error, task_id: done.id }));
+});

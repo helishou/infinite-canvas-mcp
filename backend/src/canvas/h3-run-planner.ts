@@ -1,3 +1,4 @@
+import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { h3PreviousClip, indexH3Boundaries, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { videoCapabilitiesOf } from "./model-video-capability.js";
 import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
@@ -162,7 +163,7 @@ export class H3RunPlanner {
                 promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
             const continuation = previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true || plan.continuation)
                 ? { nodeId: dependency.nodeId, id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
-                    result: previous.resultStorageKey || previous.result, anchor: previous.tailFrameContinuation === true ? previous.tailFrameAnchor?.storageKey : undefined }
+                    result: previous.resultStorageKey || previous.result, anchor: previous.tailFrameContinuation === true ? exactH3TailFrameKey(previous) || undefined : undefined }
                 : undefined;
             return { segment, clip, continuation, submissionRefs };
         });

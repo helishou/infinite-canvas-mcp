@@ -6,6 +6,7 @@ description: Implemented changes that still need manual verification
 # Pending Tests
 
 - After cancelling an interrupted batch, select its last successful child video from history using the frozen plan. Verify that mismatched episodes, Clips and child tasks are rejected and no generation is submitted.
+- Open Final → Review Clip cut points in a test episode. Compare the previous selected take’s last frame, the receipt’s actual submitted tail image and the next take’s first frame. Try a missing receipt, a hard cut across scenes and two half-second previews on either side of the cut. No media task should be submitted.
 
 - In a test episode, write a prompt for a Clip with a completed video. The text task must not show as video generation on the Clip card or increase the video queue count.
 

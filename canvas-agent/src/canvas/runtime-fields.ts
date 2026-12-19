@@ -16,7 +16,7 @@ export const H3_RUNTIME_NODE_FIELDS = [
 ] as const;
 export const H3_RUNTIME_SEGMENT_FIELDS = [
     "status", "progress", "runtimeTaskId", "parentTaskId", "result", "resultStorageKey", "generationLogId", "results", "errorDetails",
-    "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin",
+    "inputOutdated", "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint", "cacheFingerprint", "archivedResultOrigin", "tailFrameAnchor",
 ] as const;
 export const H3_LOCAL_VIEW_FIELDS = [
     "playhead", "selectedSegmentId", "h3PlaybackAll", "h3PlayRequest", "h3Scrubbing", "h3FocusRequest", "h3FocusHandled",
@@ -45,4 +45,14 @@ export function selectedH3Take(clip: Record<string, unknown> | undefined): Recor
         return { ...matches[0], ...origin };
     }
     return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Unmarked old anchors were sampled at a guessed near-end timestamp. Keep their media
+ * and receipts, but only reuse a verified extraction for the currently selected video. */
+export const H3_TAIL_CAPTURE_METHOD = "last-decoded-v1";
+export function exactH3TailFrameKey(clip: Record<string, unknown> | undefined): string {
+    const anchor = clip?.tailFrameAnchor as Record<string, unknown> | undefined;
+    return anchor?.captureMethod === H3_TAIL_CAPTURE_METHOD && typeof clip?.resultStorageKey === "string"
+        && !!clip.resultStorageKey && anchor.sourceStorageKey === clip.resultStorageKey && typeof anchor.storageKey === "string"
+        ? anchor.storageKey : "";
 }
