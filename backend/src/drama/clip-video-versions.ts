@@ -12,6 +12,8 @@ import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
  * 本模块只认真实存在的值：storageKey 必须来自段结果，durationMs 必须来自 media_files；
  * 查不到就写 null，不按时间、标题或其它版本回填，不生成占位地址。
  */
+import { H3RunPlanner, type H3SelectedOutputState } from "../canvas/h3-run-planner.js";
+import { createStores } from "../stores/index.js";
 import type { BackendDatabase } from "../db.js";
 import { readOrderedNodes, withProjectRead } from "../stores/canvas-project-storage.js";
 import { segmentExecutionTargets, type SegmentExecutionOwner } from "./segment-execution.js";
@@ -30,13 +32,14 @@ export type ClipVideoTruth = {
     status: string | null;
     /** 画布段的输入变化标记，供列表在「是否当前集」两条数据路上得到一致的 finalStale；版本快照行没有该字段。 */
     inputOutdated?: boolean;
+    outputState?: H3SelectedOutputState;
 };
 
 const text = (value: unknown): string => typeof value === "string" ? value.trim() : "";
 
 /** One snapshot for live video and prompt counts. The structured source takes
  * precedence over an obsolete projection, even when all Clips were removed. */
-export function captureCanvasClipSummary(db: BackendDatabase, owner: SegmentExecutionOwner) {
+export function captureCanvasClipSummary(db: BackendDatabase, owner: SegmentExecutionOwner, verifyCurrent = false) {
     return withProjectRead(db.db, () => {
         const row = db.db.prepare(owner.kind === "episode"
             ? `SELECT e.canvas_id, p.draft_json FROM drama_episodes e
@@ -53,11 +56,14 @@ export function captureCanvasClipSummary(db: BackendDatabase, owner: SegmentExec
             : Array.isArray(draft?.clipGroups) && draft.clipGroups.length ? draft.clipGroups : undefined;
         const targetIds = groups ? new Set<string>(groups.map((group: { id?: string }) => text(group?.id))) : undefined;
         if (targetIds?.size === 0) return { clipVideos, promptReady };
-        const targets = segmentExecutionTargets(readOrderedNodes(db.db, row.canvas_id), owner, {
+        const project = verifyCurrent ? db.getCanvasProject(row.canvas_id) : null;
+        const targets = segmentExecutionTargets(project?.nodes ?? readOrderedNodes(db.db, row.canvas_id), owner, {
             targetIds, allowUnprojected: !Array.isArray(segments),
         });
+        const evidence = project && [...targets.values()].some(t => t.clip.resultStorageKey)
+            ? new Map(new H3RunPlanner(createStores(db)).selectedOutputStates(project).map(r => [JSON.stringify([r.nodeId, r.segmentId]), r.state])) : null;
         const duration = db.db.prepare("SELECT duration_ms FROM media_files WHERE storage_key=?");
-        for (const [clipId, { clip: segment, segmentId }] of targets) {
+        for (const [clipId, { clip: segment, segmentId, nodeId }] of targets) {
             if (text(segment.prompt)) promptReady++;
             const storageKey = text(segment.resultStorageKey);
             if (!storageKey) continue;
@@ -71,6 +77,7 @@ export function captureCanvasClipSummary(db: BackendDatabase, owner: SegmentExec
                 generationLogId: generationLogId || null,
                 status: text(segment.status) || null,
                 inputOutdated: segment.inputOutdated === true,
+                ...(evidence ? { outputState: evidence.get(JSON.stringify([nodeId, segmentId])) ?? "unverified" } : {}),
             });
         }
         clipVideos.sort((a, b) => a.clipId.localeCompare(b.clipId));

@@ -16,7 +16,7 @@ import {
     fetchBackendGenerationLogs,
     fetchClipVideosCurrent,
     BackendApiError, fetchVersionCompareVersions, fetchDramaVersionDurations, type StudioVersionDuration,
-    type ClipVideoTruth,
+    type ClipVideoTruth, type SelectedClipOutputState,
     createBackendDramaEpisode,
     updateBackendDramaEpisode,
     deleteBackendDramaEpisode,
@@ -142,6 +142,7 @@ export type StudioEpisode = {
     jobs: { failed: number; succeeded: number; running: number };
     /** 该集已产出真实视频的段数（画布段 resultStorageKey 以 video: 开头）；无数据源时缺省。 */
     videoReady?: number;
+    videoReview?: number;
     /** 该集已写好真实提示词的段数（制作稿 segments[].prompt 非空）；无数据源时缺省。 */
     promptReady?: number;
     /** 影策 finalStale：段输入已改 / 段视频晚于成片合成 → 「已修改 · 待重新合成」。 */
@@ -169,8 +170,8 @@ export type StudioAsset = {
 
 /** 成片页真实片段产物（来自分集画布 H3 视频节点 resultStorageKey）。 */
 export type StudioClipMedia = {
-    /** Empty when storageKey is only a historical preview fallback. */
     selectedStorageKey?: string;
+    outputState?: SelectedClipOutputState;
     id: string;
     /** 画布 H3 段所属节点 ID；段卡「生成」直接提交视频任务时用它定位节点。 */
     nodeId?: string;
@@ -236,6 +237,7 @@ export type StudioSegmentState = {
     videoReprocessable?: boolean;
     /** 后端派生的视频阶段（对齐影策 videoStatus：queued/loading/running/ready/stale/failed）。无真值缺省。 */
     videoStatus?: string;
+    selectedVideo?: { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: SelectedClipOutputState };
     /** 后端派生的视频失败原因，失败态优先展示；无真值缺省，不编造。 */
     videoError?: string;
     /** 提交请求的可观测真值：首帧等待/提交操作/实际附图数/是否因上限少附图。字段缺席即未知。 */
@@ -411,7 +413,7 @@ type LogStat = { failed: number; succeeded: number; running: number; lastError: 
 /** 集级新字段的真值输入：全部来自本模块已有查询，缺源时留 undefined/null，不编造。 */
 type EpisodeTruthInput = {
     /** 当前画布逐 clip 真值：storageKey 直接来自 metadata.segments[].resultStorageKey。 */
-    clips?: readonly { storageKey: string; targetId?: string; inputOutdated?: boolean }[];
+    clips?: readonly { storageKey: string; targetId?: string; inputOutdated?: boolean; outputState?: SelectedClipOutputState }[];
     /** 当前制作稿 segment id 集合：只数当前段产物，改编后画布残留的旧段 video 不算就绪。 */
     currentSegmentIds?: ReadonlySet<string>;
     /** 已发布快照派生出的成片时长（毫秒，后端从 media_files.duration_ms 取真值）。 */
@@ -441,12 +443,12 @@ function derivePromptReady(source: Record<string, unknown> | undefined): number 
  * 改编后画布会残留旧段 Clip（旧 targetId + 旧 video storageKey），历史发布也会让画布留着旧 video；
  * 若把它们计入，就会出现「0 条新视频却 5/5 集成片、四阶段全绿」的假完成。
  */
-function deriveVideoReady(input: EpisodeTruthInput): number | undefined {
+function countStudioOutputs(input: EpisodeTruthInput, state: "current" | "unverified"): number | undefined {
     if (!input.clips) return undefined;
     let count = 0;
     for (const clip of input.clips) {
         if (!String(clip.storageKey || "").startsWith("video:")) continue;
-        if (clip.inputOutdated) continue;
+        if (clip.outputState !== state || clip.inputOutdated) continue;
         // 有当前段集合时只数当前段；没有（旧数据/未加载制作稿）则沿用画布全部，不误伤既有行为。
         if (input.currentSegmentIds && (!clip.targetId || !input.currentSegmentIds.has(clip.targetId))) continue;
         count += 1;
@@ -508,7 +510,7 @@ function deriveEpisode(
     // 例如蟒妻 ep1/ep2/ep4 的失败都是旧 gpt-image-2.6 残留，后来已用 2.1 重出并出成片，
     // 不应再显示已被后续成功结果取代的历史错误。
     // 视频就绪段数取画布真实产物（video: 前缀），用于状态与阶段进度，避免「publish 标记在、视频没有」冒充已完成。
-    const readyCount = deriveVideoReady(truth) ?? 0;
+    const readyCount = countStudioOutputs(truth, "current") ?? 0;
     const durationMs = deriveEpisodeDurationMs(truth);
     const hasFinal = Number(durationMs || 0) > 0;
     // 对齐影策 done = finalResourceID && !finalStale：必须「有发布 + 有成片时长 + 当前段全出片」，
@@ -545,7 +547,7 @@ function deriveEpisode(
         publishedVersion: prodDerive.publishedVersion,
         error: logStat.lastError,
         jobs: { failed: logStat.failed, succeeded: logStat.succeeded, running: logStat.running },
-        videoReady: readyCount,
+        videoReady: readyCount, videoReview: countStudioOutputs(truth, "unverified"),
         promptReady: truth.promptReady ?? derivePromptReady(truth.source as Record<string, unknown> | undefined),
         finalStale,
         durationMs,
@@ -667,6 +669,8 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
     const errorsByTarget: ClipFailureByTarget = {};
     const h3Segments = studioClipHistoryRows(canvas?.nodes, episodeId);
     const { byTarget, ambiguous } = studioLiveClipIndex(canvas?.nodes, episodeId, draft);
+    const sourceSegments = (draft as { director?: { source?: { segments?: Array<{ id: string; state?: StudioSegmentState }> } } })?.director?.source?.segments;
+    const evidenceByTarget = new Map((Array.isArray(sourceSegments) ? sourceSegments : []).map(row => [row.id, row.state?.selectedVideo]));
     const previousByNode = new Map<Record<string, unknown>, Map<unknown, string>>();
     for (const { node, clip: s, nodeId, segmentId, targetId } of byTarget.values()) {
         const meta = (node.metadata || {}) as Record<string, unknown>;
@@ -690,9 +694,11 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
         const key = String(s.resultStorageKey || "");
         const results = Array.isArray(s.results) ? s.results : [];
         // 与 resultStorageKey 对齐地取结果条目：restore_h3_output 回切旧版本时，末尾条目未必是当前视频。
-        const chosen = key
-            ? selectedH3Take(s)
-            : s.inputOutdated ? undefined : results.slice().reverse().find((item) => (item as Record<string, unknown>)?.storageKey);
+        const evidence = evidenceByTarget.get(targetId);
+        const outputState = evidence && evidence.canvasRevision === Number(canvas?.revision || 0)
+            && evidence.nodeId === nodeId && evidence.segmentId === segmentId && evidence.storageKey === key
+            ? evidence.state : key ? (s.inputOutdated ? "outdated" : "unverified") : results.length ? "history_only" : "none";
+        const chosen = key ? selectedH3Take(s) : undefined;
         const r = (chosen || {}) as Record<string, unknown>;
         // 画布段的提示词/参考图绑定是创作真值，即使该段还没有成片也要带出（段卡据此显示，不再只依赖过时 artifact）。
         const canvasPrompt = String(s.prompt || "");
@@ -700,7 +706,7 @@ export function selectStudioClipMedia(canvas: Record<string, unknown> | null, ep
             id: segmentId, nodeId, targetId,
             title: String(s.title || node.title || "剧情段"),
             selectedStorageKey: key,
-            storageKey: key || String(r.storageKey || ""),
+            storageKey: key, outputState,
             duration: Number(s.duration || 0),
             status: String(s.status || ""),
             inputOutdated: Boolean(s.inputOutdated),

@@ -131,6 +131,7 @@ test("readSegmentStateRuntime 采集画布段 clipStates 真值（status/errorDe
     const { service } = fixture(t);
     const runtime = readSegmentStateRuntime(service, "ep") as any;
     assert.deepEqual(runtime.clipStates["E01-SEG01"], {
+        selectedVideo: { canvasRevision: 1, nodeId: "h3", segmentId: "clip-1", storageKey: "", state: "none" },
         status: "error",
         errorDetails: { code: "H3_CLIP_OCCUPIED", message: "被占用" },
         inputOutdated: true,
@@ -516,7 +517,7 @@ test("production detail and its in-process queue share one live execution; publi
             studioSegmentQueueReader(service).readEpisode("ep").segments.map(segment => execution(segment.state)));
         assert.equal(segments[1].state.waitReason, undefined);
         assert.equal(segments[1].state.videoTaskId, undefined);
-        assert.equal(segments[1].state.videoStatus, undefined, "foreign task ID cannot keep a ghost active projection");
+        assert.equal(segments[1].state.videoStatus, "history_only", "foreign task ID cannot keep a ghost active projection or promote its archive");
         const published = production.published.director.source.segments[0].state;
         assert.equal(published.videoTaskId, undefined);
         assert.equal(published.waitReason, undefined);
@@ -567,7 +568,8 @@ test("detail, queue and live Clip summary resolve one active carrier, never a co
     const queue = studioSegmentQueueReader(service).readEpisode("ep");
     for (const segments of [detail.production.draft.director.source.segments, queue.segments]) {
         const [contested, live] = segments.map((segment: any) => segment.state);
-        assert.equal(live.videoStatus, "ready");
+        assert.equal(live.videoStatus, "unverified");
+        assert.equal(live.selectedVideo.storageKey, media2.storageKey);
         assert.equal(live.videoError, undefined);
         assert.equal(live.custom, false);
         assert.deepEqual(live.references, []);
@@ -578,6 +580,7 @@ test("detail, queue and live Clip summary resolve one active carrier, never a co
     assert.deepEqual([...queue.canvasSegmentIds], [["E01-SEG02", "clip-2"]]);
     const summary = await (await fetch(url + "/clip-videos/current")).json() as any;
     assert.equal(summary.promptReady, 1);
+    assert.equal(summary.clipVideos[0].outputState, "unverified");
     assert.deepEqual(summary.clipVideos.map((row: any) => [row.clipId, row.storageKey]), [["E01-SEG02", media2.storageKey]]);
     assert.equal(changes(), before, "no write to archived nodes, draft or historical snapshot");
     draft.director.source.segments = [];

@@ -142,7 +142,7 @@ test("draft segment.state 真值接进段卡片：状态细分与未附图原因
     const noState = structuredClone(production);
     delete noState.draft.director.source.segments[0].state;
     const legacy = boardData(noState, readyClip).cards[0];
-    assert.equal(legacy.state.label, "视频已生成");
+    assert.equal(legacy.state.label, "已选视频待核对", "legacy raw success + video key lacks proof of current inputs");
     assert.equal(legacy.thumbnails[0].sent, undefined);
     assert.equal(referenceMissingLabel(legacy.thumbnails[0]), null);
 });
@@ -249,7 +249,7 @@ test("boardData 透传 segment.state.custom / videoReprocessable 到卡片状态
         },
     } as any;
     // 手写段 stale 的用例同样需要真实 video: 产物，否则「视频已生成」是无真值编造。
-    const readyClip = [{ id: "c0", targetId: "seg1", title: "镜1", prompt: "真实手写正文", storageKey: "video:real", duration: 1, status: "success", inputOutdated: false }] as any;
+    const readyClip = [{ id: "c0", targetId: "seg1", title: "镜1", prompt: "真实手写正文", outputState: "current", storageKey: "video:real", duration: 1, status: "success", inputOutdated: false }] as any;
     // custom=true + stale：手写提示词不被判过期，有视频产物 → 视频已生成。
     const customProd = structuredClone(base);
     customProd.draft.director.source.segments[0].state = { promptStatus: "stale", custom: true };

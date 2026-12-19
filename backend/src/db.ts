@@ -494,6 +494,18 @@ export class BackendDatabase {
         });
     }
 
+    /** Read one graph page in the same transaction as its counts and incident edges, not a full canvas. */
+    getCanvasGraphPage(id: string, offset: number, limit: number): Record<string, unknown> | null {
+        return withProjectRead(this.db, () => {
+            const ids = this.db.prepare("SELECT node_id FROM canvas_nodes WHERE project_id=? ORDER BY ordinal LIMIT ? OFFSET ?")
+                .all(id, limit, offset).map(row => String(row.node_id));
+            const project = this.getCanvasProjectNodeSnapshot(id, ids, false, { includeConnections: false });
+            if (!project) return null;
+            const entireGraph = offset === 0 && ids.length === Number(project.nodeCount);
+            return { ...project, connections: entireGraph ? readOrderedConnections(this.db, id) : ids.length ? readOrderedConnections(this.db, id, ids) : [] };
+        });
+    }
+
     getCanvasH3NodeSummary(id: string, nodeId: string): Record<string, unknown> | null {
         const rows = this.db.prepare(`SELECT p.id, p.updated_at AS updatedAt, json_extract(p.data_json,'$.title') AS projectTitle, COALESCE(json_extract(p.data_json,'$.revision'),0) AS revision, json_extract(n.node_json,'$.id') AS nodeId, json_extract(n.node_json,'$.type') AS nodeType, json_extract(n.node_json,'$.title') AS nodeTitle, json_extract(s.value,'$.id') AS segmentId, json_extract(s.value,'$.sourceShotId') AS sourceShotId, json_extract(s.value,'$.productionClipProjection.targetId') AS targetId, json_extract(s.value,'$.title') AS segmentTitle, json_extract(s.value,'$.status') AS segmentStatus, (json_type(s.value,'$.result') IS NOT NULL OR json_extract(s.value,'$.resultStorageKey') IS NOT NULL) AS hasResult FROM canvas_projects p LEFT JOIN canvas_nodes n ON n.project_id=p.id AND n.node_id = ? LEFT JOIN json_each(n.node_json,'$.metadata.segments') s WHERE p.id = ? ORDER BY CAST(s.key AS INTEGER)`).all(nodeId, id) as Array<Record<string, unknown>>;
         if (!rows.length) return null;
@@ -2179,7 +2191,7 @@ export class BackendDatabase {
      * 游标（listEpisodeProductionStages）缺失时由 stage-contract 用它派生阶段，界面不再各自猜。
      */
     listEpisodeProductionSignals(episodeIds: readonly string[], verifySelectedOutputs?: (canvasId: string) =>
-        readonly { nodeId: string; segmentId: string; state: "current" | "outdated" | "unverified" | "archive_missing" }[]
+        readonly { nodeId: string; segmentId: string; state: import("./canvas/h3-run-planner.js").H3SelectedOutputState }[]
     ): Record<string, EpisodeProductionSignals> {
         const ids = episodeIds.filter(Boolean);
         if (!ids.length) return {};
@@ -2189,8 +2201,10 @@ export class BackendDatabase {
         const clipRows = canvasIds.length
             ? this.db.prepare(`SELECT n.project_id AS canvasId, n.node_id AS nodeId, json_extract(s.value, '$.id') AS segmentId,
                 COALESCE(NULLIF(json_extract(s.value, '$.productionClipProjection.targetId'), ''), json_extract(s.value, '$.id')) AS targetId,
+                json_extract(s.value, '$.productionClipProjection.targetId') AS projectedId,
+                json_extract(n.node_json, '$.metadata.productionOwnerKind') AS ownerKind,
+                json_extract(n.node_json, '$.metadata.productionOwnerId') AS ownerId,
                 CASE WHEN trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) <> '' AND trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) NOT LIKE 'DRAFT — prompt assembly failed%' AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasPrompt,
-                CASE WHEN m.storage_key IS NOT NULL AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasVideo,
                 CASE WHEN m.storage_key IS NOT NULL OR EXISTS (
                     SELECT 1 FROM json_each(s.value, '$.results') r JOIN media_files old
                     ON old.storage_key = (CASE WHEN r.type = 'object' THEN r.value ->> 'storageKey' END) AND old.mime_type LIKE 'video/%'
@@ -2200,7 +2214,7 @@ export class BackendDatabase {
                 WHERE n.project_id IN (SELECT value FROM json_each(?))
                     AND instr(COALESCE(json_extract(n.node_json, '$.type'), ''), 'minimax') > 0
                     AND COALESCE(json_extract(n.node_json, '$.metadata.productionArchiveLabel'), '') = ''`).all(JSON.stringify(canvasIds)) as Array<{
-                        canvasId: string; nodeId: string; segmentId: string; targetId: string; hasPrompt: number; hasVideo: number; hasArchivedVideo: number;
+                        canvasId: string; nodeId: string; segmentId: string; targetId: string; projectedId?: string; ownerKind?: string; ownerId?: string; hasPrompt: number; hasArchivedVideo: number;
                     }>
             : [];
         const clipsByCanvas = new Map<string, typeof clipRows>();
@@ -2221,15 +2235,24 @@ export class BackendDatabase {
             const segments = Array.isArray(source.segments) ? source.segments : [];
             const currentIds = new Set(segments.map((segment: Record<string, unknown>) => String(segment.id || "")).filter(Boolean));
             const canvasId = String(episode.canvas_id || "");
-            const clips = (clipsByCanvas.get(canvasId) || []).filter(clip => currentIds.has(clip.targetId));
-            const count = (field: "hasPrompt" | "hasVideo" | "hasArchivedVideo") =>
-                new Set(clips.filter(clip => clip[field]).map(clip => clip.targetId)).size;
+            const owned = (clipsByCanvas.get(canvasId) || []).filter(clip => (!clip.ownerKind || clip.ownerKind === "episode")
+                && (!clip.ownerId || clip.ownerId === episode.id));
+            const clips = owned.filter(clip => currentIds.has(clip.targetId));
             const key = (nodeId: string, segmentId: string) => JSON.stringify([nodeId, segmentId]);
+            const addresses = new Map<string, number>(), claims = new Map<string, number>();
+            for (const clip of owned) {
+                const address = key(clip.nodeId, clip.segmentId);
+                addresses.set(address, (addresses.get(address) || 0) + 1);
+                if (clip.projectedId) claims.set(clip.projectedId, (claims.get(clip.projectedId) || 0) + 1);
+            }
+            // An archive can survive an edit; only one unambiguous formal carrier can deliver that target.
+            const live = clips.filter(clip => clip.projectedId && claims.get(clip.projectedId) === 1 && addresses.get(key(clip.nodeId, clip.segmentId)) === 1);
+            const count = (rows: typeof clips, field: "hasPrompt" | "hasArchivedVideo") =>
+                new Set(rows.filter(clip => clip[field]).map(clip => clip.targetId)).size;
             const selectedOutputs = new Map(clips.some(clip => clip.hasArchivedVideo) && verifySelectedOutputs
                 ? verifySelectedOutputs(canvasId).map(row => [key(row.nodeId, row.segmentId), row.state] as const) : []);
-            const currentVideoIds = new Set(clips.filter(clip => verifySelectedOutputs
-                ? selectedOutputs.get(key(clip.nodeId, clip.segmentId)) === "current" : clip.hasVideo).map(clip => clip.targetId));
-            const reviewVideoIds = new Set(clips.filter(clip => !currentVideoIds.has(clip.targetId) &&
+            const currentVideoIds = new Set(live.filter(clip => selectedOutputs.get(key(clip.nodeId, clip.segmentId)) === "current").map(clip => clip.targetId));
+            const reviewVideoIds = new Set(live.filter(clip => !currentVideoIds.has(clip.targetId) &&
                 selectedOutputs.get(key(clip.nodeId, clip.segmentId)) === "unverified").map(clip => clip.targetId));
             const assetKeys = Object.values(draft?.director?.assets || {}).flatMap((asset: any) => typeof asset?.storageKey === "string" && asset.storageKey ? [asset.storageKey] : []);
             const archivedAssets = assetKeys.length ? Number(countArchivedAssets.get(JSON.stringify(assetKeys))?.total || 0) : 0;
@@ -2237,9 +2260,9 @@ export class BackendDatabase {
                 shots: Array.isArray(source.shots) ? source.shots.length : 0,
                 segments: segments.length,
                 videoClips: currentVideoIds.size,
-                archivedVideoClips: count("hasArchivedVideo"),
+                archivedVideoClips: count(clips, "hasArchivedVideo"),
                 reviewVideoClips: reviewVideoIds.size,
-                promptClips: count("hasPrompt"),
+                promptClips: count(live, "hasPrompt"),
                 keyframesSkipped: draft?.settings?.storyboardImageMode === "skip",
                 keyframes: draft?.keyframes && typeof draft.keyframes === "object" ? Object.keys(draft.keyframes).length : 0,
                 assets: archivedAssets,

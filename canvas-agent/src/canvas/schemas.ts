@@ -367,6 +367,10 @@ export const toolInputSchemas = {
       .describe("最多返回多少个节点摘要，默认 30，最大 200；节点较多时按需指定更大的 limit"),
   }),
   canvas_next: canvasProjectSchema.extend({
+    section: z.enum(["blockers", "clips", "warnings", "humanReview", "unavailableTasks"]).optional().describe("只读指定明细集合；带 offset/pageSize 时默认 blockers。各集合的总数始终是完整范围"),
+    offset: z.number().int().nonnegative().optional().describe("指定明细集合的零基偏移；也可使用 pages 中与快照绑定的 nextRead"),
+    pageSize: z.number().int().min(1).max(100).optional().describe("每页条数，最多 100"),
+    cursor: z.string().min(1).optional().describe("随同一 section 的 nextRead 原样传回，不与 offset 混用"),
     view: z
       .enum(["compact", "full"])
       .optional()
@@ -889,7 +893,7 @@ export const toolDescriptions: Record<ToolName, string> = {
   canvas_inspect:
     "选择画布或读取选区用 view:context，仅返回项目与真实选区，不读模型目录；省略 view 保持完整检查。已知节点 ID 直接定向读取或操作。",
   canvas_next:
-    "一次判明当前画布的生产阶段和唯一下一步：返回 stage（identity/scene/clip-plan/clip-run/deliver）、settled 账本、blockers（含分级与处置）、唯一 nextAction、需要人眼确认的锚点，一次项目快照内派生，不逐项读取。只给建议，不自动执行、不替代提交前预检与人工确认；nextAction 已可执行时直接照做，不要再自行逐个查状态。",
+    "一次判明当前画布的生产阶段和唯一下一步。pages 列出各明细集合的完整数量、本页数量与可直接续读的 nextRead；用 section/offset/pageSize 可按页读取，按 blockerCountsByCode 找出全部阻断原因。返回 stage（identity/scene/clip-plan/clip-run/deliver）、settled 账本、blockers（含分级与处置）、唯一 nextAction、需要人眼确认的锚点，一次项目快照内派生，不逐项读取。只给建议，不自动执行、不替代提交前预检与人工确认；nextAction 已可执行时直接照做，不要再自行逐个查状态。",
   canvas_get_state:
     "读取当前画布。projectId 未指定时优先使用本会话固定画布或浏览器聚焦画布；两者都没有且全库只有一张画布时，自动将它设为本会话活动画布。多张画布时需显式指定 projectId 或先选择活动画布。默认按 100 个节点分页返回目录摘要（id/type/title/generationMode）；用 nextNodeOffset 继续读取到末页。view: graph 同样分页读取布局和相关连线。已知 nodeIds 时用 projection:summary/media/generation 读取基本信息、活动媒体或保存配置，不含正文/历史；显式投影默认不带连线，可用 includeConnections 开启。省略 projection 默认带相关连线，重历史以计数代替；需要完整历史请显式传 projection:full。完整目录读完后可用 projectId + ifRevision 复查是否变化。H3 时间线用 h3_get_node 读取稳定 Clip ID。",
   canvas_get_selection: "读取当前网页画布选区。默认只返回选中节点摘要；需要完整节点正文时传 view='full'，或按返回的 nodeIds 用 canvas_get_state 定向读取。",
@@ -994,5 +998,5 @@ export const toolDescriptions: Record<ToolName, string> = {
   director_subagent: directorSubagentDescription,
   production_get_clip_refresh: "按 owner 和原 operationId 查询 Clip 定向刷新。传 production_edit 的 operationId 可汇总该编辑登记的全部目标。默认返回短状态。诊断和目标按 offset/pageSize 分页。queued/running 沿原 ID 查询，blocked/failed 不继续轮询终态。只读，不提交媒体。",
   production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）与片段重复参考（DUPLICATE_REFERENCE_MEDIA）。默认每页 20 条、最多 50 条，用 cursor 续读。",
-  production_diagnose_clips: "只读逐段核对当前 H3 成片、可用性和所选归档的实际宽高、时长、提交回执（有证据时）；正文历史基线与哈希只是比对线索，不决定成片是否有效。nodeIds 优先于 nodeId，支持 offset/pageSize 分页。",
+  production_diagnose_clips: "只读逐段核对当前 H3 成片、可用性和所选归档的实际宽高、时长、提交回执（有证据时）；正文历史基线与哈希只是比对线索，不决定成片是否有效。nodeIds 优先于 nodeId，支持 offset/pageSize 分页（total 为全范围；returnedCount 为本页，nextOffset 为下一页）。只存于活动 H3 节点、没有制作稿绑定的 Clip 也保留，不假定归属。",
 };

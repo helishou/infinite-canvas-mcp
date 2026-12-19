@@ -427,3 +427,18 @@ test("h3_run_all_clips waitForCompletion 缺省保持旧行为（立即返回摘
     assert.equal(result.status, "queued");
     assert.equal("wait" in result, false);
 });
+
+test("H3 reference inspection accepts a new unselected outfit and identifies a removed selected outfit without writing", async () => {
+    const { project, calls, handlers } = fixture();
+    const input = { projectId: "project-1", nodeId: "h3-1", segmentId: "s2" };
+    await handlers.h3_bind_existing_character_groups!({ ...input, characters: [{ characterNodeId: "character-1", selectedOutfitStorageKeys: ["image:2"] }] });
+    const actor = project.nodes[1];
+    const selectedImage = actor.metadata.characterImages[1];
+    actor.metadata.characterImages.unshift({ ...selectedImage, storageKey: "image:4", url: "https://media.test/4.png" });
+    const view: any = await handlers.h3_get_clip_references!(input);
+    assert.equal(view.references[0].storageKey, "image:2");
+    assert.equal(view.issues.some((issue: any) => issue.severity === "error"), false);
+    actor.metadata.characterImages = actor.metadata.characterImages.filter((image: any) => image.storageKey !== "image:2");
+    await assert.rejects(handlers.h3_set_reference_bindings!({ ...input, bindings: [] }), /image:2.*h3CharacterGroups/);
+    assert.equal(calls.length, 1, "invalid edit must be rejected before sending an ops command");
+});

@@ -22,6 +22,7 @@ import { readSegmentExecutions, segmentExecutionTargets } from "../drama/segment
 import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/video-reprocess.js";
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
@@ -200,10 +201,14 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 }
                 return sceneDigests.get(key);
             };
-            for (const [targetId, { clip: segment }] of targets) {
+            const evidence = [...targets.values()].some(({ clip }) => clip.resultStorageKey || (Array.isArray(clip.results) && clip.results.length))
+                ? new Map(new H3RunPlanner(createStores(backend)).selectedOutputStates(project).map(r => [JSON.stringify([r.nodeId, r.segmentId]), r.state])) : undefined;
+            for (const [targetId, { clip: segment, nodeId, segmentId }] of targets) {
                 if (typeof segment?.promptCustom === "boolean") customSegments[targetId] = segment.promptCustom;
                 const bindings = collectBindings(segment, sharedKeys, sourceById.get(targetId)?.referenceOverrides);
                 const state = collectClipState(segment, bindings);
+                state.selectedVideo = { canvasRevision: Number(project.revision || 0), nodeId, segmentId, storageKey: String(segment.resultStorageKey || ""),
+                    state: evidence?.get(JSON.stringify([nodeId, segmentId])) ?? "none" };
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
                     && (segment.storyboardCompositeEnabled === true

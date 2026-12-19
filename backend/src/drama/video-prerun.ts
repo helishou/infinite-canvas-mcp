@@ -44,7 +44,17 @@ export type PrerunVideoGeometry = {
     previous: { width: number; height: number; durationMs: number | null } | null;
 };
 
+export type PrerunEngineCheck = {
+    model: string;
+    status: "verified_model" | "missing" | "unverified" | "incompatible";
+    resolvedModel?: string;
+    workflowRevision?: string;
+    /** A model descriptor does not attest the installed node set of the eventual execution worker. */
+    runner: "not_verified";
+};
+
 export type PrerunSegment = {
+    engineCheck?: PrerunEngineCheck;
     /** Position in the episode, independent of the requested subset. */
     episodeIndex?: number;
     dependencyIssue?: string;
@@ -71,6 +81,7 @@ export type PrerunSegment = {
 };
 
 export type PrerunItem = {
+    engineCheck?: PrerunEngineCheck;
     index: number;
     nodeId: string;
     segmentId: string;
@@ -237,6 +248,7 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         const model = String(segment.model || input.model || "");
         const spec = [model, duration > 0 && Number.isFinite(duration) ? `${duration}秒` : ""].filter(Boolean).join(" · ");
         const item: PrerunItem = {
+            ...(segment.engineCheck ? { engineCheck: segment.engineCheck } : {}),
             index: segment.episodeIndex ?? index,
             nodeId: String(segment.nodeId || ""),
             segmentId: String(segment.segmentId || ""),

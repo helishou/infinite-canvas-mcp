@@ -1,6 +1,8 @@
 import { exactH3TailFrameKey } from "@basketikun/canvas-agent/runtime-fields";
 import { h3BoundaryKey, indexH3Boundaries, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { createHash } from "node:crypto";
+import { isH3NodeType } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
+import { effectiveCanvasNodeType } from "./image-references.js";
 import { h3PromptContent } from "./h3-params.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
 import { recordOf } from "./h3-run-input.js";
@@ -24,7 +26,7 @@ export type H3ClipDiagnosis = {
     projectId: string; revision: number; ownerId: string | null;
     publishedVersion: number | null; productionRevision: number | null;
     baseline: H3ClipBaseline | null;
-    total: number; offset: number; pageSize: number; truncated: boolean; nextOffset?: number;
+    total: number; returnedCount: number; offset: number; pageSize: number; truncated: boolean; nextOffset?: number;
     counts: { match: number; different: number; unavailable: number; missingLive: number };
     rows: H3ClipDiagnosisRow[];
 };
@@ -33,7 +35,7 @@ const normalizedPromptHash = (prompt: unknown) =>
     typeof prompt === "string" && prompt.trim() ? createHash("sha256").update(h3PromptContent(prompt)).digest("hex") : null;
 
 function compareRow(nodeId: string, segment: Record<string, unknown>, required: { promptContentHash?: string; sourceHash?: string; targetId?: string } | null, baseline: H3ClipBaseline | null): H3ClipDiagnosisRow {
-    const targetId = required?.targetId || String(recordOf(segment.productionClipProjection).targetId || segment.id || "");
+    const targetId = required?.targetId || String(recordOf(segment.productionClipProjection).targetId || (required ? segment.id : "") || "") || null;
     const livePromptHash = normalizedPromptHash(segment.prompt);
     const publishedPromptHash = required?.promptContentHash || null;
     const promptState: H3ClipDiagnosisRow["promptState"] = !livePromptHash || !publishedPromptHash ? "unavailable"
@@ -46,7 +48,8 @@ function compareRow(nodeId: string, segment: Record<string, unknown>, required: 
     const code = promptState === "different" ? authored ? "CLIP_TEXT_DIFFERS_FROM_AUTHORED" : "CLIP_TEXT_DIFFERS_FROM_PUBLISHED"
         : promptState === "unavailable" ? "CLIP_TEXT_NOT_COMPARABLE"
         : sourceState === "different" ? "CLIP_SOURCE_HASH_DIFFERS" : authored ? "CLIP_MATCHES_AUTHORED" : "CLIP_MATCHES_PUBLISHED";
-    const reason = promptState === "different"
+    const reason = !targetId && !required ? "活动 H3 画布 Clip 未绑定制作稿目标；仅报告现场证据，不推定其制作稿归属。"
+        : promptState === "different"
         ? authored ? "现场正文与当前制作稿的历史正文基线不同（画布契约允许手动编辑，仅供参考）。" : "现场正文与最新发布的历史正文基线不同（画布契约允许手动编辑，仅供参考）。"
         : promptState === "unavailable" ? (livePromptHash ? authored ? "当前制作稿缺该段历史正文基线或哈希，无法比对。" : "发布稿缺该段历史正文基线或哈希，无法比对。" : "现场该段没有正文，无法比对。")
         : sourceState === "different" ? authored ? "现场记录的导演源哈希落后于当前制作稿。" : "现场记录的导演源哈希落后于当前发布源。" : authored ? "现场正文与导演源哈希均与当前制作稿一致。" : "现场正文与导演源哈希均与发布稿一致。";
@@ -152,7 +155,7 @@ export function diagnoseH3Clips(stores: Stores, input: { projectId: string; node
             if (!segmentId) continue;
             if (metadata.productionArchiveLabel) continue;
             const required = requirements?.clips.find(item => item.nodeId === nodeId && item.segmentId === segmentId);
-            if (!required && !segment.directorEngine && !recordOf(segment.productionClipProjection).targetId) continue;
+            if (!required && !segment.directorEngine && !recordOf(segment.productionClipProjection).targetId && !isH3NodeType(effectiveCanvasNodeType(node))) continue;
             const key = `${nodeId}\u0000${segmentId}`;
             seen.add(key);
             segmentsByKey.set(key, segment);
@@ -197,7 +200,7 @@ export function diagnoseH3Clips(stores: Stores, input: { projectId: string; node
         projectId: input.projectId, revision: Number(project.revision || 0), ownerId: (requirements || published)?.ownerId || null,
         publishedVersion: published?.version ?? null, productionRevision: (requirements || published)?.revision ?? null,
         baseline,
-        total: rows.length, offset, pageSize, truncated, ...(truncated ? { nextOffset: offset + page.length } : {}),
+        total: rows.length, returnedCount: page.length, offset, pageSize, truncated, ...(truncated ? { nextOffset: offset + page.length } : {}),
         counts: {
             match: counted("match"), different: counted("different"), unavailable: counted("unavailable"),
             missingLive: rows.filter(row => row.code === "CLIP_MISSING_ON_CANVAS").length,

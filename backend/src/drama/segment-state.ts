@@ -40,7 +40,7 @@ export type SegmentPromptWriteTask = {
 };
 
 /** 画布段 status 的规范化态；空 / idle 等不可确证的出片态不下发（undefined）。 */
-export type VideoStatus = "ready" | "failed" | "running" | "queued" | "cancelled" | "stale";
+export type VideoStatus = "ready" | "failed" | "running" | "queued" | "cancelled" | "stale" | "unverified" | "history_only" | "archive_missing";
 
 /** 提交请求的可观测真值；任何字段没有来源就缺省，不编造。 */
 export type SegmentRequestState = {
@@ -55,7 +55,9 @@ export type SegmentRequestState = {
 };
 
 /** 画布 H3 段的真实字段（只读拷贝）。 */
+type SelectedVideo = { canvasRevision: number; nodeId: string; segmentId: string; storageKey: string; state: import("../canvas/h3-run-planner.js").H3SelectedOutputState | "none" };
 export type SegmentStateClip = {
+    selectedVideo?: SelectedVideo;
     status?: string;
     /** 画布段上直写的提示词（新版制作台不再编译，提示词真值就在画布段）。 */
     prompt?: string;
@@ -113,6 +115,7 @@ export type SegmentReferenceState = {
 };
 
 export type SegmentState = {
+    selectedVideo?: SelectedVideo;
     promptStatus: PromptStatus;
     sceneSubmission?: SegmentStateClip["sceneSubmission"];
     _promptStateFallback?: true;
@@ -265,6 +268,10 @@ function deriveReferences(bindings: SegmentStateBinding[] | undefined, segment: 
 function deriveVideoStatus(clip: SegmentStateClip | undefined): VideoStatus | undefined {
     if (!clip) return undefined;
     if ((!clip.execution?.status || clip.execution.status === "succeeded") && clip.inputOutdated === true) return "stale";
+    if (clip.selectedVideo && !["error", "failed", "loading", "running", "queued", "awaiting_confirmation", "cancelled"].includes(String(clip.status))) {
+        const state = clip.selectedVideo.state;
+        return state === "current" ? "ready" : state === "outdated" ? "stale" : state === "none" ? undefined : state;
+    }
     switch (str(clip.status).trim().toLowerCase()) {
         case "success":
         case "succeeded":
@@ -289,6 +296,7 @@ function deriveVideoStatus(clip: SegmentStateClip | undefined): VideoStatus | un
 /** 上一段视频是否已有可用成片；只在画布 clip 有真值时给布尔，否则 undefined。 */
 function previousVideoReadyOf(clip: SegmentStateClip | undefined): boolean | undefined {
     if (!clip) return undefined;
+    if (clip.selectedVideo) return clip.selectedVideo.state === "current";
     if (clip.inputOutdated === true) return false;
     const status = str(clip.status).trim().toLowerCase();
     if (status === "success" || status === "succeeded" || status === "ready") return true;
@@ -374,6 +382,7 @@ export function deriveSegmentState(
     if (waitReason) base.waitReason = waitReason;
 
     // 视频态 / 请求真值与提示词 artifact 无关，任何状态下都按段真实 clip 字段下发。
+    if (clip?.selectedVideo) base.selectedVideo = clip.selectedVideo;
     const videoStatus = deriveVideoStatus(clip);
     if (videoStatus) base.videoStatus = videoStatus;
     if (clip?.execution) {

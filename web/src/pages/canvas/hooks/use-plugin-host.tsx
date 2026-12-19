@@ -3,7 +3,7 @@
 // Fast Refresh 会沿用旧 fiber 的 hook 链，让 CanvasSurface 后续的 useState 拿到错位槽位并抛
 // "Should have a queue"。此指令让本模块更新时强制重挂载所有使用者，而不是就地刷新。
 import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type MutableRefObject, type SetStateAction } from "react";
-import { previewH3Generation, fetchProductionClipNumbers, fetchProductionReadiness, fetchBackendH3Defaults, saveBackendH3Defaults, resetBackendH3Defaults } from '@/services/backend-api';
+import { fetchSelectedClipOutputs, type SelectedClipOutputState, previewH3Generation, fetchProductionClipNumbers, fetchProductionReadiness, fetchBackendH3Defaults, saveBackendH3Defaults, resetBackendH3Defaults } from '@/services/backend-api';
 import { productionReadinessStore, computeNodeReadinessRollup, type ClipReadinessState } from "@/stores/canvas/production-readiness";
 import { useTranslation } from "react-i18next";
 
@@ -81,6 +81,35 @@ export function usePluginHost(params: PluginHostParams) {
     const [clipNumbers, setClipNumbers] = useState<Record<string, number>>({});
     const [clipReadiness, setClipReadiness] = useState<Record<string, ClipReadinessState>>({});
     const productionOwners = [...new Set(nodes.filter(node => node.metadata?.productionOwnerId).map(node => String(node.metadata?.productionOwnerId)))].sort().join("|");
+    const revision = useCanvasStore(s => s.backendRevisions[projectId] ?? s.projects.find(p => p.id === projectId)?.revision);
+    const hasOutput = nodes.some(n => !n.metadata?.productionArchiveLabel && Array.isArray(n.metadata?.segments)
+        && n.metadata.segments.some(s => s.resultStorageKey || (Array.isArray(s.results) && s.results.length)));
+    const [outputEvidence, setEvidence] = useState<{ projectId: string; revision: number; states: Record<string, SelectedClipOutputState> }>();
+    useEffect(() => {
+        if (!hasOutput || revision === undefined) return;
+        let latest = 0;
+        const controller = new AbortController();
+        const refresh = async () => {
+            const request = ++latest;
+            try {
+                const result = await fetchSelectedClipOutputs(projectId, controller.signal);
+                if (!controller.signal.aborted && request === latest && result.revision === revision) {
+                    setEvidence({ projectId: result.projectId, revision, states: Object.fromEntries(
+                        result.selectedOutputs.map(row => [JSON.stringify([row.nodeId, row.segmentId]), row.state])) });
+                }
+            } catch { if (!controller.signal.aborted && request === latest) setEvidence(undefined); }
+        };
+        const onSettings = (event: Event) => {
+            const value = (event as CustomEvent).detail;
+            if ((value?.type === "drama-production.updated" && [projectId, ...productionOwners.split("|")].includes(value.entityId))
+                || (value?.type === "settings.updated" && value.entityId === "plugin:minimax-h3:defaults:v1")) { setEvidence(undefined); void refresh(); }
+        };
+        void refresh();
+        window.addEventListener("backend-event", onSettings);
+        window.addEventListener("backend-connected", refresh);
+        return () => { controller.abort(); window.removeEventListener("backend-event", onSettings); window.removeEventListener("backend-connected", refresh); };
+    }, [projectId, hasOutput, revision, productionOwners]);
+    const clipOutputStates = hasOutput && outputEvidence?.projectId === projectId && outputEvidence?.revision === revision ? outputEvidence.states : undefined;
     // 片段目标集合（新增、删除或重投影 Clip）变化时重新拉取编号；不参与清空判断，避免整排卡片先闪 "?"。
     const productionTargets = [...new Set(nodes.flatMap(node => Array.isArray(node.metadata?.segments)
         ? node.metadata.segments.map(segment => String((segment?.productionClipProjection as { targetId?: string } | undefined)?.targetId || "")).filter(Boolean)
@@ -376,9 +405,9 @@ export function usePluginHost(params: PluginHostParams) {
             generationLogs,
             production: { ...createProductionEditing(projectId, graphAccess.getNode, () => flushCanvasProjectBeforeGeneration(projectId), project => {
                 if (project.id === projectId) applyBackendCanvasEvent({ type: "canvas.updated", entityId: projectId, revision: project.revision, payload: project }, true);
-            }), clipNumbers, clipReadiness },
+            }), clipNumbers, clipReadiness, clipOutputStates },
         }),
-        [applyAgentOps, generationLogs, graphAccess, h3Defaults, openAssetPicker, openMediaPreview, pluginAi, projectId, references, setNodes, clipNumbers, clipReadiness],
+        [applyAgentOps, generationLogs, graphAccess, h3Defaults, openAssetPicker, openMediaPreview, pluginAi, projectId, references, setNodes, clipNumbers, clipReadiness, clipOutputStates],
     );
 
     const renderPluginPanel = useCallback(

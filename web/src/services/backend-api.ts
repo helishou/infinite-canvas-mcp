@@ -290,6 +290,11 @@ export function fetchBackendProjects(summary = false) {
     return sharedGet<{ ok: boolean; projects?: Record<string, unknown>[] }>(`/canvas/projects${summary ? "?summary=true" : ""}`);
 }
 
+export type SelectedClipOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only" | "none";
+export function fetchSelectedClipOutputs(id: string, signal?: AbortSignal) {
+    return request<{ projectId: string; revision: number; selectedOutputs: Array<{ nodeId: string; segmentId: string; state: SelectedClipOutputState }> }>(
+        "GET", `/canvas/projects/${encodeURIComponent(id)}?view=selected-outputs`, undefined, { signal });
+}
 export function fetchBackendProject(id: string, summary = false, signal?: AbortSignal) {
     return request<{ ok: boolean; project: Record<string, unknown> }>("GET", `/canvas/projects/${encodeURIComponent(id)}${summary ? "?summary=true" : ""}`, undefined, { signal });
 }
@@ -802,6 +807,7 @@ export type CompareEntityChange = { id: string; fields: CompareFieldChange[] };
 export type ComparePromptChange = { id: string; fromHash: string; toHash: string };
 /** 逐clip成片真值：storageKey/durationMs 都来自 clip_video_versions（画布段结果 + media_files）。 */
 export type ClipVideoTruth = {
+    outputState?: SelectedClipOutputState;
     clipId: string; segmentId: string; title: string; storageKey: string; durationMs: number | null;
     /** 前端统一派生按 targetId 对齐制作稿段；后端 clipId 即制作稿 segment id，在读取侧补齐。 */
     targetId?: string;
@@ -917,6 +923,10 @@ export function reprocessSegmentVideo(episodeId: string, segmentId: string) {
 
 /** 批量生成前只读体检（影策 preflight 移植）：逐段绿/黄/红 + issues，不创建任务、不写库、不扣费。 */
 export type VideoPrerunItem = {
+    engineCheck?: {
+        model: string; status: "verified_model" | "missing" | "unverified" | "incompatible";
+        resolvedModel?: string; workflowRevision?: string; runner: "not_verified";
+    };
     index: number;
     nodeId: string;
     segmentId: string;

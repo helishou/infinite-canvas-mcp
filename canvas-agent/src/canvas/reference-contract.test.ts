@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import { characterGroupBindings, compileReferenceSubmission, normalizeReferenceRole } from "./reference-contract.js";
+import { assertReferenceCompilation, characterGroupBindings, compileReferenceSubmission, normalizeReferenceRole } from "./reference-contract.js";
 
 test("legacy director identity references normalize to H3 character_identity, not other", () => {
     assert.equal(normalizeReferenceRole("identity"), "character_identity");
@@ -520,4 +520,51 @@ test("Ref2VA coalesces distinct scene archive keys only when trusted digests and
     assert.equal(compiled.compiledPrompt, "水底 <Picture 1> <Picture 1>，下一角度 <Picture 2>，尾帧 <Picture 3>。");
     assert.equal(compileReferenceSubmission({}, segment, { collapseSceneSlots: true }).references.length, 4);
     assert.equal(compileReferenceSubmission({}, segment, { collapseSceneSlots: true, sceneDigest: () => "not-a-digest" }).references.length, 4);
+});
+
+test("appending/reordering the source catalog keeps enabled media slots and Picture ordinals unchanged", () => {
+    const base = groupSegment([]);
+    const outfits = characterGroupBindings(base.h3CharacterGroups["group-1"]);
+    const scene = { id: "scene", assetId: "scene", label: "雪庭院", role: "scene", mediaType: "image", storageKey: "image:scene", enabled: true, tags: [], usage: "reference" };
+    const segment = { ...base, referenceBindings: [outfits[1], scene, outfits[0]], referenceOrder: [outfits[1].id, scene.id, outfits[0].id],
+        prompt: "<Picture 1> / <Picture 2> / <Picture 3>" };
+    const original = structuredClone(segment);
+    const read = (project: Record<string, unknown>) => {
+        const compiled = compileReferenceSubmission(project, segment);
+        assertReferenceCompilation(compiled);
+        return [compiled.compiledPrompt, compiled.references.map(ref => [ref.id, ref.token, ref.storageKey])];
+    };
+    const value = read(groupProject);
+    const older = characterNode.metadata.characterImages;
+    const project = { nodes: [{ ...characterNode, metadata: { ...characterNode.metadata,
+        characterImages: [{ ...older[0], storageKey: "image:new" }, older[1], older[0]],
+    } }] };
+    assert.deepEqual(read(project), value);
+    assert.deepEqual(segment, original);
+});
+
+test("a URL-only selected group outfit does not follow a conflicting catalog cover or legacy binding", () => {
+    const selectedUrl = "https://media.test/exact.png";
+    const source = { ...characterNode, metadata: { ...characterNode.metadata, characterImages: [{ url: selectedUrl, outfit: "常服" }] } };
+    const segment = groupSegment([]);
+    const group = segment.h3CharacterGroups["group-1"];
+    group.outfits = [{ ...group.outfits[0], url: selectedUrl, storageKey: "" }];
+    const [derived] = characterGroupBindings(group);
+    const project = { nodes: [source], referenceCatalog: [{ id: derived.assetId, mediaType: "image", role: "character_identity",
+        label: "主图", tags: [], storageKey: "image:wrong", url: "https://media.test/wrong.png" }] };
+    const result = compileReferenceSubmission(project, { ...segment, referenceBindings: [{ ...derived, storageKey: "image:wrong" }] });
+    assertReferenceCompilation(result);
+    assert.equal(result.references[0]?.url, selectedUrl);
+    assert.equal(result.references[0]?.storageKey, undefined);
+});
+
+test("missing selected group media remains blocked instead of quietly switching to a same-name outfit", () => {
+    const segment = groupSegment([]);
+    const prior = characterNode.metadata.characterImages;
+    const project = { nodes: [{ ...characterNode, metadata: { ...characterNode.metadata, characterImages: [
+        { ...prior[0], storageKey: "image:other-copy" }, prior[1],
+    ] } }] };
+    const result = compileReferenceSubmission(project, segment);
+    assert.throws(() => assertReferenceCompilation(result), /image:a.*h3CharacterGroups/);
+    assert.ok(!result.references.some(ref => ref.storageKey === "image:other-copy"));
 });

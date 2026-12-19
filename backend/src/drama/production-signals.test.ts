@@ -26,7 +26,7 @@ test("production signals count only current authored Clips and active archived v
             bytes: 1, width: 1, height: 1, durationMs: null, createdAt: now });
     }
     assert.deepEqual(db.listEpisodeProductionSignals(["ep"]).ep, {
-        shots: 1, segments: 3, videoClips: 1, archivedVideoClips: 2, reviewVideoClips: 0, promptClips: 1, keyframesSkipped: true,
+        shots: 1, segments: 3, videoClips: 0, archivedVideoClips: 2, reviewVideoClips: 0, promptClips: 1, keyframesSkipped: true,
         keyframes: 0, assets: 1, hasFinal: false,
     });
     const verified = db.listEpisodeProductionSignals(["ep"], canvasId => {
@@ -40,4 +40,12 @@ test("production signals count only current authored Clips and active archived v
     assert.equal(verified.videoClips, 0);
     assert.equal(verified.archivedVideoClips, 2);
     assert.equal(verified.reviewVideoClips, 1);
+
+    const duplicate = (id: string, meta: Record<string, unknown>) => ({ type: "add_node", id, nodeType: "minimax-h3", position: { x: 0, y: 0 },
+        metadata: { ...meta, segments: [{ id, prompt: "duplicate", resultStorageKey: "video:first", productionClipProjection: { targetId: "clip-1" } }] } });
+    db.applyCanvasProjectOperations("canvas", undefined, [duplicate("foreign", { productionOwnerId: "another" })] as never);
+    const proofs = () => ["h3", "foreign", "contested"].map(id => ({ nodeId: id, segmentId: id === "h3" ? "mapped" : id, state: "current" as const }));
+    assert.equal(db.listEpisodeProductionSignals(["ep"], proofs).ep!.videoClips, 1);
+    db.applyCanvasProjectOperations("canvas", undefined, [duplicate("contested", {})] as never);
+    assert.equal(db.listEpisodeProductionSignals(["ep"], proofs).ep!.videoClips, 0, "two claims are ambiguous in Studio and must also be ambiguous in the episode signal");
 });

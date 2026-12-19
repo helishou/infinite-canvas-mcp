@@ -1,3 +1,4 @@
+import { MAX_TOOL_OUTPUT_BYTES } from "./mcp-payload-limit.js";
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
 import { compileH3Submission } from "./canvas/h3-clip-compilation.js";
 import { normalizeTaskMode } from "./canvas/h3-run-input.js";
@@ -1034,8 +1035,12 @@ async function executeDirectCanvasTool(
     const projection = canvasStateProjection(input);
     const nodeIds = Array.isArray(input.nodeIds) ? input.nodeIds.map(String) : undefined;
     const project = nodeIds || input.view === "graph"
-      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds, { ...input, projection }) : await fetchCurrentCanvasProject(config, projectId)
+      ? nodeIds ? await fetchCanvasProjectNodes(config, projectId, nodeIds, { ...input, projection }) : await fetchCanvasProjectById(config, projectId || await onlyCanvasProjectId(config), `&view=mcp-graph&nodeOffset=${Number(input.nodeOffset ?? 0)}&nodeLimit=${Number(input.nodeLimit ?? 100)}`)
       : await fetchCanvasProjectIndex(config, projectId, input.ifRevision as number | undefined);
+    if (!nodeIds && input.view === "graph" && (project as Record<string, unknown>).readView === "mcp-graph") {
+      const { readView: _, ...page } = project as Record<string, unknown>;
+      return page;
+    }
     // Older remote Backends may ignore additive query parameters. Never expose their full snapshot as a lightweight view.
     return projection !== undefined && (project as Record<string, unknown>).projection === projection
       ? project : compactProjectSummary(project as Record<string, unknown>, input);
@@ -3503,7 +3508,7 @@ type CanvasNextClip = {
   characterGroups: number;
   referenceError?: string;
   hasResult: boolean;
-  outputState?: "current" | "outdated" | "unverified" | "archive_missing";
+  outputState?: import("./canvas/h3-run-planner.js").H3SelectedOutputState;
   firstResultKey?: string;
   outdated: boolean;
   failure?: Record<string, unknown>;
@@ -3577,7 +3582,7 @@ async function buildCanvasNext(
         hasResult: outputState === "current",
         outputState,
         firstResultKey: resultStorageKey || undefined,
-        outdated: segment.inputOutdated === true,
+        outdated: outputState === "outdated" || segment.inputOutdated === true,
       } satisfies CanvasNextClip;
     });
   });
@@ -3595,16 +3600,12 @@ async function buildCanvasNext(
     for (const clip of clips) {
       if (!clip.taskId) continue;
       const task = byId.get(clip.taskId);
-      if (!task) {
-        clip.hasResult = false;
-        continue;
-      }
+      if (!task) continue; // A pruned task does not invalidate a verified archived selection.
       clip.taskStatus = String(task.status || "");
       if (recordOf(task.failure).code) clip.failure = recordOf(task.failure);
       if (CLIP_FAILED_STATUSES.has(clip.taskStatus) || clip.taskStatus === "awaiting_confirmation"
           || CLIP_RUNNING_STATUSES.has(clip.taskStatus)) {
-        clip.status = clip.taskStatus;
-        clip.hasResult = false;
+        clip.status = clip.taskStatus; // Activity is separate from selected-output evidence.
       }
     }
   }
@@ -3628,7 +3629,7 @@ async function buildCanvasNext(
 
   const stage = !h3Nodes.length
     ? "clip-plan"
-    : clips.length && !noReference.length && clips.every((clip) => clip.hasResult)
+    : clips.length && !running.length && !waitingConfirmation.length && !failed.length && !noReference.length && clips.every((clip) => clip.hasResult)
       ? "deliver"
       : missingIdentity.length ? "identity"
         : missingScene.length ? "scene"
@@ -3706,7 +3707,7 @@ async function buildCanvasNext(
   const failedRead = failed.find(clip => clip.taskId && !missing.has(clip.taskId) && !clip.failure);
   const missingReferences = new Set(noReference);
   const ready = clips.find(clip => clip.nodeId && clip.segmentId && !clip.hasResult && clip.promptChars > 0
-    && !missingReferences.has(clip) && clip.status !== "awaiting_confirmation"
+    && clip.outputState !== "unverified" && !missingReferences.has(clip) && clip.status !== "awaiting_confirmation"
     && !CLIP_RUNNING_STATUSES.has(clip.status) && !CLIP_FAILED_STATUSES.has(clip.status) && !missing.has(clip.taskId));
   const unavailable = clips.find(clip => missing.has(clip.taskId));
   const readClip = (clip: CanvasNextClip, why: string) =>
@@ -3724,6 +3725,9 @@ async function buildCanvasNext(
       tool: "h3_preview_run", args: { projectId, nodeId: ready.nodeId, segmentId: ready.segmentId, runFromCurrent: false },
       why: "从这个 Clip 开始预检，核对预检返回的实际范围（潜空间续写可能纳入连续组）；只提交已获准的范围，并使用对应 planHash 与稳定幂等键",
     };
+    const needsReview = clips.find(clip => clip.outputState === "unverified" && !missing.has(clip.taskId));
+    if (needsReview) return { tool: "h3_get_clip", args: { projectId, nodeId: needsReview.nodeId, segmentId: needsReview.segmentId, include: ["result"] },
+      why: "已选视频有归档，但与当前输入的对应关系待核对；先查回执，不要把待核对等同于必须重生成" };
     if (unavailable) return { tool: "canvas_task_status", args: { taskId: unavailable.taskId }, why: "批量任务状态暂不可读；按原 taskId 确认，不要重提" };
     if (pending.length) return readClip(pending[0], "段有任务状态但无任务号；回读原段查任务，不要重提");
     if (failedRead) return { tool: "canvas_task_status", args: { taskId: failedRead.taskId }, why: "该段失败，先查原任务错误" };
@@ -3748,8 +3752,44 @@ async function buildCanvasNext(
     ...characterNodes.map((node) => ({ nodeId: String(node.id || ""), storageKey: activeMediaKeyOf(node), reason: "角色身份锚点，必须目视" })),
     ...sceneNodes.map((node) => ({ nodeId: String(node.id || ""), storageKey: activeMediaKeyOf(node), reason: "场景母图，必须目视" })),
     // 出片后最该人眼确认的是成片本身：给一条抽帧锚点，避免「都绿了但没人看过」。
-    ...(stage === "deliver" ? clips.slice(0, 1).map((clip) => ({ nodeId: clip.nodeId, storageKey: clip.firstResultKey, reason: "成片抽帧核对" })) : []),
-  ].filter((item) => Boolean(item.storageKey)).slice(0, 4);
+    ...(stage === "deliver" ? clips.map((clip) => ({ nodeId: clip.nodeId, storageKey: clip.firstResultKey, reason: "成片抽帧核对" })) : []),
+  ].filter((item) => Boolean(item.storageKey));
+  const section = String(input.section || (input.cursor !== undefined || input.offset !== undefined || input.pageSize !== undefined ? "blockers" : ""));
+  const blockerCountsByCode: Record<string, number> = Object.create(null);
+  for (const blocker of blockers) {
+    const code = String(blocker.code);
+    blockerCountsByCode[code] = (blockerCountsByCode[code] || 0) + 1;
+  }
+  const pages: Record<string, { total: number; returnedCount: number; offset: number; pageSize: number; truncated: boolean; nextOffset?: number; nextRead?: Record<string, unknown> }> = {};
+  function page<T>(name: string, items: T[], defaultSize: number, defaultVisible = true) {
+    const selected = section === name;
+    if (section && !selected) return [];
+    const size = selected ? Number(input.pageSize ?? defaultSize) : defaultSize;
+    const showing = selected || defaultVisible;
+    let offset = selected ? Number(input.offset ?? 0) : 0;
+    const cursor = selected ? input.cursor : undefined;
+    const stamp = () => crypto.createHash("sha256").update(JSON.stringify([projectId, revision, onlyNodeId, name, size, items])).digest("hex");
+    let fingerprint: string | undefined;
+    if (cursor !== undefined) {
+      const parts = /^(0|[1-9]\d*):([a-f0-9]{64})$/.exec(String(cursor));
+      if (input.offset !== undefined || !parts || !Number.isSafeInteger(Number(parts[1])) || Number(parts[1]) > items.length || parts[2] !== (fingerprint = stamp()))
+        throw Object.assign(new Error("INVALID_CURSOR: 诊断范围或内容已变化，请从该集合首页重读；cursor 不与 offset 混用"), { code: "INVALID_CURSOR" });
+      offset = Number(parts[1]);
+    }
+    const rows = showing ? items.slice(offset, offset + size) : [];
+    const next = offset + rows.length;
+    const truncated = next < items.length;
+    pages[name] = { total: items.length, returnedCount: rows.length, offset, pageSize: size, truncated,
+      ...(truncated ? { nextOffset: next, nextRead: { tool: "canvas_next", args: { projectId, ...(onlyNodeId ? { nodeId: onlyNodeId } : {}),
+        section: name, pageSize: size, cursor: next + ":" + (fingerprint ?? stamp()) } } } : {}) };
+    return rows;
+  }
+  const blockerPage = page("blockers", blockers, 12);
+  const clipPage = page("clips", clips, 50, view === "full");
+  const warningPage = page("warnings", unusedMissingMedia, 12);
+  const reviewPage = page("humanReview", humanReview, 4);
+  const unavailablePage = page("unavailableTasks", missingTaskIds, 32);
+
 
   return {
     ok: true,
@@ -3768,21 +3808,22 @@ async function buildCanvasNext(
       awaitingConfirmation: waitingConfirmation.length, missingPrompt: noPrompt.length,
       missingReference: noReference.length, done: clips.filter((clip) => clip.hasResult).length,
     },
-    blockers: blockers.slice(0, 12),
-    blockerCount: blockers.length,
-    ...(unusedMissingMedia.length ? { warnings: [{ code: "UNUSED_NODE_MEDIA_MISSING", nodeIds: unusedMissingMedia.slice(0, 12), count: unusedMissingMedia.length }] } : {}),
+    ...(!section || section === "blockers" ? { blockers: blockerPage } : {}),
+    blockerCount: blockers.length, blockerCountsByCode, pages,
+    ...(section === "unavailableTasks" ? { unavailableTasks: unavailablePage } : {}),
+    ...((!section && unusedMissingMedia.length) || section === "warnings" ? { warnings: [{ code: "UNUSED_NODE_MEDIA_MISSING", nodeIds: warningPage, count: unusedMissingMedia.length }] } : {}),
     nextAction,
-    humanReview,
+    ...(!section || section === "humanReview" ? { humanReview: reviewPage } : {}),
     budget: { reads: 1 + Number(taskIds.length > 0), writes: 0, limit: { reads: 3 } },
-    ...(view === "full" ? {
-      clips: clips.slice(0, 50).map((clip) => ({
+    ...((!section && view === "full") || section === "clips" ? {
+      clips: clipPage.map((clip) => ({
         nodeId: clip.nodeId, segmentId: clip.segmentId, ...(clip.title ? { title: clip.title } : {}),
         status: clip.status, ...(clip.taskStatus ? { taskStatus: clip.taskStatus } : {}),
         promptChars: clip.promptChars, referenceCount: clip.referenceCount, characterGroups: clip.characterGroups,
         hasResult: clip.hasResult, ...(clip.outputState ? { outputState: clip.outputState } : {}), ...(clip.outdated ? { outdated: true } : {}),
         ...(clip.failure ? { failure: clip.failure } : {}),
       })),
-      ...(clips.length > 50 ? { clipsTruncated: true } : {}),
+      ...(pages.clips.truncated ? { clipsTruncated: true } : {}),
     } : {}),
   };
 }
@@ -4101,14 +4142,6 @@ function continuityReadProjection(value: unknown, input: Record<string, unknown>
     },
   };
 }
-
-/** MCP 工具返回体硬上限（字节）。超过即报错，避免单次调用把模型上下文挤爆：
- *  实测 canvas_get_state 单次可返回 2.2M 字符（≈55 万 tokens），而 0.5 MiB 约合 13 万 tokens 的上限。
- *  可用环境变量 MCP_MAX_TOOL_OUTPUT_BYTES 覆盖；设为 0 表示关闭该保护。 */
-const MAX_TOOL_OUTPUT_BYTES = (() => {
-  const raw = Number(process.env.MCP_MAX_TOOL_OUTPUT_BYTES);
-  return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 512 * 1024;
-})();
 
 class McpPayloadOverflowError extends Error {
   readonly code = "OUTPUT_TOO_LARGE";

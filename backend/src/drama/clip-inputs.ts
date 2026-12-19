@@ -794,7 +794,8 @@ function applyClipLookSelection(segment: Record<string, any>, source: Record<str
     }
 }
 
-function reconcileSubjectImageReferences(segment: Record<string, any>, director: NonNullable<EpisodeProductionData["director"]>, group: EpisodeProductionData["clipGroups"][number], compiledBindings?: unknown) {
+function reconcileSubjectImageReferences(segment: Record<string, any>, director: NonNullable<EpisodeProductionData["director"]>,
+    group: EpisodeProductionData["clipGroups"][number], compiledBindings?: unknown, legacyArtifactBindings: readonly Record<string, any>[] = []) {
     if (!isSubjectPromptAssembly(director.source)) return;
     const subjects = (Array.isArray(director.source.subject_registry) ? director.source.subject_registry : []).map(object);
     const { subjectsById, subjectIdsBySourceNode } = formalSubjectIndexes(subjects);
@@ -809,11 +810,20 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
         const assetId = String(binding.assetId || "");
         if (assetId && bindingId) bindingsByAssetId.set(assetId, [...(bindingsByAssetId.get(assetId) || []), { subjectId, binding }]);
     }
-    const sourceShots = (Array.isArray(director.source.shots) ? director.source.shots : []).map(object);
+    const sourceShots = new Map((Array.isArray(director.source.shots) ? director.source.shots : []).map(object).map(shot => [String(shot.id || ""), shot]));
+    const clipShots = group.shotIds.map(id => sourceShots.get(id));
+    // Older artifacts can explicitly carry an approved standalone picture while
+    // their Shots lack Subject-picture metadata. An omitted field isn't an
+    // explicit empty list. Keep only the exact original artifact binding, not
+    // any legacy group snapshot, another outfit, or a same-name replacement.
+    const bindingProof = (row: Record<string, any>) => row.id && row.sourceNodeId && row.storageKey
+        ? JSON.stringify([row.id, row.sourceNodeId, row.storageKey, row.pictureBindingId || ""]) : "";
+    const legacyPictures = clipShots.length && clipShots.every(shot => shot && !Array.isArray(shot.subject_usages))
+        ? new Set(legacyArtifactBindings.filter(row => row.enabled !== false && !row.groupId && row.mediaType === "image").map(bindingProof).filter(Boolean))
+        : new Set<string>();
     const usedBindingIds = new Set<string>();
     const visuallyUsedSubjectIds = new Set<string>();
-    for (const shotId of group.shotIds) {
-        const shot = sourceShots.find(item => String(item.id || "") === shotId);
+    for (const shot of clipShots) {
         for (const usage of (Array.isArray(shot?.subject_usages) ? shot.subject_usages : []).map(object)) {
             const subjectId = String(usage.subjectId || ""), subject = subjectsById.get(subjectId);
             if (!subject) continue;
@@ -827,7 +837,7 @@ function reconcileSubjectImageReferences(segment: Record<string, any>, director:
     const additions = object(sourceSegment?.referenceOverrides).additions;
     const manualIds = new Set((Array.isArray(additions) ? additions : []).map(row => String(object(row).id || "")).filter(Boolean));
     const referenceIsUsed = (reference: Record<string, any>): boolean | undefined => {
-        if (manualIds.has(String(reference.id || ""))) return true;
+        if (manualIds.has(String(reference.id || "")) || (!reference.groupId && legacyPictures.has(bindingProof(reference)))) return true;
         const explicitSubjectId = String(reference.subjectId || "");
         const nodeId = String(reference.sourceNodeId || reference.nodeId || "");
         const nodeBindings = bindingsByNodeId.get(nodeId) || [];
@@ -1468,7 +1478,9 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                 mergedSegment.motionContextEnabled = segment.motionContextEnabled;
                 mergedSegment.videoContinuation = segment.videoContinuation;
             }
-            reconcileSubjectImageReferences(mergedSegment, data.director!, group, segment.referenceBindings);
+            const legacyArtifactBindings = mergedSegment.prompt === segment.prompt &&
+                object(segment.productionClipProjection).promptSourceMapAvailable === false ? compiledReferenceBindings : undefined;
+            reconcileSubjectImageReferences(mergedSegment, data.director!, group, segment.referenceBindings, legacyArtifactBindings);
             if (preserveManualCharacterGroups) {
                 const reconciledGroups = object(mergedSegment.h3CharacterGroups);
                 const formalGroups = Object.fromEntries(Object.entries(reconciledGroups).filter(([, value]) => isFormalCharacterGroup(value)));

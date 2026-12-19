@@ -4956,6 +4956,8 @@ export class DramaPipeline {
                                 real = undefined;
                             }
                         }
+                        // Archive evidence is a card/review fact, not a pending or stale generation job.
+                        if (!real && kind === "video" && ["unverified", "history_only", "archive_missing"].includes(status)) return;
                         const effectiveStatus = real ? String(real.status || "") : status;
                         const effectiveError = real ? String(real.error || "") : error;
                         // 从没提交过的段没有状态，不占队列；其余（含已完成）都列出来。

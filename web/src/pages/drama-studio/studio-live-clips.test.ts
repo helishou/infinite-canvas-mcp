@@ -65,3 +65,18 @@ test("two rows sharing a physical address cannot be navigated even when their fo
     nodes[0].metadata.segments.push(...makeNode("live", "different").metadata.segments);
     assert.throws(() => requireStudioLiveClip(studioLiveClipIndex(nodes, "ep", formal), "s"), /多个画布 Clip/);
 });
+
+test("selected-output proof is scoped to the same revision, carrier and media; history cannot promote itself", () => {
+    const canvas = { nodes: [live], revision: 8 };
+    const selected = { canvasRevision: 8, nodeId: "live", segmentId: "clip", storageKey: "video:live", state: "current" };
+    const withProof = (proof: object) => ({ director: { source: { segments: [{ id: "s", state: { selectedVideo: proof } }] } } });
+    const read = (proof: object) => selectStudioClipMedia(canvas, "ep", withProof(proof)).clips[0];
+    assert.equal(read(selected).outputState, "current");
+    for (const change of [{ canvasRevision: 7 }, { nodeId: "copy" }, { segmentId: "other" }, { storageKey: "video:older" }])
+        assert.equal(read({ ...selected, ...change }).outputState, "unverified");
+    const historical = structuredClone(canvas);
+    historical.nodes[0].metadata.segments[0].resultStorageKey = "";
+    const row = selectStudioClipMedia(historical, "ep", withProof(selected)).clips[0];
+    assert.equal(row.storageKey, "");
+    assert.equal(row.outputState, "history_only");
+});

@@ -2400,6 +2400,17 @@ test("legacy character-group display names normalize through the exact source no
     assert.equal(projected.result.status, "ready", JSON.stringify(projected.result));
     assert.equal(projected.segment?.h3CharacterGroups?.["group-role"]?.subjectId, subjectId, "display names are replaced by the registered stable Subject ID");
     assert.equal(projected.segment?.h3CharacterGroups?.["group-role"]?.outfitEnabled, false, "a formal group is not restored as manual after unused Shot references are reconciled");
+    assert.deepEqual(projected.segment?.referenceBindings.map((ref: any) => [ref.sourceNodeId, ref.storageKey, ref.groupId]), [
+        ["identity", "approved.png", undefined],
+    ], "the old prompt still uses its exact standalone archived input, not a reactivated group");
+    (director.source.shots as any[]).find(shot => shot.id === "s1").subject_usages = [];
+    director.sourceHash = directorHash(director.source);
+    for (const artifact of director.artifacts) {
+        artifact.sourceHash = director.sourceHash;
+        artifact.receipt.sourceHash = director.sourceHash;
+    }
+    const explicitEmpty = productionClipProjection(project, current.draft, group, group.segmentId!, existing);
+    assert.equal(explicitEmpty.result.referenceCount, 0, "an explicit empty Subject selection wins over legacy artifact fallback");
 });
 test("a changed formal Prompt marks the existing Clip input outdated", t => {
     const f = referenceClipFixture(t);

@@ -61,6 +61,8 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     ]));
     archive("next-done", "clip-1", 0);
     archive("next-done", "clip-2", 1);
+    db.createCanvasProject(projectWith("next-pruned-task", [clip("one", { runtimeTaskId: "purged", status: "success", resultStorageKey: "video:a" })]));
+    archive("next-pruned-task", "one", 0);
     db.createCanvasProject(projectWith("next-stale", [clip("stale", { status: "success", resultStorageKey: "video:a", prompt: "新版提示词" })]));
     const old = projectWith("next-stale", [clip("stale", { status: "success", resultStorageKey: "video:a" })]);
     archive("next-stale", "stale", 0, fingerprint(old, "stale", 0));
@@ -93,6 +95,9 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     db.createCanvasProject(projectWith("next-many", manyTaskIds.map((runtimeTaskId, i) =>
         clip(`clip-${i}`, { runtimeTaskId, status: "loading" }))));
     // 现场踩到的坑：段被标 cancelled 但没有任务号，裁决不能给出空 taskId 的动作。
+    const pagedIds = Array.from({ length: 145 }, (_, i) => "clip-" + (i + 1));
+    db.createCanvasProject(projectWith("next-paged", pagedIds.map((id, i) =>
+        clip(id, i < 62 ? { prompt: "" } : {}))));
     db.createCanvasProject(projectWith("next-orphan", [clip("clip-1", { status: "cancelled" }), clip("clip-2")]));
 
     db.createCanvasProject(projectWith("next-historical", [clip("clip-1", { results: [{ storageKey: "video:old" }] })]));
@@ -117,6 +122,43 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
         return JSON.parse(result.content.find((item: any) => item.type === "text").text);
     };
 
+    // The formerly silent samples returned only 12 of 62 blockers and 50 of 145 clips.
+    const diagnosis = await next("next-paged", { view: "full" });
+    assert.equal(diagnosis.blockerCount, 62);
+    assert.deepEqual(diagnosis.blockerCountsByCode, { PROMPT_MISSING: 62 });
+    assert.equal(diagnosis.pages.blockers.total, 62);
+    assert.equal(diagnosis.pages.blockers.returnedCount, 12);
+    assert.equal(diagnosis.pages.clips.total, 145);
+    const collected = async (section: string) => {
+        let current = diagnosis, calls = 1;
+        const items = [...current[section]];
+        while (current.pages[section].nextRead) {
+            const { tool, args } = current.pages[section].nextRead;
+            assert.equal(tool, "canvas_next");
+            const fetched = await next("next-paged", args);
+            assert.equal(fetched.pages[section].offset, items.length);
+            assert.equal(fetched.pages[section].returnedCount, fetched[section].length);
+            assert.deepEqual(fetched.nextAction, diagnosis.nextAction, "paging must not change the global verdict");
+            items.push(...fetched[section]); current = fetched;
+            assert.ok(++calls < 10);
+        }
+        assert.equal(current.pages[section].truncated, false);
+        return items;
+    };
+    assert.deepEqual((await collected("blockers")).map(item => [item.target, item.code]),
+        pagedIds.slice(0, 62).map(id => ["h3/" + id, "PROMPT_MISSING"]));
+    assert.deepEqual((await collected("clips")).map(item => item.segmentId), pagedIds);
+    const scope = { section: "clips", offset: 130, pageSize: 15 };
+    const last = await next("next-paged", scope);
+    assert.deepEqual(last.clips.map((item: any) => item.segmentId), pagedIds.slice(130));
+    const repeated = await next("next-paged", scope);
+    assert.deepEqual(repeated.clips, last.clips);
+    assert.deepEqual(repeated.pages, last.pages);
+    assert.equal((await next("next-paged", { section: "clips", offset: 300 })).clips.length, 0);
+    const oldCursorArgs = diagnosis.pages.blockers.nextRead.args;
+    assert.equal((await client.callTool({ name: "canvas_next", arguments: { ...oldCursorArgs, projectId: "next" } })).isError, true);
+    db.applyCanvasProjectOperations("next-paged", undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId: pagedIds[0], patch: { prompt: "revised" } }] as never);
+    assert.equal((await client.callTool({ name: "canvas_next", arguments: oldCursorArgs })).isError, true);
     // 1) 全部就绪 → 该去预检，而不是再去「看一眼」。
     const ready = await next("next");
     const invalid = await next("next-invalid");
@@ -181,9 +223,16 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.equal(falseDelivery.counts.done, 0);
     assert.equal(falseDelivery.counts.running, 1);
     assert.equal(falseDelivery.counts.missingPrompt, 1);
+    const receipts = await (await fetch(url + "/canvas/projects/next-false-delivery?view=selected-outputs&token=fixture")).json() as any;
+    assert.equal(receipts.project, undefined, "Canvas receives a compact evidence-only response");
+    assert.deepEqual(Object.fromEntries(receipts.selectedOutputs.map((row: any) => [row.segmentId, row.state])),
+        Object.fromEntries(falseDelivery.clips.map((row: any) => [row.segmentId, row.outputState])));
+    assert.equal((await next("next-pruned-task")).counts.done, 1, "removing an obsolete task does not destroy the verified archive");
     const stale = await next("next-stale", { view: "full" });
     assert.notEqual(stale.stage, "deliver");
     assert.equal(stale.clips[0].hasResult, false);
+    assert.equal(stale.clips[0].outputState, "unverified");
+    assert.equal(stale.nextAction.tool, "h3_get_clip");
     const parentPending = await next("next-parent-pending");
     assert.notEqual(parentPending.stage, "deliver");
     assert.deepEqual(parentPending.nextAction.args, { taskIds: [parent.id] });

@@ -143,3 +143,21 @@ test("queued Clip review inputs refresh between episodes, including legacy sampl
     assert.equal(approvals.mock.callCount(), episodes.length);
     assert.ok(jobs.mock.callCount() <= 1, "the legacy sample may require a scan, not one per Clip");
 });
+
+test("archive review evidence does not invent stale rerun jobs but cannot hide a real attempt", async t => {
+    const dir = mkdtempSync(join(tmpdir(), "pipeline-archive-review-"));
+    const file = join(dir, "runtime.sqlite");
+    const db = new BackendDatabase(file);
+    const store = new PipelineStore(file);
+    const segments = ["unverified", "history_only", "archive_missing", "stale"].map(id => ({ id, state: { videoStatus: id } }));
+    const pipeline = new DramaPipeline({ store, token: "test", segmentQueueReader: {
+        listEpisodes: () => [{ id: "ep", episodeNumber: 1, canvasId: null }],
+        readEpisode: () => ({ segments, canvasSegmentIds: new Map() }),
+    } });
+    t.after(() => { pipeline.stop(); store.close(); db.close(); rmSync(dir, { recursive: true, force: true }); });
+    store.upsert({ dramaId: "show", status: "running", reviewMode: "auto" });
+    store.enqueue({ id: "real", dramaId: "show", episodeId: "ep", kind: "segment_video", stage: "segment_video", dedupeKey: "real",
+        payload: { episodeNumber: 1, segmentIndex: 1, segmentId: "history_only" } });
+    const rows = (await pipeline.segmentQueue("show")).filter(row => row.kind === "video");
+    assert.deepEqual(rows.map(row => [row.segmentId, row.status]).sort(), [["history_only", "queued"], ["stale", "stale"]]);
+});

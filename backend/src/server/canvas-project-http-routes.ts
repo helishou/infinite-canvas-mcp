@@ -11,6 +11,7 @@ import type { CanvasRealtimeHub } from "../canvas/realtime-hub.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { diagnoseH3Clips } from "../canvas/h3-diagnose.js";
 import { syncCharacterAssetsForProject } from "../canvas/character-asset-on-open.js";
+import { MAX_TOOL_OUTPUT_BYTES } from "../mcp-payload-limit.js";
 import { registerVideoShotDetectionRoute } from "./video-shot-detection.js";
 import type { Express } from "express";
 import type { BackendDatabase } from "../db.js";
@@ -81,6 +82,16 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
       return void res.json({ ok: true, project: projection !== undefined || connections !== undefined
         ? summarizeCanvasState(project, { projection: "full", ...input }) : project });
     }
+    if (req.query.view === "mcp-graph") {
+      const offset = Number(req.query.nodeOffset ?? 0), limit = Number(req.query.nodeLimit ?? 100);
+      if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit <= 0)
+        return void res.status(400).json({ ok: false, error: "nodeOffset / nodeLimit 无效" });
+      const source = db.getCanvasGraphPage(req.params.id, offset, limit);
+      if (!source) return void res.status(404).json({ ok: false, error: "画布不存在" });
+      const start = Math.min(offset, Number(source.nodeCount));
+      const page = summarizeCanvasState(source, { view: "graph", nodeOffset: start, nodeLimit: limit }, MAX_TOOL_OUTPUT_BYTES, start);
+      return void res.json({ ok: true, project: { ...page, readView: "mcp-graph" } });
+    }
     if (req.query.view === "index") {
       const rawRevision = req.query.ifRevision;
       const ifRevision = typeof rawRevision === "string" && /^\d+$/.test(rawRevision) ? Number(rawRevision) : undefined;
@@ -96,9 +107,10 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         : db.getCanvasProject(req.params.id);
     if (!project)
       return void res.status(404).json({ ok: false, error: "画布不存在" });
-    if (req.query.view === "mcp-next" && req.query.summary !== "true") {
+    if ((req.query.view === "mcp-next" || req.query.view === "selected-outputs") && req.query.summary !== "true") {
       const scope = typeof req.query.nodeId === "string" ? req.query.nodeId : "";
       const selectedOutputs = new H3RunPlanner(stores).selectedOutputStates(project, scope);
+      if (req.query.view === "selected-outputs") return void res.json({ ok: true, projectId: project.id, revision: project.revision, selectedOutputs });
       return void res.json({ ok: true, project, selectedOutputs });
     }
     res.json({ ok: true, project });

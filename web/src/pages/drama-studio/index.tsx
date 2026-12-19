@@ -216,7 +216,7 @@ function episodeStatusText(ep: StudioEpisode): string {
             return `提示词 ${truth.promptReady}/${ep.segmentCount}`;
         // 分子分母都要有真值才显示 N/M，缺任一字段沿用旧文案。
         if (typeof truth.videoReady === "number" && Number.isFinite(truth.videoReady) && truth.videoReady >= 0)
-            return `视频 ${truth.videoReady}/${ep.segmentCount}`;
+            return `视频 ${truth.videoReady}/${ep.segmentCount}${ep.videoReview ? ` · ${ep.videoReview} 段待核对` : ""}`;
         return `视频 ${ep.segmentCount} 段 · ${ep.status === "制作中" ? "制作中" : "待生成"}`;
     }
     if (ep.shotCount > 0) return `分镜 ${ep.shotCount} 镜`;
@@ -453,6 +453,7 @@ function headStageLabel(ep: StudioEpisode, hint?: { reviewing?: boolean; renderi
         return "撰写段提示词";
     if (hint?.reviewing) return "等待审阅";
     if (hint?.rendering) return "合成成片";
+    if (ep.videoReview) return "核对已选视频";
     // 已拆镜未发布 = 影策 awaitingMedia：0 段视频时是「待生成画面」，已有视频产出并继续推进的是「生成视频」。
     if (ep.status === "待生成" && ep.shotCount > 0) return (ep.videoReady ?? 0) > 0 ? "生成视频" : "待生成画面";
     if (ep.status === "已完成") return "已完成";
@@ -1389,7 +1390,7 @@ function DramaStudioInner() {
     useEffect(() => {
         if (!current?.id || !production) { useStudioFlowStore.getState().setFlow("", null, null, stageReport ?? null); return; }
         const draft = (production as { draft?: Record<string, any> }).draft || {};
-        const signals = { ...studioFlowSignals(production as Record<string, any>), videoClips: clipMedia.filter((item) => String(item.storageKey || "")).length };
+        const signals = { ...studioFlowSignals(production as Record<string, any>), videoClips: clipMedia.filter((item) => item.outputState === "current").length };
         const backendStage = current.stageCurrent ? { current: current.stageCurrent, done: current.doneStages } : null;
         useStudioFlowStore.getState().setFlow(String(current.id), signals, backendStage ?? ((draft.settings?.productionStage as ProductionStageValue | null) ?? null), stageReport ?? null);
     }, [current?.id, current?.stageCurrent, current?.doneStages, production, clipMedia, stageReport]);
@@ -2515,7 +2516,7 @@ function DramaStudioInner() {
             );
         } catch { hasFinalResource = false; }
         const clientReasons = [
-            ep.segmentCount > 0 ? `已生成 ${ep.segmentCount} 段视频` : null,
+            ep.segmentCount > 0 ? `已有 ${ep.segmentCount} 个剧情段` : null,
             ep.publishedVersion > 0 ? `已发布 v${ep.publishedVersion}` : null,
             hasFinalResource ? "已有成片" : null,
         ].filter(Boolean) as string[];

@@ -80,6 +80,17 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "h3-node",
         segmentId: "seg-done", patch: { generationLogId: previousLog.id } }], { runtimeWrite: true });
 
+    // Real route, synthetic model descriptor. No production engine, no paid API or generation POST.
+    const modelApp = express();
+    modelApp.get("/v1/models/:model", (req, res) => {
+        assert.equal(req.query.video_workflow_plan, "1");
+        assert.equal(req.query.reference_count, "0");
+        res.json({ id: req.params.model, capability: "video", media_inputs: { images: ["i1", "i2"], videos: [], audios: [] } });
+    });
+    const modelServer = modelApp.listen(0, "127.0.0.1");
+    await once(modelServer, "listening"); t.after(() => modelServer.close());
+    db.setSetting("ai.config", { channels: [{ id: "engine-local", kind: "api", baseUrl: `http://127.0.0.1:${(modelServer.address() as any).port}` }] });
+
     const before = {
         tasks: db.db.prepare("SELECT COUNT(*) n FROM tasks").get() as { n: number },
         media: db.db.prepare("SELECT COUNT(*) n FROM media_files").get() as { n: number },

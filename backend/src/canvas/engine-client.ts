@@ -37,6 +37,7 @@ function engineErrorText(error: unknown): string | undefined {
 export type EngineModelInfo = {
     id: string;
     title?: string;
+    capability?: string;
     fields: WorkflowField[];
     /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
     workflowRevision?: string;
@@ -45,6 +46,8 @@ export type EngineModelInfo = {
     runTarget: WorkflowConfig["runTarget"] | string;
     imageInput: { counts: number[]; fieldIds: string[] };
     mediaInputs: { images: string[]; videos: string[]; audios: string[] };
+    /** Explicit declarations, as opposed to the legacy empty-array execution fallbacks. */
+    reportedMediaSlots?: { images: boolean; videos: boolean; audios: boolean };
 };
 
 export type EngineMedia = {
@@ -161,10 +164,10 @@ export class CanvasEngineClient {
 
     async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
+            id: string; title?: string; capability?: string; model_type?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
             run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
-        }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store" } : {});
+        }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store", redirect: "error" } : {});
         if (!body || typeof body.id !== "string" || !body.id.trim()
             || (body.workflow_revision != null && !(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision)))) {
             throw new EngineRequestError("执行引擎返回的模型或工作流版本标识无效", 502);
@@ -172,12 +175,17 @@ export class CanvasEngineClient {
         return {
             id: body.id,
             title: body.title,
+            ...(typeof (body.capability ?? body.model_type) === "string" ? { capability: body.capability ?? body.model_type } : {}),
             fields: body.fields ?? [],
             ...(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision) ? { workflowRevision: body.workflow_revision } : {}),
             standardParams: body.standard_params,
             outputNodes: body.output_nodes ?? [],
             runTarget: body.run_target ?? "local",
             imageInput: { counts: body.image_input?.counts ?? [], fieldIds: body.image_input?.field_ids ?? [] },
+            ...(videoPlan ? { reportedMediaSlots: {
+                images: body.media_inputs?.images != null || body.image_input?.field_ids != null,
+                videos: body.media_inputs?.videos != null, audios: body.media_inputs?.audios != null,
+            } } : {}),
             mediaInputs: {
                 images: body.media_inputs?.images ?? body.image_input?.field_ids ?? [],
                 videos: body.media_inputs?.videos ?? [],

@@ -3366,7 +3366,7 @@ export class EpisodeProductionService {
 
     currentClipSummary(id: string) {
         const linked = this.linked(id);
-        return captureCanvasClipSummary(this.db, linked ? { kind: "episode", id: linked.id } : { kind: this.ownerKind, id });
+        return captureCanvasClipSummary(this.db, linked ? { kind: "episode", id: linked.id } : { kind: this.ownerKind, id }, true);
     }
     currentClipVideos(id: string) { return this.currentClipSummary(id).clipVideos; }
     canvasPromptReady(id: string) { return this.currentClipSummary(id).promptReady; }

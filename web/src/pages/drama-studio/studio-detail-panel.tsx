@@ -578,6 +578,7 @@ const BUSY_VIDEO_STATUSES = new Set(["queued", "running", "loading", "awaiting_c
 export function segmentCardState(input: {
     prompt: string;
     artStatus?: string;
+    outputState?: StudioClipMedia["outputState"];
     /** 画布 H3 段的 status（本地真值）；未传 stateVideoStatus 时用它判视频态。 */
     videoStatus?: string;
     inputOutdated?: boolean;
@@ -648,8 +649,12 @@ export function segmentCardState(input: {
     if (videoStatus === "stale") return { tone: "stale", label: "视频需重新生成" };
     // inputOutdated 是 H3 段真实字段：提示词/参考图变更后当前视频为旧版（对齐影策 stale「视频需重新生成」）。
     if (input.inputOutdated) return { tone: "stale", label: "视频需重新生成（输入已更改）", detail: "本段提示词或参考图已变更，当前视频为旧版。" };
-    if (str(input.artStatus) === "stale") return { tone: "stale", label: "视频需重新生成" };
-    if (input.hasVideo || ["ready", "success", "succeeded"].includes(videoStatus)) return { tone: "ready", label: "视频已生成" };
+    if (input.outputState === "unverified") return { tone: "stale", label: "已选视频待核对", detail: "视频仍可查看，目前没有足够回执证明它与当前输入一致。" };
+    if (input.outputState === "history_only") return { tone: "idle", label: "仅有历史视频" };
+    if (input.outputState === "archive_missing") return { tone: "blocked", label: "已选视频归档缺失" };
+    if (input.outputState === "outdated") return { tone: "stale", label: "已选视频输入已更改" };
+    if (str(input.artStatus) === "stale" && !input.outputState) return { tone: "stale", label: "视频需重新生成" };
+    if (input.outputState ? input.outputState === "current" : input.hasVideo || ["ready", "success", "succeeded"].includes(videoStatus)) return { tone: "ready", label: "视频已生成" };
     // 即使后端残留 ready 回执，没有已保存的正文也不能进入视频阶段。
     if (!str(input.prompt).trim()) return { tone: "idle", label: "待撰写提示词" };
     return { tone: "idle", label: "待生成视频" };
@@ -2331,7 +2336,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
                 clipStatus: rawClipStatus,
                 taskStatus: str(clip.canvasTaskStatus),
                 inputOutdated: videoInputOutdated,
-                hasVideo: rawClipStatus ? Boolean(str(clip.storageKey).startsWith("video:")) : Boolean(str(clip.storageKey).startsWith("video:")),
+                hasVideo: clip.outputState === "current",
                 taskLookupComplete: clip.canvasTaskLookupComplete === true,
             })
             : rawClipStatus;
@@ -2427,7 +2432,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         // 视频真值只认画布 H3 段上真实关联到的 video: 产物（clip.storageKey → videoUrl）。
         // 编译回执 art.receipt 只证明「提示词编译过」，不代表这段出过片——之前拿它兜底，
         // 分镜重建后段 id 变了、媒体关联丢了，卡片却仍写「视频已生成」，点开却没有视频。
-        const hasVideo = Boolean(videoUrl);
+        const hasVideo = Boolean(videoUrl) && clip?.outputState === "current";
         // 影策优先级真值来自 segment.state；画布 H3 段 status/errorDetails/inputOutdated 仍是本地真实字段，一并传入。
         // 画布段已成为创作真值（prompt/refs 优先取画布）：当画布段确有提示词且生成成功时，
         // artifact 的 stale 只是过时编译快照，不该再显示「提示词已过期」；仅画布无提示词时才沿用 artifact 状态派生。
@@ -2457,7 +2462,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             : (settledServerWrite || localWrite || (canvasHasPrompt && !writingStatus && serverPromptStatus !== "stale" ? undefined : segState?.promptStatus));
         const promptDisplayStatus = str(effectivePromptStatus).toLowerCase();
         const state = segmentCardState({
-            prompt, artStatus: canvasOk ? "ready" : str(art?.status), videoStatus, inputOutdated: videoInputOutdated, hasVideo, errorDetails: clipError,
+            prompt, artStatus: canvasOk ? "ready" : str(art?.status), videoStatus, outputState: clip?.outputState ?? (videoUrl ? "unverified" : "none"), inputOutdated: videoInputOutdated, hasVideo, errorDetails: clipError,
             promptStatus: effectivePromptStatus,
             promptError: localWriteError && !localWrite ? localWriteError : localWrite ? undefined : settledServerWrite === "failed" ? str(segState?.promptError) || undefined : segState?.promptError,
             waitReason: localWrite === "queued" ? PROMPT_WRITE_WAIT : localWrite ? undefined : segState?.waitReason,
@@ -4001,6 +4006,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                 {item.videoGeometry.previous ? ` · 上版实测 ${item.videoGeometry.previous.width}×${item.videoGeometry.previous.height}` : ""}
                                             </p>
                                         ) : null}
+                                        {item.engineCheck?.resolvedModel ? (
+                                            <details className="mt-1 text-[10px] text-muted-foreground" data-studio-engine-receipt>
+                                                <summary className="cursor-pointer">引擎回执 · {item.engineCheck.resolvedModel}</summary>
+                                                <div className="break-all">所选模型：{item.engineCheck.model}；工作流版本：{item.engineCheck.workflowRevision || "引擎未提供"}；执行实例及已安装节点未核验</div>
+                                            </details>
+                                        ) : null}
                                         {item.issues?.length ? (
                                             <ul className="mt-0.5 list-inside list-disc opacity-90">{item.issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>
                                         ) : null}
@@ -5483,7 +5494,7 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const previewScrollTargetRef = useRef<number | null>(null);
     const previewDrivenScrollTopRef = useRef<number | null>(null);
     const previewScrollRafRef = useRef<number | null>(null);
-    const readyClips = clips.filter((c) => c.status === "success" || !c.status).length;
+    const readyClips = clips.filter((c) => c.outputState === "current").length;
     const composeReady = segments.length > 0 && readyClips === segments.length;
     // 片源 key 包含归属段，避免两段复用同一媒体时发生交叉 seek。
     const clipPlayerKey = useCallback((index: number, clip: StudioClipMedia) => `clip:${segmentId(index)}:${clip.id}:${clip.storageKey}`, [segmentId]);

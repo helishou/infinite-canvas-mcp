@@ -18,6 +18,7 @@ import {
 } from "./h3-run-input.js";
 import type { CanvasOperation } from "./project-ops.js";
 
+export type H3SelectedOutputState = "current" | "outdated" | "unverified" | "archive_missing" | "history_only";
 type BlockedClip = { nodeId: string; segmentId: string; clipNumber: number; reason: string };
 
 /**
@@ -336,10 +337,11 @@ export class H3RunPlanner {
     selectedOutputStates(project: CanvasProject, nodeId?: string) {
         const { project: derived, stale, missingTiming, scheduleIssues } = this.projectWithDerivedStoryboard(project.id, project);
         if (!derived) return [];
-        const blocked = new Set([...stale, ...missingTiming, ...scheduleIssues.keys()]);
+        const staleInputs = new Set(stale);
+        const incomplete = new Set([...missingTiming, ...scheduleIssues.keys()]);
         const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
         const input: H3RunInput = { projectId: project.id, requireMatchingOutput: true };
-        const states: Array<{ nodeId: string; segmentId: string; state: "current" | "outdated" | "unverified" | "archive_missing" }> = [];
+        const states: Array<{ nodeId: string; segmentId: string; state: H3SelectedOutputState }> = [];
         for (const node of (derived.nodes ?? []) as Array<Record<string, unknown>>) {
             const id = String(node.id || "");
             if (!id || (nodeId && id !== nodeId) || !String(node.type || "").includes("minimax")) continue;
@@ -348,13 +350,23 @@ export class H3RunPlanner {
             const segments = metadata.segments as H3Segment[];
             segments.forEach((segment, segmentIndex) => {
                 const segmentId = String(segment.id || "");
-                if (!segmentId || segment.status !== "success" || !segment.resultStorageKey || segment.firstPassReady === true || !segment.prompt?.trim()) return;
+                if (!segmentId) return;
+                if (!segment.resultStorageKey) {
+                    const historical = Array.isArray(segment.results) && segment.results.some(item => {
+                        const key = recordOf(item).storageKey;
+                        return typeof key === "string" && this.stores.media.meta(key)?.mimeType.startsWith("video/");
+                    });
+                    if (historical) states.push({ nodeId: id, segmentId, state: "history_only" });
+                    return;
+                }
                 const media = this.stores.media.meta(segment.resultStorageKey);
                 if (!media?.mimeType.startsWith("video/") || !this.clips.hasSelectedArchive(segment)) {
                     states.push({ nodeId: id, segmentId, state: "archive_missing" });
-                } else if (segment.inputOutdated === true || blocked.has(storyboardTargetKey(id, segmentId))) {
+                } else if (segment.inputOutdated === true || staleInputs.has(storyboardTargetKey(id, segmentId))) {
                     states.push({ nodeId: id, segmentId, state: "outdated" });
-                } else if (!segment.cacheFingerprint || !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, segment, true)) {
+                } else if (segment.firstPassReady === true || ["loading", "queued", "running", "error", "failed", "cancelled", "awaiting_confirmation"].includes(String(segment.status))) {
+                    states.push({ nodeId: id, segmentId, state: "history_only" });
+                } else if (incomplete.has(storyboardTargetKey(id, segmentId)) || segment.status !== "success" || !segment.prompt?.trim() || !segment.cacheFingerprint || !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, segment, true)) {
                     states.push({ nodeId: id, segmentId, state: "unverified" });
                 } else {
                     states.push({ nodeId: id, segmentId, state: "current" });

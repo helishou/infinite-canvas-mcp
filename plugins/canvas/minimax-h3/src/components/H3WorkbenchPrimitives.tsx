@@ -36,7 +36,7 @@ export function H3StatusBadge({ status, error, failureLayer, onRetry }: { status
     const [copiedError, setCopiedError] = useState(false);
     if (!status || status === "idle") return null;
     const layerTag = status === "error" && failureLayer ? `[${FAILURE_LAYER_LABELS[failureLayer] || failureLayer}] ` : "";
-    const label = status === "preparing" ? "正在检查输入并提交…" : status === "queued" ? "排队中…" : status === "loading" ? "生成中…" : status === "awaiting_confirmation" ? "一采待确认" : status === "success" ? "已完成" : status === "cancelled" ? "已取消" : status === "error" ? `失败${layerTag ? " " + layerTag : "："}${error || "未知错误"}` : status;
+    const label = status === "preparing" ? "正在检查输入并提交…" : status === "queued" ? "排队中…" : status === "loading" ? "生成中…" : status === "awaiting_confirmation" ? "一采待确认" : status === "success" ? "生成任务已完成" : status === "cancelled" ? "已取消" : status === "error" ? `失败${layerTag ? " " + layerTag : "："}${error || "未知错误"}` : status;
     const copyError = async () => {
         const text = error || "未知错误";
         let copied = false;

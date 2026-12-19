@@ -166,6 +166,8 @@ export type CanvasStoryboardTracks = {
 export type CanvasProductionEditing = {
     /** Current authored Clip ordinals keyed by stable source Segment ID. */
     clipNumbers?: Readonly<Record<string, number>>;
+    /** Backend archive evidence scoped by physical [node ID, segment ID], independent of task status. */
+    clipOutputStates?: Readonly<Record<string, "current" | "outdated" | "unverified" | "archive_missing" | "history_only" | "none">>;
     /** Per-target compilation readiness keyed by production target ID (segment). */
     clipReadiness?: Readonly<Record<string, "ready" | "blocked" | "needs_review" | "complete">>;
     /**

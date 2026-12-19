@@ -1,7 +1,8 @@
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex } from "@noble/hashes/utils";
 import { canonicalProduction } from "../drama/production-canonical.js";
-import { validateH3CharacterGroups } from "./character-reference-contract.js";
+import { h3OutfitMediaKey } from "./character-image-selection.js";
+import { validateH3CharacterGroups, type CharacterGroupValidationIssue } from "./character-reference-contract.js";
 export { productionImageInput, type ProductionImageInput, type ProductionImageReference } from "./production-image-input.js";
 export { characterImageKey, resolveCharacterImageKeys, characterReferenceUpdates, h3CharacterSourceFromNode, syncH3CharacterGroupSource, type CharacterImageSelection, type H3CharacterSource } from "./character-image-selection.js";
 
@@ -67,7 +68,7 @@ export type ReferenceBinding = {
     mediaBinding?: "fixed_archive";
 };
 
-export type ReferenceIssue = { severity: "error" | "warning"; code: string; message: string; bindingId?: string };
+export type ReferenceIssue = CharacterGroupValidationIssue;
 export type CompiledReference = ReferenceBinding & { mediaType: ReferenceMediaType; ordinal: number; token: string };
 export type ReferenceCompilation = {
     semanticPrompt: string;
@@ -308,7 +309,7 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         && binding.role !== "storyboard"
         && (binding.mediaType || inferReferenceMediaType(binding)) === "image"
         && Boolean(binding.subjectId || binding.groupId), referenceOrder);
-    const issues: ReferenceIssue[] = [...validateH3CharacterGroups(project, { ...segment, referenceBindings: bindings })];
+    const issues: ReferenceIssue[] = validateH3CharacterGroups(project, segment);
     const counters: Record<ReferenceMediaType, number> = { image: 0, video: 0, audio: 0 };
     const references = bindings.filter((binding) => binding.enabled).flatMap((binding): CompiledReference[] => {
         const asset = catalog.get(binding.assetId);
@@ -320,22 +321,15 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
         const sourceMedia = sourceMediaOf(project, { ...binding, sourceNodeId: binding.sourceNodeId || asset?.sourceNodeId });
         if (sourceMedia.selectionError) issues.push({ severity: "error", code: "source_result_unavailable", bindingId: binding.id, message: String(sourceMedia.selectionError) });
         const { selectionError: _selectionError, ...resolvedSourceMedia } = sourceMedia;
-        // 选图单一数据源（2026 根治三副本不一致）：同一「选了哪张图」只认一个权威源，
-        // binding.storageKey 快照与 binding.url 一律不参与选图判定。优先级：
-        // 1) look 显式选造型：pictureBindingId 尾部 :look: 解码出的 storageKey（唯一权威）；
-        //    角色组造型绑定（groupId+outfitId）等价于显式选造型，权威为造型目录中该 outfit 的
-        //    storageKey（目录本体即权威，派生绑定快照 url/storageKey 不参与）。
-        // 2) 默认绑定（无 :look:、无造型组）：资产主图权威——即 catalog / 源节点媒体解析出的
-        //    effectiveStorageKey，使资产换主图时默认绑定跟随（overridden 警告保留其正当语义）。
-        // 3) 兜底：两权威源都取不到时才用 binding.storageKey 快照；仍无则沿用下方告警/报错，
-        //    不静默选别的图。输出 url 恒由权威 storageKey 派生 /media/<encodeURIComponent(key)>，
-        //    永不读 binding.url（h3-runner resolveRef 以 storageKey 优先，派生 url 仅作展示/兜底）。
-        const resolved = resolveBindingMedia(binding, segment, resolvedSourceMedia, asset);
+        // Check explicit looks before asset defaults. Only a derived character-group
+        // row is authoritative for a group; saved binding fields remain display snapshots.
+        const resolved = resolveBindingMedia(binding, resolvedSourceMedia, asset);
         const merged = {
             ...binding,
             ...(asset || {}),
             ...resolvedSourceMedia,
-            ...(resolved.storageKey ? { storageKey: resolved.storageKey, url: `/media/${encodeURIComponent(resolved.storageKey)}` } : {}),
+            ...(resolved.storageKey ? { storageKey: resolved.storageKey, url: `/media/${encodeURIComponent(resolved.storageKey)}` }
+                : resolved.url ? { storageKey: undefined, url: resolved.url } : {}),
             id: binding.id,
             assetId: binding.assetId,
             enabled: binding.enabled,
@@ -636,28 +630,24 @@ function promptUsesSubmissionPictureOrder(
  */
 function resolveBindingMedia(
     binding: ReferenceBinding,
-    segment: Record<string, unknown>,
     resolvedSourceMedia: Record<string, unknown>,
     asset: ProjectReferenceAsset | undefined,
-): { storageKey: string; authority: "look" | "asset-primary" | "snapshot-fallback" | "none" } {
-    // 1) 显式选造型：:look: 后缀是唯一权威（2026 根治：不再要求与快照/url 一致）。
+): { storageKey: string; url?: string; authority: "look" | "asset-primary" | "snapshot-fallback" | "none" } {
+    // This row is derived from the Clip group, never from its older binding snapshot.
+    // The checker separately verifies its exact key against the source character catalog.
+    if (binding.groupId && binding.outfitId) {
+        const storageKey = String(binding.storageKey || "").trim();
+        const url = String(binding.url || "").trim();
+        return { storageKey, ...(url ? { url } : {}), authority: "look" };
+    }
+    // 独立的正式造型绑定只认 :look: 后缀，不用主图或展示快照改写其选图。
     const pictureBindingId = String(binding.pictureBindingId || "").trim();
     if (pictureBindingId.startsWith("picture:")) {
-        const lookMarker = ":look:";
-        const lookIndex = pictureBindingId.lastIndexOf(lookMarker);
+        const lookIndex = pictureBindingId.lastIndexOf(":look:");
         if (lookIndex >= 0) {
             let lookStorageKey = "";
-            try { lookStorageKey = decodeURIComponent(pictureBindingId.slice(lookIndex + lookMarker.length)).trim(); } catch { lookStorageKey = ""; }
+            try { lookStorageKey = decodeURIComponent(pictureBindingId.slice(lookIndex + ":look:".length)).trim(); } catch { lookStorageKey = ""; }
             if (lookStorageKey) return { storageKey: lookStorageKey, authority: "look" };
-        }
-    }
-    // 1b) 角色组造型绑定：目录本体为权威（派生绑定快照不参与）。
-    if (binding.groupId && binding.outfitId) {
-        const group = recordOf(recordOf(segment.h3CharacterGroups)[binding.groupId]);
-        const outfit = (Array.isArray(group.outfits) ? group.outfits : []).find((row) => String(recordOf(row).id || "") === String(binding.outfitId));
-        if (outfit) {
-            const outfitKey = String(recordOf(outfit).storageKey || "").trim();
-            if (outfitKey) return { storageKey: outfitKey, authority: "look" };
         }
     }
     // A pinned formal picture already resolved by the production binding
@@ -728,29 +718,28 @@ function bindOutfitReferenceDetails(
     references: CompiledReference[],
     bySubjectId: Map<string, { reference: CompiledReference; ordinal: number }>,
 ) {
-    const groups = Object.values(recordOf(segment.h3CharacterGroups));
+    const groups = Object.values(recordOf(segment.h3CharacterGroups)).map(recordOf);
     const nodes = Array.isArray(project.nodes) ? project.nodes.map(recordOf) : [];
     const additions = new Map<number, Array<{ token: string; instruction: string }>>();
     for (const reference of references) {
-        if (reference.mediaType !== "image" || !reference.outfitId) continue;
-        const group = groups.map(recordOf).find((item) =>
-            String(item.id || "") === String(reference.groupId || "")
-            || String(item.subjectId || "") === String(reference.subjectId || "")
-            || String(item.characterNodeId || "") === String(reference.sourceNodeId || ""));
-        if (!group) continue;
+        if (reference.mediaType !== "image" || !reference.outfitId || !reference.groupId || !reference.sourceNodeId) continue;
+        const sourceGroups = groups.filter(group => group.id === reference.groupId &&
+            group.characterNodeId === reference.sourceNodeId);
+        if (sourceGroups.length !== 1) continue;
+        const [group] = sourceGroups;
         const subject = [reference.subjectId, reference.groupId, reference.id]
             .map((id) => id ? bySubjectId.get(id) : undefined)
             .find(Boolean);
         if (!subject) continue;
         const outfits = Array.isArray(group.outfits) ? group.outfits.map(recordOf) : [];
-        const outfit = outfits.find((item) => String(item.id || "") === reference.outfitId);
+        const outfit = outfits.find(item => item.id === reference.outfitId && h3OutfitMediaKey(item) === h3OutfitMediaKey(reference));
         if (!outfit || outfit.enabled === false) continue;
         const characterNodeId = String(group.characterNodeId || reference.sourceNodeId || "");
         const characterNode = nodes.find((item) => String(item.id || "") === characterNodeId);
         const metadata = recordOf(characterNode?.metadata);
         const images = Array.isArray(metadata.characterImages) ? metadata.characterImages.map(recordOf) : [];
-        const outfitImage = images.find((item) => String(item.storageKey || "") === String(reference.storageKey || ""))
-            || images.find((item) => String(item.outfit || item.name || "") === String(outfit.name || ""));
+        const key = h3OutfitMediaKey(reference);
+        const outfitImage = key ? images.find((item) => h3OutfitMediaKey(item) === key) : undefined;
         const description = String(outfitImage?.outfitDescription || outfit.outfitDescription || outfit.description || "").trim();
         const purposes = [...(Array.isArray(reference.picturePurpose) ? reference.picturePurpose : []), ...(Array.isArray(outfit.picturePurpose) ? outfit.picturePurpose : [])].map(String);
         // A character image can be present in the outfit group while serving only as

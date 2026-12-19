@@ -6,6 +6,7 @@ import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
  * 不创建任务、不预留积分、不改 draft_json / canvas / media_files，带模型也不做计价试算。
  */
 import fs from "node:fs";
+import { checkPrerunEngineWorkflows } from "../drama/prerun-engine-workflow.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { projectH3Submission } from "../canvas/h3-child-submission.js";
 import { extractParams, type H3Segment } from "../canvas/h3-run-input.js";
@@ -82,17 +83,17 @@ export function collectVideoPrerunReport(
     service: EpisodeProductionService,
     episodeId: string,
     options: PrerunOptions & { mediaOf?: (storageKey: string) => unknown } = {},
-): PrerunReport {
+): Promise<PrerunReport> {
     const resolveMedia = options.mediaOf || ((storageKey: string) => service.storageDatabase().getMediaFile(storageKey));
     return buildVideoPrerunReport(service, episodeId, options, resolveMedia);
 }
 
-function buildVideoPrerunReport(
+async function buildVideoPrerunReport(
     service: EpisodeProductionService,
     episodeId: string,
     options: PrerunOptions,
     resolveMedia: (storageKey: string) => unknown,
-): PrerunReport {
+): Promise<PrerunReport> {
     const info = service.episodeInfo(episodeId);
     const canvasId = text(info.canvasId);
     if (!canvasId) throw new Error("PRERUN_CANVAS_MISSING: 本集尚未绑定画布，无法体检");
@@ -264,6 +265,10 @@ function buildVideoPrerunReport(
         return Boolean(state?.fileExists);
     });
 
+    // Cached/reused Clips need no new provider work. Keep the static material checks for those Clips.
+    const toExecute = execution && new Set(execution.clips.map(clip => clipKey(clip.nodeId, clip.segmentId)));
+    const checkedWorkflows = toExecute ? segments.filter(segment => toExecute.has(clipKey(segment.nodeId, segment.segmentId))) : segments;
+    await checkPrerunEngineWorkflows(checkedWorkflows, aiConfig);
     const report = planVideoPrerun({
         episodeId,
         segments,
@@ -274,6 +279,10 @@ function buildVideoPrerunReport(
         hasAvailableAssets,
         aspectRatio: text(record(draft.settings).videoAspectRatio) || undefined,
     });
+    if (checkedWorkflows.length) {
+        report.notes.push("只读核对本段目标渠道公布的模型工作流和参考槽；实际执行实例及其已安装节点未核验，不代表已试跑。");
+        report.next = report.ok ? "未发现已检查项目的阻断项；执行实例和必需节点仍需单独核验" : "请修正各段列出的失败项，或恢复目标引擎连接后重新体检";
+    }
     if (skipped > 0) report.notes.push(`${skipped} 段已有成功结果，按 skipCompleted 口径跳过体检`);
     return report.ok && execution ? { ...report, planHash: execution.planHash } : report;
 }
@@ -296,7 +305,7 @@ function handlePrerunError(res: Response, error: unknown) {
 }
 
 export function registerDramaPrerunRoutes(router: Router, service: EpisodeProductionService) {
-    const run = (req: Request, res: Response) => {
+    const run = async (req: Request, res: Response) => {
         try {
             const source = req.method === "GET" ? record(req.query) : record(req.body);
             const model = text(source.model).slice(0, 200);
@@ -305,7 +314,7 @@ export function registerDramaPrerunRoutes(router: Router, service: EpisodeProduc
             if (selection?.success === false) throw new Error("PRERUN_TARGETS_INVALID: 请选择有效的画布节点和 Clip");
             const execution = source.execution === undefined ? undefined : batchExecutionSchema.safeParse(source.execution);
             if (execution?.success === false || (execution && !selection)) throw new Error("PRERUN_TARGETS_INVALID: 生成体检参数或 Clip 范围无效");
-            res.json(collectVideoPrerunReport(service, String(req.params.episodeId || ""), {
+            res.json(await collectVideoPrerunReport(service, String(req.params.episodeId || ""), {
                 model: model || undefined, includeAll, targets: selection?.data, execution: execution?.data,
             }));
         } catch (error) {

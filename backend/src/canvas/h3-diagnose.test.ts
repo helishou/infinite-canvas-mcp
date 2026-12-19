@@ -105,6 +105,22 @@ test("diagnosis reuses the full canvas for group inference, even for filtered an
     assert.equal(drafts.mock.callCount(), 0);
 });
 
+test("unbound live H3 clips survive inspection without inventing a production target or including archived/non-H3 segments", t => {
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.projects.create({ id: "legacy", nodes: [
+        { id: "active", type: "minimax-h3", metadata: { segments: [{ id: "physical", prompt: "单独画布" }] } },
+        { id: "other", type: "text", metadata: { segments: [{ id: "wrong" }] } },
+        { id: "archive", type: "minimax-h3", metadata: { productionArchiveLabel: "old", segments: [{ id: "old" }] } },
+    ], connections: [] });
+    const page = diagnoseH3Clips(stores, { projectId: "legacy" });
+    assert.equal(page.total, 1);
+    assert.equal(page.returnedCount, 1);
+    assert.equal(page.rows[0].segmentId, "physical");
+    assert.equal(page.rows[0].targetId, null);
+    assert.match(page.rows[0].reason, /未绑定制作稿/);
+});
+
 test("identical text is a match, including after reference renumbering", t => {
     const { stores } = fixture(t, { a: "正文<Picture 1>与<Picture 2>。", b: "正文<Picture 1>与<Picture 2>。" });
     stores.projects.getH3ProductionRequirements = () => requirements([
