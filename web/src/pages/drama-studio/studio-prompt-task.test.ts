@@ -41,3 +41,15 @@ test("persistent connection loss reports an unknown outcome within the existing 
         (result: Error) => result.cause === error && result.message.includes("无法确认撰写结果"));
     assert.equal(clock.now(), 2000);
 });
+
+test("a model result retains a separate Backend writeback receipt", async () => {
+    const receipt = { ok: false, error: "本段制作稿已变化" };
+    let received: typeof receipt | undefined;
+    const result = await waitForStudioPromptTask(async () => ({
+        task: { status: "succeeded", result: { texts: [{ content: "原模型正文" }], studioPromptWriteback: receipt } },
+    }), "original-task", 2000, simulatedClock(), value => {
+        received = value?.studioPromptWriteback as typeof receipt | undefined;
+    });
+    assert.equal(result, "原模型正文");
+    assert.deepEqual(received, receipt);
+});

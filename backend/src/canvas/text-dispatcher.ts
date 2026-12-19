@@ -62,7 +62,7 @@ export type TextProvider = {
 type TextRequest = (provider: TextProvider, prompt: string, imageDataUrls: string[], signal?: AbortSignal) => Promise<string>;
 
 /** 生成日志只展示模型调用设置，节点归属与运行时标记留在任务/日志绑定字段。 */
-const TEXT_LOG_EXCLUDED_PARAMS = new Set(["targetTextNodeId", "nodeId", "segmentId", "generationLogHandled"]);
+const TEXT_LOG_EXCLUDED_PARAMS = new Set(["targetTextNodeId", "nodeId", "segmentId", "generationLogHandled", "studioPromptTarget"]);
 
 /**
  * 从 ai.config 解析一次文本调用的渠道与凭据。

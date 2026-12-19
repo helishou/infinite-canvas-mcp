@@ -1,4 +1,5 @@
 import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
+import { startBrowserAwareCanvasGeneration } from "@/services/api/canvas-generation-task";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
 import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
@@ -1490,7 +1491,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
 
     /**
      * 影策 prompts 阶段：为某段用一次文本 LLM 撰写完整视频提示词，写回画布 H3 clip.prompt
-     * （视频生成真正读取的字段）。素材稿时间码/台词来自制作稿，参考图编号来自 h3 artifact。
+     * （视频生成真正读取的字段）。镜头时间码与台词取制作稿，参考编号取当前 H3 Clip。
      * 返回写入的提示词与校验告警。
      */
     const writeSegmentPrompt = async (
@@ -1500,8 +1501,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     ) => {
         const ep = rawEpisodes.find((item) => item.id === episodeId);
         if (!ep?.canvasId) throw new Error("本集画布尚未就绪，请先在画布中打开本集");
-        const prod = (await fetchEpisodeProduction(episodeId)).production;
-        const draft = (prod.draft || {}) as Record<string, any>;
+        const { canvasId, project, draft, live } = await resolveSegmentCanvasTarget(episodeId, segmentId);
         const dir = draft.director || {};
         const source = (dir.source || {}) as Record<string, any>;
         const scenes = (Array.isArray(source.scene_registry) ? source.scene_registry : []) as any[];
@@ -1519,12 +1519,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const shotById = new Map<string, any>(((Array.isArray(source.shots) ? source.shots : []) as any[]).map((s) => [String(s.id), s]));
         const segShots = shotIds.map((id) => shotById.get(id)).filter(Boolean) as any[];
 
-        // 参考图编号（h3 artifact.references 的 Picture N）
-        const artifact = ((Array.isArray(dir.artifacts) ? dir.artifacts : []) as any[])
-            .find((a) => a?.kind === "h3" && String(a.targetId) === segmentId);
-        const refNums = ((Array.isArray(artifact?.references) ? artifact.references : []) as any[])
-            .map((r) => Number(String(r?.label || "").match(/Picture\s*(\d+)/i)?.[1] || 0))
-            .filter((n) => n > 0);
+        // 写作者使用当前 Clip 的已解析 Picture 序号，不读旧编译产物。
+        const refNums = Object.values(studioClipReferences(project, live.clip).authoredOrdinals || {}).sort((a, b) => a - b);
         const firstShot = segShots[0] || {};
         const scene = scenes.find((sc) => String(sc.id) === String(firstShot.scene_id));
         const title = String(seg?.summary || seg?.title || firstShot.title || scene?.name || `第 ${segIndex + 1} 段`);
@@ -1601,28 +1597,31 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         if (chosen && picked.rejected.includes(chosen)) {
             throw new Error(`本集「视频提示词」所选文本模型 ${chosen} 未登记为文本能力，已拒绝撰写；请在制作设置里改选文本模型，或把该模型登记为 text 能力`);
         }
-        let model = picked.model;
+        const model = picked.model;
         if (!model) throw new Error("没有可用的文本模型");
 
-        const started = await startCanvasGeneration({
-            mode: "text", model,
-            // 带归属提交：projectId=本集画布、segmentId=制作稿段 targetId。不带 nodeId——
-            // 文本分发器无 nodeId 时只落任务/日志、不回写任何画布节点（结果由 saveSegmentPrompt 写回 H3 段）。
-            // 归属落库后：底部计数按画布聚合能数到、段状态按段消费终态，刷新后失败原因与进行态都不丢。
-            projectId: ep.canvasId, segmentId,
+        const maxChars = Number(options?.maxChars || 0);
+        const sourceHash = String(dir.sourceHash || "");
+        const started = await startBrowserAwareCanvasGeneration({
+            mode: "text", model, projectId: canvasId, segmentId,
             prompt: [built.system, "", built.user].join("\n"), count: 1,
-            ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
+            // Standard Studio writes are committed by Backend when the text arrives.
+            // An explicitly requested optional condensation still commits only its final draft.
+            params: {
+                ...(options?.reasoningEffort ? { reasoningEffort: options.reasoningEffort } : {}),
+                ...(maxChars > 0 ? {} : { studioPromptTarget: { nodeId: live.nodeId, clipId: live.segmentId, sourceHash } }),
+            },
         });
         const deadline = Date.now() + 180_000;
         const readPromptTask = (taskId: string) => fetchBackendTask(taskId);
-        const raw = await waitForStudioPromptTask(readPromptTask, started.taskId, deadline);
+        let writeback: NonNullable<import("@/services/backend-api").BackendRuntimeTask["result"]>["studioPromptWriteback"];
+        const raw = await waitForStudioPromptTask(readPromptTask, started.taskId, deadline, undefined, result => { writeback = result?.studioPromptWriteback; });
         if (!raw) throw new Error("模型没有返回提示词");
         // 先拦残稿，再精简。精简是主撰写任务的辅助调用，不抢占该 Clip 的写入归属。
         let promptText = assertCompleteH3SixSectionPrompt(cleanWrittenPrompt(raw));
-        const maxChars = Number(options?.maxChars || 0);
         if (maxChars > 0 && Array.from(promptText).length > maxChars) {
-            const condensed = await startCanvasGeneration({
-                mode: "text", model, projectId: ep.canvasId,
+            const condensed = await startBrowserAwareCanvasGeneration({
+                mode: "text", model, projectId: canvasId,
                 prompt: buildH3SixSectionCondensePrompt(promptText, maxChars), count: 1,
                 ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
             }).then(({ taskId }) => waitForStudioPromptTask(readPromptTask, taskId, deadline)).catch(() => "");
@@ -1633,10 +1632,17 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         // 实际所用模型可见性：导演引擎模型被能力校验拒绝回落后，在告警里点名，禁止静默。
         if (picked.rejected.length) warnings.push(`撰写模型回落：${picked.rejected.join("、")} 未登记为文本能力，实际使用 ${model}`);
 
-        // 写回画布 H3 clip.prompt（与手动保存共用同一条真实链路）；LLM 撰写不是手写，custom=false。
-        await saveSegmentPrompt(episodeId, segmentId, promptText, false, {
-            promptWriteTaskId: started.taskId, sourceHash: String(dir.sourceHash || ""),
-        });
+        const write = { promptWriteTaskId: started.taskId, sourceHash };
+        if (writeback?.ok === false) {
+            throw new SegmentPromptWritebackError(new Error(writeback.error || "后端拒绝写回当前段"), promptText, write);
+        }
+        if (writeback?.ok === true) {
+            // The saved result stands even if this tab fails to refresh.
+            await refreshEpisode(episodeId).catch(() => {});
+        } else {
+            // Compatibility with older Backend, and the optional two-step condensation.
+            await saveSegmentPrompt(episodeId, segmentId, promptText, false, write);
+        }
         return { text: promptText, warnings };
     };
 
@@ -1707,7 +1713,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const project = ((projectRes as any).project || projectRes) as Record<string, any>;
         const draft = (((await fetchEpisodeProduction(episodeId)).production?.draft || {}) as Record<string, any>);
         const target = requireStudioLiveClip(studioLiveClipIndex(project.nodes, episodeId, draft), segmentId);
-        return { canvasId: ep.canvasId, nodeId: target.nodeId, canvasSegmentId: target.segmentId, project, draft };
+        return { canvasId: ep.canvasId, nodeId: target.nodeId, canvasSegmentId: target.segmentId, project, draft, live: target };
     };
 
     /** 段视频版本列表：真实 generation_logs + 画布当前 resultStorageKey，按 startedAt 倒序。 */

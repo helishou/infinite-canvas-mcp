@@ -4,7 +4,7 @@ import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, create
 import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
-import { markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
+import { markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, segmentPromptTaskText, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
 import { productionNumbering } from "@basketikun/canvas-agent/drama/production-contract";
 import type { EpisodeProductionSignals } from "@basketikun/canvas-agent/drama/stage-contract";
 import { syncEntityNodeEdits, syncH3SceneImageReferences, normalizeEntityNodeOperation } from "./drama/entity-nodes.js";
@@ -2949,6 +2949,8 @@ export class BackendDatabase {
         }
         const now = new Date().toISOString();
         const taskFields = taskSearchFields(kind, input, params);
+        const studioTarget = this.studioPromptTarget(kind, input);
+        if (studioTarget) this.requireStudioPromptTarget(taskFields.projectId, taskFields.segmentId, studioTarget);
         try {
             const fields = taskFields;
             this.db.prepare(
@@ -3052,6 +3054,70 @@ export class BackendDatabase {
             else if (st === "failed" || st === "cancelled" || st === "error") this.db.prepare("UPDATE drama_pipeline_jobs SET status='failed', error=?, finished_at=?, updated_at=? WHERE id=?").run(error || "撰写失败", now, now, row.id);
         } catch { /* 作业行表缺失不阻断任务终态写入 */ }
     }
+    private studioPromptTarget(kind: string, input: Record<string, unknown>) {
+        if (kind !== "canvas-text" && !(kind === "canvas-browser-script" && input.mode === "text")) return;
+        const marker = recordOf(input.params).studioPromptTarget;
+        if (marker === undefined) return;
+        const { nodeId, clipId, sourceHash } = recordOf(marker);
+        if (input.nodeId || typeof nodeId !== "string" || !nodeId || typeof clipId !== "string" || !clipId || typeof sourceHash !== "string") {
+            throw collaborationError("PROMPT_WRITE_STALE", "提示词撰写缺少有效的 H3 段目标");
+        }
+        return { nodeId, clipId, sourceHash };
+    }
+
+    private requireStudioPromptTarget(projectId: string | null | undefined, segmentId: string | null | undefined,
+        target: { nodeId: string; clipId: string; sourceHash: string }) {
+        const ep = projectId && this.getDramaEpisodeByCanvasId(projectId);
+        const project = ep && this.getCanvasProject(projectId!);
+        const live = project && segmentId && segmentExecutionTargets(project.nodes, { kind: "episode", id: ep!.id }).get(segmentId);
+        if (!live || live.nodeId !== target.nodeId || live.segmentId !== target.clipId) {
+            throw collaborationError("PROMPT_WRITE_STALE", "本段没有唯一可写入的 H3 Clip，请在制作台同步分镜到画布");
+        }
+        const draft = this.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(ep!.id);
+        const director = recordOf(recordOf(parseJsonObject(draft?.draft_json)).director);
+        const segments = recordOf(director.source).segments;
+        if (String(director.sourceHash || "") !== target.sourceHash ||
+            (Array.isArray(segments) && !segments.some(segment => String(recordOf(segment).id) === segmentId))) {
+            throw collaborationError("PROMPT_WRITE_STALE", "本段制作稿已变化，请刷新制作台");
+        }
+        return { project: project as CanvasProject };
+    }
+
+    /** A Studio provider result is written through ordinary canvas ops. The task
+     * status remains the provider's result; the writeback receipt reports storage. */
+    private finishStudioPrompt(task: RuntimeTask) {
+        const target = this.studioPromptTarget(task.kind, task.input);
+        if (!target) return;
+        let writeback: Record<string, unknown>;
+        try {
+            const prompt = segmentPromptTaskText(task.result);
+            const check = validateH3SixSectionPrompt(prompt);
+            if (!prompt || !check.ok) throw new Error(uncommittedSegmentPromptError(task.result));
+            const { project } = this.requireStudioPromptTarget(task.projectId, task.segmentId, target);
+            const operationId = `studio-segment-prompt:${task.id}`;
+            const commit = this.applyCanvasProjectOperations(project.id, undefined, [{
+                type: "update_h3_segment", nodeId: target.nodeId, segmentId: target.clipId,
+                promptWriteTaskId: task.id,
+                patch: { prompt, promptCustom: false, ...(target.sourceHash ? { promptSourceHash: target.sourceHash } : {}) },
+            }], { operationId, source: { clientId: `task:${task.id}`, kind: "system", label: "制作台提示词" } }, "delta");
+            if (!commit.operationResults.some(result => result.updatedSegmentIds?.includes(target.clipId))) {
+                throw new Error("后端没有确认本段提示词已写入");
+            }
+            writeback = { ok: true, operationId: commit.operationId, revision: commit.revision };
+        } catch (error) {
+            const message = error instanceof Error ? error.message : String(error);
+            writeback = { ok: false, error: message };
+            const ep = task.projectId && this.getDramaEpisodeByCanvasId(task.projectId);
+            if (ep && task.segmentId) {
+                const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='failed', prompt_error=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
+                    .run(message, new Date().toISOString(), ep.id, task.segmentId, task.id);
+                if (changed.changes) this.syncSegmentPromptJobRow(task.id, "failed", message);
+            }
+        }
+        this.db.prepare("UPDATE tasks SET result_json=? WHERE id=?")
+            .run(JSON.stringify({ ...task.result, studioPromptWriteback: writeback }), task.id);
+    }
+
     /** Only the current attempt may update prompt/queue state, and a terminal
      * text task is never a durable Clip write. The status change below reports
      * the actual missing output or the pending canvas commit after a reload. */
@@ -3067,6 +3133,10 @@ export class BackendDatabase {
                 .run(next, now, ep.id, task.segmentId, task.id);
             if (changed.changes) this.syncSegmentPromptJobRow(task.id, task.status, null);
         } else if (["succeeded", "failed", "cancelled"].includes(task.status)) {
+            if (task.status === "succeeded" && this.studioPromptTarget(task.kind, task.input)) {
+                this.finishStudioPrompt(task);
+                return;
+            }
             const error = task.status === "succeeded" ? uncommittedSegmentPromptError(task.result) : task.error || "撰写失败";
             const changed = this.db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='failed', prompt_error=?, updated_at=? WHERE episode_id=? AND segment_id=? AND task_id=? AND prompt_status IN ('queued','running')")
                 .run(error, now, ep.id, task.segmentId, task.id);
@@ -3112,6 +3182,11 @@ export class BackendDatabase {
                     || row?.prompt_status === "none" || row?.prompt_status === "stale"
                     || (director.sourceHash && director.sourceHash !== patch.promptSourceHash)) {
                     throw collaborationError("PROMPT_WRITE_STALE", "本段提示词任务或制作稿已更新，请重新读取本段后撰写或保存");
+                }
+                const studio = this.studioPromptTarget(task.kind, task.input);
+                if (studio && (studio.nodeId !== target.nodeId || studio.clipId !== target.segmentId
+                    || studio.sourceHash !== String(director.sourceHash || "") || segmentPromptTaskText(task.result) !== text)) {
+                    throw collaborationError("PROMPT_WRITE_STALE", "已写出的提示词不再属于当前段或版本，请重新读取本段");
                 }
                 if (row?.prompt_status === "ready" && previousTargets.get(target.targetId)?.clip.prompt !== text) {
                     throw collaborationError("PROMPT_WRITE_STALE", "这次撰写任务已经写回；更改现稿请在编辑器中保存");

@@ -1,12 +1,14 @@
 import type { DatabaseSync } from "node:sqlite";
 import { cleanWrittenPrompt, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 
-export function uncommittedSegmentPromptError(result: unknown): string {
-    // The provider task owns a candidate only; editable Clip and workflow state
-    // are finalized by a separate canvas commit.
+export function segmentPromptTaskText(result: unknown): string {
     const texts = (result as { texts?: unknown[] } | null)?.texts;
-    const prompt = cleanWrittenPrompt(Array.isArray(texts) ? texts.map(item => typeof item === "string" ? item
+    return cleanWrittenPrompt(Array.isArray(texts) ? texts.map(item => typeof item === "string" ? item
         : (item as { content?: string } | null)?.content || "").join("\n") : "");
+}
+
+export function uncommittedSegmentPromptError(result: unknown): string {
+    const prompt = segmentPromptTaskText(result);
     if (!prompt) return "模型没有返回提示词，未写回画布";
     const check = validateH3SixSectionPrompt(prompt);
     return check.ok ? "提示词已生成但尚未写回画布；请保存正文或重试写回" : check.error;

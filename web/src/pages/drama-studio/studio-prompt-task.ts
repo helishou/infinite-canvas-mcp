@@ -13,6 +13,7 @@ export async function waitForStudioPromptTask(
     taskId: string,
     deadline: number,
     clock = systemClock,
+    onResult?: (result: BackendRuntimeTask["result"]) => void,
 ): Promise<string> {
     let lastReadError: unknown;
     for (;;) {
@@ -28,6 +29,7 @@ export async function waitForStudioPromptTask(
             const task = response.task;
             if (!task) throw new Error("撰写任务不存在");
             if (task.status === "succeeded") {
+                onResult?.(task.result);
                 return (Array.isArray(task.result?.texts) ? task.result.texts : [])
                     .map(item => typeof item === "string" ? item : String(item?.content || ""))
                     .join("\n").trim();

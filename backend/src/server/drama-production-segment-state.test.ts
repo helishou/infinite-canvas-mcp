@@ -1,3 +1,6 @@
+import { CanvasBrowserScriptDispatcher } from "../canvas/browser-script-dispatcher.js";
+import { CanvasTextDispatcher } from "../canvas/text-dispatcher.js";
+import { BackendEventBus } from "../events.js";
 import assert from "node:assert/strict";
 import express from "express";
 import fs from "node:fs";
@@ -670,6 +673,81 @@ test("直写模型成功不等于正文已写入；空/残稿不推进，重试�
     }
     assert.equal(clipOf(db, "clip-1").prompt, validPrompt("手动保存"));
     assert.equal(promptRow(s2).prompt_status, "failed");
+});
+
+test("浏览器渠道认领完成后直接写入制作台对应的 H3 Clip", t => {
+    const { db, stores } = fixture(t);
+    const events = new BackendEventBus();
+    const text = new CanvasTextDispatcher({ url: "http://unused.local" } as never, stores, async () => {
+        throw new Error("fixture must not contact a provider");
+    });
+    const dispatcher = new CanvasBrowserScriptDispatcher(stores, events, text);
+    const { taskId } = dispatcher.start({
+        mode: "text", model: "fixture", projectId: "canvas", segmentId: "E01-SEG01",
+        prompt: "fixture", params: { studioPromptTarget: { nodeId: "h3", clipId: "clip-1", sourceHash: "" } },
+    }, "return 'fixture'");
+    const { claimToken } = dispatcher.claim(taskId, "fixture-worker");
+    const prompt = validPrompt("浏览器渠道正文");
+    const done = dispatcher.complete(taskId, "fixture-worker", { texts: [prompt] }, claimToken);
+    assert.equal((done.result?.studioPromptWriteback as { ok: boolean }).ok, true);
+    assert.equal(clipOf(db, "clip-1").prompt, prompt);
+    assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+});
+
+test("制作台文本任务在后端写回正式 H3 段，浏览器不必再提交保存", t => {
+    const { db } = fixture(t);
+    const target = { nodeId: "h3", clipId: "clip-1", sourceHash: "" };
+    const submit = (id: string, kind = "canvas-text", studioPromptTarget = target) => db.createTask(id, kind, {
+        mode: "text", projectId: "canvas", segmentId: "E01-SEG01", params: { studioPromptTarget },
+    }, {});
+    const done = (id: string, text: string) => db.updateTask(id, { status: "succeeded", result: { texts: [{ content: text }] } });
+    const state = () => db.db.prepare("SELECT prompt_status, prompt_error, task_id FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id='E01-SEG01'").get()!;
+
+    assert.throws(() => submit("wrong-target", "canvas-text", { ...target, clipId: "clip-2" }), { code: "PROMPT_WRITE_STALE" });
+    assert.equal(db.getTask("wrong-target"), null, "定位失败应在创建任务、调用模型之前发生");
+    assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+
+    for (const kind of ["canvas-text", "canvas-browser-script"]) {
+        const id = submit(kind, kind).id;
+        db.updateTask(id, { status: "running" });
+        const before = db.getCanvasProject("canvas")!.revision;
+        const prompt = validPrompt(kind);
+        const completed = done(id, prompt);
+        assert.equal(completed.status, "succeeded");
+        assert.deepEqual(completed.result?.studioPromptWriteback, {
+            ok: true, operationId: `studio-segment-prompt:${id}`, revision: Number(before) + 1,
+        });
+        assert.equal(clipOf(db, "clip-1").prompt, prompt);
+        assert.equal(clipOf(db, "clip-2").prompt, "LLM 提示词");
+        assert.equal(state().prompt_status, "ready");
+        assert.equal(state().task_id, id);
+        db.updateTask(id, { status: "succeeded" });
+        assert.equal(db.getCanvasProject("canvas")!.revision, Number(before) + 1, "重复终态不会写第二次");
+    }
+
+    const previous = clipOf(db, "clip-1").prompt;
+    submit("partial-studio");
+    const partial = done("partial-studio", "subject_definitions:\n演员甲");
+    assert.equal((partial.result?.studioPromptWriteback as { ok: boolean }).ok, false);
+    assert.match(String(state().prompt_error), /PROMPT_INCOMPLETE_H3_SIX_SECTION/);
+    assert.equal(clipOf(db, "clip-1").prompt, previous);
+
+    submit("superseded");
+    submit("new-attempt");
+    const stale = done("superseded", validPrompt("迟到结果"));
+    assert.equal((stale.result?.studioPromptWriteback as { ok: boolean }).ok, false);
+    assert.equal(state().task_id, "new-attempt");
+    assert.equal(state().prompt_status, "queued");
+    assert.equal(clipOf(db, "clip-1").prompt, previous);
+
+    const manual = validPrompt("人工稿");
+    db.applyCanvasProjectOperations("canvas", undefined, [{
+        type: "update_h3_segment", nodeId: "h3", segmentId: target.clipId, patch: { prompt: manual, promptCustom: true },
+    }]);
+    const late = done("new-attempt", validPrompt("不要覆盖人工稿"));
+    assert.equal((late.result?.studioPromptWriteback as { ok: boolean }).ok, false);
+    assert.equal(clipOf(db, "clip-1").prompt, manual);
+    assert.equal(state().prompt_status, "ready");
 });
 
 test("Studio scene aliases are paired with the submission compiler's current keys, not stale snapshots", t => {
