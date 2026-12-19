@@ -2163,6 +2163,19 @@ test("the first successful compilation fills a blank legacy Clip Prompt without 
     assert.equal(manual.segment?.prompt, "Manual canvas Prompt stays in use.");
     assert.ok(manual.result.diagnostics.some(item => item.code === "MANUAL_INPUT_CONFLICT"));
 });
+// Manual groups in these projection tests still obey the canvas character
+// source contract. Their disabled state keeps them unrelated to the active prompt.
+function manualProjectionCharacter() {
+    const outfit = { id: "manual-outfit", role: "character_identity", storageKey: "image:manual-outfit",
+        url: "/media/manual-outfit.png", enabled: false };
+    const metadata = { characterAssetId: "manual-asset", characterImages: [outfit] };
+    return {
+        node: { id: "manual-character", type: "character", metadata },
+        group: { id: "manual-group", characterNodeId: "manual-character", characterAssetId: "manual-asset",
+            subjectId: "MANUAL_SUBJECT", outfitEnabled: false, outfits: [outfit] },
+    };
+}
+
 test("adopting updated storyboard fields preserves manual H3 character groups", t => {
     const data = emptyEpisodeProduction() as any;
     const source: any = { version: 2, prompt_assembly: { version: 2 }, brief: "manual H3 projection fixture", fps_num: 24, fps_den: 1,
@@ -2176,10 +2189,11 @@ test("adopting updated storyboard fields preserves manual H3 character groups", 
         assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], modules: {}, workflow: {} };
     projectDirector(data);
     const group = data.clipGroups.find((item: any) => item.id === "G");
-    const project = { nodes: [] } as any;
+    const manual = manualProjectionCharacter();
+    const project = { nodes: [manual.node] } as any;
     const baseline = productionClipProjection(project, data, group, "clip-G");
     assert.equal(baseline.result.status, "ready", JSON.stringify(baseline.result));
-    const manualGroups = { retained: { subjectId: "MANUAL_SUBJECT", outfits: [{ id: "manual-outfit" }] } };
+    const manualGroups = { [manual.group.id]: manual.group };
     const existing = { ...baseline.segment!, h3CharacterGroups: manualGroups };
     const projected = productionClipProjection(project, data, group, "clip-G", existing);
     assert.equal(projected.result.status, "ready", JSON.stringify(projected.result));
@@ -2205,7 +2219,9 @@ test("an exact compiler Prompt repairs incomplete references without replacing o
     const baseline = productionClipProjection(project, current.draft, group, group.segmentId!);
     assert.equal(baseline.result.status, "ready", JSON.stringify(baseline.result));
     assert.equal(baseline.segment?.referenceBindings[0].role, "scene", "environment-purpose references use the canvas scene role");
-    const manualGroups = { retainedGroup: { subjectId: "SUB-MANUAL", outfitEnabled: true } };
+    const manual = manualProjectionCharacter();
+    project.nodes = [...project.nodes, manual.node];
+    const manualGroups = { [manual.group.id]: manual.group };
     const incomplete = { ...baseline.segment!, referenceBindings: [], h3CharacterGroups: manualGroups };
 
     const repaired = productionClipProjection(project, current.draft, group, group.segmentId!, incomplete);
@@ -2851,6 +2867,31 @@ test("prompt write materializes a drifted regroup and preserves the superseded t
     const committed = read();
     assert.equal((await f.episode.edit("ep", request)).replayed, true);
     assert.deepEqual(read(), committed);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("a Clip with the right Shot IDs but stale duration repairs before the prompt is marked ready", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, source, shotIds } = threeShotMergeSource();
+    source.segments[0].shot_ids = shotIds;
+    source.segments.splice(1, 1);
+    const before = await save(f.episode, "ep", d);
+    const [clip] = before.draft.clipGroups;
+    const read = () => f.db.getCanvasProject(projectId)!;
+    const take = { status: "success", duration: 9, resultStorageKey: "video:wrong-duration",
+        tailFrameAnchor: { storageKey: "image:old-tail" } };
+    f.db.applyCanvasProjectOperations(projectId, Number(read().revision), [
+        { type: "update_h3_segment", nodeId: clip.nodeId!, segmentId: clip.segmentId!, patch: take },
+    ], { runtimeWrite: true });
+    await f.episode.edit("ep", { operationId: "repair-clip-duration-before-prompt", ops: [writeMergedPrompt(shotIds[0])] });
+    const actual = (read().nodes as any[]).find(node => node.id === clip.nodeId)?.metadata.segments.find((row: any) => row.id === clip.segmentId);
+    assert.equal(actual.sourceShotId, shotIds.join("~"));
+    assert.equal(actual.duration, 14);
+    assert.equal(actual.prompt, writeMergedPrompt(shotIds[0]).prompt);
+    assert.equal(actual.resultStorageKey, undefined);
+    assert.equal(actual.tailFrameAnchor, undefined);
+    assert.deepEqual(actual.results.map((row: any) => [row.storageKey, row.duration]), [["video:wrong-duration", 9]]);
+    assert.equal((f.db.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id='seg12'").get() as any).prompt_status, "ready");
     assert.equal(f.stores.tasks.list().length, 0);
 });
 

@@ -2007,8 +2007,10 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         // A newly minted target needs its actual row and Shot track immediately.
         // Pending Prompt authoring must only defer prose, never ownership or timing.
         const structural = structure?.targets.has(group.id);
+        const formalTiming = structural && data.director ? sourceClipTiming(data.director.source, group) : undefined;
         if (existing?.productionClipProjection?.targetId && data.director && (
-            structural && projectedShotIds(existing).join("~") !== group.shotIds.join("~")
+            structural && (projectedShotIds(existing).join("~") !== group.shotIds.join("~")
+                || Number(existing.duration) !== formalTiming?.duration)
             || forceBoundaryTargets?.has(group.id) && existing.productionClipProjection.targetId !== group.id
         )) {
             if (hasActiveH3SegmentTask(existing)) throw new Error("Clip 正在执行任务，请在任务结束后调整边界");

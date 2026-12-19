@@ -3474,7 +3474,8 @@ export class EpisodeProductionService {
         if (row) {
             group.nodeId = row.nodeId;
             group.segmentId = row.segmentId;
-            if (row.clip.sourceShotId === group.shotIds.join("~")) return;
+            if (row.clip.sourceShotId === group.shotIds.join("~")
+                && Number(row.clip.duration) === timing.duration) return;
         } else {
             // Do not write through a physical address inherited from a different
             // source target. Give this target its own execution identity.
