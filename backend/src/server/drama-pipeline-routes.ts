@@ -205,7 +205,9 @@ export function registerDramaPipelineRoutes(router: Router, pipeline: DramaPipel
                     && (!live || live.jobId !== row.jobId || live.retryVersion !== row.retryVersion)) continue;
                 byRowId.set(id, row);
             }
-            const mergedSegmentJobs = [...byRowId.values()];
+            const episodeId = typeof req.query.episodeId === "string" ? req.query.episodeId.trim() : "";
+            const mergedSegmentJobs = [...byRowId.values()].filter(row => !episodeId || String(row.episodeId || "") === episodeId);
+            if (episodeId && Array.isArray(result.jobs)) result.jobs = result.jobs.filter(job => String(job.episodeId || "") === episodeId);
             result.segmentJobs = segmentJobsDetail ? mergedSegmentJobs as never : undefined;
             if (!segmentJobsDetail) result.segmentJobsSummary = summarizeSegmentJobs(mergedSegmentJobs) as never;
             // 响应后异步刷新段队列缓存（不 await：不阻塞本次状态返回）。

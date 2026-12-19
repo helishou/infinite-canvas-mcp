@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { chromium } from "playwright";
 import { createServer } from "vite";
 
@@ -31,6 +32,7 @@ try {
     const preflights = [], submits = [], errors = [];
     let predecessorRequired = false;
     let unsupportedScope = false;
+    let planSalt = "";
     let missingFirst = false;
     let alreadyCompleted = false;
     let paused = false;
@@ -59,7 +61,8 @@ try {
                     : predecessorRequired ? ["本段启用了尾帧续接，依赖上一段「门外」的已归档视频"] : [],
             })).filter(item => !selected || selected.has(key(item)));
             const failed = items.filter(item => item.status === "error").length;
-            Object.assign(json, { episodeId: ep.id, ok: failed === 0, total: items.length, warnings: 0, failed, items, notes: [], next: "" });
+            const planHash = failed ? undefined : createHash("sha256").update(JSON.stringify([payload, planSalt])).digest("hex");
+            Object.assign(json, { episodeId: ep.id, ok: failed === 0, total: items.length, warnings: 0, failed, items, notes: [], next: "", planHash });
         }
         if (url.pathname === "/canvas/generation/batch") {
             submits.push(request.postDataJSON());
@@ -71,13 +74,15 @@ try {
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep4&workspace=shots");
     await page.locator("[data-studio-segment-board]").waitFor();
     const toggle = (i) => page.getByRole("checkbox", { name: "选择第 " + i + " 段", exact: true }).click();
-    const generate = (n) => page.getByRole("button", { name: "生成视频 · " + n + " 段", exact: true }).click();
+    const generateButton = page.locator("[data-studio-segment-batch-generate]");
+    const generate = async (n) => {
+        assert.match(await generateButton.innerText(), new RegExp(`提交生成 · ${n} 段待检查`));
+        await generateButton.click();
+    };
     await toggle(1);
-    const firstRead = page.waitForResponse(response => new URL(response.url()).pathname === "/drama/episodes/ep4/prerun");
     await generate(1);
-    await firstRead;
-    assert.deepEqual(preflights[0].targets, [targets[0]], "preflight must carry the exact selected canvas Clip, never the whole episode");
     await page.getByText(/已提交 1 段视频生成/).first().waitFor();
+    assert.deepEqual(preflights[0].targets, [targets[0]], "preflight must carry the exact selected canvas Clip, never the whole episode");
     assert.deepEqual(submits.map(call => call.targets), [[targets[0]]]);
 
     await toggle(2);
@@ -112,6 +117,13 @@ try {
     assert.equal(await confirmPassed.count(), 0);
 
     predecessorRequired = false;
+    await generate(2);
+    await confirmPassed.waitFor();
+    planSalt = "same Clip IDs but a different prompt or reference";
+    await confirmPassed.click();
+    await page.getByText(/已通过体检的 Clip 输入有变化/).first().waitFor();
+    assert.equal(submits.length, 2, "changed inputs with the same Clip IDs invalidate the partial approval");
+    planSalt = "";
     await generate(2);
     await confirmPassed.waitFor();
     await toggle(2);

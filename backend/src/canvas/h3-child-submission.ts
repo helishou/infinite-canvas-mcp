@@ -1,3 +1,4 @@
+import { h3PreviousClip } from "./h3-boundary-source.js";
 import { assertReferenceCompilation } from "@basketikun/canvas-agent/reference-contract";
 import { applyH3StyleTemplate, isH3StyleTemplateId, styleTemplateFromPrompt } from "@basketikun/canvas-agent/plugins/minimax-h3/style-templates";
 import type { RuntimeTask } from "../db.js";
@@ -12,24 +13,30 @@ import {
     confirmationOf, extractParams, H3_DEFAULT_SELECTED_VIDEO_MODEL, normalizeTaskMode, recordOf,
     type H3Plan, type H3Ref, type H3RunInput, type H3Segment,
 } from "./h3-run-input.js";
-import { continuationFields, h3VideoSettings, limitH3Images, selectH3References, videoModelReferences } from "./h3-video-request.js";
+import { continuationFields, h3VideoSettings, projectH3Pictures, selectH3References, videoModelReferences } from "./h3-video-request.js";
 import { assertVideoPromptWithinLimit } from "./model-video-capability.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
+import { workflowPinFor } from "./workflow-revision-pin.js";
 
 const logger = createLogger("h3-runner");
 
 type RunHooks = {
     assertActive: (parentId: string) => void;
     patchSegment: (projectId: string, nodeId: string, segmentId: string, patch: Record<string, unknown>) => void;
-    waitForTailFrameSource: (parentId: string, projectId: string, nodeId: string, snapshot: H3Segment) => Promise<H3Segment>;
+    waitForTailFrameSource: (parentId: string, projectId: string, nodeId: string, snapshot: H3Segment, frozen?: boolean) => Promise<H3Segment>;
     captureTailFrame: (videoPath: string, name: string) => Promise<ReturnType<Stores["media"]["store"]>>;
 };
 
 /** Pure projection shared by read-only Studio copy and dispatch. No media preparation or writes. */
 export function projectH3Submission(
     { project, segment, defaults, sceneDigest, legacyCompositeSlots }: Pick<ReturnType<H3ClipInputs["read"]>, "project" | "segment" | "defaults" | "sceneDigest"> & { legacyCompositeSlots?: boolean },
-    params: Record<string, unknown>, aiConfigForAudioLimit: unknown,
+    params: Record<string, unknown>, aiConfigForAudioLimit: unknown, previous?: H3Segment,
 ) {
+    if (project.h3BoundaryIndex && recordOf(segment.productionClipProjection).targetId &&
+        segment.referenceBindings?.some(ref => ref.enabled !== false && String(ref.id).startsWith("anchor-") &&
+            ref.role === "continuity_anchor" && ref.usage === "continuity_reference" && ref.sourceSegmentId)) {
+        throw new Error("发现旧版固化尾帧参考，请重新同步参考图和提示词后再生成，避免重复或引用旧成片");
+    }
     const taskMode = normalizeTaskMode(params.taskMode || params.mode || segment.taskMode || segment.mode);
     // 影策 profile.MaxAudios 真值链：按本段实际选用的视频模型读 maxAudios，
     // 节点 selectedVideoModel 已由 extractParams 解析（含制作设置/默认值回落）；
@@ -48,12 +55,31 @@ export function projectH3Submission(
     const styleTemplateId = params.styleTemplateId === undefined ? styleTemplateFromPrompt(scenePrompt, taskMode, styleTemplates) : params.styleTemplateId;
     if (styleTemplateId && !isH3StyleTemplateId(styleTemplateId, styleTemplates)) throw new Error(`无效的 H3 视觉风格模板：${styleTemplateId}`);
     const refs = submittedCompilationReferences.map((reference) => ({ ...reference, type: reference.mediaType, name: reference.label } as H3Ref));
-    const selected = selectH3References(segment, refs, taskMode, selectedVideoModelForLimit, aiConfigForAudioLimit);
+    const modelSelection = selectH3References(segment, refs, taskMode, selectedVideoModelForLimit, aiConfigForAudioLimit);
+    const useTailFrame = previous?.tailFrameContinuation === true;
+    const preserveImages = useTailFrame || previous?.videoContinuation === true
+        || (Boolean(previous?.result) && h3SeamNeedsPrevious(params));
+    const pictures = projectH3Pictures(modelSelection.imageRefs, scenePrompt, taskMode, Number(params.referenceLimit || 0), preserveImages);
+    if (useTailFrame && pictures.images.length >= 9) {
+        throw new Error("追加尾帧参考后图片超过 MiniMax H3 的 9 张上限，请减少下一段的其他图片参考");
+    }
+    const selected = { ...modelSelection, imageRefs: pictures.images };
     const promptFor = (segmentIndex: number, tailImageOrdinal?: number) => {
-        const withTail = tailImageOrdinal === undefined ? scenePrompt : appendTailFramePrompt(scenePrompt, `Clip ${segmentIndex}`, tailImageOrdinal);
+        const withTail = tailImageOrdinal === undefined ? pictures.prompt : appendTailFramePrompt(pictures.prompt, `Clip ${segmentIndex}`, tailImageOrdinal);
         return applyH3StyleTemplate(withTail, taskMode, styleTemplateId as string | null, styleTemplates);
     };
-    return { taskMode, compilation, composite, editableReferences, selected, promptFor };
+    // Pin the result of applying the model cap, not the mutable channel configuration.
+    // An irrelevant cap change can still run; a different media list or driver cannot.
+    const audioSelectionHash = stableH3Fingerprint({
+        model: selectedVideoModelForLimit,
+        references: selected.audioRefs.map(ref => [ref.id || ref.bindingId, ref.storageKey || ref.url]),
+        driver: params.audioDrive === true ? String(params.audioDriveFile || "") : null,
+    });
+    return { taskMode, compilation, composite, editableReferences, selected, promptFor, useTailFrame, audioSelectionHash };
+}
+
+function h3SeamNeedsPrevious(params: Record<string, unknown>) {
+    return params.faceRefineEnabled === true && (Number(params.seamFaceFadeFrames || 0) > 0 || Number(params.seamColourMatch || 0) > 0 || Number(params.seamAudioCrossfadeMs || 0) > 0);
 }
 
 /** Only reached once the parent has claimed the Clip and persisted its deterministic child intent. */
@@ -81,8 +107,12 @@ export class H3ChildSubmission {
                 await media.resolveRef({ url: pending.firstPassResult, storageKey: pending.firstPassStorageKey, name: `first-pass-${plan.segmentId}.mp4`, type: "video" });
             }
             params = h3ConfirmationPhaseParams(segment, params, confirmingSecondPass);
-            const { taskMode, compilation, composite, editableReferences, selected, promptFor } =
-                projectH3Submission(clip, params, this.stores.settings.get("ai.config"));
+            const dependency = h3PreviousClip(project, plan.nodeId, plan.segmentId, clip.segments[plan.segmentIndex - 1]);
+            const { taskMode, compilation, composite, editableReferences, selected, promptFor, audioSelectionHash } =
+                projectH3Submission(clip, params, this.stores.settings.get("ai.config"), dependency.previous);
+            if (plan.audioSelectionHash !== undefined && plan.audioSelectionHash !== audioSelectionHash) {
+                throw new Error("参考音频验证失败：所选模型实际可提交的音频或驱动与排队时不一致，请重新预检后生成此 Clip");
+            }
             const submittedCompilationReferences = compilation.references;
             const { imageRefs, videoRefs, audioRefs, changedVoiceNotes } = selected;
             let { audioLimitNote } = selected;
@@ -103,17 +133,18 @@ export class H3ChildSubmission {
             const prepared = await media.prepare(project, segment, taskMode, composite, imageRefs, audioRefs, videoRefs);
             const continuation = await this.continueClip(parent, plan, media, clip, params, completedByKey);
             const { previousPath, previous, useTailFrame, usePreviousAsReference } = continuation;
-            const references = limitH3Images(prepared.actualReferences, Number(params.referenceLimit || 0), previousPath);
+            const references = prepared.actualReferences;
             const routed = useTailFrame && previous
-                ? await this.routeTail(parent, plan, media, previous, previousPath, taskMode, prepared.images, references)
+                ? await this.routeTail(parent, plan, media, previous, dependency.nodeId, previousPath, taskMode, prepared.images, references, !dependency.formal, dependency.sourceClipNumber ?? plan.segmentIndex)
                 : undefined;
+            if (useTailFrame && !routed) throw new Error("已开启尾帧接续，但未取得有效的尾帧参考");
             const runtimeTaskMode = routed?.taskMode ?? taskMode;
             const actualReferences = routed?.actualReferences ?? references;
-            const prompt = promptFor(plan.segmentIndex, routed?.tailImageOrdinal);
+            const prompt = promptFor(dependency.sourceClipNumber ?? plan.segmentIndex, routed?.tailImageOrdinal);
             const selectedVideoModel = String(params.selectedVideoModel || "").trim();
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
-            const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, params, runtimeTaskMode);
+            const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, params, runtimeTaskMode, plan.numbering?.duration);
             await media.verifyFrozenReferences(input, [...submittedCompilationReferences, ...editableReferences]);
             // Reference preparation and tail extraction can yield while the user cancels.
             this.hooks.assertActive(parent.id);
@@ -123,7 +154,7 @@ export class H3ChildSubmission {
                 editableReferences,
                 semanticPrompt: compilation.semanticPrompt,
                 compiledPrompt: prompt,
-                bindingMap: submittedCompilationReferences.map((reference) => ({ id: reference.id, assetId: reference.assetId, label: reference.label, role: reference.role, mediaType: reference.mediaType, ordinal: reference.ordinal, token: reference.token, usage: reference.usage, ...("runtime" in reference && reference.runtime ? { runtime: true } : {}) })),
+                bindingMap: [...imageRefs, ...videoRefs, ...audioRefs].map((reference) => ({ id: reference.id, assetId: reference.assetId, label: reference.label, role: reference.role, mediaType: reference.mediaType, ordinal: reference.ordinal, token: reference.token, usage: reference.usage, ...("runtime" in reference && reference.runtime ? { runtime: true } : {}) })),
                 actualReferences,
                 ...(composite ? { storyboardComposite: { rows: composite.rows, columns: composite.columns, sourceBindingIds: composite.sourceBindingIds, panels: composite.panels } } : {}),
                 sourceHash: String(segment.directorSourceHash || ""), authoredPromptHash: stableH3Fingerprint(segment.prompt || ""), compiledPromptHash: stableH3Fingerprint(prompt),
@@ -133,7 +164,9 @@ export class H3ChildSubmission {
                 ],
                 continuation: { tailFrame: useTailFrame, previousVideo: usePreviousAsReference, motionContext: Boolean(plan.continuation), requestedMode: taskMode, runtimeMode: runtimeTaskMode },
             };
-            const request = { model: selectedVideoModel, prompt, seconds, workflowReferenceCount: actualReferences.length, params: selectedVideoParams };
+            const pin = workflowPinFor(input.expectedWorkflowRevisions, plan.segmentId);
+            const request = { model: selectedVideoModel, prompt, seconds, ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
+                workflowReferenceCount: actualReferences.length, params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
             const generationSettings = this.videoDispatcher.generationSettings(request);
             const log = this.stores.logs.create({
                 projectId: input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId,
@@ -169,33 +202,39 @@ export class H3ChildSubmission {
         parent: RuntimeTask, plan: H3Plan, media: H3ChildMedia, clip: ReturnType<H3ClipInputs["read"]>,
         params: Record<string, unknown>, completedByKey: Map<string, Record<string, unknown>>,
     ) {
-        const { segments, segment } = clip;
+        const { segments, segment, project } = clip;
         const input = parent.input as H3RunInput;
-        const previousSnapshot = plan.segmentIndex > 0 ? segments[plan.segmentIndex - 1] : undefined;
-        const previousCurrent = previousSnapshot?.tailFrameContinuation === true
-            ? await this.hooks.waitForTailFrameSource(parent.id, input.projectId, plan.nodeId, previousSnapshot)
-            : previousSnapshot;
-        const previousOutput = previousSnapshot && recordOf(completedByKey.get(`${plan.nodeId}:${String(previousSnapshot.id || "")}`)?.output);
-        const previous = previousSnapshot && previousOutput?.url
-            ? { ...previousCurrent, result: String(previousOutput.url), resultStorageKey: String(previousOutput.storageKey || "") }
-            : previousCurrent;
+        const { previous: previousSnapshot, nodeId: sourceNodeId, formal } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
+        const sourceId = String(previousSnapshot?.id || "");
+        const completed = completedByKey.get(`${sourceNodeId}:${sourceId}`);
+        const previousOutput = formal && completed?.specification ? {} : recordOf(completed?.output);
+        const selectedSource = input.runPlan?.plans.find(item => item.nodeId === sourceNodeId && item.segmentId === sourceId);
+        if (formal && selectedSource && previousSnapshot && (previousSnapshot.tailFrameContinuation || previousSnapshot.videoContinuation) && !previousOutput.url) {
+            throw new Error("本次批次的上一段还没有成功成片，不能取旧视频继续生成。请先完成上一段。");
+        }
+        const waitForActive = !formal || (previousSnapshot?.parentTaskId && ["queued", "loading"].includes(String(previousSnapshot.status)));
+        const previous = previousOutput.url && previousSnapshot
+            ? { ...previousSnapshot, result: String(previousOutput.url), resultStorageKey: String(previousOutput.storageKey || "") }
+            : previousSnapshot?.tailFrameContinuation === true && sourceId && waitForActive
+                ? await this.hooks.waitForTailFrameSource(parent.id, input.projectId, sourceNodeId, previousSnapshot, formal)
+                : previousSnapshot;
         // Previous output is read only for tail extraction or post-processing; AV latent carries Motion Context.
         const chained = parent.input.runFromCurrent === true && plan.segmentIndex > 0;
         const { usePreviousAsReference, useTailFrame, useVideoContinuation, needsPreviousVideo } = resolveClipContinuation(segment, previous, chained, params);
-        const seamNeedsPrevious = params.faceRefineEnabled === true && (Number(params.seamFaceFadeFrames || 0) > 0 || Number(params.seamColourMatch || 0) > 0 || Number(params.seamAudioCrossfadeMs || 0) > 0);
+        const seamNeedsPrevious = h3SeamNeedsPrevious(params);
         if (useTailFrame && !previous?.result) throw new Error(`Clip ${plan.segmentIndex} 已开启尾帧参考，但上一段没有可用成品视频`);
         if (useVideoContinuation && !previous?.result) throw new Error(`上一段（Clip ${plan.segmentIndex - 1}）已开启视频续写、对本段生效，但上一段没有可用成品视频，请先生成上一段`);
         const previousPath = (needsPreviousVideo || seamNeedsPrevious) && previous?.result
             ? await media.resolveRef({ url: previous.result, storageKey: previous.resultStorageKey, name: `clip-${plan.segmentIndex}.mp4`, type: "video" })
             : "";
-        const previousChildId = completedByKey.get(`${plan.nodeId}:${String(previousSnapshot?.id || "")}`)?.childTaskId;
+        const previousChildId = completed?.childTaskId;
         params.selectedVideoModelFieldValues = continuationFields(plan, params, segment.videoContinuation === true, previous, previousSnapshot, previousChildId);
         return { previousPath, previous, useTailFrame, usePreviousAsReference };
     }
 
     private async routeTail(
-        parent: RuntimeTask, plan: H3Plan, media: H3ChildMedia, previous: H3Segment, previousPath: string,
-        taskMode: string, images: string[], actualReferences: Record<string, unknown>[],
+        parent: RuntimeTask, plan: H3Plan, media: H3ChildMedia, previous: H3Segment, sourceNodeId: string, previousPath: string,
+        taskMode: string, images: string[], actualReferences: Record<string, unknown>[], writeBackLegacy: boolean, sourceClipNumber: number,
     ) {
         // 尾帧锚点写在「上一段」（previous），不是当前段：影策 TailFrameResourceID 口径——
         // 视频就绪时尾帧已抽出并持久化，下一段直接消费；没有才现场从成片截帧（兼容存量画布）。
@@ -215,7 +254,7 @@ export class H3ChildSubmission {
                 // 存量兼容：上一段还没抽出尾帧，现场截帧并写回持久槽。
                 const tail = await this.hooks.captureTailFrame(previousPath, `h3-tail-${parent.id}-${plan.segmentIndex}.png`);
                 this.hooks.assertActive(parent.id);
-                if (previous?.id) this.hooks.patchSegment(String(parent.input.projectId), plan.nodeId, String(previous.id), {
+                if (writeBackLegacy && previous?.id) this.hooks.patchSegment(String(parent.input.projectId), sourceNodeId, String(previous.id), {
                     tailFrameAnchor: { storageKey: tail.storageKey, sourceStorageKey: String(previous.resultStorageKey || ""), capturedAt: Date.now() },
                 });
                 tailStorageKey = tail.storageKey;
@@ -224,8 +263,8 @@ export class H3ChildSubmission {
             }
             if (tailResolved) {
                 return routeTailFrameInput(taskMode, images, actualReferences, {
-                    id: `runtime-tail-${plan.segmentId}`, name: `Clip ${plan.segmentIndex} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
-                    runtime: true, sourceSegmentId: previous?.id, resolved: tailResolved, url: tailUrl, storageKey: tailStorageKey,
+                    id: `runtime-tail-${plan.segmentId}`, name: `Clip ${sourceClipNumber} 尾帧参考`, type: "image", role: "motion_reference", usage: "continuity_reference",
+                    runtime: true, sourceNodeId, sourceSegmentId: previous?.id, sourceResultStorageKey: previous?.resultStorageKey, resolved: tailResolved, url: tailUrl, storageKey: tailStorageKey,
                 });
             }
         }

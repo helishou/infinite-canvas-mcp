@@ -70,7 +70,7 @@ export type SegmentStateClip = {
     taskMode?: string;
     /** 段卡和队列共用的有效参考图，包括读取时派生的占位。 */
     referenceBindings?: SegmentStateBinding[];
-    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
+    sceneSubmission?: { inputHash?: string; aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
     /** 画布段在 Clip 数组里的真实序位。 */
     segmentIndex?: number;
     /** Current task identity and status, as resolved against the exact Clip. */
@@ -299,7 +299,7 @@ function previousVideoReadyOf(clip: SegmentStateClip | undefined): boolean | und
 
 /** 提交操作类型只从 taskMode 真值与「是否有承接首帧」派生。 */
 function deriveOperation(clip: SegmentStateClip | undefined, hasFirstFrame: boolean): string | undefined {
-    if (hasFirstFrame) return "image_to_video";
+    if (hasFirstFrame) return "reference_to_video";
     const mode = str(clip?.taskMode).toLowerCase().replace(/[\s_-]/g, "");
     if (mode === "ref2va" || mode === "r2v" || mode === "ref2video" || mode === "referencetovideo") return "reference_to_video";
     if (mode === "t2v" || mode === "t2va" || mode === "t2video" || mode === "texttovideo") return "text_to_video";
@@ -499,6 +499,8 @@ export function deriveSegmentStates(
     const segments = draft?.director?.source?.segments;
     const result = new Map<string, SegmentState>();
     if (!Array.isArray(segments)) return result;
+    const edges = new Map<string, boolean>((Array.isArray(draft.director.boundaries) ? draft.director.boundaries : [])
+        .map((edge: any) => [JSON.stringify([edge.from, edge.to]), edge.tailFrame === true] as const));
     for (const [index, segment] of segments.entries()) {
         const id = str(segment?.id);
         if (!id) continue;
@@ -511,7 +513,7 @@ export function deriveSegmentStates(
             ...own,
             segmentIndex: own?.segmentIndex ?? index,
             // 画布语义：上一段 clip 的尾帧标记决定本段是否承接首帧；上一段无真值时才回退本段声明。
-            incomingTailFrameContinuation: own?.incomingTailFrameContinuation ?? previousTail ?? own?.clipState?.tailFrameContinuation,
+            incomingTailFrameContinuation: own?.incomingTailFrameContinuation ?? edges.get(JSON.stringify([previousId, id])) ?? (edges.size ? false : previousTail ?? (typeof own?.clipState?.tailFrameContinuation === "boolean" ? own.clipState.tailFrameContinuation : undefined)),
             previousVideoReady: own?.previousVideoReady ?? previousVideoReadyOf(previousClip),
             previousClipState: own?.previousClipState ?? previousClip,
         };

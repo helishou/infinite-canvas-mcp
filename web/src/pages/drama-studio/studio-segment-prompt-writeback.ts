@@ -76,9 +76,9 @@ export function segmentPromptFailureLabel(error: unknown): string {
  * 写回失败时正文的留存策略：能拿到正文就返回 {segmentId, promptText} 供「重试写回」，
  * 拿不到（手动保存失败由编辑框保留原文）返回 null。重试写回不重新调用模型。
  */
-export function segmentPromptWritebackRetry<T extends { segmentId: string; promptText: string }>(error: unknown, fallback?: T): (T & { write?: SegmentPromptWrite }) | null {
+export function segmentPromptWritebackRetry(error: unknown, segmentId: string): { segmentId: string; promptText: string; write?: SegmentPromptWrite } | null {
     if (isSegmentPromptWritebackError(error) && error.promptText.trim()) {
-        return { ...fallback, segmentId: fallback?.segmentId || "", promptText: error.promptText } as T;
+        return { segmentId, promptText: error.promptText, ...(error.write ? { write: error.write } : {}) };
     }
     return null;
 }

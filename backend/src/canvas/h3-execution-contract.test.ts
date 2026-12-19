@@ -1,3 +1,5 @@
+import { normalizeInput } from "./h3-run-input.js";
+import { h3VideoSettings } from "./h3-video-request.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -363,4 +365,80 @@ test('预检与提交必须用同一份选择：forceRegenerate 的 planHash 现
     // 旧版工具没有这些入参，forceRegenerate 的预检哈希永远提交不上（STALE_H3_PREVIEW）。
     const task = runner.start({ ...input, forceRegenerate: true, expectedPlanHash: forced.planHash }, 'force-preview-run');
     assert.equal(stores.tasks.get(task.id)!.status, 'queued');
+});
+
+test("Shot-derived timing flows from the persisted draft through preview, freeze and submission", async t => {
+    const { stores, db, runner } = fixture(t, {
+        productionClipProjection: { targetId: 'C5' }, sourceShotId: 'old-clip-member', duration: 4,
+        storyboardShots: [{ id: 'removed', duration: 4 }], storyboardModeEnabled: true, referenceBindings: [],
+        selectedVideoModel: 'engine-local::movie',
+    });
+    const source = { fps_num: 24, fps_den: 1, shots: [{ id: 'x', duration_frames: 96 }, { id: 'y', duration_frames: 96 }],
+        segments: [{ id: 'C5', shot_ids: ['y', 'x'], duration: 12 }] };
+    const save = () => db.db.prepare("INSERT OR REPLACE INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)")
+        .run('p', JSON.stringify({ director: { source } }), new Date().toISOString());
+    const input = { projectId: 'p', nodeId: 'n', segmentId: 'a' };
+    const beforeSource = runner.preview(input);
+    assert.equal(beforeSource.ready, false);
+    assert.ok(beforeSource.diagnostics.some(issue => issue.code === "CLIP_TIMING_MISSING"));
+    save();
+    const preview = runner.preview(input);
+    assert.equal(preview.ready, true);
+    assert.equal(preview.clips[0].effectiveRuntime.duration, 8);
+    assert.equal((stores.projects.get('p')!.nodes as any)[0].metadata.segments[0].duration, 4, 'read-only');
+    const planner = new H3RunPlanner(stores);
+    const frozen = planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {}).runPlan;
+    assert.equal((frozen.project.nodes[0].metadata as any).segments[0].duration, 8);
+    assert.deepEqual((frozen.project.nodes[0].metadata as any).segments[0].storyboardShots.map((s: any) => [s.id, s.duration]), [['y', 4], ['x', 4]]);
+    assert.equal(frozen.plans[0].numbering?.duration, 8);
+    const requests: any[] = [];
+    const submitting = new CanvasH3Runner(stores, new BackendEventBus(), fakeVideoDispatcher(stores, (request, child) => {
+        requests.push(request);
+        stores.tasks.update(child.id, { status: 'failed', error: 'fixture: stop at dispatcher' });
+    }) as never);
+    const task = submitting.start({ ...input, expectedPlanHash: submitting.preview(input).planHash }, "derived-duration");
+    for (let i = 0; i < 300 && stores.tasks.get(task.id)?.status !== 'failed'; i++) await new Promise(resolve => setTimeout(resolve, 5));
+    assert.equal(stores.tasks.get(task.id)?.status, 'failed');
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].sourceClipTiming, true);
+    assert.equal(requests[0].seconds, "8");
+    assert.equal(requests[0].params.duration, 8);
+    source.shots[0].duration_frames = 72;
+    save();
+    assert.throws(() => planner.prepare(normalizeInput({ ...input, expectedPlanHash: preview.planHash }), () => {}), /预检已过期/);
+    assert.equal((frozen.project.nodes[0].metadata as any).segments[0].duration, 8, 'frozen requests never follow subsequent edits');
+    stores.settings.set("ai.config", { videoModel: "engine-local::movie", channels: [{ id: "engine-local", models: [{ name: "movie", capability: "video", maxVideoSeconds: 6 }] }] });
+    assert.ok(runner.preview(input).diagnostics.some(issue => issue.code === "CLIP_DURATION_UNSUPPORTED"));
+    source.shots.pop();
+    save();
+    assert.ok(runner.preview(input).diagnostics.some(issue => issue.code === "CLIP_TIMING_MISSING"));
+    assert.equal(runner.preview({ ...input, segmentId: 'b' }).ready, true, 'standalone neighbor remains runnable');
+});
+
+test("frozen formal Clip rejects 4 seconds against 8 numbered seconds without defaulting", () => {
+    const segment = { id: "C5", productionClipProjection: { targetId: "C5" }, duration: 4 };
+    assert.throws(() => h3VideoSettings(segment as never, {}, {}, "t2v", 8), /CLIP_TIMING_MISMATCH/);
+    assert.throws(() => h3VideoSettings({ ...segment, duration: 0 } as never, {}, { duration: 8 }, "t2v"), /CLIP_TIMING_MISMATCH/);
+    assert.equal(h3VideoSettings({ id: "standalone", duration: 4 } as never, {}, { duration: 6 }, "t2v").seconds, "6");
+});
+
+test("identical physical Clip IDs on different H3 nodes retain separate source timings and blockers", t => {
+    const { db, stores, runner } = fixture(t);
+    const segments = (targetId?: string) => [{ id: "same", mode: "t2v", prompt: "完整对白和动作", duration: 11,
+        ...(targetId ? { productionClipProjection: { targetId } } : {}) }];
+    stores.projects.create({ id: "dupes", connections: [], nodes: ["a", "b", "missing", "manual"].map(id =>
+        ({ id, type: "minimax-h3", metadata: { segments: segments(id === "manual" ? undefined : id) } })) });
+    const source = { shots: [{ id: "s1", duration_frames: 120 }, { id: "s2", duration_frames: 192 }],
+        segments: [{ id: "a", shot_ids: ["s1"] }, { id: "b", shot_ids: ["s2"] }, { id: "missing", shot_ids: ["gone"] }] };
+    db.db.prepare("INSERT INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)")
+        .run("dupes", JSON.stringify({ director: { source } }), new Date().toISOString());
+    const inputs = { projectId: "dupes", nodeIds: ["a", "b", "missing", "manual"], segmentId: "same", skipCompleted: false };
+    const result = runner.preview(inputs);
+    assert.deepEqual(result.diagnostics.filter(d => d.code === "CLIP_TIMING_MISSING").map(d => d.nodeId), ["missing"]);
+    const durations = Object.fromEntries(result.clips.map(clip => [clip.nodeId, clip.effectiveRuntime.duration]));
+    assert.deepEqual(durations, { a: 5, b: 8, missing: 11, manual: 11 });
+    const frozen = new H3RunPlanner(stores).prepare(normalizeInput(inputs), () => {}).runPlan;
+    assert.deepEqual(frozen.plans.map(p => p.nodeId).sort(), ["a", "b", "manual"]);
+    const rows = Object.fromEntries(frozen.project.nodes.map(node => [node.id, (node.metadata as any).segments[0]]));
+    assert.deepEqual([rows.a.storyboardShots[0].id, rows.b.storyboardShots[0].id, rows.manual.storyboardShots], ["s1", "s2", undefined]);
 });

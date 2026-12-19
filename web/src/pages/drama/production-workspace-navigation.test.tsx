@@ -32,18 +32,20 @@ test("production navigation never adds a second app-preferences action", () => {
     }
 });
 
-test("standalone, setup, and embedded production share the real global settings host", () => {
+test("production entry aliases retire the old standalone page and preserve embedded controls", () => {
     const router = read("../../router.tsx");
     const layout = read("../../layouts/user-layout.tsx");
     const topNav = read("../../components/layout/app-top-nav.tsx");
     const agent = read("../../components/agent/agent-panel.tsx");
     const production = read("./production.tsx");
     assert.match(router, /<UserLayout>[\s\S]*<Outlet \/>[\s\S]*children: appRoutes/);
-    assert.match(router, /path: "\/director\/:projectId", element: lazyPage\(EpisodeProductionPage\)/);
+    assert.match(router, /path: "\/director\/:projectId", element: lazyPage\(CanvasProductionRedirect\)/);
+    assert.match(router, /path: "\/production", element: lazyPage\(ProductionAliasRedirect\)/);
+    assert.doesNotMatch(router, /EpisodeProductionPage|LegacyDirectorPage|ProductionHubPage/);
     assert.match(layout, /<AppTopNav \/>/);
     assert.match(layout, /<AgentPanel \/>/);
-    assert.match(agent, /<ProductionEditor[^>]*embedded dialog/);
-    assert.match(production, /const seriesNav = productionNavigationGroups\(\{ hasSeries: true, scope: "episode", setup: true, seriesSubviews: true \}\)/);
+    assert.match(agent, /<ProductionEditor[^>]*dialog/);
+    assert.doesNotMatch(production, /data-production-workspace-shell|SeriesWorkspaceBody|function ProductionRoute/);
     assert.equal((topNav.match(/<UserStatusActions \/>/g) || []).length, 1);
     assert.equal((topNav.match(/<AppConfigModal \/>/g) || []).length, 1);
 });

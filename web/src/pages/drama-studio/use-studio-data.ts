@@ -1,6 +1,7 @@
+import { CANVAS_CONFIRMED_PROJECT_EVENT } from "@/lib/canvas/canvas-confirmed-project";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { useCallback, useEffect, useMemo, useRef } from "react";
-import { refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
+import { refreshStudioClipInputs, refreshStudioQueries, studioDramaKey, studioEpisodeCanvasQuery, studioEpisodeKey, studioProductionQuery, studioSegmentHistoryQuery, type StudioScope } from "./studio-queries";
 import { requireStudioLiveClip, studioClipHistoryRows, studioLiveClipIndex, studioPhysicalClipIdCounts } from "./studio-live-clips";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -20,6 +21,7 @@ import {
     deleteBackendDramaEpisode,
     requestEpisodeScriptProposal,
     fetchDramaSourceChapters,
+    getEpisodeChapters,
     fetchDramaSourceChapterMeta,
     ensureEpisodeCanvas,
     startCanvasGeneration,
@@ -41,6 +43,7 @@ import {
 import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
+import { waitForStudioPromptTask } from "./studio-prompt-task";
 import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt, selectCondensedSegmentPrompt, type SegmentPromptWrite } from "./studio-segment-prompt-writeback";
 import { buildClipTaskIndex, findLatestClipTask, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
 export type { StudioInboxItem };
@@ -48,14 +51,16 @@ export { buildSegmentPromptPatch, SegmentPromptWritebackError } from "./studio-s
 export { isSegmentPromptWritebackError } from "./studio-segment-prompt-writeback";
 import type { ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { studioClipReferences } from "./studio-clip-references";
+import { projectStudioReferenceMediaEvent } from "./studio-reference-media-event";
+import type { CanvasDeltaProject } from "@/lib/canvas/canvas-delta";
+import { readStudioAssetExtraction, selectAssetExtractionText } from "./studio-asset-extraction";
 import {
     buildAssetExtractPrompt,
-    parseAssetExtract,
-    fallbackAssetExtract,
-    type ExtractedAsset,
 } from "@basketikun/canvas-agent/drama/asset-extract";
 import {
     buildSegmentWriterPrompt,
+    projectWriterDialogue,
+    writerDialogueWarnings,
     buildH3SixSectionCondensePrompt,
     cleanWrittenPrompt,
     unknownReferenceTokens,
@@ -67,6 +72,7 @@ import { fetchSettings } from "@/services/settings-api";
 import { resolveModelForCapability, resolvePreferredTextModel, useConfigStore } from "@/stores/use-config-store";
 import { nanoid } from "nanoid";
 import { useBackendStore } from "@/stores/use-backend-store";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import { toChapterRows, buildEpisodeGroups, groupSynopsis } from "@/lib/drama/adapt";
 
 /**
@@ -76,10 +82,9 @@ import { toChapterRows, buildEpisodeGroups, groupSynopsis } from "@/lib/drama/ad
  * 影策 → 本地映射：
  * - episode.stage(script/assets/shots/video) ← 制作稿 director.source / publishedVersion
  * - episode.error ← 该集 canvasId 下的 failed generation log
- * - jobCounts(inboxCounts) ← generation-logs 按 status 聚合（projectId = episode.canvasId）
+ * - 分集统计 ← generation-logs 按 status 聚合（projectId = episode.canvasId）
  * - inbox(待处理) ← stage.gaps + 失败日志，按集归并
- * - production.status(stage/pauseReason) ← 前端本地运行状态（本地无全局 production 记录）
- * - planCursor/选章 ← stage.topic 规划集数 vs 实际分集数
+ * - 制作进度与暂停原因由页面直接读后台调度状态，不从本地分集和共享资产推断。
  */
 
 /**
@@ -186,6 +191,10 @@ export type StudioClipMedia = {
     referenceBindings?: ReadonlyArray<Record<string, unknown>>;
     /** Picture N as edited in H3, before server-only sheet and scene coalescing. */
     authoredOrdinals?: Readonly<Record<string, number>>;
+    groupingInputHash?: string;
+    localSceneAliases?: Readonly<Record<string, string>>;
+    /** Deterministic exact-key projection while the server's digest/sheet plan is unavailable. */
+    localSceneSubmission?: StudioSegmentState["sceneSubmission"];
     /** 画布段的真实生成模式（t2v/i2v/fl2v/ref2va）。段卡模式标签以此为准，勿用过时 source.segment.mode。 */
     taskMode?: string;
     /** 画布段真值：本段开启「尾帧参考」时，运行时会把本段最后一帧截成图片交给下一段当首帧。 */
@@ -213,7 +222,7 @@ export type ClipFailureByTarget = Record<string, string>;
  */
 export type StudioSegmentState = {
     promptStatus?: "none" | "queued" | "running" | "ready" | "stale" | "failed";
-    sceneSubmission?: { aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
+    sceneSubmission?: { inputHash?: string; aliases: Readonly<Record<string, string>>; ordinals: Readonly<Record<string, number>>; sheet?: { panelIds: string[]; columns: number } };
     promptError?: string;
     waitReason?: string;
     upstreamStage?: string;
@@ -358,17 +367,6 @@ export function markCurrentVideoTake(clip: Record<string, unknown>, rows: Studio
     });
     return [...kept, ...logged].reverse();
 }
-
-/** 影策 production 状态机 */
-export type StudioProductionState = {
-    status: "running" | "paused";
-    stage: "plan" | "script" | "produce" | "done";
-    pauseReason: string;
-    planCursor: number;
-    plannedCount: number;
-    chapterCount: number;
-    doneCount: number;
-};
 
 const CURRENT_TO_PROGRESS: Record<string, number> = {
     script: 1, assets: 2, spatial: 2, shots: 3, keyframes: 3, clips: 4,
@@ -753,7 +751,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         queryFn: async ({ signal }) => (await fetchBackendAssets({ dramaId: dramaId! }, signal)).assets || [],
     });
 
-    // 全剧任务日志（summary 裁掉大列），用于 jobCounts / inbox / episode.error 派生。
+    // 全剧任务日志（summary 裁掉大列），用于分集统计 / inbox / episode.error 派生。
     // 首屏只取最近 200 条（约 160KB → 比 500 条省一半以上）；更老的历史在队列详情里按需翻页。
     const logsQuery = useQuery({
         queryKey: studioDramaKey(scope, "logs"),
@@ -809,6 +807,40 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         enabled: detailReady && Boolean(currentCanvasId),
         select: selectClipMedia,
     });
+
+    useEffect(() => {
+        if (!detailReady || !currentEpisodeId || !currentCanvasId) return;
+        // The overlay leaves Studio mounted. Browser focus does not change when it
+        // closes; a confirmed H3 write must also retire the underlying stale cache.
+        const onCommitted = (event: Event) => {
+            if ((event as CustomEvent<{ canvasId?: string }>).detail?.canvasId !== currentCanvasId) return;
+            void refreshStudioClipInputs(queryClient, [backendUrl, dramaId], currentEpisodeId, currentCanvasId);
+        };
+        let comparedCanvas: CanvasDeltaProject | undefined;
+        const onCanvasEvent = (event: Event) => {
+            const detail = (event as CustomEvent<{ type?: string; entityId?: string }>).detail;
+            if (detail?.type !== "canvas.updated" || detail.entityId !== currentCanvasId) return;
+            const key = studioEpisodeCanvasQuery([backendUrl, dramaId], currentEpisodeId, currentCanvasId).queryKey;
+            const cached = queryClient.getQueryData<CanvasDeltaProject>(key);
+            const canvas = Number(comparedCanvas?.revision || 0) > Number(cached?.revision || 0) ? comparedCanvas : cached;
+            const draft = queryClient.getQueryData<EpisodeProduction>(studioProductionQuery([backendUrl, dramaId], currentEpisodeId).queryKey)?.draft;
+            const projected = projectStudioReferenceMediaEvent(canvas, currentCanvasId, currentEpisodeId, draft, detail);
+            if (projected) {
+                // Keep the latest comparison while GET is in flight. A→B→A
+                // must cancel the B read even though the old query still shows A.
+                comparedCanvas = projected;
+                void refreshStudioClipInputs(queryClient, [backendUrl, dramaId], currentEpisodeId, currentCanvasId);
+            }
+        };
+        window.addEventListener("drama-production:refresh-storyboard-track", onCommitted);
+        window.addEventListener("backend-event", onCanvasEvent);
+        window.addEventListener(CANVAS_CONFIRMED_PROJECT_EVENT, onCanvasEvent);
+        return () => {
+            window.removeEventListener("drama-production:refresh-storyboard-track", onCommitted);
+            window.removeEventListener("backend-event", onCanvasEvent);
+            window.removeEventListener(CANVAS_CONFIRMED_PROJECT_EVENT, onCanvasEvent);
+        };
+    }, [backendUrl, currentCanvasId, currentEpisodeId, detailReady, dramaId, queryClient]);
 
     // 先订阅当前集的制作稿、批次和画布，避免直达末集时排在整剧请求后面。
     // 全剧状态仍并行读取；同一个 query key 复用当前集请求，不猜测 URL 尚未选中的集。
@@ -1153,20 +1185,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
     });
 
     /** 制作台开场四步卡真值：章节字数来自 source_chapters.chars（正文真实字符数），无章节则不编造字数。 */
-    const sourceChapterTruth = useMemo<{ count: number; wordCount: number } | null>(() => {
+    const sourceChapterTruth = useMemo<{ count: number; wordCount?: number } | null>(() => {
         const chapters = sourceChaptersQuery.data;
         if (!chapters?.length) return null;
         return {
             count: chapters.length,
-            wordCount: chapters.reduce((sum, chapter) => sum + (Number(chapter.chars) || 0), 0),
+            wordCount: chapters.every(chapter => Number.isFinite(chapter.chars) && chapter.chars >= 0)
+                ? chapters.reduce((sum, chapter) => sum + chapter.chars, 0) : undefined,
         };
     }, [sourceChaptersQuery.data]);
-
-    /** 作品圣经完成：共享资产画布确有角色/场景/道具资产（按真实 kind 判定，不看文案）。 */
-    const bibleReady = useMemo(
-        () => assets.some((asset) => ["character", "scene", "prop"].includes(asset.kind)),
-        [assets],
-    );
 
     /** 第 1 集样片完成：第 1 集制作稿持有真实 finalResource.storageKey（成片地址），无成片不标 done。 */
     const firstSampleReady = useMemo(() => {
@@ -1190,15 +1217,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return byStatus;
     }, [episodes]);
 
-    /** 影策 jobCounts：全剧任务成功/失败计数 */
-    const jobCounts = useMemo(() => {
-        let succeeded = 0, failed = 0, running = 0;
-        for (const stat of logStatByCanvas.values()) {
-            succeeded += stat.succeeded; failed += stat.failed; running += stat.running;
-        }
-        return { succeeded, failed, running };
-    }, [logStatByCanvas]);
-
     /** 手动归档集：其历史失败日志一律不再进待处理（归档即「视为已完成」，见 stageFills/状态派生）。 */
     const archivedEpisodeIds = useMemo(() => new Set(episodes.filter((ep) => ep.archived).map((ep) => ep.id)), [episodes]);
 
@@ -1208,25 +1226,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return [...logFailures, ...fromState.filter((item) => !seen.has(inboxSegmentFailureKey(item)))]
             .filter((item) => !item.episodeId || !archivedEpisodeIds.has(String(item.episodeId)));
     }, [episodes, logFailures, segmentFailureStates, archivedEpisodeIds]);
-
-    /** 影策 production 状态机（本地派生） */
-    const productionState: StudioProductionState = useMemo(() => {
-        const plannedCount = Number((stage?.context || "").match(/共\s*(\d+)\s*集/)?.[1]) || 0;
-        const chapterCount = plannedCount || episodes.length;
-        const doneCount = counts["已完成"];
-        let phase: StudioProductionState["stage"] = "plan";
-        if (episodes.length > 0 && doneCount < episodes.length) phase = doneCount === 0 ? "script" : "produce";
-        else if (episodes.length > 0 && doneCount === episodes.length) phase = "done";
-        return {
-            status: "running", // 本地无全局 production 记录；暂停是前端本地态
-            stage: phase,
-            pauseReason: "",
-            planCursor: episodes.length,
-            plannedCount,
-            chapterCount,
-            doneCount,
-        };
-    }, [stage, episodes.length, counts]);
 
     /** 当前选中集是否已归档：归档集的历史批次（含 failed）不再计入底部队列的「待重试」。 */
     const currentEpisodeArchived = Boolean(episodeId && prodByEpisodeId.get(episodeId)?.archivedAt);
@@ -1279,7 +1278,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             explicit: true,
             continued: false,
         })));
-        const groups = buildEpisodeGroups(rows, { perEpisode: 1, startNumber: 1 });
+        const perEpisode = useCanvasStore.getState().folders.find((folder) => folder.id === dramaId)?.productionPlan?.sourceSplit?.perEpisode ?? 1;
+        const groups = buildEpisodeGroups(rows, { perEpisode, startNumber: 1 });
         const existing = new Set(episodes.map((ep) => ep.no));
         const pending = groups.filter((g) => !existing.has(g.episodeNumber));
         if (!pending.length) return 0;
@@ -1290,10 +1290,15 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                     episodeNumber: group.episodeNumber,
                     title: String(group.title || "").slice(0, 60),
                     synopsis: groupSynopsis(rows, group),
+                    chapterIds: group.chapterPositions.map((position) => chapters[position]!.id),
                 });
                 if (result.episode && !result.episode.canvasId) await ensureEpisodeCanvas(result.episode.id).catch(() => undefined);
                 created += 1;
-            } catch { break; }
+            } catch (error) {
+                if (created) await refreshAll();
+                const detail = error instanceof Error ? error.message : String(error);
+                throw new Error(`已建 ${created} 集，第 ${group.episodeNumber} 集创建失败：${detail}`);
+            }
         }
         if (created) await refreshAll();
         else await refreshEpisodeList("stage");
@@ -1342,7 +1347,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 影策资产段：从本集分场剧本提取角色/道具/场景并即时建档（对应 applyScriptShots 的 resolve）。
      * 一次文本 LLM（同拆镜的 startCanvasGeneration）产出 {characters,props,scenes}，
      * 再映射为 create_manual_director_asset op 写入制作稿；已有同名设定跳过（只填空不覆盖）。
-     * 返回新建档数量。model 用设置里的提取模型（assetExtractModel）或导演引擎，读不到退回文本模型。
+     * 返回新建档数量和可能的降级原因；仅建档，不提交参考图。
      */
     const extractEpisodeAssets = async (targetId: string, instruction?: string, opts?: { model?: string; reasoningEffort?: string }) => {
         const ep = rawEpisodes.find((item) => item.id === targetId);
@@ -1350,8 +1355,14 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         if (!ep || !prod) throw new Error("制作稿尚未就绪");
         const draft = (prod.draft || {}) as Record<string, any>;
         const source = (draft.director?.source || {}) as Record<string, any>;
-        const synopsis = String(ep.synopsis || ep.fullPlot || "").trim();
-        if (!synopsis) throw new Error("本集还没有分场剧本，请先改编");
+        // 尚未改编的批量分集，使用当前章节正文，不再把建集时的简介快照当原文。
+        const linkedChapters = (ep.chapterIds?.length && (!ep.synopsis?.trim() || ep.synopsis.trim().startsWith("【章】")))
+            ? (await getEpisodeChapters(targetId)).chapters
+            : [];
+        const synopsis = linkedChapters.length
+            ? linkedChapters.map((chapter) => chapter.body).join("\n\n")
+            : selectAssetExtractionText(ep);
+        if (!synopsis) throw new Error("本集没有可提取的剧本，请先导入本集原文或保存分场剧本");
 
         // 已建档名（避免重复）+ 草案线索（说话人/场景）。
         const existingNames = [
@@ -1361,7 +1372,10 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         ].filter(Boolean);
         const shots = Array.isArray(source.shots) ? source.shots : [];
         const speakers = Array.from(new Set(shots.map((s: any) => String(s.speaker || "")).filter(Boolean))) as string[];
-        const scenes = Array.from(new Set(shots.map((s: any) => String(s.scene || s.scene_id || "")).filter(Boolean))) as string[];
+        const sceneNames = new Map<string, string>((Array.isArray(source.scene_registry) ? source.scene_registry : [])
+            .map((scene: any) => [String(scene.id || ""), String(scene.name || scene.scene_name || "").trim()]));
+        const scenes = Array.from(new Set<string>(shots.map((shot: any) =>
+            String(shot.scene || "").trim() || sceneNames.get(String(shot.scene_id || "")) || "").filter(Boolean)));
 
         const prompt = buildAssetExtractPrompt({ chapterTitle: ep.title || `第 ${ep.episodeNumber} 集`, synopsis, speakers, scenes, existingNames });
         // 设置页「提取设定」步骤选中的写作技能，取其 SKILL.md 方法要点注入 system，让选择真实影响提取。
@@ -1375,8 +1389,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         if (chosen && resolveModelForCapability(config, chosen, "text") === chosen) model = chosen;
         if (!model) throw new Error("没有可用的文本模型");
 
-        let extracted: ExtractedAsset[];
-        try {
+        const { assets: extracted, warning } = await readStudioAssetExtraction(async () => {
             const started = await startCanvasGeneration({
                 mode: "text", model,
                 prompt: [prompt.system, "", prompt.user].join("\n"), count: 1,
@@ -1392,10 +1405,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 if (Date.now() > deadline) throw new Error("提取超时");
                 await new Promise((r) => setTimeout(r, 1500));
             }
-            extracted = text ? parseAssetExtract(text) : fallbackAssetExtract({ chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
-        } catch {
-            extracted = fallbackAssetExtract({ chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
-        }
+            return text;
+        }, { chapterTitle: ep.title || "", synopsis, speakers, scenes, existingNames });
 
         // 映射为 create_manual_director_asset op：逐条建，每条重取 revision（乐观锁）。
         let created = 0;
@@ -1418,12 +1429,16 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 assetPlan: built.assetPlan, assetCard: built.assetCard,
                 ...(built.registryKind && built.registryEntity ? { registryKind: built.registryKind, registryEntity: built.registryEntity } : {}),
             } as Extract<ProductionOperation, { type: "create_manual_director_asset" }>;
-            await editEpisodeProduction(targetId, fresh.revision, [operation]);
+            const operations: ProductionOperation[] = fresh.draft.director ? [operation] : [
+                { type: "set_director_brief", brief: `《${ep.title || `第 ${ep.episodeNumber} 集`}》；本集设定从已保存剧本中提取。` },
+                operation,
+            ];
+            await editEpisodeProduction(targetId, fresh.revision, operations);
             nameSet.add(item.name.trim());
             created += 1;
         }
         await refreshEpisode(targetId);
-        return created;
+        return { created, warning };
     };
 
     /**
@@ -1431,24 +1446,24 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
      * 供「段编辑弹窗」手动保存与 writeSegmentPrompt 的 LLM 撰写共用同一条真实写回链路。
      */
     const saveSegmentPrompt = async (episodeId: string, segmentId: string, promptText: string, custom: boolean, write?: SegmentPromptWrite) => {
-        const { canvasId, nodeId, canvasSegmentId, project, draft } = await resolveSegmentCanvasTarget(episodeId, segmentId);
-        const node = (project.nodes as any[] || []).find((n) => String(n.id) === nodeId);
-        // 六段完整性闸（手动保存落点，与段卡入口同判据）：该段当前正文是六段式（或有投影）时，
-        // 新正文必须六段完整；不合规时抛错且不写画布，编辑框原文由调用方保留。
-        // LLM 撰写路径（custom=false）已在 writeSegmentPrompt 调 assertCompleteH3SixSectionPrompt，
-        // 此处对 custom=true 与写回重试同样生效，同判据不重复拦截合规正文。
-        {
-            const currentSegment = ((node?.metadata?.segments || []) as any[]).find((s: any) => String(s?.id || "") === canvasSegmentId);
-            const currentPrompt = String(currentSegment?.prompt || "");
-            const hasProjection = Boolean(currentSegment?.productionClipProjection?.targetId);
-            if (custom === true && (hasProjection || /^subject_definitions:/m.test(currentPrompt))) {
-                assertManualSaveSixSectionPrompt(hasProjection && !/^subject_definitions:/m.test(currentPrompt) ? "subject_definitions:\n" : currentPrompt, promptText);
-            }
-        }
-        // 记录写入时的源稿哈希：之后镜头/台词再改，后端据此把提示词标成「已过期，需要重新撰写」。
-        const sourceHashAtWrite = String((draft?.director as any)?.sourceHash || "");
-        const patch = buildSegmentPromptPatch(promptText, custom, write?.sourceHash ?? sourceHashAtWrite);
         try {
+            const { canvasId, nodeId, canvasSegmentId, project, draft } = await resolveSegmentCanvasTarget(episodeId, segmentId);
+            const node = (project.nodes as any[] || []).find((n) => String(n.id) === nodeId);
+            // 六段完整性闸（手动保存落点，与段卡入口同判据）：该段当前正文是六段式（或有投影）时，
+            // 新正文必须六段完整；不合规时抛错且不写画布，编辑框原文由调用方保留。
+            // LLM 撰写路径（custom=false）已在 writeSegmentPrompt 调 assertCompleteH3SixSectionPrompt，
+            // 此处对 custom=true 与写回重试同样生效，同判据不重复拦截合规正文。
+            {
+                const currentSegment = ((node?.metadata?.segments || []) as any[]).find((s: any) => String(s?.id || "") === canvasSegmentId);
+                const currentPrompt = String(currentSegment?.prompt || "");
+                const hasProjection = Boolean(currentSegment?.productionClipProjection?.targetId);
+                if (custom === true && (hasProjection || /^subject_definitions:/m.test(currentPrompt))) {
+                    assertManualSaveSixSectionPrompt(hasProjection && !/^subject_definitions:/m.test(currentPrompt) ? "subject_definitions:\n" : currentPrompt, promptText);
+                }
+            }
+            // 记录写入时的源稿哈希：之后镜头/台词再改，后端据此把提示词标成「已过期，需要重新撰写」。
+            const sourceHashAtWrite = String((draft?.director as any)?.sourceHash || "");
+            const patch = buildSegmentPromptPatch(promptText, custom, write?.sourceHash ?? sourceHashAtWrite);
             const receipt = await applyBackendCanvasOperations(canvasId, [{
                 type: "update_h3_segment", nodeId, segmentId: canvasSegmentId, patch,
                 ...(write ? { promptWriteTaskId: write.promptWriteTaskId } : {}),
@@ -1504,23 +1519,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const shotById = new Map<string, any>(((Array.isArray(source.shots) ? source.shots : []) as any[]).map((s) => [String(s.id), s]));
         const segShots = shotIds.map((id) => shotById.get(id)).filter(Boolean) as any[];
 
-        // 台词：utterances 按 start.shotId 关联；说话人 subject → character_registry 名
-        const charBySubject = new Map<string, string>();
-        for (const subject of (Array.isArray(source.subject_registry) ? source.subject_registry : []) as any[]) {
-            const refId = String(subject?.entityRef?.id || "");
-            const entity = ((Array.isArray(source.character_registry) ? source.character_registry : []) as any[])
-                .find((c) => String(c.id) === refId || String(c.entity_id) === refId);
-            if (refId && entity) charBySubject.set(refId, String(entity.name || ""));
-        }
-        const uttByShot = new Map<string, any[]>();
-        for (const u of (Array.isArray(source.utterances) ? source.utterances : []) as any[]) {
-            const sid = String(u?.start?.shotId || "");
-            if (!sid) continue;
-            const arr = uttByShot.get(sid) || [];
-            arr.push(u);
-            uttByShot.set(sid, arr);
-        }
-
         // 参考图编号（h3 artifact.references 的 Picture N）
         const artifact = ((Array.isArray(dir.artifacts) ? dir.artifacts : []) as any[])
             .find((a) => a?.kind === "h3" && String(a.targetId) === segmentId);
@@ -1532,28 +1530,14 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const title = String(seg?.summary || seg?.title || firstShot.title || scene?.name || `第 ${segIndex + 1} 段`);
 
         // 段内镜头时间码：按 duration_frames 累计（shot 无全局起始帧字段）。
-        let cursorFrame = 0;
-        const writerShots: SegmentWriterShot[] = segShots.map((sh) => {
-            const frames = Math.max(1, Number(sh.duration_frames || 0));
-            const startFrame = cursorFrame;
-            cursorFrame += frames;
+        const dialoguePlan = projectWriterDialogue(source, segShots, fps);
+        const writerShots: SegmentWriterShot[] = segShots.map((sh, i) => {
             const cam = sh.camera && typeof sh.camera === "object" ? sh.camera : {};
             const cameraText = [cam.framing && `景别 ${cam.framing}`, cam.movement && `运镜 ${cam.movement}`, cam.angle && `机位 ${cam.angle}`].filter(Boolean).join("，");
-            // 台词唯一真值是镜头自带的 dialogues；老稿只在 utterances 里有时才回退。
-            const ownDialogues = (Array.isArray(sh.dialogues) ? sh.dialogues : [])
-                .filter((row: any) => String(row?.text || "").trim())
-                .map((row: any) => `${String(row.speaker || "").trim() ? `${String(row.speaker).trim()}：` : ""}${String(row.text).trim()}`);
-            const utts = uttByShot.get(String(sh.id)) || [];
-            const dialogue = ownDialogues.join(" ") || utts.map((u) => {
-                const speaker = charBySubject.get(String(u.speakerSubjectId || "")) || String(u.speakerName || "");
-                return `${speaker ? `${speaker}：` : ""}${String(u.text || "")}`;
-            }).join(" ");
             return {
-                startSec: startFrame / fps,
-                endSec: (startFrame + frames) / fps,
+                ...dialoguePlan[i],
                 visual: String(sh.visual || "").trim() || title,
                 camera: cameraText || undefined,
-                dialogue: dialogue || undefined,
                 references: refNums.length ? refNums : undefined,
             };
         });
@@ -1574,6 +1558,11 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             : cam <= 8 ? "运镜灵活，推拉摇移配合节奏，增强画面动势"
             : "运镜强烈动感，跟拍环绕甩镜并用，节奏凌厉";
 
+        const previous = segs[segIndex - 1];
+        const boundary = previous && (Array.isArray(dir.boundaries) ? dir.boundaries : [])
+            .find((edge: any) => String(edge.from) === String(previous.id) && String(edge.to) === segmentId);
+        const independent = Boolean(options?.independent)
+            || !(boundary?.tailFrame === true || boundary?.videoContinuation === true || boundary?.motionContext === true);
         const input: SegmentWriterInput = {
             index: Math.max(0, segIndex),
             count: segs.length || groups.length,
@@ -1587,10 +1576,9 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             cameraMotion: cameraText,
             skillContent: options?.skillContent,
             skillName: options?.skillName,
-            previousEnding: options?.previousEnding,
-            // 尾帧接续能力本地已有：非首段默认带上一镜尾帧作为首帧；并行出片(independent)时不带首帧。
-            firstFrame: segIndex > 0 && !options?.independent,
-            independent: Boolean(options?.independent),
+            previousEnding: independent ? undefined : options?.previousEnding || String(previous?.ending || ""),
+            tailFrameReference: !independent && boundary?.tailFrame === true,
+            independent,
             referenceCount: refNums.length,
         };
         const built = buildSegmentWriterPrompt(input);
@@ -1626,18 +1614,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
         });
         const deadline = Date.now() + 180_000;
-        let raw = "";
-        for (;;) {
-            const { task } = await fetchBackendTask(started.taskId);
-            if (!task) throw new Error("撰写任务不存在");
-            if (task.status === "succeeded") {
-                raw = ((task.result?.texts || []) as any[]).map((t: any) => String(t.content || "")).join("\n").trim();
-                break;
-            }
-            if (task.status === "failed" || task.status === "cancelled") throw new Error((task as any).error || "撰写失败");
-            if (Date.now() > deadline) throw new Error("撰写超时");
-            await new Promise((r) => setTimeout(r, 1500));
-        }
+        const readPromptTask = (taskId: string) => fetchBackendTask(taskId);
+        const raw = await waitForStudioPromptTask(readPromptTask, started.taskId, deadline);
         if (!raw) throw new Error("模型没有返回提示词");
         // 先拦残稿，再精简。精简是主撰写任务的辅助调用，不抢占该 Clip 的写入归属。
         let promptText = assertCompleteH3SixSectionPrompt(cleanWrittenPrompt(raw));
@@ -1647,19 +1625,10 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 mode: "text", model, projectId: ep.canvasId,
                 prompt: buildH3SixSectionCondensePrompt(promptText, maxChars), count: 1,
                 ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
-            }).then(async (startedCondense) => {
-                for (;;) {
-                    const { task } = await fetchBackendTask(startedCondense.taskId);
-                    if (!task) throw new Error("精简任务不存在");
-                    if (task.status === "succeeded") return ((task.result?.texts || []) as any[]).map((t: any) => String(t.content || "")).join("\n").trim();
-                    if (task.status === "failed" || task.status === "cancelled") throw new Error((task as any).error || "精简失败");
-                    if (Date.now() > deadline) throw new Error("精简超时");
-                    await new Promise((r) => setTimeout(r, 1500));
-                }
-            }).catch(() => "");
+            }).then(({ taskId }) => waitForStudioPromptTask(readPromptTask, taskId, deadline)).catch(() => "");
             promptText = selectCondensedSegmentPrompt(promptText, cleanWrittenPrompt(condensed));
         }
-        const warnings = unknownReferenceTokens(promptText, refNums.length);
+        const warnings = [...unknownReferenceTokens(promptText, refNums.length), ...writerDialogueWarnings(writerShots)];
         if (maxChars > 0 && Array.from(promptText).length > maxChars) warnings.push(`提示词仍超过当前模型的 ${maxChars} 字上限，已保留完整正文，请出片前精简`);
         // 实际所用模型可见性：导演引擎模型被能力校验拒绝回落后，在告警里点名，禁止静默。
         if (picked.rejected.length) warnings.push(`撰写模型回落：${picked.rejected.join("、")} 未登记为文本能力，实际使用 ${model}`);
@@ -1875,8 +1844,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
 
     return {
         dramaId, episodeId, episodes, rawEpisodes, assets, stage, stageReport: stageQuery.data, production, batches, counts, queue,
-        jobCounts, inbox, productionState, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
-        sourceChapterTruth, bibleReady, firstSampleReady,
+        inbox, clipMedia, ambiguousClipTargets, clipFailureByTarget, legacyClipHistory, clipTaskIndex,
+        sourceChapterTruth, firstSampleReady,
         loading: dataPending, episodeListLoading,
         inboxLoading, inboxUnavailable,
         detailLoading: detailPending,

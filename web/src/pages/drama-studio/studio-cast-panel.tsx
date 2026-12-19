@@ -27,6 +27,7 @@ import {
     restyleDramaCast,
     regenerateAllDramaAssets,
     regenerateDramaAssetReference,
+    prepareProductionTargets,
     type ApprovedSharedAsset,
     request,
     BackendApiError,
@@ -1461,26 +1462,40 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
      * 剧情段视频据此取参考图；状态写 generated → 流水线不再自动重生成覆盖（=锁定）。
      * 后端只接受真实存在、能算出 sha256 的媒体，绝不写伪造 key。
      */
-    const adoptImage = async (storageKey: string, label: string) => {
-        if (!current) { setImageAdopting(false); return; }
+    const prepareImageAdoption = async (entry: Entry) => {
+        if (entry.scope === "shared") {
+            if (!entry.canvasId || !entry.nodeId) throw new Error("共享条目缺少画布/节点定位");
+            return entry.nodeId;
+        }
+        if (!entry.episodeId || !entry.assetId) throw new Error("未找到分集设定，无法绑定参考图");
+        if (entry.nodeId) return entry.nodeId;
+        const { production } = await fetchEpisodeProduction(entry.episodeId as never);
+        const existing = production.draft.director?.assets?.[entry.assetId]?.nodeId;
+        if (existing) return existing;
+        const prepared = await prepareProductionTargets(entry.episodeId as never, production.revision,
+            [`asset:${entry.assetId}`], `studio-adopt-image:${nanoid()}`);
+        const nodeId = prepared.production.draft.director?.assets?.[entry.assetId]?.nodeId;
+        if (!nodeId) throw new Error("未能为当前设定准备画布节点，请稍后重试");
+        return nodeId;
+    };
+
+    const adoptImage = async (current: Entry, nodeId: string, storageKey: string, label: string) => {
         try {
             if (current.scope === "shared") {
                 // 共享条目：写共享画布 canonical 节点 → writeThrough 同步到消费分集与段视频参考图。
-                if (!current.canvasId || !current.nodeId) throw new Error("共享条目缺少画布/节点定位");
                 await request("POST", "/drama/pipeline/assets/adopt-shared-image", {
                     projectId: current.canvasId,
-                    nodeId: current.nodeId,
+                    nodeId,
                     assetId: current.libraryAssetId,
                     storageKey,
                     imageId: `adopted:${nanoid()}`,
                 });
                 message.success(`已采用「${label}」为共享资产「${current.name}」的参考图并锁定：引用它的活动分集剧情段视频按此图生成（已归档分集保持冻结）`);
             } else {
-                if (!current.episodeId || !current.assetId || !current.nodeId) throw new Error("分集设定缺少实体节点定位，请先在画布准备实体");
                 await request("POST", "/drama/pipeline/assets/bind-image", {
                     episodeId: current.episodeId,
                     assetId: current.assetId,
-                    nodeId: current.nodeId,
+                    nodeId,
                     storageKey,
                     imageId: `adopted:${nanoid()}`,
                 });
@@ -1504,6 +1519,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
         if (file.size > 20 * 1024 * 1024) return void message.warning("图片不超过 20MB");
         setImageAdopting(true);
         try {
+            const nodeId = await prepareImageAdoption(current);
             const uploaded = await uploadMediaFile(file, "cast-image", "library");
             if (!uploaded.storageKey) throw new Error("上传未返回 storageKey");
             try {
@@ -1513,7 +1529,7 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
                     data: { dataUrl: uploaded.url, storageKey: uploaded.storageKey, width: Number(uploaded.width || 0), height: Number(uploaded.height || 0), bytes: uploaded.bytes, mimeType: uploaded.mimeType },
                 });
             } catch { /* 素材库登记失败不阻断参考图采用 */ }
-            await adoptImage(uploaded.storageKey, file.name);
+            await adoptImage(current, nodeId, uploaded.storageKey, file.name);
         } catch (error) {
             message.error(`上传失败：${(error as Error).message}`);
             setImageAdopting(false);
@@ -1522,12 +1538,13 @@ export function StudioCastPanel({ dramaId, sharedAssetCanvasId, sources, loading
 
     /** 素材库选图：优先复用已归档 storageKey；仅有本机 dataUrl 的先上传再采用。 */
     const handleLibraryPick = async (payload: InsertAssetPayload) => {
-        if (payload.kind !== "image") return;
+        if (!current || payload.kind !== "image") return;
         setImageAdopting(true);
         try {
+            const nodeId = await prepareImageAdoption(current);
             const storageKey = payload.storageKey || (await uploadMediaFile(payload.dataUrl, "cast-image", "library")).storageKey;
             if (!storageKey) throw new Error("所选素材没有可归档的图片");
-            await adoptImage(storageKey, payload.title);
+            await adoptImage(current, nodeId, storageKey, payload.title);
         } catch (error) {
             message.error(`采用失败：${(error as Error).message}`);
             setImageAdopting(false);

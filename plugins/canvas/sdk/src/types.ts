@@ -5,6 +5,7 @@
 //
 // 生成协议直接复用 canvas-agent 的跨进程契约，其余 UI 类型仍与宿主保持一致。
 
+import type { SegmentLookBaseline } from "@basketikun/canvas-agent/drama/production-contract";
 import type { ComponentType, ReactNode } from "react";
 import type { CanvasGenerationCommand, CanvasGenerationMode, CanvasGenerationTask } from "@basketikun/canvas-agent/generation-contract";
 
@@ -346,6 +347,8 @@ export type CanvasProductionStoryboardEditor = {
   nodeId: string;
   segmentId: string;
   segment: Record<string, unknown>;
+  /** Exact displayed Clip before the user changed a Shot. */
+  baselineSegment: Record<string, unknown>;
   /** Preserve the authoritative Shot timing when this edit only changes frame bindings. */
   preserveShotDurations?: boolean;
   /** Skip the full canvas readback when the caller only needs the save receipt. */
@@ -368,9 +371,9 @@ export type CanvasProductionEditing = {
      */
     getStoryboardTrack?: (input: { nodeId?: string }) => Promise<CanvasStoryboardTracks>;
     /** 段级参考清单回写制作稿：正式 Clip 的手工参考编辑经此入口收敛到 source.segments[].referenceOverrides。excluded 是本次全量清单中已删除的派生绑定，投影时据此排除，防 prepare 复活。 */
-    setSegmentReferencePolicy?: (input: { nodeId: string; segmentId: string; targetId: string; order: string[]; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => Promise<{ sourceSaved: boolean }>;
+    setSegmentReferencePolicy?: (input: { nodeId: string; segmentId: string; targetId: string; referenceBaseline: string; order: string[]; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => Promise<{ sourceSaved: boolean }>;
     /** 段级换造型：把本段该角色显式切到指定造型图，真值写制作稿 shot.subject_usages 并重新 prepare 投影。 */
-    setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => Promise<{ sourceSaved: boolean }>;
+    setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string; lookBaseline: SegmentLookBaseline }) => Promise<{ sourceSaved: boolean }>;
     reverseSyncPrompt: (input: { nodeId: string; segmentId: string; prompt: string; artifactId: string; sourceHash: string; basePromptHash: string }) => Promise<{ sourceSaved: boolean }>;
     compilePrompt: (input: { nodeId: string; segmentId: string }) => Promise<{ prompt: string }>;
     replaceStoryboardTrack: (input: CanvasProductionStoryboardEditor) => Promise<{ sourceSaved: boolean; segment?: Record<string, unknown> }>;

@@ -198,9 +198,13 @@ export async function startCanvasGeneration(input: CanvasGenerationCommand, sign
     return result;
 }
 
+export type CanvasGenerationBatchOutcome = { nodeId: string; segmentId: string } & (
+    | { status: "scheduled" | "reused" | "unconfirmed" }
+    | { status: "blocked"; reason: string }
+);
 export type CanvasGenerationBatchResult = {
     ok: boolean;
-    tasks: Array<{ nodeId: string; segmentId: string; segmentIds?: string[]; taskId: string; executor?: string; plans?: number }>;
+    tasks: Array<{ nodeId: string; segmentId: string; segmentIds?: string[]; taskId: string; executor?: string; plans?: number; outcomes?: CanvasGenerationBatchOutcome[] }>;
     failures: Array<{ nodeId: string; segmentId: string; error: string; code?: string }>;
 };
 
@@ -451,7 +455,7 @@ export function fetchBackendCanvasDrama(projectId: string) {
 
 export type DramaSourceFormat = "novel" | "script" | "storyboard";
 
-export function createBackendDramaEpisode(dramaId: string, input: { episodeNumber: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: DramaSourceFormat | string; sourceText?: string; canvasId?: string | null }) {
+export function createBackendDramaEpisode(dramaId: string, input: { episodeNumber: number; title?: string; synopsis?: string; fullPlot?: string; sourceFormat?: DramaSourceFormat | string; sourceText?: string; chapterIds?: string[]; canvasId?: string | null }) {
     return request<{ ok: boolean; episode?: DramaEpisode }>("POST", `/drama/projects/${encodeURIComponent(dramaId)}/episodes`, input);
 }
 
@@ -553,8 +557,8 @@ export function fetchDramaSourceChapterMeta(dramaId: string, signal?: AbortSigna
         chapters: Array<Pick<DramaSourceChapter, "id" | "chapterIndex" | "title" | "chars">>;
     }>(`/drama/${encodeURIComponent(dramaId)}/planning/chapters?include=meta`, signal);
 }
-export function patchDramaPlanningSource(dramaId: string, sourceScript: string, expectedUpdatedAt?: string) {
-    return request<{ ok: boolean; updatedAt?: string; applied?: string[] }>("PATCH", `/drama/${encodeURIComponent(dramaId)}/planning`, { sourceScript, ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}) });
+export function patchDramaPlanningSource(dramaId: string, sourceScript: string, expectedUpdatedAt?: string, sourceFormat?: DramaSourceFormat) {
+    return request<{ ok: boolean; updatedAt?: string; applied?: string[]; chapters?: number }>("PATCH", `/drama/${encodeURIComponent(dramaId)}/planning`, { sourceScript, ...(sourceFormat ? { sourceFormat } : {}), ...(expectedUpdatedAt ? { expectedUpdatedAt } : {}) });
 }
 
 /**
@@ -928,6 +932,8 @@ export type VideoPrerunItem = {
     note?: string;
 };
 export type VideoPrerunReport = {
+    /** Identity of the exact successful batch execution preflight. */
+    planHash?: string;
     ok: boolean;
     failed: number;
     warnings: number;
@@ -938,7 +944,8 @@ export type VideoPrerunReport = {
     summary: string;
     next: string;
 };
-export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }> } = {}, signal?: AbortSignal) {
+export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }>;
+    execution?: Pick<CanvasGenerationCommand, "skipCompleted" | "forceRegenerate" | "params"> } = {}, signal?: AbortSignal) {
     return request<VideoPrerunReport>(
         "POST",
         `/drama/episodes/${encodeURIComponent(episodeId)}/prerun`,
@@ -953,7 +960,7 @@ export function fetchEpisodeProductionVersions(episodeId: ProductionTarget, sign
 export type ProductionSceneArchive = { archiveId: string; sceneId: string; sceneTitle: string; deletedAt: string; expiresAt: string; shotCount: number; clipCount: number };
 export function fetchProductionSceneArchives(target: ProductionTarget) { return request<{ ok: boolean; archives: ProductionSceneArchive[] }>("GET", `${productionPath(target)}/scene-archives`); }
 export function restoreEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, version: number, operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/restore`, { operationId, expectedRevision, version }); }
-export function syncEpisodeProductionClips(episodeId: ProductionTarget) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/sync-clips`); }
+export function syncEpisodeProductionClips(episodeId: ProductionTarget, options?: { allowBlocked?: boolean; allowEmptySegment?: boolean }) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/sync-clips`, options); }
 // 编译：提交后返回 operationId，沿同一 operationId 轮询状态；成功后用 preparedId 应用回执写回正式源稿。
 export type ProductionCompilationStatus = {
     operationId: string; status: "queued" | "running" | "succeeded" | "blocked" | "interrupted" | "failed"; verdict: "passed" | "passed_with_warnings" | "blocked";
@@ -1066,9 +1073,9 @@ export function createBackendProject(project: Record<string, unknown>) {
     return request<{ ok: boolean; project: Record<string, unknown>; created: boolean }>("POST", "/canvas/projects", project);
 }
 
-export function applyBackendCanvasOperations(projectId: string, operations: Array<Record<string, unknown>>, baseRevision?: number, operationId = nanoid(), source = getCanvasCollaborationClient()) {
+export function applyBackendCanvasOperations(projectId: string, operations: Array<Record<string, unknown>>, baseRevision?: number, operationId = nanoid(), source = getCanvasCollaborationClient(), options?: { strictRevision?: boolean }) {
     return request<{ ok: boolean; project: Record<string, unknown>; revision: number; operationId: string; operationResults?: unknown[] }>(
-        "POST", `/canvas/projects/${encodeURIComponent(projectId)}/ops`, { baseRevision, operations, operationId, source },
+        "POST", `/canvas/projects/${encodeURIComponent(projectId)}/ops`, { baseRevision, operations, operationId, source, ...(options?.strictRevision && { strictRevision: true, expectedRevision: baseRevision }) },
     );
 }
 

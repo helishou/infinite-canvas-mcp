@@ -63,7 +63,7 @@ function fixture(options: { segment?: Record<string, unknown>; tasks?: Record<st
         comfyUi: {
             status: async () => {
                 if (options.comfyError) throw Object.assign(new Error("Backend GET /comfy/status failed: HTTP 503"), { status: 503, kind: "http" });
-                return { ok: true, connected: true, url: "http://127.0.0.1:8188", engine: "engine-1" };
+                return { ok: true, connected: true, url: "http://127.0.0.1:8188", engine: "engine-1", engineConnected: true };
             },
         },
         getCanvasProject: async () => project,

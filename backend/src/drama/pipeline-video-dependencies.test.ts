@@ -1,0 +1,186 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test, { type TestContext } from "node:test";
+import { BackendDatabase } from "../db.js";
+import { studioSegmentQueueReader } from "../server/drama-production-routes.js";
+import { DramaPipeline } from "./pipeline.js";
+import { PipelineStore, type JobRow } from "./pipeline-store.js";
+import { EpisodeProductionService } from "./production.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { createStores } from "../stores/index.js";
+import { readSegmentVideoDependencies } from "./pipeline/video-dependencies.js";
+
+const clip = (id: string, patch: Record<string, unknown> = {}) => ({ id: `h3-${id}`, productionClipProjection: { targetId: id }, ...patch });
+const node = (id: string, segments: Array<Record<string, unknown>>, metadata = {}) => ({ id, type: "minimax-h3", metadata: { segments, ...metadata } });
+const owner = { kind: "episode", id: "episode" } as const;
+const native = { selectedVideoModel: "fixture::legacy", selectedVideoModelEnabled: false };
+
+function fixture(t: TestContext) {
+    const directory = mkdtempSync(join(tmpdir(), "studio-clip-dependencies-"));
+    const file = join(directory, "runtime.sqlite");
+    const db = new BackendDatabase(file);
+    const store = new PipelineStore(file);
+    const service = new EpisodeProductionService(db, undefined, directory);
+    const pipeline = new DramaPipeline({ store, token: "t", segmentQueueReader: studioSegmentQueueReader(service) });
+    t.after(() => { pipeline.stop(); store.close(); db.close(); rmSync(directory, { recursive: true, force: true }); });
+    db.upsertCanvasFolder({ id: "drama", name: "Drama", isDrama: true, createdAt: new Date().toISOString() });
+    db.createCanvasProject({ id: "canvas", nodes: [
+        node("scene", [clip("source", { tailFrameContinuation: true, result: "old.mp4" }), clip("dependent")]),
+        node("cut", [clip("unrelated")]),
+    ], connections: [] });
+    db.upsertDramaEpisode({ id: owner.id, dramaId: "drama", episodeNumber: 1, title: "E", synopsis: "", canvasId: "canvas" });
+    const row = store.upsert({ dramaId: "drama", status: "running", mediaMode: "auto", reviewMode: "auto" });
+    function enqueue(id: string, kind: "prompts" | "segment_prompt" | "segment_video", index: number, targetId: string, priority = 0) {
+        store.enqueue({ id, dramaId: "drama", episodeId: owner.id, kind, stage: kind, dedupeKey: id, priority,
+            payload: { episodeNumber: 1, segmentIndex: index, segmentId: targetId, canvasSegmentId: `h3-${targetId}` } });
+    }
+    enqueue("prompts", "prompts", 0, "");
+    store.succeed("prompts", {});
+    const reason = (jobId: string) => (pipeline.status("drama").segmentJobs as Array<{ jobId: string; waitReason: string }>).find(item => item.jobId === jobId)?.waitReason;
+    return { db, store, pipeline, row, enqueue, reason };
+}
+
+test("dispatch and status follow same-node saved edges, not episode indexes, while preserving queue priority", t => {
+    const { db, store, pipeline, row, enqueue, reason } = fixture(t);
+    // Production order changed: the stored predecessor now has a higher
+    // numeric slot and the segment in dependent's prior slot is unrelated.
+    for (const [i, target] of ["unrelated", "dependent", "source"].entries()) {
+        enqueue(`p-${target}`, "segment_prompt", i + 8, target);
+        store.succeed(`p-${target}`, {});
+        enqueue(target, "segment_video", i, target, target === "dependent" ? 9 : target === "unrelated" ? 2 : 1);
+    }
+    store.fail("source", "no output for this run");
+    assert.match(reason("dependent") || "", /等待第 3 段重试/);
+    assert.match(reason("unrelated") || "", /等待调度提交/);
+    const launched: string[] = [];
+    const internals = pipeline as unknown as { dispatch(row: unknown): void; launchJob(row: unknown, job: JobRow): void };
+    t.mock.method(internals, "launchJob", (_row: unknown, job: JobRow) => { launched.push(job.id); });
+    internals.dispatch(row);
+    assert.deepEqual(launched, ["unrelated"], "the real scheduler claims an independent Clip despite a failed predecessor elsewhere");
+    assert.equal(store.job("dependent")?.status, "queued");
+
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "scene", segmentId: "h3-source",
+        patch: { tailFrameContinuation: false } }], { operationId: "disable-saved-edge" });
+    store.requeueForRetry("source");
+    assert.match(reason("dependent") || "", /等待调度提交/, "a queued Clip reacts to the saved switch without resubmission");
+    internals.dispatch(row);
+    assert.deepEqual(launched, ["unrelated", "dependent", "source"], "removing the edge does not reorder the remaining ready jobs");
+});
+
+test("valid predecessor media from a prior manual run satisfies continuation without a scheduler row", t => {
+    const { db, enqueue, store, reason } = fixture(t);
+    enqueue("p-dependent", "segment_prompt", 0, "dependent");
+    store.succeed("p-dependent", {});
+    enqueue("dependent", "segment_video", 1, "dependent");
+    enqueue("wrong-source", "segment_video", 0, "wrong-source");
+    store.fail("wrong-source", "not the dependency");
+    assert.match(reason("dependent") || "", /等待调度提交/);
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "update_h3_segment", nodeId: "scene", segmentId: "h3-source",
+        patch: { result: "", inputOutdated: true } }], { runtimeWrite: true });
+    assert.match(reason("dependent") || "", /上一画布 Clip.*尾帧/);
+});
+
+test("new exact manual take releases tail/video continuation without mutating the failed scheduler row", t => {
+    const { db, store, pipeline, row, enqueue, reason } = fixture(t);
+    for (const [i, id] of ["source", "dependent"].entries()) {
+        enqueue(`prompt-${id}`, "segment_prompt", i, id);
+        store.succeed(`prompt-${id}`, {});
+        enqueue(id, "segment_video", i, id);
+    }
+    store.fail("source", "old scheduler failure");
+    const failedRow = store.job("source")!;
+    const failedAt = Date.parse(failedRow.finished_at!);
+    const media = createStores(db).media.store(Buffer.from("test media; no provider"), { name: "manual.mp4", mimeType: "video/mp4", category: "output" });
+    const log = (time: number, clipId = "h3-source", key = media.storageKey) => db.createGenerationLog({
+        projectId: "canvas", nodeId: "scene", segmentId: clipId, platform: "fixture", status: "success", source: "pipeline",
+        runtimeTaskId: "manual-task", references: [], inputCounts: {}, params: {},
+        startedAt: new Date(time - 1).toISOString(), finishedAt: new Date(time).toISOString(), durationMs: 1,
+        outputs: [{ storageKey: key, mimeType: "video/mp4" }],
+    });
+    const select = (logId: string, options: Record<string, unknown> = {}) => db.applyCanvasProjectOperations("canvas", undefined, [
+        { type: "update_h3_segment", nodeId: "scene", segmentId: "h3-source",
+            patch: { generationLogId: logId, resultStorageKey: media.storageKey, result: `/media/${encodeURIComponent(media.storageKey)}`, ...options } },
+    ], { runtimeWrite: true });
+    for (const rejected of [log(failedAt - 10), log(failedAt + 10, "h3-unrelated"), log(failedAt + 10, "h3-source", "wrong-media")]) {
+        select(rejected.id);
+        assert.match(reason("dependent") || "", /等待第 1 段重试/);
+    }
+    const fresh = log(failedAt + 20);
+    select(fresh.id, { inputOutdated: true });
+    assert.match(reason("dependent") || "", /等待第 1 段重试/);
+    select(fresh.id, { inputOutdated: false, tailFrameContinuation: false, videoContinuation: true });
+    assert.match(reason("dependent") || "", /等待调度提交/);
+    select(fresh.id, { tailFrameContinuation: true, videoContinuation: false });
+    const active = db.createTask("active-h3", "canvas-h3-run", { projectId: "canvas", nodeId: "scene" }, {});
+    select(fresh.id, { parentTaskId: active.id });
+    assert.match(reason("dependent") || "", /等待第 1 段视频完成/, "a fresh take cannot bypass a live run");
+    select(fresh.id, { parentTaskId: "" });
+    const launched: string[] = [];
+    const internals = pipeline as unknown as { dispatch(row: unknown): void; launchJob(row: unknown, job: JobRow): void };
+    t.mock.method(internals, "launchJob", (_row: unknown, job: JobRow) => { launched.push(job.id); });
+    internals.dispatch(row);
+    assert.deepEqual(launched, ["dependent"]);
+    assert.deepEqual(store.job("source"), failedRow, "dependency resolution does not rewrite failure history");
+});
+
+test("no identifiable Clip fails closed; same index with a different prompt owner does not release it", t => {
+    const { enqueue, store, reason } = fixture(t);
+    enqueue("p-old", "segment_prompt", 0, "old");
+    store.succeed("p-old", {});
+    enqueue("dependent", "segment_video", 0, "dependent");
+    assert.equal(reason("dependent"), "等待本段视频提示词完成");
+    enqueue("p-missing", "segment_prompt", 1, "missing");
+    store.succeed("p-missing", {});
+    enqueue("missing", "segment_video", 1, "missing");
+    assert.equal(reason("missing"), "等待本段同步到唯一的画布 Clip");
+});
+
+test("video continuation and native latent match actual saved edge settings; another node starts independently", t => {
+    const { db } = fixture(t);
+    const stores = createStores(db);
+    stores.settings.set("plugin:minimax-h3:defaults:v1", native);
+    const nodes = [
+        node("motion", [clip("a", { motionContextEnabled: true, resultStorageKey: "video:one", generationLogId: "video-log", runtimeTaskId: "active" }), clip("b")]),
+        node("selected", [clip("c", { motionContextEnabled: true }), clip("d", { selectedVideoModelEnabled: true, selectedVideoModel: "custom::video" })]),
+        node("video", [clip("e", { videoContinuation: true }), clip("f")]),
+        node("different", [clip("g")]),
+    ];
+    const deps = readSegmentVideoDependencies(nodes, owner, native, id => id === "active", () => assert.fail("native latent must never use an ordinary video receipt"));
+    assert.equal(deps.get("a"), null);
+    assert.deepEqual(deps.get("b"), { previousSegmentId: "a", previousCanvasSegmentId: "h3-a", previousReady: true, previousActive: true, motionContext: true });
+    assert.equal(deps.get("d"), null);
+    assert.equal(deps.get("f")?.previousReady, false);
+    assert.equal(deps.get("g"), null);
+    const planner = new H3RunPlanner(stores);
+    const headOnly = planner.plansFor({ projectId: "canvas", nodeId: "motion", segmentId: "h3-a", segmentIds: ["h3-a"] },
+        { ...db.getCanvasProject("canvas")!, nodes });
+    assert.deepEqual(headOnly.map(plan => [plan.segmentId, plan.continuation?.index]), [["h3-a", 1]]);
+});
+
+test("queued native ancestor protects downstream Clips even with a previously completed intermediate row", t => {
+    const { db, store, enqueue, reason } = fixture(t);
+    createStores(db).settings.set("plugin:minimax-h3:defaults:v1", native);
+    db.applyCanvasProjectOperations("canvas", undefined, [{ type: "add_node", id: "native", nodeType: "minimax-h3", title: "Native group",
+        position: { x: 0, y: 0 }, metadata: { segments: [
+            clip("head", { motionContextEnabled: true }),
+            clip("middle", { motionContextEnabled: true, resultStorageKey: "video:middle" }),
+            clip("tail"),
+        ] } }], { runtimeWrite: true });
+    for (const [index, id] of ["head", "middle", "tail"].entries()) {
+        enqueue(`p-${id}`, "segment_prompt", index, id);
+        store.succeed(`p-${id}`, {});
+        enqueue(id, "segment_video", index, id);
+    }
+    store.succeed("middle", {});
+    assert.match(reason("tail") || "", /等待第 1 段的潜空间连续组完成/);
+    store.setJobRecovery("tail", { videoSubmission: { command: { idempotencyKey: "not a safe task id" } } });
+    assert.match(reason("tail") || "", /等待第 1 段的潜空间连续组完成/, "malformed snapshots cannot bypass the group");
+    store.requeueForRetry("middle");
+    store.fail("p-tail", "new prompt attempt not ready");
+    store.setJobRecovery("tail", { videoSubmission: { command: { idempotencyKey: "owned-original-task" } } });
+    assert.match(reason("tail") || "", /等待调度提交/, "an earlier frozen submission remains eligible for its same-key replay");
+    store.upsert({ dramaId: "drama", reviewMode: "every" });
+    assert.equal(reason("tail"), "等待审阅", "frozen replay preserves permission gates");
+});

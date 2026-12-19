@@ -530,7 +530,7 @@ test("段提示词作业已失败时，重写提示词的扇出会复活它而�
         const revived = f.store.job(keyA)!;
         assert.equal(revived.status, "queued", "失败过的段作业要被重新排队");
         assert.equal(revived.error, null);
-        const fresh = f.store.job(`${DRAMA}:${EP}:segment_prompt:1`)!;
+        const fresh = f.store.listEpisodeSegmentJobs(DRAMA, EP).find(job => f.store.jobPayload(job).segmentId === "SEG-B")!;
         assert.equal(fresh.status, "queued", "缺失的段作业照常新建");
     } finally {
         await f.close();

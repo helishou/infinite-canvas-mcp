@@ -4,6 +4,7 @@ import type { RuntimeTask } from "../db.js";
 import type { H3ProductionRequirements, Stores } from "../stores/types.js";
 import { resolveH3Runtime } from "./h3-params.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
+import type { WorkflowRevisionPins } from "./workflow-revision-pin.js";
 
 export type H3RunInput = {
     projectId: string;
@@ -17,7 +18,11 @@ export type H3RunInput = {
     runFromCurrent?: boolean;
     skipCompleted?: boolean;
     forceRegenerate?: boolean;
+    /** Explicit batch selection requires proof of input identity before skipping. */
+    requireMatchingOutput?: boolean;
     expectedPlanHash?: string;
+    /** Immutable scheduler evidence, separate from editable and cache-fingerprinted params. */
+    expectedWorkflowRevisions?: WorkflowRevisionPins;
     params?: Record<string, unknown>;
     runPlan?: H3RunPlan;
 };
@@ -30,13 +35,19 @@ export const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
 export type H3Plan = {
     /** Only these scene keys had an indexed digest during preview. Absent on old queued plans. */
     sceneDigestKeys?: string[];
+    /** Effective ordered audio inputs at acceptance. Older receipts have no evidence to compare. */
+    audioSelectionHash?: string;
     nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string;
     numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number] | null;
     continuation?: { group: string; index: number };
 };
 export type H3ResumeSeed = { nodeId: string; sourceNodeId: string; group: string; previousIndex: number; sourceParentTaskId: string; sourceChildTaskId: string; sourceSegmentId: string; sourceStorageKey: string; contextParams: Record<string, unknown> };
-export type H3RunPlan = { referenceDigests?: Record<string, string>; version: 1; plans: H3Plan[]; project: { nodes: Array<Record<string, unknown>>; referenceCatalog: Array<Record<string, unknown>> }; defaults: Record<string, unknown>; requirements?: H3ProductionRequirements | null; resumeSeed?: H3ResumeSeed };
-export type PendingH3 = { nodeId: string; segmentId: string; firstPassFingerprint: string; firstPassResult: string; firstPassStorageKey?: string; firstPassChildTaskId: string; previousOutput: { result?: string; resultStorageKey?: string; cacheFingerprint?: string } };
+export type H3DispatchOutcome = { nodeId: string; segmentId: string } & (
+    | { status: "scheduled" | "reused" | "unconfirmed" }
+    | { status: "blocked"; reason: string }
+);
+export type H3RunPlan = { dispatchOutcomes?: H3DispatchOutcome[]; referenceDigests?: Record<string, string>; version: 1; plans: H3Plan[]; project: { nodes: Array<Record<string, unknown>>; referenceCatalog: Array<Record<string, unknown>>; h3BoundaryIndex?: import("./h3-boundary-source.js").H3BoundaryIndex }; defaults: Record<string, unknown>; requirements?: H3ProductionRequirements | null; resumeSeed?: H3ResumeSeed };
+export type PendingH3 = { nodeId: string; segmentId: string; firstPassFingerprint: string; outputFingerprint?: string; firstPassResult: string; firstPassStorageKey?: string; firstPassChildTaskId: string; previousOutput: { result?: string; resultStorageKey?: string; cacheFingerprint?: string } };
 export type H3Confirmation = { cursor: number; pending: PendingH3[]; inFlight?: { nodeId: string; segmentId: string; action: "confirm"; attempt: number; childTaskId: string; postpassParams: Record<string, unknown> }; revision: number; prepared?: PendingH3["previousOutput"] };
 const H3_DEFAULTS_KEY = "plugin:minimax-h3:defaults:v1";
 export const H3_OUTGOING_CONTEXT_KEYS = ["contextLength", "audioContextLength", "continuationSeamNoiseEnabled", "continuationSeamNoiseMode", "continuationSeamNoise", "continuationSeamNoiseSeed", "continuationSeamNoiseRamp", "continuationAudioRefineEnabled", "continuationAudioDenoise", "continuationAudioSteps", "continuationAudioSampler", "continuationAudioScheduler"] as const;
@@ -66,12 +77,20 @@ export function normalizeInput(input: H3RunInput): H3RunInput {
     const projectId = String(input.projectId || "");
     if (!projectId) throw new Error("projectId 必填");
     if (!input.nodeId && !input.nodeIds?.length) throw new Error("nodeId 或 nodeIds 必填");
-    const rawParams = recordOf(input.params);
+    let rawParams = recordOf(input.params);
+    // The public params record is intentionally flexible. These reserved
+    // transport controls must not become workflow fields or cache parameters.
+    const reserved = ["expectedWorkflowRevisions", "workflowRevisionPin", "expectedWorkflowRevision"];
+    if (reserved.some(key => Object.hasOwn(rawParams, key))) {
+        rawParams = Object.fromEntries(Object.entries(rawParams).filter(([key]) => !reserved.includes(key)));
+    }
+    const forceRegenerate = input.forceRegenerate === true || Boolean(input.expectedWorkflowRevisions);
     // Normalize after merging each Clip's settings. Resolving defaults here
     // would give the whole batch one seed and override unrelated fixed seeds.
     return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
-        endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: input.skipCompleted === true, forceRegenerate: input.forceRegenerate === true,
-        ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
+        endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: !forceRegenerate && input.skipCompleted === true, forceRegenerate,
+        ...(input.expectedWorkflowRevisions ? { expectedWorkflowRevisions: input.expectedWorkflowRevisions } : {}),
+        ...(input.requireMatchingOutput === true ? { requireMatchingOutput: true } : {}), ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
 }
 
 export function recordOf(value: unknown): Record<string, unknown> { return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}; }
@@ -114,6 +133,17 @@ export function effectiveH3Runtime(segment: H3Segment, override: Record<string, 
     };
     for (const key of ["continuationTask", "latentConfirmationPhase", "latentCheckpointId", "confirmSecondPass"]) delete params[key];
     return { ...runtime, params };
+}
+
+/** Native latent continuation is an outgoing edge; custom-model Clips
+ * neither publish nor consume that edge. Both the planner and queue use it. */
+export function h3MotionContextEdge(source: H3Segment, next: H3Segment | undefined, override: Record<string, unknown>,
+    metadata: Record<string, unknown>, defaults: Record<string, unknown>) {
+    const params = extractParams(source, override, metadata, defaults);
+    const conflict = params.tailFrameContinuation === true && params.motionContextEnabled === true;
+    const enabled = params.motionContextEnabled === true && params.selectedVideoModelEnabled !== true
+        && (!next || extractParams(next, override, metadata, defaults).selectedVideoModelEnabled !== true);
+    return { enabled, conflict };
 }
 
 export function mediaStorageKey(url: string) {

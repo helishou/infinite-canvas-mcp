@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode } from "./studio-final-preview";
+import { activePreviewShotIndex, finalClipSlots, finalPreviewTimeline, formatPreviewTimecode, previewShotWindow } from "./studio-final-preview";
 
 const source = {
     fps_num: 24,
@@ -59,10 +59,20 @@ test("成片预览：播放器实测时长做最终锚点，拼接误差也能�
     assert.deepEqual(shots.map((s) => Number(s.end.toFixed(3))), [2.16, 5.4, 6.3, 9]);
 });
 
-test("成片预览：无成片时单段播放只显示该段镜头，时间从 0 起", () => {
+test("成片预览：单段时间轴投影的时间从 0 起", () => {
     const { shots, totalSec } = finalPreviewTimeline(source, clips, { segmentIndex: 1 });
     assert.equal(totalSec, 4);
     assert.deepEqual(shots.map((s) => [s.no, s.start, s.end]), [[3, 0, 1], [4, 1, 4]]);
+});
+
+test("待合成预览按当前 Clip 的实测时间高亮全集行，不跨到尚无视频的段", () => {
+    const { shots } = finalPreviewTimeline(source, [clips[1]], { videoDuration: 14 });
+    assert.deepEqual(shots.map(shot => shot.no), [1, 2, 3, 4]);
+    assert.equal(activePreviewShotIndex(shots, 0, { segmentIndex: 0, duration: 0 }), -1);
+    assert.equal(activePreviewShotIndex(shots, 0, { segmentIndex: 1, duration: 8 }), 2);
+    assert.equal(activePreviewShotIndex(shots, 2, { segmentIndex: 1, duration: 8 }), 3);
+    assert.deepEqual(previewShotWindow(shots[3], 8), { start: 2, end: 8 });
+    assert.equal(activePreviewShotIndex(shots, 99, { segmentIndex: 1, duration: 8 }), 3);
 });
 
 test("成片预览：缺 shot_ids/segment_id 时按累计帧窗落段，不丢镜头", () => {
@@ -129,4 +139,14 @@ test("缺 story_order 回退到全片镜号；无镜头的段不拿别段的镜�
     assert.deepEqual(finalPreviewTimeline(draft, clips, { segmentIndex: 1 }).shots.map(s => s.no), [3, 4]);
     const empty = { ...source, segments: [...source.segments, { id: "seg3", shot_ids: [] }] };
     assert.deepEqual(finalPreviewTimeline(empty, clips, { segmentIndex: 2 }).shots, []);
+});
+
+test("剧内最小 story_order 为 6 仍按 1–4 编号，分段/成片共用且不改原批注 key", () => {
+    const [s1, s2, s3, s4] = source.shots.map((shot, index) => ({ ...shot, story_order: [6, 7, 11, 15][index] }));
+    const draft = { ...source, shots: [s3, s4, s1, s2] };
+    const { shots } = finalPreviewTimeline(draft, clips, { videoDuration: 9 });
+    const identity = ({ key, id, no }: typeof shots[number]) => [key, id, no];
+    assert.deepEqual(shots.map(identity), [["s1:0", "s1", 1], ["s2:1", "s2", 2], ["s3:2", "s3", 3], ["s4:3", "s4", 4]]);
+    assert.deepEqual(finalPreviewTimeline(draft, clips, { segmentIndex: 1 }).shots.map(identity), shots.slice(2).map(identity));
+    assert.deepEqual(draft.shots.map(shot => shot.story_order), [11, 15, 6, 7]);
 });

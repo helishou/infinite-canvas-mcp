@@ -671,3 +671,30 @@ test("直写模型成功不等于正文已写入；空/残稿不推进，重试�
     assert.equal(clipOf(db, "clip-1").prompt, validPrompt("手动保存"));
     assert.equal(promptRow(s2).prompt_status, "failed");
 });
+
+test("Studio scene aliases are paired with the submission compiler's current keys, not stale snapshots", t => {
+    const { db, service } = fixture(t);
+    const left = "image:left", right = "image:right", sha256 = "a".repeat(64);
+    const scene = (id: string, storageKey: string) => ({
+        id, assetId: id, label: id, role: "scene", mediaType: "image", usage: "reference", enabled: true, storageKey,
+    });
+    const bindings = [scene("river", "image:old-left"), scene("river-copy", "image:old-right")];
+    db.applyCanvasProjectOperations("canvas", undefined, [{
+        type: "update_h3_segment", nodeId: "h3", segmentId: "clip-1",
+        patch: { prompt: "河道 <Picture 1> <Picture 2>", referenceBindings: bindings },
+    }], { runtimeWrite: true });
+    const project = db.getCanvasProject.bind(db);
+    t.mock.method(db, "getCanvasProject", (id: string) => ({
+        ...project(id),
+        referenceCatalog: [scene("river", left), scene("river-copy", right)],
+    }));
+    t.mock.method(db, "getMediaFile", (key: string) => key === left || key === right ? { sha256 } : undefined);
+
+    const runtime = readSegmentStateRuntime(service, "ep");
+    const state = runtime?.clipStates?.["E01-SEG01"];
+    assert.deepEqual({ ...state?.sceneSubmission?.aliases }, { "river-copy": "river" });
+    assert.deepEqual(state?.sceneSubmission?.ordinals, { river: 1 });
+    assert.match(state?.sceneSubmission?.inputHash || "", /^[a-f0-9]{64}$/);
+    assert.deepEqual(runtime?.bindingsBySegment?.["E01-SEG01"].map(binding => binding.storageKey), [left, right]);
+    assert.deepEqual(clipOf(db, "clip-1").referenceBindings.map((binding: { storageKey: string }) => binding.storageKey), ["image:old-left", "image:old-right"]);
+});

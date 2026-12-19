@@ -1,9 +1,12 @@
+import { lookSubjectIndex, segmentLookBaselines } from "./shot-outfits.js";
+import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
+import { productionClipProjection } from "./clip-inputs.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { directorModules, directorProductionSchema, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
+import { directorModules, directorProductionSchema, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService } from "./production.js";
@@ -217,4 +220,87 @@ test("段级换造型：非本角色节点的图与不在本段的角色都明�
     assert.throws(() => service.edit("ep", { operationId: "bad-subject", expectedRevision: current.revision, ops: [
         { type: "set_segment_subject_look", segmentId: "C1", subjectId: "NOPE", storageKey: "image:look-b" },
     ] }), /SEGMENT_LOOK_SUBJECT_UNKNOWN/);
+});
+
+test("one look operation schedules two Shots, leaves a third untouched, rejects an invalid Shot atomically and replays", t => {
+    const service = fixture(t), director = directorV2(), source = director.source as Record<string, any>;
+    const shot = source.shots[0];
+    for (const id of ["S2", "S3"]) {
+        source.shots.push({ ...structuredClone(shot), id, story_order: source.shots.length });
+        director.shotInputs[id] = structuredClone(director.shotInputs.S1);
+        source.segments[0].shot_ids.push(id);
+    }
+    director.sourceHash = directorHash(source);
+    const start = service.get("ep");
+    service.edit("ep", { operationId: "init", expectedRevision: start.revision, ops: [{ type: "set_director_production", director }] });
+    const op = { type: "set_segment_subject_look" as const, segmentId: "C1", subjectId: "P",
+        shotLooks: [{ shotId: "S1", storageKey: "image:look-a" }, { shotId: "S2", storageKey: "image:look-b" }] };
+    const revision = service.get("ep").revision;
+    assert.throws(() => service.edit("ep", { operationId: "bad", expectedRevision: revision, ops: [{ ...op,
+        shotLooks: [op.shotLooks[0], { ...op.shotLooks[1], shotId: "outside" }] }] }), /SEGMENT_LOOK_SHOT_UNKNOWN/);
+    assert.equal(service.get("ep").revision, revision);
+    const request = { operationId: "two-looks", expectedRevision: revision, ops: [op] };
+    const saved = service.edit("ep", request);
+    const updated = saved.draft.director!.source as Record<string, any>;
+    const pictures = updated.subject_registry[0].pictureBindings;
+    assert.deepEqual(updated.shots.map((s: any) => s.subject_usages[0].pictureBindingIds
+        .map((id: string) => pictures.find((pic: any) => pic.id === id).selection.resultId ?? id)), [
+        ["IMAGE_P:character-image:image:look-a"], ["IMAGE_P:character-image:image:look-b"], ["P_ID"],
+    ]);
+    const canvas = service.storageDatabase().getCanvasProject("CANVAS_EP")!;
+    const clip = (canvas.nodes as any[]).flatMap(node => node.metadata?.segments || []).find(row => row.productionClipProjection?.targetId === "C1");
+    assert.deepEqual(clip?.productionClipProjection.shotOutfits.map((row:any)=>[row.shot,row.storageKey]), [
+        [1,"image:look-a"], [2,"image:look-b"],
+    ], "the committed H3 row must already carry the new schedule in this same transaction");
+    const replay = service.edit("ep", request);
+    assert.equal(replay.revision, saved.revision);
+    assert.deepEqual(replay.draft.director!.source, saved.draft.director!.source);
+});
+
+test("H3/Studio use the displayed per-Shot look baseline; disjoint writes merge, overlap rejects atomically", t => {
+    const service = fixture(t), director = directorV2(), src = director.source as Record<string, any>;
+    src.shots.push({ ...structuredClone(src.shots[0]), id: "S2", story_order: 1 });
+    director.shotInputs.S2 = structuredClone(director.shotInputs.S1);
+    src.segments[0].shot_ids.push("S2");
+    director.sourceHash = directorHash(src);
+    const initial = service.edit("ep", { operationId: "save", expectedRevision: service.get("ep").revision,
+        ops: [{ type: "set_director_production", director }] });
+    const projected = productionClipProjection({ nodes: [] }, initial.draft, initial.draft.clipGroups[0], "physical", undefined, false, undefined, undefined, [], true);
+    assert.ok(projected.segment, projected.result.diagnostics.join("; "));
+    const projection = projected.segment.productionClipProjection;
+    const firstView = observedSegmentLook(projection, "P")!;
+    assert.deepEqual(Object.keys("shots" in firstView ? firstView.shots : {}).sort(), ["S1", "S2"]);
+
+    const edit = (operationId: string, op: ProductionOperation) => service.edit("ep", {
+        operationId, expectedRevision: service.get("ep").revision, ops: [op] });
+    const scoped = (shotId: string, storageKey: string): ProductionOperation => ({ type: "set_segment_subject_look",
+        segmentId: "C1", subjectId: "P", shotLooks: [{ shotId, storageKey }], lookBaseline: firstView });
+    edit("change-text", { type: "patch_director_source", entity: "shot", id: "S1", patch: { title: "Unrelated" } });
+    edit("studio-first", scoped("S2", "image:look-b"));
+    const whole = { type: "set_segment_subject_look" as const, segmentId: "C1", subjectId: "P",
+        fromStorageKey: "image:look-a", storageKey: "image:look-a", lookBaseline: firstView };
+    const before = service.get("ep");
+    assert.throws(() => edit("stale-whole", whole), /SEGMENT_LOOK_CONFLICT.*S2/);
+    assert.throws(() => edit("stale-legacy", { ...whole, lookBaseline: undefined }), /SEGMENT_LOOK_CONFLICT.*S2/);
+    assert.throws(() => edit("stale-swap", { ...whole, type: "set_segment_subject_replacement", replacementSubjectId: "Q" }), /SEGMENT_LOOK_CONFLICT.*S2/);
+    assert.throws(() => edit("stale-projection", { ...whole, lookBaseline: { sourceHash: projection.sourceHash } }), /SEGMENT_LOOK_CONFLICT/);
+    assert.deepEqual(service.get("ep").draft.director, before.draft.director);
+    assert.equal(service.get("ep").revision, before.revision);
+    const merged = edit("h3-independent", scoped("S1", "image:look-a"));
+    const after = merged.draft.director!.source as Record<string, any>;
+    assert.equal(after.shots[0].title, "Unrelated");
+    assert.equal(after.shots[1].subject_usages[0].pictureBindingIds[0],
+        (before.draft.director!.source.shots as any[])[1].subject_usages[0].pictureBindingIds[0]);
+});
+
+test("registered Subject IDs beat borrowed node IDs; ambiguous historical aliases never edit a different character", () => {
+    const registry = [
+        { id: "Q", kind: "character", pictureBindings: [{ id: "q", sourceNode: { nodeId: "P" } }, { id: "q2", sourceNode: { nodeId: "borrowed" } }] },
+        { id: "P", kind: "character", pictureBindings: [{ id: "p", sourceNode: { nodeId: "borrowed" } }] },
+    ];
+    const index = lookSubjectIndex(registry);
+    assert.equal(index.requested("P"), registry[1]);
+    assert.equal(index.requested("borrowed"), undefined);
+    const src = { subject_registry: registry, shots: [{ id: "S", subject_usages: [{ subjectId: "P", pictureBindingIds: ["p"] }] }] };
+    assert.deepEqual(Object.keys(segmentLookBaselines(src, ["S"])), ["P"]);
 });

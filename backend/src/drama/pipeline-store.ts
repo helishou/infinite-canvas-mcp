@@ -92,6 +92,18 @@ export function retryVersion(job: JobRow, target = job) {
     return createHash("sha256").update(JSON.stringify([retryValues(job), target === job ? null : retryValues(target)])).digest("hex");
 }
 
+// A committed job may be waiting to observe an original task that is absent
+// from the local task ledger. Its receipt stays intact; it is not in-flight work.
+const occupiesSql = `COALESCE(json_extract(payload_json, '$.receiptMissingForTaskId') = task_id, 0) = 0`;
+const activeTaskStatuses = "('queued','running')";
+const accountOccupancySql = `(
+    (SELECT COUNT(*) FROM tasks WHERE status IN ${activeTaskStatuses}) +
+    (SELECT COUNT(*) FROM drama_pipeline_jobs AS active_job
+        WHERE active_job.status='running' AND ${occupiesSql}
+        AND NOT EXISTS (SELECT 1 FROM tasks
+            WHERE tasks.id = active_job.task_id AND tasks.status IN ${activeTaskStatuses}))
+)`;
+
 export class PipelineStore {
     private db: DatabaseSync;
 
@@ -150,22 +162,19 @@ export class PipelineStore {
         return changed.changes === 1 ? token : null;
     }
 
-    /** 心跳续期：只续自己的租约，token 不匹配不动别人的。 */
+    /** An expired lease must be reacquired through tryAcquireLease, never revived. */
     renewLease(dramaId: string, owner: string, token: string, ttlMs: number): boolean {
+        const now = Date.now();
         const changed = this.db.prepare(
-            "UPDATE drama_pipelines SET lease_until=? WHERE drama_id=? AND lease_owner=? AND lease_token=?"
-        ).run(new Date(Date.now() + ttlMs).toISOString(), dramaId, owner, token);
+            "UPDATE drama_pipelines SET lease_until=? WHERE drama_id=? AND lease_owner=? AND lease_token=? AND lease_until >= ?"
+        ).run(new Date(now + ttlMs).toISOString(), dramaId, owner, token, new Date(now).toISOString());
         return changed.changes === 1;
     }
 
-    /** 释放租约；不传 token 时无条件清（wake 用：让本进程下一 tick 立即接管）。 */
-    releaseLease(dramaId: string, owner?: string, token?: string): void {
-        if (owner && token) {
-            this.db.prepare("UPDATE drama_pipelines SET lease_owner=NULL, lease_token=NULL, lease_until=NULL WHERE drama_id=? AND lease_owner=? AND lease_token=?")
-                .run(dramaId, owner, token);
-        } else {
-            this.db.prepare("UPDATE drama_pipelines SET lease_owner=NULL, lease_token=NULL, lease_until=NULL WHERE drama_id=?").run(dramaId);
-        }
+    releaseLease(dramaId: string, owner: string, token: string): void {
+        if (!owner || !token) return;
+        this.db.prepare("UPDATE drama_pipelines SET lease_owner=NULL, lease_token=NULL, lease_until=NULL WHERE drama_id=? AND lease_owner=? AND lease_token=?")
+            .run(dramaId, owner, token);
     }
 
     running(limit = 20): PipelineRow[] {
@@ -223,14 +232,17 @@ export class PipelineStore {
      * 原子领取。调度期间有人换了恢复凭证、改成 directWrite 或重建作业时，
      * 不得按旧快照放行。updated_at 只有毫秒精度，不能代替任务、载荷和归属校验。
      */
-    claimById(id: string, observed?: JobRow): JobRow | undefined {
+    claimById(id: string, observed?: JobRow, accountLimit?: number): JobRow | undefined {
         if (observed && (observed.id !== id || observed.status !== "queued")) return;
         const now = new Date().toISOString();
         const guard = observed ? " AND " + snapshotWhere : "";
         const args = observed ? snapshotValues(observed) : [];
+        const capacityGuard = accountLimit === undefined ? "" : ` AND ${accountOccupancySql} < ?`;
+        // UPDATE owns the SQLite write lock before evaluating occupancy. Different
+        // schedulers (even on different dramas) cannot claim the same last slot.
         return this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='running', attempt=attempt+1, started_at=?, finished_at=NULL, error=NULL, updated_at=?
-            WHERE id=? AND status='queued'${guard} RETURNING *`).get(now, now, id, ...args) as JobRow | undefined;
+            WHERE id=? AND status='queued'${guard}${capacityGuard} RETURNING *`).get(now, now, id, ...args, ...(accountLimit === undefined ? [] : [accountLimit])) as JobRow | undefined;
     }
 
     isCurrentJob(observed: JobRow): boolean {
@@ -440,7 +452,7 @@ export class PipelineStore {
         const at = new Date().toISOString();
         const changed = this.db.prepare(`UPDATE drama_pipeline_jobs
             SET status='queued', error=NULL, started_at=NULL, finished_at=NULL, created_at=?, updated_at=?
-            WHERE drama_id=? AND status='running' AND COALESCE(task_id,'')=''
+            WHERE drama_id=? AND status='running' AND COALESCE(task_id,'')='' AND ${occupiesSql}
                 AND (kind <> 'render' OR COALESCE(json_extract(payload_json, '$.renderSubmissionPending'), 0) = 0)
                 AND (started_at IS NULL OR started_at < ?)`).run(at, at, dramaId, cutoff);
         return Number(changed.changes);
@@ -529,8 +541,30 @@ export class PipelineStore {
     }
     runningCounts(): Array<{ kind: string; count: number }> {
         return this.db.prepare(
-            "SELECT kind, COUNT(*) AS count FROM drama_pipeline_jobs WHERE status='running' GROUP BY kind"
+            `SELECT kind, COUNT(*) AS count FROM drama_pipeline_jobs WHERE status='running' AND ${occupiesSql} GROUP BY kind`
         ).all() as Array<{ kind: string; count: number }>;
+    }
+
+    /** Authoritative confirmation must share the enclosing recovery CAS transaction. */
+    holdMissingTaskReceipt(job: JobRow, taskId: string): boolean {
+        if (job.status !== "running" || job.task_id !== taskId) return false;
+        return this.db.prepare(`UPDATE drama_pipeline_jobs
+            SET payload_json=json_set(payload_json,'$.receiptMissingForTaskId',?,'$.awaitingObservationForTaskId',?), updated_at=?
+            WHERE id=? AND status='running' AND ${snapshotWhere}
+            AND NOT EXISTS (SELECT 1 FROM tasks WHERE id=?)`)
+            .run(taskId, taskId, new Date().toISOString(), job.id, ...snapshotValues(job), taskId).changes === 1;
+    }
+
+    parkedReceiptDramaIds(): string[] {
+        const rows = this.db.prepare(`SELECT DISTINCT j.drama_id FROM drama_pipeline_jobs j
+            INNER JOIN drama_pipelines p ON p.drama_id=j.drama_id
+            WHERE p.status<>'running' AND j.status='running' AND COALESCE(j.task_id,'')<>''`)
+            .all() as { drama_id: string }[];
+        return rows.map(row => row.drama_id);
+    }
+
+    activeAccountCount(): number {
+        return Number((this.db.prepare(`SELECT ${accountOccupancySql} AS n`).get() as { n: number }).n);
     }
 
     /** 读回所有仍有效的退避时间戳（job payload.retryAfter，未过期才返回）。 */

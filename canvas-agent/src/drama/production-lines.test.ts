@@ -94,3 +94,12 @@ test("planLinePatches os：帧窗越界拒写，且同 shot 已有出声行不�
     assert.equal(bad.status, "rejected");
     assert.match(bad.reason || "", /FRAME_WINDOW_INVALID/);
 });
+
+test("对白补丁不会用旧式 dialogues 覆盖 v2，也不会提交同镜竞争写入", () => {
+    const source = { shots: [{ id: "S1", dialogues: [{ speaker: "甲", text: "原文" }] }] };
+    const line = { shotId: "S1", kind: "spoken" as const, oldText: "原文", newText: "新文" };
+    assert.match(planLinePatches({ ...source, prompt_assembly: { version: 2 } }, [line])[0].reason || "", /STRUCTURED_DIALOGUE_EDIT_REQUIRED/);
+    const conflicting = planLinePatches(source, [line, { ...line, newText: "另一句" }]);
+    assert.equal(conflicting.length, 2);
+    assert.ok(conflicting.every(row => row.status === "rejected" && !row.sourcePatch));
+});

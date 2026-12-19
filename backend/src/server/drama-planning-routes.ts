@@ -53,6 +53,8 @@ export function registerDramaPlanningRoutes(router: Router, db: BackendDatabase,
         const folder = db.listCanvasFolders(String(req.params.dramaId))[0];
         if (!folder) return void res.status(404).json({ ok: false, error: "剧目不存在" });
         const plan = dramaProductionPlanSchema.parse(folder.productionPlan || {});
+        const controller = new AbortController();
+        res.once("close", () => { if (!res.writableEnded) controller.abort(); });
         try {
             // 大纲生成的原文真值只读 source_chapters（整剧合集），不再读 production_plan_json.sourceScript 旧副本；
             // 老剧目章节表为空时回退旧副本（仅此一次切章落表，之后只读章节表）——见 sourcedChapters 的回退策略。
@@ -68,6 +70,7 @@ export function registerDramaPlanningRoutes(router: Router, db: BackendDatabase,
                 name: String(folder.name || ""),
                 model: parsed.data.model,
                 instruction: parsed.data.instruction,
+                signal: controller.signal,
             });
             res.json({ ok: true, step: parsed.data.step, ...result });
         } catch (error) {
@@ -541,6 +544,7 @@ export function registerDramaScriptRoutes(router: Router, db: BackendDatabase, s
 
 const planningPatchSchema = z.object({
     sourceScript: z.string().max(400000).optional(),
+    sourceFormat: z.enum(["novel", "script", "storyboard"]).optional(),
     outline: z.string().max(400000).optional(),
     topic: dramaTopicSchema.partial().optional(),
     outlineDetail: dramaOutlineDetailSchema.partial().optional(),
@@ -623,7 +627,7 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
                 db.syncSourceChapters(folder.id, patch.sourceScript, {
                     excluded: current.sourceSplit?.excluded || [],
                     maxChars: Number(current.sourceSplit?.maxChars) || NOVEL_MAX_CHARS,
-                }, current.episodeMode || "chapter");
+                }, current.episodeMode || "chapter", patch.sourceFormat);
                 const episodes = db.listDramaEpisodes(String(req.params.dramaId));
                 return void res.json({
                     ok: true, dramaId: saved.id, updatedAt: String(saved.updatedAt || ""), applied: ["sourceScript"],
@@ -675,7 +679,7 @@ export function registerDramaPlanningStateRoutes(router: Router, db: BackendData
 
 /**
  * 剧目阶段：选题 → 大纲 → 剧本 → 资产 → 分镜 → 视频。
- * 只派生，不存第二份状态：预约前四段看剧目字段，后三段看每集既有的 productionStage 游标。
+ * 只派生，不存第二份状态：预约前四段看剧目字段，后三段看每集已保存的业务证据。
  * 网页步骤条、agent 的 drama_stage_status、每轮注入的阶段块都用这一份。
  */
 function stagePayload(db: BackendDatabase, folder: { id: string; name?: string | null; outline?: string | null; productionPlan?: unknown }) {
@@ -691,7 +695,7 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
         episodes: episodes.map((episode) => {
             const cursor = stages[episode.id] || null;
             const derived = deriveEpisodeProductionStage(signals[episode.id]);
-            // 游标是权威；没有游标的历史集按制作数据派生，界面与 agent 读同一份判定。
+            // 游标只表示工作位置；完成统计使用已保存的分集证据。
             const stage = cursor?.current ? cursor : derived;
             return {
                 episodeNumber: episode.episodeNumber,
@@ -699,6 +703,7 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
                 fullPlot: episode.fullPlot,
                 synopsis: episode.synopsis,
                 stage,
+                signals: signals[episode.id],
                 stageSource: cursor?.current ? "cursor" as const : derived ? "derived" as const : null,
             };
         }) as DramaStageEpisode[],
@@ -718,6 +723,11 @@ function stagePayload(db: BackendDatabase, folder: { id: string; name?: string |
             episodeNumber: episode.episodeNumber,
             stage: episode.stage?.current || null,
             done: episode.stage?.done || [],
+            progress: {
+                prompts: { done: episode.signals?.promptClips || 0, total: episode.signals?.segments || 0 },
+                video: { done: episode.signals?.videoClips || 0, total: episode.signals?.segments || 0 },
+                keyframes: { count: episode.signals?.keyframes || 0, skipped: episode.signals?.keyframesSkipped === true },
+            },
             stageSource: episode.stageSource || null,
         })),
     };

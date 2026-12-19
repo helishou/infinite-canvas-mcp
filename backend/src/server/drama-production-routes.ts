@@ -1,3 +1,4 @@
+import { indexH3Boundaries } from "../canvas/h3-boundary-source.js";
 import crypto from "node:crypto";
 import express, { type Router } from "express";
 import { ZodError } from "zod";
@@ -22,7 +23,11 @@ import { findReprocessableVideoOnCanvas, VideoReprocessFailure } from "../drama/
 import { ProductionCompilationService } from "../drama/compilation.js";
 import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
+import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
+import { verifyScheduledVideoReuse } from "../drama/pipeline/workflow-reuse.js";
+import { createStores } from "../stores/index.js";
+import { readSegmentVideoDependencies } from "../drama/pipeline/video-dependencies.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
 import { z } from "zod";
 import { SceneWorkCoordinator } from "../drama/scene-work.js";
@@ -202,14 +207,29 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
                 if (!queue && Array.isArray(segment.referenceBindings)
                     && String(segment.taskMode || segment.mode || "ref2va").toLowerCase() === "ref2va"
                     && (segment.storyboardCompositeEnabled === true
-                        || segment.referenceBindings.filter(binding => binding?.enabled !== false && binding?.role === "scene").length > 1)) {
+                        || segment.referenceBindings.filter(binding => binding && binding.enabled !== false && inferReferenceRole(binding) === "scene").length > 1)) {
                     try {
-                        const { compilation, composite } = compileH3Submission(project, segment, "ref2va", sceneDigest);
-                        if (compilation.sceneReferenceAliases || composite) state.sceneSubmission = {
-                            aliases: compilation.sceneReferenceAliases ?? {},
-                            ...(composite ? { sheet: { panelIds: composite.sourceBindingIds, columns: composite.columns } } : {}),
-                            ordinals: Object.fromEntries(compilation.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])),
-                        };
+                        const { compilation, composite, editableReferences } = compileH3Submission(project, segment, "ref2va", sceneDigest);
+                        if (compilation.sceneReferenceAliases || composite) {
+                            state.sceneSubmission = {
+                                inputHash: referenceGroupingInputHash(segment, editableReferences),
+                                aliases: compilation.sceneReferenceAliases ?? {},
+                                ...(composite ? { sheet: { panelIds: composite.sourceBindingIds, columns: composite.columns } } : {}),
+                                ordinals: Object.fromEntries(compilation.references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])),
+                            };
+                            // The Studio validates this plan against the current canvas media. A stored
+                            // slot snapshot can lag its source node/catalog, even when the plan is current.
+                            const resolvedById = new Map(editableReferences.map(ref => [ref.id, ref]));
+                            for (const [index, binding] of segment.referenceBindings.entries()) {
+                                const id = String(binding?.id || binding?.bindingId || "");
+                                const resolved = resolvedById.get(id);
+                                const row = bindings?.[index];
+                                if (row && resolved?.storageKey) {
+                                    row.storageKey = resolved.storageKey;
+                                    row.assetId = resolved.assetId;
+                                }
+                            }
+                        }
                     } catch { /* Leave editable bindings untouched if the submission cannot be resolved. */ }
                 }
                 if (Object.keys(state).length) clipStates[targetId] = state;
@@ -337,6 +357,25 @@ export function readSegmentStateRuntime(service: EpisodeProductionService, episo
 /** Same draft/Clip state as the full route, without serializing the two snapshots and canvas to loopback HTTP. */
 export function studioSegmentQueueReader(service: EpisodeProductionService): StudioSegmentQueueReader {
     const db = service.storageDatabase();
+    const dependencies = (episodeId: string, project: CanvasProject | null) => {
+        const taskStatus = db.db.prepare("SELECT status FROM tasks WHERE id=?");
+        const edges = project && createStores(db).projects.getH3DraftRequirements?.(project.id, project)?.boundaries;
+        const boundaryIndex = project && edges?.length ? indexH3Boundaries(project, edges, service.ownerIdentity(episodeId)) : undefined;
+        return readSegmentVideoDependencies(project?.nodes, service.ownerIdentity(episodeId), db.h3ExecutionDefaults(),
+            id => ["queued", "running", "awaiting_confirmation"].includes(String((taskStatus.get(id) as { status?: string } | undefined)?.status || "")),
+            (nodeId, clipId, logId, storageKey) => {
+                // The Clip points at the exact selected log, not a recent
+                // success from some other take of this Clip or a nearby node.
+                try {
+                    const log = db.getGenerationLog(logId);
+                    if (log?.status !== "success" || !log.runtimeTaskId || log.projectId !== project?.id
+                        || log.nodeId !== nodeId || log.segmentId !== clipId
+                        || !log.outputs.some(output => output.storageKey === storageKey)
+                        || !db.getMediaFile(storageKey)) return undefined;
+                    return Date.parse(log.finishedAt || "");
+                } catch { return undefined; }
+            }, boundaryIndex);
+    };
     return {
         listEpisodes(dramaId) {
             // Only the durable identity, order and owning canvas are needed.
@@ -344,6 +383,11 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
             const rows = db.db.prepare(`SELECT id, episode_number AS episodeNumber, canvas_id AS canvasId
                 FROM drama_episodes WHERE drama_id=? ORDER BY episode_number ASC`).all(dramaId) as ReturnType<StudioSegmentQueueReader["listEpisodes"]>;
             return rows.map(row => ({ ...row }));
+        },
+        reusableScheduledVideos: (projectId, candidates, params) => verifyScheduledVideoReuse(createStores(db), projectId, candidates, params),
+        readVideoDependencies(episodeId) {
+            const canvasId = service.episodeInfo(episodeId).canvasId;
+            return dependencies(episodeId, canvasId ? db.getCanvasProject(canvasId) : null);
         },
         readEpisode(episodeId) {
             const production = service.getForRead(episodeId);
@@ -370,7 +414,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                     id: row.id,
                     state: states.get(typeof row.id === "string" || typeof row.id === "number" ? String(row.id) : "") ?? { promptStatus: "none", references: [] },
                 })),
-                canvasSegmentIds, canvasNodeIds,
+                canvasSegmentIds, canvasNodeIds, readVideoDependencies: () => dependencies(episodeId, project),
             };
         },
     };
@@ -412,7 +456,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (error instanceof ProductionValidationError) {
             const unsupported = error.diagnostics.find(item => item.code === "UNSUPPORTED_PRODUCTION_FORMAT");
             const nextActions = error.diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []);
-            return res.status(unsupported ? 422 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
+            return res.status(unsupported ? 422 : error.diagnostics.some(item => item.code === "SEGMENT_LOOK_CONFLICT") ? 409 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
         }
         if (error instanceof ZodError) {
             const diagnostics = error.issues.map(issue => ({ code: issue.message.startsWith("UNSUPPORTED_PRODUCTION_FORMAT:") ? "UNSUPPORTED_PRODUCTION_FORMAT" : "INVALID_SCHEMA", path: issue.path.join("."), message: issue.message, severity: "error" }));
@@ -423,12 +467,12 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (error instanceof ProductionConflictError) return res.status(409).json({ ok: false, code: "REVISION_CONFLICT", error: error.message, current: error.current, diagnostics: [{ code: "REVISION_CONFLICT", path: "request.expectedRevision", message: error.message, severity: "error" }], nextActions: [{ action: "refresh", message: "回读当前制作对象并核对 revision 后继续；不要重复原写入请求。" }] });
         // 领域错误可以携带 code/details/nextActions（启用开关、可用场次目录等）。
         // 只带上错误自身声明的字段，普通 Error 的返回体保持原形状。
-        const structured = error as { code?: unknown; details?: unknown; nextActions?: unknown };
+        const structured = error as { code?: unknown; details?: unknown; nextActions?: unknown; committed?: unknown };
         const code = typeof structured?.code === "string" ? structured.code : undefined;
         const details = structured?.details && typeof structured.details === "object" && !Array.isArray(structured.details) ? structured.details : undefined;
         const nextActions = Array.isArray(structured?.nextActions) ? structured.nextActions : undefined;
-        return res.status(code === "CLIP_CANVAS_REVISION_CHANGED" ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
-            .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}) });
+        return res.status(["CLIP_CANVAS_REVISION_CHANGED", "IDEMPOTENCY_CONFLICT", "OPERATION_RECEIPT_UNAVAILABLE"].includes(code || "") ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
+            .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}), ...(structured.committed === true ? { committed: true } : {}) });
     };
     if (base === "/drama/episodes/:episodeId/production") {
         router.post<Record<string, string>>(`${base}/segment-submission-preview`, (req, res) => {
@@ -804,7 +848,10 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
                     nextRead: { tool: "production_get_readiness", input: { kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId, source, view: "targets", pageSize } },
                 } });
             }
-            const page = targets.slice(offset, offset + pageSize), nextOffset = offset + page.length;
+            const page = targets.slice(offset, offset + pageSize).map(target => target.kind === "segment"
+                ? { ...target, compileInput: { expectedRevision: readiness.revision, scope: { targetIds: [target.targetId], output: "selected" } } }
+                : target);
+            const nextOffset = offset + page.length;
             const nextCursor = nextOffset < targets.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
             const { targets: _targets, ...rest } = readiness;
             res.json({ ok: true, readiness: { ...rest, view, targetCount: targets.length, targetCounts: counts, targets: page, targetOffset: offset, pageSize, nextCursor } });
@@ -869,31 +916,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         }));
         try {
             const serviceStartedAt = performance.now();
-            let production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
-            // 影策 reopenDrama：制作稿编辑把 completed 的制作交回调度；paused 保持暂停。
-            reopenWork?.(req.params.episodeId);
-            // A Clip repartition changes the formal canvas layout as well as the
-            // source. Materialize the affected Segment nodes before returning so a
-            // newly added Segment never remains without its H3 Clip node.
-            const repartitions = Array.isArray(req.body?.ops)
-                ? req.body.ops.filter((operation: Record<string, unknown>) => operation?.type === "repartition_director_clips")
-                : [];
-            if (runner && repartitions.length && !service.isSharedAssetCanvas(req.params.episodeId)) {
-                const affectedShots = new Set(repartitions.flatMap((operation: Record<string, any>) => Array.isArray(operation.shotIds) ? operation.shotIds.map(String) : []));
-                const targetIds = [...new Set(production.draft.clipGroups
-                    .filter(group => group.shotIds.some(shotId => affectedShots.has(shotId)) && (!group.nodeId || !group.segmentId))
-                    .map(group => group.id))];
-                if (targetIds.length) {
-                    // Reuse the edit identity so a replay after an unknown response
-                    // resumes the same idempotent layout preparation.
-                    const operationId = `clip-layout-${crypto.createHash("sha256")
-                        .update(`${req.params.episodeId}\0${String(req.body?.operationId || "")}\0${targetIds.slice().sort().join("\0")}`)
-                        .digest("hex").slice(0, 24)}`;
-                    const current = service.get(req.params.episodeId);
-                    production = await runner.prepareTargets(req.params.episodeId, current.revision,
-                        targetIds.map(targetId => `segment:${targetId}`), operationId);
-                }
-            }
+            const production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
+            // A replay restores the committed outcome without scheduling new work.
+            if (!production.replayed) reopenWork?.(req.params.episodeId);
             serviceMs = Math.round(performance.now() - serviceStartedAt);
             res.json({ ok: true, production: publicProductionRecord(production) });
             if (!events) queueMicrotask(() => refreshes.wake(req.params.episodeId));
@@ -904,8 +929,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     router.get<Record<string, string>>(`${base}/operations/:operationId/receipt`, (req, res) => {
         try {
-            const production = service.operationReceipt(req.params.episodeId, req.params.operationId);
-            res.json(production ? { ok: true, found: true, production: publicProductionRecord(production) } : { ok: true, found: false });
+            const intentHash = z.string().regex(/^[a-f0-9]{64}$/).optional().parse(req.query.intentHash);
+            const production = service.operationReceipt(req.params.episodeId, req.params.operationId, intentHash);
+            res.json(production ? { ok: true, found: true, production: publicProductionRecord(intentHash ? { ...production, replayed: true } : production) } : { ok: true, found: false });
         } catch (error) { handle(res, error); }
     });
     router.post<Record<string, string>>(`${base}/publish`, async (req, res) => {

@@ -16,7 +16,8 @@ import { generationSettingsSnapshot } from "../engine-contract/generation-settin
 import { bridgeLocalWorkflowValues } from "./workflow-field-bridge.js";
 import { injectDurationTarget, parseWorkflowDurationTarget, readDurationSeconds, resolveDurationValue } from "../engine-contract/duration.js";
 import { holdUnknownSubmission, readSubmission } from "../engine-contract/submission-outcome.js";
-import { CanvasEngineClient, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
+import { CanvasEngineClient, EngineRequestError, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
+import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 
 export const CANVAS_VIDEO_CONCAT_MODEL = "__local_video_concat__";
 export const CANVAS_VIDEO_TRIM_MODEL = "__local_video_trim__";
@@ -35,8 +36,12 @@ export type CanvasVideoGenerationInput = {
     audioReferences?: CanvasVideoReference[];
     /** H3 can bind videos/audio as workflow refs; ordinary video calls route by image refs only. */
     workflowReferenceCount?: number;
+    /** Optional backend-owned plan pin; never substitute a newly discovered revision. */
+    workflowRevisionPin?: WorkflowRevisionPin;
     size?: string;
     seconds?: string;
+    /** Only a source-backed Studio Clip owns its duration over per-model defaults. */
+    sourceClipTiming?: boolean;
     resolution?: string;
     runTarget?: "local" | "cloud" | "hybrid";
     width?: number;
@@ -76,6 +81,10 @@ export class CanvasVideoDispatcher {
             const configured = recordOf(params.selectedVideoModelFieldValues);
             Object.assign(params, recordOf(configured[`direct:${plan.input.model}`]));
         }
+        if (plan.input.sourceClipTiming) {
+            params.duration = Number(plan.input.seconds);
+            params.seconds = plan.input.seconds;
+        }
         delete params.selectedVideoModelFieldValues;
         delete params[H3_EXPLICIT_WORKFLOW_SIZE];
         // 时长注入的实际解析结果进生成日志，便于核对「制作台秒 → 哪个节点输入 → 最终值」。
@@ -108,9 +117,14 @@ export class CanvasVideoDispatcher {
             || JSON.stringify(existing.input.params) !== JSON.stringify(input.params) || JSON.stringify(existing.input.videoReferences) !== JSON.stringify(input.videoReferences))) {
             throw new Error("视频裁剪任务 ID 已用于不同输入");
         }
+        if (existing && input.workflowRevisionPin && (existing.kind !== "canvas-video"
+            || !sameWorkflowPin(input.workflowRevisionPin, (existing.input as CanvasVideoGenerationInput).workflowRevisionPin))) {
+            throw workflowRevisionChanged("视频任务身份与固定版本不一致");
+        }
         if (existing) return { taskId: existing.id, executor: plan.kind };
         if (this.stores.tasks.getTombstone?.(taskId)) throw Object.assign(new Error(`TASK_HISTORY_PRUNED: ${taskId}`), { code: "TASK_HISTORY_PRUNED", retryable: false });
         const active = this.findActive(input);
+        if (active && input.workflowRevisionPin) throw workflowRevisionChanged("视频来源正由另一任务使用");
         if (active) return { taskId: active.id, executor: String(active.executor || plan.kind) };
         const prepared = (plan.kind === "trim" ? prepareCanvasVideoTrimTarget : prepareCanvasGenerationTarget)(this.stores, { ...input, mode: "video" }, taskId);
         input = prepared.command as CanvasVideoGenerationInput;
@@ -177,7 +191,9 @@ export class CanvasVideoDispatcher {
     private engineReceipt(task: RuntimeTask, events: RuntimeTaskEvent[]) {
         const event = events.findLast(item => item.type === "engine_submitted");
         if (!event) return null;
-        const { engineTaskId, baseUrl, model = task.input.model } = event.payload;
+        const { engineTaskId, baseUrl, model = task.input.model, workflowRevision } = event.payload;
+        const pin = (task.input as CanvasVideoGenerationInput).workflowRevisionPin;
+        if (pin && workflowRevision !== pin.revision) return { incomplete: true } as const;
         if (typeof engineTaskId !== "string" || !engineTaskId.trim() || typeof baseUrl !== "string" || !baseUrl.trim()
             || typeof model !== "string" || !model.trim() || (task.input.model && task.input.model !== model)) {
             return { incomplete: true } as const;
@@ -374,7 +390,7 @@ export class CanvasVideoDispatcher {
                 const explicitH3Size = Boolean(recordOf(plan.input.params?.canvasBinding).segmentId && parseVideoPixelSize(size));
                 const directInput = {
                     ...plan.input,
-                    seconds: String(modelValues.seconds ?? plan.input.seconds ?? "6"),
+                    seconds: String((plan.input.sourceClipTiming ? plan.input.seconds : modelValues.seconds ?? plan.input.seconds) ?? "6"),
                     size: String((explicitH3Size ? size : modelValues.size ?? plan.input.size) ?? "1280x720"),
                     resolution: String((explicitH3Size ? resolution ?? modelValues.resolution : modelValues.resolution ?? plan.input.resolution) ?? "720p"),
                 };
@@ -462,10 +478,27 @@ export class CanvasVideoDispatcher {
 
     /** 引擎路径：画布只发协议请求；字段与媒体槽位由 `/v1/models/{id}` 提供，时长由引擎注入。 */
     private async dispatchVideoViaEngine(plan: Plan, taskId: string): Promise<Record<string, unknown>> {
-        const target = plan.engine!;
-        const engine = new CanvasEngineClient(target.baseUrl, target.token);
-        const workflowName = target.model;
-        const info = await engine.modelInfo(workflowName);
+        const pin = plan.input.workflowRevisionPin;
+        // Re-resolve the address after queuing. A verified address is an assertion,
+        // not permission to submit to an old address or to silently switch routes.
+        const configuredTarget = () => plan.input.comfyUrl ? null : resolveVideoEngineTarget(this.stores.settings.get("ai.config"), plan.input.model);
+        const target = pin ? configuredTarget() : plan.engine!;
+        if (pin) assertWorkflowRevisionTarget(pin, plan.input.model, target);
+        const engine = new CanvasEngineClient(target!.baseUrl, target!.token);
+        const workflowName = target!.model;
+        // References are already routed into named workflow fields. This wire
+        // request sends no separate uploads/images, so the engine route count is zero.
+        let info: EngineModelInfo;
+        try {
+            info = await engine.modelInfo(workflowName, pin ? { referenceCount: 0 } : undefined);
+        } catch (error) {
+            if (pin && error instanceof EngineRequestError && [400, 404, 409, 422].includes(error.status)) {
+                throw workflowRevisionChanged("引擎不再提供本次已核对的工作流");
+            }
+            throw error;
+        }
+        const expected = pin?.revision ?? info.workflowRevision;
+        if (expected !== undefined && info.workflowRevision !== expected) throw workflowRevisionChanged("工作流版本已变化或引擎不支持版本固定");
         const values = workflowValues(plan.input, workflowName);
         if (values.seconds === undefined && plan.input.seconds !== undefined) values.seconds = plan.input.seconds;
         for (const field of info.fields) {
@@ -484,22 +517,44 @@ export class CanvasVideoDispatcher {
 
         const binding = recordOf(plan.input.params?.canvasBinding);
         const isH3 = typeof binding.segmentId === "string" && Boolean(binding.segmentId);
+        // OpenAI seconds is translated by the engine before it overlays custom
+        // fields. Do not let an old Clip preset override that mapped value.
+        if (plan.input.sourceClipTiming) applySourceSeconds(info, values, Number(plan.input.seconds));
         const output = engineVideoOutput(plan.input, info, values, isH3);
         const childId = `engine-video-child-${taskId}`;
         this.assertActive(taskId);
         this.track(taskId, childId);
         try {
-            const created = await engine.createVideo({
-                model: workflowName,
-                prompt: plan.input.prompt,
-                fields: values,
-                seconds: plan.input.seconds,
-                size: output.size,
-            });
-            this.engineTasks.set(childId, { taskId: created.taskId, target });
+            if (pin) assertWorkflowRevisionTarget(pin, plan.input.model, configuredTarget());
+            let created: Awaited<ReturnType<CanvasEngineClient["createVideo"]>>;
+            try {
+                created = await engine.createVideo({
+                    model: workflowName,
+                    ...(expected ? { expectedWorkflowRevision: expected } : {}),
+                    prompt: plan.input.prompt,
+                    fields: values,
+                    seconds: plan.input.seconds,
+                    size: output.size,
+                });
+            } catch (error) {
+                if (pin && error instanceof EngineRequestError) {
+                    if (!error.taskId && [404, 409].includes(error.status)) throw workflowRevisionChanged("引擎拒绝了原工作流版本");
+                    if (error.taskId || error.status === 0 || error.status === 408 || error.status >= 500) {
+                        holdUnknownSubmission(this.stores.tasks, taskId, UNKNOWN_ENGINE_SUBMISSION);
+                        throw new Error("ENGINE_VIDEO_STATUS_UNVERIFIED: 固定工作流提交状态未知，请核对原引擎任务，不自动重提", { cause: error });
+                    }
+                }
+                throw error;
+            }
+            this.engineTasks.set(childId, { taskId: created.taskId, target: target! });
             // 进程内的 engineTasks 会在 waitVideo 结束后清掉；失败任务的回捞需要持久化映射。
-            this.stores.tasks.addEvent(taskId, "engine_submitted", { engineTaskId: created.taskId, baseUrl: target.baseUrl, model: plan.input.model,
+            this.stores.tasks.addEvent(taskId, "engine_submitted", { engineTaskId: created.taskId, baseUrl: target!.baseUrl, model: plan.input.model,
+                ...(created.workflowRevision ? { workflowRevision: created.workflowRevision } : {}),
                 ...(isH3 && output.dimensions ? { requestedVideoSize: output.dimensions } : {}) });
+            if (pin && created.workflowRevision !== pin.revision) {
+                holdUnknownSubmission(this.stores.tasks, taskId, UNKNOWN_ENGINE_SUBMISSION);
+                throw new Error("ENGINE_VIDEO_STATUS_UNVERIFIED: 原引擎任务已返回编号，但未确认固定工作流版本；请核对原任务，不自动重提");
+            }
             // The preflight log records intent; replace that size report only
             // for the exact child which actually got an engine receipt.
             const log = isH3 && typeof binding.generationLogId === "string" ? this.stores.logs.get(binding.generationLogId) : null;
@@ -508,6 +563,7 @@ export class CanvasVideoDispatcher {
                 const generationSettings = generationSettingsSnapshot(values, {
                     executor: "engine", workflowReferenceCount: prior.workflowReferenceCount,
                     ...output.dimensions, size: output.size, resolution: plan.input.resolution,
+                    ...(plan.input.sourceClipTiming ? { seconds: plan.input.seconds, duration: Number(plan.input.seconds) } : {}),
                 }, info.fields);
                 this.stores.logs.update(log.id, { params: { ...log.params, generationSettings, requestedVideoSize: output.dimensions } });
             }
@@ -525,6 +581,10 @@ export class CanvasVideoDispatcher {
     }
 
     private plan(input: CanvasVideoGenerationInput): Plan {
+        const pin = input.workflowRevisionPin;
+        if (pin && (input.model === CANVAS_VIDEO_TRIM_MODEL || input.model === CANVAS_VIDEO_CONCAT_MODEL)) {
+            throw workflowRevisionChanged("本地视频工具不能接受工作流固定版本");
+        }
         if (input.model === CANVAS_VIDEO_TRIM_MODEL) {
             validateVideoTrimRange(input.params?.start, input.params?.end);
             if (!input.projectId || input.loopOutput || input.videoReferences?.length !== 1 || !input.videoReferences[0].storageKey) throw new Error("视频裁剪需要画布项目和一个已归档视频");
@@ -534,7 +594,8 @@ export class CanvasVideoDispatcher {
         if (input.model === CANVAS_VIDEO_CONCAT_MODEL) return { input, kind: "concat" };
         const config = this.stores.settings.get("ai.config");
         // 引擎渠道：模型属于 media-engine，执行走 /v1/videos 异步协议（自定义 comfyUrl 仍本地）
-        const engineTarget = input.comfyUrl ? null : (findEngineChannel(config, input.model) ?? findComfyuiEngineTarget(config, input.model));
+        const engineTarget = input.comfyUrl ? null : resolveVideoEngineTarget(config, input.model);
+        if (pin) assertWorkflowRevisionTarget(pin, input.model, engineTarget);
         if (engineTarget) {
             // 引擎渠道提交时读的是顶层 input.size/seconds（见 executeEngine：createVideo({ size: plan.input.size })），
             // 而 H3 runner 把尺寸放进 params.selectedVideoParams → params.size。若不在 plan 阶段提到顶层，
@@ -677,6 +738,22 @@ export function engineVideoFieldIds(info: EngineModelInfo, role: string) {
     const declared = info.standardParams?.roles?.filter(item => item.role === role && item.bound && item.field).map(item => item.field!) || [];
     const fields = info.fields.filter(item => item.role === role || item.id === role || item.input === role).map(item => item.id);
     return [...new Set([...declared, ...fields])];
+}
+
+function applySourceSeconds(info: EngineModelInfo, values: Record<string, unknown>, seconds: number) {
+    const durationId = engineVideoFieldIds(info, "duration")[0];
+    const durationField = info.fields.find(field => field.id === durationId);
+    if (durationField && ((durationField.max !== undefined && seconds > durationField.max)
+        || (durationField.min !== undefined && seconds < durationField.min))) {
+        throw new Error(`Clip 的镜头合计 ${seconds} 秒，超出当前工作流支持范围，请调整镜头分组或更换模型`);
+    }
+    // Omit explicit aliases so the engine performs its own seconds→frames
+    // conversion (including a workflow's declared fps/grid/derive expression).
+    const frameId = engineVideoFieldIds(info, "frames")[0];
+    for (const key of [durationId, frameId, "seconds", "duration"]) {
+        if (!key) continue;
+        delete values[key];
+    }
 }
 
 /** Workflow fields are applied after OpenAI size by the engine. Resolve

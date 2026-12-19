@@ -2,12 +2,13 @@
  * 成片预览（逐帧拉片式）时间轴：把制作稿的镜头映射到成片/单段视频的真实时间轴。
  *
  * 真值口径：
- * - 镜头顺序、编号、时长来自 draft.director.source.shots（story_order 0 基 +1 显示，duration_frames 按 fps 换算）。
+ * - 镜号按本集正式分镜顺序从 1 编排；时长来自 draft.director.source.shots（duration_frames 按 fps 换算）。
  * - 段边界优先用画布 H3 段视频的实测 duration（与 index.tsx 合成顺序一致），源稿帧数只用于段内分镜比例。
  * - 播放器 loadedmetadata 拿到的成片真实时长是最终锚点：整条时间轴按实测时长缩放，避免拼接误差导致高亮漂移。
  * 没有真值（无 shots / 无 fps / 无时长）时不编造：返回空列表或按可用帧数均分。
  */
 import { buildSegmentTargetIndex } from "./studio-segment-targets";
+import { studioShotNumbers } from "./studio-shot-numbering";
 import { studioRows, speakerRegistryOf, utterancesOfShot, type StudioRow, type StudioSource } from "./studio-utterance";
 
 export type PreviewClip = {
@@ -23,7 +24,7 @@ export type PreviewClip = {
 export type FinalPreviewShot = {
     key: string;
     id: string;
-    /** 全集真编号：story_order + 1，缺字段回退 source.shots 数组位置 +1。 */
+    /** 集内镜号，按正式分镜顺序从 1 编排。 */
     no: number;
     /** 成片时间轴上的起点/终点（秒）。 */
     start: number;
@@ -35,6 +36,10 @@ export type FinalPreviewShot = {
     /** 该镜所在段视频的身份（generationLogId 优先，回退 storageKey）：段视频重新生成后此值会变。 */
     videoKey: string;
     clipLocalStart: number;
+    /** 段视频时间轴（按归档视频时长缩放，与全集成片的缩放独立）。 */
+    clipStart: number;
+    clipEnd: number;
+    clipDuration: number;
     framing: string;
     movement: string;
     visual: string;
@@ -159,7 +164,7 @@ function buildGroups(source: StudioSource, clips: readonly (PreviewClip | undefi
 }
 
 /**
- * 生成预览时间轴。options.segmentIndex 限定单段播放器（无成片时只显示当前段的镜头）；
+ * 生成预览时间轴。options.segmentIndex 可做单段投影；制作台始终展示全集，切段只切换播放器。
  * options.videoDuration 是播放器实测成片时长，参与整体缩放。
  */
 export function finalPreviewTimeline(
@@ -169,6 +174,7 @@ export function finalPreviewTimeline(
 ): { shots: FinalPreviewShot[]; totalSec: number } {
     const shots = studioRows(source.shots);
     if (!shots.length) return { shots: [], totalSec: 0 };
+    const numberByShot = studioShotNumbers(shots);
     let groups = buildGroups(source, finalClipSlots(source, clipMedia, options.clipGroups));
     let shotOffset = 0;
     if (typeof options.segmentIndex === "number") {
@@ -196,6 +202,7 @@ export function finalPreviewTimeline(
     const speakers = speakerRegistryOf(source);
     for (const group of timed) {
         let t = group.start * globalScale;
+        let clipTime = 0;
         group.shots.forEach((sh, j) => {
             const local = group.localSecs[j] > 0
                 ? group.localSecs[j] * group.scale
@@ -203,12 +210,11 @@ export function finalPreviewTimeline(
             const end = t + local * globalScale;
             const lines = utterancesOfShot(source, sh, speakers);
             const cam = (sh.camera || {}) as StudioRow;
-            const order = Number(sh.story_order ?? NaN);
             const index = shotOffset + result.length;
             result.push({
                 key: `${str(sh.id) || sh.story_order || index}:${index}`,
                 id: str(sh.id),
-                no: Number.isFinite(order) && order >= 0 ? order + 1 : shots.indexOf(sh) + 1,
+                no: numberByShot.get(sh)!,
                 start: t,
                 end,
                 sec: end - t,
@@ -216,6 +222,9 @@ export function finalPreviewTimeline(
                 clipKey: str(group.clip?.storageKey),
                 videoKey: str(group.clip?.generationLogId) || str(group.clip?.storageKey),
                 clipLocalStart: group.localSecs.slice(0, j).reduce((s, v) => s + v, 0),
+                clipStart: clipTime,
+                clipEnd: clipTime + local,
+                clipDuration: group.dur,
                 framing: str(cam.framing),
                 movement: str(cam.movement) || str(cam.description),
                 visual: str(sh.visual || sh.action || sh.imagePrompt),
@@ -227,6 +236,7 @@ export function finalPreviewTimeline(
                 speaker: str(lines[0]?.speaker),
             });
             t = end;
+            clipTime += local;
         });
     }
     return { shots: result, totalSec: rawTotal * globalScale };
@@ -242,12 +252,24 @@ export function formatPreviewTimecode(sec: number): string {
     return `${String(mm).padStart(2, "0")}:${String(ss).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
 }
 
-/** 当前时间落入哪一镜；落在空隙/末尾时吸附到最近的前一镜。 */
-export function activePreviewShotIndex(shots: readonly FinalPreviewShot[], time: number): number {
-    if (!shots.length) return -1;
+/** 当前播放器中的镜头时间窗。0 表示段视频尚未读到实测时长。 */
+export function previewShotWindow(shot: FinalPreviewShot, clipVideoDuration?: number): { start: number; end: number } {
+    if (clipVideoDuration === undefined) return { start: shot.start, end: shot.end };
+    const scale = clipVideoDuration > 0 && shot.clipDuration > 0 ? clipVideoDuration / shot.clipDuration : 1;
+    return { start: shot.clipStart * scale, end: shot.clipEnd * scale };
+}
+
+/** 当前时间落入哪一镜。单段预览只在当前有视频的段内高亮，但返回全集行下标。 */
+export function activePreviewShotIndex(
+    shots: readonly FinalPreviewShot[], time: number, clip?: { segmentIndex: number; duration: number },
+): number {
     const t = num(time);
+    let last = -1;
     for (let i = 0; i < shots.length; i++) {
-        if (t < shots[i].end) return i;
+        const shot = shots[i];
+        if (clip && (shot.segmentIndex !== clip.segmentIndex || !shot.clipKey)) continue;
+        last = i;
+        if (t < previewShotWindow(shot, clip?.duration).end) return i;
     }
-    return shots.length - 1;
+    return last;
 }

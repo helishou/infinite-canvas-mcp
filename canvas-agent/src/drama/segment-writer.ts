@@ -7,6 +7,9 @@
  * 模型回包由调用方写回画布 H3 clip.prompt（视频生成真正读取的字段）。
  */
 
+import { writerDialogueCues, type WriterDialogue } from "./writer-dialogue.js";
+export { projectWriterDialogue, writerDialogueWarnings } from "./writer-dialogue.js";
+
 export type SegmentWriterShot = {
     /** 镜头内序号对应的起止秒（素材稿时间码以此为准）。 */
     startSec: number;
@@ -28,7 +31,9 @@ export type SegmentWriterShot = {
     /** 说话人。单条兼容字段。 */
     speaker?: string;
     /** 本镜全部台词（逐字保留，按镜内先后顺序）。一个镜头 2–3 句时全部写入，优先于 dialogue/speaker。 */
-    dialogues?: Array<{ text: string; speaker?: string }>;
+    dialogues?: WriterDialogue[];
+    /** A line from an earlier shot is still audible here; do not repeat the words. */
+    continuesDialogue?: boolean;
     /** 本镜头参考图编号（1 起），用于「参考图N」。 */
     references?: number[];
 };
@@ -48,6 +53,8 @@ export type SegmentWriterInput = {
     previousEnding?: string;
     /** 首帧来自上一段尾帧（尾帧接续能力本地已有）。 */
     firstFrame?: boolean;
+    /** Previous take is a soft motion reference, never a forced pixel-identical first frame. */
+    tailFrameReference?: boolean;
     /** 并行独立出片（不依赖上一段画面）。 */
     independent?: boolean;
     skillName?: string;
@@ -82,7 +89,8 @@ export const SEGMENT_CONDENSE_SYSTEM =
     "你是 AI 短剧的视频提示词编辑。你只做精简：在不改变镜头结构、台词与表演的前提下删去重复和冗余描述，" +
     "让提示词符合视频模型的字数上限。只输出精简后的提示词正文，不要任何解释、标题前缀或代码块。";
 
-const secText = (sec: number) => `${Number(sec || 0).toFixed(1)}`;
+// Keep frame-derived boundaries to milliseconds without changing whole-second legacy labels.
+const secText = (sec: number) => Number(sec || 0).toFixed(3).replace(/(\.\d)0{2}$|([0-9])0$/, "$1$2");
 const nonEmpty = (v: string | undefined, fallback: string) => (v && v.trim() ? v.trim() : fallback);
 const MAX_SKILL_RUNES = 16000;
 const truncate = (s: string, n: number) => Array.from(s).length <= n ? s : Array.from(s).slice(0, n).join("");
@@ -232,16 +240,12 @@ export function buildSegmentDraft(shots: SegmentWriterShot[], noReferenceBinding
             s.sourceQuote && `原文依据：${s.sourceQuote.trim()}`,
         ].filter(Boolean) as string[];
         if (refs.length) parts.push(`参考：${refs.join("、")}`);
-        const many = (Array.isArray(s.dialogues) ? s.dialogues : [])
-            .map(d => ({ text: String(d?.text || "").trim(), speaker: String(d?.speaker || "").trim() }))
-            .filter(d => d.text);
-        // 无台词才写「绝对无台词」；多句时每句独立一行，绝不做长度截断或只取第一句。
-        const lines = many.length
-            ? many.map(d => dialogueLine(d.text, d.speaker))
-            : (() => {
-                const text = String(s.dialogue || "").trim();
-                return [text ? dialogueLine(text, String(s.speaker || "").trim()) : "台词：绝对无台词"];
-            })();
+        const many = (s.dialogues || []).filter(d => typeof d?.text === "string" && d.text.trim());
+        const spoken: WriterDialogue[] = many.length ? many : s.dialogue?.trim() ? [{ text: s.dialogue, speaker: s.speaker }] : [];
+        const cues = writerDialogueCues(spoken, s);
+        const lines = spoken.flatMap((d, i) => [dialogueLine(d.text, (d.speaker || "").trim()), cues[i]]);
+        if (s.continuesDialogue) lines.unshift("Continuation: the previously cued line carries across this cut; do not repeat it.");
+        if (!lines.length) lines.push("台词：绝对无台词");
         return `${head}｜${parts.join("；")}\n${lines.join("\n")}`;
     }).join("\n");
 }
@@ -255,6 +259,7 @@ export function segmentPromptBudget(maxChars: number | undefined, referenceCount
 
 function firstFrameRule(input: SegmentWriterInput, noRefs = false): string {
     const look = noRefs ? "以已设定的角色形象为准" : "以参考图为准";
+    if (input.tailFrameReference) return "沿用上一段末尾的人物位置、姿态、道具接触与动作进度；如需改变，先写清转变过程。尾帧是参考图，不是锁定首帧。";
     if (input.firstFrame) {
         return `请求会附带第${input.index}段视频的最后一帧作为本段首帧图（尾帧接续）。先写一句“首帧即第${input.index}段视频最后一帧”，再依据上一段结尾写清这一帧里每个人物的位置、朝向、姿态与道具接触，后续动作从这一帧自然延续；然后写渲染质感与画风、本段前中后段的视觉变化、明确禁止项（无额外滤镜噪点、无游戏 UI、无字幕水印、无全屏闪白等）`;
     }
@@ -269,8 +274,9 @@ function firstFrameRule(input: SegmentWriterInput, noRefs = false): string {
  * 与 ep2 已验证格式对齐，保证台词逐字、参考图编号、时间码不丢。
  */
 function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, noRefs: boolean, budget: number): string {
-    const cont = input.index > 0 && !input.independent && !input.firstFrame;
+    const cont = input.index > 0 && !input.independent && !input.firstFrame && !input.tailFrameReference;
     let b = "";
+    if (input.tailFrameReference) b += "PHYSICAL CONTINUITY: Open on the previous ending pose, blocking, prop contact and action phase. If this segment calls for a different physical state, write the visible transition before it. The previous take will be supplied as a soft image reference, not a locked start frame. Never invent its Picture number or claim the first frame is identical.\n\n";
     b += `Write the MiniMax H3 r2v prompt for segment ${input.index + 1} of ${input.count} ("${input.title}"), ${secText(input.totalSec)}s, ${input.shots.length} shot(s). Body in English.\n\n`;
     if (budget > 0) b += `LENGTH: keep the whole prompt under ${budget} characters (video model hard limit). Cut decoration first, never cut dialogue, timecodes, shot blocks or picture tokens.\n\n`;
     if (input.skillContent && input.skillContent.trim()) {
@@ -297,6 +303,7 @@ function buildH3SixSectionUserPrompt(input: SegmentWriterInput, draft: string, n
     b += "  Music cue or N/A.\n\n";
     b += "HARD RULES:\n";
     b += "1. Dialogue: copy every Chinese line verbatim from the source draft's 台词 lines, in order, wrapped as <d>[Chinese] exact line</d> and attributed to a locked subject as `<Subject N> (S1) says with <voice>: <d>[Chinese] exact line</d>`. Never rewrite, add, drop or translate the spoken words.\n";
+    b += "Speech cues use the Clip clock. Carry authored onset/end and full delivery into detailed_description. For unmarked timing, begin early and reserve the indicated release before the next line or cut. Trim lead-in silence, gasps and trailing action first; never shorten words to fit. Put timing and delivery outside <d>. Preserve a cross-cut line once, without restarting at the cut.\n";
     b += "2. Keep each shot's start/end seconds and shot order identical to the source draft; do not add or remove shots.\n";
     b += "3. Reference tokens: use only the picture numbers listed above; write <Picture N>, never 参考图N.\n";
     b += noRefs
@@ -366,7 +373,7 @@ export function buildH3SixSectionCondensePrompt(text: string, maxChars: number):
     return `This MiniMax H3 six-section prompt has ${Array.from(text).length} characters and exceeds the video model limit of ${maxChars}. Condense to about ${target} characters, never exceed ${maxChars}.\n\n` +
         "KEEP EXACTLY:\n1. The six section names (subject_definitions, summary, retention_analysis, detailed_description, overall_soundscape, non_diegetic_music) each on its own line with colon.\n" +
         "2. Every shot block [Shot K] with its start-end timecodes; do not add/remove/merge shots.\n" +
-        "3. Every dialogue line verbatim inside its <d>[Chinese] ...</d> wrapper with the <Subject N> (S1) attribution.\n" +
+        "3. Every dialogue line verbatim inside its <d>[Chinese] ...</d> wrapper with the <Subject N> (S1) attribution; keep its speech onset, end, delivery and release cue.\n" +
         "4. Every <Picture N> token unchanged.\n\n" +
         "CUT FIRST: repeated style/lighting phrases, redundant adjectives, description overlapping between sections. Do not change the plot or add content.\n\n<prompt>\n" + text.trim() + "\n</prompt>\n";
 }

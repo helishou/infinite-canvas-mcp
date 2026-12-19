@@ -17,8 +17,10 @@ const checkScript = process.argv.includes("--script-perf");
 const checkMedia = process.argv.includes("--media-perf");
 const checkVersionOwnership = process.argv.includes("--version-ownership");
 const checkCovers = process.argv.includes("--covers");
-const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers");
+const checkFinalEntry = process.argv.includes("--final-entry");
+const checkFinal = process.argv.includes("--final") || process.argv.includes("--final-covers") || checkFinalEntry;
 const checkEpisodes = process.argv.includes("--episodes");
+const checkBatchGeneration = process.argv.includes("--batch-generation");
 const checkSegmentModels = process.argv.includes("--segment-models");
 const layout = (checkEpisodes || process.argv.includes("--layout")) && await import("./studio-layout.mjs");
 const theme = process.argv.includes("--dark") ? "dark" : "light";
@@ -35,10 +37,12 @@ try {
     browser = await chromium.launch({ headless: true, executablePath: process.env.CHROMIUM_PATH });
     const page = await browser.newPage({ viewport: checkEpisodes ? { width: 390, height: 844 } : { width: 2400, height: 960 }, hasTouch: !!layout || checkSettings, isMobile: checkEpisodes });
     page.on("pageerror", error => errors.push(error.message));
-    if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels) await page.clock.install();
+    if (!layout && !checkScript && !checkMedia && !checkFinal && !checkCovers && !checkVersionOwnership && !checkSettings && !checkInbox && !checkProfile && !checkSegmentModels && !checkBatchGeneration) await page.clock.install();
     await page.routeWebSocket("**/*", ws => ws.url().startsWith(origin.replace("http:", "ws:") + "/?") ? ws.connectToServer() : ws.close());
     await page.route("**/*", async route => {
         const request = route.request(), url = new URL(request.url());
+        // The actual route also mounts the app shell; never reach an Agent/provider during this fixture.
+        if (checkFinalEntry && /^\/agent\//.test(url.pathname)) return route.fulfill({ json: { ok: true, data: [] } });
         if (url.origin === origin && request.method() === "GET" && !/^\/(api|agent|media|events|camera-library)\b/.test(url.pathname)) return route.continue();
         if (layout && request.resourceType() === "image") return route.fulfill({
             contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="400" height="225"><rect width="100%" height="100%" fill="#567782"/><circle cx="200" cy="110" r="55" fill="#dfe8ed"/></svg>',
@@ -103,6 +107,10 @@ try {
         const { checkStudioSettings } = await import("./studio-settings.mjs");
         await checkStudioSettings(page, origin, theme, episodes.slice(0, 2));
         assert.deepEqual(writes, [], "no unrelated mutations or generation");
+        assert.deepEqual(errors, []);
+    } else if (checkBatchGeneration) {
+        const { checkStudioBatchGeneration } = await import("./studio-batch-generation.mjs");
+        await checkStudioBatchGeneration(page, origin, theme);
         assert.deepEqual(errors, []);
     } else if (checkSegmentModels) {
         const { checkStudioClipModels } = await import("./studio-clip-models.mjs");

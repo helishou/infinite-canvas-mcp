@@ -27,7 +27,7 @@ import { flushAgentPromptQueue, hydrateAgentPromptQueue, useAgentStore, type Age
 import { useBackendStore } from "@/stores/use-backend-store";
 import { useConfigStore } from "@/stores/use-config-store";
 import { discoverBackendToken, editEpisodeProduction, fetchBackendDramaEpisode, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionReadiness, type BackendTokenResponse } from "@/services/backend-api";
-import { markProductionEntry, productionPresentationPath, productionTarget, type ProductionDestination } from "@/lib/production-navigation";
+import { productionPresentationPath, productionTarget, type ProductionDestination } from "@/lib/production-navigation";
 import { useProductionFollowStore } from "@/stores/use-production-follow-store";
 import { useProductionWorkspaceStore } from "@/stores/use-production-workspace-store";
 import { productionObjectForPresentation, productionObjectPath, productionObjectPrompt } from "@/lib/production-object";
@@ -166,7 +166,7 @@ function conversationBootstrapView(conversation: AgentConversationState) {
     return { bootstrapStatus, mcpStartupStatuses };
 }
 
-export function LocalAgentPanel({ embedded, headless, autoConnect, compact, headerAction }: { embedded?: boolean; headless?: boolean; autoConnect?: boolean; compact?: boolean; headerAction?: ReactNode }) {
+export function LocalAgentPanel({ embedded, headless, visible = true, autoConnect, compact, headerAction }: { embedded?: boolean; headless?: boolean; visible?: boolean; autoConnect?: boolean; compact?: boolean; headerAction?: ReactNode }) {
     const configuredChannels = useConfigStore(state => state.config.channels);
     const [legacyHistory, setLegacyHistory] = useState(false);
     const legacyHistoryRef = useRef(false);
@@ -243,6 +243,12 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     const clearSkillSelection = useAgentSkillStore((state) => state.clearSelection);
     const skillCount = useAgentSkillStore((state) => state.skills.length);
     const skillsLoaded = useAgentSkillStore((state) => state.loaded);
+    const chatVisible = visible && !headless && activeTab === "chat";
+    const inheritsDirectorSkill = useAgentStore(state => chatVisible && state.messages.some(item => item.role === "user" && item.skill?.name === ACHENG_DIRECTOR_SKILL_NAME));
+    const selectedSkillInChat = useAgentSkillStore(state => chatVisible && Boolean(state.selectedSkill));
+    const skillDemand = Boolean((visible && !headless && activeTab === "skills") || creativeLaunch || scopedTask || inheritsDirectorSkill || selectedSkillInChat);
+    const skillDemandRef = useRef(skillDemand);
+    useLayoutEffect(() => { skillDemandRef.current = skillDemand; }, [skillDemand]);
     const messageCount = useAgentStore((state) => state.messages.length);
     const canvasContextRef = useRef<AgentCanvasContext | null>(useAgentStore.getState().canvasContext);
     const confirmToolsRef = useRef(confirmTools);
@@ -597,6 +603,8 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                 messages,
                 pendingApprovals,
             });
+            // Refresh open rule lists after reconnecting; change events can be missed while offline.
+            useAgentStore.getState().invalidateLearnedRules();
             if (hello?.runtime) applyRuntimeState(hello.runtime, true);
             if (!busy && previousRuntime.activeThreadId === nextThreadId && previousRuntime.activeTurnId) void loadThreads(false, previousRuntime.activeTurnId);
             void postState(endpoint, token, clientId, canvasContextRef.current?.snapshot || null);
@@ -744,10 +752,14 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
             const text = parseEventData<{ text?: unknown }>(event)?.text;
             addEventLog(rt("log"), text, text);
         });
+        source.addEventListener("rules_changed", () => {
+            if (isCurrentConnection() && connectedRef.current) useAgentStore.getState().invalidateLearnedRules();
+        });
         source.addEventListener("skills_changed", (event) => {
             if (!isCurrentConnection()) return;
             const data = parseEventData<{ forceReload?: boolean }>(event);
-            void loadSkills(endpoint, token, Boolean(data?.forceReload));
+            if (skillDemandRef.current) void loadSkills(endpoint, token, Boolean(data?.forceReload));
+            else useAgentSkillStore.getState().invalidate(Boolean(data?.forceReload));
         });
         source.addEventListener("agent_error", (event) => {
             const data = parseEventData<AgentEventPayload>(event);
@@ -805,8 +817,10 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
     }, [connected, loadThreads]);
 
     useEffect(() => {
-        if (connected) void loadSkills(endpoint, token);
-    }, [connected, endpoint, loadSkills, token]);
+        // Status connectivity stays live. A closed drawer must not start a local skill provider.
+        const catalog = useAgentSkillStore.getState();
+        if (connected && skillDemand && !catalog.loaded && !catalog.loading) void loadSkills(endpoint, token);
+    }, [connected, endpoint, loadSkills, skillDemand, skillsLoaded, token]);
 
     // 技能广场「用此技能对话」：强制刷新技能列表后选中对应技能、填入提示并打开面板。
     // 只选中不发送，用户可继续补充要求；不会改动任何生成 prompt。
@@ -1335,7 +1349,6 @@ export function LocalAgentPanel({ embedded, headless, autoConnect, compact, head
                     follow.setTarget({ ...owner, workId, runId: presentation.runId || runId, threadId: activeThreadId, destination });
                     follow.setPresentation(presentation);
                     const path = productionPresentationPath(presentation, undefined, destination);
-                    if (path.startsWith("/director/")) markProductionEntry();
                     if (follow.guardReason) follow.setPendingPresentation(presentation);
                     else {
                         if (presentation.canvasId && view !== "studio") {

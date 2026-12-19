@@ -53,6 +53,7 @@ jobs:
           node tests/studio-refresh.mjs --covers
           node tests/studio-refresh.mjs --final-covers
           node tests/studio-refresh.mjs --final-covers --dark
+          node tests/studio-refresh.mjs --final
           node tests/studio-refresh.mjs --settings
           node tests/studio-refresh.mjs --settings --dark
           node tests/studio-refresh.mjs --script-perf
@@ -62,6 +63,7 @@ jobs:
           node tests/studio-inbox-recovery.mjs
           node tests/studio-inbox-retry.mjs
           node tests/director-studio-navigation.mjs
+          node tests/agent-skill-demand-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/studio-scene-dispatch.mjs
           node tests/continuity-workbench-check.mjs
           node --import ../backend/node_modules/tsx/dist/loader.mjs tests/continuity-sqlite-check.mjs
@@ -69,6 +71,7 @@ jobs:
           node tests/studio-owner-cache.mjs
           node tests/studio-refresh.mjs --version-ownership
           node tests/studio-selected-prerun.mjs
+          node tests/studio-script-asset-extraction.mjs
           node tests/studio-exact-cancel.mjs
           node tests/web-entrypoints.mjs
           node tests/canvas-task-result-query.mjs
@@ -77,6 +80,8 @@ jobs:
           node tests/canvas-touch.mjs --h3 --desktop
           node tests/h3-playback.mjs
           node tests/studio-refresh.mjs --segment-models
+          node tests/studio-refresh.mjs --batch-generation
+          node tests/studio-progress.mjs
           node tests/studio-clip-boundary.mjs
           node tests/h3-quality-presets-check.mjs
           node tests/h3-storyboard-boundary.mjs
@@ -98,6 +103,8 @@ jobs:
         run: node scripts/run-canvas-browser-tests.mjs usability
       - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
         run: node scripts/run-canvas-browser-tests.mjs h3-output-preview
+      - if: ${{ !cancelled() && steps.browser.outcome == 'success' }}
+        run: node scripts/run-canvas-browser-tests.mjs new-drama
       - uses: actions/upload-artifact@v4
         if: failure()
         with:

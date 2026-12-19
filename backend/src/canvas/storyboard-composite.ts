@@ -1,7 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { statSync } from "node:fs";
-import type { MediaStore } from "../stores/types.js";
 import { mediaStorageKey } from "./h3-run-input.js";
 import os from "node:os";
 import path from "node:path";
@@ -73,7 +72,7 @@ export function storyboardCompositePlan(segment: Record<string, unknown>): Story
 /** The virtual sheet hides its source images from final binding validation.
  * Check local archives on explicit preview only, never fetch remote media or compose on read. */
 export function assertStoryboardPanelsAvailable(plan: StoryboardCompositePlan,
-    references: Array<{ id: string; storageKey?: string; url?: string }>, media: Pick<MediaStore, "meta">) {
+    references: Array<{ id: string; storageKey?: string; url?: string }>, media: { meta(key: string): { filePath?: string } | null | undefined }) {
     for (const panel of plan.panels) {
         const ref = references.find(item => item.id === panel.bindingId);
         const key = ref?.storageKey || mediaStorageKey(ref?.url || "");

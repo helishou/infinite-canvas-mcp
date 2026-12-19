@@ -9,6 +9,8 @@ import { occupiedContinuityFrame, rebaseContinuityChanges } from "./production-e
 import { SourceHistory } from "./production-edit/source-history.js";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
 import crypto from "node:crypto";
+import { completeAuthorizedPromptWrite } from "../segment-prompt-events.js";
+import { segmentExecutionTargets } from "./segment-execution.js";
 import { assertDirectorWorkScope, directorArtifact, directorAdoption, type DirectorWorkPackage } from "@basketikun/canvas-agent/agent/work-package";
 import { DIRECTOR_SUBAGENT_KIND } from "@basketikun/canvas-agent/agent/delegation";
 import { currentCompilationArtifact, compilationScopeInput, preserveCompilationProvenance, preserveH3ArtifactsAfterShotDurationOnlyEdit, scopedCompilerInput } from "@basketikun/canvas-agent/drama/compilation-scope";
@@ -1290,11 +1292,20 @@ export class EpisodeProductionService {
         return listArchivedDirectorScenes(this.db, { kind: this.ownerKind, id: episodeId });
     }
 
-    operationReceipt(id: string, operationId: string): ProductionRecord | undefined {
-        const linked = this.linked(id); if (linked) return linked.service.operationReceipt(linked.id, operationId);
+    operationReceipt(id: string, operationId: string, intentHash?: string): ProductionRecord | undefined {
+        const linked = this.linked(id); if (linked) return linked.service.operationReceipt(linked.id, operationId, intentHash);
         const row = this.prepare("SELECT receipt_json FROM episode_production_operations WHERE episode_id=? AND operation_id=?").get(id, operationId) as { receipt_json: StoredReceipt } | undefined;
-        if (!row) return undefined;
-        const record = resolveReceiptDedup(decodeReceipt<ProductionRecord>(row.receipt_json));
+        if (!row) {
+            if (intentHash && this.db.db.prepare("SELECT 1 FROM production_operation_keys WHERE owner_kind=? AND owner_id=? AND operation_id=?").get(this.ownerKind, id, operationId)) {
+                throw Object.assign(new Error("操作已提交但原回执已清理，请核对现有制作稿，不要重放"), { code: "OPERATION_RECEIPT_UNAVAILABLE", committed: true });
+            }
+            return undefined;
+        }
+        const { orchestrationIntentHash, ...stored } = decodeReceipt<ProductionRecord & { orchestrationIntentHash?: string }>(row.receipt_json);
+        if (intentHash && orchestrationIntentHash !== intentHash) {
+            throw Object.assign(new Error("operationId 已用于不同制作工具请求，不能返回其回执"), { code: "IDEMPOTENCY_CONFLICT" });
+        }
+        const record = resolveReceiptDedup(stored);
         // Stored receipts use source-only v2 snapshots; parse defaults to restore the
         // in-memory compatibility arrays before projectDirector derives their view.
         record.draft = episodeProductionHistoryDataSchema.parse(record.draft) as EpisodeProductionData;
@@ -3084,13 +3095,22 @@ export class EpisodeProductionService {
             const target = snapshot?.targets.find(target => target.id === targetId);
             const dependencies = target?.dependencies.filter(dependency => dependency.nodeId === nodeId);
             const task = this.db.getTask(taskId), media = this.db.getMediaFile(storageKey);
-            if (!snapshot || !target || !dependencies?.length || !task || task.status !== "succeeded" || !media) throw new Error("前置任务或冻结依赖无效");
+            if (!snapshot || !target || !dependencies?.length || !task || task.status !== "succeeded" || !media?.mimeType.toLowerCase().startsWith("image/")) throw new Error("前置任务或冻结依赖无效");
             const outputs = [...task.outputs, ...(Array.isArray(task.result?.media) ? task.result.media as any[] : [])];
             if (!outputs.some(output => output.storageKey === storageKey) || !dependencies.every(dep => batch!.submitted.some(item => item.id === dep.targetId && item.taskId === taskId))) throw new Error("媒体不属于本批次精确前置任务");
-            for (const dependency of dependencies) {
-                if (dependency.taskId && (dependency.taskId !== taskId || dependency.storageKey !== storageKey)) throw new Error("已解析依赖不可替换");
-                Object.assign(dependency, { taskId, storageKey, sha256: promptHashBytes(media.filePath) });
+            const sha256 = promptHashBytes(media.filePath);
+            const referenceDigests = (snapshot.project.canvasReferenceDigests || {}) as Record<string, string>;
+            if ((media.sha256 && media.sha256 !== sha256) || (Object.hasOwn(referenceDigests, storageKey) && referenceDigests[storageKey] !== sha256)) {
+                throw new Error(`前置图片归档已变化：${storageKey}`);
             }
+            for (const dependency of dependencies) {
+                if (dependency.taskId && (dependency.taskId !== taskId || dependency.storageKey !== storageKey
+                    || (dependency.sha256 && dependency.sha256 !== sha256))) throw new Error("已解析依赖不可替换");
+                Object.assign(dependency, { taskId, storageKey, sha256 });
+            }
+            // H3 planning/dispatch consume this same frozen digest map. Persist the
+            // dependency's actual bytes even when the archive has no indexed digest.
+            snapshot.project.canvasReferenceDigests = { ...referenceDigests, [storageKey]: sha256 };
             const nodes = snapshot.project.nodes as any[], node = nodes.find(node => node.id === target.nodeId);
             if (target.segmentId) {
                 const segment = node?.metadata?.segments?.find((segment: any) => segment.id === target.segmentId);
@@ -3373,7 +3393,8 @@ export class EpisodeProductionService {
         try {
             const current = this.get(episodeId);
             if (current.archivedAt) throw new ProductionArchivedError(episodeId);
-            if (input.expectedRevision != null && input.expectedRevision > current.revision) throw new ProductionConflictError(current);
+            if (input.expectedRevision != null && (input.expectedRevision > current.revision
+                || input.orchestrationIntentHash && input.expectedRevision !== current.revision)) throw new ProductionConflictError(current);
             assertSingleSourceStorage(current);
             const history = new SourceHistory(this.db.db, { kind: this.ownerKind, id: episodeId });
             history.ensureBaseline(current.revision, current.draft.director?.source);
@@ -3645,6 +3666,8 @@ export class EpisodeProductionService {
     edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
+        if (input.orchestrationIntentHash && input.expectedRevision === undefined) throw new Error("编排写入必须包含制作稿基线 revision");
+        const repartitionShotIds = new Set(input.ops.flatMap(op => op.type === "repartition_director_clips" ? op.shotIds : []));
         const shotDependencyFreeEdit = input.ops.length > 0 && input.ops.every(operation => operation.type === "set_director_shot_utterances"
             || operation.type === "patch_director_source" && operation.entity === "shot"
                 && !["subject_usages", "keyframes", "reference_requirements"].some(field => Object.hasOwn(operation.patch, field)));
@@ -3699,7 +3722,7 @@ export class EpisodeProductionService {
         const shouldValidateSource = !sceneRuntime && !archiveOp && this.checkEngine === assertDirectorEngine;
         let validatedDirectorFingerprint: string | null | undefined;
         const mutate = (record: ProductionRecord) => {
-            if (canvasClipEdit && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
+            if ((canvasClipEdit || input.orchestrationIntentHash) && record.revision !== input.expectedRevision) throw new ProductionConflictError(record);
             if (archiveOp) return { ...record, revision: record.revision + 1, archivedAt: archiveOp.archived ? record.archivedAt || new Date().toISOString() : null, updatedAt: new Date().toISOString() };
             const packets: DirectorWorkPackage[] = [];
             if (input.adoptions) {
@@ -3747,6 +3770,12 @@ export class EpisodeProductionService {
                     before: record.draft.director, after: draft.director, sceneRuntime, shotProjectionIds, referencePolicyTargetIds,
                     overwriteCompiledPromptTargets, forceBoundaryTargets, measure,
                 }));
+                // Look edits already carry the complete structured selection. Project it
+                // inside this transaction rather than waiting for a Prompt compiler.
+                for (const op of input.ops) if (op.type === "set_segment_subject_look") {
+                    clipSync.targets?.add(op.segmentId);
+                    clipSync.pending.delete(op.segmentId);
+                }
             } else if (referencePolicyTargetIds.length) {
                 // Preserve the non-v2 reference policy path for existing persisted productions.
                 if (!record.draft.director || !draft.director) throw new Error("CLIP_REFRESH_SOURCE_MISSING");
@@ -3826,7 +3855,8 @@ export class EpisodeProductionService {
                 }
                 : shotProjectionIds,
             shotDependencyFreeEdit: shotDependencyFreeEdit || Boolean(archiveOp), maintenanceLegacyRead: false,
-            overwriteCompiledPromptTargets, forceBoundaryTargets, allowArchived: Boolean(archiveOp), skipCanvasProjection: Boolean(archiveOp || canvasClipEdit),
+            overwriteCompiledPromptTargets, forceBoundaryTargets, repartitionShotIds, orchestrationIntentHash: input.orchestrationIntentHash,
+            allowArchived: Boolean(archiveOp), skipCanvasProjection: Boolean(archiveOp || canvasClipEdit),
         };
         const commitPrepared = () => {
             const commitStartedAt = performance.now();
@@ -4097,7 +4127,8 @@ export class EpisodeProductionService {
             .get(operationId) as { owner_id: string; request_hash: string; receipt_json: StoredReceipt } | undefined;
         if (prior) {
             if (prior.owner_id !== episodeId || prior.request_hash !== requestHash) throw new Error("operationId 已用于不同制作稿操作");
-            const replayed = resolveReceiptDedup(decodeReceipt<ProductionRecord & { impact?: ProductionImpact }>(prior.receipt_json));
+            const { orchestrationIntentHash: _intent, ...stored } = decodeReceipt<ProductionRecord & { impact?: ProductionImpact; orchestrationIntentHash?: string }>(prior.receipt_json);
+            const replayed = resolveReceiptDedup(stored);
             replayed.draft = episodeProductionHistoryDataSchema.parse(replayed.draft) as EpisodeProductionData;
             if (replayed.published) replayed.published = episodeProductionHistoryDataSchema.parse(replayed.published) as EpisodeProductionData;
             if (replayed.draft.director && isSubjectPromptAssembly(replayed.draft.director.source)) projectDirector(replayed.draft, false);
@@ -4124,6 +4155,8 @@ export class EpisodeProductionService {
         maintenanceLegacyRead?: boolean;
         overwriteCompiledPromptTargets?: ReadonlySet<string>;
         forceBoundaryTargets?: ReadonlySet<string>;
+        repartitionShotIds?: ReadonlySet<string>;
+        orchestrationIntentHash?: string;
         /** Permit writing an archived production: un-archive edits plus runtime/maintenance write-backs. */
         allowArchived?: boolean;
         /** Record-level edits (archiving) must not recompile and re-project the canvas. */
@@ -4135,6 +4168,10 @@ export class EpisodeProductionService {
             finally { options.onStage?.(name, Math.round(performance.now() - startedAt)); }
         };
         const scriptCommits: CanvasCommit[] = [];
+        const persistedReceipt = (record: ProductionRecord) => encodeReceipt(dedupReceipt({
+            ...publicProductionRecord(record),
+            ...(options.orchestrationIntentHash ? { orchestrationIntentHash: options.orchestrationIntentHash } : {}),
+        }));
         measure("transaction_begin", () => this.db.db.exec("BEGIN IMMEDIATE"));
         try {
             const { replayed, current } = measure("revision_read", () => {
@@ -4161,7 +4198,7 @@ export class EpisodeProductionService {
             if (next === current) {
                 measure("dependency_and_receipt_persist", () => {
                     this.prepare("INSERT INTO episode_production_operations (operation_id, episode_id, request_hash, receipt_json, created_at) VALUES (?, ?, ?, ?, ?)")
-                        .run(operationId, episodeId, requestHash, encodeReceipt(dedupReceipt(publicProductionRecord(current) as ProductionRecord)), current.updatedAt);
+                        .run(operationId, episodeId, requestHash, persistedReceipt(current), current.updatedAt);
                     this.prepare("INSERT INTO production_operation_keys(owner_kind,owner_id,operation_id,request_hash,committed_revision,created_at) VALUES(?,?,?,?,?,?)")
                         .run(this.ownerKind, episodeId, operationId, requestHash, current.revision, current.updatedAt);
                 });
@@ -4193,10 +4230,14 @@ export class EpisodeProductionService {
             }
             const projectionOperationId = `production:${this.ownerKind}:${episodeId}:${operationId}:projection`;
             let canvasId = options.skipCanvasProjection ? null : this.episode(episodeId).canvasId;
-            if (!canvasId && !options.skipCanvasProjection && this.ownerKind === "episode" && next.draft.director && productionEntities(next.draft.director.source, { kind: this.ownerKind, id: episodeId }).length) {
+            const isRepartitioned = (group: { shotIds: string[] }) => group.shotIds.some(shotId => options.repartitionShotIds?.has(shotId));
+            const hasRepartition = Boolean(options.repartitionShotIds?.size && !this.isSharedAssetCanvas(episodeId));
+            if (!canvasId && !options.skipCanvasProjection && this.ownerKind === "episode" && next.draft.director
+                && (hasRepartition || productionEntities(next.draft.director.source, { kind: this.ownerKind, id: episodeId }).length)) {
                 canvasId = ensureProductionCanvas(this.db, "episode", episodeId, undefined, true).project.id;
             }
             const canvas = canvasId && this.db.getCanvasProject(canvasId);
+            if (hasRepartition && !canvas) throw new Error("重组 Clip 缺少制作画布，源稿未写入");
             if (canvas && next.draft.director && synchronizeDirectorModesFromH3(next.draft.director, canvas, { kind: this.ownerKind, id: episodeId })) projectDirector(next.draft);
             history.recordChanges(current.draft.director?.source, next.draft.director?.source, next.revision, operationId);
             if (canvas) {
@@ -4226,7 +4267,8 @@ export class EpisodeProductionService {
                         const currentSceneId = String(currentSceneNode?.metadata?.productionSceneId || "");
                         const sceneAssignmentChanged = Boolean(currentSceneNode?.metadata?.productionSceneId
                             && currentSceneId !== sceneIds[0] && currentSceneId !== String(scene?.environmentId || ""));
-                        if (!isNewGroup && !createdSceneSet.has(sceneIds[0]) && !sceneAssignmentChanged) continue;
+                        if (!isNewGroup && !createdSceneSet.has(sceneIds[0]) && !sceneAssignmentChanged
+                            && !(hasRepartition && isRepartitioned(group) && (!group.nodeId || !group.segmentId))) continue;
                         materializeClipIds.add(group.id);
                         group.nodeId = targetSceneNode?.id || (sceneAssignmentChanged
                             ? productionLayoutStableId("production-h3-scene", owner.id, sceneIds[0])
@@ -4249,7 +4291,7 @@ export class EpisodeProductionService {
                     const { sceneOperations, clips } = measure("clip_and_scene_projection", () => ({
                         sceneOperations: scopedShotProjection ? [] : productionSceneCreationOperations(canvas, next.draft, layout, owner, createdSceneIds, h3Defaults, next.published),
                         clips: deferShotClipProjection
-                            ? { operations: [], referenceSync: [] }
+                            ? { operations: [], referenceSync: [], compiledPrompts: undefined }
                             : clipInputOperations(canvas, next.draft, layout, h3Defaults, materializeClipIds, scopedShotProjection ? shotTargets : undefined, options.overwriteCompiledPromptTargets, options.forceBoundaryTargets, options.clipSync?.pending, aiConfigMaxAudiosResolver(this.db.getSetting("ai.config")), this.db.resolveEpisodeChapterNumbers(episodeId)),
                     }));
                     next.referenceSync = deferShotClipProjection ? undefined : clips.referenceSync.filter(item => !options.clipSync?.targets || options.clipSync.targets.has(item.targetId));
@@ -4263,7 +4305,21 @@ export class EpisodeProductionService {
                     const identityDramaId = this.db.getDramaEpisode(episodeId)?.dramaId || productionCanvasContext(this.db, canvasId || episodeId).dramaId || "";
                     const identityResolver = sharedIdentityResolverFor(this.db, identityDramaId);
                     const operations = measure("canvas_operation_plan", () => scopedShotProjection ? clipOperations : [...entityNodeOperations(canvas, next.draft, owner, current.draft, layout, identityResolver), ...removedSharedEntityNodeOperations(canvas, current.draft, next.draft, owner), ...sceneOperations, ...scriptNodeOperations(canvas, next.draft, owner, current.draft), ...imageInputOperations(canvas, next.draft, episodeId, current.draft, layout), ...clipOperations, ...removedSubjectEntityNodeOperations(canvas, current.draft, next.draft, owner)]);
-                    if (operations.length) measure("canvas_operation_apply", () => this.db.applyCanvasProjectOperations(canvasId!, Number(canvas.revision || 0), operations, { operationId: projectionOperationId, runtimeWrite: true, withinTransaction: true, deferredCommits: scriptCommits, source: { kind: "system", clientId: "production:scripts", label: "同步正式制作节点输入" } }));
+                    const projected = operations.length ? measure("canvas_operation_apply", () => this.db.applyCanvasProjectOperations(canvasId!, Number(canvas.revision || 0), operations, { operationId: projectionOperationId, runtimeWrite: true, withinTransaction: true, deferredCommits: scriptCommits, source: { kind: "system", clientId: "production:scripts", label: "同步正式制作节点输入" } })).project : canvas;
+                    if (hasRepartition) {
+                        const targets = segmentExecutionTargets(projected.nodes, owner);
+                        const missing = next.draft.clipGroups.filter(group => isRepartitioned(group) && !targets.has(group.id));
+                        if (missing.length) throw new Error(`重组 Clip 无法定位正式画布片段：${missing.map(group => group.id).join("、")}；源稿未写入`);
+                    }
+                    if (owner.kind === "episode" && clips.compiledPrompts?.size) {
+                        // Runtime projection bypasses the regular Canvas prompt-write
+                        // observer. Finish only explicitly applied, verified Clip text
+                        // here, in the same transaction as the authoritative write.
+                        const targets = segmentExecutionTargets(projected.nodes, owner);
+                        for (const [targetId, prompt] of clips.compiledPrompts) {
+                            if (targets.get(targetId)?.clip.prompt === prompt) completeAuthorizedPromptWrite(this.db.db, episodeId, targetId);
+                        }
+                    }
                 } else {
                     const operations = scriptNodeOperations(canvas, next.draft, { kind: this.ownerKind, id: episodeId }, current.draft);
                     if (operations.length) measure("canvas_operation_apply", () => this.db.applyCanvasProjectOperations(canvasId!, Number(canvas.revision || 0), operations, { operationId: projectionOperationId, runtimeWrite: true, withinTransaction: true, deferredCommits: scriptCommits, source: { kind: "system", clientId: "production:scripts", label: "同步正式制作节点输入" } }));
@@ -4278,7 +4334,7 @@ export class EpisodeProductionService {
                 this.prepare("INSERT INTO episode_productions (episode_id, revision, draft_json, published_json, published_version, updated_at, archived_at) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(episode_id) DO UPDATE SET revision = excluded.revision, draft_json = excluded.draft_json, published_json = excluded.published_json, published_version = excluded.published_version, updated_at = excluded.updated_at, archived_at = excluded.archived_at")
                     .run(episodeId, next.revision, JSON.stringify(withoutDirectorProjection(next.draft)), next.published ? JSON.stringify(withoutDirectorProjection(next.published)) : null, next.publishedVersion, next.updatedAt, next.archivedAt ?? null);
                 this.prepare("INSERT INTO episode_production_operations (operation_id, episode_id, request_hash, receipt_json, created_at) VALUES (?, ?, ?, ?, ?)")
-                    .run(operationId, episodeId, requestHash, encodeReceipt(dedupReceipt(publicProductionRecord(next) as ProductionRecord)), next.updatedAt);
+                    .run(operationId, episodeId, requestHash, persistedReceipt(next), next.updatedAt);
                 this.db.db.prepare("INSERT INTO production_operation_keys(owner_kind,owner_id,operation_id,request_hash,committed_revision,created_at) VALUES(?,?,?,?,?,?)")
                     .run(this.ownerKind, episodeId, operationId, requestHash, next.revision, next.updatedAt);
             });

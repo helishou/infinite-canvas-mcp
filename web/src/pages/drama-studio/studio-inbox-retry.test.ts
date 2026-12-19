@@ -73,3 +73,12 @@ test("a shared reference-image parent is retried once, without swapping a confir
     assert.equal(sameRetryFailure(confirmed, { ...confirmed, retryTargetId: "other" }), false);
     assert.equal(sameRetryFailure(confirmed, { ...confirmed }), true);
 });
+
+test("无集时作品圣经与分集规划失败属于剧目，不虚构集号或露出阶段码", () => {
+    const items = pipelineRecoveryItems({
+        ok: true,
+        jobs: [{ stage: "bible", id: "B", status: "failed" }, { stage: "plan", id: "P", status: "failed" }],
+        inbox: [{ jobId: "B", kind: "episode_error", severity: "error", title: "第?集 · 作品圣经失败" }],
+    }, []);
+    assert.deepEqual(items.map(item => item.title), ["剧目 · 作品圣经失败", "剧目 · 分集规划失败"]);
+});

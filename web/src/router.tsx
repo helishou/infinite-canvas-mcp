@@ -11,12 +11,10 @@ const ProjectsPage = lazy(() => import("@/pages/projects"));
 const CanvasPage = lazy(() => import("@/pages/canvas"));
 const CanvasProjectPage = lazy(loadCanvasProjectPage);
 const CanvasPerformanceFixture = lazy(() => import("@/pages/canvas/performance-fixture"));
-const EpisodeProductionPage = lazy(() => import("@/pages/drama/production"));
-const ProductionHubPage = lazy(() => import("@/pages/production"));
 const ProductionAliasRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.ProductionAliasRedirect })));
+const CanvasProductionRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.CanvasProductionRedirect })));
 const EpisodeProductionRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.EpisodeProductionRedirect })));
 const SceneProductionRedirect = lazy(() => import("@/pages/drama/legacy-routes").then(module => ({ default: module.SceneProductionRedirect })));
-const LegacyDirectorPage = lazy(() => import("@/pages/director"));
 const ConfigPage = lazy(() => import("@/pages/config"));
 const HomePage = lazy(() => import("@/pages/home"));
 const NotFound = lazy(() => import("@/pages/not-found"));
@@ -78,9 +76,9 @@ export const appRoutes = [
     { path: "/projects", element: lazyPage(ProjectsPage) },
     { path: "/drama-studio", element: lazyPage(DramaStudioPage) },
     { path: "/drama-studio/new", element: lazyPage(NewDramaPage) },
-    { path: "/production", element: lazyPage(ProductionHubPage) },
-    { path: "/director", element: lazyPage(LegacyDirectorPage) },
-    { path: "/director/:projectId", element: lazyPage(EpisodeProductionPage) },
+    { path: "/production", element: lazyPage(ProductionAliasRedirect) },
+    { path: "/director", element: lazyPage(ProductionAliasRedirect) },
+    { path: "/director/:projectId", element: lazyPage(CanvasProductionRedirect) },
     { path: "/image", element: <HomeModeRedirect mode="image" /> },
     { path: "/video", element: <HomeModeRedirect mode="video" /> },
     { path: "/assets", element: lazyPage(AssetsPage) },

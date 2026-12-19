@@ -1,36 +1,21 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import test from "node:test";
+import type { DramaPipelineStatus } from "@/services/backend-api";
+import { buildClipTaskIndex } from "./studio-clip-task-state";
 import {
-    formatGenesisCount,
-    deriveGenesisSteps,
-    deriveGenesisCopy,
-    genesisStepState,
-    type StudioGenesisInput,
+    deriveStudioProgress, deriveGenesisSteps, formatGenesisCount, studioProgressCounts,
+    type PipelineRequest, type StudioGenesisInput,
 } from "./studio-genesis-model";
-import type { StudioProductionState } from "./use-studio-data";
 
-const production = (overrides: Partial<StudioProductionState> = {}): StudioProductionState => ({
-    status: "running",
-    stage: "plan",
-    pauseReason: "",
-    planCursor: 0,
-    plannedCount: 0,
-    chapterCount: 0,
-    doneCount: 0,
-    ...overrides,
+const snapshot = (jobs: NonNullable<DramaPipelineStatus["jobs"]> = [], pipelineState: DramaPipelineStatus["pipelineState"] = "running"): DramaPipelineStatus =>
+    ({ ok: true, pipelineState, jobs });
+const progress = (pipeline: DramaPipelineStatus | null, request?: PipelineRequest, unavailable = false) =>
+    deriveStudioProgress({ pipeline, counts: studioProgressCounts(pipeline), unavailable, request });
+const steps = (overrides: Partial<StudioGenesisInput> = {}) => deriveGenesisSteps({
+    progress: progress(snapshot([], "draft")), chapterTruth: null, episodeCount: 0, firstSampleReady: false, ...overrides,
 });
 
-const input = (overrides: Partial<StudioGenesisInput> = {}): StudioGenesisInput => ({
-    productionState: production(),
-    paused: false,
-    chapterTruth: null,
-    bibleReady: false,
-    episodeCount: 0,
-    firstSampleReady: false,
-    ...overrides,
-});
-
-test("formatCount 对齐影策：万 / 十万 / 千分位，负数不出现", () => {
+test("万 / 十万 / 千分位，负数不出现", () => {
     assert.equal(formatGenesisCount(0), "0");
     assert.equal(formatGenesisCount(1234), "1,234");
     assert.equal(formatGenesisCount(12_345), "1.2万");
@@ -38,68 +23,92 @@ test("formatCount 对齐影策：万 / 十万 / 千分位，负数不出现", ()
     assert.equal(formatGenesisCount(-1), "0");
 });
 
-test("四步文案逐字对齐影策 + 第一步字数只取章节真值", () => {
-    const steps = deriveGenesisSteps(input({ chapterTruth: { count: 12, wordCount: 34567 } }));
-    assert.deepEqual(steps.map((s) => s.label), [
+test("未开工：章节已导入不意味着已开始改编，无章节或字数真值不补零、不勾选", () => {
+    const draft = progress(snapshot([], "draft"));
+    assert.equal(draft.state, "draft");
+    assert.match(draft.description, /开始制作/);
+    assert.deepEqual(steps().map(s => s.state), ["idle", "idle", "idle", "idle"]);
+    assert.equal(steps()[0].label, "读取小说");
+    assert.equal(steps({ chapterTruth: { count: 8 } })[0].label, "读取小说 · 8 章");
+    const imported = steps({ chapterTruth: { count: 12, wordCount: 34567 } });
+    assert.deepEqual(imported.map(s => s.label), [
         "读取小说 · 12 章 3.5万 字",
         "建立作品圣经：角色、道具、场景与画面规则",
         "分集改编：每集开场钩子与结尾悬念",
         "第 1 集样片：剧本、段提示词与段视频",
     ]);
-    assert.deepEqual(steps.map((s) => s.key), ["read", "bible", "adapt", "sample"]);
+    assert.deepEqual(imported.map(s => s.key), ["read", "bible", "adapt", "sample"]);
+    assert.deepEqual(imported.map(s => s.state), ["done", "idle", "idle", "idle"]);
 });
 
-test("无章节真值时不编造 0 字：退到 productionState 的章数，再退到纯「读取小说」", () => {
-    const byPlan = deriveGenesisSteps(input({ productionState: production({ chapterCount: 8 }) }));
-    assert.equal(byPlan[0].label, "读取小说 · 8 章");
-    const none = deriveGenesisSteps(input());
-    assert.equal(none[0].label, "读取小说");
+test("提交、受理、拒绝与零调度记录均不冒充正在执行", () => {
+    const draft = snapshot([], "draft");
+    const request = { action: "开始制作" } as const;
+    assert.equal(progress(draft, { ...request, state: "submitting" }).state, "submitting");
+    assert.match(progress(draft, { ...request, state: "accepted" }).heading, /已受理/);
+    const rejection = progress(draft, { ...request, state: "rejected", error: "缺少文本模型" });
+    assert.equal(rejection.state, "failed");
+    assert.match(rejection.description, /缺少文本模型/);
+    const waiting = progress(snapshot());
+    assert.equal(waiting.state, "accepted");
+    assert.match(waiting.description, /暂无运行或排队/);
+    assert.equal(waiting.bible, "idle");
+    assert.equal(waiting.plan, "idle");
 });
 
-test("圣经完成判定吃 bibleReady 真值；未完成时 active，完成后交给分集改编 active", () => {
-    const before = deriveGenesisSteps(input());
-    assert.equal(before[1].done, false);
-    assert.equal(before[1].active, true);
-    assert.equal(before[2].active, false);
-    const after = deriveGenesisSteps(input({ bibleReady: true }));
-    assert.equal(after[1].done, true);
-    assert.equal(after[1].active, false);
-    assert.equal(after[2].active, true);
+test("无集也按真实剧目级作业推进，排队显示等待原因、成功不猜下一步", () => {
+    const queued = progress(snapshot([{ stage: "bible", status: "queued", waitReason: "等待账号空位" }]));
+    assert.equal(queued.bible, "queued");
+    assert.equal(queued.description, "等待账号空位");
+    const active = progress(snapshot([{ stage: "bible", status: "running" }]));
+    assert.equal(active.state, "active");
+    assert.equal(active.bible, "active");
+    assert.equal(active.plan, "idle");
+    const bible = { stage: "bible", status: "succeeded" };
+    const gap = progress(snapshot([bible]));
+    assert.equal(gap.bible, "done");
+    assert.equal(gap.plan, "idle");
+    const planning = progress(snapshot([bible, { stage: "plan", status: "running" }]));
+    assert.equal(planning.heading, "正在规划分集");
+    assert.deepEqual(steps({ progress: planning, episodeCount: 1 }).map(s => s.state), ["idle", "done", "active", "idle"]);
+    assert.equal(steps({ episodeCount: 3 })[2].state, "done");
+    assert.equal(steps({ firstSampleReady: true })[3].state, "done");
 });
 
-test("分集改编 done 只认真实集数，第 1 集样片 done 只认成片真值", () => {
-    const steps = deriveGenesisSteps(input({ bibleReady: true, episodeCount: 3, firstSampleReady: true }));
-    assert.equal(steps[2].done, true);
-    assert.equal(steps[2].active, false);
-    assert.equal(steps[3].done, true);
-    assert.equal(steps[3].active, false, "影策第 4 步从不 active");
+test("零集暂停仍应继续制作，退回排队不转圈；失败、取消均有明确状态", () => {
+    const paused = progress(snapshot([{ stage: "bible", status: "queued" }], "paused"));
+    assert.equal(paused.state, "paused");
+    assert.match(paused.description, /继续制作/);
+    assert.equal(paused.bible, "paused");
+    const failed = progress(snapshot([{ id: "p", stage: "plan", status: "failed", error: "第 2 批规划失败" }]));
+    assert.equal(failed.plan, "failed");
+    assert.equal(failed.description, "第 2 批规划失败");
+    assert.equal(failed.failedJobId, "p");
+    assert.equal(progress(snapshot([{ stage: "plan", status: "canceled" }])).state, "cancelled");
+    assert.equal(progress(snapshot([], "completed")).state, "done");
 });
 
-test("暂停态：draft 文案「准备好就可以开始 / 开始制作」，非 draft「制作已暂停 / 继续制作」", () => {
-    const draft = deriveGenesisCopy(input({ paused: true }));
-    assert.equal(draft.paused, true);
-    assert.equal(draft.icon, "pause");
-    assert.equal(draft.heading, "准备好就可以开始");
-    assert.match(draft.description, /点击右上角“开始制作”/);
-
-    const paused = deriveGenesisCopy(input({
-        paused: true,
-        episodeCount: 2,
-        productionState: production({ stage: "produce", pauseReason: "等待你放行样片，" }),
-    }));
-    assert.equal(paused.draft, false);
-    assert.equal(paused.heading, "制作已暂停");
-    assert.equal(paused.description, "等待你放行样片，点击右上角“继续制作”。");
-
-    const running = deriveGenesisCopy(input());
-    assert.equal(running.icon, "orb");
-    assert.equal(running.heading, "正在把小说改编成短剧");
-    assert.match(running.description, /进度会在服务端继续/);
+test("未查询、读失败、失联与后台未返回状态都不等于草稿或空队列", () => {
+    assert.equal(progress(null).state, "checking");
+    assert.equal(progress({ ok: true }).state, "unavailable");
+    assert.equal(studioProgressCounts(null), null);
+    assert.equal(studioProgressCounts({ ok: true }), null);
+    const stale = progress(snapshot([{ stage: "bible", status: "running" }]), undefined, true);
+    assert.equal(stale.state, "unavailable");
+    assert.equal(stale.bible, "idle");
+    const accepted = progress(null, { action: "开始制作", state: "accepted" }, true);
+    assert.match(accepted.description, /已受理.*刷新/);
+    assert.doesNotMatch(accepted.heading, /失败/);
 });
 
-test("step 渲染态：暂停时 active 降级为 idle，done 不受影响", () => {
-    const steps = deriveGenesisSteps(input({ bibleReady: false }));
-    assert.equal(genesisStepState(steps[0], false), "done");
-    assert.equal(genesisStepState(steps[1], false), "active");
-    assert.equal(genesisStepState(steps[1], true), "idle");
+test("画布有真实任务但剧目级作业无记录，不漏报、不冒充作品圣经或分集规划", () => {
+    const pipeline = snapshot([], "draft");
+    const clips = buildClipTaskIndex([{ id: "T1", segmentId: "C", status: "running" }]);
+    const counts = studioProgressCounts(pipeline, clips);
+    const active = deriveStudioProgress({ pipeline, counts, unavailable: false });
+    assert.equal(active.state, "active");
+    assert.equal(active.bible, "idle");
+    assert.equal(active.plan, "idle");
+    assert.deepEqual(studioProgressCounts({ ...pipeline, segmentJobs: [{ status: "running", runtimeTaskId: "T1" }] }, clips),
+        { running: 1, queued: 0, succeeded: 0 });
 });

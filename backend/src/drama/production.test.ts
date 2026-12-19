@@ -179,12 +179,31 @@ test("initialize_director_from_demand never registers an episode/chapter title a
     const saved = await service.edit("episode", { operationId: "init-no-scene-marker", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
     const source = saved.draft.director!.source as Record<string, any>;
     assert.deepEqual(source.scene_registry, [], "纯集名标题不得被写进 scene_registry 当场景");
-    // 对照组：地点式标题仍按回退写入场景登记。用第二个独立 fixture（各自内置 episode/canvas）。
+    // 位置式标题也可能只是集名；没有正文证据时同样不能登记。
     const { db: db2, service: service2 } = fixture(t);
     db2.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "澜河河底", synopsis: "没有场景标记的正文。", fullPlot: "fallback", canvasId: "canvas" });
     const saved2 = await service2.edit("episode", { operationId: "init-location-title", expectedRevision: 0, ops: [{ type: "initialize_director_from_demand" }] });
     const source2 = saved2.draft.director!.source as Record<string, any>;
-    assert.equal(source2.scene_registry[0].id, "澜河河底", "地点式标题回退仍应登记为场景");
+    assert.deepEqual(source2.scene_registry, [], "没有正文证据时，地点式标题也不能登记为场景");
+    assert.equal(source2.script_scenes[0].text, "没有场景标记的正文。");
+});
+
+test("first extracted asset can initialize an imported episode draft atomically without guessing a scene", async (t) => {
+    const { db, service } = fixture(t);
+    db.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "虎口脱险",
+        synopsis: "", fullPlot: "", sourceText: "小叶拿出铜铃。", sourceFormat: "script", canvasId: "canvas" });
+    const saved = await service.edit("episode", { operationId: "extract-first-asset", expectedRevision: 0, ops: [
+        { type: "set_director_brief", brief: "《虎口脱险》；本集设定从已保存剧本中提取。" },
+        { type: "create_manual_director_asset",
+            assetPlan: { id: "PROP_BELL", kind: "prop", asset_name: "铜铃", version: "v1", description: "青铜小铃",
+                purpose: "剧本参考", depends_on: [], status: "planned" },
+            assetCard: { id: "PROP_BELL", asset_id: "PROP_BELL", asset_kind: "prop", asset_version: "v1", prompt: "青铜小铃", references: [] },
+        },
+    ] });
+    assert.equal(saved.revision, 1);
+    assert.deepEqual(saved.draft.director?.source.scene_registry, []);
+    assert.equal(saved.draft.director?.source.asset_plan?.[0].asset_name, "铜铃");
+    assert.equal(db.getDramaEpisode("episode")?.sourceText, "小叶拿出铜铃。");
 });
 
 test("initializes explicit shot-marked demand as editable script blocks without inventing production Shots", async (t) => {

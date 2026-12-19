@@ -2,7 +2,18 @@
 from pathlib import Path
 import re
 import sys
-PATCH_VERSION = "canvas-14"
+PATCH_VERSION = "canvas-15"
+
+_SPEECH_GUARD = 'if line.get("character_id") or line.get("speaker_name", "") in local}'
+_FIXED_SPEECH_GUARD = 'if (line.get("character_id") or line.get("speaker_name", "")) in local}'
+
+
+def fix_speech_remap(source):
+    if _FIXED_SPEECH_GUARD in source:
+        return source
+    if source.count(_SPEECH_GUARD) != 1:
+        raise RuntimeError("Unsupported Acheng speech remap contract")
+    return source.replace(_SPEECH_GUARD, _FIXED_SPEECH_GUARD, 1)
 
 
 def replace(path, before, after):
@@ -30,6 +41,7 @@ def apply(root):
     root = Path(root)
     sys.path.insert(0, str(root / "scripts"))
     contract = root / "scripts/h3_contract.py"
+    contract.write_text(fix_speech_remap(contract.read_text(encoding="utf-8")), encoding="utf-8")
     replace(contract, "REF2VA_MIN_WORDS = 2000", "REF2VA_MIN_WORDS = 0")
     replace(contract, "REF2VA_TARGET_WORDS = 2400", "REF2VA_TARGET_WORDS = 500")
     replace(contract, "REF2VA_MIN_WORDS_PER_SECOND = 200", "REF2VA_MIN_WORDS_PER_SECOND = 0")

@@ -122,3 +122,15 @@ test("all 120 authored orders preserve each Picture across sheet composition and
         ), order.join(", "));
     }
 });
+
+test("a derived sheet prompt cannot clear an unresolved outfit citation in the actual authored text", () => {
+    const prompt = "  [Shot 1] <Picture 1>\n[Shot 2] <Picture 2>\n";
+    const input = { prompt, storyboardCompositeEnabled: true,
+        productionClipProjection: { outfitPromptConflict: createHash("sha256").update(prompt).digest("hex") },
+        referenceBindings: ["a","b"].map(id => ({id, assetId:id, label:id, storageKey:"image:"+id,
+            role:"storyboard", mediaType:"image", enabled:true, usage:"reference", tags:[]})),
+    };
+    const { compilation, composite } = compileH3Submission({}, input, "ref2va");
+    assert.deepEqual(composite?.sourceBindingIds, ["a","b"]);
+    assert.ok(compilation.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_prompt_stale"));
+});

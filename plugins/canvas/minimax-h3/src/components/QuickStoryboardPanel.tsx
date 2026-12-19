@@ -330,7 +330,7 @@ export function QuickStoryboardPanel({ ctx, selected, patchSelected }: { ctx: Ca
     try {
       if (isFormalClip) {
         if (!ctx.production?.replaceStoryboardTrack) throw new Error("当前制作台未接收分镜修改；轨道与关键帧均未写入。");
-        const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: baseSegment.id, segment: updatedSegment as Record<string, unknown>, preserveShotDurations, readBackSegment: false });
+        const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: baseSegment.id, segment: updatedSegment, baselineSegment: selected?.id === baseSegment.id ? selected : baseSegment, preserveShotDurations, readBackSegment: false });
         if (!result.sourceSaved) throw new Error("制作台未保存分镜 Shot 和关键帧；轨道未更新。");
       } else patchSelected(updatedSegment);
       draftsRef.current = nextDrafts;

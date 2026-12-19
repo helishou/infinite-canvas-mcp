@@ -59,14 +59,15 @@ test("<Picture N> 编号超过参考连线数 = error（影策 @图片N 同款�
     assert.ok(report.items[0].issues!.some(issue => issue.includes("<Picture 2>") && issue.includes("没有对应的参考连线")));
 });
 
-test("绑定了参考图但提示词没有 <Picture> 标签 = error（参考图没进视频）", () => {
-    const report = planVideoPrerun({ segments: [segment({ prompt: "角色走进房间，没有任何引用标记。" })] });
-    assert.equal(report.items[0].status, "error");
-    assert.ok(report.items[0].issues!.some(issue => issue.includes("参考图不会进入视频")));
+test("绑定图片但正文没写 Picture 标签：提醒说明用途，继续提交图片", () => {
+    const report = planVideoPrerun({ segments: [segment({ taskMode: "ref2va", prompt: "角色走进房间，没有任何引用标记。" })] });
+    assert.equal(report.items[0].status, "warning");
+    assert.equal(report.ok, true);
+    assert.ok(report.items[0].issues!.some(issue => issue.includes("仍会随请求提交")));
 });
 
 test("失败项带集段定位字段：episodeId/targetId/clipId/referenceCount 齐全", () => {
-    const seg = segment({ prompt: "无标签正文。", segmentId: "clip-aaa", clipId: "clip-aaa", targetId: "SEG_target-1", title: "第 2 段标题" });
+    const seg = segment({ prompt: "越界 <Picture 4>。", segmentId: "clip-aaa", clipId: "clip-aaa", targetId: "SEG_target-1", title: "第 2 段标题" });
     const report = planVideoPrerun({ episodeId: "ep-4", segments: [seg] });
     const item = report.items[0];
     assert.equal(item.status, "error");

@@ -99,29 +99,3 @@ export function completeAuthorizedPromptWrite(db: DatabaseSync, episodeId: strin
     }
     return completed;
 }
-/** 串行级联调用方需在同事务取消后续段 queued segment_prompt 作业行（见 production.ts 级联段）。视频维 ready/running→stale 由既有 clip-inputs inputOutdated 投影负责，状态表无视频列不重复落库。 */
-export function cascadeSerialSegmentInvalidation(
-    db: DatabaseSync, episodeId: string, fromIndex: number, segmentIdsInOrder: string[],
-    videoStatusBySegment: ReadonlyMap<string, string>, now = new Date().toISOString(),
-): string[] {
-    const affected: string[] = [];
-    for (let i = fromIndex + 1; i < segmentIdsInOrder.length; i++) {
-        const segId = segmentIdsInOrder[i];
-        const vs = String(videoStatusBySegment.get(segId) || "").toLowerCase();
-        // 视频维：ready/running → inputOutdated 标记由 clip-inputs 投影负责；此处只落提示词状态维与作业取消（状态表无视频列，视频 stale 不在此重复落库）。
-        const row = db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id=? AND segment_id=?")
-            .get(episodeId, segId) as { prompt_status: string } | undefined;
-        if (row?.prompt_status === "running") {
-            db.prepare("UPDATE episode_segment_prompt_states SET prompt_status='none', prompt_error=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
-                .run(now, episodeId, segId);
-            affected.push(segId);
-        } else if (row?.prompt_status === "ready" || row?.prompt_status === "stale") {
-            // 级联输入变更同样走 promptStatusAfterInputChange（ready→stale）
-            db.prepare("UPDATE episode_segment_prompt_states SET prompt_status=?, prompt_error=NULL, updated_at=? WHERE episode_id=? AND segment_id=?")
-                .run(promptStatusAfterInputChange(row.prompt_status), now, episodeId, segId);
-            affected.push(segId);
-        }
-        void vs;
-    }
-    return affected;
-}

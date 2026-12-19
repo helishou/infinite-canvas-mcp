@@ -1062,8 +1062,6 @@ export class BackendDatabase {
             const project = current as CanvasProject;
             const assetBefore = structuredClone(current);
             const sourceAssetsBefore = this.listSharedAssetRecordsForProject(id);
-            const editorialCheck = operations.some(operation => ["connect_nodes", "disconnect_nodes", "delete_connections", "delete_node", "update_h3_segment", "replace_h3_segments"].includes(operation.type) || operation.type === "update_node" && (operation.metadata || operation.metadataDelete));
-            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? assetBefore : null;
             const formalImageNodes = !context?.runtimeWrite ? (project.nodes as Record<string, any>[] || []).filter(node => node.metadata?.productionImageInput) : [];
             const formalSourceIds = new Set(formalImageNodes.map(node => node.metadata.productionImageInput.sourceNodeId));
             const imageInputBaseline = formalImageNodes.length ? structuredClone({
@@ -1242,6 +1240,9 @@ export class BackendDatabase {
                     committedOperations.push(operation);
                 }
             }
+            // Collaborative text writes and accepted suggestions have now been lowered to real field edits.
+            const editorialCheck = operations.some(operation => ["connect_nodes", "disconnect_nodes", "delete_connections", "delete_node", "update_h3_segment", "replace_h3_segments"].includes(operation.type) || operation.type === "update_node" && (operation.metadata || operation.metadataDelete));
+            const editorialBefore = (!context?.runtimeWrite || context.referenceSourceBefore) && editorialCheck ? assetBefore : null;
             if (editorialBefore) {
                 const defaults = this.canvasEditorDefaults(id);
                 const oldNodes = new Map((editorialBefore.nodes as any[]).map(node => [node.id, node]));
@@ -1251,7 +1252,7 @@ export class BackendDatabase {
                     if (!old) continue;
                     for (const segment of node.metadata?.segments || []) {
                         const previous = old.metadata?.segments?.find((previous: any) => previous.id === segment.id);
-                        if (!previous?.resultStorageKey) continue;
+                        if (!previous?.resultStorageKey && !previous?.result) continue;
                         try { if (inputHash(effectiveTargetInput(editorialBefore, node.id, segment.id, defaults)) !== inputHash(effectiveTargetInput(project as CanvasProject, node.id, segment.id, defaults))) stale.push({ type: "update_h3_segment", nodeId: node.id, segmentId: segment.id, patch: { inputOutdated: true } }); }
                         catch { stale.push({ type: "update_h3_segment", nodeId: node.id, segmentId: segment.id, patch: { inputOutdated: true } }); }
                     }
@@ -1424,9 +1425,9 @@ export class BackendDatabase {
         const terminalStatus = task.status === "succeeded" ? "success" : task.status === "cancelled" ? "cancelled" : "error";
         const active = segments.find((segment) => ["queued", "loading", "awaiting_confirmation"].includes(String(segment.status || "")) && String(segment.id || "") !== binding.segmentId);
         const segmentPatch: Record<string, unknown> = {
-            ...(!inputOutdated && completion?.cacheFingerprint !== undefined ? { cacheFingerprint: completion.cacheFingerprint } : {}),
             ...(completion?.firstPassReady !== undefined ? { firstPassReady: completion.firstPassReady } : {}),
-            inputOutdated,
+            // A failed/unselected attempt cannot make the older selected take current.
+            inputOutdated: inputOutdated || segments[index].inputOutdated === true,
             status: terminalStatus,
             progress: task.progress,
             runtimeTaskId: "",
@@ -1437,6 +1438,10 @@ export class BackendDatabase {
             const select = task.status === "succeeded" && !inputOutdated &&
                 (task.result?.specification as Record<string, unknown> | undefined)?.status !== "mismatch";
             if (select) {
+                segmentPatch.inputOutdated = false;
+                // The child can finish before its parent records the fingerprint.
+                // Never let a newly selected take inherit proof from an older take.
+                segmentPatch.cacheFingerprint = completion?.cacheFingerprint ?? "";
                 segmentPatch.result = output.url;
                 segmentPatch.resultStorageKey = output.storageKey;
                 segmentPatch.generationLogId = binding.generationLogId || "";
@@ -1866,12 +1871,12 @@ export class BackendDatabase {
      * 首次切章写入 source_chapters 并给出持久 ID；指纹未变时直接复用，不再重跑切章。
      * 稳定 ID 按 (drama_id, chapter_index) 落库，正文变了也保留同一 ID（只更新 hash/title）。
      */
-    syncSourceChapters(dramaId: string, sourceScript: string, split: { excluded: readonly number[]; maxChars: number }, episodeMode = "chapter"): { chapters: SourceChapter[]; fingerprint: string; reused: boolean } {
+    syncSourceChapters(dramaId: string, sourceScript: string, split: { excluded: readonly number[]; maxChars: number }, episodeMode = "chapter", sourceFormat?: "novel" | "script" | "storyboard"): { chapters: SourceChapter[]; fingerprint: string; reused: boolean } {
         const excluded = new Set((split.excluded || []).map(Number));
         const maxChars = Number(split.maxChars) || 3000;
         const fingerprint = crypto.createHash("sha256")
             .update("source-chapters-v1").update("\0").update(String(sourceScript || "")).update("\0")
-            .update(JSON.stringify({ maxChars, excluded: [...excluded].sort((left, right) => left - right) })).digest("hex");
+            .update(JSON.stringify({ maxChars, excluded: [...excluded].sort((left, right) => left - right), sourceFormat })).digest("hex");
         const now = new Date().toISOString();
         this.db.exec("BEGIN IMMEDIATE");
         try {
@@ -1891,10 +1896,10 @@ export class BackendDatabase {
                 const bodyHash = crypto.createHash("sha256").update(chapter.body).digest("hex");
                 const prior = this.db.prepare("SELECT id FROM source_chapters WHERE drama_id=? AND chapter_index=?").get(dramaId, chapter.index) as { id: string } | undefined;
                 if (prior) {
-                    this.db.prepare("UPDATE source_chapters SET title=?, body=?, body_hash=?, chars=?, revision=revision+1, updated_at=? WHERE id=?").run(chapter.title, chapter.body, bodyHash, chapter.body.length, now, prior.id);
+                    this.db.prepare("UPDATE source_chapters SET title=?, body=?, body_hash=?, chars=?, source_format=COALESCE(?, source_format), revision=revision+1, updated_at=? WHERE id=?").run(chapter.title, chapter.body, bodyHash, chapter.body.length, sourceFormat ?? null, now, prior.id);
                 } else {
-                    this.db.prepare("INSERT INTO source_chapters (id, drama_id, chapter_index, title, body, body_hash, chars, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?)")
-                        .run(crypto.randomUUID(), dramaId, chapter.index, chapter.title, chapter.body, bodyHash, chapter.body.length, now, now);
+                    this.db.prepare("INSERT INTO source_chapters (id, drama_id, chapter_index, title, body, body_hash, chars, source_format, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?)")
+                        .run(crypto.randomUUID(), dramaId, chapter.index, chapter.title, chapter.body, bodyHash, chapter.body.length, sourceFormat ?? "", now, now);
                 }
             }
             if (state) {
@@ -2125,7 +2130,7 @@ export class BackendDatabase {
     // upsertDramaEpisode 接受传入的 episode 对象，若 id 未填则随机生成；
     // 同 (drama_id, episode_number) 已存在时按 id 替换（保留原 id）。
 
-    upsertDramaEpisode(input: { id?: string; dramaId: string; episodeNumber: number; title: string; synopsis: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; canvasId?: string | null }): DramaEpisode {
+    upsertDramaEpisode(input: { id?: string; dramaId: string; episodeNumber: number; title: string; synopsis: string; fullPlot?: string; sourceFormat?: string; sourceText?: string; chapterIds?: readonly string[]; canvasId?: string | null }): DramaEpisode {
         const now = new Date().toISOString();
         const id = input.id || `episode-${input.dramaId}-${input.episodeNumber}-${Math.random().toString(36).slice(2, 8)}`;
         const existing = this.getDramaEpisodeByNumber(input.dramaId, input.episodeNumber);
@@ -2142,8 +2147,8 @@ export class BackendDatabase {
             return this.getDramaEpisode(existing.id)!;
         }
         this.db.prepare(
-            "INSERT INTO drama_episodes (id, drama_id, episode_number, title, synopsis, full_plot, source_format, source_text, canvas_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        ).run(id, input.dramaId, input.episodeNumber, input.title, input.synopsis, fullPlot, sourceFormat, sourceText, canvasId, createdAt, now);
+            "INSERT INTO drama_episodes (id, drama_id, episode_number, title, synopsis, full_plot, source_format, source_text, chapter_ids_json, canvas_id, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        ).run(id, input.dramaId, input.episodeNumber, input.title, input.synopsis, fullPlot, sourceFormat, sourceText, JSON.stringify(input.chapterIds ?? []), canvasId, createdAt, now);
         return this.getDramaEpisode(id)!;
     }
 
@@ -2180,27 +2185,43 @@ export class BackendDatabase {
         const episodes = this.db.prepare(`SELECT id, canvas_id, final_resource FROM drama_episodes WHERE id IN (${placeholders})`).all(...ids) as Array<{ id: string; canvas_id?: string | null; final_resource?: string | null }>;
         const canvasIds = episodes.map((episode) => String(episode.canvas_id || "")).filter(Boolean);
         const clipRows = canvasIds.length
-            ? this.db.prepare(`SELECT n.project_id AS canvasId, COUNT(*) AS clips FROM canvas_nodes n, json_each(n.node_json, '$.metadata.segments') s WHERE n.project_id IN (SELECT value FROM json_each(?)) AND (json_extract(s.value, '$.resultStorageKey') IS NOT NULL OR json_type(s.value, '$.result') IS NOT NULL) GROUP BY n.project_id`).all(JSON.stringify(canvasIds)) as Array<{ canvasId: string; clips: number }>
+            ? this.db.prepare(`SELECT n.project_id AS canvasId,
+                COALESCE(NULLIF(json_extract(s.value, '$.productionClipProjection.targetId'), ''), json_extract(s.value, '$.id')) AS targetId,
+                CASE WHEN trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) <> '' AND trim(COALESCE(json_extract(s.value, '$.prompt'), ''), char(9,10,13,32)) NOT LIKE 'DRAFT — prompt assembly failed%' AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasPrompt,
+                CASE WHEN m.storage_key IS NOT NULL AND COALESCE(json_extract(s.value, '$.inputOutdated'), 0) = 0 THEN 1 ELSE 0 END AS hasVideo
+                FROM canvas_nodes n JOIN json_each(n.node_json, '$.metadata.segments') s
+                LEFT JOIN media_files m ON m.storage_key = json_extract(s.value, '$.resultStorageKey') AND m.mime_type LIKE 'video/%'
+                WHERE n.project_id IN (SELECT value FROM json_each(?))`).all(JSON.stringify(canvasIds)) as Array<{ canvasId: string; targetId: string; hasPrompt: number; hasVideo: number }>
             : [];
-        const clipsByCanvas = new Map(clipRows.map((row) => [String(row.canvasId), Number(row.clips) || 0]));
+        const clipsByCanvas = new Map<string, typeof clipRows>();
+        for (const row of clipRows) {
+            const rows = clipsByCanvas.get(row.canvasId);
+            if (rows) rows.push(row);
+            else clipsByCanvas.set(row.canvasId, [row]);
+        }
         const draftRows = this.db.prepare(`SELECT episode_id, draft_json FROM episode_productions WHERE episode_id IN (${placeholders})`).all(...ids) as Array<{ episode_id: string; draft_json?: string | null }>;
         const out: Record<string, EpisodeProductionSignals> = {};
+        const draftByEpisode = new Map(draftRows.map(row => [row.episode_id, row]));
+        const countArchivedAssets = this.db.prepare("SELECT count(*) AS total FROM json_each(?) a WHERE EXISTS (SELECT 1 FROM media_files m WHERE m.storage_key = a.value)");
         for (const episode of episodes) {
-            const draftRow = draftRows.find((row) => row.episode_id === episode.id);
+            const draftRow = draftByEpisode.get(episode.id);
             let draft: Record<string, any> = {};
             try { draft = draftRow?.draft_json ? JSON.parse(String(draftRow.draft_json)) : {}; } catch { draft = {}; }
             const source = (draft?.director?.source || {}) as Record<string, any>;
             const segments = Array.isArray(source.segments) ? source.segments : [];
-            const assetPlan = Array.isArray(source.asset_plan) ? source.asset_plan : [];
-            const bindings = Array.isArray(source.subject_registry)
-                ? source.subject_registry.reduce((total: number, subject: Record<string, any>) => total + (Array.isArray(subject?.pictureBindings) ? subject.pictureBindings.length : 0), 0)
-                : 0;
+            const currentIds = new Set(segments.map((segment: Record<string, unknown>) => String(segment.id || "")).filter(Boolean));
+            const clips = (clipsByCanvas.get(String(episode.canvas_id || "")) || []).filter(clip => currentIds.has(clip.targetId));
+            const count = (field: "hasPrompt" | "hasVideo") => new Set(clips.filter(clip => clip[field]).map(clip => clip.targetId)).size;
+            const assetKeys = Object.values(draft?.director?.assets || {}).flatMap((asset: any) => typeof asset?.storageKey === "string" && asset.storageKey ? [asset.storageKey] : []);
+            const archivedAssets = assetKeys.length ? Number(countArchivedAssets.get(JSON.stringify(assetKeys))?.total || 0) : 0;
             out[episode.id] = {
                 shots: Array.isArray(source.shots) ? source.shots.length : 0,
                 segments: segments.length,
-                videoClips: clipsByCanvas.get(String(episode.canvas_id || "")) || 0,
+                videoClips: count("hasVideo"),
+                promptClips: count("hasPrompt"),
+                keyframesSkipped: draft?.settings?.storyboardImageMode === "skip",
                 keyframes: draft?.keyframes && typeof draft.keyframes === "object" ? Object.keys(draft.keyframes).length : 0,
-                assets: assetPlan.filter((asset: Record<string, any>) => String(asset?.storageKey || asset?.draftStorageKey || "")).length + bindings,
+                assets: archivedAssets,
                 hasFinal: Boolean(episode.final_resource || draft?.director?.workflow?.finalResource?.storageKey),
             };
         }

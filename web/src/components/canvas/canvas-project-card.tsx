@@ -25,8 +25,8 @@ export function CanvasProjectCard({ project }: { project: CanvasProject }) {
     const setDeleteIds = useCanvasUiStore((state) => state.setDeleteProjectIds);
     const editing = editingId === project.id;
     const selected = selectedIds.includes(project.id);
-    const open = (view: "canvas" | "production" = "canvas") => {
-        const destination = canvasProjectDestination(project.id, view, searchParams.toString(), window.location.hash);
+    const open = () => {
+        const destination = canvasProjectDestination(project.id, searchParams.toString(), window.location.hash);
         navigate(destination.to, { replace: destination.replace });
     };
     const saveTitle = () => {

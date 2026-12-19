@@ -150,6 +150,7 @@ test("撤销审批同时清掉样片全局哨兵，重启后不再放行其余�
         const store = new PipelineStore(file);
         const p = new DramaPipeline({ store, token: "t" });
         try {
+            store.upsert({ dramaId: "d1", status: "running", reviewMode: "sample" });
             // 让 ep1 被识别为样片（真值取 job payload 的 episodeNumber）
             store.enqueue({ id: "j1", dramaId: "d1", episodeId: "ep1", kind: "video", stage: "video",
                 dedupeKey: "j1", payload: { episodeNumber: 1 } });

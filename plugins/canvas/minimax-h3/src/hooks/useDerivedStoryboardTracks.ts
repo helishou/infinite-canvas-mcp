@@ -47,11 +47,21 @@ export function useDerivedStoryboardTracks(ctx: CanvasNodeContext, refreshKey?: 
 export function withDerivedStoryboardTrack(segment: H3Segment, tracks: Record<string, DerivedStoryboardTrack>): H3Segment {
     const track = tracks[String(segment.id || "")];
     if (!track) return segment;
+    // A delayed read of the Shot track may contain an older full list. It
+    // owns only frame slots; ordinary references belong to the live Clip.
+    const isFrame = (ref: Record<string, unknown>) => ["storyboard", "keyframe"].includes(String(ref.role || ""));
+    const frames = new Map(track.referenceBindings.filter(isFrame).map(ref => [String(ref.id || ""), ref]));
+    const bindings = (segment.referenceBindings || []).flatMap(ref => {
+        if (!isFrame(ref)) return [ref];
+        const liveFrame = frames.get(ref.id);
+        frames.delete(ref.id);
+        return liveFrame ? [liveFrame] : [];
+    });
     return {
         ...segment,
         storyboardModeEnabled: true,
         storyboardShots: track.storyboardShots as H3Segment["storyboardShots"],
-        referenceBindings: track.referenceBindings as H3Segment["referenceBindings"],
+        referenceBindings: [...bindings, ...frames.values()] as H3Segment["referenceBindings"],
         duration: Number(track.duration || segment.duration || 0),
     };
 }

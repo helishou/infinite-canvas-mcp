@@ -5,6 +5,47 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- After a test segment prompt task has been accepted, temporarily disconnect its status endpoint. Restore it and check that Studio reads the same task and saves the draft without calling the model again. A prolonged disconnect reports an unconfirmed outcome.
+
+- In a test episode, cause a segment prompt save to fail after the text model returns its draft. Open the segment’s failure details from its card and retry saving. The original task and source must still be checked and the model must not be called again.
+
+- With Rules open in another tab and Agent connected, give the director a clear, reusable instruction. After a candidate is saved, check that it appears without reloading and remains pending. Reconnect Agent and check that any missed candidates appear after reconnecting.
+
+- From the same MCP session and a reconnected one, replay a storyboard or dialogue write after its target changed. Verify the original revision is returned without writing again. Repartition an idle test episode and verify source and Clip layout update together. Replace inputs on a Clip with a historical result and verify it no longer counts as current delivery.
+
+- Link two Clips in separate H3 nodes, then compare preflight, copied submission text, and the generation receipt. Verify the second Clip receives exactly one tail reference to the intended take, and a failed predecessor in the same batch never falls back to an old take. New scene cuts default off. The tail is a soft reference, not a locked first frame. Check an utterance crossing a shot cut is written once with its complete text and timing; a tight window gives a warning without moving shots or cutting lines.
+
+- Batch a new Clip with one that has matching output. Verify that the two cards show scheduled and reused respectively, then use a different resolution and verify that the second Clip is scheduled. Retry a failed generation from its card; for post-processing failures, open details to recover the existing video.
+
+- Add a manual reference, exclude an automatically derived image, and change reference order or enablement in H3. Split and merge the Clip in Studio, then reload both views and verify that the reference choices survive. Change the same character look in two windows: the stale edit must not overwrite the saved look. Queue a verified Clip with two audio references and lower the model limit before dispatch: the Clip must explain why it needs a fresh preflight rather than sending fewer audio inputs.
+
+- Create the first scene’s H3 node last. Selecting all Clips should start at Clip 1. A cross-scene subset should run only the selected Clips in episode order with tail-frame dependencies intact.
+
+- Reference `<Picture 4>` in a Clip with three active images. Verify that both `canvas_next` and H3 preview identify the missing slot. Bind a fourth image and check that validation passes without changing the original image order or manual prompt.
+
+- Open the new Studio and H3 for the same test episode. Drag in or replace an ordinary reference in H3, then reload both views: the reference must agree and the storyboard images must stay unchanged. In two windows, replace images on different shots and verify both persist; on the same shot, the stale change must be rejected. After batch preflight, changing a selected Clip’s prompt or references must prevent the old confirmation from creating a task.
+
+- In the new Studio, open Adjust Clip on an episode with one multi-shot Clip. Add a boundary between two shots, reload, then remove it to merge the two Clips. Verify shot order, audio and archived videos are preserved. Check that locked Clips and groups outside 4–15 seconds cannot be changed.
+
+- In a test episode, keep stale canvas durations of 9s and 4s on Clips whose shots total 5s and 8s. Compare the Studio, H3 preflight, and stub execution durations. Select different looks for the same character in two shots and compare the actual Picture slots with the per-shot instructions. Change the prompt, reference image, or resolution of a completed Clip and verify automatic scheduling does not reuse the old video; unchanged inputs should not trigger a duplicate run.
+
+- In a mock Studio video run, verify unlinked Clips do not wait for one another and a linked Clip waits for the configured predecessor. Change resolution and confirm it renders rather than reusing the old output; repeat with identical inputs to verify reuse. Drop the task-creation response after acceptance and check recovery uses the original H3 task.
+
+- From the new Studio, open Continuity from the episode tab or use Shot continuity on a storyboard card to focus that shot. In the desktop ledger, review and edit changes by shot without entering frames. New changes follow existing ones without moving their anchors; absent subject cells stay empty. Use Find changes to search by shot, subject, state, or reason and jump to the exact change without replacing the grid. Escape returns focus to the search button. The Studio timeline has direct Issues and Records actions; extra read views live behind a disclosure.
+- With an empty desktop ledger, select + on an appearing subject in a later shot. Save a first observation and reload: earlier appearances remain unknown; later appearances inherit the state. An absent subject has no action in that shot.
+- In the desktop continuity editor, jump to the previous/next appearance for the selected state; shots without that subject are skipped and only the grid scrolls.
+- On desktop Studio, edit a state and save from the shot inspector without returning to the top. If filtering hides every track, the single save button remains in the empty state.
+- Open the storyboard and final preview for an episode whose source shot sequence starts above zero. Both views start numbering at 1, keep the same number for each shot, and retain existing review notes.
+- Before an episode is composed, open the final preview with playable Clips on either side of a missing Clip. Every shot stays visible; using a playable row or Previous/Next changes the Clip and seeks to the shot. Shots without video still accept notes. Download Current Clip follows the active shot.
+- Open Studio with the Agent drawer closed. Status remains connected without a skill catalog request; opening Skills loads the catalog and its refresh control remains available.
+- In a new drama draft, exclude the first chapter and cancel a replacement after selecting a different material type. Verify that the original format and selection remain. Re-import the same text, then a different manuscript: only the latter should reset chapter selection; save the draft and reload.
+- Batch-preflight a Ref2VA Clip with ten authored images that occupy nine submitted slots after scene deduplication or storyboard composition. It should be ready; a missing source archive or ten distinct submitted images should still be blocked.
+- Open a Ref2VA Clip with two ordinary scene slots pointing to the same archived image. Delay the episode response, then change a scene catalog image and refresh. Verify the submission preview folds duplicates and preserves the authored bindings. Change one ordinary scene to a last-frame input without changing the image. Its thumbnail and Picture number must reappear immediately even if the older state arrives last.
+- Install from the workspace lockfile in a new environment without Codex. Verify no Codex package is installed, Canvas and external MCP are still available, and enabling Codex chat works after adding an existing CLI to PATH.
+- In a test episode with existing shot frames, choose Skip storyboard images, refresh the H3 storyboard, and move a shot across a Clip boundary. The shot and duration should remain, without reattaching the shot image. Ordinary scene references and archived media should remain available.
+- Disconnect during the final H3 write after importing and publishing a director pack. Reload and submit the same pack with the same options in the same browser and episode. Verify that it resumes the original write or only verifies an existing receipt, without re-importing references or republishing. If an uncommitted write has a stale canvas revision, it must stop without overwriting any edits.
+- On a new project with no episodes, simulate a text-model timeout during the story bible. Verify that the error names the failed phase and that Retry Current Step requeues only the failed job. Existing planning content should be preserved.
+- Disable one outfit in a Clip, then replace its source image in the shared character. The Clip should keep that outfit disabled and preserve the Picture order. Import an unnamed PNG from a mock engine; it should archive as PNG and be available to compilation even when identical bytes already exist in a legacy .bin file.
 - Interleave two character outfits with two scene images. Swap the scenes in Studio, toggle an uncited scene off and back on, then reload and compare H3. The outfit slots and prompt-to-image links should survive the round trip.
 - Open a Clip with archived and foreign copies first in canvas order. Edit the live Clip and check history separately. Add a second live binding: Refine must stay in Studio and show a conflict rather than opening either node.
 - Reorder two cited Studio pictures. Their prompt numbers should update immediately and still point to the same images after reload. Disabling a picture still cited by the prompt should explain the conflict without changing the Clip or its history.
@@ -993,10 +1034,9 @@ Inline `h3_update_clips` also requires `expectedRevision`; frozen `preparedId` m
 
 ## Director Studio entry points
 
-- Desktop and mobile navigation open Director Studio directly. Search existing canvases or create an independent production without a series or episode.
-- The canvas toolbar shortcut, linked episode action and legacy episode URL share the Backend production. Switching projects must isolate drafts; episode and linked-canvas entry points must restore the same window-local draft.
-- The creative brief prepares a request in the chat input without sending or generating. Existing Agent drafts, attachments and active tasks remain intact. JSON import is available under Advanced.
-- Check creation/read failure recovery, both languages and mobile navigation. `node scripts/test-director-navigation.mjs` covers entry points, draft ownership and absence of generation through isolated pages and API fixtures.
+- Open a drama from Projects and confirm it opens Studio. Old production, director, episode and scene bookmarks keep their selected context and do not render a second workbench; old standalone canvas links open the canvas.
+- In Studio, open **Tools → Drama planning** and check that source text and topic can still be edited. Importing a script should open the source tab in Studio.
+- Run `cd web && node tests/director-studio-navigation.mjs` for the real-router regression with isolated API fixtures. Canvas controls and draft recovery should remain available from the canvas.
 
 ## Legacy receipt migration and startup
 

@@ -12,9 +12,13 @@
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { isSubjectPromptAssembly } from "@basketikun/canvas-agent/drama/production-contract";
+import type { CanvasCommit } from "../canvas/collaboration.js";
 import type { BackendDatabase } from "../db.js";
 import { decodeStoredJson } from "../json-storage.js";
 import { withoutDirectorProjection } from "./director.js";
+import { entitySubjectPictureBinding } from "./entity-nodes.js";
+import { refreshSource } from "./production-edit/contract.js";
 import { productionCanvasContext } from "./production-canvas.js";
 
 type Row = Record<string, any>;
@@ -49,7 +53,7 @@ const rows = (value: unknown): Row[] => Array.isArray(value)
 
 /**
  * 幂等写回：相同 storageKey 重复调用只会更新同一个 selectedResult，不会堆图片。
- * 画布 update_node 用固定 operationId（含 storageKey），后端 receipt 天然去重。
+ * 换图与制作稿一起提交；允许先换到 B 后重新选回 A。
  */
 /** 读取该集该资产卡的共享来源（只认 asset_plan/asset_cards 上的 sharedSource）。 */
 export function sharedSourceOfAsset(db: BackendDatabase, episodeId: string, assetId: string): { sourceProjectId: string; sourceNodeId: string } | null {
@@ -91,8 +95,30 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
     // 1) 核验真实媒体并算摘要（绝不写假 storageKey）。
     const media = db.getMediaFile(storageKey);
     if (!media || !fs.existsSync(media.filePath)) throw new Error(`PIPELINE_ASSET_IMAGE_MEDIA_MISSING: 归档媒体不存在 ${storageKey}`);
-    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(media.filePath)).digest("hex");
+    const data = fs.readFileSync(media.filePath);
+    const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+    if (!media.mimeType?.startsWith("image/") || (media.bytes != null && media.bytes !== data.length)
+        || (media.sha256 && media.sha256 !== sha256)) {
+        throw new Error(`PIPELINE_ASSET_IMAGE_MEDIA_INVALID: 媒体类型或归档校验不匹配 ${storageKey}`);
+    }
 
+    const commits: CanvasCommit[] = [];
+    db.db.exec("BEGIN IMMEDIATE");
+    let result: PipelineAssetImageResult;
+    try {
+        result = writeEpisodeAssetImage(db, { ...input, episodeId, assetId, nodeId, storageKey }, media, sha256, commits);
+        db.db.exec("COMMIT");
+    } catch (error) {
+        db.db.exec("ROLLBACK");
+        throw error;
+    }
+    for (const commit of commits) db.notifyCanvasCommit(commit);
+    return result;
+}
+
+function writeEpisodeAssetImage(db: BackendDatabase, input: PipelineAssetImageInput,
+    media: NonNullable<ReturnType<BackendDatabase["getMediaFile"]>>, sha256: string, commits: CanvasCommit[]): PipelineAssetImageResult {
+    const { episodeId, assetId, nodeId, storageKey } = input;
     const episode = db.getDramaEpisode(episodeId);
     const canvasId = text(episode?.canvasId);
     if (!canvasId) throw new Error("PIPELINE_ASSET_IMAGE_NO_CANVAS: 分集还没有画布");
@@ -102,7 +128,50 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
     if (!node) throw new Error(`PIPELINE_ASSET_IMAGE_NODE_MISSING: 实体节点不存在 ${nodeId}`);
 
     const kind = String(node.type || "");
-    if (!["character", "scene", "prop"].includes(kind)) throw new Error(`PIPELINE_ASSET_IMAGE_NODE_TYPE: 不支持的实体节点类型 ${kind}`);
+    if (kind !== "character" && kind !== "scene" && kind !== "prop") throw new Error(`PIPELINE_ASSET_IMAGE_NODE_TYPE: 不支持的实体节点类型 ${kind}`);
+
+    const row = db.db.prepare("SELECT revision, draft_json, published_json FROM episode_productions WHERE episode_id=?").get(episodeId) as
+        { revision: number; draft_json: unknown; published_json: unknown } | undefined;
+    if (!row) throw new Error("PIPELINE_ASSET_IMAGE_PRODUCTION_MISSING: 分集制作稿不存在");
+    const draft = decodeStoredJson<Row>(row.draft_json);
+    const published = row.published_json == null ? null : decodeStoredJson<Row>(row.published_json);
+    if (!draft.director) throw new Error("PIPELINE_ASSET_IMAGE_NO_DIRECTOR: 制作稿还没有导演数据");
+    const director = draft.director;
+    const plan = [...rows(director.source?.asset_plan), ...rows(director.source?.asset_cards)]
+        .find(item => text(item.asset_id || item.id) === assetId);
+    const prior = record(director.assets?.[assetId]);
+    const binding = record(node.metadata?.productionEntity);
+    const entityId = text(plan?.entity_id || plan?.entityId);
+    if ((plan?.kind && plan.kind !== kind) || (prior.nodeId && prior.nodeId !== nodeId && !entityId)
+        || (binding.kind && (binding.kind !== kind || binding.ownerKind !== "episode" || binding.ownerId !== episodeId
+            || (entityId && binding.entityId !== entityId)))) {
+        throw new Error("PIPELINE_ASSET_IMAGE_ENTITY_MISMATCH: 资产与实体节点不匹配");
+    }
+
+    // Only fill an empty formal binding. Explicit/pinned or borrowed references
+    // belong to the source draft and must not be redirected by asset adoption.
+    const owner = { kind: "episode" as const, id: episodeId };
+    const sourceDraft = record(director.source);
+    const subject = rows(sourceDraft.subject_registry).find(item => item.entityRef?.ownerKind === owner.kind
+        && item.entityRef?.ownerId === owner.id && item.entityRef?.kind === (kind === "prop" ? "asset" : kind)
+        && item.entityRef?.id === entityId);
+    const sourceEdit = isSubjectPromptAssembly(sourceDraft) && entityId && binding.entityId === entityId
+        && subject && !rows(subject.pictureBindings).length
+        ? entitySubjectPictureBinding(sourceDraft, owner, kind, entityId, canvasId, nodeId, assetId)
+        : undefined;
+
+    const currentImage = kind === "character"
+        ? node.metadata?.characterImages?.[node.metadata.characterPrimaryIndex ?? 0]
+        : node.metadata?.[kind === "scene" ? "sceneImage" : "propImage"];
+    if (!sourceEdit && currentImage?.storageKey === storageKey && currentImage.sha256 === sha256
+        && prior.storageKey === storageKey && prior.sha256 === sha256 && prior.nodeId === nodeId
+        && prior.status === "generated" && !prior.inputOutdated) {
+        return { ok: true, episodeId, assetId, nodeId, storageKey, sha256, revision: row.revision, canvasRevision: Number(canvas?.revision || 0) };
+    }
+    if (sourceEdit) {
+        sourceDraft.subject_registry = rows(sourceDraft.subject_registry).map(item => item === subject ? sourceEdit.subject : item);
+        refreshSource(director);
+    }
 
     const imageId = text(input.imageId) || `pipeline:${text(input.taskId) || "task"}:${storageKey}`;
     const source = input.source || "upload";
@@ -139,18 +208,12 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
     const applied = db.applyCanvasProjectOperations(canvasId, undefined, [{ type: "update_node", id: nodeId, metadata }], {
         // operationId 必须带 episodeId：assetId（如 asset-character-526xuk）跨剧目复用，
         // 只按 assetId+storageKey 会和别的剧目的历史 receipt 撞幂等，导致换图写回被误拒。
-        operationId: `pipeline-asset-image:${episodeId}:${assetId}:${storageKey}`,
+        operationId: `pipeline-asset-image:${episodeId}:${assetId}:${storageKey}:${canvas?.revision}`,
+        withinTransaction: true, deferredCommits: commits,
         runtimeWrite: true,
         source: { kind: "system", clientId: "pipeline:asset-image", label: "全自动流水线写入资产参考图" },
-    });
+    }, "delta");
 
-    // 3) 制作稿：draft（资产页真值）必写；published 与 draft 同源时同步写。
-    const row = db.db.prepare("SELECT revision, draft_json, published_json FROM episode_productions WHERE episode_id=?").get(episodeId) as
-        { revision: number; draft_json: unknown; published_json: unknown } | undefined;
-    if (!row) throw new Error("PIPELINE_ASSET_IMAGE_PRODUCTION_MISSING: 分集制作稿不存在");
-    const draft = decodeStoredJson<Row>(row.draft_json);
-    const published = row.published_json == null ? null : decodeStoredJson<Row>(row.published_json);
-    if (!draft.director) throw new Error("PIPELINE_ASSET_IMAGE_NO_DIRECTOR: 制作稿还没有导演数据");
     const selectedResult = {
         imageId, ...(text(input.taskId) ? { taskId: text(input.taskId) } : {}),
         storageKey, sha256, projectId: canvasId, nodeId, source,
@@ -167,7 +230,7 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
         };
     };
     writeAsset(draft.director);
-    if (published?.director && String(published.director.sourceHash || "") === String(draft.director.sourceHash || "")) writeAsset(published.director);
+    if (!sourceEdit && published?.director && String(published.director.sourceHash || "") === String(draft.director.sourceHash || "")) writeAsset(published.director);
 
     const revision = Number(row.revision || 0) + 1;
     db.db.prepare("UPDATE episode_productions SET revision=?, draft_json=?, published_json=?, updated_at=? WHERE episode_id=?")
@@ -176,6 +239,8 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
             published ? JSON.stringify(withoutDirectorProjection(published as any)) : null,
             new Date().toISOString(), episodeId);
 
+    const commit = commits.find(item => item.projectId === canvasId);
+    if (commit) (commit.productionUpdates ??= []).push({ entityId: episodeId, revision });
     return { ok: true, episodeId, assetId, nodeId, storageKey, sha256, revision, canvasRevision: Number(applied.revision || 0) };
 }
 
@@ -414,14 +479,6 @@ function assetIdForEntityNode(db: BackendDatabase, episodeId: string, nodeId: st
     return "";
 }
 
-function productionAssetImageMatches(db: BackendDatabase, episodeId: string, assetId: string, storageKey: string): boolean {
-    const row = db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?")
-        .get(episodeId) as { draft_json: unknown } | undefined;
-    if (row?.draft_json == null) return false;
-    const asset = record(record(decodeStoredJson<Row>(row.draft_json).director).assets)[assetId];
-    return text(record(asset).storageKey) === storageKey && text(record(asset).status) === "generated";
-}
-
 export function syncGeneratedProductionAssetImage(db: BackendDatabase, input: GeneratedAssetWriteBackInput): GeneratedAssetWriteBackResult {
     const projectId = text(input.projectId), nodeId = text(input.nodeId), storageKey = text(input.storageKey);
     if (!projectId || !nodeId || !storageKey) return { ok: false, reason: "NO_TARGET" };
@@ -447,8 +504,7 @@ export function syncGeneratedProductionAssetImage(db: BackendDatabase, input: Ge
         const assetId = assetIdForEntityNode(db, episodeId, nodeId, entityId);
         if (!assetId) return { ok: false, reason: "ASSET_NOT_FOUND" };
         // 同一张图重复回写只更新一次 revision，避免任务重放/重复钩子污染制作稿版本。
-        if (!productionAssetImageMatches(db, episodeId, assetId, storageKey))
-            bindPipelineAssetImage(db, { episodeId, assetId, nodeId, storageKey, taskId: text(input.taskId), source: "canvas" });
+        bindPipelineAssetImage(db, { episodeId, assetId, nodeId, storageKey, taskId: text(input.taskId), source: "canvas" });
         return { ok: true, scope: "episode", assetId, storageKey };
     }
     return { ok: false, reason: "NO_PRODUCTION_OWNER" };

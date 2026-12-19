@@ -28,14 +28,16 @@ const base = (patch: Partial<DramaStageInput> = {}): DramaStageInput => ({
     ...patch,
 });
 
+const complete = { shots: 8, segments: 4, videoClips: 4, promptClips: 4, keyframes: 0, assets: 3, hasFinal: false };
+
 const full = (): DramaStageInput => base({
     topic: { themes: ["悬疑"], logline: "一句话故事", episodes: 3, artStyle: "古风写实" },
     outline: "全剧故事线",
     outlineDetail: { worldContext: "古代县城", threeActs: ["一", "二", "三"], ending: "HE", characters: ["林晚"] },
     episodes: [
-        episode(1, { fullPlot: "场1｜…", stage: { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] } }),
-        episode(2, { fullPlot: "场1｜…", stage: { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] } }),
-        episode(3, { fullPlot: "场1｜…", stage: { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] } }),
+        episode(1, { fullPlot: "场1｜…", signals: complete, stage: { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] } }),
+        episode(2, { fullPlot: "场1｜…", signals: complete, stage: { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] } }),
+        episode(3, { fullPlot: "场1｜…", signals: complete, stage: { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes"] } }),
     ],
     assetCount: 4,
 });
@@ -69,12 +71,12 @@ test("剧本阶段按集算进度，未写的集逐条报集号", () => {
     assert.deepEqual(script.gaps, ["第 2 集还没写剧本大纲", "第 3 集还没写剧本大纲"]);
 });
 
-test("资产/分镜/视频只看分集既有游标，没游标就算没做", () => {
+test("资产/分镜/视频读取实际证据", () => {
     const states = dramaStageStates(base({
         topic: { themes: ["悬疑"], logline: "一句话", episodes: 2 },
         outline: "故事线",
         outlineDetail: { worldContext: "县城", threeActs: ["一", "二", "三"], ending: "HE" },
-        episodes: [episode(1, { fullPlot: "场1", stage: { current: "shots", done: ["script", "assets"] } }), episode(2, { fullPlot: "场1" })],
+        episodes: [episode(1, { fullPlot: "场1", signals: { ...complete, shots: 0, segments: 0, videoClips: 0 }, stage: { current: "shots", done: ["script", "assets"] } }), episode(2, { fullPlot: "场1" })],
         assetCount: 2,
     }));
     assert.equal(states.find(state => state.key === "assets")!.doneCount, 1);
@@ -136,6 +138,17 @@ test("无游标时按制作数据派生六段：成片证据决定剪辑段，do
 
 test("派生阶段接进剧目六段：无游标的集不再被报成「还没进入资产/分镜」", () => {
     const derived = deriveEpisodeProductionStage({ shots: 8, segments: 4, videoClips: 4, keyframes: 0, assets: 3, hasFinal: true })!;
-    const states = dramaStageStates({ ...full(), episodes: [{ episodeNumber: 1, fullPlot: "剧情", stage: derived }] });
+    const states = dramaStageStates({ ...full(), episodes: [{ episodeNumber: 1, fullPlot: "剧情", signals: complete, stage: derived }] });
     assert.deepEqual(states.filter(state => state.done).map(state => state.key), ["topic", "outline", "script", "assets", "shots", "video"]);
+});
+
+test("14 个已规划 Clip、0 成片不会被游标标成完成", () => {
+    const input = full();
+    input.episodes = [episode(1, {
+        fullPlot: "场1", stage: { current: "clips", done: ["script", "assets", "spatial", "shots", "keyframes", "clips"] },
+        signals: { ...complete, shots: 26, segments: 14, videoClips: 0, promptClips: 0, keyframesSkipped: true },
+    })];
+    const video = dramaStageStates(input).find(state => state.key === "video")!;
+    assert.equal(video.done, false);
+    assert.match(video.gaps.join(" "), /0\s*\/\s*14/);
 });

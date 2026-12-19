@@ -641,16 +641,13 @@ function characterEditorReference(ctx: CanvasNodeContext, segment: H3Segment | u
 export function H3PromptSection({
   ctx,
   selected,
-  imageRefs: imageRefsInput,
+  imageRefs,
   videoRefs,
   audioRefs,
   patchSelected,
   onOpenStoryboard,
 }: Props) {
   const locale = useH3Locale();
-  const imageRefs = useMemo(() => selected
-    ? refsForSubmission(selected).filter((ref) => ref.type === "image")
-    : imageRefsInput, [selected, imageRefsInput]);
   const editorRef = useRef<CanvasTextEditorHandle | null>(null);
   const textTarget = useMemo(() => ({ nodeId: ctx.node.id, segmentId: selected?.id, field: "prompt" as const }), [ctx.node.id, selected?.id]);
   // Bind synchronously: after switching Clips, even the first render must read that Clip's document.
@@ -1340,7 +1337,7 @@ export function H3PromptSection({
         const updated = withSegmentRefs({ ...latestSegment, ...(trackChanged ? { storyboardShots: shotOrder } : {}) }, orderedRefs);
         if (latestSegment.productionClipProjection?.targetId || ctx.node.metadata?.productionOwnerKind && ctx.node.metadata?.productionOwnerId || ctx.node.metadata?.productionSceneId) {
           if (!ctx.production) throw new Error("正式制作 Clip 的分镜编辑服务尚未连接。");
-          const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: updated.id, segment: updated as unknown as Record<string, unknown> });
+          const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: updated.id, segment: updated, baselineSegment: latestSegment });
           if (!result.sourceSaved) throw new Error("制作台未保存分镜参考顺序。");
         } else {
           const activeDocument = ctx.textDocument(textTarget);

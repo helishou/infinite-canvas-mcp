@@ -42,7 +42,7 @@ const prompt = [
     "overall_soundscape:\n风声。",
     "non_diegetic_music:\n无。",
 ].join("\n");
-const refs = ["mountain", "prop", "blocking"];
+const refs = ["mountain", "prop", "blocking", "alternate", "extra"];
 const ref = (key, role, label = key) => ({ id: key, assetId: key, mediaType: "image", role, usage: "reference",
     label, storageKey: "image:" + key, enabled: true, tags: [] });
 const source = {
@@ -69,7 +69,7 @@ try {
         db.updateDramaEpisode(episodeId, { canvasId });
     }
     for (const [i, key] of refs.entries()) {
-        const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: ["green","blue","orange","red"][i] } }).png().toBuffer();
+        const png = await sharp({ create: { width: 8, height: 8, channels: 3, background: ["green","blue","orange","red","purple"][i] } }).png().toBuffer();
         stores.media.store(png, { storageKey: "image:" + key, name: key + ".png", mimeType: "image/png", category: "input" });
     }
     const service = new EpisodeProductionService(db, events, directory, standalone, () => {});
@@ -81,11 +81,15 @@ try {
     const targetRefs = [ref("mountain", "scene"), ref("prop", "prop")];
     let resetSequence = 0;
     const reset = () => db.applyCanvasProjectOperations(canvasId, undefined, [
-        { type: "update_node", id: left.nodeId, position: { x: 100, y: 180 }, width: 2600, height: 1160, metadata: {} },
+        { type: "update_node", id: left.nodeId, patch: { position: { x: 390, y: 140 }, width: 2600, height: 905 } },
         { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: { prompt, referenceBindings: [a], referenceOrder: [a.id] } },
         { type: "update_h3_segment", nodeId: right.nodeId, segmentId: right.segmentId, patch: { prompt, referenceBindings: targetRefs, referenceOrder: targetRefs.map(item => item.id) } },
     ], { operationId: "reset-" + (++resetSequence), runtimeWrite: true, source: { kind: "system" } });
     reset();
+    db.applyCanvasProjectOperations(canvasId, undefined, ["alternate", "extra"].map((key, index) => ({
+        type: "add_node", id: key, nodeType: "image", title: key, position: { x: 550 + index * 240, y: 4 }, width: 180, height: 125,
+        metadata: { storageKey: "image:" + key, url: "/media/image:" + key },
+    })), { operationId: "pickable-fixtures", runtimeWrite: true, source: { kind: "system" } });
     const app = express();
     app.use(express.json());
     const productionPath = standalone ? "/canvas/projects/" + canvasId + "/production" : "/drama/episodes/" + episodeId + "/production";
@@ -192,8 +196,46 @@ try {
                 Math.round(row(right).storyboardShots[0].duration * 24));
             assert.equal(row(right).storyboardShots.reduce((total, shot) => total + shot.duration, 0), 6);
             assert.match(row(right).prompt, /山景在 <Picture 2>，蓝色道具在 <Picture 1>/, "a Shot timing edit must leave Picture identities unchanged");
-            console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing");
-        }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1600, height: 980 },
+            const pickNode = key => canvas.locator('[data-node-id="' + key + '"]').first().click();
+            const oldProp = row(right).referenceBindings.find(ref => ref.id === "prop");
+            await rightGrid.locator(".minimax-ref-clip.has-ref").first().dblclick();
+            await page.getByRole("button", { name: "从画布替换" }).click();
+            await page.getByRole("button", { name: /从画布选择参考/ }).waitFor();
+            await pickNode("alternate");
+            await waitForWrite(start + 4);
+            const replacement = row(right).referenceBindings.find(ref => ref.id === "prop");
+            assert.deepEqual([replacement.storageKey, replacement.role], ["image:alternate", oldProp.role]);
+            assert.deepEqual(row(right).referenceOrder, ["prop", "mountain", newId]);
+            // Picking focuses the source node; reopen at the fixture viewport
+            // before testing a different slot and verify the replacement was persisted.
+            await reopen();
+            const target = canvas.locator('[data-node-id="' + left.nodeId + '"]').first();
+            await target.click({ position: { x: 35, y: 15 } });
+            const addGrid = target.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]');
+            await addGrid.locator(".minimax-ref-clip.has-ref").first().getByText("alternate", { exact: false }).waitFor();
+            const addSlot = addGrid.locator(".minimax-ref-clip.is-empty").first();
+            const dock = canvas.locator("[data-canvas-zoom-controls]");
+            const offscreen = await addSlot.evaluate(el => {
+                const rect = el.getBoundingClientRect(), surface = el.closest("[data-canvas-project-id]").getBoundingClientRect();
+                return rect.right > surface.right || rect.bottom > surface.bottom;
+            });
+            if (offscreen) await dock.getByRole("button", { name: /总览全部节点|Fit all nodes/ }).click();
+            await addSlot.click();
+            await page.getByRole("button", { name: /从画布选择参考/ }).waitFor();
+            await pickNode("extra");
+            await waitForWrite(start + 5);
+            assert.deepEqual(compileReferenceSubmission(project(), row(right)).references.map(item => item.storageKey),
+                ["image:alternate", "image:mountain", "image:blocking", "image:extra"]);
+            const savedOverrides = service.get(productionOwner).draft.director.source.segments.find(segment => segment.id === "b").referenceOverrides;
+            assert.deepEqual(savedOverrides.order, row(right).referenceOrder);
+            await reopen();
+            const fresh = canvas.locator('[data-node-id="' + left.nodeId + '"]').first();
+            await fresh.click({ position: { x: 35, y: 15 } });
+            await fresh.locator('.minimax-ref-grid[data-segment-id="' + right.segmentId + '"]').locator(".minimax-ref-clip.has-ref").nth(3).waitFor();
+            assert.equal(writes.length, start + 5, "reload must not write references again");
+            assert.deepEqual(editorial(row(left)), sourceClipBefore);
+            console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace and add");
+        }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1900, height: 1100 },
             routeBackend: async (route, _, theme) => {
                 if (!loaded.has(theme)) { loaded.add(theme); reset(); }
                 const req = route.request(), url = new URL(req.url());

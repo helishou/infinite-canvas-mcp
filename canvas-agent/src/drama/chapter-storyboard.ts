@@ -37,6 +37,10 @@ export type ChapterBeat = {
     camera?: string;
     /** 时长（秒，允许小数）；按 fps 量化成帧。 */
     seconds: number;
+    /** 模型抄录的原表镜号，只用于对齐，绝不单独锁定时长。 */
+    sourceShotNumber?: number;
+    /** 仅由服务端完整核对原表后设置，不从模型回包读取。 */
+    timedSource?: { seconds: number; dialogues: Array<{ speaker: string; text: string }> };
     /** 本镜台词全文；与 speaker 同时给出时才写入。 */
     dialogue?: string;
     /** 台词说话人称呼（契约里 speakerName 路径，不需要先登记 Subject）。 */
@@ -151,6 +155,7 @@ export type PlannedShot = {
     duration_frames: number;
     duration_seconds: number;
     dialogue?: { speaker: string; text: string };
+    dialogues?: Array<{ speaker: string; text: string }>;
     /** 本镜出场角色 ID（白名单过滤后），写进 op.shots[].characters。 */
     characters?: string[];
     /** 本镜道具资产 ID（asset_cards.id, kind=prop，白名单过滤后），写进 shotInputs.assetIds。 */
@@ -434,7 +439,8 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
                 resolvedDialogueMode,
                 customRule,
             );
-            const rawFrames = Math.round(shotMs / 1000 * fps);
+            // 原表的时码是已排定的镜头长度，不能再按对白字符数拉伸。
+            const rawFrames = Math.round((beat.timedSource?.seconds ?? shotMs / 1000) * fps);
             // H3 单段硬上限 15 秒：影策通用 fitDialogue 上限是 60 秒，台词一长就会拟合出
             // 16~23 秒的镜头，分段层的 maxClipFrames 只切多镜、切不开单镜自身超长，
             // 到编译器才被 4–15 秒校验拒收。这里在转帧处钳到 15 秒并留诊断，让问题前移到拆镜阶段。
@@ -485,7 +491,12 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
             };
             const speaker = String(beat.speaker || "").trim();
             const text = String(beat.dialogue || "").trim();
-            if (speaker && text) shot.dialogue = { speaker, text };
+            if (beat.timedSource) {
+                if (beat.timedSource.dialogues.length) {
+                    shot.dialogues = beat.timedSource.dialogues;
+                    shot.dialogue = shot.dialogues[0]; // 兼容只读单句的调用方
+                }
+            } else if (speaker && text) shot.dialogue = { speaker, text };
             else if (text && !speaker) diagnostics.push(`镜头「${beat.title}」有台词但没说话人，未写入对白`);
             // 分镜可拍性诊断：字段缺失不阻断（老数据仍能编译），但必须在 diagnostics 里看得见，
             // 否则又会回到「面板齐全、实际没内容」的假象。
@@ -519,7 +530,7 @@ export function planChapterStoryboard(input: ChapterStoryboardInput): Storyboard
         const targetSeconds = Number(input.episodeSeconds);
         const shotTarget = ShotTarget(targetSeconds, resolvedPacing);
         const lineTarget = LineTarget(targetSeconds, resolvedDialogueMode);
-        const actualLines = shots.filter(shot => shot.dialogue).length;
+        const actualLines = shots.reduce((count, shot) => count + (shot.dialogues?.length ?? Number(!!shot.dialogue)), 0);
         episodeTargets = {
             episodeSeconds: targetSeconds,
             shotTarget,
@@ -704,7 +715,9 @@ export function toSceneStoryboardOps(plan: StoryboardPlan, environmentOfScene: M
                 duration_frames: shot.duration_frames,
                 // 台词必须跟着镜头落库，否则对白逐字核查拿不到任何镜头台词。
                 // 契约白名单字段是复数 dialogues，结构 Array<{speaker,text}>（与 demand-beats 一致）。
-                ...(shot.dialogue ? { dialogues: [{ speaker: shot.dialogue.speaker, text: shot.dialogue.text }] } : {}),
+                ...(shot.dialogues?.length
+                    ? { dialogues: shot.dialogues.map(({ speaker, text }) => ({ speaker, text })) }
+                    : shot.dialogue ? { dialogues: [{ speaker: shot.dialogue.speaker, text: shot.dialogue.text }] } : {}),
                 // shot.characters 是 shot 级白名单字段（production-contract.ts）；非空才写。
                 ...(shot.characters?.length ? { characters: shot.characters } : {}),
                 // 分镜可拍性字段（影策 shot 级标注）：只在模型真的给了内容时才写，

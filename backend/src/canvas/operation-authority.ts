@@ -129,7 +129,7 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
         for (const field of ["directorEngine", "directorSourceHash"]) if (Array.isArray(deleted) && deleted.includes(field) || Object.hasOwn(incoming, field) && commandFingerprint(incoming[field]) !== commandFingerprint(previous[field])) throw collaborationError("FORMAL_CLIP_OWNED", withFieldEntry(field, `字段 ${field} 由 Backend 维护，不能直接修改编译身份`));
         // 正式 Clip 时长由制作稿 Shot 时长求和派生，不是可编辑配置（canvas-contracts.md:96）。
         // 只允许编译投影（runtimeWrite，不经过本函数）改写；画布手工 ops 改 duration 一律拒绝。
-        if (Object.hasOwn(incoming, "duration") && Number(incoming.duration) !== Number(previous.duration)) {
+        if (Array.isArray(deleted) && deleted.includes("duration") || Object.hasOwn(incoming, "duration") && Number(incoming.duration) !== Number(previous.duration)) {
             throw collaborationError("FORMAL_CLIP_DURATION_OWNED", withFieldEntry("duration", "正式 Clip 时长由制作台分镜派生，请在制作台调整镜头时长"));
         }
     };
@@ -145,7 +145,7 @@ export function prepareClientCanvasOperation(project: Record<string, unknown>, o
             protectFormal(previous, segment);
             if (previous.productionClipProjection) {
                 segment.productionClipProjection = structuredClone(previous.productionClipProjection);
-                for (const field of ["prompt", "referenceBindings", "directorEngine", "directorSourceHash", "h3CharacterGroups", "storyboardShots", "tailFrameContinuation", "motionContextEnabled", "audioReferenceMode", "autoVoiceGroupIds", "voiceReferenceNotes", "voiceOverrides"]) if (!Object.hasOwn(segment, field) && Object.hasOwn(previous, field)) segment[field] = structuredClone(previous[field]);
+                for (const field of ["duration", "prompt", "referenceBindings", "directorEngine", "directorSourceHash", "h3CharacterGroups", "storyboardShots", "tailFrameContinuation", "motionContextEnabled", "audioReferenceMode", "autoVoiceGroupIds", "voiceReferenceNotes", "voiceOverrides"]) if (!Object.hasOwn(segment, field) && Object.hasOwn(previous, field)) segment[field] = structuredClone(previous[field]);
             }
             checkPatch(previous, segment, undefined, H3_RUNTIME_SEGMENT_FIELDS);
             // 重排/完整替换可以省略只读字段，必须按稳定 ID 从后台继承，不能丢掉结果。

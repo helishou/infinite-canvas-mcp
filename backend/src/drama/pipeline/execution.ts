@@ -1,3 +1,4 @@
+import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { DEFAULT_STAGE_STALL_MS, STAGE_STALL_MS, MAX_ATTEMPTS, MAX_ATTEMPTS_HARD } from "./stages.js";
 
@@ -12,6 +13,7 @@ const DEPENDENCY_NOT_READY_CODES = [
     "H3_NODE_MISSING",          // 视频：还没拆镜编译
     "PROMPTS_NO_SEGMENTS",      // 提示词：制作稿还没有段
     "ASSETS_NO_SYNOPSIS",       // 资产：分集还没有剧本
+    "SEGMENT_VIDEO_WAITING_FOR_CLIP",
     "SEGMENT_PROMPT_EMPTY",     // 段视频：本段提示词还没写好，等 prompts 阶段
     "SEGMENT_UNKNOWN_REFERENCES", // 段视频：还有无效参考绑定，等资产/提示词阶段修正
 ] as const;
@@ -40,6 +42,7 @@ export function isLegacyTaskObservationError(error: unknown): boolean {
 
 /** Lost the claim before submission, or while awaiting its exact task. */
 export class StaleClaimError extends Error {}
+export class RejectedVideoSubmission extends Error {}
 
 export class StaleRetryError extends Error {
     constructor() { super("作业状态或失败记录已变化，请刷新后核对"); }
@@ -61,6 +64,9 @@ export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_i
 }
 
 export function jobObservationWait(job: Pick<JobRow, "status" | "task_id">, payload: Record<string, unknown>) {
+    if (job.status === "running" && job.task_id && payload.receiptMissingForTaskId === job.task_id) {
+        return "原任务已不可查，保留原任务号等待核验，不自动重发";
+    }
     return job.status === "running" && job.task_id && payload.awaitingObservationForTaskId === job.task_id
         ? "原任务状态暂不可核验，等待重新查询" : null;
 }
@@ -105,7 +111,8 @@ type Outcome =
     | { action: "dependency" | "failed"; message: string; delay?: number };
 
 export function classifyFailure(message: string, attempt: number): Outcome {
-    if (/^RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK):/.test(message)) {
+    if (message.includes("TASK_HISTORY_PRUNED")) return { action: "failed", message };
+    if (/^(?:RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK)|SEGMENT_VIDEO_(?:SNAPSHOT|TARGET)_MISMATCH|SEGMENT_PROMPT_TARGET_MISMATCH):/.test(message)) {
         return { action: "failed", message };
     }
     if (message === PAUSED_BY_USER) return { action: "reset", message };
@@ -119,7 +126,7 @@ export function classifyFailure(message: string, attempt: number): Outcome {
 interface ClaimPorts {
     store: Pick<PipelineStore, "liveEpisodeIdsOrNull" | "cancelById" | "log" | "job" | "jobPayload" | "taskStatus"
         | "succeed" | "fail" | "markPaused" | "deferDependency" | "failCircuit" | "setRetryAfter"
-        | "requeue" | "commitCurrentJob" | "setJobRecovery">;
+        | "requeue" | "commitCurrentJob" | "setJobRecovery" | "markRunning">;
     execute(): Promise<Record<string, unknown>>;
     ownsClaim(): boolean;
     afterCommit(retryAt?: number): void;
@@ -205,6 +212,7 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     const { store } = ports;
     const live = store.liveEpisodeIdsOrNull(job.drama_id);
     let outcome: Outcome;
+    let retireVideoSubmission = false;
     if (job.episode_id && live?.size && !live.has(job.episode_id)) outcome = { action: "deleted" };
     else if (job.attempt > MAX_ATTEMPTS_HARD) outcome = { action: "exhausted" };
     else {
@@ -213,6 +221,7 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
             outcome = { action: "done", result: (await withWatchdog(job, ports)) || {} };
         } catch (error) {
             if (error instanceof StaleClaimError) return;
+            retireVideoSubmission = error instanceof RejectedVideoSubmission;
             outcome = error instanceof TaskObservationPending
                 ? { action: "observe", taskId: error.taskId }
                 : classifyFailure(error instanceof Error ? error.message : String(error), job.attempt);
@@ -225,12 +234,27 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
         || current.episode_id !== job.episode_id || current.kind !== job.kind
         || store.jobPayload(current).directWrite
         || (outcome.action === "observe" && current.task_id !== outcome.taskId)
-        || (job.kind === "render" && outcome.action === "done" && current.task_id !== outcome.result.taskId)) {
+        || (["render", "segment_video"].includes(job.kind) && outcome.action === "done" && current.task_id !== outcome.result.taskId)) {
         store.log(job.drama_id, `忽略已重置作业的迟到结果 ${job.stage}/${job.kind} (${job.id})`, "warn", job.episode_id, job.id);
         return;
     }
     const retryAt = "delay" in outcome && outcome.delay !== undefined ? Date.now() + outcome.delay : undefined;
     if (store.commitCurrentJob(current, () => {
+        if (job.kind === "segment_video") {
+            if (retireVideoSubmission) {
+                store.markRunning(job.id, null);
+                store.setJobRecovery(job.id, {
+                    videoSubmission: undefined, awaitingObservationForTaskId: undefined,
+                    // Only a definitive engine rejection invalidates the pending pin.
+                    // Timeouts still recover the frozen request with its original version.
+                    ...(outcome.action === "failed" && outcome.message.includes(WORKFLOW_REVISION_CHANGED)
+                        ? { expectedWorkflowRevisions: undefined } : {}),
+                });
+            }
+            if (outcome.action === "done") store.setJobRecovery(job.id, {
+                videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined, expectedWorkflowRevisions: undefined,
+            });
+        }
         persistOutcome(store, job, outcome, retryAt);
         return true;
     })) ports.afterCommit(retryAt);

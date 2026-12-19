@@ -12,6 +12,13 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
     // compilation may collapse ordinary scenes, otherwise later numbers shift twice.
     const sceneOptions = { collapseSceneSlots: !legacyCompositeSlots, sceneDigest };
     const original = compileReferenceSubmission(project, source, composite ? {} : sceneOptions);
+    // The conflict digest identifies the editable text, before even the legacy collage
+    // cleanup. A sheet/scene projection may derive new text but cannot authorize the old draft.
+    const conflict = recordOf(segment.productionClipProjection).outfitPromptConflict;
+    const stale = conflict && cleaned.prompt !== segment.prompt
+        ? compileReferenceSubmission(project, segment).issues.find(issue => issue.code === "shot_outfit_prompt_stale")
+        : original.issues.find(issue => issue.code === "shot_outfit_prompt_stale");
+    if (stale && !original.issues.some(issue => issue.code === stale.code)) original.issues.push(stale);
     // Preserve both keys for snapshot verification even when one no longer occupies a model slot.
     const editableReferences = original.sceneReferenceAliases ? compileReferenceSubmission(project, source).references : original.references;
     if (!composite) return { compilation: original, composite: null, editableReferences };
@@ -22,7 +29,9 @@ export function compileH3Submission(project: Record<string, unknown>, segment: H
     const prompt = mappedPrompt.includes("A single submitted image is a composite storyboard sheet")
         ? mappedPrompt
         : appendToSection(mappedPrompt, "detailed_description", storyboardCompositeDirective(composite));
-    return { compilation: compileReferenceSubmission(project, { ...effectiveSegment, prompt }, sceneOptions), composite, editableReferences: original.references };
+    const compilation = compileReferenceSubmission(project, { ...effectiveSegment, prompt }, sceneOptions);
+    if (stale && !compilation.issues.some(issue => issue.code === stale.code)) compilation.issues.push(stale);
+    return { compilation, composite, editableReferences: original.references };
 }
 
 function withoutLegacyQuickStoryboard(segment: H3Segment): H3Segment {
@@ -61,9 +70,9 @@ export function collectH3Refs(segment: H3Segment, project: Record<string, unknow
 export function appendTailFramePrompt(prompt: string, fromClip: string, tailImageOrdinal = 1) {
     if (!Number.isInteger(tailImageOrdinal) || tailImageOrdinal < 1 || tailImageOrdinal > 9) throw new Error("无效的尾帧参考图片编号");
     const picture = `<Picture ${tailImageOrdinal}>`;
-    const definition = `${picture} is the ending frame from ${fromClip} and defines the required opening state of this segment.`;
+    const definition = `${picture} is the ending frame from ${fromClip} and is a soft continuity reference, not a pixel-locked opening frame.`;
     const retention = `${picture}: partially_preserved - the first frame must inherit the character pose, movement direction, scene layout, lighting and ongoing action state, including who holds each prop and the stage of any ongoing interaction. The next shot may change camera position or framing while preserving this physical state.`;
-    const cue = `Start this segment from the physical state shown in ${picture} from ${fromClip}, then continue the planned action. If the current storyboard shows a conflicting opening pose, prop ownership or action phase, the tail frame takes priority for the first-frame state; adapt the planned camera and composition to that state. Do not reset or repeat an action already completed in the preceding segment.`;
+    const cue = `Start this segment from the physical state shown in ${picture} from ${fromClip}, then continue the planned action. If the current storyboard calls for a different pose, prop ownership, or action phase, show the transition after the opening rather than jumping directly to that state. Match physical blocking even if the camera cuts or reframes. Do not reset or repeat an action already completed in the preceding segment.`;
     const withDefinition = appendToSection(prompt, "subject_definitions", definition);
     const withRetention = appendToSection(withDefinition, "retention_analysis", retention);
     return appendToSection(withRetention, "detailed_description", cue);

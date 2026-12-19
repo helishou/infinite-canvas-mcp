@@ -452,7 +452,10 @@ export function compileAchengDirector(input: DirectorProduction, directory: stri
                 const missingReference = entry.status === "DRAFT_MISSING_REFERENCES";
                 diagnostics.push({
                     code: missingReference ? "COMPILED_REFERENCE_NOT_READY" : "COMPILED_TARGET_INVALID",
-                    path: `artifacts.${targetId}.references`, targetId, message: String(message),
+                    path: `artifacts.${targetId}.${missingReference ? "references" : "prompt"}`, targetId,
+                    message: /^'[^'\s]+'$/.test(String(message))
+                        ? `Clip ${targetId} 的编译器查找不到字段或引用 ID ${String(message)}；先按该 Clip 的镜头核对主体、对白与参考绑定`
+                        : String(message),
                     severity: missingReference ? "warning" : "error", origin: "compiler",
                     blocksCompilation: !missingReference, blockingActions: [missingReference ? "generate" : "compile"],
                 });
@@ -567,12 +570,12 @@ function compilerHashesFor(runtimePath: string, overlayDirectory?: string): Ache
     return {
         h3: digestCompilerFiles([
             ...runtimeFiles(H3_COMPILER_FILES),
-            ...overlayFiles(["canvas_subject_prompt_v2.py", "source-contract.py", "live-compile.py"]),
+            ...overlayFiles(["canvas_subject_prompt_v2.py", "source-contract.py", "live-compile.py", "compat.py"]),
             ...sharedModule,
         ]),
         image: digestCompilerFiles([
             ...runtimeFiles(IMAGE_COMPILER_FILES),
-            ...overlayFiles(["live-compile.py"]),
+            ...overlayFiles(["live-compile.py", "compat.py"]),
             ...projectAssetFiles,
             ...sharedModule,
         ]),
@@ -586,11 +589,11 @@ function liveCompilerOverlay(runtimePath: string) {
         path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../../scripts/acheng"),
         path.resolve(process.cwd(), "../scripts/acheng"),
     ];
-    const directory = candidates.find(candidate => ["canvas_subject_prompt_v2.py", "source-contract.py", "live-compile.py"]
+    const directory = candidates.find(candidate => ["canvas_subject_prompt_v2.py", "source-contract.py", "live-compile.py", "compat.py"]
         .every(file => fs.existsSync(path.join(candidate, file))));
     if (!directory) return undefined;
     const digest = crypto.createHash("sha256");
-    for (const file of ["canvas_subject_prompt_v2.py", "source-contract.py", "live-compile.py"]) {
+    for (const file of ["canvas_subject_prompt_v2.py", "source-contract.py", "live-compile.py", "compat.py"]) {
         digest.update(file).update("\0").update(fs.readFileSync(path.join(directory, file))).update("\0");
     }
     const projectRoot = path.resolve(directory, "../..");

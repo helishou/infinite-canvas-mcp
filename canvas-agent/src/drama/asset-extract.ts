@@ -82,9 +82,9 @@ export function normalizeAssetName(value?: string): string {
 
 /**
  * 解析模型回包为设定列表；去重（同名同类型只留一个）、过滤空 appearance。
- * 容忍字段缺失与少量闲聊，但要求至少提取出一条，否则抛错让调用方走兜底。
+ * 默认要求至少一条。用户主动提取可接受明确的三个空数组，但不能把损坏回包算作空结果。
  */
-export function parseAssetExtract(text: string): ExtractedAsset[] {
+export function parseAssetExtract(text: string, options?: { allowEmpty?: boolean }): ExtractedAsset[] {
     const json = extractJson(text) as Record<string, unknown>;
     const out: ExtractedAsset[] = [];
     const seen = new Set<string>();
@@ -115,7 +115,9 @@ export function parseAssetExtract(text: string): ExtractedAsset[] {
     push("character", arr(json.characters));
     push("prop", arr(json.props));
     push("scene", arr(json.scenes));
-    if (!out.length) throw new Error("没有从剧本里提取出可建档的设定");
+    const explicitlyEmpty = options?.allowEmpty && [json.characters, json.props, json.scenes]
+        .every(items => Array.isArray(items) && items.length === 0);
+    if (!out.length && !explicitlyEmpty) throw new Error("模型未返回有效的设定清单");
     return out;
 }
 

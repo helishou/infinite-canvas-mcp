@@ -141,3 +141,67 @@ test("对账恢复跳过前置校验：制作稿已批准的老数据无需本�
         } finally { p.stop(); store.close(); }
     } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("every 首集提示词完成即可审批、允许出片，不发全局样片哨兵", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        store.upsert({ dramaId: "d1", status: "running", reviewMode: "every" });
+        const prompts = enqueue(store, "d1", "ep1", 1, "prompts");
+        const segmentPrompt = enqueue(store, "d1", "ep1", 1, "segment_prompt");
+        const video = enqueue(store, "d1", "ep1", 1, "video");
+        const later = enqueue(store, "d1", "ep2", 2, "video");
+        const laterPrompts = enqueue(store, "d1", "ep2", 2, "prompts");
+        store.succeed(laterPrompts.id, {});
+        store.succeed(prompts.id, {});
+        const allowed = (job: typeof video) => (p as any).jobAllowed(store.get("d1")!, job,
+            new Set(store.approvalTargets("d1", "approve")), new Set());
+        assert.throws(() => p.approve("d1", "ep1"), /所有剧情段视频提示词就绪后才能确认/);
+        assert.equal(allowed(video), false);
+        store.succeed(segmentPrompt.id, {});
+        p.approve("d1", "ep1");
+        assert.deepEqual(store.approvalTargets("d1", "approve"), ["ep1"]);
+        assert.equal(allowed(video), true);
+        assert.equal(allowed(later), false);
+        // Switching modes before a render must not reinterpret a prompt approval as a sample approval.
+        store.upsert({ dramaId: "d1", status: "running", reviewMode: "sample" });
+        assert.equal(allowed(later), false);
+    } finally { p.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("运行设置 sampleMode 覆盖 every：首集可直接出片，成片后才批准样片", async () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        store.upsert({ dramaId: "d1", status: "running", reviewMode: "every" });
+        await p.updateOptions("d1", { sampleMode: true });
+        const render = enqueue(store, "d1", "ep1", 1, "render");
+        const prompts = enqueue(store, "d1", "ep1", 1, "prompts");
+        const first = enqueue(store, "d1", "ep1", 1, "video");
+        store.succeed(prompts.id, {});
+        assert.equal((p as any).jobAllowed(store.get("d1")!, first, new Set(), new Set()), true);
+        assert.throws(() => p.approve("d1", "ep1"), /样片完成后才能确认样片/);
+        store.succeed(render.id, {});
+        p.approve("d1", "ep1");
+        assert.ok(store.approvalTargets("d1", "approve").includes("sample"));
+    } finally { p.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("样片未合成时，旧审批对账不产生跨集放行凭证", () => {
+    const { dir, file } = fixture();
+    const store = new PipelineStore(file);
+    const p = new DramaPipeline({ store, token: "t" });
+    try {
+        store.upsert({ dramaId: "d1", status: "running", reviewMode: "sample" });
+        enqueue(store, "d1", "ep1", 1, "render");
+        const prompts = enqueue(store, "d1", "ep2", 2, "prompts");
+        const later = enqueue(store, "d1", "ep2", 2, "video");
+        store.succeed(prompts.id, {});
+        p.approve("d1", "ep1", { skipReadinessCheck: true });
+        const approved = store.approvalTargets("d1", "approve");
+        assert.deepEqual(approved, ["ep1"]);
+        assert.equal((p as any).jobAllowed(store.get("d1")!, later, new Set(approved), new Set()), false);
+    } finally { p.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

@@ -271,3 +271,74 @@ test("非生产实体节点与缺失媒体明确跳过，不猜资产不造假�
             { ok: false, reason: "MEDIA_MISSING" });
     } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("v2 asset adoption creates a missing formal binding once and preserves pinned references", () => {
+    const { db, dir, episodeId, canvasId } = episodeEntityFixture();
+    const read = () => JSON.parse((db.db.prepare("SELECT draft_json FROM episode_productions WHERE episode_id=?").get(episodeId) as any).draft_json);
+    const save = (draft: unknown) => db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id=?").run(JSON.stringify(draft), episodeId);
+    try {
+        const draft = read();
+        const makeSubject = (id: string, entityId: string, pictureBindings: unknown[]) => ({ id,
+            entityRef: { ownerKind: "episode", ownerId: episodeId, kind: "scene", id: entityId }, pictureBindings });
+        Object.assign(draft.director.source, { version: 2, prompt_assembly: { version: 2 }, ledger: { contract_version: 2 },
+            subject_registry: [makeSubject("S1", "SC-1", [])] });
+        save(draft);
+        const input = { episodeId, assetId: "asset-scene", nodeId: "entity-scene", storageKey: "image:scene-new" };
+        const first = bindPipelineAssetImage(db, input);
+        const next = read();
+        const [binding] = next.director.source.subject_registry[0].pictureBindings;
+        assert.deepEqual(binding.sourceNode, { projectId: canvasId, nodeId: "entity-scene" });
+        assert.equal(binding.assetId, "asset-scene");
+        assert.deepEqual(binding.defaultFor, ["environment"]);
+        assert.notEqual(next.director.sourceHash, "seed");
+        assert.deepEqual(bindPipelineAssetImage(db, input), first);
+
+        const pinned = { ...binding, id: "pinned", sourceNode: { projectId: canvasId, nodeId: "other-scene" },
+            selection: { mode: "pinned", storageKey: "image:pin" } };
+        next.director.source.subject_registry[0].pictureBindings = [pinned];
+        save(next);
+        registerAdoptImage(db, dir, "image:second", Buffer.from("second-scene-image"));
+        bindPipelineAssetImage(db, { ...input, storageKey: "image:second" });
+        const reselect = bindPipelineAssetImage(db, input);
+        assert.ok(reselect.canvasRevision > first.canvasRevision);
+        assert.deepEqual(read().director.source.subject_registry[0].pictureBindings, [pinned]);
+        const node = (db.getCanvasProject(canvasId)!.nodes as any[]).find(n => n.id === "entity-scene");
+        assert.equal(node.metadata.sceneImage.storageKey, input.storageKey);
+    } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("asset adoption rolls back the node, receipt and notification if the draft cannot commit", () => {
+    const { db, dir, episodeId, canvasId } = episodeEntityFixture();
+    try {
+        const input = { episodeId, assetId: "asset-scene", nodeId: "entity-scene", storageKey: "image:scene-new" };
+        const revision = db.getCanvasProjectRevision(canvasId);
+        const readImage = () => (db.getCanvasProject(canvasId)!.nodes as any[]).find(n => n.id === "entity-scene").metadata.sceneImage;
+        const before = readImage();
+        const notifications: number[] = [];
+        db.onCanvasCommit(commit => notifications.push(commit.revision));
+        db.db.exec("CREATE TRIGGER fail_asset_draft BEFORE UPDATE ON episode_productions BEGIN SELECT RAISE(ABORT, 'draft write failed'); END");
+        assert.throws(() => bindPipelineAssetImage(db, input), /draft write failed/);
+        assert.equal(db.getCanvasProjectRevision(canvasId), revision);
+        assert.deepEqual(notifications, []);
+        assert.deepEqual(readImage(), before);
+        db.db.exec("DROP TRIGGER fail_asset_draft");
+        const result = bindPipelineAssetImage(db, input);
+        assert.deepEqual(notifications, [result.canvasRevision]);
+    } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("asset adoption rejects an unrelated formal node or altered archive before any write", () => {
+    const { db, dir, episodeId, canvasId } = episodeEntityFixture();
+    try {
+        db.applyCanvasProjectOperations(canvasId, undefined, [{ type: "add_node", id: "entity-other", nodeType: "scene", title: "另一场",
+            position: { x: 12, y: 26 }, width: 300, height: 200,
+            metadata: { productionEntity: { ownerKind: "episode", ownerId: episodeId, kind: "scene", entityId: "SC-2" } } }], { runtimeWrite: true });
+        const revision = db.getCanvasProjectRevision(canvasId);
+        const input = { episodeId, assetId: "asset-scene", nodeId: "entity-scene", storageKey: "image:scene-new" };
+        assert.throws(() => bindPipelineAssetImage(db, { ...input, nodeId: "entity-other" }), /ENTITY_MISMATCH/);
+        fs.writeFileSync(db.getMediaFile(input.storageKey)!.filePath, Buffer.from("xxxx-image-bytes"));
+        assert.throws(() => bindPipelineAssetImage(db, input), /MEDIA_INVALID/);
+        assert.equal(db.getCanvasProjectRevision(canvasId), revision);
+        assert.equal((db.db.prepare("SELECT revision FROM episode_productions WHERE episode_id=?").get(episodeId) as any).revision, 1);
+    } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});

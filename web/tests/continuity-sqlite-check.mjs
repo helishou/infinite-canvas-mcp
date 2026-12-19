@@ -32,7 +32,7 @@ const source = {
     subject_registry: [{ id: "SUB_CUI", kind: "character", entityRef: { ownerKind: "episode", ownerId: "ep", kind: "character", id: "C_CUI" }, pictureBindings: [] }],
     asset_plan: [], asset_cards: [], utterances: [],
     shots: ["翠子伸手抓住顺子", "院子空镜", "翠子再次出镜"].map((visual, i) => ({
-        id: "SH0" + (i + 1), scene_id: "SC02", source_scene_id: "SC02", timeline_id: "T", story_order: i, duration_frames: 96,
+        id: "SH0" + (i + 1), scene_id: "SC02", source_scene_id: "SC02", timeline_id: "T", story_order: i + 6, duration_frames: 96,
         subject_usages: i === 1 ? [] : [{ subjectId: "SUB_CUI", presentation: "visible", pictureBindingIds: [], referencePurpose: ["identity"], continuityFactIds: [], stateRequirements: [], localStartFrame: i === 0 ? 12 : 0, localEndFrame: i === 0 ? 60 : 96 }],
         camera: { framing: "MCU", attention_subject_ids: i === 1 ? [] : ["SUB_CUI"], editorial_reason: visual },
         visual, utterance_refs: [], reference_requirements: [], keyframes: [],
@@ -55,6 +55,15 @@ try {
         artifacts: [], assets: {}, shotInputs: {}, boundaries: [], executionAuthorized: false, unresolved: [], workflow: {},
     };
     await service.edit(episode.id, { operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    const emptyEpisode = { ...episode, id: "empty", title: "空账本", episodeNumber: 2, canvasId: "empty-canvas" };
+    db.createCanvasProject({ id: emptyEpisode.canvasId, title: emptyEpisode.title, nodes: [], connections: [] });
+    db.upsertDramaEpisode(emptyEpisode);
+    const emptySource = { ...source, ledger: { ...source.ledger, facts: [] }, subject_registry: source.subject_registry.map(subject => ({
+        ...subject, entityRef: { ...subject.entityRef, ownerId: emptyEpisode.id },
+    })) };
+    await service.edit(emptyEpisode.id, { operationId: "seed-empty", expectedRevision: 0, ops: [{ type: "set_director_production", director: {
+        ...director, source: emptySource, sourceHash: directorHash(emptySource),
+    } }] });
     console.log("Seeded production", service.get("ep").revision);
     registerDramaProductionRoutes(app, service, undefined, undefined, events);
     const canvas = new EpisodeProductionService(db, events, directory, true);
@@ -84,6 +93,78 @@ try {
         await tab.goto(url, { waitUntil: "domcontentloaded", timeout: 180000 });
         return tab;
     };
+    // Users reach the same ledger from the new Studio's primary navigation.
+    const emptyPage = await openEditor(origin + "/drama-studio?dramaId=drama&episodeId=empty&workspace=continuity");
+    const emptyGrid = emptyPage.locator("[data-continuity-timeline]");
+    await emptyGrid.locator('[data-continuity-register="SUB_CUI:SH03"]').click();
+    const observation = emptyGrid.locator("[data-continuity-observation]");
+    await observation.getByRole("textbox", { name: "跟踪项" }).fill("衣装");
+    await observation.getByRole("textbox", { name: "本镜确认的状态" }).fill("素白");
+    await emptyPage.getByRole("button", { name: "确认这次变化" }).click();
+    assert.deepEqual(service.get("empty").draft.director.source.ledger.facts, []);
+    await emptyPage.locator("[data-continuity-save-action]").click();
+    await emptyPage.getByText("已保存账本", { exact: true }).waitFor();
+    const emptySaved = service.get("empty").draft.director.source.ledger;
+    assert.equal(emptySaved.facts[0].object_id, "C_CUI");
+    assert.equal(emptySaved.initial[0].value, "unknown");
+    assert.deepEqual(emptySaved.events.map(row => [row.shot_id, row.before, row.after]), [["SH03", "unknown", "素白"]]);
+    await emptyPage.reload();
+    await emptyGrid.locator(`[data-continuity-track="${emptySaved.facts[0].id}:SH01"]`).getByText("尚未确认").waitFor();
+    if (process.env.CONTINUITY_PROOF_DIR) await emptyPage.screenshot({ path: join(process.env.CONTINUITY_PROOF_DIR, "studio-continuity-first-observation.png"), animations: "disabled" });
+    await emptyPage.context().close();
+
+    const entryPage = await openEditor(origin + "/drama-studio?dramaId=drama&episodeId=ep");
+    const tabs = entryPage.locator("[data-studio-episode-header] [data-studio-workspace]");
+    const entry = tabs.filter({ hasText: "连续性账本" });
+    await entry.waitFor();
+    assert.deepEqual(await tabs.allTextContents(), ["剧本", "连续性账本", "分镜", "成片"]);
+    await entry.click();
+    await entryPage.locator('[data-studio-continuity] [data-continuity-shot-id="SH01"]').waitFor();
+    assert.equal(await entry.getAttribute("aria-pressed"), "true");
+    assert.equal(await entryPage.locator("[data-studio-continuity] [data-production-inspector], [data-studio-continuity] [data-production-progress]").count(), 0);
+    assert.equal(await entryPage.getByRole("combobox", { name: "故事时间线", exact: true }).count(), 0);
+    assert.equal(await entryPage.getByRole("combobox", { name: "场次", exact: true }).count(), 0);
+    assert.equal(new URL(entryPage.url()).searchParams.get("workspace"), "continuity");
+    await entryPage.reload();
+    await entryPage.locator('[data-studio-continuity] [data-continuity-shot-id="SH01"]').waitFor();
+    await tabs.filter({ hasText: "分镜" }).click();
+    await entryPage.locator("[data-studio-segment-shots] button").last().dblclick();
+    await entryPage.locator('[data-studio-shot-id="SH03"] [data-studio-shot-continuity]').click();
+    await entryPage.locator('[data-continuity-shot-id="SH03"].is-selected').waitFor();
+    assert.equal(new URL(entryPage.url()).searchParams.get("target"), "shot:SH03");
+    assert.match(await entryPage.locator('[data-continuity-shot-id="SH01"]').innerText(), /镜头 1/);
+    assert.match(await entryPage.locator('[data-continuity-shot-id="SH03"]').innerText(), /镜头 3/);
+    assert.equal(await entryPage.locator("[data-continuity-view-selector]").count(), 0);
+    await entryPage.getByRole("button", { name: "只看变化" }).click();
+    await entryPage.locator("[data-continuity-shot-empty]").getByRole("button", { name: "清除筛选" }).click();
+    await entryPage.locator('[data-continuity-shot-id="SH03"]').waitFor();
+    await entryPage.locator("[data-continuity-open-issues]").click();
+    await entryPage.locator('[data-continuity-studio-view="issues"]').waitFor();
+    await entryPage.locator("[data-continuity-timeline-entry]").click();
+    await entryPage.locator("[data-continuity-open-records]").click();
+    const details = entryPage.locator(".continuity-extra-views");
+    assert.equal(await details.getAttribute("open"), null);
+    await details.locator("summary").click();
+    await details.getByRole("button", { name: "起止对照" }).click();
+    await entryPage.locator('[data-continuity-studio-view="timeline"]').waitFor();
+    await entryPage.locator("[data-continuity-timeline-entry]").click();
+    await entryPage.locator('[data-continuity-shot-id="SH03"].is-selected').waitFor();
+
+    // A single tracked subject is editable immediately, even with no logged events.
+    await entryPage.locator('[data-continuity-add="F_GRIP:SH01"]').waitFor();
+    await entryPage.locator('[data-continuity-add="F_GRIP:SH03"]').waitFor();
+    assert.equal(await entryPage.locator('[data-continuity-add="F_GRIP:SH02"]').count(), 0);
+    if (process.env.CONTINUITY_PROOF_DIR) await entryPage.screenshot({ path: join(process.env.CONTINUITY_PROOF_DIR, "new-studio-continuity.png"), animations: "disabled" });
+    await entryPage.setViewportSize({ width: 390, height: 844 });
+    for (const tab of await tabs.all()) {
+        const box = await tab.boundingBox();
+        assert.ok(box && box.x >= 0 && box.x + box.width <= 391, "tab must remain inside the mobile viewport");
+    }
+    await tabs.filter({ hasText: "剧本" }).click();
+    await entryPage.locator("[data-studio-continuity]").waitFor({ state: "detached" });
+    await entryPage.context().close();
+    console.log("Studio continuity: direct tab, ledger data, reload, mobile navigation passed.");
+
     page = await openEditor(studioUrl);
     const grid = page.locator("[data-continuity-timeline]");
     const routeError = page.getByRole("heading", { level: 1, name: "页面渲染出错", exact: true });
@@ -91,13 +172,13 @@ try {
     if (await routeError.isVisible()) throw new Error(await routeError.locator("..").textContent());
     await page.locator('[data-studio-continuity] [data-continuity-shot-id="SH03"].is-selected').waitFor();
     const opsPath = "/drama/episodes/ep/production/ops";
-    const otherPath = "/canvas/projects/canvas/production/ops";
+    const otherPath = opsPath;
     const writes = [];
     page.on("request", request => {
         if (request.method() === "POST" && new URL(request.url()).pathname.endsWith("/production/ops")) writes.push(request.postDataJSON());
     });
     const select = async (tab, name, text) => {
-        const picker = tab.locator('[data-continuity-inline-editor] .ant-select:has([aria-label="' + name + '"])');
+        const picker = tab.locator('.continuity-live-inspector .ant-select:has([aria-label="' + name + '"])');
         await picker.waitFor();
         await picker.evaluate(async el => {
             const popover = el.closest(".ant-popover");
@@ -108,10 +189,10 @@ try {
         const dropdown = tab.locator(".ant-select-dropdown").filter({ has: tab.locator('[id="' + list + '"]') });
         await dropdown.locator(".ant-select-item-option").filter({ hasText: text }).click();
     };
-    const inline = page.locator("[data-continuity-inline-editor]");
-    const close = tab => tab.locator("[data-continuity-inline-editor]").getByRole("button", { name: /关闭就地编辑/ }).click();
+    const inline = page.locator(".continuity-live-inspector");
     const save = page.locator("[data-continuity-save-action]");
-    const label = grid.locator(".continuity-event-label");
+    const inspectorSave = inline.locator("footer [data-continuity-save-action]");
+    const label = grid.locator(".continuity-cell-change");
     const track = grid.locator('[data-continuity-track="F_GRIP:SH01"]');
     const visible = async tab => {
         const rows = tab.locator("[data-continuity-timeline]");
@@ -140,6 +221,7 @@ try {
     };
     const write = async (revision, collections) => {
         const count = writes.length;
+        await inspectorSave.waitFor();
         const [response] = await Promise.all([
             page.waitForResponse(r => r.request().method() === "POST" && new URL(r.url()).pathname === opsPath),
             save.dblclick(),
@@ -161,7 +243,7 @@ try {
     const refresh = async state => {
         if (state === before) await page.reload({ waitUntil: "domcontentloaded", timeout: 150000 });
         await visible(page);
-        assert.equal(await grid.locator('[data-continuity-track="F_GRIP:SH03"]').innerText(), state);
+        assert.equal(await grid.locator('[data-continuity-track="F_GRIP:SH03"]').locator("strong").innerText(), state);
     };
     await visible(page);
 
@@ -172,24 +254,22 @@ try {
     await select(page, "初始状态", before);
     assert.equal(await confirm.isEnabled(), true);
     await inline.getByRole("button", { name: "取消新增" }).click();
-    await close(page);
     assert.equal(await save.count(), 0);
     assert.deepEqual((await verify(1)).initial, []);
-    const box = await track.boundingBox();
-    await track.click({ position: { x: Math.ceil(box.width * 36 / 96), y: 17 } });
+    await track.click();
     await inline.locator("[data-continuity-add-here]").click();
     await select(page, "初始状态", before);
     await select(page, "变化后", after);
     await confirm.click();
     await label.waitFor();
-    await close(page);
     assert.equal(writes.length, 0);
     const created = await write(2, ["initial", "events", "requirements", "coverage"]);
     assert.deepEqual(created.initial, [{ timeline_id: "T", fact_id: "F_GRIP", value: "not_holding" }]);
     assert.equal(created.events.length, 1);
     const [event] = created.events;
     assert.equal(event.shot_id, "SH01");
-    assert.equal(event.local_frame, 36);
+    assert.equal(event.local_frame, 12);
+    assert.equal(await grid.locator("[data-continuity-frame-slider], .continuity-axis").count(), 0);
     assert.equal(event.before, "not_holding");
     assert.equal(event.after, "holding");
     assert.deepEqual(created.requirements[0].event_ids, [event.id]);
@@ -197,18 +277,37 @@ try {
     assert.ok(created.coverage[0].source_digest);
     console.log("PASS: initial and first anchored change saved together");
     await refresh(after);
-    await label.click();
+    const locator = grid.getByRole("button", { name: /定位变化/ });
+    await locator.click();
+    const search = page.getByRole("textbox", { name: "搜索镜头、主体、状态或原因" });
+    await search.waitFor();
+    assert.equal(await page.locator('[data-continuity-shot-id="SH01"]').isVisible(), true);
+    await search.fill("找不到的变化");
+    assert.equal(await page.locator("[data-continuity-index-event]").count(), 0);
+    await search.fill("抓握状态");
+    const result = page.locator(`[data-continuity-index-event="${event.id}"]`);
+    await result.waitFor();
+    await page.keyboard.press("Escape");
+    await search.waitFor({ state: "hidden" });
+    assert.equal(await locator.evaluate(node => document.activeElement === node), true);
+    await locator.click();
+    await result.click();
+    await search.waitFor({ state: "hidden" });
+    assert.equal(await label.evaluate(node => document.activeElement === node), true);
+    assert.match(await page.locator('[data-continuity-shot-id="SH01"]').getAttribute("class"), /is-selected/);
+    assert.equal(writes.length, 1);
+    if (process.env.CONTINUITY_PROOF_DIR) await page.screenshot({ path: join(process.env.CONTINUITY_PROOF_DIR, "studio-continuity-located.png"), animations: "disabled" });
+    await inline.getByRole("button", { name: "编辑此事件" }).click();
     await select(page, "变化后", released);
-    await inline.locator("[data-continuity-frame-slider]").press("ArrowRight");
-    await close(page);
     const corrected = await write(3, ["events"]);
-    assert.deepEqual(corrected.events, [{ ...event, after: "released", local_frame: 37 }]);
+    assert.deepEqual(corrected.events, [{ ...event, after: "released", local_frame: event.local_frame }]);
     assert.deepEqual(corrected.coverage, created.coverage);
     console.log("PASS: correction preserves coverage");
     await refresh(released);
     const remove = async () => {
         await label.click();
-        await inline.getByRole("button", { name: "删除", exact: true }).click();
+        await inline.locator("[data-continuity-event-actions]").click();
+        await page.locator(".ant-popover:visible").getByRole("button", { name: /^删\s*除$/ }).click();
         const modal = page.locator(".ant-modal-confirm");
         await modal.getByRole("button", { name: /删\s*除/ }).click();
         await modal.waitFor({ state: "hidden" });
@@ -228,16 +327,14 @@ try {
     console.log("PASS: deletion and undo, no duplicate writes");
     // Two independent editors have read r4. Delay only the second request in
     // transit; both run through real authenticated HTTP handlers without mocks.
-    const other = await openEditor(origin + "/director/canvas?workspace=continuity");
+    const other = await openEditor(studioUrl);
     await visible(other);
     const draft = async (tab, state) => {
         const cell = tab.locator('[data-continuity-track="F_GRIP:SH01"]');
-        const bounds = await cell.boundingBox();
-        await cell.click({ position: { x: Math.ceil(bounds.width * 36 / 96), y: 17 } });
+        await cell.click();
         await tab.locator("[data-continuity-add-here]").click();
         await select(tab, "变化后", state);
         await tab.getByRole("button", { name: "确认这次变化" }).click();
-        await close(tab);
     };
     await draft(page, after);
     await draft(other, released);
@@ -265,9 +362,9 @@ try {
     assert.deepEqual(await verify(5), committed);
     assert.equal(service.operationReceipt(episode.id, otherCommand.operationId), undefined);
     assert.equal(committed.events.length, 1);
-    assert.equal(committed.events[0].local_frame, 36);
+    assert.equal(committed.events[0].local_frame, 12);
     const collision = otherCommand.ops[0].changes.find(c => c.collection === "events");
-    assert.equal(collision.value.local_frame, 36);
+    assert.equal(collision.value.local_frame, committed.events[0].local_frame);
     assert.notEqual(collision.id, committed.events[0].id);
     const duplicate = await fetch(backend + opsPath, {
         method: "POST", headers: { authorization: "Bearer " + config.token, "content-type": "application/json" },
@@ -276,7 +373,7 @@ try {
     assert.equal(duplicate.status, 400);
     assert.equal((await duplicate.json()).code, "EVENT_ANCHOR_OCCUPIED");
     assert.deepEqual(await verify(5), committed);
-    console.log("PASS: two editors at same frame, 409 with recovery, duplicate anchored write rejected");
+    console.log("PASS: two editors on the same shot, 409 with recovery, duplicate anchored write rejected");
     assert.deepEqual(errors, []);
 } catch (error) {
     if (page) console.log("UI:", (await page.locator("body").innerText().catch(() => "")).slice(0,1600));

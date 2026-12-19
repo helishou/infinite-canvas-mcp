@@ -9,7 +9,7 @@ import type { FinalPreviewShot } from "./studio-final-preview";
 export type FinalReviewNote = {
     /** 与 FinalPreviewShot.key 对应，用于回填输入框。 */
     shotId: string;
-    /** 展示用镜号（story_order + 1）。 */
+    /** 展示用的本集镜号；回填和导演核销使用稳定镜 key。 */
     no: number;
     text: string;
     at: string;

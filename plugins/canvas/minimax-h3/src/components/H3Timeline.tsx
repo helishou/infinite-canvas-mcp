@@ -31,10 +31,10 @@ const PICTURE_PURPOSE_LABELS: Record<string, string> = {
 import { defaultPrompt } from "../constants";
 import { compactSegmentStarts } from "../hooks/useH3Segments";
 import { applyH3GlobalSettings } from "../services/h3-global-settings";
-import { displayReferenceName, inferReferenceRole, refsForSegment, refsForSubmission, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
+import { displayReferenceName, fixedManualArchiveImage, inferReferenceRole, refsForSegment, refsForSubmission, sameReferenceUse, upsertCharacterGroup, withSegmentRefs } from "../services/h3-data";
 import { addStoryboardShot, assignStoryboardShotRef, H3_STORYBOARD_MIN_DURATION, insertStoryboardShotAfter, isStoryboardModeEnabled, moveStoryboardShotBetweenSegments, reorderStoryboardShots, removeStoryboardShot, setStoryboardBoundary, setStoryboardMode, storyboardRefsForSegment, storyboardTrackItems, supportsStoryboardTrack, swapStoryboardReferences, syncStoryboardPrompt } from "../services/h3-storyboard-track";
 import { sameRef } from "../services/h3-compatibility";
-import { H3_RUNTIME_REF_LIMITS, isH3OutputVideoDrop, normalizeDroppedH3Ref, readCharacterGroupFromDrop } from "../services/h3-refs";
+import { H3_RUNTIME_REF_LIMITS, isH3OutputVideoDrop, normalizeDroppedH3Ref, readCharacterGroupFromDrop, readH3ReferenceOrigin, writeH3ReferenceOrigin } from "../services/h3-refs";
 import { H3Icon } from "./H3Icon";
 import { H3ClipCard } from "./H3ClipCard";
 import { h3ThemeVars } from "../h3-theme";
@@ -97,6 +97,7 @@ type H3TimelineProps = {
     segments: H3Segment[];
     selected?: H3Segment;
     total: number;
+    displayReference?: (segment: H3Segment, ref: H3Ref) => H3Ref;
     onRemoveRef: (segmentId: string, ref: H3Ref) => void;
     onEditRef: (segmentId: string, ref: H3Ref) => void;
     onRequestReplaceRef: (segmentId: string, ref: H3Ref) => void;
@@ -112,7 +113,7 @@ type H3TimelineProps = {
     fmt: (value: number) => string;
 };
 
-export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEditRef, onRequestReplaceRef, onRequestPickRef, onRequestPickStoryboardShot, pickingShotKey, onSegmentChange, pickingKey, onPlayAll, fmt }: H3TimelineProps) {
+export function H3Timeline({ ctx, segments, selected, total, displayReference, onRemoveRef, onEditRef, onRequestReplaceRef, onRequestPickRef, onRequestPickStoryboardShot, pickingShotKey, onSegmentChange, pickingKey, onPlayAll, fmt }: H3TimelineProps) {
     const locale = useH3Locale();
     const defaults = useDefaultParams();
     const metadata = ctx.node.metadata || {};
@@ -511,11 +512,10 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
             characterVoiceStorageKey: characterGroup.voice?.storageKey,
             characterVoiceAssetId: characterGroup.voice?.assetId,
             defaultVoiceEnabled: characterGroup.voiceEnabled,
-        } : ref));
-        event.dataTransfer.setData("application/x-infinite-canvas-ref-source", segment.id);
-        // 同 clip 内 reorder 走 move 语义；外 clip / 外部拖入走 copy。target 槽只能识别位置，
-        // 拿不到"目标空 / 已占"，所以 move 本身不区分 move/swap，全部在 addRef 里根据目标槽现状判定。
-        event.dataTransfer.setData("application/x-infinite-canvas-ref-source-index", String(refIndex));
+        } : (displayReference?.(segment, ref) || ref)));
+        if (ref.bindingId) writeH3ReferenceOrigin(event.dataTransfer, {
+            projectId: ctx.projectId, nodeId: ctx.node.id, segmentId: segment.id, bindingId: ref.bindingId,
+        });
     };
     const clearDropTarget = useCallback(() => setDropTargetKey(null), []);
     // 拖动过程中实时高亮目标槽；用 data-* 找 cell，避免依赖 children 索引
@@ -537,10 +537,10 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
         event.stopPropagation();
         clearDropTarget();
         // 来源信息：判断"同 clip reorder" vs "跨 clip / 外部 copy"
-        const sourceSegmentId = event.dataTransfer.getData("application/x-infinite-canvas-ref-source");
-        const sourceIndexRaw = event.dataTransfer.getData("application/x-infinite-canvas-ref-source-index");
-        const sourceIndex = sourceIndexRaw !== "" ? Number(sourceIndexRaw) : -1;
-        const sourceSegment = sourceSegmentId ? segments.find((item) => item.id === sourceSegmentId) : null;
+        const origin = readH3ReferenceOrigin(event.dataTransfer, ctx.projectId, ctx.node.id);
+        const sourceSegment = origin ? segments.find((item) => item.id === origin.segmentId) : undefined;
+        const sourceRef = sourceSegment && refsForSegment(sourceSegment).find((item) => item.bindingId === origin?.bindingId);
+        if (origin && !sourceRef) return; // The original binding changed during the drag.
         // 优先用光标下的元素精确判定落在哪个 clip / 哪个槽
         const clipEl = (event.target as HTMLElement).closest<HTMLElement>(".minimax-ref-clip");
         const gridEl = clipEl?.parentElement?.closest<HTMLElement>(".minimax-ref-grid") || (event.target as HTMLElement).closest<HTMLElement>(".minimax-ref-grid");
@@ -577,7 +577,7 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
         const mode = String(target.taskMode || target.mode || "ref2va");
         if (mode === "t2v") return;
         const characterPayload = event.dataTransfer.getData("application/x-infinite-canvas-ref");
-        if (sourceSegment && sourceSegment.id !== target.id) {
+        if (sourceSegment?.id !== target.id) {
             let characterGroup: ReturnType<typeof readCharacterGroupFromDrop>;
             try {
                 characterGroup = readCharacterGroupFromDrop(event);
@@ -594,12 +594,16 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
                 if (String(payload.type || payload.kind || "").toLowerCase() === "character") return;
             } catch { /* ordinary media drops continue below */ }
         }
-        const sourceRef = sourceSegment && sourceIndex >= 0 ? refsForSegment(sourceSegment)[sourceIndex] : undefined;
         // Internal drops already have the authoritative binding, including its
         // role and storage key. Parsing the external payload used to lose both
         // storage-only references and explicit roles such as "blocking".
-        const ref = sourceRef ? (sourceSegment!.id === target.id ? sourceRef : { ...sourceRef, bindingId: undefined })
-            : normalizeDroppedH3Ref(event);
+        const dropped = sourceRef ? undefined : normalizeDroppedH3Ref(event);
+        // A cross-Clip copy is a new manual input: pin the image actually
+        // shown in the source slot. Moving within the same Clip stays raw.
+        const displayedSource = sourceSegment && sourceRef ? displayReference?.(sourceSegment, sourceRef) || sourceRef : undefined;
+        const ref = sourceRef ? (sourceSegment!.id === target.id ? sourceRef
+            : fixedManualArchiveImage({ ...(displayedSource || sourceRef), bindingId: undefined }, !!sourceRef.nodeId && ctx.getNode(sourceRef.nodeId)?.type === "scene"))
+            : dropped && fixedManualArchiveImage(dropped, !!dropped.nodeId && ctx.getNode(dropped.nodeId)?.type === "scene");
         if (!ref) return;
         if (mode !== "ref2va" && ref.type !== "image") return;
         // Resolve source/target by binding, then move in the order the user sees.
@@ -635,14 +639,13 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
         }
         // 跨 clip / 外部拖入：copy 语义。
         const sameTypeCount = targetRefs.filter((item) => item.type === ref.type).length;
-        const duplicated = targetRefs.some(item => (ref.storageKey ? item.storageKey === ref.storageKey : Boolean(ref.url) && item.url === ref.url)
-            && inferReferenceRole(item) === inferReferenceRole(ref) && (item.usage || "reference") === (ref.usage || "reference"));
+        const duplicated = targetRefs.some(item => sameReferenceUse(item, ref));
         if (sameTypeCount >= (ref.type === "image" ? maxImages : 3) || duplicated) return;
         const insertAt = targetIndex >= 0 && targetIndex <= targetRefs.length ? targetIndex : targetRefs.length;
         targetRefs.splice(insertAt, 0, ref);
         const updated = withSegmentRefs(target, targetRefs);
         const inserted = updated.referenceBindings?.find(item => !targetRefs.some(previous => previous.bindingId === item.id)
-            && (ref.storageKey ? item.storageKey === ref.storageKey : item.url === ref.url) && item.role === inferReferenceRole(ref));
+            && sameReferenceUse({ ...item, type: ref.type, name: item.label, url: item.url || "" }, ref));
         updated.referenceOrder = targetRefs.flatMap(item => item.bindingId || (item === ref ? inserted?.id : undefined) || []);
         onSegmentChange(updated, true);
     };
@@ -764,7 +767,7 @@ export function H3Timeline({ ctx, segments, selected, total, onRemoveRef, onEdit
                 }}
                 className={`minimax-ref-clip ${ref ? "has-ref" : "is-empty"} ${isAddSlot ? "is-add-slot" : ""} ${pickingKey === `${segment.id}:${refIndex}` ? "is-picking" : ""} ${isGrouped ? "is-character-group" : ""} ${ref?.role === "character_voice" ? "is-character-voice" : ""} ${overLimit ? "is-over-limit" : ""} ${dropTargetKey === `${segment.id}:${refIndex}` ? "is-drop-target" : ""}`}
                 title={ref ? `双击编辑参考素材职责${overLimit ? `（已超出 H3 运行上限：图片最多 ${H3_RUNTIME_REF_LIMITS.image} 张、视频/音频最多 ${H3_RUNTIME_REF_LIMITS.video} 个，运行会报错）` : ""}` : pickingKey === `${segment.id}:${refIndex}` ? "在画布上点选节点作为参考（Esc 取消）" : "点击进入画布选节点模式，挑一个节点作为参考（也可直接拖素材进来）"}
-            >{ref ? <><TimelineReferenceMedia ctx={ctx} refItem={ref} /><span className="minimax-ref-role" title={picturePurpose ? `正式图片用途：${picturePurpose}` : "参考职责"}>{picturePurpose || REFERENCE_ROLE_LABELS[ref.role || "other"] || "未分类"}</span><span className="minimax-ref-counts">{displayReferenceName(ref, entry?.ordinal || index + 1, label)}</span><button type="button" title="移除参考" onClick={(event) => { event.stopPropagation(); onRemoveRef(segment.id, ref); }} onDoubleClick={(event) => event.stopPropagation()}>×</button></> : <><H3Icon name={isAddSlot ? "plus" : "paperclip"} /><span>{pickingKey === `${segment.id}:${index}` ? "选择中…" : label}</span></>}</div>;
+            >{ref ? <><TimelineReferenceMedia ctx={ctx} refItem={displayReference?.(segment, ref) || ref} /><span className="minimax-ref-role" title={picturePurpose ? `正式图片用途：${picturePurpose}` : "参考职责"}>{picturePurpose || REFERENCE_ROLE_LABELS[ref.role || "other"] || "未分类"}</span><span className="minimax-ref-counts">{displayReferenceName(ref, entry?.ordinal || index + 1, label)}</span><button type="button" title="移除参考" onClick={(event) => { event.stopPropagation(); onRemoveRef(segment.id, ref); }} onDoubleClick={(event) => event.stopPropagation()}>×</button></> : <><H3Icon name={isAddSlot ? "plus" : "paperclip"} /><span>{pickingKey === `${segment.id}:${index}` ? "选择中…" : label}</span></>}</div>;
         })}</div>;
     };
     const renderStoryboardTrack = (segment: H3Segment) => {

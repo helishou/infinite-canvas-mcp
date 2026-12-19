@@ -17,17 +17,29 @@ export function hasExplicitOpeningStoryboard(director: DirectorProduction, segme
     return Boolean(input && input.keyframePolicy !== "none" && input.keyframeAssetId);
 }
 
+export const CROSS_SCENE_CUT_REASON = "跨叙事场次默认切镜；如需同一动作跨场承接，可显式开启尾帧参考。";
+
 export function defaultDirectorBoundary(director: DirectorProduction, from: string, to: string,
-    options: { destination?: Row; shotInputs?: Record<string, unknown>; shots?: unknown } = {}) {
+    options: { predecessor?: Row; destination?: Row; shotInputs?: Record<string, unknown>; shots?: unknown } = {}) {
     const destination = options.destination || rows(director.source.segments).find(segment => String(segment.id || "") === to);
+    const predecessor = options.predecessor || rows(director.source.segments).find(segment => String(segment.id || "") === from);
+    const shotRows = rows(options.shots ?? director.source.shots);
+    const sceneAt = (segment: Row | undefined, edge: "start" | "end") => {
+        const ids = Array.isArray(segment?.shot_ids) ? segment.shot_ids : [];
+        const id = edge === "start" ? ids[0] : ids.at(-1);
+        const shot = id === undefined ? undefined : shotRows.find(item => String(item.id || "") === String(id));
+        return String(shot?.source_scene_id || shot?.scene_id || "");
+    };
+    const outgoingScene = sceneAt(predecessor, "end"), incomingScene = sceneAt(destination, "start");
+    const crossScene = Boolean(outgoingScene && incomingScene && outgoingScene !== incomingScene);
     const explicitOpening = hasExplicitOpeningStoryboard(director, destination, options.shotInputs, options.shots);
     return {
         from, to,
-        tailFrame: !explicitOpening,
+        tailFrame: !explicitOpening && !crossScene,
         motionContext: false,
         videoContinuation: false,
         reason: explicitOpening
             ? "目标 Clip 已有明确首帧分镜图，沿用该首帧。"
-            : "默认引用前段尾帧承接下一 Clip 的动作与场景状态；Motion Context 保持关闭。",
+            : crossScene ? CROSS_SCENE_CUT_REASON : "默认引用前段尾帧承接下一 Clip 的动作与场景状态；Motion Context 保持关闭。",
     };
 }

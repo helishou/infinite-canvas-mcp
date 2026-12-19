@@ -1,4 +1,6 @@
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
+import { compileH3Submission } from "./canvas/h3-clip-compilation.js";
+import { normalizeTaskMode } from "./canvas/h3-run-input.js";
 import { executeDirectorSubagentTool } from "@basketikun/canvas-agent/agent/delegation";
 import { productionToolNames, executeProductionTool } from "@basketikun/canvas-agent/drama/production-tools";
 import { studioToolNames, studioToolSchemas, studioToolDescriptions, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
@@ -997,8 +999,12 @@ async function executeDirectCanvasTool(
   if (name === "canvas_next") {
     const target = await resolveMcpProjectIdWithUniqueFallback(config, state, input.projectId, getBrowserActiveProjectId);
     if (!target.projectId) throw Object.assign(new Error("当前会话没有活动画布；请先选择目标画布，或在 canvas_next 传 projectId"), { code: "PROJECT_SELECTION_REQUIRED" });
-    const project = await fetchCurrentCanvasProject(config, target.projectId);
-    return buildCanvasNext(project as Record<string, unknown>, input, backendApi);
+    const scope = new URLSearchParams({ view: "mcp-next", nodeId: String(input.nodeId || "") });
+    const { project, selectedOutputs } = await backendApi.get<{
+      project: Record<string, unknown>; selectedOutputs?: Array<{ nodeId: string; segmentId: string; state: CanvasNextClip["outputState"] }>;
+    }>(`/canvas/projects/${encodeURIComponent(target.projectId)}?${scope}`, signal);
+    const outputs = new Map((selectedOutputs || []).map(row => [JSON.stringify([row.nodeId, row.segmentId]), row.state]));
+    return buildCanvasNext(project, outputs, input, backendApi, signal);
   }
   if (name === "canvas_inspect")
     return inspectCanvasContext(config, backendApi, state, input, getBrowserActiveProjectId);
@@ -1763,7 +1769,13 @@ function registerBackendCanvasTools(
       return textResult({ ok: true, folder: saved.folder || folder });
     },
   );
+  const episodeSourceFields = {
+    sourceFormat: z.enum(["novel", "script", "storyboard"]).optional().describe("原文格式：小说、剧本或分镜稿"),
+    sourceText: z.string().optional().describe("分集原文；创建时与 chapterIds 二选一"),
+  };
   const dramaCreateEpisodeSchema = z.object({
+    ...episodeSourceFields,
+    chapterIds: z.array(z.string().min(1)).min(1).max(12).optional().describe("关联已有剧目章节；与 sourceText 二选一"),
     dramaId: z
       .string()
       .trim()
@@ -1787,6 +1799,7 @@ function registerBackendCanvasTools(
       .describe("绑定的画布 ID；不传或 null 表示暂不绑定。画布只能绑定一集"),
   });
   const dramaUpdateEpisodeSchema = z.object({
+    ...episodeSourceFields,
     episodeId: z.string().trim().min(1).describe("分集 ID"),
     episodeNumber: z
       .number()
@@ -1839,6 +1852,9 @@ function registerBackendCanvasTools(
     },
     async (rawInput: Record<string, unknown>) => {
       const input = toolInputSchemas.drama_list_episodes.parse(rawInput);
+      if (input.keyword) return textResult(await backendApi.get(`/drama/projects/search?${new URLSearchParams({
+        keyword: input.keyword, limit: String(input.pageSize), ...(input.dramaId ? { dramaId: input.dramaId } : {}),
+      })}`));
       const active = input.dramaId ? undefined : await resolveMcpDramaId(state, backendApi, getBrowserActiveProjectId);
       const dramaId = String(input.dramaId || active?.dramaId || "").trim();
       if (!dramaId) throw new Error("当前网页活动画布没有所属剧目；请打开剧目画布或调用 drama_set_active_project 显式选择");
@@ -1870,14 +1886,13 @@ function registerBackendCanvasTools(
     },
     async (rawInput: Record<string, unknown>) => {
       const input = dramaCreateEpisodeSchema.parse(rawInput);
-      const result = await backendApi.createDramaEpisode(input.dramaId, {
-        episodeNumber: input.episodeNumber,
-        title: input.title,
-        synopsis: input.synopsis,
-        fullPlot: input.fullPlot,
-        canvasId: input.canvasId,
-      });
-      return textResult(result);
+      const { dramaId, ...data } = input;
+      const result = await backendApi.createDramaEpisode(dramaId, data) as Record<string, any>;
+      const episode = recordOf(result.episode);
+      if (!episode.id || result.ok === false) return textResult(result);
+      const { sourceText, fullPlot: _fullPlot, ...summary } = episode;
+      return textResult({ ok: true, episode: summary, hasSource: Boolean(String(sourceText || "").trim() || (Array.isArray(episode.chapterIds) && episode.chapterIds.length)),
+        nextRead: { tool: "drama_get_episode", input: { episodeId: episode.id, view: "summary" } } });
     },
   );
   server.registerTool(
@@ -1899,6 +1914,7 @@ function registerBackendCanvasTools(
           episodeNumber: episode.episodeNumber,
           title: episode.title,
           canvasId: episode.canvasId ?? null,
+          sourceFormat: episode.sourceFormat,
         },
         updatedFields: Object.keys(patch),
         nextRead: { tool: "drama_get_episode", input: { episodeId, view: "summary" } },
@@ -3484,8 +3500,8 @@ function activeMediaKeyOf(node: Record<string, unknown>): string | undefined {
   return key || undefined;
 }
 
-const CLIP_RUNNING_STATUSES = new Set(["queued", "running"]);
-const CLIP_FAILED_STATUSES = new Set(["failed", "cancelled"]);
+const CLIP_RUNNING_STATUSES = new Set(["queued", "running", "loading"]);
+const CLIP_FAILED_STATUSES = new Set(["failed", "cancelled", "error"]);
 
 type CanvasNextClip = {
   nodeId: string;
@@ -3495,9 +3511,12 @@ type CanvasNextClip = {
   taskId: string;
   taskStatus?: string;
   promptChars: number;
+  taskMode: string;
   referenceCount: number;
   characterGroups: number;
+  referenceError?: string;
   hasResult: boolean;
+  outputState?: "current" | "outdated" | "unverified" | "archive_missing";
   firstResultKey?: string;
   outdated: boolean;
   failure?: Record<string, unknown>;
@@ -3513,8 +3532,10 @@ type CanvasNextClip = {
  */
 async function buildCanvasNext(
   project: Record<string, unknown>,
+  outputs: Map<string, CanvasNextClip["outputState"]>,
   input: Record<string, unknown>,
   backend: ReturnType<typeof createBackendClient>,
+  signal?: AbortSignal,
 ) {
   const projectId = String(project.id || "");
   const revision = Number(project.revision || 0);
@@ -3522,28 +3543,53 @@ async function buildCanvasNext(
   const onlyNodeId = String(input.nodeId || "");
   const nodes = nodesOf(project);
   const h3Nodes = nodes.filter((node) =>
-    isH3NodeType(effectiveCanvasNodeType(node as never))
+    isH3NodeType(effectiveCanvasNodeType(node))
+    && !recordOf(node.metadata).productionArchiveLabel
     && (!onlyNodeId || String(node.id || "") === onlyNodeId));
+  if (onlyNodeId && !h3Nodes.length) throw Object.assign(new Error("指定的 H3 节点不在当前画布中，或已归档"), { code: "H3_NODE_MISSING" });
   const characterNodes = nodes.filter((node) => String(node.type || "") === "character");
   const sceneNodes = nodes.filter((node) => String(node.type || "") === "scene");
 
+  const requiredByNode = new Map<string, Set<string>>();
   const clips: CanvasNextClip[] = h3Nodes.flatMap((node) => {
     const metadata = recordOf(node.metadata);
     const segments = Array.isArray(metadata.segments) ? metadata.segments.map(recordOf) : [];
     return segments.map((segment) => {
       const bindings = Array.isArray(segment.referenceBindings) ? segment.referenceBindings.map(recordOf) : [];
-      const results = Array.isArray(segment.results) ? segment.results.map(recordOf) : [];
+      const activeBindings = bindings.filter(binding => binding.enabled !== false);
+      const groups = Object.values(recordOf(segment.h3CharacterGroups)).map(recordOf);
+      const referenceNodes = [
+        ...activeBindings.filter(binding => !binding.storageKey).map(binding => String(binding.sourceNodeId || binding.nodeId || "")),
+        ...groups.filter(group => group.enabled !== false && Array.isArray(group.outfits) && group.outfits.some(raw => {
+          const outfit = recordOf(raw);
+          return outfit.enabled !== false && !outfit.storageKey;
+        })).map(group => String(group.characterNodeId || "")),
+      ];
+      const target = `${String(node.id || "")}/${String(segment.id || "")}`;
+      for (const nodeId of referenceNodes.filter(Boolean)) {
+        const targets = requiredByNode.get(nodeId) || new Set<string>();
+        targets.add(target);
+        requiredByNode.set(nodeId, targets);
+      }
+      const resultStorageKey = String(segment.resultStorageKey || "").trim();
+      const taskMode = String(segment.taskMode || segment.mode || metadata.taskMode || metadata.mode || "").toLowerCase();
+      const { compilation } = compileH3Submission(project, segment, normalizeTaskMode(taskMode));
+      const referenceError = compilation.issues.find(issue => issue.severity === "error");
+      const outputState = outputs.get(JSON.stringify([String(node.id || ""), String(segment.id || "")]));
       return {
         nodeId: String(node.id || ""),
         segmentId: String(segment.id || ""),
         title: String(segment.title || ""),
         status: String(segment.status || "idle"),
-        taskId: String(segment.runtimeTaskId || ""),
+        taskId: String(segment.parentTaskId || segment.runtimeTaskId || ""),
         promptChars: String(segment.prompt || "").trim().length,
-        referenceCount: bindings.filter((binding) => binding.enabled !== false).length,
+        taskMode,
+        referenceError: referenceError?.message,
+        referenceCount: compilation.references.length,
         characterGroups: Object.keys(recordOf(segment.h3CharacterGroups)).length,
-        hasResult: results.length > 0,
-        firstResultKey: String(recordOf(results[0]).storageKey || "") || undefined,
+        hasResult: outputState === "current",
+        outputState,
+        firstResultKey: resultStorageKey || undefined,
         outdated: segment.inputOutdated === true,
       } satisfies CanvasNextClip;
     });
@@ -3551,27 +3597,43 @@ async function buildCanvasNext(
 
   // 有任务号才查一次任务表；结果用于纠正节点里可能过期的段状态。
   const taskIds = [...new Set(clips.map((clip) => clip.taskId).filter(Boolean))];
-  let taskReads = 0;
+  let missingTaskIds: string[] = [];
   if (taskIds.length) {
-    taskReads = 1;
-    const tasks = (await listTasksFromBackend(backend, { taskIds, limit: taskIds.length }).catch(() => ({ tasks: [] }))).tasks;
-    const byId = new Map(tasks.map((task) => [String(task.taskId || ""), task]));
+    const response = await listTasksFromBackend(backend, { taskIds, projectId, limit: taskIds.length }, signal).catch(() => {
+      throwIfMcpCancelled(signal);
+      return null;
+    });
+    const byId = new Map((response?.tasks || []).map((task) => [String(task.taskId || ""), task]));
+    missingTaskIds = taskIds.filter(id => !byId.has(id));
     for (const clip of clips) {
+      if (!clip.taskId) continue;
       const task = byId.get(clip.taskId);
-      if (!task) continue;
+      if (!task) {
+        clip.hasResult = false;
+        continue;
+      }
       clip.taskStatus = String(task.status || "");
       if (recordOf(task.failure).code) clip.failure = recordOf(task.failure);
-      if (CLIP_FAILED_STATUSES.has(clip.taskStatus)) clip.status = clip.taskStatus;
-      else if (clip.taskStatus === "awaiting_confirmation") clip.status = "awaiting_confirmation";
-      else if (CLIP_RUNNING_STATUSES.has(clip.taskStatus)) clip.status = clip.taskStatus;
-      else if (clip.taskStatus === "succeeded") clip.hasResult = true;
+      if (CLIP_FAILED_STATUSES.has(clip.taskStatus) || clip.taskStatus === "awaiting_confirmation"
+          || CLIP_RUNNING_STATUSES.has(clip.taskStatus)) {
+        clip.status = clip.taskStatus;
+        clip.hasResult = false;
+      }
     }
   }
 
-  const missingIdentity = characterNodes.filter((node) => !activeMediaKeyOf(node)).map((node) => String(node.id || ""));
-  const missingScene = sceneNodes.filter((node) => !activeMediaKeyOf(node)).map((node) => String(node.id || ""));
+  const missingReferenced = (candidates: typeof nodes) => candidates
+    .map(node => ({ node, nodeId: String(node.id || "") }))
+    .filter(({ node, nodeId }) => requiredByNode.has(nodeId) && !activeMediaKeyOf(node))
+    .map(({ nodeId }) => nodeId);
+  const missingIdentity = missingReferenced(characterNodes);
+  const missingScene = missingReferenced(sceneNodes);
+  const unusedMissingMedia = [...characterNodes, ...sceneNodes]
+    .filter(node => !requiredByNode.has(String(node.id || "")) && !activeMediaKeyOf(node))
+    .map(node => String(node.id || ""));
   const noPrompt = clips.filter((clip) => clip.promptChars === 0);
-  const noReference = clips.filter((clip) => clip.referenceCount === 0 && clip.characterGroups === 0);
+  const noReference = clips.filter(clip => clip.referenceError ||
+    (!["t2v", "t2va"].includes(clip.taskMode) && clip.referenceCount === 0));
   const running = clips.filter((clip) => CLIP_RUNNING_STATUSES.has(clip.status));
   const waitingConfirmation = clips.filter((clip) => clip.status === "awaiting_confirmation");
   const failed = clips.filter((clip) => CLIP_FAILED_STATUSES.has(clip.status));
@@ -3579,7 +3641,7 @@ async function buildCanvasNext(
 
   const stage = !h3Nodes.length
     ? "clip-plan"
-    : clips.length && clips.every((clip) => clip.hasResult)
+    : clips.length && !noReference.length && clips.every((clip) => clip.hasResult)
       ? "deliver"
       : missingIdentity.length ? "identity"
         : missingScene.length ? "scene"
@@ -3587,15 +3649,19 @@ async function buildCanvasNext(
             : "clip-run";
 
   const blockers: Array<Record<string, unknown>> = [];
+  if (missingTaskIds.length) blockers.push({
+    code: "TASK_STATUS_UNAVAILABLE", scope: "transient", target: projectId, doNotRetry: false,
+    taskIds: missingTaskIds.slice(0, 32), count: missingTaskIds.length,
+  });
   for (const nodeId of missingIdentity) {
     blockers.push({
-      code: "IDENTITY_MEDIA_MISSING", scope: "input", target: nodeId, doNotRetry: false,
+      code: "IDENTITY_MEDIA_MISSING", scope: "input", target: nodeId, affectedClips: [...(requiredByNode.get(nodeId) || [])], doNotRetry: false,
       fix: { summary: "该人物节点没有活动图片；先导入或选定角色图，再看分镜", tool: "canvas_get_state", args: { projectId, nodeIds: [nodeId], projection: "media" } },
     });
   }
   for (const nodeId of missingScene) {
     blockers.push({
-      code: "SCENE_MEDIA_MISSING", scope: "input", target: nodeId, doNotRetry: false,
+      code: "SCENE_MEDIA_MISSING", scope: "input", target: nodeId, affectedClips: [...(requiredByNode.get(nodeId) || [])], doNotRetry: false,
       fix: { summary: "该场景节点没有场景图；先补场景母图", tool: "canvas_get_state", args: { projectId, nodeIds: [nodeId], projection: "media" } },
     });
   }
@@ -3618,8 +3684,8 @@ async function buildCanvasNext(
   }
   for (const clip of noReference) {
     blockers.push({
-      code: "REFERENCE_UNBOUND", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
-      fix: { summary: "该段既无角色组也无参考；先绑定参考再跑", tool: "h3_get_clip_references", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId } },
+      code: clip.referenceError ? "REFERENCE_INVALID" : "REFERENCE_UNBOUND", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
+      fix: { summary: clip.referenceError || "该段没有启用的参考，请先绑定参考", tool: "h3_get_clip_references", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId } },
     });
   }
   for (const clip of waitingConfirmation) {
@@ -3639,35 +3705,57 @@ async function buildCanvasNext(
   for (const clip of outdated) {
     blockers.push({
       code: "CLIP_INPUT_OUTDATED", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
-      fix: { summary: "该段已跑的输入与当前保存值不一致；按当前值重跑才算数", tool: "h3_preview_run", args: { projectId, nodeId: clip.nodeId } },
+      fix: { summary: "该段已跑的输入与当前保存值不一致；按当前值重跑才算数", tool: "h3_preview_run", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId, runFromCurrent: false } },
     });
   }
 
   // 唯一裁决：优先级从「有人在等」到「该动手做」，只有一个，其余都进 blockers。
   // 任何候选都要能真正执行：拿不到 taskId 的失败段退回去读 Clip，绝不发空参数动作。
-  const actionableFailure = failed.find((clip) => clip.taskId);
-  const nextAction = stage === "deliver"
-    // 已经出片：不再给读取动作，剩下的只有人眼确认与交付。
-    ? null
-    : waitingConfirmation.length
-      ? { tool: "canvas_task_status", args: { taskId: waitingConfirmation[0].taskId }, why: "该段等待人工确认，先看一采与确认项" }
-      : actionableFailure
-        ? { tool: "canvas_task_status", args: { taskId: actionableFailure.taskId }, why: `该段失败（${String(recordOf(actionableFailure.failure).code || "CLIP_TASK_FAILED")}），先看 error 与规格再决定改什么` }
-        : running.length
-          ? { tool: "canvas_wait_tasks", args: { taskIds: running.map((clip) => clip.taskId).filter(Boolean) }, why: "有任务在跑，按原 taskId 收敛，不要重提" }
-          : failed.length
-            ? { tool: "h3_get_clip", args: { projectId, nodeId: failed[0].nodeId, segmentId: failed[0].segmentId }, why: "该段标记失败但没有任务号，先读该段当前状态" }
-            : noPrompt.length
-              ? { tool: "h3_get_clip", args: { projectId, nodeId: noPrompt[0].nodeId, segmentId: noPrompt[0].segmentId }, why: "该段缺提示词，先读保存字段" }
-              : noReference.length
-                ? { tool: "h3_get_clip_references", args: { projectId, nodeId: noReference[0].nodeId, segmentId: noReference[0].segmentId }, why: "该段缺参考绑定，先看现有参考再用 h3_set_reference_bindings 补" }
-                : stage === "identity" || stage === "scene"
-                  ? { tool: "canvas_get_state", args: { projectId, nodeIds: [...missingIdentity, ...missingScene], projection: "media" }, why: "人物/场景锚点缺媒体，先确认要用的那张图" }
-                  : stage === "clip-plan"
-                    ? { tool: "h3_get_node", args: { projectId, nodeId: String((h3Nodes[0] || {}).id || "") }, why: "分镜还没成型，先看节点现有 Clip 规划" }
-                    : stage === "clip-run"
-                      ? { tool: "h3_preview_run", args: { projectId, nodeId: String((h3Nodes[0] || {}).id || "") }, why: "全部就绪，先预检拿 planHash，再用原 idempotencyKey 提交" }
-                      : null;
+  const missing = new Set(missingTaskIds);
+  const pending = [...waitingConfirmation, ...running];
+  const pendingIds = [...new Set(running.map(clip => clip.taskId).filter(id => id && !missing.has(id)))];
+  const [waitBatch] = chunkTaskIds(pendingIds);
+  const confirmable = waitingConfirmation.find(clip => clip.taskId && !missing.has(clip.taskId));
+  const failedRead = failed.find(clip => clip.taskId && !missing.has(clip.taskId) && !clip.failure);
+  const missingReferences = new Set(noReference);
+  const ready = clips.find(clip => clip.nodeId && clip.segmentId && !clip.hasResult && clip.promptChars > 0
+    && !missingReferences.has(clip) && clip.status !== "awaiting_confirmation"
+    && !CLIP_RUNNING_STATUSES.has(clip.status) && !CLIP_FAILED_STATUSES.has(clip.status) && !missing.has(clip.taskId));
+  const unavailable = clips.find(clip => missing.has(clip.taskId));
+  const readClip = (clip: CanvasNextClip, why: string) =>
+    ({ tool: "h3_get_clip", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId }, why });
+  const decide = () => {
+    if (stage === "deliver") return null;
+    if (confirmable) return { tool: "canvas_task_status", args: { taskId: confirmable.taskId }, why: "该段等待人工确认，先看一采与确认项" };
+    if (waitBatch?.length) return {
+      tool: "canvas_wait_tasks", args: { taskIds: waitBatch },
+      why: pendingIds.length > waitBatch.length
+        ? "先收敛这批原 taskId；结束后再次调用 canvas_next 查看剩余任务，不要重提"
+        : "有任务在跑，按原 taskId 收敛，不要重提",
+    };
+    if (ready) return {
+      tool: "h3_preview_run", args: { projectId, nodeId: ready.nodeId, segmentId: ready.segmentId, runFromCurrent: false },
+      why: "从这个 Clip 开始预检，核对预检返回的实际范围（潜空间续写可能纳入连续组）；只提交已获准的范围，并使用对应 planHash 与稳定幂等键",
+    };
+    if (unavailable) return { tool: "canvas_task_status", args: { taskId: unavailable.taskId }, why: "批量任务状态暂不可读；按原 taskId 确认，不要重提" };
+    if (pending.length) return readClip(pending[0], "段有任务状态但无任务号；回读原段查任务，不要重提");
+    if (failedRead) return { tool: "canvas_task_status", args: { taskId: failedRead.taskId }, why: "该段失败，先查原任务错误" };
+    if (noPrompt.length) return readClip(noPrompt[0], "该段缺提示词，先读保存字段");
+    if (noReference.length) return {
+      tool: "h3_get_clip_references", args: { projectId, nodeId: noReference[0].nodeId, segmentId: noReference[0].segmentId },
+      why: noReference[0].referenceError || "该段缺参考绑定，请先核对现有参考",
+    };
+    if (stage === "identity" || stage === "scene") return {
+      tool: "canvas_get_state", args: { projectId, nodeIds: [...missingIdentity, ...missingScene].slice(0, 100), projection: "media" },
+      why: "人物/场景锚点缺媒体，先确认要用的那张图",
+    };
+    if (stage === "clip-plan") return h3Nodes.length
+      ? { tool: "h3_get_node", args: { projectId, nodeId: String(h3Nodes[0].id || "") }, why: "分镜还没成型，先看节点现有 Clip 规划" }
+      : { tool: "canvas_create_node", args: { projectId, nodeType: "minimax-h3:video" }, why: "画布缺少 H3 视频节点" };
+    const orphan = failed.find(clip => !clip.taskId);
+    return orphan ? readClip(orphan, "该段标记失败但没有任务号，先读该段当前状态") : null;
+  };
+  const nextAction = decide();
 
   const humanReview = [
     ...characterNodes.map((node) => ({ nodeId: String(node.id || ""), storageKey: activeMediaKeyOf(node), reason: "角色身份锚点，必须目视" })),
@@ -3695,15 +3783,16 @@ async function buildCanvasNext(
     },
     blockers: blockers.slice(0, 12),
     blockerCount: blockers.length,
+    ...(unusedMissingMedia.length ? { warnings: [{ code: "UNUSED_NODE_MEDIA_MISSING", nodeIds: unusedMissingMedia.slice(0, 12), count: unusedMissingMedia.length }] } : {}),
     nextAction,
     humanReview,
-    budget: { reads: 1 + taskReads, writes: 0, limit: { reads: 3 } },
+    budget: { reads: 1 + Number(taskIds.length > 0), writes: 0, limit: { reads: 3 } },
     ...(view === "full" ? {
       clips: clips.slice(0, 50).map((clip) => ({
         nodeId: clip.nodeId, segmentId: clip.segmentId, ...(clip.title ? { title: clip.title } : {}),
         status: clip.status, ...(clip.taskStatus ? { taskStatus: clip.taskStatus } : {}),
         promptChars: clip.promptChars, referenceCount: clip.referenceCount, characterGroups: clip.characterGroups,
-        hasResult: clip.hasResult, ...(clip.outdated ? { outdated: true } : {}),
+        hasResult: clip.hasResult, ...(clip.outputState ? { outputState: clip.outputState } : {}), ...(clip.outdated ? { outdated: true } : {}),
         ...(clip.failure ? { failure: clip.failure } : {}),
       })),
       ...(clips.length > 50 ? { clipsTruncated: true } : {}),

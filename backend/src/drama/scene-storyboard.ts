@@ -1,12 +1,13 @@
 import { canonicalProduction, directorProductionSchema, isSubjectPromptAssembly, productionSceneEntries, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { currentCompilationArtifact } from "@basketikun/canvas-agent/drama/compilation-scope";
 import crypto from "node:crypto";
-import { defaultDirectorBoundary } from "./continuity-defaults.js";
+import { CROSS_SCENE_CUT_REASON, defaultDirectorBoundary } from "./continuity-defaults.js";
 import { removeShotContent } from "./shot-edit.js";
 
 type Row = Record<string, any>;
 type Replacement = { sceneId: string; shots: Row[]; segments: Row[]; shotInputs: Record<string, unknown> };
 const AUTO_BOUNDARY_REASONS = new Set([
+    CROSS_SCENE_CUT_REASON,
     "Separate authored Shot coverage changes camera or viewpoint; carry no latent frames across this edge.",
     "默认引用前段尾帧承接下一 Clip 的动作与场景状态；Motion Context 保持关闭。",
     "目标 Clip 已有明确首帧分镜图，沿用该首帧。",
@@ -169,7 +170,7 @@ export function replaceDirectorSceneStoryboard(director: DirectorProduction, op:
         const from = String(segment.id), to = String(nextSegmentArray[index + 1].id);
         const previous = oldEdges.get(`${from}\0${to}`);
         if (previous && !AUTO_BOUNDARY_REASONS.has(String(previous.reason || ""))) return previous;
-        const authored = defaultDirectorBoundary(next, from, to, { destination: nextSegmentArray[index + 1], shotInputs: next.shotInputs, shots: nextShotArray });
+        const authored = defaultDirectorBoundary(next, from, to, { predecessor: segment, destination: nextSegmentArray[index + 1], shotInputs: next.shotInputs, shots: nextShotArray });
         return previous ? { ...previous, tailFrame: authored.tailFrame, motionContext: false, reason: authored.reason } : authored;
     });
     next.sourceHash = crypto.createHash("sha256").update(canonicalProduction(next.source)).digest("hex");

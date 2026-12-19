@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { BASE_H3_NODE_METADATA } from "@basketikun/canvas-agent/plugins/minimax-h3/node-factory";
 import { captureCanvasInputs } from "./canvas-inputs.js";
@@ -70,4 +73,61 @@ test("a formal Clip can generate its live prompt while its applied artifact is s
     const capture = captureCanvasInputs(formalProject({ artifactId: "OLD-ARTIFACT", promptHash: "old" }) as any, formalProduction() as any, ["segment:CLIP"], {}, () => null);
     assert.equal(capture.blockedTargets.length, 0, JSON.stringify(capture.blockedTargets));
     assert.equal(capture.targets.length, 1);
+});
+
+test("batch preflight counts distinct submitted scenes but pins every archived alias", t => {
+    const dir = mkdtempSync(join(tmpdir(), "canvas-scene-preflight-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const source = join(dir, "source.png"), copy = join(dir, "copy.png");
+    writeFileSync(source, "scene");
+    writeFileSync(copy, "scene");
+    const digest = (str: string) => createHash("sha256").update(str).digest("hex");
+    const ref = (id: string, storageKey: string, role: string) =>
+        ({ id, assetId: id, label: id, storageKey, role, mediaType: "image", usage: "reference", enabled: true });
+    const refs = [ref("scene", "image:scene", "scene"), ref("copy", "image:copy", "scene"),
+        ...Array.from({ length: 8 }, (_, i) => ref(`prop-${i}`, `image:prop-${i}`, "prop"))];
+    const project = makeProject("场景 <Picture 1> <Picture 2>；道具 <Picture 10>。");
+    Object.assign(project.nodes[0].metadata.segments[0], { taskMode: "ref2va", referenceBindings: refs });
+    const original = structuredClone(project);
+    const capture = (options: { distinct?: boolean; unindexed?: boolean } = {}) => {
+        const lookups = new Map<string, number>();
+        const result = captureCanvasInputs(project as any, production, ["segment:CLIP"], {}, key => {
+            lookups.set(key, (lookups.get(key) ?? 0) + 1);
+            return { filePath: key === "image:copy" ? copy : source, sha256: options.unindexed
+                ? undefined : digest(key === "image:copy" && options.distinct ? "different" : key.startsWith("image:prop") ? key : "scene") };
+        });
+        assert.ok([...lookups.values()].every(count => count === 1), "validation and snapshot reuse archive metadata");
+        return result;
+    };
+    const ready = capture();
+    assert.equal(ready.targets.length, 1, JSON.stringify(ready.blockedTargets));
+    assert.equal((ready.project as any).canvasReferenceDigests["image:scene"], digest("scene"));
+    assert.equal((ready.project as any).canvasReferenceDigests["image:copy"], digest("scene"));
+    assert.deepEqual(project, original, "preflight never rewrites authoring or archived keys");
+    for (const options of [{ distinct: true }, { unindexed: true }]) {
+        assert.match(capture(options).blockedTargets[0]?.message || "", /最多支持 9 张/);
+    }
+    // A digest can coalesce two slots, but must not hide a missing archive behind its twin.
+    rmSync(copy);
+    assert.match(capture().blockedTargets[0]?.message || "", /参考文件不存在：image:copy/);
+});
+
+test("preflight counts a storyboard sheet as one slot and checks its individual panels", t => {
+    const dir = mkdtempSync(join(tmpdir(), "canvas-sheet-preflight-"));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const file = join(dir, "frame.png");
+    writeFileSync(file, "frame bytes");
+    const referenceBindings = Array.from({ length: 10 }, (_, i) => ({
+        id: `ref-${i}`, assetId: `ref-${i}`, label: `ref-${i}`, storageKey: `image:${i}`,
+        role: i < 2 ? "storyboard" : "prop", mediaType: "image", enabled: true, usage: "reference",
+    }));
+    const project = makeProject("[Shot 1] <Picture 1> 起始。 [Shot 2] <Picture 2> 转场。");
+    const segment = project.nodes[0].metadata.segments[0];
+    Object.assign(segment, { taskMode: "ref2va", storyboardCompositeEnabled: true, referenceBindings });
+    const capture = (omitPanel = false) => captureCanvasInputs(project as any, production, ["segment:CLIP"], {},
+        key => omitPanel && key === "image:1" ? null : { filePath: file, sha256: "a".repeat(64) });
+    const ready = capture();
+    assert.equal(ready.targets.length, 1, JSON.stringify(ready.blockedTargets));
+    assert.equal(Object.keys((ready.project as any).canvasReferenceDigests).length, 10);
+    assert.match(capture(true).blockedTargets[0]?.message || "", /第 2 格缺少可用图片/);
 });

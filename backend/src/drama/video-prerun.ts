@@ -43,6 +43,10 @@ export type PrerunSegment = {
     /** Position in the episode, independent of the requested subset. */
     episodeIndex?: number;
     dependencyIssue?: string;
+    compilationIssues?: string[];
+    /** A planned runtime tail frame already owns its final slot, before upload exists. */
+    runtimeImageCount?: number;
+    taskMode?: string;
     nodeId: string;
     segmentId: string;
     /** 画布 Clip 段 id（与 segmentId 不同源时可分别定位制作台段卡与画布节点）。 */
@@ -81,6 +85,8 @@ export type PrerunItem = {
 };
 
 export type PrerunReport = {
+    /** Exact batch execution identity, issued only for a successful Studio preflight. */
+    planHash?: string;
     ok: boolean;
     failed: number;
     warnings: number;
@@ -150,13 +156,15 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         };
 
         if (segment.dependencyIssue) fail(segment.dependencyIssue);
+        segment.compilationIssues?.forEach(fail);
 
         const references = (Array.isArray(segment.references) ? segment.references : []).filter(ref => ref && ref.enabled !== false);
-        const imageReferences = references.filter(isImage);
+        const runtimeImageCount = segment.runtimeImageCount || 0;
+        const imageReferenceCount = references.filter(isImage).length + runtimeImageCount;
 
         // 1. 参考连线可用性：与影策 cloudAgentMediaReference 同款，失败即 error。
         //    只为「可用」的引用计数，与影策 counts[field]++ 只在成功分支执行一致。
-        const fieldCounts = { images: 0, videos: 0, audios: 0 };
+        const fieldCounts = { images: runtimeImageCount, videos: 0, audios: 0 };
         for (const reference of references) {
             const label = truncateRunes(String(reference.label || reference.storageKey || "未命名参考"), 30);
             const media = reference.media;
@@ -189,13 +197,11 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         const prompt = String(segment.prompt ?? "");
         const used = pictureOrdinals(prompt);
         for (const ordinal of used) {
-            if (ordinal > fieldCounts.images) fail(`提示词里的 <Picture ${ordinal}> 没有对应的参考连线`);
+            if (ordinal < 1 || ordinal > fieldCounts.images) fail(`提示词里的 <Picture ${ordinal}> 没有对应的参考连线`);
         }
-        if (imageReferences.length > 0 && used.length === 0) {
-            fail(`已绑定 ${imageReferences.length} 张参考图，但提示词没有 <Picture N> 标签，参考图不会进入视频`);
-        } else if (used.length > 0 && used.length < imageReferences.length) {
-            const unused = Array.from({ length: imageReferences.length }, (_, i) => i + 1).filter(ordinal => !used.includes(ordinal));
-            warn(`本段绑定了 ${imageReferences.length} 张参考图，提示词未引用 <Picture ${unused.join(">、<Picture ")}>，这些参考图可能不进入视频`);
+        if (imageReferenceCount && used.length < imageReferenceCount) {
+            const unused = Array.from({ length: imageReferenceCount }, (_, i) => i + 1).filter(ordinal => !used.includes(ordinal));
+            warn(`提示词未点名 <Picture ${unused.join(">、<Picture ")}>；这些图仍会随请求提交，建议说明各图用途。`);
         }
 
         // 3. 提示词长度（影策阈值 16000 字符，按 Unicode 码点计）。
@@ -203,7 +209,7 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
         if (Array.from(prompt).length > limit) fail(`提示词超过 ${limit} 字符`);
 
         // 4. 无参考图判定（影策 video/image 两种 mode）。
-        if (mode === "video" && imageReferences.length === 0) {
+        if (mode === "video" && imageReferenceCount === 0 && segment.taskMode !== "t2v") {
             if (input.hasAvailableAssets) {
                 // 资产页已有可用参考图，段却 0 绑定 = 「参考图就绪但没绑进段」断链。
                 // 这是最该拦截的组合：放行会让参考图永远不进视频（对齐用户"参考图压根没进视频"投诉）。
@@ -228,7 +234,7 @@ export function planVideoPrerun(input: PrerunInput): PrerunReport {
             ...(segment.clipId ? { clipId: String(segment.clipId) } : {}),
             ...(segment.targetId ? { targetId: String(segment.targetId) } : {}),
             ...(input.episodeId ? { episodeId: String(input.episodeId) } : {}),
-            referenceCount: imageReferences.length,
+            referenceCount: imageReferenceCount,
             title: truncateRunes(String(segment.title || `第 ${index + 1} 段`), 60),
             status: level,
         };

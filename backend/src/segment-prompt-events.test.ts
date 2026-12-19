@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { DatabaseSync } from "node:sqlite";
-import { markSegmentInputChanged, markSegmentPromptRequested, completeSegmentPromptWrite, cascadeSerialSegmentInvalidation, promptStatusAfterInputChange } from "./segment-prompt-events.js";
+import { markSegmentInputChanged, markSegmentPromptRequested, completeSegmentPromptWrite, promptStatusAfterInputChange } from "./segment-prompt-events.js";
 function mem(t: any) {
   const db = new DatabaseSync(":memory:");
   db.exec("CREATE TABLE episode_segment_prompt_states (episode_id TEXT NOT NULL, segment_id TEXT NOT NULL, prompt_status TEXT NOT NULL DEFAULT 'none', prompt_error TEXT, prompt_revision INTEGER NOT NULL DEFAULT 0, input_hash TEXT NOT NULL DEFAULT '', task_id TEXT, updated_at TEXT NOT NULL, PRIMARY KEY(episode_id,segment_id))");
@@ -21,14 +21,6 @@ test("shot change only this segment stale others unchanged", (t) => {
   assert.equal(get(db, "A").prompt_status, "stale");
   assert.equal(get(db, "B").prompt_status, "ready");
   assert.equal(get(db, "C").prompt_status, "failed");
-});
-test("serial cascade only later segments", (t) => {
-  const db = mem(t); seed(db, "A", "ready"); seed(db, "B", "running"); seed(db, "C", "ready"); seed(db, "D", "none");
-  const affected = cascadeSerialSegmentInvalidation(db, "ep", 0, ["A", "B", "C", "D"], new Map());
-  assert.deepEqual(affected, ["B", "C"]);
-  assert.equal(get(db, "B").prompt_status, "none");
-  assert.equal(get(db, "C").prompt_status, "stale");
-  assert.equal(get(db, "A").prompt_status, "ready");
 });
 test("CAS late result discarded", (t) => {
   const db = mem(t); seed(db, "A", "queued", 1);

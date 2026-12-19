@@ -1,94 +1,158 @@
-import type { StudioProductionState } from "./use-studio-data";
+import type { DramaPipelineStatus } from "@/services/backend-api";
+import { deriveStudioBottomCounts, type ClipTaskIndex } from "./studio-clip-task-state";
 
-/**
- * 影策「全剧第一集出现前的四步卡」的本地真值派生（纯函数，便于单测）。
- * 真值来源：productionState（本地派生状态机）+ source_chapters 章节元信息 + 共享资产 + 第 1 集成片。
- * 没有真值的数字一律不显示，不写 0 占位。
- */
+export type GenesisChapterTruth = { count: number; wordCount?: number };
 
-export type GenesisChapterTruth = {
-    /** source_chapters 行数（章节数） */
-    count: number;
-    /** source_chapters.chars 之和（章节正文真实字符数） */
-    wordCount: number;
+export type PipelineRequest = {
+    action: "开始制作" | "继续制作" | "暂停";
+    state: "submitting" | "accepted" | "unknown" | "rejected";
+    error?: string;
 };
 
 export type StudioGenesisInput = {
-    productionState: StudioProductionState;
-    /** 本地前端暂停态（按剧目持久化在 localStorage，真实用户状态） */
-    paused: boolean;
-    /** 章节真值；null = 没有真值（章节还没切/查询失败），此时不显示字数 */
+    progress: StudioProgress;
     chapterTruth: GenesisChapterTruth | null;
-    /** 共享画布已有角色/场景/道具资产（作品圣经建档） */
-    bibleReady: boolean;
-    /** 实际分集数（productionState.planCursor） */
     episodeCount: number;
-    /** 第 1 集有成片：draft.director.workflow.finalResource.storageKey 真值 */
     firstSampleReady: boolean;
 };
 
+type StepState = "idle" | "active" | "queued" | "done" | "failed" | "paused" | "cancelled";
 export type GenesisStep = {
     key: "read" | "bible" | "adapt" | "sample";
     label: string;
-    done: boolean;
-    active: boolean;
+    state: StepState;
 };
 
-export type GenesisCopy = {
-    paused: boolean;
-    /** draft = 还没开始制作（对应影策 status === "draft"） */
-    draft: boolean;
-    icon: "pause" | "orb";
+type StudioProgress = {
+    state: StepState | "checking" | "draft" | "accepted" | "submitting" | "unavailable" | "ready";
+    label: string;
     heading: string;
     description: string;
+    bible: StepState;
+    plan: StepState;
+    failedJobId?: string;
 };
 
-/** 对齐影策 drama-shared.formatCount（万 / 千分位），只吃真值数字。 */
 export function formatGenesisCount(value: number): string {
     if (!Number.isFinite(value) || value < 0) return "0";
     if (value >= 10_000) return `${(value / 10_000).toFixed(value >= 100_000 ? 0 : 1)}万`;
     return Math.floor(value).toLocaleString("zh-CN");
 }
 
-export function deriveGenesisSteps(input: StudioGenesisInput): GenesisStep[] {
-    const { productionState, chapterTruth, bibleReady, episodeCount, firstSampleReady } = input;
-    const hasChapterTruth = Boolean(chapterTruth && chapterTruth.count > 0);
-    const label = hasChapterTruth
-        ? `读取小说 · ${formatGenesisCount(chapterTruth!.count)} 章 ${formatGenesisCount(chapterTruth!.wordCount)} 字`
-        : productionState.chapterCount > 0
-            ? `读取小说 · ${formatGenesisCount(productionState.chapterCount)} 章`
-            : "读取小说";
-    return [
-        // 影策语义：读入小说是开工前置步骤，恒定 done；字数只在有真值时出现。
-        { key: "read", label, done: true, active: false },
-        { key: "bible", label: "建立作品圣经：角色、道具、场景与画面规则", done: bibleReady, active: !bibleReady },
-        { key: "adapt", label: "分集改编：每集开场钩子与结尾悬念", done: episodeCount > 0, active: bibleReady && episodeCount === 0 },
-        { key: "sample", label: "第 1 集样片：剧本、段提示词与段视频", done: firstSampleReady, active: false },
-    ];
+// 与页脚共用同一口径：正式作业 + 尚未计入的画布任务。旧后端没有 jobCounts 时才从作业明细计数。
+export function studioProgressCounts(pipeline: DramaPipelineStatus | null, clips?: ClipTaskIndex | null) {
+    if (!pipeline?.ok || (!pipeline.jobCounts && !pipeline.jobs && !pipeline.segmentJobs)) return null;
+    const jobs = [...(pipeline.jobs || []), ...(pipeline.segmentJobs || [])];
+    const running = jobs.filter(job => job.status === "running");
+    const queued = jobs.filter(job => job.status === "queued");
+    return deriveStudioBottomCounts({
+        pipelineRunning: pipeline.jobCounts?.running ?? running.length,
+        pipelineQueued: pipeline.jobCounts?.queued ?? queued.length,
+        pipelineSucceeded: pipeline.jobCounts?.succeeded ?? jobs.filter(job => job.status === "succeeded").length,
+        pipelineRunningTaskIds: running.map(job => String(job.runtimeTaskId || "")),
+        pipelineQueuedTaskIds: queued.map(job => String(job.runtimeTaskId || "")),
+        canvasRunningChildIds: clips?.runningChildren.map(entry => entry.taskId),
+        canvasQueuedChildIds: clips?.queuedChildren.map(entry => entry.taskId),
+        canvasRunningParentCount: clips?.runningParentIds.length,
+    });
 }
 
-export function deriveGenesisCopy(input: StudioGenesisInput): GenesisCopy {
-    const { productionState, paused, episodeCount } = input;
-    const isPaused = paused || productionState.status === "paused";
-    const draft = productionState.stage === "plan" && episodeCount === 0 && productionState.doneCount === 0;
-    if (!isPaused) {
-        return {
-            paused: false, draft, icon: "orb",
-            heading: "正在把小说改编成短剧",
-            description: "这一步通常需要一两分钟。你可以离开页面，进度会在服务端继续。",
-        };
+function stageState(job: Record<string, unknown> | undefined, paused: boolean): StepState {
+    switch (job?.status) {
+        case "succeeded": return "done";
+        case "failed": return "failed";
+        case "cancelled": case "canceled": return "cancelled";
+        case "queued": return paused ? "paused" : "queued";
+        case "running": return paused ? "paused" : "active";
+        default: return "idle";
     }
-    const action = draft ? "开始制作" : "继续制作";
-    return {
-        paused: true, draft, icon: "pause",
-        heading: draft ? "准备好就可以开始" : "制作已暂停",
-        description: `${productionState.pauseReason || "系统会自动完成改编、建档、分镜与成片。"}点击右上角“${action}”。`,
-    };
 }
 
-/** 渲染态：与 className is-done / is-active 完全同源，playwright 读 data-step-state 即可断言。 */
-export function genesisStepState(step: GenesisStep, paused: boolean): "done" | "active" | "idle" {
-    if (step.done) return "done";
-    if (step.active && !paused) return "active";
-    return "idle";
+/** 流水线 running 只表示允许调度；只有真实 running 作业可以显示执行动画。 */
+export function deriveStudioProgress(input: {
+    pipeline: DramaPipelineStatus | null;
+    counts: ReturnType<typeof studioProgressCounts>;
+    unavailable: boolean;
+    request?: PipelineRequest;
+    pauseReason?: string;
+    awaitingMedia?: boolean;
+    completed?: boolean;
+}): StudioProgress {
+    const { pipeline, counts, request } = input;
+    const state = pipeline?.pipelineState ?? pipeline?.pipeline?.status;
+    const paused = state === "paused" || pipeline?.pause?.paused === true;
+    const job = (stage: string) => pipeline?.jobs?.find(row => !row.episodeId && row.stage === stage);
+    const bible = job("bible");
+    const plan = job("plan");
+    const steps = { bible: stageState(bible, paused), plan: stageState(plan, paused) };
+    const idle = { bible: "idle", plan: "idle" } as const;
+    const show = (status: StudioProgress["state"], label: string, heading: string, description: string): StudioProgress =>
+        ({ ...steps, state: status, label, heading, description });
+
+    if (request?.state === "submitting") {
+        return { ...show("submitting", "提交中", `正在提交“${request.action}”`, "等待后台确认。"), ...idle };
+    }
+    if (input.unavailable || (pipeline && (!pipeline.ok || !state))) {
+        const receipt = request?.state === "accepted" ? `后台已受理“${request.action}”。`
+            : request?.state === "unknown" ? `“${request.action}”是否成功尚未确认。` : "";
+        return { ...show("unavailable", "状态不可用", "暂时无法确认制作进度", `${receipt}请检查后台连接并刷新状态，避免重复提交。`), ...idle };
+    }
+    if (request?.state === "accepted" || request?.state === "unknown") {
+        const accepted = request.state === "accepted";
+        return { ...show("checking", accepted ? "已受理" : "核对中",
+            accepted ? `后台已受理“${request.action}”` : "尚未收到操作回执", "正在核对最新作业状态，请勿重复提交。"), ...idle };
+    }
+    if (!pipeline) return show("checking", "查询中", "正在查询制作状态", "等待后台返回调度记录。");
+    if (paused) return show("paused", "已暂停", "制作已暂停",
+        input.pauseReason || "已停止派发新作业。点击“继续制作”即可恢复。");
+    if (input.awaitingMedia) return show("ready", "剧本就绪 · 待放行素材", "等待素材放行", "放行后才能生成素材。");
+
+    const phases = [
+        { name: "作品圣经", verb: "建立作品圣经", job: bible, status: steps.bible },
+        { name: "分集规划", verb: "规划分集", job: plan, status: steps.plan },
+    ];
+    const active = phases.find(p => p.status === "active");
+    if (active) return show("active", `${active.name}执行中`, `正在${active.verb}`, "展开底部队列可查看作业详情。");
+    if (counts?.running) return show("active", "制作中", `${counts.running} 项作业运行中`, "展开底部队列可查看作业详情。");
+
+    const queued = phases.find(p => p.status === "queued");
+    if (queued) return show("queued", `${queued.name}排队中`, `${queued.name}排队中`,
+        String(queued.job?.waitReason || "作业已入队，等待后台调度。"));
+    if (counts?.queued) return show("queued", "排队中", `${counts.queued} 项作业排队中`, "展开底部队列可查看等待原因。");
+
+    const failed = phases.find(p => p.status === "failed");
+    if (failed) return {
+        ...show("failed", `${failed.name}失败`, `${failed.name}失败`,
+            String(failed.job?.error || "作业未完成，请查看失败详情。")),
+        failedJobId: typeof failed.job?.id === "string" ? failed.job.id : undefined,
+    };
+    if (pipeline.jobCounts?.failed || pipeline.jobs?.some(row => row.status === "failed")) {
+        return show("failed", "有作业失败", "有作业失败", "请在“待处理”中查看失败详情和重试选项。");
+    }
+    const cancelled = phases.find(p => p.status === "cancelled");
+    if (cancelled) return show("cancelled", "已取消", `${cancelled.name}已取消`, "可在底部队列查看记录。");
+    if (request?.state === "rejected") return show("failed", "提交失败", `${request.action}失败`,
+        [request.error, "请修正后重新提交。"].filter(Boolean).join(" · "));
+    if (state === "completed" || input.completed) return show("done", "已完成", "制作已完成", "可在底部队列查看作业记录。");
+    if (state === "draft") return show("draft", "未开始", "尚未开始制作", "点击“开始制作”，先建立作品圣经，再规划分集。");
+    if (state === "running") {
+        if (!counts) return show("accepted", "已启动", "制作已启动", "后台尚未返回作业明细，请刷新状态。");
+        return show("accepted", "等待调度", "制作已启动，等待调度", "暂无运行或排队的作业。状态会自动更新，也可以手动刷新。");
+    }
+    return show("unavailable", "状态不可用", "暂时无法确认制作进度", "请刷新状态。");
+}
+
+export function deriveGenesisSteps(input: StudioGenesisInput): GenesisStep[] {
+    const { progress, chapterTruth, episodeCount, firstSampleReady } = input;
+    const read = chapterTruth && chapterTruth.count > 0;
+    const words = chapterTruth?.wordCount;
+    const label = read
+        ? `读取小说 · ${formatGenesisCount(chapterTruth.count)} 章${words == null ? "" : ` ${formatGenesisCount(words)} 字`}`
+        : "读取小说";
+    return [
+        { key: "read", label, state: read ? "done" : "idle" },
+        { key: "bible", label: "建立作品圣经：角色、道具、场景与画面规则", state: progress.bible },
+        { key: "adapt", label: "分集改编：每集开场钩子与结尾悬念", state: progress.plan === "idle" && episodeCount > 0 ? "done" : progress.plan },
+        { key: "sample", label: "第 1 集样片：剧本、段提示词与段视频", state: firstSampleReady ? "done" : "idle" },
+    ];
 }

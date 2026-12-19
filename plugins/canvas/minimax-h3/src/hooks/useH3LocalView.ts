@@ -3,6 +3,7 @@ import { getReact } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
 import { readDefaultLayoutPanes } from "../services/h3-defaults";
 import { inferReferenceRole } from "../services/h3-data";
+import { clipReferenceEditFingerprint, clipStoryboardEditState } from "../../../../../canvas-agent/src/canvas/reference-contract";
 
 export const H3_LOCAL_VIEW_DEFAULTS = {
     selectedSegmentId: "",
@@ -30,29 +31,41 @@ const localKeys = new Set(Object.keys(H3_LOCAL_VIEW_DEFAULTS));
 const productionStoryboardFields = ["referenceBindings", "referenceOrder", "refs", "refItems", "storyboardShots", "storyboardDurations", "storyboardModeEnabled"] as const;
 
 const isDerivedFrameRole = (ref: Record<string, unknown>) => ["storyboard", "keyframe"].includes(String(inferReferenceRole(ref as any)));
+const referenceUse = (ref: Record<string, unknown>) => ref.usage === "first_frame" || ref.usage === "last_frame" ? ref.usage : "reference";
 
 /** 普通参考（非分镜格）变化：正式 Clip 走制作稿回写；普通 Clip 仍直接落画布。 */
-function ordinaryReferenceEditChanged(before: Record<string, any>, after: Record<string, any>) {
+export function ordinaryReferenceEditChanged(before: Record<string, any>, after: Record<string, any>) {
     const fingerprint = (segment: Record<string, any>) => {
         const bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref));
         const order = new Map((Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).map((id: string, index: number) => [id, index]));
         bindings.sort((a: Record<string, any>, b: Record<string, any>) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
-        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", ref.enabled !== false]));
+        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", referenceUse(ref), ref.mediaBinding, ref.enabled !== false]));
     };
     return fingerprint(before) !== fingerprint(after);
 }
 
-function storyboardEditChanged(before: Record<string, any>, after: Record<string, any>) {
-    // 指纹只取身份与归属字段。存储绑定与 withSegmentRefs 重建绑定的字段集不同
-    // （重建会丢掉 order 等、补上 mimeType 等），直接 JSON 比较会让任何参考写入
-    // 都被误判为分镜变更，从而路由进制作稿回写——后端忽略画布参考，参考静默丢失。
-    const fingerprint = (segment: Record<string, any>) => JSON.stringify({
-        refs: (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : [])
-            .filter((ref: Record<string, unknown>) => inferReferenceRole(ref as any) === "storyboard")
-            .map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", ref.enabled !== false]),
-        shots: (segment.storyboardShots || []).map((shot: Record<string, any>) => [shot.id, shot.duration, shot.referenceBindingId]),
-    });
-    return fingerprint(before) !== fingerprint(after);
+export function storyboardEditChanged(before: Record<string, unknown>, after: Record<string, unknown>) {
+    const left = clipStoryboardEditState(before), right = clipStoryboardEditState(after);
+    return left.layout !== right.layout || left.unbound !== right.unbound
+        || [...left.slots].some(([id, value]) => right.slots.get(id) !== value);
+}
+
+/** Strip the display-only Shot overlay before the generic H3 metadata router
+ * computes a formal ordinary-reference edit. Keep the chosen reference order. */
+export function withoutStoryboardOverlay(live: Record<string, any>, edited: Record<string, any>, visibleBaseline: Record<string, any>) {
+    const next = { ...live, ...edited };
+    for (const key of ["storyboardShots", "storyboardModeEnabled", "storyboardDurations"]) {
+        if (Object.hasOwn(live, key)) next[key] = live[key];
+        else delete next[key];
+    }
+    if (edited.duration === visibleBaseline.duration) next.duration = live.duration;
+    if (Array.isArray(edited.referenceBindings)) {
+        next.referenceBindings = [
+            ...(Array.isArray(live.referenceBindings) ? live.referenceBindings.filter(isDerivedFrameRole) : []),
+            ...edited.referenceBindings.filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref)),
+        ];
+    } else next.referenceBindings = live.referenceBindings;
+    return next;
 }
 
 function clearDeletedStoryboardBindings(before: Record<string, any>, after: Record<string, any>) {
@@ -163,8 +176,8 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
             }
             void (async () => {
                 if (!ctx.production?.replaceStoryboardTrack) throw new Error("正式制作分镜需要制作台 Shot 操作接收；当前工作台未连接。");
-                for (const { segment } of routed) {
-                    const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: String(segment.id), segment: segment as Record<string, unknown> });
+                for (const { before, segment } of routed) {
+                    const result = await ctx.production.replaceStoryboardTrack({ nodeId: ctx.node.id, segmentId: String(segment.id), segment, baselineSegment: before });
                     if (!result.sourceSaved) throw new Error("制作台未保存分镜与主体引用更改。");
                     if (result.segment) committedSegments.set(String(segment.id), result.segment as Record<string, any>);
                 }
@@ -180,17 +193,21 @@ export function useH3LocalView(ctx: CanvasNodeContext): CanvasNodeContext {
                         .filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref))
                         .filter((ref: Record<string, unknown>) => {
                             const id = String(ref.id || ""), key = String(ref.storageKey || "");
-                            return !(id ? additions.some(candidate => candidate.id === id && candidate.storageKey === ref.storageKey)
+                            return !(id ? additions.some(candidate => candidate.id === id && candidate.storageKey === ref.storageKey
+                                && candidate.role === ref.role && referenceUse(candidate) === referenceUse(ref) && candidate.mediaBinding === ref.mediaBinding)
                                 : key && additionKeys.has(key));
                         })
                         .filter((ref: Record<string, unknown>, index: number, all: Array<Record<string, unknown>>) =>
                             all.findIndex((other) => String(other.id || "") === String(ref.id || "") && String(other.storageKey || "") === String(ref.storageKey || "")) === index)
                         .map((ref: Record<string, unknown>) => ({ ...ref }));
                     if (!ctx.production?.setSegmentReferencePolicy) throw new Error("正式制作参考回写需要制作台接收；当前工作台未连接。");
-                    const order = (Array.isArray(segment.referenceOrder) ? segment.referenceOrder
-                        : (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map((ref: Record<string, unknown>) => ref.id))
-                        .filter((id: unknown): id is string => typeof id === "string" && Boolean(id));
-                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, order, additions, ...(excluded.length ? { excluded } : {}) });
+                    // The picker can add a row without touching referenceOrder. Persist the
+                    // same append order the H3 timeline uses, not an incomplete source policy.
+                    const order = [...new Set([
+                        ...(Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []),
+                        ...(Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map((ref: Record<string, unknown>) => ref.id),
+                    ].filter((id: unknown): id is string => typeof id === "string" && Boolean(id)))];
+                    const result = await ctx.production.setSegmentReferencePolicy({ nodeId: ctx.node.id, segmentId: String(segment.id), targetId, order, additions, referenceBaseline: clipReferenceEditFingerprint(before), ...(excluded.length ? { excluded } : {}) });
                     if (!result.sourceSaved) throw new Error("制作台未保存段参考清单更改。");
                 }
                 if (nextSegments && ordinaryPatch.segments) {

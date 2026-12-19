@@ -220,6 +220,7 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
         const issues = shotIssues(rows);
         if (issues.length) return void message.error(issues[0]);
 
+        let storyboardSaved = false;
         setBusy("writing");
         setStatus(t("drama.adapt.storyboard.writing"));
         try {
@@ -257,6 +258,7 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
             const ops = toWriteOps({ plan, sceneId: scene.id, environmentId: scene.environmentId, fps, reuseClipIds });
 
             await editEpisodeProduction(episode.id, production.revision, ops as never);
+            storyboardSaved = true;
             message.success(t("drama.adapt.storyboard.written", { shots: plan.shots.length, clips: plan.segments.length }));
 
             // 写稿不等于上画布：发布 → 编译 → 应用 → 再发布 → 准备节点 → 同步 Clip，
@@ -295,12 +297,14 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
                 syncClips: () => syncEpisodeProductionClips(episode.id).then(() => undefined),
             }, step => setStatus(step));
             message.success(t("drama.adapt.storyboard.promoted", { clips: promote.segments }));
-            onWritten?.();
         } catch (error) {
-            message.error(error instanceof Error ? error.message : String(error));
+            const detail = error instanceof Error ? error.message : String(error);
+            message.error(storyboardSaved ? t("drama.adapt.storyboard.savedPromotionFailed", { detail }) : detail);
         } finally {
             setBusy("idle");
             setStatus("");
+            // A failed H3 promotion does not undo the already committed storyboard.
+            if (storyboardSaved) onWritten?.();
         }
     };
 

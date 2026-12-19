@@ -11,7 +11,7 @@ import { CanvasEngineClient } from "./engine-client.js";
 const MP4 = Buffer.from("00000018667479706d703432000000006d70343269736f6d", "hex");
 
 /** 假引擎：模型详情 + 异步视频任务 + 带鉴权的媒体下载。 */
-async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions: Record<string, unknown> = {}) {
+async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions: Record<string, unknown> = {}, beforePinned?: () => void) {
     const server = http.createServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         const chunks: Buffer[] = [];
@@ -36,6 +36,12 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
                     image_input: { counts: [0, 1], field_ids: ["image1"] },
                     media_inputs: { images: ["image1"], videos: ["video1"], audios: [] },
                 });
+            }
+            if (url.pathname === "/v1/videos/pinned" && req.method === "POST") {
+                seen.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+                beforePinned?.();
+                if (!dimensions.workflow_revision || seen.at(-1)?.expected_workflow_revision !== dimensions.workflow_revision) return json(409, { error: "wrong pin" });
+                return json(202, { id: "engine-video-1", workflow_revision: dimensions.workflow_revision });
             }
             if (url.pathname === "/v1/videos" && req.method === "POST") {
                 seen.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
@@ -63,6 +69,7 @@ async function startFakeEngine(seen: Array<Record<string, unknown>>, dimensions:
 function makeDispatcher(engineUrl?: string) {
     const db = new BackendDatabase(":memory:");
     const stores = createStores(db);
+    if (engineUrl) stores.settings.set("ai.config", { channels: [{ id: "ch1", kind: "api", baseUrl: engineUrl, apiKey: "t0ken" }] });
     stores.tasks.create("canvas-video-parent", "canvas-video", {}, {});
     stores.tasks.update("canvas-video-parent", { status: "running" });
     const dispatcher = new CanvasVideoDispatcher(
@@ -288,5 +295,81 @@ test("画布当前/全局已保存档位、打开尺寸开关和重试冻结，�
         assert.equal(seen[2].size, "1920x1088");
         const fields = seen[2].fields as Record<string, unknown>;
         assert.deepEqual([fields.canvas_w, fields.canvas_h, fields.choose_custom, fields.preset], [864, 480, false, "480p"]);
+    } finally { db.close(); await fake.close(); }
+});
+
+test("source seconds own model overrides at the real HTTP boundary; plain canvas retains its model field values", async () => {
+    const seen: Array<Record<string, any>> = [];
+    const fake = await startFakeEngine(seen, { standard_params: { roles: [
+        { role: "duration", field: "clip_time", bound: true }, { role: "frames", field: "latent_frames", bound: true },
+    ] }, fields: [{ id: "clip_time", input: "value", type: "number", min: 1, max: 12 }] });
+    const { db, dispatcher } = makeDispatcher(fake.url);
+    try {
+        const model = "test::custom/pipe.json";
+        const run = (sourceClipTiming: boolean, seconds: string) => (dispatcher as any).dispatchVideoViaEngine({
+            kind: "engine", engine: { baseUrl: fake.url, token: "t0ken", model: "custom/pipe.json" },
+            input: { model, prompt: "fixture", seconds, sourceClipTiming, params: { duration: Number(seconds), selectedVideoModelFieldValues: {
+                [model]: { seconds: 9, duration: 9, clip_time: 9, latent_frames: 222, quality: 3 },
+            } } },
+        }, "canvas-video-parent");
+        await run(true, "5");
+        await run(true, "8");
+        await run(false, "5");
+        assert.deepEqual(seen.map(req => req.seconds), ["5", "8", "5"]);
+        for (const req of seen.slice(0, 2)) {
+            for (const alias of ["duration", "seconds", "clip_time", "latent_frames"]) assert.ok(!(alias in req.fields), alias);
+            assert.equal(req.fields.quality, 3);
+        }
+        assert.equal(seen[2].fields.clip_time, 9);
+        assert.equal(seen[2].fields.latent_frames, 222);
+        await assert.rejects(run(true, "13"), /超出.*支持范围/);
+        assert.equal(seen.length, 3, "no submission when the model cannot accept authored seconds");
+    } finally { db.close(); await fake.close(); }
+});
+
+test("engine pins: store only an accepted revision, never switch frozen inputs or fall back to an unpinned POST", async () => {
+    const revision = "v1:" + "9".repeat(64);
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, { workflow_revision: revision });
+    const { stores, db, dispatcher } = makeDispatcher(fake.url);
+    const run = (expectedWorkflowRevision?: string) => (dispatcher as unknown as {
+        dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<unknown>;
+    }).dispatchVideoViaEngine({ kind: "engine", engine: { model: "custom/pipe.json", baseUrl: fake.url, token: "t0ken" },
+        input: { model: "ch1::custom/pipe.json", prompt: "frame", ...(expectedWorkflowRevision ? {
+            workflowRevisionPin: { model: "ch1::custom/pipe.json", baseUrl: fake.url, revision: expectedWorkflowRevision },
+        } : {}) } }, "canvas-video-parent");
+    try {
+        await assert.rejects(run("v1:" + "8".repeat(64)), /未提交/);
+        assert.equal(seen.length, 0);
+        await run();
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].expected_workflow_revision, revision);
+        assert.equal(stores.tasks.events("canvas-video-parent").find(event => event.type === "engine_submitted")?.payload.workflowRevision, revision);
+        await assert.rejects(new CanvasEngineClient(fake.url).createVideo({
+            model: "custom/pipe.json", fields: {}, expectedWorkflowRevision: "v1:" + "2".repeat(64),
+        }), /wrong pin/);
+        assert.equal(seen.length, 2, "the rejected pinned request must never retry the legacy endpoint");
+    } finally { db.close(); await fake.close(); }
+});
+
+test("engine edits after discovery reject the old POST pin without legacy fallback", async () => {
+    const revision = "v1:" + "7".repeat(64);
+    const state = { workflow_revision: revision };
+    const seen: Array<Record<string, unknown>> = [];
+    const fake = await startFakeEngine(seen, state, () => { state.workflow_revision = "v1:" + "0".repeat(64); });
+    const { stores, db, dispatcher } = makeDispatcher(fake.url);
+    const call = () => (dispatcher as unknown as {
+        dispatchVideoViaEngine: (plan: unknown, taskId: string) => Promise<unknown>;
+    }).dispatchVideoViaEngine({ kind: "engine", engine: { model: "custom/pipe.json", baseUrl: fake.url, token: "t0ken" },
+        input: { model: "ch1::custom/pipe.json", prompt: "frame",
+            workflowRevisionPin: { model: "ch1::custom/pipe.json", baseUrl: fake.url, revision } } }, "canvas-video-parent");
+    try {
+        await assert.rejects(call(), /WORKFLOW_REVISION_CHANGED/);
+        assert.equal(seen.length, 1);
+        assert.equal(seen[0].expected_workflow_revision, revision);
+        assert.ok(!stores.tasks.events("canvas-video-parent").some(event => event.type === "engine_submitted"));
+        stores.settings.set("ai.config", { channels: [{ id: "ch1", kind: "api", baseUrl: fake.url + "/other" }] });
+        await assert.rejects(call(), /引擎地址已变化/);
+        assert.equal(seen.length, 1, "a changed queue route must not hit either engine address");
     } finally { db.close(); await fake.close(); }
 });

@@ -220,7 +220,15 @@ export function resolveSubjectPictureBindingIds(subjectValue: unknown, usageValu
         const selected = explicit.map(id => bindings.find(binding => String(binding.id) === id));
         const missing = explicit.filter((_id, index) => !selected[index]);
         const mismatched = selected.filter((binding): binding is Record<string, any> => binding !== undefined && !applicable(binding));
+        const needsIdentity = usage.presentation === "visible"
+            && (subject.kind === "character" || subject.entityRef?.kind === "character")
+            && (!Array.isArray(usage.referencePurpose) || !usage.referencePurpose.length || usage.referencePurpose.includes("identity"));
+        const identityIssue = needsIdentity && explicit.length > 0
+            && !selected.some(binding => binding && applicable(binding) && binding.provides?.includes("identity"));
+        const identityOptions = bindings.filter(binding => applicable(binding) && binding.provides?.includes("identity"))
+            .map(binding => String(binding.id));
         return { bindingIds: explicit.filter((_id, index) => Boolean(selected[index])), issues: [
+            ...(identityIssue ? [`缺少适用于 identity 的已选图片绑定（Subject ${String(subject.id || "")}）；衣装图不能替代身份图${identityOptions.length ? `，可从同 Subject 选择 ${identityOptions.join("、")}` : ""}`] : []),
             ...missing.map(id => "图片绑定 " + id + " 不属于 Subject " + String(subject.id || "")),
             ...mismatched.map(binding => "图片绑定 " + String(binding.id) + " 的适用状态与本镜状态要求冲突"),
         ] };
@@ -630,7 +638,7 @@ function rowsForContract(value: unknown): Array<Record<string, any>> {
     return Array.isArray(value) ? value.filter(item => item && typeof item === "object" && !Array.isArray(item)) as Array<Record<string, any>> : [];
 }
 export { productionReadSchema, productionReadQuery, projectProductionRead, projectProductionVersion, productionWriteReceipt } from "./production-read.js";
-export { productionNumbering, resolveProductionTarget, type ProductionNumbering } from "./production-numbering.js";
+export { productionNumbering, productionShotsInOrder, resolveProductionTarget, type ProductionNumbering } from "./production-numbering.js";
 export { assertProductionSourceFields, validateProductionSourceFields } from "./production-source-fields.js";
 
 export { canonicalProduction } from "./production-canonical.js";
@@ -877,6 +885,10 @@ export const episodeProductionDataSchema = z.object({
 export const episodeProductionHistoryDataSchema = episodeProductionDataSchema.extend({ director: directorProductionHistorySchema.optional() });
 
 const canvasClipEditTargetSchema = z.object({ projectId: id, nodeId: id, segmentId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict();
+// The original projection travels with an interactive edit. Legacy projections have only a source hash.
+const segmentLookBaselineSchema = z.union([z.object({ shots: z.record(id) }).strict(), z.object({ sourceHash: id }).strict()]);
+export type SegmentLookBaseline = z.infer<typeof segmentLookBaselineSchema>;
+
 export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
@@ -939,12 +951,16 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
      * 造型用 subject_registry 的 selected_result 服装绑定承载，绑定按 (主体, 图片) 幂等复用；
      * 只改 shot.subject_usages 的显式选择，不另建造型表，也不直写画布。
      */
-    z.object({ type: z.literal("set_segment_subject_look"), segmentId: id, subjectId: id, storageKey: id, fromStorageKey: id.optional() }).strict(),
+    z.object({ type: z.literal("set_segment_subject_look"), segmentId: id, subjectId: id,
+        storageKey: id.optional().describe("整段统一造型；与 shotLooks 二选一"),
+        shotLooks: z.array(z.object({ shotId: id, storageKey: id }).strict()).min(1).optional()
+            .describe("仅改变列出的镜头，每镜指定一套角色目录造型；未列出的镜头保持不变"),
+        fromStorageKey: id.optional(), lookBaseline: segmentLookBaselineSchema.optional() }).strict(),
     /**
      * 段级换角色/换造型二合一：把本段镜头里 subjectId 这个主体换成 replacementSubjectId（可带它的某套造型图）。
      * 用于「这段该出现的是另一个角色/另一个形态」（如巨蟒 → 蟒妻·巨蟒真身），只影响这一段。
      */
-    z.object({ type: z.literal("set_segment_subject_replacement"), segmentId: id, subjectId: id, replacementSubjectId: id, storageKey: id.optional(), fromStorageKey: id.optional() }).strict(),
+    z.object({ type: z.literal("set_segment_subject_replacement"), segmentId: id, subjectId: id, replacementSubjectId: id, storageKey: id.optional(), fromStorageKey: id.optional(), lookBaseline: segmentLookBaselineSchema.optional() }).strict(),
     z.object({ type: z.literal("bind_director_asset"), assetId: id, nodeId: id }).strict(),
     z.object({ type: z.literal("bind_director_segment"), targetId: id, nodeId: id, segmentId: id }).strict(),
     z.object({ type: z.literal("set_director_boundary"), boundary: directorBoundarySchema }).strict(),
@@ -972,6 +988,10 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
 ]);
 
 const productionOperationInputSchema = productionOperationSchema.superRefine((operation, context) => {
+    if (operation.type === "set_segment_subject_look" && (Boolean(operation.storageKey) === Boolean(operation.shotLooks)
+        || operation.shotLooks && operation.fromStorageKey)) context.addIssue({
+        code: z.ZodIssueCode.custom, message: "使用 storageKey 或逐镜 shotLooks，不可混用",
+    });
     if (operation.type === "set_director_clip_prompt") {
         // Reject mixed addresses before the writer can silently ignore one of two conflicting targets.
         const shotOnly = operation.shotId && !operation.nodeId && !operation.segmentId;
@@ -991,7 +1011,7 @@ const productionOperationInputSchema = productionOperationSchema.superRefine((op
     }
 });
 
-export const productionEditSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
+export const productionEditSchema = z.object({ operationId: id, orchestrationIntentHash: hash.optional(), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
 export const productionPublishSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；发布按当前目标输入与发布版本检查，不因无关 revision 增长拒绝"), stage: z.enum(["script", "shots", "director"]), scope: productionCompilationScopeSchema.optional() }).strict();
 export const directorRunStartSchema = z.object({ runId: id, idempotencyKey: id, workId: id.optional(), expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；运行按所选目标的冻结输入校验"), version: z.number().int().min(0).default(0), inputBasis: z.enum(["canvas", "published"]).default("canvas"), expectedCanvasRevision: z.number().int().nonnegative().optional().describe("读取画布输入的基线 revision；不作为全局写锁"), expectedPlanHash: hash.optional().describe("生成预检返回的目标输入 manifest；传入时用于拒绝目标输入已变化的提交"), targets: z.array(id).min(1), scope: z.enum(["selected", "all_ready"]).default("selected") }).strict();
 export const directorRunControlSchema = z.object({ runId: id }).strict();
