@@ -2186,8 +2186,14 @@ function SegmentCoverImage({ url, index }: { url: string; index: number }) {
     );
 }
 
-/** Key this probe by the current result URL so a replacement cannot inherit its dimensions. */
-function SegmentResolutionBadge({ url, index }: { url: string; index: number }) {
+/**
+ * 段卡出片分辨率徽标：用 DOM 内 <video preload="metadata"> 读成片真实宽高
+ * （浏览器只拉 moov 元数据、几 KB，不下载视频正文），onLoadedMetadata 取 videoWidth/videoHeight。
+ * 与封面 poster 同走 useNearStudioList 懒加载——只在近视口才探，不给整列表一次性拉元数据。
+ * 探针视频 1px 透明纯读取、不参与视觉；封面视觉仍是 SegmentCoverImage 的后端静态帧（&poster=1）。
+ * 读不到（未加载/失效）就不显示徽标，不猜尺寸；调用方按当前 result URL 设 key，替换成片不继承旧尺寸。
+ */
+export function SegmentResolutionBadge({ url, index }: { url: string; index: number }) {
     const [target, visible] = useNearStudioList<HTMLSpanElement>(index < 3);
     const [size, setSize] = useState<string | null>(null);
     return (
