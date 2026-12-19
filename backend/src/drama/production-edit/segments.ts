@@ -1,7 +1,9 @@
 import { repartitionDirectorClips, rows as clipRows } from "../clip-storyboard.js";
+import { lookSubjectIndex, lookSubjectIds, segmentLookBaselines } from "../shot-outfits.js";
+import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assembly";
 
-import { canonicalProduction, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { canonicalProduction, isClothingPictureBinding, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
 import { applySegmentReferenceOverrides, clipReferenceOrder, referencePolicyMediaKey, remapEditedClipPictureTags } from "../clip-inputs.js";
@@ -125,7 +127,29 @@ type SegmentSubjectLookOperation = Extract<ProductionOperation, { type: "set_seg
     replacementSubjectId?: string;
 };
 
-function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, director: DirectorProduction, op: SegmentSubjectLookOperation, onlyShotId?: string) {
+function changedLook(shotId?: string): never {
+    throw new ProductionValidationError([{ code: "SEGMENT_LOOK_CONFLICT", path: "lookBaseline", severity: "error",
+        message: `SEGMENT_LOOK_CONFLICT: ${shotId ? "镜头 " + shotId : "当前段"} 的角色造型基线已变化；请重新打开最新参考后再选择，本次未覆盖。` }]);
+}
+
+function assertLookBaseline(director: DirectorProduction, op: SegmentSubjectLookOperation, index: ReturnType<typeof lookSubjectIndex>) {
+    const baseline = op.lookBaseline;
+    if (!baseline) return;
+    if ("sourceHash" in baseline) {
+        if (baseline.sourceHash !== director.sourceHash) changedLook();
+        return;
+    }
+    const subject = index.requested(op.subjectId);
+    if (!subject) changedLook();
+    const segment = clipRows(director.source.segments).find(s => s.id === op.segmentId);
+    const current = segmentLookBaselines(director.source, Array.isArray(segment?.shot_ids) ? segment.shot_ids.map(String) : [], index)[String(subject.id)] || {};
+    // Check all addressed Shots before changing any selector or creating a catalog binding.
+    const ids = op.type === "set_segment_subject_look" && op.shotLooks ? op.shotLooks.map(row => row.shotId)
+        : new Set([...Object.keys(baseline.shots), ...Object.keys(current)]);
+    for (const id of ids) if (!Object.hasOwn(baseline.shots, id) || baseline.shots[id] !== current[id]) changedLook(id);
+}
+
+function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, director: DirectorProduction, op: SegmentSubjectLookOperation, index: ReturnType<typeof lookSubjectIndex>, onlyShotId?: string) {
     const source = record(director.source);
     const segments = clipRows(source.segments);
     const segmentIndex = segments.findIndex(segment => String(segment.id || "") === String(op.segmentId || ""));
@@ -135,42 +159,35 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     const segmentShotIds = new Set(clipRows(segment.shot_ids).map(row => String(row || "")));
     if (onlyShotId && !segmentShotIds.has(onlyShotId)) throw new Error(`SEGMENT_LOOK_SHOT_UNKNOWN: 镜头 ${onlyShotId} 不属于段 ${op.segmentId}`);
     if (onlyShotId) { segmentShotIds.clear(); segmentShotIds.add(onlyShotId); }
-    const subjectRows = clipRows(source.subject_registry);
 
-    const subjectIds = (subject: Record<string, unknown>) => {
-        const ids = new Set<string>([String(subject.id || "")]);
-        const entityRef = record(subject.entityRef);
-        if (entityRef.id) ids.add(String(entityRef.id));
-        const sharedAssetId = String(entityRef.sharedAssetId || entityRef.assetId || subject.sharedAssetId || subject.assetId || "");
-        if (sharedAssetId) ids.add(sharedAssetId);
-        for (const binding of clipRows(subject.pictureBindings)) {
-            const nodeId = String(record(binding.sourceNode).nodeId || "");
-            if (nodeId) ids.add(nodeId);
-        }
-        return ids;
-    };
-    const findSubject = (wanted: string) => {
-        const wantedId = String(wanted || "");
-        return subjectRows.find(subject => {
-            const ids = subjectIds(subject);
-            return ids.has(wantedId)
-                || [...ids].some(id => id.endsWith(`_${wantedId}`))
-                || ids.has(`SHARED_${wantedId}`)
-                || [...ids].some(id => id.endsWith(`SHARED_${wantedId}`));
-        });
-    };
-    const subjectUsedInSegment = (subject: Record<string, unknown>) => {
-        const ids = subjectIds(subject);
-        return shots.some(shot => segmentShotIds.has(String(shot.id || ""))
-            && clipRows(shot.subject_usages).some(usage => (!onlyShotId || usage.presentation === "visible") && ids.has(String(usage.subjectId || ""))));
-    };
+    const subjectUsedInSegment = (subject: Record<string, unknown>) => shots.some(shot => segmentShotIds.has(String(shot.id || ""))
+        && clipRows(shot.subject_usages).some(usage => (!onlyShotId || usage.presentation === "visible") && index.byId(String(usage.subjectId)) === subject));
 
-    const requestedSubject = findSubject(op.subjectId);
+    const requestedSubject = index.requested(op.subjectId);
     if (!requestedSubject || !subjectUsedInSegment(requestedSubject)) {
         throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 主体 ${op.subjectId} 不在段 ${op.segmentId} 的镜头中`);
     }
+    if (!op.lookBaseline && op.fromStorageKey) {
+        // Old clients supplied only the displayed image. A later explicit selection (including
+        // clearing it) is evidence we can still check without treating a projection hint as an ID.
+        const pictures = clipRows(requestedSubject.pictureBindings);
+        for (const shot of shots) {
+            if (!segmentShotIds.has(String(shot.id))) continue;
+            for (const u of clipRows(shot.subject_usages)) {
+                if (index.byId(String(u.subjectId)) !== requestedSubject) continue;
+                const ids = Array.isArray(u.pictureBindingIds) ? u.pictureBindingIds.map(String) : [];
+                const keys = pictures.filter(b => ids.includes(String(b.id)) && isClothingPictureBinding(b))
+                    .map(b => {
+                        const selection = record(b.selection), result = String(selection.resultId || "");
+                        const prefix = String(record(b.sourceNode).nodeId || "") + ":character-image:";
+                        return result.startsWith(prefix) ? result.slice(prefix.length) : String(selection.storageKey || b.storageKey || "");
+                    }).filter(Boolean);
+                if (u.pictureBindingMode === "explicit" && !ids.length || keys.some(key => key !== op.fromStorageKey)) changedLook(String(shot.id));
+            }
+        }
+    }
     const replacementSubjectId = String(op.replacementSubjectId || "");
-    const targetSubject = replacementSubjectId ? findSubject(replacementSubjectId) : requestedSubject;
+    const targetSubject = replacementSubjectId ? index.requested(replacementSubjectId) : requestedSubject;
     if (replacementSubjectId && !targetSubject) {
         throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 替换主体 ${replacementSubjectId} 不存在于当前源稿`);
     }
@@ -181,7 +198,7 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
     const projectId = String(sourceNodeInfo.projectId || episodeCanvasId);
     let nodeId = String(sourceNodeInfo.nodeId || "");
     if (!nodeId) throw new Error(`SEGMENT_LOOK_SUBJECT_UNKNOWN: 主体 ${targetSubject!.id} 无法定位角色节点`);
-    const targetSubjectIds = subjectIds(targetSubject!);
+    const targetSubjectIds = lookSubjectIds(targetSubject!);
     const projectNodes = clipRows(db.getCanvasProject(projectId)?.nodes);
     let localNode = projectNodes.find(item => String(item.id || "") === nodeId);
     if (!localNode) {
@@ -263,11 +280,10 @@ function applySegmentSubjectLook(db: BackendDatabase, episodeCanvasId: string, d
         targetSubject!.pictureBindings = [...clipRows(targetSubject!.pictureBindings), look];
     }
 
-    const requestedIds = subjectIds(requestedSubject);
     for (const shot of shots) {
         if (!segmentShotIds.has(String(shot.id || ""))) continue;
         for (const usage of clipRows(shot.subject_usages)) {
-            if (!requestedIds.has(String(usage.subjectId || "")) || onlyShotId && usage.presentation !== "visible") continue;
+            if (index.byId(String(usage.subjectId || "")) !== requestedSubject || onlyShotId && usage.presentation !== "visible") continue;
             if (replacementSubjectId) usage.subjectId = String(targetSubject!.id || "");
             usage.pictureBindingMode = "explicit";
             usage.pictureBindingIds = [String(look!.id || "")];
@@ -313,11 +329,13 @@ export function changeSegmentSubject(
     ctx: Pick<EditContext, "db" | "canvasId">,
 ) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    const index = lookSubjectIndex(clipRows(draft.director.source.subject_registry));
+    assertLookBaseline(draft.director, op, index);
     if (op.type === "set_segment_subject_look" && op.shotLooks) {
         const ids = op.shotLooks.map(row => row.shotId);
         if (new Set(ids).size !== ids.length) throw new Error("SEGMENT_LOOK_SHOT_DUPLICATE: 每个镜头只能指定一套造型");
-        for (const row of op.shotLooks) applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, { ...op, storageKey: row.storageKey }, row.shotId);
-    } else applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, op);
+        for (const row of op.shotLooks) applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, { ...op, storageKey: row.storageKey }, index, row.shotId);
+    } else applySegmentSubjectLook(ctx.db, ctx.canvasId() || "", draft.director, op, index);
     draft.director.sourceHash = directorHash(draft.director.source);
     projectDirector(draft);
 }

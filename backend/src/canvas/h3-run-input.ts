@@ -35,6 +35,8 @@ export const H3_DEFAULT_SELECTED_VIDEO_MODEL = "engine-local::H3 展开流";
 export type H3Plan = {
     /** Only these scene keys had an indexed digest during preview. Absent on old queued plans. */
     sceneDigestKeys?: string[];
+    /** Effective ordered audio inputs at acceptance. Older receipts have no evidence to compare. */
+    audioSelectionHash?: string;
     nodeId: string; segmentId: string; segmentIndex: number; canvasInputHash?: string;
     numbering?: import("@basketikun/canvas-agent/drama/production-contract").ProductionNumbering["clips"][number] | null;
     continuation?: { group: string; index: number };

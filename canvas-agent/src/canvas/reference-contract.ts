@@ -478,6 +478,16 @@ export function clipStoryboardEditState(segment: Record<string, unknown>) {
     };
 }
 
+/** Capture the source selectors paired with the *displayed* H3 references, never a later GET. */
+export function observedSegmentLook(projectionValue: unknown, subjectId: string): import("../drama/production-contract.js").SegmentLookBaseline | undefined {
+    const projection = recordOf(projectionValue);
+    const shots = recordOf(recordOf(projection.lookBaselines)[subjectId]);
+    if (Object.keys(shots).length && Object.values(shots).every(value => typeof value === "string")) {
+        return { shots: { ...shots } as Record<string, string> };
+    }
+    if (typeof projection.sourceHash === "string" && projection.sourceHash) return { sourceHash: projection.sourceHash };
+}
+
 /** Baseline of the ordinary slots an H3 full-list edit can overwrite. */
 export function clipReferenceEditFingerprint(segment: Record<string, unknown>) {
     const ordinary = referenceBindingsOf(segment).bindings.filter(ref => !["storyboard", "keyframe"].includes(ref.role));

@@ -30,7 +30,7 @@ type Props = {
     previewMedia?: Pick<H3Ref, "url" | "storageKey">;
     characters: Array<{ id: string; name: string; previewUrl?: string }>;
     group?: H3CharacterGroup;
-    onApply: (ref: H3Ref, characterPatch?: H3CharacterGroupEditPatch) => void;
+    onApply: (ref: H3Ref, characterPatch?: H3CharacterGroupEditPatch) => void | Promise<void>;
     onReplaceFromCanvas: () => void;
     onRemoveRef: () => void;
     onRemoveStoryboardImage: () => void;
@@ -96,7 +96,7 @@ export function H3ReferenceModal({ ctx, refItem, previewMedia = refItem, charact
             persistedAnalysis.current = nextAnalysis;
         }
         const characterPatch = group ? { outfitEnabled, outfitEnabledById, voiceEnabled } : undefined;
-        onApply(next, characterPatch);
+        await onApply(next, characterPatch);
         onClose();
         } catch (error) {
             setSaveError(error instanceof Error ? error.message : String(error));

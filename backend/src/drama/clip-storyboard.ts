@@ -3,6 +3,7 @@ import { canonicalProduction, directorProductionSchema, productionSceneEntries, 
 import { currentCompilationArtifact, compilationHash } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
 import { defaultDirectorBoundary } from "./continuity-defaults.js";
+import { inheritClipReferencePolicy } from "./clip-reference-policy.js";
 
 export const rows = (value: unknown): Record<string, any>[] => Array.isArray(value) ? value : [];
 function reject(code: string, path: string, message: string): never {
@@ -214,7 +215,7 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
             reject("CLIP_PARTITION_CHANGED", "segments", "Clip 分组已变化，请按最新镜头重新调整");
         const selectedProfile = sameProfile ? (shift ? oldGroups[index] : profileSources[0]) : profileSources.find(segment => String(segment.id) === selectedProfileSourceId);
         if (!sameProfile && !selectedProfile) reject("CLIP_EXECUTION_PROFILE_CONFLICT", `segments.${index}.executionProfileSourceId`, "组合了不同执行配置的旧 Clip；必须明确选择一个完整的旧 Clip 配置");
-        const sourceFields = Object.fromEntries(Object.entries(raw).filter(([key]) => !["references", "subjects", "definition", "retention", "duration", "duration_frames", "start_frame", "end_frame", "summary", "overall_soundscape", "non_diegetic_music", "executionProfileSourceId"].includes(key)));
+        const sourceFields = Object.fromEntries(Object.entries(raw).filter(([key]) => !["references", "subjects", "definition", "retention", "duration", "duration_frames", "start_frame", "end_frame", "summary", "overall_soundscape", "non_diegetic_music", "executionProfileSourceId", "referenceOverrides"].includes(key)));
         const inheritedProfile = selectedProfile || {};
         const profileFields = Object.fromEntries(["mode", "mode_lock", "mode_selection_reason", "styleTemplateId"].flatMap(key =>
             Object.hasOwn(raw, key) ? [[key, raw[key]]] : Object.hasOwn(inheritedProfile, key) ? [[key, inheritedProfile[key]]] : []));
@@ -233,7 +234,12 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
             }
             if (audio.size || base.audio_bindings) base.audio_bindings = [...audio.values()];
         }
-        groups.push({ ...base, ...sourceFields, id, shot_ids: ids, ...profileFields });
+        const inheritedReferences = !matchingOld ? inheritClipReferencePolicy(d,
+            shift ? [oldGroups[index]] : profileSources, { id, shotIds: ids },
+            reason => reject("CLIP_REFERENCE_POLICY_CONFLICT", "segments." + index + ".referenceOverrides",
+                reason + "，请先在参考图管理中统一对应选项再调整 Clip"), shift) : undefined;
+        groups.push({ ...base, ...sourceFields, id, shot_ids: ids, ...profileFields,
+            ...(inheritedReferences ? { referenceOverrides: inheritedReferences } : {}) });
     }
     if (cursor !== op.shotIds.length) reject("CLIP_PARTITION_COVERAGE", "segments", "新分组没有覆盖到所选范围末端");
     const fps = Number(d.source.fps_num || 24) / Number(d.source.fps_den || 1);

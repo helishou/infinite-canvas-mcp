@@ -124,6 +124,7 @@ export class H3RunPlanner {
             try {
                 projection = projectH3Submission({ project, segment, defaults, sceneDigest: sceneDigestFor }, effective.params,
                     this.stores.settings.get("ai.config"), previous);
+                plan.audioSelectionHash = projection.audioSelectionHash;
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
                 for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
             }

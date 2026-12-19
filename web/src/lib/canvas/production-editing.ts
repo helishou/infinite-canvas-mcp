@@ -494,7 +494,7 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             catch { /* The edit is committed; a later canvas event can still refresh it. */ }
         }
         return { sourceSaved: true };
-    }, setSegmentSubjectLook: async (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => {
+    }, setSegmentSubjectLook: async input => {
         // 正式制作段双击人物造型：真值走 set_segment_subject_look（源稿 shot.subject_usages 显式选造型），
         // 不能在插件本地物化 h3CharacterGroups——那个字段不在 productionStoryboardFields，画布直写会被权威保留旧组。
         await flush();
@@ -504,17 +504,14 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         if (!clip || String((clip.productionClipProjection as Record<string, unknown> | undefined)?.targetId || "") !== input.targetId) {
             throw new Error("STORYBOARD_PROJECTION_MISMATCH");
         }
-        const context = (await fetchProductionCanvasContext(projectId)).context;
-        const owner: ProductionTarget | undefined = context.owner?.kind === "episode" ? context.owner.id
-            : context.owner?.kind === "scene" ? { sceneId: context.owner.id }
-                : context.owner?.kind === "canvas" ? { projectId: context.owner.id } : undefined;
-        if (!owner) throw new Error("PRODUCTION_EDITOR_NOT_READY");
-        const { production } = await fetchEpisodeProduction(owner);
+        if (!input.lookBaseline) throw new Error("该参考的造型基线不可用；请刷新制作段后重新打开。");
+        const { owner, production } = await readFormalOwner(input.targetId);
         await editEpisodeProduction(owner, Number(production?.revision || 0), [{
             type: "set_segment_subject_look",
             segmentId: input.targetId,
             subjectId: input.subjectId,
             storageKey: input.storageKey,
+            lookBaseline: input.lookBaseline,
             ...(input.fromStorageKey ? { fromStorageKey: input.fromStorageKey } : {}),
         }]);
         // 写完源稿立刻 prepare，把新造型绑定投影回画布 Clip 的 referenceBindings，单一真值。

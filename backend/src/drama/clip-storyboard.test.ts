@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { directorModules, directorProductionSchema } from "@basketikun/canvas-agent/drama/production-contract";
 import { replaceDirectorClipStoryboard, repartitionDirectorClips } from "./clip-storyboard.js";
+import { deriveSegmentReferenceBindings } from "./segment-reference-bindings.js";
+import { applySegmentReferenceOverrides } from "./clip-inputs.js";
 
 function shot(id: string, storyOrder: number, timelineId = "main") {
     return { id, timeline_id: timelineId, story_order: storyOrder, duration_frames: 48, visual: id, subject_usages: [], keyframes: [], utterance_refs: [] };
@@ -167,4 +169,132 @@ test("splitting and remerging the middle Clip preserves both exterior transition
     repartitionDirectorClips(value, { shotIds: middleShots, segments: [{ shot_ids: middleShots }] });
     const [, merged] = ids();
     assert.deepEqual(value.boundaries, [{ ...left, to: merged }, { ...right, from: merged }]);
+});
+
+const manualReference = (id: string, storageKey: string, role = "style") => ({
+    id, assetId: id, label: id, role, mediaType: "image", storageKey, usage: "reference", enabled: true,
+});
+
+test("splitting keeps explicit references and exclusions, and rekeys the order and disabled Shot-derived slots", () => {
+    const shots = ["S1", "S2", "S3", "S4"];
+    const draft = director([{ id: "C1", shot_ids: shots, mode: "Ref2VA" }]);
+    const source = draft.source as Record<string, any>;
+    source.asset_plan = [
+        { id: "scene", kind: "scene", asset_name: "Courtyard" },
+        { id: "prop", kind: "prop", asset_name: "Lantern" },
+        { id: "right", kind: "prop", asset_name: "Letter" },
+    ];
+    for (const id of ["scene", "prop", "right"]) draft.assets[id] = { status: "generated", version: "current", storageKey: "image:" + id };
+    for (const id of shots) draft.shotInputs[id] = {
+        keyframePolicy: "none", assetIds: id === "S4" ? ["prop", "right"] : ["prop"],
+    };
+    const old = deriveSegmentReferenceBindings(source, draft, "C1", shots, source.shots).bindings;
+    const byAsset = new Map(old.map(binding => [binding.assetId, binding]));
+    const mainProp = byAsset.get("prop")!, scene = byAsset.get("scene")!, right = byAsset.get("right")!;
+    assert.ok(mainProp && scene && right);
+    const style = manualReference("style", "image:fixed-style");
+    source.segments[0].referenceOverrides = {
+        mode: "manual", order: [style.id, mainProp.id, scene.id, right.id], disabled: [mainProp.id],
+        additions: [style, ...old], excluded: [scene],
+    };
+    repartitionDirectorClips(draft, { shotIds: shots, segments: [{ shot_ids: shots.slice(0, 2) }, { shot_ids: shots.slice(2) }] });
+    const children = draft.source.segments as any[];
+    for (const [i, group] of children.entries()) {
+        const derived = deriveSegmentReferenceBindings(draft.source, draft, group.id, group.shot_ids, source.shots).bindings;
+        const prop = derived.find(binding => binding.assetId === "prop")!;
+        assert.notEqual(prop.id, mainProp.id);
+        assert.deepEqual(group.referenceOverrides.additions, [style], "the full H3 list must not pin derived snapshots into both children");
+        assert.deepEqual(group.referenceOverrides.disabled, [prop.id]);
+        const projected = applySegmentReferenceOverrides({ referenceBindings: derived }, children, group.id);
+        assert.deepEqual(projected.referenceBindings.map((ref: any) => [ref.storageKey, ref.enabled]), [
+            ["image:fixed-style", true], ["image:prop", false], ...(i ? [["image:right", true]] : []),
+        ]);
+    }
+});
+
+test("merging compatible policies preserves both sides, coalesces aliases and keeps each authored precedence", () => {
+    const left = ["S1", "S2"], right = ["S3", "S4"], shots = [...left, ...right];
+    const one = manualReference("a", "image:a"), other = manualReference("b", "image:b");
+    const same = manualReference("x1", "image:shared"), alias = manualReference("x2", "image:shared");
+    const excluded = manualReference("old", "image:scene-old", "scene");
+    const draft = director([
+        { id: "L", shot_ids: left, mode: "Ref2VA", referenceOverrides: { mode: "manual", order: ["a", "x1"], disabled: ["a"], additions: [one, same] } },
+        { id: "R", shot_ids: right, mode: "Ref2VA", referenceOverrides: { mode: "manual", order: ["x2", "b"], disabled: ["b"], additions: [alias, other], excluded: [excluded] } },
+    ]);
+    repartitionDirectorClips(draft, { shotIds: shots, segments: [{ shot_ids: shots }] });
+    const [group] = draft.source.segments as any[];
+    assert.deepEqual(group.referenceOverrides, {
+        mode: "manual", order: ["a", "x1", "b"], disabled: ["a", "b"], additions: [one, same, other], excluded: [excluded],
+    });
+});
+
+test("incompatible Clip reference choices reject the entire merge without changing either source", () => {
+    const left = ["S1", "S2"], right = ["S3", "S4"], shots = [...left, ...right];
+    const a = manualReference("a", "image:a"), b = manualReference("b", "image:b");
+    const base = { mode: "manual", order: ["a", "b"], disabled: [], additions: [a, b] };
+    for (const changed of [
+        { ...base, order: ["b", "a"] },
+        { ...base, disabled: ["a"] },
+        { ...base, additions: [manualReference("a", "image:different"), b] },
+        { ...base, order: ["b"], additions: [b], excluded: [a] },
+    ]) {
+        const draft = director([
+            { id: "L", shot_ids: left, mode: "Ref2VA", referenceOverrides: base },
+            { id: "R", shot_ids: right, mode: "Ref2VA", referenceOverrides: changed },
+        ]);
+        const before = structuredClone(draft);
+        assert.throws(() => repartitionDirectorClips(draft, { shotIds: shots, segments: [{ shot_ids: shots }] }),
+            error => (error as any).diagnostics?.some((entry: any) => entry.code === "CLIP_REFERENCE_POLICY_CONFLICT"));
+        assert.deepEqual(draft, before);
+    }
+});
+
+test("moving a 2-to-2 boundary keeps distinct manual additions on their original side", () => {
+    const shots = ["S1", "S2", "S3", "S4", "S5"];
+    const left = manualReference("left", "image:left"), right = manualReference("right", "image:right");
+    const policy = (ref: typeof left) => ({ mode: "manual", order: [ref.id], disabled: [], additions: [ref] });
+    const value = director([
+        { id: "L", shot_ids: shots.slice(0, 2), mode: "Ref2VA", referenceOverrides: policy(left) },
+        { id: "R", shot_ids: shots.slice(2), mode: "Ref2VA", referenceOverrides: policy(right) },
+    ], 5);
+    repartitionDirectorClips(value, { shotIds: shots, segments: [{ shot_ids: shots.slice(0, 3) }, { shot_ids: shots.slice(3) }] });
+    assert.deepEqual((value.source.segments as any[]).map(group => group.referenceOverrides), [policy(left), policy(right)]);
+});
+
+test("split and remerge preserve exterior frame anchors without making extra interior anchors", () => {
+    const shotIds = ["S1", "S2", "S3", "S4"], left = shotIds.slice(0, 2), right = shotIds.slice(2);
+    const first = { ...manualReference("first", "image:opening", "scene"), usage: "first_frame" };
+    const last = { ...manualReference("last", "image:closing", "scene"), usage: "last_frame" };
+    const policy = (additions: Array<typeof first>) => ({ mode: "manual", order: additions.map(ref => ref.id), disabled: [], additions });
+    const value = director([{ id: "C1", shot_ids: shotIds, mode: "FL2VA", referenceOverrides: policy([first, last]) }]);
+    repartitionDirectorClips(value, { shotIds, segments: [{ shot_ids: left }, { shot_ids: right }] });
+    assert.deepEqual((value.source.segments as any[]).map(group => group.referenceOverrides), [policy([first]), policy([last])]);
+    repartitionDirectorClips(value, { shotIds, segments: [{ shot_ids: shotIds }] });
+    assert.deepEqual((value.source.segments as any[])[0].referenceOverrides, policy([first, last]));
+    const interior = director([
+        { id: "L", shot_ids: left, mode: "FL2VA", referenceOverrides: policy([first, last]) },
+        { id: "R", shot_ids: right, mode: "FL2VA" },
+    ]);
+    assert.throws(() => repartitionDirectorClips(interior, { shotIds, segments: [{ shot_ids: shotIds }] }),
+        error => (error as any).diagnostics?.some((entry: any) => entry.code === "CLIP_REFERENCE_POLICY_CONFLICT" && /段内/.test(entry.message)));
+});
+
+test("an inherited look policy stays only with Shots depicting that subject, and caller payload cannot replace it", () => {
+    const shotIds = ["S1", "S2", "S3", "S4"], left = shotIds.slice(0, 2), right = shotIds.slice(2);
+    const look = { subjectId: "actor", fromStorageKey: "image:old", toStorageKey: "image:new" };
+    const style = manualReference("original", "image:style");
+    const value = director([{ id: "C1", shot_ids: shotIds, mode: "Ref2VA",
+        referenceOverrides: { mode: "manual", order: [style.id], disabled: [], additions: [style], lookOverrides: [look] } }]);
+    value.source.character_registry = [{ id: "actor" }];
+    value.source.subject_registry = [{ id: "actor", kind: "character",
+        entityRef: { ownerKind: "canvas", ownerId: "project", kind: "character", id: "actor" }, pictureBindings: [] }];
+    (value.source.shots as any[])[0].subject_usages = [{ subjectId: "actor", presentation: "visible" }];
+    repartitionDirectorClips(value, { shotIds, segments: [
+        { shot_ids: left, referenceOverrides: { mode: "auto", additions: [] } }, { shot_ids: right },
+    ] });
+    const [a, b] = value.source.segments as any[];
+    assert.deepEqual(a.referenceOverrides.additions, [style]);
+    assert.deepEqual(a.referenceOverrides.lookOverrides, [look]);
+    assert.deepEqual(b.referenceOverrides.additions, [style]);
+    assert.equal(b.referenceOverrides.lookOverrides, undefined);
 });

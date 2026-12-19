@@ -510,3 +510,28 @@ test("H3 cannot post a stale ordinary Clip list after Studio replaces the refere
     assert.equal(clipReferenceEditFingerprint({ ...active, steps: 42, referenceBindings: [{ ...ref, ordinal: 4, url: "/media/image%3Ah3" }] }),
         clipReferenceEditFingerprint(active), "generation settings and derived display fields do not change the editing baseline");
 });
+
+test("H3 sends the look snapshot captured at open, never substituting today's projection or a refetched revision", async t => {
+    const orig = globalThis.fetch;
+    t.after(() => { globalThis.fetch = orig; });
+    const stale = { shots: { s1: "before", s2: "other" } };
+    const service = createProductionEditing("canvas", node, async () => {});
+    const writes: any[] = [];
+    globalThis.fetch = async (url, init) => {
+        const path = new URL(String(url)).pathname;
+        if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision: 4, draft: { director: formalDirector() } } });
+        if (path.endsWith("/ops")) {
+            writes.push(JSON.parse(String(init?.body)));
+            return Response.json({ ok: false, code: "SEGMENT_LOOK_CONFLICT", error: "SEGMENT_LOOK_CONFLICT: s1" }, { status: 409 });
+        }
+        throw new Error("unexpected " + path);
+    };
+    const choose = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4", subjectId: "P", storageKey: "look:c", fromStorageKey: "look:a" };
+    await assert.rejects(service.setSegmentSubjectLook!({ ...choose, lookBaseline: undefined as never }), /基线不可用/);
+    assert.equal(writes.length, 0);
+    await assert.rejects(service.setSegmentSubjectLook!({ ...choose, lookBaseline: stale }), /SEGMENT_LOOK_CONFLICT/);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0].expectedRevision, 4);
+    assert.deepEqual(writes[0].ops[0].lookBaseline, stale);
+});

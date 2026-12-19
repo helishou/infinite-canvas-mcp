@@ -19,6 +19,7 @@ import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
 import { useAssetStore } from "@/stores/use-asset-store";
+import { observedSegmentLook } from "@basketikun/canvas-agent/reference-contract";
 import { isSubjectPromptAssembly, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { StudioShotReferences } from "./studio-shot-references";
 import { StudioClipBoundaries } from "./studio-clip-boundaries";
@@ -857,6 +858,7 @@ export type SegmentReferenceView = {
     subjectId: string;
     /** 当前生效的造型绑定 id（制作稿 pictureBinding）；老绑定没有时为空。 */
     pictureBindingId: string;
+    lookBaseline?: ReturnType<typeof observedSegmentLook>;
     /** 来源角色节点：造型候选（characterImages）从这个节点读，与造型页同源。 */
     sourceNodeId: string;
 };
@@ -927,6 +929,7 @@ async function projectSegmentReferenceTruth(
             || characterNodes.find(n => str(n.id) === binding.subjectId);
         binding.subjectId = node ? subjectIdOfNode(node) : "";
     }
+    for (const binding of bindings) binding.lookBaseline = observedSegmentLook(target.seg.productionClipProjection, binding.subjectId);
     // 段级换造型候选：从来源角色节点的 characterImages 读（与造型页同一份真值），不造造型表。
     // 共享资产在本集是 writeThrough 投影节点、没有本地目录：按 sharedAssetReference 回读共享画布节点。
     const looksByNode: Record<string, SegmentLookOption[]> = {};
@@ -1010,7 +1013,7 @@ async function commitProductionOps(episodeId: string, ops: ProductionOperation[]
                 || String(error.message || "").includes("SOURCE_CHANGED_DURING_VALIDATION")
                 || String((error.details as Row)?.code || "") === "SOURCE_CHANGED_DURING_VALIDATION"
             );
-            if (!conflict) throw error;
+            if (!conflict || (error instanceof BackendApiError && (error.details as Row)?.code === "SEGMENT_LOOK_CONFLICT")) throw error;
         }
     }
     throw lastError;
@@ -3222,15 +3225,17 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
      * 再 prepare 投影进画布 Clip 的 referenceBindings —— 制作稿仍是唯一权威，画布只是投影。
      */
     const [lookBusy, setLookBusy] = useState<string | null>(null);
-    const handleSetSegmentLook = async (subjectId: string, storageKey: string, fromSubjectId?: string, fromStorageKey?: string) => {
+    const handleSetSegmentLook = async (binding: SegmentReferenceView, subjectId: string, storageKey: string) => {
         if (!refTruth || !editingSegmentId) return void message.warning("本段参考图数据尚未就绪，请稍后刷新重试");
         if (!subjectId || !storageKey) return;
-        const swap = Boolean(fromSubjectId) && fromSubjectId !== subjectId;
+        const { lookBaseline, subjectId: fromSubjectId, storageKey: fromStorageKey } = binding;
+        if (!lookBaseline) return void message.warning("该参考的造型基线不可用；请刷新制作段后重新选择。");
+        const swap = fromSubjectId !== subjectId;
         setLookBusy(subjectId);
         try {
             const ops: ProductionOperation[] = swap
-                ? [{ type: "set_segment_subject_replacement", segmentId: editingSegmentId, subjectId: String(fromSubjectId), replacementSubjectId: subjectId, storageKey, ...(fromStorageKey ? { fromStorageKey } : {}) }]
-                : [{ type: "set_segment_subject_look", segmentId: editingSegmentId, subjectId, storageKey, ...(fromStorageKey ? { fromStorageKey } : {}) }];
+                ? [{ type: "set_segment_subject_replacement", segmentId: editingSegmentId, subjectId: String(fromSubjectId), replacementSubjectId: subjectId, storageKey, lookBaseline, ...(fromStorageKey ? { fromStorageKey } : {}) }]
+                : [{ type: "set_segment_subject_look", segmentId: editingSegmentId, subjectId, storageKey, lookBaseline, ...(fromStorageKey ? { fromStorageKey } : {}) }];
             await commitProductionOps(ep.id as never, ops);
             await prepareSegmentReference(ep.id as never, editingSegmentId);
             message.success(swap ? "已把本段这个角色换成所选角色/造型，画布参考已同步；重新生成这一段即可生效" : "已换成本段该角色的所选造型，画布参考已同步；重新生成这一段即可生效");
@@ -4821,9 +4826,9 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                                                                 aria-label={`为${refNameOf(b) || "该角色"}指定本段造型或换成其他角色`}
                                                                                 title={lookLocked ? "该角色只有 1 套造型；到「项目资产 · 造型」里添加后即可在这里按段切换" : "换本段这套造型，或把本段这个角色换成其他角色（带它的某套造型）：写制作稿 shot.subject_usages，再投影到画布 Clip"}
                                                                                 onChange={event => {
-                                                                                    const [kind, subjectId, storageKey] = event.target.value.split("::");
+                                                                                    const [, subjectId, storageKey] = event.target.value.split("::");
                                                                                     if (!storageKey) return;
-                                                                                    void handleSetSegmentLook(subjectId || b.subjectId, storageKey, kind === "swap" ? b.subjectId : undefined, b.storageKey);
+                                                                                    void handleSetSegmentLook(b, subjectId || b.subjectId, storageKey);
                                                                                 }}
                                                                                 className="h-6 min-w-0 flex-1 rounded border border-border bg-background px-1 text-[10px] text-muted-foreground outline-none focus:border-primary disabled:opacity-60"
                                                                                 data-studio-ref-look={b.id}>

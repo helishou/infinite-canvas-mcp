@@ -453,7 +453,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (error instanceof ProductionValidationError) {
             const unsupported = error.diagnostics.find(item => item.code === "UNSUPPORTED_PRODUCTION_FORMAT");
             const nextActions = error.diagnostics.flatMap(item => item.nextAction ? [item.nextAction] : []);
-            return res.status(unsupported ? 422 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
+            return res.status(unsupported ? 422 : error.diagnostics.some(item => item.code === "SEGMENT_LOOK_CONFLICT") ? 409 : 400).json({ ok: false, code: unsupported?.code || error.diagnostics[0]?.code || "PRODUCTION_BLOCKED", error: unsupported?.message || error.message, diagnostics: error.diagnostics, nextActions });
         }
         if (error instanceof ZodError) {
             const diagnostics = error.issues.map(issue => ({ code: issue.message.startsWith("UNSUPPORTED_PRODUCTION_FORMAT:") ? "UNSUPPORTED_PRODUCTION_FORMAT" : "INVALID_SCHEMA", path: issue.path.join("."), message: issue.message, severity: "error" }));

@@ -1,3 +1,4 @@
+import type { SegmentLookBaseline } from "@basketikun/canvas-agent/drama/production-contract";
 import type { ComponentType, ReactNode } from "react";
 
 import type { CanvasAgentOp } from "@/lib/canvas/canvas-agent-ops";
@@ -175,7 +176,7 @@ export type CanvasProductionEditing = {
     /** 段级参考清单回写制作稿：正式 Clip 的手工参考编辑经此入口收敛到 source.segments[].referenceOverrides。excluded 是本次全量清单中已删除的派生绑定，投影时据此排除，防 prepare 复活。 */
     setSegmentReferencePolicy?: (input: { nodeId: string; segmentId: string; targetId: string; referenceBaseline: string; order: string[]; additions: Array<Record<string, unknown>>; excluded?: Array<Record<string, unknown>> }) => Promise<{ sourceSaved: boolean }>;
     /** 段级换造型：把本段该角色显式切到指定造型图，真值写制作稿 shot.subject_usages 并重新 prepare 投影。 */
-    setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string }) => Promise<{ sourceSaved: boolean }>;
+    setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string; lookBaseline: SegmentLookBaseline }) => Promise<{ sourceSaved: boolean }>;
     reverseSyncPrompt: (input: { nodeId: string; segmentId: string; prompt: string; artifactId: string; sourceHash: string; basePromptHash: string }) => Promise<{ sourceSaved: boolean }>;
     compilePrompt: (input: { nodeId: string; segmentId: string }) => Promise<{ prompt: string }>;
     replaceStoryboardTrack: (input: CanvasProductionStoryboardEditor) => Promise<{ sourceSaved: boolean; segment?: Record<string, unknown> }>;

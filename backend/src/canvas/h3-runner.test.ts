@@ -250,6 +250,86 @@ test("reference cap has the same Picture identities in H3 preflight and the disp
     assert.deepEqual(f.submitted, ["cap"]);
 });
 
+function queuedAudioFixture(t: TestContext, ids = ["clip"]) {
+    const refs = ["voice-a", "voice-b"].map(id => ({
+        id, assetId: id, role: "voice", label: id, mediaType: "audio", storageKey: `audio:${id}`, enabled: true,
+    }));
+    const f = skipFixture(t, ids.map(id => ({ id, mode: "ref2va", prompt: "Two speakers.", audioDrive: true,
+        audioDriveFile: "voice-b", referenceBindings: refs })));
+    for (const ref of refs) f.stores.media.store(Buffer.from(ref.id), {
+        storageKey: ref.storageKey, mimeType: "audio/wav", category: "input", name: ref.id + ".wav",
+    });
+    const setLimit = (maxAudios: number) => f.stores.settings.set("ai.config", { videoModel: "engine::dialogue",
+        channels: [{ id: "engine", models: [{ name: "dialogue", capability: "video", maxAudios }] }] });
+    return { f, refs, setLimit };
+}
+
+for (const [plannedLimit, dispatchLimit, shouldStop] of [[2, 1, true], [1, 2, true], [2, 3, false]] as const) {
+    test(`queued H3 audio selection survives resume: maxAudios ${plannedLimit} -> ${dispatchLimit}`, async t => {
+        const { f, refs, setLimit } = queuedAudioFixture(t);
+        setLimit(plannedLimit);
+        const input = { projectId: "p", nodeId: "n", segmentId: "clip" };
+        const preview = f.runner.preview(input);
+        assert.deepEqual(preview.diagnostics, []);
+        assert.deepEqual(preview.clips[0].referenceMap.map(ref => ref.id), refs.slice(0, plannedLimit).map(ref => ref.id));
+        assert.equal(preview.clips[0].effectiveRuntime.audioDriveFile, "voice-b");
+        // Stop only the scheduling handoff; SQLite still stores the real accepted plan.
+        const hold = t.mock.method(f.runner as any, "runWithSlot", async () => {});
+        const task = f.runner.start({ ...input, expectedPlanHash: preview.planHash }, "queued-audio");
+        hold.mock.restore();
+        setLimit(dispatchLimit);
+        f.runner.resume(f.stores.tasks.get(task.id)!);
+        const done = await f.settle(task.id);
+        if (shouldStop) {
+            assert.equal(done.status, "failed", done.error || "");
+            assert.match(done.error || "", /参考音频.*重新预检/);
+            assert.equal(done.result?.failureLayer, "validation");
+            assert.deepEqual(f.submitted, []);
+            assert.equal(f.stores.logs.list({ projectId: "p" }).length, 0);
+            assert.equal(f.stores.tasks.list({ kind: "canvas-video" }).length, 0);
+            assert.deepEqual(f.segment("clip").voiceReferenceNotes ?? [], []);
+            assert.equal(f.runner.reconcileRecovery(), 0);
+        } else {
+            assert.equal(done.status, "succeeded", done.error || "");
+            assert.deepEqual(f.submitted, ["clip"]);
+            const [child] = f.stores.tasks.list({ kind: "canvas-video" });
+            assert.deepEqual((child.input.audioReferences as Array<{ id: string }>).map(ref => ref.id), ["voice-a", "voice-b"]);
+        }
+    });
+}
+
+test("audio-cap drift blocks only unsubmitted work in a running H3 chain", async t => {
+    const { f, setLimit } = queuedAudioFixture(t, ["head", "tail"]);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentIds: ["head", "tail"] };
+    const preview = f.runner.preview(input);
+    assert.deepEqual(preview.clips.map(clip => clip.referenceMap.length), [2, 2]);
+    const off = f.events.subscribe(event => {
+        if (event.type === "generation-log.created") setLimit(1);
+    });
+    t.after(off);
+    const task = f.runner.start({ ...input, expectedPlanHash: preview.planHash }, "audio-chain");
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "failed", done.error || "");
+    assert.match(done.error || "", /参考音频.*重新预检/);
+    assert.deepEqual(f.submitted, ["head"]);
+    assert.ok(f.segment("head").resultStorageKey);
+    assert.equal(f.segment("tail").status, "error");
+    assert.equal(f.runner.reconcileRecovery(), 0);
+});
+
+test("old H3 receipts without an audio selection can still run", async t => {
+    const { f, setLimit } = queuedAudioFixture(t);
+    setLimit(2);
+    const input = { projectId: "p", nodeId: "n", segmentId: "clip" };
+    const plan = new H3RunPlanner(f.stores).prepare(input, () => {}).runPlan;
+    for (const item of plan.plans) delete item.audioSelectionHash;
+    const task = f.runner.start(input, "legacy-audio", plan);
+    const done = await f.settle(task.id);
+    assert.equal(done.status, "succeeded", done.error || "");
+    assert.deepEqual(f.submitted, ["clip"]);
+});
+
 const completedClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", result: `/media/${id}.mp4`, resultStorageKey: `video:${id}` });
 const keyOnlyClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 已完成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults", status: "success", resultStorageKey: `video:${id}` });
 const pendingClip = (id: string) => ({ id, mode: "t2v", prompt: `${id} 待生成`, aspectRatio: "9:16", h3ParameterPolicy: "defaults" });

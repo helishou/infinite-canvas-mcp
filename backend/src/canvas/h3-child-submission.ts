@@ -62,7 +62,14 @@ export function projectH3Submission(
         const withTail = tailImageOrdinal === undefined ? pictures.prompt : appendTailFramePrompt(pictures.prompt, `Clip ${segmentIndex}`, tailImageOrdinal);
         return applyH3StyleTemplate(withTail, taskMode, styleTemplateId as string | null, styleTemplates);
     };
-    return { taskMode, compilation, composite, editableReferences, selected, promptFor, useTailFrame };
+    // Pin the result of applying the model cap, not the mutable channel configuration.
+    // An irrelevant cap change can still run; a different media list or driver cannot.
+    const audioSelectionHash = stableH3Fingerprint({
+        model: selectedVideoModelForLimit,
+        references: selected.audioRefs.map(ref => [ref.id || ref.bindingId, ref.storageKey || ref.url]),
+        driver: params.audioDrive === true ? String(params.audioDriveFile || "") : null,
+    });
+    return { taskMode, compilation, composite, editableReferences, selected, promptFor, useTailFrame, audioSelectionHash };
 }
 
 function h3SeamNeedsPrevious(params: Record<string, unknown>) {
@@ -94,8 +101,11 @@ export class H3ChildSubmission {
                 await media.resolveRef({ url: pending.firstPassResult, storageKey: pending.firstPassStorageKey, name: `first-pass-${plan.segmentId}.mp4`, type: "video" });
             }
             params = h3ConfirmationPhaseParams(segment, params, confirmingSecondPass);
-            const { taskMode, compilation, composite, editableReferences, selected, promptFor } =
+            const { taskMode, compilation, composite, editableReferences, selected, promptFor, audioSelectionHash } =
                 projectH3Submission(clip, params, this.stores.settings.get("ai.config"), clip.segments[plan.segmentIndex - 1]);
+            if (plan.audioSelectionHash !== undefined && plan.audioSelectionHash !== audioSelectionHash) {
+                throw new Error("参考音频验证失败：所选模型实际可提交的音频或驱动与排队时不一致，请重新预检后生成此 Clip");
+            }
             const submittedCompilationReferences = compilation.references;
             const { imageRefs, videoRefs, audioRefs, changedVoiceNotes } = selected;
             let { audioLimitNote } = selected;

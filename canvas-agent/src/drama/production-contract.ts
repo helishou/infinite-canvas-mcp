@@ -885,6 +885,10 @@ export const episodeProductionDataSchema = z.object({
 export const episodeProductionHistoryDataSchema = episodeProductionDataSchema.extend({ director: directorProductionHistorySchema.optional() });
 
 const canvasClipEditTargetSchema = z.object({ projectId: id, nodeId: id, segmentId: id, expectedCanvasRevision: z.number().int().nonnegative() }).strict();
+// The original projection travels with an interactive edit. Legacy projections have only a source hash.
+const segmentLookBaselineSchema = z.union([z.object({ shots: z.record(id) }).strict(), z.object({ sourceHash: id }).strict()]);
+export type SegmentLookBaseline = z.infer<typeof segmentLookBaselineSchema>;
+
 export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("set_director_production"), director: directorProductionSchema }).strict(),
     z.object({ type: z.literal("replace_director_scene_storyboard"), sceneId: id, shots: z.array(z.record(z.unknown())).min(1), segments: z.array(z.record(z.unknown())).min(1), shotInputs: z.record(z.unknown()) }).strict(),
@@ -951,12 +955,12 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
         storageKey: id.optional().describe("整段统一造型；与 shotLooks 二选一"),
         shotLooks: z.array(z.object({ shotId: id, storageKey: id }).strict()).min(1).optional()
             .describe("仅改变列出的镜头，每镜指定一套角色目录造型；未列出的镜头保持不变"),
-        fromStorageKey: id.optional() }).strict(),
+        fromStorageKey: id.optional(), lookBaseline: segmentLookBaselineSchema.optional() }).strict(),
     /**
      * 段级换角色/换造型二合一：把本段镜头里 subjectId 这个主体换成 replacementSubjectId（可带它的某套造型图）。
      * 用于「这段该出现的是另一个角色/另一个形态」（如巨蟒 → 蟒妻·巨蟒真身），只影响这一段。
      */
-    z.object({ type: z.literal("set_segment_subject_replacement"), segmentId: id, subjectId: id, replacementSubjectId: id, storageKey: id.optional(), fromStorageKey: id.optional() }).strict(),
+    z.object({ type: z.literal("set_segment_subject_replacement"), segmentId: id, subjectId: id, replacementSubjectId: id, storageKey: id.optional(), fromStorageKey: id.optional(), lookBaseline: segmentLookBaselineSchema.optional() }).strict(),
     z.object({ type: z.literal("bind_director_asset"), assetId: id, nodeId: id }).strict(),
     z.object({ type: z.literal("bind_director_segment"), targetId: id, nodeId: id, segmentId: id }).strict(),
     z.object({ type: z.literal("set_director_boundary"), boundary: directorBoundarySchema }).strict(),

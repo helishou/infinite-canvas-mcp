@@ -1,4 +1,5 @@
-import { shotOutfits } from "./shot-outfits.js";
+import { segmentLookBaselines, shotOutfits } from "./shot-outfits.js";
+import { referencePolicyMediaKey } from "./reference-policy-media.js";
 import { sourceClipTiming, timedStoryboardSlots } from "./clip-timing.js";
 import { mergeDirectorInput } from "./input-merge.js";
 import { mergeAutoReferenceBindings } from "./auto-reference-bindings.js";
@@ -34,14 +35,7 @@ export function clipReferenceOrder(requested: Iterable<string>, stored: Iterable
     return [...new Set([...requested, ...ordinary])].filter(id => active.has(id));
 }
 
-/** Production policy scopes archived media by its authored use, not only its bytes or regenerated binding ID. */
-export function referencePolicyMediaKey(binding: Record<string, unknown>) {
-    const key = String(binding.storageKey || "").trim();
-    if (!key) return "";
-    const usage = ["first_frame", "last_frame"].includes(String(binding.usage)) ? binding.usage : "reference";
-    return JSON.stringify([key, inferReferenceRole(binding), usage, binding.mediaBinding || "", binding.subjectId || "", binding.pictureBindingId || "",
-        binding.retentionLevel || "", Array.isArray(binding.picturePurpose) ? [...new Set(binding.picturePurpose)].sort() : []]);
-}
+export { referencePolicyMediaKey } from "./reference-policy-media.js";
 
 /**
  * 段级参考图策略从真值（director.source.segments[].referenceOverrides）投影到 H3 Clip。
@@ -1159,7 +1153,7 @@ export function buildProductionClip(project: Record<string, any>, published: Epi
     }
     projectReferencePolicy(project, segment, published, group.id);
     const promptSourceMap = promptSourceMapSchema.safeParse((authored.receipt as Record<string, any>).sourceMap);
-    segment.productionClipProjection = { targetId: group.id, sourceHash: authored.sourceHash, artifactId: authored.id, promptHash: authored.sha256,
+    segment.productionClipProjection = { targetId: group.id, lookBaselines: segmentLookBaselines(d.source, group.shotIds), sourceHash: authored.sourceHash, artifactId: authored.id, promptHash: authored.sha256,
         promptAssemblyVersion: isSubjectPromptAssembly(d.source) ? 2 : 1, promptSourceMapAvailable: authored.status === "ready" && isSubjectPromptAssembly(d.source) && promptSourceMap.success && promptSourceMap.data.entries.length > 0,
         styleTemplateDeclared: Object.hasOwn(planned, "styleTemplateId"),
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
@@ -1663,7 +1657,7 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
     };
     // 单一数据源：空段继承的场景图也必须过覆写投影，已删场景图不能借新段复活。
     applySegmentReferenceOverrides(segment, director.source.segments, group.id);
-    segment.productionClipProjection = { targetId: group.id, sourceHash: director.sourceHash,
+    segment.productionClipProjection = { targetId: group.id, lookBaselines: segmentLookBaselines(director.source, group.shotIds), sourceHash: director.sourceHash,
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
     segment.productionClipProjection.inputHash = clipInputHash(segment);
     return segment;
@@ -1838,7 +1832,7 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
     if (!segment.storyboardShots) delete segment.storyboardShots;
     // 提示词出处随段一起落地：段状态用它判定「镜头改过、提示词还是旧稿」。
     if (promptSourceHash) segment.promptSourceHash = promptSourceHash;
-    segment.productionClipProjection = { targetId: group.id, sourceHash: String(director.sourceHash || ""),
+    segment.productionClipProjection = { targetId: group.id, lookBaselines: segmentLookBaselines(source, group.shotIds), sourceHash: String(director.sourceHash || ""),
         fieldHashes: Object.fromEntries(CLIP_PROJECTION_FIELDS.map(key => [key, clipFieldHash(segment[key])])) };
     if (looks.schedule.length) segment.productionClipProjection.shotOutfits = looks.schedule;
     const conflict = object(existing?.productionClipProjection).outfitPromptConflict;
@@ -2026,7 +2020,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             const hashes = { ...object(projection.fieldHashes) };
             for (const key of CLIP_PROJECTION_FIELDS) if (Object.hasOwn(patch, key)) hashes[key] = clipFieldHash(patch[key]);
             patch.productionClipProjection = {
-                targetId: group.id, sourceHash: data.director.sourceHash, fieldHashes: hashes,
+                targetId: group.id, lookBaselines: segmentLookBaselines(data.director.source, group.shotIds), sourceHash: data.director.sourceHash, fieldHashes: hashes,
                 ...(projection.styleTemplateDeclared ? { styleTemplateDeclared: true } : {}),
             };
             patch.productionClipProjection.inputHash = clipInputHash({ ...existing, ...patch });
