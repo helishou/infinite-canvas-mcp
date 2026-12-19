@@ -41,7 +41,7 @@ test("HTTP profile catalogs are isolated, frozen per session and retain task/rec
         assert.ok(tools.every(tool => isToolInProfile(profile, tool.name)));
         for (const name of ["canvas_get_state", "mcp_get_command_receipt", "canvas_wait_tasks", "production_get_artifact_index"]) assert.ok(names.has(name), `${profile} missing ${name}`);
         // 全量目录基线以当前可调用工具为准；精简画像仍须严格少于全量。
-        assert.ok(names.has("production_get_compilation"));
+        assert.ok(names.has("production_get_clip_refresh"));
         assert.ok(!names.has("production_compile"));
         assert.ok(!names.has("production_apply_compilation"));
         if (profile === "full") assert.equal(tools.length, 162);

@@ -12,7 +12,7 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { registerBackendMcpHttpRoutes } from "./mcp.js";
 import type { ResolvedConfig } from "./config.js";
 
-test("HTTP MCP exposes located compilation blockers, replay and complete diagnostic pages", async t => {
+test("historical HTTP compilation receipts retain diagnostics and are not advertised by MCP", async t => {
   const { ProductionCompilationService } = await import("./drama/compilation.js");
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "mcp-compilation-blocker-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -33,7 +33,8 @@ test("HTTP MCP exposes located compilation blockers, replay and complete diagnos
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
   const tools = (await client.listTools()).tools;
-  assert.ok(tools.some(tool => tool.name === "production_get_compilation"));
+  assert.ok(!tools.some(tool => tool.name === "production_get_compilation"));
+  assert.ok(tools.some(tool => tool.name === "production_get_clip_refresh"));
   const enqueue = async (operationId: string) => {
     const response = await fetch(`http://127.0.0.1:${address.port}/drama/episodes/episode/production/compile`, {
       method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ operationId, expectedRevision: 1 }),
@@ -43,12 +44,20 @@ test("HTTP MCP exposes located compilation blockers, replay and complete diagnos
   };
   let bytes = 0, calls = 0;
   const started = performance.now();
-  const call = async (name: string, args: object) => { const response = await client.callTool({ name, arguments: args as any }); const size = Buffer.byteLength(JSON.stringify(response)); bytes += size; calls++; assert.notEqual(response.isError, true, JSON.stringify(response)); assert.ok(size < 2000, `${name} must return a compact receipt`); return textPayload(response).compilation; };
+  const call = async (args: { operationId: string; view?: string; offset?: number; pageSize?: number }) => {
+    const { operationId, ...query } = args;
+    const params = new URLSearchParams(Object.entries(query).map(([key, value]) => [key, String(value)]));
+    const response = await fetch(`http://127.0.0.1:${address.port}/drama/episodes/episode/production/compilations/${operationId}?${params}`);
+    assert.equal(response.ok, true);
+    const payload = await response.text(); const size = Buffer.byteLength(payload); bytes += size; calls++;
+    assert.ok(size < 2000, "historical status remains compact");
+    return JSON.parse(payload).compilation;
+  };
   await enqueue("original");
-  let status = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "original" });
+  let status = await call({ operationId: "original" });
   for (let attempt = 0; attempt < 300 && ["queued", "running"].includes(status.status); attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10));
-    status = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "original" });
+    status = await call({ operationId: "original" });
   }
   assert.equal(status.status, "blocked", JSON.stringify(status)); assert.equal(status.blockingDiagnostic.shotId, "SH1"); assert.equal(status.items, undefined);
   const replay = await enqueue("original");
@@ -56,11 +65,11 @@ test("HTTP MCP exposes located compilation blockers, replay and complete diagnos
   let alias = await enqueue("alias");
   for (let attempt = 0; attempt < 300 && ["queued", "running"].includes(alias.status); attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10));
-    alias = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "alias" });
+    alias = await call({ operationId: "alias" });
   }
   assert.equal(alias.reused, true); assert.equal(alias.reusedFromOperationId, "original");
   const pages = [];
-  for (const offset of [0, 1, 2]) pages.push(await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "alias", view: "diagnostics", offset, pageSize: 1 }));
+  for (const offset of [0, 1, 2]) pages.push(await call({ operationId: "alias", view: "diagnostics", offset, pageSize: 1 }));
   assert.deepEqual(pages.slice(0, 2).flatMap(page => page.items.map((item: any) => item.shotId)), ["SH1", "SH2"]);
   assert.equal(pages[2].items[0].code, "COMPILER_EXITED_WITHOUT_OUTPUT");
   assert.equal(pages[0].nextOffset, 1); assert.equal(pages[2].nextOffset, null);

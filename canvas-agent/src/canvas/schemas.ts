@@ -117,7 +117,7 @@ export const toolNames = [
   ...productionWorkspaceToolNames,
   ...productionToolNames,
   "director_subagent",
-  "production_get_compilation",
+  "production_get_clip_refresh",
   "production_diagnose_bindings",
   "production_diagnose_clips",
 ] as const;
@@ -869,7 +869,7 @@ export const toolInputSchemas = {
   ...productionWorkspaceSchemas,
   ...productionToolSchemas,
   director_subagent: directorSubagentSchema,
-  production_get_compilation: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), operationId: z.string().min(1), view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.number().int().nonnegative().default(0), pageSize: z.number().int().positive().max(50).default(20) }).strict(),
+  production_get_clip_refresh: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), operationId: z.string().min(1), view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.number().int().nonnegative().default(0), pageSize: z.number().int().positive().max(50).default(20) }).strict(),
   production_diagnose_bindings: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
   production_diagnose_clips: z.object({
     projectId: z.string().min(1),
@@ -992,7 +992,7 @@ export const toolDescriptions: Record<ToolName, string> = {
   ...productionWorkspaceDescriptions,
   ...productionToolDescriptions,
   director_subagent: directorSubagentDescription,
-  production_get_compilation: "按 owner 和原 operationId 查询已登记的后台任务；传 production_edit 的 operationId 可一次汇总该编辑登记的多个 Clip 定向刷新与引用同步。旧编译及应用回执仍可读取。默认返回短状态、首条 blockingDiagnostic 和 nextAction；诊断/目标列表按 offset 分页，默认每页 20 条、最多 50 条。queued/running 沿原 ID 查询，blocked/failed 不继续轮询同一终态；reusedFromOperationId 保留原阻塞身份。只读，不重跑编译。",
+  production_get_clip_refresh: "按 owner 和原 operationId 查询 Clip 定向刷新。传 production_edit 的 operationId 可汇总该编辑登记的全部目标。默认返回短状态。诊断和目标按 offset/pageSize 分页。queued/running 沿原 ID 查询，blocked/failed 不继续轮询终态。只读，不提交媒体。",
   production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）与片段重复参考（DUPLICATE_REFERENCE_MEDIA）。默认每页 20 条、最多 50 条，用 cursor 续读。",
   production_diagnose_clips: "只读逐段对照 H3 Clip 现场正文与当前权威编译产物：已发布且有编译正文时以发布稿为基线（baseline=published），否则以当前制作稿为基线（baseline=draft）；返回状态（一致/不同/无法比较）、两侧归一哈希、导演源哈希、任务状态与只读下一步。一次调用完成排障。nodeId 与 nodeIds 同时出现时以 nodeIds 为准。默认最多返回 200 行，超出时给出 nextOffset。正文「不同」可能来自译文或人工编辑，保持信息级，不单独代表失败；生成是否放行由就绪与执行入口的同一派生新鲜度判定（当前产物有效且现场 Clip 已应用该产物），不以正文相等为前提。",
 };

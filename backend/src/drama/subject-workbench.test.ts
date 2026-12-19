@@ -8,8 +8,10 @@ import { directorModules, directorProductionSchema, productionWriteReceipt, proj
 import { BackendDatabase } from "../db.js";
 import { BackendEventBus } from "../events.js";
 import { EpisodeProductionService } from "./production.js";
-import { directorHash, promptHash } from "./director.js";
+import { directorHash } from "./director.js";
 import { h3Prompt } from "../../tests/h3-prompt.js";
+import { createStores } from "../stores/index.js";
+import { EpisodeProductionRunner } from "./production-runner.js";
 import { ClipRefreshCoordinator } from "./clip-refresh.js";
 import { productionLayoutStableId } from "./production-layout-geometry.js";
 
@@ -198,7 +200,7 @@ test("saving unchanged Shot content neither recompiles nor reports existing miss
     assert.deepEqual(saved.referenceSync || [], []);
 });
 
-test("a persisted legacy refresh recovers and applies compiled input once without submitting media", async t => {
+test("a persisted legacy refresh uses direct preparation and preserves the authored H3 prompt", async t => {
     let database!: BackendDatabase;
     const service = fixture(t, true, db => { database = db; }), director = directorV2();
     director.source.subject_registry = [];
@@ -217,35 +219,23 @@ test("a persisted legacy refresh recovers and applies compiled input once withou
     assert.equal(saved.clipRefresh, undefined, "new edits do not queue retired compiler jobs");
     const frozen = service.resolveSubjectPictureInputs("ep", saved.draft.director, ["C1"], true);
     const archived = service.clipRefreshStore("ep").register("pipeline-edit", saved.revision, initial.draft.director!, frozen, "C1");
-    let enqueues = 0, applications = 0;
     const prompt = "integrated_multimodal_description:\n[Shot 1] The door opens slowly.\n\noverall_soundscape:\nRoom tone.\n\nnon_diegetic_music:\nNone.\n";
-    const compilations = {
-        enqueue: () => { enqueues++; return { status: "succeeded", preparedId: "pipeline-prepared" }; },
-        getCompilation: (_id: string, _owner: string, _key: string, view?: string) => view === "targets"
-            ? { items: [{ targetId: "C1", status: "ready" }], total: 1 } : { status: "succeeded" },
-        apply: () => {
-            applications++;
-            const current = service.get("ep"), compiled = structuredClone(current.draft.director!);
-            const sha256 = promptHash(prompt);
-            compiled.artifacts = [{ id: "h3-C1", targetId: "C1", kind: "h3", status: "ready", prompt, sha256,
-                sourceHash: compiled.sourceHash, references: [], receipt: { sourceHash: compiled.sourceHash,
-                    promptHash: sha256, engineRuntimeId: compiled.engine.runtimeId, validator: "fixture" } }];
-            return service.edit("ep", { operationId: "pipeline-apply", expectedRevision: current.revision,
-                ops: [{ type: "set_director_production", director: compiled }] }, undefined, false, undefined, undefined, new Set(["C1"]));
-        },
-    };
-    const coordinator = new ClipRefreshCoordinator(service, compilations as any, "fixture");
+    const runner = new EpisodeProductionRunner(service, createStores(database), {} as any);
+    await runner.prepareTargets("ep", service.get("ep").revision, ["segment:C1"], "seed-h3-node");
+    const group = service.get("ep").draft.clipGroups.find(g => g.id === "C1")!;
+    database.applyCanvasProjectOperations("CANVAS_EP", undefined, [
+        { type: "update_h3_segment", nodeId: group.nodeId, segmentId: group.segmentId, patch: { prompt } },
+    ], { runtimeWrite: true });
+    const coordinator = new ClipRefreshCoordinator(service, runner, "fixture");
     coordinator.wake("ep");
     await new Promise<void>(resolve => setImmediate(resolve));
     const job = service.clipRefreshStore("ep").get(archived.operationId)!;
     assert.equal(job.status, "succeeded");
-    assert.deepEqual([enqueues, applications], [1, 1]);
     assert.deepEqual(job.application.referenceSync.map((item: any) => [item.targetId, item.status]), [["C1", "ready"]]);
     const node = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.type === "minimax-h3:video");
     assert.equal(node.metadata.segments[0].prompt, prompt);
-    assert.equal(service.clipRefreshStore("ep").byEditAll("pipeline-apply").length, 0, "applying compiled input must not queue another compile");
+    assert.deepEqual(service.get("ep").draft.director!.artifacts, [], "direct refresh must not create compiled artifacts");
     coordinator.wake("ep");
-    assert.deepEqual([enqueues, applications], [1, 1]);
     assert.equal((productionWriteReceipt({ ok: true, production: { ...saved, clipRefreshes: [job] } }, { tool: "production_edit", input: { operationId: "pipeline-edit" } }) as any).mediaSubmitted, false);
 });
 

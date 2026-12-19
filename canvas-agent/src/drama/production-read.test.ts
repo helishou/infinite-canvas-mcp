@@ -120,7 +120,7 @@ test("multi-Clip edit receipts give one summary and one aggregate status read", 
         { operationId: "edit:clip:B", status: "queued", segmentId: "B", selectedTargets: ["B"], savedRevision: 4, compilationOperationId: "compile:B" },
     ] } }, { tool: "production_edit", input: { kind: "episode", id: "e", operationId: "edit" } });
     assert.deepEqual(result.clipRefreshSummary, { sourceSaved: true, targetCount: 2, targetIds: ["A", "B"], ready: 0, running: 2, blocked: 0, failed: 0, mediaSubmitted: false });
-    assert.deepEqual(result.nextAction, { tool: "production_get_compilation", input: { kind: "episode", id: "e", operationId: "edit" } });
+    assert.deepEqual(result.nextAction, { tool: "production_get_clip_refresh", input: { kind: "episode", id: "e", operationId: "edit" } });
 });
 
 test("write receipts include ready Clip conflicts but omit healthy targets and extra diagnostics", () => {

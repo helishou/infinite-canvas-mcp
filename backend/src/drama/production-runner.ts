@@ -67,12 +67,12 @@ export class EpisodeProductionRunner {
     }
 
     /** Materialize formal targets from the frozen whole-production layout without publishing or generating. */
-    async prepareTargets(id: string, expectedRevision: number, targetIds: string[], operationId: string, scope?: { sceneId: string; inputHash: string }): Promise<ProductionRecord & { replayed?: boolean; layoutReceipt?: ProductionLayoutReceipt; referenceSync?: ReferenceSync[] }> {
+    async prepareTargets(id: string, expectedRevision: number, targetIds: string[], operationId: string, scope?: { sceneId: string; inputHash: string }, options?: { directClipSync?: true }): Promise<ProductionRecord & { replayed?: boolean; layoutReceipt?: ProductionLayoutReceipt; referenceSync?: ReferenceSync[] }> {
         let validated = false;
         const scopeIsCurrent = (record: ProductionRecord) => Boolean(scope && record.draft.director
             && compilationScopeInput(record.draft.director, { sceneId: scope.sceneId }).inputHash === scope.inputHash);
         const assertRevision = (record: ProductionRecord) => {
-            if (record.revision !== expectedRevision && !scopeIsCurrent(record)) throw new Error("制作稿版本已变化，请回读后准备节点");
+            if (record.revision !== expectedRevision && !scopeIsCurrent(record)) throw Object.assign(new Error("制作稿版本已变化，请回读后准备节点"), { code: "REVISION_CONFLICT" });
         };
         const validate = () => {
             const fresh = this.service.get(id);
@@ -122,12 +122,15 @@ export class EpisodeProductionRunner {
             }
             validated = true;
         };
-        const prepared = await this.service.beginPreparation(id, operationId, { expectedRevision, targets: targetIds, scope: scope || null }, validate);
+        const prepared = await this.service.beginPreparation(id, operationId, { expectedRevision, targets: targetIds, scope: scope || null, ...(options?.directClipSync ? { directClipSync: true } : {}) }, validate);
         if (prepared.receipt) return { ...prepared.receipt, replayed: true };
         if (!validated) validate();
         const current = this.service.get(id);
         assertRevision(current);
-        const director = current.draft.director;
+        const rawDirector = current.draft.director;
+        const director = rawDirector && options?.directClipSync
+            ? this.service.resolveSubjectPictureInputs(id, rawDirector, targetIds.map(value => value.slice("segment:".length)))
+            : rawDirector;
         const canvasId = this.service.preparationCanvas(id, true);
         if (!director || !canvasId) throw new Error("缺少正式制作稿或固定画布");
         const scenes = productionSceneEntries(director.source);
@@ -295,9 +298,9 @@ export class EpisodeProductionRunner {
                 let projected = activeClip
                     ? { result: { targetId: group.id, status: "blocked" as const, referenceCount: Array.isArray(existing.referenceBindings) ? existing.referenceBindings.length : 0,
                         diagnostics: [{ code: "TARGET_OCCUPIED", message: `Clip ${group.id} 有在途任务，任务结束前保留当前输入` }] } }
-                    : productionClipProjection(project, current.draft, group, segmentId, existing, false, undefined, aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")));
+                    : productionClipProjection(project, { ...current.draft, director }, group, segmentId, existing, false, undefined, aiConfigMaxAudiosResolver(this.stores.settings.get("ai.config")), [], Boolean(options?.directClipSync), Boolean(options?.directClipSync));
                 if (projected.segment) {
-                    try { this.service.validateClipMedia(id, current.draft.director!, group.id); }
+                    try { this.service.validateClipMedia(id, director, group.id); }
                     catch (error) { projected = { result: { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [{ code: "REFERENCE_NOT_APPROVED", message: String(error) }] } }; }
                 }
                 referenceSync.push(projected.result);

@@ -423,7 +423,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
 export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base = "/drama/episodes/:episodeId/production", events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">, reopenWork?: (episodeId: string) => void) {
     const compilations = new ProductionCompilationService(service, service.compilationRoot());
     compilations.recover(base);
-    const refreshes = new ClipRefreshCoordinator(service, compilations, base);
+    const refreshes = new ClipRefreshCoordinator(service, runner, base);
     const scenes = new SceneWorkCoordinator(service, compilations, runner, base, agents);
     sceneCoordinators.set(`${service.compilationRoot()}:${base}`, scenes);
     const sceneOwner = (id: string) => {
@@ -432,7 +432,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (!coordinator) throw new Error("场次协调服务尚未就绪");
         return { id: canonical, coordinator };
     };
-    compilations.onSettled = id => { queueMicrotask(() => { scenes.wake(id); refreshes.wake(id); }); };
+    compilations.onSettled = id => { queueMicrotask(() => scenes.wake(id)); };
     events?.subscribe(event => {
         if (event.type !== "drama-production.updated" || !event.entityId) return;
         queueMicrotask(() => {
@@ -554,10 +554,18 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         }
         catch (error) { handle(res, error); }
     });
+    router.get<Record<string, string>>(`${base}/clip-refreshes/:operationId`, (req, res) => {
+        try {
+            const query = z.object({ view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.coerce.number().int().nonnegative().default(0), pageSize: z.coerce.number().int().positive().optional() }).strict().parse(queryWithoutToken(req.query));
+            const refresh = refreshes.inspect(req.params.episodeId, req.params.operationId, query.view, query.offset, query.pageSize);
+            if (!refresh) return void res.status(404).json({ ok: false, code: "CLIP_REFRESH_NOT_FOUND", error: "未找到指定的 Clip 刷新回执" });
+            res.json({ ok: true, refresh });
+        } catch (error) { handle(res, error); }
+    });
     router.get<Record<string, string>>(`${base}/compilations/:operationId`, (req, res) => {
         try {
             const query = z.object({ view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.coerce.number().int().nonnegative().default(0), pageSize: z.coerce.number().int().positive().optional() }).strict().parse(queryWithoutToken(req.query));
-            res.json({ ok: true, compilation: refreshes.inspect(req.params.episodeId, req.params.operationId, query.view, query.offset, query.pageSize) || compilations.getCompilation(req.params.episodeId, base, req.params.operationId, query.view, query.offset, query.pageSize) });
+            res.json({ ok: true, compilation: compilations.getCompilation(req.params.episodeId, base, req.params.operationId, query.view, query.offset, query.pageSize) });
         } catch (error) { handle(res, error); }
     });
     router.get<Record<string, string>>(`${base}/bindings`, (req, res) => {

@@ -559,7 +559,7 @@ const BACKEND_OWNED_TOOL_NAMES = new Set<string>([
   "asset_spec_get",
   "asset_spec_update",
   "drama_update_planning",
-  "production_get_compilation",
+  "production_get_clip_refresh",
   "production_diagnose_bindings",
   "production_diagnose_clips",
   "drama_delete_project",
@@ -2017,16 +2017,16 @@ function registerBackendCanvasTools(
       return textResult(request.method === "GET" ? result : productionWriteReceipt(result, { tool: name, input: raw }));
     });
   }
-  for (const name of ["production_get_compilation", "production_diagnose_bindings"] as const) {
+  for (const name of ["production_get_clip_refresh", "production_diagnose_bindings"] as const) {
     server.registerTool(name, { description: toolDescriptions[name], inputSchema: toolInputSchemas[name] }, async (rawInput: Record<string, unknown>) => {
       const input = toolInputSchemas[name].parse(rawInput);
       const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production`
         : input.kind === "scene" ? `/drama/scenes/${encodeURIComponent(input.id)}/production`
         : `/drama/episodes/${encodeURIComponent(input.id)}/production`;
-      if (name === "production_get_compilation") {
-        const query = toolInputSchemas.production_get_compilation.parse(rawInput);
+      if (name === "production_get_clip_refresh") {
+        const query = toolInputSchemas.production_get_clip_refresh.parse(rawInput);
         const params = new URLSearchParams({ view: query.view, offset: String(query.offset), ...(query.pageSize ? { pageSize: String(query.pageSize) } : {}) });
-        return textResult(await backendApi.get(`${base}/compilations/${encodeURIComponent(query.operationId)}?${params}`));
+        return textResult(await backendApi.get(`${base}/clip-refreshes/${encodeURIComponent(query.operationId)}?${params}`));
       }
       {
         const query = toolInputSchemas.production_diagnose_bindings.parse(rawInput);

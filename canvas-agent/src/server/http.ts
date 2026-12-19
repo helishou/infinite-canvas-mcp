@@ -827,10 +827,10 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
         if (input.includeSourceContract) query.set("includeSourceContract", "true");
         return void res.json({ ok: true, result: await backend.get(`/production/contract?${query}`) });
       }
-      if (["production_get_compilation", "production_diagnose_bindings"].includes(name)) {
+      if (["production_get_clip_refresh", "production_diagnose_bindings"].includes(name)) {
         const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(String(input.id))}/production` : `/drama/${input.kind === "scene" ? "scenes" : "episodes"}/${encodeURIComponent(String(input.id))}/production`;
         const params = new URLSearchParams({ view: String(input.view || "status"), offset: String(input.offset || 0), ...(input.pageSize ? { pageSize: String(input.pageSize) } : {}) });
-        const result = name === "production_get_compilation" ? await backend.get(`${base}/compilations/${encodeURIComponent(String(input.operationId))}?${params}`)
+        const result = name === "production_get_clip_refresh" ? await backend.get(`${base}/clip-refreshes/${encodeURIComponent(String(input.operationId))}?${params}`)
           : await backend.get(`${base}/bindings`);
         return void res.json({ ok: true, result });
       }

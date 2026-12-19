@@ -1270,7 +1270,7 @@ function inspectProjectedReferences(project: Record<string, any>, segment: Recor
     if (error) result.diagnostics.push({ code: "REFERENCE_INVALID", message: error.message });
 }
 
-export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [], allowEmpty = false) {
+export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [], allowEmpty = false, refreshReferences = false) {
     const result: ReferenceSync = { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] };
     try {
         // A deliberately applied receipt must go through the three-way merge,
@@ -1279,7 +1279,7 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         const artifact = data.director?.artifacts?.find(item => item.kind === "h3" && item.targetId === group.id);
         const compiled = artifact && !allowEmpty && (overwriteCompiledPrompt
             || (!existing?.promptSourceHash && (existing?.directorEngine || !existing?.productionClipProjection || !existing?.prompt)));
-        const direct = compiled ? undefined : sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty);
+        const direct = compiled ? undefined : sourceDirectSegment(project, data, group, segmentId, existing, h3Defaults, allowEmpty, refreshReferences);
         if (direct) {
             // 单一数据源：直投也必须过覆写投影（excluded 过滤/ additions/排序），否则与编译路径两套口径。
             projectReferencePolicy(project, direct, data, group.id, existing);
@@ -1665,7 +1665,7 @@ function emptyProductionClip(project: Record<string, any>, data: EpisodeProducti
  * 源稿段没有任何可执行数据（prompt 与绑定都空，典型如尚未改编的 ep3）时返回 undefined，
  * 调用方据此保持 blocked，画布段现状不被空壳覆盖——保护未经授权改动的剧集/集。
  */
-export function sourceDirectSegment(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing: Record<string, any> | undefined, h3Defaults: Record<string, unknown> | undefined, allowEmpty = false): Record<string, any> | undefined {
+export function sourceDirectSegment(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing: Record<string, any> | undefined, h3Defaults: Record<string, unknown> | undefined, allowEmpty = false, refreshReferences = false): Record<string, any> | undefined {
     const director = data.director;
     if (!director) return undefined;
     const source = object(director.source);
@@ -1734,6 +1734,13 @@ export function sourceDirectSegment(project: Record<string, any>, data: EpisodeP
             });
             bindings = [...derived, ...extras];
         }
+    }
+    if (refreshReferences && prompt.trim()) {
+        const derived = deriveSegmentReferenceBindings(source, director, String(group.id),
+            group.shotIds.map(String), Array.isArray(source.shots) ? source.shots as Array<Record<string, any>> : []);
+        // Only fill empty or new formal slots. Do not replace explicit canvas
+        // selections or move existing Picture positions under authored text.
+        bindings = mergeAutoReferenceBindings(bindings, derived.bindings.filter(binding => binding.storageKey));
     }
     const looks = shotOutfits(source, group.shotIds);
     const selectedGroups = { ...object(existing?.h3CharacterGroups) };

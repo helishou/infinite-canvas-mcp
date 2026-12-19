@@ -310,7 +310,7 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
         // 写入自带的非阻塞诊断（编号、绑定、时长、对白容量）：改完即可判断是否还需单独检查。
         ...(Array.isArray(result.writeDiagnostics) && result.writeDiagnostics.length ? { writeDiagnostics: result.writeDiagnostics, writeDiagnosticCount: Number(result.writeDiagnosticCount || result.writeDiagnostics.length) } : {}),
         ...(clipRefreshes.length ? { sourceSaved: true, clipRefreshes, ...(clipRefreshes.length === 1 ? { clipRefresh: clipRefreshes[0] } : {}), mediaSubmitted: false } : {}),
-        ...(clipRefreshSummary ? { clipRefreshSummary, ...(input.operationId ? { nextAction: { tool: "production_get_compilation", input: { kind, id: ownerId, operationId: input.operationId } } } : {}) } : {}),
+        ...(clipRefreshSummary ? { clipRefreshSummary, ...(input.operationId ? { nextAction: { tool: "production_get_clip_refresh", input: { kind, id: ownerId, operationId: input.operationId } } } : {}) } : {}),
         ...pick(input, ["operationId", "sceneId", "projectId", "episodeId"]),
         production: { ...pick(p, ["episodeId", "revision", "publishedVersion", "updatedAt", "replayed"]), sourceHash: p.draft?.director?.sourceHash, engine: p.draft?.director?.engine },
         ...(utteranceWriteChecks.length ? { writeVerification: { status: utteranceWriteChecks.every((item: any) => item.status === "verified") ? "verified" : "mismatch", fields: utteranceWriteChecks } } : {}),

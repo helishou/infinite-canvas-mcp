@@ -288,7 +288,7 @@ export const productionCompileSchema = z.object({
     director: directorProductionSchema.optional().describe("已废弃并忽略；编译始终使用 Backend 已保存的正式制作稿。"),
     scope: productionCompilationScopeSchema.optional(),
     /** 编译成功后由 Backend 作业立即应用该 preparedId；调用方无需再拿 preparedId 调 apply。 */
-    apply: z.boolean().optional().describe("true 时编译成功后自动应用；轮询 production_get_compilation 的 applyStatus 直到 applied 或 failed"),
+    apply: z.boolean().optional().describe("true 时编译成功后自动应用；沿内部编译回执读取 applyStatus（历史场次兼容）"),
 }).strict();
 /** Execution requests require a stable identity so callers can recover queued work after a lost response. */
 export const promptSourceMapSchema = z.object({

@@ -1105,6 +1105,13 @@ export class EpisodeProductionService {
         this.db.db.prepare("INSERT INTO production_preparations (operation_id, owner_key, request_hash) VALUES (?, ?, ?)").run(operationId, ownerKey, hash);
         return {};
     }
+    clipRefreshPreparationReceipt(id: string, operationId: string): ProductionRecord | undefined {
+        const linked = this.linked(id);
+        if (linked) return linked.service.clipRefreshPreparationReceipt(linked.id, operationId);
+        const row = this.db.db.prepare("SELECT receipt_json FROM production_preparations WHERE operation_id=? AND owner_key=?")
+            .get(operationId, `${this.ownerKind}:${id}`);
+        return row?.receipt_json ? decodeReceipt(row.receipt_json) : undefined;
+    }
     async commitPreparation(id: string, operationId: string, expectedRevision: number, bindings: Record<string, unknown>[], layoutReceipt?: ProductionLayoutReceipt, layoutPlan?: ProductionLayoutPlan, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, referenceSync?: ReferenceSync[]): Promise<ProductionRecord & { replayed?: boolean; layoutReceipt?: ProductionLayoutReceipt }> {
         this.db.db.prepare("UPDATE production_preparations SET bindings_json=? WHERE operation_id=?").run(JSON.stringify(bindings), operationId);
         const frozen = layoutReceipt || this.db.getProductionPreparationLayout(operationId)?.receipt as ProductionLayoutReceipt | undefined;
