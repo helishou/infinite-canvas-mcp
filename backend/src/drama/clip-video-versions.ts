@@ -126,7 +126,7 @@ export type TakeInput = {
     durationMs?: number | null;
 };
 
-export function recordTake(db: BackendDatabase, input: TakeInput): { version: number; inserted: boolean } {
+export function recordTake(db: Pick<BackendDatabase, "db">, input: TakeInput): { version: number; inserted: boolean } {
     const now = new Date().toISOString();
     const taskId = text(input.taskId);
     if (taskId) {

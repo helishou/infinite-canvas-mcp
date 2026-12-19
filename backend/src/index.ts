@@ -21,6 +21,7 @@ import { SubtitleTranscribeBackend } from "./runtime/subtitle-transcribe.js";
 import { registerSubtitleTranscribeRoutes } from "./server/subtitle-transcribe-routes.js";
 import { registerAudioTranscribeRoutes } from "./server/audio-transcribe-routes.js";
 import { registerAgentRuntimeRoutes } from "./server/agent-runtime-routes.js";
+import { H3RunPlanner } from "./canvas/h3-run-planner.js";
 import { FinalComposer } from "./drama/final-composer.js";
 import { createAgentRuntime } from "@basketikun/canvas-agent/runtime/agent-runtime";
 import { HermesAgent, isHermesThread } from "@basketikun/canvas-agent/agent/hermes-agent";
@@ -308,6 +309,7 @@ async function startBackendHttpServer() {
   const finalComposer = new FinalComposer({
     db: runtime.db,
     production: episodeProduction,
+    planner: new H3RunPlanner(runtime.stores),
     videoConcat,
     tasks: runtime.tasks,
     events: runtime.events,

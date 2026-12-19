@@ -3769,7 +3769,7 @@ export class EpisodeProductionService {
         }, { maintenanceLegacyRead: true, allowArchived: true });
     }
 
-    edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
+    edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
         if (input.orchestrationIntentHash && input.expectedRevision === undefined) throw new Error("编排写入必须包含制作稿基线 revision");
@@ -3927,9 +3927,9 @@ export class EpisodeProductionService {
                     });
                 }
             } : undefined,
-            beforeCommit: record => {
+            beforeCommit: (record, previous) => {
                 for (const task of adoptedTasks) this.db.updateTask(task.taskId, { result: { ...task.result, adoption: directorAdoption(input.operationId, record.revision, record.draft.director!.sourceHash, input.ops, String(task.result.artifactHash)) } });
-                beforeCommit?.(record);
+                beforeCommit?.(record, previous);
             },
             onStage,
             clipSync,
@@ -4265,7 +4265,7 @@ export class EpisodeProductionService {
 
     private commitCore(episodeId: string, operationId: string, expectedRevision: number | null, requestHash: string, mutate: (record: ProductionRecord) => ProductionRecord & { impact?: ProductionImpact }, options: {
         beforeMutation?: (record: ProductionRecord, canvasCommits: CanvasCommit[]) => void;
-        beforeCommit?: (record: ProductionRecord) => void;
+        beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void;
         onStage?: (name: string, durationMs: number) => void;
         shotProjectionIds?: ReadonlySet<string> | ((current: ProductionRecord, next: ProductionRecord) => ReadonlySet<string> | undefined);
         shotDependencyFreeEdit?: boolean;
@@ -4322,7 +4322,7 @@ export class EpisodeProductionService {
                     this.prepare("INSERT INTO production_operation_keys(owner_kind,owner_id,operation_id,request_hash,committed_revision,created_at) VALUES(?,?,?,?,?,?)")
                         .run(this.ownerKind, episodeId, operationId, requestHash, current.revision, current.updatedAt);
                 });
-                measure("pre_commit_hook", () => options.beforeCommit?.(current));
+                measure("pre_commit_hook", () => options.beforeCommit?.(current, current));
                 measure("sqlite_commit", () => this.db.db.exec("COMMIT"));
                 return { ...current, replayed: false };
             }
@@ -4476,7 +4476,7 @@ export class EpisodeProductionService {
                 this.db.db.prepare("INSERT INTO production_operation_keys(owner_kind,owner_id,operation_id,request_hash,committed_revision,created_at) VALUES(?,?,?,?,?,?)")
                     .run(this.ownerKind, episodeId, operationId, requestHash, next.revision, next.updatedAt);
             });
-            measure("pre_commit_hook", () => options.beforeCommit?.(next));
+            measure("pre_commit_hook", () => options.beforeCommit?.(next, current));
             measure("sqlite_commit", () => this.db.db.exec("COMMIT"));
             this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: next.revision, publishedVersion: next.publishedVersion } });
             scriptCommits.forEach(commit => this.db.notifyCanvasCommit(commit));

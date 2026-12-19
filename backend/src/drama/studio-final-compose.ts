@@ -1,11 +1,10 @@
-import { statSync } from "node:fs";
 import { z } from "zod";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import { segmentExecutionTargets } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { commandFingerprint } from "../canvas/collaboration.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { createStores } from "../stores/index.js";
-import { recordTake } from "./clip-video-versions.js";
+import { clipAddress, currentFinalClipAddresses, episodeFinalMatches, sequenceConcatMatches, writeArchivedFinal } from "./final-compose-guards.js";
 import type { EpisodeProductionService } from "./production.js";
 
 const id = z.string().min(1);
@@ -37,11 +36,7 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
         operationId, orchestrationIntentHash: intent, expectedRevision: current.revision,
         ops: [{ type: "set_director_workflow", patch: { finalResource } }],
     }, undefined, false, next => {
-        // The episode list reads the column with a legacy workflow fallback. The workflow
-        // candidate is already persisted in this transaction, so use the previous draft for that fallback.
-        const row = db.db.prepare("SELECT canvas_id, final_resource FROM drama_episodes WHERE id=?").get(episodeId);
-        if (row?.canvas_id !== input.canvasId
-            || (row.final_resource || prior?.storageKey || prior?.key || "") !== input.previousFinal.episodeStorageKey) changed();
+        if (!episodeFinalMatches(db, episodeId, input.canvasId, input.previousFinal.episodeStorageKey, prior?.storageKey || prior?.key || "")) changed();
         const project = db.getCanvasProject(input.canvasId);
         const segments = next.draft.director?.source.segments;
         if (!project || !Array.isArray(segments) || segments.length !== input.clips.length) changed();
@@ -54,24 +49,12 @@ export async function commitStudioFinal(service: EpisodeProductionService, episo
                 || live.clip.resultStorageKey !== expected.storageKey || (Number(live.clip.duration) || 0) !== expected.duration
                 || (selectedH3Take(live.clip)?.generationLogId || live.clip.generationLogId || "") !== expected.generationLogId) changed();
         }
-        const currentOutputs = new Set(new H3RunPlanner(createStores(db)).selectedOutputStates(project)
-            .filter(row => row.state === "current").map(row => JSON.stringify([row.nodeId, row.segmentId])));
-        if (input.clips.some(row => !currentOutputs.has(JSON.stringify([row.nodeId, row.segmentId])))) changed();
+        const currentOutputs = currentFinalClipAddresses(new H3RunPlanner(createStores(db)).selectedOutputStates(project));
+        if (input.clips.some(row => !currentOutputs.has(clipAddress(row.nodeId, row.segmentId)))) changed();
         if (input.clips.length === 1) {
             if (input.taskId || input.storageKey !== input.clips[0].storageKey) changed();
-        } else {
-            const task = input.taskId && db.getTask(input.taskId);
-            if (!task || task.kind !== "video-concat" || task.status !== "succeeded" || task.params.layout !== "sequence"
-                || (task.result?.media as { storageKey?: string } | undefined)?.storageKey !== input.storageKey) changed();
-            const { videos, durations } = task.input;
-            if (!Array.isArray(videos) || !Array.isArray(durations) || videos.length !== input.clips.length
-                || durations.length !== input.clips.length || input.clips.some((row, i) => videos[i] !== row.storageKey || durations[i] !== row.duration)) changed();
-        }
-        const media = db.getMediaFile(input.storageKey);
-        const file = media && statSync(media.filePath, { throwIfNoEntry: false });
-        if (!file?.isFile() || !media?.mimeType.startsWith("video/") || file.size <= 0 || file.size !== media.bytes) throw new Error("成片未完整归档，已保留当前版本");
-        db.setEpisodeFinalResource(episodeId, { storageKey: input.storageKey, stale: false });
-        recordTake(db, { episodeId, ownerId: "final:" + episodeId, kind: "final", storageKey: input.storageKey, taskId: input.taskId });
+        } else if (!input.taskId || !sequenceConcatMatches(db.getTask(input.taskId), input.storageKey, input.clips)) changed();
+        writeArchivedFinal(db, episodeId, input.storageKey, input.taskId);
     });
     return { storageKey: input.storageKey };
 }

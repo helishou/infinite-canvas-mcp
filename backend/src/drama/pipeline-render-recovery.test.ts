@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { commitStudioFinal } from "./studio-final-compose.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
+import { FinalComposer } from "./final-composer.js";
 import { H3ClipInputs } from "../canvas/h3-clip-inputs.js";
 import { createStores } from "../stores/index.js";
 import { BackendDatabase } from "../db.js";
@@ -50,11 +51,23 @@ async function fixture(t: TestContext) {
             durationMs: 5000, createdAt: new Date().toISOString() });
     }
     const groups = production.get("e").draft.clipGroups;
+    const stores = createStores(db);
+    const planner = new H3RunPlanner(stores);
     function select(index: number, key: string) {
         video(key);
         const group = groups[index];
-        db.applyCanvasProjectOperations(canvasId, undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!,
-            segmentId: group.segmentId!, patch: { status: "success", resultStorageKey: key, result: "/media/" + key } }], { runtimeWrite: true });
+        const generationLogId = "fixture-log:" + key;
+        const taskId = "fixture-child:" + key;
+        const patch = (data: Row) => db.applyCanvasProjectOperations(canvasId, undefined, [{ type: "update_h3_segment", nodeId: group.nodeId!,
+            segmentId: group.segmentId!, patch: data }], { runtimeWrite: true });
+        patch({ status: "success", resultStorageKey: key, result: "/media/" + key, prompt: "Enter.",
+            generationLogId, results: [{ storageKey: key, generationLogId, taskId }], inputOutdated: false });
+        const project = planner.projectWithDerivedStoryboard(canvasId).project!;
+        const node = (project.nodes as Row[]).find(row => row.id === group.nodeId)!;
+        const segmentIndex = node.metadata.segments.findIndex((row: Row) => row.id === group.segmentId);
+        const clips = new H3ClipInputs(stores, { project, defaults: new H3ClipInputs(stores).defaults() });
+        patch({ cacheFingerprint: clips.cacheState({ projectId: canvasId, requireMatchingOutput: true },
+            { nodeId: group.nodeId!, segmentId: group.segmentId!, segmentIndex }, {}, new Map()).matchingOutputFingerprint });
     }
     select(0, "A");
     select(1, "B");
@@ -384,4 +397,87 @@ test("Studio deferred concat: switching B preserves the historical final, select
     assert.equal(production.get("e").revision, after);
     assert.equal(db.getCanvasProjectRevision(canvasId), canvasRevision, "review notes and final adoption must not rewrite Clip inputs");
     assert.equal(f.takes().length, 1);
+});
+
+test("Automatic deferred concat rechecks takes, durations, and final pointers in the real production transaction", async t => {
+    const f = await fixture(t);
+    const { db, production } = f;
+    const canvasId = db.getDramaEpisode("e")!.canvasId!;
+    const groups = production.get("e").draft.clipGroups;
+    const planner = new H3RunPlanner(createStores(db));
+    const now = "2026-08-01T00:00:00.000Z";
+    const archive = (key: string) => {
+        const filePath = join(f.dir, key);
+        writeFileSync(filePath, key);
+        db.upsertMediaFile({ storageKey: key, filePath, mimeType: "video/mp4", bytes: key.length, width: 16, height: 9, durationMs: 5000, createdAt: now });
+    };
+    archive("prior");
+    await production.edit("e", { operationId: "prior-final", ops: [{
+        type: "set_director_workflow", patch: { finalResource: { storageKey: "prior", at: now, stale: true } },
+    }] });
+    // Leave the episode column empty to exercise the read model's legacy fallback.
+    const patchClip = (i: number, patch: Row) => db.applyCanvasProjectOperations(canvasId, undefined, [{
+        type: "update_h3_segment", nodeId: groups[i].nodeId!, segmentId: groups[i].segmentId!, patch,
+    }], { runtimeWrite: true });
+    function select(i: number, key: string, log: string, duration?: number) {
+        archive(key);
+        patchClip(i, { status: "success", result: "/media/" + key, resultStorageKey: key, prompt: "Enter.",
+            generationLogId: log, results: [{ storageKey: key, generationLogId: log }], inputOutdated: false,
+            ...(duration === undefined ? {} : { duration }) });
+        const project = planner.projectWithDerivedStoryboard(canvasId).project!;
+        const group = groups[i], node = (project.nodes as Row[]).find(row => row.id === group.nodeId)!;
+        const segmentIndex = node.metadata.segments.findIndex((row: Row) => row.id === group.segmentId);
+        const clips = new H3ClipInputs(createStores(db), { project, defaults: new H3ClipInputs(createStores(db)).defaults() });
+        patchClip(i, { cacheFingerprint: clips.cacheState({ projectId: canvasId, requireMatchingOutput: true },
+            { nodeId: group.nodeId!, segmentId: group.segmentId!, segmentIndex }, {}, new Map()).matchingOutputFingerprint });
+    }
+    select(0, "A", "log-A");
+    select(1, "B", "log-B");
+    const events: unknown[] = [], submissions: string[] = [];
+    let complete: () => void;
+    const composer = new FinalComposer({
+        db, production, planner, tasks: { get: db.getTask.bind(db) },
+        events: { publish: event => events.push(event) },
+        now: () => now,
+        videoConcat: { run: (videos, _output, _longEdge, id, _parent, layout, durations) => {
+            submissions.push(id!);
+            const gate = Promise.withResolvers<ReturnType<typeof db.createTask>>();
+            const task = db.createTask(id!, "video-concat", { videos, durations }, { layout });
+            complete = () => {
+                const output = "automatic-" + submissions.length;
+                archive(output);
+                db.updateTask(task.id, { status: "succeeded", result: { media: { storageKey: output } } });
+                gate.resolve(task);
+            };
+            return gate.promise;
+        } },
+    });
+
+    const pending = composer.recomposeIfStale("e", { force: true });
+    select(1, "B", "new-take-with-the-same-bytes");
+    complete!();
+    assert.deepEqual(await pending, { status: "skipped", episodeId: "e", reason: "inputs-changed" });
+    assert.equal(f.final()?.storageKey, "prior");
+    assert.equal(f.final()?.stale, true);
+    assert.equal(db.getDramaEpisode("e")!.finalResource, "prior");
+    assert.equal(db.getMediaFile("automatic-1")?.storageKey, "automatic-1");
+    assert.deepEqual(events, []);
+
+    const durationPending = composer.recomposeIfStale("e", { force: true });
+    select(1, "B", "new-take-with-the-same-bytes", 4);
+    complete!();
+    assert.deepEqual(await durationPending, { status: "skipped", episodeId: "e", reason: "inputs-changed" });
+    const independent = composer.recomposeIfStale("e", { force: true });
+    assert.notEqual(submissions[1], submissions[2], "different trim with identical media keys needs a new concat task");
+    await production.edit("e", { operationId: "review-while-rendering", ops: [
+        { type: "set_director_workflow", patch: { finalReviewNotes: [{ shotId: "b", note: "kept" }] } },
+    ] });
+    complete!();
+    assert.equal((await independent).status, "composed");
+    assert.equal(f.final()?.storageKey, "automatic-3");
+    assert.equal(db.getDramaEpisode("e")!.finalResource, "automatic-3");
+    assert.equal(db.getDramaEpisode("e")!.finalStale, false);
+    assert.equal(events.length, 1);
+    assert.equal(f.takes().length, 1);
+    assert.deepEqual(production.get("e").draft.director?.workflow.finalReviewNotes, [{ shotId: "b", note: "kept" }]);
 });
