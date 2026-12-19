@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- After a test segment prompt task has been accepted, temporarily disconnect its status endpoint. Restore it and check that Studio reads the same task and saves the draft without calling the model again. A prolonged disconnect reports an unconfirmed outcome.
+
 - In a test episode, cause a segment prompt save to fail after the text model returns its draft. Open the segment’s failure details from its card and retry saving. The original task and source must still be checked and the model must not be called again.
 
 - With Rules open in another tab and Agent connected, give the director a clear, reusable instruction. After a candidate is saved, check that it appears without reloading and remains pending. Reconnect Agent and check that any missed candidates appear after reconnecting.

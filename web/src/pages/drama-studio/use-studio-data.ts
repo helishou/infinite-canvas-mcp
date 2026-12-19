@@ -43,6 +43,7 @@ import {
 import { deriveInboxFailureItems, deriveInboxSegmentFailureItems, inboxClipKey, inboxSegmentFailureKey, type InboxActiveRefMap, type InboxSegmentFailureState, type StudioInboxItem } from "./studio-inbox-failures";
 import { deriveSegmentVersionDuration, shotsDurationSecOf } from "./studio-version-duration";
 import { deriveLegacyClipHistory, type LegacyH3Segment, type StudioLegacyClipHistory } from "./studio-legacy-history";
+import { waitForStudioPromptTask } from "./studio-prompt-task";
 import { buildSegmentPromptPatch, SegmentPromptWritebackError, assertCompleteH3SixSectionPrompt, assertManualSaveSixSectionPrompt, selectCondensedSegmentPrompt, type SegmentPromptWrite } from "./studio-segment-prompt-writeback";
 import { buildClipTaskIndex, findLatestClipTask, resolveEffectiveClipStatus, type ClipTaskIndex } from "./studio-clip-task-state";
 export type { StudioInboxItem };
@@ -1613,18 +1614,8 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
         });
         const deadline = Date.now() + 180_000;
-        let raw = "";
-        for (;;) {
-            const { task } = await fetchBackendTask(started.taskId);
-            if (!task) throw new Error("撰写任务不存在");
-            if (task.status === "succeeded") {
-                raw = ((task.result?.texts || []) as any[]).map((t: any) => String(t.content || "")).join("\n").trim();
-                break;
-            }
-            if (task.status === "failed" || task.status === "cancelled") throw new Error((task as any).error || "撰写失败");
-            if (Date.now() > deadline) throw new Error("撰写超时");
-            await new Promise((r) => setTimeout(r, 1500));
-        }
+        const readPromptTask = (taskId: string) => fetchBackendTask(taskId);
+        const raw = await waitForStudioPromptTask(readPromptTask, started.taskId, deadline);
         if (!raw) throw new Error("模型没有返回提示词");
         // 先拦残稿，再精简。精简是主撰写任务的辅助调用，不抢占该 Clip 的写入归属。
         let promptText = assertCompleteH3SixSectionPrompt(cleanWrittenPrompt(raw));
@@ -1634,16 +1625,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
                 mode: "text", model, projectId: ep.canvasId,
                 prompt: buildH3SixSectionCondensePrompt(promptText, maxChars), count: 1,
                 ...(options?.reasoningEffort ? { params: { reasoningEffort: options.reasoningEffort } } : {}),
-            }).then(async (startedCondense) => {
-                for (;;) {
-                    const { task } = await fetchBackendTask(startedCondense.taskId);
-                    if (!task) throw new Error("精简任务不存在");
-                    if (task.status === "succeeded") return ((task.result?.texts || []) as any[]).map((t: any) => String(t.content || "")).join("\n").trim();
-                    if (task.status === "failed" || task.status === "cancelled") throw new Error((task as any).error || "精简失败");
-                    if (Date.now() > deadline) throw new Error("精简超时");
-                    await new Promise((r) => setTimeout(r, 1500));
-                }
-            }).catch(() => "");
+            }).then(({ taskId }) => waitForStudioPromptTask(readPromptTask, taskId, deadline)).catch(() => "");
             promptText = selectCondensedSegmentPrompt(promptText, cleanWrittenPrompt(condensed));
         }
         const warnings = [...unknownReferenceTokens(promptText, refNums.length), ...writerDialogueWarnings(writerShots)];
