@@ -96,8 +96,21 @@ export function matchesStudioOriginalTask(task: BackendRuntimeTask, item: Studio
     const nodeId = task.nodeId || text(input.nodeId) || text(binding.nodeId);
     const segmentId = task.segmentId || text(input.segmentId) || text(binding.segmentId);
     if (item.nodeId && nodeId !== item.nodeId) return false;
-    if (item.segmentId && segmentId !== item.segmentId && segmentId !== item.currentSegmentId) return false;
+    const expectedSegments = [item.segmentId, item.currentSegmentId].map(text).filter(Boolean);
+    if (expectedSegments.length && !expectedSegments.includes(segmentId)) return false;
     return Boolean(item.nodeId || item.segmentId);
+}
+
+/** A failed observer is not a failed provider. Saved media takes precedence over retry. */
+export function describeStudioOriginalTask(task: BackendRuntimeTask, item: StudioInboxItem) {
+    const reason = text(task.error) || text(task.params?.waitReason);
+    if (task.status === "succeeded") return { state: "succeeded", reason } as const;
+    if (task.canRecoverMedia) return { state: "recover_media", reason } as const;
+    if (task.params?.engineObservationBlocked || (task.status !== "cancelled" && (
+        isVideoObservationFailure(reason) || (item.observationOnly && (task.status !== "failed" || !reason))
+    ))) return { state: "unknown", reason } as const;
+    if (task.status === "failed" || task.status === "cancelled") return { state: "ended", reason } as const;
+    return { state: "active", reason } as const;
 }
 
 /** A status read provides context, not proof that our particular POST succeeded. */
