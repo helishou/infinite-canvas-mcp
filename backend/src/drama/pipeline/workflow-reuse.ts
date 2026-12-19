@@ -1,4 +1,6 @@
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { h3PreviousClip } from "../../canvas/h3-boundary-source.js";
+import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import { CanvasEngineClient } from "../../canvas/engine-client.js";
 import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, recordOf, type H3Segment } from "../../canvas/h3-run-input.js";
 import { resolveVideoEngineTarget, type WorkflowRevisionPin, type WorkflowRevisionPins } from "../../canvas/workflow-revision-pin.js";
@@ -16,7 +18,7 @@ export type ScheduledVideoDecisions = {
  * Unknown and demonstrably different are separate outcomes: only the latter can spend. */
 export async function verifyScheduledVideoReuse(stores: Stores, projectId: string, candidates: VideoReuseCandidate[],
     params: Record<string, unknown>): Promise<ScheduledVideoDecisions> {
-    const project = stores.projects.get(projectId);
+    const project = new H3RunPlanner(stores).projectWithDerivedStoryboard(projectId).project;
     const held = new Set<string>();
     const reusable = reusableScheduledVideos(stores, projectId, candidates, params, held);
     const initialHits = new Set(reusable);
@@ -84,16 +86,21 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
     }
     // A changed latent group must run from its head. A tail/image consumer
     // of any changed predecessor also cannot re-use yesterday's video.
-    for (const node of nodes) {
+    const nodeEntries = nodes.filter(node => !recordOf(node.metadata).productionArchiveLabel).map(node => {
         const meta = recordOf(node.metadata);
         const clips = Array.isArray(meta.segments) ? meta.segments as H3Segment[] : [];
-        const entries = clips.map((clip, i) => ({
-            id: String(recordOf(clip.productionClipProjection).targetId || ""), clipId: String(clip.id || ""),
-            archived: Boolean(clip.resultStorageKey), requiresPrevious: i > 0 && Boolean(clips[i-1].tailFrameContinuation || clips[i-1].videoContinuation),
-            latentToNext: i + 1 < clips.length && h3MotionContextEdge(clip, clips[i+1], params, meta, defaults).enabled,
-        }));
-        propagateWorkflowChanges(entries, changed, held, pins, rerunPins);
-    }
+        return clips.map((clip, i) => {
+            const previous = h3PreviousClip(project, node.id, String(clip.id), clips[i - 1]).previous;
+            const requiresPrevious = Boolean(previous?.tailFrameContinuation || previous?.videoContinuation);
+            return {
+                id: String(recordOf(clip.productionClipProjection).targetId || ""), clipId: String(clip.id || ""),
+                archived: Boolean(clip.resultStorageKey), requiresPrevious,
+                previousTargetId: requiresPrevious ? String(recordOf(previous?.productionClipProjection).targetId || "") : "",
+                latentToNext: i + 1 < clips.length && h3MotionContextEdge(clip, clips[i + 1], params, meta, defaults).enabled,
+            };
+        });
+    });
+    propagateWorkflowGraph(nodeEntries, changed, held, pins, rerunPins);
     for (const key of [...held, ...changed]) { reusable.delete(key); legacy.delete(key); }
     for (const key of legacy) reusable.delete(key);
     // Don't skip or revive based on a canvas/config that changed during async discovery.
@@ -108,22 +115,39 @@ export async function verifyScheduledVideoReuse(stores: Stores, projectId: strin
 
 function sameIds(a: Set<string>, b: Set<string>) { return a.size === b.size && [...a].every(id => b.has(id)); }
 
+type WorkflowClip = { id: string; clipId: string; archived: boolean; requiresPrevious: boolean; latentToNext: boolean; previousTargetId?: string };
+
+/** Formal boundaries can point to a different H3 node, in any canvas order.
+ * Each pass grows monotone sets; latent groups remain local to their node. */
+export function propagateWorkflowGraph(nodes: WorkflowClip[][], changed: Set<string>, held: Set<string>,
+    pins: ReadonlyMap<string, WorkflowRevisionPin>, rerunPins: Map<string, WorkflowRevisionPins>) {
+    let size: number;
+    do {
+        size = changed.size + held.size;
+        for (const clips of nodes) propagateWorkflowChanges(clips, changed, held, pins, rerunPins);
+    } while (changed.size + held.size !== size);
+    for (const id of held) rerunPins.delete(id);
+}
+
 /** A revision-triggered rerun of a latent group is all or nothing. An archived
  * downstream take with no enforceable current pin must never be silently reused
  * or charged for. A genuinely new standalone Clip can keep its normal workflow. */
 export function propagateWorkflowChanges(
-    clips: { id: string; clipId: string; archived: boolean; requiresPrevious: boolean; latentToNext: boolean }[],
+    clips: WorkflowClip[],
     changed: Set<string>, held: Set<string>, pins: ReadonlyMap<string, WorkflowRevisionPin>, rerunPins: Map<string, WorkflowRevisionPins>,
 ) {
     for (let i = 0; i < clips.length;) {
         const head = i;
         while (i + 1 < clips.length && clips[i].latentToNext) i++;
         const group = clips.slice(head, ++i);
-        const previous = head && group[0].requiresPrevious ? clips[head-1] : undefined;
-        if ((previous && held.has(previous.id)) || group.some(c => held.has(c.id))) {
+        const previous = group.flatMap((c, offset) => {
+            const id = c.previousTargetId ?? (!offset && head && c.requiresPrevious ? clips[head - 1].id : "");
+            return id && !group.some(member => member.id === id) ? [id] : [];
+        });
+        if (previous.some(id => held.has(id)) || group.some(c => held.has(c.id))) {
             for (const c of group) if (c.id) held.add(c.id);
         }
-        if (previous && changed.has(previous.id)) changed.add(group[0].id);
+        if (previous.some(id => changed.has(id))) changed.add(group[0].id);
         if (!group.some(c => changed.has(c.id))) continue;
         const missingPin = group.some(c => !pins.has(c.id) || held.has(c.id));
         if (missingPin && (group.length > 1 || group[0].archived)) {

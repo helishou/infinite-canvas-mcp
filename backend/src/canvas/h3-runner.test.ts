@@ -989,3 +989,24 @@ test("revision change never partially pins a latent group or reuses an unverifia
     assert.equal(r.out.has("d"), false);
     r = testChanges(["b"]); assert.deepEqual(r.held, ["a","b","c","d"]); assert.equal(r.out.size, 0);
 });
+
+test("workflow reuse follows formal cross-node continuation independent of canvas order", async () => {
+    const { propagateWorkflowGraph } = await import("../drama/pipeline/workflow-reuse.js");
+    const pin = { model: "film", baseUrl: "http://127.0.0.1:9", revision: "v1:" + "a".repeat(64) };
+    const clip = (id: string, previousTargetId = "", latentToNext = false) => ({
+        id, clipId: "clip-" + id, previousTargetId, requiresPrevious: Boolean(previousTargetId), archived: true, latentToNext,
+    });
+    const nodes = [[clip("c", "b")], [clip("b", "a", true), clip("d")], [clip("a")], [clip("hard-cut")]];
+    for (const order of [nodes, [...nodes].reverse()]) {
+        const changed = new Set(["a"]), held = new Set<string>(), rerun = new Map();
+        propagateWorkflowGraph(order, changed, held, new Map(["a", "b", "c", "d"].map(id => [id, pin])), rerun);
+        assert.deepEqual([...changed].sort(), ["a", "b", "c", "d"]);
+        assert.deepEqual([...held], []);
+        assert.deepEqual(rerun.get("b"), { "clip-b": pin, "clip-d": pin });
+        assert.equal(rerun.has("hard-cut"), false);
+        const unproven = new Set<string>(), partial = new Map();
+        propagateWorkflowGraph(order, new Set(["a"]), unproven, new Map([["a", pin], ["b", pin], ["c", pin]]), partial);
+        assert.deepEqual([...unproven].sort(), ["b", "c", "d"]);
+        assert.deepEqual([...partial.keys()], ["a"]);
+    }
+});
