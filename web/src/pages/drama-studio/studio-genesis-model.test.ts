@@ -103,7 +103,7 @@ test("未查询、读失败、失联与后台未返回状态都不等于草稿�
 
 test("画布有真实任务但剧目级作业无记录，不漏报、不冒充作品圣经或分集规划", () => {
     const pipeline = snapshot([], "draft");
-    const clips = buildClipTaskIndex([{ id: "T1", segmentId: "C", status: "running" }]);
+    const clips = buildClipTaskIndex([{ id: "T1", kind: "canvas-video", segmentId: "C", status: "running" }]);
     const counts = studioProgressCounts(pipeline, clips);
     const active = deriveStudioProgress({ pipeline, counts, unavailable: false });
     assert.equal(active.state, "active");

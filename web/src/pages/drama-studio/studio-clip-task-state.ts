@@ -60,6 +60,9 @@ export function buildClipTaskIndex(tasks: readonly CanvasTaskLite[]): ClipTaskIn
             if (status === "running" || status === "queued") runningParentIds.push(String(task.id));
             continue;
         }
+        // Other job types can carry the same segmentId (e.g. prompt writing).
+        // Only a video child may override a Clip status or count as video work.
+        if (task.kind !== "canvas-video") continue;
         const segmentId = String(task.segmentId || "").trim();
         if (!segmentId) continue;
         const entry: ClipTaskEntry = {

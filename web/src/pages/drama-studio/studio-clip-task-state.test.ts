@@ -44,14 +44,28 @@ test("父任务不进逐段表，running 子任务单独可数", () => {
 
 test("Clip if reused in different nodes does not borrow the other node or an ambiguous legacy task", () => {
     const idx = buildClipTaskIndex([
-        { id: "A", status: "succeeded", nodeId: "node-a", segmentId: "clip", updatedAt: "2026-01-01T00:00:00Z" },
-        { id: "B", status: "failed", nodeId: "node-b", segmentId: "clip", updatedAt: "2026-01-02T00:00:00Z" },
-        { id: "legacy", status: "running", segmentId: "clip", updatedAt: "2026-01-03T00:00:00Z" },
+        { id: "A", kind: "canvas-video", status: "succeeded", nodeId: "node-a", segmentId: "clip", updatedAt: "2026-01-01T00:00:00Z" },
+        { id: "B", kind: "canvas-video", status: "failed", nodeId: "node-b", segmentId: "clip", updatedAt: "2026-01-02T00:00:00Z" },
+        { id: "legacy", kind: "canvas-video", status: "running", segmentId: "clip", updatedAt: "2026-01-03T00:00:00Z" },
     ]);
     assert.equal(findLatestClipTask(idx, "node-a", "clip", false)?.taskId, "A");
     assert.equal(findLatestClipTask(idx, "node-b", "clip", false)?.taskId, "B");
     assert.equal(findLatestClipTask(idx, "node-unmapped", "clip", false), undefined);
     assert.equal(findLatestClipTask(idx, "node-unmapped", "clip", true)?.taskId, "legacy");
+});
+
+test("同一段较新的提示词和图片任务不遮盖已完成视频，也不计入视频队列", () => {
+    const target = { nodeId: "node-a", segmentId: "clip-a" };
+    const idx = buildClipTaskIndex([
+        { ...target, id: "video", kind: "canvas-video", status: "succeeded", updatedAt: "2026-01-01T00:00:00Z" },
+        { ...target, id: "prompt", kind: "canvas-text", status: "running", updatedAt: "2026-01-02T00:00:00Z" },
+        { ...target, id: "image", kind: "canvas-image", status: "queued", updatedAt: "2026-01-03T00:00:00Z" },
+    ]);
+    const latest = findLatestClipTask(idx, target.nodeId, target.segmentId, true);
+    assert.equal(latest?.taskId, "video");
+    assert.equal(resolveEffectiveClipStatus({ clipStatus: "loading", taskStatus: latest?.status, hasVideo: true }), "success");
+    assert.deepEqual(idx.runningChildren, []);
+    assert.deepEqual(idx.queuedChildren, []);
 });
 
 test("底部计数：pipeline=0 但 canvas 有 running 子任务 → 非 0；父任务兜底至少 1", () => {
