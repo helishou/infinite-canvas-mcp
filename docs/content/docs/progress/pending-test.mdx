@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- With Rules open in another tab and Agent connected, give the director a clear, reusable instruction. After a candidate is saved, check that it appears without reloading and remains pending. Reconnect Agent and check that any missed candidates appear after reconnecting.
+
 - From the same MCP session and a reconnected one, replay a storyboard or dialogue write after its target changed. Verify the original revision is returned without writing again. Repartition an idle test episode and verify source and Clip layout update together. Replace inputs on a Clip with a historical result and verify it no longer counts as current delivery.
 
 - Link two Clips in separate H3 nodes, then compare preflight, copied submission text, and the generation receipt. Verify the second Clip receives exactly one tail reference to the intended take, and a failed predecessor in the same batch never falls back to an old take. New scene cuts default off. The tail is a soft reference, not a locked first frame. Check an utterance crossing a shot cut is written once with its complete text and timing; a tight window gives a warning without moving shots or cutting lines.

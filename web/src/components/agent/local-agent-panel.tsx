@@ -603,6 +603,8 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
                 messages,
                 pendingApprovals,
             });
+            // Refresh open rule lists after reconnecting; change events can be missed while offline.
+            useAgentStore.getState().invalidateLearnedRules();
             if (hello?.runtime) applyRuntimeState(hello.runtime, true);
             if (!busy && previousRuntime.activeThreadId === nextThreadId && previousRuntime.activeTurnId) void loadThreads(false, previousRuntime.activeTurnId);
             void postState(endpoint, token, clientId, canvasContextRef.current?.snapshot || null);
@@ -749,6 +751,9 @@ export function LocalAgentPanel({ embedded, headless, visible = true, autoConnec
             if (!isCurrentConnection()) return;
             const text = parseEventData<{ text?: unknown }>(event)?.text;
             addEventLog(rt("log"), text, text);
+        });
+        source.addEventListener("rules_changed", () => {
+            if (isCurrentConnection() && connectedRef.current) useAgentStore.getState().invalidateLearnedRules();
         });
         source.addEventListener("skills_changed", (event) => {
             if (!isCurrentConnection()) return;
