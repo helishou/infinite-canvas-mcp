@@ -163,6 +163,13 @@ export function runProcess(command: string, args: readonly string[], onSpawn?: (
     });
 }
 
+/** Produce mono PCM for Whisper on the Clip's playback clock. */
+export function extractClipTranscriptionAudio(videoPath: string, wavPath: string, onSpawn?: (child: ChildProcess) => void) {
+    return runProcess(mediaToolPath("ffmpeg"), ["-hide_banner", "-loglevel", "error", "-y", "-i", videoPath,
+        // WAV has no presentation timestamps: materialise leading gaps before Whisper assigns word times.
+        "-vn", "-af", "aresample=async=1:first_pts=0", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wavPath], onSpawn);
+}
+
 /** Backend-owned transcription tasks: real video audio -> word timestamps, never a guessed timeline. */
 export class SubtitleTranscribeBackend {
     private readonly processes = new Map<string, ChildProcess>();
@@ -216,7 +223,6 @@ export class SubtitleTranscribeBackend {
 
     private async execute(task: RuntimeTask, input: SubtitleTranscribeInput & { storageKeys: string[] }) {
         const runtime = resolveWhisperRuntime(input);
-        const ffmpeg = mediaToolPath("ffmpeg");
         const ffprobe = mediaToolPath("ffprobe");
         const directory = await mkdtemp(path.join(os.tmpdir(), "canvas-subtitle-transcribe-"));
         this.update(task.id, { status: "running", progress: 0.02 });
@@ -241,7 +247,7 @@ export class SubtitleTranscribeBackend {
                     warnings.push("ffprobe 未能读取视频时长，回退到 WAV 字节长度估算");
                 }
                 if (!Number.isFinite(durationSeconds) || durationSeconds <= 0) durationSeconds = 0;
-                await runProcess(ffmpeg, ["-hide_banner", "-loglevel", "error", "-y", "-i", videoPath, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", wavPath], child => this.processes.set(task.id, child));
+                await extractClipTranscriptionAudio(videoPath, wavPath, child => this.processes.set(task.id, child));
                 this.assertActive(task.id);
                 if (!durationSeconds) {
                     const wavStat = await stat(wavPath);

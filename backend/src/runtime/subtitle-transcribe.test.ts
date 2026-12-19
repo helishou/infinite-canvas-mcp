@@ -12,7 +12,7 @@ process.env.INFINITE_CANVAS_MEDIA_DIR = path.join(testRoot, "media");
 after(() => rm(testRoot, { recursive: true, force: true }));
 const { BackendDatabase } = await import("../db.js");
 const { createStores } = await import("../stores/index.js");
-const { SubtitleTranscribeBackend, parseWhisperJson, resolveWhisperRuntime } = await import("./subtitle-transcribe.js");
+const { SubtitleTranscribeBackend, extractClipTranscriptionAudio, parseWhisperJson, resolveWhisperRuntime } = await import("./subtitle-transcribe.js");
 
 /** Shape observed from a real `python -m whisper --word_timestamps True --output_format json` run. */
 const REAL_WHISPER_JSON = {
@@ -105,6 +105,26 @@ test("an unknown storageKey fails the task with an actionable error and never fa
         assert.match(String(final.error), /媒体不存在或已删除/);
         assert.equal(final.result, null);
     } finally { db.close(); }
+});
+
+test("the transcription WAV preserves a late audio track on the Clip playback clock", async () => {
+    const directory = await mkdtemp(path.join(testRoot, "audio-clock-"));
+    const ffmpeg = process.env.FFMPEG_PATH || "ffmpeg";
+    const run = promisify(execFile);
+    for (const [delay, origin] of [[0, 0], [2, 0], [2, 5]]) {
+        const video = path.join(directory, `source-${delay}-${origin}.mkv`);
+        const wav = video + ".wav";
+        await run(ffmpeg, ["-v", "error", "-f", "lavfi", "-i", "color=s=32x32:r=8:d=4",
+            "-itsoffset", String(delay), "-f", "lavfi", "-i", "sine=sample_rate=16000:duration=1",
+            "-c:v", "ffv1", "-c:a", "pcm_s16le", "-output_ts_offset", String(origin), video]);
+        // Exercise the production extractor, without starting Whisper or guessing a timestamp.
+        await extractClipTranscriptionAudio(video, wav);
+        const { stdout: pcm } = await run(ffmpeg, ["-v", "error", "-i", wav, "-f", "s16le", "pipe:1"], { encoding: "buffer" });
+        let onset = 0;
+        while (onset < pcm.length / 2 && Math.abs(pcm.readInt16LE(onset * 2)) < 100) onset++;
+        assert.ok(onset < pcm.length / 2, "fixture tone must remain audible");
+        assert.ok(Math.abs(onset / 16000 - delay) < 0.01, `expected ${delay}s, got ${onset / 16000}s (container origin ${origin}s)`);
+    }
 });
 
 test("a missing Whisper runtime reports how to configure it, after real ffmpeg audio extraction", { timeout: 60000 }, async () => {

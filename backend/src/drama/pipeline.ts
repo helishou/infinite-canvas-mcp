@@ -79,8 +79,7 @@ import { learnedRulesCompact } from "./learned-rules.js";
 import { missingDialogue, quotedSourceLines } from "./shot-dialogue-backfill.js";
 
 import { PipelineStore, retryVersion, type JobRow, type PipelineRow } from "./pipeline-store.js";
-import { collectFinalClips, productionRenderManifest, renderReadiness } from "./final-composer.js";
-import type { renderCommit } from "./pipeline/render-commit.js";
+import { RENDER_INPUT_VERSION, type renderCommit } from "./pipeline/render-commit.js";
 import { findPipelineAssetEntityNode, generatedMediaStorageKey } from "./pipeline-asset-image.js";
 
 import { executeClaim, backoffMs, PAUSED_BY_USER, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, RejectedVideoSubmission, TaskObservationPending, jobObservationWait, isLegacyTaskObservationError, jobRetryBlockReason, retryTarget, StaleRetryError } from "./pipeline/execution.js";
@@ -4008,8 +4007,15 @@ export class DramaPipeline {
     private async runRender(episodeId: string, job: JobRow): Promise<Record<string, unknown>> {
         if (!this.commitRender) throw new Error("RENDER_UNAVAILABLE: 成片写回服务未就绪");
         const payload = this.store.jobPayload(job);
+        const priorInput = payload.renderInput as { taskId?: unknown; version?: unknown } | undefined;
         let taskId = String(payload.renderRecoveryTaskId || "");
         if (payload.renderSubmissionPending) throw new Error(RENDER_SUBMISSION_UNKNOWN);
+        // An old job may have a bound task even if the success recovery key
+        // was never written, or a retry cleared job.task_id. Observe it, never resubmit.
+        const priorTaskId = String(job.task_id || priorInput?.taskId || payload.recoveryTaskId || "");
+        const priorTaskFailed = priorTaskId && this.commitRender.taskDefinitelyFailed(priorTaskId);
+        const legacy = priorInput?.version !== RENDER_INPUT_VERSION;
+        if (!taskId && priorTaskId && (legacy || !priorTaskFailed)) taskId = priorTaskId;
         if (payload.renderRecoveryStorageKey || taskId) {
             if (!taskId) throw new Error("RENDER_RECOVERY_NO_TASK: 缺少合成任务凭证");
             if (!this.store.commitCurrentJob(job, () => {
@@ -4017,32 +4023,20 @@ export class DramaPipeline {
                 return true;
             })) throw new TaskObservationPending(taskId);
         } else {
-            const { episode, canvas } = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
-            if (!canvas?.id || episode?.id !== episodeId || episode.dramaId !== job.drama_id
-                || episode.canvasId !== canvas.id || job.episode_id !== episodeId) throw new Error("RENDER_OWNER_MISMATCH: 分集或画布归属不一致");
             const renderRules = await learnedRulesCompact(["render"], 1200);
             if (renderRules) this.store.log(job.drama_id, `剪辑与合成长期规则：${renderRules}`, "info");
-            const { production } = await this.getProduction(episodeId);
-            const manifest = productionRenderManifest(production);
-            if (manifest) {
-                const readiness = renderReadiness(canvas, manifest.groups, manifest.sources);
-                if (readiness.missing) {
-                    throw new Error(`RENDER_SEGMENTS_NOT_READY: 本集 ${readiness.total} 段中 ${readiness.missing} 段未出片，暂不合成`);
-                }
-            }
-            const clips = collectFinalClips(canvas, manifest);
-            if (!clips.length) throw new Error("RENDER_NO_VIDEO: 画布还没有可用的分镜视频 storageKey");
             await this.assertNotPaused(job.drama_id);
-            // POST 不支持幂等键。即使进程在收到回包前退出，TTL 重领也不能再次提交。
+            const renderInput = this.commitRender.readInputs(job);
+            // POST 不支持幂等键。先保存确切的片段/版本和提交哨兵，结果未知时不重提。
             if (!this.store.commitCurrentJob(job, () => {
-                this.store.setJobRecovery(job.id, { renderSubmissionPending: true });
+                this.store.setJobRecovery(job.id, { renderSubmissionPending: true, renderInput, recoveryTaskId: undefined });
                 return true;
             })) throw new StaleClaimError();
             const submitting = this.store.job(job.id)!;
             try {
                 const started = await this.request("POST", "/agent/video-concat/tasks", {
-                    videos: clips.map((clip) => clip.storageKey),
-                    durations: clips.map((clip) => clip.duration),
+                    videos: renderInput.clips.map(clip => clip.storageKey),
+                    durations: renderInput.clips.map(clip => clip.duration),
                     layout: "sequence",
                     longEdge: "auto",
                 });
@@ -4050,8 +4044,7 @@ export class DramaPipeline {
             } catch (error) {
                 if (!this.store.isCurrentJob(submitting)) throw new StaleClaimError();
                 if (/^HTTP (400|401|403|404|422)\b/.test(errText(error))) {
-                    // 服务明确拒绝了提交，原有报错与重试策略仍适用。
-                    this.store.setJobRecovery(job.id, { renderSubmissionPending: undefined });
+                    this.store.setJobRecovery(job.id, { renderSubmissionPending: undefined, renderInput: undefined });
                     throw error;
                 }
                 throw new Error(RENDER_SUBMISSION_UNKNOWN, { cause: error });
@@ -4061,14 +4054,19 @@ export class DramaPipeline {
                 this.store.markRunning(job.id, taskId);
                 this.store.setJobRecovery(job.id, {
                     renderSubmissionPending: undefined,
-                    renderInput: { taskId, canvasId: canvas.id, revision: production.revision, previousFinal: episode.finalResource || "" },
+                    renderInput: { ...renderInput, taskId },
                 });
                 return true;
             })) throw new TaskObservationPending(taskId);
+        }
+        if (!payload.renderRecoveryTaskId) {
             const bound = this.store.job(job.id);
             if (!bound || bound.task_id !== taskId) throw new TaskObservationPending(taskId);
             const task = await this.waitTask(taskId, true, job.drama_id, bound).catch(error => {
                 if (!this.store.isCurrentJob(bound)) throw new StaleClaimError();
+                if (legacy && priorTaskId && !(error instanceof TaskObservationPending)) {
+                    throw new Error(`RENDER_RECOVERY_WRITEBACK_FAILED: 旧合成任务不可采用；保留原任务凭证。${errText(error)}`);
+                }
                 throw error;
             });
             const storageKey = task.result?.media?.storageKey;

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
@@ -8,6 +9,7 @@ import express from "express";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "../drama/production.js";
 import { createStores } from "../stores/index.js";
+import { resolveWhisperRuntime } from "../runtime/subtitle-transcribe.js";
 import { registerClipDialogueAuditRoutes } from "./clip-dialogue-audit-routes.js";
 
 test("explicit Clip audit scopes canonical source, archived take and transcript; polling never starts any job", async t => {
@@ -45,10 +47,16 @@ test("explicit Clip audit scopes canonical source, archived take and transcript;
     const post = (key: string) => fetch(base, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ storageKey: key }) });
     const get = (id: string) => fetch(base + "?" + new URLSearchParams({ taskId: id, storageKey: mediaKey }));
     const count = () => Number(db.db.prepare("SELECT count(*) n FROM tasks").get()!.n);
+    // Pre-alignment transcripts may have dropped the opening silence; they remain historical only.
+    const oldDigest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex").slice(0, 32);
+    const oldId = `clip-audit-${oldDigest(["ep", "clip", mediaKey, "a".repeat(64)])}-${oldDigest(resolveWhisperRuntime())}-${randomUUID()}`;
+    stores.tasks.create(oldId, "subtitle-transcribe", { storageKeys: [mediaKey] }, {});
+    stores.tasks.update(oldId, { status: "succeeded", result: { transcripts: [{ storageKey: mediaKey, words: [] }] } });
+    assert.equal((await get(oldId)).status, 409, "do not report old track-relative timestamps on the Clip clock");
     assert.equal((await post("video:other")).status, 409);
     assert.equal((await get("somebody-elses-task")).status, 409);
     assert.equal((await (await post(mediaKey)).json()).state, "unavailable");
-    assert.equal(count(), 0);
+    assert.equal(count(), 1);
     installed = true;
     const pending = await (await post(mediaKey)).json();
     assert.equal(pending.state, "pending", JSON.stringify(pending));
@@ -61,7 +69,7 @@ test("explicit Clip audit scopes canonical source, archived take and transcript;
     stores.tasks.update(pending.taskId, { status: "failed", error: "fixture ASR unavailable" });
     workerId = "";
     assert.equal((await (await get(pending.taskId)).json()).message, "fixture ASR unavailable");
-    assert.equal(count(), 1);
+    assert.equal(count(), 2);
     const next = await (await post(mediaKey)).json();
     assert.notEqual(next.taskId, pending.taskId, "only an explicit request may retry failed local transcription");
     const transcript = { storageKey: mediaKey, durationSeconds: 2, words: [{ word: "出发", start: 0.1, end: 1, probability: 0.99 }], noSpeechProbability: 0.02 };
@@ -71,7 +79,7 @@ test("explicit Clip audit scopes canonical source, archived take and transcript;
     assert.equal(result.report.lines[0].id, "u");
     installed = false;
     assert.equal((await (await post(mediaKey)).json()).state, "ready", "reuse an existing successful local transcript without probing Whisper");
-    assert.equal(count(), 2);
+    assert.equal(count(), 3);
     const updatedSource = { ...source, utterances: [{ ...source.utterances[0], text: "等等" }] };
     db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'")
         .run(JSON.stringify({ director: { sourceHash: "draft-B", source: updatedSource } }));

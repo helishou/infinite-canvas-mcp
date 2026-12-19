@@ -20,7 +20,7 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
         const start = req.method === "POST", input = start ? req.body : req.query;
         const key = input?.storageKey;
         const unavailable = (message: string) => res.json({ ok: true, state: "unavailable", message });
-        const stale = () => res.status(409).json({ ok: false, error: "所选成片或 Clip 归属已变化，请刷新后重新核对" });
+        const stale = () => res.status(409).json({ ok: false, error: "所选成片、Clip 归属或核对版本已变化，请刷新后重新核对" });
         if (typeof key !== "string" || !key || (!start && typeof input?.taskId !== "string"))
             return res.status(400).json({ ok: false, error: "需要当前采用成片的 storageKey；查询还需 taskId" });
         try {
@@ -46,7 +46,8 @@ export function registerClipDialogueAuditRoutes(router: Router, service: Episode
                 return res.json({ ok: true, state: "ready", message: "已按当前制作稿核对", sourceHash: row?.sourceHash, storageKey: key, report });
             };
             if (!script.length || script.every(line => line.crossBoundary)) return ready();
-            const scope = "clip-audit-" + digest([episodeId, targetId, key, media.sha256]) + "-";
+            // Previous results used track-relative audio, which could lose the opening delay.
+            const scope = "clip-audit-v2-" + digest([episodeId, targetId, key, media.sha256]) + "-";
             let task;
             if (start) {
                 const runtime = resolveWhisperRuntime();
