@@ -75,7 +75,7 @@ import { collectPackClips, buildPackGroupMedia } from "@/lib/director-pack-canva
 import { productionCanvasNodes } from "@/pages/drama/production-canvas-nodes";
 import {
     startDramaPipeline, updateDramaPipelineOptions, pauseDramaPipeline, resumeDramaPipeline, fetchDramaPipelineStatus,
-    fetchBackendTask, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
+    fetchBackendTaskReceipt, retryDramaPipelineJob, cancelDramaPipelineJob, approveDramaPipelineEpisode, releaseDramaPipelineMedia, rewriteDramaEpisodeScript, generateDramaPipelineSegments, type DramaPipelineStatus,
 } from "@/services/backend-api";
 import { StudioDetailPanel, formatTruthOf, type DetailTab } from "./studio-detail-panel";
 import { studioFlowSignals } from "@/components/agent/agent-studio-flow";
@@ -712,7 +712,7 @@ function DramaStudioInner() {
     const inspectInboxTask = async (item: StudioInboxItem) => {
         if (!dramaId || !item.runtimeTaskId) return;
         try {
-            const { task } = await fetchBackendTask(item.runtimeTaskId);
+            const { task } = await fetchBackendTaskReceipt(item.runtimeTaskId);
             if (retryOwnerRef.current !== pipelineOwner) return;
             if (!task || !matchesStudioOriginalTask(task, item, dramaId)) {
                 return void message.warning("未能核对原任务的归属或状态，没有重新提交");
