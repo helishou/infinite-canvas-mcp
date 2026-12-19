@@ -417,8 +417,9 @@ export function setBoundary(draft: EpisodeProductionData, op: Op<"set_director_b
     draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.kind === "h3" && (artifact.targetId === op.boundary.from || artifact.targetId === op.boundary.to) ? { ...artifact, status: "stale" as const } : artifact);
 }
 
-export function setSegmentGroup(draft: EpisodeProductionData, op: Op<"set_director_segment_group">) {
+export function setSegmentGroup(draft: EpisodeProductionData, op: Op<"set_director_segment_group">, ctx: Pick<EditContext, "assertTargetsIdle">) {
     if (!draft.director) throw new Error("缺少 Acheng 制作稿");
+    ctx.assertTargetsIdle("CLIP", [op.segmentId, ...op.removeSegmentIds]);
     regroupDirectorSegment(draft.director, op.segmentId, op.shotIds, op.removeSegmentIds);
     projectDirector(draft);
 }

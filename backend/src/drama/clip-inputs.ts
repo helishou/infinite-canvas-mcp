@@ -22,6 +22,7 @@ import { normalizeTaskMode } from "../canvas/h3-run-input.js";
 import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
 import { directorArtifact } from "./director.js";
 import type { SharedSubjectPictureMedia } from "./shared-subject-picture.js";
+import { productionNodePosition } from "./production-layout-geometry.js";
 import type { CanvasOperation } from "../canvas/project-ops.js";
 const stableId = (kind: string, ...parts: string[]) => `${kind}-${crypto.createHash("sha256").update(parts.join("\0")).digest("hex").slice(0, 24)}`;
 const object = (value: any): Record<string, any> => value && typeof value === "object" && !Array.isArray(value) ? value : {};
@@ -117,6 +118,7 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
     return segment;
 }
 export type ReferenceSync = { targetId: string; status: "ready" | "blocked"; referenceCount: number; inputHash?: string; diagnostics: Array<{ code: string; message: string }> };
+export const REGROUPED_CLIP_ARCHIVE_LABEL = "Clip 重组：保留原视频和历史结果";
 export const CLIP_PROJECTION_FIELDS = ["sourceShotId", "title", "duration", "taskMode", "prompt", "referenceBindings", "referenceOrder", "tailFrameContinuation", "motionContextEnabled", "videoContinuation", "directorEngine", "directorSourceHash", "styleTemplateId", "h3CharacterGroups", "storyboardShots", "aspectRatio", "modelName", "audioReferenceMode", "autoVoiceGroupIds", "voiceReferenceNotes", "voiceOverrides"];
 const ACTIVE_H3_SEGMENT_STATUSES = new Set(["pending", "queued", "loading", "running", "generating", "awaiting_confirmation", "awaiting_review", "paused", "cancelling"]);
 const TERMINAL_H3_SEGMENT_STATUSES = new Set(["idle", "success", "succeeded", "failed", "error", "cancelled", "canceled", "complete", "completed"]);
@@ -124,7 +126,7 @@ type SharedClipImage = { storageKey?: string; url?: string; mimeType?: string; n
 function hasActiveH3SegmentTask(segment: Record<string, any>) {
     const status = String(segment.status || "").toLowerCase();
     if (ACTIVE_H3_SEGMENT_STATUSES.has(status)) return true;
-    const hasTaskState = Boolean(segment.runtimeTaskId || segment.taskId) || Number(segment.progress || 0) > 0;
+    const hasTaskState = Boolean(segment.runtimeTaskId || segment.taskId || segment.parentTaskId || segment.runtimeRunId) || Number(segment.progress || 0) > 0;
     return hasTaskState && !TERMINAL_H3_SEGMENT_STATUSES.has(status);
 }
 function normalizeProjectedReferenceRoles(value: unknown) {
@@ -1927,11 +1929,22 @@ function retainBoundarySlots(track: NonNullable<ReturnType<typeof formalStoryboa
 }
 
 export function clipInputOperations(project: Record<string, any>, data: EpisodeProductionData, layout: ProductionLayoutPlan,
-    defaults: Record<string, unknown> = {}, materializeTargets: ReadonlySet<string> = new Set(), onlyTargets?: ReadonlySet<string>, overwriteCompiledPromptTargets?: ReadonlySet<string>, forceBoundaryTargets?: ReadonlySet<string>, pendingCompilationTargets?: ReadonlySet<string>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = []) {
+    defaults: Record<string, unknown> = {}, materializeTargets: ReadonlySet<string> = new Set(), onlyTargets?: ReadonlySet<string>, overwriteCompiledPromptTargets?: ReadonlySet<string>, forceBoundaryTargets?: ReadonlySet<string>, pendingCompilationTargets?: ReadonlySet<string>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [],
+    structure?: { targets: ReadonlySet<string>; freshTargets?: ReadonlySet<string> }) {
     const operations: CanvasOperation[] = [], referenceSync: ReferenceSync[] = [];
     const compiledPrompts = new Map<string, string>();
     const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, any>> : [];
     const pendingNodes = new Map<string, CanvasOperation>();
+    const archivePositions: Record<string, any>[] = [];
+    const rebuiltTargetByRow = new Map<Record<string, any>, string>();
+    const structuralShots = new Set(data.clipGroups.filter(group => structure?.targets.has(group.id)).flatMap(group => group.shotIds));
+    const projectedShotIds = (segment: Record<string, any>) => String(segment.sourceShotId
+        || object(object(segment.productionClipProjection).nextValues).sourceShotId || "").split("~").filter(Boolean);
+    const activeTargets = new Set(data.clipGroups.map(group => group.id));
+    const isStructuralOrphan = (segment: Record<string, any>) => {
+        const target = String(object(segment.productionClipProjection).targetId || "");
+        return Boolean(target && !activeTargets.has(target) && projectedShotIds(segment).some(id => structuralShots.has(id)));
+    };
     const retainedProjectedSegments = new Map<string, Set<string>>();
     const unitForGroup = (group: EpisodeProductionData["clipGroups"][number]) => layout.units.find(unit => unit.targets.includes(`segment:${group.id}`) && unit.members.some(member => member.role === "video"));
     // Ownership metadata is a claim, not the identity of a Clip row: fall back to the
@@ -1957,6 +1970,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         const segments = Array.isArray(object(node?.metadata).segments) ? object(node?.metadata).segments as Array<Record<string, any>> : [];
         const activeTargetIds = new Set(groups.map(group => group.id));
         const candidates = groups.flatMap(group => {
+            if ((onlyTargets && !onlyTargets.has(group.id)) || structure?.freshTargets?.has(group.id)) return [];
             const bound = segments.some(segment => String(segment.id) === String(group.segmentId || "")
                 || String(object(segment.productionClipProjection).targetId || "") === group.id);
             if (bound) return [];
@@ -1992,8 +2006,11 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         const existing = existingSegments.find(segment => segment.id === segmentId || segment.productionClipProjection?.targetId === group.id);
         // A newly minted target needs its actual row and Shot track immediately.
         // Pending Prompt authoring must only defer prose, never ownership or timing.
-        if (existing?.productionClipProjection?.targetId && forceBoundaryTargets?.has(group.id)
-            && existing.productionClipProjection.targetId !== group.id && data.director) {
+        const structural = structure?.targets.has(group.id);
+        if (existing?.productionClipProjection?.targetId && data.director && (
+            structural && projectedShotIds(existing).join("~") !== group.shotIds.join("~")
+            || forceBoundaryTargets?.has(group.id) && existing.productionClipProjection.targetId !== group.id
+        )) {
             if (hasActiveH3SegmentTask(existing)) throw new Error("Clip 正在执行任务，请在任务结束后调整边界");
             const catalog = Array.isArray(project.referenceCatalog) ? project.referenceCatalog : [];
             const track = formalStoryboardTrack(data, group, existing, catalog);
@@ -2002,9 +2019,9 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             const derived = deriveSegmentReferenceBindings(source, data.director, group.id, group.shotIds,
                 Array.isArray(source.shots) ? source.shots : []).bindings.filter(binding => binding.storageKey);
             const bindings = mergeAutoReferenceBindings(track.referenceBindings ?? existing.referenceBindings, derived);
-            const peerIds = new Set(data.clipGroups.filter(item => item.nodeId === nodeId && forceBoundaryTargets.has(item.id)).map(item => item.segmentId));
+            const peerIds = new Set(data.clipGroups.filter(item => item.nodeId === nodeId && (forceBoundaryTargets?.has(item.id) || structure?.targets.has(item.id))).map(item => item.segmentId));
             if (data.settings.storyboardImageMode !== "skip") {
-                retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id)));
+                retainBoundarySlots(track, bindings, existingSegments.filter(item => peerIds.has(item.id) || isStructuralOrphan(item)));
             }
             const boundary = data.director.boundaries.find(item => item.from === group.id);
             const patch: Record<string, any> = {
@@ -2040,19 +2057,25 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             patch.status = "idle";
             operations.push({ type: "update_h3_segment", nodeId, segmentId: existing.id, patch,
                 patchDelete: ["resultStorageKey", "result", "tailFrameAnchor", "runtimeTaskId", "taskId", "parentTaskId", "generationLogId",
-                    "archivedResultOrigin", "progress", "errorDetails", "cacheFingerprint", "firstPassReady"] });
+                    "archivedResultOrigin", "progress", "errorDetails", "cacheFingerprint", "runtimeRunId",
+                    "firstPassReady", "firstPassResult", "firstPassStorageKey", "firstPassFingerprint"] });
             if (existing.resultStorageKey && existing.resultStorageKey === nodeMetadata.storageKey) {
                 operations.push({ type: "update_node", id: nodeId, metadata: {}, metadataDelete: ["storageKey", "content"] });
             }
+            rebuiltTargetByRow.set(existing, group.id);
             const retained = retainedProjectedSegments.get(nodeId) || new Set<string>();
             retained.add(String(existing.id));
             retainedProjectedSegments.set(nodeId, retained);
             continue;
         }
         const pendingCompilation = pendingCompilationTargets?.has(group.id) === true;
-        const projected: ReturnType<typeof productionClipProjection> = pendingCompilation
+        const structuralScaffold = !existing && structural === true;
+        // A pending prompt must not hide the structural reference projection.
+        // New rows have no executable text to overwrite.
+
+        const projected: ReturnType<typeof productionClipProjection> = pendingCompilation && !structuralScaffold
             ? { result: { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] } }
-            : productionClipProjection(project, data, group, segmentId, existing, overwriteCompiledPromptTargets?.has(group.id) === true, defaults, maxAudiosResolver, episodeChapters);
+            : productionClipProjection(project, data, group, segmentId, existing, overwriteCompiledPromptTargets?.has(group.id) === true, defaults, maxAudiosResolver, episodeChapters, structuralScaffold);
         if (existing && forceBoundaryTargets?.has(group.id)) {
             const boundary = data.director?.boundaries.find(item => item.from === group.id);
             const boundaryPatch = {
@@ -2111,7 +2134,7 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             if (!member || !unit) continue;
             const sceneId = unit.sceneId || layoutSceneForClip(data, group);
             const scene = sceneId && data.director ? productionSceneEntries(data.director.source).find(item => item.id === sceneId) : undefined;
-            const metadata = { ...createH3NodeMetadata(defaults, { segments: [segment] }), ...(sceneId ? { productionSceneId: sceneId, productionOwnerKind: layout.owner.kind, productionOwnerId: layout.owner.id } : {}), productionLayoutUnitId: unit.id, productionLayoutBounds: unit.bounds.size };
+            const metadata = { ...createH3NodeMetadata(defaults, { segments: [segment] }), productionOwnerKind: layout.owner.kind, productionOwnerId: layout.owner.id, ...(sceneId ? { productionSceneId: sceneId } : {}), productionLayoutUnitId: unit.id, productionLayoutBounds: unit.bounds.size };
             const operation = { type: "add_node", id: nodeId, nodeType: member.nodeType, title: `${scene?.title || sceneId || "场次"} · H3`, position: member.position, width: member.size.width, height: member.size.height, metadata } as Extract<CanvasOperation, { type: "add_node" }>;
             pendingNodes.set(nodeId, operation);
             operations.push(operation);
@@ -2144,11 +2167,13 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
     for (const node of nodes) {
         const nodeId = String(node.id || "");
         const metadata = object(node.metadata);
-        if (!nodeId || pendingNodes.has(nodeId) || metadata.productionOwnerId !== layout.owner.id) continue;
+        if (!nodeId || pendingNodes.has(nodeId) || metadata.productionArchiveLabel
+            || metadata.productionOwnerId !== layout.owner.id || metadata.productionOwnerKind !== layout.owner.kind) continue;
         // A scoped projection never reconciles nodes outside its targets. Sweeping
         // them here would leave their intact Clips with an empty retain set and
         // delete them as orphans on an unrelated Shot edit.
-        if (touchedNodeIds && !touchedNodeIds.has(nodeId)) continue;
+        if (touchedNodeIds && !touchedNodeIds.has(nodeId)
+            && !(Array.isArray(metadata.segments) && metadata.segments.some(isStructuralOrphan))) continue;
         managedNodeIds.add(nodeId);
     }
     for (const nodeId of managedNodeIds) {
@@ -2160,6 +2185,9 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
         for (const segment of segments) {
             const projection = object(segment.productionClipProjection);
             if (!Object.keys(projection).length || retained.has(String(segment.id || ""))) continue;
+            const structuralOrphan = isStructuralOrphan(segment);
+            if (structure && onlyTargets && !structuralOrphan) continue;
+            if (structuralOrphan && hasActiveH3SegmentTask(segment)) throw new Error("旧 Clip 正在执行任务，请在任务结束后重组");
             const manuallyChanged = hasManualProjectionEdits(segment);
             const supersededByCurrentProduction = String(segment.sourceShotId || object(projection.nextValues).sourceShotId || "")
                 .split("~").some(shotId => currentProductionShotIds.has(shotId));
@@ -2170,6 +2198,25 @@ export function clipInputOperations(project: Record<string, any>, data: EpisodeP
             // remain as a duplicate active Clip after the new rows are applied.
             // Rows without a current replacement, plus active tasks, stay put.
             if (manuallyChanged && !supersededByCurrentProduction || hasActiveH3SegmentTask(segment)) continue;
+            if (structuralOrphan && (segment.result || segment.resultStorageKey || segment.results?.length)) {
+                const metadata = object(node.metadata);
+                const archiveKey = stableId("retired-clip", layout.owner.id, nodeId, String(segment.id));
+                let id = archiveKey;
+                for (let version = 2; nodes.some(item => item.id === id); version++) id = `${archiveKey}-${version}`;
+                const width = Number(node.width || 1960), height = Number(node.height || 1080);
+                const position = productionNodePosition([...nodes, ...archivePositions], {
+                    x: Number(object(node.position).x || 0), y: Number(object(node.position).y || 0) + height + 96,
+                }, width, height);
+                archivePositions.push({ position, width, height });
+                operations.push({ type: "add_node", id, nodeType: String(node.type),
+                    title: `${String(segment.title || node.title || "Clip")} · 原视频归档`, position, width, height,
+                    metadata: { ...createH3NodeMetadata(defaults), segments: [segment],
+                        productionOwnerId: layout.owner.id, productionOwnerKind: layout.owner.kind,
+                        productionArchiveLabel: REGROUPED_CLIP_ARCHIVE_LABEL },
+                });
+                if (segment.resultStorageKey && segment.resultStorageKey === metadata.storageKey)
+                    operations.push({ type: "update_node", id: nodeId, metadata: {}, metadataDelete: ["storageKey", "content"] });
+            }
             operations.push({ type: "delete_h3_segment", nodeId, segmentId: String(segment.id || "") });
         }
     }

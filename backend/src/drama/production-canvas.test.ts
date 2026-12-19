@@ -2758,6 +2758,160 @@ test("set_director_clip_prompt 授权回写落状态表终态：ready + 画布�
 
 const directPromptForMerge = (body: string) => `subject_definitions:\n<Subject 1> 夜雨长街。\n\nsummary:\n[Ref2VA] 夜雨长街。\n\nretention_analysis:\n<Picture 1> (shots): fully_preserved\n\ndetailed_description:\n[Shot 1] ${body}\n\noverall_soundscape:\n雨声\n\nnon_diegetic_music:\nN/A`;
 
+function threeShotMergeSource() {
+    const d = director(), source = d.source as Record<string, any>;
+    const shotIds = ["shot22", "shot23", "shot24"];
+    source.shots = shotIds.map((id, story_order) => ({
+        ...source.shots[0], id, story_order, source_scene_id: "morning", duration_frames: [96, 120, 120][story_order],
+    }));
+    source.segments = [
+        { ...source.segments[0], id: "seg12", mode: "Ref2VA", shot_ids: shotIds.slice(0, 1) },
+        { ...source.segments[1], id: "old-seg", mode: "Ref2VA", shot_ids: shotIds.slice(1) },
+    ];
+    d.artifacts = []; d.assets = {}; d.shotInputs = {}; d.boundaries = []; source.asset_plan = [];
+    return { d, source, shotIds };
+}
+
+const writeMergedPrompt = (shotId: string) => ({
+    type: "set_director_clip_prompt", shotId, prompt: directPromptForMerge("镜22垫步，镜23逼近，镜24回望"),
+    confirmed: true, allowDirectClipEdit: true, reason: "为合并后的三个镜头写入完整正文",
+});
+
+test("prompt write materializes a drifted regroup and preserves the superseded take outside the active timeline", async t => {
+    const f = fixture(t);
+    const projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, source, shotIds } = threeShotMergeSource();
+    // Keep a current formal neighbor on the same node, plus a real historic
+    // physical row from before the source regroup. Only the requested group is repaired.
+    source.shots.push({ ...source.shots[0], id: "neighbor-shot", story_order: 3 });
+    source.segments.push({ ...source.segments[0], id: "neighbor", shot_ids: ["neighbor-shot"] });
+    const before = await save(f.episode, "ep", d);
+    const old = before.draft.clipGroups.find(group => group.id === "old-seg")!;
+    const missing = before.draft.clipGroups.find(group => group.id === "seg12")!;
+    const neighbor = before.draft.clipGroups.find(group => group.id === "neighbor")!;
+    assert.ok(old.nodeId && old.segmentId && missing.nodeId && missing.segmentId && neighbor.nodeId && neighbor.segmentId);
+    const read = () => f.db.getCanvasProject(projectId)!;
+    const locate = (nodeId: string, segmentId: string) => (read().nodes as any[]).find(node => node.id === nodeId)?.metadata.segments.find((clip: any) => clip.id === segmentId);
+    const previousResult = { status: "success", resultStorageKey: "video:before-merge", result: "/media/before-merge.mp4",
+        runtimeTaskId: "previous-task", generationLogId: "previous-log", cacheFingerprint: "previous-fingerprint", tailFrameAnchor: { storageKey: "image:old-tail" } };
+    f.db.applyCanvasProjectOperations(projectId, Number(read().revision), [
+        { type: "update_h3_segment", nodeId: old.nodeId, segmentId: old.segmentId, patch: previousResult },
+        { type: "delete_h3_segment", nodeId: missing.nodeId, segmentId: missing.segmentId },
+        { type: "update_h3_segment", nodeId: neighbor.nodeId, segmentId: neighbor.segmentId, patch: { prompt: "邻段手写正文" } },
+    ], { runtimeWrite: true });
+    // Imported historical drift: store source that was already regrouped,
+    // deliberately bypassing today's source→canvas transaction for the fixture.
+    const stored = f.episode.get("ep").draft;
+    const currentSource = stored.director!.source as Record<string, any>;
+    currentSource.segments[0].shot_ids = shotIds;
+    currentSource.segments.splice(1, 1);
+    stored.director!.sourceHash = directorHash(currentSource);
+    f.db.db.prepare("UPDATE episode_productions SET draft_json=? WHERE episode_id='ep'").run(JSON.stringify(withoutDirectorProjection(stored)));
+    const setOldStatus = (status: string) => f.db.applyCanvasProjectOperations(projectId, Number(read().revision), [
+        { type: "update_h3_segment", nodeId: old.nodeId!, segmentId: old.segmentId!, patch: { status } },
+    ], { runtimeWrite: true });
+    setOldStatus("running");
+    const occupiedCanvas = read();
+    await assertThrowsOrRejects(() => f.episode.edit("ep", {
+        operationId: "occupied-old-clip", ops: [writeMergedPrompt(shotIds[0])],
+    }), /正在执行任务/);
+    assert.deepEqual(read(), occupiedCanvas);
+    setOldStatus("success");
+    const snapshot = read(), oldRow = locate(old.nodeId, old.segmentId), neighborRow = locate(neighbor.nodeId, neighbor.segmentId);
+    const request = { operationId: "fix-formal-regroup", ops: [{ ...writeMergedPrompt(shotIds[0]), canvasRevision: Number(snapshot.revision) }] };
+    const invalid = { ...request, operationId: "invalid-prompt-rolls-back", ops: [{ ...request.ops[0], prompt: "不完整的正文" }] };
+    await assertThrowsOrRejects(() => f.episode.edit("ep", invalid), /六段|缺少|section/i);
+    assert.deepEqual(read(), snapshot);
+    const stale = { ...request, operationId: "stale-physical-address", ops: [{
+        ...request.ops[0], shotId: undefined, nodeId: old.nodeId, segmentId: old.segmentId,
+    }] };
+    await assertThrowsOrRejects(() => f.episode.edit("ep", stale), /未绑定当前制作稿段/);
+    assert.deepEqual(read(), snapshot);
+
+    await f.episode.edit("ep", request);
+    const after = f.episode.get("ep");
+    const merged = after.draft.clipGroups.find(group => group.id === "seg12")!;
+    assert.equal(merged.segmentId, missing.segmentId);
+    assert.notEqual(merged.segmentId, old.segmentId);
+    const row = locate(merged.nodeId!, merged.segmentId!);
+    assert.deepEqual(row.storyboardShots.map((shot: any) => shot.id), shotIds);
+    assert.equal(row.duration, 14);
+    assert.equal(row.prompt, request.ops[0].prompt);
+    assert.equal(row.resultStorageKey, undefined);
+    assert.equal(row.tailFrameAnchor, undefined);
+    assert.equal(locate(old.nodeId, old.segmentId), undefined);
+    const neighborAfter = locate(neighbor.nodeId, neighbor.segmentId);
+    assert.equal(neighborAfter.prompt, neighborRow.prompt);
+    assert.deepEqual(neighborAfter.storyboardShots, neighborRow.storyboardShots);
+    assert.deepEqual(neighborAfter.referenceBindings, neighborRow.referenceBindings);
+    const archived = (read().nodes as any[]).filter(node => node.metadata?.productionArchiveLabel);
+    assert.equal(archived.length, 1);
+    assert.deepEqual(archived[0].metadata.segments, [oldRow]);
+    assert.equal((f.db.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id='seg12'").get() as any).prompt_status, "ready");
+    const committed = read();
+    assert.equal((await f.episode.edit("ep", request)).replayed, true);
+    assert.deepEqual(read(), committed);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("a standalone merge projects the new membership immediately without waiting for prompt authoring", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, shotIds } = threeShotMergeSource();
+    const before = await save(f.episode, "ep", d);
+    const read = () => f.db.getCanvasProject(projectId)!;
+    const old = before.draft.clipGroups[1];
+    f.db.applyCanvasProjectOperations(projectId, Number(read().revision), [
+        { type: "update_h3_segment", nodeId: old.nodeId!, segmentId: old.segmentId!, patch: { status: "success", resultStorageKey: "video:old-cut" } },
+    ], { runtimeWrite: true });
+    const committed = await f.episode.edit("ep", { operationId: "merge-only", expectedRevision: before.revision, ops: [
+        { type: "set_director_segment_group", segmentId: "seg12", shotIds, removeSegmentIds: ["old-seg"] },
+    ] });
+    const groups = f.episode.get("ep").draft.clipGroups;
+    assert.deepEqual(groups.map(group => group.shotIds), [shotIds]);
+    const [group] = groups;
+    const rows = (read().nodes as any[]).filter(node => !node.metadata?.productionArchiveLabel).flatMap(node => node.metadata?.segments || []);
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, group.segmentId);
+    assert.deepEqual(rows[0].storyboardShots.map((shot: any) => shot.id), shotIds);
+    assert.equal(rows[0].duration, 14);
+    assert.equal(rows[0].prompt, "");
+    assert.equal(rows[0].resultStorageKey, undefined);
+    assert.equal(committed.revision, before.revision + 1);
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
+test("Clip merge and prompt write commit together, with ordered Shot timing and no old active results", async t => {
+    const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
+    const { d, shotIds } = threeShotMergeSource();
+    const before = await save(f.episode, "ep", d);
+    const read = () => f.db.getCanvasProject(projectId)!;
+    const [first, second] = before.draft.clipGroups;
+    const videoOperations = [first, second].map((group, index) => ({
+        type: "update_h3_segment" as const, nodeId: group.nodeId!, segmentId: group.segmentId!,
+        patch: { status: "success", resultStorageKey: `video:old${index}`, cacheFingerprint: "previous", runtimeTaskId: `old-task-${index}` },
+    }));
+    f.db.applyCanvasProjectOperations(projectId, Number(read().revision), videoOperations, { runtimeWrite: true });
+    await f.episode.edit("ep", { operationId: "merge-and-write", expectedRevision: before.revision, ops: [
+        { type: "set_director_segment_group", segmentId: "seg12", shotIds, removeSegmentIds: ["old-seg"] }, writeMergedPrompt(shotIds[0]),
+    ] });
+    const [merged] = f.episode.get("ep").draft.clipGroups;
+    const nodes = read().nodes as any[];
+    const active = nodes.filter(node => !node.metadata?.productionArchiveLabel).flatMap(node => node.metadata?.segments || []);
+    assert.equal(active.length, 1);
+    assert.deepEqual(active[0].storyboardShots.map((shot: any) => shot.id), shotIds);
+    assert.equal(active[0].id, merged.segmentId);
+    assert.equal(active[0].id, first.segmentId);
+    assert.equal(active[0].duration, 14);
+    assert.equal(active[0].prompt, writeMergedPrompt(shotIds[0]).prompt);
+    assert.equal(active[0].resultStorageKey, undefined);
+    assert.equal(active[0].runtimeTaskId, undefined);
+    assert.equal(active[0].cacheFingerprint, undefined);
+    assert.deepEqual(active[0].results.map((result: any) => result.storageKey), ["video:old0"]);
+    assert.deepEqual(nodes.filter(node => node.metadata?.productionArchiveLabel).flatMap(node => node.metadata.segments.map((clip: any) => clip.resultStorageKey)), ["video:old1"]);
+    assert.equal((f.db.db.prepare("SELECT prompt_status FROM episode_segment_prompt_states WHERE episode_id='ep' AND segment_id='seg12'").get() as any).prompt_status, "ready");
+    assert.equal(f.stores.tasks.list().length, 0);
+});
+
 test("direct prompt batch rolls back the canvas, episode state and receipt together; replay never re-applies a prompt", async t => {
     const f = fixture(t), projectId = ensureProductionCanvas(f.db, "episode", "ep").project.id;
     const d = director();

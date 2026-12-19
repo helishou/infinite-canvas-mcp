@@ -67,7 +67,7 @@ export function applyDraftOperation(draft: EpisodeProductionData, op: DraftOpera
         case "set_segment_subject_replacement": return segments.changeSegmentSubject(draft, op, ctx);
         case "set_segment_reference_policy": return segments.setSegmentReferencePolicy(draft, op, ctx);
         case "set_director_boundary": return segments.setBoundary(draft, op);
-        case "set_director_segment_group": return segments.setSegmentGroup(draft, op);
+        case "set_director_segment_group": return segments.setSegmentGroup(draft, op, ctx);
 
         case "upsert_scene": return projection.upsertScene(draft, op, ctx);
         case "delete_scene": return projection.deleteScene(draft, op);

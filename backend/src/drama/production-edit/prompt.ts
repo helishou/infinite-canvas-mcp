@@ -43,15 +43,25 @@ export function withPictureTagsForSegment(project: Record<string, unknown>, segm
 export function writeClipPrompt(
     draft: EpisodeProductionData,
     op: Op<"set_director_clip_prompt">,
-    ctx: Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner">,
+    ctx: Pick<EditContext, "canvasId" | "db" | "canvasCommits" | "owner" | "repairClipPromptTarget" | "noteClipPromptWrite">,
 ) {
     // 显式授权的"人工 Ref2VA 稿回写"：把外部写好的正式提示词写入 Clip。
     // 身份与归属先校验；保留 projection.fieldHashes 不动，使后续编译的三方合并
     // （mergeDirectorInput / hasManualProjectionEdits）识别为人工改动并保留该 prompt。
-    const canvasId = ctx.canvasId(), project = canvasId && ctx.db.getCanvasProject(canvasId);
+    const canvasId = ctx.canvasId();
+    let project = canvasId ? ctx.db.getCanvasProject(canvasId) : undefined;
     // canvasRevision 可选：省略时跳过乐观锁（confirmed 显式覆盖 + prompt 全文自带 + 重复写幂等），
     // 让一次 production_edit 可连续写多段而不被逐段推进的画布版本打断。
-    if (!project || (op.canvasRevision !== undefined && Number(project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
+    if (op.canvasRevision !== undefined && (!project || Number(project.revision) !== op.canvasRevision)) throw new Error("画布版本已变化，请重新读取 revision 后提交");
+    // Only a complete, authorized write by Shot may recover a missing projection.
+    // A physical address or a text replacement must keep its original CAS target.
+    if (op.shotId && !op.nodeId && !op.segmentId && typeof op.prompt === "string" && !op.replacements
+        && op.allowDirectClipEdit === true && op.reason?.trim()) {
+        ctx.repairClipPromptTarget(draft, op.shotId);
+        const repairedCanvasId = ctx.canvasId();
+        project = repairedCanvasId ? ctx.db.getCanvasProject(repairedCanvasId) : undefined;
+    }
+    if (!project) throw new Error("制作画布不存在");
     const canvasRevision = Number(project.revision);
     const { operation, targetId } = planClipPromptWrite(draft, op, project);
     ctx.db.applyCanvasProjectOperations(project.id, canvasRevision, [operation], {
@@ -59,7 +69,11 @@ export function writeClipPrompt(
         source: { kind: "system", clientId: "production:set-clip-prompt", label: "写入人工 Ref2VA 提示词" },
     });
     // Only episode-owned edits have a pipeline row. A standalone canvas can share an ID with an unrelated episode.
-    if (ctx.owner.kind === "episode") completeAuthorizedPromptWrite(ctx.db.db, ctx.owner.id, targetId);
+    if (ctx.owner.kind === "episode" && operation.type === "update_h3_segment") {
+        completeAuthorizedPromptWrite(ctx.db.db, ctx.owner.id, targetId);
+        const patch = record(operation.patch);
+        ctx.noteClipPromptWrite(targetId, String(patch.prompt), String(patch.promptSourceHash || ""));
+    }
 }
 
 export function planClipPromptWrite(
@@ -86,7 +100,7 @@ export function planClipPromptWrite(
     // 显式 allowDirectClipEdit + reason 才放行；放行回执标 source=direct_clip_edit（见 submit 收尾标记）。
     const directOverride = (op as { allowDirectClipEdit?: unknown; reason?: unknown });
     if (directOverride.allowDirectClipEdit !== true || typeof directOverride.reason !== "string" || !directOverride.reason.trim()) {
-    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，须经 production_patch_lines 改源稿后重新编译）"), {
+    throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，请先用 production_patch_lines 修改源稿）"), {
     code: "DIRECT_CLIP_EDIT_BLOCKED",
     suggestedAction: { tool: "production_patch_lines", message: "改源稿对白后用 production_edit 的 set_director_clip_prompt 更新正式 Clip 正文；确需直接修改 H3 时传 allowDirectClipEdit:true + reason（>=8 字）" },
     details: { segmentId, nodeId, targetId: String(projection.targetId) },
@@ -140,7 +154,7 @@ export function planClipPromptWrite(
     const promptDirty = Boolean(segment.resultStorageKey) && String(segment.prompt || "") !== resolvedPrompt;
     // 本路径是显式授权的人工 Ref2VA 回写：正文随写入时源稿哈希与人工标记落画布段，撰写终态同步落状态表 ready。
     // 不落表则上一轮级联的 stale 永久残留——段卡在新鲜授权写入后仍误报「提示词已过期」（写入路径与状态表脱节）。
-    // 注意：同批次若还改了源稿，提交收尾的输入差异级联会按保守语义把本段重新标 stale（写在先、级联在后）。
+    // 同批编辑在收尾按最终源稿哈希和实际写入内容复核，后续源稿变化仍会使正文过期。
     const sourceHashAtWrite = String(draft.director?.sourceHash || "");
     return {
         targetId: String(projection.targetId),

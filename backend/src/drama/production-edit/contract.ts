@@ -21,6 +21,8 @@ export interface EditContext {
     readonly overwriteCompiledPromptTargets?: ReadonlySet<string>;
     readonly sceneRuntime: boolean;
     canvasId(): string | null | undefined;
+    repairClipPromptTarget(draft: EpisodeProductionData, shotId: string): void;
+    noteClipPromptWrite(targetId: string, prompt: string, sourceHash: string): void;
     canvasNode(nodeId: string): Record<string, unknown>;
     assertTargetsIdle(kind: "CLIP" | "SCENE", targets: string[]): void;
     assertPlanningTopic(action: string): void;
