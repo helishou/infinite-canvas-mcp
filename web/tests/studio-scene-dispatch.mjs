@@ -63,11 +63,17 @@ const bindings = cases.map(({ first = scene1, second, sheet }) => [
     ref("b", sheet ? "分镜 B" : "人物乙", sheet ? "storyboard" : "character_identity"),
     first, second, ref("layout", "构图参考", "other"),
 ]);
+// The composite prompt explicitly covers Shot 1 and Shot 2. Author both in the
+// formal schedule, without changing the segment's total length or reference slots.
+let storyOrder = 0;
+const shotsByCase = cases.map(({ sheet }, i) => (sheet ? ["S" + i, "S" + i + "-B"] : ["S" + i]).map(id => ({
+    id, scene_id: "scene", timeline_id: "main", story_order: storyOrder++, duration_frames: sheet ? 36 : 72,
+    visual: "一束光穿过水面", subject_usages: [], utterance_refs: [], keyframes: [], reference_requirements: [],
+})));
 const source = {
     version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
-    shots: cases.map(({ id }, i) => ({ id: "S" + i, scene_id: "scene", timeline_id: "main", story_order: i, duration_frames: 72,
-        visual: "一束光穿过水面", subject_usages: [], utterance_refs: [], keyframes: [], reference_requirements: [] })),
-    segments: cases.map(({ id }, i) => ({ id, shot_ids: ["S" + i], mode: "Ref2VA", title: "入水" + i })),
+    shots: shotsByCase.flat(),
+    segments: cases.map(({ id }, i) => ({ id, shot_ids: shotsByCase[i].map(shot => shot.id), mode: "Ref2VA", title: "入水" + i })),
     scene_registry: [{ id: "scene", name: river }],
     script_scenes: [{ id: "scene", scene_id: "scene", scene_name: river, text: "", beat_ids: [] }],
     subject_registry: [], character_registry: [], asset_plan: [], asset_cards: [], utterances: [],
