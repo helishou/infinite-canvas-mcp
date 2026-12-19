@@ -33,7 +33,18 @@ export function createProjectStore(db: BackendDatabase): CanvasProjectStore {
         const declaredGroups = Array.isArray(snapshot.clipGroups) ? snapshot.clipGroups : [];
         const groups = declaredGroups.length ? declaredGroups
             : draftGroups(snapshot, project?.id === projectId ? project : db.getCanvasProject(projectId));
-        return { ownerId: row.ownerId, revision: row.revision, version: row.version, videoAspectRatio: snapshot.settings?.videoAspectRatio,
+        const sourceSegments = Array.isArray(snapshot.director?.source?.segments) ? snapshot.director.source.segments : [];
+        const declaredEdges = new Map<string, { tailFrame?: boolean; videoContinuation?: boolean }>();
+        for (const edge of Array.isArray(snapshot.director?.boundaries) ? snapshot.director.boundaries : []) {
+            if (edge?.from && edge?.to) declaredEdges.set(JSON.stringify([edge.from, edge.to]), edge);
+        }
+        const boundaries = sourceSegments.slice(1).flatMap((segment: any, i: number) => {
+            const from = sourceSegments[i]?.id, to = segment?.id;
+            if (typeof from !== "string" || typeof to !== "string" || from === to) return [];
+            const edge = declaredEdges.get(JSON.stringify([from, to]));
+            return [{ from, to, tailFrame: edge?.tailFrame === true, videoContinuation: edge?.videoContinuation === true }];
+        });
+        return { boundaries, ownerId: row.ownerId, revision: row.revision, version: row.version, videoAspectRatio: snapshot.settings?.videoAspectRatio,
             clips: groups.filter((group: any) => group.nodeId && group.segmentId).map((group: any) => ({ nodeId: group.nodeId, segmentId: group.segmentId, targetId: String(group.id || ""),
                 numbering: numbering.clips.find(clip => clip.segmentId === group.id),
                 storyboardRequired: group.shotIds.length > 0 && group.shotIds.every((id: string) => {

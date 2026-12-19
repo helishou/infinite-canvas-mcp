@@ -1,3 +1,4 @@
+import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
 /**
  * 视频生成前只读体检的 HTTP 路由（忠实移植影策 cloudAgentHandleCanvasPreflight 的入口语义）。
  *
@@ -142,9 +143,10 @@ function buildVideoPrerunReport(
             if (targets && checked.has(key)) throw new Error("PRERUN_TARGETS_INVALID: 所选 Clip 在画布中有重复身份，请刷新画布后重试");
             checked.add(key);
             let dependencyIssue: string | undefined;
-            const previous = clips[index - 1];
+            const dependency = h3PreviousClip(project, nodeId, segmentId, clips[index - 1] as H3Segment | undefined);
+            const previous = dependency.previous;
             if (targets && previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true)) {
-                const previousSelected = targets.has(clipKey(nodeId, text(previous.id)));
+                const previousSelected = targets.has(clipKey(dependency.nodeId, text(previous.id)));
                 // Tail-frame execution already waits on that exact predecessor in a live task.
                 const waitingForTail = previous.tailFrameContinuation === true && Boolean(previous.parentTaskId)
                     && ["queued", "loading"].includes(text(previous.status).toLowerCase());
@@ -171,7 +173,7 @@ function buildVideoPrerunReport(
                 taskMode = plan.taskMode;
                 manifest = [...selected.imageRefs, ...selected.videoRefs, ...selected.audioRefs];
                 runtimeImageCount = useTailFrame ? 1 : 0;
-                projectedPrompt = authoredPrompt.trim() ? plan.promptFor(index, useTailFrame ? selected.imageRefs.length + 1 : undefined) : authoredPrompt;
+                projectedPrompt = authoredPrompt.trim() ? plan.promptFor(dependency.sourceClipNumber ?? index, useTailFrame ? selected.imageRefs.length + 1 : undefined) : authoredPrompt;
                 if (composite) assertStoryboardPanelsAvailable(composite, editableReferences, stores.media);
             } catch (error) { compilationIssues.push((error as Error).message); }
             for (const binding of manifest) {

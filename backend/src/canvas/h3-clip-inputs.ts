@@ -1,4 +1,5 @@
 import { existsSync } from "node:fs";
+import { h3PreviousClip } from "./h3-boundary-source.js";
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
 import type { CanvasProject } from "../db.js";
 import type { Stores } from "../stores/types.js";
@@ -80,17 +81,24 @@ export class H3ClipInputs {
         const taskMode = normalizeTaskMode(segment.taskMode || segment.mode || params.taskMode || params.mode);
         const { compilation } = compileH3Submission(project, segment, taskMode, sceneDigest, legacyCompositeSlots);
         const scenePrompt = h3ScenePrompt(project, segment, compilation);
-        const previous = plan.segmentIndex > 0 ? segments[plan.segmentIndex - 1] : undefined;
-        let previousFingerprint = previous ? fingerprints.get(`${plan.nodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
+        const { previous, nodeId: sourceNodeId, formal } = h3PreviousClip(project, plan.nodeId, plan.segmentId, segments[plan.segmentIndex - 1]);
+        let previousFingerprint = previous ? fingerprints.get(`${sourceNodeId}:${String(previous.id || "")}`) || String(previous.cacheFingerprint || "") : "";
         if (previous?.tailFrameContinuation === true || previous?.videoContinuation === true) {
             // The previous clip's prompt/settings fingerprint can stay the same
             // when a fresh random generation replaces its video. Continuation
             // consumers depend on that concrete media, so include its identity
             // in the cache key (prefer this run's completed output over the
             // frozen canvas snapshot).
-            const completedOutput = recordOf(completedByKey.get(`${plan.nodeId}:${String(previous.id || "")}`)?.output);
-            const previousMediaIdentity = String(completedOutput.storageKey || completedOutput.url || previous.resultStorageKey || previous.result || "");
+            const completed = completedByKey.get(`${sourceNodeId}:${String(previous.id || "")}`);
+            const selectedSource = formal && input.runPlan?.plans.some(candidate => candidate.nodeId === sourceNodeId && candidate.segmentId === previous.id);
+            const activeSource = formal && previous.parentTaskId && ["queued", "loading"].includes(String(previous.status));
+            const completedOutput = formal && completed?.specification ? {} : recordOf(completed?.output);
+            // Do not reuse a dependent using a previous take while the selected
+            // predecessor is still unresolved or produced a specification mismatch.
+            const unanswered = (selectedSource || activeSource) && !completedOutput.url;
+            const previousMediaIdentity = unanswered ? "unresolved-source-take" : String(completedOutput.storageKey || completedOutput.url || previous.resultStorageKey || previous.result || "");
             previousFingerprint = stableH3Fingerprint({ fingerprint: previousFingerprint,
+                ...(formal ? { from: [sourceNodeId, previous.id] } : {}),
                 ...(previous.tailFrameContinuation === true ? { tailFrameMedia: previousMediaIdentity } : { continuationVideo: previousMediaIdentity }) });
         }
         const confirming = override.confirmSecondPass === true;

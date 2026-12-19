@@ -1003,11 +1003,12 @@ export class CanvasH3Runner {
     }
 
     /** Do not let a separately started next Clip race its predecessor's canvas writeback. */
-    private async waitForTailFrameSource(parentId: string, projectId: string, nodeId: string, snapshot: H3Segment) {
+    private async waitForTailFrameSource(parentId: string, projectId: string, nodeId: string, snapshot: H3Segment, frozen = false) {
         const segmentId = String(snapshot.id || "");
         const plan = { nodeId, segmentId, segmentIndex: 0 };
         let current = this.segmentFor(projectId, plan);
-        const sourceParentId = String(current.parentTaskId || "");
+        const sourceParentId = String((frozen ? snapshot : current).parentTaskId || "");
+        if (frozen && (!sourceParentId || current.parentTaskId !== sourceParentId)) throw new Error("上一段所选任务已变化，请重新预检，避免错用其他版本的尾帧");
         if (sourceParentId && sourceParentId !== parentId && ["queued", "loading"].includes(String(current.status || ""))) {
             while (true) {
                 this.assertActive(parentId);
@@ -1022,6 +1023,10 @@ export class CanvasH3Runner {
                 await new Promise((resolve) => setTimeout(resolve, 250));
             }
             current = this.segmentFor(projectId, plan);
+        }
+        if (frozen && (current.parentTaskId !== sourceParentId || ["queued", "loading"].includes(String(current.status || ""))
+            || !current.resultStorageKey || current.firstPassReady === true)) {
+            throw new Error("上一段固定任务没有可用的已归档成片，请重新预检");
         }
         return {
             ...snapshot,

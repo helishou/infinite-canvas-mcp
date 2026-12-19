@@ -2451,12 +2451,11 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const scene = sceneName.get(str(first?.scene_id)) || "";
         const shotTitle = str(first?.title || "");
         const title = [scene, shotTitle].filter(Boolean).join(" / ") || str(seg.summary || seg.title || `第 ${idx + 1} 段`);
-        // 尾帧参考真值来自画布上一段 Clip：上一段开了 tailFrameContinuation，本段首帧就是它截下的尾帧图片。
-        // 影策 storyboard/segment-parts 的「首帧」格即此语义；本地不再按剧目设置推断，直接读画布。
+        // Same formal pair as preflight/dispatch, even when Clips are in different H3 nodes.
         const prevSeg = idx > 0 ? segments[idx - 1] : undefined;
         const prevClip = prevSeg ? clipByTarget.get(str(prevSeg.id)) : undefined;
-        const physicalPredecessor = prevClip && clip?.nodeId && prevClip.nodeId === clip.nodeId && clip.previousClipId === prevClip.id ? prevClip : undefined;
-        const tailFromPrev = physicalPredecessor?.tailFrameContinuation === true;
+        const boundary = prevSeg && rows(director.boundaries).find(edge => edge.from === prevSeg.id && edge.to === segId);
+        const tailFromPrev = boundary?.tailFrame === true;
         const tailAnchorKey = tailFromPrev ? str(prevClip?.tailFrameAnchorKey) : "";
         const firstFrame = tailFromPrev ? {
             fromSegment: idx,
@@ -2478,9 +2477,9 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
             // 段卡片视频封面（影策 SegmentVideo 对齐）：无匹配 clipMedia 时 videoUrl 为空，走占位。
             videoUrl, videoInputOutdated, videoStatus, videoDuration,
             firstFrame,
-            tailBoundary: physicalPredecessor && prevSeg ? {
+            tailBoundary: prevClip && clip && prevSeg ? {
                 from: str(prevSeg.id), to: segId, enabled: tailFromPrev,
-                alternate: physicalPredecessor.videoContinuation ? "视频续写" : physicalPredecessor.motionContextEnabled ? "潜空间续写" : "",
+                alternate: boundary?.videoContinuation === true ? "视频续写" : boundary?.motionContext === true ? "潜空间续写" : "",
             } : undefined,
             tailFrameContinuation: clip?.tailFrameContinuation === true,
         };
@@ -4415,13 +4414,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             out.push({ key: "firstFrame", tone: "info", label: "首帧", value: "无（第 1 段）" });
                             out.push({ key: "mode", tone: "info", label: "生成方式", value: totalRefs ? "图生参考（参考图 + 提示词）" : "文生视频（按提示词生成）" });
                         } else if (c.firstFrame) {
-                            // 画布上一段已开尾帧参考：首帧真值是那段截下来的尾帧图片（tailFrameAnchor），
-                            // 不再按剧目设置推断「有没有首帧」。
+                            // 尾帧是状态参考，模型仍可改变镜头构图。
                             if (c.firstFrame.url) {
-                                out.push({ key: "firstFrame", tone: "ok", label: "首帧", value: `第 ${c.firstFrame.fromSegment} 段尾帧（画布尾帧参考已开）` });
-                                out.push({ key: "mode", tone: "info", label: "生成方式", value: "图生视频（上一段尾帧作首帧）" });
+                                out.push({ key: "firstFrame", tone: "ok", label: "接续参考", value: `第 ${c.firstFrame.fromSegment} 段尾帧（不锁定首帧）` });
+                                out.push({ key: "mode", tone: "info", label: "生成方式", value: "图生参考（包含上一段尾帧）" });
                             } else {
-                                out.push({ key: "firstFrame", tone: "warn", label: "首帧", value: `第 ${c.firstFrame.fromSegment} 段已开尾帧参考，但还没截到尾帧（等上一段出片或重跑）` });
+                                out.push({ key: "firstFrame", tone: "warn", label: "接续参考", value: `第 ${c.firstFrame.fromSegment} 段已开启尾帧接续；生成时将从已归档成片获取尾帧` });
                                 out.push({ key: "mode", tone: "info", label: "生成方式", value: "接上一段尾帧（待截帧）" });
                             }
                         } else {

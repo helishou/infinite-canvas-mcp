@@ -1,3 +1,4 @@
+import { h3PreviousClip, indexH3Boundaries, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { videoCapabilitiesOf } from "./model-video-capability.js";
 import { h3MotionGroup } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import type { CanvasProject, RuntimeTask } from "../db.js";
@@ -68,6 +69,7 @@ export class H3RunPlanner {
             try { this.resolveResumeSeed(normalized, firstPlan, project, defaults); }
             catch (error) { diagnostics.push({ code: 'H3_LATENT_RESUME_UNAVAILABLE', nodeId: firstPlan.nodeId, segmentId: firstPlan.segmentId, message: (error as Error).message }); }
         }
+        const planKeys = new Set(plans.map(plan => storyboardTargetKey(plan.nodeId, plan.segmentId)));
         const hashedReferences = new Map<string, string | null>();
         const digestFor = (key: string) => {
             if (!hashedReferences.has(key)) {
@@ -121,7 +123,13 @@ export class H3RunPlanner {
                 }
                 return digest;
             };
-            const previous = (metadata.segments as H3Segment[])[plan.segmentIndex - 1];
+            const dependency = h3PreviousClip(project, plan.nodeId, plan.segmentId, (metadata.segments as H3Segment[])[plan.segmentIndex - 1]);
+            const previous = dependency.previous;
+            if (dependency.formal && previous && (previous.tailFrameContinuation || previous.videoContinuation)) {
+                const previousSelected = planKeys.has(storyboardTargetKey(dependency.nodeId, previous.id));
+                const queued = previous.tailFrameContinuation === true && previous.parentTaskId && ["queued", "loading"].includes(String(previous.status));
+                if (!previousSelected && !queued && !previous.result) issue("H3_CONTINUITY_SOURCE_UNAVAILABLE", "本段开启了接续，但上一段没有可用成片。请先生成上一段，或关闭该边界的接续设置。");
+            }
             try {
                 projection = projectH3Submission({ project, segment, defaults, sceneDigest: sceneDigestFor }, effective.params,
                     this.stores.settings.get("ai.config"), previous);
@@ -134,12 +142,12 @@ export class H3RunPlanner {
             const { params, sources, policy } = effective;
             const media = projection?.selected;
             const submissionRefs = media ? [...media.imageRefs, ...media.videoRefs, ...media.audioRefs] : [];
-            const projectedPrompt = projection?.promptFor(plan.segmentIndex, projection.useTailFrame && media ? media.imageRefs.length + 1 : undefined);
+            const projectedPrompt = projection?.promptFor(dependency.sourceClipNumber ?? plan.segmentIndex, projection.useTailFrame && media ? media.imageRefs.length + 1 : undefined);
             const clip = { nodeId: plan.nodeId, segmentId: plan.segmentId, savedRuntime: Object.fromEntries(H3_PARAM_KEYS.filter(key => segment[key] !== undefined).map(key => [key, segment[key]])), effectiveRuntime: params, parameterSources: sources, policy,
                 expectedDimensions: { firstPass: estimateH3Dimensions(params), final: estimateH3Dimensions(params, params.latentUpscaleEnabled === true) },
                 promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
             const continuation = previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true || plan.continuation)
-                ? { id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
+                ? { nodeId: dependency.nodeId, id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
                     result: previous.resultStorageKey || previous.result, anchor: previous.tailFrameContinuation === true ? previous.tailFrameAnchor?.storageKey : undefined }
                 : undefined;
             return { segment, clip, continuation, submissionRefs };
@@ -161,6 +169,25 @@ export class H3RunPlanner {
                 };
             }),
         });
+        const invalid = new Set(diagnostics.map(issue => storyboardTargetKey(issue.nodeId, issue.segmentId)));
+        const dependents = new Map<string, H3Plan[]>();
+        for (const plan of plans) {
+            const source = h3PreviousClip(project, plan.nodeId, plan.segmentId);
+            if (!source.formal || !source.previous?.id || !(source.previous.tailFrameContinuation || source.previous.videoContinuation)) continue;
+            const key = storyboardTargetKey(source.nodeId, source.previous.id);
+            const values = dependents.get(key) ?? [];
+            values.push(plan); dependents.set(key, values);
+        }
+        const blockedSources = [...invalid];
+        for (let i = 0; i < blockedSources.length; i++) {
+            for (const consumer of dependents.get(blockedSources[i]) ?? []) {
+                const key = storyboardTargetKey(consumer.nodeId, consumer.segmentId);
+                if (invalid.has(key)) continue;
+                invalid.add(key); blockedSources.push(key);
+                diagnostics.push({ code: "H3_CONTINUITY_SOURCE_BLOCKED", nodeId: consumer.nodeId, segmentId: consumer.segmentId,
+                    message: "同批次的上一段未通过预检，本段不会用旧成片接续。" });
+            }
+        }
         const blockedKeys = new Set(diagnostics.map(issue => `${issue.nodeId}:${issue.segmentId}`));
         const readyTargets = clips.filter(clip => !blockedKeys.has(`${clip.nodeId}:${clip.segmentId}`)).map(clip => ({ nodeId: clip.nodeId, segmentId: clip.segmentId }));
         return { plans, reused, preview: { ready: readyTargets.length > 0, readyTargets, blockedTargets: diagnostics, warnings: [], revision: Number(project.revision || 0), planHash, requirements, clips, diagnostics } };
@@ -322,7 +349,14 @@ export class H3RunPlanner {
                 const previous = segments[plan.segmentIndex - 1];
                 const dependsOnFreshOutput = scheduled.has(plan.segmentIndex - 1)
                     && (previous?.tailFrameContinuation === true || previous?.videoContinuation === true);
-                if (!plan.continuation && !dependsOnFreshOutput && !staleStoryboard?.has(storyboardTargetKey(plan.nodeId, plan.segmentId))
+                const dependency = h3PreviousClip(project, plan.nodeId, plan.segmentId, previous);
+                const crossNode = dependency.formal && dependency.nodeId !== plan.nodeId
+                    && (dependency.previous?.tailFrameContinuation === true || dependency.previous?.videoContinuation === true);
+                // Across nodes, the actual source take is known only once the selected source
+                // has run (or been reused). Let the runner prove reuse against that take.
+                const awaitCrossNode = crossNode && (!wanted || wanted.has(dependency.nodeId))
+                    && (!requested || requested.has(String(dependency.previous?.id || "")));
+                if (!plan.continuation && !dependsOnFreshOutput && !awaitCrossNode && !staleStoryboard?.has(storyboardTargetKey(plan.nodeId, plan.segmentId))
                     && this.matchesCompletedOutput(snapshot, input, plan, segment, true)) {
                     reused?.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, status: "reused" });
                     return false;
@@ -498,6 +532,10 @@ export class H3RunPlanner {
         const nodes = project.nodes as Array<Record<string, unknown>>;
         const selectedNodeIds = new Set(plans.map((plan) => plan.nodeId));
         const sourceNodeIds = new Set<string>();
+        for (const plan of plans) {
+            const dependency = h3PreviousClip(project, plan.nodeId, plan.segmentId);
+            if (dependency.formal && dependency.previous) sourceNodeIds.add(dependency.nodeId);
+        }
         const assetIds = new Set<string>();
         for (const node of nodes.filter((item) => selectedNodeIds.has(String(item.id)))) {
             const segments = recordOf(node.metadata).segments as H3Segment[];
@@ -532,6 +570,7 @@ export class H3RunPlanner {
             project: {
                 nodes: nodes.filter((node) => selectedNodeIds.has(String(node.id)) || sourceNodeIds.has(String(node.id))),
                 referenceCatalog: catalog.filter((asset) => assetIds.has(String(asset.id))),
+                ...(project.h3BoundaryIndex ? { h3BoundaryIndex: project.h3BoundaryIndex as H3BoundaryIndex } : {}),
             },
             defaults,
             requirements: this.stores.projects.getH3ProductionRequirements?.(input.projectId) || null,
@@ -583,7 +622,10 @@ export class H3RunPlanner {
             applyStoryboardTracks({ nodes: [copy] }, split.applicable);
             return copy;
         });
-        return { project: { ...project, nodes }, stale, missingTiming };
+        const derived = { ...project, nodes };
+        const requirements = this.stores.projects.getH3DraftRequirements?.(projectId, derived);
+        const edges = requirements?.boundaries;
+        return { project: requirements && edges?.length ? { ...derived, h3BoundaryIndex: indexH3Boundaries(derived, edges, { id: requirements.ownerId, kind: requirements.ownerId === projectId ? "canvas" : "episode" }) } : derived, stale, missingTiming };
     }
 
     planNode(node: Record<string, unknown>, input: H3RunInput): H3Plan[] {

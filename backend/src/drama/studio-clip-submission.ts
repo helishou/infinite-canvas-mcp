@@ -1,3 +1,4 @@
+import { h3PreviousClip } from "../canvas/h3-boundary-source.js";
 import { storyboardTargetKey } from "./storyboard-track.js";
 import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { assertStoryboardPanelsAvailable } from "../canvas/storyboard-composite.js";
@@ -34,7 +35,7 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
     const segment = { ...target.clip, prompt: input.prompt };
     const defaults = planner.clips.defaults();
     const params = extractParams(segment, {}, metadata, defaults);
-    const previous = segments[index - 1];
+    const { previous, sourceClipNumber } = h3PreviousClip(project, nodeId, segmentId, segments[index - 1]);
     const { composite, selected, promptFor, editableReferences } = projectH3Submission({
         project, segment, defaults, sceneDigest: key => stores.media.meta(key)?.sha256 || undefined,
     }, params, stores.settings.get("ai.config"), previous);
@@ -52,9 +53,9 @@ export function previewStudioSubmission(service: EpisodeProductionService, episo
         return { ordinal: i + 1, label: sheet ? "合成分镜图" : label, storageKey: sheet ? "" : String(ref.storageKey || "") };
     });
     if (useTailFrame) {
-        const anchor = recordOf(previous.tailFrameAnchor);
-        const current = anchor.sourceStorageKey && anchor.sourceStorageKey === previous.resultStorageKey;
-        images.push({ ordinal: images.length + 1, label: `Clip ${index} 尾帧参考`, storageKey: current ? String(anchor.storageKey || "") : "" });
+        const anchor = recordOf(previous?.tailFrameAnchor);
+        const current = anchor.sourceStorageKey && anchor.sourceStorageKey === previous?.resultStorageKey;
+        images.push({ ordinal: images.length + 1, label: `Clip ${sourceClipNumber ?? index} 尾帧参考`, storageKey: current ? String(anchor.storageKey || "") : "" });
     }
-    return { images, compiledPrompt: promptFor(index, useTailFrame ? images.length : undefined) };
+    return { images, compiledPrompt: promptFor(sourceClipNumber ?? index, useTailFrame ? images.length : undefined) };
 }

@@ -58,6 +58,8 @@ import {
 } from "@basketikun/canvas-agent/drama/asset-extract";
 import {
     buildSegmentWriterPrompt,
+    projectWriterDialogue,
+    writerDialogueWarnings,
     buildH3SixSectionCondensePrompt,
     cleanWrittenPrompt,
     unknownReferenceTokens,
@@ -1516,23 +1518,6 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const shotById = new Map<string, any>(((Array.isArray(source.shots) ? source.shots : []) as any[]).map((s) => [String(s.id), s]));
         const segShots = shotIds.map((id) => shotById.get(id)).filter(Boolean) as any[];
 
-        // 台词：utterances 按 start.shotId 关联；说话人 subject → character_registry 名
-        const charBySubject = new Map<string, string>();
-        for (const subject of (Array.isArray(source.subject_registry) ? source.subject_registry : []) as any[]) {
-            const refId = String(subject?.entityRef?.id || "");
-            const entity = ((Array.isArray(source.character_registry) ? source.character_registry : []) as any[])
-                .find((c) => String(c.id) === refId || String(c.entity_id) === refId);
-            if (refId && entity) charBySubject.set(refId, String(entity.name || ""));
-        }
-        const uttByShot = new Map<string, any[]>();
-        for (const u of (Array.isArray(source.utterances) ? source.utterances : []) as any[]) {
-            const sid = String(u?.start?.shotId || "");
-            if (!sid) continue;
-            const arr = uttByShot.get(sid) || [];
-            arr.push(u);
-            uttByShot.set(sid, arr);
-        }
-
         // 参考图编号（h3 artifact.references 的 Picture N）
         const artifact = ((Array.isArray(dir.artifacts) ? dir.artifacts : []) as any[])
             .find((a) => a?.kind === "h3" && String(a.targetId) === segmentId);
@@ -1544,28 +1529,14 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         const title = String(seg?.summary || seg?.title || firstShot.title || scene?.name || `第 ${segIndex + 1} 段`);
 
         // 段内镜头时间码：按 duration_frames 累计（shot 无全局起始帧字段）。
-        let cursorFrame = 0;
-        const writerShots: SegmentWriterShot[] = segShots.map((sh) => {
-            const frames = Math.max(1, Number(sh.duration_frames || 0));
-            const startFrame = cursorFrame;
-            cursorFrame += frames;
+        const dialoguePlan = projectWriterDialogue(source, segShots, fps);
+        const writerShots: SegmentWriterShot[] = segShots.map((sh, i) => {
             const cam = sh.camera && typeof sh.camera === "object" ? sh.camera : {};
             const cameraText = [cam.framing && `景别 ${cam.framing}`, cam.movement && `运镜 ${cam.movement}`, cam.angle && `机位 ${cam.angle}`].filter(Boolean).join("，");
-            // 台词唯一真值是镜头自带的 dialogues；老稿只在 utterances 里有时才回退。
-            const ownDialogues = (Array.isArray(sh.dialogues) ? sh.dialogues : [])
-                .filter((row: any) => String(row?.text || "").trim())
-                .map((row: any) => `${String(row.speaker || "").trim() ? `${String(row.speaker).trim()}：` : ""}${String(row.text).trim()}`);
-            const utts = uttByShot.get(String(sh.id)) || [];
-            const dialogue = ownDialogues.join(" ") || utts.map((u) => {
-                const speaker = charBySubject.get(String(u.speakerSubjectId || "")) || String(u.speakerName || "");
-                return `${speaker ? `${speaker}：` : ""}${String(u.text || "")}`;
-            }).join(" ");
             return {
-                startSec: startFrame / fps,
-                endSec: (startFrame + frames) / fps,
+                ...dialoguePlan[i],
                 visual: String(sh.visual || "").trim() || title,
                 camera: cameraText || undefined,
-                dialogue: dialogue || undefined,
                 references: refNums.length ? refNums : undefined,
             };
         });
@@ -1586,6 +1557,11 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             : cam <= 8 ? "运镜灵活，推拉摇移配合节奏，增强画面动势"
             : "运镜强烈动感，跟拍环绕甩镜并用，节奏凌厉";
 
+        const previous = segs[segIndex - 1];
+        const boundary = previous && (Array.isArray(dir.boundaries) ? dir.boundaries : [])
+            .find((edge: any) => String(edge.from) === String(previous.id) && String(edge.to) === segmentId);
+        const independent = Boolean(options?.independent)
+            || !(boundary?.tailFrame === true || boundary?.videoContinuation === true || boundary?.motionContext === true);
         const input: SegmentWriterInput = {
             index: Math.max(0, segIndex),
             count: segs.length || groups.length,
@@ -1599,10 +1575,9 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             cameraMotion: cameraText,
             skillContent: options?.skillContent,
             skillName: options?.skillName,
-            previousEnding: options?.previousEnding,
-            // 尾帧接续能力本地已有：非首段默认带上一镜尾帧作为首帧；并行出片(independent)时不带首帧。
-            firstFrame: segIndex > 0 && !options?.independent,
-            independent: Boolean(options?.independent),
+            previousEnding: independent ? undefined : options?.previousEnding || String(previous?.ending || ""),
+            tailFrameReference: !independent && boundary?.tailFrame === true,
+            independent,
             referenceCount: refNums.length,
         };
         const built = buildSegmentWriterPrompt(input);
@@ -1671,7 +1646,7 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
             }).catch(() => "");
             promptText = selectCondensedSegmentPrompt(promptText, cleanWrittenPrompt(condensed));
         }
-        const warnings = unknownReferenceTokens(promptText, refNums.length);
+        const warnings = [...unknownReferenceTokens(promptText, refNums.length), ...writerDialogueWarnings(writerShots)];
         if (maxChars > 0 && Array.from(promptText).length > maxChars) warnings.push(`提示词仍超过当前模型的 ${maxChars} 字上限，已保留完整正文，请出片前精简`);
         // 实际所用模型可见性：导演引擎模型被能力校验拒绝回落后，在告警里点名，禁止静默。
         if (picked.rejected.length) warnings.push(`撰写模型回落：${picked.rejected.join("、")} 未登记为文本能力，实际使用 ${model}`);

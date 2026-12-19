@@ -414,7 +414,7 @@ export function setBoundary(draft: EpisodeProductionData, op: Op<"set_director_b
     if (index < 0 || String(segments[index + 1]?.id || "") !== op.boundary.to) throw new Error("连续性边界必须连接相邻 Segment");
     draft.director.boundaries = [...draft.director.boundaries.filter(item => item.from !== op.boundary.from), op.boundary];
     draft.director.executionAuthorized = false;
-    draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.kind === "h3" && artifact.targetId === op.boundary.from ? { ...artifact, status: "stale" as const } : artifact);
+    draft.director.artifacts = draft.director.artifacts.map(artifact => artifact.kind === "h3" && (artifact.targetId === op.boundary.from || artifact.targetId === op.boundary.to) ? { ...artifact, status: "stale" as const } : artifact);
 }
 
 export function setSegmentGroup(draft: EpisodeProductionData, op: Op<"set_director_segment_group">) {

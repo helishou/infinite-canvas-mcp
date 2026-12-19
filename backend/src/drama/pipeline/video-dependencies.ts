@@ -1,3 +1,4 @@
+import { h3PreviousClip, type H3BoundaryIndex } from "../../canvas/h3-boundary-source.js";
 import { h3MotionContextEdge, recordOf, type H3Segment } from "../../canvas/h3-run-input.js";
 import { segmentExecutionTargets, type SegmentExecutionOwner } from "../segment-execution.js";
 
@@ -18,7 +19,7 @@ export type SegmentVideoDependencies = ReadonlyMap<string, SegmentVideoDependenc
  * Episode indexes are display order, so they cannot identify this edge. */
 export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecutionOwner,
     defaults: Record<string, unknown>, isTaskActive: (id: string) => boolean,
-    selectedCompletionTime?: (nodeId: string, clipId: string, logId: string, storageKey: string) => number | undefined): SegmentVideoDependencies {
+    selectedCompletionTime?: (nodeId: string, clipId: string, logId: string, storageKey: string) => number | undefined, h3BoundaryIndex?: H3BoundaryIndex): SegmentVideoDependencies {
     const targets = segmentExecutionTargets(nodes, owner);
     const result = new Map<string, SegmentVideoDependency | null>();
     const byNode = new Map<string, WeakMap<H3Segment, H3Segment | undefined>>();
@@ -32,9 +33,12 @@ export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecu
             byNode.set(target.nodeId, predecessors);
         }
         if (!predecessors.has(target.clip)) continue;
-        const previous = predecessors.get(target.clip);
+        const physical = predecessors.get(target.clip);
+        const dependency = h3PreviousClip({ nodes, h3BoundaryIndex }, target.nodeId, String(target.clip.id), physical);
+        const motion = physical ? h3MotionContextEdge(physical, target.clip, {}, metadata, defaults).enabled : false;
+        const previous = motion ? physical : dependency.previous;
+        const sourceNodeId = motion ? target.nodeId : dependency.nodeId;
         if (!previous) { result.set(target.targetId, null); continue; }
-        const motion = h3MotionContextEdge(previous, target.clip, {}, metadata, defaults).enabled;
         if (!motion && previous.tailFrameContinuation !== true && previous.videoContinuation !== true) {
             result.set(target.targetId, null);
             continue;
@@ -42,7 +46,7 @@ export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecu
         const previousSegmentId = String(recordOf(previous.productionClipProjection).targetId || "");
         const previousCanvasSegmentId = String(previous.id || "");
         const previousTarget = targets.get(previousSegmentId);
-        const ownsPrevious = !previousSegmentId || (previousTarget?.nodeId === target.nodeId && previousTarget?.clip === previous);
+        const ownsPrevious = !previousSegmentId || (previousTarget?.nodeId === sourceNodeId && previousTarget?.clip.id === previous.id);
         const previousReady = ownsPrevious && Boolean(previousCanvasSegmentId) && previous.inputOutdated !== true
             && previous.firstPassReady !== true && (motion ? Boolean(previous.resultStorageKey) : Boolean(previous.result));
         const previousActive = [previous.runtimeTaskId, previous.runtimeRunId, previous.parentTaskId]
@@ -55,7 +59,7 @@ export function readSegmentVideoDependencies(nodes: unknown, owner: SegmentExecu
             previousSegmentId, previousCanvasSegmentId, previousReady, previousActive,
             ...(motion ? { motionContext: true } : {}),
             ...(!motion && previousReady && logId && storageKey && selectedCompletionTime
-                ? { previousCompletionTime: () => selectedCompletionTime(target.nodeId, previousCanvasSegmentId, logId, storageKey) }
+                ? { previousCompletionTime: () => selectedCompletionTime(sourceNodeId, previousCanvasSegmentId, logId, storageKey) }
                 : {}),
         });
     }

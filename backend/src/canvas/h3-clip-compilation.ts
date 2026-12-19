@@ -70,9 +70,9 @@ export function collectH3Refs(segment: H3Segment, project: Record<string, unknow
 export function appendTailFramePrompt(prompt: string, fromClip: string, tailImageOrdinal = 1) {
     if (!Number.isInteger(tailImageOrdinal) || tailImageOrdinal < 1 || tailImageOrdinal > 9) throw new Error("无效的尾帧参考图片编号");
     const picture = `<Picture ${tailImageOrdinal}>`;
-    const definition = `${picture} is the ending frame from ${fromClip} and defines the required opening state of this segment.`;
+    const definition = `${picture} is the ending frame from ${fromClip} and is a soft continuity reference, not a pixel-locked opening frame.`;
     const retention = `${picture}: partially_preserved - the first frame must inherit the character pose, movement direction, scene layout, lighting and ongoing action state, including who holds each prop and the stage of any ongoing interaction. The next shot may change camera position or framing while preserving this physical state.`;
-    const cue = `Start this segment from the physical state shown in ${picture} from ${fromClip}, then continue the planned action. If the current storyboard shows a conflicting opening pose, prop ownership or action phase, the tail frame takes priority for the first-frame state; adapt the planned camera and composition to that state. Do not reset or repeat an action already completed in the preceding segment.`;
+    const cue = `Start this segment from the physical state shown in ${picture} from ${fromClip}, then continue the planned action. If the current storyboard calls for a different pose, prop ownership, or action phase, show the transition after the opening rather than jumping directly to that state. Match physical blocking even if the camera cuts or reframes. Do not reset or repeat an action already completed in the preceding segment.`;
     const withDefinition = appendToSection(prompt, "subject_definitions", definition);
     const withRetention = appendToSection(withDefinition, "retention_analysis", retention);
     return appendToSection(withRetention, "detailed_description", cue);

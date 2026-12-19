@@ -1,4 +1,5 @@
 import { selectedH3Take } from "@basketikun/canvas-agent/runtime-fields";
+import { h3PreviousClip } from "../../canvas/h3-boundary-source.js";
 import { H3ClipInputs } from "../../canvas/h3-clip-inputs.js";
 import { H3RunPlanner } from "../../canvas/h3-run-planner.js";
 import { h3MotionContextEdge, recordOf, type H3RunInput, type H3Segment } from "../../canvas/h3-run-input.js";
@@ -15,6 +16,7 @@ export function reusableScheduledVideos(stores: Stores, projectId: string, candi
     params: Record<string, unknown>, unprovenArchives?: Set<string>): Set<string> {
     const eligible = new Map(candidates.map(item => [item.targetId, item]));
     const result = new Set<string>();
+    const predecessorByTarget = new Map<string, string>();
     const planner = new H3RunPlanner(stores);
     const { project, stale, missingTiming } = planner.projectWithDerivedStoryboard(projectId);
     const staleIds = new Set([...stale, ...missingTiming]);
@@ -33,8 +35,11 @@ export function reusableScheduledVideos(stores: Stores, projectId: string, candi
             const candidate = eligible.get(targetId);
             if (!candidate || candidate.nodeId !== node.id || candidate.clipId !== clip.id || staleIds.has(storyboardTargetKey(candidate.nodeId, candidate.clipId))
                 || !clip.resultStorageKey || !clip.cacheFingerprint || clip.inputOutdated || clip.firstPassReady) continue;
-            if (previous && (incoming || previous.tailFrameContinuation || previous.videoContinuation)
-                && !result.has(String(recordOf(previous.productionClipProjection).targetId || ""))) continue;
+            const boundary = h3PreviousClip(project, candidate.nodeId, candidate.clipId, previous).previous;
+            if (incoming || boundary?.tailFrameContinuation || boundary?.videoContinuation) {
+                const dependency = incoming ? previous : boundary;
+                predecessorByTarget.set(targetId, String(recordOf(dependency?.productionClipProjection).targetId || ""));
+            }
             const outgoing = index + 1 < segments.length && h3MotionContextEdge(clip, segments[index + 1], params, metadata, defaults).enabled;
             const continuation = incoming || outgoing ? { group: `${segments[groupHead].continuationGroupId || "h3-chain"}:${segments[groupHead].id}`, index: index - groupHead + 1 } : undefined;
             const plan = { nodeId: candidate.nodeId, segmentId: candidate.clipId, segmentIndex: index, continuation };
@@ -73,6 +78,18 @@ export function reusableScheduledVideos(stores: Stores, projectId: string, candi
                 result.add(targetId);
             } catch { /* Missing or unresolvable evidence must go back through H3 preflight. */ }
         }
+    }
+    // Canvas node order is unrelated to episode order. Reuse only if all selected
+    // dependencies can reuse their own exact results, regardless of traversal order.
+    const dependents = new Map<string, string[]>();
+    const invalidate: string[] = [];
+    for (const [target, previous] of predecessorByTarget) {
+        if (!result.has(previous)) invalidate.push(target);
+        else dependents.set(previous, [...(dependents.get(previous) ?? []), target]);
+    }
+    for (let i = 0; i < invalidate.length; i++) {
+        const target = invalidate[i];
+        if (result.delete(target)) invalidate.push(...(dependents.get(target) ?? []));
     }
     return result;
 }

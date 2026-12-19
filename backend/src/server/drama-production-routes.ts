@@ -1,3 +1,4 @@
+import { indexH3Boundaries } from "../canvas/h3-boundary-source.js";
 import crypto from "node:crypto";
 import express, { type Router } from "express";
 import { ZodError } from "zod";
@@ -358,6 +359,8 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
     const db = service.storageDatabase();
     const dependencies = (episodeId: string, project: CanvasProject | null) => {
         const taskStatus = db.db.prepare("SELECT status FROM tasks WHERE id=?");
+        const edges = project && createStores(db).projects.getH3DraftRequirements?.(project.id, project)?.boundaries;
+        const boundaryIndex = project && edges?.length ? indexH3Boundaries(project, edges, service.ownerIdentity(episodeId)) : undefined;
         return readSegmentVideoDependencies(project?.nodes, service.ownerIdentity(episodeId), db.h3ExecutionDefaults(),
             id => ["queued", "running", "awaiting_confirmation"].includes(String((taskStatus.get(id) as { status?: string } | undefined)?.status || "")),
             (nodeId, clipId, logId, storageKey) => {
@@ -371,7 +374,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                         || !db.getMediaFile(storageKey)) return undefined;
                     return Date.parse(log.finishedAt || "");
                 } catch { return undefined; }
-            });
+            }, boundaryIndex);
     };
     return {
         listEpisodes(dramaId) {

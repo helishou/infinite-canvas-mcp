@@ -141,8 +141,8 @@ test("尾帧参考追加独立图片，保留原首尾帧和引用编号", () =>
     assert.match(prompt, /\[Shot 1\] Open with <Picture 1>/);
     assert.match(prompt, /<Picture 3> is the ending frame/);
     assert.match(prompt, /pose, movement direction, scene layout, lighting and ongoing action/);
-    assert.match(prompt, /defines the required opening state/);
-    assert.match(prompt, /tail frame takes priority for the first-frame state/);
+    assert.match(prompt, /is a soft continuity reference/);
+    assert.match(prompt, /show the transition after the opening/);
     assert.match(prompt, /Do not reset or repeat an action already completed/);
     assert.doesNotMatch(prompt, /hard-cut|shot-entry keyframe/);
 });

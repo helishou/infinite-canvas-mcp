@@ -224,7 +224,7 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
     // 故意打乱数组顺序，验证按 start.localFrame 排序而不是「取第一句」或原数组顺序。
     const utterances = [
         { text: "第三句台词", speaker: "丙", start: { shotId: "shot-1", localFrame: 40 } },
-        { text: "第一句台词", speaker: "甲", start: { shotId: "shot-1", localFrame: 0 } },
+        { text: "第一句台词", speaker: "甲", start: { shotId: "shot-1", localFrame: 0 }, end: { shotId: "shot-1", localFrame: 17 } },
         { text: "第二句台词", speaker: "乙", start: { shotId: "shot-1", localFrame: 20 } },
     ];
     const f = await fixture(utterances);
@@ -240,6 +240,8 @@ test("forceRewrite：一镜多句 utterance 全部进 writer 素材稿，按 loc
             "台词：乙：“第二句台词”",
             "台词：丙：“第三句台词”",
         ], "一镜三句全部进提示词，按 localFrame 排序");
+        assert.match(draft, /onset 0\.000s; end 0\.708s/, "保留台词独立帧窗，而非使用整个镜头时长");
+        assert.match(draft, /onset 1\.667s; end unmarked/, "没有终点时不杜撰");
         assert.ok(!draft.includes("绝对无台词"), "有台词时不写「绝对无台词」");
     } finally { await f.close(); }
 });

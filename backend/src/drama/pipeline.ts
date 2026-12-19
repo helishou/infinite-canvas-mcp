@@ -1,3 +1,4 @@
+import { defaultDirectorBoundary } from "./continuity-defaults.js";
 import { effectiveH3Runtime, h3Defaults, h3MotionContextEdge, hasH3WorkflowOutputOverride } from "../canvas/h3-run-input.js";
 /**
  * 全自动流水线编排器（对齐影策 django drama_orchestrator.go 的七段机 + release worker）。
@@ -55,6 +56,8 @@ import {
 } from "@basketikun/canvas-agent/drama/asset-spec";
 import {
     buildSegmentWriterPrompt,
+    projectWriterDialogue,
+    writerDialogueWarnings,
     buildSegmentCondensePrompt,
     buildH3SixSectionCondensePrompt,
     cleanWrittenPrompt,
@@ -2367,17 +2370,13 @@ export class DramaPipeline {
                 cleared.source.asset_plan = [...plan, ...reusedCharacterSeeds.map(seed => seed.plan).filter(row => !planIds.has(String(row.id)))];
                 cleared.source.character_registry = [...registry, ...reusedCharacterSeeds.map(seed => seed.registry).filter(row => !registryIds.has(String(row.id)))];
             }
-            // 续接边界：auto pipeline 拆镜不经过 compile/apply，原本没人写 boundaries，
-            // 导致尾帧参考（tailFrameContinuation）永远默认关、所有段各自为首帧。
-            // 这里按新段顺序成对生成边界；目标段无明确首帧图时尾帧默认开（对齐影策 defaultDirectorBoundary）。
-            cleared.boundaries = (plan.segments || []).slice(0, -1).map((segment: any, index: number) => ({
-                from: String(segment.id),
-                to: String(plan.segments[index + 1].id),
-                tailFrame: true,
-                motionContext: false,
-                videoContinuation: false,
-                reason: "默认引用前段尾帧承接下一 Clip 的动作与场景状态；Motion Context 保持关闭。",
-            }));
+            const authoredShots = ops.flatMap(op => Array.isArray(op.shots) ? op.shots : []);
+            const authoredInputs = Object.assign({}, ...ops.map(op => op.shotInputs));
+            cleared.boundaries = (plan.segments || []).slice(0, -1).map((segment, index) => {
+                const destination = plan.segments[index + 1];
+                return defaultDirectorBoundary(production.draft.director, segment.id, destination.id,
+                    { predecessor: segment, destination, shots: authoredShots, shotInputs: authoredInputs });
+            });
             // 场次结构必须一起替换：只清镜头会让 script_scenes 停在一条章节场次上，
             // 制作台就只显示「场 1」。正文沿用同名旧场次（没有同名就把章节正文给首场），不丢改编剧本。
             const previousScenes = Array.isArray(cleared.source.script_scenes) ? cleared.source.script_scenes as Array<Record<string, any>> : [];
@@ -3042,22 +3041,9 @@ export class DramaPipeline {
         // 只有 shots 完全没有 dialogues（老剧目/真源无对白）时才让 LLM 派生，且仅内存、不写回制作稿。
         // 回收只补写原任务文本，不需要另一次台词推导请求。
         if (!utterances.length && !recovering) {
-            const fromDialogues: Array<Record<string, any>> = [];
-            for (const shot of shots) {
-                const rows = Array.isArray(shot.dialogues) ? shot.dialogues : [];
-                for (const row of rows) {
-                    const text = String((row as Record<string, any>)?.text || "").trim();
-                    const speaker = String((row as Record<string, any>)?.speaker || "").trim();
-                    if (!text || !speaker) continue;
-                    fromDialogues.push({
-                        id: `UTT:${String(shot.id)}:${fromDialogues.length + 1}`,
-                        start: { shotId: String(shot.id) }, speakerName: speaker, speaker, text,
-                    });
-                }
-            }
-            if (fromDialogues.length) {
-                utterances = fromDialogues;
-                this.store.log(dramaId, `台词取自拆镜逐字对白 ${fromDialogues.length} 句（shot.dialogues→utterances，仅内存）`);
+            const ownCount = shots.reduce((n, shot) => n + rowsOf(shot.dialogues).filter(d => textOf(d.text)).length, 0);
+            if (ownCount) {
+                this.store.log(dramaId, `台词取自拆镜逐字对白 ${ownCount} 句（shot.dialogues）`);
             } else {
                 utterances = await this.deriveUtterancesForPrompts({ segments, shotById, source, promptOpts, dramaId, jobId });
             }
@@ -3088,35 +3074,12 @@ export class DramaPipeline {
                 continue;
             }
             const shotIds: string[] = Array.isArray(segment.shot_ids) ? segment.shot_ids.map(String) : [];
-            let cursor = 0;
-            const writerShots: SegmentWriterShot[] = [];
-            const writerShotIds: string[] = [];
-            for (const shotId of shotIds) {
-                const shot = shotById.get(shotId);
-                if (!shot) continue;
-                const durationFrames = Math.max(1, Number(shot.duration_frames || 0));
-                const startSec = cursor / fps;
-                cursor += durationFrames;
-                // 一个镜头可能对应 2–3 句台词：全部收集，按 start.localFrame 排序（缺省时保持数组顺序）。
-                // 旧代码用 utterances.find 只取第一句，后续台词全丢 → 用户投诉「台词乱念」。
-                const shotUtterances = utterances
-                    .map((item, order) => ({ item, order, frame: Number(item?.start?.localFrame) }))
-                    .filter(entry => String(entry.item?.start?.shotId || entry.item?.shot_id || "") === shotId)
-                    .sort((a, b) => {
-                        const af = Number.isFinite(a.frame) ? a.frame : Number.POSITIVE_INFINITY;
-                        const bf = Number.isFinite(b.frame) ? b.frame : Number.POSITIVE_INFINITY;
-                        if (af < bf) return -1;
-                        if (af > bf) return 1;
-                        return a.order - b.order;
-                    })
-                    .map(entry => ({
-                        text: String(entry.item?.text || entry.item?.dialogue || ""),
-                        speaker: String(entry.item?.speaker || entry.item?.speakerName || ""),
-                    }));
-                const firstUtterance = shotUtterances[0];
-                writerShots.push({
-                    startSec,
-                    endSec: cursor / fps,
+            const writerShotIds = shotIds.filter(id => shotById.has(id));
+            const orderedShots = writerShotIds.map(id => shotById.get(id)!);
+            const dialoguePlan = projectWriterDialogue(source, orderedShots, fps, utterances);
+            const writerShots: SegmentWriterShot[] = orderedShots.map((shot, i) => {
+                return {
+                    ...dialoguePlan[i],
                     // 画面描述为空（影策口径：画面写在 action）时用 action 兜底，写作模型始终能看到这一镜的画面。
                     visual: String(shot.visual || shot.action || "").trim(),
                     ...(shot.camera?.description ? { camera: String(shot.camera.description) } : {}),
@@ -3126,15 +3089,10 @@ export class DramaPipeline {
                     ...(String(shot.imagePrompt || "").trim() ? { imagePrompt: String(shot.imagePrompt).trim() } : {}),
                     ...(String(shot.videoPrompt || "").trim() ? { videoPrompt: String(shot.videoPrompt).trim() } : {}),
                     ...(String(shot.sourceQuote || "").trim() ? { sourceQuote: String(shot.sourceQuote).trim() } : {}),
-                    ...(shotUtterances.length ? {
-                        dialogues: shotUtterances,
-                        // 单条字段保留兼容；buildSegmentDraft 优先读 dialogues，不会重复输出。
-                        ...(firstUtterance ? { dialogue: firstUtterance.text, speaker: firstUtterance.speaker } : {}),
-                    } : {}),
-                });
-                writerShotIds.push(shotId);
-            }
+                };
+            });
             if (!writerShots.length) continue;
+            for (const warning of writerDialogueWarnings(writerShots)) this.store.log(dramaId, `${segment.title || segmentId}: ${warning}`, "warn");
 
             // 段参考图绑定由拆镜结构化引用自动派生：场景→角色→道具，按 H3 9 张上限截断。
             // noRefs 真值改为派生结果本身，不再依赖画布上可能过期的旧勾选态。
@@ -3220,12 +3178,17 @@ export class DramaPipeline {
                 if (references.length) writerShot.references = references;
             });
 
-            const independent = Boolean(promptOpts.independent);
+            const previousSource = segments[index - 1];
+            const incoming = previousSource && (Array.isArray(director.boundaries) ? director.boundaries : [])
+                .find(edge => edge.from === previousSource.id && edge.to === segment.id);
+            const independent = Boolean(promptOpts.independent)
+                || !(incoming?.tailFrame === true || incoming?.videoContinuation === true || incoming?.motionContext === true);
+            const tailFrameReference = !independent && incoming?.tailFrame === true;
             const input: SegmentWriterInput = {
                 index,
                 count: segments.length,
                 title: String(segment.title || `第${index + 1}段`),
-                totalSec: cursor / fps,
+                totalSec: writerShots[writerShots.length - 1].endSec,
                 shots: writerShots,
                 ...(index > 0 && !independent ? { previousEnding: String(segments[index - 1]?.ending || "") } : {}),
                 style: styleParts.join("，"),
@@ -3236,7 +3199,7 @@ export class DramaPipeline {
                 // 交付统一走 H3 六段式（subject_definitions/summary/...）：不传 outputFormat 会退回旧
                 // 「第N段视频《…》/【视觉与首帧】/9:16」模板，混入非 H3 提示词。
                 outputFormat: "h3-six-section",
-                firstFrame: index > 0 && !independent,
+                tailFrameReference,
                 independent,
                 noReferenceBindings: noRefs,
                 // 六段式模板用 <Picture N> token 定义主体；旧式「参考图N」写法会让 H3 prompt 缺 Picture。
