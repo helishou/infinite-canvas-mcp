@@ -26,6 +26,7 @@ description: Implemented changes that still need manual verification
 - From the same MCP session and a reconnected one, replay a storyboard or dialogue write after its target changed. Verify the original revision is returned without writing again. Repartition an idle test episode and verify source and Clip layout update together. Replace inputs on a Clip with a historical result and verify it no longer counts as current delivery.
 
 - In Clip dialogue review, use a test video whose audio stream begins two seconds after picture. A line spoken when the track starts should be located at two seconds when you jump to it. Opening the review again should use the same corrected transcript, without starting another job.
+- For binding diagnostics, verify that both assets and integrity issues can be recovered page by page. An oversized page entry can be reassembled from UTF-8 chunks; if the canvas changes mid-read, restart from the first page.
 
 - Link two Clips in separate H3 nodes, then compare preflight, copied submission text, and the generation receipt. Verify the second Clip receives exactly one tail reference to the intended take, and a failed predecessor in the same batch never falls back to an old take. New scene cuts default off. The tail is a soft reference, not a locked first frame. Check an utterance crossing a shot cut is written once with its complete text and timing; a tight window gives a warning without moving shots or cutting lines.
 

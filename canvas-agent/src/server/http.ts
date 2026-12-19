@@ -836,7 +836,7 @@ export function createAgentApp(options: AgentHttpOptions = {}): AgentHttpRuntime
         const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(String(input.id))}/production` : `/drama/${input.kind === "scene" ? "scenes" : "episodes"}/${encodeURIComponent(String(input.id))}/production`;
         const params = new URLSearchParams({ view: String(input.view || "status"), offset: String(input.offset || 0), ...(input.pageSize ? { pageSize: String(input.pageSize) } : {}) });
         const result = name === "production_get_clip_refresh" ? await backend.get(`${base}/clip-refreshes/${encodeURIComponent(String(input.operationId))}?${params}`)
-          : await backend.get(`${base}/bindings`);
+          : await backend.get(`${base}/bindings?${new URLSearchParams({ pageSize: String(input.pageSize ?? 20), ...(typeof input.cursor === "string" ? { cursor: input.cursor } : {}) })}`);
         return void res.json({ ok: true, result });
       }
       return void res.json({

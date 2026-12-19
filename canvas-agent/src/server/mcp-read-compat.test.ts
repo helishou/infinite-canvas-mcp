@@ -26,6 +26,11 @@ test("Agent HTTP forwards historical views and Backend export references", async
         assert.equal(req.query.sourceSection, "segments");
         res.json({ ok: true, production: { revision: 7, unchanged: true } });
     });
+    backend.get("/drama/episodes/e/production/bindings", (req, res) => {
+        const { pageSize, cursor } = req.query;
+        assert.ok(pageSize, "the Agent must not fall back to the unbounded Web response");
+        res.json({ ok: true, pageSize, cursor: cursor ?? null });
+    });
     backend.get("/canvas/projects/old/production", (_req, res) => res.json({ production: { source: "private old Backend body" } }));
     backend.get(["/drama/episodes/e/production/versions/2", "/canvas/projects/c/production/versions/2"], (req, res) => {
         assert.equal(req.headers.authorization, "Bearer fixture");
@@ -56,6 +61,8 @@ test("Agent HTTP forwards historical views and Backend export references", async
     }
     assert.equal((await call("production_get_source", { kind: "episode", id: "e", sourceSection: "segments", ifRevision: 7 })).result.production.unchanged, true);
     assert.deepEqual((await call("production_get_source", { kind: "episode", id: "e", sourceSection: "segments", fields: ["id"] })).result.production.source, [{ id: "seg" }]);
+    assert.deepEqual((await call("production_diagnose_bindings", { kind: "episode", id: "e" })).result, { ok: true, pageSize: "20", cursor: null });
+    assert.deepEqual((await call("production_diagnose_bindings", { kind: "episode", id: "e", pageSize: 1, cursor: "a/b+" })).result, { ok: true, pageSize: "1", cursor: "a/b+" });
     const oldFields = await fetch(`${url}/agent/api/tools`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: "production_get_source", input: { kind: "canvas", id: "old", sourceSection: "shots", fields: ["id"] } }) });
     assert.notEqual(oldFields.status, 200);
     const oldError = await oldFields.text();

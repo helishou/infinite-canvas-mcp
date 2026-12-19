@@ -1,5 +1,6 @@
 import { indexH3Boundaries } from "../canvas/h3-boundary-source.js";
 import crypto from "node:crypto";
+import { bindingDiagnosisPage } from "../drama/binding-diagnosis-page.js";
 import express, { type Router } from "express";
 import { ZodError } from "zod";
 
@@ -583,18 +584,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             const bindings = service.diagnoseBindings(req.params.episodeId);
             if (req.query.pageSize === undefined) return void res.json({ ok: true, bindings });
             const pageSize = z.coerce.number().int().positive().max(50).default(20).parse(req.query.pageSize);
-            const assets = Array.isArray(bindings.assets) ? bindings.assets : [];
-            const selection = JSON.stringify({ owner: req.params.episodeId, revision: bindings.revision, sourceHash: bindings.sourceHash, pageSize });
-            let offset = 0;
-            if (typeof req.query.cursor === "string") {
-                let cursor: Record<string, unknown>;
-                try { cursor = JSON.parse(decodeURIComponent(req.query.cursor)); } catch { throw Object.assign(new Error("INVALID_CURSOR"), { code: "INVALID_CURSOR" }); }
-                if (cursor.selection !== selection) throw Object.assign(new Error("READ_CURSOR_EXPIRED: 绑定诊断状态已变化，请重新读取"), { code: "READ_CURSOR_EXPIRED" });
-                offset = z.number().int().nonnegative().parse(cursor.offset);
-            }
-            const page = assets.slice(offset, offset + pageSize), nextOffset = offset + page.length;
-            const nextCursor = nextOffset < assets.length ? encodeURIComponent(JSON.stringify({ selection, offset: nextOffset })) : null;
-            res.json({ ok: true, bindings: { ...bindings, assets: page, totalAssets: assets.length, assetOffset: offset, pageSize, nextCursor } });
+            const kind = base.startsWith("/canvas") ? "canvas" : base.startsWith("/drama/scenes") ? "scene" : "episode";
+            const cursor = z.string().optional().parse(req.query.cursor);
+            res.json({ ok: true, bindings: bindingDiagnosisPage(bindings, { kind, id: req.params.episodeId }, pageSize, cursor) });
         }
         catch (error) { handle(res, error); }
     });
