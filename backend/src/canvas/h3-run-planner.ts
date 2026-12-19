@@ -317,6 +317,38 @@ export class H3RunPlanner {
         return plans;
     }
 
+    /** Cheap read-only counterpart of strict skip/reuse. Never probes the provider or hashes video bytes. */
+    selectedOutputStates(project: CanvasProject, nodeId?: string) {
+        const { project: derived, stale, missingTiming } = this.projectWithDerivedStoryboard(project.id, project);
+        if (!derived) return [];
+        const blocked = new Set([...stale, ...missingTiming]);
+        const snapshot = new H3ClipInputs(this.stores, { project: derived, defaults: this.clips.defaults() });
+        const input: H3RunInput = { projectId: project.id, requireMatchingOutput: true };
+        const states: Array<{ nodeId: string; segmentId: string; state: "current" | "outdated" | "unverified" | "archive_missing" }> = [];
+        for (const node of (derived.nodes ?? []) as Array<Record<string, unknown>>) {
+            const id = String(node.id || "");
+            if (!id || (nodeId && id !== nodeId) || !String(node.type || "").includes("minimax")) continue;
+            const metadata = recordOf(node.metadata);
+            if (metadata.productionArchiveLabel || !Array.isArray(metadata.segments)) continue;
+            const segments = metadata.segments as H3Segment[];
+            segments.forEach((segment, segmentIndex) => {
+                const segmentId = String(segment.id || "");
+                if (!segmentId || segment.status !== "success" || !segment.resultStorageKey || segment.firstPassReady === true || !segment.prompt?.trim()) return;
+                const media = this.stores.media.meta(segment.resultStorageKey);
+                if (!media?.mimeType.startsWith("video/") || !this.clips.hasSelectedArchive(segment)) {
+                    states.push({ nodeId: id, segmentId, state: "archive_missing" });
+                } else if (segment.inputOutdated === true || blocked.has(storyboardTargetKey(id, segmentId))) {
+                    states.push({ nodeId: id, segmentId, state: "outdated" });
+                } else if (!segment.cacheFingerprint || !this.matchesCompletedOutput(snapshot, input, { nodeId: id, segmentId, segmentIndex }, segment, true)) {
+                    states.push({ nodeId: id, segmentId, state: "unverified" });
+                } else {
+                    states.push({ nodeId: id, segmentId, state: "current" });
+                }
+            });
+        }
+        return states;
+    }
+
     /** The same explicit selection drives preview, execution, and the active-task guard. */
     private selectPlans(project: Record<string, unknown>, input: H3RunInput, staleStoryboard?: ReadonlySet<string>, reused?: H3DispatchOutcome[]): H3Plan[] {
         const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
@@ -602,8 +634,7 @@ export class H3RunPlanner {
      * 只吸收「同槽位换图」——槽位或绑定身份变了会重排 `<Picture N>`，必须重新编译后才行；
      * 这类 Clip 进 `stale`，由调用方给诊断而不是拿旧提示词配新参考出片。
      */
-    projectWithDerivedStoryboard(projectId: string): { project: CanvasProject | undefined; stale: string[]; missingTiming: string[] } {
-        const project = this.clips.getProject(projectId);
+    projectWithDerivedStoryboard(projectId: string, project = this.clips.getProject(projectId)): { project: CanvasProject | undefined; stale: string[]; missingTiming: string[] } {
         if (!project) return { project: undefined, stale: [], missingTiming: [] };
         const resolve = this.stores.projects.getStoryboardTrackResolver?.(projectId);
         const stale: string[] = [], missingTiming: string[] = [];

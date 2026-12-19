@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { once } from "node:events";
 import test from "node:test";
 import type { AddressInfo } from "node:net";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { BackendDatabase } from "./db.js";
+import { createStores } from "./stores/index.js";
+import { H3ClipInputs } from "./canvas/h3-clip-inputs.js";
 import { startServer } from "./server.js";
 import { registerBackendMcpHttpRoutes } from "./mcp.js";
 import { toolInputSchemas } from "@basketikun/canvas-agent/schemas";
@@ -35,10 +40,58 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     db.createCanvasProject(projectWith("next", [clip("clip-1"), clip("clip-2")]));
     const runningTask = db.createTask("next-running", "canvas-h3-run", { projectId: "next-busy", nodeId: "h3" }, {});
     db.createCanvasProject(projectWith("next-busy", [clip("clip-1", { runtimeTaskId: runningTask.id }), clip("clip-2")]));
+    const temp = mkdtempSync(join(tmpdir(), "canvas-next-video-"));
+    t.after(() => rmSync(temp, { recursive: true, force: true }));
+    const videoPath = join(temp, "completed.mp4");
+    writeFileSync(videoPath, "fixture");
+    for (const storageKey of ["video:a", "video:b", "video:no-bytes"]) {
+        db.upsertMediaFile({ storageKey, filePath: storageKey === "video:no-bytes" ? join(temp, "absent.mp4") : videoPath,
+            mimeType: "video/mp4", bytes: 7, width: 16, height: 9, durationMs: 5000, createdAt: new Date().toISOString() });
+    }
+    const stores = createStores(db);
+    const fingerprint = (project: ReturnType<typeof db.getCanvasProject> & {}, segmentId: string, segmentIndex: number) =>
+        new H3ClipInputs(stores, { project, defaults: new H3ClipInputs(stores).defaults() })
+            .cacheState({ projectId: project.id }, { nodeId: "h3", segmentId, segmentIndex }, {}, new Map()).outputFingerprint;
+    const archive = (projectId: string, segmentId: string, index: number, value?: string) =>
+        db.applyCanvasProjectOperations(projectId, undefined, [{ type: "update_h3_segment", nodeId: "h3", segmentId,
+            patch: { cacheFingerprint: value ?? fingerprint(db.getCanvasProject(projectId)!, segmentId, index) } }] as never, { runtimeWrite: true });
     db.createCanvasProject(projectWith("next-done", [
-        clip("clip-1", { resultStorageKey: "video:a", results: [{ storageKey: "video:a" }] }),
-        clip("clip-2", { resultStorageKey: "video:b", results: [{ storageKey: "video:b" }] }),
+        clip("clip-1", { status: "success", resultStorageKey: "video:a", results: [{ storageKey: "video:a" }] }),
+        clip("clip-2", { status: "success", resultStorageKey: "video:b", results: [{ storageKey: "video:b" }] }),
     ]));
+    archive("next-done", "clip-1", 0);
+    archive("next-done", "clip-2", 1);
+    db.createCanvasProject(projectWith("next-stale", [clip("stale", { status: "success", resultStorageKey: "video:a", prompt: "新版提示词" })]));
+    const old = projectWith("next-stale", [clip("stale", { status: "success", resultStorageKey: "video:a" })]);
+    archive("next-stale", "stale", 0, fingerprint(old, "stale", 0));
+    db.createCanvasProject(projectWith("next-false-delivery", [
+        clip("unregistered", { status: "success", resultStorageKey: "video:unknown" }),
+        clip("missing-file", { status: "success", resultStorageKey: "video:no-bytes" }),
+        clip("prompt-empty", { status: "success", resultStorageKey: "video:a", prompt: " " }),
+        clip("loading", { status: "loading", resultStorageKey: "video:a" }),
+        clip("outdated", { status: "success", resultStorageKey: "video:a", inputOutdated: true }),
+    ]));
+    const targetProject = projectWith("next-target", [clip("finished", { status: "success", resultStorageKey: "video:a" })]) as unknown as { nodes: unknown[] };
+    targetProject.nodes.push({ id: "h3-second", type: "minimax-h3:video", metadata: { segments: [clip("to-generate")] } });
+    db.createCanvasProject(targetProject as never);
+    archive("next-target", "finished", 0);
+    const parent = db.createTask("next-parent", "canvas-h3-run", { projectId: "next-parent-pending", nodeId: "h3" }, {});
+    db.createCanvasProject(projectWith("next-parent-pending", [clip("clip-1", {
+        status: "success", resultStorageKey: "video:a", parentTaskId: parent.id, runtimeTaskId: "child-completed",
+    })]));
+    archive("next-parent-pending", "clip-1", 0);
+    const mixedFailed = db.createTask("next-known-failure", "canvas-h3-run", { projectId: "next-mixed", nodeId: "h3" }, {});
+    db.updateTask(mixedFailed.id, { status: "failed", progress: 1, error: "Error: spawn ffprobe ENOENT" });
+    const mixedRunning = db.createTask("next-active", "canvas-h3-run", { projectId: "next-mixed", nodeId: "h3" }, {});
+    db.createCanvasProject(projectWith("next-mixed", [
+        clip("old-failure", { runtimeTaskId: mixedFailed.id, status: "error" }),
+        clip("active", { runtimeTaskId: mixedRunning.id, status: "loading" }),
+    ]));
+    db.createCanvasProject(projectWith("next-unknown", [clip("unread", { runtimeTaskId: "missing-task", status: "loading" })]));
+    const manyTaskIds = Array.from({ length: 33 }, (_, i) =>
+        db.createTask(`next-batch-${i}`, "canvas-h3-run", { projectId: "next-many", nodeId: "h3" }, {}).id);
+    db.createCanvasProject(projectWith("next-many", manyTaskIds.map((runtimeTaskId, i) =>
+        clip(`clip-${i}`, { runtimeTaskId, status: "loading" }))));
     // 现场踩到的坑：段被标 cancelled 但没有任务号，裁决不能给出空 taskId 的动作。
     db.createCanvasProject(projectWith("next-orphan", [clip("clip-1", { status: "cancelled" }), clip("clip-2")]));
 
@@ -75,7 +128,7 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.equal(ready.stage, "clip-run");
     assert.deepEqual(ready.settled, { identity: true, scene: true, clipRefs: true, clipPlan: true, clipRun: false });
     assert.equal(ready.nextAction.tool, "h3_preview_run");
-    assert.deepEqual(ready.nextAction.args, { projectId: "next", nodeId: "h3" });
+    assert.deepEqual(ready.nextAction.args, { projectId: "next", nodeId: "h3", segmentId: "clip-1", runFromCurrent: false });
     assert.equal(ready.budget.reads, 1, "只有一次项目快照");
     assert.equal(ready.blockers.length, 0);
     assert.equal((await next("next-text-only")).stage, "clip-run");
@@ -87,8 +140,8 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     const unbound = await next("next");
     assert.equal(unbound.stage, "clip-plan");
     assert.equal(unbound.settled.clipRefs, false);
-    assert.equal(unbound.nextAction.tool, "h3_get_clip_references");
-    assert.deepEqual(unbound.nextAction.args, { projectId: "next", nodeId: "h3", segmentId: "clip-2" });
+    assert.equal(unbound.nextAction.tool, "h3_preview_run");
+    assert.deepEqual(unbound.nextAction.args, { projectId: "next", nodeId: "h3", segmentId: "clip-1", runFromCurrent: false });
     assert.equal(unbound.blockers[0].code, "REFERENCE_UNBOUND");
     assert.equal(unbound.blockers[0].target, "h3/clip-2");
 
@@ -106,10 +159,10 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.deepEqual(busy.nextAction.args, { taskIds: [runningTask.id] });
     assert.equal(busy.budget.reads, 2);
 
-    // 5) 任务失败 → 裁决指向读失败原因，并带 P7a 分级。
+    // 5) 已知失败仍显示分级；下一步推进独立且可用的段。
     db.updateTask(runningTask.id, { status: "failed", progress: 1, error: "Error: spawn ffprobe ENOENT" });
     const broken = await next("next-busy");
-    assert.equal(broken.nextAction.tool, "canvas_task_status");
+    assert.deepEqual(broken.nextAction.args, { projectId: "next-busy", nodeId: "h3", segmentId: "clip-2", runFromCurrent: false });
     const failedBlocker = broken.blockers.find((item: any) => item.code === "MEDIA_TOOL_MISSING");
     assert.ok(failedBlocker, JSON.stringify(broken.blockers));
     assert.equal(failedBlocker.scope, "environment");
@@ -122,6 +175,35 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     assert.equal(delivered.settled.clipRun, true);
     assert.ok(delivered.humanReview.length > 0, "身份/场景锚点应进入人眼确认清单");
 
+    const falseDelivery = await next("next-false-delivery", { view: "full" });
+    assert.notEqual(falseDelivery.stage, "deliver");
+    assert.equal(falseDelivery.settled.clipRun, false);
+    assert.equal(falseDelivery.counts.done, 0);
+    assert.equal(falseDelivery.counts.running, 1);
+    assert.equal(falseDelivery.counts.missingPrompt, 1);
+    const stale = await next("next-stale", { view: "full" });
+    assert.notEqual(stale.stage, "deliver");
+    assert.equal(stale.clips[0].hasResult, false);
+    const parentPending = await next("next-parent-pending");
+    assert.notEqual(parentPending.stage, "deliver");
+    assert.deepEqual(parentPending.nextAction.args, { taskIds: [parent.id] });
+    const target = await next("next-target");
+    assert.equal(target.nextAction.tool, "h3_preview_run");
+    assert.deepEqual(target.nextAction.args, { projectId: "next-target", nodeId: "h3-second", segmentId: "to-generate", runFromCurrent: false });
+    const mixed = await next("next-mixed");
+    assert.equal(mixed.nextAction.tool, "canvas_wait_tasks");
+    assert.deepEqual(mixed.nextAction.args.taskIds, [mixedRunning.id]);
+    assert.ok(mixed.blockers.some((item: any) => item.code === "MEDIA_TOOL_MISSING" && item.taskId === mixedFailed.id));
+    const unknown = await next("next-unknown");
+    assert.equal(unknown.nextAction.tool, "canvas_task_status");
+    assert.equal(unknown.nextAction.args.taskId, "missing-task");
+    assert.equal(unknown.blockers[0].code, "TASK_STATUS_UNAVAILABLE");
+    const many = await next("next-many");
+    assert.equal(many.counts.running, 33);
+    assert.equal(many.nextAction.tool, "canvas_wait_tasks");
+    assert.deepEqual(many.nextAction.args.taskIds, manyTaskIds.slice(0, 32));
+    toolInputSchemas.canvas_wait_tasks.parse(many.nextAction.args);
+
     const historical = await next("next-historical", { view: "full" });
     assert.equal(historical.settled.clipRun, false);
     assert.equal(historical.clips[0].hasResult, false);
@@ -129,9 +211,9 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     // 7) 段标记 cancelled 但没有任务号 → 不发空参数动作，退回读该段。
     const orphan = await next("next-orphan");
     assert.notEqual(orphan.nextAction.tool, "canvas_task_status");
-    assert.equal(orphan.nextAction.tool, "h3_get_clip");
+    assert.equal(orphan.nextAction.tool, "h3_preview_run");
     assert.equal(orphan.nextAction.args.taskId, undefined);
-    assert.equal(orphan.nextAction.args.segmentId, "clip-1");
+    assert.equal(orphan.nextAction.args.segmentId, "clip-2");
 
     // 8) 每个 nextAction 的参数都必须能被目标工具校验通过，且只有一个动作。
     for (const receipt of [ready, unbound, noPrompt, busy, broken, orphan]) {

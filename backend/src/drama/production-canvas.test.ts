@@ -2930,3 +2930,128 @@ test('set_director_clip_prompt 六段闸：309 字摘要写正式段被拒且段
     ] });
     assert.equal(clipOf().prompt, completePrompt);
 });
+
+test("repartition materializes an unbound episode in the source commit and replays without reopening work", async t => {
+    const f = fixture(t), d = director(), src = d.source as Record<string, any>, ids = ["s1", "s2"];
+    src.shots = ids.map((id, story_order) => ({ ...src.shots[0], id, story_order, source_scene_id: "morning", duration_frames: 120 }));
+    src.segments = [{ ...src.segments[0], shot_ids: ids }];
+    // Imported episodes may have a valid script occurrence but no typed scene or bound canvas.
+    src.scene_registry = []; src.subject_registry = []; src.asset_plan = [];
+    d.shotInputs = {}; d.artifacts = []; d.assets = {};
+    const before = await save(f.episode, "ep", d);
+    assert.equal(f.episode.episodeInfo("ep").canvasId, null);
+    const neverGenerate = { run: () => { throw new Error("unexpected media submission"); } } as unknown as CanvasGenerationService;
+    const runner = new EpisodeProductionRunner(f.episode, f.stores, neverGenerate);
+    let wakes = 0;
+    const app = express(); app.use(express.json());
+    registerDramaProductionRoutes(app, f.episode, runner, undefined, f.events, undefined, () => { wakes++; });
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    t.after(async () => { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+    const url = `http://127.0.0.1:${(server.address() as any).port}/drama/episodes/ep/production/ops`;
+    const request = { operationId: "atomic-split", expectedRevision: before.revision, ops: [{
+        type: "repartition_director_clips", shotIds: ids,
+        segments: ids.map(id => ({ shot_ids: [id], executionProfileSourceId: "seg1" })),
+    }] };
+    const post = async (input: unknown) => {
+        const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) });
+        return { status: response.status, body: await response.json() as any };
+    };
+    const apply = f.db.applyCanvasProjectOperations.bind(f.db);
+    const failure = t.mock.method(f.db, "applyCanvasProjectOperations", (...args: Parameters<typeof apply>) => {
+        if (args[3]?.operationId?.endsWith(":atomic-split:projection")) throw new Error("fixture canvas projection failure");
+        return apply(...args);
+    });
+    const rollback = await post(request);
+    failure.mock.restore();
+    assert.notEqual(rollback.status, 200);
+    assert.match(rollback.body.error, /fixture canvas projection failure/);
+    assert.equal(f.episode.get("ep").revision, before.revision);
+    assert.equal(f.episode.episodeInfo("ep").canvasId, null);
+    assert.equal(f.episode.operationReceipt("ep", request.operationId), undefined);
+    assert.equal(wakes, 0);
+    const original = await post(request);
+    assert.equal(original.status, 200, JSON.stringify(original.body));
+    const committed = f.episode.get("ep");
+    assert.equal(committed.revision, before.revision + 1, "source and canvas belong to one production commit");
+    assert.deepEqual(committed.draft.clipGroups.map(group => group.shotIds), [["s1"], ["s2"]]);
+    assert.ok(committed.draft.clipGroups.every(group => group.nodeId && group.segmentId));
+    const canvasId = f.episode.episodeInfo("ep").canvasId!;
+    const canvasBefore = f.db.getCanvasProject(canvasId);
+    // Ignore the first response (as if the client disconnected) and repeat the same command.
+    const replay = await post(request);
+    assert.equal(replay.status, 200, JSON.stringify(replay.body));
+    assert.equal(replay.body.production.replayed, true);
+    assert.equal(replay.body.production.revision, committed.revision);
+    assert.deepEqual(f.db.getCanvasProject(canvasId), canvasBefore);
+    assert.equal(f.episode.get("ep").revision, committed.revision);
+    assert.equal(wakes, 1);
+    assert.equal(f.stores.tasks.list().length, 0);
+    const changed = await post({ ...request, ops: [{ ...request.ops[0], segments: [{ shot_ids: ids, executionProfileSourceId: "seg1" }] }] });
+    assert.notEqual(changed.status, 200);
+    assert.match(changed.body.error, /operationId 已用于不同/);
+});
+
+test("MCP storyboard and dialogue retry retain the authored request and the original committed revision", async t => {
+    const f = fixture(t), d = director(), source = d.source as Record<string, any>;
+    source.shots[0] = { ...source.shots[0], source_scene_id: "morning", dialogues: [{ speaker: "甲", text: "旧台词。" }] };
+    source.shots[1] = { ...source.shots[1], source_scene_id: "night" };
+    d.artifacts = [];
+    await save(f.episode, "ep", d);
+    const app = express(); app.use(express.json()); app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, plugins: [] }));
+    app.post("/mcp/observability/events", (_req, res) => res.json({ ok: true }));
+    registerDramaProductionRoutes(app, f.episode);
+    const server = app.listen(0, "127.0.0.1"); await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as any).port}`;
+    const routes = registerBackendMcpHttpRoutes(app, { url, token: "fixture", port: 0, origins: [] });
+    const client = new Client({ name: "orchestrated-write-replay", version: "1" });
+    t.after(async () => { await client.close(); await routes.closeAll(); server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); });
+    await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp?profile=full")));
+    const call = async (name: string, input: Record<string, unknown>) => {
+        const result: any = await client.callTool({ name, arguments: input });
+        return { error: result.isError === true, value: JSON.parse(result.content[0].text) };
+    };
+    const initial = f.episode.get("ep").revision;
+    const lines = { kind: "episode", id: "ep", operationId: "replace-lines", expectedRevision: initial, lines: [{ shotId: "s1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] };
+    const firstLines = await call("production_patch_lines", lines);
+    assert.equal(firstLines.value.applied, true, JSON.stringify(firstLines));
+    const next = initial + 1;
+    assert.equal(f.episode.get("ep").revision, next);
+    assert.equal(firstLines.value.sourceSaved, true);
+    const storyboard = { kind: "episode", id: "ep", operationId: "replace-shots", expectedRevision: next,
+        mode: "replace", chapterId: "ch1", scene: { sourceSceneId: "morning", environmentId: "room", beats: [{ title: "推门", action: "甲推开木门", seconds: 5 }] } };
+    const firstShots = await call("production_write_storyboard", storyboard);
+    assert.equal(firstShots.error, false, JSON.stringify(firstShots));
+    assert.equal(firstShots.value.production.revision, next + 1);
+    const replayShots = await call("production_write_storyboard", storyboard);
+    assert.equal(replayShots.value.replayed, true, JSON.stringify(replayShots));
+    assert.equal(replayShots.value.production.revision, next + 1);
+    assert.ok(!Object.hasOwn(replayShots.value.production, "draft"), "replay keeps the small receipt");
+    // The original Shot was replaced by the storyboard write. Recovery still verifies
+    // the committed line command rather than pretending the historical text is still live.
+    const replayLines = await call("production_patch_lines", lines);
+    assert.equal(replayLines.value.replayed, true, JSON.stringify(replayLines));
+    assert.equal(replayLines.value.revision, next);
+    assert.equal(replayLines.value.applied, true);
+    const alteredLines = await call("production_patch_lines", { ...lines, lines: [{ ...lines.lines[0], newText: "另一个请求。" }] });
+    assert.equal(alteredLines.error, true, JSON.stringify(alteredLines));
+    assert.equal(alteredLines.value.error.code, "IDEMPOTENCY_CONFLICT");
+    const alteredShots = await call("production_write_storyboard", { ...storyboard, scene: { ...storyboard.scene, beats: [{ ...storyboard.scene.beats[0], action: "甲关门" }] } });
+    assert.equal(alteredShots.error, true, JSON.stringify(alteredShots));
+    assert.equal(alteredShots.value.error.code, "IDEMPOTENCY_CONFLICT");
+    assert.equal(f.episode.get("ep").revision, next + 1);
+
+    const raced = await fetch(url + "/drama/episodes/ep/production/ops", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ operationId: "raced-intent", expectedRevision: next,
+            orchestrationIntentHash: "e".repeat(64), ops: [{ type: "set_settings", patch: { parallelScenes: true } }] }),
+    });
+    assert.equal(raced.status, 409, "an intervening write after planning cannot be overwritten");
+    assert.equal(f.episode.operationReceipt("ep", "raced-intent"), undefined);
+    f.db.db.prepare("DELETE FROM episode_production_operations WHERE episode_id=? AND operation_id=?").run("ep", lines.operationId);
+    const pruned = await call("production_patch_lines", lines);
+    assert.equal(pruned.error, true, JSON.stringify(pruned));
+    assert.equal(pruned.value.error.code, "OPERATION_RECEIPT_UNAVAILABLE");
+    assert.match(pruned.value.error.message, /已提交但原回执已清理/);
+    assert.equal(f.episode.get("ep").revision, next + 1);
+    assert.equal(f.stores.tasks.list().length, 0);
+});

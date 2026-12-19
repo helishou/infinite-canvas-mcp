@@ -467,12 +467,12 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         if (error instanceof ProductionConflictError) return res.status(409).json({ ok: false, code: "REVISION_CONFLICT", error: error.message, current: error.current, diagnostics: [{ code: "REVISION_CONFLICT", path: "request.expectedRevision", message: error.message, severity: "error" }], nextActions: [{ action: "refresh", message: "回读当前制作对象并核对 revision 后继续；不要重复原写入请求。" }] });
         // 领域错误可以携带 code/details/nextActions（启用开关、可用场次目录等）。
         // 只带上错误自身声明的字段，普通 Error 的返回体保持原形状。
-        const structured = error as { code?: unknown; details?: unknown; nextActions?: unknown };
+        const structured = error as { code?: unknown; details?: unknown; nextActions?: unknown; committed?: unknown };
         const code = typeof structured?.code === "string" ? structured.code : undefined;
         const details = structured?.details && typeof structured.details === "object" && !Array.isArray(structured.details) ? structured.details : undefined;
         const nextActions = Array.isArray(structured?.nextActions) ? structured.nextActions : undefined;
-        return res.status(code === "CLIP_CANVAS_REVISION_CHANGED" ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
-            .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}) });
+        return res.status(["CLIP_CANVAS_REVISION_CHANGED", "IDEMPOTENCY_CONFLICT", "OPERATION_RECEIPT_UNAVAILABLE"].includes(code || "") ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
+            .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}), ...(structured.committed === true ? { committed: true } : {}) });
     };
     if (base === "/drama/episodes/:episodeId/production") {
         router.post<Record<string, string>>(`${base}/segment-submission-preview`, (req, res) => {
@@ -916,31 +916,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         }));
         try {
             const serviceStartedAt = performance.now();
-            let production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
-            // 影策 reopenDrama：制作稿编辑把 completed 的制作交回调度；paused 保持暂停。
-            reopenWork?.(req.params.episodeId);
-            // A Clip repartition changes the formal canvas layout as well as the
-            // source. Materialize the affected Segment nodes before returning so a
-            // newly added Segment never remains without its H3 Clip node.
-            const repartitions = Array.isArray(req.body?.ops)
-                ? req.body.ops.filter((operation: Record<string, unknown>) => operation?.type === "repartition_director_clips")
-                : [];
-            if (runner && repartitions.length && !service.isSharedAssetCanvas(req.params.episodeId)) {
-                const affectedShots = new Set(repartitions.flatMap((operation: Record<string, any>) => Array.isArray(operation.shotIds) ? operation.shotIds.map(String) : []));
-                const targetIds = [...new Set(production.draft.clipGroups
-                    .filter(group => group.shotIds.some(shotId => affectedShots.has(shotId)) && (!group.nodeId || !group.segmentId))
-                    .map(group => group.id))];
-                if (targetIds.length) {
-                    // Reuse the edit identity so a replay after an unknown response
-                    // resumes the same idempotent layout preparation.
-                    const operationId = `clip-layout-${crypto.createHash("sha256")
-                        .update(`${req.params.episodeId}\0${String(req.body?.operationId || "")}\0${targetIds.slice().sort().join("\0")}`)
-                        .digest("hex").slice(0, 24)}`;
-                    const current = service.get(req.params.episodeId);
-                    production = await runner.prepareTargets(req.params.episodeId, current.revision,
-                        targetIds.map(targetId => `segment:${targetId}`), operationId);
-                }
-            }
+            const production = await service.edit(req.params.episodeId, req.body, undefined, false, undefined, (name, durationMs) => { stages[name] = (stages[name] || 0) + durationMs; });
+            // A replay restores the committed outcome without scheduling new work.
+            if (!production.replayed) reopenWork?.(req.params.episodeId);
             serviceMs = Math.round(performance.now() - serviceStartedAt);
             res.json({ ok: true, production: publicProductionRecord(production) });
             if (!events) queueMicrotask(() => refreshes.wake(req.params.episodeId));
@@ -951,8 +929,9 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     router.get<Record<string, string>>(`${base}/operations/:operationId/receipt`, (req, res) => {
         try {
-            const production = service.operationReceipt(req.params.episodeId, req.params.operationId);
-            res.json(production ? { ok: true, found: true, production: publicProductionRecord(production) } : { ok: true, found: false });
+            const intentHash = z.string().regex(/^[a-f0-9]{64}$/).optional().parse(req.query.intentHash);
+            const production = service.operationReceipt(req.params.episodeId, req.params.operationId, intentHash);
+            res.json(production ? { ok: true, found: true, production: publicProductionRecord(intentHash ? { ...production, replayed: true } : production) } : { ok: true, found: false });
         } catch (error) { handle(res, error); }
     });
     router.post<Record<string, string>>(`${base}/publish`, async (req, res) => {

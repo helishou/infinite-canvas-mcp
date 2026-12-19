@@ -61,6 +61,10 @@ export class H3ClipInputs {
     selectedOutputMatches(segment: H3Segment, fingerprint: string, requireArchive: boolean) {
         if (!fingerprint || segment.cacheFingerprint !== fingerprint || segment.inputOutdated === true || segment.firstPassReady === true) return false;
         if (!requireArchive) return Boolean(segment.result || segment.resultStorageKey);
+        return this.hasSelectedArchive(segment);
+    }
+
+    hasSelectedArchive(segment: H3Segment) {
         const media = segment.resultStorageKey ? this.stores.media?.meta(segment.resultStorageKey) : undefined;
         return Boolean(media?.filePath && existsSync(media.filePath));
     }

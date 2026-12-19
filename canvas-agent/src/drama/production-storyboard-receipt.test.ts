@@ -49,15 +49,24 @@ test("写镜从实际多分区投影保留已有 Clip，预演与提交使用相
         segments: [{ id: "CLIP_A", shot_ids: ["S1"] }, { id: "CLIP_B", shot_ids: ["S2"] }],
     };
     const { projectProductionRead } = await import("./production-read.js");
+    let revision = 6, writes = 0, intentHash: string | undefined;
     const api = {
         get: async (path: string) => {
             const url = new URL(path, "http://fixture");
-            return projectProductionRead({ episodeId: "ep", revision: 6, draft: {director: { source }} }, {
+            if (url.pathname.endsWith("/receipt")) {
+                assert.equal(url.searchParams.get("intentHash"), intentHash);
+                return { ok: true, found: true, production: { episodeId: "ep", revision: 7, replayed: true } };
+            }
+            return { ok: true, production: projectProductionRead({ episodeId: "ep", revision, draft: {director: { source }} }, {
                 view: "source", snapshot: "draft", sourceSections: url.searchParams.get("sourceSections")!.split(","),
-            });
+            }) };
         },
         post: async (_path: string, body: unknown) => {
-            const ops = (body as { ops: Array<{ segments: Array<{ id: string }> }> }).ops;
+            const command = body as { ops: Array<{ segments: Array<{ id: string }> }>; orchestrationIntentHash: string };
+            const ops = command.ops;
+            intentHash = command.orchestrationIntentHash;
+            writes++;
+            revision++;
             assert.deepEqual(ops[0].segments.map(segment => segment.id), ["CLIP_A", "CLIP_B"]);
             return { ok: true, production: { revision: 7 } };
         },
@@ -73,6 +82,10 @@ test("写镜从实际多分区投影保留已有 Clip，预演与提交使用相
     const preview = await executeProductionTool(api, "production_write_storyboard", { ...input, dryRun: true }) as any;
     assert.equal(preview.ops[0].segments, 2);
     await executeProductionTool(api, "production_write_storyboard", input);
+    const replay = await executeProductionTool(api, "production_write_storyboard", input) as any;
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.production.revision, 7);
+    assert.equal(writes, 1);
     await assert.rejects(executeProductionTool(api, "production_write_storyboard", { ...input, expectedRevision: 5, dryRun: true }), /REVISION_CONFLICT/);
 });
 

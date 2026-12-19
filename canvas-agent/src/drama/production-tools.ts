@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { productionSourceFieldsSchema, assertProductionSourceFields } from "./production-source-fields.js";
-import { productionEditSchema, productionOperationSchema, productionPreflightSchema, productionSceneEntries, type ProductionOperation } from "./production-contract.js";
+import { canonicalProduction, productionEditSchema, productionOperationSchema, productionPreflightSchema, productionSceneEntries, type ProductionOperation } from "./production-contract.js";
 import { productionReadQuery, productionSourceSectionSchema, productionWriteReceipt } from "./production-read.js";
 import { productionOwnerPath } from "./production-owner.js";
 import { planStoryboardWriteOps } from "./chapter-storyboard.js";
@@ -30,7 +30,7 @@ const workbenchRead = z.object({ ...owner, ...readSnapshot, targetId: z.string()
     shotInClip: z.number().int().positive().optional().describe("配合 clipNumber 定位 Clip 内第几镜，从 1 开始"),
     view: z.enum(["subject_workbench", "shot_workbench", "clip_workbench"]), includeContext: z.boolean().default(false), includeRuntime: z.boolean().default(false), chunkBytes: z.number().int().min(1).max(65536).default(32768), cursor: z.string().optional() }).strict();
 const write = { operationId: z.string().min(1), expectedRevision: z.number().int().nonnegative() };
-const edit = productionEditSchema.extend(owner).strict();
+const edit = productionEditSchema.omit({ orchestrationIntentHash: true }).extend(owner).strict();
 /** shotInputs 定点补丁工具：只改镜头输入字段，走 production_edit 的 patch_shot_inputs 操作。 */
 const patchShotInputs = z.object({
     ...owner,
@@ -353,6 +353,20 @@ type LinesApi = { get(path: string): Promise<unknown>; post(path: string, body: 
 
 function linesBase(kind: string, id: string) { return productionOwnerPath({ kind: kind as "episode" | "canvas", id }); }
 
+function orchestrationIntent(tool: string, input: unknown) {
+    return createHash("sha256").update(canonicalProduction({ version: 1, tool, input })).digest("hex");
+}
+
+async function orchestrationReceipt(api: LinesApi, input: { kind: string; id: string; operationId: string }, intentHash: string) {
+    const base = linesBase(input.kind, input.id);
+    const receipt: any = await api.get(`${base}/operations/${encodeURIComponent(input.operationId)}/receipt?intentHash=${intentHash}`);
+    if (!receipt?.found) return undefined;
+    if (receipt.production?.replayed !== true || !Number.isInteger(receipt.production.revision)) {
+        throw new Error("ORCHESTRATION_RECEIPT_UNAVAILABLE: 未收到绑定原请求的回执，不重新提交");
+    }
+    return { ok: true, production: receipt.production, replayed: true };
+}
+
 async function readLinesSource(api: LinesApi, kind: string, id: string) {
     const base = linesBase(kind, id);
     const view: any = await api.get(base + productionReadQuery({ view: "source", snapshot: "draft", sourceSections: ["shots", "segments", "utterances"], pageSize: 50 }));
@@ -434,36 +448,54 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
     }
     if (name === "production_patch_lines") {
         const input = productionToolSchemas.production_patch_lines.parse(raw);
-        const { source, revision } = await readLinesSource(api, input.kind, input.id);
-        if (input.expectedRevision !== revision) {
-            return { ok: true, tool: name, dryRun: input.dryRun, applied: false, status: "REVISION_CONFLICT", expectedRevision: input.expectedRevision, actualRevision: revision, revisionBefore: revision, lines: (input.lines as LinePatchLineInput[]).map((line, index) => ({ index, shotId: line.shotId, kind: line.kind, hit: "MISS", status: "rejected", reason: "REVISION_CONFLICT" })) };
+        const live = await readLinesSource(api, input.kind, input.id);
+        const orchestrationIntentHash = orchestrationIntent(name, input);
+        const replay = !input.dryRun && input.expectedRevision !== live.revision
+            ? await orchestrationReceipt(api, input, orchestrationIntentHash) : undefined;
+        const revision = replay ? input.expectedRevision : live.revision;
+        let hitTable: Array<Record<string, unknown>>;
+        let source = live.source;
+        let editResult: any;
+        if (replay) {
+            source = replay.production.draft?.director?.source || {};
+            hitTable = input.lines.map((line, index) => ({ index, shotId: line.shotId, kind: line.kind, status: "replayed", revision }));
+            editResult = replay;
+        } else {
+            if (input.expectedRevision !== revision) {
+                return { ok: true, tool: name, dryRun: input.dryRun, applied: false, status: "REVISION_CONFLICT", expectedRevision: input.expectedRevision, actualRevision: revision, revisionBefore: revision, lines: (input.lines as LinePatchLineInput[]).map((line, index) => ({ index, shotId: line.shotId, kind: line.kind, hit: "MISS", status: "rejected", reason: "REVISION_CONFLICT" })) };
+            }
+            const planned = planLinePatches(source, input.lines as LinePatchLineInput[]);
+            hitTable = planned.map((row) => ({ index: row.index, shotId: row.shotId, kind: row.kind, hit: row.hit, status: row.status, reason: row.reason, fieldCounts: row.fieldCounts, revision }));
+            if (input.dryRun) {
+                return { ok: true, tool: name, dryRun: true, applied: false, revisionBefore: revision, revision, lines: hitTable };
+            }
+            const ops: Array<Record<string, unknown>> = [];
+            for (const row of planned) {
+                if (row.status !== "planned") continue;
+                if (row.kind === "spoken" && row.sourcePatch) ops.push({ type: "patch_director_source", entity: "shot", id: row.shotId, patch: row.sourcePatch });
+                else if (row.kind === "os" && row.utterances) ops.push({ type: "set_director_shot_utterances", shotId: row.shotId, utterances: row.utterances });
+            }
+            if (!ops.length || planned.some(row => row.status === "rejected")) {
+                return { ok: true, tool: name, dryRun: false, applied: false, sourceSaved: false, status: "rejected", revisionBefore: revision, revision, lines: hitTable };
+            }
+            editResult = await api.post(`${linesBase(input.kind, input.id)}/ops`, { operationId: input.operationId, expectedRevision: input.expectedRevision, orchestrationIntentHash, ops });
         }
-        const planned = planLinePatches(source, input.lines as LinePatchLineInput[]);
-        const hitTable = planned.map((row) => ({ index: row.index, shotId: row.shotId, kind: row.kind, hit: row.hit, status: row.status, reason: row.reason, fieldCounts: row.fieldCounts, revision }));
-        if (input.dryRun) {
-            return { ok: true, tool: name, dryRun: true, applied: false, revisionBefore: revision, revision, lines: hitTable };
+        const revisionAfter = editResult?.production?.revision ?? editResult?.revision;
+        if (!Number.isInteger(revisionAfter) || revisionAfter <= revision) {
+            throw new Error(`PRODUCTION_WRITE_UNVERIFIED: 未取得写入回执；用同一 operationId=${input.operationId} 重试，勿换 ID`);
         }
-        const ops: Array<Record<string, unknown>> = [];
-        for (const row of planned) {
-            if (row.status !== "planned") continue;
-            if (row.kind === "spoken" && row.sourcePatch) ops.push({ type: "patch_director_source", entity: "shot", id: row.shotId, patch: row.sourcePatch });
-            else if (row.kind === "os" && row.utterances) ops.push({ type: "set_director_shot_utterances", shotId: row.shotId, utterances: row.utterances });
-        }
-        if (!ops.length || planned.some(row => row.status === "rejected")) {
-            return { ok: true, tool: name, dryRun: false, applied: false, sourceSaved: false, status: "rejected", revisionBefore: revision, revision, lines: hitTable };
-        }
-        const editResult: any = await api.post(`${linesBase(input.kind, input.id)}/ops`, { operationId: input.operationId, expectedRevision: input.expectedRevision, ops });
-        const revisionAfter = Number(editResult?.production?.revision ?? editResult?.revision ?? revision);
         const receipt = productionWriteReceipt(editResult, { tool: name, input: raw as Record<string, any> });
         const targetSegmentIds = (Array.isArray(source.segments) ? source.segments : [])
-            .filter((segment: any) => Array.isArray(segment.shot_ids) && planned.some(line => segment.shot_ids.includes(line.shotId)))
+            .filter((segment: any) => Array.isArray(segment.shot_ids) && input.lines.some(line => segment.shot_ids.includes(line.shotId)))
             .map((segment: any) => String(segment.id));
         const result = {
             ok: true, tool: name, dryRun: false, sourceSaved: true, operationId: input.operationId,
+            ...(replay ? { replayed: true } : {}),
             revisionBefore: revision, revision: revisionAfter, revisionAfter, targetSegmentIds, lines: hitTable, editReceipt: receipt,
         };
-        const after = await readLinesSource(api, input.kind, input.id).catch(() => undefined);
-        if (!after || after.revision !== revisionAfter || revisionAfter <= revision) {
+        // A replay verifies the original persisted record, not a later edit of the same Shot.
+        const after = replay ? { revision: revisionAfter, source } : await readLinesSource(api, input.kind, input.id).catch(() => undefined);
+        if (!after || after.revision !== revisionAfter) {
             return { ...result, applied: false, status: "source_unverified", sourceLayerOk: false };
         }
         const sourceLayerOk = input.lines.every(line => {
@@ -475,7 +507,7 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
         if (!input.compileAndApply) return { ...result, applied: true, status: "applied", sourceLayerOk };
         const groupedShots = new Set((source.segments || []).filter((segment: any) => targetSegmentIds.includes(String(segment.id)))
             .flatMap((segment: any) => segment.shot_ids));
-        if (planned.some(line => !groupedShots.has(line.shotId))) {
+        if (input.lines.some(line => !groupedShots.has(line.shotId))) {
             return { ...result, applied: false, status: "clip_missing", sourceLayerOk };
         }
         const compileOperationId = `${input.operationId}:compile`;
@@ -503,10 +535,12 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
     }
     // 写镜在本地完成「读现有 Clip → 定分段 → 组 ops」后再提交；其余工具原样透传。
     let preparedInput: unknown = raw;
+    let storyboardIntentHash: string | undefined;
     // 写镜的 dryRun 只做本地预演：与真写共用同一份 ops/preview，区别只在是否 POST。
     if (name === "production_write_storyboard") {
         const parsed = productionToolSchemas.production_write_storyboard.parse(raw) as StoryboardWriteInput;
         const input: StoryboardWriteInput = { ...parsed };
+        if (!parsed.dryRun) storyboardIntentHash = orchestrationIntent(name, parsed);
         // 同后端 replace_director_scene_storyboard 使用相同的剧本场次归属。
         // 多分区读返回 sources；读取失败不能假装这是无 Clip 的新场次。
         if (input.mode !== "rebuild" && !input.clipIds?.length) {
@@ -516,12 +550,17 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
                 const view = await api.get(base + productionReadQuery({
                     view: "source", snapshot: "draft", sourceSections: ["segments", "shots", "script_scenes", "context"],
                 })) as any;
-                const parts = view?.sources ?? view?.production?.sources;
-                const source = parts ? { ...parts.context, ...parts } : view?.source ?? view?.production?.draft?.director?.source;
+                const projection = view?.production ?? view;
+                if (projection?.revision !== input.expectedRevision) {
+                    const replay = storyboardIntentHash ? await orchestrationReceipt(api, input, storyboardIntentHash) : undefined;
+                    if (replay) return productionWriteReceipt(replay, { tool: name, input });
+                    throw new Error("REVISION_CONFLICT: 制作稿已更新，请读取当前版本后重新规划");
+                }
+                const parts = projection?.sources;
+                const source = parts ? { ...parts.context, ...parts } : projection?.source ?? projection?.draft?.director?.source;
                 if (!Array.isArray(source?.shots) || !Array.isArray(source?.segments) || !Array.isArray(source?.script_scenes)) {
                     throw new Error("SCENE_STORYBOARD_SOURCE_UNAVAILABLE: 无法读取当前场次的镜头与 Clip，未生成替换计划");
                 }
-                if (view.revision !== input.expectedRevision) throw new Error("REVISION_CONFLICT: 制作稿已更新，请读取当前版本后重新规划");
                 const scene = productionSceneEntries(source).find(entry => entry.id === sceneId);
                 if (!scene) throw new Error(`SCENE_STORYBOARD_SCENE_NOT_FOUND: 剧本场次未登记：${sceneId}`);
                 const shotIds = new Set(scene.shotIds);
@@ -570,7 +609,9 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
     };
     const result = request.method === "GET"
         ? assertProductionSourceFields(await callWithRetry(() => api.get(request.path)), raw as Record<string, unknown>)
-        : await callWithRetry(() => api.post(request.path, request.body));
+        : await callWithRetry(() => api.post(request.path, storyboardIntentHash
+            ? { ...(request.body as Record<string, unknown>), orchestrationIntentHash: storyboardIntentHash }
+            : request.body));
     if (name === "production_preflight") {
         const input = productionToolSchemas.production_preflight.parse(raw);
         return projectPreflight(result, { ...input, action: input.action, request: input.request });

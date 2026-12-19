@@ -100,25 +100,31 @@ test("production_patch_lines dryRun 零写入 / 错 oldText 拒写 / revision �
         segments: [{ id: "SEG1", shot_ids: ["SH1"] }],
         utterances: [{ id: "U1", speakerName: "陆沉", text: "旧台词。", voiceover: false, start: { shotId: "SH1", localFrame: 48 }, end: { shotId: "SH1", localFrame: 96 } }],
     };
+    // Spoken legacy patches and structured dialogue edits have different
+    // authority; keep both, instead of asking the legacy tool to bypass refs.
+    source.shots.push({ ...source.shots[0], id: "LEGACY", utterance_refs: [] });
     let posts = 0;
     const api: any = {
         get: async () => ({ revision: 10, sources: { shots: source.shots, segments: source.segments, utterances: source.utterances } }),
         post: async () => { posts++; return { production: { revision: 11 } }; },
     };
-    const dry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-dry", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    const dry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-dry", expectedRevision: 10, dryRun: true, lines: [{ shotId: "LEGACY", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
     assert.equal(dry.dryRun, true);
     assert.equal(dry.applied, false);
     assert.equal(posts, 0, "dryRun 零写入");
     assert.equal(dry.lines[0].hit, "HIT");
 
-    const miss: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-miss", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "不存在。", newText: "x" }] });
+    const miss: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-miss", expectedRevision: 10, dryRun: true, lines: [{ shotId: "LEGACY", kind: "spoken", oldText: "不存在。", newText: "x" }] });
     assert.equal(miss.lines[0].hit, "MISS");
     assert.equal(miss.lines[0].status, "rejected");
     assert.equal(posts, 0);
 
-    const conflict: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-c", expectedRevision: 9, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    const conflict: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-c", expectedRevision: 9, lines: [{ shotId: "LEGACY", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
     assert.equal(conflict.status, "REVISION_CONFLICT");
     assert.equal(posts, 0, "revision 冲突拒写");
+
+    const structured: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-structured", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "spoken", oldText: "旧台词。", newText: "新台词。" }] });
+    assert.match(structured.lines[0].reason, /STRUCTURED_DIALOGUE_EDIT_REQUIRED/);
 
     const osDry: any = await executeProductionTool(api, "production_patch_lines", { kind: "canvas", id: "cv", operationId: "op-os", expectedRevision: 10, dryRun: true, lines: [{ shotId: "SH1", kind: "os", speakerName: "陆沉", newText: "心里想。", localStartFrame: 0, localEndFrame: 48 }] });
     assert.equal(osDry.lines[0].hit, "HIT");

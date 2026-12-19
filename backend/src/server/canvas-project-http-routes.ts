@@ -8,6 +8,7 @@ import type { Stores } from "../stores/types.js";
 import type { BackendEventBus, CanvasEventSource } from "../events.js";
 import type { CanvasOperation } from "../canvas/project-ops.js";
 import type { CanvasRealtimeHub } from "../canvas/realtime-hub.js";
+import { H3RunPlanner } from "../canvas/h3-run-planner.js";
 import { diagnoseH3Clips } from "../canvas/h3-diagnose.js";
 import { syncCharacterAssetsForProject } from "../canvas/character-asset-on-open.js";
 import { registerVideoShotDetectionRoute } from "./video-shot-detection.js";
@@ -95,6 +96,11 @@ export function registerCanvasProjectHttpRoutes(app: Express, { db, stores, even
         : db.getCanvasProject(req.params.id);
     if (!project)
       return void res.status(404).json({ ok: false, error: "画布不存在" });
+    if (req.query.view === "mcp-next" && req.query.summary !== "true") {
+      const scope = typeof req.query.nodeId === "string" ? req.query.nodeId : "";
+      const selectedOutputs = new H3RunPlanner(stores).selectedOutputStates(project, scope);
+      return void res.json({ ok: true, project, selectedOutputs });
+    }
     res.json({ ok: true, project });
   });
   app.get("/canvas/projects/:id/h3-context", (req, res) => {
