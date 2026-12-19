@@ -657,7 +657,7 @@ export function H3PromptSection({
   const suggestionState = getReact().useSyncExternalStore(suggestions.subscribe, suggestions.getSnapshot);
  const prompt = textStatus.ready ? textStatus.text : String(selected?.prompt || "");
   const productionProjection = selected?.productionClipProjection as Record<string, unknown> | undefined;
-  const hasProductionCompileTarget = typeof productionProjection?.targetId === "string" && Boolean(productionProjection.targetId);
+  const hasFormalClipTarget = typeof productionProjection?.targetId === "string" && Boolean(productionProjection.targetId);
   // 导演基线的 prompt 是「导演新编译、但画布已人工改过而没自动覆盖」的那一版。
   const directorNextValues = productionProjection?.nextValues as Record<string, unknown> | undefined;
   const directorPrompt = typeof directorNextValues?.prompt === "string" ? directorNextValues.prompt : undefined;
@@ -675,7 +675,7 @@ export function H3PromptSection({
   const compilerPromptHash = typeof productionProjection?.promptHash === "string" ? productionProjection.promptHash : "";
   useEffect(() => {
     let current = true;
-    if (!hasProductionCompileTarget || !textStatus.ready || !compilerPromptHash) {
+    if (!hasFormalClipTarget || !textStatus.ready || !compilerPromptHash) {
       setPromptDiffersFromCompiled(false);
       return () => { current = false; };
     }
@@ -683,18 +683,14 @@ export function H3PromptSection({
       if (current) setPromptDiffersFromCompiled(hash !== null && hash !== compilerPromptHash);
     }).catch(() => { if (current) setPromptDiffersFromCompiled(false); });
     return () => { current = false; };
-  }, [hasProductionCompileTarget, textStatus.ready, prompt, compilerPromptHash]);
+  }, [hasFormalClipTarget, textStatus.ready, prompt, compilerPromptHash]);
   const canReverseSyncPrompt = structuredPromptV2 && promptDiffersFromCompiled && productionProjection?.promptSourceMapAvailable === true
     && Boolean(productionProjection.artifactId && productionProjection.promptHash && productionProjection.sourceHash);
   const [promptReverseSyncing, setPromptReverseSyncing] = useState(false);
   const [promptReverseSyncError, setPromptReverseSyncError] = useState<string | null>(null);
   const promptReverseRequest = useRef(0);
-  const [promptCompileBusy, setPromptCompileBusy] = useState(false);
-  const [promptCompileError, setPromptCompileError] = useState<string | null>(null);
-  const promptCompileRequest = useRef(0);
   useEffect(() => {
     promptReverseRequest.current++; setPromptReverseSyncing(false); setPromptReverseSyncError(null);
-    promptCompileRequest.current++; setPromptCompileBusy(false); setPromptCompileError(null);
   }, [ctx.projectId, ctx.node.id, selected?.id]);
   const requestPromptReverseSync = async (promptAtCall = prompt) => {
     if (!canReverseSyncPrompt || !selected?.id || promptReverseSyncing) return false;
@@ -727,30 +723,6 @@ export function H3PromptSection({
         ? { segmentId: selected.id, text, error: "" }
         : { segmentId: "", text: "", error: text };
     });
-  };
-  const compileCurrentPrompt = async () => {
-    if (!selected?.id || !textStatus.ready || textStatus.blocked || promptCompileBusy) return;
-    const segmentId = selected.id, nodeId = ctx.node.id, target = { nodeId, segmentId, field: "prompt" as const };
-    const request = ++promptCompileRequest.current;
-    setPromptCompileBusy(true); setPromptCompileError(null);
-    try {
-      if (!ctx.production) throw new Error("宿主制作编译服务尚未就绪；当前 Prompt 已保留。");
-      await textDocument.flush();
-      const originalText = textDocument.getSnapshot().text;
-      const { prompt: compiledPrompt } = await ctx.production.compilePrompt({ nodeId, segmentId });
-      const currentDocument = ctx.textDocument(target);
-      await currentDocument.flush();
-      const current = currentDocument.getSnapshot();
-      if (current.text !== originalText && current.text !== compiledPrompt) throw new Error("编译期间 Prompt 又被修改；本次编译结果没有覆盖新修改，请再次编译。");
-      if (current.text !== compiledPrompt) {
-        const replaced = await ctx.replaceText(target, currentDocument.getDocumentId(), current.text, compiledPrompt);
-        if (!replaced) throw new Error("Prompt 在写回时再次变化；当前修改已保留，请再次编译。");
-      }
-    } catch (error) {
-      if (request === promptCompileRequest.current) setPromptCompileError(error instanceof Error ? error.message : String(error));
-    } finally {
-      if (request === promptCompileRequest.current) setPromptCompileBusy(false);
-    }
   };
   const storyboardSection = promptMode === "ref2va" ? "detailed_description" : "integrated_multimodal_description";
   const [storyboardMode, setStoryboardMode] = useState(false);
@@ -1853,25 +1825,14 @@ export function H3PromptSection({
             </label>
           </> : null}
         </span>
-        {selected?.id && !storyboardMode && hasProductionCompileTarget ? <>
-          <Button size="small" title="按当前正式制作源稿重新编译并应用此 Clip 的 Prompt"
-            disabled={!textStatus.ready || textStatus.blocked || promptCompileBusy} loading={promptCompileBusy} onClick={() => void compileCurrentPrompt()}>
-            {promptCompileBusy ? "正在编译…" : "生成编译 Prompt"}
-          </Button>
-        </> : null}
         {mode === "ref2va" && !structuredPromptV2 ? <button type="button" className="nfh3-prompt-view-toggle" title="打开结构化分镜提示词编辑器" onClick={openStoryboard}>
           {storyboardSaving ? "保存中…" : "分镜编辑"}
         </button> : null}
       </span>
       {englishPromptError ? <div className="minimax-prompt-reference-error" role="alert">翻译提示词失败：{englishPromptError}</div> : null}
-      {hasProductionCompileTarget ? <div className="minimax-prompt-help-panel" role="note">
-        {promptDiffersFromCompiled
-          ? "当前 Prompt 已人工修改并保存。点击“生成编译 Prompt”可按最新制作源稿重新编译并应用到此 Clip。"
-          : compilerPromptHash
-            ? "此处显示并编辑当前 Clip 的编译 Prompt。点击“生成编译 Prompt”可随时用最新制作源稿重建。"
-            : "当前 Clip 尚无可用的编译 Prompt；点击“生成编译 Prompt”从最新制作源稿生成。"}
+      {hasFormalClipTarget && promptDiffersFromCompiled ? <div className="minimax-prompt-help-panel" role="note">
         {promptDiffersFromCompiled && canReverseSyncPrompt ? <Button size="small" loading={promptReverseSyncing} disabled={promptReverseSyncing || !textStatus.ready || textStatus.blocked} onClick={() => void requestPromptReverseSync()}>反向同步到分镜源稿</Button> : null}
-        {promptDiffersFromCompiled && !canReverseSyncPrompt ? <span>当前编译回执没有可用的唯一来源映射，人工 Prompt 仍保留在此 Clip。</span> : null}
+        {promptDiffersFromCompiled && !canReverseSyncPrompt ? <span>当前提示词没有可用的分镜来源映射，编辑内容保留在此 Clip。</span> : null}
       </div> : null}
       {selected?.inputOutdated === true ? <div className="minimax-prompt-help-panel minimax-prompt-stale" role="status">
         输入已修改 · 现有成片基于旧输入，重新生成后更新。
@@ -1888,7 +1849,6 @@ export function H3PromptSection({
         </div>
       </details> : null}
       {promptReverseSyncError ? <div className="minimax-prompt-reference-error" role="alert">反向同步未完成：{promptReverseSyncError}</div> : null}
-      {promptCompileError ? <div className="minimax-prompt-reference-error" role="alert">编译 Prompt 未完成：{promptCompileError}</div> : null}
       {!storyboardMode && enhancement?.error ? (
         <span
           key="enhance-error"

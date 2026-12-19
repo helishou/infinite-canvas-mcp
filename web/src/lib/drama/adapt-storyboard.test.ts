@@ -128,73 +128,28 @@ test("体检标出空画面、缺说话人、非法时长", () => {
     assert.ok(issues.some(text => text.includes("时长必须大于 0")));
 });
 
-test("接入画布：全部 ready 时跳过编译，直接准备并同步", async () => {
+test("同步未撰写提示词的 Clip 到画布：只发布一次并创建可编辑节点", async () => {
     const calls: string[] = [];
     const result = await promoteStoryboardToCanvas({
-        segmentTargets: async () => [{ id: "segment:c1", status: "ready" }, { id: "segment:c2", status: "complete" }],
-        publish: async () => { calls.push("publish"); return { publishedVersion: 1 }; },
-        compile: async () => { calls.push("compile"); return { operationId: "op" }; },
-        pollCompilation: async () => { calls.push("poll"); return { status: "succeeded", preparedId: "p" }; },
-        applyCompilation: async () => { calls.push("apply"); },
-        prepareTargets: async targets => { calls.push(`prepare:${targets.join(",")}`); },
-        syncClips: async () => { calls.push("sync"); },
-    });
-    assert.equal(result.segments, 2);
-    assert.ok(!calls.includes("publish"), "不应重新发布");
-    assert.ok(!calls.includes("compile"));
-    assert.deepEqual(calls.filter(c => c.startsWith("prepare")), ["prepare:segment:c1,segment:c2"]);
-    assert.ok(calls.includes("sync"));
-});
-
-test("接入画布：未就绪时走 发布→编译→轮询→应用→再发布，然后准备同步", async () => {
-    const calls: string[] = [];
-    let rounds = 0;
-    const result = await promoteStoryboardToCanvas({
-        segmentTargets: async () => {
-            rounds += 1;
-            return rounds <= 1
-                ? [{ id: "segment:c1", status: "blocked", blockers: ["缺少编译提示词"] }]
-                : [{ id: "segment:c1", status: "ready" }];
+        segmentIds: async () => ["c1", "c2"],
+        ensureCanvas: async () => { calls.push("ensure"); },
+        publish: async () => { calls.push("publish"); },
+        syncClips: async options => {
+            assert.deepEqual(options, { allowBlocked: true, allowEmptySegment: true });
+            calls.push("sync");
         },
-        publish: async () => { calls.push("publish"); return { publishedVersion: calls.filter(c => c === "publish").length }; },
-        compile: async () => { calls.push("compile"); return { operationId: "op-1" }; },
-        pollCompilation: async () => { calls.push("poll"); return { status: "succeeded", preparedId: "p-1" }; },
-        applyCompilation: async preparedId => { calls.push(`apply:${preparedId}`); },
-        prepareTargets: async () => { calls.push("prepare"); },
-        syncClips: async () => { calls.push("sync"); },
-    }, step => calls.push(`step:${step}`));
-    assert.equal(result.segments, 1);
-    assert.equal(calls.filter(c => c === "publish").length, 2, "apply 前后各发布一次");
-    assert.ok(calls.includes("apply:p-1"));
-    assert.ok(calls.includes("sync"));
+    });
+    assert.deepEqual(result, { segments: 2 });
+    assert.deepEqual(calls, ["ensure", "publish", "sync"]);
 });
 
-test("接入画布：编译失败时给出阻塞原因", async () => {
-    await assert.rejects(
-        () => promoteStoryboardToCanvas({
-            segmentTargets: async () => [{ id: "segment:c1", status: "blocked", blockers: ["x"] }],
-            publish: async () => ({ publishedVersion: 1 }),
-            compile: async () => ({ operationId: "op" }),
-            pollCompilation: async () => ({ status: "blocked", blockedMessage: "提示词为空" }),
-            applyCompilation: async () => {},
-            prepareTargets: async () => {},
-            syncClips: async () => {},
-        }),
-        /提示词为空/,
-    );
-});
-
-test("接入画布：同步前仍有阻塞目标则报出第一条 blocker", async () => {
-    await assert.rejects(
-        () => promoteStoryboardToCanvas({
-            segmentTargets: async () => [{ id: "segment:c1", status: "blocked", blockers: ["请选择图片模型"] }],
-            publish: async () => ({ publishedVersion: 1 }),
-            compile: async () => ({ operationId: "op" }),
-            pollCompilation: async () => ({ status: "succeeded", preparedId: "p" }),
-            applyCompilation: async () => {},
-            prepareTargets: async () => {},
-            syncClips: async () => {},
-        }),
-        /请选择图片模型/,
-    );
+test("同步画布：没有 Clip 或发布失败时，不启动后续写入", async () => {
+    const forbidden = async () => { assert.fail("unexpected write"); };
+    await assert.rejects(promoteStoryboardToCanvas({
+        segmentIds: async () => [], ensureCanvas: forbidden, publish: forbidden, syncClips: forbidden,
+    }), /还没有 Clip/);
+    await assert.rejects(promoteStoryboardToCanvas({
+        segmentIds: async () => ["c1"], ensureCanvas: async () => {},
+        publish: async () => { throw new Error("REVISION_CONFLICT"); }, syncClips: forbidden,
+    }), /REVISION_CONFLICT/);
 });

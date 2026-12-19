@@ -972,32 +972,6 @@ export type ProductionCompilationStatus = {
     mediaSubmitted: false;
 };
 export type ProductionCompilationDiagnostic = { code?: string; severity?: string; path?: string; targetId?: string; shotId?: string; affectedTargets?: string[]; message?: string; blockingActions?: string[]; blocksCompilation?: boolean; nextAction?: unknown };
-export function compileProduction(target: ProductionTarget, expectedRevision: number, operationId: string, scope?: { sceneId?: string; targetIds?: string[] }) {
-    return request<{ ok: boolean; compilation: ProductionCompilationStatus }>("POST", `${productionPath(target)}/compile`, { expectedRevision, operationId, ...(scope ? { scope } : {}) });
-}
-export function fetchProductionCompilation(target: ProductionTarget, operationId: string, view: "status" | "targets" | "diagnostics" = "status", extra?: { offset?: number; pageSize?: number }) {
-    const query = new URLSearchParams({ view, ...(extra?.offset === undefined ? {} : { offset: String(extra.offset) }), ...(extra?.pageSize === undefined ? {} : { pageSize: String(extra.pageSize) }) });
-    return request<{ ok: boolean; compilation: ProductionCompilationStatus & { items?: ProductionCompilationDiagnostic[]; total?: number; nextOffset?: number | null } }>("GET", `${productionPath(target)}/compilations/${encodeURIComponent(operationId)}?${query.toString()}`);
-}
-export function applyProductionCompilation(target: ProductionTarget, preparedId: string) {
-    const path = `${productionPath(target)}/apply-compilation`;
-    const apply = () => request<{ ok: boolean; receipt: { revision: number; sourceHash?: string; operationId: string; replayed?: boolean; publishedVersion?: number; referenceSync?: Array<{ targetId: string; status: string; referenceCount?: number }>; mediaSubmitted: false } }>("POST", path, { preparedId });
-    return (async () => {
-        // A stable dev proxy's BACKEND_RELOADING response is issued before the
-        // write reaches Backend. Keep the same preparedId and retry briefly so
-        // a watch reload between compile completion and apply does not surface
-        // as a failed compilation. Other 503s (including unknown outcomes) are
-        // never retried here.
-        for (let retry = 0; ; retry++) {
-            try { return await apply(); }
-            catch (error) {
-                if (!(error instanceof BackendApiError) || error.status !== 503
-                    || error.details.code !== "BACKEND_RELOADING" || retry >= 3) throw error;
-                await new Promise(resolve => setTimeout(resolve, 1000));
-            }
-        }
-    })();
-}
 export function fetchEpisodeProductionRun(episodeId: ProductionTarget, version: number) { return request<{ ok: boolean; run: { status: string; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string }>; error: string | null } | null }>("GET", `${productionPath(episodeId)}/runs/${version}`); }
 export type ProductionReadinessTarget = { id: string; targetId: string; kind: "asset" | "keyframe" | "segment"; title: string; status: "ready" | "blocked" | "needs_review" | "complete"; blockers: string[]; warnings?: string[]; artifactId?: string; executionTargets?: string[]; notice?: string };
 export type ProductionPresentation = { key: string; workId: string; owner: { kind: "canvas" | "episode" | "scene"; id: string }; aliases?: string[]; workspace: "overview" | "story" | "assets" | "shots" | "continuity" | "production" | "advanced"; action: "author" | "compile" | "produce" | "review" | "deliver" | "blocked"; targetKind?: string; targetId?: string; canvasId?: string; nodeId?: string; segmentId?: string; runId?: string; taskId?: string; status: "ready" | "working" | "needs_review" | "blocked" | "complete"; reason?: string };

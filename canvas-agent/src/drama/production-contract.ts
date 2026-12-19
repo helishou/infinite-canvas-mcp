@@ -291,8 +291,6 @@ export const productionCompileSchema = z.object({
     apply: z.boolean().optional().describe("true 时编译成功后自动应用；轮询 production_get_compilation 的 applyStatus 直到 applied 或 failed"),
 }).strict();
 /** Execution requests require a stable identity so callers can recover queued work after a lost response. */
-export const productionCompileSubmissionSchema = productionCompileSchema.extend({ operationId: id });
-export const productionApplyCompilationSchema = z.object({ preparedId: z.string().uuid() }).strict();
 export const promptSourceMapSchema = z.object({
     version: z.literal(1), offsetUnit: z.literal("utf16"), segmentId: id, sourceHash: hash, promptHash: hash,
     entries: z.array(z.object({
@@ -987,7 +985,7 @@ export const productionOperationSchema = z.discriminatedUnion("type", [
     z.object({ type: z.literal("review_keyframe"), shotId: id, verdict: z.enum(["auto-accepted", "needs-redo"]), evidence: z.string().min(1) }).strict(),
 ]);
 
-const productionOperationInputSchema = productionOperationSchema.superRefine((operation, context) => {
+function validateProductionOperationInput(operation: z.infer<typeof productionOperationSchema>, context: z.RefinementCtx) {
     if (operation.type === "set_segment_subject_look" && (Boolean(operation.storageKey) === Boolean(operation.shotLooks)
         || operation.shotLooks && operation.fromStorageKey)) context.addIssue({
         code: z.ZodIssueCode.custom, message: "使用 storageKey 或逐镜 shotLooks，不可混用",
@@ -1009,9 +1007,20 @@ const productionOperationInputSchema = productionOperationSchema.superRefine((op
     for (const field of Object.keys(operation.patch)) if (!allowed.has(field)) {
         context.addIssue({ code: z.ZodIssueCode.custom, path: ["patch", field], message: `实体 ${operation.entity} 不允许修改字段 ${field}` });
     }
-});
+}
+const productionOperationInputSchema = productionOperationSchema.superRefine(validateProductionOperationInput);
 
 export const productionEditSchema = z.object({ operationId: id, orchestrationIntentHash: hash.optional(), expectedRevision: z.number().int().min(0).optional().describe("可省略：省略时不做基线比较（服务端在事务内以当前 revision 提交）。局部返修打包（patch_director_source + set_director_clip_prompt）无需先读 revision；传入时仅拒绝比库内更新的基线"), ops: z.array(productionOperationInputSchema).min(1), adoptions: z.array(z.object({ taskId: id, artifactHash: hash }).strict()).min(1).optional() }).strict();
+// Public write contracts exclude retired refresh operations. The Backend still
+// recognizes old request shapes so it can return the specific retirement error.
+const activeProductionOperationOptions = productionOperationSchema.options.filter(option =>
+    option.shape.type.value !== "request_director_clip_refresh" && option.shape.type.value !== "request_director_shot_refresh");
+// Use the wider static type at the shared validation boundary. The runtime
+// discriminants (including JSON Schema export) remain the filtered set.
+export const activeProductionOperationSchema = z.discriminatedUnion("type", [activeProductionOperationOptions[0], ...activeProductionOperationOptions.slice(1)]) as unknown as typeof productionOperationSchema;
+export const activeProductionEditSchema: typeof productionEditSchema = productionEditSchema.extend({
+    ops: z.array(activeProductionOperationSchema.superRefine(validateProductionOperationInput)).min(1),
+});
 export const productionPublishSchema = z.object({ operationId: id, expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；发布按当前目标输入与发布版本检查，不因无关 revision 增长拒绝"), stage: z.enum(["script", "shots", "director"]), scope: productionCompilationScopeSchema.optional() }).strict();
 export const directorRunStartSchema = z.object({ runId: id, idempotencyKey: id, workId: id.optional(), expectedRevision: z.number().int().min(0).describe("读取制作稿的基线 revision；运行按所选目标的冻结输入校验"), version: z.number().int().min(0).default(0), inputBasis: z.enum(["canvas", "published"]).default("canvas"), expectedCanvasRevision: z.number().int().nonnegative().optional().describe("读取画布输入的基线 revision；不作为全局写锁"), expectedPlanHash: hash.optional().describe("生成预检返回的目标输入 manifest；传入时用于拒绝目标输入已变化的提交"), targets: z.array(id).min(1), scope: z.enum(["selected", "all_ready"]).default("selected") }).strict();
 export const directorRunControlSchema = z.object({ runId: id }).strict();
@@ -1038,8 +1047,8 @@ export const productionContinuityCheckSchema = z.object({ expectedRevision: z.nu
 // rather than disappearing into a transport-level schema error. Describe the
 // action-specific required revision so callers can construct a valid request.
 export const productionPreflightSchema = z.object({
-    action: z.enum(["edit", "publish", "compile", "generate"]),
-    request: z.record(z.unknown()).describe("按 action 传完整请求：compile 需 expectedRevision；edit/publish 需 operationId 和 expectedRevision；generate 需 runId、idempotencyKey、expectedRevision 和 targets。后端返回诊断，不要把 request 字段放在 request 外层。"),
+    action: z.enum(["edit", "publish", "generate"]),
+    request: z.record(z.unknown()).describe("按 action 传完整请求：edit/publish 需 operationId 和 expectedRevision；generate 需 runId、idempotencyKey、expectedRevision 和 targets。后端返回诊断，不要把 request 字段放在 request 外层。"),
 }).strict();
 type ProductionPreflightRequest =
     | { action: "edit"; request: z.infer<typeof productionEditSchema> }

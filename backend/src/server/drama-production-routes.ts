@@ -11,7 +11,7 @@ import type { EpisodeProductionRunner } from "../drama/production-runner.js";
 import { getProductionContract } from "@basketikun/canvas-agent/skills/acheng";
 import { productionSceneWorkHttpSchemas, productionWorkspaceSchemas, productionContractQuerySchema, validateProductionContractQuery } from "@basketikun/canvas-agent/drama/production-contract";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
-import { productionCompileSchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionReadSchema, projectProductionRead, projectProductionVersion, validateProductionSourceFields } from "@basketikun/canvas-agent/drama/production-contract";
+import { productionPreflightSchema, productionReadSchema, projectProductionRead, projectProductionVersion, validateProductionSourceFields } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { deriveSegmentStates, segmentPromptStatus, withSegmentState, type SegmentStateBinding, type SegmentStateClip, type SegmentStateRuntime } from "../drama/segment-state.js";
 import { applySegmentReferenceOverrides } from "../drama/clip-inputs.js";
@@ -516,12 +516,6 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             } catch (error) { handle(res, error); }
         });
     }
-    router.post<Record<string, string>>(`${base}/compile`, (req, res) => {
-        try {
-            const input = productionCompileSubmissionSchema.parse(req.body);
-            res.json({ ok: true, compilation: compilations.enqueue(req.params.episodeId, base, input.operationId, input.expectedRevision, undefined, input.scope, input.apply === true) });
-        } catch (error) { handle(res, error); }
-    });
     for (const action of ["start", "resume", "pause", "review"] as const) router.post<Record<string, string>>(`${base}/scene-work/${action}`, async (req, res) => {
         try {
             const input = productionSceneWorkHttpSchemas[action].parse({ ...req.body, kind: base.startsWith("/canvas") ? "canvas" : "episode", id: req.params.episodeId });
@@ -564,12 +558,6 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         try {
             const query = z.object({ view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.coerce.number().int().nonnegative().default(0), pageSize: z.coerce.number().int().positive().optional() }).strict().parse(queryWithoutToken(req.query));
             res.json({ ok: true, compilation: refreshes.inspect(req.params.episodeId, req.params.operationId, query.view, query.offset, query.pageSize) || compilations.getCompilation(req.params.episodeId, base, req.params.operationId, query.view, query.offset, query.pageSize) });
-        } catch (error) { handle(res, error); }
-    });
-    router.post<Record<string, string>>(`${base}/apply-compilation`, async (req, res) => {
-        try {
-            const input = productionApplyCompilationSchema.parse(req.body);
-            res.json({ ok: true, receipt: await compilations.apply(req.params.episodeId, base, input.preparedId) });
         } catch (error) { handle(res, error); }
     });
     router.get<Record<string, string>>(`${base}/bindings`, (req, res) => {
@@ -619,10 +607,8 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
     });
     router.post<Record<string, string>>(`${base}/preflight`, async (req, res) => {
         try {
-            if (req.body?.action === "compile") {
-                const input = productionCompileSchema.parse(req.body.request);
-                res.json({ ok: true, preflight: await compilations.preflight(req.params.episodeId, input.expectedRevision, input.director, input.scope) });
-            } else res.json({ ok: true, preflight: await service.preflight(req.params.episodeId, req.body) });
+            const input = productionPreflightSchema.parse(req.body);
+            res.json({ ok: true, preflight: await service.preflight(req.params.episodeId, input) });
         }
         catch (error) { handle(res, error); }
     });

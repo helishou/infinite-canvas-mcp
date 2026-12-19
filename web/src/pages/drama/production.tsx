@@ -1,4 +1,3 @@
-import { diagnosticTouches, mergeScopedCompilationDiagnostics, orderedCompilationDiagnostics, targetCompileReasons } from "./compilation-diagnostics";
 import { matchesProductionAssetNode } from "./production-asset-identity";
 import { withH3ParameterEdits } from "@basketikun/canvas-agent/plugins/minimax-h3/runtime-params";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -9,7 +8,7 @@ import { nanoid } from "nanoid";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams, createSearchParams } from "react-router-dom";
 import { useShallow } from "zustand/react/shallow";
-import { blocksCompilationDiagnostic, isSubjectPromptAssembly, productionEntities, productionSceneEntries, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
+import { isSubjectPromptAssembly, productionEntities, productionSceneEntries, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { backendConnection } from "@/lib/backend-connection";
 import { ensureCanvasDraftLease, getCanvasDraftSessionId } from "@/lib/canvas/canvas-draft-session";
 import { exportAchengDeliveryBundle } from "@/lib/acheng-delivery-export";
@@ -39,7 +38,6 @@ import {
   checkProductionContinuity, fetchProductionContinuity, type ProductionContinuity,
   resumeProductionBatch, startProductionRun, type DramaEpisode, type EpisodeProduction,
   type ProductionBatch, type ProductionReadiness, type ProductionTarget, type ProductionCanvasContext,
-  compileProduction, fetchProductionCompilation, applyProductionCompilation, type ProductionCompilationStatus, type ProductionCompilationDiagnostic,
   prepareProductionTargets, arrangeProductionScene, ensureSharedAssetCanvas, fetchProductionCanvasContext,
   previewProductionSharedAssetPromotion, promoteExistingProductionSharedAsset,
   backendMediaUrl, startCanvasGeneration, fetchBackendTasks, isBackendAvailabilityError, type BackendRuntimeTask,
@@ -51,7 +49,6 @@ import { registerProductionPromptEditor, registerProductionBoundaryEditor, regis
 import { commandNeedsRecovery, commandFailureRecord, normalizeCommandRecovery, commandErrorSummary } from "./production-command-recovery";
 import { productionNavigationGroups, productionTargetTitle, productionWorkspaceQuery, productionWorkspaces, type ProductionWorkspaceScope } from "./production-workspace";
 import { ProductionWorkspaceBreadcrumb, ProductionWorkspaceNavigation } from "./production-workspace-navigation";
-import { continuityDiagnosticLocations, frameTimecode } from "./continuity-diagnostic-context";
 import { createManualDirectorAsset } from "./manual-director-assets";
 import { assetCanvasScope } from "./asset-scope";
 
@@ -60,7 +57,6 @@ type PendingCommand = { operationId: string; expectedRevision: number; status: "
   | { kind: "prepare"; targets: string[] } | { kind: "arrange"; sceneId: string }
 );
 type PendingRunStart = { inputBasis?: "canvas" | "published"; expectedCanvasRevision?: number; expectedPlanHash?: string; runId: string; idempotencyKey: string; workId?: string; expectedRevision: number; version: number; targets: string[]; scope: "selected" | "all_ready" };
-type PendingCompilation = { operationId: string; expectedRevision: number; scope?: { sceneId?: string; targetIds?: string[] } };
 type VersionItem = { version: number; stage: string; createdAt: string };
 function sourceDraftDiffersFromSaved(key: string, value: string, director: NonNullable<EpisodeProduction["draft"]["director"]>) {
   const source = director.source as Record<string, any>;
@@ -213,13 +209,6 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
   const lastAutoReceiptCheckRef = useRef("");
   const [pendingRunStart, setPendingRunStart] = useState<PendingRunStart | null>(null);
   const pendingRunStartRef = useRef<PendingRunStart | null>(null);
-  const [pendingCompilation, setPendingCompilation] = useState<PendingCompilation | null>(null);
-  const pendingCompilationRef = useRef<PendingCompilation | null>(null);
-  const [compiling, setCompiling] = useState(false);
-  const [compileError, setCompileError] = useState("");
-  const [compileNotice, setCompileNotice] = useState("");
-  const [compileDiagnostics, setCompileDiagnostics] = useState<ProductionCompilationDiagnostic[]>([]);
-  const [compileTargets, setCompileTargets] = useState<{ sourceHash: string; engineRuntimeId?: string; compilerHash?: string; items: Array<{ targetId: string; status: string }>; notReadyTargetIds?: string[] }>();
   const startingRunRef = useRef(false);
   const preparingClipRef = useRef(false);
   const [preparingClip, setPreparingClip] = useState(false);
@@ -503,10 +492,6 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
       if (sequence !== remoteSequence.current) return prod.production;
       const observed = observedProductionRevision.current;
       if (!observed || observed.episodeId !== prod.production.episodeId || prod.production.revision > observed.revision) {
-        // Compile errors describe the source revision that produced them. A
-        // newer saved/applied draft makes that local error obsolete.
-        setCompileError("");
-        setCompileNotice("");
       }
       observedProductionRevision.current = { episodeId: prod.production.episodeId, revision: prod.production.revision };
       setProduction(previous => !previous || previous.episodeId !== prod.production.episodeId || prod.production.revision > previous.revision ? prod.production : previous); setReadiness(previous => previous && previous.revision === ready.readiness.revision && previous.canvasRevision !== undefined && ready.readiness.canvasRevision !== undefined && previous.canvasRevision > ready.readiness.canvasRevision ? previous : ready.readiness); if (continuityRead && continuity) finishContinuityRead(continuityRead, continuity.continuity); if (history) setVersions(history.versions); setBatches(runHistory.runs); setBatchesLoadedFor(continuityOwnerKey);
@@ -522,262 +507,6 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
       if (refreshQueued.current) { refreshQueued.current = false; void refreshRemote(); }
     }
   }, [target, canvasId, workspace, beginContinuityRead, finishContinuityRead, production?.draft.director?.source.segments, production?.draft.director?.assets, canvasNodes, productionContext?.owner]);
-
-  const refreshCompilationProjection = useCallback(async () => {
-    const [prod, ready] = await Promise.all([fetchEpisodeProduction(target), fetchProductionReadiness(target)]);
-    setProduction(previous => !previous || previous.episodeId !== prod.production.episodeId || prod.production.revision > previous.revision ? prod.production : previous);
-    setReadiness(previous => previous && previous.revision > ready.readiness.revision ? previous : ready.readiness);
-    return prod.production;
-  }, [target]);
-
-  const persistPendingCompilation = (value: PendingCompilation | null) => {
-    pendingCompilationRef.current = value;
-    setPendingCompilation(value);
-  };
-
-  const runProductionCompile = async (sceneId?: string, targetId?: string, requestedTargetIds?: string[]) => {
-    if (compiling || !production?.draft.director) return;
-    setCompiling(true);
-    setCompileError("");
-    setCompileNotice("");
-    let compileRequestStarted = false;
-    try {
-      // The page can receive the production snapshot before its initial load
-      // finishes. Verify the real session lease here instead of treating the
-      // later UI draftKey state update as compile readiness.
-      await ensureCanvasDraftLease();
-      let compileSource = production;
-      let pending = pendingCompilationRef.current;
-      if (!pending) {
-        if (pendingCommandRef.current) {
-          setCompileError(pendingCommandMessage(pendingCommandRef.current));
-          return;
-        }
-        // Compilation consumes the saved Backend source. Keep local edits intact,
-        // including drafts for other Clips while updating the selected Clip.
-        // Compile the canvas state the user just saved through this page, not a stale
-        // Backend projection. Recovery keeps the original frozen operation unchanged.
-        if (canvasId) await flushCanvasProjectBeforeGeneration(canvasId);
-        compileSource = (await fetchEpisodeProduction(target)).production;
-        setProduction(previous => !previous || previous.episodeId !== compileSource.episodeId || compileSource.revision > previous.revision ? compileSource : previous);
-        const sourceSegments = productionSegments(compileSource);
-        if (targetId && sourceSegments.some(segment => String(segment.id) === targetId && segment.locked === true)) {
-          setCompileNotice(t("director.atomic.clipLocked"));
-          return;
-        }
-        const sourceShots = compileSource.draft.director?.source.shots as Array<Record<string, any>> | undefined;
-        const sceneShotIds = sceneId ? new Set((sourceShots || []).filter(shot => String(shot.scene_id || "") === sceneId).map(shot => String(shot.id))) : undefined;
-        const eligibleClipIds = sourceSegments.filter(segment => segment.locked !== true
-          && (!targetId || String(segment.id) === targetId)
-          && (!requestedTargetIds || requestedTargetIds.includes(String(segment.id)))
-          && (!sceneShotIds || (segment.shot_ids || []).some((id: string) => sceneShotIds.has(String(id)))))
-          .map(segment => String(segment.id));
-        if (!eligibleClipIds.length) {
-          setCompileNotice(t("director.atomic.noUnlockedClips"));
-          return;
-        }
-        pending = { operationId: `compile-${nanoid(14)}`, expectedRevision: compileSource.revision, scope: { targetIds: eligibleClipIds } };
-        await persistPendingCompilation(pending);
-      }
-      compileRequestStarted = true;
-      const started = await compileProduction(target, pending.expectedRevision, pending.operationId, pending.scope);
-      let status: ProductionCompilationStatus = started.compilation;
-      let waitedMs = 0;
-      let pollDelayMs = 1200;
-      const maxWaitMs = 600 * 1200;
-      while (["queued", "running"].includes(status.status) && waitedMs < maxWaitMs) {
-        const delayMs = Math.min(pollDelayMs, maxWaitMs - waitedMs);
-        await new Promise(resolve => window.setTimeout(resolve, delayMs));
-        waitedMs += delayMs;
-        status = (await fetchProductionCompilation(target, pending.operationId)).compilation;
-        pollDelayMs = Math.min(5000, Math.ceil(pollDelayMs * 1.6));
-      }
-      const diagnostics: ProductionCompilationDiagnostic[] = [];
-      if (status.diagnosticCount) {
-        let offset = 0;
-        while (true) {
-          const page = (await fetchProductionCompilation(target, pending.operationId, "diagnostics", { offset, pageSize: 100 })).compilation;
-          const pageItems = page.items || [];
-          diagnostics.push(...pageItems);
-          if (!pageItems.length || page.nextOffset == null || page.nextOffset <= offset) break;
-          offset = page.nextOffset;
-        }
-      }
-      const targetResponse = status.targetCount
-        ? await fetchProductionCompilation(target, pending.operationId, "targets", { pageSize: 100 }) : undefined;
-      const compilationTargets = (targetResponse?.compilation.items || []) as Array<ProductionCompilationDiagnostic & { status?: string }>;
-      const targetItems = compilationTargets.filter((item): item is ProductionCompilationDiagnostic & { targetId: string; status: string } => Boolean(item.targetId && item.status));
-      const notReadyTargetIds = targetItems.filter(item => item.status !== "ready").map(item => item.targetId);
-      const touchedCompileScopeIds = new Set([...(pending.scope?.targetIds || []).map(String), ...targetItems.map(item => String(item.targetId))]);
-      const engineRuntimeId = status.engineRuntimeId ?? compileSource.draft.director?.engine.runtimeId;
-      const compilerHash = status.compilerHash ?? compileSource.draft.director?.engine.compilerHash;
-      const sameCompileBasis = compileTargets?.sourceHash === status.sourceHash
-        && compileTargets.engineRuntimeId === engineRuntimeId
-        && compileTargets.compilerHash === compilerHash;
-      const previousNotReady = sameCompileBasis ? (compileTargets.notReadyTargetIds || []).filter(id => !touchedCompileScopeIds.has(String(id))) : [];
-      const failedCompileScopeIds = new Set([...previousNotReady, ...notReadyTargetIds].map(String));
-      const compileSourceValue = compileSource.draft.director?.source as Record<string, any> | undefined;
-      for (const segment of Array.isArray(compileSourceValue?.segments) ? compileSourceValue!.segments : []) {
-        if (touchedCompileScopeIds.has(String(segment.id))) for (const shotId of Array.isArray(segment.shot_ids) ? segment.shot_ids : []) touchedCompileScopeIds.add(String(shotId));
-        if (!failedCompileScopeIds.has(String(segment.id))) continue;
-        for (const shotId of Array.isArray(segment.shot_ids) ? segment.shot_ids : []) failedCompileScopeIds.add(String(shotId));
-      }
-      const diagnosticsForView = mergeScopedCompilationDiagnostics(compileDiagnostics, diagnostics, touchedCompileScopeIds, !pending.scope);
-      const orderedDiagnostics = orderedCompilationDiagnostics(diagnosticsForView, failedCompileScopeIds);
-      setCompileDiagnostics(orderedDiagnostics);
-      const recordSyncedTargets = (referenceSync?: Array<{ targetId: string; status: string }>) => {
-        if (!status.sourceHash) return;
-        const hasSyncReceipt = Array.isArray(referenceSync), synced = new Set((referenceSync || []).filter(item => item.status === "ready").map(item => item.targetId));
-        const items = hasSyncReceipt ? targetItems.filter(item => item.status === "ready" && synced.has(item.targetId)).map(item => ({ targetId: item.targetId, status: "ready" })) : [];
-        const touchedIds = new Set((hasSyncReceipt ? targetItems : targetItems.filter(item => item.status !== "ready")).map(item => item.targetId));
-        const newlyNotReadyIds = targetItems.filter(item => item.status !== "ready" || hasSyncReceipt && !synced.has(item.targetId)).map(item => item.targetId);
-        setCompileTargets(current => {
-          const previous = current?.sourceHash === status.sourceHash
-            && current.engineRuntimeId === engineRuntimeId
-            && current.compilerHash === compilerHash
-            ? current
-            : { sourceHash: status.sourceHash, engineRuntimeId, compilerHash, items: [], notReadyTargetIds: [] as string[] };
-          const readyItems = [...previous.items.filter(item => !touchedIds.has(item.targetId)), ...items];
-          const notReady = new Set((previous.notReadyTargetIds || []).filter(id => !touchedIds.has(id)));
-          for (const id of newlyNotReadyIds) notReady.add(id);
-          return { sourceHash: status.sourceHash, engineRuntimeId, compilerHash, items: readyItems, ...(notReady.size ? { notReadyTargetIds: [...notReady] } : {}) };
-        });
-      };
-      const describe = (item: ProductionCompilationDiagnostic) => item.message?.trim() || "";
-      const clipContext = (items: ProductionCompilationDiagnostic[]) => [...new Set(items.map(item => item.targetId).filter((id): id is string => Boolean(id)))].map(id => {
-        const index = productionSegments(compileSource).findIndex(segment => String(segment.id) === id);
-        if (index >= 0) return t("director.studio.clipNumber", { number: index + 1 });
-        const source = compileSource.draft.director?.source as Record<string, any> | undefined;
-        const asset = (Array.isArray(source?.asset_plan) ? source!.asset_plan : []).find((item: Record<string, any>) => String(item.id) === id);
-        const assetName = String(asset?.asset_name || asset?.name || asset?.title || "").trim();
-        return assetName ? `素材「${assetName}」` : id;
-      }).join("、");
-      const diagnosticContext = (items: ProductionCompilationDiagnostic[]) => [...new Set(items.map(describe).filter(Boolean))].join("；");
-      const continuityLocationContext = (items: ProductionCompilationDiagnostic[]) => {
-        const source = compileSource.draft.director?.source as Record<string, any> | undefined;
-        if (!source) return "";
-        const fps = Number(source.fps_num || 24) / Number(source.fps_den || 1);
-        return continuityDiagnosticLocations(source, items).map(location => {
-          const clipIndex = productionSegments(compileSource).findIndex(segment => String(segment.id) === location.segmentId);
-          const clip = clipIndex >= 0 ? `${t("director.studio.clipNumber", { number: clipIndex + 1 })}（${location.segmentId}）` : location.segmentId;
-          return t("director.atomic.compileFrameLocation", {
-            clip, shot: `${location.shotTitle} (${location.shotId})`,
-            start: frameTimecode(location.startFrame, fps), end: frameTimecode(location.endFrameExclusive, fps),
-            firstFrame: location.startFrame + 1, lastFrame: location.endFrameExclusive,
-          });
-        }).join("；");
-      };
-      const appendContinuityLocations = (message: string, items: ProductionCompilationDiagnostic[]) => {
-        const locations = continuityLocationContext(items);
-        return locations ? `${message}\n${t("director.atomic.compileFrameRangeHint", { locations })}` : message;
-      };
-      const continuitySummary = (items: ProductionCompilationDiagnostic[]) => {
-        const affectedClipIds = [...new Set(items.flatMap(item => item.affectedTargets || []))];
-        const clipNames = affectedClipIds.map(id => {
-          const index = productionSegments(compileSource).findIndex(segment => String(segment.id) === id);
-          return index >= 0 ? `${t("director.studio.clipNumber", { number: index + 1 })}（${id}）` : id;
-        });
-        const count = affectedClipIds.length || new Set(items.map(item => item.targetId).filter(Boolean)).size || items.length;
-        const clips = clipNames.length ? `（${clipNames.join("、")}）` : "";
-        const message = items.some(item => item.code === "CONTINUITY_COVERAGE_MISSING")
-          ? t("director.atomic.compileHintContinuity", { count: t("director.atomic.compileAffectedCount", { count }), clips: clipNames.join("、"), evidence: diagnosticContext(items) })
-          : `${t("director.atomic.compileAffectedCount", { count })}${clips}：${diagnosticContext(items)}`;
-        return appendContinuityLocations(message, items);
-      };
-      const groupedDiagnostics = new Map<string, ProductionCompilationDiagnostic[]>();
-      for (const item of orderedDiagnostics) {
-        const relatedToNotReady = diagnosticTouches(item, failedCompileScopeIds);
-        const scope = relatedToNotReady ? "not-ready:" : "other:";
-        const key = item.code === "CONTINUITY_COVERAGE_MISSING" || item.code === "PROMPT_SOURCE_MAP_INVALID"
-          ? scope + item.code
-          : scope + (describe(item) || item.code || "unknown");
-        groupedDiagnostics.set(key, [...(groupedDiagnostics.get(key) || []), item]);
-      }
-      const warningDetails = [...groupedDiagnostics].slice(0, 10).map(([key, items]) => {
-        const affected = new Set(items.map(item => item.targetId).filter(Boolean));
-        const count = affected.size || items.length;
-        const countText = t("director.atomic.compileAffectedCount", { count });
-        if (items.some(item => item.code?.startsWith("CONTINUITY_"))) return continuitySummary(items);
-        if (key.endsWith("PROMPT_SOURCE_MAP_INVALID")) return t("director.atomic.compileHintSourceMap", { count: countText, clips: clipContext(items) });
-        return `${countText}：${describe(items[0]) || items[0].code || t("director.atomic.compileHintOther")}`;
-      });
-      const notReadyTargetReasons = (items: Array<ProductionCompilationDiagnostic & { targetId: string; status: string }>) => items.map(targetItem => {
-        const targetId = String(targetItem.targetId), scopeIds = new Set([targetId]);
-        const source = compileSource.draft.director?.source as Record<string, any> | undefined;
-        const sourceSegment = (Array.isArray(source?.segments) ? source!.segments : []).find((item: Record<string, any>) => String(item.id) === targetId);
-        for (const shotId of sourceSegment?.shot_ids || []) scopeIds.add(String(shotId));
-        const segment = productionSegments(compileSource).find(item => String(item.id) === targetId);
-        for (const shotId of segmentShotIds(segment || {})) scopeIds.add(String(shotId));
-        const reasons = targetCompileReasons(orderedDiagnostics, scopeIds);
-        const label = clipContext([targetItem]);
-        return `${label}：${reasons.length ? reasons.join("；") : t("director.atomic.compileTargetNoReason", { status: targetItem.status })}`;
-      });
-      const completionNotice = () => {
-        const warningNotice = status.verdict === "passed_with_warnings" && status.diagnosticCount
-          ? ` · ${t("director.atomic.compileWarnings", { count: status.diagnosticCount })}` : "";
-        const readyTargets = targetItems.filter(item => item.status === "ready");
-        const notReadyTargets = targetItems.filter(item => item.status !== "ready");
-        const clipIds = new Set(productionSegments(compileSource).map(segment => String(segment.id || "")).filter(Boolean));
-        const readyClipCount = readyTargets.filter(item => clipIds.has(String(item.targetId))).length;
-        const readyOtherTargetCount = readyTargets.length - readyClipCount;
-        const targetCount = status.targetCount || productionSegments(compileSource).length;
-        const resultNotice = targetItems.length && notReadyTargets.length
-          ? t("director.atomic.compilePartial", { ready: readyTargets.length, total: targetItems.length, notReady: notReadyTargets.length, clips: clipContext(notReadyTargets) })
-          : targetItems.length
-            ? readyClipCount > 0
-              ? readyOtherTargetCount > 0
-                ? t("director.atomic.compileDoneWithOtherTargets", { clips: readyClipCount, other: readyOtherTargetCount })
-                : t("director.atomic.compileDone", { count: readyClipCount })
-              : t("director.atomic.compileDoneTargets", { count: readyTargets.length })
-            : t("director.atomic.compileDoneTargets", { count: targetCount });
-        const causeNotice = notReadyTargets.length ? `\n${t("director.atomic.compileTargetCauseTitle")}\n${notReadyTargetReasons(notReadyTargets).join("\n")}` : "";
-        return resultNotice
-          + causeNotice + warningNotice + (warningDetails.length ? `\n\n${warningDetails.join("\n\n")}` : "");
-      };
-      if (status.application?.revision !== undefined) {
-        recordSyncedTargets(status.application.referenceSync);
-        await persistPendingCompilation(null);
-        skipProductionRefreshRevision.current = status.application.revision;
-        setCompileNotice(completionNotice());
-        await refreshCompilationProjection();
-        return;
-      }
-      if (status.status === "succeeded" && status.verdict !== "blocked" && status.preparedId) {
-        skipProductionRefreshRevision.current = compileSource.revision + 1;
-        const applied = await applyProductionCompilation(target, status.preparedId);
-        recordSyncedTargets(applied.receipt.referenceSync);
-        skipProductionRefreshRevision.current = applied.receipt.revision ?? skipProductionRefreshRevision.current;
-        await persistPendingCompilation(null);
-        setCompileNotice(completionNotice());
-        await refreshCompilationProjection();
-        return;
-      }
-      if (["succeeded", "blocked", "interrupted", "failed"].includes(status.status)) await persistPendingCompilation(null);
-      recordSyncedTargets();
-      const blocker = status.blockingDiagnostic;
-      const blockingItems = diagnostics.filter(blocksCompilationDiagnostic);
-      const blockingDetails = [...new Set(blockingItems.map(item => {
-        const matching = blockingItems.filter(candidate => candidate.code === item.code);
-        const affected = new Set(matching.map(candidate => candidate.targetId).filter(Boolean));
-        const count = affected.size || matching.length;
-        const countText = t("director.atomic.compileAffectedCount", { count });
-        if (matching.some(candidate => candidate.code?.startsWith("CONTINUITY_"))) return continuitySummary(matching);
-        if (item.code === "PROMPT_SOURCE_MAP_INVALID") return t("director.atomic.compileHintSourceMap", { count: countText, clips: clipContext(matching) });
-        return describe(item);
-      }).filter(Boolean))].slice(0, 10);
-      setCompileError(blockingDetails.length ? blockingDetails.join("\n") : blocker
-        ? describe(blocker)
-        : t("director.atomic.compileBlocked", { status: status.status === "succeeded" ? status.verdict : status.status }));
-    } catch (error) {
-      // 终局失败（连不上服务器 status 0、4xx 除 408）清掉待编译标记；只有可能已送达的
-      // 408/5xx 保留标记以便幂等续编。
-      const uncertain = error instanceof BackendApiError && (error.status === 408 || error.status >= 500);
-      if (compileRequestStarted && !uncertain) await persistPendingCompilation(null);
-      setCompileError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setCompiling(false);
-    }
-  };
 
   useEffect(() => {
     const onProductionEvent = (event: Event) => {
@@ -1535,9 +1264,11 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
           if (object.targetKind === "segment" && object.segmentId) {
             await startCanvasGeneration({ mode: "video", operation: "h3-run", projectId: canvasId, nodeId: object.nodeId, segmentId: object.segmentId });
           } else {
-            const artifact = director.artifacts.find(item => item.kind === "image" && item.targetId === assetId);
-            if (!artifact || artifact.status !== "ready") { open(object); message.info(t("productionCanvas.compileFirst")); return; }
-            await startCanvasGeneration({ mode: "image", projectId: canvasId, nodeId: object.nodeId, prompt: artifact.prompt });
+            const cards = director.source.asset_cards;
+            const savedCard = assetId && Array.isArray(cards) ? cards.find(card => String(card.asset_id || card.id || "") === assetId) : undefined;
+            const prompt = typeof savedCard?.prompt === "string" ? savedCard.prompt.trim() : "";
+            if (!prompt) { open(object); message.info(t("productionCanvas.saveAssetPromptFirst")); return; }
+            await startCanvasGeneration({ mode: "image", projectId: canvasId, nodeId: object.nodeId, prompt });
           }
         } catch (error) { fail(error); }
         finally { nodeActionInFlight.current = false; }
@@ -1595,19 +1326,6 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
     }
     return edit([operation]);
   };
-  // 局部保存统一追加 Clip 刷新：Backend 只对输入真正变化的 Clip 跑「校验 → 编译 → 应用」，
-  // 进度回到 production.clipRefreshes，由 Clip 状态展示，不再让界面自己假装在编译。
-  // 单批只允许一个刷新目标（Backend 对局部编辑有 CLIP_REFRESH_SCOPE 限制），取第一个命中项；
-  // 还没投影到画布的 Clip 不刷新，避免准备阶段出现无意义的返修阻塞。
-  const clipRefreshTarget = (segment: Record<string, any>) => Boolean(segment.id) && Array.isArray(canvasNodes)
-    && productionSegmentRuntimeMatches(canvasNodes as any, String(segment.id), productionContext?.owner).length > 0;
-  const clipRefreshOps = (segmentIds: readonly string[]): ProductionOperation[] => {
-    const current = production;
-    if (!current?.draft.director || !isSubjectPromptAssembly(current.draft.director.source)) return [];
-    const ids = new Set(segmentIds.map(String));
-    return productionSegments(current).filter(segment => ids.has(String(segment.id)) && clipRefreshTarget(segment)).slice(0, 1)
-      .map(segment => ({ type: "request_director_clip_refresh" as const, segmentId: String(segment.id) }));
-  };
   const saveV2Shot = async (shotId: string, patch: Record<string, unknown>, keyframes?: Extract<ProductionOperation, { type: "set_director_shot_keyframes" }>["keyframes"], utterances?: Extract<ProductionOperation, { type: "set_director_shot_utterances" }>["utterances"]) => {
     const ops: ProductionOperation[] = [];
     const { performance, combat, ...rest } = patch;
@@ -1634,7 +1352,6 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
     const expectedRefreshRevision = production ? production.revision + 1 : null;
     if (lockOnly && expectedRefreshRevision !== null) skipProductionRefreshRevision.current = expectedRefreshRevision;
     const ops: ProductionOperation[] = [{ type: "patch_director_source", entity, ...(id ? { id } : {}), patch }];
-    if (entity === "segment" && id && !lockOnly) ops.push(...clipRefreshOps([id]));
     const saved = await edit(ops);
     if (!saved && lockOnly && skipProductionRefreshRevision.current === expectedRefreshRevision) skipProductionRefreshRevision.current = null;
     return saved;
@@ -1643,7 +1360,7 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
   const patchSources = async (patches: Array<{ entity: "segment"; id: string; patch: Record<string, unknown> }>) => {
     if (!patches.length) return true;
     const lockOnly = patches.every(({ patch }) => Object.keys(patch).length > 0 && Object.keys(patch).every(key => key === "locked" || key === "preLockNoiseSeedMode"));
-    // 内部调用方恒为锁定补丁；一旦混入其它字段，宁可拒绝也不静默跳过 clipRefreshOps。
+    // 内部调用方恒为锁定补丁；一旦混入其它字段，直接拒绝以保留正确的变更范围。
     if (!lockOnly) return false;
     const expectedRefreshRevision = production ? production.revision + 1 : null;
     if (expectedRefreshRevision !== null) skipProductionRefreshRevision.current = expectedRefreshRevision;
@@ -1796,8 +1513,6 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
     return saved;
   };
   const setBoundary = async (boundary: NonNullable<EpisodeProduction["draft"]["director"]>["boundaries"][number]) => edit([{ type: "set_director_boundary", boundary }]);
-  const setH3Boundary = async (boundary: NonNullable<EpisodeProduction["draft"]["director"]>["boundaries"][number]) =>
-    edit([{ type: "set_director_boundary", boundary }, ...clipRefreshOps([String(boundary.from)])]);
   const setWorkflow = async (patch: Partial<NonNullable<EpisodeProduction["draft"]["director"]>["workflow"]>) => edit([{ type: "set_director_workflow", patch }]);
   const answerDecision = async (decisionId: string, answer: string) => {
     const latest = await fetchEpisodeProduction(target).then(value => value.production);
@@ -2125,7 +1840,7 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
       if (!ops.length) return { sourceSaved: true };
       return { sourceSaved: await edit(ops) };
     });
-  }, [production, canvasId, setH3Boundary, edit]);
+  }, [production, canvasId, edit]);
 
   // H3 工作台与制作台共用的 Clip 成员操作：在锚点 Clip 边界插入新 Clip 及其首镜，走同一命令日志。
   useEffect(() => {
@@ -2319,9 +2034,8 @@ export function ProductionEditor({ owner, dialog = false, studioContinuity = fal
               onRemoveSharedAsset={assetId => edit([{ type: "remove_shared_director_asset", id: assetId }])}
               onSaveV2Shot={saveV2Shot} onRepartitionClips={repartitionV2} onEditShot={editV2Shot}
               onOpenSharedAsset={(assetId, title) => void openSharedAsset(assetId, title).catch(fail)} onPromoteExistingSharedAsset={(assetId, title) => void promoteExistingSharedAsset(assetId, title).catch(fail)}
-              onBoundary={setBoundary} onH3Boundary={setH3Boundary} onPublish={() => void publish()} onSaveContinuity={saveContinuity} onCheckContinuity={checkContinuity} onContinuitySnapshot={changeContinuitySnapshot}
+              onBoundary={setBoundary} onH3Boundary={setBoundary} onPublish={() => void publish()} onSaveContinuity={saveContinuity} onCheckContinuity={checkContinuity} onContinuitySnapshot={changeContinuitySnapshot}
               onReplace={value => void replaceDirector(value)} onAskDirector={askDirectorWithFeedback} onNavigate={navigateWorkspace}
-              onCompile={(sceneId, targetId, targetIds) => void runProductionCompile(sceneId, targetId, targetIds)} compileBusy={compiling} compilePending={Boolean(pendingCompilation)} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets}
               onLocateTarget={(kind, id) => {
                 if (kind === "shot") { navigateWorkspace("shots", { kind, id }); return; }
                  const runtime = kind === "segment" ? clipRuntime(id) : undefined;

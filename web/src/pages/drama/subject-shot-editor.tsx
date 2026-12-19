@@ -218,7 +218,7 @@ export function SubjectShotEditor({ shot, source, canvasNodes, canvasId, busy, d
             if (await onSave(id, changes.patch, changes.keyframes as Keyframes | undefined, changes.utterances as Utterances | undefined)) {
                 void recordProductionShotFieldChanges(changedFields);
                 if (latestDraft.current === submittedDraft) onDraftChange(undefined);
-                message.success(t("director.atomic.savedAndCompiling"));
+                message.success(t("director.atomic.shotSynced"));
             }
         } finally { setSaving(false); }
     };

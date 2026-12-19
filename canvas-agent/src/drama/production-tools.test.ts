@@ -10,11 +10,8 @@ test("unified run routing preserves canvas defaults and explicit published input
     const edit = productionToolRequest("production_edit", { kind: "canvas", id: "canvas", operationId: "adopt", expectedRevision: 2,
         ops: [{ type: "patch_director_source", entity: "brief", patch: { value: "accepted" } }], adoptions: [{ taskId: "task", artifactHash: "a".repeat(64) }] });
     assert.deepEqual((edit as { body: any }).body.adoptions, [{ taskId: "task", artifactHash: "a".repeat(64) }]);
-    const shotRefresh = productionToolRequest("production_edit", { kind: "episode", id: "episode", operationId: "shot-refresh", expectedRevision: 5,
-        ops: [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_B"] }] });
-    assert.deepEqual((shotRefresh as { body: any }).body.ops, [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_B"] }]);
-    assert.equal(productionToolSchemas.production_edit.safeParse({ kind: "episode", id: "episode", operationId: "duplicate-shot-refresh", expectedRevision: 5,
-        ops: [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_A"] }] }).success, false);
+    assert.equal(productionToolSchemas.production_edit.safeParse({ kind: "episode", id: "episode", operationId: "shot-refresh", expectedRevision: 5,
+        ops: [{ type: "request_director_shot_refresh", shotIds: ["SHOT_A", "SHOT_B"] }] }).success, false);
 });
 import assert from "node:assert/strict";
 import { productionToolNames, productionToolRequest, productionToolSchemas, executeProductionTool, isProductionTool } from "./production-tools.js";
@@ -179,10 +176,10 @@ test("production preflight preserves structured shared-asset binding diagnostics
     const result = await executeProductionTool({ get: async () => { throw new Error("Unexpected GET"); }, post: async (path) => {
         assert.equal(path, "/drama/episodes/ep/production/preflight");
         return payload;
-    } }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 } });
+    } }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 } });
     assert.deepEqual((result as any).preflight.counts, { diagnostics: 1, readyTargets: 0, blockedTargets: 0, warnings: 0 });
     assert.equal((result as any).preflight.diagnostics, undefined);
-    const full: any = await executeProductionTool({ get: async () => { throw new Error("Unexpected GET"); }, post: async () => payload }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics" });
+    const full: any = await executeProductionTool({ get: async () => { throw new Error("Unexpected GET"); }, post: async () => payload }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics" });
     assert.equal(full.preflight.items[0].details.expectedSourceNodeId, "shared-role");
 });
 
@@ -190,27 +187,27 @@ test("production preflight pages bind cursors to request and revision", async ()
     let revision = 7;
     const payload = () => ({ preflight: { valid: false, revision, diagnostics: Array.from({ length: 47 }, (_, i) => ({ code: `D${i}`, message: `diagnostic-${i}`, severity: "warning" })) } });
     const post = async () => payload();
-    const first: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics" });
+    const first: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics" });
     assert.equal(first.preflight.items.length, 20);
-    const second: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor });
+    const second: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor });
     assert.equal(second.preflight.items[0].code, "D20");
     assert.equal(second.preflight.items.length, 20);
-    const third: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor: second.preflight.nextCursor });
+    const third: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor: second.preflight.nextCursor });
     assert.deepEqual([...first.preflight.items, ...second.preflight.items, ...third.preflight.items].map((item: any) => item.code), Array.from({ length: 47 }, (_, i) => `D${i}`));
-    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 4 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
+    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 4 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
     revision++;
-    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
+    await assert.rejects(() => executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor: first.preflight.nextCursor }), /READ_CURSOR_EXPIRED/);
 });
 
 test("production preflight returns oversized diagnostics through the same tool in verified chunks", async () => {
     const payload = { preflight: { valid: false, revision: 3, diagnostics: [{ code: "LARGE", message: "敏感正文".repeat(25000) }] } };
     const post = async () => payload;
-    const page: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics" });
+    const page: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics" });
     assert.equal(JSON.stringify(page).length < 100000, true);
     assert.equal(page.preflight.items.length, 0);
     let cursor = page.preflight.nextCursor, assembled = "", firstHash = "";
     while (cursor) {
-        const chunk: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "compile", request: { expectedRevision: 3 }, view: "diagnostics", cursor, chunkBytes: 32768 });
+        const chunk: any = await executeProductionTool({ get: async () => ({}), post }, "production_preflight", { kind: "episode", id: "ep", action: "generate", request: { expectedRevision: 3 }, view: "diagnostics", cursor, chunkBytes: 32768 });
         assert.equal(Buffer.byteLength(chunk.preflight.diagnosticChunk.text, "utf8") <= 32768, true);
         firstHash ||= chunk.preflight.diagnosticChunk.sha256;
         assert.equal(chunk.preflight.diagnosticChunk.sha256, firstHash);

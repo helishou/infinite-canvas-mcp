@@ -4,15 +4,14 @@ import { ClipBoundaryGrip } from "./clip-boundary-grip";
 import { Alert, App, Button, Dropdown, Input, Modal, Radio, Select, Tag } from "antd";
 import { ArrowLeft, ArrowRight, ArrowUpRight, ChevronDown, Eye, Image as ImageIcon, Locate, Lock, LockOpen, Play, Search, Trash2, WandSparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { blocksCompilationDiagnostic, productionNumbering, isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
+import { productionNumbering, isSubjectPromptAssembly, type DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import { compilationArtifactFreshness, type CompilationArtifactFreshness } from "@basketikun/canvas-agent/drama/compilation-scope";
 import { subjectShotWindows, subjectStateProjection } from "@basketikun/canvas-agent/drama/subject-assembly";
-import { backendMediaUrl, fetchProductionWorkbench, type EpisodeProduction, type ProductionCompilationDiagnostic, type ProductionTarget } from "@/services/backend-api";
+import { backendMediaUrl, fetchProductionWorkbench, type EpisodeProduction, type ProductionReadiness, type ProductionTarget } from "@/services/backend-api";
 import { records, formatSeconds, readableText } from "./director-display";
 import { productionWorkbenchValue, subjectDisplayName } from "./subject-shot-draft";
 import { productionSegmentRuntimeMatches } from "@/lib/production-source";
 import { continuityPresentation } from "./continuity-presentation";
-import { orderedCompilationDiagnostics, targetCompileReasons } from "./compilation-diagnostics";
 import { currentClipRefreshes } from "./production-refresh-display";
 import { compileElapsedSeconds, isCompileActive, useCompileClock } from "./compile-progress";
 import { ReferenceNodeLink } from "./reference-node-link";
@@ -73,7 +72,7 @@ type Props = {
     renderShotActions?: (shot: Record<string, any>) => ReactNode;
     /** v2 源稿的 Clip 重新装箱入口：时间线上的分割块拖动/右键都落到这个 op。 */
     onRepartitionClips?: (shotIds: string[], segments: Array<Record<string, unknown>>) => Promise<boolean>;
-    /** 保存并重新编译相邻 Clip 的 H3 衔接设置。 */
+    /** 保存相邻 Clip 的 H3 衔接设置。 */
     onH3Boundary?: (boundary: DirectorProduction["boundaries"][number]) => Promise<boolean> | boolean;
     onEditShot?: (operation: ShotOperation) => Promise<boolean>;
     onSaveShotPatch?: (shotId: string, patch: Record<string, unknown>) => Promise<boolean>;
@@ -83,16 +82,15 @@ type Props = {
     shotKeyframe?: (shotId: string) => string | undefined;
 
     shotDrafts?: Record<string, string>;
-    /** Clip 组合使用与交付页相同的 Backend 编译提交与恢复流程。 */
-    busy?: boolean; compileBusy?: boolean; compilePending?: boolean; compileError?: string; compileNotice?: string; compileDiagnostics?: ProductionCompilationDiagnostic[];
-    compileTargets?: { sourceHash: string; engineRuntimeId?: string; compilerHash?: string; items: Array<{ targetId: string; status: string }>; notReadyTargetIds?: string[] }; onCompile?: (sceneId?: string, targetId?: string, targetIds?: string[]) => void;
+    /** Clip 组合使用 Backend 的生成就绪状态。 */
+    busy?: boolean; readiness?: ProductionReadiness;
     onToggleClipLock?: (clipId: string, locked: boolean) => Promise<boolean>;
     /** 一次提交所有 Clip 的锁定/解锁，避免逐段提交撞 expectedRevision。 */
     onToggleAllClipLocks?: (clipIds: string[], locked: boolean) => Promise<boolean>;
     lockReadOnly?: boolean;
     onClip: (id: string) => void;
     onDeleteClip?: (clipId: string) => Promise<boolean | void>;
-    /** 编译就绪后直接提交该 Clip 的生成，不再要求切到「生成」工作区。 */
+    /** 条件就绪后直接提交该 Clip 的生成，不再要求切到「生成」工作区。 */
     onGenerateClip?: (clipId: string) => void;
     runStartPending?: boolean;
     onDiscuss: (targetId?: string, instruction?: string, workspace?: DirectorWorkspace, clipContext?: boolean) => void;
@@ -100,47 +98,7 @@ type Props = {
     onNavigate: (workspace: DirectorWorkspace, target?: { kind: string; id: string }) => void;
 };
 
-function compileDiagnosticTaskContext(diagnostics: ProductionCompilationDiagnostic[]) {
-    type Group = { severity: string; code: string; path: string; message: string; blocksCompilation?: boolean; blockingActions: string[]; count: number; targetIds: Set<string>; shotIds: Set<string> };
-    const groups = new Map<string, Group>();
-    const targetIds = new Set<string>();
-    for (const item of diagnostics) {
-        const severity = String(item.severity || "warning"), code = String(item.code || "UNKNOWN_COMPILATION_DIAGNOSTIC");
-        const path = String(item.path || "compile"), message = String(item.message || code).replace(/\s+/g, " ").trim();
-        const blockingActions = [...new Set(item.blockingActions || [])].sort();
-        const blocksCompilation = blocksCompilationDiagnostic(item);
-        const key = JSON.stringify([severity, code, path, message, blocksCompilation, blockingActions]);
-        let group = groups.get(key);
-        if (!group) {
-            group = { severity, code, path, message, blocksCompilation, blockingActions, count: 0, targetIds: new Set(), shotIds: new Set() };
-            groups.set(key, group);
-        }
-        group.count += 1;
-        for (const id of [...(item.affectedTargets || []), item.targetId].filter((value): value is string => Boolean(value))) {
-            group.targetIds.add(id); targetIds.add(id);
-        }
-        if (item.shotId) group.shotIds.add(item.shotId);
-    }
-    const details = [...groups.values()].map(group => [
-        `- [${group.severity}${group.blocksCompilation ? ", blocks compilation" : ""}] ${group.code} · ${group.path}`,
-        group.message,
-        group.count > 1 ? `重复 ${group.count} 次` : "",
-        group.targetIds.size ? `目标：${[...group.targetIds].sort().join(", ")}` : "",
-        group.shotIds.size ? `镜头：${[...group.shotIds].sort().join(", ")}` : "",
-        group.blockingActions.length ? `阻断动作：${group.blockingActions.join(", ")}` : "",
-    ].filter(Boolean).join("；"));
-    return {
-        targetId: targetIds.size === 1 ? [...targetIds][0] : undefined,
-        instruction: [
-            `请处理当前 Clip 组合最近一次编译返回的 ${diagnostics.length} 条诊断（相同诊断已归组为 ${groups.size} 项）：`,
-            ...details,
-            "先读取当前 Backend 正式源稿和相关工作包，按诊断修复可定位的源字段；保留已确认的故事、对白、连续性和未涉及内容。诊断若无法安全映射到源稿，说明原因并提出需要人工决定的选项。修改后核对 Backend 回执与诊断状态；不要生成媒体。",
-        ].join("\n"),
-    };
-}
-
-/** The v2 authoring surface: stable Shots, derived Clip packaging, and compiler evidence. */
-export function SubjectStoryboardWorkbench({ director, production, owner, initialShotId, activeView, viewMemory, canvasNodes, canvasId, onLocateClip, renderEditor, renderClipFields, renderShotState, renderContinuity, renderShotActions, clipEditor, onRepartitionClips, onH3Boundary, onEditShot, onSaveShotPatch, onUpdateLegacyShotReferences, shotKeyframe, shotDrafts = {}, busy, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onCompile, onToggleClipLock, onToggleAllClipLocks, lockReadOnly = false, onClip, onDeleteClip, onGenerateClip, runStartPending = false, onDiscuss, onNavigate }: Props) {
+export function SubjectStoryboardWorkbench({ director, production, owner, initialShotId, activeView, viewMemory, canvasNodes, canvasId, onLocateClip, renderEditor, renderClipFields, renderShotState, renderContinuity, renderShotActions, clipEditor, onRepartitionClips, onH3Boundary, onEditShot, onSaveShotPatch, onUpdateLegacyShotReferences, shotKeyframe, shotDrafts = {}, busy, readiness, onToggleClipLock, onToggleAllClipLocks, lockReadOnly = false, onClip, onDeleteClip, onGenerateClip, runStartPending = false, onDiscuss, onNavigate }: Props) {
     const { t } = useTranslation();
     const { message, modal } = App.useApp();
     const source = director.source as Record<string, any>;
@@ -359,13 +317,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     };
     const refreshCandidate = currentRefreshes.find(item => item.segmentId === clip?.id);
     const compiled = Boolean(workbenchReadKey.current === expectedReadKey && artifact && records(subjectAssembly ? workbench?.runtime?.directorArtifacts : workbench?.directorReferences?.compiled).some(item => item.id === artifact.id && item.sha256 === artifact.sha256 && item.current === true && item.status === "ready"));
-    const compileBasisMatches = compileTargets?.sourceHash === director.sourceHash
-        && compileTargets.engineRuntimeId === director.engine.runtimeId
-        && compileTargets.compilerHash === director.engine.compilerHash;
-    const compiledByLatestReceipt = compileBasisMatches
-        && compileTargets.items.some(item => item.targetId === String(clip?.id) && item.status === "ready");
-    const currentCompiled = compiled || compiledByLatestReceipt;
-    const refresh = currentCompiled && ["blocked", "failed"].includes(refreshCandidate?.status || "") ? undefined : refreshCandidate;
+    const refresh = compiled && ["blocked", "failed"].includes(refreshCandidate?.status || "") ? undefined : refreshCandidate;
     const selectedShotUsages = records(selected?.subject_usages);
     const factDraftForShot = continuityFactDrafts[activeId] || {};
     const continuityFacts = records(source.ledger?.facts);
@@ -426,7 +378,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     // 起止状态（镜头开始时 / 镜头结束时）：从「画面与摄影」挪进来，与台账状态、边界开关同区展示。
     const shotStateFields = selected ? renderShotState?.(selected) : undefined;
     const statusLabel = refresh ? t("director.workspace.clipRefreshStatus." + refresh.status, { segment: t("director.studio.clipNumber", { number: clipIndex + 1 }) })
-        : t(currentCompiled ? "director.atomic.stateReady" : "director.atomic.statePending");
+        : t(compiled ? "director.atomic.stateReady" : "director.atomic.statePending");
     const compiledArtifactMatchesCanvas = (clipId: string, artifact: DirectorProduction["artifacts"][number] | undefined) => {
         if (!artifact || artifact.kind !== "h3" || artifact.status !== "ready"
             || !isCurrentCompilationArtifact(director, artifact)) return false;
@@ -451,18 +403,19 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         if (projection?.current === false) return t("compileStaleReason.inputChanged");
         return t("compileStaleReason.generic");
     };
-    const staleReceiptTargets = compileBasisMatches
-        ? (compileTargets.notReadyTargetIds || compileTargets.items.filter(item => item.status !== "ready").map(item => item.targetId))
-            .filter(targetId => !compiledArtifactMatchesCanvas(String(targetId), director.artifacts.find(artifact => artifact.kind === "h3" && String(artifact.targetId) === String(targetId))))
-        : [];
-    // Clip 组合视图的编译状态：优先显示正在进行的自动刷新作业，其次读导演产物的真实编译状态（ready / 过期 / 未编译）。
     const clipCompileState = (clipId: string) => {
+        const target = readiness?.targets.find(item => item.kind === "segment" && item.targetId === clipId);
+        if (target?.status === "ready" || target?.status === "complete") return {
+            label: t("director.workspace.targetStatus." + target.status), color: "green", tone: "ready" as const,
+        };
+        if (target?.status === "blocked" || target?.status === "needs_review") return {
+            label: t("director.workspace.targetStatus." + target.status), color: "orange", tone: "blocked" as const,
+            reason: target.blockers[0] || target.notice,
+        };
         const job = currentRefreshes.find(item => String(item.segmentId) === clipId);
         const artifact = director.artifacts.find(item => item.kind === "h3" && String(item.targetId) === clipId);
         const projection = workbenchReadKey.current === expectedReadKey && clipId === String(clip?.id) ? records(subjectAssembly ? workbench?.runtime?.directorArtifacts : workbench?.directorReferences?.compiled).find(item => item.id === artifact?.id && item.sha256 === artifact?.sha256) : undefined;
         const status = storyboardArtifactState(artifact, projection);
-        const readyByLatestReceipt = compileBasisMatches && compileTargets.items.some(item => item.targetId === clipId && item.status === "ready");
-        const notReadyByLatestReceipt = staleReceiptTargets.includes(clipId);
         const readyByPromptMatch = compiledArtifactMatchesCanvas(clipId, artifact);
         const artifactDiagnostics = artifact?.receipt?.diagnostics as Record<string, unknown> | undefined;
         const hasPersistedBlockers = Array.isArray(artifactDiagnostics?.blockers) && artifactDiagnostics.blockers.length > 0;
@@ -479,13 +432,13 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         }
         // The compiler succeeded but the canvas never received the prompt. Reporting
         // "ready" here is what let an unbound Clip sit green while its node stayed empty.
-        if (readyByLatestReceipt || status === "ready") {
+        if (status === "ready") {
             const bound = clipCanvasBinding(clipId);
             return bound
                 ? { label: t("director.atomic.clipPromptNotSynced"), color: "red", tone: "blocked" as const, reason: t("director.atomic.clipPromptNotSyncedReason") }
                 : { label: t("director.atomic.clipNodeUnbound"), color: "red", tone: "blocked" as const, reason: t("director.atomic.clipNodeUnboundReason") };
         }
-        if ((notReadyByLatestReceipt || hasPersistedBlockers) && !readyByPromptMatch) return { label: t("director.atomic.stateBlocked"), color: "red", tone: "blocked" as const, reason: compileStaleReason(artifact, projection) };
+        if (hasPersistedBlockers && !readyByPromptMatch) return { label: t("director.atomic.stateBlocked"), color: "red", tone: "blocked" as const, reason: compileStaleReason(artifact, projection) };
         if (status === "pending") return { label: t("director.atomic.statePending"), color: undefined, tone: "pending" as const };
         if (status === "recorded" && !readyByPromptMatch) return { label: t("director.atomic.compileStale"), color: undefined, tone: "recorded" as const, reason: compileStaleReason(artifact, projection) };
         return { label: t("director.atomic.compileStale"), color: "orange", tone: "stale" as const, reason: compileStaleReason(artifact, projection) };
@@ -496,7 +449,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     const allClipIds = clips.map(item => String(item.id || "")).filter(Boolean);
     const lockableIds = allClipIds.filter(id => !lockedClipIds.has(id));
     const unlockableIds = allClipIds.filter(id => lockedClipIds.has(id));
-    const lockControlsDisabled = Boolean(busy || compileBusy || compilePending || lockReadOnly || allLockIntent || Object.keys(clipLockPending).length);
+    const lockControlsDisabled = Boolean(busy || lockReadOnly || allLockIntent || Object.keys(clipLockPending).length);
     const runAllClipLocks = async (locked: boolean, ids: string[]) => {
         if (!onToggleAllClipLocks || !ids.length || allLockIntent) return;
         setAllLockIntent(locked ? "lock" : "unlock");
@@ -515,32 +468,14 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         finally { setAllLockIntent(null); }
     };
     const visibleClipStates = !sceneFilter ? clipStates : clipStates.filter(item => clips.find(clip => String(clip.id) === item.id)?.shot_ids?.some((id: string) => directSceneShotIds.has(String(id))));
-    const viewableCompiledPrompts = visibleClipStates.flatMap(item => {
-        const artifact = director.artifacts.find(candidate => candidate.kind === "h3" && candidate.targetId === item.id);
-        return item.tone === "ready" && artifact?.status === "ready" && isCurrentCompilationArtifact(director, artifact)
-            ? [{ targetId: item.id, prompt: artifact.prompt }]
-            : [];
+    const viewablePrompts = visibleClipStates.flatMap(item => {
+        const matches = productionSegmentRuntimeMatches(canvasNodes as any, item.id);
+        const prompt = matches.length === 1 ? matches[0].segment?.prompt : undefined;
+        return typeof prompt === "string" && prompt.trim() ? [{ targetId: item.id, prompt }] : [];
     });
-    const selectedPromptPreview = viewableCompiledPrompts.find(item => item.targetId === promptPreviewClipId);
+    const selectedPromptPreview = viewablePrompts.find(item => item.targetId === promptPreviewClipId);
     const activeVisibleClipStates = visibleClipStates.filter(item => !lockedClipIds.has(item.id));
-    const clipsNeedingCompile = activeVisibleClipStates.filter(item => item.tone !== "ready");
-    const sceneCompileAvailable = !sceneFilter || sceneDirectory.scenes.some(scene => scene.id === sceneFilter);
     const compileCounts = { ready: activeVisibleClipStates.filter(item => item.tone === "ready").length, pending: activeVisibleClipStates.filter(item => item.tone === "pending").length, stale: activeVisibleClipStates.filter(item => item.tone === "stale").length, running: activeVisibleClipStates.filter(item => item.tone === "live").length, recorded: activeVisibleClipStates.filter(item => item.tone === "recorded").length, blocked: activeVisibleClipStates.filter(item => item.tone === "blocked").length };
-    const failedCompileTargetIds = new Set<string>();
-    if (compileBasisMatches) for (const targetId of staleReceiptTargets) {
-        failedCompileTargetIds.add(String(targetId));
-        const targetClip = clips.find(entry => String(entry.id) === String(targetId));
-        for (const shotId of targetClip?.shot_ids || []) failedCompileTargetIds.add(String(shotId));
-    }
-    const orderedCompileDiagnostics = orderedCompilationDiagnostics(compileDiagnostics, failedCompileTargetIds);
-    const clipCompileMessages = (clipId: string) => {
-        const group = clips.find(item => String(item.id) === clipId), scopeIds = new Set([clipId, ...(group?.shot_ids || []).map(String)]);
-        const artifact = director.artifacts.find(item => item.kind === "h3" && String(item.targetId) === clipId);
-        const receiptDiagnostics = artifact?.receipt?.diagnostics as Record<string, unknown> | undefined;
-        const persisted = Array.isArray(receiptDiagnostics?.blockers) ? receiptDiagnostics.blockers.map(String) : [];
-        return targetCompileReasons(orderedCompileDiagnostics, scopeIds, persisted);
-    };
-    const clipsWithCompileErrors = visibleClipStates.filter(item => item.tone === "blocked").map(item => ({ ...item, messages: clipCompileMessages(item.id) }));
     // 分割块：拖动或右键调整相邻片段之间的分镜归属。芯片按 id 登记，拖动时按实际布局吸附到镜头边界。
     const trackRef = useRef<HTMLDivElement | null>(null);
     const recordStoryboardScroll = (scrollTop: number) => {
@@ -651,7 +586,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
     // 时间线按 Clip 分组渲染；只有顺序相邻且都被渲染出来的两组之间才放分割块，避免搜索过滤后错配边界。
     const clipEntries = clips.map((group, index) => ({ group, index, members: shots.filter(shot => clipShotIds(group).includes(String(shot.id))) }))
         .map(entry => ({ ...entry, shown: entry.members.filter(shot => visible.includes(shot)) })).filter(entry => entry.shown.length);
-    const partitionEnabled = Boolean(onRepartitionClips) && !busy && !compileBusy && !compilePending;
+    const partitionEnabled = Boolean(onRepartitionClips) && !busy;
     const moveShotByDrop = (event: React.DragEvent<HTMLButtonElement>, targetShotId: string) => {
         event.preventDefault();
         const sourceShotId = event.dataTransfer.getData("text/plain") || draggingShotId;
@@ -685,12 +620,12 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                     const clipNumber = t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 });
                     const refreshJob = activeRefreshJob(item.id);
                     const locked = lockedClipIds.has(item.id);
-                    const compiledPrompt = viewableCompiledPrompts.find(candidate => candidate.targetId === item.id);
+                    const currentPrompt = viewablePrompts.find(candidate => candidate.targetId === item.id);
                     return <div className="clip-sheet-actions">
                     {showNumber && <button type="button" onClick={() => onClip(item.id)} className="text-muted-foreground hover:text-foreground">{clipNumber}</button>}
                     <Tag className="!mr-0 !text-[11px] !leading-4" color={locked ? "default" : item.color} title={locked ? t("director.atomic.clipLocked") : item.reason || t("director.atomic.savedSourceStatus")}><span className="grid"><span className={`col-start-1 row-start-1 ${locked ? "invisible" : ""}`} aria-hidden={locked}>{item.label}</span><span className={`col-start-1 row-start-1 ${locked ? "" : "invisible"}`} aria-hidden={!locked}>{t("director.atomic.clipLocked")}</span></span><CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag>
-                    {compiledPrompt && <Button type="text" size="small" className="!px-1.5" icon={<Eye className="size-3" />} aria-label={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} title={`${t("director.atomic.viewCompiledPrompt")} · ${clipNumber}`} onClick={() => setPromptPreviewClipId(item.id)} />}
-                    {onToggleClipLock && <Button type="text" size="small" className="!px-1.5" icon={locked ? <Lock className="size-3" /> : <LockOpen className="size-3" />} aria-pressed={locked} aria-label={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} title={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} disabled={lockReadOnly || compileBusy || compilePending || clipLockPending[item.id] === true} onClick={() => { const next = !locked; setClipLockOverrides(current => ({ ...current, [item.id]: next })); setClipLockPending(current => ({ ...current, [item.id]: true })); const action = clipLockQueueRef.current.then(async () => {
+                    {currentPrompt && <Button type="text" size="small" className="!px-1.5" icon={<Eye className="size-3" />} aria-label={`${t("director.atomic.viewPrompt")} · ${clipNumber}`} title={`${t("director.atomic.viewPrompt")} · ${clipNumber}`} onClick={() => setPromptPreviewClipId(item.id)} />}
+                    {onToggleClipLock && <Button type="text" size="small" className="!px-1.5" icon={locked ? <Lock className="size-3" /> : <LockOpen className="size-3" />} aria-pressed={locked} aria-label={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} title={locked ? t("director.atomic.unlockClip", { clip: clipNumber }) : t("director.atomic.lockClip", { clip: clipNumber })} disabled={lockReadOnly || clipLockPending[item.id] === true} onClick={() => { const next = !locked; setClipLockOverrides(current => ({ ...current, [item.id]: next })); setClipLockPending(current => ({ ...current, [item.id]: true })); const action = clipLockQueueRef.current.then(async () => {
                         while (lockBusyRef.current) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
                         const callback = onToggleClipLockRef.current;
                         const saved = await callback?.(item.id, next);
@@ -700,8 +635,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                             while (lockBusyRef.current) await new Promise<void>(resolve => lockRenderWaitersRef.current.push(resolve));
                         }
                     }).catch(() => { setClipLockOverrides(current => { const value = { ...current }; delete value[item.id]; return value; }); }).finally(() => setClipLockPending(current => { const value = { ...current }; delete value[item.id]; return value; })); clipLockQueueRef.current = action; }} />}
-                    {!locked && onGenerateClip && item.tone === "ready" && <Button type="text" size="small" className="!px-1.5" icon={<Play className="size-3" />} loading={runStartPending} disabled={busy || compileBusy || compilePending || runStartPending} aria-label={t("director.atomic.generateOneClip", { clip: clipNumber })} title={t("director.atomic.generateOneClip", { clip: clipNumber })} onClick={() => onGenerateClip?.(item.id)} />}
-                    {!locked && <Button type="text" size="small" className="!px-1.5" icon={<WandSparkles className="size-3" />} aria-label={t("director.atomic.compileOneClip", { clip: clipNumber })} title={t("director.atomic.compileOneClip", { clip: clipNumber })} disabled={busy || compileBusy || compilePending || !onCompile} onClick={() => onCompile?.(undefined, item.id)} />}
+                    {!locked && onGenerateClip && item.tone === "ready" && <Button type="text" size="small" className="!px-1.5" icon={<Play className="size-3" />} loading={runStartPending} disabled={busy || runStartPending} aria-label={t("director.atomic.generateOneClip", { clip: clipNumber })} title={t("director.atomic.generateOneClip", { clip: clipNumber })} onClick={() => onGenerateClip?.(item.id)} />}
                 </div>;
     };
     const renderSelectedClipActions = () => {
@@ -713,7 +647,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
         const job = activeRefreshJob(clipId);
         const matches = productionSegmentRuntimeMatches(canvasNodes as any, clipId);
         const running = matches.some(match => ["queued", "running", "awaiting_confirmation"].includes(String(match.segment.status)));
-        const disabled = busy || compileBusy || compilePending || runStartPending || Boolean(job) || locked || running || unsaved;
+        const disabled = busy || runStartPending || Boolean(job) || locked || running || unsaved;
         const hint = unsaved ? t("director.atomic.editClipSaveFirst") : locked ? t("director.atomic.clipLocked")
             : running ? t("director.atomic.editClipRunning") : runStartPending ? t("director.atomic.editClipPreparing") : state.reason || state.label;
         return <div className="space-y-2" data-shot-clip-actions={clipId}>
@@ -721,7 +655,6 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
             <div className="flex flex-wrap items-center justify-between gap-2">
                 <span className="text-xs text-muted-foreground" role="status">{label} · {hint}</span>
                 <div className="flex flex-wrap gap-2">
-                    {state.tone !== "ready" && onCompile && <Button size="small" icon={<WandSparkles className="size-3.5" />} loading={Boolean(job) || compileBusy} disabled={disabled} onClick={() => onCompile(undefined, clipId)}>{t("director.atomic.editClipUpdatePrompt")}</Button>}
                     <Button size="small" icon={<Play className="size-3.5" />} loading={runStartPending || running} disabled={disabled || state.tone !== "ready"} onClick={() => onGenerateClip(clipId)}>{t("director.atomic.editClipGenerate", { clip: label })}</Button>
                 </div>
             </div>
@@ -748,30 +681,24 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
             </div>
         </header>
         {view === "clips" ? <div className="storyboard-clip-editor space-y-3">
-            {/* 编译状态与编译入口：Clip 组合是「保存 → 校验 → 编译 → 同步」的落点，状态与按钮放同一行，逐 Clip 显示。 */}
             <div className="flex flex-wrap items-center justify-between gap-3">
                 <p className="text-sm text-muted-foreground">{t(subjectAssembly ? "director.atomic.packagingHint" : "director.atomic.legacyPackagingHint")}</p>
                 <div className="clip-batch-actions flex flex-wrap items-center gap-3">
-                    {visibleClipStates.length > 0 && <span className="text-xs text-muted-foreground">{compileBusy ? t("director.atomic.compileInFlight") : t("director.atomic.compileSummary", compileCounts) + (compileCounts.blocked ? " · " + t("director.atomic.blockedCompileCount", { count: compileCounts.blocked }) : "") + (compileCounts.recorded ? " · " + t("director.atomic.recordedCompileCount", { count: compileCounts.recorded }) : "") + (compileCounts.running > 0 ? " · " + t("director.atomic.compileRunning", { running: compileCounts.running }) : "")}</span>}
+                    {visibleClipStates.length > 0 && <span className="text-xs text-muted-foreground">{t("director.atomic.compileSummary", compileCounts) + (compileCounts.blocked ? " · " + t("director.atomic.blockedCompileCount", { count: compileCounts.blocked }) : "") + (compileCounts.recorded ? " · " + t("director.atomic.recordedCompileCount", { count: compileCounts.recorded }) : "") + (compileCounts.running > 0 ? " · " + t("director.atomic.compileRunning", { running: compileCounts.running }) : "")}</span>}
                     {onToggleAllClipLocks && allClipIds.length > 0 && <>
                         <Button size="small" type="text" icon={<Lock className="size-3.5" />} loading={allLockIntent === "lock"} disabled={lockControlsDisabled || !lockableIds.length} aria-label={t("director.atomic.lockAllClips")} title={`${t("director.atomic.lockAllClips")} · ${t("director.atomic.lockAllClipsHint", { count: lockableIds.length })}`} data-production-lock-all onClick={() => void runAllClipLocks(true, lockableIds)}>{t("director.atomic.lockAllClips")}</Button>
                         <Button size="small" type="text" icon={<LockOpen className="size-3.5" />} loading={allLockIntent === "unlock"} disabled={lockControlsDisabled || !unlockableIds.length} aria-label={t("director.atomic.unlockAllClips")} title={`${t("director.atomic.unlockAllClips")} · ${t("director.atomic.unlockAllClipsHint", { count: unlockableIds.length })}`} data-production-unlock-all onClick={() => void runAllClipLocks(false, unlockableIds)}>{t("director.atomic.unlockAllClips")}</Button>
                     </>}
-                    <Button size="small" type="primary" icon={<WandSparkles className="size-3.5" />} loading={compileBusy} disabled={busy || compileBusy || !clipsNeedingCompile.length || !onCompile || sceneFilter === "__unassigned__" || !sceneCompileAvailable} title={sceneFilter === "__unassigned__" ? t("director.atomic.compileUnassignedHint") : undefined} onClick={() => onCompile?.(undefined, undefined, clipsNeedingCompile.map(item => item.id))}>{compilePending ? t("drama.production.recoverReceipt") : t("director.atomic.compileAction")}</Button>
                 </div>
             </div>
-            {compileError && <Alert type="error" showIcon message={t("director.atomic.compileFailed")} description={compileError} style={{ whiteSpace: "pre-line" }} />}
-            {compileNotice && <Alert type="success" showIcon message={<div className="flex flex-wrap items-center justify-between gap-2"><span>{compileNotice}</span>{orderedCompileDiagnostics.length > 0 && <Button type="link" size="small" className="px-0" icon={<WandSparkles className="size-3.5" />} disabled={busy || compileBusy} onClick={() => { const task = compileDiagnosticTaskContext(orderedCompileDiagnostics); onDiscuss(task.targetId, task.instruction); }}>{t("director.atomic.compileAskDirector")}</Button>}</div>} description={orderedCompileDiagnostics.length > 0 ? <details className="text-sm"><summary className="cursor-pointer underline underline-offset-2">{t("director.atomic.compileViewDiagnostics", { count: orderedCompileDiagnostics.length })}</summary><ul className="mt-2 max-h-72 list-disc space-y-2 overflow-auto pl-5">{orderedCompileDiagnostics.map((item, index) => <li key={`${item.code || "diagnostic"}:${item.path || ""}:${item.targetId || ""}:${index}`}><p>{item.message || item.code || t("director.atomic.compileHintOther")}</p><p className="mt-0.5 text-xs text-muted-foreground">{[item.code, item.path, item.targetId, item.shotId].filter(Boolean).join(" · ")}</p></li>)}</ul></details> : undefined} style={{ whiteSpace: "pre-line" }} />}
             {!renderClipFields && visibleClipStates.length > 0 && <div className="flex flex-wrap items-center gap-1.5" aria-label={t("director.atomic.compileStatus")}>
                 <span className="mr-1 text-xs text-muted-foreground">{t("director.atomic.compileStatus")}</span>
                 {visibleClipStates.map(item => <Fragment key={item.id}>{renderClipStatus(item, true)}</Fragment>)}
             </div>}
-                        <Modal open={Boolean(promptPreviewClipId && selectedPromptPreview)} onCancel={() => setPromptPreviewClipId("")} footer={null} title={t("director.atomic.viewCompiledPrompt")} width={900} destroyOnHidden>
+            <Modal open={Boolean(promptPreviewClipId && selectedPromptPreview)} onCancel={() => setPromptPreviewClipId("")} footer={null} title={t("director.atomic.viewPrompt")} width={900} destroyOnHidden>
                 <Input.TextArea value={selectedPromptPreview?.prompt || ""} readOnly autoSize={{ minRows: 18, maxRows: 30 }} className="font-mono text-xs" />
             </Modal>
-            {clipsWithCompileErrors.filter(item => !lockedClipIds.has(item.id)).length > 0 && <div className="mt-2 w-full space-y-2" data-previous-clip-compile-errors>
-                {clipsWithCompileErrors.filter(item => !lockedClipIds.has(item.id)).map(item => <Alert key={item.id} type="error" showIcon message={`${t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 })} · ${t("director.atomic.compileTargetError")}`} description={<div className="space-y-2"><ul className="list-disc space-y-1 pl-5">{(item.messages.length ? item.messages : [t("director.atomic.compileTargetNoReason", { status: item.label })]).map((value, index) => <li key={`${item.id}:${index}`}>{value}</li>)}</ul><Button size="small" type="primary" icon={<WandSparkles className="size-3" />} disabled={busy || compileBusy || compilePending || !onCompile} onClick={() => onCompile?.(undefined, item.id)}>{t("director.atomic.compileOneClip", { clip: t("director.studio.clipNumber", { number: clips.findIndex(clip => String(clip.id) === item.id) + 1 }) })}</Button></div>} />)}
-            </div>}
+
             {sceneFilter && !clipEditorScope.editable && <Alert type="info" showIcon message={t("director.atomic.clipPartitionScopeHint")} />}
             {renderClipFields && <div data-clip-source-list>{clipEditorSegments.map(segment => {
                 const clipId = String(segment.id), index = clips.findIndex(item => String(item.id) === clipId);
@@ -804,7 +731,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                     <section ref={element => { if (element) clipCardRefs.current.set(clipId, element); else clipCardRefs.current.delete(clipId); }} data-production-clip-id={clipId} className={`storyboard-clip-group ${entry.group.id === clip?.id ? "is-selected" : ""}`}>
                         <div className="storyboard-clip-heading flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
                             <div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><strong className="text-sm">{clipLabel(entry.index)}</strong><Tag className="!m-0" title={compileState.reason || t("director.atomic.savedSourceStatus")} color={compileState.color}>{compileState.label}<CompileElapsed updatedAt={refreshJob?.updatedAt} status={refreshJob?.status} /></Tag></div><p className="mt-1 text-xs text-muted-foreground">{t("director.atomic.clipSummary", { count: entry.members.length, seconds: formatSeconds(entry.members.reduce((sum, shot) => sum + duration(shot), 0)) })} · {String(entry.group.mode || "")}{entry.shown.length !== entry.members.length && <span className="ml-2">{t("director.atomic.filteredMembers", { shown: entry.shown.length, total: entry.members.length })}</span>}</p></div>
-                            <div className="storyboard-clip-tools flex flex-wrap items-center gap-1"><Button type="text" size="small" icon={<WandSparkles className="size-3.5" />} disabled={busy} onClick={() => discussClip(entry)}>{t("productionCanvas.discussObject")}</Button>{onGenerateClip && compileState.tone === "ready" && <Button type="text" size="small" icon={<Play className="size-3.5" />} loading={runStartPending} disabled={busy || compileBusy || compilePending || runStartPending} title={t("director.atomic.generateOneClip", { clip: clipLabel(entry.index) })} onClick={() => onGenerateClip?.(clipId)}>{t("director.workspace.generateClip")}</Button>}{productionSegmentRuntimeMatches(canvasNodes as any, clipId).length === 1 && <Button type="text" size="small" icon={<ArrowUpRight className="size-3.5" />} title={t("director.atomic.locateClip")} onClick={() => onLocateClip?.(clipId)}>H3</Button>}{onDeleteClip && <Button type="text" size="small" danger icon={<Trash2 className="size-3.5" />} disabled={busy || compileBusy || compilePending || runStartPending} title={t("productionCanvas.deleteClip") + " · " + clipLabel(entry.index)} onClick={() => confirmDeleteClip(clipId, clipLabel(entry.index))}>{t("productionCanvas.deleteClip")}</Button>}</div>
+                            <div className="storyboard-clip-tools flex flex-wrap items-center gap-1"><Button type="text" size="small" icon={<WandSparkles className="size-3.5" />} disabled={busy} onClick={() => discussClip(entry)}>{t("productionCanvas.discussObject")}</Button>{onGenerateClip && compileState.tone === "ready" && <Button type="text" size="small" icon={<Play className="size-3.5" />} loading={runStartPending} disabled={busy || runStartPending} title={t("director.atomic.generateOneClip", { clip: clipLabel(entry.index) })} onClick={() => onGenerateClip?.(clipId)}>{t("director.workspace.generateClip")}</Button>}{productionSegmentRuntimeMatches(canvasNodes as any, clipId).length === 1 && <Button type="text" size="small" icon={<ArrowUpRight className="size-3.5" />} title={t("director.atomic.locateClip")} onClick={() => onLocateClip?.(clipId)}>H3</Button>}{onDeleteClip && <Button type="text" size="small" danger icon={<Trash2 className="size-3.5" />} disabled={busy || runStartPending} title={t("productionCanvas.deleteClip") + " · " + clipLabel(entry.index)} onClick={() => confirmDeleteClip(clipId, clipLabel(entry.index))}>{t("productionCanvas.deleteClip")}</Button>}</div>
                         </div>
                         <div className="storyboard-clip-shots">
                             {entry.shown.map((shot, shotIndex) => {
@@ -832,7 +759,7 @@ export function SubjectStoryboardWorkbench({ director, production, owner, initia
                         const transitionMode = runtimeBoundary
                             ? runtimeBoundary.tailFrameContinuation ? "tailFrame" : runtimeBoundary.motionContextEnabled ? "motionContext" : runtimeBoundary.videoContinuation ? "videoContinuation" : "none"
                                 : savedBoundary?.tailFrame ? "tailFrame" : savedBoundary?.motionContext ? "motionContext" : savedBoundary?.videoContinuation ? "videoContinuation" : "none";
-                        return <ClipBoundaryHandle pairIndex={entry.index} leftClipId={from} rightClipId={to} leftIds={clipShotIds(entry.group)} rightIds={clipShotIds(boundary.group)} profileConflict={clipProfileKey(entry.group) !== clipProfileKey(boundary.group)} shots={shots} fps={fps} chips={chipRefs} track={trackRef} disabled={!partitionEnabled || Boolean(entry.group.locked || boundary.group.locked)} transitionMode={transitionMode} transitionDisabled={busy || compileBusy || compilePending || !onH3Boundary} onTransitionChange={mode => onH3Boundary?.({ from, to, tailFrame: mode === "tailFrame", motionContext: mode === "motionContext", videoContinuation: mode === "videoContinuation", reason: savedBoundary?.reason || "" })} onCommit={count => commitBoundary(entry.index, count)} onMerge={profileSourceId => mergeBoundaryClips(entry.index, profileSourceId)} addClip={onEditShot && partitionEnabled && subjectAssembly ? (() => {
+                        return <ClipBoundaryHandle pairIndex={entry.index} leftClipId={from} rightClipId={to} leftIds={clipShotIds(entry.group)} rightIds={clipShotIds(boundary.group)} profileConflict={clipProfileKey(entry.group) !== clipProfileKey(boundary.group)} shots={shots} fps={fps} chips={chipRefs} track={trackRef} disabled={!partitionEnabled || Boolean(entry.group.locked || boundary.group.locked)} transitionMode={transitionMode} transitionDisabled={busy || !onH3Boundary} onTransitionChange={mode => onH3Boundary?.({ from, to, tailFrame: mode === "tailFrame", motionContext: mode === "motionContext", videoContinuation: mode === "videoContinuation", reason: savedBoundary?.reason || "" })} onCommit={count => commitBoundary(entry.index, count)} onMerge={profileSourceId => mergeBoundaryClips(entry.index, profileSourceId)} addClip={onEditShot && partitionEnabled && subjectAssembly ? (() => {
                     const anchorShot = shots.find(item => String(item.id) === String(clipShotIds(entry.group)[clipShotIds(entry.group).length - 1]));
                     if (!anchorShot) return undefined;
                     const segmentBase = { ...(entry.group.mode ? { mode: entry.group.mode } : {}), ...(entry.group.mode_lock !== undefined ? { mode_lock: entry.group.mode_lock } : {}), ...(entry.group.styleTemplateId !== undefined ? { styleTemplateId: entry.group.styleTemplateId } : {}) };

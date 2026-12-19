@@ -12,7 +12,7 @@ import { Alert, App, Button, Input, InputNumber, Modal, Radio, Select, Switch, T
 import { ArrowRight, ArrowLeft, ArrowUp, ArrowDown, ArrowDownToLine, Check, Pause, Play, RotateCcw, WandSparkles, Users, MapPin, Image as ImageIcon, Film, Pencil, BookOpen, Search, ChevronDown, Plus, Trash2, TriangleAlert, Volume2, Share2, Split } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { directorModules, resolveSubjectPictureBindingIds, directorProductionSchema, isSubjectPromptAssembly, canonicalProduction, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
-import { backendMediaUrl, fetchBackendGenerationLogs, fetchBackendH3Defaults, fetchProductionWorkbench, type BackendGenerationLog, type ProductionCompilationDiagnostic, type ProductionTarget, type ProductionSceneAction, type BackendRuntimeTask, type EpisodeProduction, type ProductionBatch, type ProductionReadiness } from "@/services/backend-api";
+import { backendMediaUrl, fetchBackendGenerationLogs, fetchBackendH3Defaults, fetchProductionWorkbench, type BackendGenerationLog, type ProductionTarget, type ProductionSceneAction, type BackendRuntimeTask, type EpisodeProduction, type ProductionBatch, type ProductionReadiness } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { MediaImage } from "@/components/media/media-image";
 import { canvasNodeImage } from "@/lib/canvas/canvas-image-renderability";
@@ -691,7 +691,7 @@ export function DirectorPanel({
   onPrepareEntities, onUpsertSubject, onSwitchToSharedNode, onDeleteSubject, onDeleteScene, onDeleteAsset, onRemoveCanvasAsset, onPatchCanvasAsset, onCreateManualAsset, onIncludeSharedNode, onRemoveSharedAsset, onSaveV2Shot, onRepartitionClips, onEditShot,
   compact = false, navigationTitleVisible = false, onSaveScript, generationSupported = true, assetScopeHint,
   onBrief, onPatch, onPatchMany, onEditCanvasClip, onEditCanvasClips, onAdoptDirectorFields, onAdoptClipStyle, onRegroup, onWorkflow, onSettings, onSourceDraftChange, sourceDrafts, onBindAsset, onBoundary, onH3Boundary, onPublish, onReplace, onAskDirector, onAnswerDecision, onNavigate, onLocateTarget, onStart, onPause, onResume, onRetire, onRestore, onRefresh, onSceneCommand, sceneCommandPending, onExport, exporting, runStartPending, activeTargetIds, onSaveContinuity, onCheckContinuity, onContinuitySnapshot,
-  onCompile, onGenerateClip, onDeleteClip, compileBusy = false, compilePending = false, compileError = "", compileNotice = "", compileDiagnostics = [], compileTargets, onSplitScene,
+  onGenerateClip, onDeleteClip, onSplitScene,
   readOnly = false, onArchive,
   calibration, calibrating = false, calibrationProgress = 0, onCalibrateSubtitles, onCancelCalibration, onClearCalibration,
 }: {
@@ -772,19 +772,12 @@ export function DirectorPanel({
   onCalibrateSubtitles?: (clips: Array<{ segmentId: string; storageKey: string }>) => void;
   onCancelCalibration?: () => void;
   onClearCalibration?: () => void;
-  onCompile?: (sceneId?: string, targetId?: string, targetIds?: string[]) => void;
   /** 编译就绪的 Clip 直接提交生成，复用生成页同一条 startRun。 */
   onGenerateClip?: (clipId: string) => void;
   onDeleteClip?: (clipId: string) => Promise<boolean | void>;
   /** Archived episodes are read-only: refuse to submit any edit and free the archive toggle to un-archive. */
   readOnly?: boolean;
   onArchive?: (archived: boolean) => Promise<boolean>;
-  compileBusy?: boolean;
-  compilePending?: boolean;
-  compileError?: string;
-  compileNotice?: string;
-  compileDiagnostics?: ProductionCompilationDiagnostic[];
-  compileTargets?: { sourceHash: string; engineRuntimeId?: string; compilerHash?: string; items: Array<{ targetId: string; status: string }>; notReadyTargetIds?: string[] };
   runStartPending: boolean;
   activeTargetIds: string[];
 }) {
@@ -2192,7 +2185,7 @@ export function DirectorPanel({
         return <div className="space-y-4">{scopedSegments.map(segment => <section key={segment.id} className="border-b border-border pb-4"><h3 className="text-sm font-medium">{segmentTitle(String(segment.id))}</h3><SegmentGroupEditor segment={segment} shots={scopedShots} segments={scopedSegments} fps={fps} draftValue={sourceDrafts[`segment:${segment.id}:shot_ids`]} onDraftChange={value => onSourceDraftChange(`segment:${segment.id}:shot_ids`, value)} disabled={busy || !scope.editable} onSave={onRegroup} /></section>)}</div>;
       }}
       onClip={id => onNavigate("production", { kind: "segment", id })}
-      busy={busy} lockReadOnly={readOnly} compileBusy={compileBusy} compilePending={compilePending} compileError={compileError} compileNotice={compileNotice} compileDiagnostics={compileDiagnostics} compileTargets={compileTargets} onCompile={onCompile}
+      busy={busy} lockReadOnly={readOnly} readiness={readiness}
       onGenerateClip={subjectAssembly ? onGenerateClip : undefined} onDeleteClip={subjectAssembly ? onDeleteClip : undefined} runStartPending={runStartPending}
         onDiscuss={(targetId, instruction, discussionWorkspace, clipContext) => onAskDirector({ workspace: discussionWorkspace || "overview", targetId, instruction, clipContext })} onNavigate={onNavigate} />;
     return <div className="space-y-3"><Alert type="info" message={t("director.workspace.noShots")} /><Button type="text" disabled={busy} icon={<WandSparkles className="size-3.5" />} onClick={() => onAskDirector({ workspace: "shots" })}>{t("director.studio.collaborate")}</Button></div>;
@@ -2263,10 +2256,8 @@ export function DirectorPanel({
     {productionSummary}
     {run && <section className="rounded-lg border border-border bg-card p-4" data-production-active-run><div className="flex flex-wrap items-center justify-between gap-3"><div><p className="text-xs uppercase tracking-wide text-muted-foreground">{t("director.workspace.activeRun")}</p><h3 className="mt-1 font-semibold">{t(`director.studio.runStatus.${run.status}`, { defaultValue: run.status })}</h3></div><div className="flex gap-2">{["pending", "running"].includes(run.status) && <Button size="small" icon={<Pause className="size-3" />} onClick={() => onPause(run.runId)}>{t("director.workspace.pause")}</Button>}{["paused", "awaiting_review"].includes(run.status) && <><Button size="small" type="primary" icon={<Play className="size-3" />} onClick={() => onResume(run.runId)}>{t("director.workspace.resume")}</Button>{onRetire && <Button size="small" danger onClick={() => onRetire(run.runId)}>{t("director.workspace.retireRun")}</Button>}</>}</div></div><p className="mt-2 text-sm text-muted-foreground">{run.executionSnapshot?.inputBasis === "canvas" ? t("director.workspace.canvasRunSummary", { count: run.targets.length }) : t("director.studio.runSummary", { version: run.version, count: run.targets.length })}</p>{run.error && <Alert className="mt-3" type={run.status === "failed" ? "error" : "warning"} showIcon message={run.error} />}</section>}
     {blockedArtifacts.length > 0 && <Alert type="warning" showIcon message={t("director.atomic.compileFailed")} description={<ul className="list-disc space-y-1 pl-5">{blockedArtifacts.map(artifact => { const diagnostics = (artifact.receipt as Record<string, any>).diagnostics as Record<string, any>; return <li key={artifact.id}>{targetName(artifact.kind === "h3" ? "segment" : "asset", artifact.targetId)} · {String(diagnostics.blockers[0])}</li>; })}</ul>} />}
-    {compileError && <Alert type="error" showIcon message={t("director.atomic.compileFailed")} description={compileError} style={{ whiteSpace: "pre-line" }} />}
-    {compileNotice && <Alert type="success" showIcon message={compileNotice} style={{ whiteSpace: "pre-line" }} />}
     <section className="space-y-3" data-production-section="checks" tabIndex={-1}>
-      <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">{t("director.generation.prepareInputs")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.generation.prepareHint")}</p></div><div className="flex flex-wrap gap-2"><Button size="small" loading={compileBusy} disabled={busy || compileBusy || !d || !onCompile} onClick={() => onCompile?.()}>{compilePending ? t("drama.production.recoverReceipt") : t("director.workspace.validateCompile")}</Button><Button disabled={busy || !d} onClick={onPublish}>{t("drama.production.directorPublish")}</Button></div></div>
+      <div className="flex flex-wrap items-start justify-between gap-3"><div><h3 className="font-semibold">{t("director.generation.prepareInputs")}</h3><p className="mt-1 text-xs text-muted-foreground">{t("director.generation.prepareHint")}</p></div><div className="flex flex-wrap gap-2"><Button disabled={busy || !d} onClick={onPublish}>{t("drama.production.directorPublish")}</Button></div></div>
     {!compact && <div className="flex flex-wrap items-center gap-2"><Button size="small" type="text" icon={<ArrowRight className="size-3" />} onClick={() => onNavigate("advanced")}>{t("director.workspace.openProductionSettings")}</Button><span className="text-xs text-muted-foreground">{t("director.workspace.settingsMovedHint")}</span></div>}
     </section>
     <section className="space-y-4 border-t border-border pt-5" data-production-section="delivery" tabIndex={-1}>

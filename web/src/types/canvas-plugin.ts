@@ -178,7 +178,6 @@ export type CanvasProductionEditing = {
     /** 段级换造型：把本段该角色显式切到指定造型图，真值写制作稿 shot.subject_usages 并重新 prepare 投影。 */
     setSegmentSubjectLook?: (input: { nodeId: string; segmentId: string; targetId: string; subjectId: string; storageKey: string; fromStorageKey?: string; lookBaseline: SegmentLookBaseline }) => Promise<{ sourceSaved: boolean }>;
     reverseSyncPrompt: (input: { nodeId: string; segmentId: string; prompt: string; artifactId: string; sourceHash: string; basePromptHash: string }) => Promise<{ sourceSaved: boolean }>;
-    compilePrompt: (input: { nodeId: string; segmentId: string }) => Promise<{ prompt: string }>;
     replaceStoryboardTrack: (input: CanvasProductionStoryboardEditor) => Promise<{ sourceSaved: boolean; segment?: Record<string, unknown> }>;
     addClipAtBoundary?: (input: { nodeId: string; segmentId: string; position: "before" | "after" }) => Promise<{ sourceSaved: boolean; targetId?: string }>;
     deleteClip?: (input: { nodeId: string; segmentId: string }) => Promise<{ sourceSaved: boolean; targetId?: string }>;

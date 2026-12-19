@@ -5,14 +5,15 @@ import { currentCompilationArtifact } from "./compilation-scope.js";
 import { normalizeAssetCard } from "./asset-card-contract.js";
 import { toJsonSchemaCompat } from "@modelcontextprotocol/sdk/server/zod-json-schema-compat.js";
 import { z } from "zod";
-import { directorPatchFields, productionContractVersion, productionOperationSchema, productionEditSchema, productionPublishSchema, productionCompileSchema, productionCompileSubmissionSchema, directorRunStartSchema, canonicalProduction, isSubjectPromptAssembly, scriptBlockSchema, shotAudioBindingSchema, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { directorPatchFields, productionContractVersion, activeProductionOperationSchema, activeProductionEditSchema, productionPublishSchema, directorRunStartSchema, canonicalProduction, isSubjectPromptAssembly, scriptBlockSchema, shotAudioBindingSchema, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 
 const scene = { id: "scene-1", heading: "Interior", location: "Room", timeOfDay: "Day", blocks: [] };
 const block = { id: "block-1", kind: "action", text: "The door opens." };
 const sceneStoryboard = { sceneId: "SC1", shots: [{ id: "SH1", source_scene_id: "SC1", duration_frames: 120, timeline_id: "main", story_order: 0 }], segments: [{ id: "SEG1", shot_ids: ["SH1"] }], shotInputs: { SH1: { keyframePolicy: "none", assetIds: [] } } };
 // A missing example breaks discovery of *all* operations. Require one per
 // discriminant at build time; parse the actual examples with the public schema below.
-const examples: Record<z.infer<typeof productionOperationSchema>["type"], object> = {
+type RetiredRefresh = "request_director_clip_refresh" | "request_director_shot_refresh";
+const examples: Record<Exclude<z.infer<typeof activeProductionOperationSchema>["type"], RetiredRefresh>, object> = {
     initialize_director_from_demand: {},
     repair_director_subject_bindings: {},
     merge_director_scenes: { sceneIds: ["SCENE1", "SCENE2"], targetSceneId: "SCENE1" },
@@ -23,7 +24,6 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
     set_segment_subject_look: { segmentId: "CLIP1", subjectId: "SUBJECT1", storageKey: "image-1" },
     set_segment_subject_replacement: { segmentId: "CLIP1", subjectId: "SUBJECT1", replacementSubjectId: "SUBJECT2" },
     set_director_clip_prompt: { shotId: "SHOT1", prompt: "The traveller opens the door.", confirmed: true },
-    request_director_shot_refresh: { shotIds: ["SHOT1"] },
     set_director_production: { director: { schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "example", runtimeId: "a".repeat(40) + "-" + "b".repeat(16), version: "example" }, source: { version: 2, prompt_assembly: { version: 2 }, subject_registry: [], shots: [], segments: [], utterances: [], asset_plan: [], character_registry: [], scene_registry: [], ledger: { contract_version: 2, facts: [], timelines: [], initial: [], events: [], requirements: [], coverage: [] } }, sourceHash: "0".repeat(64), modules: {}, artifacts: [], assets: {}, shotInputs: {}, boundaries: [], unresolved: [] } },
     delete_director_subject: { id: "SUBJECT1" },
     create_manual_director_asset: { assetPlan: { id: "PROP1", kind: "prop", asset_name: "Prop", version: "v1", description: "", purpose: "", depends_on: [], status: "planned" }, assetCard: { id: "PROP1", asset_id: "PROP1", asset_kind: "prop", asset_version: "v1", prompt: "", references: [] } },
@@ -41,7 +41,6 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
     reverse_sync_director_prompt: { segmentId: "CLIP1", artifactId: "ARTIFACT1", sourceHash: "0".repeat(64), basePromptHash: "1".repeat(64), prompt: "Edited source-backed Prompt text", canvasRevision: 1 },
     edit_director_continuity: { changes: [{ collection: "facts", action: "upsert", id: "FACT1", value: { id: "FACT1", object_kind: "character", object_id: "CHARACTER1", allowed_values: ["outside"], value_descriptions: { outside: "The character stays outside." } } }] },
     replace_director_clip_storyboard: { segmentId: "CLIP1", segment: { id: "CLIP1", shot_ids: ["SHOT1"] }, shots: [{ id: "SHOT1", start_frame: 0, end_frame: 48 }], shotInputs: { SHOT1: { keyframePolicy: "none", assetIds: [] } } },
-    request_director_clip_refresh: { segmentId: "CLIP1" },
     set_director_brief: { brief: "A traveller returns home." },
     set_director_story_beats: { hook: "劈头黑斧压来，青锋一横，红莲在笑！", cliffhanger: "刀锋停在咽喉，门却自己开了。" },
     patch_director_source: { entity: "asset", id: "character-1", patch: { description: "Authored character appearance." } },
@@ -72,17 +71,19 @@ const examples: Record<z.infer<typeof productionOperationSchema>["type"], object
 };
 
 export function productionOperationContract(operationType?: string, includeDetails: { requests?: boolean; patchFields?: boolean } = {}) {
-    const options = productionOperationSchema.options.filter(option => !operationType || option.shape.type.value === operationType);
+    // Keep legacy validation at the write boundary for a useful rejection, but
+    // never advertise unavailable operations to the director.
+    const options = activeProductionOperationSchema.options.filter(option => !operationType || option.shape.type.value === operationType);
     if (!options.length) throw new Error(`Unknown production operation: ${operationType}`);
     const full = !operationType;
     return {
         contractVersion: productionContractVersion,
-        jsonSchema: toJsonSchemaCompat(operationType ? options[0] : productionOperationSchema),
-        ...(full || includeDetails.requests ? { requests: { edit: toJsonSchemaCompat(productionEditSchema), publish: toJsonSchemaCompat(productionPublishSchema), compile: toJsonSchemaCompat(productionCompileSubmissionSchema), generate: toJsonSchemaCompat(directorRunStartSchema) } } : {}),
+        jsonSchema: toJsonSchemaCompat(operationType ? options[0] : activeProductionOperationSchema),
+        ...(full || includeDetails.requests ? { requests: { edit: toJsonSchemaCompat(activeProductionEditSchema), publish: toJsonSchemaCompat(productionPublishSchema), generate: toJsonSchemaCompat(directorRunStartSchema) } } : {}),
         ...(full || includeDetails.patchFields ? { patchFields: directorPatchFields } : {}),
         operations: options.map(option => {
             const type = option.shape.type.value;
-            return { type, example: option.parse({ type, ...examples[type] }), preconditions: type === "patch_director_source"
+            return { type, example: option.parse({ type, ...examples[type as keyof typeof examples] }), preconditions: type === "patch_director_source"
                 ? ["Director exists; scene edits script_scenes, environment edits scene_registry, asset edits asset_plan, and asset_card edits asset_cards. Each object requires an existing stable ID and allowed fields; brief/style accept no ID; brief accepts only string value."]
                 : type === "archive_director_scene" ? ["Requires explicit user confirmation and the current canvas revision. The scene, its Shots/Clips, and bound H3 canvas nodes are archived and restorable for 30 days; ordinary node deletion cannot bypass this operation."]
                 : type === "create_manual_director_asset" ? ["Creates one manually authored character, scene or prop with its matching asset card and optional registry/Subject records in one revision-checked Backend operation. Shared-source records are accepted only for a node on the current drama's shared asset canvas. The Backend stamps created_by=manual; callers cannot confer manual origin through a source patch. IDs must be unique and all linked rows must refer to the same asset/entity."]

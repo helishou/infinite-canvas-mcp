@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applyDirectorSourcePatch, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
 import { productionEntities } from "./production-entities.js";
-import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionPreflightSchema,productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 import { toolInputSchemas } from "../canvas/schemas.js";
 
 test("all published operation examples use the actual edit contract", () => {
@@ -274,15 +274,15 @@ test("a retained Ref2VA receipt uses its original compiler policy after scoped c
     assert.equal(ref2vaPromptDiagnostics(director, null).length, 1);
 });
 
-test("production compilation tools have explicit owner, revision and frozen handle contracts", () => {
-    assert.ok(productionCompileSubmissionSchema.safeParse({ expectedRevision: 1, operationId: "compile-1" }).success);
+test("manual compilation is retired while the internal compiler schema still supports legacy work", () => {
     assert.ok(!Object.hasOwn(toolInputSchemas, "production_compile"));
     assert.ok(!Object.hasOwn(toolInputSchemas, "production_apply_compilation"));
-    assert.equal(productionCompileSubmissionSchema.safeParse({ expectedRevision: 1 }).success, false);
-    assert.equal(productionCompileSchema.safeParse({ expectedRevision: 1 }).success, true, "read-only preflight keeps its operationId-free input");
-    assert.equal(productionApplyCompilationSchema.safeParse({ preparedId: "../../packet" }).success, false);
-    assert.ok(toolInputSchemas.production_preflight.safeParse({ kind: "episode", id: "episode", action: "compile", request: { expectedRevision: 1 } }).success);
-    assert.ok((productionOperationContract().requests.compile as any).required.includes("operationId"));
+    assert.equal(productionCompileSchema.safeParse({ expectedRevision: 1 }).success, true, "internal compiler inputs need no transport operation id");
+    assert.equal(toolInputSchemas.production_preflight.safeParse({ kind: "episode", id: "episode", action: "compile", request: { expectedRevision: 1 } }).success, false);
+    const contract = productionOperationContract();
+    assert.equal(Object.hasOwn(contract.requests, "compile"), false);
+    assert.doesNotMatch(JSON.stringify(contract), /request_director_(clip|shot)_refresh/);
+    assert.throws(() => productionOperationContract("request_director_clip_refresh"), /Unknown/);
 });
 
 test("diagnostic actions override severity and retain legacy error compatibility", () => {
@@ -400,4 +400,9 @@ test("camera.framing accepts only the seven static framings and steers transitio
         assert.throws(() => applyDirectorSourcePatch(director, "shot", "S1", { camera: { framing } }), /不在有效词表 EWS\/WS\/FS\/MS\/MCU\/CU\/ECU/);
         assert.throws(() => applyDirectorSourcePatch(director, "shot", "S1", { camera: { framing } }), /落点或主导景别[\s\S]*visual[\s\S]*movement/);
     }
+});
+
+test("production preflight only exposes supported online actions", () => {
+    assert.equal(productionPreflightSchema.safeParse({ action: "compile", request: { expectedRevision: 1 } }).success, false);
+    assert.equal(productionPreflightSchema.safeParse({ action: "generate", request: {} }).success, true);
 });

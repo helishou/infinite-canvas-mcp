@@ -21,18 +21,21 @@ function Harness() {
     const sourceHash = JSON.stringify(shots);
     const director: any = { source, sourceHash, engine, assets: {}, shotInputs: {}, boundaries: [], artifacts: ["C1", "C2"].map(targetId => ({ id: targetId, kind: "h3", targetId, prompt, sha256: promptHash, status: "ready",
         sourceHash: ["ready", "running", "locked"].includes(phase) ? sourceHash : "old", receipt: { engine, sourceHash, promptHash } })) };
-    const nodes = [{ id: "H3", type: "minimax-h3", metadata: { segments: ["C1", "C2"].map(id => ({ id, status: phase === "running" ? "running" : "idle", productionClipProjection: { targetId: id, promptHash } })) } }];
+    const nodes = [{ id: "H3", type: "minimax-h3", metadata: { segments: ["C1", "C2"].map(id => ({ id, prompt: id === "C1" && phase === "missing" ? "" : id === "C1" ? "当前画布提示词" : prompt, status: phase === "running" ? "running" : "idle", productionClipProjection: { targetId: id, promptHash } })) } }];
     const production: any = { revision: 1, draft: { director, settings: {}, clipGroups: [], shots: [], scenes: [], keyframes: {}, keyframeReviews: {} }, clipRefreshes: ["compiling", "failed"].includes(phase) ? [{ segmentId: "C1", savedRevision: 1, sourceHash, status: phase, blockingDiagnostic: phase === "failed" ? { code: "TEST", message: "参考图片无法解析" } : undefined }] : [] };
     return <ConfigProvider><App><main className="p-4">
-        <div data-test-controls>{["ready", "compiling", "failed", "running", "locked"].map(value => <button key={value} className="mr-4" onClick={() => setPhase(value)}>{value}</button>)}
+        <div data-test-controls>{["ready", "missing", "failed", "running", "locked"].map(value => <button key={value} className="mr-4" onClick={() => setPhase(value)}>{value}</button>)}
             <button onClick={() => setDrafts({})}>clear drafts</button></div>
         <SubjectStoryboardWorkbench director={director} production={production} owner={{ projectId: "SHOT_CLIP_TEST" }} activeView="shots" canvasId="SHOT_CLIP_TEST" canvasNodes={nodes}
             shotDrafts={drafts} clipEditor={() => null} onClip={() => {}} onDiscuss={() => {}} onNavigate={() => {}}
-            onCompile={(_scene, clipId) => { setEvents(value => [...value, { compile: clipId }]); setPhase("ready"); }}
+            readiness={{ revision: 1, publishedVersion: 0, source: "draft", modules: {}, unresolved: [], nextAction: "", targets: ["C1", "C2"].map(id => ({
+                id: `segment:${id}`, targetId: id, title: id, kind: "segment", status: id === "C1" && ["missing", "failed"].includes(phase) ? "blocked" : "ready",
+                blockers: id !== "C1" ? [] : phase === "failed" ? ["参考图片无法解析"] : phase === "missing" ? ["等待写入完整提示词"] : [],
+            })) }}
             onGenerateClip={clipId => setEvents(value => [...value, { generate: clipId }])}
             renderEditor={(shot, workbench, footerActions) => <SubjectShotEditor key={shot.id} shot={shot} source={source} workbench={workbench} canvasNodes={[]} canvasId="SHOT_CLIP_TEST" busy={false}
                 footerActions={footerActions} draftValue={drafts[`v2shot:${shot.id}`]} onDraftChange={value => setDrafts(current => { const next = { ...current }; if (value === undefined) delete next[`v2shot:${shot.id}`]; else next[`v2shot:${shot.id}`] = value; return next; })}
-                onSave={async (id, patch) => { setEvents(value => [...value, { save: id, patch }]); setShots(value => value.map(item => item.id === id ? { ...item, ...patch } : item)); setPhase("compiling"); return true; }} />}
+                onSave={async (id, patch) => { setEvents(value => [...value, { save: id, patch }]); setShots(value => value.map(item => item.id === id ? { ...item, ...patch } : item)); setPhase("missing"); return true; }} />}
         />
         <output data-test-events>{JSON.stringify(events)}</output>
     </main></App></ConfigProvider>;

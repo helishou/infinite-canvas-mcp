@@ -22,14 +22,10 @@ import {
     type DraftShot,
 } from "@/lib/drama/adapt-storyboard";
 import {
-    applyProductionCompilation,
-    compileProduction,
+    ensureEpisodeCanvas,
     editEpisodeProduction,
     fetchBackendTask,
     fetchEpisodeProduction,
-    fetchProductionCompilation,
-    fetchProductionReadiness,
-    prepareProductionTargets,
     publishEpisodeProduction,
     request,
     startCanvasGeneration,
@@ -270,44 +266,25 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
         }
     };
 
-    // Keep compatibility for callers that intentionally need the published H3 projection.
-    const prepareLegacyCanvas = async () => {
+    // Use the same direct Clip projection as the new production studio.
+    const syncStoryboardToCanvas = async () => {
         if (!episode || busy !== "idle") return;
         setBusy("promoting");
         try {
             setStatus(t("drama.adapt.promoting"));
             const promote = await promoteStoryboardToCanvas({
-                segmentTargets: async () => {
-                    const { readiness } = await fetchProductionReadiness(episode.id);
-                    return (readiness.targets || [])
-                        .filter(target => target.kind === "segment")
-                        .map(target => ({ id: target.id, status: target.status, blockers: target.blockers }));
+                segmentIds: async () => {
+                    const { production } = await fetchEpisodeProduction(episode.id);
+                    const segments = production.draft.director?.source.segments;
+                    return Array.isArray(segments) ? segments.map(segment => String(segment.id)) : [];
                 },
+                ensureCanvas: () => ensureEpisodeCanvas(episode.id).then(() => undefined),
                 publish: async () => {
                     const fresh = (await fetchEpisodeProduction(episode.id)).production;
-                    const result = await publishEpisodeProduction(episode.id, fresh.revision, "director");
-                    return { publishedVersion: result.production.publishedVersion };
+                    await publishEpisodeProduction(episode.id, fresh.revision, "director");
                 },
-                compile: async () => {
-                    const fresh = (await fetchEpisodeProduction(episode.id)).production;
-                    const { compilation } = await compileProduction(episode.id, fresh.revision, `adapt-compile-${Date.now()}`);
-                    return { operationId: compilation.operationId };
-                },
-                pollCompilation: async operationId => {
-                    const { compilation } = await fetchProductionCompilation(episode.id, operationId);
-                    return {
-                        status: compilation.status,
-                        preparedId: (compilation.nextAction?.input?.preparedId as string | undefined) || compilation.preparedId,
-                        blockedMessage: compilation.blockingDiagnostic?.message,
-                    };
-                },
-                applyCompilation: preparedId => applyProductionCompilation(episode.id, preparedId).then(() => undefined),
-                prepareTargets: async targets => {
-                    const fresh = (await fetchEpisodeProduction(episode.id)).production;
-                    await prepareProductionTargets(episode.id, fresh.revision, targets, `adapt-prepare-${Date.now()}`);
-                },
-                syncClips: () => syncEpisodeProductionClips(episode.id).then(() => undefined),
-            }, step => setStatus(step));
+                syncClips: options => syncEpisodeProductionClips(episode.id, options).then(() => undefined),
+            });
             message.success(t("drama.adapt.promoted", { clips: promote.segments }));
         } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
@@ -340,8 +317,8 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
                 <Button size="small" type="primary" loading={busy === "writing"} disabled={busy !== "idle" || !rows.length} onClick={() => void writeDraft()}>
                     {t("drama.adapt.storyboard.write")}
                 </Button>
-                <Button size="small" loading={busy === "promoting"} disabled={busy !== "idle" || !episodeId} onClick={() => void prepareLegacyCanvas()}>
-                    {t("drama.adapt.promoteLegacy")}
+                <Button size="small" loading={busy === "promoting"} disabled={busy !== "idle" || !episodeId} onClick={() => void syncStoryboardToCanvas()}>
+                    {t("drama.adapt.syncToCanvas")}
                 </Button>
                 <span className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
                     {rows.length ? <Tag>{t("drama.adapt.storyboard.summary", { shots: rows.length, seconds: Math.round(totalSeconds) })}</Tag> : null}

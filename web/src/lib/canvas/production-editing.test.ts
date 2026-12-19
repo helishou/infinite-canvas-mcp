@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { clipReferenceEditFingerprint } from "@basketikun/canvas-agent/reference-contract";
 import { buildDirectorClipStoryboardOperation, createProductionEditing, registerProductionBoundaryEditor, registerProductionPromptEditor, sourceSegmentForCanvasClip } from "./production-editing";
-import { applyProductionCompilation, BackendApiError } from "@/services/backend-api";
 import i18n from "@/i18n";
+import { BackendApiError } from "@/services/backend-api";
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { CanvasNodeData } from "@/types/canvas";
 const input = { nodeId: "H3", segmentId: "canvas-clip", prompt: "A changed action.", artifactId: "ART", sourceHash: "source", basePromptHash: "prompt" };
@@ -58,33 +58,6 @@ test("storyboard replacement and clearing edit the workbench opening keyframe re
     assert.equal((source.shots[0].keyframes[0]).sourceNode.nodeId, "OLD");
 });
 
-test("compilation apply retries only a pre-forward BACKEND_RELOADING response with the same preparedId", async t => {
-    const originalFetch = globalThis.fetch;
-    t.after(() => { globalThis.fetch = originalFetch; });
-    const attempts: Array<{ path: string; body: unknown }> = [];
-    globalThis.fetch = async (input, init) => {
-        const url = new URL(String(input));
-        attempts.push({ path: url.pathname, body: JSON.parse(String(init?.body)) });
-        if (attempts.length === 1) return Response.json({ ok: false, code: "BACKEND_RELOADING", error: "Backend 正在开发重载" }, { status: 503, headers: { "Retry-After": "1" } });
-        return Response.json({ ok: true, receipt: { revision: 2, operationId: "apply-op", mediaSubmitted: false } });
-    };
-    const result = await applyProductionCompilation("episode", "prepared-stable");
-    assert.equal(result.receipt.operationId, "apply-op");
-    assert.equal(attempts.length, 2);
-    assert.deepEqual(attempts.map(item => item.body), [{ preparedId: "prepared-stable" }, { preparedId: "prepared-stable" }]);
-});
-
-test("compilation apply does not retry an outcome-unknown 503", async t => {
-    const originalFetch = globalThis.fetch;
-    t.after(() => { globalThis.fetch = originalFetch; });
-    let attempts = 0;
-    globalThis.fetch = async () => {
-        attempts++;
-        return Response.json({ ok: false, code: "BACKEND_OUTCOME_UNKNOWN", outcomeUnknown: true, error: "unknown" }, { status: 503 });
-    };
-    await assert.rejects(applyProductionCompilation("episode", "prepared-stable"), /HTTP 503/);
-    assert.equal(attempts, 1);
-});
 test("SDK reverse synchronization awaits canvas persistence and receives an explicit editor receipt", async () => {
     const order: string[] = [], current = node();
     const remove = registerProductionPromptEditor("canvas", async request => { order.push("edit"); assert.deepEqual(request, input); return { sourceSaved: true }; });
@@ -100,51 +73,6 @@ test("missing editors and changed compiled identities fail visibly without a sou
     await assert.rejects(service.reverseSyncPrompt({ ...input, basePromptHash: "stale" }), /PROMPT_REVERSE_SYNC_BASELINE_MISMATCH/);
 });
 
-test("a stale apply response recompiles once against the current revision", async (t) => {
-    const originalFetch = globalThis.fetch;
-    t.after(() => { globalThis.fetch = originalFetch; });
-    let revision = 7, applyAttempts = 0;
-    const compileRequests: Array<{ expectedRevision: number; operationId: string }> = [];
-    globalThis.fetch = async (input, init) => {
-        const url = new URL(String(input));
-        if (url.pathname.includes("/canvas/draft-sessions/")) {
-            return Response.json({ lease: { owned: true, expiresAt: Date.now() + 60_000 } });
-        }
-        if (url.pathname.endsWith("/production") && url.searchParams.get("view") === "clip_workbench") {
-            const sourceHash = "hash-" + revision;
-            return Response.json({ ok: true, production: { revision, sourceHash, workbench: {
-                segment: { id: "SOURCE_C4" }, sourceHash,
-                runtime: { canvasInputs: [{ nodeId: "H3", segmentId: "canvas-clip", current: { prompt: "compiled-" + revision }, manualFields: [] }] },
-            } } });
-        }
-        if (url.pathname.endsWith("/production/compile")) {
-            const body = JSON.parse(String(init?.body)) as { expectedRevision: number; operationId: string };
-            compileRequests.push(body);
-            return Response.json({ ok: true, compilation: {
-                operationId: body.operationId, status: "succeeded", verdict: "passed",
-                expectedRevision: body.expectedRevision, sourceHash: "hash-" + body.expectedRevision,
-                preparedId: "prepared-" + body.operationId, mediaSubmitted: false,
-            } });
-        }
-        if (url.pathname.endsWith("/production/apply-compilation")) {
-            applyAttempts++;
-            if (applyAttempts === 1) {
-                revision = 8;
-                return Response.json({ ok: false, error: "制作稿版本已变化，请核对当前版本后重试" }, { status: 409 });
-            }
-            return Response.json({ ok: true, receipt: { revision, sourceHash: "hash-" + revision, operationId: "apply-2", mediaSubmitted: false } });
-        }
-        throw new Error("Unexpected request: " + (init?.method || "GET") + " " + url.pathname);
-    };
-    const service = createProductionEditing("stale-apply-canvas", () => node(), async () => {});
-    const compileInput = { nodeId: "H3", segmentId: "canvas-clip" };
-    const refreshed = await service.compilePrompt(compileInput);
-    assert.equal(refreshed.prompt, "compiled-8");
-    assert.equal(applyAttempts, 2);
-    assert.equal(compileRequests[0]?.expectedRevision, 7);
-    assert.equal(compileRequests[1]?.expectedRevision, 8);
-    assert.notEqual(compileRequests[0]?.operationId, compileRequests[1]?.operationId);
-});
 test("storyboard writeback resolves its exact production owner without a mounted editor", async t => {
     const originalFetch = globalThis.fetch;
     t.after(() => { globalThis.fetch = originalFetch; });
