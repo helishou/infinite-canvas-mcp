@@ -625,7 +625,7 @@ export class H3RunPlanner {
         const stored = typeof segment.cacheFingerprint === "string" ? segment.cacheFingerprint.trim() : "";
         if (!plan.segmentId || !stored) return !requireProof;
         try {
-            return clips.selectedOutputMatches(segment, clips.cacheState(input, plan, input.params || {}, new Map()).outputFingerprint, requireProof);
+            return clips.selectedOutputMatches(segment, clips.cacheState(input, plan, input.params || {}, new Map()).matchingOutputFingerprint, requireProof);
         } catch {
             return !requireProof;
         }

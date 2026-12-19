@@ -4,6 +4,7 @@ import type { RuntimeTask } from "../db.js";
 import type { H3ProductionRequirements, Stores } from "../stores/types.js";
 import { resolveH3Runtime } from "./h3-params.js";
 import { stableH3Fingerprint } from "./h3-cache.js";
+import type { WorkflowRevisionPins } from "./workflow-revision-pin.js";
 
 export type H3RunInput = {
     projectId: string;
@@ -20,6 +21,8 @@ export type H3RunInput = {
     /** Explicit batch selection requires proof of input identity before skipping. */
     requireMatchingOutput?: boolean;
     expectedPlanHash?: string;
+    /** Immutable scheduler evidence, separate from editable and cache-fingerprinted params. */
+    expectedWorkflowRevisions?: WorkflowRevisionPins;
     params?: Record<string, unknown>;
     runPlan?: H3RunPlan;
 };
@@ -68,11 +71,19 @@ export function normalizeInput(input: H3RunInput): H3RunInput {
     const projectId = String(input.projectId || "");
     if (!projectId) throw new Error("projectId 必填");
     if (!input.nodeId && !input.nodeIds?.length) throw new Error("nodeId 或 nodeIds 必填");
-    const rawParams = recordOf(input.params);
+    let rawParams = recordOf(input.params);
+    // The public params record is intentionally flexible. These reserved
+    // transport controls must not become workflow fields or cache parameters.
+    const reserved = ["expectedWorkflowRevisions", "workflowRevisionPin", "expectedWorkflowRevision"];
+    if (reserved.some(key => Object.hasOwn(rawParams, key))) {
+        rawParams = Object.fromEntries(Object.entries(rawParams).filter(([key]) => !reserved.includes(key)));
+    }
+    const forceRegenerate = input.forceRegenerate === true || Boolean(input.expectedWorkflowRevisions);
     // Normalize after merging each Clip's settings. Resolving defaults here
     // would give the whole batch one seed and override unrelated fixed seeds.
     return { projectId, nodeId: input.nodeId ? String(input.nodeId) : undefined, nodeIds: input.nodeIds?.map(String), segmentId: input.segmentId ? String(input.segmentId) : undefined, segmentIds: input.segmentIds?.map(String).filter(Boolean),
-        endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: input.forceRegenerate !== true && input.skipCompleted === true, forceRegenerate: input.forceRegenerate === true,
+        endSegmentId: input.endSegmentId, segmentIndex: input.segmentIndex, runFromCurrent: input.runFromCurrent === true, skipCompleted: !forceRegenerate && input.skipCompleted === true, forceRegenerate,
+        ...(input.expectedWorkflowRevisions ? { expectedWorkflowRevisions: input.expectedWorkflowRevisions } : {}),
         ...(input.requireMatchingOutput === true ? { requireMatchingOutput: true } : {}), ...(input.expectedPlanHash ? { expectedPlanHash: input.expectedPlanHash } : {}), ...(input.runPlan ? { runPlan: input.runPlan } : {}), params: rawParams };
 }
 

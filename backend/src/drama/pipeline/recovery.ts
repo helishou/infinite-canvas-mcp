@@ -3,6 +3,7 @@ import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, TaskObservationPending } from "./execution.js";
 import { readVideoSubmission } from "./video-submission.js";
 import { MAX_ATTEMPTS } from "./stages.js";
+import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 
 type Payload = Record<string, unknown>;
 type Task = { id?: string; kind?: string; status: string; clipEvents?: unknown; error?: unknown; result?: unknown; result_json?: unknown };
@@ -58,6 +59,15 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
         && (payload.renderInput as Payload | undefined)?.taskId !== taskId) return { action: "ignore" };
     if ((job.kind === "segment_video" || job.kind === "render") && observation.state === "failed" && isLegacyTaskObservationError(observation.task.error))
         return { action: "ignore" };
+    if (job.kind === "segment_video" && readVideoSubmission(payload)?.command.expectedWorkflowRevisions) {
+        if (observation.state === "failed" && String(observation.task.error).includes(WORKFLOW_REVISION_CHANGED)) {
+            return { action: "fail", message: `SEGMENT_VIDEO_SNAPSHOT_MISMATCH: ${String(observation.task.error)}`, retry: false };
+        }
+        const plans = (observation.task.result as { plans?: unknown } | undefined)?.plans;
+        if (observation.state === "succeeded" && Array.isArray(plans) && !plans.length) {
+            return { action: "fail", message: "SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 固定工作流的生成没有执行计划，未采用旧结果", retry: false };
+        }
+    }
     if (observation.state === "succeeded") {
         if (payload.directWrite) {
             // Direct writes close in the canvas transaction, never by polling
@@ -193,7 +203,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                     : { recoveredFromTask: taskId, recoveryFingerprint: String(payload.recoveryFingerprint || ""),
                         segmentId: String(payload.segmentId || ""), ...groupedResult });
                 if (job.kind === "segment_video") {
-                    store.setJobRecovery(job.id, { videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined });
+                    store.setJobRecovery(job.id, { videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined, expectedWorkflowRevisions: undefined });
                     ports.recordVideo?.(job, payload, taskId);
                 }
                 const message = direct

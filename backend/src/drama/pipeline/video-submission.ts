@@ -1,10 +1,11 @@
 import type { JobRow } from "../pipeline-store.js";
+import { normalizeWorkflowEngineUrl, sameWorkflowPin, workflowPinFor, type WorkflowRevisionPin, type WorkflowRevisionPins } from "../../canvas/workflow-revision-pin.js";
 
 type Member = { targetId: string; canvasSegmentId: string };
 export type VideoSubmission = {
     targetId?: string;
     groupMembers?: Member[];
-    command: Record<string, unknown> & { idempotencyKey: string; projectId: string; nodeId: string; segmentId: string };
+    command: Record<string, unknown> & { idempotencyKey: string; projectId: string; nodeId: string; segmentId: string; expectedWorkflowRevisions?: WorkflowRevisionPins };
     requestedMs: number;
     storageKey: string;
 };
@@ -24,6 +25,22 @@ export function videoJobsByTarget(jobs: JobRow[], payload: (job: JobRow) => Reco
     return byTarget;
 }
 
+/** Parse internal persisted intent. An invalid/stale pin must never become an ordinary unpinned run. */
+export function readWorkflowRevisionPins(value: unknown, selected: readonly string[]): WorkflowRevisionPins | undefined {
+    if (value === undefined) return undefined;
+    const entries = Object.entries(record(value));
+    if (!entries.length || Array.isArray(value) || entries.length !== selected.length || new Set(selected).size !== selected.length) {
+        throw new Error("工作流固定记录无效或未覆盖全部选中 Clip");
+    }
+    return Object.fromEntries(entries.map(([clipId, raw]) => {
+        const { model, baseUrl, revision } = record(raw);
+        if (!selected.includes(clipId) || typeof model !== "string" || !model.trim() || model !== model.trim()
+            || typeof baseUrl !== "string" || !baseUrl || baseUrl !== normalizeWorkflowEngineUrl(baseUrl)
+            || typeof revision !== "string" || !/^v1:[a-f0-9]{64}$/.test(revision)) throw new Error("工作流固定记录与原 Clip 范围不一致或无效");
+        return [clipId, { model, baseUrl, revision } satisfies WorkflowRevisionPin];
+    }));
+}
+
 export function readVideoSubmission(payload: Record<string, unknown>): VideoSubmission | undefined {
     const snapshot = record(payload.videoSubmission);
     const command = record(snapshot.command);
@@ -40,6 +57,11 @@ export function readVideoSubmission(payload: Record<string, unknown>): VideoSubm
             || new Set(members.map(member => member.canvasSegmentId)).size !== members.length
             || JSON.stringify(command.segmentIds) !== JSON.stringify(members.map(member => member.canvasSegmentId))) return;
     }
+    if (typeof command.segmentId !== "string") return;
+    try {
+        readWorkflowRevisionPins(command.expectedWorkflowRevisions, Array.isArray(snapshot.groupMembers)
+            ? snapshot.groupMembers.map(member => String(record(member).canvasSegmentId)) : [command.segmentId]);
+    } catch { return; }
     return snapshot as VideoSubmission;
 }
 
@@ -48,7 +70,18 @@ export function matchesVideoTask(submission: VideoSubmission, task: unknown): bo
     return row.id === command.idempotencyKey && row.kind === "canvas-h3-run"
         && input.projectId === command.projectId && input.nodeId === command.nodeId
         && input.segmentId === command.segmentId
-        && (!submission.groupMembers || JSON.stringify(input.segmentIds) === JSON.stringify(command.segmentIds));
+        && (!submission.groupMembers || JSON.stringify(input.segmentIds) === JSON.stringify(command.segmentIds))
+        && matchesExpectedWorkflowRevisions(command.expectedWorkflowRevisions, input.expectedWorkflowRevisions);
+}
+
+function matchesExpectedWorkflowRevisions(expected: WorkflowRevisionPins | undefined, value: unknown) {
+    if (!expected) return value === undefined;
+    const ids = Object.keys(expected);
+    try {
+        const observed = readWorkflowRevisionPins(value, ids);
+        return observed !== undefined && Object.keys(observed).length === ids.length
+            && ids.every(id => sameWorkflowPin(workflowPinFor(expected, id), workflowPinFor(observed, id)));
+    } catch { return false; }
 }
 
 export function videoGroupReceipts(submission: VideoSubmission, events: unknown) {
@@ -65,7 +98,7 @@ export function videoGroupReceipts(submission: VideoSubmission, events: unknown)
         const storageKey = typeof output.storageKey === "string" ? output.storageKey : "";
         const childTaskId = typeof receipt?.childTaskId === "string" ? receipt.childTaskId : "";
         const reused = receipt?.reused === true;
-        if (!storageKey || (!reused && !childTaskId)) return [];
+        if (!storageKey || (!reused && !childTaskId) || (reused && workflowPinFor(submission.command.expectedWorkflowRevisions, member.canvasSegmentId))) return [];
         const ms = Number(output.durationMs);
         return [{ ...member, storageKey, childTaskId, reused, durationMs: Number.isFinite(ms) && ms > 0 ? Math.round(ms) : null }];
     });

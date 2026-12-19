@@ -782,7 +782,7 @@ test("自动扇出：历史成功不免检；只保留当前同目标且输入�
             assert.equal(projectId, "canvas-1");
             assert.deepEqual(candidates.map(c => [c.targetId,c.nodeId,c.clipId]).sort(), [["seg-a","node-1","canvas-seg-a"],["seg-b","node-1","canvas-seg-b"]]);
             assert.deepEqual([params.resolution, params.height], ["1088", 1088]);
-            return new Set(["seg-a"]);
+            return { reusable: new Set(["seg-a"]), legacy: new Set(), held: new Set(), rerunPins: new Map() };
         } };
         const result = await (f.pipeline as any).fanoutSegmentJobs("ep1", "d1", { payload_json: "{}" }, "segment_video");
         assert.deepEqual(result, { segments: 2, created: 0, revived: 1, skipped: 1 });
@@ -834,4 +834,139 @@ test("automatic fanout keeps missing and ambiguous mappings visible as queued ta
         assert.equal(f.store.jobPayload(f.store.job(a.id)!).canvasSegmentId, "canvas-seg-a");
         assert.equal(f.store.jobPayload(f.store.job(b.id)!).canvasSegmentId, "canvas-seg-b");
     } finally { f.close(); }
+});
+
+test("workflow comparison includes manual takes with no row, holds before enqueue, and leaves frozen rows unchanged", async () => {
+    const f = fixture();
+    try {
+        const clips = segments.map(seg => ({ ...seg, id: `canvas-${seg.id}`, productionClipProjection: { targetId: seg.id }, resultStorageKey: "archived-" + seg.id }));
+        stubProduction(f.pipeline, segments, { canvasSegments: clips });
+        let hold = true;
+        const pin = { model: "engine::film", baseUrl: "http://127.0.0.1:9", revision: "v1:" + "a".repeat(64) };
+        let seen: string[] = [];
+        (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos(_: string, candidates: any[]) {
+            seen = candidates.map(c => c.targetId);
+            return { reusable: new Set(), legacy: new Set(["seg-b"]), held: new Set(hold ? ["seg-a"] : []),
+                rerunPins: new Map([["seg-a", { "canvas-seg-a": pin }]]) };
+        } };
+        const run = () => (f.pipeline as any).fanoutSegmentJobs("ep1","d1",{ payload_json: "{}" },"segment_video");
+        await assert.rejects(run, /VIDEO_WORKFLOW_UNVERIFIED/);
+        assert.deepEqual(seen, ["seg-a","seg-b"]); assert.equal(f.store.listEpisodeSegmentJobs("d1", "ep1").length, 0);
+        hold = false;
+        assert.deepEqual(await run(), { segments: 2, created: 2, revived: 0, skipped: 0, legacyWorkflowUnverified: ["seg-b"] });
+        const a = targetKey("seg-a"), b = targetKey("seg-b");
+        assert.deepEqual(f.store.jobPayload(f.store.job(a)!).expectedWorkflowRevisions, { "canvas-seg-a": pin });
+        f.store.setJobRecovery(b, { videoSubmission: snapshot("seg-b","canvas-seg-b","frozen-b") });
+        const originalA = f.store.jobPayload(f.store.job(a)!), originalB = f.store.jobPayload(f.store.job(b)!);
+        seen = [];
+        await run(); assert.deepEqual(seen, []);
+        assert.deepEqual(f.store.jobPayload(f.store.job(a)!), originalA);
+        assert.deepEqual(f.store.jobPayload(f.store.job(b)!), originalB);
+    } finally { f.close(); }
+});
+
+const archivedWorkflowPin = { model: "ch::same-model", baseUrl: "http://127.0.0.1:9", revision: "v1:" + "a".repeat(64) };
+const pinCanvas = { id: "canvas-1", nodes: [{ id: "node-1", metadata: { segments: [
+    { id: "canvas-seg-a", prompt: "第一位侠客走过长廊", productionClipProjection: { targetId: "seg-a" },
+        resultStorageKey: "video:archived", cacheFingerprint: "same-prompt-and-params" },
+] } }] };
+
+test("a new automatic claim without fanout verifies the archived take, forces a pinned task, and clears pending pin on success", async () => {
+    const f = fixture();
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    const pins = { "canvas-seg-a": archivedWorkflowPin };
+    let runnerCalls = 0, checks = 0;
+    let submitted: Record<string, any> = {};
+    (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos: async (projectId: string, candidates: unknown[]) => {
+        checks++;
+        assert.equal(projectId, "canvas-1");
+        assert.deepEqual(candidates, [{ targetId: "seg-a", nodeId: "node-1", clipId: "canvas-seg-a" }]);
+        return { reusable: new Set(), legacy: new Set(), held: new Set(), rerunPins: new Map([["seg-a", pins]]) };
+    } };
+    (f.pipeline as any).startPinnedSegmentVideo = async (command: Record<string, any>, expected: unknown, targets: unknown) => {
+        runnerCalls++;
+        assert.deepEqual(expected, pins);
+        assert.deepEqual(targets, { "canvas-seg-a": "seg-a" });
+        assert.equal(command.forceRegenerate, true);
+        assert.equal(command.skipCompleted, false);
+        assert.equal(command.expectedWorkflowRevisions, undefined);
+        assert.equal(command.params?.expectedWorkflowRevisions, undefined);
+        const payload = f.store.jobPayload(f.store.job(key)!);
+        assert.deepEqual((payload.videoSubmission as { command: Record<string, unknown> }).command.expectedWorkflowRevisions, pins);
+        assert.deepEqual(payload.expectedWorkflowRevisions, pins);
+        submitted = { ...command, expectedWorkflowRevisions: expected };
+        return { taskId: command.idempotencyKey };
+    };
+    (f.pipeline as any).request = async (method: string, path: string) => {
+        if (method === "POST" && path === "/canvas/generation") assert.fail("pinned job must not use public command");
+        if (path === "/drama/episodes/ep1") return { canvas: pinCanvas };
+        if (path.startsWith("/tasks/")) return { task: h3Task(submitted, "succeeded", { result: { plans: [{ segmentId: "canvas-seg-a" }], media: { storageKey: "video:new" } } }) };
+        return { ok: true };
+    };
+    try {
+        const result = await executeVideo(f, key);
+        const job = f.store.job(key)!;
+        assert.equal(job.status, "succeeded", job.error || "");
+        assert.equal(result.taskId, submitted.idempotencyKey);
+        assert.equal(checks, 1);
+        assert.equal(runnerCalls, 1);
+        assert.equal(f.store.jobPayload(job).expectedWorkflowRevisions, undefined);
+    } finally { f.close(); }
+});
+
+test("an immutable pinned command resumes its exact receipt without re-verifying or dispatching after a queue edit", async () => {
+    const f = fixture();
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    const frozen = snapshot("seg-a", "canvas-seg-a", "already-accepted");
+    const expectedWorkflowRevisions = { "canvas-seg-a": archivedWorkflowPin };
+    const command = { ...frozen.command, expectedWorkflowRevisions, forceRegenerate: true, skipCompleted: false };
+    f.store.setJobRecovery(key, { videoSubmission: { ...frozen, command }, expectedWorkflowRevisions: {
+        "canvas-seg-a": { ...archivedWorkflowPin, revision: "v1:" + "b".repeat(64) },
+    } });
+    (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos: () => assert.fail("do not recheck old commands") };
+    (f.pipeline as any).startPinnedSegmentVideo = async () => assert.fail("already attached");
+    (f.pipeline as any).request = async (method: string, path: string) => {
+        if (path === "/tasks/already-accepted") return { task: h3Task(command, "succeeded", { result: { plans: [{ segmentId: "canvas-seg-a" }], media: { storageKey: "video:new" } } }) };
+        assert.ok(path === "/drama/pipeline/takes/record", `unexpected ${method} ${path}`);
+        return { ok: true };
+    };
+    try {
+        assert.equal((await executeVideo(f, key)).taskId, command.idempotencyKey);
+        assert.equal(f.store.jobPayload(f.store.job(key)!).expectedWorkflowRevisions, undefined);
+    } finally { f.close(); }
+});
+
+test("a later queue Clip replacement fails closed; manual regeneration never inherits an old automatic pin", async () => {
+    for (const manual of [false, true]) {
+        const f = fixture(), key = seedSegmentVideoJob(f.store, { status: "queued" });
+        f.store.setJobRecovery(key, { manualForceRegenerate: manual, expectedWorkflowRevisions: { "replaced-clip": archivedWorkflowPin } });
+        let publicPosts = 0;
+        let submitted: Record<string, any> = {};
+        (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos: () => assert.fail("neither case should probe") };
+        (f.pipeline as any).startPinnedSegmentVideo = async () => assert.fail("stale pin cannot bind to replacement");
+        (f.pipeline as any).request = async (method: string, path: string, command: Record<string, any>) => {
+            if (path === "/drama/episodes/ep1") return { canvas: pinCanvas };
+            if (method === "POST" && path === "/canvas/generation") {
+                publicPosts++; submitted = command;
+                assert.equal(command.forceRegenerate, true);
+                assert.equal(command.expectedWorkflowRevisions, undefined);
+                return { taskId: command.idempotencyKey };
+            }
+            if (path.startsWith("/tasks/")) return { task: h3Task(submitted, "succeeded", { result: { plans: [{ segmentId: "canvas-seg-a" }], media: { storageKey: "video:new" } } }) };
+            return { ok: true };
+        };
+        try {
+            const result = await executeVideo(f, key);
+            const job = f.store.job(key)!;
+            if (manual) {
+                assert.equal(publicPosts, 1);
+                assert.equal(job.status, "succeeded", job.error || "");
+                assert.equal(result.taskId, submitted.idempotencyKey);
+            } else {
+                assert.equal(publicPosts, 0);
+                assert.equal(job.status, "failed");
+                assert.match(job.error || "", /SEGMENT_VIDEO_SNAPSHOT_MISMATCH/);
+            }
+        } finally { f.close(); }
+    }
 });

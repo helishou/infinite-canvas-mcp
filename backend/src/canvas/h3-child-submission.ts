@@ -15,6 +15,7 @@ import {
 import { continuationFields, h3VideoSettings, limitH3Images, selectH3References, videoModelReferences } from "./h3-video-request.js";
 import { assertVideoPromptWithinLimit } from "./model-video-capability.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
+import { workflowPinFor } from "./workflow-revision-pin.js";
 
 const logger = createLogger("h3-runner");
 
@@ -133,7 +134,9 @@ export class H3ChildSubmission {
                 ],
                 continuation: { tailFrame: useTailFrame, previousVideo: usePreviousAsReference, motionContext: Boolean(plan.continuation), requestedMode: taskMode, runtimeMode: runtimeTaskMode },
             };
-            const request = { model: selectedVideoModel, prompt, seconds, ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}), workflowReferenceCount: actualReferences.length, params: selectedVideoParams };
+            const pin = workflowPinFor(input.expectedWorkflowRevisions, plan.segmentId);
+            const request = { model: selectedVideoModel, prompt, seconds, ...(recordOf(segment.productionClipProjection).targetId ? { sourceClipTiming: true } : {}),
+                workflowReferenceCount: actualReferences.length, params: selectedVideoParams, ...(pin ? { workflowRevisionPin: pin } : {}) };
             const generationSettings = this.videoDispatcher.generationSettings(request);
             const log = this.stores.logs.create({
                 projectId: input.projectId, nodeId: plan.nodeId, segmentId: plan.segmentId,

@@ -12,7 +12,7 @@ export type VideoReuseCandidate = { targetId: string; nodeId: string; clipId: st
  * Traverse physical Clip order so a newly scheduled predecessor invalidates its
  * consumers, even when their current fingerprint still refers to the old take. */
 export function reusableScheduledVideos(stores: Stores, projectId: string, candidates: VideoReuseCandidate[],
-    params: Record<string, unknown>): Set<string> {
+    params: Record<string, unknown>, unprovenArchives?: Set<string>): Set<string> {
     const eligible = new Map(candidates.map(item => [item.targetId, item]));
     const result = new Set<string>();
     const planner = new H3RunPlanner(stores);
@@ -41,18 +41,25 @@ export function reusableScheduledVideos(stores: Stores, projectId: string, candi
             const input = { projectId, params };
             try {
                 const override = clips.continuationOverride(input, plan, params);
-                const { outputFingerprint } = clips.cacheState(input, plan, override, new Map());
-                if (!clips.selectedOutputMatches(clip, outputFingerprint, true)) continue;
+                const cache = clips.cacheState(input, plan, override, new Map());
+                if (!clips.selectedOutputMatches(clip, cache.matchingOutputFingerprint, true)) {
+                    // Historical production observers changed technical receipt keys on every run.
+                    // Without the original task we cannot distinguish that from a real input edit.
+                    if (cache.unprovenArchiveMismatch && clips.selectedOutputMatches(clip, String(clip.cacheFingerprint), true)) {
+                        unprovenArchives?.add(targetId);
+                    }
+                    continue;
+                }
                 if (continuation) {
                     // A latent edge is tied to an actual execution, not just matching prompt strings.
                     const take = selectedH3Take(clip);
                     const child = typeof take?.taskId === "string" ? stores.tasks.get(take.taskId) : undefined;
                     if (child?.status !== "succeeded" || !child.parentTaskId || child.projectId !== projectId
-                        || child.nodeId !== plan.nodeId || child.segmentId !== plan.segmentId) continue;
+                        || child.nodeId !== plan.nodeId || child.segmentId !== plan.segmentId) { unprovenArchives?.add(targetId); continue; }
                     const parent = stores.tasks.get(child.parentTaskId);
                     const frozen = (parent?.input as H3RunInput | undefined)?.runPlan;
                     const executed = frozen?.plans.find(item => item.nodeId === plan.nodeId && item.segmentId === clip.id);
-                    if (executed?.continuation?.group !== continuation.group || executed.continuation.index !== continuation.index) continue;
+                    if (executed?.continuation?.group !== continuation.group || executed.continuation.index !== continuation.index) { unprovenArchives?.add(targetId); continue; }
                     if (incoming) {
                         const predecessor = selectedH3Take(previous);
                         const seed = frozen?.resumeSeed;
@@ -60,7 +67,7 @@ export function reusableScheduledVideos(stores: Stores, projectId: string, candi
                             event.type === "clip_completed" && event.payload.nodeId === node.id && event.payload.segmentId === previous.id
                             && event.payload.childTaskId === predecessor.taskId && recordOf(event.payload.output).storageKey === previous.resultStorageKey);
                         if (!inRun && !(seed && seed.sourceChildTaskId === predecessor?.taskId && seed.sourceStorageKey === previous.resultStorageKey
-                            && seed.previousIndex + 1 === continuation.index && seed.sourceSegmentId === previous.id)) continue;
+                            && seed.previousIndex + 1 === continuation.index && seed.sourceSegmentId === previous.id)) { unprovenArchives?.add(targetId); continue; }
                     }
                 }
                 result.add(targetId);
