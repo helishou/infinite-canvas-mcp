@@ -1765,7 +1765,13 @@ function registerBackendCanvasTools(
       return textResult({ ok: true, folder: saved.folder || folder });
     },
   );
+  const episodeSourceFields = {
+    sourceFormat: z.enum(["novel", "script", "storyboard"]).optional().describe("原文格式：小说、剧本或分镜稿"),
+    sourceText: z.string().optional().describe("分集原文；创建时与 chapterIds 二选一"),
+  };
   const dramaCreateEpisodeSchema = z.object({
+    ...episodeSourceFields,
+    chapterIds: z.array(z.string().min(1)).min(1).max(12).optional().describe("关联已有剧目章节；与 sourceText 二选一"),
     dramaId: z
       .string()
       .trim()
@@ -1789,6 +1795,7 @@ function registerBackendCanvasTools(
       .describe("绑定的画布 ID；不传或 null 表示暂不绑定。画布只能绑定一集"),
   });
   const dramaUpdateEpisodeSchema = z.object({
+    ...episodeSourceFields,
     episodeId: z.string().trim().min(1).describe("分集 ID"),
     episodeNumber: z
       .number()
@@ -1875,14 +1882,13 @@ function registerBackendCanvasTools(
     },
     async (rawInput: Record<string, unknown>) => {
       const input = dramaCreateEpisodeSchema.parse(rawInput);
-      const result = await backendApi.createDramaEpisode(input.dramaId, {
-        episodeNumber: input.episodeNumber,
-        title: input.title,
-        synopsis: input.synopsis,
-        fullPlot: input.fullPlot,
-        canvasId: input.canvasId,
-      });
-      return textResult(result);
+      const { dramaId, ...data } = input;
+      const result = await backendApi.createDramaEpisode(dramaId, data) as Record<string, any>;
+      const episode = recordOf(result.episode);
+      if (!episode.id || result.ok === false) return textResult(result);
+      const { sourceText, fullPlot: _fullPlot, ...summary } = episode;
+      return textResult({ ok: true, episode: summary, hasSource: Boolean(String(sourceText || "").trim() || (Array.isArray(episode.chapterIds) && episode.chapterIds.length)),
+        nextRead: { tool: "drama_get_episode", input: { episodeId: episode.id, view: "summary" } } });
     },
   );
   server.registerTool(
@@ -1904,6 +1910,7 @@ function registerBackendCanvasTools(
           episodeNumber: episode.episodeNumber,
           title: episode.title,
           canvasId: episode.canvasId ?? null,
+          sourceFormat: episode.sourceFormat,
         },
         updatedFields: Object.keys(patch),
         nextRead: { tool: "drama_get_episode", input: { episodeId, view: "summary" } },

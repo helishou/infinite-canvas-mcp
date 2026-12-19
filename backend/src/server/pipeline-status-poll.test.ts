@@ -80,6 +80,13 @@ test("Studio status and history keep one live owner scope across queued, archive
     assert.deepEqual(history.segmentJobs, current.segmentJobs);
     assert.equal(current.segmentJobs.length, segments.length);
     assert.ok(current.segmentJobs.every((row: any) => row.episodeId === "live"));
+    const scoped = await read("/status?episodeId=live&segmentJobs=0");
+    assert.equal(scoped.segmentJobsSummary.total, segments.length);
+    assert.equal(scoped.jobs.length, 125);
+    assert.equal(scoped.jobCounts.queued, current.jobCounts.queued, "overall counts retain drama scope");
+    const missing = await read("/status?episodeId=foreign");
+    assert.deepEqual(missing.jobs, []);
+    assert.deepEqual(missing.segmentJobs, []);
     assert.equal(current.segmentJobs.find((row: any) => row.segmentId === "clip-2").waitReason, "等待本段视频提示词完成", "no successful prompt was seeded for this Clip");
     db.setSetting("drama.pipeline.options.show", { acceptingWork: false, sampleMode: true, budgetMicrocredits: 123 });
     db.db.prepare("UPDATE episode_productions SET archived_at=? WHERE episode_id='live'").run(now);

@@ -70,7 +70,7 @@ export function shotUtterances(source: Row, shot: Row) {
     const utterances = utteranceById(source);
     return rows(shot.utterance_refs).flatMap((ref) => {
         const u = utterances.get(str(ref.utteranceId));
-        return u ? [{ utteranceId: str(u.id), speakerSubjectId: u.speakerSubjectId ? str(u.speakerSubjectId) : undefined, speakerName: u.speakerName ? str(u.speakerName) : undefined, text: str(u.text), voiceover: u.voiceover === true, localStartFrame: Number(ref.localStartFrame), localEndFrame: Number(ref.localEndFrame) }] : [];
+        return u ? [{ utteranceId: str(u.id), speakerSubjectId: u.speakerSubjectId ? str(u.speakerSubjectId) : undefined, speakerName: u.speakerName ? str(u.speakerName) : undefined, text: str(u.text), delivery: typeof u.delivery === "string" ? u.delivery : undefined, voiceover: u.voiceover === true, localStartFrame: Number(ref.localStartFrame), localEndFrame: Number(ref.localEndFrame) }] : [];
     });
 }
 
@@ -183,11 +183,16 @@ function replaceAll(text: string, oldText: string, newText: string) {
 export function planLinePatches(source: Row, lines: LinePatchLineInput[]): PlannedLinePatch[] {
     const shotById = new Map(rows(source.shots).map((s) => [str(s.id), s]));
     const results: PlannedLinePatch[] = [];
-    const plannedByShot = new Map<string, PlannedLinePatch>();
+    const writesByShot = new Map<string, number>();
+    for (const line of lines) writesByShot.set(line.shotId, (writesByShot.get(line.shotId) || 0) + 1);
     lines.forEach((line, index) => {
         const shot = shotById.get(line.shotId);
         const base = { index, shotId: line.shotId, kind: line.kind, fieldCounts: {} as PlannedLinePatch["fieldCounts"] };
         if (!shot) { results.push({ ...base, hit: "MISS", status: "rejected", reason: `SHOT_NOT_FOUND: ${line.shotId}` }); return; }
+        if ((writesByShot.get(line.shotId) || 0) > 1) {
+            results.push({ ...base, hit: "AMBIGUOUS", status: "rejected", reason: "MULTIPLE_WRITES_FOR_SHOT: 同一镜头的多句修改请使用完整镜头对白编辑，避免多次覆盖" });
+            return;
+        }
         const also = line.alsoPatchFields ?? DEFAULT_ALSO_PATCH;
         const countField = (field: string, oldText: string, newText: string, value: unknown) => {
             const text = typeof value === "string" ? value : JSON.stringify(value ?? "");
@@ -197,9 +202,11 @@ export function planLinePatches(source: Row, lines: LinePatchLineInput[]): Plann
             const oldText = line.oldText || "";
             const dialogues = rows(shot.dialogues);
             const hits = dialogues.filter((d) => str(d.text) === oldText).length;
-            // dialogues 缺失时退到 utterances 文本命中（oldText 唯一命中于 utterance_refs 文本）
-            const utteranceHits = shotUtterances(source, shot).filter((u) => u.text === oldText).length;
-            const totalHits = hits + (hits === 0 ? utteranceHits : 0);
+            if (source.prompt_assembly?.version === 2 || rows(shot.utterance_refs).length > 0) {
+                results.push({ ...base, hit: "MISS", status: "rejected", reason: "STRUCTURED_DIALOGUE_EDIT_REQUIRED: 请通过 set_director_shot_utterances 编辑结构化对白，保留跨镜切字和时间窗" });
+                return;
+            }
+            const totalHits = hits;
             for (const field of ["dialogues", ...also]) countField(field, oldText, line.newText, field === "dialogues" ? JSON.stringify(dialogues) : shot[field]);
             if (!oldText) { results.push({ ...base, hit: "MISS", status: "rejected", reason: "OLD_TEXT_REQUIRED: spoken 须传 oldText" }); return; }
             if (totalHits === 0) { results.push({ ...base, hit: "MISS", status: "rejected", reason: `OLD_TEXT_NOT_FOUND: 「${oldText}」未命中该 shot 台词` }); return; }
@@ -219,7 +226,6 @@ export function planLinePatches(source: Row, lines: LinePatchLineInput[]): Plann
             if (leftover.length) { results.push({ ...base, hit: "HIT", status: "rejected", reason: `OLD_TEXT_REMAINS: 同步替换后旧词仍残留在 ${leftover.join(",")}（alsoPatchFields 需覆盖这些复述字段）` }); return; }
             const planned: PlannedLinePatch = { ...base, hit: "HIT", status: "planned", sourcePatch: patch };
             results.push(planned);
-            plannedByShot.set(line.shotId, planned);
             return;
         }
         // os 内心独白
@@ -234,7 +240,7 @@ export function planLinePatches(source: Row, lines: LinePatchLineInput[]): Plann
         const existing = shotUtterances(source, shot).map((u) => ({
             ...(u.utteranceId ? { utteranceId: u.utteranceId } : {}),
             ...(u.speakerSubjectId ? { speakerSubjectId: u.speakerSubjectId } : { speakerName: u.speakerName || speakerName }),
-            text: u.text, voiceover: u.voiceover, localStartFrame: u.localStartFrame, localEndFrame: u.localEndFrame,
+            text: u.text, ...(u.delivery ? { delivery: u.delivery } : {}), voiceover: u.voiceover, localStartFrame: u.localStartFrame, localEndFrame: u.localEndFrame,
         }));
         const spokenRows = existing.filter((u) => u.voiceover === false);
         const osRow = { speakerName, text: line.newText, voiceover: true, localStartFrame: start, localEndFrame: end };
@@ -243,7 +249,6 @@ export function planLinePatches(source: Row, lines: LinePatchLineInput[]): Plann
         base.fieldCounts.dialogues = { oldText: countOccurrences(JSON.stringify(rows(shot.dialogues)), line.oldText || ""), newText: countOccurrences(JSON.stringify(rows(shot.dialogues)), line.newText) };
         results.push({ ...base, hit: "HIT", status: "planned", utterances });
     });
-    void plannedByShot;
     return results;
 }
 
