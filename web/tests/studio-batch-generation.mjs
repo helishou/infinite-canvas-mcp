@@ -40,7 +40,9 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
             const requestBody = request.postDataJSON();
             submissions.push(requestBody);
             data.tasks = [{ ...targets[0], segmentIds: targets.map(item => item.segmentId), taskId: "task-" + submissions.length,
-                plans: requestBody.command.skipCompleted && !requestBody.command.params?.resolution ? 1 : 2 }];
+                plans: requestBody.command.skipCompleted && !requestBody.command.params?.resolution ? 1 : 2,
+                outcomes: targets.map((target, i) => ({ ...target, status: i === 1 && requestBody.command.skipCompleted && !requestBody.command.params?.resolution ? "reused" : "scheduled" })),
+            }];
             data.failures = [];
         }
         return route.fulfill({ json: data });
@@ -57,7 +59,9 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
     await select();
     assert.match(await policy.innerText(), /仅跳过同参数成片/);
     await generate.click();
-    await page.getByText(/已提交 1 段视频生成，1 段未排入本次生成/).waitFor();
+    await page.getByText(/已提交 1 段视频生成，1 段复用已有成片/).waitFor();
+    await page.locator('[data-segment="unfinished"] [data-studio-segment-dispatch="scheduled"]').waitFor();
+    await page.locator('[data-segment="finished"] [data-studio-segment-dispatch="reused"]').waitFor();
     assert.equal(submissions[0].command.skipCompleted, true);
     assert.deepEqual(submissions[0].targets, targets);
     await select();
@@ -66,6 +70,7 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
     await generate.click();
     await page.getByText(/已提交 2 段视频生成/).waitFor();
     assert.equal(submissions[1].command.params.resolution, "1080p");
+    await page.locator('[data-segment="finished"] [data-studio-segment-dispatch="scheduled"]').waitFor();
     assert.equal(submissions[1].command.skipCompleted, true);
     assert.deepEqual(submissions[1].targets, targets);
     await select();

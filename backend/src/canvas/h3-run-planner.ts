@@ -11,7 +11,7 @@ import { H3ClipInputs, type H3DraftSnapshot } from "./h3-clip-inputs.js";
 import { H3_PARAM_KEYS, normalizeH3Params, randomH3Seed, estimateH3Dimensions, h3StoryboardIssues } from "./h3-params.js";
 import {
     confirmationOf, effectiveH3Runtime, extractParams, h3MotionContextEdge, H3_OUTGOING_CONTEXT_KEYS, normalizeInput, recordOf,
-    type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
+    type H3DispatchOutcome, type H3Plan, type H3ResumeSeed, type H3RunInput, type H3RunPlan, type H3Segment,
 } from "./h3-run-input.js";
 import type { CanvasOperation } from "./project-ops.js";
 
@@ -56,7 +56,8 @@ export class H3RunPlanner {
         const defaults = this.clips.defaults();
         const requirements = this.stores.projects.getH3ProductionRequirements?.(normalized.projectId) || null;
         const diagnostics: Array<{ code: string; nodeId: string; segmentId: string; message: string }> = [];
-        const plans = this.plansFor(normalized, project, new Set([...staleStoryboard, ...missingTiming]));
+        const reused: H3DispatchOutcome[] = [];
+        const plans = this.plansFor(normalized, project, new Set([...staleStoryboard, ...missingTiming]), reused);
         for (const plan of plans) {
             if (!staleStoryboard.includes(storyboardTargetKey(plan.nodeId, plan.segmentId))) continue;
             diagnostics.push({ code: 'STORYBOARD_TRACK_STALE', nodeId: plan.nodeId, segmentId: plan.segmentId,
@@ -162,7 +163,7 @@ export class H3RunPlanner {
         });
         const blockedKeys = new Set(diagnostics.map(issue => `${issue.nodeId}:${issue.segmentId}`));
         const readyTargets = clips.filter(clip => !blockedKeys.has(`${clip.nodeId}:${clip.segmentId}`)).map(clip => ({ nodeId: clip.nodeId, segmentId: clip.segmentId }));
-        return { plans, preview: { ready: readyTargets.length > 0, readyTargets, blockedTargets: diagnostics, warnings: [], revision: Number(project.revision || 0), planHash, requirements, clips, diagnostics } };
+        return { plans, reused, preview: { ready: readyTargets.length > 0, readyTargets, blockedTargets: diagnostics, warnings: [], revision: Number(project.revision || 0), planHash, requirements, clips, diagnostics } };
     }
 
     prepareFrozen(normalized: H3RunInput) {
@@ -173,7 +174,7 @@ export class H3RunPlanner {
 
     prepare(normalized: H3RunInput, mark: (stage: string) => void) {
         const inspectedReferenceDigests = new Map<string, string>();
-        const { preview, plans } = this.inspect(normalized, inspectedReferenceDigests);
+        const { preview, plans, reused } = this.inspect(normalized, inspectedReferenceDigests);
         mark("preview");
         if (normalized.expectedPlanHash && normalized.expectedPlanHash !== preview.planHash) throw Object.assign(new Error(this.snapshot ? '所选生成输入已变化，请刷新预览' : '生成预检已过期，请重新读取参数与预检'), { code: 'STALE_H3_PREVIEW', preview });
         const blocking = preview.diagnostics.filter(issue => issue.code !== 'REFERENCE_INVALID');
@@ -202,7 +203,15 @@ export class H3RunPlanner {
             blockedPlans.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, clipNumber: plan.segmentIndex + 1, reason: "前置连续组不可执行" });
         }
         mark("plansFor");
-        return { runPlan: this.buildRunPlan(normalized, blockedPlans, inspectedReferenceDigests, plans), blockedPlans };
+        const runPlan = this.buildRunPlan(normalized, blockedPlans, inspectedReferenceDigests, plans);
+        if (normalized.requireMatchingOutput) {
+            runPlan.dispatchOutcomes = [
+                ...runPlan.plans.map(({ nodeId, segmentId }) => ({ nodeId, segmentId, status: "scheduled" as const })),
+                ...reused,
+                ...blockedPlans.map(({ nodeId, segmentId, reason }) => ({ nodeId, segmentId, status: "blocked" as const, reason })),
+            ];
+        }
+        return { runPlan, blockedPlans };
     }
 
     /**
@@ -263,11 +272,11 @@ export class H3RunPlanner {
         return this.plansFor(normalizeInput(task.input as H3RunInput));
     }
 
-    plansFor(input: H3RunInput, project = this.clips.getProject(input.projectId), staleStoryboard?: ReadonlySet<string>) {
+    plansFor(input: H3RunInput, project = this.clips.getProject(input.projectId), staleStoryboard?: ReadonlySet<string>, reused?: H3DispatchOutcome[]) {
         if (!project) throw new Error("H3 画布不存在");
         const requirements = this.stores.projects.getH3DraftRequirements?.(input.projectId);
         const nodes = new Map((project.nodes as Array<Record<string, unknown>>).map(node => [String(node.id || ""), node]));
-        const plans = this.selectPlans(project, input, staleStoryboard).map(plan => {
+        const plans = this.selectPlans(project, input, staleStoryboard, reused).map(plan => {
             const segments = recordOf(nodes.get(plan.nodeId)?.metadata).segments as H3Segment[];
             const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
             const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
@@ -282,7 +291,7 @@ export class H3RunPlanner {
     }
 
     /** The same explicit selection drives preview, execution, and the active-task guard. */
-    private selectPlans(project: Record<string, unknown>, input: H3RunInput, staleStoryboard?: ReadonlySet<string>): H3Plan[] {
+    private selectPlans(project: Record<string, unknown>, input: H3RunInput, staleStoryboard?: ReadonlySet<string>, reused?: H3DispatchOutcome[]): H3Plan[] {
         const nodes = Array.isArray(project.nodes) ? project.nodes as Array<Record<string, unknown>> : [];
         const wanted = input.nodeIds?.length ? new Set(input.nodeIds) : input.nodeId ? new Set([input.nodeId]) : null;
         const requested = input.segmentIds?.length ? new Set(input.segmentIds) : null;
@@ -314,7 +323,10 @@ export class H3RunPlanner {
                 const dependsOnFreshOutput = scheduled.has(plan.segmentIndex - 1)
                     && (previous?.tailFrameContinuation === true || previous?.videoContinuation === true);
                 if (!plan.continuation && !dependsOnFreshOutput && !staleStoryboard?.has(storyboardTargetKey(plan.nodeId, plan.segmentId))
-                    && this.matchesCompletedOutput(snapshot, input, plan, segment, true)) return false;
+                    && this.matchesCompletedOutput(snapshot, input, plan, segment, true)) {
+                    reused?.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, status: "reused" });
+                    return false;
+                }
                 scheduled.add(plan.segmentIndex);
                 return true;
             });

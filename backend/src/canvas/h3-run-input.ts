@@ -42,7 +42,11 @@ export type H3Plan = {
     continuation?: { group: string; index: number };
 };
 export type H3ResumeSeed = { nodeId: string; sourceNodeId: string; group: string; previousIndex: number; sourceParentTaskId: string; sourceChildTaskId: string; sourceSegmentId: string; sourceStorageKey: string; contextParams: Record<string, unknown> };
-export type H3RunPlan = { referenceDigests?: Record<string, string>; version: 1; plans: H3Plan[]; project: { nodes: Array<Record<string, unknown>>; referenceCatalog: Array<Record<string, unknown>> }; defaults: Record<string, unknown>; requirements?: H3ProductionRequirements | null; resumeSeed?: H3ResumeSeed };
+export type H3DispatchOutcome = { nodeId: string; segmentId: string } & (
+    | { status: "scheduled" | "reused" | "unconfirmed" }
+    | { status: "blocked"; reason: string }
+);
+export type H3RunPlan = { dispatchOutcomes?: H3DispatchOutcome[]; referenceDigests?: Record<string, string>; version: 1; plans: H3Plan[]; project: { nodes: Array<Record<string, unknown>>; referenceCatalog: Array<Record<string, unknown>> }; defaults: Record<string, unknown>; requirements?: H3ProductionRequirements | null; resumeSeed?: H3ResumeSeed };
 export type PendingH3 = { nodeId: string; segmentId: string; firstPassFingerprint: string; outputFingerprint?: string; firstPassResult: string; firstPassStorageKey?: string; firstPassChildTaskId: string; previousOutput: { result?: string; resultStorageKey?: string; cacheFingerprint?: string } };
 export type H3Confirmation = { cursor: number; pending: PendingH3[]; inFlight?: { nodeId: string; segmentId: string; action: "confirm"; attempt: number; childTaskId: string; postpassParams: Record<string, unknown> }; revision: number; prepared?: PendingH3["previousOutput"] };
 const H3_DEFAULTS_KEY = "plugin:minimax-h3:defaults:v1";

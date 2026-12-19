@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Batch a new Clip with one that has matching output. Verify that the two cards show scheduled and reused respectively, then use a different resolution and verify that the second Clip is scheduled. Retry a failed generation from its card; for post-processing failures, open details to recover the existing video.
+
 - Add a manual reference, exclude an automatically derived image, and change reference order or enablement in H3. Split and merge the Clip in Studio, then reload both views and verify that the reference choices survive. Change the same character look in two windows: the stale edit must not overwrite the saved look. Queue a verified Clip with two audio references and lower the model limit before dispatch: the Clip must explain why it needs a fresh preflight rather than sending fewer audio inputs.
 
 - Create the first scene’s H3 node last. Selecting all Clips should start at Clip 1. A cross-scene subset should run only the selected Clips in episode order with tail-frame dependencies intact.

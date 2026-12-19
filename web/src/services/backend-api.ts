@@ -198,9 +198,13 @@ export async function startCanvasGeneration(input: CanvasGenerationCommand, sign
     return result;
 }
 
+export type CanvasGenerationBatchOutcome = { nodeId: string; segmentId: string } & (
+    | { status: "scheduled" | "reused" | "unconfirmed" }
+    | { status: "blocked"; reason: string }
+);
 export type CanvasGenerationBatchResult = {
     ok: boolean;
-    tasks: Array<{ nodeId: string; segmentId: string; segmentIds?: string[]; taskId: string; executor?: string; plans?: number }>;
+    tasks: Array<{ nodeId: string; segmentId: string; segmentIds?: string[]; taskId: string; executor?: string; plans?: number; outcomes?: CanvasGenerationBatchOutcome[] }>;
     failures: Array<{ nodeId: string; segmentId: string; error: string; code?: string }>;
 };
 

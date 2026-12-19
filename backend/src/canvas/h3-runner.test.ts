@@ -385,6 +385,7 @@ test("H3 batch skipCompleted ignores a broken unselected Clip; forced run keeps 
     const skipped = await submit("selected");
     assert.equal(skipped.status, 201, JSON.stringify(skipped.body));
     assert.equal(skipped.body.tasks[0].plans, 0);
+    assert.deepEqual(skipped.body.tasks[0].outcomes, [{ nodeId: "n", segmentId: "selected", status: "reused" }]);
     await f.settle(skipped.body.tasks[0].taskId);
     assert.deepEqual(f.submitted, []);
     const forced = await submit("selected", true, true);
@@ -407,6 +408,10 @@ test("H3 mixed batch can explicitly reshoot the previously skipped Clip without 
     const mixed = await submit(["unfinished", "finished"].map(segmentId => ({ nodeId: "n", segmentId })));
     assert.equal(mixed.status, 201, JSON.stringify(mixed.body));
     assert.equal(mixed.body.tasks[0].plans, 1);
+    assert.deepEqual(mixed.body.tasks[0].outcomes, [
+        { nodeId: "n", segmentId: "unfinished", status: "scheduled" },
+        { nodeId: "n", segmentId: "finished", status: "reused" },
+    ]);
     assert.equal((await f.settle(mixed.body.tasks[0].taskId)).status, "succeeded");
     assert.deepEqual(f.submitted, ["unfinished"]);
 
@@ -435,6 +440,7 @@ test("H3 batch verifies exact input identity and dispatches a new resolution, in
     const resized = await submit(["known", "legacy"].map(segmentId => ({ nodeId: "n", segmentId })), true, false, { resolution: "1080p" });
     assert.equal(resized.status, 201, JSON.stringify(resized.body));
     assert.equal(resized.body.tasks[0].plans, 2);
+    assert.deepEqual(resized.body.tasks[0].outcomes.map((clip: any) => clip.status), ["scheduled", "scheduled"]);
     assert.equal((await f.settle(resized.body.tasks[0].taskId)).status, "succeeded");
     assert.deepEqual(f.submitted, ["known", "known", "legacy"]);
     for (const request of f.requests.slice(1)) {

@@ -14,7 +14,7 @@ import {
     ListChecks, PanelRightClose, PanelRightOpen, FolderOpen, Upload, Maximize2, Search, ChevronLeft, ChevronRight,
 } from "lucide-react";
 import type { EpisodeProduction, SegmentVideoReprocessPreview, DramaSourceFormat, StudioClipVideoModels, StudioClipVideoModelReceipt } from "@/services/backend-api";
-import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport } from "@/services/backend-api";
+import { BackendApiError, backendMediaUrl, backendThumbUrl, backendVideoPosterUrl, editEpisodeProduction, fetchEpisodeProduction, fetchBackendProject, fetchBackendTasks, cancelBackendTask, prepareProductionTargets, startCanvasGeneration, startCanvasGenerationBatch, applyBackendCanvasOperations, getSegmentVideoReprocessStatus, reprocessSegmentVideo, getEpisodeChapters, getChapter, patchChapter, upsertProjectReferenceAssets, prerunEpisode, type VideoPrerunReport, type CanvasGenerationBatchOutcome } from "@/services/backend-api";
 import { nanoid } from "nanoid";
 import { resolveEffectiveClipStatus, segmentPillToneClass } from "./studio-clip-task-state";
 import { uploadImage } from "@/services/image-storage";
@@ -2560,6 +2560,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [selected, setSelected] = useState<Set<string>>(new Set());
     const [includeCompleted, setIncludeCompleted] = useState(false);
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
+    const [batchReceipt, setBatchReceipt] = useState<{ owner: string; rows: Array<{ targetId: string; outcome: CanvasGenerationBatchOutcome }> } | null>(null);
     const [batchReview, setBatchReview] = useState<{ owner: string; report: VideoPrerunReport } | null>(null);
     type BatchApproval = { scope: string; targets: BatchPrerunTarget[]; force?: boolean; planHash?: string };
     const [batchApproval, setBatchApproval] = useState<BatchApproval | null>(null);
@@ -2572,6 +2573,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         setBatchSettingsRevision(batchSettingsRevisionRef.current);
         setBatchApproval(null);
         setBatchReview(null);
+        setBatchReceipt(null);
     };
     // 影策「段编辑弹窗」：点「打开剧情段」进这里，不再只跳画布
     const [editIdx, setEditIdx] = useState<number | null>(null);
@@ -2824,6 +2826,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         batchPausedRef.current = Boolean(paused);
     }, [batchScope, batchIntent, paused]);
     useLayoutEffect(() => () => batchAbortRef.current?.abort(), [batchOwner]);
+    const batchOutcomeByTarget = new Map((batchReceipt?.owner === batchOwner ? batchReceipt.rows : []).map(({ targetId, outcome }) => [targetId, outcome]));
     const prerunReport = batchReview?.owner === batchOwner ? batchReview.report : null;
     const approvalForBatch = batchApproval?.scope === batchScope ? batchApproval : null;
     const prerunBannerView = prerunReport ? prerunBanner(prerunReport.failed, prerunReport.warnings, prerunReport.total) : null;
@@ -2853,6 +2856,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
         setBatchGenerating(true);
         setBatchApproval(null);
         if (!approval) setBatchReview(null);
+        setBatchReceipt(null);
         setBatchProgress(null);
         setBatchPhase("解析画布目标…");
         const errors: string[] = [];
@@ -2924,17 +2928,34 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             const result = await startCanvasGenerationBatch({
                 mode: "video", operation: "h3-run", projectId: ep.canvasId, ...execution,
                 expectedPlanHash: review.planHash,
-            }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal);
+            }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal).catch(error => {
+                // The batch route reports explicit per-target rejections with HTTP 400.
+                if (error instanceof BackendApiError && error.status === 400 && Array.isArray(error.details.failures)) {
+                    return { tasks: [], failures: error.details.failures as Awaited<ReturnType<typeof startCanvasGenerationBatch>>["failures"] };
+                }
+                if (!controller.signal.aborted) setBatchReceipt({ owner: batchOwner, rows: targets.map(({ targetId, nodeId, segmentId }) => ({
+                    targetId, outcome: { nodeId, segmentId, status: "unconfirmed" },
+                })) });
+                throw error;
+            });
             confirmedPlans = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
-            const ok = result.tasks.length;
+            const outcomes = new Map(result.tasks.flatMap(task => task.outcomes ?? []).map(outcome => [targetKey(outcome), outcome]));
+            for (const failure of result.failures) outcomes.set(targetKey(failure), { ...failure, status: "blocked", reason: failure.error });
+            const receiptRows = targets.map(target => ({
+                targetId: target.targetId,
+                outcome: outcomes.get(targetKey(target)) ?? { nodeId: target.nodeId, segmentId: target.segmentId, status: "unconfirmed" as const },
+            }));
+            const reused = receiptRows.filter(({ outcome }) => outcome.status === "reused").length;
+            const confirmedIds = new Set(receiptRows.filter(({ outcome }) => outcome.status === "scheduled" || outcome.status === "reused").map(({ targetId }) => targetId));
+            if (!controller.signal.aborted) setBatchReceipt({ owner: batchOwner, rows: receiptRows });
             setBatchProgress({ done: targets.length, total: targets.length });
             const plannedClips = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
             for (const failure of result.failures) {
                 const card = cardByTarget.get(targetKey(failure));
                 errors.push(`第 ${card ? card.index + 1 : "?"} 段：${failure.error}`);
             }
-            const forcePrompt = controller.signal.aborted || force || result.failures.length || !result.tasks.every(task => task.plans === 0)
-                ? null : batchForcePrompt({ ok: ok ? targets.length : 0, plannedClips });
+            const forcePrompt = controller.signal.aborted || force || reused !== targets.length
+                ? null : batchForcePrompt({ ok: reused, plannedClips });
             if (controller.signal.aborted) {
                 message.info(`已中止：已确认提交 ${plannedClips}/${targets.length} 段，已提交的段照常执行`);
             } else if (forcePrompt) {
@@ -2954,16 +2975,14 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                 const summary = forcedBatchResult({ plannedClips, failures: result.failures.length, notScheduled });
                 message[summary.tone](summary.text);
                 if (plannedClips) {
-                    const submittedIds = new Set(targets.map(target => target.targetId));
-                    setSelected(previous => new Set([...previous].filter(id => !submittedIds.has(id))));
+                    setSelected(previous => new Set([...previous].filter(id => !confirmedIds.has(id))));
                     setModelReload(n => n + 1);
                     onChanged?.();
                 }
             } else if (plannedClips > 0) {
-                const skipped = Math.max(0, targets.length - plannedClips - result.failures.length);
-                message.success(`已提交 ${plannedClips} 段视频生成${skipped ? `，${skipped} 段未排入本次生成` : ""}（画布 H3 执行）`);
-                const submittedIds = new Set(targets.map(target => target.targetId));
-                setSelected(previous => new Set([...previous].filter(id => !submittedIds.has(id))));
+                const other = Math.max(0, targets.length - plannedClips - reused);
+                message[other ? "warning" : "success"](`已提交 ${plannedClips} 段视频生成${reused ? `，${reused} 段复用已有成片` : ""}${other ? `，${other} 段未确认入队，见段卡回执` : ""}（画布 H3 执行）`);
+                setSelected(previous => new Set([...previous].filter(id => !confirmedIds.has(id))));
                 setModelReload((n) => n + 1);
                 onChanged?.();
             } else if (!result.failures.length) {
@@ -3977,6 +3996,11 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     const videoBusy = (c.state.tone === "busy" || c.state.tone === "blocked") && BUSY_VIDEO_STATUSES.has(videoStatusNorm) && videoStatusNorm !== "stale";
                     // 提交在途（还没入队）：按钮「提交中…」disabled，与已入队 videoBusy 的停止生成分开，避免止不住的假忙碌。
                     const submittingSegment = Boolean(generatingSegmentIds?.has(c.id)) && !videoBusy;
+                    const outcome = batchOutcomeByTarget.get(c.id);
+                    const videoFailed = ["error", "failed"].includes(videoStatusNorm);
+                    const postprocessFailed = videoFailed && c.state.label === "视频后处理失败";
+                    const statusDetail = (videoBusy || videoFailed ? c.state.detail : undefined)
+                        || (videoBusy && c.state.label === "等待上一段" && c.firstFrame ? `等待第 ${c.firstFrame.fromSegment} 段的尾帧` : undefined);
                     // 影策 storyboard.tsx:215 三分支文案：queued+wait=等待中 / firstFramePending=等上一段 / 其余=生成中。
                     // 不拿提示词状态冒充视频状态；封面只留占位不压大字。
                     const videoBusyLabel = String(c.videoStatus || "").toLowerCase() === "queued"
@@ -4089,6 +4113,17 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 return cap ? ` · 上限 ${cap}s` : c.mode ? ` · ${c.mode}` : "";
                             })()}</span>
                         </div>
+                        {(statusDetail || outcome) && (
+                            <div className="space-y-0.5 text-[11px] leading-4 text-muted-foreground">
+                                {statusDetail && <p className="break-words" data-studio-segment-status-detail>{statusDetail}</p>}
+                                {outcome && <p className="break-words" data-studio-segment-dispatch={outcome.status}>
+                                    {outcome.status === "scheduled" ? "本次已排入生成队列"
+                                        : outcome.status === "reused" ? "本次复用：已有成片与本次生成输入一致"
+                                        : outcome.status === "blocked" ? `本次未入队：${outcome.reason}`
+                                        : "本次回执未确认该段是否入队，请先查看队列"}
+                                </p>}
+                            </div>
+                        )}
                         {/* 画布参考按当前 Picture 顺序显示；分镜图不等于上一段尾帧。 */}
                         {(c.cardThumbnails.length || c.firstFrame) ? (() => {
                             const chips = c.cardThumbnails;
@@ -4248,6 +4283,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 // 提交在途兜底：disabled 未落定时连点也由 index 的 ref 去重，这里双保险直接返回。
                                 if (submittingSegment) return;
                                 setSelected(new Set([c.id])); setActive(c.id);
+                                if (postprocessFailed) { openPromptSegment(c.index); return; }
                                 // 有直接提交入口就原地生成；否则兼容旧行为：打开画布浮层定位到本段再生成。
                                 if (onGenerateSegment) return void await onGenerateSegment(c.id);
                                 if (paused && onAutoResume) {
@@ -4255,8 +4291,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 }
                                 onOpenCanvas(c.id);
                             }}
-                                disabled={submittingSegment || (videoBusy && Boolean(cancellingSegment)) || (!c.prompt && !videoBusy)}
-                                title={submittingSegment ? "正在提交生成请求…" : videoBusy ? "核对后停止；属于一批时会先确认是否停止整批" : paused ? "已暂停：点击会先自动继续制作，再生成该段" : !c.prompt ? "先撰写或确认本段视频提示词" : c.hasVideo ? "重新调用视频模型生成本段，会产生新的费用" : "在画布中打开本段并按段生成视频（画布已定位到该段）"}
+                                disabled={submittingSegment || (videoBusy && Boolean(cancellingSegment)) || (!c.prompt && !videoBusy && !postprocessFailed)}
+                                title={submittingSegment ? "正在提交生成请求…" : videoBusy ? "核对后停止；属于一批时会先确认是否停止整批" : postprocessFailed ? "打开本段视频后处理，不重新调用视频模型" : paused ? "已暂停：点击会先自动继续制作，再生成该段" : !c.prompt ? "先撰写或确认本段视频提示词" : videoFailed ? "用当前保存的输入，只重试本段" : c.hasVideo ? "重新调用视频模型生成本段，会产生新的费用" : onGenerateSegment ? "提交本段视频生成" : "在画布中打开本段并按段生成视频（画布已定位到该段）"}
                                 style={{ fontSize: 12, color: c.prompt && !c.hasVideo && !videoBusy && !submittingSegment ? "var(--background)" : undefined }} className={cn("flex h-[30px] shrink-0 cursor-pointer items-center gap-[7px] rounded-[8px] px-[7px] text-[12px] font-medium transition disabled:cursor-not-allowed disabled:opacity-50",
                                     videoBusy
                                         ? "border border-rose-500/50 text-rose-500 hover:bg-rose-500/10"
@@ -4268,7 +4304,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     ? <><Loader2 className="size-3 animate-spin" /> 提交中…</>
                                     : videoBusy
                                     ? <><Loader2 className={cn("size-3", cancellingSegment === c.id && "animate-spin")} /> {cancellingSegment === c.id ? "停止中…" : "停止生成"}</>
-                                    : <><Play className="size-3" /> {c.state.tone === "blocked" ? "等上一段" : c.hasVideo ? "重新生成" : "生成"}</>}
+                                    : <><Play className="size-3" /> {postprocessFailed ? "查看后处理" : videoFailed ? "重试本段" : c.hasVideo ? "重新生成" : "生成"}</>}
                             </button>
                         </div>
                     </section>
