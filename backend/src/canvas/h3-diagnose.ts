@@ -1,3 +1,4 @@
+import { h3BoundaryKey, indexH3Boundaries, type H3BoundaryIndex } from "./h3-boundary-source.js";
 import { createHash } from "node:crypto";
 import { h3PromptContent } from "./h3-params.js";
 import { H3RunPlanner } from "./h3-run-planner.js";
@@ -15,6 +16,7 @@ export type H3ClipDiagnosisRow = {
     sourceState: "match" | "different" | "unavailable";
     code: string; reason: string; next: string; severity: "info"; status: string;
     video?: ReturnType<typeof selectedVideoEvidence>;
+    tailContinuity?: ReturnType<typeof tailContinuityEvidence>;
 };
 
 export type H3ClipDiagnosis = {
@@ -92,10 +94,35 @@ function selectedVideoEvidence(stores: Stores, projectId: string, row: H3ClipDia
             ...(typeof log.prompt === "string" && log.prompt ? { promptHash: normalizedPromptHash(log.prompt) } : {}),
             references: log.references.map(ref => ({
                 token: value(ref.token), role: value(ref.role), usage: value(ref.usage), storageKey: value(ref.storageKey),
-                sourceSegmentId: value(ref.sourceSegmentId), sourceResultStorageKey: value(ref.sourceResultStorageKey),
+                sourceNodeId: value(ref.sourceNodeId), sourceSegmentId: value(ref.sourceSegmentId), sourceResultStorageKey: value(ref.sourceResultStorageKey),
             })),
         } : null,
     };
+}
+
+function tailContinuityEvidence(stores: Stores, edge: H3BoundaryIndex[string], project: NonNullable<ReturnType<Stores["projects"]["get"]>>,
+    video: ReturnType<typeof selectedVideoEvidence>) {
+    const nodeId = edge.source?.nodeId;
+    const sourceNode = nodeId && Array.isArray(project.nodes) ? project.nodes.map(recordOf).find(node => node.id === nodeId) : undefined;
+    const segments = recordOf(sourceNode?.metadata).segments;
+    const previous = Array.isArray(segments) ? segments.map(recordOf).find(item => item.id === edge.source?.segmentId) : undefined;
+    const currentVideo = typeof previous?.resultStorageKey === "string" ? previous.resultStorageKey : null;
+    const anchor = recordOf(previous?.tailFrameAnchor);
+    const expectedFrame = currentVideo && anchor.sourceStorageKey === currentVideo && typeof anchor.storageKey === "string" ? anchor.storageKey : null;
+    const ref = video.submitted?.references.find(item => item.usage === "continuity_reference");
+    const actualFrame = ref?.storageKey || null;
+    const actualSourceVideo = ref?.sourceResultStorageKey || null;
+    // Different storage keys can identify identical bytes after extraction or reimport.
+    const expectedDigest = expectedFrame ? stores.media.meta(expectedFrame)?.sha256 : undefined;
+    const actualDigest = actualFrame ? stores.media.meta(actualFrame)?.sha256 : undefined;
+    const sameFrame = !!expectedFrame && (actualFrame === expectedFrame || Boolean(expectedDigest && actualDigest && expectedDigest === actualDigest));
+    const state = !video.submitted ? "unverified" : !actualFrame ? "not_submitted" as const :
+        !edge.source || !currentVideo || !actualSourceVideo || (!ref?.sourceSegmentId || !ref.sourceNodeId) ? "unverified" as const :
+        actualSourceVideo !== currentVideo || ref.sourceSegmentId !== edge.source.segmentId || ref.sourceNodeId !== edge.source.nodeId ? "different_source" as const :
+        sameFrame ? "matching_archive" as const :
+        expectedDigest && actualDigest ? "different_frame" as const : "unverified" as const;
+    return { state, constraint: "soft_reference" as const, source: edge.source ?? null, expected: { video: currentVideo, frame: expectedFrame },
+        submitted: { nodeId: ref?.sourceNodeId ?? null, segmentId: ref?.sourceSegmentId ?? null, video: actualSourceVideo, frame: actualFrame }, outputVideo: video.actual?.storageKey ?? null };
 }
 
 /** Legacy text comparison is informational. Current video validity uses the same proof as canvas_next. */
@@ -148,14 +175,21 @@ export function diagnoseH3Clips(stores: Stores, input: { projectId: string; node
     const page = rows.slice(offset, offset + pageSize);
     const truncated = offset + page.length < rows.length;
     if (page.length) {
-        const selectedStates = new Map(page.some(row => segmentsByKey.get(`${row.nodeId}\u0000${row.segmentId}`)?.resultStorageKey)
+        const hasSelectedVideo = page.some(row => segmentsByKey.get(`${row.nodeId}\u0000${row.segmentId}`)?.resultStorageKey);
+        const current = publishedReady && hasSelectedVideo ? stores.projects.getH3DraftRequirements?.(input.projectId, project) : draft;
+        const edges = current?.boundaries?.length ? indexH3Boundaries(project, current.boundaries,
+            { id: current.ownerId, kind: current.ownerId === input.projectId ? "canvas" : "episode" }) : {};
+        const selectedStates = new Map(hasSelectedVideo
             ? new H3RunPlanner(stores).selectedOutputStates(project, wanted?.size === 1 ? [...wanted][0] : undefined)
                 .map(state => [`${state.nodeId}\u0000${state.segmentId}`, state.state] as const)
             : []);
         for (const row of page) {
             const key = `${row.nodeId}\u0000${row.segmentId}` as const;
             const segment = segmentsByKey.get(key);
-            if (segment) row.video = selectedVideoEvidence(stores, input.projectId, row, segment, selectedStates.get(key));
+            if (!segment) continue;
+            row.video = selectedVideoEvidence(stores, input.projectId, row, segment, selectedStates.get(key));
+            const edge = edges[h3BoundaryKey(row.nodeId, row.segmentId)];
+            if (edge?.tailFrame) row.tailContinuity = tailContinuityEvidence(stores, edge, project, row.video);
         }
     }
     const counted = (state: H3ClipDiagnosisRow["promptState"]) => rows.filter(row => row.code !== "CLIP_MISSING_ON_CANVAS" && row.promptState === state).length;

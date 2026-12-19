@@ -99,7 +99,7 @@ function buildVideoPrerunReport(
     const stores = createStores(db);
     const planner = new H3RunPlanner(stores);
     const derived = planner.projectWithDerivedStoryboard(canvasId);
-    const { project, stale, missingTiming } = derived;
+    const { project, stale, missingTiming, scheduleIssues, dialogueWarnings } = derived;
     const defaults = planner.clips.defaults();
     const aiConfig = stores.settings.get("ai.config");
     if (!project) throw new Error(`PRERUN_CANVAS_MISSING: 画布不存在 ${canvasId}`);
@@ -164,13 +164,17 @@ function buildVideoPrerunReport(
             let manifest = list(raw.referenceBindings);
             const params = extractParams(raw as H3Segment, options.execution?.params ?? {}, metadata, defaults);
             const trackKey = storyboardTargetKey(nodeId, segmentId);
+            const inputWarnings = (dialogueWarnings.get(trackKey) || []).map(item => item.message);
+            const schedule = scheduleIssues.get(trackKey);
+            if (schedule) compilationIssues.push(schedule.message);
             if (stale.includes(trackKey)) compilationIssues.push("分镜槽已变化，请更新本段提示词后再生成");
             if (missingTiming.includes(trackKey)) compilationIssues.push("无法从正式镜头推导 Clip 时长，请核对镜头分组、帧数与帧率");
             try {
                 const plan = projectH3Submission({ project, segment: raw as H3Segment, defaults,
                     sceneDigest: key => stores.media.meta(key)?.sha256 || undefined }, params, aiConfig, previous as H3Segment | undefined);
                 const { selected, composite, editableReferences, useTailFrame } = plan;
-                taskMode = plan.taskMode;
+                taskMode = useTailFrame ? "ref2va" : plan.taskMode;
+                if (useTailFrame) inputWarnings.push("尾帧将作为 Ref2VA 运动参考提交，不会锁定首帧。请核对本段开场姿势、站位和持物。");
                 manifest = [...selected.imageRefs, ...selected.videoRefs, ...selected.audioRefs];
                 runtimeImageCount = useTailFrame ? 1 : 0;
                 projectedPrompt = authoredPrompt.trim() ? plan.promptFor(dependency.sourceClipNumber ?? index, useTailFrame ? selected.imageRefs.length + 1 : undefined) : authoredPrompt;
@@ -200,7 +204,7 @@ function buildVideoPrerunReport(
                 targetId,
                 episodeIndex: (targetId ? order.get(targetId) : undefined) ?? originalIndex,
                 dependencyIssue,
-                compilationIssues, taskMode, runtimeImageCount,
+                compilationIssues, inputWarnings, taskMode, runtimeImageCount,
                 title: text(raw.title || node.title),
                 prompt: projectedPrompt,
                 duration: Number(raw.duration || 0),

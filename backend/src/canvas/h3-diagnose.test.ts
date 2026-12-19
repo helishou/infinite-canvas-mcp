@@ -241,3 +241,51 @@ test("selected video receipt separates actual dimensions from submitted dimensio
     assert.doesNotMatch(JSON.stringify(a.video), /not-for-reporting/);
     assert.equal(b.video!.submitted, null);
 });
+
+test("tail continuity reports omitted, stale and byte-equivalent frames across H3 nodes", t => {
+    const db = new BackendDatabase(":memory:");
+    t.after(() => db.close());
+    const stores = createStores(db);
+    const now = new Date().toISOString();
+    stores.projects.create({ id: "p", connections: [], nodes: ["a", "b"].map(id => ({
+        id: `n-${id}`, type: "minimax-h3",
+        metadata: { segments: [{ id, prompt: id, directorEngine: "acheng", productionClipProjection: { targetId: id.toUpperCase() } }] },
+    })) });
+    stores.projects.getH3DraftRequirements = () => ({
+        ...requirements([]), boundaries: [{ from: "A", to: "B", tailFrame: true, videoContinuation: false }],
+    }) as never;
+    const archive = (storageKey: string, mimeType: string, sha256?: string) => db.upsertMediaFile({
+        storageKey, filePath: "fixture", mimeType, sha256, bytes: 1, width: 10, height: 10, durationMs: null, createdAt: now,
+    });
+    archive("video:a", "video/mp4");
+    archive("video:b", "video/mp4");
+    archive("image:expected", "image/png", "a".repeat(64));
+    archive("image:equivalent", "image/png", "a".repeat(64));
+    archive("image:other", "image/png", "b".repeat(64));
+    db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n-a", segmentId: "a",
+        patch: { status: "success", resultStorageKey: "video:a",
+            tailFrameAnchor: { storageKey: "image:expected", sourceStorageKey: "video:a" } },
+    }], { runtimeWrite: true });
+
+    const reference = { usage: "continuity_reference", sourceNodeId: "n-a", sourceSegmentId: "a",
+        sourceResultStorageKey: "video:a", storageKey: "image:equivalent" };
+    function diagnose(references: Array<Record<string, unknown>>) {
+        const log = stores.logs.create({
+            projectId: "p", nodeId: "n-b", segmentId: "b", status: "success",
+            platform: "video-model", prompt: "b", startedAt: now, durationMs: 0,
+            outputs: [{ storageKey: "video:b" }], inputCounts: {}, references, params: {},
+        });
+        db.applyCanvasProjectOperations("p", undefined, [{ type: "update_h3_segment", nodeId: "n-b", segmentId: "b",
+            patch: { status: "success", resultStorageKey: "video:b", generationLogId: log.id },
+        }], { runtimeWrite: true });
+        return diagnoseH3Clips(stores, { projectId: "p", nodeId: "n-b" }).rows[0]?.tailContinuity;
+    }
+    assert.equal(diagnose([])?.state, "not_submitted");
+    assert.equal(diagnose([{ ...reference, sourceResultStorageKey: "video:old" }])?.state, "different_source");
+    assert.equal(diagnose([{ ...reference, sourceNodeId: "unrelated-node" }])?.state, "different_source");
+    assert.equal(diagnose([{ ...reference, storageKey: "image:other" }])?.state, "different_frame");
+    const evidence = diagnose([reference]);
+    assert.equal(evidence?.state, "matching_archive");
+    assert.equal(evidence?.constraint, "soft_reference");
+    assert.deepEqual(evidence?.expected, { video: "video:a", frame: "image:expected" });
+});

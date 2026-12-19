@@ -1,3 +1,4 @@
+import { clipDialogueWarnings } from "./clip-dialogue-window.js";
 import { formalClipScheduleIssue } from "@basketikun/canvas-agent/drama/segment-writer";
 import { sourceClipTiming } from "./clip-timing.js";
 import { isSubjectPromptAssembly, shotStoryboardKeyframe, type EpisodeProductionData } from "@basketikun/canvas-agent/drama/production-contract";
@@ -23,6 +24,7 @@ export const storyboardTargetKey = (nodeId: unknown, segmentId: unknown) => JSON
 export type StoryboardSlot = { id: string; duration: number; referenceBindingId?: string };
 export type StoryboardTrack = {
     /** Read-only diagnostic for this saved prompt. Never project onto the canvas segment. */
+    dialogueWarnings?: ReturnType<typeof clipDialogueWarnings>;
     promptScheduleIssue?: NonNullable<ReturnType<typeof formalClipScheduleIssue>>;
     duration: number;
     storyboardModeEnabled: true;
@@ -129,6 +131,8 @@ export function derivedStoryboardTracks(data: ProductionLike, segments: Array<Re
         if (track) {
             const issue = formalClipScheduleIssue(data.director?.source, targetId, String(segment.prompt || ""));
             if (issue) track.promptScheduleIssue = issue;
+            const dialogue = clipDialogueWarnings(data.director?.source, targetId);
+            if (dialogue.length) track.dialogueWarnings = dialogue;
             tracks[String(segment.id || targetId)] = track;
         }
     }
