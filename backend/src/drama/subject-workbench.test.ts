@@ -59,6 +59,16 @@ function directorV2(): DirectorProduction {
     return director;
 }
 
+function directorWithTwoClips() {
+    const director = directorV2();
+    (director.source.shots as any[]).push({ ...(director.source.shots as any[])[0], id: "S2", story_order: 1,
+        subject_usages: [], visual: "An unrelated empty doorway." });
+    (director.source.segments as any[]).push({ id: "C2", shot_ids: ["S2"], mode: "T2VA" });
+    director.shotInputs.S2 = { keyframePolicy: "none", assetIds: [] };
+    director.sourceHash = directorHash(director.source);
+    return director;
+}
+
 const promptWrite = (shotId: string, body: string) => ({
     type: "set_director_clip_prompt", shotId, prompt: h3Prompt(body), confirmed: true,
     allowDirectClipEdit: true, reason: "Fixture author approved the complete Clip prompt.",
@@ -70,7 +80,7 @@ function stateRows(db: BackendDatabase) {
 
 test("Subject, Shot and Clip workbenches read one V2 source and write only the selected Clip", t => {
     let database!: BackendDatabase;
-    const service = fixture(t, true, db => { database = db; }), director = directorV2();
+    const service = fixture(t, true, db => { database = db; }), director = directorWithTwoClips();
     const created = service.get("ep");
     const saved = service.edit("ep", { operationId: "save-v2", expectedRevision: created.revision, ops: [{ type: "set_director_production", director }] });
     assert.equal(saved.revision, created.revision + 1);
@@ -93,21 +103,36 @@ test("Subject, Shot and Clip workbenches read one V2 source and write only the s
     assert.ok(targetBytes < fullBytes, `target workbench ${targetBytes} bytes should be smaller than full read ${fullBytes} bytes`);
 
     const current = service.get("ep");
+    const canvasClip = (groupId: string) => {
+        const group = current.draft.clipGroups.find(group => group.id === groupId)!;
+        const node = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.id === group.nodeId);
+        return node.metadata.segments.find((clip: any) => clip.id === group.segmentId);
+    };
+    const otherPrompt = canvasClip("C2").prompt;
     const edited = service.edit("ep", { operationId: "edit-shot-refresh", expectedRevision: current.revision, ops: [
         { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The character leans toward the window, listening." } },
         promptWrite("S1", "The character leans toward the window, listening."),
     ] });
     assert.equal(edited.revision, current.revision + 1);
-    // The canvas write succeeds, then the same-batch source diff conservatively invalidates its prompt.
-    const target = edited.draft.clipGroups.find(group => group.id === "C1")!;
-    const config = (database.getCanvasProject("CANVAS_EP")!.nodes as any[]).find(node => node.id === target.nodeId);
-    assert.equal(config.metadata.segments.find((clip: any) => clip.id === target.segmentId).prompt, h3Prompt("The character leans toward the window, listening."));
-    assert.deepEqual(stateRows(database), [["C1", "stale"]]);
+    // The last write targets the edited source: both its H3 text and its ready state must survive commit.
+    assert.equal(canvasClip("C1").prompt, h3Prompt("The character leans toward the window, listening."));
+    assert.equal(canvasClip("C1").promptSourceHash, edited.draft.director!.sourceHash);
+    assert.equal(canvasClip("C2").prompt, otherPrompt);
+    assert.deepEqual(stateRows(database), [["C1", "ready"]]);
     assert.equal(service.clipRefreshStore("ep").pending().length, 0);
     const receipt = productionWriteReceipt({ ok: true, production: edited }, { tool: "production_edit", input: { operationId: "edit-shot-refresh" } });
     console.log(JSON.stringify({ scenario: "single-shot edit and Clip prompt write", nonStatusCalls: 2, targetWorkbenchBytes: targetBytes,
         fullProductionBytes: fullBytes, targetReadRatio: Number((targetBytes / fullBytes).toFixed(3)), writeReceiptBytes: Buffer.byteLength(JSON.stringify(receipt)),
         clipWorkbenchElapsedMs: Number(clipReadElapsedMs.toFixed(2)), selectedTargets: stateRows(database).map(row => row[0]), mediaSubmitted: (receipt as any).production?.clipRefresh?.mediaSubmitted ?? (receipt as any).mediaSubmitted }));
+    // Reversing the operations leaves text for the prior source; a later Shot edit must invalidate it.
+    const reversed = service.edit("ep", { operationId: "write-before-shot-edit", expectedRevision: edited.revision, ops: [
+        promptWrite("S1", "The character listens."),
+        { type: "patch_director_source", entity: "shot", id: "S1", patch: { visual: "The character steps away from the window." } },
+    ] });
+    assert.equal(canvasClip("C1").prompt, h3Prompt("The character listens."));
+    assert.notEqual(canvasClip("C1").promptSourceHash, reversed.draft.director!.sourceHash);
+    assert.deepEqual(stateRows(database), [["C1", "stale"]]);
+    assert.equal(canvasClip("C2").prompt, otherPrompt);
 });
 
 test("saving visible Shot text is allowed while its required identity image is still missing", t => {
@@ -131,12 +156,7 @@ test("independent Shot saves invalidate exactly one prompt and replay the saved 
     const service = fixture(t, true, db => {
         database = db;
         db.setSetting("drama.pipeline.options.drama", { independent: true });
-    }), director = directorV2();
-    (director.source.shots as any[]).push({ ...(director.source.shots as any[])[0], id: "S2", story_order: 1,
-        subject_usages: [], visual: "An unrelated empty doorway." });
-    (director.source.segments as any[]).push({ id: "C2", shot_ids: ["S2"], mode: "T2VA" });
-    director.shotInputs.S2 = { keyframePolicy: "none", assetIds: [] };
-    director.sourceHash = directorHash(director.source);
+    }), director = directorWithTwoClips();
     const initial = service.edit("ep", { operationId: "auto-initial", expectedRevision: service.get("ep").revision,
         ops: [{ type: "set_director_production", director }] });
     const seeded = service.edit("ep", { operationId: "seed-prompts", expectedRevision: initial.revision,

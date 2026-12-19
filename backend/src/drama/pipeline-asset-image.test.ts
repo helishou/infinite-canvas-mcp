@@ -183,6 +183,23 @@ test("adopt-shared-image 拒绝非共享画布、缺失媒体与缺失节点", (
     } finally { db.close(); }
 });
 
+test("shared adoption rejects a non-image or inconsistent archive without changing the shared source or its consumers", () => {
+    const { db, dir, shared, episodeId, newBytes } = adoptFixture();
+    try {
+        const input = { projectId: shared.project.id, nodeId: "shared-character", storageKey: "image:new" };
+        const media = db.getMediaFile(input.storageKey)!;
+        const revision = db.getCanvasProjectRevision(input.projectId);
+        const episode = db.db.prepare("SELECT revision, draft_json FROM episode_productions WHERE episode_id=?");
+        const before = episode.get(episodeId);
+        for (const override of [{ mimeType: "video/mp4" }, { bytes: newBytes.length + 1 }, { sha256: "0".repeat(64) }]) {
+            db.upsertMediaFile({ ...media, ...override });
+            assert.throws(() => adoptSharedAssetImage(db, input), /SHARED_ASSET_ADOPT_MEDIA_INVALID/);
+            assert.equal(db.getCanvasProjectRevision(input.projectId), revision);
+            assert.deepEqual(episode.get(episodeId), before);
+        }
+    } finally { db.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
 function episodeEntityFixture() {
     const db = new BackendDatabase(":memory:");
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "entity-writeback-"));

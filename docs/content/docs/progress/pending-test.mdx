@@ -16,6 +16,8 @@ description: Implemented changes that still need manual verification
 
 - After a test segment prompt task has been accepted, temporarily disconnect its status endpoint. Restore it and check that Studio reads the same task and saves the draft without calling the model again. A prolonged disconnect reports an unconfirmed outcome.
 
+- In an isolated library fixture, try adopting a video or an image whose bytes disagree with the catalog. Confirm Studio reports the failed adoption and the shared canvas and consuming episodes keep the previous image.
+
 - In a test episode, cause a segment prompt save to fail after the text model returns its draft. Open the segment’s failure details from its card and retry saving. The original task and source must still be checked and the model must not be called again.
 
 - With Rules open in another tab and Agent connected, give the director a clear, reusable instruction. After a candidate is saved, check that it appears without reloading and remains pending. Reconnect Agent and check that any missed candidates appear after reconnecting.
@@ -1519,7 +1521,7 @@ Inline `h3_update_clips` also requires `expectedRevision`; frozen `preparedId` m
 
 - On a canvas with a large H3 node, `h3_get_node` should return the current Clip IDs and order without full segment metadata; use a returned ID with `h3_get_clip` to read one Clip.
 - `canvas_get_state({ nodeIds: ["<large node id>"] })` should return a node summary with `metadataTruncated: true` instead of `OUTPUT_TOO_LARGE`. Small nodes should still return full metadata.
-- A removed or mistyped Clip ID should report `SEGMENT_NOT_FOUND` and suggest `h3_get_node`; re-read the index before retrying. Reload the MCP client after updating Backend and canvas-agent runtime output.
+- A removed or mistyped Clip ID should report `SEGMENT_NOT_FOUND`. With a valid node ID, follow the returned `h3_get_node` call and verify the current Clip index. Without a node ID, follow `production_get_canvas_context` for that project; the recovery call must not require an empty node ID. Reload the MCP client after updating Backend and canvas-agent runtime output.
 
 ## H3 MCP 按锚点插入结构化视频计划
 

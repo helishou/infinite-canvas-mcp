@@ -4,6 +4,8 @@ import express from "express";
 import { once } from "node:events";
 import { registerBackendMcpHttpRoutes } from "./mcp.js";
 import { KNOWN_FIRST_PARTY } from "@basketikun/canvas-agent/plugin-mcp";
+import { toolNames } from "@basketikun/canvas-agent/schemas";
+import { studioToolNames } from "@basketikun/canvas-agent/drama/studio-tools";
 import { productionToolNames } from "@basketikun/canvas-agent/drama/production-tools";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -38,7 +40,7 @@ test("MCP exposes only current tools and retired names are unavailable", async t
     await client.connect(new StreamableHTTPClientTransport(new URL(url + "/mcp")));
     const catalog = await client.listTools(); const names = new Set(catalog.tools.map(tool => tool.name));
     for (const name of productionToolNames) assert.ok(names.has(name));
-    const retiredNames = ["production_list_legacy", "production_preview_continuity_upgrade", "drama_get_production", "canvas_get_production", "canvas_create_text_node", "canvas_create_text_nodes", "canvas_split_image", "canvas_crop_image"];
+    const retiredNames = ["production_list_legacy", "production_preview_continuity_upgrade", "drama_get_production", "canvas_get_production", "canvas_create_text_node", "canvas_create_text_nodes", "canvas_split_image", "canvas_crop_image", "production_get_compilation"];
     assert.ok(names.has("canvas_import_local_images"), "the smart local-image importer must be exposed as a native MCP tool");
     const importTool = catalog.tools.find(tool => tool.name === "canvas_import_local_images");
     assert.ok(importTool?.inputSchema && "items" in (importTool.inputSchema.properties || {}), "import tool must advertise image items");
@@ -49,6 +51,9 @@ test("MCP exposes only current tools and retired names are unavailable", async t
     assert.match(videoImportTool?.description || "", /智能视频节点/u);
     for (const name of retiredNames) {
         assert.equal(names.has(name), false);
+        const unavailable = await client.callTool({ name, arguments: {} });
+        assert.equal(unavailable.isError, true);
+        assert.match(JSON.stringify(unavailable.content), new RegExp(`Tool ${name} not found`));
     }
     for (const [name, arguments_] of [
         ["canvas_create_node", { projectId: "p", nodeType: "image" }],
@@ -111,7 +116,16 @@ test("MCP exposes only current tools and retired names are unavailable", async t
     // 剧目制作台 6 个工具进入目录后重测基线；旧峰值保留在历史记录，不用于掩盖本批新增。
     assert.ok(bytes < 230000, `catalog must shrink from the observed baseline: ${bytes}`);
     console.log(JSON.stringify({ catalogTools: catalog.tools.length, catalogBytes: bytes, unifiedTools: productionToolNames.length }));
-    assert.equal(catalog.tools.length, 163);
+    // Check identities, not just cardinality: a missing tool cannot be masked by a stray one.
+    const h3 = await KNOWN_FIRST_PARTY["minimax-h3"].load();
+    const expected = new Set([
+        ...toolNames, ...studioToolNames, ...h3.tools.map(tool => tool.id),
+        "canvas_import_local_images", "canvas_import_local_videos", "canvas_create_project", "canvas_delete_project",
+        "canvas_set_active_project", "canvas_diagnose_project", "canvas_fix_diagnostics",
+        "drama_create_project", "drama_delete_project", "production_initialize_from_current_demand",
+    ]);
+    assert.equal(expected.size, 162, "review the full first-party contract baseline when its size changes");
+    assert.deepEqual(names, expected);
     for (const name of ["production_list_scenes", "production_get_scene_production", "production_get_scene_version", "production_edit_scene_production", "production_start_scene_work"]) {
         assert.ok(!names.has(name), `retired scene tool leaked into the catalog: ${name}`);
     }

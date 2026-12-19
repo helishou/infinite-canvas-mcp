@@ -72,6 +72,18 @@ export function sharedSourceOfAsset(db: BackendDatabase, episodeId: string, asse
     return sourceProjectId && sourceNodeId ? { sourceProjectId, sourceNodeId } : null;
 }
 
+function readArchivedImage(db: BackendDatabase, storageKey: string, prefix: "PIPELINE_ASSET_IMAGE" | "SHARED_ASSET_ADOPT") {
+    const media = db.getMediaFile(storageKey);
+    if (!media || !fs.existsSync(media.filePath)) throw new Error(`${prefix}_MEDIA_MISSING: 归档媒体不存在 ${storageKey}`);
+    const data = fs.readFileSync(media.filePath);
+    const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+    if (!media.mimeType?.startsWith("image/") || (media.bytes != null && media.bytes !== data.length)
+        || (media.sha256 && media.sha256 !== sha256)) {
+        throw new Error(`${prefix}_MEDIA_INVALID: 媒体类型或归档校验不匹配 ${storageKey}`);
+    }
+    return { media, sha256 };
+}
+
 export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAssetImageInput): PipelineAssetImageResult {
     const episodeId = text(input.episodeId);
     const assetId = text(input.assetId);
@@ -92,15 +104,7 @@ export function bindPipelineAssetImage(db: BackendDatabase, input: PipelineAsset
             revision: Number(row?.revision || 0), canvasRevision: adopted.canvasRevision };
     }
 
-    // 1) 核验真实媒体并算摘要（绝不写假 storageKey）。
-    const media = db.getMediaFile(storageKey);
-    if (!media || !fs.existsSync(media.filePath)) throw new Error(`PIPELINE_ASSET_IMAGE_MEDIA_MISSING: 归档媒体不存在 ${storageKey}`);
-    const data = fs.readFileSync(media.filePath);
-    const sha256 = crypto.createHash("sha256").update(data).digest("hex");
-    if (!media.mimeType?.startsWith("image/") || (media.bytes != null && media.bytes !== data.length)
-        || (media.sha256 && media.sha256 !== sha256)) {
-        throw new Error(`PIPELINE_ASSET_IMAGE_MEDIA_INVALID: 媒体类型或归档校验不匹配 ${storageKey}`);
-    }
+    const { media, sha256 } = readArchivedImage(db, storageKey, "PIPELINE_ASSET_IMAGE");
 
     const commits: CanvasCommit[] = [];
     db.db.exec("BEGIN IMMEDIATE");
@@ -292,9 +296,7 @@ export function adoptSharedAssetImage(db: BackendDatabase, input: SharedAssetIma
     const context = productionCanvasContext(db, projectId);
     if (context.role !== "shared-assets") throw new Error("SHARED_ASSET_ADOPT_NOT_SHARED_CANVAS: 目标画布不是共享资产画布");
 
-    const media = db.getMediaFile(storageKey);
-    if (!media || !fs.existsSync(media.filePath)) throw new Error(`SHARED_ASSET_ADOPT_MEDIA_MISSING: 归档媒体不存在 ${storageKey}`);
-    const sha256 = crypto.createHash("sha256").update(fs.readFileSync(media.filePath)).digest("hex");
+    const { media, sha256 } = readArchivedImage(db, storageKey, "SHARED_ASSET_ADOPT");
 
     const node = ((db.getCanvasProject(projectId)?.nodes as Row[] | undefined) || []).find(item => String(item.id) === nodeId);
     if (!node) throw new Error(`SHARED_ASSET_ADOPT_NODE_MISSING: 共享资产节点不存在 ${nodeId}`);

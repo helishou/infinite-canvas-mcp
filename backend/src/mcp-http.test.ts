@@ -11,6 +11,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 
 import { registerBackendMcpHttpRoutes } from "./mcp.js";
 import type { ResolvedConfig } from "./config.js";
+import { BackendDatabase } from "./db.js";
+import { BackendEventBus } from "./events.js";
+import { createStores } from "./stores/index.js";
+import { registerDramaManagementHttpRoutes } from "./server/drama-management-http-routes.js";
 
 test("historical HTTP compilation receipts retain diagnostics and are not advertised by MCP", async t => {
   const { ProductionCompilationService } = await import("./drama/compilation.js");
@@ -336,6 +340,7 @@ async function mockH3ReadBackend(t: import("node:test").TestContext) {
   app.get("/canvas/projects/:id", (_req, res) => res.json({ ok: true, project }));
   app.get("/canvas/projects/:id/h3-context", (_req, res) => res.json({ ok: true, project }));
   app.get("/canvas/projects/:id/h3-node-summary", (_req, res) => res.json({ ok: true, project }));
+  app.get("/canvas/projects/:id/production-context", (req, res) => res.json({ ok: true, projectId: req.params.id }));
   const server = app.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => { server.close(); await once(server, "close"); });
@@ -1185,9 +1190,17 @@ test("H3 Clip ID 失效时建议重读当前 Clip 索引", async (t) => {
   assert.equal(missing.isError, true);
   assert.equal(error.error.code, "SEGMENT_NOT_FOUND");
   assert.equal(error.error.recoverable, true);
-  assert.equal(error.suggestedAction.tool, "h3_get_node");
-  const node = textPayload(await client.callTool({ name: "h3_get_node", arguments: { projectId: "h3-project", nodeId: "h3-1" } }));
+  assert.deepEqual(error.suggestedAction, { tool: "h3_get_node", input: { projectId: "h3-project", nodeId: "h3-1" } });
+  const node = textPayload(await client.callTool({ name: error.suggestedAction.tool, arguments: error.suggestedAction.input }));
   assert.deepEqual(node.segments.map((segment: { id: string }) => segment.id), ["clip-1"]);
+
+  const unlocated = await client.callTool({ name: "h3_get_clip", arguments: { projectId: "h3-project", segmentId: "old-clip" } });
+  assert.equal(unlocated.isError, true);
+  const { error: lookupError, suggestedAction } = textPayload(unlocated);
+  assert.equal(lookupError.code, "SEGMENT_NOT_FOUND");
+  assert.deepEqual(suggestedAction, { tool: "production_get_canvas_context", input: { projectId: "h3-project" } });
+  const context = textPayload(await client.callTool({ name: suggestedAction.tool, arguments: suggestedAction.input }));
+  assert.equal(context.projectId, "h3-project");
 });
 
 test("canvas_get_state 指定节点只返回相关连线", async (t) => {
@@ -1253,37 +1266,49 @@ test("drama episode MCP forwards separate synopsis and fullPlot fields", async (
   backend.use(express.json());
   backend.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
   backend.post("/mcp/observability/events", (_req, res) => res.status(201).json({ ok: true }));
-  const received: Array<Record<string, unknown>> = [];
-  backend.post("/drama/projects/drama-1/episodes", (req, res) => {
-    received.push(req.body as Record<string, unknown>);
-    res.status(201).json({ ok: true, episode: { id: "episode-1", ...req.body } });
-  });
-  backend.patch("/drama/episodes/episode-1", (req, res) => {
-    received.push(req.body as Record<string, unknown>);
-    res.json({ ok: true, episode: { id: "episode-1", ...req.body } });
-  });
+  const db = new BackendDatabase(":memory:");
+  t.after(() => db.close());
+  db.upsertCanvasFolder({ id: "drama-1", name: "分集测试", isDrama: true, createdAt: "2026-01-01" });
+  db.createCanvasProject({ id: "canvas-1", title: "分集画布", revision: 0, nodes: [], connections: [] });
+  registerDramaManagementHttpRoutes(backend, { db, stores: createStores(db), events: new BackendEventBus(), renameEpisodeTitle: undefined });
   const server = backend.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(async () => { server.close(); await once(server, "close"); });
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
+  const fullPlot = "从开场到结尾的完整剧情。".repeat(100);
   const created = textPayload(await client.callTool({
     name: "drama_create_episode",
-    arguments: { dramaId: "drama-1", episodeNumber: 1, synopsis: "一集梗概", fullPlot: "从开场到结尾的完整剧情", canvasId: "canvas-1" },
+    arguments: { dramaId: "drama-1", episodeNumber: 1, synopsis: "一集梗概", fullPlot, canvasId: "canvas-1" },
   }));
-  assert.equal(created.episode.fullPlot, "从开场到结尾的完整剧情");
+  assert.equal(created.ok, true);
+  const episodeId = created.episode.id;
+  assert.ok(episodeId);
+  const nextRead = { tool: "drama_get_episode", input: { episodeId, view: "summary" } };
+  assert.deepEqual(created.nextRead, nextRead);
+  assert.equal(created.episode.synopsis, "一集梗概");
+  assert.equal(JSON.stringify(created).includes(fullPlot), false);
+  assert.equal(Object.hasOwn(created.episode, "fullPlot"), false);
+
+  async function verifyReads(synopsis: string, plot: string) {
+    const summary = textPayload(await client.callTool({ name: nextRead.tool, arguments: nextRead.input }));
+    assert.equal(summary.episode.synopsis, synopsis);
+    assert.equal(Object.hasOwn(summary.episode, "fullPlot"), false);
+    const full = textPayload(await client.callTool({ name: nextRead.tool, arguments: { episodeId, view: "full" } }));
+    assert.equal(full.fullPlotChunk.text, plot);
+    assert.equal(full.fullPlotChunk.nextCursor, null);
+  }
+  await verifyReads("一集梗概", fullPlot);
+
   const updated = textPayload(await client.callTool({
-    name: "drama_update_episode",
-    arguments: { episodeId: "episode-1", synopsis: "新版梗概", fullPlot: "新版完整剧情" },
+    name: "drama_update_episode", arguments: { episodeId, synopsis: "新版梗概", fullPlot: "新版完整剧情" },
   }));
-  assert.equal(updated.episode.id, "episode-1");
+  assert.equal(updated.episode.id, episodeId);
   assert.deepEqual(updated.updatedFields, ["synopsis", "fullPlot"]);
-  assert.equal(updated.nextRead.tool, "drama_get_episode");
-  assert.deepEqual(received.map(({ synopsis, fullPlot }) => ({ synopsis, fullPlot })), [
-    { synopsis: "一集梗概", fullPlot: "从开场到结尾的完整剧情" },
-    { synopsis: "新版梗概", fullPlot: "新版完整剧情" },
-  ]);
+  assert.deepEqual(updated.nextRead, nextRead);
+  assert.equal(Object.hasOwn(updated.episode, "fullPlot"), false);
+  await verifyReads("新版梗概", "新版完整剧情");
 });
 
 test("unmapped 4xx input failures map to readable codes instead of CANVAS_TOOL_FAILED", async t => {

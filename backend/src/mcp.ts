@@ -4630,6 +4630,12 @@ function classifyToolError(
       ? { tool: "canvas_list_projects", input: {} }
       : missingTask && projectId
         ? { tool: "canvas_task_status", input: { projectId } }
+    : code === "SEGMENT_NOT_FOUND"
+      ? projectId && input.nodeId
+        ? { tool: "h3_get_node", input: { projectId, nodeId: String(input.nodeId) } }
+        : projectId
+          ? { tool: "production_get_canvas_context", input: { projectId } }
+          : { tool: "canvas_list_projects", input: {} }
     : conflict && toolName.startsWith("production_")
       ? input.kind === "scene"
         ? { tool: "production_get_scene_production", input: { sceneId: String(input.id || ""), view: "summary" }, action: "回读当前场次 revision 与目标状态后再准备或提交。" }
@@ -4641,9 +4647,7 @@ function classifyToolError(
             projectId: String(mcpInputProjectId(input, state) || "") || undefined,
           },
         }
-      : missingSegment
-        ? { tool: "h3_get_node", input: { projectId: String(mcpInputProjectId(input, state)) || "", nodeId: String(input.nodeId || "") } }
-        : missingEpisode
+      : missingEpisode
           ? { tool: "drama_list_episodes", input: {}, action: "先用分集列表核对有效的 episodeId，再用真实存在的 ID 读取制作稿。" }
           : missingScene
             ? sceneNotFoundSuggestion(error)

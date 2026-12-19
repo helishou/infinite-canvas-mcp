@@ -237,7 +237,8 @@ async function promptsFixture(utterances: UtteranceLike[], shots: ShotLike[]) {
     }];
     const production = { revision: 1, draft: { director: { assets: {}, source: {
         fps_num: 24, fps_den: 1,
-        segments: [{ id: "seg-1", title: "第一段", shot_ids: SHOTS_V2.map(s => s.id), ending: "夜色渐深" }],
+        character_registry: BACKFILL_CHARS, subject_registry: BACKFILL_SUBS,
+        segments: [{ id: "seg-1", title: "第一段", shot_ids: shots.map(s => s.id), ending: "夜色渐深" }],
         shots, utterances,
     } } } };
     const server = http.createServer((req, res) => {
@@ -291,19 +292,23 @@ test("runPrompts 能读到 backfill 产出的逐字台词并写进提示词", as
     try {
         const result = await f.pipeline.runPrompts("ep-backfill-dialogue", "d-backfill-dialogue", { forceRewrite: true });
         assert.equal(result.written, 1);
-        assert.equal(f.state.prompts.length, 1, "真跑了一次文本 LLM");
-        const prompt = f.state.prompts[0];
-        // runPrompts 每镜取第一条命中 utterance（既有行为），断言原文逐字台词进入素材稿。
-        assert.match(prompt, /台词：“真相在卷中”/, "逐字台词进入素材稿");
-        assert.match(prompt, /台词：“周郎害我，谨防寒波。”/, "长台词进入素材稿");
-        assert.match(prompt, /台词：“周郎……寒波……”/, "叙述化台词也进入素材稿");
-        assert.match(prompt, /台词：(?:赵孟坚：)?“寒波寺那晚，是我把他骗去的。”/, "后段台词进入素材稿（可带说话人名）");
-        assert.doesNotMatch(prompt, /绝对无台词.*寒波寺那晚/, "不再是零台词素材稿");
+        assert.equal(f.state.prompts.length, 1, "只向本地写作替身提交一次请求");
+        const dialogueRows = f.state.prompts[0].split("\n").filter(row => row.startsWith("台词："));
+        assert.deepEqual(dialogueRows, [
+            "台词：沈砚：“真相在卷中”",
+            "台词：沈砚：“周郎害我，谨防寒波。”",
+            "台词：沈砚：“周郎……寒波……”",
+            "台词：沈砚：“周举子”",
+            "台词：绝对无台词",
+            "台词：赵孟坚：“寒波寺那晚，是我把他骗去的。”",
+            "台词：赵孟坚：“我本只想吓他退让，谁知失手……”",
+            "台词：绝对无台词",
+        ], "按镜头顺序保留全部逐字台词，Subject 和署名两种说话人都还原为角色名");
         assert.equal(f.state.ops.length, 1, "写回画布段");
         assert.equal(f.state.ops[0].segmentId, "cs-1");
-        for (const line of backfilled.utterances) {
-            assert.ok(f.state.ops[0].patch.prompt.includes(`<d>[Chinese] ${line.text}</d>`), "写回时保留逐字台词");
-        }
+        const written = String(f.state.ops[0].patch.prompt);
+        assert.deepEqual(Array.from(written.matchAll(/<d>\[Chinese\] (.*?)<\/d>/g), m => m[1]), quotedSourceLines(CHAPTER3),
+            "画布正文中的六句台词与原文顺序、字面和数量完全一致");
     } finally { await f.close(); }
 });
 

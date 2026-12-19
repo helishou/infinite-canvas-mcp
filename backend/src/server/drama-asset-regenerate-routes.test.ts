@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import test from "node:test";
+import test, { after } from "node:test";
 
 import {
   DEFAULT_REFERENCE_IMAGE_MODEL,
@@ -33,6 +33,12 @@ const CANVAS = "canvas-1";
 const NODE = "production-entity-a1b2c3";
 const ASSET = "asset-character-a1b2c3";
 const STORAGE_KEY = "image:regen-smoke";
+// 1×1 PNG：模拟归档的尺寸与字节数和实际文件一致。
+const PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
+const mediaDir = fs.mkdtempSync(path.join(os.tmpdir(), "ic-regen-smoke-"));
+const mediaPath = path.join(mediaDir, "image.png");
+fs.writeFileSync(mediaPath, PNG);
+after(() => fs.rmSync(mediaDir, { recursive: true, force: true }));
 
 type Fixture = {
   db: any;
@@ -41,15 +47,12 @@ type Fixture = {
   commands: any[];
   operations: any[];
   updates: any[];
-  bindCalls: number;
+  transactions: string[];
   taskState: any;
 };
 
 function fixture(options: { taskStatus?: string; failStart?: string; withCard?: boolean; withSegment?: boolean; restyleSegment?: boolean;
     withSharedSource?: { sourceProjectId: string; sourceNodeId: string } } = {}): Fixture {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ic-regen-smoke-"));
-  const mediaPath = path.join(dir, "image.png");
-  fs.writeFileSync(mediaPath, Buffer.from("fake-png-bytes"));
   const card = {
     id: ASSET, asset_id: ASSET, asset_kind: "character", kind: "character",
     asset_name: "柳文卿", name: "柳文卿", prompt: "二十出头的绝美女子，古装，正面半身",
@@ -91,7 +94,7 @@ function fixture(options: { taskStatus?: string; failStart?: string; withCard?: 
       getCanvasProjectRevision: (id: string) => fixture.db.getCanvasProject(id)?.revision ?? null,
       listCanvasProjects: () => [{ id: CANVAS, revision: 3, nodes }],
       getMediaFile: (key: string) => key === STORAGE_KEY
-        ? { storageKey: key, filePath: mediaPath, mimeType: "image/png", width: 1536, height: 864, bytes: 15 }
+        ? { storageKey: key, filePath: mediaPath, mimeType: "image/png", width: 1, height: 1, bytes: PNG.length }
         : null,
       applyCanvasProjectOperations: (canvasId: string, _revision: unknown, ops: any[]) => {
         fixture.operations.push(...ops.map(op => ({ ...op, canvasId })));
@@ -105,6 +108,7 @@ function fixture(options: { taskStatus?: string; failStart?: string; withCard?: 
       listActiveTaskBindings: () => [],
       getDramaEpisodeByCanvasId: () => null,
       db: {
+        exec: (sql: string) => { fixture.transactions.push(sql); },
         prepare: (sql: string) => ({
           get: () => sql.includes("SELECT revision") ? {
             revision: production.revision,
@@ -129,7 +133,7 @@ function fixture(options: { taskStatus?: string; failStart?: string; withCard?: 
         return { taskId: "task-smoke", executor: "direct-image" };
       },
     },
-    commands: [], operations: [], updates: [], bindCalls: 0,
+    commands: [], operations: [], updates: [], transactions: [],
     taskState: {
       id: "task-smoke", status: options.taskStatus || "succeeded", progress: 100,
       result: { media: [{ storageKey: STORAGE_KEY }] }, error: null,
@@ -154,9 +158,9 @@ test("批量真出图：复用同一链路、逐项返回真实 storageKey/taskI
     assert.ok(batch, "批量路由已注册");
     const res = responseStub();
     await batch!.handler({ params: { dramaId: DRAMA }, body: { force: true, maxConcurrency: 1 } }, res);
-    assert.equal(res.statusCode, 200);
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
     assert.equal(res.body.total, 1);
-    assert.equal(res.body.succeeded, 1);
+    assert.equal(res.body.succeeded, 1, JSON.stringify(res.body));
     assert.equal(res.body.failed, 0);
     assert.equal(res.body.results[0].assetId, ASSET);
     assert.equal(res.body.results[0].storageKey, STORAGE_KEY);
@@ -189,7 +193,7 @@ test("批量真出图：共享资产在共享画布源节点生成并 adopt 回�
         sharedTargets: [{ assetId: ASSET, canvasId: SHARED_CANVAS, nodeId: NODE, prompt: "古装女子正面半身" }],
     } }, res);
 
-    assert.equal(res.statusCode, 200);
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
     assert.equal(res.body.succeeded, 1, JSON.stringify(res.body.results));
     assert.equal(res.body.results[0].scope, "shared");
     assert.equal(res.body.results[0].storageKey, STORAGE_KEY);
@@ -207,7 +211,7 @@ test("按当前方案一键重做：默认 2.1/16:9、真实写回并标脏引�
   const res = responseStub();
   await routes[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: {} }, res);
 
-  assert.equal(res.statusCode, 200);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
   assert.equal(res.body.ok, true);
   assert.equal(res.body.storageKey, STORAGE_KEY);
   assert.equal(res.body.episodeId, EPISODE);
@@ -227,6 +231,7 @@ test("按当前方案一键重做：默认 2.1/16:9、真实写回并标脏引�
   assert.ok(f.operations.some(op => op.type === "update_node" && op.metadata?.characterImages?.[0]?.storageKey === STORAGE_KEY));
   assert.ok(f.operations.some(op => op.type === "update_h3_segment" && op.patch?.inputOutdated === true));
   assert.equal(f.updates.length, 1, "draft 制作稿必须真写回");
+  assert.deepEqual(f.transactions, ["BEGIN IMMEDIATE", "COMMIT"]);
 });
 
 test("显式 prompt / artStyle / size 覆盖，restyleSegments=false 不标脏", async () => {
@@ -237,7 +242,7 @@ test("显式 prompt / artStyle / size 覆盖，restyleSegments=false 不标脏",
     params: { dramaId: DRAMA, assetId: ASSET },
     body: { prompt: "自定义提示词：素衣女子", artStyle: "赛博朋克", size: "2048x1152", restyleSegments: false },
   }, res);
-  assert.equal(res.statusCode, 200);
+  assert.equal(res.statusCode, 200, JSON.stringify(res.body));
   assert.equal(res.body.affectedSegments, 0);
   assert.equal(f.commands[0].size, "2048x1152");
   assert.match(f.commands[0].prompt, /自定义提示词：素衣女子/);
@@ -270,7 +275,7 @@ test("资产卡不存在时明确 404；画布节点缺失也明确报错", asyn
   const res2 = responseStub();
   // 卡上已有 nodeId，仍可写回；标脏规划无节点时 affectedSegments 应为 0。
   await register(noSegment)[0].handler({ params: { dramaId: DRAMA, assetId: ASSET }, body: {} }, res2);
-  assert.equal(res2.statusCode, 200);
+  assert.equal(res2.statusCode, 200, JSON.stringify(res2.body));
   assert.equal(res2.body.affectedSegments, 0);
 });
 
