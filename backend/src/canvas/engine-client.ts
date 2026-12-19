@@ -38,6 +38,8 @@ export type EngineModelInfo = {
     id: string;
     title?: string;
     fields: WorkflowField[];
+    /** Version the engine can enforce for the discovered route. Absent on legacy/dynamic engines. */
+    workflowRevision?: string;
     standardParams?: { roles?: Array<{ role: string; field?: string | null; bound?: boolean }> };
     outputNodes: string[];
     runTarget: WorkflowConfig["runTarget"] | string;
@@ -78,6 +80,7 @@ export type EngineImageRequest = {
 
 export type EngineVideoRequest = {
     model: string;
+    expectedWorkflowRevision?: string;
     prompt?: string;
     fields: Record<string, unknown>;
     images?: string[];
@@ -151,16 +154,21 @@ export class CanvasEngineClient {
         }
     }
 
-    async modelInfo(name: string): Promise<EngineModelInfo> {
+    async modelInfo(name: string, videoPlan?: { referenceCount: number }): Promise<EngineModelInfo> {
         const body = await this.request<{
-            id: string; title?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
+            id: string; title?: string; workflow_revision?: string; fields?: WorkflowField[]; output_nodes?: string[]; standard_params?: EngineModelInfo["standardParams"];
             run_target?: string; image_input?: { counts?: number[]; field_ids?: string[] };
             media_inputs?: { images?: string[]; videos?: string[]; audios?: string[] };
-        }>(`/v1/models/${encodeURIComponent(name)}`);
+        }>(`/v1/models/${encodeURIComponent(name)}${videoPlan ? `?video_workflow_plan=1&reference_count=${videoPlan.referenceCount}` : ""}`, videoPlan ? { cache: "no-store" } : {});
+        if (!body || typeof body.id !== "string" || !body.id.trim()
+            || (body.workflow_revision != null && !(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision)))) {
+            throw new EngineRequestError("执行引擎返回的模型或工作流版本标识无效", 502);
+        }
         return {
             id: body.id,
             title: body.title,
             fields: body.fields ?? [],
+            ...(typeof body.workflow_revision === "string" && /^v1:[a-f0-9]{64}$/.test(body.workflow_revision) ? { workflowRevision: body.workflow_revision } : {}),
             standardParams: body.standard_params,
             outputNodes: body.output_nodes ?? [],
             runTarget: body.run_target ?? "local",
@@ -203,11 +211,15 @@ export class CanvasEngineClient {
     }
 
     /** 异步视频：提交即返回任务 id，进度用 `waitVideo` 轮询。 */
-    async createVideo(request: EngineVideoRequest): Promise<{ taskId: string }> {
-        const body = await this.request<{ id?: string }>("/v1/videos", {
+    async createVideo(request: EngineVideoRequest): Promise<{ taskId: string; workflowRevision?: string }> {
+        const expected = request.expectedWorkflowRevision;
+        if (expected !== undefined && !/^v1:[a-f0-9]{64}$/.test(expected)) throw new EngineRequestError("无效的工作流版本", 400);
+        // A separate path fails closed on old engines. Never retry a rejected pin as an ordinary POST.
+        const body = await this.request<{ id?: string; workflow_revision?: string }>(expected ? "/v1/videos/pinned" : "/v1/videos", {
             method: "POST",
             body: JSON.stringify({
                 model: request.model,
+                ...(expected ? { expected_workflow_revision: expected } : {}),
                 prompt: request.prompt,
                 fields: request.fields,
                 ...(request.images?.length ? { images: request.images } : {}),
@@ -218,7 +230,9 @@ export class CanvasEngineClient {
             }),
         });
         if (!body.id) throw new EngineRequestError("执行引擎没有返回视频任务 id", 500);
-        return { taskId: body.id };
+        // Keep the real task ID even for an incomplete receipt. A missing or mismatched
+        // revision is unknown, never evidence that the workflow matched or should be rerun.
+        return { taskId: body.id, ...(expected && body.workflow_revision === expected ? { workflowRevision: expected } : {}) };
     }
 
     /** 轮询中可重试的瞬时错误：网络断线(status=0)、请求超时/冲突/过早/限流、5xx、任务暂不可见(404)。 */

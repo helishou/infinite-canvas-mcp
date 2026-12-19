@@ -242,7 +242,7 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
                 store.setJobRecovery(job.id, { videoSubmission: undefined, awaitingObservationForTaskId: undefined });
             }
             if (outcome.action === "done") store.setJobRecovery(job.id, {
-                videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined,
+                videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined, expectedWorkflowRevisions: undefined,
             });
         }
         persistOutcome(store, job, outcome, retryAt);

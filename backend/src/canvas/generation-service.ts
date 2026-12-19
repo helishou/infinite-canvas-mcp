@@ -35,6 +35,7 @@ import { productionImageInput } from "@basketikun/canvas-agent/reference-contrac
  */
 import { CanvasH3Runner } from "./h3-runner.js";
 import type { H3DraftSnapshot } from "./h3-clip-inputs.js";
+import { workflowRevisionChanged, type WorkflowRevisionPins } from "./workflow-revision-pin.js";
 
 type H3BatchTarget = { nodeId: string; segmentId: string };
 
@@ -83,15 +84,33 @@ export class CanvasGenerationService {
         private readonly db?: BackendDatabase,
     ) {}
 
-    async start(command: CanvasGenerationCommand, options?: { productionManaged?: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown>; h3BatchTargets?: readonly H3BatchTarget[] }) {
+    async start(command: CanvasGenerationCommand, options?: { productionManaged?: boolean; executionProject?: CanvasProject; executionDefaults?: Record<string, unknown>; h3BatchTargets?: readonly H3BatchTarget[];
+        /** Verified internally by the episode scheduler, never read from the public command. */
+        expectedWorkflowRevisions?: WorkflowRevisionPins; workflowProductionTargets?: Readonly<Record<string, string>> }) {
         const key = command.idempotencyKey || command.clientTaskId;
-        const callerHash = inputHash(command);
+        const expectedWorkflowRevisions = options?.expectedWorkflowRevisions;
+        if (expectedWorkflowRevisions && (command.operation !== "h3-run" || !key || !command.nodeId || !command.segmentIds?.length)) {
+            throw new Error("固定工作流只能提交到有明确 Clip 范围和幂等键的 H3 任务");
+        }
+        const callerHash = inputHash(expectedWorkflowRevisions ? { command, expectedWorkflowRevisions } : command);
         const existing = key ? this.stores.tasks.get(key) : null;
         if (existing?.input.params && (existing.input.params as Record<string, unknown>).canvasCallerHash) {
             if ((existing.input.params as Record<string, unknown>).canvasCallerHash !== callerHash) throw new Error("幂等键已用于不同生成请求");
             const context = (existing.input.params as Record<string, unknown>).canvasProductionTarget;
             if (context) this.productionObserver?.submitted(existing.id, context);
             return { task: existing, taskId: existing.id, executor: 'canvas' };
+        }
+        if (expectedWorkflowRevisions && options?.workflowProductionTargets) {
+            const project = command.projectId ? this.stores.projects.get(command.projectId) : null;
+            const node = (project?.nodes as Array<Record<string, unknown>> | undefined)?.find(item => item.id === command.nodeId);
+            const segments = recordOf(node?.metadata).segments;
+            const clips = Array.isArray(segments) ? segments.map(recordOf) : [];
+            for (const [clipId, targetId] of Object.entries(options.workflowProductionTargets)) {
+                const matches = clips.filter(clip => clip.id === clipId);
+                if (matches.length !== 1 || recordOf(matches[0].productionClipProjection).targetId !== targetId) {
+                    throw workflowRevisionChanged("固定版本的 Clip 已改变制作段归属");
+                }
+            }
         }
         const prepared = options?.productionManaged ? { command } : this.productionObserver?.prepare(command) || { command };
         if (prepared.context || prepared.command.params?.canvasInputHash || options?.executionProject || (key && prepared.command.mode === "audio")) {
@@ -104,7 +123,7 @@ export class CanvasGenerationService {
         // Only the backend can supply a snapshot. Never trust a command flag to select its draft.
         const source = options?.executionProject ? options : prepared;
         const frozen = source.executionProject ? { project: source.executionProject, defaults: source.executionDefaults ?? {} } : undefined;
-        const result = (await this.dispatch(prepared.command, frozen, options?.h3BatchTargets)) as { task?: { id: string }; taskId?: string } | undefined;
+        const result = (await this.dispatch(prepared.command, frozen, options?.h3BatchTargets, expectedWorkflowRevisions)) as { task?: { id: string }; taskId?: string } | undefined;
         if (!result) throw new Error("画布生成没有返回任务");
         const taskId = result.taskId ?? result.task?.id;
         if (!taskId) throw new Error("画布生成没有返回任务 ID");
@@ -112,7 +131,7 @@ export class CanvasGenerationService {
         return { ...result, taskId };
     }
 
-    private async dispatch(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot, h3BatchTargets?: readonly H3BatchTarget[]) {
+    private async dispatch(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot, h3BatchTargets?: readonly H3BatchTarget[], expectedWorkflowRevisions?: WorkflowRevisionPins) {
         const project = command.projectId ? this.stores.projects?.get?.(command.projectId) : undefined;
         const node = (project?.nodes as Array<Record<string, any>> || []).find(item => item.id === command.nodeId);
         if (node?.metadata?.sharedAssetOrigin && command.params?.writeBackToTarget) throw new Error("共享引用不能原位生成，请到源资产画布编辑");
@@ -136,7 +155,7 @@ export class CanvasGenerationService {
             // Recheck the concrete pair scope against the execution snapshot, even if the canvas changed after preflight.
             if (h3BatchTargets) assertH3BatchTargets(command, frozen?.project || project, h3BatchTargets);
             const keyedSelection = (command.idempotencyKey || command.clientTaskId) && command.segmentId;
-            return this.startH3(command, frozen, Boolean(h3BatchTargets || command.segmentIds?.length || keyedSelection));
+            return this.startH3(command, frozen, Boolean(h3BatchTargets || command.segmentIds?.length || keyedSelection), expectedWorkflowRevisions);
         }
         validateLoopGenerationCommand(command, command.projectId ? this.stores.projects.get(command.projectId) : null);
         const script = command.model ? resolveModelScript(this.stores.settings?.get?.("ai.config"), command.model) : "";
@@ -168,7 +187,7 @@ export class CanvasGenerationService {
         return this.h3.preview(command as Parameters<CanvasH3Runner["preview"]>[0]);
     }
 
-    private startH3(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot, requireMatchingOutput = false) {
+    private startH3(command: CanvasGenerationCommand, frozen?: H3DraftSnapshot, requireMatchingOutput = false, expectedWorkflowRevisions?: WorkflowRevisionPins) {
         if (!this.h3) throw new Error("H3 执行器未初始化");
         if (!command.projectId || (!command.nodeId && !command.nodeIds?.length)) throw new Error("H3 生成缺少 projectId 或节点 ID");
         const input = {
@@ -184,6 +203,7 @@ export class CanvasGenerationService {
             ...(command.forceRegenerate !== undefined ? { forceRegenerate: command.forceRegenerate } : {}),
             ...(requireMatchingOutput ? { requireMatchingOutput: true } : {}),
             ...(command.expectedPlanHash ? { expectedPlanHash: command.expectedPlanHash } : {}),
+            ...(expectedWorkflowRevisions ? { expectedWorkflowRevisions } : {}),
             ...(command.params ? { params: command.params } : {}),
         };
         const key = command.idempotencyKey || command.clientTaskId;

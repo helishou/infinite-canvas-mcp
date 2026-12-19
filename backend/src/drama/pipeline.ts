@@ -87,8 +87,10 @@ import {
 } from "./pipeline/budget.js";
 import { recoverTasks, retireOrphans, type RecoveryPorts } from "./pipeline/recovery.js";
 import { sampleApprovedFor, QueueIndex, episodeOf, type GateState, needsReview, SAMPLE_APPROVED_TARGET } from "./pipeline/gates.js";
-import { matchesVideoTask, readVideoSubmission, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
+import { matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
+import { sameWorkflowPin, workflowPinFor, WORKFLOW_REVISION_CHANGED, type WorkflowRevisionPins } from "../canvas/workflow-revision-pin.js";
 import type { VideoReuseCandidate } from "./pipeline/video-reuse.js";
+import type { ScheduledVideoDecisions } from "./pipeline/workflow-reuse.js";
 import type { SegmentVideoDependencies } from "./pipeline/video-dependencies.js";
 import { projectQueueStatus, jobAttempts, jobDurationMs } from "./pipeline/status.js";
 import {
@@ -541,7 +543,7 @@ export type DramaPipelinePauseReport = {
 /** Optional in-process reader for the Backend's own read-only queue projection. */
 export type StudioSegmentQueueReader = {
     listEpisodes(dramaId: string): Array<{ id: string; episodeNumber: number; canvasId: string | null }>;
-    reusableScheduledVideos?(projectId: string, candidates: VideoReuseCandidate[], params: Record<string, unknown>): ReadonlySet<string>;
+    reusableScheduledVideos?(projectId: string, candidates: VideoReuseCandidate[], params: Record<string, unknown>): Promise<ScheduledVideoDecisions> | ScheduledVideoDecisions;
     readVideoDependencies?(episodeId: string): SegmentVideoDependencies;
     readEpisode(episodeId: string): { segments: Array<Record<string, unknown>>; canvasSegmentIds: ReadonlyMap<string, string>; canvasNodeIds?: ReadonlyMap<string, string>;
         readVideoDependencies?: () => SegmentVideoDependencies };
@@ -553,6 +555,8 @@ export type DramaPipelineOptions = {
     baseUrl?: string;
     segmentQueueReader?: StudioSegmentQueueReader;
     commitRender?: ReturnType<typeof renderCommit>;
+    /** Backend-only generation entry for the scheduler's verified workflow intent. */
+    startPinnedSegmentVideo?: (command: Record<string, unknown>, pins: WorkflowRevisionPins, targets: Readonly<Record<string, string>>) => Promise<{ taskId: string }>;
     /** 文本模型解析（导演引擎优先，generateText 每次调用时取最新值）；可传剧目步骤模型作回退。 */
     resolveTextModel?: (override?: string) => string;
     /** 资产参考图默认模型解析（ai.config.imageModel）；制作设置 imageModelsByKind 可逐类型覆盖。 */
@@ -898,11 +902,13 @@ export class DramaPipeline {
     private readonly runTokens = new Map<string, string>();
     private readonly segmentQueueReader?: StudioSegmentQueueReader;
     private readonly commitRender?: DramaPipelineOptions["commitRender"];
+    private readonly startPinnedSegmentVideo?: DramaPipelineOptions["startPinnedSegmentVideo"];
 
     constructor(options: DramaPipelineOptions) {
         this.store = options.store;
         this.segmentQueueReader = options.segmentQueueReader;
         this.commitRender = options.commitRender;
+        this.startPinnedSegmentVideo = options.startPinnedSegmentVideo;
         this.token = options.token;
         this.baseUrl = (options.baseUrl || DEFAULT_BASE_URL).replace(/\/$/, "");
         this.poolLimit = Math.max(1, options.poolLimit ?? DEFAULT_POOL_LIMIT);
@@ -1572,7 +1578,7 @@ export class DramaPipeline {
     }
 
     private enqueueSegmentVideo(dramaId: string, episodeId: string, episodeNumber: number,
-        target: { index: number; segmentId: string; canvasSegmentId: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean, completedMatches = false) {
+        target: { index: number; segmentId: string; canvasSegmentId: string }, jobs: ReadonlyMap<string, JobRow>, manual: boolean, completedMatches = false, pins?: WorkflowRevisionPins) {
         const { index, segmentId, canvasSegmentId } = target;
         const existing = jobs.get(segmentId);
         if (existing) {
@@ -1583,7 +1589,8 @@ export class DramaPipeline {
                 // Frozen work must recover with the original input and force flag.
                 if (!prior.videoSubmission) this.store.commitCurrentJob(existing, () => {
                     this.store.setJobRecovery(existing.id, { ...patch, ...(canvasSegmentId ? { canvasSegmentId } : {}),
-                        ...(manual ? { manualForceRegenerate: true } : {}) });
+                        ...(manual ? { manualForceRegenerate: true, expectedWorkflowRevisions: undefined }
+                            : pins && !prior.manualForceRegenerate && !prior.expectedWorkflowRevisions ? { expectedWorkflowRevisions: pins } : {}) });
                     return true;
                 });
                 return "reused";
@@ -1592,6 +1599,7 @@ export class DramaPipeline {
             if (!this.store.commitCurrentJob(existing, () => {
                 this.store.setJobRecovery(existing.id, {
                     ...patch, manualForceRegenerate: manual,
+                    ...(!prior.videoSubmission || existing.status === "succeeded" ? { expectedWorkflowRevisions: pins } : {}),
                     ...(!prior.videoSubmission || existing.status === "succeeded" ? { canvasSegmentId, videoSubmission: undefined } : {}),
                 });
                 return this.store.requeueForRetry(existing.id);
@@ -1601,7 +1609,7 @@ export class DramaPipeline {
         const id = `${dramaId}:${episodeId}:segment_video:target:${encodeURIComponent(segmentId)}`;
         const created = this.store.enqueue({ id, dramaId, episodeId, kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: id,
             label: `第${episodeNumber || "?"}集 · 段 ${index + 1} · 视频`,
-            payload: { episodeId, episodeNumber, segmentIndex: index, segmentId, canvasSegmentId, manualForceRegenerate: manual } });
+            payload: { episodeId, episodeNumber, segmentIndex: index, segmentId, canvasSegmentId, manualForceRegenerate: manual, ...(pins ? { expectedWorkflowRevisions: pins } : {}) } });
         return created ? "created" : "reused";
     }
 
@@ -3532,13 +3540,19 @@ export class DramaPipeline {
         let created = 0, skipped = 0, revived = 0;
         const videoJobs = videoJobsByTarget(kind === "segment_video" ? this.store.listEpisodeSegmentJobs(dramaId, episodeId) : [], job => this.store.jobPayload(job));
         let reusable: ReadonlySet<string> = new Set();
+        let legacy: ReadonlySet<string> = new Set();
+        let rerunPins: ReadonlyMap<string, WorkflowRevisionPins> = new Map();
         if (projectId && this.segmentQueueReader?.reusableScheduledVideos) {
             const opts = this.optionsOf(dramaId);
             const model = String(opts.videoModel || "").trim();
-            const candidates = [...videoJobs].flatMap(([targetId, row]) => {
+            // Selected footage may have come from the workbench or an imported project with no scheduler row.
+            const candidates = segments.flatMap((segment: Record<string, unknown>) => {
+                const targetId = String(segment.id || "");
+                const row = videoJobs.get(targetId);
+                const prior = row && this.store.jobPayload(row);
                 const clipId = canvasSegById.get(targetId), target = projected.get(targetId);
-                if (row.status !== "succeeded" || !clipId || !target || !target.clip.cacheFingerprint
-                    || this.store.jobPayload(row).canvasSegmentId !== clipId) return [];
+                if (!clipId || !target?.clip.resultStorageKey || row?.status === "running"
+                    || (row && row.status !== "succeeded" && (prior?.videoSubmission || prior?.manualForceRegenerate || prior?.expectedWorkflowRevisions))) return [];
                 // If execution would first change the saved model or its overrides, let it perform that edit.
                 const patch = !keepsPinnedVideoModel(String(target.clip.selectedVideoModel || ""), model)
                     && h3VideoModelPatch(model, opts.referenceLimit || undefined, target.clip.h3ParameterOverrides);
@@ -3548,7 +3562,10 @@ export class DramaPipeline {
             if (candidates.length) {
                 const params = { ...(!model && opts.referenceLimit ? { referenceLimit: opts.referenceLimit } : {}),
                     ...await this.prepareVideoResolution(episodeId, dramaId, opts) };
-                reusable = this.segmentQueueReader.reusableScheduledVideos(projectId, candidates, params);
+                const decisions = await this.segmentQueueReader.reusableScheduledVideos(projectId, candidates, params);
+                if (decisions.held.size) throw new Error(`VIDEO_WORKFLOW_UNVERIFIED: 以下段的选中成片与当前工作流版本无法核对：${[...decisions.held].join("、")}。已保留原片，未自动重拍或放行合成；请核对引擎或明确选择重拍后再试`);
+                ({ reusable, legacy, rerunPins } = decisions);
+                if (legacy.size) this.store.log(dramaId, `引擎未提供可核验的工作流版本；仅按画布输入沿用以下旧片，未核验引擎版本：${[...legacy].join("、")}`, "warn", episodeId);
             }
         }
         segments.forEach((segment, index) => {
@@ -3559,7 +3576,8 @@ export class DramaPipeline {
                     this.store.log(dramaId, `段 ${index + 1} 已列入视频队列，等待同步到唯一的画布 Clip`, "warn", episodeId);
                 }
                 const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber,
-                    { index, segmentId: productionSegId, canvasSegmentId }, videoJobs, false, reusable.has(productionSegId));
+                    { index, segmentId: productionSegId, canvasSegmentId }, videoJobs, false, (reusable.has(productionSegId) || legacy.has(productionSegId))
+                        && this.store.jobPayload(videoJobs.get(productionSegId) || job).canvasSegmentId === canvasSegmentId, rerunPins.get(productionSegId));
                 if (outcome === "created") created++; else if (outcome === "revived") revived++; else skipped++;
                 return;
             }
@@ -3583,7 +3601,7 @@ export class DramaPipeline {
             })) created++; else skipped++;
         });
         this.store.log(dramaId, `扇出 ${kind}: ${segments.length} 段，新建 ${created}、重新入队 ${revived}、已存在 ${skipped}`, "info", episodeId);
-        return { segments: segments.length, created, revived, skipped };
+        return { segments: segments.length, created, revived, skipped, ...(legacy.size ? { legacyWorkflowUnverified: [...legacy] } : {}) };
     }
 
     /** Only this scheduler claim can publish a prompt for its durable target. */
@@ -3707,14 +3725,48 @@ export class DramaPipeline {
                 || new Set(groupMembers.map(member => member.canvasSegmentId)).size !== groupMembers.length)) {
                 throw new Error("SEGMENT_VIDEO_TARGET_MISMATCH: 潜空间连续组存在未绑定或重复 Clip，未提交");
             }
+            const selectedClipIds = groupMembers?.map(member => member.canvasSegmentId) ?? [canvasSegmentId];
+            let expectedWorkflowRevisions: WorkflowRevisionPins | undefined;
+            if (!manualForceRegenerate) {
+                try {
+                    expectedWorkflowRevisions = readWorkflowRevisionPins(payload.expectedWorkflowRevisions, selectedClipIds);
+                } catch (error) {
+                    throw new Error(`SEGMENT_VIDEO_SNAPSHOT_MISMATCH: ${errText(error)}，未提交`);
+                }
+            }
+            // Some automatic rows are claimed without fresh fanout. Reuse the
+            // same selected-take verifier only for a new non-manual command, and
+            // never replace a persisted pin or re-discover for an old command.
+            if (!manualForceRegenerate && !expectedWorkflowRevisions
+                && clips.some(clip => selectedClipIds.includes(String(clip.id)) && clip.resultStorageKey && !clip.inputOutdated && !clip.firstPassReady)
+                && this.segmentQueueReader?.reusableScheduledVideos) {
+                const candidates = clips.flatMap(clip => {
+                    const targetId = String(clip.productionClipProjection?.targetId || "");
+                    return targetId && clip.id && clip.resultStorageKey
+                        ? [{ targetId, nodeId: String(h3Node.id), clipId: String(clip.id) }] : [];
+                });
+                const proof = await this.segmentQueueReader.reusableScheduledVideos(String(canvas.id), candidates, params);
+                const targetIds = groupMembers?.map(member => member.targetId) ?? [segmentId];
+                if (targetIds.some(id => proof.held.has(id))) {
+                    throw new Error("VIDEO_WORKFLOW_UNVERIFIED: 无法核对旧成片使用的工作流版本，未生成。请确认执行引擎可用，或明确重新生成");
+                }
+                expectedWorkflowRevisions = readWorkflowRevisionPins(proof.rerunPins.get(segmentId), selectedClipIds);
+                if (targetIds.some(id => proof.legacy.has(id))) {
+                    this.store.log(dramaId, "旧成片没有可核对的工作流版本，按现有输入检查处理", "warn", episodeId, job.id);
+                }
+            }
+            // A verified difference makes this scheduled attempt a real regeneration,
+            // without changing the fingerprints or settings of ordinary H3 runs.
+            const forceRegenerate = manualForceRegenerate || Boolean(expectedWorkflowRevisions);
             submission = {
                 targetId: segmentId,
                 ...(groupMembers ? { groupMembers } : {}),
                 command: {
                     mode: "video", operation: "h3-run", projectId: String(canvas.id), nodeId: String(h3Node.id),
-                    segmentId: canvasSegmentId, segmentIds: groupMembers?.map(member => member.canvasSegmentId) ?? [canvasSegmentId],
-                    idempotencyKey: randomUUID(), skipCompleted: !nativeGroup && !manualForceRegenerate,
-                    forceRegenerate: manualForceRegenerate,
+                    segmentId: canvasSegmentId, segmentIds: selectedClipIds,
+                    idempotencyKey: randomUUID(), skipCompleted: !nativeGroup && !forceRegenerate,
+                    forceRegenerate,
+                    ...(expectedWorkflowRevisions ? { expectedWorkflowRevisions } : {}),
                     ...(Object.keys(params).length ? { params } : {}),
                 },
                 requestedMs: Number(canvasSegment.duration || 0) * 1000,
@@ -3726,7 +3778,8 @@ export class DramaPipeline {
         // defaults/target mappings and cannot accidentally submit another provider run.
         if (!this.store.commitCurrentJob(job, () => {
             if (job.status !== "running") return false;
-            if (!prior) this.store.setJobRecovery(job.id, { videoSubmission: submission, canvasSegmentId });
+            if (!prior) this.store.setJobRecovery(job.id, { videoSubmission: submission, canvasSegmentId,
+                expectedWorkflowRevisions: submission?.command.expectedWorkflowRevisions });
             return true;
         })) throw new StaleClaimError();
         const submitting = this.store.job(job.id)!;
@@ -3734,12 +3787,26 @@ export class DramaPipeline {
         const requestedTaskId = String(command.idempotencyKey);
         let taskId: string;
         try {
-            const started = attachedTask ? undefined : await this.request("POST", "/canvas/generation", command);
+            let started: { taskId?: string } | undefined;
+            if (!attachedTask) {
+                const { expectedWorkflowRevisions, ...publicCommand } = command;
+                if (expectedWorkflowRevisions) {
+                    if (!this.startPinnedSegmentVideo) throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 当前执行器不能固定原工作流版本，未提交");
+                    // This trusted in-process path does not let public params impersonate scheduler evidence.
+                    if (!submission.targetId) throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 固定工作流缺少原制作段身份，未提交");
+                    const members = submission.groupMembers ?? [{ targetId: submission.targetId, canvasSegmentId: command.segmentId }];
+                    started = await this.startPinnedSegmentVideo(publicCommand, expectedWorkflowRevisions,
+                        Object.fromEntries(members.map(member => [member.canvasSegmentId, member.targetId])));
+                } else started = await this.request("POST", "/canvas/generation", publicCommand);
+            }
             taskId = attachedTask || String(started?.taskId || "");
             if (taskId !== requestedTaskId) throw new Error(`H3_RUN_NO_TASK: 段 ${segmentId} 未确认任务 ${requestedTaskId}`);
         } catch (error) {
             // A deterministic 4xx may precede task creation. Only a confirmed missing task
             // permits a new command (e.g. after the user fixes the invalid inputs).
+            if (command.expectedWorkflowRevisions && errText(error).includes(WORKFLOW_REVISION_CHANGED)) {
+                throw new RejectedVideoSubmission(`SEGMENT_VIDEO_SNAPSHOT_MISMATCH: ${errText(error)}`);
+            }
             if (/^HTTP (400|401|403|404|422)\b/.test(errText(error)) && !errText(error).includes("TASK_HISTORY_PRUNED")) {
                 try {
                     await this.request("GET", `/tasks/${encodeURIComponent(requestedTaskId)}`);
@@ -3767,13 +3834,18 @@ export class DramaPipeline {
                     || receipts.length) {
                     throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 原运行已产出，但组首缺少可核对成片回执，未重提");
                 }
-                throw new RejectedVideoSubmission(`SEGMENT_VIDEO_GROUP_HEAD_FAILED: ${task.error || "组首生成未完成"}`);
+                const message = task.error || "组首生成未完成";
+                if (command.expectedWorkflowRevisions && String(message).includes(WORKFLOW_REVISION_CHANGED)) {
+                    throw new RejectedVideoSubmission(`SEGMENT_VIDEO_SNAPSHOT_MISMATCH: ${message}`);
+                }
+                throw new RejectedVideoSubmission(`SEGMENT_VIDEO_GROUP_HEAD_FAILED: ${message}`);
             }
             return result;
         }
         // A successful empty H3 plan is the canonical strict-fingerprint cache hit.
         // It creates no child task, take version or generation charge.
         if (Array.isArray(task?.result?.plans) && task.result.plans.length === 0) {
+            if (command.expectedWorkflowRevisions) throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 固定工作流的生成没有执行计划，未采用旧结果");
             return { segmentId, nodeId: command.nodeId, taskId, reused: true, storageKey: submission.storageKey };
         }
         if (dramaId) this.chargeGeneration(dramaId, "video", task);
@@ -3811,8 +3883,15 @@ export class DramaPipeline {
                 const payload = this.store.jobPayload(peer);
                 if (payload.videoSubmission || payload.canvasSegmentId !== receipt.canvasSegmentId
                     || (payload.manualForceRegenerate && job.started_at && peer.updated_at > job.started_at)) continue;
+                if (payload.expectedWorkflowRevisions !== undefined) {
+                    try {
+                        const peerPins = readWorkflowRevisionPins(payload.expectedWorkflowRevisions, [receipt.canvasSegmentId]);
+                        if (receipt.reused || !sameWorkflowPin(workflowPinFor(peerPins, receipt.canvasSegmentId),
+                            workflowPinFor(submission.command.expectedWorkflowRevisions, receipt.canvasSegmentId))) continue;
+                    } catch { continue; }
+                }
                 this.store.setSegmentJobState(peer.id, "succeeded", null, receipt.childTaskId || taskId, new Date().toISOString());
-                this.store.setJobRecovery(peer.id, { manualForceRegenerate: false });
+                this.store.setJobRecovery(peer.id, { manualForceRegenerate: false, expectedWorkflowRevisions: undefined });
                 this.store.appendAttemptRecord(peer.id, { at: new Date().toISOString(), attempt: peer.attempt, result: { ...receipt, taskId, groupHead: submission.targetId } });
             }
             return true;
@@ -4180,7 +4259,9 @@ export class DramaPipeline {
                 if (observe && isLegacyTaskObservationError(task.error)) throw new TaskObservationPending(taskId);
                 if (videoSubmission?.groupMembers) return task;
                 const message = `TASK_${status.toUpperCase()}: ${task?.error || status}`;
-                if (job?.kind === "segment_video") throw new RejectedVideoSubmission(message);
+                if (job?.kind === "segment_video") throw new RejectedVideoSubmission(
+                    videoSubmission?.command.expectedWorkflowRevisions && message.includes(WORKFLOW_REVISION_CHANGED)
+                        ? `SEGMENT_VIDEO_SNAPSHOT_MISMATCH: ${message}` : message);
                 throw new Error(message);
             }
             await this.sleep(TASK_POLL_MS);

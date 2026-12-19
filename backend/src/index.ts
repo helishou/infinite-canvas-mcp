@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { canvasGenerationCommandSchema } from "@basketikun/canvas-agent/generation-contract";
 import { DirectorSubagents, registerDirectorSubagentRoutes } from "./drama/director-subagents.js";
 import { productionCompilationBusy } from "./drama/compilation.js";
 import fs from "node:fs";
@@ -675,6 +676,8 @@ async function startBackendHttpServer() {
   const dramaPipeline = new DramaPipeline({
     store: pipelineStore, token: config.token, baseUrl: config.url,
     segmentQueueReader: studioSegmentQueueReader(episodeProduction),
+    startPinnedSegmentVideo: (command, expectedWorkflowRevisions, workflowProductionTargets) => canvasGeneration.start(
+      canvasGenerationCommandSchema.parse(command), { expectedWorkflowRevisions, workflowProductionTargets }),
     commitRender: renderCommit(runtime.db, episodeProduction, pipelineStore),
     // 剧目运行期设置持久化：重载后仍能从 runtime_settings 恢复 hermes 模型等选项。
     settings: runtime.stores.settings,

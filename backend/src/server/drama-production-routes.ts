@@ -24,7 +24,7 @@ import { ClipRefreshCoordinator } from "../drama/clip-refresh.js";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { inferReferenceRole, referenceGroupingInputHash } from "@basketikun/canvas-agent/reference-contract";
 import type { StudioSegmentQueueReader } from "../drama/pipeline.js";
-import { reusableScheduledVideos } from "../drama/pipeline/video-reuse.js";
+import { verifyScheduledVideoReuse } from "../drama/pipeline/workflow-reuse.js";
 import { createStores } from "../stores/index.js";
 import { readSegmentVideoDependencies } from "../drama/pipeline/video-dependencies.js";
 import { clipRefreshReceipt } from "../drama/clip-refresh.js";
@@ -381,7 +381,7 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
                 FROM drama_episodes WHERE drama_id=? ORDER BY episode_number ASC`).all(dramaId) as ReturnType<StudioSegmentQueueReader["listEpisodes"]>;
             return rows.map(row => ({ ...row }));
         },
-        reusableScheduledVideos: (projectId, candidates, params) => reusableScheduledVideos(createStores(db), projectId, candidates, params),
+        reusableScheduledVideos: (projectId, candidates, params) => verifyScheduledVideoReuse(createStores(db), projectId, candidates, params),
         readVideoDependencies(episodeId) {
             const canvasId = service.episodeInfo(episodeId).canvasId;
             return dependencies(episodeId, canvasId ? db.getCanvasProject(canvasId) : null);

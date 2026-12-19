@@ -776,3 +776,72 @@ test("automatic fanout compares the current prompt, compiled picture and effecti
     assert.deepEqual(matches(), []);
     assert.deepEqual(f.submitted, ["a","b"], "read-only comparison must not submit jobs");
 });
+
+test("scheduler checks the selected take's exact engine receipt and reads a shared workflow just once", async t => {
+    const { verifyScheduledVideoReuse } = await import("../drama/pipeline/workflow-reuse.js");
+    const { CanvasEngineClient } = await import("./engine-client.js");
+    const model = "engine-local::film", baseUrl = "http://127.0.0.1:9", one = "v1:" + "a".repeat(64), two = "v1:" + "b".repeat(64);
+    const f = skipFixture(t, ["a", "b"].map(id => ({ ...pendingClip(id), selectedVideoModel: model,
+        productionClipProjection: { targetId: id.toUpperCase() } })));
+    f.stores.settings.set("ai.config", { videoModel: model, channels: [{ id: "engine-local", kind: "api", apiFormat: "openai", baseUrl, models: [{ name: "film" }] }] });
+    const source = { fps_num: 24, fps_den: 1, shots: [{ id: "sa", duration_frames: 120 }, { id: "sb", duration_frames: 120 }],
+        segments: [{ id: "A", shot_ids: ["sa"] }, { id: "B", shot_ids: ["sb"] }] };
+    f.db.db.prepare("INSERT INTO canvas_productions(project_id, revision, draft_json, updated_at) VALUES(?,1,?,?)")
+        .run("p", JSON.stringify({ director: { source } }), new Date().toISOString());
+    const request = { mode: "video" as const, operation: "h3-run" as const, projectId: "p", nodeId: "n", segmentIds: ["a", "b"], params: { resolution: "720p" } };
+    const service = new CanvasGenerationService({} as never, f.stores, f.events, undefined, undefined, f.runner);
+    const original = await service.start(request);
+    const done = await f.settle(original.taskId);
+    assert.equal(done.status, "succeeded", done.error || "");
+    const children = f.stores.tasks.list({ kind: "canvas-video" });
+    assert.equal(children.length, 2);
+    const a = children.find(c => (c.params.canvasBinding as Record<string, unknown>).segmentId === "a")!;
+    const b = children.find(c => c.id !== a.id)!;
+    let current: string | undefined, unavailable = false, calls = 0;
+    t.mock.method(CanvasEngineClient.prototype, "modelInfo", async (name, plan) => {
+        assert.equal(name, "film"); assert.deepEqual(plan, { referenceCount: 0 }); calls++;
+        if (unavailable) throw new Error("offline");
+        return { id: name, workflowRevision: current };
+    });
+    const candidates = ["a","b"].map(id => ({ nodeId: "n", targetId: id.toUpperCase(), clipId: id }));
+    const check = async () => {
+        const before = calls;
+        const result = await verifyScheduledVideoReuse(f.stores, "p", candidates, request.params);
+        assert.equal(calls, before + 1);
+        return result;
+    };
+    let d = await check();
+    assert.deepEqual([...d.legacy], ["A","B"]); assert.deepEqual([...d.reusable], []);
+    current = one;
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]); assert.equal(d.rerunPins.size, 0);
+    const prove = (id: string, revision: string) => f.stores.tasks.addEvent(id, "engine_submitted", { engineTaskId: "engine-" + id, baseUrl, model, workflowRevision: revision });
+    prove(a.id, one); prove(b.id, one);
+    d = await check(); assert.deepEqual([...d.reusable], ["A","B"]); assert.equal(d.held.size, 0);
+    current = two;
+    d = await check(); assert.deepEqual([...d.reusable], []); assert.deepEqual(d.rerunPins.get("A"), { a: { model, baseUrl, revision: two } });
+    f.stores.tasks.addEvent(b.id, "engine_submitted", { engineTaskId: "x", baseUrl: baseUrl + "/another", model, workflowRevision: two });
+    d = await check(); assert.deepEqual([...d.held], ["B"]); assert.equal(d.rerunPins.has("B"), false);
+    current = undefined;
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]); assert.equal(d.legacy.size, 0);
+    unavailable = true;
+    d = await check(); assert.deepEqual([...d.held], ["A","B"]); assert.equal(d.rerunPins.size, 0);
+    assert.deepEqual(f.submitted, ["a", "b"]);
+});
+
+test("revision change never partially pins a latent group or reuses an unverifiable tail consumer", async () => {
+    const { propagateWorkflowChanges } = await import("../drama/pipeline/workflow-reuse.js");
+    const pin = { model: "film", baseUrl: "http://127.0.0.1:9", revision: "v1:"+"a".repeat(64) };
+    const clip = (id: string, latentToNext=false, requiresPrevious=false) => ({id, clipId: "c"+id, archived: true, latentToNext, requiresPrevious});
+    const clips = [clip("a",true),clip("b"),clip("c",false,true),clip("d",false,true),clip("unrelated")];
+    const testChanges = (ids: string[]) => {
+        const changed = new Set(["b"]), held = new Set<string>(), out = new Map();
+        propagateWorkflowChanges(clips, changed, held, new Map(ids.map(id => [id,pin])), out);
+        return {changed:[...changed].sort(), held:[...held], out};
+    };
+    let r = testChanges(["a","b","c"]);
+    assert.deepEqual(r.changed, ["a","b","c","d"]);
+    assert.deepEqual(r.held, ["d"]); assert.deepEqual(r.out.get("a"), {ca:pin, cb:pin});
+    assert.deepEqual(r.out.get("b"), {cb:pin}); assert.deepEqual(r.out.get("c"), {cc:pin});
+    assert.equal(r.out.has("d"), false);
+    r = testChanges(["b"]); assert.deepEqual(r.held, ["a","b","c","d"]); assert.equal(r.out.size, 0);
+});

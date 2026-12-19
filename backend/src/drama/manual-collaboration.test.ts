@@ -531,3 +531,42 @@ test('restoring an image prompt to the director baseline clears current conflict
     assert.deepEqual(service.canvasEditorialState('ep', ['A'])[0].manualFields, []);
     assert.equal(db.getCanvasProject('canvas')!.revision, before);
 });
+
+test('native production observer keeps identical Clip input reusable across new scheduled task keys', async t => {
+    const f = queuedH3Fixture(t);
+    f.generation.observeProduction(f.observer);
+    const command = { mode: 'video' as const, operation: 'h3-run' as const, projectId: 'canvas', nodeId: 'h3',
+        segmentId: 'clip', segmentIds: ['clip'] };
+    const wait = async (id: string) => {
+        for (let i = 0; i < 200; i++) {
+            const task = f.stores.tasks.get(id);
+            if (task && ['succeeded', 'failed'].includes(task.status)) return task;
+            await new Promise(resolve => setTimeout(resolve, 5));
+        }
+        assert.fail('H3 parent did not settle');
+    };
+    const first = await f.generation.start({ ...command, skipCompleted: false, idempotencyKey: 'native-observer-original' });
+    const submitted = await wait(first.taskId);
+    assert.equal(submitted.status, 'succeeded', submitted.error || '');
+    assert.ok((submitted.input.params as any)?.canvasProductionTarget, 'real observer must register the production target');
+    assert.equal(f.dispatched.length, 1);
+    const frozenSegment = (submitted.input.runPlan as any).project.nodes.find((node: any) => node.id === 'h3').metadata.segments[0];
+    const activeSegment = () => (f.project().nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    for (const key of ['motionContextEnabled', 'tailFrameContinuation', 'videoContinuation']) {
+        assert.equal(frozenSegment[key], undefined, 'the original task omitted the disabled switch');
+        assert.equal(activeSegment()[key], false, 'native writeback materialized explicit false');
+    }
+    const second = await f.generation.start({ ...command, skipCompleted: true, idempotencyKey: 'native-observer-reuse' });
+    const replay = await wait(second.taskId);
+    assert.equal(replay.status, 'succeeded', replay.error || '');
+    assert.notEqual((replay.input.params as any)?.canvasCallerHash, (submitted.input.params as any)?.canvasCallerHash);
+    assert.equal(f.dispatched.length, 1, 'same semantic input must not call the video dispatcher again');
+    assert.deepEqual(replay.result?.plans, [], 'strict skip must hold even with a different native observer receipt');
+    const { H3ClipInputs } = await import('../canvas/h3-clip-inputs.js');
+    const current = structuredClone(f.project());
+    const edited = (current.nodes as any[]).find(node => node.id === 'h3').metadata.segments[0];
+    edited.tailFrameContinuation = true;
+    const clips = new H3ClipInputs(f.stores, { project: current, defaults: new H3ClipInputs(f.stores).defaults() });
+    const next = clips.cacheState({ projectId: 'canvas' }, { nodeId: 'h3', segmentId: 'clip', segmentIndex: 0 }, {}, new Map());
+    assert.notEqual(next.matchingOutputFingerprint, activeSegment().cacheFingerprint, 'explicit true is never equivalent to off');
+});

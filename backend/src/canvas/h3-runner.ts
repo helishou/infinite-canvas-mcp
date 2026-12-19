@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { CanvasProject, RuntimeTask } from "../db.js";
 import type { BackendEventBus } from "../events.js";
 import type { CanvasVideoDispatcher } from "./video-dispatcher.js";
+import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowPinFor, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 import { holdUnknownSubmission, submissionDecision } from "../engine-contract/submission-outcome.js";
 import { waitReasonHooks, withChannelSlot } from "./channel-slot.js";
 import type { Stores } from "../stores/types.js";
@@ -196,6 +197,29 @@ export class CanvasH3Runner {
         if (normalized.params?.confirmSecondPass === true) throw new Error("请通过 H3 确认接口继续原任务，不能另建二采任务");
         const project = this.stores.projects.get(normalized.projectId);
         if (!project) throw new Error(`画布不存在: ${normalized.projectId}`);
+        // Confirm every pinned member before planning (which may canonicalize settings).
+        // Replays returned above keep their original plan without consulting live input.
+        const pins = normalized.expectedWorkflowRevisions;
+        if (pins) {
+            if (!normalized.segmentIds?.length || Object.keys(pins).length !== normalized.segmentIds.length
+                || new Set(normalized.segmentIds).size !== normalized.segmentIds.length) {
+                throw workflowRevisionChanged("固定版本未覆盖全部选中 Clip");
+            }
+            const validationProject = preparedPlan?.project || project;
+            const node = (validationProject.nodes as Array<Record<string, unknown>>).find(item => item.id === normalized.nodeId);
+            const metadata = recordOf(node?.metadata);
+            const clips = Array.isArray(metadata.segments) ? metadata.segments as H3Segment[] : [];
+            const defaults = this.planner.clips.defaults(preparedPlan?.defaults);
+            const aiConfig = this.stores.settings.get("ai.config");
+            for (const [segmentId, pin] of Object.entries(pins)) {
+                const matches = clips.filter(clip => clip.id === segmentId);
+                if (!normalized.segmentIds?.includes(segmentId) || matches.length !== 1) {
+                    throw workflowRevisionChanged("固定版本的 Clip 已不在本次运行范围内");
+                }
+                const model = String(extractParams(matches[0], normalized.params || {}, metadata, defaults).selectedVideoModel || "").trim();
+                assertWorkflowRevisionTarget(pin, model, resolveVideoEngineTarget(aiConfig, model));
+            }
+        }
         // 同一请求的重放必须在参数校验之前认出原任务：随机种子模式会把解析后的种子
         // 写回 Clip，重放请求里记的还是提交时的种子，按当前保存值比较会误判成参数偏差。
         const duplicate = this.planner.findActiveDuplicate(normalized);
@@ -228,6 +252,9 @@ export class CanvasH3Runner {
         const { runPlan, blockedPlans } = preparedPlan
             ? { runPlan: preparedPlan, blockedPlans: [] }
             : this.planner.prepare(normalized, mark);
+        if (pins && Object.keys(pins).some(segmentId => !runPlan.plans.some(plan => plan.nodeId === normalized.nodeId && plan.segmentId === segmentId))) {
+            throw workflowRevisionChanged("固定版本的 Clip 未进入运行计划");
+        }
         mark("buildRunPlan");
         if (blockedPlans.length) logger.warn("H3 批量运行跳过参考素材不完整的 Clip", { projectId: normalized.projectId, blocked: blockedPlans.map((item) => `${item.segmentId}: ${item.reason}`) });
         const frozenInput = { ...normalized, runPlan };
@@ -295,7 +322,7 @@ export class CanvasH3Runner {
                 .filter((event) => (event.type === "clip_completed" || event.type === "clip_reused") && event.payload.fingerprint)
                 .map((event) => [`${event.payload.nodeId}:${event.payload.segmentId}`, String(event.payload.fingerprint)]));
             const cache = this.planner.clips.cacheState(input, plan, { ...input.params, confirmSecondPass: true }, completedFingerprints);
-            if (![cache.fingerprint, cache.legacyFingerprint, cache.loggedLegacyFingerprint].includes(pending.firstPassFingerprint)) throw new Error("H3 参数或上游已变化，请重新生成一采");
+            if (![cache.fingerprint, cache.historicalFirstPassFingerprint, cache.legacyFingerprint, cache.loggedLegacyFingerprint].includes(pending.firstPassFingerprint)) throw new Error("H3 参数或上游已变化，请重新生成一采");
             const attempt = this.stores.tasks.events(id).filter((item) => item.type === "h3_decision" && item.payload.action === "confirm" && item.payload.segmentId === pending.segmentId).length + 1;
             inFlight = { nodeId: pending.nodeId, segmentId: pending.segmentId, action: "confirm", attempt, childTaskId: h3ChildId(id, pending.nodeId, pending.segmentId, "second_pass", attempt), postpassParams: extractParams(frozenSegment, { ...frozenOverride, ...pickH3PostpassParams(recordOf(request.postpassParams), frozenParams.latentUpscaleEnabled === true), confirmSecondPass: true }, frozenMetadata, defaults) };
         }
@@ -529,9 +556,11 @@ export class CanvasH3Runner {
                 // Cached MP4 files do not carry the latent context saved under this new run id.
                 if (!plan.continuation && !input.forceRegenerate && !secondPass && !confirmation.prepared && !confirmation.pending.length && cache.segment.inputOutdated !== true && cache.output) {
                     const output = cache.output;
-                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: cache.outputFingerprint } })!;
+                    const reusedFingerprint = output.cacheFingerprint;
+                    effectiveFingerprints.set(key, reusedFingerprint);
+                    task = this.stores.tasks.transitionH3(task.id, "running", confirmation.revision, { status: "running", progress: Math.min(0.99, (planIndex + 1) / plans.length), result: { ...recordOf(task.result), confirmation: { ...confirmation, cursor: planIndex + 1, revision: confirmation.revision + 1 }, media: [...completedOutput(), output] } }, { type: "clip_reused", payload: { nodeId: plan.nodeId, segmentId: plan.segmentId, output, fingerprint: reusedFingerprint } })!;
                     if (!task) throw new Error("H3 缓存复用冲突");
-                    completedByKey.set(key, { output, fingerprint: cache.outputFingerprint });
+                    completedByKey.set(key, { output, fingerprint: reusedFingerprint });
                     continue;
                 }
                 if (!secondPass && h3ConfirmationKind(cache.segment, cache.params) && !confirmation.prepared) {
@@ -542,6 +571,10 @@ export class CanvasH3Runner {
                 }
                 const childId = secondPass ? inFlight!.childTaskId : h3ChildId(task.id, plan.nodeId, plan.segmentId, "first_pass", 1);
                 let child = this.stores.tasks.get(childId);
+                const pin = workflowPinFor(input.expectedWorkflowRevisions, plan.segmentId);
+                if (child && pin && !sameWorkflowPin(pin, child.input.workflowRevisionPin as WorkflowRevisionPin | undefined)) {
+                    throw workflowRevisionChanged("历史子任务与当前固定版本不一致");
+                }
                 if (!child) {
                     this.stores.tasks.addEvent(task.id, "child_intent", { nodeId: plan.nodeId, segmentId: plan.segmentId, childTaskId: childId, phase: secondPass ? "second_pass" : "first_pass" });
                     // Routing and input preparation can fail before a child exists.
