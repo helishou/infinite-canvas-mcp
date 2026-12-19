@@ -18,14 +18,16 @@ if ((process.env as Record<string, string | undefined>).VITEST) {
     test = (await import("node:test")).default as unknown as TestFn;
 }
 
-function fixture() {
+function fixture(modelsReady = false) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pipeline-gen-seg-"));
     const file = path.join(dir, "runtime.sqlite");
     const seed = new DatabaseSync(file);
     seed.exec(DRAMA_PIPELINE_DDL);
     seed.close();
     const store = new PipelineStore(file);
-    const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9" });
+    const pipeline = new DramaPipeline({ store, token: "t", baseUrl: "http://127.0.0.1:9",
+        ...(modelsReady ? { resolveTextModel: () => "test-text", resolveImageModel: () => "test-image" } : {}),
+    });
     store.upsert({ dramaId: "d1", status: "running", reviewMode: "every", mediaMode: "auto" });
     return { dir, store, pipeline, close: () => { pipeline.stop(); store.close(); fs.rmSync(dir, { recursive: true, force: true }); } };
 }
@@ -914,6 +916,45 @@ test("a new automatic claim without fanout verifies the archived take, forces a 
     } finally { f.close(); }
 });
 
+test("an explicitly rejected workflow pin is retired and manual retry uses the current revision", async () => {
+    const f = fixture();
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    const oldPins = { "canvas-seg-a": archivedWorkflowPin };
+    const newPins = { "canvas-seg-a": { ...archivedWorkflowPin, revision: "v1:" + "b".repeat(64) } };
+    f.store.setJobRecovery(key, { expectedWorkflowRevisions: oldPins });
+    const observed: unknown[] = [];
+    let verified = 0, submitted: Record<string, any> = {};
+    (f.pipeline as any).requestDramaWork = () => {};
+    (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos: async () => {
+        verified++;
+        return { reusable: new Set(), legacy: new Set(), held: new Set(), rerunPins: new Map([["seg-a", newPins]]) };
+    } };
+    (f.pipeline as any).startPinnedSegmentVideo = async (command: Record<string, any>, expected: unknown) => {
+        observed.push(expected);
+        if (observed.length === 1) throw new Error("WORKFLOW_REVISION_CHANGED: workflow was edited");
+        submitted = { ...command, expectedWorkflowRevisions: expected };
+        return { taskId: command.idempotencyKey };
+    };
+    (f.pipeline as any).request = async (method: string, path: string) => {
+        if (path === "/drama/episodes/ep1") return { canvas: pinCanvas };
+        if (path.startsWith("/tasks/")) return { task: h3Task(submitted, "succeeded", { result: { plans: [{ segmentId: "canvas-seg-a" }], media: { storageKey: "video:new" } } }) };
+        assert.ok(path === "/drama/pipeline/takes/record", `unexpected ${method} ${path}`);
+        return { ok: true };
+    };
+    try {
+        await executeVideo(f, key);
+        const rejected = f.store.job(key)!;
+        assert.equal(rejected.status, "failed");
+        assert.match(rejected.error || "", /WORKFLOW_REVISION_CHANGED/);
+        assert.equal(f.store.jobPayload(rejected).videoSubmission, undefined);
+        assert.equal(f.store.jobPayload(rejected).expectedWorkflowRevisions, undefined);
+        assert.equal(f.pipeline.retryJobManually("d1", key).ok, true);
+        assert.equal((await executeVideo(f, key)).taskId, submitted.idempotencyKey);
+        assert.deepEqual(observed, [oldPins, newPins]);
+        assert.equal(verified, 1);
+    } finally { f.close(); }
+});
+
 test("an immutable pinned command resumes its exact receipt without re-verifying or dispatching after a queue edit", async () => {
     const f = fixture();
     const key = seedSegmentVideoJob(f.store, { status: "queued" });
@@ -969,4 +1010,89 @@ test("a later queue Clip replacement fails closed; manual regeneration never inh
             }
         } finally { f.close(); }
     }
+});
+
+test("显式逐段生成可从 completed 恢复且实际被调度领取", async () => {
+    const f = fixture(true);
+    stubProduction(f.pipeline, segments);
+    seedPromptJobs(f.store, 1);
+    f.store.enqueue({ id: "prompts", dramaId: "d1", episodeId: "ep1", kind: "prompts", stage: "prompts", dedupeKey: "prompts" });
+    f.store.succeed("prompts", {});
+    f.store.upsert({ dramaId: "d1", status: "completed", reviewMode: "auto" });
+    try {
+        assert.equal((await f.pipeline.generateSegments("d1", "ep1", ["seg-a"])).created, 1);
+        const row = f.store.get("d1")!;
+        assert.equal(row.status, "running");
+        const launched: string[] = [];
+        (f.pipeline as any).launchJob = (_pipeline: unknown, job: { id: string }) => launched.push(job.id);
+        (f.pipeline as any).dispatch(row);
+        assert.deepEqual(launched, [targetKey("seg-a")]);
+        assert.equal(f.store.job(targetKey("seg-a"))!.status, "running");
+    } finally { f.close(); }
+});
+
+test("completed 剧目预检或恢复失败时不留下新任务，也不会重排旧任务", async () => {
+    for (const problem of ["preflight", "resume"]) {
+        const f = fixture(problem === "preflight");
+        const key = seedSegmentVideoJob(f.store, { status: "succeeded", canvasSegmentId: "canvas-seg-a" });
+        stubProduction(f.pipeline, problem === "preflight" ? [{ ...segments[0], prompt: "" }] : segments);
+        f.store.upsert({ dramaId: "d1", status: "completed", reviewMode: "auto" });
+        const oldJob = f.store.job(key);
+        try {
+            await assert.rejects(f.pipeline.generateSegments("d1", "ep1", ["seg-a"]),
+                problem === "preflight" ? /GENERATE_SEGMENTS_SEGMENT_PROMPT_EMPTY/ : /PIPELINE_MODEL_MISSING/);
+            assert.equal(f.store.get("d1")!.status, "completed");
+            assert.deepEqual(f.store.job(key), oldJob);
+            assert.deepEqual(f.store.listJobs("d1").map(job => job.id), [key]);
+        } finally { f.close(); }
+    }
+});
+
+test("逐段预检期间用户主动暂停：不覆盖暂停状态、不建作业", async () => {
+    const f = fixture(true);
+    stubProduction(f.pipeline, segments);
+    f.store.upsert({ dramaId: "d1", status: "completed", reviewMode: "auto" });
+    const request = (f.pipeline as any).request;
+    (f.pipeline as any).request = async (method: string, url: string, body?: unknown) => {
+        if (url.startsWith("/canvas/projects/")) await f.pipeline.pause("d1", "manual");
+        return request(method, url, body);
+    };
+    try {
+        await assert.rejects(f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /GENERATE_SEGMENTS_PIPELINE_PAUSED/);
+        assert.equal(f.store.get("d1")!.status, "paused");
+        assert.equal(f.store.get("d1")!.pause_reason, "manual");
+        assert.deepEqual(f.store.listJobs("d1"), []);
+    } finally { f.close(); }
+});
+
+test("用户在已暂停的流水线点出片会按产品约定恢复，但恢复失败不写队列", async () => {
+    for (const modelsReady of [true, false]) {
+        const f = fixture(modelsReady);
+        stubProduction(f.pipeline, segments);
+        f.store.upsert({ dramaId: "d1", status: "running", reviewMode: "auto" });
+        await f.pipeline.pause("d1", "manual");
+        try {
+            if (modelsReady) {
+                assert.equal((await f.pipeline.generateSegments("d1", "ep1", ["seg-a"])).created, 1);
+                assert.equal(f.store.get("d1")!.status, "running");
+            } else {
+                await assert.rejects(f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /PIPELINE_MODEL_MISSING/);
+                assert.equal(f.store.get("d1")!.status, "paused");
+                assert.deepEqual(f.store.listJobs("d1"), []);
+            }
+        } finally { f.close(); }
+    }
+});
+
+test("预算暂停时出片请求拒绝且不建作业", async () => {
+    const f = fixture(true);
+    stubProduction(f.pipeline, segments);
+    f.store.upsert({ dramaId: "d1", status: "running", reviewMode: "auto" });
+    await f.pipeline.updateOptions("d1", { budgetMicrocredits: 1 });
+    f.pipeline.chargeGeneration("d1", "video");
+    try {
+        await assert.rejects(f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), /GENERATE_SEGMENTS_BUDGET_EXCEEDED/);
+        assert.equal(f.store.get("d1")!.status, "paused");
+        assert.deepEqual(f.store.listJobs("d1"), []);
+    } finally { f.close(); }
 });

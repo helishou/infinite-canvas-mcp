@@ -72,10 +72,13 @@ export function episodeOf(job: JobRow, payload: JobData) {
     return String(payload.episodeId || job.episode_id || "");
 }
 
-/** A legacy approval may reference episode 1 by id, even when archived in the UI. */
+/** Legacy sample approvals use episode 1's ID; an every-mode prompt approval
+ * alone is not evidence of a finished sample. Include archived render receipts. */
 export function sampleApprovedFor(approvals: Set<string>, jobs: JobRow[], payload: (job: JobRow) => JobData) {
-    return approvals.has(SAMPLE_APPROVED_TARGET)
-        || jobs.some(job => job.episode_id && approvals.has(job.episode_id) && Number(payload(job).episodeNumber) === 1);
+    if (approvals.has(SAMPLE_APPROVED_TARGET)) return true;
+    const rendered = new Set(jobs.filter(job => job.stage === "render" && job.status === "succeeded" && job.episode_id
+        && approvals.has(job.episode_id)).map(job => job.episode_id));
+    return rendered.size > 0 && jobs.some(job => rendered.has(job.episode_id) && Number(payload(job).episodeNumber) === 1);
 }
 
 /** One short-lived snapshot per scheduling pass or status read. No cross-tick cache. */

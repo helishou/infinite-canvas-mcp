@@ -9,7 +9,8 @@ type Payload = Record<string, unknown>;
 type Task = { id?: string; kind?: string; status: string; clipEvents?: unknown; error?: unknown; result?: unknown; result_json?: unknown };
 type Observation =
     | { state: "succeeded" | "failed" | "active"; task: Task }
-    | { state: "missing" | "unknown" };
+    | { state: "missing"; authoritative: boolean }
+    | { state: "unknown" };
 type Recovery =
     | { action: "ignore" }
     | { action: "attach" }
@@ -19,10 +20,12 @@ type Recovery =
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
         | "requeue" | "setRetryAfter" | "hasNewerSegmentPeer" | "cancelQueuedById" | "appendAttemptRecord"
-        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery">;
+        | "isCurrentJob" | "commitCurrentJob" | "backfillTaskId" | "setJobRecovery" | "holdMissingTaskReceipt">;
     episodeIds(dramaId: string): Promise<string[]>;
     segmentIds(episodeId: string): Promise<Set<string> | undefined>;
-    readTask(taskId: string): Promise<Task | undefined>;
+    // null means the exact ID is absent from the authoritative local ledger;
+    // undefined, a network error, and remote HTTP 404 are not that proof.
+    readTask(taskId: string): Promise<Task | null | undefined>;
     locallyRunning(jobId: string): boolean;
     repairResult(job: JobRow, task: Task): Promise<unknown>;
     matchVideo?(job: JobRow, payload: Payload, task: Task): Promise<boolean>;
@@ -40,12 +43,13 @@ const errorText = (error: unknown) => error instanceof Error ? error.message : S
 async function observe(ports: RecoveryPorts, taskId: string): Promise<Observation> {
     try {
         const task = await ports.readTask(taskId);
+        if (task === null) return { state: "missing", authoritative: true };
         if (!task?.status || (task.id && task.id !== taskId)) return { state: "unknown" };
         if (success.has(task.status)) return { state: "succeeded", task };
         if (failed.has(task.status)) return { state: "failed", task };
         return { state: "active", task };
     } catch (error) {
-        return { state: /^HTTP 404\b/.test(errorText(error)) ? "missing" : "unknown" };
+        return /^HTTP 404\b/.test(errorText(error)) ? { state: "missing", authoritative: false } : { state: "unknown" };
     }
 }
 
@@ -136,11 +140,12 @@ export async function retireOrphans(dramaId: string, ports: RecoveryPorts) {
 }
 
 /** 收敛任务中心的直写行与本地 Promise 已丢失的 running 行。所有等候都在事务外。 */
-export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
+export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parkedOnly = false) {
     const { store } = ports;
     for (const job of store.listJobs(dramaId, ["queued", "running"])) {
         const payload = store.jobPayload(job);
         const direct = Boolean(payload.directWrite);
+        if (parkedOnly && (direct || !job.task_id || job.status !== "running")) continue;
         if (direct ? job.status !== "queued" || job.kind !== "segment_prompt" : job.status !== "running") continue;
         if (!matchesEpisode(job, payload) || ports.locallyRunning(job.id)) continue;
         // ensureSegmentPromptJobRow can reuse a scheduler row without replacing its old
@@ -152,9 +157,24 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
         const observation: Observation = taskId ? await observe(ports, taskId) : { state: "unknown" };
         if (pendingTaskId && ("task" in observation)
             && (observation.task.id !== pendingTaskId || observation.task.kind !== "canvas-h3-run")) continue;
+        // Never turn a lost receipt into an automatic resubmit. Only a bound
+        // task (not merely a pre-submit idempotency key) can release occupancy.
+        if (observation.state === "missing" && observation.authoritative && !direct && job.task_id === taskId) {
+            if (payload.receiptMissingForTaskId === taskId) continue;
+            const committed = store.commitCurrentJob(job, () => {
+                if (ports.locallyRunning(job.id) || !store.holdMissingTaskReceipt(job, taskId)) return false;
+                store.log(dramaId, `原任务 ${taskId} 暂不可查；保留作业 ${job.id} 原凭证，释放空占的调度位，不重新派发`, "warn", job.episode_id, job.id);
+                return true;
+            });
+            if (committed) ports.afterCommit(job);
+            continue;
+        }
+        // A receipt that reappears resumes the same attempt. Unknown/legacy
+        // failures keep waiting for a real terminal result by that exact ID.
+        const restored = payload.receiptMissingForTaskId === taskId && "task" in observation;
         let plan: Recovery = taskId ? planRecovery(job, payload, taskId, observation)
             : { action: "fail", message: RENDER_SUBMISSION_UNKNOWN, retry: false };
-        if (plan.action === "ignore") continue;
+        if (plan.action === "ignore" && !(restored && observation.state === "active")) continue;
         let groupedResult: Record<string, unknown> | undefined;
         if (submission && "task" in observation) {
             if (ports.matchVideo && !await ports.matchVideo(job, payload, observation.task)) continue;
@@ -184,7 +204,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                 plan = { action: "fail", message, retry: false };
             }
         }
-        const retryAt = plan.action === "fail" && plan.retry ? ports.retryTime(job.attempt) : undefined;
+        const retryAt = !parkedOnly && plan.action === "fail" && plan.retry ? ports.retryTime(job.attempt) : undefined;
         const committed = store.commitCurrentJob(job, () => {
             if (ports.locallyRunning(job.id)) return false;
             if (job.kind === "render" && observation.state === "succeeded") {
@@ -193,6 +213,9 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                 store.setJobRecovery(job.id, { renderRecoveryTaskId: taskId,
                     renderRecoveryStorageKey: payload.renderRecoveryStorageKey || (typeof key === "string" ? key : undefined) });
             }
+            if (restored) store.setJobRecovery(job.id, {
+                receiptMissingForTaskId: undefined, awaitingObservationForTaskId: undefined,
+            });
             if (plan.action === "attach") {
                 if (pendingTaskId) store.markRunning(job.id, taskId);
                 else store.backfillTaskId(job.id, taskId);
@@ -214,7 +237,11 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
                 const preserveVideoReceipt = plan.message.startsWith("SEGMENT_VIDEO_GROUP_RECEIPT_MISSING:");
                 if (!direct && !preserveVideoReceipt && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, null);
-                if (job.kind === "segment_video" && !preserveVideoReceipt) store.setJobRecovery(job.id, { videoSubmission: undefined, awaitingObservationForTaskId: undefined });
+                if (job.kind === "segment_video" && !preserveVideoReceipt) store.setJobRecovery(job.id, {
+                    videoSubmission: undefined, awaitingObservationForTaskId: undefined,
+                    ...(plan.message.startsWith("SEGMENT_VIDEO_SNAPSHOT_MISMATCH:") && plan.message.includes(WORKFLOW_REVISION_CHANGED)
+                        ? { expectedWorkflowRevisions: undefined } : {}),
+                });
                 store.fail(job.id, plan.message);
                 const context = direct ? "直写队列对账" : "任务终态对账";
                 store.log(dramaId, `${context}：${job.stage}/${job.kind} (${job.id}) ${plan.message}`,
@@ -223,7 +250,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts) {
                     store.requeue(job.id);
                     store.setRetryAfter(job.id, retryAt);
                 }
-            } else return false;
+            } else if (!restored || observation.state !== "active") return false;
             return true;
         });
         if (committed && !direct) ports.afterCommit(job, retryAt);

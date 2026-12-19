@@ -698,9 +698,17 @@ async function startBackendHttpServer() {
     },
     // 账号级在途任务数：真实读取任务中心 running/queued，让「等待账号空位」闸门与文案同源
     // （此前 globalLimit 只数流水线自己的作业，画布等其他任务没算进去）。
-    countActiveTasks: () => Number((runtime.db.db.prepare(
-      "SELECT COUNT(*) AS n FROM tasks WHERE status IN ('queued','running')"
-    ).get() as { n?: number } | undefined)?.n || 0),
+    countActiveTasks: () => pipelineStore.activeAccountCount(),
+    enforceDatabaseAccountLimit: true,
+    // Recovery needs the local durable task receipt, not the HTTP preview
+    // route that can wait on a remote execution engine for every task.
+    readRecoveryTask: async id => {
+      const task = runtime.stores.tasks.get(id);
+      if (!task) return null;
+      return { ...task, ...(task.kind === "canvas-h3-run"
+        && ["succeeded", "failed", "cancelled", "interrupted"].includes(task.status)
+        ? { clipEvents: runtime.stores.tasks.events(id) } : {}) };
+    },
     // 手动归档集：重试与待办统计一律跳过（归档 = 用户认定这集做完，不再被自动/手动拉起）。
     resolveArchivedEpisodes: (dramaId: string) => {
       const archived = new Set<string>();

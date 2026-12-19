@@ -54,6 +54,7 @@ test("行级租约：单实例持有、过期接管、token 不匹配不释放",
 
         // 过期后 B 可接管（模拟崩溃后 TTL 自然到期）
         f.raw.prepare("UPDATE drama_pipelines SET lease_until=? WHERE drama_id=?").run(new Date(Date.now() - 1000).toISOString(), DRAMA);
+        assert.equal(f.store.renewLease(DRAMA, "proc-A", a!, 60_000), false, "过期租约不能复活");
         const b = f.store.tryAcquireLease(DRAMA, "proc-B", 60_000);
         assert.ok(b, "租约过期后 B 可接管");
         assert.equal(f.store.get(DRAMA)!.lease_owner, "proc-B");
@@ -102,12 +103,51 @@ test("任务终态即时唤醒：按 taskId 反查剧目并清掉节流，无关
     try {
         f.store.enqueue({ id: "j", dramaId: DRAMA, episodeId: "ep1", kind: "video", stage: "video", dedupeKey: "k" });
         f.store.markRunning(f.store.claimById("j")!.id, "task-wake");
+        const lease = f.store.tryAcquireLease(DRAMA, "other-worker", 60_000);
+        assert.ok(lease);
         // 先让内存节流生效，模拟刚 tick 完
         (f.pipeline as any).leases.set(DRAMA, Date.now());
         assert.equal(f.pipeline.wakeForTask("task-wake"), true);
         assert.equal((f.pipeline as any).leases.has(DRAMA), false, "唤醒应清掉该剧目的节流");
+        assert.equal(f.store.get(DRAMA)?.lease_token, lease, "唤醒不能释放其他进程的租约");
         assert.equal(f.pipeline.wakeForTask("unrelated-task"), false);
     } finally { f.close(); }
+});
+
+test("推进中唤醒不会释放租约，失去租约后旧实例不派发", async () => {
+    const f = fixture();
+    const p = f.pipeline as any;
+    let enter!: () => void;
+    let unblock!: () => void;
+    const entered = new Promise<void>(resolve => { enter = resolve; });
+    const blocked = new Promise<void>(resolve => { unblock = resolve; });
+    let dispatches = 0;
+    p.reconcileReviewApprovals = async () => {};
+    p.reconcileExternalBudget = async () => {};
+    p.reconcileRunningJobs = async () => {};
+    p.plan = async () => { enter(); await blocked; };
+    p.dispatch = () => { dispatches++; };
+    const tick = p.tick();
+    try {
+        await entered;
+        const original = f.store.get(DRAMA)?.lease_token;
+        assert.ok(original);
+        p.wake(DRAMA);
+        assert.equal(f.store.get(DRAMA)?.lease_token, original);
+        assert.equal(f.store.tryAcquireLease(DRAMA, "other-worker", 60_000), null);
+        f.raw.prepare("UPDATE drama_pipelines SET lease_until=? WHERE drama_id=?")
+            .run("2020-01-01T00:00:00.000Z", DRAMA);
+        const replacement = f.store.tryAcquireLease(DRAMA, "other-worker", 60_000);
+        assert.ok(replacement);
+        unblock();
+        await tick;
+        assert.equal(dispatches, 0);
+        assert.equal(f.store.get(DRAMA)?.lease_token, replacement);
+    } finally {
+        unblock();
+        await tick;
+        f.close();
+    }
 });
 
 const H3_PROMPT = "subject_definitions:\n<Subject 1> is the scene 雨夜 in <Picture 1>.\nsummary:\n[Ref2VA] A quiet night.\nretention_analysis:\n<Picture 1> (shots): fully_preserved\ndetailed_description:\n[Shot 1] 00:00-00:02 A quiet night.\noverall_soundscape:\nrain\nnon_diegetic_music:\nN/A\n";
@@ -189,7 +229,10 @@ test("取消：排队作业可取消；已派发作业不写假 canceled", () =>
         assert.equal(q.canceled, true);
         assert.equal(f.store.job("j-q")!.status, "canceled");
 
+        const tokens: Map<string, string> = (f.pipeline as any).runTokens;
+        tokens.set("j-r", "active-execution");
         const r = f.pipeline.cancelJobManually(DRAMA, "j-r");
+        assert.equal(tokens.get("j-r"), "active-execution", "未取消就不能丢弃原作业的终态");
         assert.equal(r.canceled, false);
         assert.equal(f.store.job("j-r")!.status, "running", "已派发作业状态不能被流水线改成 canceled");
     } finally { f.close(); }

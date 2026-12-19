@@ -1,3 +1,4 @@
+import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { DEFAULT_STAGE_STALL_MS, STAGE_STALL_MS, MAX_ATTEMPTS, MAX_ATTEMPTS_HARD } from "./stages.js";
 
@@ -63,6 +64,9 @@ export function jobRetryBlockReason(job: Pick<JobRow, "kind" | "error" | "task_i
 }
 
 export function jobObservationWait(job: Pick<JobRow, "status" | "task_id">, payload: Record<string, unknown>) {
+    if (job.status === "running" && job.task_id && payload.receiptMissingForTaskId === job.task_id) {
+        return "原任务已不可查，保留原任务号等待核验，不自动重发";
+    }
     return job.status === "running" && job.task_id && payload.awaitingObservationForTaskId === job.task_id
         ? "原任务状态暂不可核验，等待重新查询" : null;
 }
@@ -239,7 +243,13 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
         if (job.kind === "segment_video") {
             if (retireVideoSubmission) {
                 store.markRunning(job.id, null);
-                store.setJobRecovery(job.id, { videoSubmission: undefined, awaitingObservationForTaskId: undefined });
+                store.setJobRecovery(job.id, {
+                    videoSubmission: undefined, awaitingObservationForTaskId: undefined,
+                    // Only a definitive engine rejection invalidates the pending pin.
+                    // Timeouts still recover the frozen request with its original version.
+                    ...(outcome.action === "failed" && outcome.message.includes(WORKFLOW_REVISION_CHANGED)
+                        ? { expectedWorkflowRevisions: undefined } : {}),
+                });
             }
             if (outcome.action === "done") store.setJobRecovery(job.id, {
                 videoSubmission: undefined, manualForceRegenerate: false, awaitingObservationForTaskId: undefined, expectedWorkflowRevisions: undefined,
