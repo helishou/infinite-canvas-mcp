@@ -5,6 +5,7 @@ import { normalizeTaskMode } from "./canvas/h3-run-input.js";
 import { executeDirectorSubagentTool } from "@basketikun/canvas-agent/agent/delegation";
 import { productionToolNames, executeProductionTool } from "@basketikun/canvas-agent/drama/production-tools";
 import { studioToolNames, studioToolSchemas, studioToolDescriptions, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
+import { isH3ProductionNodeForOwner } from "@basketikun/canvas-agent/drama/segment-execution-targets";
 import { deriveLegacyClipHistory } from "@basketikun/canvas-agent/drama/legacy-history";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -2079,29 +2080,41 @@ function registerBackendCanvasTools(
     const envelope = await backendApi.get(`/drama/episodes/${encodeURIComponent(episodeId)}`) as Record<string, any>;
     const projectId = String(envelope?.episode?.canvasId || "");
     const nodes = Array.isArray(envelope?.canvas?.nodes) ? envelope.canvas.nodes as Array<Record<string, any>> : [];
-    const h3Segments: Array<{ nodeId: string; segment: Record<string, unknown> }> = [];
+    const h3Segments: Array<{ nodeId: string; segment: Record<string, unknown>; archived: boolean }> = [];
     for (const node of nodes) {
-      const type = String(node.type || "");
-      if (!type.includes("h3") || type.includes("image")) continue;
+      if (!isH3ProductionNodeForOwner(node, { kind: "episode", id: episodeId })) continue;
       const segments = node.metadata?.segments;
-      if (Array.isArray(segments)) for (const segment of segments) h3Segments.push({ nodeId: String(node.id || ""), segment });
+      if (Array.isArray(segments)) for (const segment of segments) h3Segments.push({ nodeId: String(node.id || ""), segment, archived: Boolean(node.metadata?.productionArchiveLabel) });
     }
     const currentIds = new Set<string>();
     let binding: Record<string, unknown> = {};
     let cursor: string | undefined;
     do {
-      const query = new URLSearchParams({ view: "source", sourceSection: "segments", snapshot: "draft", pageSize: "50", fields: JSON.stringify({ id: true }) });
+      const query = new URLSearchParams({ view: "source", sourceSection: "segments", snapshot: "draft", pageSize: "50", fields: JSON.stringify(["id"]) });
       if (cursor) query.set("cursor", cursor);
-      const read = await backendApi.get(`/drama/episodes/${encodeURIComponent(episodeId)}/production?${query.toString()}`) as Record<string, any>;
+      const response = await backendApi.get(`/drama/episodes/${encodeURIComponent(episodeId)}/production?${query}`) as Record<string, any>;
+      assertProductionSourceFields(response, { fields: ["id"] });
+      const read = recordOf(response.production);
       if (!Object.keys(binding).length) binding = { revision: read.revision, sourceHash: read.sourceHash };
-      const source = read.source;
-      const items = Array.isArray(source?.items) ? source.items : Array.isArray(source) ? source : [];
+      const source = recordOf(read.source);
+      const items = Array.isArray(source.items) ? source.items : [];
       for (const item of items) if (item?.id) currentIds.add(String(item.id));
       cursor = typeof source?.nextCursor === "string" && source.nextCursor ? source.nextCursor : undefined;
     } while (cursor);
-    const logs = projectId ? await backendApi.get(`/generation-logs?${new URLSearchParams({ projectId, limit: "500" })}`) as Record<string, any> : {};
-    const history = deriveLegacyClipHistory(h3Segments, currentIds, Array.isArray(logs?.logs) ? logs.logs : []);
-    return { history, binding: { ...binding, episodeId } };
+    const historicalIds = new Set(h3Segments.filter(row =>
+      row.archived || !currentIds.has(String(recordOf(row.segment.productionClipProjection).targetId || ""))).map(row => String(row.segment.id)));
+    const logs: Record<string, unknown>[] = [];
+    if (projectId && currentIds.size && historicalIds.size) {
+      for (let offset = 0; ; offset += 500) {
+        const params = new URLSearchParams({ projectId, limit: "500", offset: String(offset), summary: "true" });
+        const page = await backendApi.get(`/generation-logs?${params}`) as { logs: Record<string, unknown>[] };
+        logs.push(...page.logs.filter(log => historicalIds.has(String(log.segmentId))));
+        if (page.logs.length < 500) break;
+      }
+    }
+    const history = deriveLegacyClipHistory(h3Segments, currentIds, logs);
+    // Neither the canvas nor log history is frozen by the production revision.
+    return { history, binding: { ...binding, episodeId, pageSize: input.pageSize, historyHash: crypto.createHash("sha256").update(JSON.stringify(history)).digest("hex") } };
   }
   // 工具表按名字容错取值：共享层的工具集合会随弃用名单收缩，这里不能把推导类型当作固定形状。
   const descriptionOf = (name: (typeof studioToolNames)[number]) => studioToolDescriptions[name];

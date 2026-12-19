@@ -30,7 +30,10 @@ test("HTTP MCP exposes drama-studio pipeline, rescript and restyle tools with pa
     { id: "current", title: "当前", productionClipProjection: { targetId: "seg-current" }, results: [{ storageKey: "video:current" }] },
     { id: "old", title: "改编前", productionClipProjection: { targetId: "seg-old" }, results: [{ storageKey: "video:old" }] },
   ] } }] } }));
-  backend.get("/drama/episodes/ep-1/production", (_req, res) => res.json({ ok: true, revision: 3, sourceHash: "hash", source: { items: [{ id: "seg-current" }], nextCursor: null } }));
+  backend.get("/drama/episodes/ep-1/production", (req, res) => {
+    assert.deepEqual(JSON.parse(String(req.query.fields)), ["id"]);
+    res.json({ ok: true, production: { partialSource: true, sourceFields: ["id"], revision: 3, sourceHash: "hash", source: { items: [{ id: "seg-current" }], nextCursor: null } } });
+  });
   backend.get("/generation-logs", (_req, res) => res.json({ ok: true, logs: [{ id: "log-1", segmentId: "old", status: "success", startedAt: "2026-01-01T00:00:00.000Z", model: "h3", outputs: [{ storageKey: "video:old" }] }] }));
   backend.get("/drama/d1/cast/a1/impact", (req, res) => {
     calls.push({ method: "GET", path: req.originalUrl });
