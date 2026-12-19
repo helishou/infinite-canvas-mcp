@@ -1,7 +1,8 @@
 import { uncommittedSegmentPromptError } from "../../segment-prompt-events.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { isLegacyTaskObservationError, RENDER_SUBMISSION_UNKNOWN, StaleClaimError, TaskObservationPending } from "./execution.js";
-import { readVideoSubmission, standaloneVideoOutput } from "./video-submission.js";
+import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
+import { runnerCorrection, readVideoSubmission, standaloneVideoOutput } from "./video-submission.js";
 import { MAX_ATTEMPTS } from "./stages.js";
 import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 
@@ -15,7 +16,7 @@ type Recovery =
     | { action: "ignore" }
     | { action: "attach" }
     | { action: "succeed"; repair?: Task }
-    | { action: "fail"; message: string; retry: boolean };
+    | { action: "fail"; message: string; retry: boolean; correction?: true };
 
 export interface RecoveryPorts {
     store: Pick<PipelineStore, "listJobs" | "jobPayload" | "markRunning" | "succeed" | "fail" | "log"
@@ -64,9 +65,11 @@ function planRecovery(job: JobRow, payload: Payload, taskId: string, observation
         || payload.recoveryTaskId !== taskId)) return { action: "ignore" };
     if (job.kind === "render" && observation.state === "failed"
         && (payload.renderInput as Payload | undefined)?.taskId !== taskId) return { action: "ignore" };
+    const videoSubmission = job.kind === "segment_video" ? readVideoSubmission(payload) : undefined;
+    const correction = videoSubmission && runnerCorrection(videoSubmission, observation.task);
+    if (correction) return { action: "fail", message: correction, retry: false, correction: true };
     if ((job.kind === "segment_video" || job.kind === "render") && observation.state === "failed" && isLegacyTaskObservationError(observation.task.error))
         return { action: "ignore" };
-    const videoSubmission = job.kind === "segment_video" ? readVideoSubmission(payload) : undefined;
     if (videoSubmission?.command.expectedWorkflowRevisions) {
         if (observation.state === "failed" && String(observation.task.error).includes(WORKFLOW_REVISION_CHANGED)) {
             return { action: "fail", message: `SEGMENT_VIDEO_SNAPSHOT_MISMATCH: ${String(observation.task.error)}`, retry: false };
@@ -190,7 +193,7 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
                     if (error instanceof StaleClaimError || error instanceof TaskObservationPending) continue;
                     throw error;
                 }
-                if (reconciled?.ambiguous) {
+                if (reconciled?.ambiguous && !(plan.action === "fail" && plan.correction)) {
                     plan = { action: "fail", message: "SEGMENT_VIDEO_GROUP_RECEIPT_MISSING: 连续组已产生结果，但组首没有可核对的成片回执，未重提", retry: false };
                 } else if (reconciled?.result) {
                     videoResult = reconciled.result;
@@ -251,9 +254,10 @@ export async function recoverTasks(dramaId: string, ports: RecoveryPorts, parked
             } else if (plan.action === "fail") {
                 // 先清理旧任务号再 fail，否则后续重试仍指向已终态的旧任务。
                 const preserveVideoReceipt = plan.message.startsWith("SEGMENT_VIDEO_GROUP_RECEIPT_MISSING:");
-                if (!direct && !preserveVideoReceipt && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, null);
+                if (!direct && !preserveVideoReceipt && (job.kind !== "render" || plan.retry)) store.markRunning(job.id, plan.correction ? taskId : null);
                 if (job.kind === "segment_video" && !preserveVideoReceipt) store.setJobRecovery(job.id, {
                     videoSubmission: undefined, awaitingObservationForTaskId: undefined,
+                    ...(plan.correction ? { runnerCorrection: MISSING_RUNNER_NODE } : {}),
                     ...(plan.message.startsWith("SEGMENT_VIDEO_SNAPSHOT_MISMATCH:") && plan.message.includes(WORKFLOW_REVISION_CHANGED)
                         ? { expectedWorkflowRevisions: undefined } : {}),
                 });

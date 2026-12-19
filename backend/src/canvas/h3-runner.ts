@@ -10,6 +10,7 @@ import type { Stores } from "../stores/types.js";
 import { writeBackH3Task } from "./h3-task-writeback.js";
 import { createLogger } from "../logger.js";
 import { h3ConfirmationKind, pickH3PostpassParams, stableH3Fingerprint } from "./h3-cache.js";
+import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
 import { H3ChildSubmission } from "./h3-child-submission.js";
 import { cleanupStoryboardCompositeDirectory } from "./storyboard-composite.js";
 import {
@@ -358,6 +359,12 @@ export class CanvasH3Runner {
         const child = this.stores.tasks.get(String(task.result.currentChildTaskId));
         if (!child || !["failed", "cancelled", "succeeded"].includes(child.status)) return false;
         if (child.status !== "succeeded") {
+            const binding = recordOf(child.params?.canvasBinding);
+            if (child.kind === "canvas-video" && child.status === "failed" && child.params?.parentTaskId === task.id
+                && child.result?.engineFailureCode === MISSING_RUNNER_NODE && binding.projectId === task.input.projectId && binding.nodeId && binding.segmentId) {
+                this.update(task.id, { result: { ...task.result, clipFailures: [{ nodeId: binding.nodeId, segmentId: binding.segmentId,
+                    message: child.error, code: MISSING_RUNNER_NODE }] } });
+            }
             this.fail(task.id, child.error || "H3 子任务已失败，父任务执行循环已中断");
             return true;
         }
@@ -602,7 +609,7 @@ export class CanvasH3Runner {
                     throw new Error("Clip 续跑前上一段活动成片已改变，请重新提交本次任务");
                 }
             }
-            const clipFailures: Array<{ nodeId: string; segmentId: string; message: string }> = [];
+            const clipFailures: Array<{ nodeId: string; segmentId: string; message: string; code?: typeof MISSING_RUNNER_NODE }> = [];
             for (let planIndex = 0; planIndex < plans.length; planIndex++) {
                 // 每段之间让出事件循环：Clip 投影是整画布同步写入（实测单次 ops 约 430ms），
                 // 连续多段不让出会把 Backend 单线程占满，健康检查与其他接口一起卡住。
@@ -722,8 +729,9 @@ export class CanvasH3Runner {
                 }
                 if (child.status !== "succeeded" || !output) {
                     const message = String(child.error || `Clip ${plan.numbering === null ? "?" : plan.numbering?.clipNumber ?? plan.segmentIndex + 1} 生成失败或缺少视频`);
-                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message });
-                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "error", errorDetails: message, failureLayer: classifyH3Failure(message), runtimeTaskId: "", parentTaskId: "" });
+                    const correction = child.status === "failed" && child.kind === "canvas-video" && child.result?.engineFailureCode === MISSING_RUNNER_NODE;
+                    clipFailures.push({ nodeId: plan.nodeId, segmentId: plan.segmentId, message, ...(correction ? { code: MISSING_RUNNER_NODE } : {}) });
+                    this.patchSegment(input.projectId, plan.nodeId, plan.segmentId, { status: "error", errorDetails: message, failureLayer: correction ? "validation" : classifyH3Failure(message), runtimeTaskId: "", parentTaskId: "" });
                     continue;
                 }
                 const settled = await this.settleSuccessfulClip(task, plan, planIndex, plans.length, child, output, cache, completedOutput(), confirmation, secondPass);

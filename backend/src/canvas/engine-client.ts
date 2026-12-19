@@ -1,4 +1,5 @@
 import { Readable } from "node:stream";
+import { MISSING_RUNNER_NODE } from "../engine-contract/runner-correction.js";
 import type { WorkflowConfig, WorkflowField } from "../db.js";
 import type { MediaStore, SettingStore } from "../stores/types.js";
 
@@ -260,14 +261,14 @@ export class CanvasEngineClient {
     }
 
     /** 轮询视频任务到终态；瞬时断线沿原 taskId 继续查询，不重新提交（对齐影策断线重连）。 */
-    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string }> {
+    async waitVideo(taskId: string, options: { timeoutMs?: number; pollMs?: number; maxTransient?: number } = {}): Promise<{ status: string; media: EngineMedia[]; error?: string; errorCode?: typeof MISSING_RUNNER_NODE }> {
         const timeoutMs = options.timeoutMs ?? this.timeoutMs;
         const pollMs = options.pollMs ?? 500;
         const maxTransient = options.maxTransient ?? 12;   // 连续瞬时错误上限，防死循环
         const deadline = Date.now() + timeoutMs;
         let transientFailures = 0;
         while (Date.now() < deadline) {
-            let body: { id?: string; status?: string; media?: EngineMedia[]; error?: string | null };
+            let body: { id?: string; status?: string; media?: EngineMedia[]; error?: unknown };
             try {
                 body = await this.request(`/v1/videos/${encodeURIComponent(taskId)}`);
             } catch (error) {
@@ -287,7 +288,11 @@ export class CanvasEngineClient {
             // 老代码只认内部词 succeeded，会一直等到超时（节点永远停在 loading）。
             if (["succeeded", "completed", "failed", "cancelled", "canceled"].includes(status)) {
                 const normalized = status === "completed" ? "succeeded" : status === "canceled" ? "cancelled" : status;
-                return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error) };
+                const missingNode = status === "failed" && body.error && typeof body.error === "object"
+                    && "code" in body.error && body.error.code === MISSING_RUNNER_NODE;
+                if (missingNode && body.id !== taskId) throw new EngineRequestError("引擎未标明缺少节点的原视频任务", 502, taskId);
+                return { status: normalized, media: body.media ?? [], error: engineErrorText(body.error),
+                    ...(missingNode ? { errorCode: MISSING_RUNNER_NODE } : {}) };
             }
             await new Promise((resolve) => setTimeout(resolve, pollMs));
         }

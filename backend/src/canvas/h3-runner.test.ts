@@ -1035,3 +1035,23 @@ test("H3 stall after an ambiguous POST remains an observation of the same child,
     const { jobRetryBlockReason } = await import("../drama/pipeline/execution.js");
     assert.ok(jobRetryBlockReason({ kind: "segment_video", error: done.error, task_id: done.id }));
 });
+
+test("runner verdict: only the failed Clip receives the resource correction and UI error", async t => {
+    const f = skipFixture(t, [pendingClip("s1"), pendingClip("s2")]);
+    const message = "执行实例缺少 Foo，请安装后重试";
+    const runner = new CanvasH3Runner(f.stores, f.events, {
+        start(request: any, bind?: (task: any) => void) {
+            const child = f.stores.tasks.create(request.clientTaskId, "canvas-video", request, request.params);
+            bind?.(child);
+            f.stores.tasks.update(child.id, { status: "failed", error: message, result: { engineFailureCode: "comfy_missing_required_node" } });
+            return { taskId: child.id };
+        }, generationSettings() { return {}; },
+    } as never);
+    const parent = runner.start({ projectId: "p", nodeId: "n", segmentId: "s1" } as any, "runner-verdict");
+    const terminal = await f.settle(parent.id);
+    assert.equal(terminal.status, "failed");
+    assert.deepEqual(terminal.result?.clipFailures, [{ nodeId: "n", segmentId: "s1", message, code: "comfy_missing_required_node" }]);
+    assert.equal(f.segment("s1").errorDetails, message);
+    assert.equal(f.segment("s1").failureLayer, "validation");
+    assert.notEqual(f.segment("s2").status, "error");
+});

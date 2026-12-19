@@ -16,6 +16,7 @@ import { generationSettingsSnapshot } from "../engine-contract/generation-settin
 import { bridgeLocalWorkflowValues } from "./workflow-field-bridge.js";
 import { injectDurationTarget, parseWorkflowDurationTarget, readDurationSeconds, resolveDurationValue } from "../engine-contract/duration.js";
 import { holdUnknownSubmission, readSubmission, writeSubmission } from "../engine-contract/submission-outcome.js";
+import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
 import { CanvasEngineClient, EngineRequestError, importEngineMedia, type EngineModelInfo } from "./engine-client.js";
 import { assertWorkflowRevisionTarget, resolveVideoEngineTarget, sameWorkflowPin, workflowRevisionChanged, type WorkflowRevisionPin } from "./workflow-revision-pin.js";
 
@@ -29,7 +30,11 @@ class EngineVideoStatusUnverified extends Error {
 }
 
 async function observeEngineVideo(engine: CanvasEngineClient, taskId: string) {
-    try { return await engine.waitVideo(taskId); }
+    try {
+        const observed = await engine.waitVideo(taskId);
+        if (observed.errorCode === MISSING_RUNNER_NODE) throw new MissingRunnerNode(observed.error || "执行实例缺少工作流必需节点，请修正后重试");
+        return observed;
+    }
     catch (error) {
         if (!(error instanceof EngineRequestError)) throw error;
         // A fetch failure is not the engine's terminal "failed" state. Keep its original ID.
@@ -729,7 +734,8 @@ export class CanvasVideoDispatcher {
             return;
         }
         const message = messageOf(error);
-        const failed = this.stores.tasks.update(task.id, { status: "failed", error: message });
+        const failed = this.stores.tasks.update(task.id, { status: "failed", error: message,
+            ...(error instanceof MissingRunnerNode ? { result: { ...current.result, engineFailureCode: MISSING_RUNNER_NODE } } : {}) });
         const log = logId ? this.stores.logs.get(logId) : this.stores.logs.list({ runtimeTaskId: task.id, limit: 1 })[0];
         if (log) this.stores.logs.update(log.id, { status: "failed", error: message, finishedAt: new Date().toISOString(), durationMs: Math.max(0, Date.now() - (startedAt || Date.parse(log.startedAt))) });
         if (input.projectId && input.nodeId) this.stores.projects.markCanvasVideoTaskFailed(failed, input as Required<Pick<CanvasVideoGenerationInput, "projectId" | "nodeId">>, message);

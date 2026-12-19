@@ -755,8 +755,8 @@ test("批量预检失败不留下半批作业", async () => {
     } finally { f.close(); }
 });
 
-for (const reload of [false, true]) {
-    test(`潜空间连续组局部失败按真实 Clip 回执收敛，不重派成功成员（reload=${reload}）`, async () => {
+for (const reload of [false, true]) for (const correction of [false, true]) {
+    test(`潜空间连续组局部失败按真实 Clip 回执收敛，不重派成功成员（reload=${reload}, runner verdict=${correction}）`, async () => {
         const f = fixture();
         const canvasSegments = ["a", "b", "c", "out"].map((suffix, index) => ({
             id: `canvas-seg-${suffix}`, prompt: "test", motionContextEnabled: index < 2,
@@ -787,7 +787,9 @@ for (const reload of [false, true]) {
                 return { taskId: command.idempotencyKey };
             }
             if (method === "GET" && url === `/tasks/${command.idempotencyKey}`) return {
-                task: h3Task(command, "failed", { error: "last member failed", result: { media: [{ storageKey: "video:b" }] } }),
+                task: h3Task(command, "failed", { error: "last member failed", result: { media: [{ storageKey: "video:b" }],
+                    clipFailures: [{ nodeId: correction ? "node-1" : "wrong-node", segmentId: "canvas-seg-c",
+                        code: "comfy_missing_required_node", message: "missing Foo" }] } }),
                 events: [event("b"), event("c", "foreign-node"), event("out"), event("a")],
             };
             if (method === "POST" && url === "/drama/pipeline/takes/record") { takes.push(body!); return { ok: true }; }
@@ -812,7 +814,9 @@ for (const reload of [false, true]) {
             assert.equal(f.pipeline.budgetOf("d1").spentMicrocredits, 5_000, "record the original partially successful group exactly once");
             assert.equal(f.store.job(key)?.status, "succeeded");
             assert.equal(f.store.job(targetKey("seg-b"))?.status, "succeeded");
-            assert.equal(f.store.job(targetKey("seg-c"))?.status, "queued");
+            const peer = f.store.job(targetKey("seg-c"))!;
+            assert.equal(peer.status, correction ? "failed" : "queued");
+            assert.equal(f.store.jobPayload(peer).runnerCorrection, correction ? "comfy_missing_required_node" : undefined);
             assert.equal(f.store.job(targetKey("seg-out"))?.status, "queued");
             assert.deepEqual(takes.map(({ ownerId, storageKey, taskId }) => [ownerId, storageKey, taskId]), [
                 ["seg-a", "video:a", "child-a"], ["seg-b", "video:b", "child-b"],
@@ -866,6 +870,35 @@ test("自动扇出：历史成功不免检；只保留当前同目标且输入�
         assert.equal(next.manualForceRegenerate, false);
         assert.equal(next.videoSubmission, undefined);
         assert.equal(next.canvasSegmentId, "canvas-seg-b");
+    } finally { f.close(); }
+});
+
+test("automatic fanout reports a runner correction separately from reuse, while explicit generation can retry it", async () => {
+    const f = fixture();
+    const clips = segments.map(segment => ({ ...segment, id: `canvas-${segment.id}`,
+        productionClipProjection: { targetId: segment.id }, resultStorageKey: `old-video:${segment.id}` }));
+    stubProduction(f.pipeline, segments, { canvasSegments: clips });
+    const key = seedSegmentVideoJob(f.store, { status: "queued" });
+    f.pipeline.approve("d1", "ep1", { skipReadinessCheck: true });
+    assert.ok(f.store.claimById(key));
+    f.store.markRunning(key, "rejected-h3-task");
+    f.store.fail(key, "执行实例缺少 Foo，请安装后重试");
+    f.store.setJobRecovery(key, { runnerCorrection: "comfy_missing_required_node" });
+    const original = f.store.job(key);
+    try {
+        let candidates: string[] = [];
+        (f.pipeline as any).segmentQueueReader = { reusableScheduledVideos(_projectId: string, inputs: { targetId: string }[]) {
+            candidates = inputs.map(input => input.targetId);
+            return { reusable: new Set(), legacy: new Set(), held: new Set(), rerunPins: new Map() };
+        } };
+        const result = await (f.pipeline as any).fanoutSegmentJobs("ep1", "d1", { payload_json: "{}" }, "segment_video");
+        assert.deepEqual(candidates, ["seg-b"], "old footage must not put the held Clip back in workflow reuse checks");
+        assert.deepEqual(result, { segments: 2, created: 1, revived: 0, skipped: 0, blockedCorrection: 1 });
+        assert.deepEqual(f.store.job(key), original);
+        assert.equal(f.store.job(targetKey("seg-b"))?.status, "queued");
+        assert.deepEqual(await f.pipeline.generateSegments("d1", "ep1", ["seg-a"]), { requested: 1, created: 1, reused: 0 });
+        assert.equal(f.store.job(key)?.status, "queued");
+        assert.equal(f.store.jobPayload(f.store.job(key)!).runnerCorrection, undefined);
     } finally { f.close(); }
 });
 
@@ -1201,3 +1234,47 @@ test("budget reconciliation adds external spend and releases only the external r
         assert.equal(pauses.length, 1);
     } finally { f.close(); }
 });
+
+for (const reload of [false, true]) {
+    test(`runner verdict: an exact Clip missing a node stays failed until explicit retry (restart=${reload})`, async () => {
+        const f = fixture(), key = seedSegmentVideoJob(f.store, { status: "queued" });
+        const code = "comfy_missing_required_node", message = "执行实例缺少 Foo，请安装后重试";
+        const frozen = snapshot("seg-a", "canvas-seg-a", "original-parent");
+        f.store.setJobRecovery(key, { videoSubmission: frozen });
+        let creates = 0;
+        const parent = h3Task(frozen.command, "failed", { error: message, result: { clipFailures: [
+            { nodeId: "node-1", segmentId: "canvas-seg-a", code, message },
+        ] } });
+        (f.pipeline as any).requestDramaWork = () => {};
+        (f.pipeline as any).request = async (method: string, route: string) => {
+            if (method === "POST" && route === "/canvas/generation") { creates++; return { taskId: frozen.command.idempotencyKey }; }
+            if (route === "/tasks/original-parent") {
+                if (!reload && !creates) throw new Error("HTTP 404");
+                return { task: parent };
+            }
+            if (route === "/drama/episodes/ep1") return { canvas: pinCanvas };
+            assert.fail("unexpected " + route);
+        };
+        try {
+            if (reload) {
+                assert.ok(f.store.claimById(key));
+                f.store.markRunning(key, "original-parent");
+                await (f.pipeline as any).reconcileRunningJobs("d1");
+            } else await executeVideo(f, key);
+            const job = f.store.job(key)!;
+            assert.equal(job.status, "failed", JSON.stringify(job));
+            assert.equal(job.error, message);
+            assert.equal(job.task_id, "original-parent");
+            assert.equal(f.store.jobPayload(job).runnerCorrection, code);
+            assert.equal(f.store.claimById(key), undefined);
+            assert.equal((f.pipeline.status("d1").jobCounts as { retryableFailed: number }).retryableFailed, 0);
+            const bulk = f.pipeline.retryFailed("d1");
+            assert.equal(bulk.requeued, 0); assert.equal(bulk.skippedCorrection, 1);
+            assert.equal(f.pipeline.recoverStaleBlockers({ olderThanMs: 0 }), 0);
+            assert.equal(creates, reload ? 0 : 1);
+            assert.equal(f.pipeline.retryJobManually("d1", key).ok, true);
+            assert.equal(f.store.job(key)?.status, "queued");
+            assert.equal(f.store.jobPayload(f.store.job(key)!).runnerCorrection, undefined);
+        } finally { f.close(); }
+    });
+}

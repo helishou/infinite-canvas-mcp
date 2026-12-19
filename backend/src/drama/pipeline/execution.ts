@@ -1,3 +1,4 @@
+import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../../engine-contract/runner-correction.js";
 import { WORKFLOW_REVISION_CHANGED } from "../../canvas/workflow-revision-pin.js";
 import type { JobRow, PipelineStore } from "../pipeline-store.js";
 import { DEFAULT_STAGE_STALL_MS, STAGE_STALL_MS, MAX_ATTEMPTS, MAX_ATTEMPTS_HARD } from "./stages.js";
@@ -213,6 +214,7 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     const live = store.liveEpisodeIdsOrNull(job.drama_id);
     let outcome: Outcome;
     let retireVideoSubmission = false;
+    let runnerCorrection = false;
     if (job.episode_id && live?.size && !live.has(job.episode_id)) outcome = { action: "deleted" };
     else if (job.attempt > MAX_ATTEMPTS_HARD) outcome = { action: "exhausted" };
     else {
@@ -221,9 +223,11 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
             outcome = { action: "done", result: (await withWatchdog(job, ports)) || {} };
         } catch (error) {
             if (error instanceof StaleClaimError) return;
-            retireVideoSubmission = error instanceof RejectedVideoSubmission;
+            runnerCorrection = job.kind === "segment_video" && error instanceof MissingRunnerNode;
+            retireVideoSubmission = runnerCorrection || error instanceof RejectedVideoSubmission;
             outcome = error instanceof TaskObservationPending
                 ? { action: "observe", taskId: error.taskId }
+                : runnerCorrection ? { action: "failed", message: (error as Error).message }
                 : classifyFailure(error instanceof Error ? error.message : String(error), job.attempt);
         }
     }
@@ -242,9 +246,10 @@ export async function executeClaim(job: JobRow, ports: ClaimPorts) {
     if (store.commitCurrentJob(current, () => {
         if (job.kind === "segment_video") {
             if (retireVideoSubmission) {
-                store.markRunning(job.id, null);
+                if (!runnerCorrection) store.markRunning(job.id, null);
                 store.setJobRecovery(job.id, {
                     videoSubmission: undefined, awaitingObservationForTaskId: undefined,
+                    ...(runnerCorrection ? { runnerCorrection: MISSING_RUNNER_NODE } : {}),
                     // Only a definitive engine rejection invalidates the pending pin.
                     // Timeouts still recover the frozen request with its original version.
                     ...(outcome.action === "failed" && outcome.message.includes(WORKFLOW_REVISION_CHANGED)

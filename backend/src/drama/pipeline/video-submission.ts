@@ -1,3 +1,4 @@
+import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
 import type { JobRow } from "../pipeline-store.js";
 import { normalizeWorkflowEngineUrl, sameWorkflowPin, workflowPinFor, type WorkflowRevisionPin, type WorkflowRevisionPins } from "../../canvas/workflow-revision-pin.js";
 
@@ -72,6 +73,16 @@ export function matchesVideoTask(submission: VideoSubmission, task: unknown): bo
         && input.segmentId === command.segmentId
         && (!submission.groupMembers || JSON.stringify(input.segmentIds) === JSON.stringify(command.segmentIds))
         && matchesExpectedWorkflowRevisions(command.expectedWorkflowRevisions, input.expectedWorkflowRevisions);
+}
+
+/** Only consume the structured failure for the selected Clip of the exact, terminal H3 receipt. */
+export function runnerCorrection(submission: VideoSubmission, task: unknown, clipId = submission.command.segmentId): string | undefined {
+    const row = record(task), failures = record(row.result).clipFailures;
+    if (row.status !== "failed" || !matchesVideoTask(submission, row) || !Array.isArray(failures)) return;
+    const matches = failures.map(record).filter(item => item.nodeId === submission.command.nodeId && item.segmentId === clipId);
+    if (matches.length === 1 && matches[0].code === MISSING_RUNNER_NODE) {
+        return typeof matches[0].message === "string" && matches[0].message.trim() ? matches[0].message : "执行实例缺少工作流必需节点，请修正后重试";
+    }
 }
 
 function matchesExpectedWorkflowRevisions(expected: WorkflowRevisionPins | undefined, value: unknown) {

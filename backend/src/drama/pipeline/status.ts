@@ -1,3 +1,4 @@
+import { MISSING_RUNNER_NODE } from "../../engine-contract/runner-correction.js";
 import { retryVersion, type PipelineRow, type JobRow } from "../pipeline-store.js";
 import { jobObservationWait, jobRetryBlockReason, retryTarget } from "./execution.js";
 import { QueueIndex, type GateState, needsReview, episodeOf } from "./gates.js";
@@ -204,7 +205,8 @@ export function projectQueueStatus(input: StatusInput) {
             retryVersion: retryVersion(job, target), retryExhausted, retryBlockReason,
             ...(target && target !== job ? { retryTargetId: target.id } : {}),
         });
-        if (target && !retryBlockReason && !retryExhausted && !String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) eligible.add(target.id);
+        if (target && !retryBlockReason && !retryExhausted && queue.payload(target).runnerCorrection !== MISSING_RUNNER_NODE
+            && !String(job.error || "").includes("ORPHAN_SEGMENT_CANCELED")) eligible.add(target.id);
     }
     for (const job of queue.jobs) {
         byStatus[job.status] = (byStatus[job.status] || 0) + 1;

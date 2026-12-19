@@ -89,7 +89,8 @@ import {
 } from "./pipeline/budget.js";
 import { recoverTasks, retireOrphans, type RecoveryPorts } from "./pipeline/recovery.js";
 import { sampleApprovedFor, QueueIndex, episodeOf, type GateState, needsReview, SAMPLE_APPROVED_TARGET } from "./pipeline/gates.js";
-import { matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, standaloneVideoOutput, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
+import { MISSING_RUNNER_NODE, MissingRunnerNode } from "../engine-contract/runner-correction.js";
+import { runnerCorrection, matchesVideoTask, readVideoSubmission, readWorkflowRevisionPins, standaloneVideoOutput, videoGroupReceipts, videoJobsByTarget, type VideoSubmission } from "./pipeline/video-submission.js";
 import { sameWorkflowPin, workflowPinFor, WORKFLOW_REVISION_CHANGED, type WorkflowRevisionPins } from "../canvas/workflow-revision-pin.js";
 import type { VideoReuseCandidate } from "./pipeline/video-reuse.js";
 import type { ScheduledVideoDecisions } from "./pipeline/workflow-reuse.js";
@@ -1602,7 +1603,8 @@ export class DramaPipeline {
         for (const target of prepared) {
             const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber, target, currentJobs, true);
             if (outcome === "running") manualSkippedRunning++;
-            if (outcome === "created" || outcome === "revived") created++; else reused++;
+            if (outcome === "created" || outcome === "revived") created++;
+            else if (outcome === "running" || outcome === "reused") reused++;
         }
         this.store.log(dramaId, `手动逐段生成：请求 ${wanted.size} 段，新建/复活 ${created}、复用 ${reused}${manualSkippedRunning ? `（其中 running 跳过 ${manualSkippedRunning}）` : ""}`, "info", episodeId);
         this.wake(dramaId);
@@ -1627,10 +1629,11 @@ export class DramaPipeline {
                 });
                 return "reused";
             }
+            if (existing.status === "failed" && !manual && prior.runnerCorrection === MISSING_RUNNER_NODE) return "blockedCorrection";
             if (existing.status === "succeeded" && !manual && completedMatches) return "reused";
             if (!this.store.commitCurrentJob(existing, () => {
                 this.store.setJobRecovery(existing.id, {
-                    ...patch, manualForceRegenerate: manual,
+                    ...patch, manualForceRegenerate: manual, runnerCorrection: undefined,
                     ...(!prior.videoSubmission || existing.status === "succeeded" ? { expectedWorkflowRevisions: pins } : {}),
                     ...(!prior.videoSubmission || existing.status === "succeeded" ? { canvasSegmentId, videoSubmission: undefined } : {}),
                 });
@@ -3565,7 +3568,7 @@ export class DramaPipeline {
                 }
             }
         }
-        let created = 0, skipped = 0, revived = 0;
+        let created = 0, skipped = 0, revived = 0, blockedCorrection = 0;
         const videoJobs = videoJobsByTarget(kind === "segment_video" ? this.store.listEpisodeSegmentJobs(dramaId, episodeId) : [], job => this.store.jobPayload(job));
         let reusable: ReadonlySet<string> = new Set();
         let legacy: ReadonlySet<string> = new Set();
@@ -3580,6 +3583,7 @@ export class DramaPipeline {
                 const prior = row && this.store.jobPayload(row);
                 const clipId = canvasSegById.get(targetId), target = projected.get(targetId);
                 if (!clipId || !target?.clip.resultStorageKey || row?.status === "running"
+                    || (row?.status === "failed" && prior?.runnerCorrection === MISSING_RUNNER_NODE)
                     || (row && row.status !== "succeeded" && (prior?.videoSubmission || prior?.manualForceRegenerate || prior?.expectedWorkflowRevisions))) return [];
                 // If execution would first change the saved model or its overrides, let it perform that edit.
                 const patch = !keepsPinnedVideoModel(String(target.clip.selectedVideoModel || ""), model)
@@ -3606,7 +3610,10 @@ export class DramaPipeline {
                 const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber,
                     { index, segmentId: productionSegId, canvasSegmentId }, videoJobs, false, (reusable.has(productionSegId) || legacy.has(productionSegId))
                         && this.store.jobPayload(videoJobs.get(productionSegId) || job).canvasSegmentId === canvasSegmentId, rerunPins.get(productionSegId));
-                if (outcome === "created") created++; else if (outcome === "revived") revived++; else skipped++;
+                if (outcome === "created") created++;
+                else if (outcome === "revived") revived++;
+                else if (outcome === "blockedCorrection") blockedCorrection++;
+                else skipped++;
                 return;
             }
             if (!productionSegId) throw new Error("SEGMENT_PROMPT_TARGET_MISMATCH: 制作段缺少稳定 ID，未排提示词");
@@ -3628,8 +3635,9 @@ export class DramaPipeline {
                 payload: { episodeId, episodeNumber, segmentIndex: index, segmentId: productionSegId, canvasSegmentId: "" },
             })) created++; else skipped++;
         });
-        this.store.log(dramaId, `扇出 ${kind}: ${segments.length} 段，新建 ${created}、重新入队 ${revived}、已存在 ${skipped}`, "info", episodeId);
-        return { segments: segments.length, created, revived, skipped, ...(legacy.size ? { legacyWorkflowUnverified: [...legacy] } : {}) };
+        this.store.log(dramaId, `扇出 ${kind}: ${segments.length} 段，新建 ${created}、重新入队 ${revived}、已存在 ${skipped}${blockedCorrection ? `、待修正后手动重试 ${blockedCorrection}` : ""}`, blockedCorrection ? "warn" : "info", episodeId);
+        return { segments: segments.length, created, revived, skipped, ...(blockedCorrection ? { blockedCorrection } : {}),
+            ...(legacy.size ? { legacyWorkflowUnverified: [...legacy] } : {}) };
     }
 
     /** Only this scheduler claim can publish a prompt for its durable target. */
@@ -3858,6 +3866,8 @@ export class DramaPipeline {
                 this.chargeGeneration(dramaId, "video", task);
             }
             if (!result) {
+                const correction = runnerCorrection(submission, task);
+                if (correction) throw new MissingRunnerNode(correction);
                 if (["succeeded", "success", "completed", "done"].includes(String(task.status))
                     || receipts.length) {
                     throw new Error("SEGMENT_VIDEO_SNAPSHOT_MISMATCH: 原运行已产出，但组首缺少可核对成片回执，未重提");
@@ -3902,19 +3912,28 @@ export class DramaPipeline {
         // lock. Never take over a sibling with its own immutable submission.
         const committed = this.store.commitCurrentJob(job, () => {
             const jobs = videoJobsByTarget(this.store.listEpisodeSegmentJobs(job.drama_id, episodeId), row => this.store.jobPayload(row));
-            for (const receipt of receipts) {
-                if (receipt.targetId === submission.targetId) continue;
-                const peer = jobs.get(receipt.targetId);
+            const byClip = new Map(receipts.map(receipt => [receipt.canvasSegmentId, receipt]));
+            for (const member of submission.groupMembers ?? []) {
+                if (member.targetId === submission.targetId) continue;
+                const receipt = byClip.get(member.canvasSegmentId);
+                const correction = !receipt && runnerCorrection(submission, task, member.canvasSegmentId);
+                if (!receipt && !correction) continue;
+                const peer = jobs.get(member.targetId);
                 if (!peer || peer.status !== "queued" || peer.task_id || (job.started_at && peer.created_at > job.started_at)) continue;
                 const payload = this.store.jobPayload(peer);
-                if (payload.videoSubmission || payload.canvasSegmentId !== receipt.canvasSegmentId
+                if (payload.videoSubmission || payload.canvasSegmentId !== member.canvasSegmentId
                     || (payload.manualForceRegenerate && job.started_at && peer.updated_at > job.started_at)) continue;
                 if (payload.expectedWorkflowRevisions !== undefined) {
                     try {
-                        const peerPins = readWorkflowRevisionPins(payload.expectedWorkflowRevisions, [receipt.canvasSegmentId]);
-                        if (receipt.reused || !sameWorkflowPin(workflowPinFor(peerPins, receipt.canvasSegmentId),
-                            workflowPinFor(submission.command.expectedWorkflowRevisions, receipt.canvasSegmentId))) continue;
+                        const peerPins = readWorkflowRevisionPins(payload.expectedWorkflowRevisions, [member.canvasSegmentId]);
+                        if (receipt?.reused || !sameWorkflowPin(workflowPinFor(peerPins, member.canvasSegmentId),
+                            workflowPinFor(submission.command.expectedWorkflowRevisions, member.canvasSegmentId))) continue;
                     } catch { continue; }
+                }
+                if (!receipt) {
+                    this.store.setSegmentJobState(peer.id, "failed", String(correction), taskId, new Date().toISOString());
+                    this.store.setJobRecovery(peer.id, { runnerCorrection: MISSING_RUNNER_NODE });
+                    continue;
                 }
                 this.store.setSegmentJobState(peer.id, "succeeded", null, receipt.childTaskId || taskId, new Date().toISOString());
                 this.store.setJobRecovery(peer.id, { manualForceRegenerate: false, expectedWorkflowRevisions: undefined });
@@ -4283,8 +4302,10 @@ export class DramaPipeline {
                 || (job.kind === "render" && (task.id !== taskId || task.kind !== "video-concat")))) throw new TaskObservationPending(taskId);
             if (["succeeded", "success", "completed", "done"].includes(status)) return task;
             if (["failed", "error", "canceled", "cancelled", "interrupted"].includes(status)) {
-                if (observe && isLegacyTaskObservationError(task.error)) throw new TaskObservationPending(taskId);
+                const correction = videoSubmission && runnerCorrection(videoSubmission, task);
+                if (!correction && observe && isLegacyTaskObservationError(task.error)) throw new TaskObservationPending(taskId);
                 if (videoSubmission?.groupMembers) return task;
+                if (correction) throw new MissingRunnerNode(correction);
                 const message = `TASK_${status.toUpperCase()}: ${task?.error || status}`;
                 if (job?.kind === "segment_video") throw new RejectedVideoSubmission(
                     videoSubmission?.command.expectedWorkflowRevisions && message.includes(WORKFLOW_REVISION_CHANGED)
@@ -4474,7 +4495,7 @@ export class DramaPipeline {
         };
         let recovered = 0;
         for (const job of this.failedJobsSnapshot()) {
-            if (jobRetryBlockReason(job)) continue;
+            if (jobRetryBlockReason(job) || this.store.jobPayload(job).runnerCorrection === MISSING_RUNNER_NODE) continue;
             const message = String(job.error || "");
             const circuit = /RESOURCE_BUSY_CIRCUIT/i.test(message);
             if (!circuit && !RECOVERABLE_FAILURE_PATTERN.test(message)) continue;
@@ -4589,12 +4610,12 @@ export class DramaPipeline {
         } catch { return new Set(); }
     }
 
-    retryFailed(dramaId: string): { requeued: number; skippedByLimit: number; skippedArchived: number; skippedOrphan: number; skippedUnverified: number; byKind: Record<string, number>; replayedRender: number } {
+    retryFailed(dramaId: string): { requeued: number; skippedByLimit: number; skippedArchived: number; skippedOrphan: number; skippedUnverified: number; skippedCorrection: number; byKind: Record<string, number>; replayedRender: number } {
         const failed = this.store.listJobs(dramaId, ["failed"]);
         const archivedIds = this.archivedIdsOf(dramaId);
         const byKind: Record<string, number> = {};
         let replayedRender = 0;
-        let skippedUnverified = 0;
+        let skippedUnverified = 0, skippedCorrection = 0;
         let requeued = 0;
         let skippedByLimit = 0;
         let skippedArchived = 0;
@@ -4612,6 +4633,7 @@ export class DramaPipeline {
             const target = retryTarget(job, id => this.store.job(id));
             if (!target) { skippedByLimit += 1; continue; }
             if (requeuedTargets.has(target.id) || target.status === "queued" || target.status === "running") continue;
+            if (this.store.jobPayload(target).runnerCorrection === MISSING_RUNNER_NODE) { skippedCorrection++; continue; }
             if (target.attempt >= MAX_ATTEMPTS_HARD) {
                 this.store.log(dramaId, `作业已达重试上限，保留失败终态需人工介入 ${target.stage}/${target.kind} (${target.id}) attempt=${target.attempt}`, "error", target.episode_id, target.id);
                 skippedByLimit += 1;
@@ -4627,9 +4649,9 @@ export class DramaPipeline {
             this.retryAt.delete(target.id);
         }
         const parts = Object.entries(byKind).map(([kind, n]) => `${kind}:${n}`).join(" ");
-        this.store.log(dramaId, `失败作业分级重试：${requeued} 条${parts ? `（${parts}）` : ""}；熔断保留 ${skippedByLimit} 条；归档集跳过 ${skippedArchived} 条；孤儿作废跳过 ${skippedOrphan} 条；状态待核验 ${skippedUnverified} 条；其中 render 复用已合成成片 ${replayedRender} 条`);
+        this.store.log(dramaId, `失败作业分级重试：${requeued} 条${parts ? `（${parts}）` : ""}；熔断保留 ${skippedByLimit} 条；归档集跳过 ${skippedArchived} 条；孤儿作废跳过 ${skippedOrphan} 条；状态待核验 ${skippedUnverified} 条；待修复执行实例节点 ${skippedCorrection} 条；其中 render 复用已合成成片 ${replayedRender} 条`);
         if (requeued) this.requestDramaWork(dramaId);
-        return { requeued, skippedByLimit, skippedArchived, skippedOrphan, skippedUnverified, byKind, replayedRender };
+        return { requeued, skippedByLimit, skippedArchived, skippedOrphan, skippedUnverified, skippedCorrection, byKind, replayedRender };
     }
 
     /**
@@ -4656,7 +4678,14 @@ export class DramaPipeline {
             if (expectedVersion !== undefined) throw new StaleRetryError();
             return receipt; // Legacy cast request already covered by the active parent.
         }
-        if (!this.store.requeueForRetry(target, cast)) throw new StaleRetryError();
+        const queued = this.store.jobPayload(target).runnerCorrection !== MISSING_RUNNER_NODE
+            ? this.store.requeueForRetry(target, cast)
+            : this.store.commitCurrentJob(target, () => {
+                if (!this.store.requeueForRetry(target, cast)) return false;
+                this.store.setJobRecovery(target.id, { runnerCorrection: undefined });
+                return true;
+            });
+        if (!queued) throw new StaleRetryError();
         this.retryAt.delete(target.id);
         this.store.log(dramaId, `人工重试 ${job.stage}/${job.kind} (${job.id})：重置 ${target.id} 尝试次数并重新入队`, "warn", job.episode_id, job.id);
         this.requestDramaWork(dramaId);

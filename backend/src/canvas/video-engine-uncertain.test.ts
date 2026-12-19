@@ -147,3 +147,44 @@ test("a deterministic rejection can be corrected; a conflicting 409 task identit
     assert.throws(() => dispatcher.retry(conflict), /原执行引擎/);
     assert.equal(posts, 2);
 });
+
+test("runner verdict: only a matching terminal engine receipt can identify a missing node", async t => {
+    const { CanvasEngineClient } = await import("./engine-client.js");
+    const code = "comfy_missing_required_node", message = "ComfyUI 缺少必要节点 Foo";
+    const engine = new CanvasEngineClient(baseUrl);
+    let body: Record<string, unknown> = {};
+    t.mock.method(globalThis, "fetch", async () => Response.json(body));
+    for (const [id, status, error, expected] of [
+        ["original", "failed", { code, message }, code],
+        ["original", "failed", { code: "generation_failed", message: code }, undefined],
+        ["original", "failed", code, undefined],
+        ["original", "cancelled", { code, message }, undefined],
+    ] as const) {
+        body = { id, status, error };
+        assert.equal((await engine.waitVideo("original")).errorCode, expected);
+    }
+    body = { status: "failed", error: { code, message } };
+    await assert.rejects(engine.waitVideo("original"), /未标明/);
+    body = { id: "other", status: "failed", error: { code, message } };
+    await assert.rejects(engine.waitVideo("original"), /任务不符/);
+
+    const db = new BackendDatabase(":memory:"); t.after(() => db.close());
+    const stores = createStores(db);
+    stores.settings.set("ai.config", { channels: [{ id: "ch", kind: "api", baseUrl }] });
+    const dispatcher = new CanvasVideoDispatcher(stores, {} as never, {} as never);
+    let creates = 0;
+    t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+        if (url.includes("/v1/models/")) return Response.json({ id: "custom/pipe.json" });
+        if (init?.method === "POST") { creates++; return Response.json({ id: "original" }, { status: 202 }); }
+        assert.equal(url, baseUrl + "/v1/videos/original");
+        return Response.json({ id: "original", status: "failed", error: { code, message } });
+    });
+    const { taskId } = dispatcher.start({ model, prompt: "synthetic" });
+    for (let i = 0; i < 100 && stores.tasks.get(taskId)?.status !== "failed"; i++) await new Promise(r => setTimeout(r, 5));
+    const child = stores.tasks.get(taskId)!;
+    assert.equal(child.error, message);
+    assert.equal(child.result?.engineFailureCode, code);
+    assert.equal((child.result?.submission as any)?.outcome, "accepted", "the engine accepted this task");
+    assert.equal(stores.tasks.events(taskId).find(e => e.type === "engine_submitted")?.payload.engineTaskId, "original");
+    assert.equal(creates, 1);
+});
