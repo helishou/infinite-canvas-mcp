@@ -1,4 +1,6 @@
 import { runAsAgentWrite } from "./drama/agent-write-scope.js";
+import { compileH3Submission } from "./canvas/h3-clip-compilation.js";
+import { normalizeTaskMode } from "./canvas/h3-run-input.js";
 import { executeDirectorSubagentTool } from "@basketikun/canvas-agent/agent/delegation";
 import { productionToolNames, executeProductionTool } from "@basketikun/canvas-agent/drama/production-tools";
 import { studioToolNames, studioToolSchemas, studioToolDescriptions, studioToolRequest, studioWriteReceipt, projectStudioImpact, projectStudioStatus, projectLegacyHistory } from "@basketikun/canvas-agent/drama/studio-tools";
@@ -3501,6 +3503,7 @@ type CanvasNextClip = {
   taskMode: string;
   referenceCount: number;
   characterGroups: number;
+  referenceError?: string;
   hasResult: boolean;
   firstResultKey?: string;
   outdated: boolean;
@@ -3553,6 +3556,9 @@ async function buildCanvasNext(
         requiredByNode.set(nodeId, targets);
       }
       const resultStorageKey = String(segment.resultStorageKey || "").trim();
+      const taskMode = String(segment.taskMode || segment.mode || metadata.taskMode || metadata.mode || "").toLowerCase();
+      const { compilation } = compileH3Submission(project, segment, normalizeTaskMode(taskMode));
+      const referenceError = compilation.issues.find(issue => issue.severity === "error");
       return {
         nodeId: String(node.id || ""),
         segmentId: String(segment.id || ""),
@@ -3560,8 +3566,9 @@ async function buildCanvasNext(
         status: String(segment.status || "idle"),
         taskId: String(segment.runtimeTaskId || ""),
         promptChars: String(segment.prompt || "").trim().length,
-        taskMode: String(segment.taskMode || "").toLowerCase(),
-        referenceCount: activeBindings.length,
+        taskMode,
+        referenceError: referenceError?.message,
+        referenceCount: compilation.references.length,
         characterGroups: Object.keys(recordOf(segment.h3CharacterGroups)).length,
         hasResult: Boolean(resultStorageKey) && segment.inputOutdated !== true,
         firstResultKey: resultStorageKey || undefined,
@@ -3598,7 +3605,8 @@ async function buildCanvasNext(
     .filter(node => !requiredByNode.has(String(node.id || "")) && !activeMediaKeyOf(node))
     .map(node => String(node.id || ""));
   const noPrompt = clips.filter((clip) => clip.promptChars === 0);
-  const noReference = clips.filter((clip) => !["t2v", "t2va"].includes(clip.taskMode) && clip.referenceCount === 0 && clip.characterGroups === 0);
+  const noReference = clips.filter(clip => clip.referenceError ||
+    (!["t2v", "t2va"].includes(clip.taskMode) && clip.referenceCount === 0));
   const running = clips.filter((clip) => CLIP_RUNNING_STATUSES.has(clip.status));
   const waitingConfirmation = clips.filter((clip) => clip.status === "awaiting_confirmation");
   const failed = clips.filter((clip) => CLIP_FAILED_STATUSES.has(clip.status));
@@ -3606,7 +3614,7 @@ async function buildCanvasNext(
 
   const stage = !h3Nodes.length
     ? "clip-plan"
-    : clips.length && clips.every((clip) => clip.hasResult)
+    : clips.length && !noReference.length && clips.every((clip) => clip.hasResult)
       ? "deliver"
       : missingIdentity.length ? "identity"
         : missingScene.length ? "scene"
@@ -3645,8 +3653,8 @@ async function buildCanvasNext(
   }
   for (const clip of noReference) {
     blockers.push({
-      code: "REFERENCE_UNBOUND", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
-      fix: { summary: "该段既无角色组也无参考；先绑定参考再跑", tool: "h3_get_clip_references", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId } },
+      code: clip.referenceError ? "REFERENCE_INVALID" : "REFERENCE_UNBOUND", scope: "content", target: `${clip.nodeId}/${clip.segmentId}`, doNotRetry: true,
+      fix: { summary: clip.referenceError || "该段没有启用的参考，请先绑定参考", tool: "h3_get_clip_references", args: { projectId, nodeId: clip.nodeId, segmentId: clip.segmentId } },
     });
   }
   for (const clip of waitingConfirmation) {
@@ -3692,7 +3700,7 @@ async function buildCanvasNext(
             : noPrompt.length
               ? { tool: "h3_get_clip", args: { projectId, nodeId: noPrompt[0].nodeId, segmentId: noPrompt[0].segmentId }, why: "该段缺提示词，先读保存字段" }
               : noReference.length
-                ? { tool: "h3_get_clip_references", args: { projectId, nodeId: noReference[0].nodeId, segmentId: noReference[0].segmentId }, why: "该段缺参考绑定，先看现有参考再用 h3_set_reference_bindings 补" }
+                ? { tool: "h3_get_clip_references", args: { projectId, nodeId: noReference[0].nodeId, segmentId: noReference[0].segmentId }, why: noReference[0].referenceError || "该段缺参考绑定，请先核对现有参考" }
                 : stage === "identity" || stage === "scene"
                   ? { tool: "canvas_get_state", args: { projectId, nodeIds: [...missingIdentity, ...missingScene], projection: "media" }, why: "人物/场景锚点缺媒体，先确认要用的那张图" }
                   : stage === "clip-plan"

@@ -830,7 +830,7 @@ test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures 
     const compile = (prior: Record<string,any>) => {
         const { segment, result } = productionClipProjection(canvas,data,group,"clip",prior);
         assert.ok(segment, JSON.stringify(result));
-        return { segment, ...compileReferenceSubmission(canvas,segment) };
+        return { segment, result, ...compileReferenceSubmission(canvas,segment) };
     };
     const first = compile(existing);
     assert.deepEqual(first.references.map(ref=>ref.storageKey),["image:red","image:blue"]);
@@ -848,6 +848,8 @@ test("nonempty authored Clip reprojects Shot-specific looks, effective Pictures 
     assert.match(reversed.compiledPrompt, /Shot 1: <Subject 1> wears the outfit from <Picture 2>/);
     source.segments[0].referenceOverrides.disabled = [order[0]];
     const disabled = compile(reversed.segment);
+    assert.equal(disabled.result.status, "blocked");
+    assert.ok(disabled.result.diagnostics.some(issue => issue.code === "REFERENCE_INVALID"));
     assert.deepEqual(disabled.references.map(ref => ref.storageKey), ["image:red"]);
     assert.ok(disabled.issues.some(issue => issue.severity === "error" && issue.code === "shot_outfit_reference_mismatch"));
     source.segments[0].referenceOverrides = { mode: "auto" };

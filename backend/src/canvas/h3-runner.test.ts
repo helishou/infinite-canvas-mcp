@@ -14,6 +14,28 @@ import { createStores } from "../stores/index.js";
 
 import { appendPreviousReference, appendTailFramePrompt, boundH3ParentTaskIds, buildH3ContinuationTask, collectH3Refs, resolveClipContinuation, routeTailFrameInput, CanvasH3Runner, ENGINE_DEFAULT_PROGRESS_STALL_MS, H3_CHILD_NO_PROGRESS_GRACE_MS, H3_CHILD_NO_PROGRESS_STALE_MS, h3ChildNoProgressFallbackMs, isH3ChildNoProgressFallbackExceeded, resolveEngineStallMs } from "./h3-runner.js";
 
+test("跨场景全选和部分勾选按全剧段号执行，保留尾帧前后关系和未编号画布顺序", () => {
+    const nodes = [[4, 5], [6, 7, 8], [9, 10, 11, 12, 13, 14], [1, 2, 3]].map(numbers => ({
+        id: "scene-" + numbers[0], type: "minimax-h3:video",
+        metadata: { segments: numbers.map(n => ({
+            id: "s" + n, prompt: "shot " + n, duration: 5, tailFrameContinuation: n === 1,
+            productionClipProjection: { targetId: "target-" + n },
+        })) },
+    }));
+    const clips = nodes.flatMap(node => node.metadata.segments.map(segment => ({
+        nodeId: node.id, segmentId: segment.id, numbering: { clipNumber: Number(segment.id.slice(1)) },
+    })));
+    const planner = new H3RunPlanner({ settings: { get: () => ({}) },
+        projects: { getH3DraftRequirements: () => ({ clips }) } } as never);
+    const select = (segmentIds?: string[]) => planner.plansFor({
+        projectId: "episode", runFromCurrent: true, skipCompleted: false, segmentIds,
+    }, { nodes }).map(plan => plan.segmentId);
+    assert.deepEqual(select(), Array.from({ length: 14 }, (_, i) => "s" + (i + 1)));
+    assert.deepEqual(select(["s14", "s2", "s1", "s5"]), ["s1", "s2", "s5", "s14"]);
+    clips.length = 0;
+    assert.deepEqual(select(["s1", "s4"]), ["s4", "s1"]);
+});
+
 test("启动恢复只选仍绑定在节点或 Clip 上的 H3 父任务", () => {
     const projects = [{ id: "p", nodes: [
         { id: "h3", metadata: { runtimeTaskId: "active-parent", segments: [

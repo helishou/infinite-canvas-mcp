@@ -7,6 +7,10 @@ description: Implemented changes that still need manual verification
 
 - Add a manual reference, exclude an automatically derived image, and change reference order or enablement in H3. Split and merge the Clip in Studio, then reload both views and verify that the reference choices survive. Change the same character look in two windows: the stale edit must not overwrite the saved look. Queue a verified Clip with two audio references and lower the model limit before dispatch: the Clip must explain why it needs a fresh preflight rather than sending fewer audio inputs.
 
+- Create the first scene’s H3 node last. Selecting all Clips should start at Clip 1. A cross-scene subset should run only the selected Clips in episode order with tail-frame dependencies intact.
+
+- Reference `<Picture 4>` in a Clip with three active images. Verify that both `canvas_next` and H3 preview identify the missing slot. Bind a fourth image and check that validation passes without changing the original image order or manual prompt.
+
 - Open the new Studio and H3 for the same test episode. Drag in or replace an ordinary reference in H3, then reload both views: the reference must agree and the storyboard images must stay unchanged. In two windows, replace images on different shots and verify both persist; on the same shot, the stale change must be rejected. After batch preflight, changing a selected Clip’s prompt or references must prevent the old confirmation from creating a task.
 
 - In the new Studio, open Adjust Clip on an episode with one multi-shot Clip. Add a boundary between two shots, reload, then remove it to merge the two Clips. Verify shot order, audio and archived videos are preserved. Check that locked Clips and groups outside 4–15 seconds cannot be changed.

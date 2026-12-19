@@ -464,6 +464,13 @@ const TOOLS: PluginMcpToolWire[] = [
             subjectId: { type: "string", description: "提示词使用的稳定 subjectId，省略时沿用现有绑定" },
         }, required: ["projectId", "nodeId", "segmentId", "characterNodeId", "storageKey"] },
     },
+    {
+        id: "h3_get_character_looks", annotations: { readOnlyHint: true }, version: "1.0.0", name: "读取角色造型目录",
+        description: "读取 character 节点 characterImages 造型目录：每套造型的 storageKey、名称、role 与主图（characterPrimaryIndex）标记。用 h3_bind_existing_character_groups / h3_set_character_look 绑定造型前先用本工具取得造型 storageKey；要绑的 storageKey 必须出自本目录。",
+        inputJsonSchema: { type: "object", properties: {
+            projectId: { type: "string" }, nodeId: { type: "string", description: "character 节点 id" },
+        }, required: ["projectId", "nodeId"] },
+    },
     { id: "canvas_validate_generation", annotations: { readOnlyHint: true }, version: "1.1.0", name: "生成预检", description: "使用与 Backend 实际提交相同的编译器预检语义提示词、参考顺序、模式上限和缺失媒体。调用成功即代表预检已跑完；是否可生成看返回的 ready（true 可生成）与 blockingIssues 列表，不要把 ready:false 当作工具调用失败。", inputJsonSchema: { type: "object", properties: { projectId: { type: "string" }, nodeId: { type: "string" }, segmentId: { type: "string" } }, required: ["projectId", "nodeId", "segmentId"] } },
 ];
 
@@ -1279,6 +1286,39 @@ export const pluginMcp: PluginMcpModule = {
                     look: { storageKey, label: lookBinding?.label || "", picture: lookBinding?.token || (String((slot as Record<string, unknown>).label || "").startsWith("<Picture") ? String((slot as Record<string, unknown>).label) : "") },
                     reusedPicture: String((slot as Record<string, unknown>).label || "").startsWith("<Picture") ? String((slot as Record<string, unknown>).label) : null,
                     bindingCount: refreshedCompilation.references.length,
+                };
+            },
+            h3_get_character_looks: async (input) => {
+                const projectId = String(input.projectId || "");
+                const nodeId = String(input.nodeId || "");
+                if (!nodeId) throw new Error("nodeId 必填");
+                const { node } = await getProjectNode(context, projectId, nodeId, undefined, undefined, h3ContextDependencies(input, nodeId));
+                if (!node) throw new Error(`找不到节点：${nodeId}`);
+                if (String(node.type || "") !== "character") throw new Error(`节点 ${nodeId} 不是 character 节点；h3_get_character_looks 只读 character 节点的造型目录`);
+                const meta = node.metadata && typeof node.metadata === "object" ? node.metadata as Record<string, unknown> : {};
+                const rawImages = Array.isArray(meta.characterImages) ? meta.characterImages : [];
+                const primaryIndex = Number(meta.characterPrimaryIndex);
+                const looks = rawImages.map((image, index) => {
+                    const rec = image && typeof image === "object" ? image as Record<string, unknown> : {};
+                    const storageKey = typeof rec.storageKey === "string" && rec.storageKey ? rec.storageKey : (typeof rec.url === "string" ? rec.url : "");
+                    return {
+                        index,
+                        storageKey,
+                        name: typeof rec.outfit === "string" && rec.outfit ? rec.outfit : (typeof rec.name === "string" ? rec.name : ""),
+                        role: typeof rec.role === "string" ? rec.role : "character_turnaround",
+                        isPrimary: Number.isFinite(primaryIndex) && index === primaryIndex,
+                        url: typeof rec.url === "string" ? rec.url : undefined,
+                    };
+                }).filter((look) => Boolean(look.storageKey));
+                return {
+                    ok: true,
+                    projectId,
+                    nodeId,
+                    characterName: typeof meta.characterName === "string" && meta.characterName ? meta.characterName : (node.title ? String(node.title) : ""),
+                    characterAssetId: typeof meta.characterAssetId === "string" ? meta.characterAssetId : "",
+                    characterPrimaryIndex: Number.isFinite(primaryIndex) ? primaryIndex : null,
+                    lookCount: looks.length,
+                    looks,
                 };
             },
             h3_prepare_clip: async (input) => {

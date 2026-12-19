@@ -17,6 +17,8 @@ import { characterGroupBindings, inferReferenceRole, referenceSlotKey, stableRef
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
 import { assertReferenceCompilation, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
+import { normalizeTaskMode } from "../canvas/h3-run-input.js";
 import { canonicalProduction, isSubjectPromptAssembly, productionSceneEntries, shotStoryboardKeyframe, promptSourceMapSchema, resolveSubjectPictureBindingIds, type EpisodeProductionData, type ProductionLayoutPlan } from "@basketikun/canvas-agent/drama/production-contract";
 import { directorArtifact } from "./director.js";
 import type { SharedSubjectPictureMedia } from "./shared-subject-picture.js";
@@ -1273,6 +1275,16 @@ export function formalStoryboardTrack(data: EpisodeProductionData, group: Episod
     };
 }
 
+// Inspect the final merged inputs, including manual text and outfit overrides.
+// Keep the editable segment even when its submission is blocked.
+function inspectProjectedReferences(project: Record<string, any>, segment: Record<string, any>, result: ReferenceSync) {
+    const { compilation } = compileH3Submission(project, segment, normalizeTaskMode(segment.taskMode || segment.mode));
+    result.referenceCount = compilation.references.length;
+    const error = compilation.issues.find(issue => issue.severity === "error");
+    result.status = error ? "blocked" : "ready";
+    if (error) result.diagnostics.push({ code: "REFERENCE_INVALID", message: error.message });
+}
+
 export function productionClipProjection(project: Record<string, any>, data: EpisodeProductionData, group: EpisodeProductionData["clipGroups"][number], segmentId: string, existing?: Record<string, any>, overwriteCompiledPrompt = false, h3Defaults?: Record<string, unknown>, maxAudiosResolver: MaxAudiosResolver = defaultMaxAudiosResolver, episodeChapters: readonly number[] = [], allowEmpty = false) {
     const result: ReferenceSync = { targetId: group.id, status: "blocked", referenceCount: 0, diagnostics: [] };
     try {
@@ -1293,8 +1305,7 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
                     fieldHashes: { ...object(proj.fieldHashes), prompt: clipFieldHash(direct.prompt), h3CharacterGroups: clipFieldHash(direct.h3CharacterGroups), referenceBindings: clipFieldHash(direct.referenceBindings), ...(Array.isArray(direct.referenceOrder) ? { referenceOrder: clipFieldHash(direct.referenceOrder) } : {}) },
                     inputHash: clipInputHash(direct) };
             }
-            result.status = "ready";
-            result.referenceCount = compileReferenceSubmission(project, direct).references.length;
+            inspectProjectedReferences(project, direct, result);
             result.inputHash = String(object(direct.productionClipProjection).inputHash || "");
             return { segment: direct, result };
         }
@@ -1566,9 +1577,9 @@ export function productionClipProjection(project: Record<string, any>, data: Epi
         }
         // A same-field manual edit stays on the canvas while independent compiler fields
         // still synchronize. The conflict is diagnostic; it does not freeze the whole Clip.
-        result.status = "ready";
-        result.referenceCount = compileReferenceSubmission(project, segment).references.length; result.inputHash = segment.productionClipProjection.inputHash;
-        const compiledPrompt = overwriteCompiledPrompt && compiled && typeof segment.prompt === "string"
+        inspectProjectedReferences(project, segment, result);
+        result.inputHash = segment.productionClipProjection.inputHash;
+        const compiledPrompt = result.status === "ready" && overwriteCompiledPrompt && compiled && typeof segment.prompt === "string"
             && segment.prompt.trim() && !object(segment.productionClipProjection).conflicts?.includes("prompt")
             ? segment.prompt : undefined;
         return { segment, result, compiledPrompt };

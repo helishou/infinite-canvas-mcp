@@ -267,12 +267,18 @@ export class H3RunPlanner {
         if (!project) throw new Error("H3 画布不存在");
         const requirements = this.stores.projects.getH3DraftRequirements?.(input.projectId);
         const nodes = new Map((project.nodes as Array<Record<string, unknown>>).map(node => [String(node.id || ""), node]));
-        return this.selectPlans(project, input, staleStoryboard).map(plan => {
+        const plans = this.selectPlans(project, input, staleStoryboard).map(plan => {
             const segments = recordOf(nodes.get(plan.nodeId)?.metadata).segments as H3Segment[];
             const targetId = recordOf(segments[plan.segmentIndex]?.productionClipProjection).targetId;
             const numbering = requirements?.clips.find(clip => clip.nodeId === plan.nodeId && clip.segmentId === plan.segmentId)?.numbering;
             return { ...plan, ...(targetId ? { numbering: numbering || null } : {}) };
         });
+        // Canvas storage order can differ from episode order after a scene is rebuilt.
+        // Keep unnumbered canvases and single-node continuation chains in local order.
+        if (plans.some(plan => plan.nodeId !== plans[0].nodeId) && plans.every(plan => Number.isInteger(plan.numbering?.clipNumber))) {
+            plans.sort((a, b) => a.numbering!.clipNumber - b.numbering!.clipNumber);
+        }
+        return plans;
     }
 
     /** The same explicit selection drives preview, execution, and the active-task guard. */

@@ -1,6 +1,6 @@
 import type { DirectorProduction } from "@basketikun/canvas-agent/drama/production-contract";
 import type { BackendDatabase } from "../../db.js";
-import { cascadeSerialSegmentInvalidation, markSegmentInputChanged } from "../../segment-prompt-events.js";
+import { markSegmentInputChanged } from "../../segment-prompt-events.js";
 import { record } from "./contract.js";
 
 type Source = DirectorProduction["source"];
@@ -60,7 +60,10 @@ export function invalidateEpisodePrompts(db: BackendDatabase, episodeId: string,
         for (const id of direct) markSegmentInputChanged(db.db, episodeId, id);
         const dramaId = db.getDramaEpisode(episodeId)?.dramaId;
         if (dramaId && record(db.getSetting(`drama.pipeline.options.${dramaId}`)).independent === true) return;
-        cascadeSerialSegmentInvalidation(db.db, episodeId, lastChanged, segmentIds, new Map());
+        // 根治「一改全废」：上游改动不再级联把下游提示词标 stale。尾帧承接影响的是下游
+        // 视频起幅（由 clip-inputs 的 inputOutdated 投影负责），而下游提示词文本源自本段
+        // shot、不随上游变化；提示词过期只由 markSegmentInputChanged（本段源稿变更）决定。
+        // 这里只保留对下游排队中撰写任务的取消（任务调度，非提示词状态）。
         if (lastChanged === segmentIds.length - 1) return;
         const now = new Date().toISOString();
         const cancel = db.db.prepare(`UPDATE drama_pipeline_jobs SET status='canceled', error=NULL, task_id=NULL, finished_at=?, updated_at=?

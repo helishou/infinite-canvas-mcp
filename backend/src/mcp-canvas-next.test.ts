@@ -16,7 +16,7 @@ const character = { id: "actor", type: "character", title: "Actor", metadata: { 
 const scene = { id: "scene", type: "scene", title: "Room", metadata: { sceneImage: { storageKey: "image:room" } } };
 const clip = (id: string, extra: Record<string, unknown> = {}) => ({
     id, prompt: `片段 ${id} 的提示词`, duration: 5, status: "idle",
-    referenceBindings: [{ id: `${id}-ref`, role: "character_turnaround", enabled: true, storageKey: "image:face" }],
+    referenceBindings: [{ id: `${id}-ref`, assetId: "actor", role: "character_turnaround", enabled: true, storageKey: "image:face" }],
     results: [], ...extra,
 });
 const projectWith = (id: string, segments: Array<Record<string, unknown>>) =>
@@ -27,6 +27,11 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
     process.env.INFINITE_CANVAS_BACKEND_TOKEN = "fixture";
     t.after(() => { if (originalToken === undefined) delete process.env.INFINITE_CANVAS_BACKEND_TOKEN; else process.env.INFINITE_CANVAS_BACKEND_TOKEN = originalToken; });
     const db = new BackendDatabase(":memory:");
+    db.createCanvasProject(projectWith("next-invalid", [clip("look", {
+        prompt: "Change from <Picture 4> into <Picture 3>.",
+        referenceBindings: [1, 2, 3, 4].map(n => ({ id: "ref" + n, assetId: "asset" + n,
+            role: "other", mediaType: "image", enabled: n !== 4, storageKey: "image:" + n })),
+    })]));
     db.createCanvasProject(projectWith("next", [clip("clip-1"), clip("clip-2")]));
     const runningTask = db.createTask("next-running", "canvas-h3-run", { projectId: "next-busy", nodeId: "h3" }, {});
     db.createCanvasProject(projectWith("next-busy", [clip("clip-1", { runtimeTaskId: runningTask.id }), clip("clip-2")]));
@@ -61,6 +66,12 @@ test("canvas_next returns one stage, one next action and a legal argument set", 
 
     // 1) 全部就绪 → 该去预检，而不是再去「看一眼」。
     const ready = await next("next");
+    const invalid = await next("next-invalid");
+    assert.equal(invalid.stage, "clip-plan");
+    assert.equal(invalid.settled.clipRefs, false);
+    assert.equal(invalid.blockers[0].code, "REFERENCE_INVALID");
+    assert.match(invalid.nextAction.why, /Picture 4/);
+    assert.equal(invalid.nextAction.args.segmentId, "look");
     assert.equal(ready.stage, "clip-run");
     assert.deepEqual(ready.settled, { identity: true, scene: true, clipRefs: true, clipPlan: true, clipRun: false });
     assert.equal(ready.nextAction.tool, "h3_preview_run");
