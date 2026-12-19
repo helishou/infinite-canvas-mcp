@@ -93,7 +93,7 @@ import type { SegmentVideoDependencies } from "./pipeline/video-dependencies.js"
 import { projectQueueStatus, jobAttempts, jobDurationMs } from "./pipeline/status.js";
 import {
     type JobKind, type PoolName, STAGE_JOBS, DRAMA_LEVEL_JOBS, STAGE_LABEL, STAGE_REQUIRES,
-    POOL_OF_KIND, costKindOf, stageRank, MAX_ATTEMPTS_HARD,
+    POOL_OF_KIND, costKindOf, MAX_ATTEMPTS_HARD,
 } from "./pipeline/stages.js";
 
 export { budgetReached, DEFAULT_STEP_COST_MICROCREDITS, sumExternalHeld, sumExternalSpend, taskCostMicrocredits } from "./pipeline/budget.js";
@@ -654,7 +654,7 @@ export type DramaPipelineStartOpts = {
     /**
      * 显式指定的分集：本次 start 是「用户亲手点了这些集开始」，plan 对它们放宽
      * 「已有分镜的老集不再自动编排」闸门（老集未成片时能继续补齐下游阶段）。
-     * 不传则维持保守策略：有分镜的集一律不自动碰。
+     * 不传时继续本流水线已开工的集，但不自动补排没有拆镜作业历史的旧集。
      */
     episodes?: string[];
 };
@@ -665,8 +665,10 @@ export type DramaPipelineStartOpts = {
 export interface RunPromptsOptions {
     forceRewrite?: boolean;
     onlyIndexes?: number[];
-    /** 进程重载后的付费结果回收：复用已完成任务文本写回画布，绝不再次调用文本模型。 */
-    recoveredTexts?: Record<number, string>;
+    /** Persisted jobs must identify the Clip by stable production target, never by array position. */
+    onlySegmentId?: string;
+    /** Republish the saved result of the exact target without invoking a text model. */
+    recoveredText?: string;
 }
 
 /**
@@ -1272,10 +1274,6 @@ export class DramaPipeline {
         // 新一轮 start 是显式开工：清掉暂停哨兵与上次暂停摘要，否则内存里的 paused 会让调度一直停摆。
         this.paused.delete(dramaId);
         this.pauseReports.delete(dramaId);
-        // 显式点名的分集：plan 时放宽老集闸门（不传则清空，回到保守策略）。
-        const forced = (opts?.episodes || []).map(String).filter(Boolean);
-        if (forced.length) this.forcedPlanEpisodes.set(dramaId, new Set(forced));
-        else this.forcedPlanEpisodes.delete(dramaId);
         if (opts?.options) {
             this.runOptions.set(dramaId, opts.options);
             // 落 runtime_settings：开发重载/重启后 optionsOf 能把制作设置恢复回来。
@@ -1286,6 +1284,11 @@ export class DramaPipeline {
         await this.reconcileExternalBudget(dramaId, true);
         if (this.budgetLimitOf(dramaId) > 0) this.store.log(dramaId, `预算上限已下发：${this.budgetLimitOf(dramaId)} 微积分（0/不设=不限）`);
         this.assertModelsReady(dramaId); // C4：缺模型能力拒绝开工（入队前；此时 runOptions 已下发）
+        const forced = [...new Set((opts?.episodes || []).map(id => String(id).trim()).filter(Boolean))];
+        // A restart or a second scheduler must use the same explicit admissions.
+        // Save an empty list on an unscoped start so old admissions cannot leak.
+        this.settingsStore?.set(`drama.pipeline.episodeScope.${dramaId}`, forced);
+        this.forcedPlanEpisodes.set(dramaId, new Set(forced));
         const row = this.store.upsert({
             dramaId,
             status: "running",
@@ -1455,22 +1458,23 @@ export class DramaPipeline {
             });
         }
         if (!dramaStages.has("plan")) return;
+        const savedScope = this.settingsStore?.get(`drama.pipeline.episodeScope.${dramaId}`);
+        const forcedEpisodes = Array.isArray(savedScope)
+            ? new Set(savedScope.filter(id => typeof id === "string"))
+            : this.forcedPlanEpisodes.get(dramaId);
         for (const ep of episodes) {
             const currentEpisodeId = String(ep?.id || "");
             if (!currentEpisodeId) continue;
             if (episodeId && currentEpisodeId !== episodeId) continue;
-            // 老集不纳入：已有制作稿（有镜头）或已发布过的集，全剧自动编排一律跳过。
-            // 迁移剧目本来就没有 script 作业记录，不设这道闸就会被误判成「未改编」整集重跑。
-            // 需要重做时走按集入口（plan 带 episodeId）或制作台「重新改编本集」，不在这里自动发生。
+            const succeeded = succeededByEpisode.get(currentEpisodeId) || new Set<string>();
+            // A successful script job is durable evidence that this scheduler
+            // already admitted the episode. Its newly written shots do not make
+            // it an imported production. Imported and archived episodes stay protected.
             if (!episodeId) {
                 const own = existingProductions[currentEpisodeId];
-                // 归档 = 用户认定这集做完，无论怎样都不碰。
-                // 其余老集默认也不自动编排（迁移剧目重跑会毁掉已完成的活）；
-                // 只有本次 start 显式点名过的集才放行 —— 那是用户亲手点了「开始生成」。
-                const forced = this.forcedPlanEpisodes.get(dramaId)?.has(String(currentEpisodeId));
-                if (own && (own.archived || (!forced && (Number(own.shots || 0) > 0 || Number(own.publishedVersion || 0) > 0)))) continue;
+                const admitted = forcedEpisodes?.has(currentEpisodeId) || succeeded.has("script");
+                if (own && (own.archived || (!admitted && (Number(own.shots || 0) > 0 || Number(own.publishedVersion || 0) > 0)))) continue;
             }
-            const succeeded = succeededByEpisode.get(currentEpisodeId) || new Set<string>();
             for (const { stage: stageName, kind } of STAGE_JOBS) {
                 const dedupeKey = `${dramaId}:${currentEpisodeId}:${stageName}`;
                 if (queuedKeys.has(dedupeKey)) continue;
@@ -1578,12 +1582,13 @@ export class DramaPipeline {
             if (existing.status === "queued") {
                 // Frozen work must recover with the original input and force flag.
                 if (!prior.videoSubmission) this.store.commitCurrentJob(existing, () => {
-                    this.store.setJobRecovery(existing.id, { ...patch, ...(manual ? { manualForceRegenerate: true } : {}) });
+                    this.store.setJobRecovery(existing.id, { ...patch, ...(canvasSegmentId ? { canvasSegmentId } : {}),
+                        ...(manual ? { manualForceRegenerate: true } : {}) });
                     return true;
                 });
                 return "reused";
             }
-            if (!canvasSegmentId || (existing.status === "succeeded" && !manual && completedMatches)) return "reused";
+            if (existing.status === "succeeded" && !manual && completedMatches) return "reused";
             if (!this.store.commitCurrentJob(existing, () => {
                 this.store.setJobRecovery(existing.id, {
                     ...patch, manualForceRegenerate: manual,
@@ -1593,7 +1598,6 @@ export class DramaPipeline {
             })) return "reused";
             return "revived";
         }
-        if (!canvasSegmentId) return "reused";
         const id = `${dramaId}:${episodeId}:segment_video:target:${encodeURIComponent(segmentId)}`;
         const created = this.store.enqueue({ id, dramaId, episodeId, kind: "segment_video", stage: "segment_video", priority: 0, dedupeKey: id,
             label: `第${episodeNumber || "?"}集 · 段 ${index + 1} · 视频`,
@@ -1749,19 +1753,19 @@ export class DramaPipeline {
         const job = this.store.job(jobId);
         if (!job || job.kind !== "segment_prompt") throw new Error("PROMPT_RECOVERY_NO_JOB: 找不到段提示词作业");
         const payload = this.store.jobPayload(job);
-        const index = Number(payload.segmentIndex ?? -1);
+        const segmentId = String(payload.segmentId || "").trim();
         const episodeId = String(payload.episodeId || job.episode_id || "");
         const dramaId = String(job.drama_id || "");
-        if (!Number.isInteger(index) || index < 0 || !episodeId) throw new Error("PROMPT_RECOVERY_NO_INDEX: 段提示词作业缺少 segmentIndex/episodeId");
+        if (!segmentId || !episodeId || job.episode_id !== episodeId) throw new Error("SEGMENT_PROMPT_TARGET_MISMATCH: 补写任务缺少明确的分集或制作段身份");
         const taskId = String(payload.recoveryTaskId || job.task_id || "");
         if (!taskId && !taskOverride) throw new Error("PROMPT_RECOVERY_NO_TASK: 段提示词作业缺少任务凭证");
         const task = taskOverride || ((await this.request("GET", `/tasks/${encodeURIComponent(taskId)}`))?.task || {});
         const text = this.taskResultText(task);
         if (!text || !isH3Prompt(text)) throw new Error("PROMPT_RECOVERY_INVALID: 回收任务文本不是 H3 六段式，拒绝写回");
         const result = await this.runPrompts(episodeId, dramaId, {
-            forceRewrite: true, onlyIndexes: [index], recoveredTexts: { [index]: text },
-        }, undefined, observed);
-        this.store.log(dramaId, `段提示词回收：段 ${index + 1} 用任务 ${taskId} 的原文本补写画布，未重复调用模型`, "info", episodeId, jobId);
+            forceRewrite: true, onlySegmentId: segmentId, recoveredText: text,
+        }, undefined, observed || job);
+        this.store.log(dramaId, `段提示词回收：段 ${segmentId} 用任务 ${taskId} 的原文本补写画布，未重复调用模型`, "info", episodeId, jobId);
         return result;
     }
 
@@ -2887,7 +2891,7 @@ export class DramaPipeline {
     /** prompts 段：逐段文本 LLM 写提示词 → update_h3_segment 写画布 clip.prompt。
      *  jobId：本作业 id，透传给逐段的生成/精简文本任务写回 task_id。多段会覆盖写，
      *  runtimeTaskId 指向「最近一段的子任务」，不是全部段（见 generateText 注释）。 */
-    private async runPrompts(episodeId: string, dramaId: string, options: RunPromptsOptions = {}, jobId?: string, recovering?: JobRow): Promise<Record<string, unknown>> {
+    private async runPrompts(episodeId: string, dramaId: string, options: RunPromptsOptions = {}, jobId?: string, recovering?: JobRow, claim?: JobRow): Promise<Record<string, unknown>> {
         const episodeRes = await this.request("GET", `/drama/episodes/${encodeURIComponent(episodeId)}`);
         const episode = (episodeRes?.episode || null) as Record<string, any> | null;
         const canvas = (episodeRes?.canvas || null) as Record<string, any> | null;
@@ -2898,6 +2902,29 @@ export class DramaPipeline {
         const fps = this.fpsOf(source);
         const shots: Array<Record<string, any>> = Array.isArray(source.shots) ? source.shots : [];
         const segments: Array<Record<string, any>> = Array.isArray(source.segments) ? source.segments : [];
+        const scopedSegment = options.onlySegmentId;
+        if (scopedSegment && ((episode?.id && episode.id !== episodeId) || (episode?.dramaId && episode.dramaId !== dramaId)
+            || segments.filter(segment => String(segment?.id || "") === scopedSegment).length !== 1)) {
+            throw new Error(`SEGMENT_PROMPT_TARGET_MISMATCH: 当前制作稿找不到唯一的段 ${scopedSegment}，未提交写作`);
+        }
+        const canvasNodes: Array<Record<string, any>> = Array.isArray(canvas.nodes) ? canvas.nodes : [];
+        if (scopedSegment) {
+            const target = this.findCanvasSegment(canvasNodes, scopedSegment);
+            if (!target) throw new Error(`SEGMENT_PROMPT_TARGET_MISMATCH: 段 ${scopedSegment} 缺少唯一的画布 Clip，未提交写作`);
+            // Preserve the source and Clip identity used by this paid request.
+            // Legacy jobs without a fingerprint still have to prove the exact target.
+            const fingerprint = createHash("sha256").update(JSON.stringify([director.sourceHash || source, target.nodeId, target.segmentId])).digest("hex");
+            if (recovering) {
+                const prior = this.store.jobPayload(recovering).promptWriterFingerprint;
+                if (prior && prior !== fingerprint) throw new Error(`SEGMENT_PROMPT_TARGET_MISMATCH: 段 ${scopedSegment} 的付费文本对应旧制作稿或 Clip，未覆盖画布`);
+            } else if (claim) {
+                const active = this.assertPromptClaim(claim, scopedSegment);
+                if (!this.store.commitCurrentJob(active, () => {
+                    this.store.setJobRecovery(active.id, { promptWriterFingerprint: fingerprint });
+                    return true;
+                })) throw new StaleClaimError("PROMPT_WRITE_SUPERSEDED: 写作作业已变更");
+            }
+        }
         // 段参考绑定优先取共享画布资产节点真图（权威源），避免分集缓存漂移导致绑错图/空图。
         const sharedStorage = await this.sharedAssetStorageMap(dramaId, source);
         // 分集实体节点同样带真图：compile/apply 会清空 director.assets，prompts 必须回退到节点上的图，
@@ -2935,7 +2962,6 @@ export class DramaPipeline {
         const writerRuleNote = writerRules ? `【用户长期规则·提示词与视频生成】${writerRules}。` : "";
 
         const shotById = new Map(shots.map(shot => [String(shot.id), shot]));
-        const canvasNodes: Array<Record<string, any>> = Array.isArray(canvas.nodes) ? canvas.nodes : [];
         // 台词真值优先取拆镜逐字对白 shot.dialogues（原文字面，不改写）。
         // 新制作台拆镜只写 shot.dialogues、不写 source.utterances，重拆时还会清空 utterances；
         // 若这里直接走 LLM 按画面重编，会用编造台词覆盖原文逐字对白 → 用户投诉「台词乱念」。
@@ -2970,14 +2996,13 @@ export class DramaPipeline {
             if (only && !only.has(index)) continue;
             const segment = segments[index];
             const segmentId = String(segment.id || "");
-            if (recovering) {
-                const intended = this.store.jobPayload(recovering).segmentId;
-                if ((intended && String(intended) !== segmentId) || (episode?.dramaId && episode.dramaId !== dramaId)) {
-                    throw new Error("PROMPT_RECOVERY_TARGET_CHANGED: 分集或分段已变更，拒绝补写");
-                }
-            }
+            if (scopedSegment && scopedSegment !== segmentId) continue;
             const target = this.findCanvasSegment(canvasNodes, segmentId);
-            if (!target) continue;
+            if (!target) {
+                if (scopedSegment) throw new Error(`SEGMENT_PROMPT_TARGET_MISMATCH: 段 ${segmentId} 缺少唯一的画布 Clip，未提交写作`);
+                continue;
+            }
+            if (claim) this.assertPromptClaim(claim, segmentId);
             // 画布段已有 H3 六段式 prompt 就跳过，避免每段重复跑 LLM（26 段串行要十几分钟）。
             // 旧制作台遗留模板（第N段视频/【视觉与首帧】/9:16）虽非空，但不是 H3 格式，必须重写，
             // 否则会永久跳过、混进交付。forceRewrite 则忽略一切旧 prompt 全量重写。
@@ -3144,7 +3169,7 @@ export class DramaPipeline {
                 referenceLegend: legend.map((entry) => `<Picture ${entry.ordinal}>：${entry.name}（${entry.kind}）`),
                 referenceCount: pictureCount,
             };
-            const recovered = options.recoveredTexts?.[index];
+            const recovered = options.recoveredText;
             let cleaned = "";
             if (recovered !== undefined) {
                 // 付费结果回收：文本任务已经成功、结果就是写完的六段式 prompt。
@@ -3200,7 +3225,7 @@ export class DramaPipeline {
                 }
             }
             // 写回前最后一道六段校验：精简/对齐后仍不得把残稿（缺段或 *_placeholder）当成功写回画布段。
-            // 覆盖 recoveredTexts 分支的 isH3Prompt 已先行拦截；此处统一兜住精简回包二次变残的情况。
+            // 覆盖 recoveredText 分支的 isH3Prompt 已先行拦截；此处统一兜住精简回包二次变残的情况。
             const finalSixSection = validateH3SixSectionPrompt(cleaned);
             if (!finalSixSection.ok) throw new Error(`${finalSixSection.error}; 段 ${index + 1} 成稿不完整，拒绝写回画布`);
 
@@ -3222,10 +3247,23 @@ export class DramaPipeline {
                 // Continuation is projected by structural/boundary edits. A prompt
                 // write must not overwrite the user's newer boundary or flip its owner.
             };
-            // expectedRevision 即时重读：并行/外部编辑后仍用当前 revision 做 CAS。
+            // A fresh revision by itself doesn't make old content current. Recheck
+            // authoritative scope and the exact Clip before taking the revision for CAS.
+            if (scopedSegment) {
+                const current = (await this.getProduction(episodeId)).production?.draft?.director;
+                const sameSource = current && (director.sourceHash
+                    ? director.sourceHash === current.sourceHash
+                    : JSON.stringify(source) === JSON.stringify(current.source));
+                if (!sameSource || rowsOf(current?.source?.segments).filter(row => String(row.id || "") === segmentId).length !== 1) {
+                    throw new Error(`SEGMENT_PROMPT_TARGET_MISMATCH: 段 ${segmentId} 写作期间制作稿已变化，未覆盖画布`);
+                }
+            }
             const project = await this.getCanvasProject(canvas.id);
+            const latest = this.findCanvasSegment(Array.isArray(project?.nodes) ? project.nodes : [], segmentId);
+            if (scopedSegment && JSON.stringify(latest) !== JSON.stringify(target)) {
+                throw new Error(`SEGMENT_PROMPT_TARGET_MISMATCH: 段 ${segmentId} 写作期间画布 Clip 或参考已变化，未覆盖画布`);
+            }
             if (segShots.some(shot => Array.isArray(shot.subject_usages) && shot.subject_usages.length)) {
-                const latest = this.findCanvasSegment(Array.isArray(project?.nodes) ? project.nodes : [], segmentId);
                 const groups = latest?.h3CharacterGroups;
                 if (groups && typeof groups === "object" && !Array.isArray(groups)) {
                     const selected = reconcileFormalCharacterGroupSelections(groups, bindings, source.subject_registry);
@@ -3234,10 +3272,7 @@ export class DramaPipeline {
             }
             // A task-center takeover may preserve attempt and started_at. A fresh canvas revision
             // alone does not authorize this earlier scheduler run to overwrite the user's prompt.
-            const active = jobId ? this.store.job(jobId) : undefined;
-            if (active && this.store.jobPayload(active).directWrite) {
-                throw new Error("PROMPT_WRITE_SUPERSEDED: 已由直写任务接管，跳过旧正文");
-            }
+            if (claim) this.assertPromptClaim(claim, segmentId);
             if (recovering && (!this.store.isCurrentJob(recovering) || this.runTokens.has(recovering.id))) {
                 throw new Error("PROMPT_RECOVERY_SUPERSEDED: 已换任务，跳过补写");
             }
@@ -3249,13 +3284,15 @@ export class DramaPipeline {
                     nodeId: target.nodeId,
                     segmentId: target.segmentId,
                     patch,
+                    ...(scopedSegment ? { expectedFields: target.expectedFields } : {}),
                     // 清掉旧勾选态，避免 legacy refItems 与新派生的 referenceBindings 双源打架。
                     patchDelete: ["refItems"],
                 }],
             });
             written += 1;
-            // 对账的终态、事件与尝试记录由 commitCurrentJob 一并写回，不能在 HTTP 返回后提前改状态。
-            if (recovering) continue;
+            // Durable execution/recovery writes its own terminal receipt under
+            // the job snapshot; a parallel/manual path must not replace it.
+            if (recovering || claim) continue;
             this.upsertSegmentJob({ dramaId, episodeId, episodeNumber: Number(episode?.episodeNumber || 0), index, segmentId,
                 kind: "segment_prompt", status: "succeeded", runtimeTaskId: null });
         }
@@ -3457,7 +3494,20 @@ export class DramaPipeline {
         const source = (production?.draft?.director?.source || production?.source || {}) as Record<string, any>;
         const segments = Array.isArray(source.segments) ? source.segments : [];
         if (!segments.length) throw new Error(`FANOUT_NO_SEGMENTS: 本集没有可拆的段（${kind}）`);
+        if (kind === "segment_video") {
+            const ids = segments.map((segment: Record<string, unknown>) => String(segment.id || "").trim());
+            if (ids.some((id: string) => !id) || new Set(ids).size !== ids.length) {
+                throw new Error("FANOUT_INVALID_VIDEO_TARGETS: 制作稿存在缺失或重复的段 ID，未派发视频");
+            }
+        }
         const episodeNumber = Number(payload.episodeNumber || 0);
+        const promptJobs = kind === "segment_prompt" ? this.segmentPromptJobs(dramaId, episodeId) : new Map<string, JobRow>();
+        if (kind === "segment_prompt") {
+            const ids = segments.map((segment: Record<string, unknown>) => String(segment?.id || ""));
+            if (ids.some((id: string) => !id) || new Set(ids).size !== ids.length) {
+                throw new Error("SEGMENT_PROMPT_TARGET_MISMATCH: 缺失或重复的制作段 ID，未派发任何段提示词");
+            }
+        }
         // 段级 video 需要画布段 id（= h3-run 的 segmentId），通过 productionClipProjection.targetId 桥接。
         const canvasSegById = new Map<string, string>();
         const projected = new Map<string, { nodeId: string; clip: Record<string, any> }>();
@@ -3505,49 +3555,59 @@ export class DramaPipeline {
             const productionSegId = String(segment.id || "");
             if (kind === "segment_video") {
                 const canvasSegmentId = canvasSegById.get(productionSegId) || "";
-                if (!productionSegId || !canvasSegmentId) {
-                    this.store.log(dramaId, `段 ${index + 1} 找不到唯一画布段，未建立段视频作业`, "warn", episodeId);
-                    return;
+                if (!canvasSegmentId) {
+                    this.store.log(dramaId, `段 ${index + 1} 已列入视频队列，等待同步到唯一的画布 Clip`, "warn", episodeId);
                 }
                 const outcome = this.enqueueSegmentVideo(dramaId, episodeId, episodeNumber,
                     { index, segmentId: productionSegId, canvasSegmentId }, videoJobs, false, reusable.has(productionSegId));
                 if (outcome === "created") created++; else if (outcome === "revived") revived++; else skipped++;
                 return;
             }
-            const key = this.segmentJobKey(dramaId, episodeId, kind, index);
-            const existing = this.store.job(key);
+            if (!productionSegId) throw new Error("SEGMENT_PROMPT_TARGET_MISMATCH: 制作段缺少稳定 ID，未排提示词");
+            const existing = promptJobs.get(productionSegId);
             if (existing) {
-                if (existing.status === "failed" || existing.status === "canceled") {
-                    this.store.setJobRecovery(key, { segmentId: productionSegId, segmentIndex: index, episodeNumber });
-                    this.store.requeueForRetry(key);
-                    revived++;
-                } else skipped++;
+                const state = this.store.jobPayload(existing);
+                if (!state.directWrite && (existing.status === "failed" || existing.status === "canceled")
+                    && this.store.commitCurrentJob(existing, () => {
+                        this.store.setJobRecovery(existing.id, { segmentIndex: index, episodeNumber });
+                        return this.store.requeueForRetry(existing.id);
+                    })) revived++;
+                else skipped++;
                 return;
             }
-            this.store.enqueue({
+            const key = this.segmentPromptJobKey(dramaId, episodeId, productionSegId);
+            if (this.store.enqueue({
                 id: key, dramaId, episodeId, kind, stage: kind, priority: 0, dedupeKey: key,
                 label: `第${episodeNumber || "?"}集 · 段 ${index + 1} · 视频提示词`,
                 payload: { episodeId, episodeNumber, segmentIndex: index, segmentId: productionSegId, canvasSegmentId: "" },
-            });
-            created++;
+            })) created++; else skipped++;
         });
         this.store.log(dramaId, `扇出 ${kind}: ${segments.length} 段，新建 ${created}、重新入队 ${revived}、已存在 ${skipped}`, "info", episodeId);
         return { segments: segments.length, created, revived, skipped };
     }
 
-    /**
-     * P4 段级提示词作业：只重写 payload.segmentIndex 指定的一段。
-     * 复用 runPrompts(onlyIndexes) 的完整链路（画面/引用/尾帧/画布写回），
-     * 但每次领取只处理一段，日志/taskId/失败都归属本段作业。
-     */
+    /** Only this scheduler claim can publish a prompt for its durable target. */
+    private assertPromptClaim(claim: JobRow, segmentId: string): JobRow {
+        const latest = this.store.job(claim.id);
+        const payload = latest && this.store.jobPayload(latest);
+        if (!latest || latest.status !== "running" || latest.attempt !== claim.attempt
+            || latest.kind !== claim.kind || latest.drama_id !== claim.drama_id || latest.episode_id !== claim.episode_id
+            || latest.started_at !== claim.started_at || latest.created_at !== claim.created_at
+            || payload?.directWrite || payload?.segmentId !== segmentId || !this.runTokens.has(claim.id)) {
+            throw new StaleClaimError("PROMPT_WRITE_SUPERSEDED: 写作作业已变更");
+        }
+        return latest;
+    }
+
+    /** Run one prompt picked by the stable target, irrespective of display order. */
     private async runSegmentPrompt(episodeId: string, dramaId: string, job: JobRow): Promise<Record<string, unknown>> {
         const payload = this.store.jobPayload(job);
-        const index = Number(payload.segmentIndex ?? -1);
-        if (!Number.isInteger(index) || index < 0) throw new Error("SEGMENT_PROMPT_NO_INDEX: 段级提示词作业缺少 segmentIndex");
-        const result = await this.runPrompts(episodeId, dramaId, { forceRewrite: true, onlyIndexes: [index] }, job.id);
-        this.upsertSegmentJob({ dramaId, episodeId, episodeNumber: Number(payload.episodeNumber || 0), index,
-            segmentId: String(payload.segmentId || ""), kind: "segment_prompt", status: "succeeded", runtimeTaskId: null });
-        return result;
+        const segmentId = String(payload.segmentId || "").trim();
+        if (!segmentId || job.episode_id !== episodeId || job.drama_id !== dramaId) {
+            throw new Error("SEGMENT_PROMPT_TARGET_MISMATCH: 作业缺少明确的分集或制作段身份，未提交写作");
+        }
+        this.assertPromptClaim(job, segmentId);
+        return this.runPrompts(episodeId, dramaId, { forceRewrite: true, onlySegmentId: segmentId }, job.id, undefined, job);
     }
 
     private async currentVideoTarget(episodeId: string, segmentId: string) {
@@ -3567,7 +3627,7 @@ export class DramaPipeline {
         const payload = this.store.jobPayload(job);
         const segmentId = String(payload.segmentId || "");
         let canvasSegmentId = String(payload.canvasSegmentId || "");
-        if (!segmentId || !canvasSegmentId) throw new Error("SEGMENT_VIDEO_NO_ID: 段级视频作业缺少 segmentId/canvasSegmentId");
+        if (!segmentId) throw new Error("SEGMENT_VIDEO_NO_ID: 段级视频作业缺少 segmentId");
         const dramaId = String(job.drama_id || "");
         const prior = readVideoSubmission(payload);
         const manualForceRegenerate = payload.manualForceRegenerate === true;
@@ -3605,7 +3665,12 @@ export class DramaPipeline {
             }
         }
         if (!submission) {
-            const { canvas, h3Node, canvasSegment } = await this.currentVideoTarget(episodeId, segmentId);
+            const { canvas, h3Node, canvasSegment } = await this.currentVideoTarget(episodeId, segmentId).catch(error => {
+                if (/^SEGMENT_VIDEO_TARGET_MISMATCH:/.test(errText(error))) {
+                    throw new Error("SEGMENT_VIDEO_WAITING_FOR_CLIP: 等待本段同步到唯一的画布 Clip", { cause: error });
+                }
+                throw error;
+            });
             canvasSegmentId = String(canvasSegment.id);
             // 出片前预检：提示词为空 / 有无法解析的参考绑定时退回 queued 等上游，不空跑一次付费生成。
             const issue = segmentVideoPreflight(canvasSegment);
@@ -4288,10 +4353,14 @@ export class DramaPipeline {
         const now = Date.now();
         const olderThanMs = options.olderThanMs ?? 10 * 60_000;
         const circuitOlderThanMs = options.circuitOlderThanMs ?? 30 * 60_000;
-        const queuedByDrama = new Map<string, JobRow[]>();
-        const queuedOf = (dramaId: string) => {
-            if (!queuedByDrama.has(dramaId)) queuedByDrama.set(dramaId, this.store.listJobs(dramaId, ["queued"]));
-            return queuedByDrama.get(dramaId)!;
+        const queues = new Map<string, QueueIndex>();
+        const queueFor = (dramaId: string) => {
+            let queue = queues.get(dramaId);
+            if (!queue) {
+                queue = this.queueIndex(this.store.listJobs(dramaId));
+                queues.set(dramaId, queue);
+            }
+            return queue;
         };
         let recovered = 0;
         for (const job of this.failedJobsSnapshot()) {
@@ -4308,13 +4377,8 @@ export class DramaPipeline {
             const recoveredTimes = this.recoveredJobs.get(job.id) || 0;
             if (recoveredTimes >= MAX_BLOCKER_RECOVERIES) continue;
             // 只有它确实挡住了同集后面的作业才动，避免把无人等待的历史失败反复重跑（会重新花钱）。
-            const mine = Number(this.store.jobPayload(job).segmentIndex ?? -1);
-            const blocks = queuedOf(job.drama_id).some((item) => {
-                if (item.episode_id !== job.episode_id) return false;
-                const theirs = Number(this.store.jobPayload(item).segmentIndex ?? -1);
-                if (mine >= 0 && theirs > mine) return true;
-                return stageRank(item.stage) > stageRank(job.stage);
-            });
+            const queue = queueFor(job.drama_id);
+            const blocks = queue.jobs.some(item => item.status === "queued" && queue.waitsForFailedJob(item, job));
             if (!blocks || !this.store.requeueForRetry(job)) continue;
             this.recoveredJobs.set(job.id, recoveredTimes + 1);
             this.store.log(job.drama_id, `解除阻塞并重新排队 ${job.stage}/${job.kind}（${job.id}，第 ${recoveredTimes + 1} 次自愈）：${message.slice(0, 80)}`, "warn", job.episode_id, job.id);
@@ -4568,16 +4632,37 @@ export class DramaPipeline {
     private segmentJobKey(dramaId: string, episodeId: string, kind: string, index: number) {
         return `${dramaId}:${episodeId}:${kind}:${index}`;
     }
+    private segmentPromptJobKey(dramaId: string, episodeId: string, segmentId: string): string {
+        return `${dramaId}:${episodeId}:segment_prompt:target:${encodeURIComponent(segmentId)}`;
+    }
+
+    /** Reuse exact legacy rows so a reorder doesn't spawn duplicate prompt work. */
+    private segmentPromptJobs(dramaId: string, episodeId: string): Map<string, JobRow> {
+        const result = new Map<string, JobRow>();
+        const rank = (job: JobRow) => job.status === "running" ? 2 : job.status === "queued" ? 1 : 0;
+        for (const job of this.store.listEpisodeSegmentJobs(dramaId, episodeId)) {
+            if (job.kind !== "segment_prompt") continue;
+            const id = this.store.jobPayload(job).segmentId;
+            if (typeof id !== "string" || !id) continue;
+            const prior = result.get(id);
+            if (!prior || (rank(job) - rank(prior) || job.updated_at.localeCompare(prior.updated_at) || job.id.localeCompare(prior.id)) > 0) {
+                result.set(id, job);
+            }
+        }
+        return result;
+    }
+
     private upsertSegmentJob(input: {
         dramaId: string; episodeId: string; episodeNumber: number; index: number; segmentId: string;
         kind: "segment_prompt" | "segment_video"; status: "running" | "succeeded" | "failed";
         error?: string; runtimeTaskId?: string | null;
     }) {
-        const key = this.segmentJobKey(input.dramaId, input.episodeId, input.kind, input.index);
-        const id = key;
+        const store = this.store;
+        const existing = this.segmentPromptJobs(input.dramaId, input.episodeId).get(input.segmentId);
+        if (existing?.status === "running" || (existing && store.jobPayload(existing).directWrite)) return;
+        const key = this.segmentPromptJobKey(input.dramaId, input.episodeId, input.segmentId);
+        const id = existing?.id || key;
         const now = new Date().toISOString();
-        const store = this.store as PipelineStore;
-        const existing = store.job(id);
         const payload = { episodeId: input.episodeId, episodeNumber: input.episodeNumber, segmentIndex: input.index, segmentId: input.segmentId };
         if (!existing) {
             store.enqueue({ id, dramaId: input.dramaId, episodeId: input.episodeId, kind: input.kind,
@@ -4980,16 +5065,24 @@ export class DramaPipeline {
         return den > 0 && num > 0 ? num / den : 24;
     }
 
-    private findCanvasSegment(nodes: Array<Record<string, any>>, productionSegmentId: string): { nodeId: string; segmentId: string; prompt: string; referenceBindings: unknown[]; refItems: unknown[]; taskMode: string; h3CharacterGroups?: unknown } | null {
+    private findCanvasSegment(nodes: Array<Record<string, any>>, productionSegmentId: string): { nodeId: string; segmentId: string; prompt: string; referenceBindings: unknown[]; refItems: unknown[]; taskMode: string; h3CharacterGroups?: unknown; expectedFields: Record<string, unknown> } | null {
+        let result: ReturnType<DramaPipeline["findCanvasSegment"]> = null;
         for (const node of nodes) {
             const segments = Array.isArray(node?.metadata?.segments) ? node.metadata.segments : [];
             for (const cs of segments) {
                 const targetId = String(cs?.productionClipProjection?.targetId || "");
                 if (targetId && targetId === productionSegmentId) {
-                    return {
+                    if (result || !node.id || !cs.id) return null;
+                    result = {
                         nodeId: String(node.id),
                         segmentId: String(cs.id),
                         prompt: String(cs?.prompt || ""),
+                        expectedFields: {
+                            ...(typeof cs.prompt === "string" ? { prompt: cs.prompt } : {}),
+                            productionClipProjection: cs.productionClipProjection,
+                            referenceBindings: cs.referenceBindings ?? null,
+                            h3CharacterGroups: cs.h3CharacterGroups ?? null,
+                        },
                         referenceBindings: Array.isArray(cs?.referenceBindings) ? cs.referenceBindings : [],
                         h3CharacterGroups: cs?.h3CharacterGroups,
                         refItems: Array.isArray(cs?.refItems) ? cs.refItems : [],
@@ -4998,7 +5091,7 @@ export class DramaPipeline {
                 }
             }
         }
-        return null;
+        return result;
     }
 
     private shortHash(text: string): string {

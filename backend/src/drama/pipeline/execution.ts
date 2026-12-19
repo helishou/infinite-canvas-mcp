@@ -12,6 +12,7 @@ const DEPENDENCY_NOT_READY_CODES = [
     "H3_NODE_MISSING",          // 视频：还没拆镜编译
     "PROMPTS_NO_SEGMENTS",      // 提示词：制作稿还没有段
     "ASSETS_NO_SYNOPSIS",       // 资产：分集还没有剧本
+    "SEGMENT_VIDEO_WAITING_FOR_CLIP",
     "SEGMENT_PROMPT_EMPTY",     // 段视频：本段提示词还没写好，等 prompts 阶段
     "SEGMENT_UNKNOWN_REFERENCES", // 段视频：还有无效参考绑定，等资产/提示词阶段修正
 ] as const;
@@ -107,7 +108,7 @@ type Outcome =
 
 export function classifyFailure(message: string, attempt: number): Outcome {
     if (message.includes("TASK_HISTORY_PRUNED")) return { action: "failed", message };
-    if (/^(?:RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK)|SEGMENT_VIDEO_(?:SNAPSHOT|TARGET)_MISMATCH):/.test(message)) {
+    if (/^(?:RENDER_(?:OWNER_MISMATCH|SUBMISSION_UNKNOWN|RECOVERY_WRITEBACK_FAILED|RECOVERY_NO_TASK)|SEGMENT_VIDEO_(?:SNAPSHOT|TARGET)_MISMATCH|SEGMENT_PROMPT_TARGET_MISMATCH):/.test(message)) {
         return { action: "failed", message };
     }
     if (message === PAUSED_BY_USER) return { action: "reset", message };

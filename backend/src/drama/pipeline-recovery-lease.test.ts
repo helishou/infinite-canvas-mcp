@@ -219,6 +219,7 @@ test("property: direct-write takeover before the final canvas CAS suppresses bot
                 return response;
             };
             if (mode === "local") {
+                (f.pipeline as any).runTokens.set("j-prompt", "local-claim");
                 await assert.rejects(() => p.runSegmentPrompt("ep1", DRAMA, f.store.job("j-prompt")), /SUPERSEDED/);
             } else {
                 await p.reconcileRunningJobs(DRAMA);
