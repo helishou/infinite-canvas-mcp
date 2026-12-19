@@ -32,7 +32,7 @@ function fixture(episodes: Array<Record<string, unknown>>) {
         calls.push(`${method} ${url}`);
         if (body) bodies.push(body);
         if (url === "/drama/projects/d1/episodes") return { ok: true, episodes };
-        if (url === "/drama/d1/planning") return { ok: true, updatedAt: "2026-01-01", planning: { outlineDetail: {} } };
+        if (url === "/drama/d1/planning") return { ok: true, updatedAt: "2026-01-01", outlineDetail: {} };
         if (url.endsWith("/outline-proposal")) return { ok: true, text: String((body as any)?.step || "") + " 内容" };
         if (url === "/drama/d1/planning/episode-grouping-auto") return { ok: true, episodes: [], planDone: true };
         if (url === "/drama/episodes/ep1") return { ok: true, episode: { id: "ep1", number: 1 } };
@@ -143,7 +143,7 @@ test("作品圣经使用已解析的文本模型，并拒绝空结果和超时",
         for (const problem of ["empty", "timeout"] as const) {
             const observed: string[] = [];
             (f.pipeline as any).request = async (method: string, url: string, body?: Record<string, unknown>) => {
-                if (method === "GET") return { planning: { outlineDetail: { worldContext: "保留用户手写背景" } } };
+                if (method === "GET") return { outlineDetail: { worldContext: "保留用户手写背景" } };
                 observed.push(String(body?.step || method));
                 assert.equal(url, "/drama/d1/planning/outline-proposal");
                 assert.equal(body?.model, "test-text-model", "传递与启动检查一致的有效模型");
@@ -154,5 +154,25 @@ test("作品圣经使用已解析的文本模型，并拒绝空结果和超时",
                 problem === "empty" ? /作品圣经 · 角色：模型未返回可用内容/ : /作品圣经 · 角色：等待文本模型响应超时/);
             assert.deepEqual(observed, ["characters"], "不回写半成品，不继续跑后续步骤");
         }
+    } finally { f.close(); }
+});
+
+test("bible 读真实路由的顶层规划字段：四步全已填时零模型调用、零回写", async () => {
+    const f = fixture([]);
+    try {
+        const observed: string[] = [];
+        (f.pipeline as any).request = async (method: string, url: string) => {
+            if (method === "GET" && url === "/drama/d1/planning") {
+                // 真实路由形状：registerDramaPlanningStateRoutes 把字段返回在顶层，不是 planning 嵌套。
+                return { ok: true, updatedAt: "2026-01-01", outline: "故事线", topic: { theme: "玄幻" },
+                    outlineDetail: { worldContext: "背景", characters: ["古魅娜"], threeActs: ["第一幕"], ending: "留白" } };
+            }
+            observed.push(`${method} ${url}`);
+            return { ok: true };
+        };
+        const result = await (f.pipeline as any).runBible("d1");
+        assert.deepEqual(observed, [], "四步全已填：不得再调 outline-proposal，也不得 PATCH 回写");
+        assert.equal((result as any).skippedExisting, true);
+        assert.deepEqual((result as any).steps, []);
     } finally { f.close(); }
 });

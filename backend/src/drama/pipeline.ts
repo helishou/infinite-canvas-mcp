@@ -1828,7 +1828,10 @@ export class DramaPipeline {
     private async runBible(dramaId: string): Promise<Record<string, unknown>> {
         const base = `/drama/${encodeURIComponent(dramaId)}/planning`;
         const state = await this.request("GET", base);
-        const planning = (state?.planning || state?.plan || {}) as Record<string, any>;
+        // 真实路由（registerDramaPlanningStateRoutes）把规划字段返回在顶层；planning/plan 只是兼容别名。
+        // 读错层级会让已填写的 outlineDetail 被当成空，bible 步骤对全部字段重复调文本模型，
+        // 每个字段都撞自调用超时并无限重排（SELF_CALL_OUTCOME_UNKNOWN）。
+        const planning = (state?.planning || state?.plan || state || {}) as Record<string, any>;
         const detail = (planning.outlineDetail || {}) as Record<string, any>;
         const existingBible = (planning.bible || {}) as Record<string, any>;
         const baseHash = createHash("sha256").update(JSON.stringify({
