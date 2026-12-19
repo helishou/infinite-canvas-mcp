@@ -42,7 +42,7 @@ test("写回失败保留正文并点明阶段，与模型失败文案可区分",
     const label = segmentPromptFailureLabel(err);
     assert.match(label, /写回失败/);
     assert.deepEqual(
-        segmentPromptWritebackRetry(err, { segmentId: "seg-1", promptText: "" }),
+        segmentPromptWritebackRetry(err, "seg-1"),
         { segmentId: "seg-1", promptText: "已撰写正文" },
         "重试写回只携带已撰写正文，不重调模型",
     );
@@ -50,7 +50,18 @@ test("写回失败保留正文并点明阶段，与模型失败文案可区分",
     const modelErr = new Error("撰写超时");
     assert.equal(isSegmentPromptWritebackError(modelErr), false);
     assert.equal(segmentPromptFailureLabel(modelErr), "撰写失败：撰写超时");
-    assert.equal(segmentPromptWritebackRetry(modelErr, { segmentId: "seg-1", promptText: "" }), null);
+    assert.equal(segmentPromptWritebackRetry(modelErr, "seg-1"), null);
+});
+
+test("写回重试保留原任务回执和源稿哈希，不降级成手动编辑", () => {
+    const write = { promptWriteTaskId: "task-write-12", sourceHash: "source-before-edit" };
+    const first = segmentPromptWritebackRetry(new SegmentPromptWritebackError(new Error("暂时断开"), "已撰写正文", write), "seg-12");
+    assert.deepEqual(first, { segmentId: "seg-12", promptText: "已撰写正文", write });
+    assert.deepEqual(
+        segmentPromptWritebackRetry(new SegmentPromptWritebackError(new Error("源稿已改变"), first!.promptText, first!.write), "seg-12"),
+        first,
+        "再次失败不能把旧稿绑定到当前源稿或绕过原任务归属",
+    );
 });
 
 test("assertCompleteH3SixSectionPrompt：残稿（含 [detailed_description_placeholder]）抛错拒绝写回，完整六段放行", () => {

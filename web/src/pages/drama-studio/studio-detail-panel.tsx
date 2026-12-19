@@ -3667,7 +3667,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     };
     const markWriteFailed = (segmentId: string, error: unknown) => {
         setPromptWriteErrorsById((prev) => ({ ...prev, [segmentId]: segmentPromptFailureLabel(error) }));
-        const retry = segmentPromptWritebackRetry(error, { segmentId, promptText: "", write: undefined as StudioPromptWrite | undefined });
+        const retry = segmentPromptWritebackRetry(error, segmentId);
         if (retry?.promptText.trim()) {
             setPromptWritebackRetryById((prev) => ({ ...prev, [segmentId]: retry }));
         }
@@ -4046,10 +4046,12 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             </label>
                             <span className="grid h-[22px] min-w-[22px] shrink-0 place-items-center rounded-[8px] bg-primary/10 px-2 text-[11px] font-semibold tabular-nums text-primary" data-studio-seg-num>{c.index + 1}</span>
                             <button type="button" onClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index); }} style={{ fontSize: 11 }} className="min-w-0 flex-1 cursor-pointer truncate text-left text-[11px] font-semibold leading-[1.6] transition hover:text-primary" title={c.title} data-studio-open-segment-title>{c.title}</button>
-                            {/* 影策 storyboard.tsx:127-135：失败原因在卡头以红图标 + Tooltip 呈现，一眼可见，不必悬停状态徽标。 */}
                             {c.state.tone === "failed" && c.state.detail ? (
                                 <Tooltip title={c.state.detail} mouseEnterDelay={0.3}>
-                                    <AlertCircle className="size-3.5 shrink-0 text-rose-500" aria-label="失败原因" />
+                                    <button type="button" aria-label={`查看第 ${c.index + 1} 段失败原因`} className="grid size-6 shrink-0 place-items-center rounded text-rose-500 hover:bg-rose-500/10"
+                                        onClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index); }}>
+                                        <AlertCircle className="size-3.5" aria-hidden />
+                                    </button>
                                 </Tooltip>
                             ) : !c.prompt ? <AlertCircle className="size-3.5 shrink-0 text-amber-500" aria-label="缺少提示词" /> : null}
                         </div>
