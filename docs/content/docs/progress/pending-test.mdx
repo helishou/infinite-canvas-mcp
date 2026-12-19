@@ -5,6 +5,8 @@ description: Implemented changes that still need manual verification
 
 # Pending Tests
 
+- Open the new Studio and H3 for the same test episode. Drag in or replace an ordinary reference in H3, then reload both views: the reference must agree and the storyboard images must stay unchanged. In two windows, replace images on different shots and verify both persist; on the same shot, the stale change must be rejected. After batch preflight, changing a selected Clip’s prompt or references must prevent the old confirmation from creating a task.
+
 - In the new Studio, open Adjust Clip on an episode with one multi-shot Clip. Add a boundary between two shots, reload, then remove it to merge the two Clips. Verify shot order, audio and archived videos are preserved. Check that locked Clips and groups outside 4–15 seconds cannot be changed.
 
 - In a test episode, keep stale canvas durations of 9s and 4s on Clips whose shots total 5s and 8s. Compare the Studio, H3 preflight, and stub execution durations. Select different looks for the same character in two shots and compare the actual Picture slots with the per-shot instructions. Change the prompt, reference image, or resolution of a completed Clip and verify automatic scheduling does not reuse the old video; unchanged inputs should not trigger a duplicate run.

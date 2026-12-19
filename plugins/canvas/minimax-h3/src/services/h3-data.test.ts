@@ -20,6 +20,7 @@ import {
     replaceSegmentReference,
     segmentRefsPatch,
 } from "./h3-data";
+import { ordinaryReferenceEditChanged, storyboardEditChanged, withoutStoryboardOverlay } from "../hooks/useH3LocalView";
 import { withDerivedStoryboardTrack } from "../hooks/useDerivedStoryboardTracks";
 import type { H3CharacterGroup, H3Ref, H3Segment } from "../types";
 
@@ -446,4 +447,31 @@ test("a delayed Shot track refresh never replaces current ordinary H3 references
         ["manual", "image:current"], ["kf", "image:kf-new"], ["new", "image:added"],
     ]);
     assert.deepEqual(clip.referenceBindings, [current, keyframe, newOrdinary]);
+});
+
+test("an H3 ordinary add or replace never writes a stale projected Shot frame", () => {
+    const archive = (id: string, role: "storyboard" | "blocking", storageKey: string) => ({
+        id, assetId: id, label: id, mediaType: "image" as const, role, storageKey,
+        enabled: true, usage: "reference" as const, tags: [],
+    });
+    const raw = { id: "clip", duration: 4, productionClipProjection: { targetId: "SOURCE" },
+        storyboardShots: [{ id: "shot", duration: 4, referenceBindingId: "frame" }],
+        referenceBindings: [archive("frame", "storyboard", "image:old"), archive("ordinary", "blocking", "image:original")] };
+    const visible = withDerivedStoryboardTrack(raw, { clip: { duration: 4, storyboardShots: raw.storyboardShots,
+        referenceBindings: [archive("frame", "storyboard", "image:new")] } });
+    const refs = refsForSegment(visible);
+    const extra: H3Ref = { url: "", storageKey: "image:new-ordinary", type: "image", role: "blocking", name: "inserted" };
+    for (const edited of [withSegmentRefs(visible, [...refs, extra]), withSegmentRefs(visible,
+        refs.map(ref => ref.bindingId === "ordinary" ? { ...ref, storageKey: "image:replaced" } : ref))]) {
+        assert.equal(storyboardEditChanged(visible, edited), false, "the drop did not edit the visible Shot");
+        assert.equal(storyboardEditChanged(raw, edited), true, "raw canvas alone would misroute this drop");
+        const ordinaryWrite = withoutStoryboardOverlay(raw, edited, visible);
+        assert.equal(storyboardEditChanged(raw, ordinaryWrite), false, "the metadata router must not write a Shot");
+        assert.equal(ordinaryReferenceEditChanged(raw, ordinaryWrite), true, "the edit must reach the persisted ordinary policy");
+        assert.equal(ordinaryWrite.referenceBindings[0].storageKey, "image:old", "do not store the read overlay in the canvas");
+        const reopened = withDerivedStoryboardTrack(ordinaryWrite as H3Segment, { clip: { duration: 4,
+            storyboardShots: raw.storyboardShots, referenceBindings: [archive("frame", "storyboard", "image:new")] } });
+        assert.equal(reopened.referenceBindings?.[0].storageKey, "image:new");
+        assert.ok(reopened.referenceBindings?.some(ref => ["image:new-ordinary", "image:replaced"].includes(ref.storageKey || "")));
+    }
 });

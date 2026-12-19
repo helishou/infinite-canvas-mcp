@@ -13,6 +13,11 @@ import test from "node:test";
 import { BackendDatabase } from "../db.js";
 import { EpisodeProductionService } from "../drama/production.js";
 import { registerDramaPrerunRoutes } from "./drama-prerun-routes.js";
+import { registerCanvasGenerationRoutes } from "./canvas-generation-routes.js";
+import { CanvasH3Runner } from "../canvas/h3-runner.js";
+import { CanvasGenerationService } from "../canvas/generation-service.js";
+import { BackendEventBus } from "../events.js";
+import { createStores } from "../stores/index.js";
 
 function binding(storageKey: string, label = "<Picture 1> 角色") {
     return { id: `b-${storageKey}`, assetId: `asset-${storageKey}`, label, storageKey, mediaType: "image", enabled: true, role: "identity" };
@@ -29,6 +34,11 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     db.upsertMediaFile({ storageKey: "image:hero", filePath: imagePath, mimeType: "image/png",
         bytes: fs.statSync(imagePath).size, width: 512, height: 512, durationMs: null,
         createdAt: new Date().toISOString(), sha256: "hero-sha" });
+    const otherImagePath = path.join(root, "hero-replacement.png");
+    fs.writeFileSync(otherImagePath, "replacement-image-bytes");
+    db.upsertMediaFile({ storageKey: "image:replacement", filePath: otherImagePath, mimeType: "image/png",
+        bytes: fs.statSync(otherImagePath).size, width: 512, height: 512, durationMs: null,
+        createdAt: new Date().toISOString(), sha256: "replacement-sha" });
 
     db.createCanvasProject({ id: "canvas", title: "fixture", connections: [], nodes: [{
         id: "h3-node", type: "minimax-h3:video", title: "Clip", position: { x: 0, y: 0 }, width: 300, height: 200,
@@ -68,6 +78,10 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     const app = express();
     app.use(express.json());
     registerDramaPrerunRoutes(app, service);
+    const stores = createStores(db);
+    const events = new BackendEventBus();
+    const runner = new CanvasH3Runner(stores, events);
+    registerCanvasGenerationRoutes(app, new CanvasGenerationService(undefined as never, stores, events, undefined, undefined, runner));
     const server = app.listen(0, "127.0.0.1");
     await once(server, "listening");
     t.after(() => server.close());
@@ -101,9 +115,9 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     assert.equal(get.total, 9);
     assert.deepEqual(get.items.map((item: any) => item.status), report.items.map((item: any) => item.status));
 
-    const selected = async (targets: unknown, includeAll = true) => {
+    const selected = async (targets: unknown, includeAll = true, execution?: Record<string, unknown>) => {
         const response = await fetch(base, { method: "POST", headers: { "content-type": "application/json" },
-            body: JSON.stringify({ targets, includeAll }) });
+            body: JSON.stringify({ targets, includeAll, execution }) });
         return { status: response.status, report: await response.json() as any };
     };
     const first = { nodeId: "h3-node", segmentId: "seg-ok" };
@@ -137,7 +151,39 @@ test("prerun 真端点：逐段绿/黄/红来自画布 H3 段与 media_files，�
     assert.equal(chain.report.failed, 1, "including the predecessor still does not bypass the selected Clip's validation");
 
 
-    // 只读证明：任务数 / 媒体数 / 制作稿行数完全不变，画布段内容不变。
+    const execution = { skipCompleted: true, params: { resolution: "1080p" } };
+    const locked = await selected([first], false, execution);
+    assert.equal(locked.report.ok, true, JSON.stringify(locked.report));
+    assert.match(locked.report.planHash, /^[a-f0-9]{64}$/);
+    assert.equal(scoped.report.planHash, undefined, "a legacy read does not represent an execution approval");
+    assert.notEqual((await selected([first], false, { ...execution, params: { resolution: "720p" } })).report.planHash, locked.report.planHash);
+    assert.notEqual((await selected([first], false, { skipCompleted: false, forceRegenerate: true, params: execution.params })).report.planHash, locked.report.planHash);
+    assert.equal((await selected([bad], false, execution)).report.planHash, undefined);
+    assert.equal((await selected(undefined, false, execution)).status, 400);
+
+    const patchClip = (nodeId: string, segmentId: string, patch: Record<string, unknown>) =>
+        db.applyCanvasProjectOperations("canvas", Number(db.getCanvasProjectRevision("canvas")),
+            [{ type: "update_h3_segment", nodeId, segmentId, patch }]);
+    patchClip("h3-second", "seg-next", { prompt: "只编辑未选中的 Clip" });
+    assert.equal((await selected([first], false, execution)).report.planHash, locked.report.planHash);
+    const batchRoute = new URL("/canvas/generation/batch", base);
+    const assertStaleBatch = async () => {
+        const staleResponse = await fetch(batchRoute, { method: "POST", headers: { "content-type": "application/json" },
+            body: JSON.stringify({ command: { mode: "video", operation: "h3-run", projectId: "canvas", ...execution, expectedPlanHash: locked.report.planHash }, targets: [first] }) });
+        assert.equal(staleResponse.status, 400);
+        const staleBatch = await staleResponse.json() as any;
+        assert.deepEqual(staleBatch.tasks, []);
+        assert.equal(staleBatch.failures[0].code, "STALE_H3_PREVIEW");
+    };
+    patchClip(first.nodeId, first.segmentId, { prompt: "相同 Clip ID，另一窗口已改正文。<Picture 1>" });
+    await assertStaleBatch();
+    assert.equal((db.getCanvasProject("canvas")!.nodes[0] as any).metadata.segments[0].prompt, "相同 Clip ID，另一窗口已改正文。<Picture 1>");
+    patchClip(first.nodeId, first.segmentId, { prompt: "角色进门。<Picture 1>" });
+    patchClip(first.nodeId, first.segmentId, { referenceBindings: [{ ...binding("image:hero"), storageKey: "image:replacement" }] });
+    await assertStaleBatch();
+    assert.equal((db.getCanvasProject("canvas")!.nodes[0] as any).metadata.segments[0].referenceBindings[0].storageKey, "image:replacement");
+
+    // 只读证明：任务数 / 媒体数 / 制作稿行数完全不变；两次人为改稿不启动任务。
     assert.deepEqual(db.db.prepare("SELECT COUNT(*) n FROM tasks").get(), before.tasks);
     assert.deepEqual(db.db.prepare("SELECT COUNT(*) n FROM media_files").get(), before.media);
     assert.deepEqual(db.db.prepare("SELECT COUNT(*) n FROM episode_productions").get(), before.drafts);

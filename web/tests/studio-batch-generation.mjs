@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 
 export async function checkStudioBatchGeneration(page, origin, theme) {
     page.setDefaultTimeout(12_000);
@@ -17,7 +18,7 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
             })),
         },
     }] };
-    const submissions = [];
+    const submissions = [], checks = [];
     await page.route("**/*", async route => {
         const request = route.request();
         const url = new URL(request.url());
@@ -29,9 +30,11 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
         if (url.pathname === "/canvas/projects/canvas0") data.project = canvas;
         if (url.pathname === "/drama/episodes/ep0/production") data.production = { episodeId: "ep0", revision: 1, draft: { director: { source } } };
         if (url.pathname === "/drama/episodes/ep0/prerun") {
-            const requestTargets = request.postDataJSON().targets;
-            Object.assign(data, { episodeId: "ep0", total: requestTargets.length, failed: 0, warnings: 0, notes: [], next: "", summary: "",
-                items: requestTargets.map((target, index) => ({ ...target, index, status: "ok" })) });
+            const input = request.postDataJSON();
+            const planHash = createHash("sha256").update(JSON.stringify(input)).digest("hex");
+            checks.push({ ...input, planHash });
+            Object.assign(data, { episodeId: "ep0", total: input.targets.length, failed: 0, warnings: 0, notes: [], next: "", summary: "", planHash,
+                items: input.targets.map((target, index) => ({ ...target, index, status: "ok" })) });
         }
         if (url.pathname === "/canvas/generation/batch") {
             const requestBody = request.postDataJSON();
@@ -80,5 +83,11 @@ export async function checkStudioBatchGeneration(page, origin, theme) {
     assert.equal(submissions[2].command.skipCompleted, false);
     assert.equal(submissions[2].command.forceRegenerate, true);
     assert.deepEqual(submissions[2].targets, targets);
+    assert.equal(checks.length, submissions.length);
+    for (const [i, submission] of submissions.entries()) {
+        const { skipCompleted, forceRegenerate, params, expectedPlanHash } = submission.command;
+        assert.deepEqual(JSON.parse(JSON.stringify({ skipCompleted, forceRegenerate, params })), checks[i].execution);
+        assert.equal(expectedPlanHash, checks[i].planHash);
+    }
     console.log("Chromium: mixed batch skips completed normally; opt-in re-shoot submits exactly the selected Clips after confirmation.");
 }

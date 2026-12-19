@@ -928,6 +928,8 @@ export type VideoPrerunItem = {
     note?: string;
 };
 export type VideoPrerunReport = {
+    /** Identity of the exact successful batch execution preflight. */
+    planHash?: string;
     ok: boolean;
     failed: number;
     warnings: number;
@@ -938,7 +940,8 @@ export type VideoPrerunReport = {
     summary: string;
     next: string;
 };
-export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }> } = {}, signal?: AbortSignal) {
+export function prerunEpisode(episodeId: string, options: { model?: string; includeAll?: boolean; targets?: Array<{ nodeId: string; segmentId: string }>;
+    execution?: Pick<CanvasGenerationCommand, "skipCompleted" | "forceRegenerate" | "params"> } = {}, signal?: AbortSignal) {
     return request<VideoPrerunReport>(
         "POST",
         `/drama/episodes/${encodeURIComponent(episodeId)}/prerun`,

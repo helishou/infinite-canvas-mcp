@@ -149,6 +149,8 @@ export type CanvasProductionStoryboardEditor = {
     nodeId: string;
     segmentId: string;
     segment: Record<string, unknown>;
+    /** Exact displayed Clip before the user changed a Shot. */
+    baselineSegment: Record<string, unknown>;
     /** Preserve authoritative Shot timing when this edit only changes frame bindings. */
     preserveShotDurations?: boolean;
     /** Skip the full canvas readback when the caller only needs the save receipt. */

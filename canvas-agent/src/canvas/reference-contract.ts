@@ -456,6 +456,28 @@ export function compileReferenceSubmission(project: Record<string, unknown>, seg
             sceneAuthoredOrdinals: Object.fromEntries(references.filter(ref => ref.mediaType === "image").map(ref => [ref.id, ref.ordinal])) } : {}) };
 }
 
+/** Only authored Shot slot values: archive URLs, UI labels and unrelated references are not edit identities. */
+export function clipStoryboardEditState(segment: Record<string, unknown>) {
+    const rows = Array.isArray(segment.storyboardShots) ? segment.storyboardShots.map(recordOf) : [];
+    const refs = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).map(recordOf)
+        .filter(ref => ref.role === "storyboard" || ref.role === "keyframe");
+    const byId = new Map(refs.map(ref => [String(ref.id || ""), ref]));
+    const boundIds = new Set(rows.map(slot => String(slot.referenceBindingId || "")));
+    const media = (ref: Record<string, unknown> = {}) => [
+        String(ref.id || ""), String(ref.storageKey || ref.url || ""), String(ref.sourceNodeId || ""),
+        String(ref.assetId || ""), ref.enabled !== false, String(ref.role || ""),
+    ];
+    return {
+        layout: canonicalProduction(rows.map(slot => [String(slot.id || ""), Number(slot.duration)])),
+        slots: new Map(rows.map(slot => {
+            const id = String(slot.referenceBindingId || "");
+            return [String(slot.id || ""), canonicalProduction([id, media(byId.get(id))])] as const;
+        })),
+        unbound: canonicalProduction(refs.filter(ref => !boundIds.has(String(ref.id || ""))).map(media)
+            .sort((a, b) => String(a[0]).localeCompare(String(b[0])))),
+    };
+}
+
 /** Baseline of the ordinary slots an H3 full-list edit can overwrite. */
 export function clipReferenceEditFingerprint(segment: Record<string, unknown>) {
     const ordinary = referenceBindingsOf(segment).bindings.filter(ref => !["storyboard", "keyframe"].includes(ref.role));

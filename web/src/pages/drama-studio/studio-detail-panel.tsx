@@ -2558,7 +2558,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
     const [includeCompleted, setIncludeCompleted] = useState(false);
     // 生成前只读体检：结果只在本组件展示，不回写制作稿/画布，也不触发任何生成任务。
     const [batchReview, setBatchReview] = useState<{ owner: string; report: VideoPrerunReport } | null>(null);
-    type BatchApproval = { scope: string; targets: BatchPrerunTarget[]; force?: boolean };
+    type BatchApproval = { scope: string; targets: BatchPrerunTarget[]; force?: boolean; planHash?: string };
     const [batchApproval, setBatchApproval] = useState<BatchApproval | null>(null);
     const [batchSettingsRevision, setBatchSettingsRevision] = useState(0);
     const batchSettingsRevisionRef = useRef(0);
@@ -2843,6 +2843,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             || (approval && approval.scope !== batchScope)) return void message.warning("所选段或设置已变化，请重新体检");
         const resolution = batchVideoResolution ? batchResolutionParam(batchVideoResolution) : null;
         if (batchVideoResolution && !resolution) return void message.error("分辨率档位无法解析，请重新选择");
+        const execution = { ...batchGenerationFlags(force), ...(resolution ? { params: { resolution: resolution.resolution } } : {}) };
 
         const controller = new AbortController();
         batchAbortRef.current = controller;
@@ -2886,11 +2887,15 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             }
             setBatchPhase(`体检中…（${targetsForReview.length} 段）`);
             const review = await reviewStudioBatchPrerun(ep.id, targetsForReview,
-                targets => prerunEpisode(ep.id, { targets }, controller.signal), assertCurrent);
+                targets => prerunEpisode(ep.id, { targets, execution }, controller.signal), assertCurrent);
+            if (review.eligible.length && !review.planHash) throw new Error("后端未返回本次生成计划确认，请刷新制作台或更新后端后重试；未提交任务");
+            if (approval?.planHash && review.planHash && review.planHash !== approval.planHash) {
+                throw new Error("已通过体检的 Clip 输入有变化，请重新体检；未提交任务");
+            }
             if (review.failures.length) {
                 setBatchReview({ owner: batchOwner, report: review.report });
                 if (review.eligible.length) {
-                    setBatchApproval({ scope: batchScope, targets: review.eligible, force });
+                    setBatchApproval({ scope: batchScope, targets: review.eligible, force, planHash: review.planHash });
                     message.warning(`体检有 ${review.failures.length} 段未通过，尚未提交视频。可确认后只提交通过的 ${review.eligible.length} 段`);
                 } else {
                     message.error(prerunBlockedMessage(ep.no ? `第${ep.no}集` : "", review.failures));
@@ -2914,8 +2919,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
             // Keep the selected Clips in one run so the backend can account for
             // predecessors that will be regenerated before tail-frame consumers.
             const result = await startCanvasGenerationBatch({
-                mode: "video", operation: "h3-run", projectId: ep.canvasId, ...batchGenerationFlags(force),
-                ...(resolution ? { params: { resolution: resolution.resolution } } : {}),
+                mode: "video", operation: "h3-run", projectId: ep.canvasId, ...execution,
+                expectedPlanHash: review.planHash,
             }, targets.map(({ nodeId, segmentId }) => ({ nodeId, segmentId })), controller.signal);
             confirmedPlans = result.tasks.reduce((sum, task) => sum + Number(task.plans ?? 0), 0);
             const ok = result.tasks.length;

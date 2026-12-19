@@ -46,12 +46,12 @@ export class H3RunPlanner {
     }
 
     /** Public preview stays read-only and does not expose internal execution plans. */
-    preview(input: H3RunInput, inspectedReferenceDigests?: Map<string, string>) {
-        return this.inspect(normalizeInput(input), inspectedReferenceDigests).preview;
+    preview(input: H3RunInput, inspectedReferenceDigests?: Map<string, string>, derived?: ReturnType<H3RunPlanner["projectWithDerivedStoryboard"]>) {
+        return this.inspect(normalizeInput(input), inspectedReferenceDigests, derived).preview;
     }
 
-    private inspect(normalized: H3RunInput, inspectedReferenceDigests?: Map<string, string>) {
-        const { project, stale: staleStoryboard, missingTiming } = this.projectWithDerivedStoryboard(normalized.projectId);
+    private inspect(normalized: H3RunInput, inspectedReferenceDigests?: Map<string, string>, derived?: ReturnType<H3RunPlanner["projectWithDerivedStoryboard"]>) {
+        const { project, stale: staleStoryboard, missingTiming } = derived ?? this.projectWithDerivedStoryboard(normalized.projectId);
         if (!project) throw new Error(`画布不存在: ${normalized.projectId}`);
         const defaults = this.clips.defaults();
         const requirements = this.stores.projects.getH3ProductionRequirements?.(normalized.projectId) || null;
@@ -120,9 +120,10 @@ export class H3RunPlanner {
                 }
                 return digest;
             };
+            const previous = (metadata.segments as H3Segment[])[plan.segmentIndex - 1];
             try {
                 projection = projectH3Submission({ project, segment, defaults, sceneDigest: sceneDigestFor }, effective.params,
-                    this.stores.settings.get("ai.config"), (metadata.segments as H3Segment[])[plan.segmentIndex - 1]);
+                    this.stores.settings.get("ai.config"), previous);
                 if (projection.composite) assertStoryboardPanelsAvailable(projection.composite, projection.editableReferences, this.stores.media);
                 for (const { storageKey } of projection.editableReferences) if (storageKey) digestFor(storageKey);
             }
@@ -135,20 +136,25 @@ export class H3RunPlanner {
             const clip = { nodeId: plan.nodeId, segmentId: plan.segmentId, savedRuntime: Object.fromEntries(H3_PARAM_KEYS.filter(key => segment[key] !== undefined).map(key => [key, segment[key]])), effectiveRuntime: params, parameterSources: sources, policy,
                 expectedDimensions: { firstPass: estimateH3Dimensions(params), final: estimateH3Dimensions(params, params.latentUpscaleEnabled === true) },
                 promptHash: stableH3Fingerprint(projectedPrompt ?? segment.prompt ?? ''), referenceMap: submissionRefs.map(ref => ({ id: ref.id, token: ref.token, role: ref.role, subjectId: ref.subjectId, sourceNodeId: ref.sourceNodeId, storageKey: ref.storageKey })) };
-            return { segment, clip };
+            const continuation = previous && (previous.tailFrameContinuation === true || previous.videoContinuation === true || plan.continuation)
+                ? { id: previous.id, tail: previous.tailFrameContinuation === true, video: previous.videoContinuation === true,
+                    result: previous.resultStorageKey || previous.result, anchor: previous.tailFrameContinuation === true ? previous.tailFrameAnchor?.storageKey : undefined }
+                : undefined;
+            return { segment, clip, continuation, submissionRefs };
         });
         const clips = inspected.map(({ clip }) => clip);
         const planHash = stableH3Fingerprint({ projectId: normalized.projectId,
-            selection: { nodeId: normalized.nodeId, nodeIds: normalized.nodeIds, segmentId: normalized.segmentId, segmentIndex: normalized.segmentIndex, endSegmentId: normalized.endSegmentId,
-                runFromCurrent: normalized.runFromCurrent, skipCompleted: normalized.skipCompleted, forceRegenerate: normalized.forceRegenerate },
-            clips: inspected.map(({ clip, segment }) => {
-                return { nodeId: clip.nodeId, segmentId: clip.segmentId, promptHash: clip.promptHash,
-                    params: Object.fromEntries(Object.entries(clip.effectiveRuntime).filter(([key]) => (H3_PARAM_KEYS as readonly string[]).includes(key))),
+            selection: { nodeId: normalized.nodeId, nodeIds: normalized.nodeIds, segmentId: normalized.segmentId, segmentIds: normalized.segmentIds,
+                segmentIndex: normalized.segmentIndex, endSegmentId: normalized.endSegmentId, runFromCurrent: normalized.runFromCurrent,
+                skipCompleted: normalized.skipCompleted, forceRegenerate: normalized.forceRegenerate },
+            clips: inspected.map(({ clip, segment, continuation, submissionRefs }) => {
+                return { nodeId: clip.nodeId, segmentId: clip.segmentId, targetId: recordOf(segment.productionClipProjection).targetId,
+                    promptHash: clip.promptHash, continuation,
+                    params: Object.fromEntries(Object.entries(clip.effectiveRuntime).filter(([key]) => (H3_PARAM_KEYS as readonly string[]).includes(key) || key === "resolution")),
                     storyboard: segment.storyboardShots || [], composite: segment.storyboardCompositeEnabled === true,
-                    references: clip.referenceMap.map(reference => {
+                    references: clip.referenceMap.map((reference, index) => {
                         const key = String(reference.storageKey || "");
-                        if (!key) return { ...reference, sha256: null };
-                        return { ...reference, sha256: digestFor(key) || null };
+                        return { ...reference, url: key ? undefined : submissionRefs[index].url, sha256: key ? digestFor(key) || null : null };
                     }),
                 };
             }),

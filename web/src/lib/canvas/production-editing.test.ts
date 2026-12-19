@@ -150,7 +150,7 @@ test("storyboard writeback resolves its exact production owner without a mounted
     t.after(() => { globalThis.fetch = originalFetch; });
     const live = node();
     const projection = live.metadata!.segments![0].productionClipProjection;
-    const request = { nodeId: "H3", segmentId: "canvas-clip", segment: {
+    const request = { nodeId: "H3", segmentId: "canvas-clip", baselineSegment: live.metadata!.segments![0], segment: {
         id: "canvas-clip", productionClipProjection: projection,
         storyboardShots: [{ id: "s1", duration: .5 }, { id: "s2", duration: .5 }],
     } };
@@ -160,6 +160,7 @@ test("storyboard writeback resolves its exact production owner without a mounted
         const path = new URL(String(input)).pathname;
         if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner } });
         if (path.endsWith("/canvas/projects/canvas")) return Response.json({ ok: true, project: { revision: 3, nodes: [live] } });
+        if (path.endsWith("/storyboard-track")) return Response.json({ ok: true, tracks: {} });
         if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: formalDirector() } } });
         if (path.endsWith("/ops")) {
             writes.push({ path, body: JSON.parse(String(init?.body)) });
@@ -181,6 +182,43 @@ test("storyboard writeback resolves its exact production owner without a mounted
     assert.equal(writes.length, 2);
 });
 
+test("storyboard writeback patches only edited shots after a concurrent Studio change", async t => {
+    const originalFetch = globalThis.fetch;
+    t.after(() => { globalThis.fetch = originalFetch; });
+    const live = node();
+    const clip = live.metadata!.segments![0];
+    const image = (id: string, storageKey: string) => ({ id, assetId: id, label: id, role: "storyboard", mediaType: "image", enabled: true, storageKey });
+    const shots = [{ id: "s1", duration: .5, referenceBindingId: "one" }, { id: "s2", duration: .5, referenceBindingId: "two" }];
+    const baselineSegment = { ...clip, storyboardShots: shots, referenceBindings: [image("one", "first.png"), image("two", "second.png")] };
+    const segment = { ...baselineSegment, storyboardShots: [shots[0], { id: "s2", duration: .5 }], referenceBindings: [image("one", "first.png")] };
+    let latest = baselineSegment.referenceBindings;
+    let conflict = false;
+    const writes: any[] = [];
+    globalThis.fetch = async (input, init) => {
+        const path = new URL(String(input)).pathname;
+        if (path.endsWith("/production-context")) return Response.json({ context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
+        if (path.endsWith("/canvas/projects/canvas")) return Response.json({ project: { revision: 3, nodes: [live] } });
+        if (path.endsWith("/production")) return Response.json({ production: { revision: 10, draft: { director: formalDirector() } } });
+        if (path.endsWith("/storyboard-track")) return Response.json({ tracks: { "canvas-clip": { storyboardShots: shots, referenceBindings: latest, duration: 1 } } });
+        if (path.endsWith("/ops")) { writes.push(JSON.parse(String(init!.body))); return Response.json({ production: {} }); }
+        throw new Error("unexpected path " + path);
+    };
+    const service = createProductionEditing("canvas", () => live, async () => {
+        latest = [image("one", "new-first.png"), image("two", conflict ? "new-second.png" : "second.png")];
+    });
+    assert.equal((await service.replaceStoryboardTrack({ nodeId: "H3", segmentId: String(clip.id), baselineSegment, segment })).sourceSaved, true);
+    const [op] = writes[0].ops;
+    assert.equal(writes[0].expectedRevision, 10);
+    assert.equal(op.patch, true);
+    assert.deepEqual(op.shots.map((shot: { id: string }) => shot.id), ["s2"]);
+    assert.deepEqual(Object.keys(op.shotInputs), ["s2"]);
+    assert.deepEqual(op.removedStoryboardBindingIds, ["two"]);
+    assert.equal(op.segment, undefined);
+    conflict = true;
+    await assert.rejects(service.replaceStoryboardTrack({ nodeId: "H3", segmentId: String(clip.id), baselineSegment, segment }),
+        /分镜已在别处修改|storyboard changed elsewhere/i);
+    assert.equal(writes.length, 1);
+});
 test("H3 owner edit translates only the exact old canvasEdit validator rejection, without retrying", async t => {
     const originalFetch = globalThis.fetch;
     const originalLanguage = i18n.language;
@@ -196,12 +234,13 @@ test("H3 owner edit translates only the exact old canvasEdit validator rejection
         calls.push({ path, method: init?.method, payload: init?.body ? JSON.parse(String(init.body)) : null });
         if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner: { kind: "episode", id: "ep" } } });
         if (path.endsWith("/canvas/projects/canvas")) return Response.json({ ok: true, project: { revision: 3, nodes: [live] } });
+        if (path.endsWith("/storyboard-track")) return Response.json({ ok: true, tracks: {} });
         if (path.endsWith("/production")) return Response.json({ ok: true, production: { revision: 7, draft: { director: formalDirector() } } });
         if (path.endsWith("/ops")) return Response.json(responseBody, { status: responseStatus });
         throw new Error("unexpected path " + path);
     };
     const referenceRequest = { nodeId: "H3", segmentId: "canvas-clip", targetId: "SOURCE_C4", referenceBaseline: clipReferenceEditFingerprint(live.metadata!.segments![0]), order: ["r1"], additions: [{ id: "r1" }] };
-    const storyboardRequest = { nodeId: "H3", segmentId: "canvas-clip", segment: {
+    const storyboardRequest = { nodeId: "H3", segmentId: "canvas-clip", baselineSegment: live.metadata!.segments![0], segment: {
         id: "canvas-clip", productionClipProjection: live.metadata!.segments![0].productionClipProjection,
         storyboardShots: [{ id: "s1", duration: .5 }, { id: "s2", duration: .5 }],
     } };

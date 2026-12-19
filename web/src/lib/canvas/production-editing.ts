@@ -1,7 +1,7 @@
 import i18n from "@/i18n";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
-import { clipReferenceEditFingerprint } from "@basketikun/canvas-agent/reference-contract";
+import { clipReferenceEditFingerprint, clipStoryboardEditState } from "@basketikun/canvas-agent/reference-contract";
 import { productionSceneEntries, shotStoryboardKeyframe, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 import { nanoid } from "nanoid";
 import { applyProductionCompilation, BackendApiError, compileProduction, editEpisodeProduction, fetchBackendProject, fetchCanvasStoryboardTracks, fetchEpisodeProduction, fetchProductionCanvasContext, fetchProductionCompilation, fetchProductionWorkbench, prepareProductionTargets, type ProductionCompilationStatus, type ProductionTarget } from "@/services/backend-api";
@@ -34,6 +34,9 @@ function forgetPendingCompile(key: string) {
     try { sessionStorage.removeItem(PENDING_COMPILE_PREFIX + key); } catch { /* 忽略存储不可用 */ }
 }
 const rows = (value: unknown): Array<Record<string, any>> => Array.isArray(value) ? value : [];
+const canonicalReferenceMedia = (ref?: Record<string, unknown>) => JSON.stringify([
+    ref?.storageKey || ref?.url || "", ref?.sourceNodeId || "", ref?.assetId || "",
+]);
 
 function storyboardKeyframeForSlot(frame: Record<string, any>, slotId: string) {
     return String(frame.id || "").startsWith(`KF:${slotId}:`);
@@ -94,7 +97,7 @@ export function sourceSegmentForCanvasClip(nodes: Array<{ id: string; metadata?:
     return matches[0].targetId;
 }
 
-export function buildDirectorClipStoryboardOperation(director: DirectorProduction, groupId: string, input: CanvasProductionStoryboardEditor, previousSegment?: Record<string, unknown>, projectId?: string): Extract<ProductionOperation, { type: "replace_director_clip_storyboard" }> {
+export function buildDirectorClipStoryboardOperation(director: DirectorProduction, groupId: string, input: Omit<CanvasProductionStoryboardEditor, "baselineSegment">, previousSegment?: Record<string, unknown>, projectId?: string): Extract<ProductionOperation, { type: "replace_director_clip_storyboard" }> {
     const source = director.source as Record<string, any>;
     const planned = (Array.isArray(source.segments) ? source.segments : []).find((segment: Record<string, any>) => segment.id === groupId);
     if (!planned) throw new Error("CLIP_NOT_FOUND: 制作台 Clip 不存在");
@@ -147,7 +150,10 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
     if (v2 && Array.isArray(source.script_scenes) && source.script_scenes.length && !sceneId) throw new Error("SCENE_ARCHIVE_OCCURRENCE_AMBIGUOUS: 无法唯一确认该 Clip 的场次");
     let cursor = startFrame;
     for (const [index, slot] of storyboard.entries()) {
-        const existing = preserveShotDurations ? oldShots[index] : originalById.get(String(slot.id));
+        const existing = originalById.get(String(slot.id));
+        if (preserveShotDurations && existing !== oldShots[index]) {
+            throw new Error("STORYBOARD_TIMING_PRESERVATION_MISMATCH: 镜头身份或顺序已变化");
+        }
         const shotId = preserveShotDurations ? String(existing!.id) : String(slot.id);
         let next: Record<string, any>;
         if (v2) {
@@ -524,9 +530,76 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
         const projection = clip?.productionClipProjection;
         const nextProjection = (input.segment.productionClipProjection || {}) as Record<string, unknown>;
         if (!clip || typeof projection?.targetId !== "string" || nextProjection.targetId && nextProjection.targetId !== projection.targetId) throw new Error("STORYBOARD_PROJECTION_MISMATCH");
-        const request = { ...input, segment: { ...input.segment, productionClipProjection: projection } };
         const { owner, production, director } = await readFormalOwner(projection.targetId);
-        const operation = buildDirectorClipStoryboardOperation(director, projection.targetId, request, clip, projectId);
+        // Use the same source-derived projection that the editor saw. Read it
+        // after the owner revision: a subsequent owner change is still caught
+        // by the atomic write, even if it occurred during this read.
+        const { tracks } = await fetchCanvasStoryboardTracks(projectId, input.nodeId);
+        const track = tracks[input.segmentId];
+        const current = { ...clip, ...track };
+        const baseline = clipStoryboardEditState(input.baselineSegment);
+        const fresh = clipStoryboardEditState(current);
+        const edited: Record<string, unknown> = { ...input.segment, productionClipProjection: projection };
+        const next = clipStoryboardEditState(edited);
+        const structureChanged = baseline.layout !== next.layout;
+        const changedShots = new Set([...baseline.slots].filter(([id, state]) => next.slots.get(id) !== state).map(([id]) => id));
+        const conflict = () => {
+            if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));
+            return new Error(i18n.t("canvasRecovery.h3StoryboardConflict"));
+        };
+        if (input.baselineSegment.id !== input.segmentId
+            || (input.baselineSegment.productionClipProjection as Record<string, unknown> | undefined)?.targetId !== projection.targetId
+            || (structureChanged && (baseline.layout !== fresh.layout || baseline.unbound !== fresh.unbound))
+            || [...baseline.slots].some(([id, state]) => (structureChanged || changedShots.has(id)) && state !== fresh.slots.get(id))) {
+            throw conflict();
+        }
+        const unboundOnlyEdit = !structureChanged && !changedShots.size && baseline.unbound !== next.unbound;
+        if (unboundOnlyEdit) {
+            if (baseline.layout !== fresh.layout || baseline.unbound !== fresh.unbound
+                || [...baseline.slots].some(([id, state]) => state !== fresh.slots.get(id))) throw conflict();
+            const previousOrphans = new Set(JSON.parse(baseline.unbound).map((row: unknown) => JSON.stringify(row)));
+            if (JSON.parse(next.unbound).some((row: unknown) => !previousOrphans.has(JSON.stringify(row)))) throw conflict();
+        }
+        if (!structureChanged && !changedShots.size && !unboundOnlyEdit) return { sourceSaved: true };
+        let operation;
+        if (structureChanged || unboundOnlyEdit) {
+            operation = buildDirectorClipStoryboardOperation(director, projection.targetId, { ...input, segment: edited }, current, projectId);
+        } else {
+            // Patch only the targeted Shot IDs. Other slots may have been
+            // replaced, inserted or adjusted while this edit waited to flush.
+            const desired = new Map(rows(edited.storyboardShots).map(slot => [String(slot.id), slot]));
+            const desiredRefs = new Map(rows(edited.referenceBindings).map(ref => [String(ref.id), ref]));
+            const storyboardShots = rows(current.storyboardShots).map(slot => {
+                if (!changedShots.has(String(slot.id))) return slot;
+                const bindingId = desired.get(String(slot.id))?.referenceBindingId;
+                return { ...slot, referenceBindingId: bindingId };
+            });
+            const refs = new Map(rows(current.referenceBindings).map(ref => [String(ref.id), ref]));
+            for (const slot of storyboardShots) {
+                if (!changedShots.has(String(slot.id)) || !slot.referenceBindingId) continue;
+                const id = String(slot.referenceBindingId), desiredRef = desiredRefs.get(id);
+                if (!desiredRef) throw conflict();
+                // Two slots may point at the same binding. A replacement of
+                // its media must not change a slot the user didn't edit.
+                if (storyboardShots.some(other => other !== slot && other.referenceBindingId === id && !changedShots.has(String(other.id)))
+                    && fresh.slots.get(String(slot.id)) !== next.slots.get(String(slot.id))
+                    && canonicalReferenceMedia(refs.get(id)) !== canonicalReferenceMedia(desiredRef)) throw conflict();
+                refs.set(id, desiredRef);
+            }
+            const activeIds = new Set(storyboardShots.map(slot => String(slot.referenceBindingId || "")));
+            for (const slot of rows(current.storyboardShots)) {
+                const id = String(slot.referenceBindingId || "");
+                if (id && changedShots.has(String(slot.id)) && !activeIds.has(id)) refs.delete(id);
+            }
+            const full = buildDirectorClipStoryboardOperation(director, projection.targetId, { ...input,
+                preserveShotDurations: true, segment: { ...current, storyboardShots, referenceBindings: [...refs.values()] } }, current, projectId);
+            const { segment: _segment, ...fields } = full;
+            operation = { ...fields, patch: true,
+                shots: full.shots.filter(shot => changedShots.has(String(shot.id))),
+                shotInputs: Object.fromEntries(Object.entries(full.shotInputs || {}).filter(([id]) => changedShots.has(id))),
+                keyframeBindings: full.keyframeBindings?.filter(binding => changedShots.has(binding.shotId)),
+            };
+        }
         // Both the standalone Canvas and the Studio overlay use the exact same
         // revision-checked owner command. Neither depends on a mounted editor.
         await editAtomicCanvasClip(owner, production.revision, { ...operation,
