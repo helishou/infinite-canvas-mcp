@@ -35,6 +35,7 @@ try {
     let planSalt = "";
     let missingFirst = false;
     let alreadyCompleted = false;
+    let aggregateOnly = false;
     let paused = false;
     let resumes = 0;
     page.on("pageerror", error => errors.push(error.message));
@@ -65,15 +66,24 @@ try {
             Object.assign(json, { episodeId: ep.id, ok: failed === 0, total: items.length, warnings: 0, failed, items, notes: [], next: "", planHash });
         }
         if (url.pathname === "/canvas/generation/batch") {
-            submits.push(request.postDataJSON());
-            const planned = alreadyCompleted && !submits.at(-1).command.forceRegenerate ? 0 : 1;
-            Object.assign(json, { tasks: [{ taskId: "synthetic-task", plans: planned }], failures: [] });
+            const submitted = request.postDataJSON();
+            submits.push(submitted);
+            const reused = alreadyCompleted && !submitted.command.forceRegenerate;
+            const outcomes = submitted.targets.map(target => ({ ...target, status: reused ? "reused" : "scheduled" }));
+            const [first] = submitted.targets;
+            Object.assign(json, { tasks: [{ ...first, taskId: "synthetic-task", plans: reused ? 0 : submitted.targets.length,
+                nodeIds: [...new Set(submitted.targets.map(target => target.nodeId))],
+                segmentIds: submitted.targets.map(target => target.segmentId),
+                ...(aggregateOnly ? {} : { outcomes }),
+            }], failures: [] });
         }
         return route.fulfill({ json });
     });
     await page.goto(origin + "/tests/studio-refresh.html?dramaId=demo&episodeId=ep4&workspace=shots");
     await page.locator("[data-studio-segment-board]").waitFor();
-    const toggle = (i) => page.getByRole("checkbox", { name: "选择第 " + i + " 段", exact: true }).click();
+    const checkbox = i => page.getByRole("checkbox", { name: "选择第 " + i + " 段", exact: true });
+    const toggle = i => checkbox(i).click();
+    const firstCard = page.locator('[data-segment="story-a"]');
     const generateButton = page.locator("[data-studio-segment-batch-generate]");
     const generate = async (n) => {
         assert.match(await generateButton.innerText(), new RegExp(`提交生成 · ${n} 段待检查`));
@@ -82,6 +92,8 @@ try {
     await toggle(1);
     await generate(1);
     await page.getByText(/已提交 1 段视频生成/).first().waitFor();
+    await firstCard.locator('[data-studio-segment-dispatch="scheduled"]').waitFor();
+    assert.equal(await checkbox(1).isChecked(), false, "an exact scheduled receipt clears only that Clip");
     assert.deepEqual(preflights[0].targets, [targets[0]], "preflight must carry the exact selected canvas Clip, never the whole episode");
     assert.deepEqual(submits.map(call => call.targets), [[targets[0]]]);
 
@@ -155,6 +167,7 @@ try {
     await toggle(2);
     alreadyCompleted = true;
     await generate(1);
+    await firstCard.locator('[data-studio-segment-dispatch="reused"]').waitFor();
     const hardRetry = page.getByRole("button", { name: "强制重拍", exact: true });
     await hardRetry.waitFor();
     assert.equal(submits.length, 3);
@@ -183,6 +196,16 @@ try {
     await page.getByText(/已提交 1 段视频生成/).first().waitFor();
     assert.equal(resumes, 1);
     assert.equal(submits.length, 5);
+    assert.deepEqual(submits.at(-1).targets, [targets[0]]);
+
+    // An aggregate can confirm the number of plans but cannot confirm this Clip.
+    aggregateOnly = true;
+    await checkbox(2).uncheck();
+    await checkbox(1).check();
+    await generate(1);
+    await firstCard.locator('[data-studio-segment-dispatch="unconfirmed"]').waitFor();
+    assert.equal(await checkbox(1).isChecked(), true, "the Clip stays selected without a matched receipt");
+    assert.equal(submits.length, 6, "an unknown result never replays the request");
     assert.deepEqual(submits.at(-1).targets, [targets[0]]);
     assert.deepEqual(errors, []);
     console.log("PASS: exact partial approval, continuity, old scope, resolution change, deleted target, force replay, and pause consequences");
