@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Button, Modal } from "antd";
 import { AudioLines } from "lucide-react";
+import { useTranslation } from "react-i18next";
 import { backendMediaUrl, request } from "@/services/backend-api";
 
 type AuditLine = {
@@ -32,11 +33,11 @@ type AuditResponse = {
 type Clip = { targetId: string; storageKey: string; label: string };
 
 const lineLabels: Record<AuditLine["status"], string> = {
-    matched: "已听到", suspected_omission: "疑似漏台词", suspected_truncation: "疑似截断",
+    matched: "转录相符", suspected_omission: "疑似漏台词", suspected_truncation: "疑似截断",
     timing_mismatch: "时窗偏差", inconclusive: "待复听",
 };
 const reportLabels: Record<AuditReport["status"], string> = {
-    matched: "未发现明显漏句", review: "有疑点待复听", inconclusive: "语音证据不足", no_dialogue: "无正式对白",
+    matched: "dialogueAudit.matched", review: "dialogueAudit.review", inconclusive: "dialogueAudit.inconclusive", no_dialogue: "dialogueAudit.noDialogue",
 };
 const fmtTime = (time: number | null) => time == null ? "—" : `${time.toFixed(1)} 秒`;
 const keyFor = (ep: string, clip: Clip | undefined) => clip ? JSON.stringify([ep, clip.targetId, clip.storageKey]) : "";
@@ -48,6 +49,7 @@ const delay = (ms: number, signal: AbortSignal) => new Promise<void>((resolve, r
 });
 
 export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episodeId: string; clip?: Clip; pausePreview?: () => void }) {
+    const { t } = useTranslation();
     const activeRun = useRef<AbortController | null>(null);
     const video = useRef<HTMLVideoElement>(null);
     const [opened, setOpened] = useState<Clip>();
@@ -122,10 +124,11 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episode
         <>
             <button type="button" disabled={!clip} onClick={() => void start()}
                 className="flex h-8 w-full items-center justify-center gap-1 rounded-md border border-border text-[11px] text-muted-foreground transition hover:bg-muted disabled:opacity-40"
-                data-studio-dialogue-audit title={clip ? "核对当前段成片中的实际对白" : "先选择一个有成片的段"}>
-                <AudioLines className="size-3.5" aria-hidden /> 对白复核
+                data-studio-dialogue-audit title={t(clip ? "dialogueAudit.description" : "dialogueAudit.selectClip")}>
+                <AudioLines className="size-3.5 shrink-0" aria-hidden /> {t("dialogueAudit.title")}
             </button>
-            <Modal open={Boolean(opened)} onCancel={close} title={`对白复核 · ${opened?.label || ""}`} footer={null} width={670} destroyOnHidden>
+            <Modal open={Boolean(opened)} onCancel={close} title={`${t("dialogueAudit.title")} · ${opened?.label || ""}`} footer={null} width={670} destroyOnHidden>
+                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("dialogueAudit.scope")}</p>
                 {opened && (changed
                     ? <p role="status" className="text-sm text-muted-foreground">当前段或采用版本已变化。关闭后重新选择要核对的成片。</p>
                     : <div className="space-y-3">
@@ -135,14 +138,14 @@ export function StudioDialogueAudit({ episodeId, clip, pausePreview }: { episode
                         {status ? <p role="status" className="text-sm text-muted-foreground">{status}</p> : null}
                         {busy ? null : report && (
                             <section aria-label="逐句核对" className="space-y-2">
-                                <div className="text-sm font-semibold">{reportLabels[report.status]}</div>
+                                <div className="text-sm font-semibold">{t(reportLabels[report.status])}</div>
                                 <p className="text-xs text-muted-foreground">{report.note || "自动识别可能误判同音字，请结合听感复核。"}</p>
                                 <ol className="max-h-72 space-y-1.5 overflow-y-auto">
                                     {report.lines.map((line, index) => (
                                         <li key={line.id || index} className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-md border border-border px-2 py-1.5">
                                             <div className="min-w-0 space-y-0.5">
                                                 <p className="break-words text-sm">{line.text}</p>
-                                                <p className="text-xs text-muted-foreground">{lineLabels[line.status]} · 计划 {fmtTime(line.expectedStart)}–{fmtTime(line.expectedEnd)}{line.heardStart !== null ? ` · 听到 ${fmtTime(line.heardStart)}–${fmtTime(line.heardEnd)}` : ""}</p>
+                                                <p className="text-xs text-muted-foreground">{lineLabels[line.status]} · 计划 {fmtTime(line.expectedStart)}–{fmtTime(line.expectedEnd)}{line.heardStart !== null ? ` · 转录 ${fmtTime(line.heardStart)}–${fmtTime(line.heardEnd)}` : ""}</p>
                                                 {line.heardText && line.status !== "matched" ? <p className="break-words text-xs text-muted-foreground">识别：{line.heardText}</p> : null}
                                                 {line.status !== "matched" && line.message ? <p className="text-xs text-muted-foreground">{line.message}</p> : null}
                                             </div>

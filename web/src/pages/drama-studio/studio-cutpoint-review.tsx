@@ -145,6 +145,7 @@ export function StudioCutpointReview(props: Props) {
         </button>
         <Modal open={open} title={t("cutpoint.title")} footer={null} width={850} onCancel={() => setOpen(false)}>
             {open && <>
+                <p className="mb-3 text-xs leading-relaxed text-muted-foreground">{t("cutpoint.scope")}</p>
                 <label className="mb-3 flex items-center gap-2 text-xs">{t("cutpoint.pair")}
                     <select className="rounded border border-border bg-background px-2 py-1" value={index} onChange={e => setPick(Number(e.target.value))}>
                         {segments.slice(1).map((seg, i) => <option key={seg.id} value={i}>Clip {i + 1} → Clip {i + 2}</option>)}
