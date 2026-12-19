@@ -499,7 +499,7 @@ export function deriveSegmentStates(
     const segments = draft?.director?.source?.segments;
     const result = new Map<string, SegmentState>();
     if (!Array.isArray(segments)) return result;
-    const edges = new Map((Array.isArray(draft.director.boundaries) ? draft.director.boundaries : [])
+    const edges = new Map<string, boolean>((Array.isArray(draft.director.boundaries) ? draft.director.boundaries : [])
         .map((edge: any) => [JSON.stringify([edge.from, edge.to]), edge.tailFrame === true] as const));
     for (const [index, segment] of segments.entries()) {
         const id = str(segment?.id);
