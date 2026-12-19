@@ -7,12 +7,12 @@ function shot(id: string, storyOrder: number, timelineId = "main") {
     return { id, timeline_id: timelineId, story_order: storyOrder, duration_frames: 48, visual: id, subject_usages: [], keyframes: [], utterance_refs: [] };
 }
 
-function director(segmentGroups: Array<Record<string, any>>) {
+function director(segmentGroups: Array<Record<string, any>>, shotCount = 4) {
     const source = {
         version: 2,
         prompt_assembly: { version: 2 }, project_id: "project", fps_num: 24, fps_den: 1,
         character_registry: [], scene_registry: [], subject_registry: [], utterances: [], asset_plan: [], asset_cards: [],
-        shots: [shot("S1", 0), shot("S2", 1), shot("S3", 2), shot("S4", 3)],
+        shots: Array.from({ length: shotCount }, (_, index) => shot(`S${index + 1}`, index)),
         segments: segmentGroups,
         ledger: { contract_version: 2, facts: [], timelines: [{ id: "main" }], initial: [], events: [], requirements: [], coverage: [] },
     };
@@ -141,4 +141,30 @@ test("locked Clips reject both a split and a merge atomically", () => {
             error => (error as any).diagnostics?.some((item: any) => item.code === "CLIP_LOCKED"));
         assert.deepEqual(value, before);
     }
+});
+
+test("splitting and remerging the middle Clip preserves both exterior transitions by Shot pair", () => {
+    const leftShots = ["S1", "S2"], middleShots = ["S3", "S4", "S5", "S6"], rightShots = ["S7", "S8"];
+    const value = director([
+        { id: "A", shot_ids: leftShots },
+        { id: "B", shot_ids: middleShots },
+        { id: "C", shot_ids: rightShots },
+    ], 8);
+    const left = { from: "A", to: "B", tailFrame: false, motionContext: false, videoContinuation: false, reason: "硬切，不接续" };
+    const right = { from: "B", to: "C", tailFrame: false, motionContext: true, videoContinuation: true, reason: "保留动作与视频接续" };
+    value.boundaries = [left, right];
+    const ids = () => (value.source.segments as Array<{id: string}>).map(clip => clip.id);
+    repartitionDirectorClips(value, { shotIds: middleShots, segments: [
+        { shot_ids: middleShots.slice(0, 2) }, { shot_ids: middleShots.slice(2) },
+    ] });
+    const [, first, second] = ids();
+    assert.deepEqual(value.boundaries[0], { ...left, to: first });
+    assert.deepEqual(value.boundaries[2], { ...right, from: second });
+    assert.deepEqual(value.boundaries[1], {
+        from: first, to: second, tailFrame: true, motionContext: false, videoContinuation: false,
+        reason: "默认引用前段尾帧承接下一 Clip 的动作与场景状态；Motion Context 保持关闭。",
+    });
+    repartitionDirectorClips(value, { shotIds: middleShots, segments: [{ shot_ids: middleShots }] });
+    const [, merged] = ids();
+    assert.deepEqual(value.boundaries, [{ ...left, to: merged }, { ...right, from: merged }]);
 });

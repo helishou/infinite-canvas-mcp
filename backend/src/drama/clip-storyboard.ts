@@ -250,8 +250,23 @@ export function repartitionDirectorClips(d: DirectorProduction, op: { shotIds: s
         const from = renamed.get(edge.from) || edge.from, to = renamed.get(edge.to) || edge.to;
         return [`${from}\0${to}`, { ...edge, from, to }];
     }));
+    // Split/merge may replace a Clip ID without moving its exterior shot seam.
+    const shotSeam = (left: typeof allSegments[number], right: typeof allSegments[number]) => {
+        const last = left.shot_ids.at(-1), first = right.shot_ids[0];
+        return last && first ? JSON.stringify([last, first]) : undefined;
+    };
+    const previousBySeam = new Map<string, typeof d.boundaries[number]>();
+    const boundaryByIds = new Map(d.boundaries.map(edge => [`${edge.from}\0${edge.to}`, edge]));
+    for (const [index, left] of allSegments.slice(0, -1).entries()) {
+        const right = allSegments[index + 1], seam = shotSeam(left, right);
+        const edge = boundaryByIds.get(`${left.id}\0${right.id}`);
+        if (seam && edge) previousBySeam.set(seam, edge);
+    }
     const newBoundaries = replacement.slice(0, -1).map((segment, index) => {
-        const from = String(segment.id), to = String(replacement[index + 1].id), old = oldEdges.get(`${from}\0${to}`);
+        const right = replacement[index + 1];
+        const from = String(segment.id), to = String(right.id), seam = shotSeam(segment, right);
+        const bySeam = seam ? previousBySeam.get(seam) : undefined;
+        const old = bySeam ? { ...bySeam, from, to } : oldEdges.get(`${from}\0${to}`);
         return old || defaultDirectorBoundary(d, from, to, { destination: replacement[index + 1] });
     });
     const next = structuredClone(d);

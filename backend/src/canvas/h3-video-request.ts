@@ -118,16 +118,20 @@ export function continuationFields(
 /** The log and the provider receive the same resolved duration, dimensions and workflow values. */
 export function h3VideoSettings(
     segment: H3Segment, metadata: Record<string, unknown>, params: Record<string, unknown>, runtimeTaskMode: string,
+    numberedDuration?: number,
 ) {
-    // Source-backed Clips use the duration frozen by the planner. Standalone H3 retains its existing precedence.
-    // v2 段本身常不带 duration（画布段 duration=0），但 storyboardShots[].duration 是
-    // 由 shot.duration_frames/fps 派生的权威值；不从这里取就会一律落 5 秒。
+    const sourceBacked = Boolean(recordOf(segment.productionClipProjection).targetId);
+    const frozenSeconds = Number(segment.duration);
+    if (sourceBacked && (!(Number.isFinite(frozenSeconds) && frozenSeconds > 0)
+        || (numberedDuration !== undefined && (!Number.isFinite(numberedDuration) || Math.abs(frozenSeconds - numberedDuration) > 1e-6)))) {
+        throw new Error("CLIP_TIMING_MISMATCH: 本次运行快照的 Clip 时长与正式镜头时长不一致，请重新预检后提交");
+    }
+    // Only standalone H3 can fall back to saved manual parameters or storyboard timing.
     const storyboardSeconds = Array.isArray(segment.storyboardShots)
         ? (segment.storyboardShots as Array<Record<string, unknown>>)
             .reduce((sum: number, shot) => sum + Number(shot?.duration || 0), 0) : 0;
-    const selectedVideoDuration = (recordOf(segment.productionClipProjection).targetId ? Number(segment.duration) : Number(params.duration))
-        || Number(segment.duration)
-        || (storyboardSeconds > 0 ? Number(storyboardSeconds.toFixed(3)) : 5);
+    const selectedVideoDuration = sourceBacked ? frozenSeconds
+        : Number(params.duration) || frozenSeconds || (storyboardSeconds > 0 ? Number(storyboardSeconds.toFixed(3)) : 5);
     const requestedEngine = String(params.minimaxEngine || params.engine || metadata.minimaxEngine || "auto");
     // 本次运行的分辨率档位（标准 resolution）优先于 Clip 保存值：
     // 只往顶层发 size 会被引擎 fields 里的显式 width/height 覆盖（custom 通道最后写），

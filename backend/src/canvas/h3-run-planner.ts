@@ -540,12 +540,11 @@ export class H3RunPlanner {
         const project = this.clips.getProject(projectId);
         if (!project) return { project: undefined, stale: [], missingTiming: [] };
         const resolve = this.stores.projects.getStoryboardTrackResolver?.(projectId);
-        if (!resolve) return { project, stale: [], missingTiming: [] };
         const stale: string[] = [], missingTiming: string[] = [];
         const nodes = (project.nodes as Record<string, any>[]).map(node => {
             const segments = recordOf(node.metadata).segments;
             if (!Array.isArray(segments) || !segments.length) return node;
-            const tracks = resolve(segments);
+            const tracks = resolve?.(segments) ?? {};
             const key = (id: unknown) => storyboardTargetKey(node.id, id);
             for (const segment of segments) {
                 if (recordOf(segment.productionClipProjection).targetId && !Object.hasOwn(tracks, segment.id)) missingTiming.push(key(segment.id));

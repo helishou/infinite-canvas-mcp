@@ -114,7 +114,7 @@ export class H3ChildSubmission {
             const selectedVideoModel = String(params.selectedVideoModel || "").trim();
             if (!selectedVideoModel) throw new Error("已启用自选视频模型，请先在参数设置标题旁选择一个模型");
             if (!this.videoDispatcher) throw new Error("自选视频模型执行器未初始化");
-            const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, params, runtimeTaskMode);
+            const { seconds, params: selectedVideoParams, runTarget } = h3VideoSettings(segment, metadata, params, runtimeTaskMode, plan.numbering?.duration);
             await media.verifyFrozenReferences(input, [...submittedCompilationReferences, ...editableReferences]);
             // Reference preparation and tail extraction can yield while the user cancels.
             this.hooks.assertActive(parent.id);
