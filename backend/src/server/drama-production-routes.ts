@@ -36,6 +36,7 @@ import type { BackendEventBus } from "../events.js";
 import { directorHash, publicProductionRecord } from "../drama/director.js";
 import type { ProductionAgentPool } from "@basketikun/canvas-agent/agent/production";
 import { createLogger } from "../logger.js";
+import { commitStudioFinal, studioFinalComposeSchema } from "../drama/studio-final-compose.js";
 import { previewStudioSubmission } from "../drama/studio-clip-submission.js";
 import { listStudioClipVideoModels, saveStudioClipVideoModels } from "../drama/studio-clip-video-models.js";
 import { DRAMA_VIDEO_RESOLUTION_TIERS } from "@basketikun/canvas-agent/drama/video-resolution";
@@ -476,10 +477,14 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
         const code = typeof structured?.code === "string" ? structured.code : undefined;
         const details = structured?.details && typeof structured.details === "object" && !Array.isArray(structured.details) ? structured.details : undefined;
         const nextActions = Array.isArray(structured?.nextActions) ? structured.nextActions : undefined;
-        return res.status(["CLIP_CANVAS_REVISION_CHANGED", "IDEMPOTENCY_CONFLICT", "OPERATION_RECEIPT_UNAVAILABLE"].includes(code || "") ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
+        return res.status(["FINAL_COMPOSE_CHANGED", "CLIP_CANVAS_REVISION_CHANGED", "IDEMPOTENCY_CONFLICT", "OPERATION_RECEIPT_UNAVAILABLE"].includes(code || "") ? 409 : error instanceof ZodError ? 400 : /不存在|找不到/.test(String(error)) ? 404 : 400)
             .json({ ok: false, error: error instanceof Error ? error.message : String(error), ...(code ? { code } : {}), ...(details ? { details } : {}), ...(nextActions ? { nextActions } : {}), ...(structured.committed === true ? { committed: true } : {}) });
     };
     if (base === "/drama/episodes/:episodeId/production") {
+        router.post<Record<string, string>>(`${base}/final-compose`, async (req, res) => {
+            try { res.json({ ok: true, ...await commitStudioFinal(service, req.params.episodeId, studioFinalComposeSchema.parse(req.body)) }); }
+            catch (error) { handle(res, error); }
+        });
         router.post<Record<string, string>>(`${base}/segment-submission-preview`, (req, res) => {
             try {
                 const id = z.string().trim().min(1).max(256);

@@ -3487,25 +3487,30 @@ function DramaStudioInner() {
                                     rescripting={rescriptingIds.has(current.id)}
                                     onCompose={(clips) => void (async () => {
                                         const composeId = current.id;
-                                        const videos = clips.map((c, i) => ({ name: `Clip-${i + 1}.mp4`, storageKey: c.storageKey, url: "" }));
+                                        const manifest = clips.map(c => ({ targetId: c.targetId || "", nodeId: c.nodeId || "", segmentId: c.id,
+                                            storageKey: c.storageKey, duration: Number(c.duration) || 0, generationLogId: c.generationLogId || "" }));
+                                        const canvasId = current.canvasId;
+                                        const prior = production?.draft.director?.workflow.finalResource as { storageKey?: string; at?: string } | undefined;
+                                        const previousFinal = { storageKey: prior?.storageKey || "", at: prior?.at || "", episodeStorageKey: current.episodeFinalStorageKey ?? prior?.storageKey ?? "" };
+                                        const videos = manifest.map((c, i) => ({ name: `Clip-${i + 1}.mp4`, storageKey: c.storageKey, url: "" }));
                                         if (!videos.length) { message.warning("本集还没有可用的段视频，无法合成"); return; }
                                         markComposing(composeId, true);
                                         try {
                                             // 影策 render 是产出阶段：暂停中合成也先恢复，成片写回才不会被闸门挡住。
+                                            if (!canvasId) throw new Error("本集画布尚未就绪");
                                             await resumeIfPaused();
                                             const { endpoint, token } = resolveBackendAgentEndpoint();
                                             // 合成只落库、不自动下载：下载是下面「下载成片」按钮的事。
                                             const result = videos.length === 1
-                                                ? { url: backendMediaUrl(videos[0].storageKey!), storageKey: videos[0].storageKey }
+                                                ? { storageKey: videos[0].storageKey, taskId: undefined }
                                                 : await runVideoConcatTask(endpoint, token, videos, undefined, {
                                                     layout: "sequence", longEdge: "auto",
                                                     // 按段声明时长裁齐：模型实际出片比声明长 0.2~0.7s，不裁成片会越拼越长、分镜时间码错位。
-                                                    durations: clips.map((c) => Number(c.duration) || 0),
+                                                    durations: manifest.map(c => c.duration),
                                                 });
                                             // 影策 render：成片 storageKey 落库，供「下载成片」与真实状态文案使用。
-                                            const finalKey = result.storageKey || (videos.length === 1 ? videos[0].storageKey : undefined);
-                                            if (finalKey) await data.saveFinalResource(current.id, finalKey);
-                                            else await refreshAll();
+                                            if (!result.storageKey) throw new Error("合成任务没有返回已归档的成片");
+                                            await data.saveFinalResource(composeId, { canvasId, previousFinal, clips: manifest, storageKey: result.storageKey, taskId: result.taskId });
                                             message.success(`已合成 ${videos.length} 段视频，成片已保存（需要文件时点「下载成片」）`);
                                         } catch (error: unknown) {
                                             message.error(`合成失败：${error instanceof Error ? error.message : String(error)}`);

@@ -9,6 +9,7 @@ import {
     fetchBackendDramaEpisodes,
     fetchDramaStage,
     fetchEpisodeProduction,
+    commitStudioFinal, type StudioFinalCompose,
     fetchStudioClipVideoModels,
     saveStudioClipVideoModels,
     fetchProductionBatches,
@@ -147,6 +148,7 @@ export type StudioEpisode = {
     promptReady?: number;
     /** 影策 finalStale：段输入已改 / 段视频晚于成片合成 → 「已修改 · 待重新合成」。 */
     finalStale?: boolean;
+    episodeFinalStorageKey?: string;
     /** 该集真实成片时长（毫秒）；无任何真值来源时为 null。 */
     durationMs?: number | null;
     /** 手动归档：归档后本集只读，并按「已完成」对待（不再纳入自动编排）。 */
@@ -550,6 +552,7 @@ function deriveEpisode(
         videoReady: readyCount, videoReview: countStudioOutputs(truth, "unverified"),
         promptReady: truth.promptReady ?? derivePromptReady(truth.source as Record<string, unknown> | undefined),
         finalStale,
+        episodeFinalStorageKey: ep.finalResource,
         durationMs,
         archived: prodDerive.archived,
         productionRevision: prodDerive.revision,
@@ -1689,14 +1692,9 @@ export function useStudioData(dramaId: string | null, episodeId: string | null, 
         return { ok: true as const, missing: [] as string[], assetCount: assetPlan.length };
     };
 
-    /** 影策 render：合成成功后把成片 storageKey 落库到 episode 级 workflow.finalResource。 */
-    const saveFinalResource = async (episodeId: string, storageKey: string, durationSec?: number) => {
-        const prod = (await fetchEpisodeProduction(episodeId)).production;
-        await editEpisodeProduction(episodeId, prod.revision, [{
-            type: "set_director_workflow",
-            patch: { finalResource: { storageKey, at: new Date().toISOString(), stale: false, ...(durationSec ? { durationSec } : {}) } },
-        } as never]);
-        await refreshEpisode(episodeId);
+    const saveFinalResource = async (episodeId: string, input: StudioFinalCompose) => {
+        try { await commitStudioFinal(episodeId, input); }
+        finally { await refreshEpisode(episodeId); }
     };
 
     /** 影策：改本集标题（后端 PATCH /drama/episodes/:id 已支持 title，仅 UI 未接）。 */

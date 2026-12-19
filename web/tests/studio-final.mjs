@@ -21,6 +21,8 @@ export async function checkStudioFinal(page, origin, theme) {
     const production = "/drama/episodes/ep0/production";
     const workflow = {};
     const concat = [];
+    let confirmFinal;
+    const finalConfirmed = new Promise(resolve => { confirmFinal = resolve; });
     const source = {
         fps_num: 24, fps_den: 1,
         shots: [
@@ -36,11 +38,20 @@ export async function checkStudioFinal(page, origin, theme) {
         id: "clip-" + targetId, productionClipProjection: { targetId }, duration,
         resultStorageKey: "video:" + key, status: "success",
     });
+    const canvasRevision = 17;
+    // Production may lag the canvas. Never infer a receipt just because a video is playable.
+    const select = (targetId, key, overrides = {}) => {
+        source.segments.find(s => s.id === targetId).state = { selectedVideo: {
+            canvasRevision, nodeId: "h3", segmentId: "clip-" + targetId, storageKey: "video:" + key,
+            state: "current", ...overrides,
+        } };
+    };
+    select("C", "third", { canvasRevision: canvasRevision - 1 });
     const segments = [clip("C", 4, "third"), clip("OLD", 7, "legacy"), clip("A", 2, "first")];
     await page.route("**/*", async route => {
         const request = route.request(), path = new URL(request.url()).pathname;
         if (path === "/drama/episodes/ep0") return route.fulfill({ json: {
-            ok: true, canvas: { nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments } }] },
+            ok: true, canvas: { id: "canvas0", revision: canvasRevision, nodes: [{ id: "h3", type: "minimax-h3:video", metadata: { segments } }] },
         } });
         if (path === production) return route.fulfill({ json: { ok: true, production: {
             episodeId: "ep0", revision: 1, draft: { director: { source, workflow, boundaries: [{ from: "A", to: "B", tailFrame: true, motionContext: false }] } },
@@ -48,8 +59,15 @@ export async function checkStudioFinal(page, origin, theme) {
         if (path === production + "/ops" && request.method() === "POST") {
             const [op] = request.postDataJSON().ops;
             assert.equal(op.type, "set_director_workflow");
+            assert.ok(!("finalResource" in op.patch), "final video must use the checked compose endpoint");
             Object.assign(workflow, op.patch);
             return route.fulfill({ json: { ok: true } });
+        }
+        if (path === production + "/final-compose" && request.method() === "POST") {
+            const { storageKey } = request.postDataJSON();
+            await finalConfirmed;
+            workflow.finalResource = { storageKey, at: new Date().toISOString() };
+            return route.fulfill({ json: { ok: true, storageKey } });
         }
         if (path === "/agent/video-concat/tasks" && request.method() === "POST") {
             concat.push(request.postDataJSON());
@@ -90,6 +108,11 @@ export async function checkStudioFinal(page, origin, theme) {
     const rows = panel.locator("[data-studio-preview-action]");
     const row = number => panel.locator("[data-studio-preview-row]").nth(number - 1);
     const compose = panel.locator("[data-studio-compose]");
+    const readiness = panel.locator("[data-studio-final-readiness]");
+    // A confirmed H3 canvas edit refreshes both reads while Studio remains mounted.
+    const notifyClipChange = () => page.evaluate(() => window.dispatchEvent(new CustomEvent(
+        "drama-production:refresh-storyboard-track", { detail: { canvasId: "canvas0" } },
+    )));
     const video = panel.locator("[data-studio-player] video");
     const previous = panel.locator("[data-studio-prev-shot]");
     const next = panel.locator("[data-studio-next-shot]");
@@ -106,9 +129,13 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.deepEqual(await rows.allTextContents(), ["推门", "进屋", "等候", "转身", "回头"]);
     await expectShot(1, "video:first", 0);
     if (process.env.SNAP) await page.screenshot({ path: process.env.SNAP + "/" + theme + "-partial.png" });
+    assert.equal(await readiness.innerText(), "可合成 0/3 段 · 待核对 2 段 · 缺片 1 段");
+    assert.equal(await compose.isDisabled(), true, "a playable Clip alone is not verified");
+    select("A", "first");
+    select("C", "third");
+    await notifyClipChange();
+    await panel.getByText("可合成 2/3 段 · 缺片 1 段", { exact: true }).waitFor();
     assert.equal(await compose.isDisabled(), true, "an obsolete Clip must not fill the missing slot");
-    assert.match(await panel.innerText(), /已生成 2\/3 段视频/);
-    assert.doesNotMatch(await panel.locator("[data-studio-final-status]").innerText(), /全部段视频已生成/);
     assert.equal(await previous.isDisabled(), true);
     assert.equal(await row(3).getAttribute("data-playable"), "false");
     await row(3).getByText("尚无视频").click();
@@ -142,8 +169,15 @@ export async function checkStudioFinal(page, origin, theme) {
 
     // Canvas order C, OLD, A, B. The current result can outlive its matching history row.
     segments.push({ ...clip("B", 2, "second"), results: [{ storageKey: "video:previous" }] });
+    await notifyClipChange();
+    await panel.getByText("可合成 2/3 段 · 待核对 1 段", { exact: true }).waitFor();
+    await row(3).locator("[data-studio-preview-action]").click();
+    await expectShot(3, "video:second", 0);
+    assert.equal(await compose.isDisabled(), true, "B has a selected video but no matching receipt");
+    assert.deepEqual(concat, [], "unverified inputs never start composition");
+    select("B", "second");
     await page.reload();
-    await panel.getByText(/已生成 3\/3 段视频/).waitFor();
+    await panel.getByText("可合成 3/3 段", { exact: true }).waitFor();
     assert.equal(await compose.isEnabled(), true);
     await panel.locator("[data-studio-cut-review]").click();
     const review = page.getByRole("dialog");
@@ -169,9 +203,23 @@ export async function checkStudioFinal(page, origin, theme) {
     assert.equal(await review.locator("[data-cut-preview-phase]").count(),0);
     await review.getByText(/无法核实所选视频/).waitFor();
     await page.keyboard.press("Escape");
-    const posted = page.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === production + "/ops");
+    const posted = page.waitForRequest(r => r.method() === "POST" && new URL(r.url()).pathname === production + "/final-compose");
     await compose.click();
-    assert.equal((await posted).postDataJSON().ops[0].patch.finalResource.storageKey, "video:final");
+    try {
+        const receipt = (await posted).postDataJSON();
+        assert.ok(receipt.operationId);
+        assert.equal(receipt.canvasId, "canvas0");
+        assert.deepEqual(receipt.previousFinal, { storageKey: "", at: "", episodeStorageKey: "" });
+        assert.equal(receipt.storageKey, "video:final");
+        assert.equal(receipt.taskId, "concat");
+        assert.deepEqual(receipt.clips, [
+            { targetId: "A", nodeId: "h3", segmentId: "clip-A", storageKey: "video:first", duration: 2, generationLogId: "" },
+            { targetId: "B", nodeId: "h3", segmentId: "clip-B", storageKey: "video:second", duration: 2, generationLogId: "" },
+            { targetId: "C", nodeId: "h3", segmentId: "clip-C", storageKey: "video:third", duration: 4, generationLogId: "" },
+        ]);
+        assert.equal(await panel.locator('video[data-studio-video="final"]').count(), 0, "concat is not a saved final until confirmed");
+        assert.equal(await panel.locator("[data-studio-download-final]").isDisabled(), true);
+    } finally { confirmFinal(); }
     assert.deepEqual(concat.map(c => [c.videos, c.durations]), [[["video:first", "video:second", "video:third"], [2, 2, 4]]]);
     await page.waitForFunction(() => document.querySelector('video[data-studio-video="final"]')?.readyState >= 2);
     assert.deepEqual(await rows.allTextContents(), ["推门", "进屋", "等候", "转身", "回头"]);

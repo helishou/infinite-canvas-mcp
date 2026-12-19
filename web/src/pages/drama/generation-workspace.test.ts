@@ -30,9 +30,11 @@ test("run settings live in the settings workspace; input preparation keeps only 
   // 设置只有一份权威编辑源，不能同时留在「准备与更新输入」里。
   assert.doesNotMatch(production, /data-production-spec-settings/);
   assert.doesNotMatch(production, /director\.micro\.runParameters/);
-  assert.match(production, /openProductionSettings/);
-  assert.match(production, /director\.workspace\.validateCompile/);
-  assert.match(production, /drama\.production\.directorPublish/);
+  assert.doesNotMatch(production, /renderRunSettings\(\)|\bonCompile\b|director\.workspace\.validateCompile/);
+  const checks = production.match(/data-production-section="checks"[^>]*>([\s\S]*?)<\/section>/)?.[1];
+  assert.ok(checks, "missing input-preparation section");
+  assert.match(checks, /onClick=\{onPublish\}>\{t\("drama\.production\.directorPublish"\)/);
+  assert.match(checks, /onClick=\{\(\) => onNavigate\("advanced"\)\}>\{t\("director\.workspace\.openProductionSettings"\)/);
 });
 
 test("subtitle calibration is wired from the delivery section into the exported bundle", () => {

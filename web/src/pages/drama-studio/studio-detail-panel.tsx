@@ -5494,8 +5494,17 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
     const previewScrollTargetRef = useRef<number | null>(null);
     const previewDrivenScrollTopRef = useRef<number | null>(null);
     const previewScrollRafRef = useRef<number | null>(null);
-    const readyClips = clips.filter((c) => c.outputState === "current").length;
-    const composeReady = segments.length > 0 && readyClips === segments.length;
+    const readiness = useMemo(() => {
+        const counts = { ready: 0, unverified: 0, outdated: 0, missing: 0 };
+        for (const clip of slots) {
+            if (clip?.outputState === "current") counts.ready++;
+            else if (clip?.outputState === "outdated") counts.outdated++;
+            else if (clip && (!clip.outputState || clip.outputState === "unverified")) counts.unverified++;
+            else counts.missing++; // No selected Clip, history only, or its archived file is missing.
+        }
+        return counts;
+    }, [slots]);
+    const composeReady = segments.length > 0 && readiness.ready === segments.length;
     // 片源 key 包含归属段，避免两段复用同一媒体时发生交叉 seek。
     const clipPlayerKey = useCallback((index: number, clip: StudioClipMedia) => `clip:${segmentId(index)}:${clip.id}:${clip.storageKey}`, [segmentId]);
     const playerKey = hasFinal ? `final:${finalResource!.storageKey}` : clipPreview ? clipPlayerKey(activeClip, clipPreview) : "";
@@ -5864,15 +5873,21 @@ function FinalPanel({ ep, production, clipMedia, onCompose, onExportJianying, on
                             {finalResource?.storageKey
                                 ? `成片已合成 · ${finalResource.at ? new Date(finalResource.at).toLocaleString("zh-CN", { hour12: false }) : ""}`
                                 : composeReady
-                                    ? "全部段视频已生成 · 可点「合成成品」生成集成片"
-                                    : "等待段视频生成 · 全部就绪后可合成成片"}
+                                    ? t("studioLayout.finalReadyToCompose")
+                                    : t("studioLayout.finalWaitingToCompose")}
                         </div>
                         {finalStale ? (
                             <p className="mt-2 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1.5 text-[11px] leading-relaxed text-amber-600 dark:text-amber-300" role="status" data-studio-final-stale>
                                 {rendering ? "正在重新合成成片…" : "内容已修改，当前成片是修改前的版本：段提示词/引用已变更或段视频在成片合成后重新生成。相关段重新生成后会自动重新合成；如需立即更新也可点「合成成品」。"}
                             </p>
                         ) : null}
-                        <div className="mt-2 text-muted-foreground">{Math.round(totalSec)}秒 · {segments.length} 个剧情段{segments.length ? ` · 已生成 ${readyClips}/${segments.length} 段视频` : ""}</div>
+                        <div className="mt-2 text-muted-foreground">{Math.round(totalSec)}秒 · {segments.length} 个剧情段</div>
+                        {segments.length > 0 && <div className="mt-1 text-muted-foreground" data-studio-final-readiness>{[
+                            t("studioLayout.finalReadyCount", { ready: readiness.ready, total: segments.length }),
+                            readiness.unverified > 0 && t("studioLayout.finalUnverifiedCount", { count: readiness.unverified }),
+                            readiness.outdated > 0 && t("studioLayout.finalOutdatedCount", { count: readiness.outdated }),
+                            readiness.missing > 0 && t("studioLayout.finalMissingCount", { count: readiness.missing }),
+                        ].filter(Boolean).join(" · ")}</div>}
                         
                         {previewTimeline.shots.length ? <div className="mt-1 text-muted-foreground" data-studio-preview-count>{t(hasFinal ? "studioLayout.finalComposedShots" : "studioLayout.finalPlannedShots", { count: previewTimeline.shots.length })}</div> : null}
                         <div className="mt-1 text-muted-foreground">对白与音效来自视频模型</div>

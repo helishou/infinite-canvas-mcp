@@ -3970,7 +3970,11 @@ export class EpisodeProductionService {
                 : shotProjectionIds,
             shotDependencyFreeEdit: shotDependencyFreeEdit || Boolean(archiveOp), maintenanceLegacyRead: false,
             overwriteCompiledPromptTargets, forceBoundaryTargets, repartitionShotIds, structuralTargets, directPromptWrites, orchestrationIntentHash: input.orchestrationIntentHash,
-            allowArchived: Boolean(archiveOp), skipCanvasProjection: Boolean(archiveOp || canvasClipEdit),
+            allowArchived: Boolean(archiveOp),
+            // Final selection and review notes do not edit H3 inputs. Re-projecting here can
+            // change those very inputs (e.g. implicit → explicit continuation defaults) at adoption.
+            skipCanvasProjection: Boolean(archiveOp || canvasClipEdit || (!canvasPreparation && !input.adoptions && input.ops.every(op =>
+                op.type === "set_director_workflow" && Object.keys(op.patch).every(key => key === "finalResource" || key === "finalReviewNotes")))),
         };
         const commitPrepared = () => {
             const commitStartedAt = performance.now();

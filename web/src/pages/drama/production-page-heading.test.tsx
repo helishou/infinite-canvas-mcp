@@ -40,14 +40,21 @@ test("asset registration shares the search toolbar and keeps style controls and 
 
 test("warnings and draft recovery stay outside optional header guidance", () => {
     const continuity = read("./continuity-panel.tsx");
-    const heading = continuity.split('\n').find(line => line.includes('<ProductionPageHeading')) || "";
-    for (const key of ["sourceConflict", "invalidDraft", "publishedReadOnly"]) {
-        assert.match(continuity, new RegExp(key));
-        assert.doesNotMatch(heading, new RegExp(key));
+    const header = /<header\b[\s\S]*?<\/header>/.exec(continuity);
+    assert.ok(header, "continuity toolbar header is missing");
+    const body = continuity.slice(header.index + header[0].length);
+    for (const [key, type] of [
+        ["director.workspace.continuity.sourceConflict", "warning"],
+        ["director.atomic.invalidDraft", "warning"],
+        ["director.workspace.continuity.publishedReadOnly", "info"],
+    ]) {
+        const message = `message={t("${key}")}`;
+        assert.ok(!header[0].includes(message), `header contains ${key}`);
+        assert.ok(body.includes(`<Alert type="${type}" showIcon ${message}`), `missing visible ${key} alert`);
     }
     const director = read("./director-panel.tsx");
-    assert.match(director, /compileError && <Alert type="error"/);
-    assert.match(director, /sourceChanged \|\| invalidDraft/);
+    assert.match(director, /run\.error && <Alert[^>]*type=\{run\.status === "failed" \? "error" : "warning"\}[^>]*message=\{run\.error\}/);
+    assert.match(director, /\(sourceChanged \|\| invalidDraft\) && <Alert type="warning"[^\n]*director\.atomic\.reviewDraft[^\n]*onDraftChange\(undefined\)[^\n]*director\.atomic\.resetDraft/);
 });
 
 

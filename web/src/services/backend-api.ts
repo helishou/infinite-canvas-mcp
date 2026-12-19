@@ -358,6 +358,7 @@ export type DramaEpisode = {
     updatedAt: string;
     /** 强一致分集：本集覆盖的稳定章节 ID。 */
     chapterIds?: string[];
+    finalResource?: string;
 };
 
 export function fetchBackendDramaEpisodes(dramaId: string, signal?: AbortSignal) {
@@ -877,6 +878,13 @@ export async function fetchProductionClipNumbers(owner: ProductionTarget) {
         cursor = result.production.numbering.nextCursor;
     } while (cursor);
     return clipNumbers;
+}
+export type StudioFinalCompose = {
+    canvasId: string; previousFinal: { storageKey: string; at: string; episodeStorageKey: string }; storageKey: string; taskId?: string;
+    clips: Array<{ targetId: string; nodeId: string; segmentId: string; storageKey: string; duration: number; generationLogId: string }>;
+};
+export function commitStudioFinal(episodeId: string, input: StudioFinalCompose) {
+    return request<{ ok: boolean; storageKey: string }>("POST", `${productionPath(episodeId)}/final-compose`, { ...input, operationId: nanoid() });
 }
 export function editEpisodeProduction(episodeId: ProductionTarget, expectedRevision: number, ops: ProductionOperation[], operationId = nanoid()) { return request<{ ok: boolean; production: EpisodeProduction }>("POST", `${productionPath(episodeId)}/ops`, { operationId, expectedRevision, ops }); }
 // ── 段视频后处理重跑（对齐影策 ReprocessDramaSegmentVideo，本地不调模型不扣费）──────────
