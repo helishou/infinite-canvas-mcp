@@ -125,7 +125,7 @@ test("edited text is informational difference, not an execution blocker", t => {
     assert.equal(row.promptState, "different");
     assert.equal(row.code, "CLIP_TEXT_DIFFERS_FROM_PUBLISHED");
     assert.equal(row.severity, "info");
-    assert.match(row.next, /production_compile/);
+    assert.match(row.next, /当前 H3 正文/);
 });
 
 test("missing published artifact is unavailable with a reason, never a false mismatch", t => {
@@ -172,7 +172,7 @@ test("an unpublished production compares against the current draft instead of re
     assert.equal(drifted.baseline, "draft");
     assert.equal(drifted.promptState, "different");
     assert.equal(drifted.code, "CLIP_TEXT_DIFFERS_FROM_AUTHORED");
-    assert.match(drifted.next, /production_compile/);
+    assert.match(drifted.next, /当前 H3 正文/);
     assert.equal(result.rows.find(row => row.segmentId === "b")?.code, "CLIP_MATCHES_AUTHORED");
 });
 

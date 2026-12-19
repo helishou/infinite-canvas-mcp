@@ -33,22 +33,27 @@ test("HTTP MCP exposes located compilation blockers, replay and complete diagnos
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
   const tools = (await client.listTools()).tools;
-  const compileDescription = tools.find(tool => tool.name === "production_compile")!.description!;
-  assert.match(compileDescription, /blockingDiagnostic/);
-  assert.match(compileDescription, /targetId\/shotId\/path/);
+  assert.ok(tools.some(tool => tool.name === "production_get_compilation"));
+  const enqueue = async (operationId: string) => {
+    const response = await fetch(`http://127.0.0.1:${address.port}/drama/episodes/episode/production/compile`, {
+      method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ operationId, expectedRevision: 1 }),
+    });
+    assert.equal(response.ok, true);
+    return (await response.json() as any).compilation;
+  };
   let bytes = 0, calls = 0;
   const started = performance.now();
   const call = async (name: string, args: object) => { const response = await client.callTool({ name, arguments: args as any }); const size = Buffer.byteLength(JSON.stringify(response)); bytes += size; calls++; assert.notEqual(response.isError, true, JSON.stringify(response)); assert.ok(size < 2000, `${name} must return a compact receipt`); return textPayload(response).compilation; };
-  await call("production_compile", { kind: "episode", id: "episode", expectedRevision: 1, operationId: "original" });
+  await enqueue("original");
   let status = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "original" });
   for (let attempt = 0; attempt < 300 && ["queued", "running"].includes(status.status); attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10));
     status = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "original" });
   }
   assert.equal(status.status, "blocked", JSON.stringify(status)); assert.equal(status.blockingDiagnostic.shotId, "SH1"); assert.equal(status.items, undefined);
-  const replay = await call("production_compile", { kind: "episode", id: "episode", expectedRevision: 1, operationId: "original" });
+  const replay = await enqueue("original");
   assert.equal(replay.replayed, true);
-  let alias = await call("production_compile", { kind: "episode", id: "episode", expectedRevision: 1, operationId: "alias" });
+  let alias = await enqueue("alias");
   for (let attempt = 0; attempt < 300 && ["queued", "running"].includes(alias.status); attempt++) {
     await new Promise(resolve => setTimeout(resolve, 10));
     alias = await call("production_get_compilation", { kind: "episode", id: "episode", operationId: "alias" });
@@ -568,16 +573,20 @@ test("production_initialize_from_current_demand submits one revisioned initializ
   assert.equal(posts, 1);
 });
 
-test("MCP forwards the authored compilation scope to Backend", async t => {
+test("Retired MCP compile writers cannot call the retained Backend routes", async t => {
   const app = express(); app.use(express.json());
   app.get("/plugins/mcp", (_req, res) => res.json({ ok: true, declarations: [] }));
   let received: unknown;
-  app.post("/drama/episodes/:id/production/compile", (req, res) => { received = req.body; res.json({ ok: true, compilation: { status: "running" } }); });
+  app.post(["/drama/episodes/:id/production/compile", "/drama/episodes/:id/production/apply-compilation"], (req, res) => { received = req.body; res.json({ ok: true, compilation: { status: "running" } }); });
   const server = app.listen(0, "127.0.0.1"); await once(server, "listening"); t.after(() => server.close());
   const address = server.address(); assert.ok(address && typeof address !== "string");
   const client = await mcpClient(t, await fixture(t, `http://127.0.0.1:${address.port}`));
-  await client.callTool({ name: "production_compile", arguments: { kind: "episode", id: "episode", operationId: "compile-scene", expectedRevision: 4, scope: { targetIds: ["SEG_004"] } } });
-  assert.deepEqual(received, { operationId: "compile-scene", expectedRevision: 4, scope: { targetIds: ["SEG_004"] } });
+  for (const name of ["production_compile", "production_apply_compilation"]) {
+    assert.ok(!(await client.listTools()).tools.some(tool => tool.name === name));
+    const result = await client.callTool({ name, arguments: { kind: "episode", id: "episode", operationId: "compile-scene", expectedRevision: 4, preparedId: "prepared" } });
+    assert.equal(result.isError, true);
+  }
+  assert.equal(received, undefined);
 });
 
 test("MCP HTTP returns 404 for an expired session so clients can reconnect", async (t) => {

@@ -252,7 +252,7 @@ test("h3_write_storyboard_prompt 拒绝写入正式制作 Clip，草稿 Clip 不
     let rejected: any;
     try { await handlers.h3_write_storyboard_prompt!({ ...inputBase, segmentId: "s1", dryRun: true }); } catch (error) { rejected = error; }
     assert.match(rejected.message, /FORMAL_CLIP_OWNED/);
-    assert.match(rejected.message, /request_director_clip_refresh|production_compile/);
+    assert.match(rejected.message, /set_director_clip_prompt/);
     assert.equal(calls.length, 0);
 });
 

@@ -842,7 +842,7 @@ export default {
             autoSaveHint: "建集前会先把原文和这次的分集口径保存进剧目规划，不用单独点保存。",
             promoting: "接入画布：{{step}}",
             promoted: "已接入画布：{{clips}} 个 Clip 节点就绪",
-            savedPromotionFailed: "分镜已保存，但未能接入画布：{{detail}}",
+            promoteLegacy: "接入旧版画布流程",
             storyboard: {
                 title: "3 分镜草案",
                 pickEpisode: "选一集",

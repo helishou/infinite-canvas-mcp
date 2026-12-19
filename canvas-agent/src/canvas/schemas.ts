@@ -4,7 +4,7 @@ import { nodePatchSchema } from "./edit-validation.js";
 export { validateNodeUpdate, validateH3Edit, validateH3Metadata } from "./edit-validation.js";
 import { z } from "zod";
 import { productionWorkspaceSchemas, productionWorkspaceDescriptions, productionWorkspaceToolNames } from "../drama/production-workspace-contract.js";
-import { dramaOutlineDetailSchema, dramaTopicSchema, productionEditSchema, productionOperationSchema, productionPreflightSchema, productionContractQuerySchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionReadSchema, type ProductionOperation } from "../drama/production-contract.js";
+import { dramaOutlineDetailSchema, dramaTopicSchema, productionEditSchema, productionOperationSchema, productionPreflightSchema, productionContractQuerySchema, productionReadSchema, type ProductionOperation } from "../drama/production-contract.js";
 import {
   collaborationDescriptions,
   collaborationSchemas,
@@ -117,9 +117,7 @@ export const toolNames = [
   ...productionWorkspaceToolNames,
   ...productionToolNames,
   "director_subagent",
-  "production_compile",
   "production_get_compilation",
-  "production_apply_compilation",
   "production_diagnose_bindings",
   "production_diagnose_clips",
 ] as const;
@@ -871,9 +869,7 @@ export const toolInputSchemas = {
   ...productionWorkspaceSchemas,
   ...productionToolSchemas,
   director_subagent: directorSubagentSchema,
-  production_compile: productionCompileSubmissionSchema.omit({ director: true }).extend({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1) }),
   production_get_compilation: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), operationId: z.string().min(1), view: z.enum(["status", "targets", "diagnostics"]).default("status"), offset: z.number().int().nonnegative().default(0), pageSize: z.number().int().positive().max(50).default(20) }).strict(),
-  production_apply_compilation: productionApplyCompilationSchema.extend({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1) }),
   production_diagnose_bindings: z.object({ kind: z.enum(["canvas", "episode", "scene"]), id: z.string().min(1), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional() }),
   production_diagnose_clips: z.object({
     projectId: z.string().min(1),
@@ -996,9 +992,7 @@ export const toolDescriptions: Record<ToolName, string> = {
   ...productionWorkspaceDescriptions,
   ...productionToolDescriptions,
   director_subagent: directorSubagentDescription,
-  production_compile: "后台编译 Backend 已保存的 Acheng 正式制作稿；不传入或覆盖导演源稿。operationId 必填，可用 scope.targetIds 一次编译多个目标，立即返回持久短回执。传 apply:true 时编译成功由 Backend 作业自动应用，轮询 applyStatus 直到 applied 或 failed，无需再拿 preparedId 调 apply；不传则 succeeded 后自行应用 preparedId。blocked 是终态，先读取首条 blockingDiagnostic 并按 targetId/shotId/path 定位；只有确需完整诊断时再分页读取。来源为 compiler 时修编译器，不改创作稿。相同有效输入换 ID 会复用原回执，不重跑；输入或运行条件改变后再编译。超时沿原 ID 查询。不编辑、发布或生成媒体。",
-  production_get_compilation: "按 owner 和原 operationId 查询后台编译状态及应用回执；也可传 production_edit 的 operationId 一次汇总该编辑登记的多个 Clip 定向返修、引用同步。默认返回短状态、首条 blockingDiagnostic 和 nextAction；诊断/目标列表按 offset 分页，默认每页 20 条、最多 50 条。queued/running 沿原 ID 查询，blocked/failed 不继续轮询同一终态；reusedFromOperationId 保留原阻塞身份。只读，不重跑编译。",
-  production_apply_compilation: "用精确 preparedId 原子接入 Backend 编译产物；沿用冻结的 expectedRevision/operationId，重复调用恢复原回执，源稿或绑定冲突拒绝覆盖。保存草稿，不发布或生成。",
+  production_get_compilation: "按 owner 和原 operationId 查询已登记的后台任务；传 production_edit 的 operationId 可一次汇总该编辑登记的多个 Clip 定向刷新与引用同步。旧编译及应用回执仍可读取。默认返回短状态、首条 blockingDiagnostic 和 nextAction；诊断/目标列表按 offset 分页，默认每页 20 条、最多 50 条。queued/running 沿原 ID 查询，blocked/failed 不继续轮询同一终态；reusedFromOperationId 保留原阻塞身份。只读，不重跑编译。",
   production_diagnose_bindings: "分页只读核对源资产版本、草稿/发布绑定、节点活动媒体、归档字节哈希与消费者；integrity 段另巡检共享资产副本（SHARED_ASSET_COPIED_LOCALLY）、同主体重复绑定（SUBJECT_PICTURE_DUPLICATED）与片段重复参考（DUPLICATE_REFERENCE_MEDIA）。默认每页 20 条、最多 50 条，用 cursor 续读。",
   production_diagnose_clips: "只读逐段对照 H3 Clip 现场正文与当前权威编译产物：已发布且有编译正文时以发布稿为基线（baseline=published），否则以当前制作稿为基线（baseline=draft）；返回状态（一致/不同/无法比较）、两侧归一哈希、导演源哈希、任务状态与只读下一步。一次调用完成排障。nodeId 与 nodeIds 同时出现时以 nodeIds 为准。默认最多返回 200 行，超出时给出 nextOffset。正文「不同」可能来自译文或人工编辑，保持信息级，不单独代表失败；生成是否放行由就绪与执行入口的同一派生新鲜度判定（当前产物有效且现场 Clip 已应用该产物），不以正文相等为前提。",
 };

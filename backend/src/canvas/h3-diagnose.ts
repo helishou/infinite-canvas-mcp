@@ -45,8 +45,8 @@ function compareRow(nodeId: string, segment: Record<string, unknown>, required: 
         : promptState === "unavailable" ? (livePromptHash ? authored ? "当前制作稿缺该段编译产物或哈希，无法比对。" : "发布稿缺该段编译产物或哈希，无法比对。" : "现场该段没有正文，无法比对。")
         : sourceState === "different" ? authored ? "现场记录的导演源哈希落后于当前制作稿。" : "现场记录的导演源哈希落后于当前发布源。" : authored ? "现场正文与导演源哈希均与当前制作稿一致。" : "现场正文与导演源哈希均与发布稿一致。";
     const next = promptState === "different"
-        ? `译文和人工编辑都会让正文不同，本项不单独代表失败。生成是否放行由就绪判定：产物过期或未应用时用 production_compile(scope.targetIds=["${targetId}"]) 重编译后再翻译。`
-        : promptState === "unavailable" ? `用 production_get_artifact_index(kind=canvas, id=画布ID, targetIds=["${targetId}"], pageSize=1) 确认编译产物是否存在；缺失时用 production_compile(scope.targetIds=["${targetId}"]) 生成。`
+        ? "译文和人工编辑都可能改变正文。请读取当前 H3 正文和目标就绪状态。":
+        promptState === "unavailable" ? "历史产物不可用时，检查当前 H3 正文和参考绑定；缺少正文时回到新版制作台的提示词撰写步骤。"
         : "";
     return {
         nodeId, segmentId: String(segment.id || ""), targetId,

@@ -258,7 +258,7 @@ const TOOLS: PluginMcpToolWire[] = [
         id: "h3_write_storyboard_prompt",
         version: "1.5.0",
         name: "H3 写入结构化分镜提示词",
-        description: "仅用于草稿（非制作绑定）Clip：按分镜编辑器的新结构写入单个 Clip——开场总体描述、逐镜描述/切换时间/切换方式/已绑定分镜图、声景和配乐；Ref2VA 模式另写 summary，并由当前人物引用按规则生成 subject_definitions 与 retention_analysis，使用共享 SHA-256 缓存。增量写入：Clip 已有结构化分镜基线（segment.storyboardInput）时，只有传入的字段被覆盖，shots 按稳定 id 逐镜合并，未提及的镜头保持原值；基线不存在时首次写入需提供完整 shots 与开场/声景/配乐。正式制作 Clip 的提示词由编译回写：改 Shot/源稿后用 production_edit(ops: replace_director_clip_storyboard) 或 production_compile(scope.targetIds=[segmentId]) 重编译，本工具对其拒绝写入。",
+        description: "仅用于草稿（非制作绑定）Clip：按分镜编辑器的新结构写入单个 Clip——开场总体描述、逐镜描述/切换时间/切换方式/已绑定分镜图、声景和配乐；Ref2VA 模式另写 summary，并由当前人物引用按规则生成 subject_definitions 与 retention_analysis，使用共享 SHA-256 缓存。增量写入：Clip 已有结构化分镜基线（segment.storyboardInput）时，只有传入的字段被覆盖，shots 按稳定 id 逐镜合并，未提及的镜头保持原值；基线不存在时首次写入需提供完整 shots 与开场/声景/配乐。正式制作 Clip 用 production_edit 的 set_director_clip_prompt 写入正文；可与 Shot 修改同批提交。",
         inputJsonSchema: {
             type: "object",
             properties: {
@@ -1464,7 +1464,7 @@ export const pluginMcp: PluginMcpModule = {
                 if (!isH3Node(node)) throw new Error(`节点 ${nodeId} 不是 MiniMax H3 节点`);
                 const segment = segmentsOf(node).find((item) => String(item.id || "") === segmentId);
                 if (!segment) throw new Error(`找不到片段:${segmentId}`);
-                if (recordOf(segment.productionClipProjection).targetId) throw new Error("FORMAL_CLIP_OWNED: 正式 Clip 提示词由编译回写；请在制作台修改对应 Shot/源稿后经 production_edit(ops: replace_director_clip_storyboard) 或 production_compile(scope.targetIds=[segmentId]) 重新编译。本工具只写入草稿 Clip。");
+                if (recordOf(segment.productionClipProjection).targetId) throw new Error("FORMAL_CLIP_OWNED: 正式 Clip 正文请用 production_edit 的 set_director_clip_prompt 更新，可与 Shot 修改同批提交。本工具只写入草稿 Clip。");
                 const promptStarted = Date.now();
                 const merged = mergeStoryboardInput(segment.storyboardInput, input, { existingShotCount: Array.isArray(segment.storyboardShots) ? segment.storyboardShots.length : 0 });
                 const generated = writeStoryboardPrompt(project, segment, {
@@ -1775,7 +1775,7 @@ export const pluginMcp: PluginMcpModule = {
                 if (formal && !(input.allowDirectClipEdit === true && typeof input.reason === "string" && input.reason.trim().length >= 8)) {
                     throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，须经 production_patch_lines 改源稿后重新编译）"), {
                         code: "DIRECT_CLIP_EDIT_BLOCKED",
-                        suggestedAction: { tool: "production_patch_lines", message: "改源稿 dialogues/utterances 后 production_compile → production_apply_compilation；确需直改正式 Clip 时传 allowDirectClipEdit:true + reason（>=8 字）" },
+                        suggestedAction: { tool: "production_patch_lines", message: "改源稿对白后用 production_edit 的 set_director_clip_prompt 更新正式 Clip 正文；确需直接修改 H3 时传 allowDirectClipEdit:true + reason（>=8 字）" },
                         details: { projectId, nodeId, segmentId, field, targetId: String(recordOf(segment.productionClipProjection).targetId || "") },
                     });
                 }

@@ -559,9 +559,7 @@ const BACKEND_OWNED_TOOL_NAMES = new Set<string>([
   "asset_spec_get",
   "asset_spec_update",
   "drama_update_planning",
-  "production_compile",
   "production_get_compilation",
-  "production_apply_compilation",
   "production_diagnose_bindings",
   "production_diagnose_clips",
   "drama_delete_project",
@@ -2019,7 +2017,7 @@ function registerBackendCanvasTools(
       return textResult(request.method === "GET" ? result : productionWriteReceipt(result, { tool: name, input: raw }));
     });
   }
-  for (const name of ["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"] as const) {
+  for (const name of ["production_get_compilation", "production_diagnose_bindings"] as const) {
     server.registerTool(name, { description: toolDescriptions[name], inputSchema: toolInputSchemas[name] }, async (rawInput: Record<string, unknown>) => {
       const input = toolInputSchemas[name].parse(rawInput);
       const base = input.kind === "canvas" ? `/canvas/projects/${encodeURIComponent(input.id)}/production`
@@ -2030,20 +2028,11 @@ function registerBackendCanvasTools(
         const params = new URLSearchParams({ view: query.view, offset: String(query.offset), ...(query.pageSize ? { pageSize: String(query.pageSize) } : {}) });
         return textResult(await backendApi.get(`${base}/compilations/${encodeURIComponent(query.operationId)}?${params}`));
       }
-      if (name === "production_diagnose_bindings") {
+      {
         const query = toolInputSchemas.production_diagnose_bindings.parse(rawInput);
         const params = new URLSearchParams({ pageSize: String(query.pageSize), ...(query.cursor ? { cursor: query.cursor } : {}) });
         return textResult(await backendApi.get(`${base}/bindings?${params}`));
       }
-      if (name === "production_apply_compilation") {
-        const apply = toolInputSchemas.production_apply_compilation.parse(rawInput);
-        return textResult(await backendApi.post(`${base}/apply-compilation`, { preparedId: apply.preparedId }));
-      }
-      if (name === "production_compile") {
-        const compile = toolInputSchemas.production_compile.parse(rawInput);
-        return textResult(await backendApi.post(`${base}/compile`, { operationId: compile.operationId, expectedRevision: compile.expectedRevision, scope: compile.scope }));
-      }
-      throw new Error("Invalid compilation request");
     });
   }
   server.registerTool("production_diagnose_clips", { description: toolDescriptions.production_diagnose_clips, inputSchema: toolInputSchemas.production_diagnose_clips }, async (raw: Record<string, unknown>) => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { applyDirectorSourcePatch, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
 import { productionEntities } from "./production-entities.js";
-import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionCompileSubmissionSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
+import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionCompileSubmissionSchema, productionApplyCompilationSchema, productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 import { toolInputSchemas } from "../canvas/schemas.js";
 
 test("all published operation examples use the actual edit contract", () => {
@@ -275,11 +275,12 @@ test("a retained Ref2VA receipt uses its original compiler policy after scoped c
 });
 
 test("production compilation tools have explicit owner, revision and frozen handle contracts", () => {
-    assert.ok(toolInputSchemas.production_compile.safeParse({ kind: "canvas", id: "canvas", expectedRevision: 1, operationId: "compile-1" }).success);
-    assert.equal(toolInputSchemas.production_compile.safeParse({ kind: "canvas", id: "canvas" }).success, false);
+    assert.ok(productionCompileSubmissionSchema.safeParse({ expectedRevision: 1, operationId: "compile-1" }).success);
+    assert.ok(!Object.hasOwn(toolInputSchemas, "production_compile"));
+    assert.ok(!Object.hasOwn(toolInputSchemas, "production_apply_compilation"));
     assert.equal(productionCompileSubmissionSchema.safeParse({ expectedRevision: 1 }).success, false);
     assert.equal(productionCompileSchema.safeParse({ expectedRevision: 1 }).success, true, "read-only preflight keeps its operationId-free input");
-    assert.equal(toolInputSchemas.production_apply_compilation.safeParse({ kind: "episode", id: "episode", preparedId: "../../packet" }).success, false);
+    assert.equal(productionApplyCompilationSchema.safeParse({ preparedId: "../../packet" }).success, false);
     assert.ok(toolInputSchemas.production_preflight.safeParse({ kind: "episode", id: "episode", action: "compile", request: { expectedRevision: 1 } }).success);
     assert.ok((productionOperationContract().requests.compile as any).required.includes("operationId"));
 });

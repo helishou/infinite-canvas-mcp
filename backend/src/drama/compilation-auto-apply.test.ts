@@ -57,7 +57,8 @@ test("apply 默认关闭：回执不出现 applyStatus，行为与改动前一�
     assert.ok(receipt.preparedId);
     assert.equal("applyStatus" in receipt, false, "未要求 apply 时不得出现 applyStatus");
     assert.equal(receipt.application, undefined);
-    assert.equal(receipt.nextAction.tool, "production_apply_compilation");
+    assert.equal(receipt.nextAction.tool, undefined);
+    assert.match(receipt.nextAction.message, /启动该任务的工作区/);
 });
 
 test("apply:true：编译成功后由作业直接应用，回执带 applyStatus=applied", async t => {

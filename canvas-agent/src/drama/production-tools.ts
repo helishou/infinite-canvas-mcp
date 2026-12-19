@@ -122,7 +122,6 @@ const productionPatchLinesSchema = z.object({
     expectedRevision: z.number().int().nonnegative().describe("源稿基线 revision，不符标 REVISION_CONFLICT 拒写不覆盖"),
     lines: z.array(productionLinePatchLineSchema).min(1).max(100),
     dryRun: z.boolean().default(false).describe("true 只回逐段命中表（HIT/MISS/AMBIGUOUS、计数、revision）零写入"),
-    compileAndApply: z.boolean().default(false).describe("true 时写源稿后自动 production_compile→轮询 compilation.status→取 preparedId→production_apply_compilation，全部 ready 且源稿 revision 递增才标 applied"),
 }).strict();
 export const productionToolSchemas = {
     production_preflight: productionPreflightSchema.extend(owner).extend({ view: z.enum(["summary", "diagnostics", "targets"]).default("summary"), pageSize: z.number().int().positive().max(50).default(20), cursor: z.string().optional(), chunkBytes: z.number().int().positive().max(65536).optional() }).strict(),
@@ -181,9 +180,9 @@ export const productionToolDescriptions: Record<ProductionToolName, string> = {
     production_preview_impact: "按 kind/id/stage 预览发布影响，不提交媒体。",
     production_edit: "以 operationId/expectedRevision 原子编辑 Subject Prompt Assembly v2 + continuity ledger v2 制作稿。expectedRevision 可省略（省略即不做基线比较，局部返修打包无需先读制作稿 revision）；它是基线游标，旧于当前 revision 时 patch 仍按事务顺序应用到 Backend 读取的最新稿；不同字段自动保留，同字段后提交的写入生效。revision 增长本身不要求重读全部分区。set_director_production 将 source 作为整体原子字段，只有基于当前稿重建的完整 source 才可用于替换，不能提交旧快照覆盖后来编辑。patch_director_source 的 patch 字段按 entity 校验，可读取 production_get_contract.patchFields 查看 allowlist；Shot 的 camera/performance 对象按嵌套字段合并，数组、null 和标量按提交值替换。写入的新模型指令文本会检查注册的 Shot/Segment/连续性内部 ID，命中时返回 INTERNAL_ID_IN_PROMPT 并拒绝本次编辑；对白和带引号的可见文字沿用编译校验的豁免规则。Shot、局部帧事件、Subject 图片绑定、关键帧、对白与 Clip 分区均写入唯一当前格式；Clip 音频引用使用 audio_bindings。replace_director_clip_storyboard 默认要求完整 segment/shots/shotInputs；只改当前 Clip 已有镜头的部分字段时传 patch: true，此时只需给出被改镜头（按 id 合并，未提及的镜头与输入沿用当前值），新增镜头用 edit_director_shot：传 shotId 表示插入到现有 Clip；省略 shotId 表示新建 Clip——单镜给 shot，整张镜表给 shots[]，段落时长按合计校验；传 anchorShotId 落在该 Shot 之后，省略则追加到末尾。segment.id 可省略并由 Backend 生成，执行模式继承锚点或末尾 Clip，segment.mode 可显式覆盖。若新 Clip 插入到多镜头 Clip 中间，Backend 会原子拆分原 Clip 并检查连续性、对白和 4–15 秒时长。要在一次编辑中新增镜头后再自定义多个 Clip 分组，可把 edit_director_shot 和 repartition_director_clips 按顺序放进同一 ops。repartition_director_clips 中仅当 shot_ids 完全相同时沿用 Clip ID；范围变化时 Backend 自动生成新 ID，无需调用方手工换号。人工 Prompt 仅在编译器 SourceMap 可唯一定位时用 reverse_sync_director_prompt 回写，否则保留画布文本并返回诊断。set_director_clip_prompt 可只传 shotId（服务端按当前分组解析所在 Clip 的节点与段），canvasRevision 可省略；改镜+改词一次 production_edit 打包完成。选择正式历史媒体时可传精确 generationLogId 或 canvas_task_status 返回的 taskId。删除类 op 的三条硬约束（后端会 400，调用方必须先满足）：delete_shot 不能删掉某条 Clip 的最后一个镜头，要整条删除用 delete_director_clip；delete_director_clip 的 expectedCanvasRevision 必须是提交前紧邻读取的画布版本，且一次 ops 只删一条（同一批删第二条会 CLIP_DELETE_CANVAS_STALE）；对已有场次调用 replace_director_scene_storyboard 时必须保留原 Clip ID 集合，要改分段先整条删除该场 Clip 再整场写，或用 repartition_director_clips。",
     production_audit_lines: "只读台词对账：逐段比对源稿 shots（dialogues[].text 与 utterance_refs[voiceover 区分出声/OS]）与正式 Clip 语义正文中的 <d>[Chinese]…</d>（完整标签提取）。逐段回 consistent、新旧关键句（oldText/newText）在源稿与 Clip 的出现次数；不一致给出差句与定位（shotId/segmentId）。零写入，不改库。",
-    production_patch_lines: "源稿原子补丁：只改源稿台词真值，不直写正式 Clip。spoken 走 patch_director_source(dialogues+sourceQuote/videoPrompt/action 同句复述一并替换，替换后全字段旧词计数须为 0）；os 走 set_director_shot_utterances（voiceover:true，只传 speakerName，同 shot 已有出声行在同一 utterances 数组原样带回不覆盖）。dryRun 只回命中表零写入；任一条 MISS/多命中则整批拒写；expectedRevision 不符标 REVISION_CONFLICT。compileAndApply 时自动编译并应用；sourceSaved=true 表示源稿已保存，不要重放。未完成时用 compileOperationId 继续查询；任一层对账不一致不得标完成。",
+    production_patch_lines: "源稿原子补丁：只改源稿台词真值，不直写正式 Clip。spoken 走 patch_director_source(dialogues+sourceQuote/videoPrompt/action 同句复述一并替换，替换后全字段旧词计数须为 0）；os 走 set_director_shot_utterances（voiceover:true，只传 speakerName，同 shot 已有出声行在同一 utterances 数组原样带回不覆盖）。dryRun 只回命中表零写入；任一条 MISS/多命中则整批拒写；expectedRevision 不符标 REVISION_CONFLICT。sourceSaved=true 表示源稿已保存，不要重放；若同时修改对应正式 Clip 正文，在一次 production_edit 中提交源稿修改与 set_director_clip_prompt。",
     production_patch_shot_inputs: "镜头输入定点补丁：只改指定镜头的 shotInputs 字段（sceneAssetId、keyframePolicy、keyframeAssetId 等），不触碰 source、不触发 Clip 分镜校验、不重算 sourceHash。值为 null 删除该字段。用于场景重映射等只需调整输入、无需走 replace_director_clip_storyboard 全量校验的场景。底层是 production_edit 的 patch_shot_inputs 操作，可与其他 op 合并提交。",
-    production_write_storyboard: "按场景一次性写入分镜（改编草案 beats 直接开写，不必手拼 ops）。入参 chapterId + scene{environmentId, sceneName?, sourceSceneId?, beats[]} + operationId/expectedRevision；beats 沿用改编草案字段：title/action/shotSize/camera/imagePrompt/videoPrompt/seconds/dialogue/speaker/sourceQuote/characterIds/propIds。内部复用制作台改编的同一套装箱与诊断（shotSize 定景别、单镜钳 15s、可拍性诊断），整场以 replace_director_scene_storyboard 一次原子替换，因此不会触发“不能单独删 Clip 最后一个镜头”。dryRun=true 只回 preview（镜头数、Clip 数、总秒、景别分布、诊断）不写库；真写返回写入回执。新增/重排后需要编译器跟进时，用 production_compile 按范围编译。",
+    production_write_storyboard: "按场景一次性写入分镜（改编草案 beats 直接开写，不必手拼 ops）。入参 chapterId + scene{environmentId, sceneName?, sourceSceneId?, beats[]} + operationId/expectedRevision；beats 沿用改编草案字段：title/action/shotSize/camera/imagePrompt/videoPrompt/seconds/dialogue/speaker/sourceQuote/characterIds/propIds。内部复用制作台改编的同一套装箱与诊断（shotSize 定景别、单镜钳 15s、可拍性诊断），整场以 replace_director_scene_storyboard 一次原子替换，因此不会触发“不能单独删 Clip 最后一个镜头”。dryRun=true 只回 preview（镜头数、Clip 数、总秒、景别分布、诊断）不写库；真写返回写入回执。分镜保存后，在提示词撰写步骤为受影响的 Clip 写入完整正文。",
     production_publish: "按 kind/id 发布指定制作阶段；保留 operationId、expectedRevision，返回短回执。",
     production_restore: "按 kind/id 恢复历史版本为草稿；保留 operationId 和 expectedRevision，不修改历史快照。",
     production_sync_clips: "同步 kind/id 当前发布 Clip 输入，不提交媒体；相同输入、绑定和顺序不推进版本。",
@@ -417,29 +416,6 @@ async function buildLinesAudit(api: LinesApi, input: { kind: string; id: string;
     return { source, revision, projectId, segments, consistent: segments.length > 0 && segments.every((s: any) => s.consistent) };
 }
 
-async function compileAndApplyLines(api: LinesApi, kind: string, id: string, operationId: string, baseRevision: number, targetSegmentIds: string[]) {
-    const base = linesBase(kind, id);
-    const compileOp = `${operationId}:compile`;
-    await api.post(`${base}/compile`, { operationId: compileOp, expectedRevision: baseRevision, scope: { targetIds: targetSegmentIds, output: "selected" } });
-    // 轮询 compilation.status（嵌套 compilation.*），上限 60 次
-    let compilation: any;
-    for (let attempt = 0; attempt < 60; attempt++) {
-        const res: any = await api.get(`${base}/compilations/${encodeURIComponent(compileOp)}?view=status&offset=0&pageSize=1`);
-        compilation = res?.compilation || res;
-        const status = String(compilation?.status || "");
-        if (["succeeded", "blocked", "failed", "interrupted"].includes(status)) break;
-        await new Promise((resolve) => setTimeout(resolve, 1000));
-    }
-    const status = String(compilation?.status || "");
-    const result = { status: status || "unknown", preparedId: compilation?.preparedId || null };
-    if (status !== "succeeded" || !result.preparedId) return {
-        compilation: result, applied: false, pending: !["succeeded", "blocked", "failed", "interrupted"].includes(status),
-    };
-    const applied: any = await api.post(`${base}/apply-compilation`, { preparedId: result.preparedId });
-    return { compilation: result, applied: applied?.ok !== false, pending: false };
-}
-
-
 export async function executeProductionTool(api: LinesApi, name: ProductionToolName, raw: unknown) {
     if (name === "production_audit_lines") {
         const input = productionToolSchemas.production_audit_lines.parse(raw);
@@ -449,7 +425,8 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
     if (name === "production_patch_lines") {
         const input = productionToolSchemas.production_patch_lines.parse(raw);
         const live = await readLinesSource(api, input.kind, input.id);
-        const orchestrationIntentHash = orchestrationIntent(name, input);
+        // Preserve the hash of already-saved source-only edits across this schema retirement.
+        const orchestrationIntentHash = orchestrationIntent(name, { ...input, compileAndApply: false });
         const replay = !input.dryRun && input.expectedRevision !== live.revision
             ? await orchestrationReceipt(api, input, orchestrationIntentHash) : undefined;
         const revision = replay ? input.expectedRevision : live.revision;
@@ -504,34 +481,7 @@ export async function executeProductionTool(api: LinesApi, name: ProductionToolN
                 && (!line.oldText || !lines.some(current => current.kind === line.kind && current.text === line.oldText?.trim()));
         });
         if (!sourceLayerOk) return { ...result, applied: false, status: "mismatch", sourceLayerOk };
-        if (!input.compileAndApply) return { ...result, applied: true, status: "applied", sourceLayerOk };
-        const groupedShots = new Set((source.segments || []).filter((segment: any) => targetSegmentIds.includes(String(segment.id)))
-            .flatMap((segment: any) => segment.shot_ids));
-        if (input.lines.some(line => !groupedShots.has(line.shotId))) {
-            return { ...result, applied: false, status: "clip_missing", sourceLayerOk };
-        }
-        const compileOperationId = `${input.operationId}:compile`;
-        const nextRead = { tool: "production_get_compilation", input: { kind: input.kind, id: input.id, operationId: compileOperationId, view: "status" } };
-        try {
-            const compile = await compileAndApplyLines(api, input.kind, input.id, input.operationId, revisionAfter, targetSegmentIds);
-            if (!compile.applied) return {
-                ...result, applied: false, status: compile.pending ? "compile_pending" : "compile_not_applied",
-                sourceLayerOk, compileOperationId, nextRead, compilation: compile.compilation,
-            };
-            const audit = await buildLinesAudit(api, { kind: input.kind, id: input.id, segmentIds: targetSegmentIds });
-            const clipLayerOk = audit.revision >= revisionAfter && audit.consistent && audit.segments.length === targetSegmentIds.length
-                && input.lines.every(line => audit.segments.some(segment => segment.sourceLines.some(sourceLine =>
-                    sourceLine.shotId === line.shotId && sourceLine.kind === line.kind && sourceLine.text === line.newText.trim())));
-            const clipReconciliation = { consistent: clipLayerOk, segments: audit.segments.map(s => ({
-                segmentId: s.segmentId, clipNumber: s.clipNumber, consistent: s.consistent, missingInClip: s.missingInClip, extraInClip: s.extraInClip,
-            })) };
-            return { ...result, applied: clipLayerOk, status: clipLayerOk ? "applied" : "mismatch", sourceLayerOk, clipLayerOk, compileOperationId, clipReconciliation };
-        } catch (error) {
-            return {
-                ...result, applied: false, status: "compile_or_apply_unverified", sourceLayerOk, compileOperationId, nextRead,
-                reason: error instanceof Error ? error.message.slice(0, 480) : "无法读取编译或应用结果",
-            };
-        }
+        return { ...result, applied: true, status: "applied", sourceLayerOk };
     }
     // 写镜在本地完成「读现有 Clip → 定分段 → 组 ops」后再提交；其余工具原样透传。
     let preparedInput: unknown = raw;

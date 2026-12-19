@@ -87,7 +87,7 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
     const [rows, setRows] = useState<DraftShot[]>([]);
     const [meta, setMeta] = useState<{ sceneName: string; timeOfDay: string }>({ sceneName: "", timeOfDay: "" });
     const [diagnostics, setDiagnostics] = useState<string[]>([]);
-    const [busy, setBusy] = useState<"idle" | "generating" | "writing">("idle");
+    const [busy, setBusy] = useState<"idle" | "generating" | "writing" | "promoting">("idle");
     const [status, setStatus] = useState("");
     const [envOptions, setEnvOptions] = useState<Array<{ id: string; name: string }>>([]);
 
@@ -261,9 +261,21 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
             storyboardSaved = true;
             message.success(t("drama.adapt.storyboard.written", { shots: plan.shots.length, clips: plan.segments.length }));
 
-            // 写稿不等于上画布：发布 → 编译 → 应用 → 再发布 → 准备节点 → 同步 Clip，
-            // 缺任何一步画布上都不会出现 H3 节点（探针实测，见 promoteStoryboardToCanvas 注释）。
-            setStatus(t("drama.adapt.storyboard.promoting"));
+        } catch (error) {
+            message.error(error instanceof Error ? error.message : String(error));
+        } finally {
+            setBusy("idle");
+            setStatus("");
+            if (storyboardSaved) onWritten?.();
+        }
+    };
+
+    // Keep compatibility for callers that intentionally need the published H3 projection.
+    const prepareLegacyCanvas = async () => {
+        if (!episode || busy !== "idle") return;
+        setBusy("promoting");
+        try {
+            setStatus(t("drama.adapt.promoting"));
             const promote = await promoteStoryboardToCanvas({
                 segmentTargets: async () => {
                     const { readiness } = await fetchProductionReadiness(episode.id);
@@ -296,15 +308,14 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
                 },
                 syncClips: () => syncEpisodeProductionClips(episode.id).then(() => undefined),
             }, step => setStatus(step));
-            message.success(t("drama.adapt.storyboard.promoted", { clips: promote.segments }));
+            message.success(t("drama.adapt.promoted", { clips: promote.segments }));
         } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
-            message.error(storyboardSaved ? t("drama.adapt.storyboard.savedPromotionFailed", { detail }) : detail);
+            message.error(detail);
         } finally {
             setBusy("idle");
             setStatus("");
-            // A failed H3 promotion does not undo the already committed storyboard.
-            if (storyboardSaved) onWritten?.();
+            onWritten?.();
         }
     };
 
@@ -328,6 +339,9 @@ export function AdaptStoryboardPanel({ dramaId, episodes, onWritten, defaultEpis
                 </Button>
                 <Button size="small" type="primary" loading={busy === "writing"} disabled={busy !== "idle" || !rows.length} onClick={() => void writeDraft()}>
                     {t("drama.adapt.storyboard.write")}
+                </Button>
+                <Button size="small" loading={busy === "promoting"} disabled={busy !== "idle" || !episodeId} onClick={() => void prepareLegacyCanvas()}>
+                    {t("drama.adapt.promoteLegacy")}
                 </Button>
                 <span className="ml-auto flex items-center gap-2 text-xs text-muted-foreground">
                     {rows.length ? <Tag>{t("drama.adapt.storyboard.summary", { shots: rows.length, seconds: Math.round(totalSeconds) })}</Tag> : null}

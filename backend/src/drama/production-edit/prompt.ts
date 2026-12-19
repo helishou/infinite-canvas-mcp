@@ -88,7 +88,7 @@ export function planClipPromptWrite(
     if (directOverride.allowDirectClipEdit !== true || typeof directOverride.reason !== "string" || !directOverride.reason.trim()) {
     throw Object.assign(new Error("DIRECT_CLIP_EDIT_BLOCKED: 正式制作 Clip 禁止直改（台词真源是源稿，须经 production_patch_lines 改源稿后重新编译）"), {
     code: "DIRECT_CLIP_EDIT_BLOCKED",
-    suggestedAction: { tool: "production_patch_lines", message: "改源稿 dialogues/utterances 后 production_compile → production_apply_compilation；确需直改正式 Clip 时传 allowDirectClipEdit:true + reason（>=8 字）" },
+    suggestedAction: { tool: "production_patch_lines", message: "改源稿对白后用 production_edit 的 set_director_clip_prompt 更新正式 Clip 正文；确需直接修改 H3 时传 allowDirectClipEdit:true + reason（>=8 字）" },
     details: { segmentId, nodeId, targetId: String(projection.targetId) },
     });
     }

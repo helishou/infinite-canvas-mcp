@@ -89,7 +89,7 @@ test("写镜从实际多分区投影保留已有 Clip，预演与提交使用相
     await assert.rejects(executeProductionTool(api, "production_write_storyboard", { ...input, expectedRevision: 5, dryRun: true }), /REVISION_CONFLICT/);
 });
 
-test("对白补丁批量零部分写入，保存后读取失败或编译阻断均返回可恢复状态", async () => {
+test("对白补丁批量零部分写入，保存后的读取失败可恢复，过期编译参数零写入", async () => {
     const source = (text: string) => ({
         shots: [{ id: "S1", dialogues: [{ speaker: "甲", text }] }],
         segments: [{ id: "C1", shot_ids: ["S1"] }], utterances: [],
@@ -99,13 +99,12 @@ test("对白补丁批量零部分写入，保存后读取失败或编译阻断�
     let writes = 0, saved = false, failRead = false;
     const api = {
         get: async (path: string) => {
-            if (path.includes("/compilations/")) return { compilation: { status: "blocked" } };
+            assert.ok(!path.includes("/compilations/"));
             if (saved && failRead) throw new Error("fixture read unavailable");
             return { revision: saved ? 3 : 2, sources: source(saved ? line.newText : line.oldText) };
         },
         post: async (path: string) => {
             if (path.endsWith("/ops")) { writes++; saved = true; return { ok: true, production: { revision: 3 } }; }
-            if (path.endsWith("/compile")) return { ok: true };
             assert.fail(path);
         },
     };
@@ -123,9 +122,7 @@ test("对白补丁批量零部分写入，保存后读取失败或编译阻断�
 
     saved = false;
     failRead = false;
-    const blocked = await executeProductionTool(api, "production_patch_lines", { ...input, compileAndApply: true }) as any;
-    assert.equal(blocked.sourceSaved, true);
-    assert.equal(blocked.applied, false);
-    assert.equal(blocked.status, "compile_not_applied");
-    assert.equal(blocked.compileOperationId, "lines-1:compile");
+    await assert.rejects(executeProductionTool(api, "production_patch_lines", { ...input, compileAndApply: true }), /compileAndApply/);
+    assert.equal(writes, 1);
+    assert.equal(saved, false);
 });

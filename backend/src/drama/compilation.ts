@@ -429,8 +429,8 @@ export class ProductionCompilationService {
         const nextAction = job.status === "queued" || job.status === "running"
             ? { action: "wait", tool: "production_get_compilation", input: { kind, id, operationId }, message: "沿原 operationId 查询；不要换 ID 重提。" }
             : job.applyOnSuccess && job.applyStatus === "pending" ? { action: "wait", tool: "production_get_compilation", input: { kind, id, operationId }, message: "编译成功，Backend 正在自动应用；继续沿原 operationId 查 applyStatus，不要自行调用 apply。" }
-            : job.applyOnSuccess && job.applyStatus === "failed" ? { action: "correct_source", tool: "production_compile", input: { kind, id }, message: "编译成功但自动应用失败；按 application 诊断修依赖后重新编译，不要对同一 preparedId 重试。" }
-            : job.status === "succeeded" ? { action: application ? "read_run" : "review", tool: application ? "production_get_compilation" : "production_apply_compilation", input: { kind, id, ...(application ? { operationId } : { preparedId: job.preparedId }) }, message: application ? "编译已应用，读取原应用回执。" : "编译成功，应用 preparedId。" }
+            : job.applyOnSuccess && job.applyStatus === "failed" ? { action: "correct_source", message: "历史任务自动应用失败；按 application 诊断修复依赖，并在发起该任务的工作区处理。" }
+            : job.status === "succeeded" ? { action: application ? "read_run" : "review", ...(application ? { tool: "production_get_compilation", input: { kind, id, operationId } } : {}), message: application ? "已应用，读取原应用回执。" : "历史产物已准备；如确需应用，请回到启动该任务的工作区。" }
             : blocking?.nextAction || { action: "correct_source", message: "读取本次诊断并定位原因；确认输入或故障条件改变后再提交。" };
         const hasCompileNotice = job.diagnostics.length > 0;
         const base = { operationId, status: job.status, verdict: job.status === "blocked" ? "blocked" : hasCompileNotice ? "passed_with_warnings" : "passed", expectedRevision: job.expectedRevision, sourceHash: job.result?.sourceHash || job.director.sourceHash,

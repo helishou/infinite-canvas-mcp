@@ -124,14 +124,12 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.equal(comfySummaryValue.task.status, "running");
   assert.equal("input" in comfySummaryValue.task, false);
   assert.equal("events" in comfySummaryValue, false);
-  for (const name of ["production_compile", "production_get_compilation", "production_apply_compilation", "production_diagnose_bindings"]) assert.ok(tool(name));
-  assert.ok((tool("production_compile").inputSchema as any).required.includes("expectedRevision"));
+  for (const name of ["production_get_compilation", "production_diagnose_bindings"]) assert.ok(tool(name));
   const productionCalls = [
-    { name: "production_compile", arguments: { kind: "episode", id: "guarded", expectedRevision: 1, operationId: "compile-original" } },
     { name: "production_start_run", arguments: { kind: "episode", id: "guarded", expectedRevision: 1, version: 1, runId: "new", idempotencyKey: "new", targets: ["asset:STYLE_MOTHER"] } },
     { name: "production_start_run", arguments: { kind: "canvas", id: "guarded", expectedRevision: 1, version: 1, runId: "new", idempotencyKey: "new", targets: ["asset:STYLE_MOTHER"] } },
   ];
-  for (const call of productionCalls.slice(1)) {
+  for (const call of productionCalls) {
     const result = await client.callTool(call);
     assert.equal(result.isError, true);
     const blocked = JSON.parse(textOf(result));
@@ -143,21 +141,17 @@ test("HTTP MCP v3 exposes the new contracts, compact asset reads, idempotent wri
   assert.equal(productionAttempts, 2, "each authorized start reaches the authoritative Backend boundary exactly once");
   assert.equal(preflightCalls, 0, "MCP must not add a duplicate automatic preflight");
   productionBlocked = false;
-  const prepared = await client.callTool(productionCalls[0]);
-  assert.equal(JSON.parse(textOf(prepared)).compilation.preparedId, "prepared");
-  assert.equal(productionSubmissions, 1);
   simulateProductionRace = true;
-  const raced = await client.callTool(productionCalls[1]);
+  const raced = await client.callTool(productionCalls[0]);
   assert.equal(raced.isError, true, "execution races remain real failures rather than fabricated successful runs");
   const race = JSON.parse(textOf(raced));
   assert.equal(race.error.code, "TARGET_AWAITING_REVIEW");
   assert.equal(race.error.issues[0].path, "request.targets");
   assert.equal(race.error.issues[0].blockingRun.runId, "original");
   assert.equal(race.suggestedAction.tool, "production_get_batch");
-  assert.equal(productionSubmissions, 1, "a race must not create a second production submission");
-  assert.equal(productionAttempts, 4);
+  assert.equal(productionSubmissions, 0, "a race must not create a production submission");
+  assert.equal(productionAttempts, 3);
   assert.equal(preflightCalls, 0);
-  assert.ok((tool("production_apply_compilation").inputSchema as any).required.includes("preparedId"));
   const largeRead = await client.callTool({ name: "production_get", arguments: { kind: "canvas", id: "large" } });
   assert.equal(largeRead.isError, undefined);
   assert.ok(textOf(largeRead).length < 5000);
