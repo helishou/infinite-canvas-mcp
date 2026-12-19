@@ -161,28 +161,70 @@ export class QueueIndex {
         }
     }
 
-    videoDependency(job: JobRow): string | undefined {
+    /** Use the same prerequisite that blocked dispatch; display order alone is not an edge. */
+    waitsForFailedJob(waiting: JobRow, failed: JobRow): boolean {
+        if (waiting.drama_id !== failed.drama_id || waiting.episode_id !== failed.episode_id
+            || this.frozenVideoReplay(waiting)) return false;
+        const missingStage = this.missingStage(waiting);
+        if (missingStage) return missingStage === failed.stage;
+        if (waiting.stage === "render" && failed.stage === "segment_video") {
+            // Composition really does need all scheduled Clip outputs.
+            const id = String(this.payload(failed).segmentId || "");
+            return !id || this.progress(episodeOf(waiting, this.payload(waiting)))?.videoJobsById.get(id)?.id === failed.id;
+        }
+        if (waiting.stage !== "segment_video") return false;
+        const payload = this.payload(waiting);
+        const failedPayload = this.payload(failed);
+        const id = String(payload.segmentId || "");
+        const failedId = String(failedPayload.segmentId || "");
+        const index = Number(payload.segmentIndex ?? -1);
+        const state = this.progress(episodeOf(waiting, payload));
+        const promptsReady = this.videoPromptReady(state, id, index);
+        if (failed.stage === "segment_prompt") {
+            return !promptsReady
+                && (id ? id === failedId : !failedId && index >= 0 && index === Number(failedPayload.segmentIndex));
+        }
+        if (failed.stage !== "segment_video" || !promptsReady) return false;
+        if (!id || !this.readVideoDependencies) {
+            // A known stable target without a graph must not fall back to index guessing.
+            return !id && !failedId && index > 0 && Number(failedPayload.segmentIndex) === index - 1
+                && !state?.videos.has(index - 1);
+        }
+        let blocker: JobRow | undefined;
+        this.videoDependency(waiting, row => { blocker = row; });
+        return blocker?.id === failed.id;
+    }
+
+    private videoPromptReady(state: Progress | undefined, segmentId: string, index: number) {
+        return segmentId ? state?.promptsById.has(segmentId) || state?.unidentifiedPrompts.has(index)
+            : state?.prompts.has(index);
+    }
+
+    private videoDependencies(episodeId: string): SegmentVideoDependencies {
+        let dependencies = this.depsByEpisode.get(episodeId);
+        if (!dependencies) {
+            try { dependencies = this.readVideoDependencies?.(episodeId) ?? new Map(); }
+            catch { dependencies = new Map(); }
+            this.depsByEpisode.set(episodeId, dependencies);
+        }
+        return dependencies;
+    }
+
+    videoDependency(job: JobRow, onFailedPredecessor?: (row: JobRow) => void): string | undefined {
         if (this.frozenVideoReplay(job)) return;
         const payload = this.payload(job);
         const episodeId = episodeOf(job, payload);
         const state = this.progress(episodeId);
         const index = Number(payload.segmentIndex ?? -1);
         const segmentId = String(payload.segmentId || "");
-        const promptsReady = segmentId ? state?.promptsById.has(segmentId) || state?.unidentifiedPrompts.has(index)
-            : state?.prompts.has(index);
-        if (!promptsReady) return "等待本段视频提示词完成";
+        if (!this.videoPromptReady(state, segmentId, index)) return "等待本段视频提示词完成";
         // Recovery for old rows without a stable target identity retains
         // the old conservative ordering; never guess the physical edge.
         if (!segmentId || !this.readVideoDependencies) {
             if (index > 0 && !state?.videos.has(index - 1)) return `等待上一段（第 ${index} 段）视频完成（续接关系待核对）`;
             return;
         }
-        let dependencies = this.depsByEpisode.get(episodeId);
-        if (!dependencies) {
-            try { dependencies = this.readVideoDependencies(episodeId); }
-            catch { dependencies = new Map(); }
-            this.depsByEpisode.set(episodeId, dependencies);
-        }
+        const dependencies = this.videoDependencies(episodeId);
         const dependency = dependencies.get(segmentId);
         if (dependency === undefined) return "等待本段同步到唯一的画布 Clip";
         if (dependency === null) return;
@@ -216,6 +258,7 @@ export class QueueIndex {
             // Keep the failure in history, but stop blocking when a newer
             // manual take was actually committed and selected on this Clip.
             if (recoveredAt === undefined || !(recoveredAt > failedAt)) {
+                if (String(this.payload(exact).canvasSegmentId || "") === dependency.previousCanvasSegmentId) onFailedPredecessor?.(exact);
                 return `等待${label}重试（续接需要其成片：${String(exact.error || "该段失败").slice(0, 60)}）`;
             }
         }

@@ -794,3 +794,44 @@ test("自动扇出：历史成功不免检；只保留当前同目标且输入�
         assert.equal(next.canvasSegmentId, "canvas-seg-b");
     } finally { f.close(); }
 });
+
+test("automatic fanout keeps missing and ambiguous mappings visible as queued targets", async () => {
+    const f = fixture();
+    const duplicates = ["canvas-b1", "canvas-b2"].map(id => ({ id, productionClipProjection: { targetId: "seg-b" } }));
+    stubProduction(f.pipeline, segments, { canvasSegments: duplicates });
+    (f.pipeline as any).segmentQueueReader = { readVideoDependencies: () => new Map() };
+    try {
+        for (const [index, segment] of segments.entries()) {
+            const id = `prompt-${segment.id}`;
+            f.store.enqueue({ id, dramaId: "d1", episodeId: "ep1", kind: "segment_prompt", stage: "segment_prompt", dedupeKey: id,
+                payload: { segmentId: segment.id, segmentIndex: index } });
+            f.store.succeed(id, {});
+        }
+        const run = () => (f.pipeline as any).fanoutSegmentJobs("ep1", "d1", { payload_json: "{}" }, "segment_video");
+        assert.deepEqual(await run(), { segments: 2, created: 2, revived: 0, skipped: 0 });
+        const a = f.store.job(targetKey("seg-a"))!;
+        const b = f.store.job(targetKey("seg-b"))!;
+        assert.equal(a.status, "queued");
+        assert.equal(b.status, "queued");
+        assert.equal(f.store.jobPayload(a).canvasSegmentId, "");
+        assert.equal(f.store.jobPayload(b).canvasSegmentId, "");
+        const queue = (f.pipeline as any).queueIndex(f.store.listJobs("d1"));
+        assert.match(queue.videoDependency(a), /等待本段同步到唯一/);
+        assert.match(queue.videoDependency(b), /等待本段同步到唯一/);
+        // A stale dispatch pick can reach a now-ambiguous Clip. Recover without a paid submit or failed attempt.
+        const originalRequest = (f.pipeline as any).request;
+        const posts: string[] = [];
+        (f.pipeline as any).request = async (method: string, url: string, ...args: unknown[]) => {
+            if (method === "POST") posts.push(url);
+            return originalRequest(method, url, ...args);
+        };
+        await executeVideo(f, b.id);
+        assert.deepEqual(posts, []);
+        assert.equal(f.store.job(b.id)?.status, "queued");
+        assert.equal(f.store.job(b.id)?.attempt, 0);
+        stubProduction(f.pipeline, segments);
+        assert.deepEqual(await run(), { segments: 2, created: 0, revived: 0, skipped: 2 });
+        assert.equal(f.store.jobPayload(f.store.job(a.id)!).canvasSegmentId, "canvas-seg-a");
+        assert.equal(f.store.jobPayload(f.store.job(b.id)!).canvasSegmentId, "canvas-seg-b");
+    } finally { f.close(); }
+});
