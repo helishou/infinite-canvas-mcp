@@ -275,6 +275,32 @@ export class ProductionConflictError extends Error {
     constructor(readonly current: ProductionRecord, message = "制作稿版本已变化，请核对当前版本后重试") { super(message); }
 }
 
+/**
+ * Shot IDs in this project may embed an episode number (`SHOT-EP1-PALACE-009`, `shot-ep4s1-a`).
+ * A random-shape ID (`SHOT_55Uagz...`) embeds none and is intentionally left unchecked.
+ * This guard only fires when an embedded number disagrees with the target episode — it stops
+ * "口头说第四集、实际改第一集" wrong-episode edits without rejecting legitimate IDs.
+ */
+export function shotEpisodeMismatch(ops: unknown, episodeNumber: number): { id: string; embedded: number } | null {
+    if (!Number.isInteger(episodeNumber) || episodeNumber <= 0 || !Array.isArray(ops)) return null;
+    const embeds = (value: unknown): number | null => {
+        if (typeof value !== "string") return null;
+        const match = /(?:^|[-_])ep(\d+)(?=$|[^0-9])/i.exec(value);
+        return match ? Number(match[1]) : null;
+    };
+    const ids: string[] = [];
+    for (const op of ops as Array<Record<string, any>>) {
+        if (!op || typeof op !== "object") continue;
+        if (op.type === "patch_director_source" && op.entity === "shot" && op.id) ids.push(String(op.id));
+        else if ((op.type === "set_director_shot_keyframes" || op.type === "set_director_shot_utterances" || op.type === "update_shot_dialogue" || op.type === "set_director_clip_prompt" || op.type === "edit_director_shot") && op.shotId) ids.push(String(op.shotId));
+    }
+    for (const id of ids) {
+        const embedded = embeds(id);
+        if (embedded !== null && embedded !== episodeNumber) return { id, embedded };
+    }
+    return null;
+}
+
 /** Archived episodes are read-only: user edits, publishing, generation and shared-asset adoption are refused. */
 export class ProductionArchivedError extends Error {
     readonly code = "PRODUCTION_ARCHIVED";
@@ -4005,6 +4031,14 @@ export class EpisodeProductionService {
     edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
         const linked = this.linked(episodeId); if (linked) return linked.service.edit(linked.id, raw, canvasPreparation, sceneRuntime, beforeCommit, onStage, overwriteCompiledPromptTargets);
         const input = productionEditSchema.parse(raw);
+        if (!this.projectScope && !sceneRuntime) {
+            const owner = this.episode(episodeId);
+            const mismatch = shotEpisodeMismatch(input.ops, Number(owner.episodeNumber));
+            if (mismatch) throw new ProductionValidationError([{
+                code: "EPISODE_SHOT_MISMATCH", path: "request.ops", severity: "error",
+                message: `镜头 ${mismatch.id} 的 ID 属于第 ${mismatch.embedded} 集，但当前制作稿是第 ${owner.episodeNumber} 集「${owner.title}」；请确认目标集后再提交，跨集改镜头不会被接受。`,
+            }]);
+        }
         if (input.orchestrationIntentHash && input.expectedRevision === undefined) throw new Error("编排写入必须包含制作稿基线 revision");
         const repartitionShotIds = new Set(input.ops.flatMap(op =>
             op.type === "repartition_director_clips" || op.type === "set_director_segment_group" ? op.shotIds : []));

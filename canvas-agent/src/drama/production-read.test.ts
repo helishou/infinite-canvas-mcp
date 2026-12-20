@@ -86,6 +86,19 @@ test("repeated full checks preserve content while reducing total UTF-8 response 
     assert.equal(receipt.production.sourceHash, production.draft.director.sourceHash);
 });
 
+test("write receipts echo the authoritative target episode identity so wrong-episode edits are visible on the spot", () => {
+    const production = record();
+    const targetIdentity = { episodeId: "e", revision: 3, dramaId: "d", dramaName: "万妖姬录传", episodeNumber: 4, episodeTitle: "第 4 集" };
+    const receipt: any = productionWriteReceipt(
+        { ok: true, production, targetIdentity },
+        { tool: "production_edit", input: { kind: "episode", id: "e", operationId: "saved" } },
+    );
+    assert.deepEqual(receipt.targetIdentity, targetIdentity);
+    assert.equal(receipt.production.episodeId, "e");
+    const without: any = productionWriteReceipt({ ok: true, production }, { tool: "production_edit", input: { kind: "episode", id: "e" } });
+    assert.equal(without.targetIdentity, undefined);
+});
+
 test("workspace write receipts retain layout, identity and conflicts without repeating source or prompt data", () => {
     const production = record();
     const result: any = productionWriteReceipt({ ok: true, production: { ...production, referenceSync: [{ targetId: "seg2", status: "blocked", diagnostics: [{ code: "CLIP_EDIT_CONFLICT", message: "Keep the authored prompt" }] }] }, layoutReceipt: { planHash: "layout", created: [{ nodeIds: ["node"] }] }, mediaSubmitted: false });

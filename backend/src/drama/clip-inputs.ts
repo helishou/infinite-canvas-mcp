@@ -16,6 +16,7 @@ import { matchChapterLookIndex } from "@basketikun/canvas-agent/canvas/character
 import { characterGroupBindings, inferReferenceRole, referenceSlotKey, stableReferenceId } from "@basketikun/canvas-agent/reference-contract";
 import { deriveAutoVoiceGroupIds, deriveVoiceCandidates, buildVoiceReferenceNotes, normalizeVoiceOverrides, applyVoiceOverridesToGroups } from "./auto-voice.js";
 import { effectiveAudioLimit, type MaxAudiosResolver, defaultMaxAudiosResolver } from "../canvas/model-audio-capability.js";
+import { ensurePictureTagsForBindings, withoutGeneratedLegend } from "./picture-legend.js";
 import { assertReferenceCompilation, compileReferenceSubmission, mapH3PromptOutsideDialogue, noDialogue } from "@basketikun/canvas-agent/reference-contract";
 import { compileH3Submission } from "../canvas/h3-clip-compilation.js";
 import { normalizeTaskMode } from "../canvas/h3-run-input.js";
@@ -199,7 +200,8 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
     if (!changedSubjects && before.length === after.length && before.every((id, i) => id === after[i])) return prompt;
     const clash = beforeMap.issues.find(issue => issue.code === "prompt_subject_reference_conflict" || issue.code === "shot_outfit_directive_conflict");
     if (formal && clash) throw Object.assign(new Error(clash.message), { code: "CLIP_PICTURE_CONFLICT" });
-    const authored = beforeMap.authoredReferencePrompt ?? prompt;
+    const original = beforeMap.authoredReferencePrompt ?? prompt;
+    const authored = formal ? withoutGeneratedLegend(original, beforeMap.references) : original;
     const duplicate = new Set<string>();
     const indexSlots = (ids: string[]) => {
         const byId = new Map<string, number>();
@@ -224,16 +226,17 @@ export function remapEditedClipPictureTags(project: Record<string, unknown>, pre
         }
         return target === index ? tag : tag.replace(number, String(target + 1));
     }));
-    if (!changedSubjects || beforeMap.authoredReferencePrompt === undefined) return rebased;
+    const withLegend = (body: string) => authored === original ? body : ensurePictureTagsForBindings(body, afterMap.references);
+    if (!changedSubjects || beforeMap.authoredReferencePrompt === undefined) return withLegend(rebased);
     const defined = new Set([...noDialogue(rebased).matchAll(/^[ \t]*<Subject\s+(\d+)>/gmiu)].map(match => Number(match[1])));
-    return mapH3PromptOutsideDialogue(rebased, part => part.replace(/<Subject\s+(\d+)>/giu, (tag, number: string) => {
+    return withLegend(mapH3PromptOutsideDialogue(rebased, part => part.replace(/<Subject\s+(\d+)>/giu, (tag, number: string) => {
         const n = Number(number), subject = subjectByOld.get(n), target = subject && subjectById.get(subject);
         if (!subject && !reservedSubjects.has(n)) return tag;
         if (!target || (target !== n && defined.has(target) && !subjectByOld.has(target))) {
             throw Object.assign(new Error(`CLIP_PICTURE_CONFLICT: ${tag} 对应的主体不能安全保留，请先核对原稿主体定义`), { code: "CLIP_PICTURE_CONFLICT" });
         }
         return target === n ? tag : `<Subject ${target}>`;
-    }));
+    })));
 }
 
 /** Apply the policy to a matching prompt/binding pair, never the stored compiler receipt. */

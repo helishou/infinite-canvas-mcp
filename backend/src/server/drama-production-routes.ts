@@ -437,6 +437,22 @@ export function studioSegmentQueueReader(service: EpisodeProductionService): Stu
     };
 }
 
+/** 写回执附带的权威目标身份，让"改错集"在回执当场可见，而不是等下游从 revision 反推。 */
+function productionIdentity(backend: ReturnType<EpisodeProductionService["storageDatabase"]>, episodeId: string, revision: number) {
+    const episode = backend.getDramaEpisode(episodeId);
+    if (!episode) return { episodeId, revision };
+    const folder = episode.dramaId
+        ? backend.db.prepare("SELECT name FROM canvas_folders WHERE id=?").get(episode.dramaId) as { name?: string } | undefined
+        : undefined;
+    return {
+        episodeId, revision,
+        dramaId: episode.dramaId || "",
+        dramaName: folder?.name || "",
+        episodeNumber: episode.episodeNumber,
+        episodeTitle: episode.title,
+    };
+}
+
 export function registerDramaProductionRoutes(router: Router, service: EpisodeProductionService, runner?: EpisodeProductionRunner, base = "/drama/episodes/:episodeId/production", events?: BackendEventBus, agents?: Pick<ProductionAgentPool, "run">, reopenWork?: (episodeId: string) => void) {
     const compilations = new ProductionCompilationService(service, service.compilationRoot());
     compilations.recover(base);
@@ -938,7 +954,7 @@ export function registerDramaProductionRoutes(router: Router, service: EpisodePr
             // A replay restores the committed outcome without scheduling new work.
             if (!production.replayed) reopenWork?.(req.params.episodeId);
             serviceMs = Math.round(performance.now() - serviceStartedAt);
-            res.json({ ok: true, production: publicProductionRecord(production) });
+            res.json({ ok: true, production: publicProductionRecord(production), targetIdentity: productionIdentity(service.storageDatabase(), req.params.episodeId, production.revision) });
             if (!events) queueMicrotask(() => refreshes.wake(req.params.episodeId));
         } catch (error) {
             serviceMs = Math.round(performance.now() - startedAt);

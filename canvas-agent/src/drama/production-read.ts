@@ -307,6 +307,8 @@ export function productionWriteReceipt(result: any, context: { tool?: string; in
     const tool = kind === "scene" ? "production_get_scene_production" : "production_get";
     const readInput = kind === "scene" ? { sceneId: ownerId, view: "summary" } : { kind, id: ownerId };
     return { ...pick(result, ["ok", "replayed", "mediaSubmitted", "mediaAuthorized", "operationId", "workId", "runId", "status", "updated", "created", "reused", "skipped"]),
+        // 目标集身份回显：写回执必须能当场看出改的是哪部剧的第几集，避免错集编辑被当成正确目标继续处理。
+        ...(result.targetIdentity ? { targetIdentity: result.targetIdentity } : {}),
         // 写入自带的非阻塞诊断（编号、绑定、时长、对白容量）：改完即可判断是否还需单独检查。
         ...(Array.isArray(result.writeDiagnostics) && result.writeDiagnostics.length ? { writeDiagnostics: result.writeDiagnostics, writeDiagnosticCount: Number(result.writeDiagnosticCount || result.writeDiagnostics.length) } : {}),
         ...(clipRefreshes.length ? { sourceSaved: true, clipRefreshes, ...(clipRefreshes.length === 1 ? { clipRefresh: clipRefreshes[0] } : {}), mediaSubmitted: false } : {}),

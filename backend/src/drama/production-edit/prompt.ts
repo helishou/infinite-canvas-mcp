@@ -1,4 +1,6 @@
-import { authoredPromptForWrite, compileReferenceSubmission, noDialogue, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
+import { authoredPromptForWrite, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
+import { ensurePictureTagsForBindings } from "../picture-legend.js";
+export { ensurePictureTagsForBindings } from "../picture-legend.js";
 import { formalClipScheduleIssue, projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
 import { remapEditedClipPictureTags } from "../clip-inputs.js";
@@ -17,20 +19,6 @@ import { directorHash, projectDirector } from "../director.js";
 import type { CanvasOperation } from "../../canvas/project-ops.js";
 import { type EditContext, type Op, record, patchDirectorSource } from "./contract.js";
 
-/** Reconstruct the historical generated catalog. Used to recognize old
- * prompts exactly before remapping their authored text, never for new writes. */
-export function ensurePictureTagsForBindings(prompt: string, references: CompiledReference[]): string {
-    const text = String(prompt || "");
-    const images = references.filter(reference => reference.mediaType === "image")
-        .sort((a, b) => a.ordinal - b.ordinal);
-    if (!images.length) return text;
-    const outsideDialogue = noDialogue(text);
-    const missing = images.filter(reference => !new RegExp(`<Picture\\s+${reference.ordinal}\\s*>`, "i").test(outsideDialogue));
-    if (!missing.length) return text;
-    const legend = missing.map(reference => `<Picture ${reference.ordinal}> ${String(reference.label || "").replace(/^\s*<Picture\s+\d+>\s*/, "").trim() || "参考图"}`).join("；");
-    const header = `参考图对应：${legend}。`;
-    return text.trim() ? `${header}\n${text}` : header;
-}
 
 /** A generated slot legend is a catalog, not an authored instruction to keep every image. */
 export function remapPromptAfterReferenceEdit(
