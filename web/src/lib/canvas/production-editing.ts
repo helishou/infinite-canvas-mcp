@@ -1,4 +1,5 @@
 import i18n from "@/i18n";
+import { sourceReferenceListEdit } from "./production-reference-policy";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { CanvasProductionEditing, CanvasProductionStoryboardEditor, CanvasStoryboardTracks } from "@/types/canvas-plugin";
 import { clipReferenceEditFingerprint, clipStoryboardEditState, removesLegacyClipAnchor } from "@basketikun/canvas-agent/reference-contract";
@@ -381,17 +382,12 @@ export function createProductionEditing(projectId: string, getNode: (id: string)
             receiveConfirmedProject?.(project);
             throw new Error(i18n.t("canvasRecovery.h3ReferenceConflict"));
         }
-        const { owner, production } = await readFormalOwner(input.targetId);
-        // The new rows carry H3's enablement intent. Keep untouched rows (for
-        // example storyboard frames), but do not replay toggles from the baseline.
-        const editedIds = new Set([...input.additions, ...(input.excluded || [])].map(ref => String(ref.id)));
-        const disabled = [...rows(clip.referenceBindings).filter(ref => !editedIds.has(String(ref.id))), ...input.additions]
-            .filter(ref => ref.enabled === false).map(ref => String(ref.id));
+        const { owner, production, director } = await readFormalOwner(input.targetId);
+        const source = rows(director.source.segments).find(row => row.id === input.targetId)!;
+        const policyEdit = sourceReferenceListEdit(clip, source.referenceOverrides || {}, input.additions, input.excluded);
         await editAtomicCanvasClip(owner, production.revision, {
             type: "set_segment_reference_policy", segmentId: input.targetId,
-            mode: "manual", order: input.order, disabled,
-            additions: input.additions, additionsMode: "replace",
-            ...(input.excluded?.length ? { excluded: input.excluded } : {}),
+            mode: "manual", order: input.order, ...policyEdit,
             canvasEdit: { projectId, nodeId: input.nodeId, segmentId: input.segmentId, expectedCanvasRevision: Number(project.revision) },
         });
         if (typeof window !== "undefined") window.dispatchEvent(new CustomEvent("drama-production:refresh-storyboard-track", { detail: { canvasId: projectId } }));

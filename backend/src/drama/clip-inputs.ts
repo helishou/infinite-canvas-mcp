@@ -75,17 +75,23 @@ export function applySegmentReferenceOverrides(segment: Record<string, any>, sou
         || (legacyOrdinary.has(String(binding.storageKey || "").trim()) && !binding.subjectId && !binding.pictureBindingId
             && !["first_frame", "last_frame"].includes(String(binding.usage))
             && !["storyboard", "keyframe", "continuity_anchor"].includes(inferReferenceRole(binding)));
-    const existing = (segment.referenceBindings as Array<Record<string, any>>).map(object).filter(binding => !isExcluded(binding));
-    const seenIds = new Set(existing.map(binding => String(binding.id || "")));
-    const seenKeys = new Set(existing.map(referencePolicyMediaKey));
-    const appended = additions.filter(binding => {
-        const key = referencePolicyMediaKey(binding);
-        if (isExcluded(binding)) return false;
-        const id = String(binding.id || "");
-        if (!id || !key || seenIds.has(id) || seenKeys.has(key)) return false;
-        seenIds.add(id); seenKeys.add(key); return true;
+    // A saved manual addition replaces a projected row with the same stable
+    // ID. Otherwise the old canvas row could win and reappear on prepare.
+    const authored = additions.filter(binding => binding.id && referencePolicyMediaKey(binding) && !isExcluded(binding));
+    const authoredById = new Map(authored.map(binding => [String(binding.id), binding]));
+    const projected = (segment.referenceBindings as Array<Record<string, any>>).map(object)
+        .map(binding => authoredById.get(String(binding.id || "")) ?? binding)
+        .filter(binding => !isExcluded(binding));
+    const seenIds = new Set(projected.map(binding => String(binding.id || "")));
+    const seenUses = new Set(projected.map(referencePolicyMediaKey));
+    const appended = authored.filter(binding => {
+        const id = String(binding.id), use = referencePolicyMediaKey(binding);
+        if (seenIds.has(id) || seenUses.has(use)) return false;
+        seenIds.add(id);
+        seenUses.add(use);
+        return true;
     });
-    const kept = [...existing, ...appended];
+    const kept = [...projected, ...appended];
     // Manual policies predating formal Subject pictures address a derived slot by
     // hash(Clip,asset). Translate that ID only while the live asset has exactly one
     // formal slot. The new IDs themselves must remain stable as users add other looks.

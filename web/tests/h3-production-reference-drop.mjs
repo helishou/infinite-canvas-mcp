@@ -166,6 +166,8 @@ try {
             assert.deepEqual(row(right).referenceBindings.map(ref => [ref.storageKey, ref.role]), [["image:mountain", "scene"], ["image:prop", "prop"], ["image:blocking", "blocking"]]);
             const newId = row(right).referenceBindings[2].id;
             assert.notEqual(newId, a.id);
+            if (start === 1) assert.deepEqual(writes.at(-1).request.ops[0].additions.map(ref => ref.id), [newId],
+                "dragging one new image must not turn the two existing projected references into source additions");
             assert.deepEqual(row(right).storyboardShots, targetShotsBefore, "copying a reference does not touch formal Shot timing");
             // Reload to prove that the drag did not just mutate a temporary grid.
             await reopen();
@@ -176,6 +178,7 @@ try {
             await rightGrid.locator(".minimax-ref-clip.has-ref").nth(1).dragTo(rightGrid.locator(".minimax-ref-clip.has-ref").first());
             await waitForWrite(start + 2);
             assert.deepEqual(row(right).referenceOrder, ["prop", "mountain", newId]);
+            assert.equal(writes.at(-1).request.ops[0].additionsMode, undefined, "reorder only changes source order");
             assert.match(row(right).prompt, /山景在 <Picture 2>，蓝色道具在 <Picture 1>/);
             assert.deepEqual(compileReferenceSubmission(project(), row(right)).references.map(item => [item.ordinal, item.id]), [[1, "prop"], [2, "mountain"], [3, newId]]);
             const storyboard = rebuiltNode.locator('.minimax-storyboard-lane[data-segment-id="' + right.segmentId + '"]');

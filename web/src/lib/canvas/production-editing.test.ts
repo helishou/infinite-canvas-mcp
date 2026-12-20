@@ -436,7 +436,10 @@ test("H3 cannot post a stale ordinary Clip list after Studio replaces the refere
             const body = JSON.parse(String(init?.body));
             writes.push(body);
             assert.equal(body.ops[0].canvasEdit.expectedCanvasRevision, revision);
-            active = { ...active, referenceBindings: body.ops[0].additions };
+            // An order/enablement-only command intentionally has no additions list.
+            const op = body.ops[0];
+            active = { ...active, referenceBindings: (op.additions ?? active.referenceBindings)
+                .map((r: ReturnType<typeof media>) => ({ ...r, enabled: !op.disabled.includes(r.id) })) };
             revision++;
             return Response.json({ ok: true, production: {} });
         }

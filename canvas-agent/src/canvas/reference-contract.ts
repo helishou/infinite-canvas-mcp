@@ -532,6 +532,23 @@ export function observedSegmentLook(projectionValue: unknown, subjectId: string)
     if (typeof projection.sourceHash === "string" && projection.sourceHash) return { sourceHash: projection.sourceHash };
 }
 
+/** Production policy scopes archived media by its authored use, not only its bytes or regenerated binding ID. */
+export function referencePolicyMediaKey(binding: Record<string, unknown>) {
+    const key = String(binding.storageKey || "").trim();
+    if (!key) return "";
+    const usage = ["first_frame", "last_frame"].includes(String(binding.usage)) ? binding.usage : "reference";
+    return JSON.stringify([key, inferReferenceRole(binding), usage, binding.mediaBinding || "", binding.subjectId || "", binding.pictureBindingId || "",
+        binding.retentionLevel || "", Array.isArray(binding.picturePurpose) ? [...new Set(binding.picturePurpose)].sort() : []]);
+}
+
+// Select only authored fields. The display can regenerate url, ordinal, order,
+// defaults and transport metadata even when the user touched a different slot.
+export const referenceEditContentKey = (r: Record<string, unknown>) => canonicalProduction([
+    r.id, r.assetId, r.storageKey || r.url || "", r.role || "other", r.usage || "reference", inferReferenceMediaType(r),
+    r.sourceNodeId, r.resultSelectionPolicy, r.mediaBinding, r.subjectId, r.pictureBindingId, r.picturePurpose,
+    r.retentionLevel, r.label, r.description, r.tags || [], r.storyboardSubjectIds, r.groupId, r.outfitId,
+]);
+
 /** Baseline of the ordinary slots an H3 full-list edit can overwrite. */
 export function clipReferenceEditFingerprint(segment: Record<string, unknown>) {
     const ordinary = referenceBindingsOf(segment).bindings.filter(ref => !["storyboard", "keyframe"].includes(ref.role));

@@ -7,7 +7,7 @@ import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assem
 import { canonicalProduction, isClothingPictureBinding, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
-import { applySegmentReferenceOverrides, clipReferenceOrder, referencePolicyMediaKey } from "../clip-inputs.js";
+import { applySegmentReferenceOverrides, referencePolicyMediaKey } from "../clip-inputs.js";
 import { canvasForClipEdit } from "./storyboard.js";
 import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
@@ -70,7 +70,7 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     if (index < 0) throw new Error(`SEGMENT_REFERENCE_TARGET_UNKNOWN: 段 ${op.segmentId} 不存在于当前源稿`);
     const current = record(segments[index].referenceOverrides);
     // Stable IDs and equal media uses de-duplicate; a frame and a scene may intentionally use the same image.
-    // append（默认）= 制作台追加；replace = 画布手工编辑后的全量清单，删除的绑定才会被移除。
+    // replace covers authored additions only. Derived rows need an explicit exclusion.
     const sourceRows = op.additionsMode === "replace"
         ? (op.additions || [])
         : [...(Array.isArray(current.additions) ? current.additions : []), ...(op.additions || [])];
@@ -85,8 +85,6 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     }
     const additions = [...byId.values()];
     const withAdditions = additions.length ? { additions } : {};
-    // excluded：画布 replace 全量清单语义下，本次没有送进 additions 的派生绑定视为已删除。
-    // 调用方也可显式传 excluded（与 replace 同批）；append 模式只增不删，传了才记。
     // Store the removed use so re-deriving a binding ID cannot resurrect it.
     const excludedRows = (op.additionsMode === "replace" || op.excluded !== undefined)
         ? [...(Array.isArray(current.excluded) ? current.excluded : []), ...(op.excluded || [])]
@@ -104,14 +102,15 @@ function setSegmentReferenceOverrides(director: DirectorProduction, op: Extract<
     }
     const excluded = [...excludedByUse.values()];
     const withExcluded = excluded.length ? { excluded } : {};
+    const withLooks = Array.isArray(current.lookOverrides) && current.lookOverrides.length ? { lookOverrides: current.lookOverrides } : {};
     if (op.mode === "auto") {
-        // 恢复自动排序/启停，但不丢弃用户显式加入的绑定（它们是创作内容，不是排序策略）；删除排除一并清除，派生图回来。
-        if (additions.length) segments[index].referenceOverrides = { mode: "auto", order: [], disabled: [], ...withAdditions };
+        // Restore automatic order and enablement, without clearing explicit references or character looks.
+        if (additions.length || withLooks.lookOverrides) segments[index].referenceOverrides = { mode: "auto", order: [], disabled: [], ...withAdditions, ...withLooks };
         else delete segments[index].referenceOverrides;
     } else {
         const order = op.order !== undefined ? op.order.map(String) : Array.isArray(current.order) ? current.order.map(String) : [];
         const disabled = op.disabled !== undefined ? op.disabled.map(String) : Array.isArray(current.disabled) ? current.disabled.map(String) : [];
-        segments[index].referenceOverrides = { ...(current.lookOverrides ? { lookOverrides: current.lookOverrides } : {}),
+        segments[index].referenceOverrides = { ...withLooks,
             mode: "manual", order, disabled, ...withAdditions, ...withExcluded };
     }
     source.segments = segments;
@@ -341,36 +340,25 @@ export function changeSegmentSubject(
     projectDirector(draft);
 }
 
-/** H3 sends an explicit replacement list. Studio only changes ordering
- * and enablement; it must not replace media or recreate group snapshots. */
-function replaceClipReferences(existing: Record<string, any>, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
+/** Validate and normalize the authored entries before persisting policy.
+ * A supplied canvas address identifies the row to verify; it is not an
+ * alternate writable reference list. */
+function normalizeReferenceAdditions(existing: Record<string, any>, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
     const ordinary = (ref: Record<string, any>) => !["storyboard", "keyframe"].includes(String(ref.role));
-    const existingBindings = clipRows(existing.referenceBindings);
-    const current = new Map(existingBindings.map(ref => [String(ref.id), ref]));
-    const excluded = new Set((op.excluded || []).map(ref => String(ref.id || "") + "\0" + String(ref.storageKey || "")));
-    const nextBindings = new Map(existingBindings.filter(ref => !ordinary(ref) || !excluded.has(String(ref.id || "") + "\0" + String(ref.storageKey || "")))
-        .map(ref => [String(ref.id), ref]));
-    for (const ref of op.additions || []) {
+    const current = new Map(clipRows(existing.referenceBindings).map(ref => [String(ref.id), ref]));
+    return (op.additions || []).map(ref => {
         const id = String(ref.id || ""), key = String(ref.storageKey || "");
-        if (!id || !ordinary(ref) || current.has(id) && !ordinary(current.get(id)!)) throw new Error("CLIP_REFERENCE_ROLE_MISMATCH");
         const prior = current.get(id);
+        if (!id || !ordinary(ref) || prior && !ordinary(prior)) throw new Error("CLIP_REFERENCE_ROLE_MISMATCH");
         if (key && key !== prior?.storageKey && !ctx.db.getMediaFile(key)) throw new Error("CLIP_REFERENCE_MEDIA_MISSING: 参考素材尚未入库");
-        // Preserve untouched selection metadata and explicit same-media roles.
         const next = { ...prior, ...Object.fromEntries(Object.entries(ref).filter(([, value]) => value !== undefined)) };
         if (ref.mediaBinding === "fixed_archive") {
             delete next.sourceNodeId;
             delete next.resultSelectionPolicy;
             delete next.pictureBindingId;
         } else if (ref.sourceNodeId) delete next.mediaBinding;
-        nextBindings.set(id, next);
-    }
-    const referenceOrder = clipReferenceOrder(op.order!, nextBindings.keys(), existing.h3CharacterGroups);
-    const disabled = op.disabled && new Set(op.disabled);
-    const referenceBindings = referenceOrder.filter(id => nextBindings.has(id)).map(id => {
-        const binding = nextBindings.get(id)!;
-        return disabled ? { ...binding, enabled: !disabled.has(id) } : binding;
+        return next;
     });
-    return { referenceBindings, referenceOrder };
 }
 
 export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"set_segment_reference_policy">, ctx: EditContext) {
@@ -379,23 +367,32 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
     if (op.canvasEdit && (op.mode !== "manual" || !op.order || !replace && (op.additions || op.excluded || op.additionsMode))) {
         throw new Error("CLIP_REFERENCE_REPLACE_REQUIRED");
     }
-    setSegmentReferenceOverrides(draft.director, op);
-    draft.director.sourceHash = directorHash(draft.director.source);
-    projectDirector(draft);
-
-    // Legacy Studio clients omit the canvas address. Resolve the exact formal
-    // row under the production write transaction, not a previous UI preview.
+    // Resolve old Studio requests against the current transaction too.
     let address = op.canvasEdit;
-    if (!address) {
+    if (!address && op.mode !== "auto") {
         const group = draft.clipGroups.find(item => item.id === op.segmentId);
         const projectId = ctx.owner.kind === "canvas" ? ctx.owner.id : ctx.canvasId();
-        if (!group?.nodeId || !group.segmentId || !projectId || op.mode === "auto") return;
-        address = { projectId, nodeId: group.nodeId, segmentId: group.segmentId, expectedCanvasRevision: Number(ctx.db.getCanvasProjectRevision(projectId)) };
+        if (group?.nodeId && group.segmentId && projectId) {
+            address = { projectId, nodeId: group.nodeId, segmentId: group.segmentId, expectedCanvasRevision: Number(ctx.db.getCanvasProjectRevision(projectId)) };
+        }
     }
-    const { project, existing, group } = canvasForClipEdit(draft, op.segmentId, address, ctx);
-    const { referenceOrder, referenceBindings } = replace
-        ? replaceClipReferences(existing, op, ctx)
-        : applySegmentReferenceOverrides({ referenceBindings: clipRows(existing.referenceBindings) }, draft.director.source.segments, op.segmentId, existing.h3CharacterGroups);
+    const target = address ? canvasForClipEdit(draft, op.segmentId, address, ctx) : undefined;
+    const normalized = replace && target ? { ...op, additions: normalizeReferenceAdditions(target.existing, op, ctx) } : op;
+    const beforePolicy = record(clipRows(draft.director.source.segments).find(row => row.id === op.segmentId)?.referenceOverrides);
+    setSegmentReferenceOverrides(draft.director, normalized);
+    draft.director.sourceHash = directorHash(draft.director.source);
+    projectDirector(draft);
+    if (!target || op.mode === "auto") return;
+
+    const { project, existing, group } = target;
+    // Omitted authored additions are removed before applying the new policy.
+    // Leave legacy canvas-only bindings alone until they are explicitly removed.
+    const retained = new Set((normalized.additions || []).map(ref => String(ref.id)));
+    const rowKey = (ref: Record<string, any>) => JSON.stringify([ref.id, referencePolicyMediaKey(ref)]);
+    const retired = new Set(replace ? clipRows(beforePolicy.additions).filter(ref => !retained.has(String(ref.id))).map(rowKey) : []);
+    const baseline = clipRows(existing.referenceBindings).filter(ref => !retired.has(rowKey(ref)));
+    const { referenceOrder, referenceBindings } = applySegmentReferenceOverrides(
+        { referenceBindings: baseline }, draft.director.source.segments, op.segmentId, existing.h3CharacterGroups);
     if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
         && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
     const patch: Record<string, unknown> = { referenceBindings, referenceOrder };

@@ -611,6 +611,18 @@ test("source-only re-projection distinguishes semantic uses, and deletion exclud
         ["scene", "composition"], "persisted exclusion survives rederived binding IDs without deleting another use");
 });
 
+test("reprojection prefers a saved replacement over an older canvas row with the same ID", () => {
+    const previous = { ...slot("a"), sourceNodeId: "old-link", resultSelectionPolicy: { mode: "node_selection" } };
+    const replacement = { ...slot("a"), storageKey: "image:new", mediaBinding: "fixed_archive" };
+    const neighbor = slot("b");
+    const source = [{ id: "seg", referenceOverrides: { mode: "manual", additions: [replacement], order: ["a", "b"] } }];
+    for (const baseline of [[previous, neighbor], [neighbor, previous], [neighbor]]) {
+        const projected = applySegmentReferenceOverrides({ referenceBindings: baseline }, source, "seg");
+        assert.deepEqual(projected.referenceBindings, [replacement, neighbor]);
+        assert.deepEqual(projected.referenceOrder, ["a", "b"]);
+    }
+});
+
 test("writing a fixed H3 replacement clears the former live source without changing other bindings", async t => {
     const f = await boundClip(t, "Linked <Picture 1>; neighbor <Picture 2>.");
     const image = (storageKey: string) => ({ storageKey, content: "/media/" + encodeURIComponent(storageKey) });
@@ -625,7 +637,7 @@ test("writing a fixed H3 replacement clears the former live source without chang
     const selected = { ...slot("a", "image", "blocking"), storageKey: "image:pinned", assetId: "asset-fixed", mediaBinding: "fixed_archive" };
     await f.service.edit("episode", f.request("replace-with-fixed-image", {
         canvasEdit: f.address(), order: ["a", "b"], disabled: [], additionsMode: "replace",
-        additions: [selected, slot("b")], excluded: [linked],
+        additions: [selected], excluded: [linked],
     }));
     const assertPinned = () => {
         const current = f.clip();
@@ -638,11 +650,37 @@ test("writing a fixed H3 replacement clears the former live source without chang
         assert.equal(current.prompt, "Linked <Picture 1>; neighbor <Picture 2>.");
     };
     assertPinned();
+    const authored = (f.service.get("episode").draft.director!.source.segments as any[])[0].referenceOverrides.additions;
+    assert.deepEqual(authored.map((row: any) => [row.id, row.storageKey, row.sourceNodeId, row.resultSelectionPolicy]),
+        [["a", "image:pinned", undefined, undefined]]);
     f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [{
         type: "update_node", id: "fixture-source", metadata: image("image:changed"),
     }], { operationId: "replace-source-in-place", runtimeWrite: true });
     await f.prepare("reproject-fixed-image");
     assertPinned();
+});
+
+test("removing an authored addition does not copy or remove an untouched canvas binding", async t => {
+    const f = await boundClip(t, "Keep the camera fixed.");
+    const added = slot("new", "image", "blocking");
+    t.mock.method(f.db, "getMediaFile", (key: string) => key === added.storageKey ? { storageKey: key } : undefined);
+    await f.service.edit("episode", f.request("add-new-reference", {
+        canvasEdit: f.address(), order: ["a", "new", "b"], additionsMode: "replace", additions: [added],
+    }));
+    assert.ok(f.clip().referenceBindings.some((ref: any) => ref.id === "new"));
+    await f.service.edit("episode", f.request("remove-last-authored-reference", {
+        canvasEdit: f.address(), order: ["a", "b"], additionsMode: "replace", additions: [],
+    }));
+    const check = () => {
+        const rows = f.clip().referenceBindings;
+        assert.equal(rows.some((ref: any) => ref.id === "new"), false);
+        assert.ok(rows.some((ref: any) => ref.id === "b"));
+        const policy = (f.service.get("episode").draft.director!.source.segments as any[])[0].referenceOverrides;
+        assert.deepEqual(policy.additions || [], []);
+    };
+    check();
+    await f.prepare("reproject-removed-authored-reference");
+    check();
 });
 
 test("a Clip reference replacement cannot silently transfer an authored outfit to the other actor", async t => {

@@ -1,6 +1,7 @@
 import { H3_WORKBENCH_PANE_DEFAULTS as pane } from "../h3-workbench-layout";
 import { getReact } from "@infinite-canvas/plugin-sdk";
 import type { CanvasNodeContext } from "@infinite-canvas/plugin-sdk";
+import { ordinaryReferenceEditChanged } from "../services/h3-reference-policy";
 import { readDefaultLayoutPanes } from "../services/h3-defaults";
 import { inferReferenceRole } from "../services/h3-data";
 import { clipReferenceEditFingerprint, clipStoryboardEditState, removesLegacyClipAnchor } from "../../../../../canvas-agent/src/canvas/reference-contract";
@@ -33,16 +34,7 @@ const productionStoryboardFields = ["referenceBindings", "referenceOrder", "refs
 const isDerivedFrameRole = (ref: Record<string, unknown>) => ["storyboard", "keyframe"].includes(String(inferReferenceRole(ref as any)));
 const referenceUse = (ref: Record<string, unknown>) => ref.usage === "first_frame" || ref.usage === "last_frame" ? ref.usage : "reference";
 
-/** 普通参考（非分镜格）变化：正式 Clip 走制作稿回写；普通 Clip 仍直接落画布。 */
-export function ordinaryReferenceEditChanged(before: Record<string, any>, after: Record<string, any>) {
-    const fingerprint = (segment: Record<string, any>) => {
-        const bindings = (Array.isArray(segment.referenceBindings) ? segment.referenceBindings : []).filter((ref: Record<string, unknown>) => !isDerivedFrameRole(ref));
-        const order = new Map((Array.isArray(segment.referenceOrder) ? segment.referenceOrder : []).map((id: string, index: number) => [id, index]));
-        bindings.sort((a: Record<string, any>, b: Record<string, any>) => (order.get(a.id) ?? Infinity) - (order.get(b.id) ?? Infinity));
-        return JSON.stringify(bindings.map((ref: Record<string, any>) => [ref.id, ref.role, ref.mediaType, ref.storageKey ?? "", ref.url ?? "", referenceUse(ref), ref.mediaBinding, ref.enabled !== false]));
-    };
-    return fingerprint(before) !== fingerprint(after);
-}
+export { ordinaryReferenceEditChanged } from "../services/h3-reference-policy";
 
 export function storyboardEditChanged(before: Record<string, unknown>, after: Record<string, unknown>) {
     const legacyRemoval = removesLegacyClipAnchor(before, after);
