@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import express from "express";
 
 import { createStores } from "../stores/index.js";
+import { registerDramaProductionRoutes } from "../server/drama-production-routes.js";
 import { EpisodeProductionRunner } from "./production-runner.js";
 import type { CanvasGenerationService } from "../canvas/generation-service.js";
 import { characterGroupBindings, compileReferenceSubmission } from "@basketikun/canvas-agent/reference-contract";
@@ -58,7 +61,8 @@ function fixture(t: test.TestContext) {
     db.upsertCanvasFolder({ id: "drama", name: "测试剧目", createdAt: new Date().toISOString(), isDrama: true });
     db.createCanvasProject({ id: "canvas", title: "第一集", revision: 0, nodes: [], connections: [] });
     db.upsertDramaEpisode({ id: "episode", dramaId: "drama", episodeNumber: 1, title: "首集", synopsis: "梗概", fullPlot: "剧情", canvasId: "canvas" });
-    const service = new EpisodeProductionService(db, undefined, dir);
+    // These tests verify the editor and projection without an external compiler runtime.
+    const service = new EpisodeProductionService(db, undefined, dir, false, () => {});
     t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
     return { db, service };
 }
@@ -298,11 +302,10 @@ const slot = (id: string, mediaType = "image", role = "other", enabled = true) =
     id, assetId: "asset-" + id, label: id, role, storageKey: mediaType + ":" + id, mediaType, enabled, usage: "reference",
 });
 
-async function boundClip(t: test.TestContext, prompt: string) {
-    const { db } = fixture(t);
-    const service = new EpisodeProductionService(db, undefined, undefined, false, () => {});
+async function boundClip(t: test.TestContext, prompt: string, director = seededDirector()) {
+    const { db, service } = fixture(t);
     await service.edit("episode", {
-        operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director: seededDirector() }],
+        operationId: "seed", expectedRevision: 0, ops: [{ type: "set_director_production", director }],
     });
     const runner = new EpisodeProductionRunner(service, createStores(db), {} as CanvasGenerationService);
     const revision = () => service.get("episode").revision;
@@ -327,6 +330,65 @@ async function boundClip(t: test.TestContext, prompt: string) {
     });
     return { service, db, revision, project, clip, address, prepare, request };
 }
+
+test("HTTP: removing a storyboard thumbnail keeps other reference IDs and never writes projected Clip state", async t => {
+    const assetId = "SHARED_production-shared-assets-dramaf_key_library-AST-CHAR-MULI";
+    const director = seededDirector();
+    director.source.asset_plan = [{ id: assetId, kind: "prop", asset_name: "留用素材", version: "v1", depends_on: [] }];
+    const f = await boundClip(t, "Keep the wide shot.", director);
+    const removed = slot("orphan-storyboard", "image", "storyboard");
+    const retained = [slot("a"), slot("voice", "audio"), { ...slot("b"), assetId }];
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [{
+        type: "update_h3_segment", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+        patch: { referenceBindings: [removed, ...retained], referenceOrder: [removed, ...retained].map(ref => ref.id) },
+    }], { operationId: "add-orphan-storyboard", runtimeWrite: true });
+    const app = express();
+    app.use(express.json());
+    registerDramaProductionRoutes(app, f.service);
+    const server = app.listen(0, "127.0.0.1");
+    t.after(() => { server.closeAllConnections(); server.close(); });
+    await once(server, "listening");
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/drama/episodes/episode/production`;
+    const read = async () => {
+        const response = await fetch(url);
+        const body = await response.json();
+        assert.equal(response.status, 200, JSON.stringify(body));
+        return body.production;
+    };
+    const post = async (operationId: string, production: any, segment: Record<string, unknown>) => {
+        const response = await fetch(url + "/ops", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ operationId, expectedRevision: production.revision, ops: [{
+                type: "replace_director_clip_storyboard", segmentId: "seg-1", canvasEdit: f.address(),
+                segment, shots: production.draft.director.source.shots, shotInputs: { S1: { keyframePolicy: "none", assetIds: [] } },
+                removedStoryboardBindingIds: [removed.id],
+            }] }),
+        });
+        return { status: response.status, body: await response.json() };
+    };
+    const before = await read();
+    const readSegment = before.draft.director.source.segments[0];
+    assert.ok(readSegment.state.references.some((ref: { assetId?: string }) => ref.assetId === assetId));
+    assert.ok(readSegment.state.references.some((ref: { assetId?: string }) => ref.assetId === removed.assetId));
+    // Older clients sent the entire GET segment alongside the explicit removal.
+    const result = await post("unlink-storyboard-ref", before, readSegment);
+    assert.equal(result.status, 200, JSON.stringify(result.body));
+    assert.equal(f.revision(), before.revision + 1);
+    assert.deepEqual(f.clip().referenceBindings, retained);
+    assert.deepEqual(f.clip().storyboardShots.map((shot: { id: string }) => shot.id), ["S1"]);
+    assert.equal(f.clip().prompt, "Keep the wide shot.");
+    assert.equal(f.clip().resultStorageKey, "video:prior");
+    assert.equal(Object.hasOwn((f.service.get("episode").draft.director!.source.segments as object[])[0], "state"), false);
+    const after = await read(), afterSegment = after.draft.director.source.segments[0];
+    assert.ok(afterSegment.state.references.some((ref: { assetId?: string }) => ref.assetId === assetId));
+    assert.ok(!afterSegment.state.references.some((ref: { assetId?: string }) => ref.assetId === removed.assetId));
+
+    const rejected = await post("bad-clip-summary", after, { ...afterSegment, summary: `Begin with ${assetId}.` });
+    assert.equal(rejected.status, 400, JSON.stringify(rejected.body));
+    assert.deepEqual(rejected.body.diagnostics.map(({ code, path, matchedText }: { code: string; path: string; matchedText: string }) =>
+        [code, path, matchedText]), [["INTERNAL_ID_IN_PROMPT", "director.source.segments.0.summary", assetId]]);
+    assert.equal(f.revision(), after.revision);
+});
 
 test("Studio, legacy prepare and H3 preserve authored Picture identities in a single revision", async t => {
     const prompt = "left <Picture 1>, right <picture  2>, again <Picture 1>. <Audio 1> <Subject 1>";

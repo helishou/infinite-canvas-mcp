@@ -272,7 +272,10 @@ export function buildDirectorClipStoryboardOperation(director: DirectorProductio
         if (removed?.length) removeKeyframeSubjectReferences(shot, removed, source);
     }
     if (!preserveShotDurations && !v2 && cursor !== endFrame) throw new Error("STORYBOARD_COVERAGE: 分镜格未覆盖整个 Clip");
-    const segment = { ...structuredClone(planned), shot_ids: shots.map(shot => shot.id) };
+    const segment = structuredClone(planned);
+    // GET production also projects live status and references. These are not edits.
+    delete segment.state;
+    segment.shot_ids = shots.map(shot => shot.id);
     const currentBindingIds = new Set(refs.map(ref => String(ref.id || ref.bindingId || "")));
     const previousTrackBindingIds = new Set(rows(previousSegment?.storyboardShots).map(shot => String(shot.referenceBindingId || "")).filter(Boolean));
     const currentTrackBindingIds = new Set(storyboard.map(shot => String(shot.referenceBindingId || "")).filter(Boolean));

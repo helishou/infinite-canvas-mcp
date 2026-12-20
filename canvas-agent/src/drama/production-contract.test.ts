@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { applyDirectorSourcePatch, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
+import { applyDirectorSourcePatch, changedModelTextIdDiagnostics, productionOperationContract, ref2vaPromptDiagnostics, SHOT_FRAME_VALUES, readShotFraming } from "./production-validation.js";
 import { productionEntities } from "./production-entities.js";
 import { blocksCompilationDiagnostic, diagnosticBlocksAction, directorPatchFields, dramaProductionPlanSchema, isGlobalCompilationBlocker, productionCompileSchema, productionPreflightSchema,productionEditSchema, productionSettingsSchema, resolveSubjectPictureBindingIds, type DirectorProduction, type ProductionDiagnostic } from "./production-contract.js";
 import { toolInputSchemas } from "../canvas/schemas.js";
@@ -17,6 +17,19 @@ test("all published operation examples use the actual edit contract", () => {
     assert.ok(json.includes("entity"));
     assert.ok(json.includes("restore_archived_scene_results"));
     assert.throws(() => productionOperationContract("invented"), /Unknown/);
+});
+
+test("structured camelCase and snake_case asset IDs are allowed while reference descriptions are checked", () => {
+    const assetId = "SHARED_production-shared-assets-fixture_library-AST-CHAR-MULI";
+    const base = { asset_plan: [{ id: assetId }], asset_cards: [{ id: "CARD-1", references: [] }] };
+    const withReferences = { ...base, asset_cards: [{ id: "CARD-1", references: [
+        { assetId, description: "Use the same wardrobe." },
+        { asset_id: assetId, description: "Keep the original hairstyle." },
+    ] }] };
+    assert.deepEqual(changedModelTextIdDiagnostics(base, withReferences), []);
+    withReferences.asset_cards[0].references[0].description = `Copy ${assetId} into the scene.`;
+    assert.deepEqual(changedModelTextIdDiagnostics(base, withReferences).map(({ code, path, matchedText }) =>
+        [code, path, matchedText]), [["INTERNAL_ID_IN_PROMPT", "director.source.asset_cards.0.references.0.description", assetId]]);
 });
 
 test("asset deletion requires explicit confirmation in the revision-checked operation contract", () => {

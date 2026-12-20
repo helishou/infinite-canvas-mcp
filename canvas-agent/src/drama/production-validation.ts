@@ -153,7 +153,7 @@ const modelTextFields = new Set([
 ]);
 
 const nonPromptTextFields = new Set([
-    "anchor_shot_ids", "asset_id", "asset_ids", "beat_id", "beat_ids", "binding_id", "bindingId", "dominant_track",
+    "anchor_shot_ids", "assetId", "asset_id", "asset_ids", "beat_id", "beat_ids", "binding_id", "bindingId", "dominant_track",
     "entity_id", "entity_ids", "factId", "fact_id", "id", "no_low_frequency_reason", "ownerId", "owner_id", "segment_id",
     "segmentId", "shot_id", "shot_ids", "shotId", "start", "end", "story_order", "subject_id", "subjectId", "timeline_id",
 ]);

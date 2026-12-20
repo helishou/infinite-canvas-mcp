@@ -317,7 +317,12 @@ test("unbinding a storyboard slot removes its orphan image from the production r
         { id: "orphaned-frame", mediaType: "image", role: "storyboard", storageKey: "deleted-frame.png" },
         { id: "still-used", mediaType: "image", role: "storyboard", storageKey: "retained-frame.png" },
     ];
-    const operation = buildDirectorClipStoryboardOperation(formalDirector(), "SOURCE_C4", {
+    const director = formalDirector();
+    const readState = { references: [{ assetId: "SHARED_character", sent: true }] };
+    const sourceSegment = (director.source.segments as Array<Record<string, unknown>>)[0];
+    sourceSegment.state = readState;
+    sourceSegment.summary = "Author intent stays.";
+    const operation = buildDirectorClipStoryboardOperation(director, "SOURCE_C4", {
         nodeId: "H3", segmentId: "canvas-clip", segment: {
             id: "canvas-clip", productionClipProjection: { targetId: "SOURCE_C4" },
             storyboardShots: [{ id: "s1", duration: 0.5 }, { id: "s2", duration: 0.5, referenceBindingId: "still-used" }],
@@ -327,6 +332,9 @@ test("unbinding a storyboard slot removes its orphan image from the production r
     if (operation.type !== "replace_director_clip_storyboard") throw new Error("wrong operation");
     assert.deepEqual(operation.removedStoryboardBindingIds, ["orphaned-frame"]);
     assert.deepEqual(operation.keyframeBindings?.map(binding => binding.bindingId), ["still-used"]);
+    assert.equal(Object.hasOwn(operation.segment!, "state"), false);
+    assert.equal(operation.segment?.summary, "Author intent stays.");
+    assert.deepEqual(sourceSegment.state, readState, "building the edit does not change the display snapshot");
 });
 
 test("a production Clip keeps its final Shot and accepts any image bound to its storyboard slot", () => {

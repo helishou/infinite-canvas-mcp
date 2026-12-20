@@ -112,7 +112,10 @@ export function replaceDirectorClipStoryboard(d: DirectorProduction, rawOp: { se
     const replacements = op.shots.map((s, i) => Number.isFinite(startOrder) ? { ...s, story_order: startOrder + i } : s);
     next.source.shots = [...all.slice(0, first), ...replacements, ...all.slice(first + old.length)].map(s =>
         timeline && !ids.has(s.id) && s.timeline_id === timeline && s.story_order > lastOrder ? { ...s, story_order: s.story_order + op.shots.length - old.length } : s);
-    next.source.segments = rows(d.source.segments).map(s => s.id === segment.id ? op.segment : s);
+    // The production GET response overlays live Clip state, which is not authored source.
+    // Older clients can echo that whole segment during a storyboard replacement.
+    const { state: _readState, ...authoredSegment } = op.segment;
+    next.source.segments = rows(d.source.segments).map(s => s.id === segment.id ? authoredSegment : s);
     next.shotInputs = { ...Object.fromEntries(Object.entries(d.shotInputs).filter(([id]) => !oldIds.has(id))), ...op.shotInputs } as DirectorProduction["shotInputs"];
     const assetPlans = rows(next.source.asset_plan).map(item => structuredClone(item));
     for (const binding of op.keyframeBindings || []) {
