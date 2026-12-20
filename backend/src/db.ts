@@ -1,7 +1,7 @@
 import { cleanWrittenPrompt, formalClipScheduleIssue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { segmentExecutionTargets } from "./drama/segment-execution.js";
 import { readRawProject, readStoredProjectRows, rawProjectFromStoredRows, createStoredProject, writeStoredProjectDelta, readProjectHeader, readOrderedNodes, readOrderedConnections, withProjectRead } from "./stores/canvas-project-storage.js";
-import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL } from "./database-schema.js";
+import { CURRENT_DATABASE_SCHEMA, DRAMA_PIPELINE_DDL, DRAMA_OPERATION_RECEIPTS_DDL, DRAMA_EPISODE_PLANNING_DDL, CLIP_VIDEO_VERSIONS_DDL, H3_TAIL_FRAME_DDL, DIRECTOR_SOURCE_MIGRATIONS_DDL } from "./database-schema.js";
 import { migrateStorageFormat } from "./storage-format-migration.js";
 import { backfillSegmentPromptStates } from "./segment-prompt-states.js";
 import { markSegmentPromptRequested, completeAuthorizedPromptWrite, completeSegmentPromptWrite, promptStatusAfterInputChange, segmentPromptTaskText, uncommittedSegmentPromptError } from "./segment-prompt-events.js";
@@ -231,6 +231,7 @@ export class BackendDatabase {
         this.db.exec(DRAMA_EPISODE_PLANNING_DDL);
         this.db.exec(CLIP_VIDEO_VERSIONS_DDL);
         this.db.exec(H3_TAIL_FRAME_DDL);
+        this.db.exec(DIRECTOR_SOURCE_MIGRATIONS_DDL);
         this.ensureEpisodePlanningColumns();
         this.ensureSourceChapterColumns();
         this.ensureGenerationLogSourceColumn();

@@ -1,0 +1,225 @@
+import assert from "node:assert/strict";
+import crypto from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { directorProductionSchema } from "@basketikun/canvas-agent/drama/production-contract";
+import { h3Prompt } from "../../tests/h3-prompt.js";
+import { readRawProject } from "../stores/canvas-project-storage.js";
+import type { CanvasGenerationService } from "../canvas/generation-service.js";
+import { BackendDatabase } from "../db.js";
+import { BackendEventBus } from "../events.js";
+import { createStores } from "../stores/index.js";
+import { directorHash } from "./director.js";
+import { ensureProductionCanvas } from "./production-canvas.js";
+import { EpisodeProductionRunner } from "./production-runner.js";
+import { EpisodeProductionService } from "./production.js";
+
+const SOURCE = { version: 2, prompt_assembly: { version: 2 }, fps_num: 24, fps_den: 1,
+    scene_registry: [{ id: "room", name: "Room" }], script_scenes: [{ id: "entry", scene_id: "room", scene_name: "Visit", text: "Arrival", beat_ids: ["b1"] }],
+    subject_registry: [], asset_plan: [],
+    shots: [{ id: "s", title: "Visitor", scene_id: "room", timeline_id: "main", story_beat_ids: ["b1"], story_order: 0, duration_frames: 120, visual: "Enter", camera: "static" }],
+    segments: [{ id: "c", timeline_id: "main", shot_ids: ["s"], mode: "Ref2VA" }],
+    ledger: { contract_version: 2, facts: [], timelines: [{ id: "main", start_frame: 0 }], initial: [], events: [], requirements: [], coverage: [] } };
+
+async function setup(t: test.TestContext, options: { legacy?: boolean } = {}) {
+    const dir = mkdtempSync(join(tmpdir(), "director-migration-"));
+    const db = new BackendDatabase(join(dir, "db.sqlite")), events = new BackendEventBus();
+    const service = new EpisodeProductionService(db, events, dir, false, () => {});
+    t.after(() => { db.close(); rmSync(dir, { recursive: true, force: true }); });
+    db.upsertCanvasFolder({ id: "drama", name: "Drama", createdAt: new Date().toISOString(), isDrama: true });
+    db.upsertDramaEpisode({ id: "ep", dramaId: "drama", episodeNumber: 1, title: "Episode", synopsis: "" });
+    const projectId = ensureProductionCanvas(db, "episode", "ep").project.id;
+    const source = structuredClone(SOURCE);
+    const director = directorProductionSchema.parse({ schemaVersion: 1, engine: { commit: "a".repeat(40), patchVersion: "test", runtimeId: "test", version: "test" },
+        source, sourceHash: directorHash(source), assets: {}, shotInputs: { s: { assetIds: [], keyframePolicy: "none" } }, modules: {}, artifacts: [], boundaries: [], unresolved: [], workflow: {}, executionAuthorized: false });
+    const seeded = await service.edit("ep", { operationId: "init", expectedRevision: 0, ops: [{ type: "set_director_production", director }] });
+    const runner = new EpisodeProductionRunner(service, createStores(db), {} as CanvasGenerationService);
+    const ready = await runner.prepareTargets("ep", seeded.revision, ["segment:c"], "prepare");
+    const { nodeId, segmentId } = ready.draft.clipGroups.find(group => group.id === "c")!;
+    const prompt = h3Prompt("A visitor enters the room.");
+    const refs = ["one", "two"].map(id => ({ id, assetId: id, storageKey: "image:" + id, mediaType: "image", usage: "reference", enabled: true }));
+    const rev = Number(db.getCanvasProject(projectId)!.revision);
+    db.applyCanvasProjectOperations(projectId, rev, [{
+        type: "update_h3_segment", nodeId: nodeId!, segmentId: segmentId!,
+        patch: { prompt, referenceBindings: refs, referenceOrder: ["one", "two"], resultStorageKey: "video:take-1", results: [{ storageKey: "video:take-1", generationLogId: "g1" }], generationLogId: "g1" },
+    }], { operationId: "seed-clip", runtimeWrite: true });
+
+    const projected = service.get("ep");
+    if (options.legacy) {
+        const legacyDraft = structuredClone(projected.draft) as any;
+        legacyDraft.director.source.version = "2.0" as any;
+        legacyDraft.director.sourceHash = directorHash(legacyDraft.director.source);
+        db.db.prepare("UPDATE episode_productions SET draft_json=?, published_json=NULL, published_version=0 WHERE episode_id='ep'").run(JSON.stringify(legacyDraft));
+    } else {
+        const mirrored = structuredClone(projected.draft);
+        db.db.prepare("UPDATE episode_productions SET draft_json=?, published_json=?, published_version=1 WHERE episode_id='ep'")
+            .run(JSON.stringify(mirrored), JSON.stringify(structuredClone(mirrored)));
+    }
+    const prodRow = () => db.db.prepare("SELECT revision, draft_json, published_json, published_version, updated_at, archived_at FROM episode_productions WHERE episode_id='ep'").get() as Record<string, any>;
+    const canvasRaw = () => JSON.parse(JSON.stringify(readRawProject(db.db, projectId)));
+    const canvas = () => db.getCanvasProject(projectId)!;
+    const clip = () => (canvas().nodes as any[]).find(node => node.id === nodeId)!.metadata.segments.find((item: any) => item.id === segmentId);
+    const journalRows = () => db.db.prepare("SELECT * FROM director_source_migrations WHERE owner_kind='episode' AND owner_id='ep' ORDER BY created_at").all() as Array<Record<string, any>>;
+    const versionRows = () => db.db.prepare("SELECT version, snapshot_json FROM episode_production_versions WHERE episode_id='ep' ORDER BY version").all() as Array<Record<string, any>>;
+    const { revision: revision0 } = prodRow();
+    return { dir, db, events, service, projectId, nodeId: nodeId!, segmentId: segmentId!, prompt, refs, prodRow, canvasRaw, canvas, clip, journalRows, versionRows, revision0: Number(revision0), canvasRevision0: Number(canvas().revision) };
+}
+
+test("混合稿去重走统一事务：基线校验、快照台账、H3/参考保持、幂等回放、逐段回读、直接回滚可重跑", async t => {
+    const f = await setup(t);
+    const beforeProd = f.prodRow();
+    const beforeCanvasRaw = f.canvasRaw();
+    const beforeVersions = f.versionRows();
+    const beforeLayout = f.db.db.prepare("SELECT plan_json FROM production_layout_plans WHERE project_id=?").get(f.projectId) as any;
+    const beforeNodes = (f.canvas().nodes as any[]).length;
+    const beforeSegments = (f.canvas().nodes as any[]).flatMap((node: any) => node.metadata?.segments || []).length;
+    const tasksBefore = Number((f.db.db.prepare("SELECT COUNT(*) AS c FROM tasks").get() as any).c);
+
+    const migrated = f.service.applySingleSourceStorage("ep", f.revision0, "migrate-mixed", { expectedCanvasRevision: f.canvasRevision0 });
+    assert.equal(migrated.revision, f.revision0 + 1);
+    assert.equal(migrated.storageFormat, "v2-single-source");
+    const storedAfter = JSON.parse(f.prodRow().draft_json);
+    for (const field of ["scenes", "shots", "clipGroups"]) assert.equal(Object.hasOwn(storedAfter, field), false);
+    assert.equal(Object.hasOwn(JSON.parse(f.prodRow().published_json), "shots"), false, "发布稿旧镜像也随同一次事务清除");
+
+    // H3 节点/Clip、提示词、参考身份与已选视频在迁移后保持。
+    assert.equal((f.canvas().nodes as any[]).length, beforeNodes);
+    assert.equal((f.canvas().nodes as any[]).flatMap((node: any) => node.metadata?.segments || []).length, beforeSegments);
+    assert.equal(f.clip().prompt, f.prompt);
+    assert.deepEqual(f.clip().referenceOrder, ["one", "two"]);
+    assert.deepEqual(f.clip().referenceBindings.map((item: any) => [item.id, item.storageKey]), [["one", "image:one"], ["two", "image:two"]]);
+    assert.equal(f.clip().resultStorageKey, "video:take-1");
+    assert.equal(Number((f.db.db.prepare("SELECT COUNT(*) AS c FROM tasks").get() as any).c), tasksBefore, "迁移不派生成任务");
+    assert.deepEqual(f.versionRows(), beforeVersions, "历史版本快照原样保留");
+
+    const journal = f.journalRows();
+    assert.equal(journal.length, 1);
+    assert.equal(journal[0].operation_id, "migrate-mixed");
+    assert.equal(journal[0].mode, "dedupe_mirror");
+    assert.equal(journal[0].source_revision, f.revision0);
+    assert.equal(journal[0].result_revision, f.revision0 + 1);
+    assert.equal(journal[0].canvas_revision, f.canvasRevision0);
+    assert.equal(Number(journal[0].result_canvas_revision), Number(f.canvas().revision));
+    assert.equal(journal[0].status, "applied");
+    const beforeSnapshot = JSON.parse(journal[0].before_snapshot_json);
+    assert.equal(beforeSnapshot.production.revision, f.revision0);
+    assert.equal(beforeSnapshot.canvas.projectId, f.projectId);
+    assert.equal(beforeSnapshot.canvas.revision, f.canvasRevision0);
+    assert.equal(beforeSnapshot.layoutPlan, beforeLayout.plan_json);
+
+    const readback = f.service.readbackDirectorSourceStorage("ep");
+    assert.equal(readback.format, "unified");
+    assert.deepEqual(readback.issues, []);
+    assert.equal(readback.segments.length, 1);
+    assert.equal(readback.segments[0].segmentId, "c");
+    assert.deepEqual(readback.segments[0].shotIds, ["s"]);
+    assert.equal(readback.segments[0].canvasBound, true);
+    assert.equal(readback.segments[0].promptSha256, crypto.createHash("sha256").update(f.prompt).digest("hex"));
+    assert.equal(readback.segments[0].selectedVideoStorageKey, "video:take-1");
+    assert.deepEqual(readback.segments[0].referenceIds, ["one", "two"]);
+
+    // 同一迁移重复提交返回原回执，不能再建节点/段/任务，也不再写台账。
+    const canvasAfterMigrate = f.canvasRaw();
+    const replay = f.service.applySingleSourceStorage("ep", f.revision0, "migrate-mixed", { expectedCanvasRevision: f.canvasRevision0 });
+    assert.equal(replay.replayed, true);
+    assert.equal(replay.revision, migrated.revision);
+    assert.deepEqual(f.canvasRaw(), canvasAfterMigrate);
+    assert.equal(f.journalRows().length, 1);
+    assert.throws(() => f.service.applySingleSourceStorage("ep", f.revision0, "migrate-mixed", { expectedCanvasRevision: f.canvasRevision0 + 1 }), /operationId|IDEMPOTENCY/);
+
+    const rolledBack = f.service.rollbackDirectorSourceStorage("ep", "migrate-mixed");
+    assert.deepEqual(rolledBack, { ok: true, mode: "direct_restore", operationId: "migrate-mixed", revision: f.revision0, canvasRevision: f.canvasRevision0 });
+    assert.deepEqual(f.prodRow(), beforeProd, "直接回滚还原制作稿/发布稿/基线 revision 与时间戳");
+    assert.deepEqual(f.canvasRaw(), beforeCanvasRaw, "直接回滚还原画布结构、选片与 revision");
+    assert.deepEqual(f.db.db.prepare("SELECT plan_json FROM production_layout_plans WHERE project_id=?").get(f.projectId), beforeLayout);
+    assert.deepEqual(f.versionRows(), beforeVersions);
+    assert.equal(f.journalRows()[0].status, "rolled_back");
+    assert.ok(f.journalRows()[0].rolled_back_at);
+    assert.deepEqual(f.service.rollbackDirectorSourceStorage("ep", "migrate-mixed"), { ok: true, mode: "already_rolled_back", operationId: "migrate-mixed" }, "重复回滚幂等");
+
+    // 回滚后同一 operationId 可重新迁移。
+    const reMigrated = f.service.applySingleSourceStorage("ep", f.revision0, "migrate-mixed", { expectedCanvasRevision: f.canvasRevision0 });
+    assert.equal(reMigrated.revision, f.revision0 + 1);
+    assert.equal(f.journalRows().length, 1);
+    assert.equal(f.journalRows()[0].status, "applied");
+});
+
+test("迁移提交前同时校验制作稿与画布基线；提交中途失败整次回滚（含画布与台账）", async t => {
+    const f = await setup(t);
+    const beforeProd = f.prodRow();
+    const beforeCanvas = f.canvasRaw();
+    assert.throws(
+        () => f.service.applySingleSourceStorage("ep", f.revision0, "stale-canvas", { expectedCanvasRevision: f.canvasRevision0 + 1 }),
+        /CANVAS_REVISION_CHANGED/,
+    );
+    assert.deepEqual(f.prodRow(), beforeProd);
+    assert.deepEqual(f.canvasRaw(), beforeCanvas);
+    assert.equal(f.journalRows().length, 0);
+
+    f.db.db.exec("CREATE TEMP TRIGGER fail_journal BEFORE INSERT ON director_source_migrations WHEN NEW.operation_id='late-fail' BEGIN SELECT RAISE(ABORT, 'simulated journal failure'); END");
+    assert.throws(() => f.service.applySingleSourceStorage("ep", f.revision0, "late-fail", { expectedCanvasRevision: f.canvasRevision0 }), /simulated journal failure/);
+    assert.deepEqual(f.prodRow(), beforeProd, "晚到失败必须回滚制作稿行");
+    assert.deepEqual(f.canvasRaw(), beforeCanvas, "晚到失败必须回滚画布投影/参考与历史");
+    assert.equal(f.journalRows().length, 0);
+    assert.equal((f.db.db.prepare("SELECT COUNT(*) AS c FROM episode_production_operations WHERE operation_id='late-fail'").get() as any).c, 0);
+    assert.equal((f.db.db.prepare("SELECT COUNT(*) AS c FROM production_operation_keys WHERE operation_id='late-fail'").get() as any).c, 0);
+
+    f.db.db.exec("DROP TRIGGER temp.fail_journal");
+    const applied = f.service.applySingleSourceStorage("ep", f.revision0, "late-fail", { expectedCanvasRevision: f.canvasRevision0 });
+    assert.equal(applied.revision, f.revision0 + 1);
+    assert.equal(f.journalRows().length, 1);
+});
+
+test("旧版纯旧稿经 prepared v2 source 迁移：原子提交+快照台账+回读；后续编辑后回滚不改最新版，只生成冲突对照恢复副本", async t => {
+    const f = await setup(t, { legacy: true });
+    assert.throws(() => f.service.get("ep"), /UNSUPPORTED_PRODUCTION_FORMAT|旧版 Acheng/);
+    const beforeProd = f.prodRow();
+    const beforeCanvas = f.canvasRaw();
+    const beforeVersions = f.versionRows();
+    const prepared = structuredClone(SOURCE) as any;
+    prepared.shots[0].visual = "Migrated visual";
+    const migrated = await f.service.migrateDirectorSourceStorage("ep", {
+        operationId: "migrate-legacy", expectedRevision: f.revision0, expectedCanvasRevision: f.canvasRevision0, source: prepared,
+    });
+    assert.equal(migrated.migrationMode, "legacy_to_v2_source");
+    assert.equal(migrated.revision, f.revision0 + 1);
+    const stored = JSON.parse(f.prodRow().draft_json);
+    assert.equal(stored.director.source.version, 2);
+    for (const field of ["scenes", "shots", "clipGroups"]) assert.equal(Object.hasOwn(stored, field), false);
+    assert.equal(f.clip().prompt, f.prompt, "legacy 迁移不得覆盖已有人工 Clip 正文");
+    assert.equal(f.clip().resultStorageKey, "video:take-1");
+    assert.deepEqual(f.versionRows(), beforeVersions);
+    const journal = f.journalRows();
+    assert.equal(journal.length, 1);
+    assert.equal(journal[0].mode, "legacy_to_v2_source");
+    const readback = f.service.readbackDirectorSourceStorage("ep");
+    assert.equal(readback.format, "unified");
+    assert.deepEqual(readback.issues, []);
+    assert.equal(readback.segments[0].canvasBound, true);
+    const replay = await f.service.migrateDirectorSourceStorage("ep", {
+        operationId: "migrate-legacy", expectedRevision: f.revision0, expectedCanvasRevision: f.canvasRevision0, source: prepared,
+    });
+    assert.equal(replay.replayed, true);
+    assert.equal(f.journalRows().length, 1);
+
+    // 迁移后有人继续工作：修改了迁移同时改过的镜头 visual（同字段冲突）。
+    const later = await f.service.edit("ep", { operationId: "later-edit", expectedRevision: migrated.revision, ops: [{ type: "patch_director_source", entity: "shot", id: "s", patch: { visual: "User later visual" } }] });
+    assert.equal(later.revision, migrated.revision + 1);
+    const liveProd = f.prodRow(), liveCanvas = f.canvasRaw();
+    const rollback = f.service.rollbackDirectorSourceStorage("ep", "migrate-legacy");
+    assert.equal(rollback.mode, "recovery_copy");
+    assert.equal(rollback.reason, "subsequent_edits");
+    assert.equal(rollback.productionChanged, true);
+    assert.deepEqual(f.prodRow(), liveProd, "后续编辑后回滚不得覆盖最新制作稿");
+    assert.deepEqual(f.canvasRaw(), liveCanvas, "后续编辑后回滚不得覆盖最新画布");
+    assert.equal(f.journalRows()[0].status, "applied", "未执行直接回滚，台账保持 applied");
+    assert.ok(rollback.recovery.draft.conflicts.some(item => item.path === "director.source.shots[0].visual"), JSON.stringify(rollback.recovery.draft.conflicts));
+    const copy = rollback.recovery.draft.recoveryCopy as any;
+    assert.equal(copy.director.source.shots[0].visual, "User later visual", "同字段冲突保留最新编辑");
+    assert.equal(copy.director.source.version, "2.0", "迁移单独改过且之后无人触碰的字段在恢复副本中还原为基线");
+    assert.ok(Array.isArray(copy.shots), "基线中被迁移删掉的镜像在恢复副本中还原");
+    assert.ok(rollback.recovery.draft.restoredPaths.includes("director.source.version"));
+    assert.ok(!rollback.recovery.draft.restoredPaths.includes("director.source.shots[0].visual"));
+});

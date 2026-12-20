@@ -1,4 +1,16 @@
 import { shotEpisodeMismatch } from "./production-edit/episode-target.js";
+import { singleSourceStorageBlockers } from "./director-storage-inspection.js";
+import {
+    buildDirectorStorageReadback,
+    migrationCanvasPreservationIssues,
+    planConflictAwareRecovery,
+    type DirectorStorageReadback,
+    type DirectorStorageSnapshot,
+    type RecoveryPlan,
+} from "./director-source-migration.js";
+import { classifyDirectorStorageRow } from "./director-storage-inspection.js";
+import { readRawProject, readStoredProjectRows, writeStoredProjectDelta, deleteStoredProject } from "../stores/canvas-project-storage.js";
+export { shotEpisodeMismatch } from "./production-edit/episode-target.js";
 import { entityNodeOperations, removedSharedEntityNodeOperations, removedSubjectEntityNodeOperations } from "./entity-nodes.js";
 import { compareVersionSnapshots, summarizeVersionSnapshot, type MediaDurationLookup, type VersionDiff, type VersionRef, type VersionSnapshotSummary } from "./production-version-compare.js";
 import { captureCanvasInputs, effectiveTargetInput, hasExecutableH3Prompt, inputHash, type CanvasExecutionSnapshot } from "./canvas-inputs.js";
@@ -138,6 +150,16 @@ function isLocalClipSourcePatch(op: ProductionOperation, shotIds: ReadonlySet<st
 }
 
 export type ProductionRecord = { episodeId: string; revision: number; draft: EpisodeProductionData; published: EpisodeProductionData | null; publishedVersion: number; updatedAt: string; archivedAt: string | null; referenceSync?: ReferenceSync[]; storageFormat?: "v2-single-source" | "v2-projection-migration-required"; publishedFormatStatus?: "legacy-maintenance-required" };
+export type DirectorStorageMigrationOptions = { expectedCanvasRevision?: number | null };
+export type DirectorStorageRecoveryDocument = RecoveryPlan;
+export type DirectorStorageRollbackResult =
+    | { ok: true; mode: "already_rolled_back"; operationId: string }
+    | { ok: true; mode: "direct_restore"; operationId: string; revision: number; canvasRevision: number | null }
+    | {
+        ok: true; mode: "recovery_copy"; operationId: string; reason: "subsequent_edits";
+        productionChanged: boolean; canvasChanged: boolean;
+        recovery: { draft: DirectorStorageRecoveryDocument; published: DirectorStorageRecoveryDocument; canvas: DirectorStorageRecoveryDocument };
+    };
 export type ProductionTargetOccupancy = { targetId: string; status: string; runId?: string; taskIds: string[]; tasks: Array<{ taskId: string; status: string }>; nextAction: NonNullable<ProductionDiagnostic["nextAction"]> };
 const readinessStampBootId = crypto.randomUUID();
 export type ProductionRun = { episodeId: string; version: number; runId?: string; targets?: string[]; engine?: Record<string, unknown> | null; settings?: Record<string, unknown>; executionSnapshot?: CanvasExecutionSnapshot | null; status: string; plan: ProductionImpact; submitted: Array<{ kind: "image" | "h3"; id: string; taskId: string; projectId?: string; nodeId?: string; segmentId?: string; status?: "running" | "succeeded" | "failed" }>; error: string | null; updatedAt: string };
@@ -1872,104 +1894,238 @@ export class EpisodeProductionService {
         const current = this.get(episodeId);
         if (!current.draft.director || !isSubjectPromptAssembly(current.draft.director.source)) return { episodeId, revision: current.revision, status: "not_applicable", blockers: [] as string[] };
         if (current.storageFormat !== "v2-projection-migration-required") return { episodeId, revision: current.revision, status: "already_single_source", blockers: [] as string[] };
-        const blockers: string[] = [];
-        const compareSnapshot = (label: string, value: EpisodeProductionData | null) => {
-            if (!value?.director || !isSubjectPromptAssembly(value.director.source)) { blockers.push(`${label}: source format is missing or not v2`); return; }
-            const projected = structuredClone(value);
-            projectDirector(projected, false);
-            const comparable = (data: EpisodeProductionData) => ({
-                scenes: data.scenes.map(({ id, heading, location, timeOfDay, blocks }) => ({ id, heading, location, timeOfDay, blocks })),
-                shots: (data.shots as any[]).map(({ id, sceneId, title, duration, visual, camera, openingState, endingState, sound, assetNodeIds, keyframePolicy }) => ({ id, sceneId, title, duration, visual, camera, openingState, endingState, sound, assetNodeIds, keyframePolicy })),
-                clipGroups: data.clipGroups.map(({ id, shotIds }) => ({ id, shotIds })),
-            });
-            const storedView = comparable(value), projectedView = comparable(projected);
-            // 迁移只做一件事：删掉镜像，保留 source。因此要判断的是「删掉镜像会不会丢信息」，
-            // 而不是「镜像是否与今天的投影逐字节相同」。后者是脆弱命题：投影是 source 的纯函数，
-            // 只要投影逻辑演进（例如新增派生字段 characters/startFrame/stateUnresolved），
-            // 所有历史镜像都会显得「不一致」，迁移因此永久卡死——那不是数据损坏，
-            // 而是闸门问错了问题。实测已遇到两例：键序差异（早期 dialogue block 写
-            // {id,kind,text,speaker}，投影产 {id,kind,speaker,text}）、以及投影新增派生键。
-            //
-            // 正确判据（按 id 对齐逐条比对）：
-            //   - 镜像有、投影无的键  → 真丢信息，阻塞
-            //   - 两侧都有但值不同    → 真冲突，阻塞
-            //   - 投影有、镜像无的键  → 投影新派生的字段，不丢信息，放行
-            for (const field of ["scenes", "shots", "clipGroups"] as const) {
-                const storedRows = storedView[field] as Array<Record<string, any>>;
-                const projectedRows = projectedView[field] as Array<Record<string, any>>;
-                const keyOf = (row: Record<string, any>) => String(row?.id ?? "");
-                const projectedById = new Map(projectedRows.map(row => [keyOf(row), row]));
-                if (storedRows.length !== projectedRows.length) { blockers.push(`${label}: stored ${field} mirror has ${storedRows.length} rows, projection has ${projectedRows.length}`); continue; }
-                for (const storedRow of storedRows) {
-                    const projectedRow = projectedById.get(keyOf(storedRow));
-                    if (!projectedRow) { blockers.push(`${label}: stored ${field} mirror contains ${keyOf(storedRow)} which the projection does not produce`); continue; }
-                    for (const [key, storedValue] of Object.entries(storedRow)) {
-                        if (!Object.hasOwn(projectedRow, key)) { blockers.push(`${label}: stored ${field}.${keyOf(storedRow)}.${key} exists only in the mirror; dropping it would lose data`); continue; }
-                        if (canonicalProduction(storedValue) !== canonicalProduction(projectedRow[key])) blockers.push(`${label}: stored ${field}.${keyOf(storedRow)}.${key} disagrees with the source projection`);
-                    }
-                }
-            }
-            for (const group of value.clipGroups) {
-                const association = this.resolveDirectorSegmentRuntime(episodeId, group.id);
-                if (association.status !== "resolved") { blockers.push(`${label}: Canvas association for Segment ${group.id} is ${association.status}`); continue; }
-                const [{ nodeId, segmentId }] = association.matches;
-                if (group.nodeId && nodeId !== group.nodeId || group.segmentId && segmentId !== group.segmentId) blockers.push(`${label}: Canvas association for Segment ${group.id} differs from stored mirror`);
-                const canvasId = this.ownerKind === "canvas" ? episodeId : this.episodeInfo(episodeId).canvasId;
-                const node = (this.db.getCanvasProject(canvasId || "")?.nodes as Array<Record<string, any>> | undefined)?.find(item => String(item.id || "") === nodeId);
-                const clip = clipRows(record(node?.metadata).segments).find(item => String(item.id || "") === segmentId);
-                const origin = record(clip?.archivedResultOrigin), hasResultIdentity = Boolean(origin.generationLogId || origin.taskId || origin.sourceHash);
-                if (hasResultIdentity) {
-                    if (!origin.generationLogId || !origin.taskId || !origin.sourceHash) blockers.push(`${label}: selected result identity for Segment ${group.id} is incomplete`);
-                    else {
-                        const task = this.db.getTask(String(origin.taskId)), log = this.db.getGenerationLog(String(origin.generationLogId));
-                        if (!task || task.status !== "succeeded" || task.projectId !== canvasId || task.nodeId !== nodeId || task.segmentId !== segmentId
-                            || !log || log.status !== "success" || log.nodeId !== nodeId || log.segmentId !== segmentId || log.runtimeTaskId !== task.id) blockers.push(`${label}: selected result for Segment ${group.id} does not match a successful task and generation log`);
-                    }
-                }
-            }
-        };
-        compareSnapshot("draft", current.draft);
-        if (current.published?.director && isSubjectPromptAssembly(current.published.director.source)) compareSnapshot("published", current.published);
+        const canvasId = (this.ownerKind === "canvas" ? episodeId : this.episodeInfo(episodeId).canvasId) ?? null;
+        const blockers = singleSourceStorageBlockers({
+            episodeId, canvasId, draft: current.draft, published: current.published,
+            lookup: {
+                resolveSegment: targetId => this.resolveDirectorSegmentRuntime(episodeId, targetId),
+                getCanvasNode: (projectId, nodeId) => (this.db.getCanvasProject(projectId)?.nodes as Array<Record<string, any>> | undefined)?.find(item => String(item.id || "") === nodeId),
+                getTask: taskId => this.db.getTask(taskId),
+                getGenerationLog: logId => this.db.getGenerationLog(logId),
+            },
+        });
         return { episodeId, revision: current.revision, status: blockers.length ? "blocked" : "ready", blockers };
     }
 
+    private migrationCanvasId(episodeId: string): string | null {
+        return this.ownerKind === "canvas" ? episodeId : (this.episodeInfo(episodeId).canvasId ?? null);
+    }
+
+    private captureDirectorStorageSnapshot(episodeId: string, canvasId: string | null): DirectorStorageSnapshot {
+        const tables = PRODUCTION_TABLES[this.ownerKind];
+        const row = this.db.db.prepare(`SELECT revision, draft_json, published_json, published_version, updated_at, archived_at FROM ${tables.productions} WHERE ${tables.key}=?`).get(episodeId) as Record<string, any> | undefined;
+        if (!row) throw new Error("制作稿不存在，无法记录迁移快照");
+        const project = canvasId ? readRawProject(this.db.db, canvasId) as Record<string, unknown> | null : null;
+        const canvasRevision = canvasId ? Number(this.db.getCanvasProject(canvasId)?.revision ?? project?.revision ?? 0) : null;
+        const layout = canvasId ? this.db.db.prepare("SELECT plan_json FROM production_layout_plans WHERE project_id=?").get(canvasId) as { plan_json?: string } | undefined : undefined;
+        let promptStates: Array<Record<string, unknown>> | undefined;
+        if (this.ownerKind === "episode") {
+            try { promptStates = this.db.db.prepare("SELECT * FROM episode_segment_prompt_states WHERE episode_id=?").all(episodeId) as Array<Record<string, unknown>>; }
+            catch { promptStates = undefined; }
+        }
+        return {
+            production: {
+                revision: Number(row.revision),
+                draftJson: String(row.draft_json),
+                publishedJson: row.published_json === null || row.published_json === undefined ? null : String(row.published_json),
+                publishedVersion: Number(row.published_version || 0),
+                updatedAt: String(row.updated_at || ""),
+                archivedAt: row.archived_at === null || row.archived_at === undefined ? null : String(row.archived_at),
+            },
+            canvas: canvasId && project ? { projectId: canvasId, revision: canvasRevision ?? 0, project } : null,
+            layoutPlan: layout?.plan_json ?? null,
+            ...(promptStates ? { promptStates } : {}),
+        };
+    }
+
+    /**
+     * Atomic migration commit: baseline revision checks + before/after snapshots +
+     * journal row all share the same SQLite transaction as production data and the
+     * H3/reference canvas projection. Before COMMIT the canvas is read back and
+     * compared with the before-image; any lost Clip/prompt/reference/video rolls
+     * the entire migration back.
+     */
+    private commitDirectorStorageMigration(
+        episodeId: string,
+        operationId: string,
+        expectedRevision: number,
+        requestHash: string,
+        mode: "dedupe_mirror" | "legacy_to_v2_source",
+        expectedCanvasRevision: number | null,
+        mutateDraft: (current: ProductionRecord) => { draft: EpisodeProductionData; published: EpisodeProductionData | null; storageFormat?: "v2-single-source" },
+    ): ProductionRecord & { replayed?: boolean } {
+        let beforeSnapshot: DirectorStorageSnapshot | null = null;
+        let beforeCanvasProject: Record<string, unknown> | null = null;
+        return this.commit(episodeId, operationId, expectedRevision, requestHash, current => {
+            const produced = mutateDraft(current);
+            return {
+                ...current,
+                draft: produced.draft,
+                published: produced.published,
+                ...(produced.storageFormat ? { storageFormat: produced.storageFormat } : {}),
+                updatedAt: new Date().toISOString(),
+            };
+        }, {
+            maintenanceLegacyRead: true,
+            allowArchived: true,
+            allowPendingMigration: true,
+            beforeMutation: current => {
+                if (current.revision !== expectedRevision) throw new ProductionConflictError(current);
+                const canvasId = this.migrationCanvasId(episodeId);
+                const currentCanvasRevision = canvasId ? Number(this.db.getCanvasProject(canvasId)?.revision ?? 0) : null;
+                if (expectedCanvasRevision !== null && currentCanvasRevision !== expectedCanvasRevision) {
+                    throw Object.assign(new Error(`CANVAS_REVISION_CHANGED: 期望 ${expectedCanvasRevision}，当前 ${currentCanvasRevision}`), { code: "CANVAS_REVISION_CHANGED", revision: currentCanvasRevision });
+                }
+                beforeSnapshot = this.captureDirectorStorageSnapshot(episodeId, canvasId);
+                beforeCanvasProject = beforeSnapshot.canvas?.project ?? null;
+            },
+            beforeCommit: next => {
+                if (!beforeSnapshot) return;
+                const afterSnapshot = this.captureDirectorStorageSnapshot(episodeId, this.migrationCanvasId(episodeId));
+                const preservation = migrationCanvasPreservationIssues(beforeCanvasProject, afterSnapshot.canvas?.project ?? null);
+                if (preservation.length) throw new Error(`DIRECTOR_STORAGE_MIGRATION_INTEGRITY: ${preservation.join("; ")}`);
+                const afterDraftRaw = JSON.parse(afterSnapshot.production.draftJson || "{}");
+                const afterPublishedRaw = afterSnapshot.production.publishedJson ? JSON.parse(afterSnapshot.production.publishedJson) : null;
+                const classification = classifyDirectorStorageRow(afterDraftRaw, afterPublishedRaw);
+                if (classification.format !== "unified") throw new Error(`DIRECTOR_STORAGE_MIGRATION_INTEGRITY: 迁移后仍不是单源格式 (${classification.format})`);
+                this.db.db.prepare(`INSERT INTO director_source_migrations
+                    (operation_id, owner_kind, owner_id, mode, source_revision, result_revision, canvas_id, canvas_revision, result_canvas_revision,
+                     before_snapshot_json, after_snapshot_json, status, created_at)
+                    VALUES (?,?,?,?,?,?,?,?,?,?,?,'applied',?)
+                    ON CONFLICT(owner_kind, owner_id, operation_id) DO UPDATE SET
+                        mode=excluded.mode, source_revision=excluded.source_revision, result_revision=excluded.result_revision,
+                        canvas_id=excluded.canvas_id, canvas_revision=excluded.canvas_revision, result_canvas_revision=excluded.result_canvas_revision,
+                        before_snapshot_json=excluded.before_snapshot_json, after_snapshot_json=excluded.after_snapshot_json,
+                        status='applied', created_at=excluded.created_at, rolled_back_at=NULL`)
+                    .run(operationId, this.ownerKind, episodeId, mode, beforeSnapshot.production.revision, next.revision,
+                        afterSnapshot.canvas?.projectId ?? null, beforeSnapshot.canvas?.revision ?? null, afterSnapshot.canvas?.revision ?? null,
+                        JSON.stringify(beforeSnapshot), JSON.stringify(afterSnapshot), next.updatedAt);
+            },
+        });
+    }
+
     /** Explicit maintenance transaction; ordinary edits deliberately refuse these rows. */
-    applySingleSourceStorage(episodeId: string, expectedRevision: number, operationId: string): ProductionRecord {
-        const linked = this.linked(episodeId); if (linked) return linked.service.applySingleSourceStorage(linked.id, expectedRevision, operationId);
+    applySingleSourceStorage(episodeId: string, expectedRevision: number, operationId: string, options?: DirectorStorageMigrationOptions): ProductionRecord {
+        const linked = this.linked(episodeId); if (linked) return linked.service.applySingleSourceStorage(linked.id, expectedRevision, operationId, options);
         if (!operationId.trim()) throw new Error("operationId 不能为空");
-        const requestHash = fingerprint({ type: "deduplicate_director_v2_projection", episodeId, expectedRevision });
+        const requestHash = fingerprint({ type: "deduplicate_director_v2_projection", episodeId, expectedRevision, ...(options?.expectedCanvasRevision != null ? { expectedCanvasRevision: options.expectedCanvasRevision } : {}) });
+        return this.commitDirectorStorageMigration(episodeId, operationId, expectedRevision, requestHash, "dedupe_mirror", options?.expectedCanvasRevision ?? null, current => {
+            if (current.storageFormat !== "v2-projection-migration-required") throw new Error("DIRECTOR_STORAGE_MIGRATION_NOT_APPLICABLE: 当前不是待去重的 v2 草稿");
+            const report = this.inspectSingleSourceStorage(episodeId);
+            if (report.status !== "ready") throw new Error(`DIRECTOR_STORAGE_MIGRATION_BLOCKED: ${report.blockers.join("; ") || report.status}`);
+            // Rebuild the in-memory projection from the authoritative source (keeping
+            // the prior Clip→node/segment mapping) so the canvas projection pass can
+            // verify/land H3 targets and references in the same transaction.
+            const draft = structuredClone(current.draft);
+            projectDirector(draft, false);
+            const published = current.published ? structuredClone(current.published) : null;
+            if (published?.director && isSubjectPromptAssembly(published.director.source)) projectDirector(published, false);
+            return { draft, published, storageFormat: "v2-single-source" };
+        });
+    }
+
+    /** Per-segment readback for a migrated (or arbitrary) production owner. */
+    readbackDirectorSourceStorage(episodeId: string): DirectorStorageReadback {
+        const linked = this.linked(episodeId); if (linked) return linked.service.readbackDirectorSourceStorage(linked.id);
+        const tables = PRODUCTION_TABLES[this.ownerKind];
+        const row = this.db.db.prepare(`SELECT draft_json, published_json FROM ${tables.productions} WHERE ${tables.key}=?`).get(episodeId) as { draft_json?: string; published_json?: string | null } | undefined;
+        if (!row) throw new Error("制作稿不存在");
+        const draftRaw = JSON.parse(row.draft_json || "{}"), publishedRaw = row.published_json ? JSON.parse(row.published_json) : null;
+        const classification = classifyDirectorStorageRow(draftRaw, publishedRaw);
+        const current = this.get(episodeId, true);
+        const canvasId = this.migrationCanvasId(episodeId);
+        const canvas = canvasId ? this.db.getCanvasProject(canvasId) as unknown as Record<string, unknown> | null : null;
+        return buildDirectorStorageReadback({
+            episodeId, revision: current.revision, format: classification.format,
+            draftMirrorFields: classification.draftMirrorFields, publishedMirrorFields: classification.publishedMirrorFields,
+            draft: current.draft, canvas,
+        });
+    }
+
+    /**
+     * Roll back a recorded migration. With no subsequent edit the exact before-image
+     * (production row, canvas rows, layout plan, prompt states, source history) is
+     * restored. If anyone edited after migration the live row is untouched and a
+     * conflict-aware recovery copy is returned instead.
+     */
+    rollbackDirectorSourceStorage(episodeId: string, operationId: string): DirectorStorageRollbackResult {
+        const linked = this.linked(episodeId); if (linked) return linked.service.rollbackDirectorSourceStorage(linked.id, operationId);
         const tables = PRODUCTION_TABLES[this.ownerKind];
         this.db.db.exec("BEGIN IMMEDIATE");
         try {
-            const prior = this.prepare(`SELECT request_hash, receipt_json FROM ${tables.operations} WHERE operation_id=?`).get(operationId) as { request_hash: string; receipt_json: StoredReceipt } | undefined;
-            if (prior) {
-                if (prior.request_hash !== requestHash) throw new Error("IDEMPOTENCY_CONFLICT: operationId 已用于不同维护操作");
+            const row = this.db.db.prepare("SELECT * FROM director_source_migrations WHERE owner_kind=? AND owner_id=? AND operation_id=?")
+                .get(this.ownerKind, episodeId, operationId) as Record<string, any> | undefined;
+            if (!row) throw new Error("MIGRATION_NOT_FOUND: 没有对应的迁移记录");
+            if (row.status === "rolled_back") {
                 this.db.db.exec("COMMIT");
-                return decodeReceipt<ProductionRecord>(prior.receipt_json);
+                return { ok: true, mode: "already_rolled_back", operationId };
             }
-            const current = this.get(episodeId);
-            if (current.revision !== expectedRevision) throw new ProductionConflictError(current);
-            const report = this.inspectSingleSourceStorage(episodeId);
-            if (report.status !== "ready") throw new Error(`DIRECTOR_STORAGE_MIGRATION_BLOCKED: ${report.blockers.join("; ") || report.status}`);
-            const draft = withoutDirectorProjection(current.draft) as EpisodeProductionData;
-            const published = current.published ? withoutDirectorProjection(current.published) as EpisodeProductionData : null;
-            const next: ProductionRecord = { ...current, revision: current.revision + 1, draft, published, updatedAt: new Date().toISOString(), storageFormat: "v2-single-source" };
-            const fresh = this.prepare(`SELECT revision FROM ${tables.productions} WHERE ${tables.key}=?`).get(episodeId) as { revision: number } | undefined;
-            if (!fresh || Number(fresh.revision) !== expectedRevision) throw new ProductionConflictError(this.get(episodeId));
-            this.prepare(`UPDATE ${tables.productions} SET revision=?, draft_json=?, published_json=?, updated_at=? WHERE ${tables.key}=? AND revision=?`)
-                .run(next.revision, JSON.stringify(draft), published ? JSON.stringify(published) : null, next.updatedAt, episodeId, expectedRevision);
-            const versions = this.prepare(`SELECT version, snapshot_json FROM ${tables.versions} WHERE ${tables.key}=?`).all(episodeId) as Array<{ version: number; snapshot_json: string }>;
-            for (const version of versions) {
-                const snapshot = JSON.parse(version.snapshot_json) as EpisodeProductionData;
-                if (snapshot.director && isSubjectPromptAssembly(snapshot.director.source)) this.prepare(`UPDATE ${tables.versions} SET snapshot_json=? WHERE ${tables.key}=? AND version=?`)
-                    .run(JSON.stringify(withoutDirectorProjection(snapshot)), episodeId, version.version);
+            const before = JSON.parse(String(row.before_snapshot_json)) as DirectorStorageSnapshot;
+            const after = JSON.parse(String(row.after_snapshot_json)) as DirectorStorageSnapshot;
+            const canvasId = row.canvas_id ? String(row.canvas_id) : null;
+            const current = this.captureDirectorStorageSnapshot(episodeId, canvasId);
+            const productionChanged = Number(current.production.revision) !== Number(row.result_revision);
+            const currentCanvasRevision = current.canvas?.revision ?? null;
+            const expectedCanvasRevision = after.canvas?.revision ?? null;
+            const canvasChanged = currentCanvasRevision !== expectedCanvasRevision;
+            if (productionChanged || canvasChanged) {
+                const plan = (baseline: unknown, migrated: unknown, now: unknown) => planConflictAwareRecovery({ baseline, migrated, current: now });
+                const recovery = {
+                    draft: plan(JSON.parse(before.production.draftJson || "null"), JSON.parse(after.production.draftJson || "null"), JSON.parse(current.production.draftJson || "null")),
+                    published: plan(before.production.publishedJson ? JSON.parse(before.production.publishedJson) : null, after.production.publishedJson ? JSON.parse(after.production.publishedJson) : null, current.production.publishedJson ? JSON.parse(current.production.publishedJson) : null),
+                    canvas: before.canvas && after.canvas && current.canvas
+                        ? plan(before.canvas.project, after.canvas.project, current.canvas.project)
+                        : { recoveryCopy: current.canvas?.project ?? null, restoredPaths: [], keptPaths: [], conflicts: [] },
+                };
+                this.db.db.exec("COMMIT");
+                return { ok: true, mode: "recovery_copy", operationId, reason: "subsequent_edits", productionChanged, canvasChanged, recovery };
             }
-            this.prepare(`INSERT INTO ${tables.operations} (operation_id, ${tables.key}, request_hash, receipt_json, created_at) VALUES (?, ?, ?, ?, ?)`)
-                .run(operationId, episodeId, requestHash, encodeReceipt(publicProductionRecord(next)), next.updatedAt);
+            // Direct restore: production row first, then canvas/layout/history, then receipts and journal status.
+            this.db.db.prepare(`UPDATE ${tables.productions} SET revision=?, draft_json=?, published_json=?, published_version=?, updated_at=?, archived_at=? WHERE ${tables.key}=?`)
+                .run(before.production.revision, before.production.draftJson, before.production.publishedJson, before.production.publishedVersion, before.production.updatedAt, before.production.archivedAt, episodeId);
+            if (before.canvas) {
+                const projectId = before.canvas.projectId;
+                const previousRows = readStoredProjectRows(this.db.db, projectId);
+                if (!previousRows) throw new Error("画布已不存在，无法直接回滚");
+                this.db.db.prepare("DELETE FROM canvas_operation_batches WHERE project_id=? AND revision>?").run(projectId, before.canvas.revision);
+                this.db.db.prepare("DELETE FROM canvas_command_receipts WHERE project_id=? AND committed_revision>?").run(projectId, before.canvas.revision);
+                writeStoredProjectDelta(this.db.db, previousRows, before.canvas.project);
+                const checkpoint = this.db.db.prepare("SELECT revision FROM canvas_collaboration_checkpoints WHERE project_id=?").get(projectId) as { revision?: number } | undefined;
+                if (checkpoint && Number(checkpoint.revision || 0) > before.canvas.revision) {
+                    this.db.db.prepare("UPDATE canvas_collaboration_checkpoints SET revision=?, data_json=? WHERE project_id=?").run(before.canvas.revision, JSON.stringify(before.canvas.project), projectId);
+                }
+                if (before.layoutPlan === null) this.db.db.prepare("DELETE FROM production_layout_plans WHERE project_id=?").run(projectId);
+                else this.db.db.prepare("INSERT INTO production_layout_plans (project_id, plan_json, updated_at) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET plan_json=excluded.plan_json, updated_at=excluded.updated_at").run(projectId, before.layoutPlan, new Date().toISOString());
+            } else if (after.canvas) {
+                const projectId = after.canvas.projectId;
+                deleteStoredProject(this.db.db, projectId);
+                this.db.db.prepare("DELETE FROM production_layout_plans WHERE project_id=?").run(projectId);
+                if (this.ownerKind === "episode") this.db.db.prepare("UPDATE drama_episodes SET canvas_id=NULL WHERE id=? AND canvas_id=?").run(episodeId, projectId);
+            }
+            try {
+                this.db.db.prepare("DELETE FROM episode_segment_prompt_states WHERE episode_id=?").run(episodeId);
+                for (const state of before.promptStates || []) {
+                    this.db.db.prepare(`INSERT INTO episode_segment_prompt_states (episode_id, segment_id, prompt_status, prompt_error, prompt_revision, input_hash, task_id, updated_at) VALUES (?,?,?,?,?,?,?,?)`)
+                        .run(episodeId, String(state.segment_id), String(state.prompt_status ?? "none"), state.prompt_error == null ? null : String(state.prompt_error), Number(state.prompt_revision || 0), String(state.input_hash || ""), state.task_id == null ? null : String(state.task_id), String(state.updated_at || new Date().toISOString()));
+                }
+            } catch (error) {
+                if (!(error instanceof Error) || !/no such table: episode_segment_prompt_states/i.test(error.message)) throw error;
+            }
+            this.db.db.prepare("DELETE FROM production_source_lifecycle_events WHERE owner_kind=? AND owner_id=? AND revision>?").run(this.ownerKind, episodeId, before.production.revision);
+            this.db.db.prepare("UPDATE production_source_lifecycle_floors SET revision=? WHERE owner_kind=? AND owner_id=? AND revision>?").run(before.production.revision, this.ownerKind, episodeId, before.production.revision);
+            const restoredDraft = JSON.parse(before.production.draftJson || "{}");
+            this.syncSubjectClipDependencies(episodeId, restoredDraft.director);
+            this.db.db.prepare(`DELETE FROM ${tables.operations} WHERE operation_id=? AND ${tables.key}=?`).run(operationId, episodeId);
+            this.db.db.prepare("DELETE FROM production_operation_keys WHERE owner_kind=? AND owner_id=? AND operation_id=?").run(this.ownerKind, episodeId, operationId);
+            this.db.db.prepare("UPDATE director_source_migrations SET status='rolled_back', rolled_back_at=? WHERE owner_kind=? AND owner_id=? AND operation_id=?")
+                .run(new Date().toISOString(), this.ownerKind, episodeId, operationId);
             this.db.db.exec("COMMIT");
-            this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: next.revision, publishedVersion: next.publishedVersion } });
-            return next;
-        } catch (error) { this.db.db.exec("ROLLBACK"); throw error; }
+            this.events?.publish({ type: "drama-production.updated", entityId: episodeId, payload: { revision: before.production.revision, publishedVersion: before.production.publishedVersion } });
+            return { ok: true, mode: "direct_restore", operationId, revision: before.production.revision, canvasRevision: before.canvas?.revision ?? null };
+        } catch (error) {
+            if (this.db.db.isTransaction) this.db.db.exec("ROLLBACK");
+            throw error;
+        }
     }
 
     /** Exact live target status for diagnostics and generation/refresh gates. Saving a new source revision does not mutate active run snapshots. */
@@ -3998,8 +4154,9 @@ export class EpisodeProductionService {
         return { draft, published, directPromptWrites, pictureDiagnostics };
     }
 
-    async migrateSubjectPromptV2(episodeId: string, expectedRevision: number, operationId: string, source: Record<string, unknown>) {
-        const requestHash = fingerprint({ type: "migrate_subject_prompt_v2", episodeId, expectedRevision, source });
+    async migrateSubjectPromptV2(episodeId: string, expectedRevision: number, operationId: string, source: Record<string, unknown>, options?: DirectorStorageMigrationOptions): Promise<ProductionRecord & { replayed?: boolean }> {
+        const linked = this.linked(episodeId); if (linked) return linked.service.migrateSubjectPromptV2(linked.id, expectedRevision, operationId, source, options);
+        const requestHash = fingerprint({ type: "migrate_subject_prompt_v2", episodeId, expectedRevision, source, ...(options?.expectedCanvasRevision != null ? { expectedCanvasRevision: options.expectedCanvasRevision } : {}) });
         const replay = this.replayOperationReceipt(episodeId, operationId, requestHash);
         if (replay) return replay;
         const validationBase = this.get(episodeId, true);
@@ -4016,7 +4173,7 @@ export class EpisodeProductionService {
             if (racedReplay) return racedReplay;
             throw error;
         }
-        return this.commit(episodeId, operationId, expectedRevision, requestHash, current => {
+        return this.commitDirectorStorageMigration(episodeId, operationId, expectedRevision, requestHash, "legacy_to_v2_source", options?.expectedCanvasRevision ?? null, current => {
             if (current.revision !== validationBase.revision) throw new ProductionConflictError(current);
             if (!current.draft.director) throw new Error("缺少当前 Acheng Director 制作稿");
             if (isSubjectPromptAssembly(current.draft.director.source)) throw new Error("制作稿已经使用 Subject Prompt Assembly v2");
@@ -4027,8 +4184,36 @@ export class EpisodeProductionService {
             this.validateSubjectEntityOwnership(episodeId, director);
             projectDirector(draft);
             this.validateGraph(draft);
-            return { ...current, revision: current.revision + 1, draft, updatedAt: new Date().toISOString() };
-        }, { maintenanceLegacyRead: true, allowArchived: true });
+            const published = current.published ? structuredClone(current.published) : null;
+            return { draft, published };
+        });
+    }
+
+    /**
+     * Unified migration entry used by maintenance/CLI: legacy drafts require a prepared
+     * v2 source; mixed v2 rows deduplicate mirrors; unified rows are a no-op.
+     */
+    async migrateDirectorSourceStorage(episodeId: string, input: {
+        operationId: string; expectedRevision: number; expectedCanvasRevision?: number | null; source?: Record<string, unknown>;
+    }): Promise<ProductionRecord & { replayed?: boolean; migrationMode?: "dedupe_mirror" | "legacy_to_v2_source" | "noop" }> {
+        const linked = this.linked(episodeId); if (linked) {
+            const result = await linked.service.migrateDirectorSourceStorage(linked.id, input);
+            return result;
+        }
+        const current = this.get(episodeId, true);
+        if (!current.draft.director) throw new Error("缺少当前 Director 制作稿");
+        const priorMigration = this.db.db.prepare("SELECT mode FROM director_source_migrations WHERE owner_kind=? AND owner_id=? AND operation_id=?")
+            .get(this.ownerKind, episodeId, input.operationId) as { mode?: string } | undefined;
+        if (!isSubjectPromptAssembly(current.draft.director.source) || priorMigration?.mode === "legacy_to_v2_source") {
+            if (!input.source) throw new Error("旧版制作稿需要提供 prepared v2 source 才能迁移");
+            const result = await this.migrateSubjectPromptV2(episodeId, input.expectedRevision, input.operationId, input.source, { expectedCanvasRevision: input.expectedCanvasRevision });
+            return { ...result, migrationMode: "legacy_to_v2_source" as const };
+        }
+        if (current.storageFormat === "v2-projection-migration-required" || priorMigration?.mode === "dedupe_mirror") {
+            const result = this.applySingleSourceStorage(episodeId, input.expectedRevision, input.operationId, { expectedCanvasRevision: input.expectedCanvasRevision });
+            return { ...result, migrationMode: "dedupe_mirror" as const };
+        }
+        return { ...current, replayed: false, migrationMode: "noop" as const };
     }
 
     edit(episodeId: string, raw: unknown, canvasPreparation?: { projectId: string; expectedCanvasRevision: number; operationId: string; operations: CanvasOperation[] }, sceneRuntime = false, beforeCommit?: (record: ProductionRecord, previous: ProductionRecord) => void, onStage?: (name: string, durationMs: number) => void, overwriteCompiledPromptTargets?: ReadonlySet<string>): ProductionRecord & { replayed?: boolean; impact?: ProductionImpact } | Promise<ProductionRecord & { replayed?: boolean; impact?: ProductionImpact }> {
@@ -4564,6 +4749,8 @@ export class EpisodeProductionService {
         allowArchived?: boolean;
         /** Record-level edits (archiving) must not recompile and re-project the canvas. */
         skipCanvasProjection?: boolean;
+        /** Explicit maintenance migration may read and rewrite a row still carrying legacy mirrors. */
+        allowPendingMigration?: boolean;
     } = {}) {
         const measure = <T>(name: string, action: () => T): T => {
             const startedAt = performance.now();
@@ -4592,7 +4779,7 @@ export class EpisodeProductionService {
             if (!current) throw new Error("制作稿读取失败");
             if (current.archivedAt && !options.allowArchived) throw new ProductionArchivedError(episodeId);
             if (expectedRevision != null && expectedRevision > current.revision) throw new ProductionConflictError(current);
-            assertSingleSourceStorage(current);
+            if (!options.allowPendingMigration) assertSingleSourceStorage(current);
             const history = new SourceHistory(this.db.db, { kind: this.ownerKind, id: episodeId });
             history.ensureBaseline(current.revision, current.draft.director?.source);
             // 乐观锁放行（last-write-wins）：客户端过期 revision 不再拦截，版本号继续自增。

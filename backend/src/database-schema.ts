@@ -899,3 +899,28 @@ CREATE TABLE IF NOT EXISTS h3_tail_frame_jobs (
 );
 CREATE INDEX IF NOT EXISTS idx_h3_tail_frame_claim ON h3_tail_frame_jobs(status, next_at, lease_until);
 `;
+
+/**
+ * 旧制作稿迁移台账：每次迁移在提交事务内写入前后完整快照（制作稿/发布稿/画布结构/布局计划）
+ * 与基线 revision，供回滚、对账和幂等追溯。独立 DDL 补建，不升 schema version。
+ */
+export const DIRECTOR_SOURCE_MIGRATIONS_DDL = String.raw`
+CREATE TABLE IF NOT EXISTS director_source_migrations (
+    operation_id TEXT NOT NULL,
+    owner_kind TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    source_revision INTEGER NOT NULL,
+    result_revision INTEGER NOT NULL,
+    canvas_id TEXT,
+    canvas_revision INTEGER,
+    result_canvas_revision INTEGER,
+    before_snapshot_json TEXT NOT NULL,
+    after_snapshot_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'applied',
+    created_at TEXT NOT NULL,
+    rolled_back_at TEXT,
+    PRIMARY KEY (owner_kind, owner_id, operation_id)
+);
+CREATE INDEX IF NOT EXISTS idx_director_source_migrations_owner ON director_source_migrations(owner_kind, owner_id, created_at);
+`;
