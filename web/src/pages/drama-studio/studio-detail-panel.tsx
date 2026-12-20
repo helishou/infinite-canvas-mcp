@@ -1162,6 +1162,30 @@ const FRAMING_LABEL: Record<string, string> = {
     EWS: "大远景", WS: "远景", FS: "全景", MS: "中景", MCU: "中近景", CU: "近景", ECU: "特写",
 };
 const framingLabel = (code: string) => FRAMING_LABEL[code.trim().toUpperCase()] || code;
+/** Clip 详情仅展示独立的摄影信息；综合视频提示词不是镜头动作或运镜字段。 */
+export function segmentShotCardFields(sh: Row, scene: string, lines: ScreenplayLine[]): Array<[string, string]> {
+    const visual = str(sh.visual).trim() || str(sh.imagePrompt).trim();
+    const action = str(sh.action).trim();
+    const cam = sh.camera || {};
+    const framing = framingLabel(str(cam.framing).trim());
+    const cameraParts = framing ? [framing] : [];
+    const key = (text: string) => text.trim().replace(/\s+/g, " ");
+    const seen = new Set([visual, action, framing].map(key));
+    for (const value of [str(cam.movement).trim() || str(sh.movement).trim(), str(cam.description).trim()]) {
+        const normalized = key(value);
+        if (normalized && !seen.has(normalized)) {
+            cameraParts.push(value);
+            seen.add(normalized);
+        }
+    }
+    return [
+        ["景别", cameraParts.join(" · ") || "—"],
+        ["场景", scene || "—"],
+        ["画面", visual || "—"],
+        ["动作", action || "—"],
+        ["对白", lines.length ? lines.map(ln => `${ln.speaker ? `${ln.speaker}：` : ""}${ln.text}`).join("；") : "无"],
+    ];
+}
 type ScreenplayShot = {
     no: string; id: string; title: string; visual: string;
     framing: string; movement: string; sec: number; durationFrames: number; lines: ScreenplayLine[];
@@ -4582,7 +4606,6 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                     const cam = sh?.camera && typeof sh.camera === "object" ? sh.camera : {};
                                     const kind = lines.length ? "对白" : str(sh?.action) ? "动作" : str(sh?.visual) || str(sh?.imagePrompt) ? "画面" : "";
                                     const shotId = str(sh?.id);
-                                    const movement = str(cam.movement) || str(cam.description) || str(sh?.movement);
                                     const scene = str(sh?.scene_name) || shotSceneNames.get(str(sh?.scene_id)) || str(sh?.scene) || str(sh?.scene_id);
                                     const framing = str(cam.framing);
                                     const editing = Boolean(shotId) && editingShotId === shotId;
@@ -4592,16 +4615,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                         action: str(sh?.action), imagePrompt: str(sh?.imagePrompt), transition: str(sh?.transition),
                                         sourceQuote: str(sh?.sourceQuote), lines,
                                     };
-                                    const fields: Array<[string, string]> = [
-                                        ["景别", [framing ? framingLabel(framing) : "", movement].filter(Boolean).join(" · ") || "—"],
-                                        ["场景", scene || "—"],
-                                        // 画面行按 visual → imagePrompt（起幅画面即画面真值）回退，卡上折叠态不展示 imagePrompt，不能让它凭空显示「—」。
-                                        ["画面", str(sh?.visual) || str(sh?.imagePrompt) || "—"],
-                                        ["动作", str(sh?.action) || "—"],
-                                        // 运镜真值 = camera.description；镜内动作+运镜时序在 shot.videoPrompt。都没有才留「—」。
-                                        ["运动", str(cam.description) || str(sh?.videoPrompt) || "—"],
-                                        ["对白", lines.length ? lines.map((ln) => `${ln.speaker ? `${ln.speaker}：` : ""}${ln.text}`).join("；") : "无"],
-                                    ];
+                                    const fields = segmentShotCardFields(sh, scene, lines);
                                     return (
                                         <div key={shotId || si} className="rounded-[8px] border border-border/70 bg-muted/15 px-3 py-2.5 text-[11px] leading-[1.7]" data-studio-shot-id={shotId} data-studio-seg-shot-card={si} data-studio-shot-card={si}>
                                             <div className="flex flex-wrap items-start justify-between gap-1.5">

@@ -5,7 +5,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import "@/i18n";
 import type { EpisodeProduction } from "@/services/backend-api";
 import type { StudioEpisode } from "./use-studio-data";
-import { StudioDetailPanel } from "./studio-detail-panel";
+import { segmentShotCardFields, StudioDetailPanel } from "./studio-detail-panel";
 import { finalPreviewTimeline } from "./studio-final-preview";
 import { dialogueShotLinesOf } from "./studio-utterance";
 
@@ -80,4 +80,18 @@ test("旧稿按 segment_id 回退保留镜头顺序，起点对白与显式引�
     assert.ok(html.includes("后院") && html.includes("data-studio-shot-single"));
     assert.ok(html.includes('title="陆沉：跨镜"') && html.includes('title="阿青：起点对白"'));
     assert.deepEqual(dialogueShotLinesOf(source), ["跨镜", "跨镜", "起点对白", "无编号"]);
+});
+
+test("段详情只显示一行动作，景别保留独立运镜，不把画面或视频提示词重复列出", () => {
+    const shot = { visual: "窗前的剪影", action: "转身", camera: { framing: "MS", movement: "跟拍", description: " 窗前的剪影 " } };
+    assert.deepEqual(segmentShotCardFields(shot, "院内", [{ speaker: "阿青", text: "谁？" }]), [
+        ["景别", "中景 · 跟拍"], ["场景", "院内"], ["画面", "窗前的剪影"], ["动作", "转身"], ["对白", "阿青：谁？"],
+    ]);
+    const values = (s: Record<string, unknown>) => Object.fromEntries(segmentShotCardFields(s, "", []));
+    assert.equal(values({ ...shot, camera: { movement: "转身", description: "低机位缓推" } }).景别, "低机位缓推");
+    assert.equal(values({ ...shot, camera: { movement: "横移", description: "横移至门框" } }).景别, "横移 · 横移至门框");
+    assert.equal(values({ movement: "slow   pan", camera: { description: "slow pan" } }).景别, "slow   pan");
+    assert.deepEqual(values({ imagePrompt: "空站台", camera: { description: "空站台" }, videoPrompt: "先走后停" }), {
+        景别: "—", 场景: "—", 画面: "空站台", 动作: "—", 对白: "无",
+    });
 });
