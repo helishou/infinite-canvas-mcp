@@ -2387,7 +2387,7 @@ export function boardData(production: EpisodeProduction | undefined, clipMedia: 
         const clip = clipByTarget.get(segId);
         const clipKey = str(clip?.storageKey);
         // 只有本段真实 video: 产物才给 URL；其余段保持空串走占位分支。
-        const videoUrl = clip && clipKey.startsWith("video:") ? backendMediaUrl(clipKey) : "";
+        const videoUrl = clip?.outputState !== "archive_missing" && clipKey.startsWith("video:") ? backendMediaUrl(clipKey) : "";
         const videoInputOutdated = Boolean(clip?.inputOutdated);
         const rawClipStatus = str(clip?.status);
         // 单一派生：最新子任务终态覆盖画布 status（loading 残留不再让卡片冒充生成中）。
@@ -4114,6 +4114,8 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                     const videoBusy = (c.state.tone === "busy" || c.state.tone === "blocked") && BUSY_VIDEO_STATUSES.has(videoStatusNorm) && videoStatusNorm !== "stale";
                     // 提交在途（还没入队）：按钮「提交中…」disabled，与已入队 videoBusy 的停止生成分开，避免止不住的假忙碌。
                     const submittingSegment = Boolean(generatingSegmentIds?.has(c.id)) && !videoBusy;
+                    // The latest attempt status and the selected playable archive are independent.
+                    const hasCover = Boolean(c.videoUrl);
                     const outcome = batchOutcomeByTarget.get(c.id);
                     const videoFailed = ["error", "failed"].includes(videoStatusNorm);
                     const postprocessFailed = videoFailed && c.state.label === "视频后处理失败";
@@ -4181,7 +4183,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             onClick={(e) => { e.stopPropagation(); setActive(c.id); openPromptSegment(c.index); }}
                             style={{ aspectRatio: boardAspect }} className="relative w-full cursor-pointer overflow-hidden rounded-[8px] bg-foreground/[0.04] outline outline-1 -outline-offset-1 outline-border"
                             data-studio-segment-cover
-                            data-studio-video={c.videoUrl && (c.state.tone === "ready" || c.state.tone === "stale") ? "1" : "0"}
+                            data-studio-video={hasCover ? "1" : "0"}
                             data-studio-video-status={c.videoStatus || "none"}
                             aria-label={`打开第 ${c.index + 1} 段`}>
                             {/* 出片 loading：影策生成中的封面只留深色占位 + 转圈，不压文字（文字在状态位「生成中」）。
@@ -4195,7 +4197,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                             {!videoBusy && promptWritingById[c.id] === "running" ? (
                                 <span className="pointer-events-none absolute inset-0 animate-pulse bg-gradient-to-r from-muted/20 via-muted/50 to-muted/20" data-studio-prompt-cover-shimmer aria-hidden />
                             ) : null}
-                            {c.videoUrl && (c.state.tone === "ready" || c.state.tone === "stale") ? (
+                            {hasCover ? (
                                 <>
                                     <SegmentCoverImage key={c.videoUrl} url={c.videoUrl} index={c.index} dimensions={c.videoDimensions} />
                                     <span className="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 text-[11px] font-semibold leading-[15px] tabular-nums text-white">{formatClipSec(c.videoDuration)}</span>
@@ -4206,11 +4208,7 @@ function ShotsPanel({ ep, production, inboxSegmentFocus, onInboxSegmentFocusHand
                                 // 否则半透明遮罩下会透出「提示词已过期」，和「生成中」叠成「提示生成中过期」。
                                 <span className="flex size-full flex-col items-center justify-center gap-2 text-muted-foreground" data-studio-segment-video-empty>
                                     <Film className="size-4" aria-hidden />
-                                    {/* 制作稿回执说已出片、但画布段没关联到媒体时，别写「视频已生成」冒充可播放：
-                                        明确指出封面未关联，避免用户点开发现没东西。 */}
-                                    <span className="text-[11px]" title={c.hasVideo && !c.videoUrl ? "制作稿显示已产出视频，但画布 H3 段没有关联到该媒体（常见于分镜重建后段 id 变化）" : undefined}>
-                                        {c.hasVideo && !c.videoUrl ? "封面未关联" : c.state.label}
-                                    </span>
+                                    <span className="text-[11px]">{c.state.label}</span>
                                     {/* 影策 storyboard.tsx:148 .drama-sg-cover-dur 恒显段时长（含无视频占位），角标在封面右上。 */}
                                     <span className="pointer-events-none absolute right-1 top-1 rounded bg-black/60 px-1 text-[11px] font-semibold leading-[15px] tabular-nums text-white">{formatClipSec(c.sec)}</span>
                                 </span>

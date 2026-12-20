@@ -16,13 +16,16 @@ export async function checkStudioCovers(page, origin, theme) {
         "-threads", "1", "-frames:v", "1", "-c:v", "libwebp", "-f", "image2pipe", "pipe:1",
     ]);
     const ids = Array.from({ length: 30 }, (_, n) => n + 1);
+    // A failed new attempt must not hide the previously selected, playable take.
+    const olderTakeKey = "video:clip5";
+    const missingTakeKey = "video:clip6";
     const source = {
         shots: ids.map(n => ({ id: "S" + n, duration_frames: 48, visual: "镜头 " + n })),
         segments: ids.map(n => ({ id: "A" + n, shot_ids: ["S" + n], title: "视频段 " + n })),
     };
     const clips = ids.map(n => ({
         id: "clip" + n, productionClipProjection: { targetId: "A" + n }, duration: 2,
-        resultStorageKey: "video:clip" + n, status: "success", prompt: "已准备好",
+        resultStorageKey: "video:clip" + n, status: n === 5 || n === 6 ? "error" : "success", prompt: "已准备好",
     }));
     const requests = [];
     let modelResponse = "complete", revision = 1, tailEnabled = false;
@@ -52,8 +55,8 @@ export async function checkStudioCovers(page, origin, theme) {
         } });
         if (url.pathname === "/drama/episodes/ep0/production") return route.fulfill({ json: { ok: true, production: {
             episodeId: "ep0", revision, draft: { director: { source: { ...source, segments: source.segments.map(segment =>
-                segment.id === "A4" ? { ...segment, state: { selectedVideo: { canvasRevision: 0, nodeId: "h3", segmentId: "clip4",
-                    storageKey: "video:clip4", state: "current", dimensions: { width: 1600, height: 896 } } } } : segment) }, boundaries: tailWrites.at(-1)?.map(op => op.boundary) ?? [] } },
+                ["A4", "A6"].includes(segment.id) ? { ...segment, state: { selectedVideo: { canvasRevision: 0, nodeId: "h3", segmentId: "clip" + segment.id.slice(1),
+                    storageKey: "video:clip" + segment.id.slice(1), state: segment.id === "A4" ? "current" : "archive_missing", dimensions: { width: 1600, height: 896 } } } } : segment) }, boundaries: tailWrites.at(-1)?.map(op => op.boundary) ?? [] } },
         } } });
         if (url.pathname.startsWith("/media/")) {
             const key = decodeURIComponent(url.pathname.slice(7));
@@ -83,6 +86,14 @@ export async function checkStudioCovers(page, origin, theme) {
     assert.equal(await card(4).locator("video").count(), 0);
     assert.ok(!requests.some(x => !x.poster && x.key === "video:clip4"), "known dimensions do not request the video");
     assert.ok(!requests.some(x => !x.poster && x.key === "video:clip1"), "slow poster gets the connection before the legacy probe");
+    await card(5).scrollIntoViewIfNeeded();
+    assert.equal(await card(5).getAttribute("data-studio-video"), "1", "a failed new generation keeps the currently selected take's cover");
+    await page.waitForFunction(() => document.querySelector('[aria-label="打开第 5 段"] img')?.naturalWidth > 0);
+    assert.ok(requests.some(x => x.poster && x.key === olderTakeKey));
+    assert.equal(await card(5).locator('xpath=ancestor::*[@data-segment]').locator('[data-studio-segment-state]').getAttribute("data-studio-segment-state"), "failed");
+    assert.equal(await card(6).getAttribute("data-studio-video"), "0", "known missing archives do not get a play cover");
+    assert.ok(!requests.some(x => x.key === missingTakeKey));
+
     firstPoster.resolve();
     await page.waitForFunction(() => document.querySelector('[aria-label="打开第 1 段"] img')?.naturalWidth > 0);
     const fallback = card(2).locator("video[data-studio-cover-fallback]");
