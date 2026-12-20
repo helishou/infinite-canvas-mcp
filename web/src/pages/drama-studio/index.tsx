@@ -134,7 +134,7 @@ const TOP_TAB_ICONS: Record<TopTab, typeof Clapperboard> = {
     "待处理": Inbox,
     "设置": Settings2,
 };
-/** 制作台直接打开本集账本，不经过旧版制作台。 */
+/** 制作台直接打开本集账本；连续性页签由原生 StudioContinuityPanel 渲染。 */
 type StudioWorkspaceTab = DetailTab | "continuity";
 const WORKSPACE_TABS: Array<{ key: StudioWorkspaceTab; label: string; icon: typeof Clapperboard }> = [
     { key: "story", label: "剧本", icon: ScrollText },

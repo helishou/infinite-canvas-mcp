@@ -100,6 +100,7 @@ test("storyboard writeback resolves its exact production owner without a mounted
     const writes: Array<{ path: string; body: any }> = [];
     globalThis.fetch = async (input, init) => {
         const path = new URL(String(input)).pathname;
+        if (path.includes("/draft-sessions/")) return leaseResponse();
         if (path.endsWith("/production-context")) return Response.json({ ok: true, context: { canvasId: "canvas", owner } });
         if (path.endsWith("/canvas/projects/canvas")) return Response.json({ ok: true, project: { revision: 3, nodes: [live] } });
         if (path.endsWith("/storyboard-track")) return Response.json({ ok: true, tracks: {} });

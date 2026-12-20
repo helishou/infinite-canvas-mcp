@@ -181,7 +181,7 @@ function finalAspectOf(ratio: unknown): { className: string; style?: CSSProperti
 
 /**
  * 影策制作台「详情区」原生复刻（对照 tmp/oac/scrape/detail-*.png + y-detailhead.png）。
- * 三个 tab 的内容是影策独有的，不是本地 ProductionEditor：
+ * 三个 tab 的内容是影策独有的原生面板：
  * - 剧本：本集梗概卡 + 开场钩子/结尾悬念 + 分镜规则 + 失败提示/重新改编 + 右侧原文对照
  * - 分镜：剧情段→镜头表，点镜头联动右侧原文；段提示词 + @引用资产
  * - 成片：播放器 + 集信息 + 合成成品/下载/导出剪映
