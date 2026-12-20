@@ -461,6 +461,45 @@ test("Studio, legacy prepare and H3 preserve authored Picture identities in a si
     assertClip(swapped, ["b", "a"]);
 });
 
+test("removing an identity thumbnail drops its generated legend slot and preserves the grouped image", async t => {
+    const f = await boundClip(t, "Original.");
+    const outfit = { id: "day", pictureBindingId: "look:day", name: "常服", role: "character_turnaround", storageKey: "image:day", url: "/media/image%3Aday", enabled: true };
+    const group = { id: "g", characterNodeId: "hero", characterAssetId: "actor", characterName: "陆沉", outfits: [outfit], outfitEnabled: true };
+    const look = characterGroupBindings(group)[0].id;
+    const duplicate = { ...slot("copied-identity", "image", "identity"), assetId: "actor", pictureBindingId: "identity:day", subjectId: "hero", storageKey: outfit.storageKey };
+    const scene = slot("river", "image", "scene");
+    const body = "The camera follows the movement past <Picture 3>.";
+    const patch = { referenceBindings: [duplicate, scene], referenceOrder: [look, duplicate.id, scene.id], h3CharacterGroups: { g: group } };
+    const oldSlots = compileReferenceSubmission(f.project(), { ...f.clip(), ...patch, prompt: "" }).references;
+    assert.deepEqual(oldSlots.map(ref => ref.id), [look, duplicate.id, scene.id]);
+    f.db.applyCanvasProjectOperations("canvas", f.address().expectedCanvasRevision, [
+        { type: "add_node", id: "hero", nodeType: "character", position: { x: 0, y: 0 }, width: 250, height: 300, title: "陆沉",
+            metadata: { characterAssetId: "actor", characterImages: [outfit] } },
+        { type: "update_h3_segment", nodeId: f.address().nodeId, segmentId: f.address().segmentId,
+            patch: { ...patch, prompt: ensurePictureTagsForBindings(body, oldSlots) } },
+    ], { operationId: "same-image-two-slots", runtimeWrite: true });
+    const history = structuredClone(f.clip().results);
+    const request = f.request("remove-identity-thumbnail", {
+        canvasEdit: f.address(), order: [look, scene.id], disabled: [], additionsMode: "replace", additions: [scene], excluded: [duplicate],
+    });
+    const check = () => {
+        const clip = f.clip();
+        const remaining = compileReferenceSubmission(f.project(), clip).references;
+        assert.deepEqual(clip.referenceBindings.map((ref: { id: string }) => ref.id), [scene.id]);
+        assert.deepEqual(remaining.map(ref => ref.id), [look, scene.id]);
+        assert.equal(clip.h3CharacterGroups.g.outfits[0].storageKey, outfit.storageKey);
+        assert.equal(clip.prompt, ensurePictureTagsForBindings(body.replace("Picture 3", "Picture 2"), remaining));
+        assert.deepEqual(clip.results, history);
+        assert.equal(clip.inputOutdated, true);
+    };
+    await f.service.edit("episode", request);
+    check();
+    await f.service.edit("episode", request);
+    check();
+    await f.prepare("refresh-after-removing-identity");
+    check();
+});
+
 test("removing a named Picture or losing either revision rolls back policy, prompt and history together", async t => {
     const f = await boundClip(t, "keep <Picture 1>");
     const before = f.project(), original = f.service.get("episode");

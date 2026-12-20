@@ -1,3 +1,4 @@
+import { remapPromptAfterReferenceEdit } from "./prompt.js";
 import { repartitionDirectorClips, rows as clipRows } from "../clip-storyboard.js";
 import { lookSubjectIndex, lookSubjectIds, segmentLookBaselines } from "../shot-outfits.js";
 import { ProductionValidationError } from "@basketikun/canvas-agent/drama/production-validation";
@@ -6,7 +7,7 @@ import { subjectShotWindows } from "@basketikun/canvas-agent/drama/subject-assem
 import { canonicalProduction, isClothingPictureBinding, isSubjectPromptAssembly, type EpisodeProductionData, type DirectorProduction, type ProductionOperation } from "@basketikun/canvas-agent/drama/production-contract";
 
 import { directorHash, projectDirector } from "../director.js";
-import { applySegmentReferenceOverrides, clipReferenceOrder, referencePolicyMediaKey, remapEditedClipPictureTags } from "../clip-inputs.js";
+import { applySegmentReferenceOverrides, clipReferenceOrder, referencePolicyMediaKey } from "../clip-inputs.js";
 import { canvasForClipEdit } from "./storyboard.js";
 import crypto from "node:crypto";
 import type { BackendDatabase } from "../../db.js";
@@ -398,7 +399,7 @@ export function setSegmentReferencePolicy(draft: EpisodeProductionData, op: Op<"
     if (canonicalProduction(referenceOrder) === canonicalProduction(existing.referenceOrder)
         && canonicalProduction(referenceBindings) === canonicalProduction(existing.referenceBindings)) return;
     const patch: Record<string, unknown> = { referenceBindings, referenceOrder };
-    const prompt = remapEditedClipPictureTags(project, existing, { ...existing, ...patch });
+    const prompt = remapPromptAfterReferenceEdit(project, existing, { ...existing, ...patch });
     if (prompt !== (existing.prompt || "")) patch.prompt = prompt;
     if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
     ctx.db.applyCanvasProjectOperations(project.id, Number(project.revision), [{

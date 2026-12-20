@@ -11,8 +11,8 @@ import { projectDirector } from "../director.js";
 import { formalStoryboardTrack, remapEditedClipPictureTags } from "../clip-inputs.js";
 import { archiveDirectorScene, deleteDirectorClip, restoreDirectorScene } from "../production-scene-archive.js";
 import { type EditContext, type Op } from "./contract.js";
-import { ensurePictureTagsForBindings } from "./prompt.js";
-import { compileReferenceSubmission, isClipStoryboardFrame } from "@basketikun/canvas-agent/reference-contract";
+import { remapPromptAfterReferenceEdit } from "./prompt.js";
+import { isClipStoryboardFrame } from "@basketikun/canvas-agent/reference-contract";
 
 export function archiveScene(
     draft: EpisodeProductionData,
@@ -100,23 +100,7 @@ function detachClipFrames(draft: EpisodeProductionData, op: Op<"replace_director
     const patch: Record<string, unknown> = { referenceBindings };
     if (Array.isArray(existing.referenceOrder)) patch.referenceOrder = existing.referenceOrder.filter((id: string) => !ids.has(id));
     if (typeof existing.prompt === "string") {
-        let authored = existing.prompt;
-        let rebuildLegend = false;
-        // Only strip the exact generated header. Never delete authored references
-        // or let an old ordinal silently point at a different image.
-        const newline = authored.indexOf("\n");
-        if (authored.startsWith("参考图对应：") && newline >= 0) {
-            const body = authored.slice(newline + 1);
-            const currentSlots = compileReferenceSubmission(project, { ...existing, prompt: "" }).references;
-            if (ensurePictureTagsForBindings(body, currentSlots) === authored) {
-                authored = body;
-                rebuildLegend = true;
-            }
-        }
-        const next = { ...existing, ...patch };
-        const prompt = remapEditedClipPictureTags(project, { ...existing, prompt: authored }, next);
-        patch.prompt = rebuildLegend ? ensurePictureTagsForBindings(prompt,
-            compileReferenceSubmission(project, { ...next, prompt: "" }).references) : prompt;
+        patch.prompt = remapPromptAfterReferenceEdit(project, existing, { ...existing, ...patch });
     }
     if (existing.resultStorageKey || existing.result) patch.inputOutdated = true;
     ctx.db.applyCanvasProjectOperations(op.canvasEdit.projectId, op.canvasEdit.expectedCanvasRevision,

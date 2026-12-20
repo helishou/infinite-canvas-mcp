@@ -1,6 +1,7 @@
 import { authoredPromptForWrite, compileReferenceSubmission, noDialogue, type CompiledReference } from "@basketikun/canvas-agent/reference-contract";
 import { formalClipScheduleIssue, projectWriterDialogue, validateH3SixSectionPrompt } from "@basketikun/canvas-agent/drama/segment-writer";
 import { extractClipDialogues } from "@basketikun/canvas-agent/drama/production-lines";
+import { remapEditedClipPictureTags } from "../clip-inputs.js";
 import { matchesSourceClipTiming, sourceClipTiming } from "../clip-timing.js";
 import { segmentExecutionIndex } from "../segment-execution.js";
 import { clipShots, rows as clipRows } from "../clip-storyboard.js";
@@ -31,6 +32,25 @@ export function ensurePictureTagsForBindings(prompt: string, references: Compile
     const legend = missing.map(reference => `<Picture ${reference.ordinal}> ${String(reference.label || "").replace(/^\s*<Picture\s+\d+>\s*/, "").trim() || "参考图"}`).join("；");
     const header = `参考图对应：${legend}。`;
     return text.trim() ? `${header}\n${text}` : header;
+}
+
+/** A generated slot legend is a catalog, not an authored instruction to keep every image. */
+export function remapPromptAfterReferenceEdit(
+    project: Record<string, unknown>, previous: Record<string, unknown>, next: Record<string, unknown>,
+): string {
+    const prompt = typeof previous.prompt === "string" ? previous.prompt : "";
+    if (prompt.startsWith("参考图对应：")) {
+        const newline = prompt.indexOf("\n");
+        const body = newline < 0 ? "" : prompt.slice(newline + 1);
+        const previousSlots = compileReferenceSubmission(project, { ...previous, prompt: "" }).references;
+        // Leave edited or handwritten headers subject to normal identity checks.
+        if (ensurePictureTagsForBindings(body, previousSlots) === prompt) {
+            const remapped = remapEditedClipPictureTags(project, { ...previous, prompt: body }, next);
+            const nextSlots = compileReferenceSubmission(project, { ...next, prompt: "" }).references;
+            return ensurePictureTagsForBindings(remapped, nextSlots);
+        }
+    }
+    return remapEditedClipPictureTags(project, previous, next);
 }
 
 export function withPictureTagsForSegment(project: Record<string, unknown>, segment: Record<string, unknown>, prompt: string, nodeId?: string): string {

@@ -22,7 +22,7 @@ const { registerDramaProductionRoutes } = await import("../../backend/src/server
 const { registerCanvasProjectHttpRoutes } = await import("../../backend/src/server/canvas-project-http-routes.ts");
 const { createLogger } = await import("../../backend/src/logger.ts");
 const { ensurePictureTagsForBindings } = await import("../../backend/src/drama/production-edit/prompt.ts");
-const { compileReferenceSubmission } = await import("@basketikun/canvas-agent/reference-contract");
+const { characterGroupBindings, compileReferenceSubmission } = await import("@basketikun/canvas-agent/reference-contract");
 const db = new BackendDatabase(path.join(directory, "fixture.sqlite"));
 const stores = createStores(db), events = new BackendEventBus();
 const canvasNotices = [], sourceNotices = [];
@@ -83,7 +83,7 @@ try {
     let resetSequence = 0;
     const reset = () => db.applyCanvasProjectOperations(canvasId, undefined, [
         { type: "update_node", id: left.nodeId, patch: { position: { x: 390, y: 140 }, width: 2600, height: 905 } },
-        { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: { prompt, referenceBindings: [a], referenceOrder: [a.id] } },
+        { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId, patch: { prompt, referenceBindings: [a], referenceOrder: [a.id], h3CharacterGroups: {} } },
         { type: "update_h3_segment", nodeId: right.nodeId, segmentId: right.segmentId, patch: { prompt, referenceBindings: targetRefs, referenceOrder: targetRefs.map(item => item.id) } },
     ], { operationId: "reset-" + (++resetSequence), runtimeWrite: true, source: { kind: "system" } });
     reset();
@@ -319,6 +319,37 @@ try {
             await anchorNode.click({ position: { x: 35, y: 15 } });
             assert.equal(await badge.count(), 0);
             assert.equal(await anchorNode.locator('.minimax-ref-grid[data-segment-id="' + left.segmentId + '"] .minimax-ref-clip.has-ref').count(), 1);
+            // Two editable slots can use the same stored image when formal binding IDs
+            // differ. The automatically generated Picture legend must not block deletion.
+            const outfit = { id: "day", pictureBindingId: "look:day", name: "常服", role: "character_turnaround",
+                storageKey: "image:extra", url: "/media/image%3Aextra", enabled: true };
+            const hero = { id: "hero-group", characterNodeId: "hero", characterName: "陆沉", outfits: [outfit], outfitEnabled: true };
+            const lookId = characterGroupBindings(hero)[0].id;
+            const duplicate = { ...ref("extra", "identity", "重复身份图"), id: "duplicate-identity", pictureBindingId: "identity:day", subjectId: "hero" };
+            const identityInput = { referenceBindings: [duplicate, a], referenceOrder: [lookId, duplicate.id, a.id], h3CharacterGroups: { [hero.id]: hero } };
+            const identityBody = "沿着 <Picture 3> 的构图拍摄。";
+            const staged = compileReferenceSubmission(project(), { ...row(left), ...identityInput, prompt: "" }).references;
+            assert.deepEqual(staged.map(item => item.id), [lookId, duplicate.id, a.id]);
+            db.applyCanvasProjectOperations(canvasId, undefined, [
+                ...(theme === "light" ? [{ type: "add_node", id: "hero", nodeType: "character", title: "陆沉", position: { x: 25, y: 500 }, width: 240, height: 300,
+                    metadata: { characterImages: [outfit] } }] : []),
+                { type: "update_h3_segment", nodeId: left.nodeId, segmentId: left.segmentId,
+                    patch: { ...identityInput, prompt: ensurePictureTagsForBindings(identityBody, staged) } },
+            ], { operationId: "duplicate-identity-" + theme, runtimeWrite: true, source: { kind: "system" } });
+            await reopen();
+            await anchorNode.click({ position: { x: 35, y: 15 } });
+            const identityGrid = anchorNode.locator('.minimax-ref-grid[data-segment-id="' + left.segmentId + '"]');
+            await identityGrid.locator(".minimax-ref-clip.has-ref").nth(1).getByTitle("移除参考").click();
+            await waitForWrite(start + 9, "production:clip-references", left);
+            assert.deepEqual(writes.at(-1).request.ops[0].excluded.map(item => item.id), [duplicate.id]);
+            assert.deepEqual(row(left).referenceBindings.map(item => item.id), [a.id]);
+            const identityRemaining = compileReferenceSubmission(project(), row(left)).references;
+            assert.deepEqual(identityRemaining.map(item => item.id), [lookId, a.id]);
+            assert.equal(row(left).prompt, ensurePictureTagsForBindings(identityBody.replace("Picture 3", "Picture 2"), identityRemaining));
+            assert.ok(stores.media.meta(outfit.storageKey), "removing a separate reference preserves the shared image");
+            await reopen();
+            await anchorNode.click({ position: { x: 35, y: 15 } });
+            assert.equal(await identityGrid.locator(".minimax-ref-clip.has-ref").count(), 2);
             console.log("PASS", standalone ? "Standalone Canvas" : "Workbench Canvas overlay", theme, "copy, role, reload, reorder, prompt, formal storyboard timing, replace, add, remove and Clip keyframe");
         }, { browserHistory: !standalone, standalone, productionBackend: true, viewport: { width: 1900, height: 1100 },
             routeBackend: async (route, _, theme) => {
